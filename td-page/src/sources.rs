@@ -341,6 +341,7 @@ pub fn select(
         memory,
         &fetchable,
         &source_type,
+        None,
         &short,
     )
 }
@@ -373,6 +374,7 @@ pub fn reselect(
         memory,
         &fetchable,
         &source_type,
+        None,
         &short,
     );
     if short.get() {
@@ -381,7 +383,95 @@ pub fn reselect(
     Ok(chosen)
 }
 
-/// `select`'s choice, `short` set if td-css was refused memory.
+/// `reselect` below `ceiling`, a candidate td's own bounds refused for
+/// `img`: the holder is chosen as `select` chooses it, and, the
+/// ceiling's, only its candidates less dense in `env` than the ceiling
+/// is there are taken (`density_in`), the least at least the
+/// environment's resolution, else the greatest: the one just below the
+/// ceiling, in the environment it was refused in. With none, the `img`'s
+/// own set falls to its `src`, at 1x, when the `src` is not of the set
+/// (a set with a width or a 1x candidate), names none of its candidates
+/// and is not the ceiling;
+/// a `source`'s set falls to nothing, the `img`'s `src` no candidate of
+/// it. Another holder chosen, in another environment, takes its own
+/// candidates whatever the ceiling.
+#[allow(clippy::too_many_arguments)]
+pub fn select_below(
+    tree: &Tree,
+    walk: &mut SourceWalk<'_>,
+    img: NodeId,
+    env: &Environment,
+    memory: &Budget,
+    fetchable: impl Fn(&str) -> bool,
+    source_type: impl Fn(&str) -> bool,
+    ceiling: Chosen,
+) -> Result<Option<Chosen>, Short> {
+    let short = Cell::new(false);
+    // An `img`'s `src` past its set (`shape`) is its bottom: nothing of
+    // the set is below it.
+    let past = ceiling.holder == img
+        && ceiling.attribute == Attribute::Src
+        && tree
+            .srcset(img)
+            .is_some_and(|srcset| shape(srcset, &fetchable) != (false, false));
+    let limit = if past {
+        f64::NEG_INFINITY
+    } else {
+        density_in(tree, img, ceiling, env, memory)
+    };
+    let under = Under {
+        ceiling,
+        limit,
+        url: tree.candidate(ceiling).unwrap_or(""),
+    };
+    let chosen = choose(
+        tree,
+        walk,
+        img,
+        env,
+        memory,
+        &fetchable,
+        &source_type,
+        Some(under),
+        &short,
+    );
+    if short.get() {
+        return Err(Short);
+    }
+    if chosen.is_some() || ceiling.holder != img || ceiling.attribute == Attribute::Src {
+        return Ok(chosen);
+    }
+    // A `src` in the set was passed by its density already.
+    let Some(srcset) = tree.srcset(img) else {
+        return Ok(None);
+    };
+    if shape(srcset, &fetchable) == (false, false) {
+        return Ok(None);
+    }
+    // A `src` naming a candidate of the set, as written, is that one,
+    // passed already: the same bytes are not asked for again.
+    let member = |src: &str| {
+        Candidates::new(srcset)
+            .take(MAX_CANDIDATES)
+            .any(|candidate| candidate.url == src && fetchable(candidate.url))
+    };
+    let src = tree
+        .src(img)
+        .filter(|src| !src.is_empty() && fetchable(src) && !member(src));
+    Ok(src.map(|_| Chosen::src(img)))
+}
+
+/// A candidate refused, what is chosen below it in its holder's set:
+/// its density in the environment chosen in, and its URL as written.
+#[derive(Clone, Copy)]
+struct Under<'a> {
+    ceiling: Chosen,
+    limit: f64,
+    url: &'a str,
+}
+
+/// `select`'s choice, `short` set if td-css was refused memory; below
+/// `ceiling`, in its holder's set (`select_below`).
 #[allow(clippy::too_many_arguments)]
 fn choose(
     tree: &Tree,
@@ -391,10 +481,14 @@ fn choose(
     memory: &Budget,
     fetchable: &impl Fn(&str) -> bool,
     source_type: &impl Fn(&str) -> bool,
+    ceiling: Option<Under<'_>>,
     short: &Cell<bool>,
 ) -> Option<Chosen> {
     let chosen = |holder: NodeId, srcset: &str, sizes: Option<&str>, src: Option<&str>| {
-        from_set(holder, srcset, sizes, src, env, memory, fetchable, short)
+        let under = ceiling.filter(|under| under.ceiling.holder == holder);
+        from_set(
+            holder, srcset, sizes, src, env, memory, fetchable, under, short,
+        )
     };
     let source = walk.first(img, |&source| {
         let Some(srcset) = tree.srcset(source) else {
@@ -423,7 +517,9 @@ fn choose(
     }
     let src = tree.src(img).filter(|src| !src.is_empty());
     let Some(srcset) = tree.srcset(img) else {
-        return src.map(|_| Chosen::src(img));
+        // Its `src` alone, refused: nothing below it.
+        let refused = ceiling.is_some_and(|under| under.ceiling.holder == img);
+        return src.filter(|_| !refused).map(|_| Chosen::src(img));
     };
     chosen(img, srcset, sizes_of(tree, img, img), src)
 }
@@ -521,9 +617,27 @@ fn set_size(sizes: Option<&str>, env: &Environment, memory: &Budget, short: &Cel
     }
 }
 
+/// Whether a set's candidates `fetchable` takes have a width, and one
+/// 1x: either keeps an `img`'s `src` out of its set.
+fn shape(srcset: &str, fetchable: &impl Fn(&str) -> bool) -> (bool, bool) {
+    let (mut widths, mut one) = (false, false);
+    let candidates = Candidates::new(srcset)
+        .take(MAX_CANDIDATES)
+        .filter(|candidate| fetchable(candidate.url));
+    for candidate in candidates {
+        match candidate.descriptor {
+            Descriptor::Width(_) => widths = true,
+            Descriptor::Density(density) => one |= density == 1.0,
+        }
+    }
+    (widths, one)
+}
+
 /// The candidate chosen from `holder`'s `srcset`, its `w` candidates
 /// sized by `sizes`, with `src`, an `img`'s, the set's last at 1x unless
-/// a candidate is 1x or has a width.
+/// a candidate is 1x or has a width; when `under` is given, of those
+/// less dense than its ceiling, and naming another URL than it, the
+/// `src` too unless it names a candidate not below it.
 #[allow(clippy::too_many_arguments)]
 fn from_set(
     holder: NodeId,
@@ -533,20 +647,24 @@ fn from_set(
     env: &Environment,
     memory: &Budget,
     fetchable: &impl Fn(&str) -> bool,
+    under: Option<Under<'_>>,
     short: &Cell<bool>,
 ) -> Option<Chosen> {
+    // Not the ceiling, nor its bytes again under another descriptor.
+    let below = |chosen: &Chosen, url: &str| {
+        under.is_none_or(|under| {
+            chosen.density < under.limit
+                && url != under.url
+                && !(chosen.attribute == under.ceiling.attribute
+                    && chosen.span == under.ceiling.span)
+        })
+    };
     let candidates = || {
         Candidates::new(srcset)
             .take(MAX_CANDIDATES)
             .filter(|candidate| fetchable(candidate.url))
     };
-    let (mut widths, mut one) = (false, false);
-    for candidate in candidates() {
-        match candidate.descriptor {
-            Descriptor::Width(_) => widths = true,
-            Descriptor::Density(density) => one |= density == 1.0,
-        }
-    }
+    let (widths, one) = shape(srcset, fetchable);
     let size = if widths {
         set_size(sizes, env, memory, short)
     } else {
@@ -554,7 +672,10 @@ fn from_set(
     };
     let mut least: Option<Chosen> = None;
     let mut most: Option<Chosen> = None;
-    let mut consider = |chosen: Chosen| {
+    let mut consider = |chosen: Chosen, url: &str| {
+        if !below(&chosen, url) {
+            return;
+        }
         let density = chosen.density;
         if density >= env.resolution_dppx && least.is_none_or(|l| density < l.density) {
             least = Some(chosen);
@@ -563,23 +684,27 @@ fn from_set(
             most = Some(chosen);
         }
     };
+    // The `src` naming a candidate at or above the ceiling: refused.
+    let mut covered = false;
     for candidate in candidates() {
         let density = match candidate.descriptor {
             Descriptor::Density(density) => density,
             // A size of 0 makes it infinitely dense: 0x0 CSS px.
             Descriptor::Width(width) => f64::from(width) / size,
         };
+        covered |= src == Some(candidate.url) && under.is_some_and(|u| density >= u.limit);
         let start = u32::try_from(candidate.at).unwrap_or(u32::MAX);
         let end = u32::try_from(candidate.at.saturating_add(candidate.url.len()));
-        consider(Chosen {
+        let chosen = Chosen {
             holder,
             attribute: Attribute::Srcset,
             span: (start, end.unwrap_or(u32::MAX)),
             density,
-        });
+        };
+        consider(chosen, candidate.url);
     }
-    if src.is_some_and(|src| !widths && !one && fetchable(src)) {
-        consider(Chosen::src(holder));
+    if let Some(src) = src.filter(|src| !widths && !one && !covered && fetchable(src)) {
+        consider(Chosen::src(holder), src);
     }
     least.or(most)
 }

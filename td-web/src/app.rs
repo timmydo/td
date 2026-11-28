@@ -7852,14 +7852,18 @@ mod tests {
     /// at the new width holds.
     #[test]
     fn a_replaced_picture_goes_on_the_render_thread_with_its_charge() {
-        let table = Arc::new(swing(
+        // Its own host: a watch is the page's, whatever test opens it.
+        let table = Arc::new(
             Table::default()
-                .page("https://example.org/r", "text/html", SWING)
-                .page("https://example.org/f", "text/html", SWING),
-        ));
-        let told = pictures::tests::watch("https://example.org/r");
+                .page("https://replaced.example/r", "text/html", SWING)
+                .page("https://replaced.example/f", "text/html", SWING)
+                .picture("https://replaced.example/s.png", &png(40, 10, [255, 0, 0]))
+                .picture("https://replaced.example/m.png", &png(80, 20, [0, 255, 0]))
+                .picture("https://replaced.example/l.png", &png(160, 40, [0, 0, 255])),
+        );
+        let told = pictures::tests::watch("https://replaced.example/r");
         let mut app = app_of(table.clone(), 300);
-        typed(&mut app, "example.org/r");
+        typed(&mut app, "replaced.example/r");
         pictured(&mut app);
         assert!(told.try_iter().all(|(what, _)| what != "inline"));
         resized(&mut app, surface(700));
@@ -7868,7 +7872,7 @@ mod tests {
                 .find(|(what, _)| *what == "inline");
         assert_eq!(inline, Some(("inline", true)));
         let mut fresh = app_of(table.clone(), 700);
-        typed(&mut fresh, "example.org/f");
+        typed(&mut fresh, "replaced.example/f");
         pictured(&mut fresh);
         let held = |app: &App| app.current.pictures.as_ref().unwrap().term().used();
         let want = held(&fresh);
@@ -8264,6 +8268,721 @@ mod tests {
         slots_free(&app);
     }
 
+    // Falling back (DESIGN.md §10, "Choosing again").
+
+    /// A picture of 1100 by 1000 pixels, 4.2 MiB decoded: past a 4 MiB
+    /// pictures term, refused for room.
+    fn roomy() -> Vec<u8> {
+        png(1100, 1000, [5, 5, 5])
+    }
+
+    /// A window at `scale` over `table`, its pictures term 4 MiB.
+    fn tight(table: Arc<dyn Fetcher>, scale: u8) -> App {
+        let surface = Surface::new(800, 600, Scale::new(scale).unwrap()).unwrap();
+        let mut app = App::new(table, surface, None).unwrap();
+        app.style_wait = std::time::Duration::from_secs(60);
+        app.pictures_term = 4 << 20;
+        app
+    }
+
+    /// The `.png`s `gate` was asked for, in order.
+    fn gate_pngs(gate: &Gate) -> Vec<String> {
+        started(gate)
+            .into_iter()
+            .filter(|url| url.ends_with(".png"))
+            .collect()
+    }
+
+    /// A PNG whose header names `width` by `height` pixels, its body one
+    /// pixel's: refused by its size before any is decoded.
+    fn png_claiming(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = png(1, 1, [0, 0, 0]);
+        bytes[16..20].copy_from_slice(&width.to_be_bytes());
+        bytes[20..24].copy_from_slice(&height.to_be_bytes());
+        let mut crc = 0xffff_ffffu32;
+        for &byte in &bytes[12..29] {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        bytes[29..33].copy_from_slice(&(!crc).to_be_bytes());
+        bytes
+    }
+
+    /// A candidate the term has not the room to decode gives way to the
+    /// one just below it, shown; one the screen's density no lower
+    /// candidate is asked for after it.
+    #[test]
+    fn a_candidate_refused_for_room_falls_to_the_one_below() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/f",
+                    "text/html",
+                    "<body style=margin:0><img src=/src.png srcset='/one.png 1x, /big.png 2x'>",
+                )
+                .picture("https://example.org/one.png", &png(4, 4, [0, 255, 0]))
+                .picture("https://example.org/big.png", &roomy())
+                .picture("https://example.org/src.png", &png(2, 2, [255, 0, 0])),
+        );
+        let mut app = tight(table.clone(), 2);
+        typed(&mut app, "example.org/f");
+        pictured(&mut app);
+        assert_eq!(
+            png_asks(&table),
+            ["https://example.org/big.png", "https://example.org/one.png"]
+        );
+        assert_eq!(refused(&app, 0), None);
+        assert_eq!(
+            first_shown(&app).as_deref(),
+            Some("https://example.org/one.png")
+        );
+        let nodes = picture_nodes(&app);
+        // At 1x, on a screen of 2.
+        assert_eq!(fits(&app), vec![(nodes[0], 8, 8)]);
+        // A wider window chooses nothing at or above it again.
+        resized(
+            &mut app,
+            Surface::new(1200, 600, Scale::new(2).unwrap()).unwrap(),
+        );
+        assert_eq!(png_asks(&table).len(), 2);
+        assert_eq!(
+            first_shown(&app).as_deref(),
+            Some("https://example.org/one.png")
+        );
+        slots_free(&app);
+    }
+
+    /// A `w` set whose only candidate is refused for room falls to the
+    /// `img`'s `src`; a `source`'s set refused falls to nothing.
+    #[test]
+    fn a_set_refused_whole_falls_to_its_src_and_a_sources_to_none() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/w",
+                    "text/html",
+                    "<body style=margin:0><img src=/src.png sizes=100vw srcset='/big.png 1100w'>",
+                )
+                .page(
+                    "https://example.org/s",
+                    "text/html",
+                    "<body style=margin:0><picture><source srcset='/big.png 2x'>\
+                     <img src=/src.png></picture>",
+                )
+                .picture("https://example.org/big.png", &roomy())
+                .picture("https://example.org/src.png", &png(2, 2, [255, 0, 0])),
+        );
+        let mut app = tight(table.clone(), 1);
+        typed(&mut app, "example.org/w");
+        pictured(&mut app);
+        assert_eq!(
+            png_asks(&table),
+            ["https://example.org/big.png", "https://example.org/src.png"]
+        );
+        assert_eq!(
+            first_shown(&app).as_deref(),
+            Some("https://example.org/src.png")
+        );
+        table.asked.lock().unwrap().clear();
+        let mut app = tight(table.clone(), 2);
+        typed(&mut app, "example.org/s");
+        pictured(&mut app);
+        assert_eq!(png_asks(&table), ["https://example.org/big.png"]);
+        assert_eq!(refused(&app, 0), Some(pictures::Why::Room));
+        slots_free(&app);
+    }
+
+    /// A candidate refused for any but td's own bounds, a fetch that
+    /// failed or a body that does not decode, asks nothing lower.
+    #[test]
+    fn a_failed_candidate_falls_to_nothing() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/n",
+                    "text/html",
+                    "<body style=margin:0><img src=/src.png srcset='/one.png 1x, /gone.png 2x'>\
+                     <img src=/src.png srcset='/one.png 1x, /junk.png 2x'>",
+                )
+                .picture("https://example.org/one.png", &png(4, 4, [0, 255, 0]))
+                .picture("https://example.org/junk.png", b"no picture at all")
+                .picture("https://example.org/src.png", &png(2, 2, [255, 0, 0])),
+        );
+        let mut app = tight(table.clone(), 2);
+        typed(&mut app, "example.org/n");
+        pictured(&mut app);
+        let mut asked = png_asks(&table);
+        asked.sort();
+        assert_eq!(
+            asked,
+            [
+                "https://example.org/gone.png",
+                "https://example.org/junk.png"
+            ]
+        );
+        assert_eq!(refused(&app, 0), Some(pictures::Why::Failed));
+        assert_eq!(refused(&app, 1), Some(pictures::Why::Failed));
+        slots_free(&app);
+    }
+
+    /// A replacement refused for room leaves the picture shown, asks
+    /// nothing lower, and is not chosen again.
+    #[test]
+    fn a_replacement_refused_for_room_is_not_chosen_again() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/p",
+                    "text/html",
+                    "<body style=margin:0><img srcset='/s.png 400w, /m.png 800w'>",
+                )
+                .picture("https://example.org/s.png", &png(40, 10, [255, 0, 0]))
+                .picture("https://example.org/m.png", &roomy()),
+        );
+        let mut app = app_of(table.clone(), 300);
+        app.pictures_term = 4 << 20;
+        typed(&mut app, "example.org/p");
+        pictured(&mut app);
+        resized(&mut app, surface(700));
+        assert_eq!(
+            png_asks(&table),
+            ["https://example.org/s.png", "https://example.org/m.png"]
+        );
+        assert_eq!(
+            first_shown(&app).as_deref(),
+            Some("https://example.org/s.png")
+        );
+        assert_eq!(refused(&app, 0), None);
+        resized(&mut app, surface(900));
+        assert_eq!(png_asks(&table).len(), 2);
+        assert_eq!(
+            first_shown(&app).as_deref(),
+            Some("https://example.org/s.png")
+        );
+        slots_free(&app);
+    }
+
+    /// A replacement refused for room, out as the window changed, gives
+    /// way to the one below its ceiling in the environment now, chosen
+    /// as it is asked: another holder's, or a lower one of its set, worth
+    /// asking over the picture shown.
+    #[test]
+    fn a_replacement_refused_for_room_gives_way_to_the_choice_below_it() {
+        // Another holder chosen while it was out.
+        let m = "https://example.org/m.png";
+        let table = Table::default()
+            .page(
+                "https://example.org/p",
+                "text/html",
+                "<body style=margin:0><picture>\
+                 <source media='(min-width: 1000px)' srcset=/wide.png>\
+                 <img srcset='/s.png 400w, /m.png 800w'></picture>",
+            )
+            .picture("https://example.org/s.png", &png(40, 10, [255, 0, 0]))
+            .picture(m, &roomy())
+            .picture("https://example.org/wide.png", &png(100, 10, [0, 0, 255]));
+        let (gate, _, mut apart) = gate_apart(table, &[], &[m]);
+        let mut app = app_of(gate.clone(), 300);
+        app.pictures_term = 4 << 20;
+        typed(&mut app, "example.org/p");
+        pictured(&mut app);
+        app.input(Input::Resize(surface(700)), &mut Board::default());
+        relaid(&mut app);
+        asked(&mut app, &gate, m);
+        app.input(Input::Resize(surface(1100)), &mut Board::default());
+        relaid(&mut app);
+        apart.remove(0).send(()).unwrap();
+        pictured(&mut app);
+        let wide = "https://example.org/wide.png";
+        assert_eq!(gate_pngs(&gate), ["https://example.org/s.png", m, wide]);
+        assert_eq!(first_shown(&app).as_deref(), Some(wide));
+        slots_free(&app);
+        // A lower one of its set chosen while it was out.
+        let l = "https://example.org/l.png";
+        let table = Table::default()
+            .page("https://example.org/q", "text/html", SWING)
+            .picture("https://example.org/s.png", &png(40, 10, [255, 0, 0]))
+            .picture("https://example.org/m.png", &png(80, 20, [0, 255, 0]))
+            .picture(l, &roomy());
+        let (gate, _, mut apart) = gate_apart(table, &[], &[l]);
+        let mut app = app_of(gate.clone(), 300);
+        app.pictures_term = 4 << 20;
+        typed(&mut app, "example.org/q");
+        pictured(&mut app);
+        app.input(Input::Resize(surface(1500)), &mut Board::default());
+        relaid(&mut app);
+        asked(&mut app, &gate, l);
+        app.input(Input::Resize(surface(700)), &mut Board::default());
+        relaid(&mut app);
+        apart.remove(0).send(()).unwrap();
+        pictured(&mut app);
+        let m = "https://example.org/m.png";
+        assert_eq!(gate_pngs(&gate), ["https://example.org/s.png", l, m]);
+        assert_eq!(first_shown(&app).as_deref(), Some(m));
+        slots_free(&app);
+    }
+
+    /// A replacement refused for room with the window unchanged asks the
+    /// one below it worth asking, as a window a pixel wider would: the
+    /// choice is the environment's, not the order the refusals came in.
+    #[test]
+    fn a_replacement_refused_for_room_asks_what_a_pixel_more_would() {
+        let l = "https://example.org/l.png";
+        let table = Arc::new(
+            Table::default()
+                .page("https://example.org/q", "text/html", SWING)
+                .picture("https://example.org/s.png", &png(40, 10, [255, 0, 0]))
+                .picture("https://example.org/m.png", &png(80, 20, [0, 255, 0]))
+                .picture(l, &roomy()),
+        );
+        let mut app = app_of(table.clone(), 300);
+        app.pictures_term = 4 << 20;
+        typed(&mut app, "example.org/q");
+        pictured(&mut app);
+        resized(&mut app, surface(1500));
+        let m = "https://example.org/m.png";
+        assert_eq!(png_asks(&table), ["https://example.org/s.png", l, m]);
+        assert_eq!(first_shown(&app).as_deref(), Some(m));
+        resized(&mut app, surface(1501));
+        assert_eq!(png_asks(&table).len(), 3);
+        slots_free(&app);
+    }
+
+    /// A choice the term refuses at the ask, nothing fetched and nothing
+    /// learned of it, is refused for room and falls to nothing; a later
+    /// choice worth asking over it asks once there is room.
+    #[test]
+    fn a_candidate_refused_at_the_ask_is_asked_again_once_room_frees() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/q",
+                    "text/html",
+                    "<body style=margin:0><img src=/i.png \
+                     srcset='/s.png 400w, /m.png 800w, /l.png 1600w'>",
+                )
+                .picture("https://example.org/m.png", &png(80, 20, [0, 255, 0]))
+                .picture("https://example.org/l.png", &png(160, 40, [0, 0, 255])),
+        );
+        let mut app = app_of(table.clone(), 300);
+        typed(&mut app, "example.org/q");
+        pictured(&mut app);
+        // No s.png: failed, chosen again over at another width.
+        assert_eq!(refused(&app, 0), Some(pictures::Why::Failed));
+        app.input(Input::Resize(surface(700)), &mut Board::default());
+        until(&mut app, "nothing was chosen again", |app| {
+            app.current.pictures.as_ref().unwrap().wanted()
+        });
+        let term = app
+            .current
+            .pictures
+            .as_ref()
+            .unwrap()
+            .term()
+            .try_clone()
+            .unwrap();
+        let hold = term.charge(term.limit() - term.used()).unwrap();
+        for _ in 0..20 {
+            app.poll(0);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(png_asks(&table), ["https://example.org/s.png"]);
+        assert_eq!(refused(&app, 0), Some(pictures::Why::Room));
+        let pictures = app.current.pictures.as_ref().unwrap();
+        assert_eq!(pictures::tests::refusals(pictures, 0), 0);
+        drop(hold);
+        resized(&mut app, surface(1700));
+        let l = "https://example.org/l.png";
+        assert_eq!(png_asks(&table), ["https://example.org/s.png", l]);
+        assert_eq!(first_shown(&app).as_deref(), Some(l));
+        slots_free(&app);
+    }
+
+    /// A replacement the term refuses at the ask sets no ceiling: a
+    /// wider window, once there is room, asks the one it chooses.
+    #[test]
+    fn a_replacement_refused_at_the_ask_is_chosen_again() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/k",
+                    "text/html",
+                    "<body style=margin:0><img srcset='/s.png 400w, /m.png 800w, /l.png 1600w'>",
+                )
+                .picture("https://example.org/s.png", &png(40, 10, [255, 0, 0]))
+                .picture("https://example.org/m.png", &png(80, 20, [0, 255, 0]))
+                .picture("https://example.org/l.png", &png(160, 40, [0, 0, 255])),
+        );
+        let mut app = app_of(table.clone(), 300);
+        typed(&mut app, "example.org/k");
+        pictured(&mut app);
+        app.input(Input::Resize(surface(700)), &mut Board::default());
+        until(&mut app, "nothing was chosen again", |app| {
+            app.current.pictures.as_ref().unwrap().wanted()
+        });
+        let term = app
+            .current
+            .pictures
+            .as_ref()
+            .unwrap()
+            .term()
+            .try_clone()
+            .unwrap();
+        let hold = term.charge(term.limit() - term.used()).unwrap();
+        for _ in 0..20 {
+            app.poll(0);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(png_asks(&table), ["https://example.org/s.png"]);
+        drop(hold);
+        resized(&mut app, surface(900));
+        let l = "https://example.org/l.png";
+        assert_eq!(png_asks(&table), ["https://example.org/s.png", l]);
+        assert_eq!(first_shown(&app).as_deref(), Some(l));
+        slots_free(&app);
+    }
+
+    /// A picture falls at most `MAX_FALLBACKS` times: each candidate of
+    /// its set refused, it is asked for once and four times below, then
+    /// refused.
+    #[test]
+    fn a_picture_falls_at_most_max_fallbacks_times() {
+        let mut srcset = String::new();
+        let mut table = Table::default();
+        for n in 1..=6 {
+            srcset.push_str(&format!("/b{n}.png 0.{n}x, "));
+            table = table.picture(&format!("https://example.org/b{n}.png"), &roomy());
+        }
+        let table = Arc::new(table.page(
+            "https://example.org/c",
+            "text/html",
+            &format!(
+                "<body style=margin:0><picture>\
+                 <source media='(max-width: 500px)' srcset=/narrow.png>\
+                 <img srcset='{srcset}'></picture>"
+            ),
+        ));
+        let mut app = tight(table.clone(), 1);
+        typed(&mut app, "example.org/c");
+        pictured(&mut app);
+        assert_eq!(
+            png_asks(&table),
+            [
+                "https://example.org/b6.png",
+                "https://example.org/b5.png",
+                "https://example.org/b4.png",
+                "https://example.org/b3.png",
+                "https://example.org/b2.png"
+            ]
+        );
+        assert_eq!(1 + usize::from(pictures::MAX_FALLBACKS), 5);
+        assert_eq!(refused(&app, 0), Some(pictures::Why::Room));
+        // Refused for good: another width, its `source` now chosen, asks
+        // nothing.
+        resized(&mut app, surface(400));
+        assert_eq!(png_asks(&table).len(), 5);
+        slots_free(&app);
+    }
+
+    /// A choice made again while the last a picture may fall to was out
+    /// is not asked once that is refused: the cap holds through it.
+    #[test]
+    fn the_fallback_cap_holds_through_a_choice_made_while_out() {
+        // Another holder chosen while its last was out.
+        let mut srcset = String::new();
+        let mut table = Table::default();
+        for n in 1..=6 {
+            srcset.push_str(&format!("/b{n}.png 0.{n}x, "));
+            table = table.picture(&format!("https://example.org/b{n}.png"), &roomy());
+        }
+        let table = table.page(
+            "https://example.org/c",
+            "text/html",
+            &format!(
+                "<body style=margin:0><picture>\
+                 <source media='(max-width: 500px)' srcset=/narrow.png>\
+                 <img srcset='{srcset}'></picture>"
+            ),
+        );
+        let b2 = "https://example.org/b2.png";
+        let (gate, _, mut apart) = gate_apart(table, &[], &[b2]);
+        let mut app = app_of(gate.clone(), 800);
+        app.pictures_term = 4 << 20;
+        typed(&mut app, "example.org/c");
+        asked(&mut app, &gate, b2);
+        app.input(Input::Resize(surface(400)), &mut Board::default());
+        relaid(&mut app);
+        apart.remove(0).send(()).unwrap();
+        pictured(&mut app);
+        let b = |n: usize| format!("https://example.org/b{n}.png");
+        assert_eq!(gate_pngs(&gate), [b(6), b(5), b(4), b(3), b(2)]);
+        assert_eq!(refused(&app, 0), Some(pictures::Why::Room));
+        slots_free(&app);
+        // A denser one of its set chosen while its last was out.
+        let mut srcset = String::new();
+        let mut table = Table::default();
+        for n in 1..=7 {
+            srcset.push_str(&format!("/c{n}.png {}w, ", 310 * n));
+            table = table.picture(&format!("https://example.org/c{n}.png"), &roomy());
+        }
+        let table = table.page(
+            "https://example.org/d",
+            "text/html",
+            &format!("<body style=margin:0><img srcset='{srcset}'>"),
+        );
+        let c = |n: usize| format!("https://example.org/c{n}.png");
+        let (gate, _, mut apart) = gate_apart(table, &[], &[&c(4), &c(1)]);
+        let mut app = app_of(gate.clone(), 2400);
+        app.pictures_term = 4 << 20;
+        typed(&mut app, "example.org/d");
+        asked(&mut app, &gate, &c(4));
+        app.input(Input::Resize(surface(300)), &mut Board::default());
+        relaid(&mut app);
+        apart.remove(0).send(()).unwrap();
+        asked(&mut app, &gate, &c(1));
+        app.input(Input::Resize(surface(2400)), &mut Board::default());
+        relaid(&mut app);
+        apart.remove(0).send(()).unwrap();
+        pictured(&mut app);
+        assert_eq!(gate_pngs(&gate), [c(7), c(6), c(5), c(4), c(1)]);
+        assert_eq!(refused(&app, 0), Some(pictures::Why::Room));
+        slots_free(&app);
+    }
+
+    /// Refusals of another holder's candidates count to the cap too: a
+    /// window flipped across a `media` breakpoint, both holders' 2x past
+    /// the term, asks for them five times in all, then nothing more.
+    #[test]
+    fn a_window_flipped_across_a_breakpoint_asks_at_most_five_refused() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/f",
+                    "text/html",
+                    "<body style=margin:0><picture>\
+                     <source media='(min-width: 600px)' srcset='/w1.png 1x, /wb.png 2x'>\
+                     <img srcset='/b1.png 1x, /b.png 2x'></picture>",
+                )
+                .picture("https://example.org/b1.png", &png(4, 4, [255, 0, 0]))
+                .picture("https://example.org/w1.png", &png(8, 4, [0, 255, 0]))
+                .picture("https://example.org/b.png", &roomy())
+                .picture("https://example.org/wb.png", &roomy()),
+        );
+        let mut app = tight(table.clone(), 2);
+        typed(&mut app, "example.org/f");
+        pictured(&mut app);
+        let narrow = || Surface::new(800, 600, Scale::new(2).unwrap()).unwrap();
+        let wide = || Surface::new(1600, 600, Scale::new(2).unwrap()).unwrap();
+        let refused_asks = |table: &Table| {
+            png_asks(table)
+                .into_iter()
+                .filter(|url| url.ends_with("/b.png") || url.ends_with("/wb.png"))
+                .count()
+        };
+        for _ in 0..3 {
+            resized(&mut app, wide());
+            resized(&mut app, narrow());
+        }
+        assert_eq!(refused_asks(&table), 5);
+        let asked = png_asks(&table).len();
+        resized(&mut app, wide());
+        resized(&mut app, narrow());
+        assert_eq!(png_asks(&table).len(), asked);
+        assert!(first_shown(&app).is_some());
+        slots_free(&app);
+    }
+
+    /// A `src` naming a candidate of its set is not asked for again as
+    /// the set's bottom.
+    #[test]
+    fn a_src_naming_a_candidate_is_not_asked_again() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/a",
+                    "text/html",
+                    "<body style=margin:0><img src=/a.png srcset='/a.png 1x, /a2.png 2x'>",
+                )
+                .picture("https://example.org/a.png", &roomy())
+                .picture("https://example.org/a2.png", &roomy()),
+        );
+        let mut app = tight(table.clone(), 1);
+        typed(&mut app, "example.org/a");
+        pictured(&mut app);
+        assert_eq!(png_asks(&table), ["https://example.org/a.png"]);
+        assert_eq!(refused(&app, 0), Some(pictures::Why::Room));
+        slots_free(&app);
+        // A `src` of the set at 1x naming the denser candidate refused.
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/r",
+                    "text/html",
+                    "<body style=margin:0><img src=/r.png srcset='/r.png 2x'>",
+                )
+                .picture("https://example.org/r.png", &roomy()),
+        );
+        let mut app = tight(table.clone(), 2);
+        typed(&mut app, "example.org/r");
+        pictured(&mut app);
+        assert_eq!(png_asks(&table), ["https://example.org/r.png"]);
+        assert_eq!(refused(&app, 0), Some(pictures::Why::Room));
+        slots_free(&app);
+    }
+
+    /// Escape with a replacement's refusal by td's bounds put and not
+    /// yet taken stops it too: nothing is chosen below it or asked
+    /// after, and the pictures are not left busy.
+    #[test]
+    fn escape_stops_a_replacement_refused_and_not_yet_taken() {
+        let l = "https://stopped.example/l.png";
+        let table = Table::default()
+            .page("https://stopped.example/x", "text/html", SWING)
+            .picture("https://stopped.example/s.png", &png(40, 10, [255, 0, 0]))
+            .picture("https://stopped.example/m.png", &png(80, 20, [0, 255, 0]))
+            .picture(l, &roomy());
+        let (gate, _, mut apart) = gate_apart(table, &[], &[l]);
+        let mut app = app_of(gate.clone(), 300);
+        app.pictures_term = 4 << 20;
+        typed(&mut app, "stopped.example/x");
+        pictured(&mut app);
+        app.input(Input::Resize(surface(1500)), &mut Board::default());
+        relaid(&mut app);
+        asked(&mut app, &gate, l);
+        apart.remove(0).send(()).unwrap();
+        // Its refusal put, the window not polled.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while pictures::tests::ready(app.current.pictures.as_ref().unwrap()) == 0 {
+            assert!(std::time::Instant::now() < deadline, "l was not answered");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        key(&mut app, "Escape");
+        assert_eq!(app.status_text(), "pictures stopped");
+        for _ in 0..20 {
+            app.poll(0);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!app.current.pictures.as_ref().unwrap().busy());
+        // Nothing asked after, a resize's choosing again included.
+        resized(&mut app, surface(700));
+        assert_eq!(gate_pngs(&gate), ["https://stopped.example/s.png", l]);
+        slots_free(&app);
+    }
+
+    /// td-ui's pixel bound, one of td's own, falls as room does; with
+    /// nothing lower the picture is refused as failed, as it was.
+    #[test]
+    fn a_candidate_past_the_pixel_bound_falls_to_the_one_below() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/h",
+                    "text/html",
+                    "<body style=margin:0><img src=/src.png srcset='/one.png 1x, /huge.png 2x'>",
+                )
+                .page(
+                    "https://example.org/i",
+                    "text/html",
+                    "<body style=margin:0><img src=/huge.png>",
+                )
+                .picture("https://example.org/one.png", &png(4, 4, [0, 255, 0]))
+                .picture("https://example.org/huge.png", &png_claiming(8192, 2049))
+                .picture("https://example.org/src.png", &png(2, 2, [255, 0, 0])),
+        );
+        let mut app = tight(table.clone(), 2);
+        typed(&mut app, "example.org/h");
+        pictured(&mut app);
+        let one = "https://example.org/one.png";
+        assert_eq!(png_asks(&table), ["https://example.org/huge.png", one]);
+        assert_eq!(first_shown(&app).as_deref(), Some(one));
+        let mut app = tight(table.clone(), 2);
+        typed(&mut app, "example.org/i");
+        pictured(&mut app);
+        assert_eq!(refused(&app, 0), Some(pictures::Why::Failed));
+        slots_free(&app);
+    }
+
+    /// A `data:` candidate the render thread has not the room to decode
+    /// falls as a fetched one does; a `data:` `src` with no set is
+    /// refused as it was.
+    #[test]
+    fn a_data_candidate_refused_for_room_falls_to_the_one_below() {
+        let big = base64(&roomy());
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/d",
+                    "text/html",
+                    &format!(
+                        "<body style=margin:0><img src=/src.png \
+                         srcset=\"/one.png 1x, data:image/png;base64,{big} 2x\">"
+                    ),
+                )
+                .page(
+                    "https://example.org/e",
+                    "text/html",
+                    &format!("<body style=margin:0><img src=\"data:image/png;base64,{big}\">"),
+                )
+                .picture("https://example.org/one.png", &png(4, 4, [0, 255, 0]))
+                .picture("https://example.org/src.png", &png(2, 2, [255, 0, 0])),
+        );
+        let mut app = tight(table.clone(), 2);
+        typed(&mut app, "example.org/d");
+        pictured(&mut app);
+        assert_eq!(png_asks(&table), ["https://example.org/one.png"]);
+        assert_eq!(
+            first_shown(&app).as_deref(),
+            Some("https://example.org/one.png")
+        );
+        assert_eq!(
+            pictures::tests::refusals(app.current.pictures.as_ref().unwrap(), 0),
+            1
+        );
+        let mut app = tight(table.clone(), 2);
+        typed(&mut app, "example.org/e");
+        pictured(&mut app);
+        assert_eq!(refused(&app, 0), Some(pictures::Why::Room));
+        assert_eq!(png_asks(&table), ["https://example.org/one.png"]);
+        slots_free(&app);
+    }
+
+    /// A page with no candidates refuses as it did: no fallback.
+    #[test]
+    fn a_page_with_no_candidates_falls_to_nothing() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/v",
+                    "text/html",
+                    "<body style=margin:0><img src=/big.png><img src=/small.png>",
+                )
+                .picture("https://example.org/big.png", &roomy())
+                .picture("https://example.org/small.png", &png(4, 4, [0, 255, 0])),
+        );
+        let mut app = tight(table.clone(), 1);
+        typed(&mut app, "example.org/v");
+        pictured(&mut app);
+        assert_eq!(
+            png_asks(&table),
+            [
+                "https://example.org/big.png",
+                "https://example.org/small.png"
+            ]
+        );
+        assert_eq!(refused(&app, 0), Some(pictures::Why::Room));
+        assert_eq!(
+            pictures::tests::refusals(app.current.pictures.as_ref().unwrap(), 0),
+            0
+        );
+        slots_free(&app);
+    }
+
     /// A page whose `sizes` is in `vh` chooses again on a height alone.
     #[test]
     fn a_taller_window_chooses_again_by_a_height_sizes() {
@@ -8292,7 +9011,7 @@ mod tests {
     /// though its lane is held full: none is dropped on the window's.
     #[test]
     fn a_settles_replaced_pictures_go_on_the_render_thread_together() {
-        let page = "https://example.org/many";
+        let page = "https://many.example/many";
         let mut markup = String::from("<body style=margin:0>");
         let mut table = Table::default();
         for n in 0..16 {
@@ -8303,11 +9022,11 @@ mod tests {
             ));
             table = table
                 .picture(
-                    &format!("https://example.org/a{n}.png"),
+                    &format!("https://many.example/a{n}.png"),
                     &png(3, 2, [255, 0, 0]),
                 )
                 .picture(
-                    &format!("https://example.org/b{n}.png"),
+                    &format!("https://many.example/b{n}.png"),
                     &png(6, 4, [0, 255, 0]),
                 );
         }
@@ -8320,7 +9039,7 @@ mod tests {
         let mut app = App::new(table.clone(), at(1), None).unwrap();
         app.style_wait = std::time::Duration::from_secs(60);
         app.clock.fixed = Some(1_000);
-        typed(&mut app, "example.org/many");
+        typed(&mut app, "many.example/many");
         pictured_ticking(&mut app);
         resized_held(&mut app, at(2));
         come(&mut app, 32);

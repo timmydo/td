@@ -38,6 +38,15 @@ pub const PICTURE_SLOTS: usize = 2;
 pub const FIT_WORK: u64 = 32 << 20;
 /// The most bytes of a picture's body, asked of the service as its limit.
 pub const MAX_PICTURE_BODY: u64 = 4 << 20;
+/// The most refusals by td's own bounds a picture takes after its first,
+/// a page's life long, first asks and replacements alike, each of which
+/// may have fetched a body; past them it asks nothing more, not even
+/// another holder's candidate that would fit.
+pub const MAX_FALLBACKS: u8 = 4;
+
+// A `data:` URL is an attribute, so its bytes never pass a body: no
+// `data:` candidate is refused for its size, to fall from.
+const _: () = assert!(td_html::html5::MAX_ATTRIBUTE_BYTES as u64 <= MAX_PICTURE_BODY);
 /// What a picture asks for: the formats td-web decodes, AVIF unnamed while
 /// its coverage is partial (DESIGN.md §5), else anything, sniffed.
 pub const ACCEPT: &str = "image/png,image/jpeg,image/gif,image/webp,*/*;q=0.1";
@@ -79,6 +88,24 @@ pub enum Why {
     Skipped,
     /// `Escape` stopped it before it came.
     Stopped,
+    /// An answer only: td-ui's pixel bound refused its size, one of td's
+    /// own bounds, which a lower candidate may pass. An entry it leaves
+    /// with nothing lower shows `Failed`, as it did before.
+    Size,
+}
+
+/// Whether `why` is one of td's own bounds refusing what came, a room or
+/// a size a lower candidate may fit.
+fn bound(why: Why) -> bool {
+    matches!(why, Why::Room | Why::Size)
+}
+
+/// The refusal an entry shows for `why`.
+fn shown(why: Why) -> Why {
+    match why {
+        Why::Size => Why::Failed,
+        why => why,
+    }
 }
 
 /// What became of a picture asked for.
@@ -196,10 +223,18 @@ fn take_into(
                     choice.arrived = Some((inline, *came));
                     choice.instead = None;
                 }
-                Outcome::Refused(_) => {
+                Outcome::Refused(why) => {
+                    let refused = choice.next.take();
                     choice.next = choice.instead.take();
                     choice.then = None;
-                    if choice.next.is_some() {
+                    // Refused by td's bound: the picture shown kept, the
+                    // one below the ceiling chosen again as it is asked,
+                    // not what was chosen against a choice now refused.
+                    if bound(why) && refused.is_some() {
+                        choice.next = None;
+                        choice.lower = choice.refused(refused);
+                    }
+                    if choice.next.is_some() || choice.lower {
                         *next = (*next).min(at);
                     }
                 }
@@ -219,8 +254,22 @@ fn take_into(
                     came: *came,
                 }
             }
-            Outcome::Refused(why) => State::Refused(why),
+            Outcome::Refused(why) => match choices.get_mut(at) {
+                Some(choice) if bound(why) && choice.is.is_some() => {
+                    if choice.refused(choice.is) {
+                        choice.fall = Some(shown(why));
+                        *next = (*next).min(at);
+                        State::Wanted
+                    } else {
+                        State::Refused(shown(why))
+                    }
+                }
+                _ => State::Refused(shown(why)),
+            },
         };
+        if matches!(entry.state, State::Wanted) {
+            continue;
+        }
         let Some((choice, then)) = choices
             .get_mut(at)
             .and_then(|choice| choice.then.take().map(|then| (choice, then)))
@@ -258,6 +307,18 @@ struct Choice {
     /// Chosen again while `next` was out, judged against the picture
     /// shown: wanted if `next` is refused.
     instead: Option<Chosen>,
+    /// The candidate td's own bounds last refused once it came, which it
+    /// is not chosen at or above again in its holder's set.
+    ceiling: Option<Chosen>,
+    /// Refused so as it was first asked for, it falls: wanted below the
+    /// ceiling, this the refusal it shows if nothing is.
+    fall: Option<Why>,
+    /// A replacement refused so: one below the ceiling is chosen again,
+    /// against the picture shown, as the asking comes to it.
+    lower: bool,
+    /// How many candidates td's own bounds have refused it, first asks
+    /// and replacements alike; past `MAX_FALLBACKS` it asks nothing more.
+    refusals: u8,
 }
 
 impl Choice {
@@ -269,7 +330,28 @@ impl Choice {
             arrived: None,
             then: None,
             instead: None,
+            ceiling: None,
+            fall: None,
+            lower: false,
+            refusals: 0,
         }
+    }
+
+    /// `refused`, come, refused by td's own bounds: it is the ceiling,
+    /// what was chosen again while it was out let go, and it counts;
+    /// whether one below it may yet be asked, at most `MAX_FALLBACKS`
+    /// times.
+    fn refused(&mut self, refused: Option<Chosen>) -> bool {
+        self.ceiling = refused;
+        self.then = None;
+        self.refusals = self.refusals.saturating_add(1);
+        !self.spent()
+    }
+
+    /// Whether td's own bounds have refused it past `MAX_FALLBACKS`: it
+    /// is chosen again no more.
+    fn spent(&self) -> bool {
+        self.refusals > MAX_FALLBACKS
     }
 
     /// A replacement chosen and not yet asked for.
@@ -277,9 +359,10 @@ impl Choice {
         self.next.filter(|_| !self.asked && self.arrived.is_none())
     }
 
-    /// A replacement asked for or to be.
+    /// A replacement asked for or to be, or to be chosen below one
+    /// refused.
     fn out(&self) -> bool {
-        self.next.is_some() && self.arrived.is_none()
+        (self.next.is_some() && self.arrived.is_none()) || self.lower
     }
 }
 
@@ -331,8 +414,9 @@ pub struct Pictures {
     /// so such a page's pictures hold what they held before `srcset` was
     /// read.
     choices: BudgetVec<Choice>,
-    /// The width, height and resolution the choices were last made for.
-    chosen_for: (f64, f64, f64),
+    /// The environment the choices were last made for, and a fallback's
+    /// is chosen in.
+    environment: Environment,
     inbox: BudgetShared<Inbox>,
     /// The pictures term: pixels, fitted copies, decoding's peak, and
     /// this bookkeeping.
@@ -438,11 +522,7 @@ impl Pictures {
         Ok(Some(Self {
             entries,
             choices,
-            chosen_for: (
-                environment.width,
-                environment.height,
-                environment.resolution_dppx,
-            ),
+            environment: *environment,
             inbox: BudgetShared::new(&term, inbox)?,
             term,
             https: url.https,
@@ -473,10 +553,11 @@ impl Pictures {
     /// A picture short of memory for a `media` or `sizes` stays as it is,
     /// the others chosen; all are chosen again by the next call.
     pub fn rechoose(&mut self, tree: &Tree, env: &Environment) {
-        let for_env = (env.width, env.height, env.resolution_dppx);
+        let was = &self.environment;
         if self.choices.as_slice().is_empty()
             || self.inbox.gone.load(Ordering::SeqCst)
-            || self.chosen_for == for_env
+            || (was.width, was.height, was.resolution_dppx)
+                == (env.width, env.height, env.resolution_dppx)
         {
             return;
         }
@@ -492,13 +573,28 @@ impl Pictures {
             // relayout that comes. The walk starts again, so a later
             // `img` of the same picture is not chosen past a `source`
             // left unanswered.
-            let Ok(new) =
-                sources::reselect(tree, &mut walk, img, env, term, fetchable, source_type)
-            else {
+            // Below a candidate td's own bounds refused, if any.
+            let new = match choice.ceiling {
+                Some(ceiling) => sources::select_below(
+                    tree,
+                    &mut walk,
+                    img,
+                    env,
+                    term,
+                    fetchable,
+                    source_type,
+                    ceiling,
+                ),
+                None => sources::reselect(tree, &mut walk, img, env, term, fetchable, source_type),
+            };
+            let Ok(new) = new else {
                 whole = false;
                 walk = tree.source_walk();
                 continue;
             };
+            if choice.spent() {
+                continue;
+            }
             let over = |was: Option<Chosen>| {
                 new.filter(|&new| was.is_none_or(|was| worth(tree, img, was, new, env, term)))
             };
@@ -529,7 +625,7 @@ impl Pictures {
         }
         self.next = lowest;
         if whole {
-            self.chosen_for = for_env;
+            self.environment = *env;
         }
     }
 
@@ -560,14 +656,23 @@ impl Pictures {
     pub fn ask(&mut self, asker: &Asker<'_>) {
         while let Some(entry) = self.entries.get(self.next) {
             let at = self.next;
+            let node = entry.node;
+            let wanted = matches!(entry.state, State::Wanted);
+            let shown = matches!(entry.state, State::Shown { .. });
+            if shown {
+                self.lower(asker.tree, at, node);
+            }
             let replacement = self.choices.get(at).and_then(Choice::wanted);
-            let (chosen, replacing) = match entry.state {
-                State::Wanted => (self.chosen(at), false),
-                State::Shown { .. } if replacement.is_some() => (replacement, true),
-                _ => {
-                    self.next += 1;
+            let (chosen, replacing) = if wanted {
+                if !self.fall_below(asker.tree, at, node) {
                     continue;
                 }
+                (self.chosen(at), false)
+            } else if shown && replacement.is_some() {
+                (replacement, true)
+            } else {
+                self.next += 1;
+                continue;
             };
             let Some((chosen, src)) =
                 chosen.and_then(|chosen| Some((chosen, asker.tree.candidate(chosen)?)))
@@ -645,10 +750,10 @@ impl Pictures {
         self.entries
             .get(self.next..)
             .is_some_and(|rest| rest.iter().any(|e| matches!(e.state, State::Wanted)))
-            || self
-                .choices
-                .get(self.next..)
-                .is_some_and(|rest| rest.iter().any(|choice| choice.wanted().is_some()))
+            || self.choices.get(self.next..).is_some_and(|rest| {
+                rest.iter()
+                    .any(|choice| choice.wanted().is_some() || choice.lower)
+            })
     }
 
     /// Whether picture `at`, or its replacement, is asked for.
@@ -732,7 +837,9 @@ impl Pictures {
     }
 
     /// Picture `at` refused before it is asked for; a replacement so is
-    /// let go, the picture shown kept.
+    /// let go, the picture shown kept. Nothing was learned of the
+    /// candidate, so nothing falls: one refused here for room is asked
+    /// again by a choice worth it once there is room.
     fn refuse_ask(&mut self, at: usize, replacing: bool, why: Why) {
         match self.choices.get_mut(at).filter(|_| replacing) {
             Some(choice) => {
@@ -741,6 +848,73 @@ impl Pictures {
                 self.next = self.next.max(at + 1);
             }
             None => self.refuse(at, why),
+        }
+    }
+
+    /// Picture `at`, shown, its replacement refused by td's own bounds:
+    /// the one below the ceiling in the environment the pictures were
+    /// chosen in, if worth asking over the picture shown, is its
+    /// replacement.
+    fn lower(&mut self, tree: &Tree, at: usize, img: NodeId) {
+        let Some(choice) = self.choices.get_mut(at) else {
+            return;
+        };
+        if !std::mem::take(&mut choice.lower) {
+            return;
+        }
+        let (Some(ceiling), Some(is)) = (choice.ceiling, choice.is) else {
+            return;
+        };
+        let mut walk = tree.source_walk();
+        let (env, term) = (&self.environment, &self.term);
+        let below = sources::select_below(
+            tree,
+            &mut walk,
+            img,
+            env,
+            term,
+            fetchable,
+            source_type,
+            ceiling,
+        );
+        choice.next = below
+            .ok()
+            .flatten()
+            .filter(|&below| worth(tree, img, is, below, env, term));
+    }
+
+    /// Picture `at`, wanted: when it fell below a candidate refused, the
+    /// one below it in the environment the pictures were chosen in
+    /// (`sources::select_below`) is its choice; false, it refused for
+    /// what it fell from, when there is none or td-css was refused memory
+    /// to choose it.
+    fn fall_below(&mut self, tree: &Tree, at: usize, img: NodeId) -> bool {
+        let Some(choice) = self.choices.get_mut(at) else {
+            return true;
+        };
+        let (Some(why), Some(ceiling)) = (choice.fall.take(), choice.ceiling) else {
+            return true;
+        };
+        let mut walk = tree.source_walk();
+        let below = sources::select_below(
+            tree,
+            &mut walk,
+            img,
+            &self.environment,
+            &self.term,
+            fetchable,
+            source_type,
+            ceiling,
+        );
+        match below {
+            Ok(Some(below)) => {
+                choice.is = Some(below);
+                true
+            }
+            Ok(None) | Err(_) => {
+                self.refuse(at, why);
+                false
+            }
         }
     }
 
@@ -884,7 +1058,9 @@ impl Pictures {
                 choice.asked = false;
                 any = true;
             }
+            // Nothing chosen below one refused: stopped.
             choice.then = None;
+            choice.lower = false;
         }
         any
     }
@@ -1146,6 +1322,7 @@ fn decoded(
             }
         }
         Err(why) if why.resources() => Outcome::Refused(Why::Room),
+        Err(picture::Error::Size(..)) => Outcome::Refused(Why::Size),
         Err(_) => Outcome::Refused(Why::Failed),
     }
 }
@@ -1194,6 +1371,8 @@ pub(crate) fn decode_data(job: Data) {
         Some(Ok(Some(bytes))) if bytes.len() as u64 <= MAX_PICTURE_BODY => {
             decoded(&bytes, None, chosen.density, &term, &owed.inbox)
         }
+        // Never: no attribute is past it (the assertion beside
+        // `MAX_PICTURE_BODY`); refused as a fetched body past it is.
         Some(Ok(Some(_))) => Outcome::Refused(Why::Failed),
         Some(Err(_)) => Outcome::Refused(Why::Room),
         Some(Ok(None)) | None => Outcome::Refused(Why::Skipped),
@@ -1225,6 +1404,11 @@ pub(crate) mod tests {
     /// How many of `pictures` have come, laid or not.
     pub(crate) fn came(pictures: &Pictures) -> u32 {
         pictures.came
+    }
+
+    /// How many of picture `at`'s candidates td's own bounds refused.
+    pub(crate) fn refusals(pictures: &Pictures, at: usize) -> u8 {
+        pictures.choices.get(at).map_or(0, |choice| choice.refusals)
     }
 
     /// The replacement chosen for picture `at`, asked for or not.

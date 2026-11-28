@@ -785,6 +785,189 @@ mod cases {
         assert_eq!(density_in(&dense, img, src, &at(1600.0), &memory()), 1.0);
     }
 
+    /// Below a candidate refused, the one just under it in its holder's
+    /// set: an `x` set to its `src` at 1x, a set with a 1x candidate to
+    /// the `img`'s `src` past it, a `w` set by its densities in the
+    /// environment, a `source`'s set to nothing, what `fetchable` takes
+    /// only; another holder chosen takes its own.
+    #[test]
+    fn below_a_refused_candidate_is_the_one_just_under_it() {
+        let down = |markup: &str, at: &Environment, fetchable: fn(&str) -> bool| {
+            let tree = tree(markup);
+            let img = first_img(&tree);
+            let mut walk = tree.source_walk();
+            let mut chosen =
+                super::super::select(&tree, &mut walk, img, at, &memory(), fetchable, decoded);
+            let mut steps = Vec::new();
+            while let Some(now) = chosen {
+                steps.push(tree.candidate(now).unwrap().to_string());
+                assert!(steps.len() < 10, "{markup}: {steps:?}");
+                let mut walk = tree.source_walk();
+                chosen = select_below(
+                    &tree,
+                    &mut walk,
+                    img,
+                    at,
+                    &memory(),
+                    fetchable,
+                    decoded,
+                    now,
+                )
+                .unwrap();
+            }
+            steps
+        };
+        let all = |_: &str| true;
+        let png = |url: &str| !url.ends_with(".svg");
+        assert_eq!(
+            down(
+                "<img src=i.png srcset='a.png 2x, b.png 3x, h.png 0.5x'>",
+                &env(800.0, 3.0),
+                all
+            ),
+            ["b.png", "a.png", "i.png", "h.png"]
+        );
+        assert_eq!(
+            down(
+                "<img src=i.png srcset='a.png 1x, b.png 2x'>",
+                &env(800.0, 2.0),
+                all
+            ),
+            ["b.png", "a.png", "i.png"]
+        );
+        let swing = "<img src=i.png srcset='s.png 400w, m.png 800w, l.png 1600w'>";
+        assert_eq!(
+            down(swing, &env(400.0, 2.0), all),
+            ["m.png", "s.png", "i.png"]
+        );
+        assert_eq!(
+            down(swing, &env(400.0, 5.0), all),
+            ["l.png", "m.png", "s.png", "i.png"]
+        );
+        assert_eq!(down("<img src=i.png>", &env(800.0, 1.0), all), ["i.png"]);
+        // A `src` or candidate naming a refused one's URL is not asked
+        // again, in the set or as its bottom.
+        assert_eq!(
+            down("<img src=r.png srcset='r.png 2x'>", &env(800.0, 2.0), all),
+            ["r.png"]
+        );
+        assert_eq!(
+            down(
+                "<img src=r.png srcset='r.png 3x, q.png 2x, h.png 0.5x'>",
+                &env(800.0, 3.0),
+                all
+            ),
+            ["r.png", "q.png", "h.png"]
+        );
+        assert_eq!(
+            down(
+                "<img srcset='r.png 2x, r.png 1x, q.png 0.5x'>",
+                &env(800.0, 2.0),
+                all
+            ),
+            ["r.png", "q.png"]
+        );
+        // A `src` naming a candidate is that one, not the bottom again.
+        assert_eq!(
+            down(
+                "<img src=a.png srcset='a.png 1x, a2.png 2x'>",
+                &env(800.0, 1.0),
+                all
+            ),
+            ["a.png"]
+        );
+        assert_eq!(
+            down(
+                "<img src=m.png srcset='m0.png 400w, m.png 800w'>",
+                &env(800.0, 1.0),
+                all
+            ),
+            ["m.png", "m0.png"]
+        );
+        // The `src` past a `w` set is its bottom, the 0.5x below it in
+        // density no lower.
+        assert_eq!(
+            down(swing, &env(800.0, 1.0), all),
+            ["m.png", "s.png", "i.png"]
+        );
+        assert_eq!(
+            down(
+                "<picture><source srcset='a.png 1x, b.png 2x'><img src=i.png></picture>",
+                &env(800.0, 2.0),
+                all
+            ),
+            ["b.png", "a.png"]
+        );
+        assert_eq!(
+            down(
+                "<img src=i.svg srcset='a.svg 2x, c.png 1x, b.png 3x'>",
+                &env(800.0, 3.0),
+                png
+            ),
+            ["b.png", "c.png"]
+        );
+        // A ceiling in a `w` set holds in another environment by density.
+        let set = tree(swing);
+        let img = first_img(&set);
+        let mut walk = set.source_walk();
+        let m = super::super::select(
+            &set,
+            &mut walk,
+            img,
+            &env(400.0, 2.0),
+            &memory(),
+            all,
+            decoded,
+        )
+        .unwrap();
+        let mut walk = set.source_walk();
+        let below = select_below(
+            &set,
+            &mut walk,
+            img,
+            &env(200.0, 1.0),
+            &memory(),
+            all,
+            decoded,
+            m,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(set.candidate(below), Some("s.png"));
+        // A source's ceiling where the source no longer matches: the
+        // `img`'s own choice.
+        let media = "<picture><source media='(min-width: 600px)' srcset=w.png>\
+                     <img src=i.png srcset='n.png 2x'></picture>";
+        let held = tree(media);
+        let img = first_img(&held);
+        let mut walk = held.source_walk();
+        let w = super::super::select(
+            &held,
+            &mut walk,
+            img,
+            &env(800.0, 2.0),
+            &memory(),
+            all,
+            decoded,
+        )
+        .unwrap();
+        assert_eq!(held.candidate(w), Some("w.png"));
+        let mut walk = held.source_walk();
+        let below = select_below(
+            &held,
+            &mut walk,
+            img,
+            &env(400.0, 2.0),
+            &memory(),
+            all,
+            decoded,
+            w,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(held.candidate(below), Some("n.png"));
+    }
+
     /// Refused memory for a `sizes` or `media`, choosing again is short
     /// and a density is as chosen; one refused for a limit keeps its
     /// meaning, 100vw or no match.

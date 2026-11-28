@@ -1177,7 +1177,9 @@ for each replacing entry. A choice made again while that replacement
 came can briefly hold a third: the old in the layout shown, the new
 in the relayout running, another decoding. All are within the term,
 which refuses a replacement it has not the room for, the picture
-shown kept. A copy being made
+shown kept. A picture falling below a candidate refused (below,
+"Subresources") holds nothing of it: each fall is one decoding at a
+time, its choice's ceiling and count a few bytes more. A copy being made
 holds its pixels and the one pass
 between its two in the term too. A layout's list of its fits is the
 page's, charged to its budget with the rest of the layout. The
@@ -1483,12 +1485,49 @@ for all its `img`s, in tree order, a source found kept for the later
 ones; an `img` of a picture nested in it starts the outer picture's
 walk again at its next `img`, at most the walk each `img` had alone.
 td-mail reads an `img`'s `src` alone (td-page/DESIGN.md §4).
-A candidate td-web's own bounds refuse (past `MAX_PICTURE_BODY`, or
-the pictures term had not the room) keeps its placeholder, though a
-lower one or the 1x `src` might have fit: no other is tried yet.
-Choosing again on a resize (below) has landed; a planned follow-up
-falls back to the next lower candidate, else `src`, on such a refusal
-for room or body.
+A candidate td's own bounds refuse once it has come, the pictures
+term without the room to decode or keep it, or td-ui's pixel bound
+refusing its size, a `data:` one too, is the picture's ceiling, and the
+picture falls to the candidate just below it (td-page's
+`sources::select_below`): of the ceiling's own set, the least of those
+less dense than it, in the environment the pictures were last chosen
+for, at least the screen's resolution, else the densest; an `img`'s own
+set, none left, falls to its `src` at 1x, the `src` the set's bottom
+when it is not already of it and names none of its candidates as
+written; a `source`'s set falls to nothing, the `src` no candidate of
+it. No URL the ceiling's refusal covers is asked again: a candidate
+naming the ceiling's URL, as written, is not below it, nor a `src`
+naming a candidate at or above it. "Below" is by density in that environment: a candidate as dense as
+the ceiling is not below it, so with `sizes` 0 a `w` set's candidates,
+all infinitely dense, fall straight to the `src`; and a holder whose
+set mixes `x` and `w` candidates can order them otherwise in another
+environment, so the ceiling's order holds only for a set of one kind.
+A replacement refused so leaves the picture shown, and the one below
+the ceiling in the environment now, chosen as it is asked, is asked
+if worth asking over the picture shown, what was chosen while it was
+out let go: another holder's, or a lower one of its set, as a window a
+pixel wider would choose. The ceiling holds within its holder: another
+holder chosen takes its own candidates, so a window flipped across a
+`media` breakpoint asks each holder's again; `MAX_FALLBACKS` bounds
+that. Each refusal so, a first ask's or a replacement's, may have
+fetched and decoded a body, and a picture is refused so at most
+`MAX_FALLBACKS` (4) times more a page's life long, then asks nothing
+more, not even another holder's candidate that would fit:
+a set refused whole is asked for once and four times below, then
+refused for room, or as failed for its size. A candidate the term
+refuses as it is asked for, nothing fetched and nothing learned of it,
+is refused for room as before, no ceiling set and none counted, and is
+asked again by a later choice worth it once there is room. A candidate
+refused otherwise (a failed fetch, an answer not 2xx, a body that does
+not decode, one skipped or stopped) asks nothing lower, nor does a page
+with no candidates, which refuses as before, its size refused as
+failed. A fetched body past `MAX_PICTURE_BODY` is refused as failed, a
+lower candidate untried: td-fetch-client answers a reply past its limit
+as it does any failure, and telling it apart needs a typed limit
+refusal from it, left for later. No `data:` URL is past it, an
+attribute being at most td-html's `MAX_ATTRIBUTE_BYTES` (asserted at
+compile time). A page that later frees room in its term does not take
+the picture back above its ceiling until a reload.
 
 **Choosing again.** A layout lays each picture shown at its
 candidate's density in the environment it is laid for (td-page's
@@ -1523,12 +1562,14 @@ until the replacement comes and the next settle lays it, the old
 pixels then let go on the render thread, one settle's together in one
 let-go, and their charge returned as the layouts that laid them go.
 One refused, for any reason, before or after it is asked, leaves the
-picture shown, and an ask never started puts no answer. A picture out
+picture shown, and an ask never started puts no answer; one refused
+by td's bounds once it came is the picture's ceiling, the one below it
+asked if worth it (above). A picture out
 as it is chosen again, or its replacement out or come, is chosen again
 against it once it is shown; a replacement refused gives way only to
 a choice worth asking over the picture shown. One refused is asked
-again only by a choice that would be asked over it, one `Escape`
-stopped only by a reload.
+again only by a choice that would be asked over it, one refused by
+td's bounds past `MAX_FALLBACKS` or `Escape` stopped only by a reload.
 
 **Requests.** Each is a GET sent `public`, following redirects as a
 navigation does (§4). A subresource from another site is taken, as
@@ -2708,7 +2749,8 @@ order; each is its own design amendment when it starts:
   pseudo-elements and
   generated content; element state (`:hover`, `:focus`) reported to
   the cascade.
-- **Pictures.** A lower candidate tried when td's bounds refuse one;
+- **Pictures.** A lower candidate tried for a fetched body past
+  `MAX_PICTURE_BODY`, once td-fetch-client refuses a limit by type;
   AVIF sources once its coverage is whole; an SVG subset.
 - **Downloads past `MAX_DOCUMENT`.** The fetch service already streams
   a reply in frames to a `stream` request, `public` ones included, so a

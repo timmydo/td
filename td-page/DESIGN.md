@@ -26,7 +26,11 @@ A page made, laid out and painted, and the places over it:
   order (`tree::SourceWalk`), and a chosen candidate's density in
   another environment (`density_in`); `reselect` chooses again, or is
   `Short` where td-css was refused memory for a `media` or `sizes`,
-  so a caller keeps the choice it has; parsing and choosing only;
+  so a caller keeps the choice it has; `select_below` chooses under a
+  candidate the caller's bounds refused, by density, in its holder's
+  set only, an `img`'s set falling to its `src` unless the `src` names
+  one of its candidates, and a `source`'s to nothing;
+  parsing and choosing only;
 - `paint`: a layout painted into a td-ui raster, bounded;
 - `text`, `search`, `view`: places, text, find, selection, links and
   scrolling over a layout.
