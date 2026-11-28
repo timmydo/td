@@ -19,7 +19,7 @@ use crate::ui::pictures::{self, Come, Pictures};
 use crate::ui::worker::{self, Job, Pending, Taken};
 use td_alloc::{Budget, BudgetShared, BudgetString, BudgetVec};
 use td_page::fonts::Measure;
-use td_page::inline::Set;
+use td_page::inline::{Set, Shown};
 use td_page::page::{Laid, Want};
 use td_page::paint::{self, Frame, Marks, Scratch};
 use td_page::pipeline::{self, Again, Page, Refusal};
@@ -38,7 +38,7 @@ fn set_of(tree: &Tree, budget: &Budget, pictures: &Come) -> Option<(Set, u32)> {
             continue;
         };
         shown
-            .try_push((node.index(), inline.try_clone().ok()?))
+            .try_push(Shown::new(node, inline.try_clone().ok()?))
             .ok()?;
     }
     let laid = u32::try_from(shown.as_slice().len()).ok()?;

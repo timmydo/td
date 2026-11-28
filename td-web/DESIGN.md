@@ -997,12 +997,12 @@ dropped there.
   compile and cascade 1.1 s (td-layout/DESIGN.md §6), on the render
   thread while the window paints the old layout. Once td-css can say
   whether a change alters which of a set's rules apply (§11), only a
-  change that does cascades again. The page's pictures keep the
-  candidates chosen when they were made (below, "Subresources"): no
-  width or scale change chooses again yet, so a picture shown keeps
-  its density and its CSS size, as a browser's does between
-  selections, where its `sizes` or a new scale would now choose
-  another.
+  change that does cascades again. Each relayout lays a picture
+  shown at its candidate's density for the width it is for, so a `w`
+  candidate's CSS size follows its `sizes`; once no relayout is out,
+  the pictures of a page with candidates are chosen again for the
+  width, height and scale laid (below, "Subresources", "Choosing
+  again").
 - A height alone lays the page out again at that height, which
   td-layout gives the root as its definite height, without compiling
   or cascading: height and orientation media queries keep answering
@@ -1168,8 +1168,17 @@ budget, the pictures term: each decoded picture's pixels at its
 decoded size, the copies fitted to boxes that are not a whole multiple
 of that, the working peak of the one being decoded, charged before it
 begins and returned once it is kept, and their bookkeeping (each
-picture's entry, its inbox, at most `MAX_PICTURES` places, and a
-fetch's URL). A copy being made holds its pixels and the one pass
+picture's entry, its inbox, at most `MAX_PICTURES` places, a
+fetch's URL, and, on a page with candidates, each picture's choice).
+A picture being replaced (below, "Choosing again") holds its old
+pixels and its replacement's at once, from the replacement's decoding
+until the layouts that laid the old one go: the peak is old plus new
+for each replacing entry. A choice made again while that replacement
+came can briefly hold a third: the old in the layout shown, the new
+in the relayout running, another decoding. All are within the term,
+which refuses a replacement it has not the room for, the picture
+shown kept. A copy being made
+holds its pixels and the one pass
 between its two in the term too. A layout's list of its fits is the
 page's, charged to its budget with the rest of the layout. The
 reckoned peak is the largest of the decoder's phases, each holding
@@ -1421,8 +1430,9 @@ space trimmed, is not blank, or with a `srcset` not blank and within
 parent `<picture>` has such a `srcset` on a `<source>` before it, in
 tree order, at most `MAX_PICTURES` (128) a page, those past it keeping
 their placeholders. Each is one candidate (td-page's `sources`),
-chosen once, as the page's pictures are made, for the environment the
-page is laid for. HTML's "parse a srcset attribute" reads the
+chosen as the page's pictures are made, for the environment the page
+is laid for, and again for another (below, "Choosing again"). HTML's
+"parse a srcset attribute" reads the
 `srcset`'s candidates, lazily and with no allocation, its first
 `MAX_CANDIDATES` (64) considered: an `x` candidate past `MAX_DENSITY`
 (1000) or a `w` past u32 is dropped as an error is. A `w` candidate's
@@ -1475,9 +1485,50 @@ walk again at its next `img`, at most the walk each `img` had alone.
 td-mail reads an `img`'s `src` alone (td-page/DESIGN.md §4).
 A candidate td-web's own bounds refuse (past `MAX_PICTURE_BODY`, or
 the pictures term had not the room) keeps its placeholder, though a
-lower one or the 1x `src` might have fit: no other is tried yet. A
-planned follow-up, with choosing again on a resize, falls back to the
-next lower candidate, else `src`, on such a refusal for room or body.
+lower one or the 1x `src` might have fit: no other is tried yet.
+Choosing again on a resize (below) has landed; a planned follow-up
+falls back to the next lower candidate, else `src`, on such a refusal
+for room or body.
+
+**Choosing again.** A layout lays each picture shown at its
+candidate's density in the environment it is laid for (td-page's
+`sources::density_in`, a `sizes` charged to the pictures term and
+returned, given the layout as the set's `Shown::at`), so a `w`
+candidate's CSS size follows its `sizes` with no fetch, as a
+browser's does; the set is made only for a relayout asked, not for a
+resize while one runs. Once no relayout is out, its layout laid for a
+width, height or scale other than the pictures were last chosen for,
+each picture is chosen again for that environment: a height too, as a
+`sizes` or `media` in `vh`, `height` or `orientation` follows it. The
+relayout's own coalescing is the debounce: a step of a resize another
+overtook, though its layout came, chooses nothing, so each settled
+relayout at a new size or scale chooses once, `select` for each of at
+most `MAX_PICTURES` pictures, a picture's sources walked once. A page
+with no candidates chooses nothing and asks nothing. A `sizes` or
+`media` td-css is refused the term's memory for, the state a page
+that fills the term is in, answers nothing: the layout keeps the
+density the picture was chosen at, not 100vw, and its choice stays,
+the other pictures chosen, all made again by the next relayout that
+comes; one refused for its syntax or a limit keeps HTML's meaning. Of
+the candidate chosen anew, one the same as the picture's asks
+nothing. Another holder's (a `source` whose `media` or `type` now
+chooses otherwise, or the `img`'s own once none does) is asked
+whatever its density, as HTML's media environment changing is a
+relevant mutation. Another of the same set is asked only when it is
+denser than the one shown is now: a picture shown denser stays, never
+fetched lower, as browsers keep an image larger than they now need.
+A replacement is asked through the same slots, in tree order with the
+pictures wanted; the picture shown stays shown, and counted shown,
+until the replacement comes and the next settle lays it, the old
+pixels then let go on the render thread, one settle's together in one
+let-go, and their charge returned as the layouts that laid them go.
+One refused, for any reason, before or after it is asked, leaves the
+picture shown, and an ask never started puts no answer. A picture out
+as it is chosen again, or its replacement out or come, is chosen again
+against it once it is shown; a replacement refused gives way only to
+a choice worth asking over the picture shown. One refused is asked
+again only by a choice that would be asked over it, one `Escape`
+stopped only by a reload.
 
 **Requests.** Each is a GET sent `public`, following redirects as a
 navigation does (§4). A subresource from another site is taken, as
@@ -2657,10 +2708,8 @@ order; each is its own design amendment when it starts:
   pseudo-elements and
   generated content; element state (`:hover`, `:focus`) reported to
   the cascade.
-- **Pictures.** A `srcset` or a `<picture>`'s sources chosen again on
-  a resize or scale change, and a lower candidate tried when td's
-  bounds refuse one; AVIF sources once its coverage is whole; an SVG
-  subset.
+- **Pictures.** A lower candidate tried when td's bounds refuse one;
+  AVIF sources once its coverage is whole; an SVG subset.
 - **Downloads past `MAX_DOCUMENT`.** The fetch service already streams
   a reply in frames to a `stream` request, `public` ones included, so a
   larger save needs no protocol: td-fetch-client's `get_stream` taking

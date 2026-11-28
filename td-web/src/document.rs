@@ -741,6 +741,10 @@ pub enum Dropped {
     Styling(Styling),
     /// The pictures of a page let go, decoded ones among them.
     Pictures(crate::pictures::Pictures),
+    /// A decoded picture another candidate's replaced.
+    Inline(td_alloc::BudgetShared<td_page::inline::Inline>),
+    /// The decoded pictures one settle's replacements replaced.
+    Inlines(td_alloc::BudgetVec<td_alloc::BudgetShared<td_page::inline::Inline>>),
 }
 
 /// Answers a relayout that ends without answering, as one whose job
@@ -763,6 +767,8 @@ fn lane(item: Lane, _: &Budget) {
         Lane::Drop(Dropped::Arrival(answer)) => drop(answer),
         Lane::Drop(Dropped::Styling(styling)) => drop(styling),
         Lane::Drop(Dropped::Pictures(pictures)) => drop(pictures),
+        Lane::Drop(Dropped::Inline(inline)) => drop(inline),
+        Lane::Drop(Dropped::Inlines(inlines)) => drop(inlines),
         Lane::Picture(data) => crate::pictures::decode_data(data),
         Lane::Again {
             again,

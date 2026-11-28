@@ -16,12 +16,17 @@ A page made, laid out and painted, and the places over it:
 - `pipeline`, `page`, `fonts`: parsed, cascaded and laid out by
   td-layout over td-ui's faces, stepping down the cuts' ladder on a
   refusal, and laid out again for a new viewport, scale, face or styles;
-- `inline`, `memory`: the pictures a layout lays, each at its density,
-  and the terms a page is made in;
+- `inline`, `memory`: the pictures a layout lays, each at the density
+  its `Set` gives it (`Shown::at`: a `srcset` candidate's in the
+  layout's environment, else the picture's own, an entry no larger
+  than it was without one), and the terms a page is made in;
 - `sources`: an `img`'s `srcset`, or its `picture`'s `source`s',
   parsed and one candidate chosen for an environment and a caller's
   type filter, a picture's children walked once for its `img`s in tree
-  order (`tree::SourceWalk`), parsing and choosing only;
+  order (`tree::SourceWalk`), and a chosen candidate's density in
+  another environment (`density_in`); `reselect` chooses again, or is
+  `Short` where td-css was refused memory for a `media` or `sizes`,
+  so a caller keeps the choice it has; parsing and choosing only;
 - `paint`: a layout painted into a td-ui raster, bounded;
 - `text`, `search`, `view`: places, text, find, selection, links and
   scrolling over a layout.

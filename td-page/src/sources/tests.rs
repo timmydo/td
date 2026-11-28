@@ -746,6 +746,81 @@ mod cases {
         assert_eq!(url_of(blank, &env(1000.0, 1.0)).as_deref(), Some("b.png"));
     }
 
+    /// A candidate's density in another environment is what `select`
+    /// would give it there: a `w` one's width over its set's size now,
+    /// a source's `sizes` else the `img`'s; an `x` one or `src` as
+    /// chosen.
+    #[test]
+    fn a_candidates_density_follows_its_sizes_in_another_environment() {
+        let at = |width: f64| env(width, 1.0);
+        for markup in [
+            "<img sizes=50vw srcset='a.png 400w, b.png 800w' src=i.png>",
+            "<picture><source sizes=50vw srcset='a.png 400w, b.png 800w'>\
+             <img sizes=10px src=i.png></picture>",
+            "<picture><source srcset='a.png 400w, b.png 800w'>\
+             <img sizes=50vw src=i.png></picture>",
+        ] {
+            let tree = tree(markup);
+            let img = first_img(&tree);
+            let chosen = select(&tree, img, &at(400.0), &memory(), |_| true, decoded).unwrap();
+            assert_eq!(tree.candidate(chosen), Some("a.png"), "{markup}");
+            assert_eq!(chosen.density, 2.0);
+            for width in [200.0, 400.0, 1000.0, 1600.0] {
+                let now = density_in(&tree, img, chosen, &at(width), &memory());
+                assert_eq!(now, 400.0 / (width / 2.0), "{markup} at {width}");
+            }
+            let again = select(&tree, img, &at(1000.0), &memory(), |_| true, decoded).unwrap();
+            assert_eq!(tree.candidate(again), Some("b.png"));
+            assert_eq!(
+                density_in(&tree, img, again, &at(1000.0), &memory()),
+                again.density
+            );
+        }
+        let dense = tree("<img src=i.png srcset='a.png 2x'>");
+        let img = first_img(&dense);
+        let chosen = select(&dense, img, &env(400.0, 2.0), &memory(), |_| true, decoded).unwrap();
+        assert_eq!(dense.candidate(chosen), Some("a.png"));
+        assert_eq!(density_in(&dense, img, chosen, &at(1600.0), &memory()), 2.0);
+        let src = Chosen::src(img);
+        assert_eq!(density_in(&dense, img, src, &at(1600.0), &memory()), 1.0);
+    }
+
+    /// Refused memory for a `sizes` or `media`, choosing again is short
+    /// and a density is as chosen; one refused for a limit keeps its
+    /// meaning, 100vw or no match.
+    #[test]
+    fn a_choice_short_of_memory_is_not_made() {
+        let at = env(1000.0, 1.0);
+        let tiny = Budget::new(Budget::metadata_bytes() + 16).unwrap();
+        let sizes = tree("<img sizes='(min-width: 1px) 50vw' srcset='a.png 600w, b.png 1200w'>");
+        let img = first_img(&sizes);
+        let chosen = select(&sizes, img, &at, &memory(), |_| true, decoded).unwrap();
+        assert_eq!(sizes.candidate(chosen), Some("a.png"));
+        let mut walk = sizes.source_walk();
+        let again = reselect(&sizes, &mut walk, img, &at, &tiny, |_| true, decoded);
+        assert_eq!(again, Err(Short));
+        assert_eq!(density_in(&sizes, img, chosen, &at, &tiny), chosen.density);
+        let wide = env(2000.0, 1.0);
+        assert_eq!(density_in(&sizes, img, chosen, &wide, &memory()), 0.6);
+        let media = tree(
+            "<picture><source media='(min-width: 1px)' srcset=m.png>\
+             <img src=i.png></picture>",
+        );
+        let img = first_img(&media);
+        let mut walk = media.source_walk();
+        let again = reselect(&media, &mut walk, img, &at, &tiny, |_| true, decoded);
+        assert_eq!(again, Err(Short));
+        let long = format!(
+            "<img sizes='{}50vw' srcset='a.png 600w, b.png 1200w'>",
+            " ".repeat(td_css::conditions::MAX_SIZES_BYTES)
+        );
+        let long = tree(&long);
+        let img = first_img(&long);
+        let mut walk = long.source_walk();
+        let again = reselect(&long, &mut walk, img, &at, &memory(), |_| true, decoded).unwrap();
+        assert_eq!(long.candidate(again.unwrap()), Some("b.png"));
+    }
+
     /// One walk serves a page's `img`s in tree order, as the tree's build
     /// and td-web ask: each takes what a walk of its own would, a source
     /// found kept for the picture's later `img`s, a source between two

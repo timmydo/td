@@ -509,8 +509,8 @@ fn alt_sizes(
         let Some(style) = styled.style(b.style) else {
             continue;
         };
-        if let Some(inline) = pictures.and_then(|set| set.get(b.node)) {
-            out.try_push((b.node.index(), inline.intrinsic()))?;
+        if let Some(size) = pictures.and_then(|set| set.intrinsic(b.node)) {
+            out.try_push((b.node.index(), size))?;
             continue;
         }
         let alt = styled.tree().alt(b.node).unwrap_or("");

@@ -5,6 +5,8 @@
 //! the caller fetches, and td-mail, which takes only `src`, never calls
 //! it.
 
+use std::cell::Cell;
+
 use crate::tree::{SourceWalk, Tree};
 use td_alloc::Budget;
 use td_css::conditions;
@@ -330,8 +332,69 @@ pub fn select(
     fetchable: impl Fn(&str) -> bool,
     source_type: impl Fn(&str) -> bool,
 ) -> Option<Chosen> {
+    let short = Cell::new(false);
+    choose(
+        tree,
+        walk,
+        img,
+        env,
+        memory,
+        &fetchable,
+        &source_type,
+        &short,
+    )
+}
+
+/// A choice `reselect` did not make: td-css was refused `memory` for a
+/// `media` or a `sizes`, which the choice it would have made rests on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Short;
+
+/// `select` again, for a picture already chosen: `Short` where `select`
+/// would answer a `media` or `sizes` that td-css was refused memory for
+/// as not matching or as 100vw, so the caller keeps the choice it has
+/// rather than one made for an environment never evaluated. A `media`
+/// or `sizes` refused for its syntax or a limit keeps its meaning.
+pub fn reselect(
+    tree: &Tree,
+    walk: &mut SourceWalk<'_>,
+    img: NodeId,
+    env: &Environment,
+    memory: &Budget,
+    fetchable: impl Fn(&str) -> bool,
+    source_type: impl Fn(&str) -> bool,
+) -> Result<Option<Chosen>, Short> {
+    let short = Cell::new(false);
+    let chosen = choose(
+        tree,
+        walk,
+        img,
+        env,
+        memory,
+        &fetchable,
+        &source_type,
+        &short,
+    );
+    if short.get() {
+        return Err(Short);
+    }
+    Ok(chosen)
+}
+
+/// `select`'s choice, `short` set if td-css was refused memory.
+#[allow(clippy::too_many_arguments)]
+fn choose(
+    tree: &Tree,
+    walk: &mut SourceWalk<'_>,
+    img: NodeId,
+    env: &Environment,
+    memory: &Budget,
+    fetchable: &impl Fn(&str) -> bool,
+    source_type: &impl Fn(&str) -> bool,
+    short: &Cell<bool>,
+) -> Option<Chosen> {
     let chosen = |holder: NodeId, srcset: &str, sizes: Option<&str>, src: Option<&str>| {
-        from_set(holder, srcset, sizes, src, env, memory, &fetchable)
+        from_set(holder, srcset, sizes, src, env, memory, fetchable, short)
     };
     let source = walk.first(img, |&source| {
         let Some(srcset) = tree.srcset(source) else {
@@ -342,20 +405,27 @@ pub fn select(
             .take(MAX_CANDIDATES)
             .any(|candidate| fetchable(candidate.url))
             && tree.attribute(source, "media").is_none_or(|media| {
-                conditions::media_matches_with_budget(media, env, memory).unwrap_or(false)
+                match conditions::media_matches_with_budget(media, env, memory) {
+                    Ok(matches) => matches,
+                    Err(td_css::Error::Memory(_)) => {
+                        short.set(true);
+                        false
+                    }
+                    Err(_) => false,
+                }
             })
-            && typed(tree.attribute(source, "type"), &source_type)
+            && typed(tree.attribute(source, "type"), source_type)
     });
     if let Some(source) = source {
         let srcset = tree.srcset(source)?;
-        let sizes = tree.sizes(source).or_else(|| tree.sizes(img));
+        let sizes = sizes_of(tree, source, img);
         return chosen(source, srcset, sizes, None);
     }
     let src = tree.src(img).filter(|src| !src.is_empty());
     let Some(srcset) = tree.srcset(img) else {
         return src.map(|_| Chosen::src(img));
     };
-    chosen(img, srcset, tree.sizes(img), src)
+    chosen(img, srcset, sizes_of(tree, img, img), src)
 }
 
 /// Whether `select` may choose other than an `img`'s `src`: it has a
@@ -396,9 +466,65 @@ fn typed(kind: Option<&str>, source_type: &impl Fn(&str) -> bool) -> bool {
     std::str::from_utf8(slot).is_ok_and(source_type)
 }
 
+/// `chosen`'s density in `env`, `img` the one it was chosen for: a `w`
+/// candidate's width over its set's size there, as `select` gives it;
+/// else, or with td-css refused memory for its `sizes`, its density as
+/// chosen. A layout lays a picture shown at this, so its size follows
+/// its `sizes` until another candidate is fetched.
+pub fn density_in(
+    tree: &Tree,
+    img: NodeId,
+    chosen: Chosen,
+    env: &Environment,
+    memory: &Budget,
+) -> f64 {
+    let width = (chosen.attribute == Attribute::Srcset)
+        .then(|| {
+            let start = usize::try_from(chosen.span.0).ok()?;
+            let rest = tree.srcset(chosen.holder)?.get(start..)?;
+            let candidate = Candidates::new(rest).next()?;
+            match candidate.descriptor {
+                Descriptor::Width(width) if candidate.at == 0 => Some(width),
+                _ => None,
+            }
+        })
+        .flatten();
+    let Some(width) = width else {
+        return chosen.density;
+    };
+    let short = Cell::new(false);
+    let size = set_size(sizes_of(tree, chosen.holder, img), env, memory, &short);
+    if short.get() {
+        return chosen.density;
+    }
+    f64::from(width) / size
+}
+
+/// The `sizes` that sizes `holder`'s `w` candidates for `img`: its own,
+/// else, a `source`, the `img`'s.
+fn sizes_of(tree: &Tree, holder: NodeId, img: NodeId) -> Option<&str> {
+    tree.sizes(holder)
+        .or_else(|| (holder != img).then(|| tree.sizes(img)).flatten())
+}
+
+/// A set's size in CSS px: its `sizes`' (td-css's `source_size`, charged
+/// to `memory`), absent or refused 100vw; `short` set when td-css was
+/// refused memory for it.
+fn set_size(sizes: Option<&str>, env: &Environment, memory: &Budget, short: &Cell<bool>) -> f64 {
+    match sizes.map(|sizes| conditions::source_size(sizes, env, memory)) {
+        Some(Ok(size)) => size,
+        Some(Err(td_css::Error::Memory(_))) => {
+            short.set(true);
+            env.width
+        }
+        Some(Err(_)) | None => env.width,
+    }
+}
+
 /// The candidate chosen from `holder`'s `srcset`, its `w` candidates
 /// sized by `sizes`, with `src`, an `img`'s, the set's last at 1x unless
 /// a candidate is 1x or has a width.
+#[allow(clippy::too_many_arguments)]
 fn from_set(
     holder: NodeId,
     srcset: &str,
@@ -407,6 +533,7 @@ fn from_set(
     env: &Environment,
     memory: &Budget,
     fetchable: &impl Fn(&str) -> bool,
+    short: &Cell<bool>,
 ) -> Option<Chosen> {
     let candidates = || {
         Candidates::new(srcset)
@@ -421,9 +548,7 @@ fn from_set(
         }
     }
     let size = if widths {
-        sizes
-            .and_then(|sizes| conditions::source_size(sizes, env, memory).ok())
-            .unwrap_or(env.width)
+        set_size(sizes, env, memory, short)
     } else {
         env.width
     };

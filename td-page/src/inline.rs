@@ -111,10 +111,15 @@ impl Inline {
     /// infinite density is 0x0 CSS px with no ratio, as HTML's natural
     /// size is; a density of 0 or not a number is laid at 1.
     pub fn intrinsic(&self) -> IntrinsicSize {
+        self.intrinsic_at(self.density)
+    }
+
+    /// `intrinsic` at `density` rather than its own.
+    fn intrinsic_at(&self, density: f32) -> IntrinsicSize {
         let (width, height) = self.natural;
         let width = u32::try_from(width).unwrap_or(u32::MAX);
         let height = u32::try_from(height).unwrap_or(u32::MAX);
-        let density = f64::from(self.density);
+        let density = f64::from(density);
         if density == 1.0 || density.is_nan() || density <= 0.0 {
             return IntrinsicSize::picture_px(width, height);
         }
@@ -199,24 +204,53 @@ impl FitCopy {
     }
 }
 
-/// The pictures a layout lays, by node index, and the term their fitted
-/// copies are charged to.
+/// A picture a layout lays: its `img`, the density it is laid at, and
+/// the picture.
+pub struct Shown {
+    node: NodeId,
+    density: f32,
+    inline: BudgetShared<Inline>,
+}
+
+// A set's entry costs what it did before it carried a density.
+const _: () =
+    assert!(std::mem::size_of::<Shown>() == std::mem::size_of::<(usize, BudgetShared<Inline>)>());
+
+impl Shown {
+    /// `inline` laid for `node` at its own density.
+    pub fn new(node: NodeId, inline: BudgetShared<Inline>) -> Self {
+        Self {
+            node,
+            density: inline.density,
+            inline,
+        }
+    }
+
+    /// Laid at `density` rather than its own: a `w` candidate's in the
+    /// environment the layout is for, whose `sizes` may differ from the
+    /// one it was chosen in.
+    pub fn at(self, density: f64) -> Self {
+        Self {
+            density: density as f32,
+            ..self
+        }
+    }
+}
+
+/// The pictures a layout lays, by node, and the term their fitted copies
+/// are charged to.
 pub struct Set {
-    shown: BudgetVec<(usize, BudgetShared<Inline>)>,
+    shown: BudgetVec<Shown>,
     term: Budget,
     /// The overlap steps a layout's copies may take.
     work: u64,
 }
 
 impl Set {
-    /// `shown`, each picture by its node's index, ordered here; copies
-    /// charged to `term` within `work` overlap steps.
-    pub fn new(
-        mut shown: BudgetVec<(usize, BudgetShared<Inline>)>,
-        term: &Budget,
-        work: u64,
-    ) -> Result<Self, BudgetError> {
-        shown.sort_unstable_by_key(|(node, _)| *node);
+    /// `shown`, ordered here by node; copies charged to `term` within
+    /// `work` overlap steps.
+    pub fn new(mut shown: BudgetVec<Shown>, term: &Budget, work: u64) -> Result<Self, BudgetError> {
+        shown.sort_unstable_by_key(|shown| shown.node.index());
         Ok(Self {
             shown,
             term: term.try_clone()?,
@@ -224,13 +258,24 @@ impl Set {
         })
     }
 
-    /// The picture laid for `node`, if it has come.
-    pub fn get(&self, node: NodeId) -> Option<&BudgetShared<Inline>> {
+    fn find(&self, node: NodeId) -> Option<&Shown> {
         let at = self
             .shown
-            .binary_search_by_key(&node.index(), |(at, _)| *at)
+            .binary_search_by_key(&node.index(), |shown| shown.node.index())
             .ok()?;
-        self.shown.get(at).map(|(_, inline)| inline)
+        self.shown.get(at)
+    }
+
+    /// The picture laid for `node`, if it has come.
+    pub fn get(&self, node: NodeId) -> Option<&BudgetShared<Inline>> {
+        self.find(node).map(|shown| &shown.inline)
+    }
+
+    /// The intrinsic size `node`'s picture is laid at, at the density the
+    /// set gives it (`Inline::intrinsic`), if it has come.
+    pub fn intrinsic(&self, node: NodeId) -> Option<IntrinsicSize> {
+        self.find(node)
+            .map(|shown| shown.inline.intrinsic_at(shown.density))
     }
 
     pub fn term(&self) -> &Budget {
@@ -266,7 +311,7 @@ pub(crate) mod tests {
         assert!(inline.opaque());
         let mut shown = BudgetVec::new(term).unwrap();
         shown
-            .try_push((node.index(), BudgetShared::new(term, inline).unwrap()))
+            .try_push(Shown::new(node, BudgetShared::new(term, inline).unwrap()))
             .unwrap();
         Set::new(shown, term, 32 << 20).unwrap()
     }
@@ -297,7 +342,9 @@ pub(crate) mod tests {
         assert_eq!(nodes.len(), 3);
         let mut shown = BudgetVec::new(&term).unwrap();
         for (at, shade) in [(2, 90), (0, 20), (1, 50)] {
-            shown.try_push((nodes[at].index(), inline(shade))).unwrap();
+            shown
+                .try_push(Shown::new(nodes[at], inline(shade)))
+                .unwrap();
         }
         let set = Set::new(shown, &term, 0).unwrap();
         for (at, shade) in [(0, 20), (1, 50), (2, 90)] {
@@ -387,6 +434,26 @@ pub(crate) mod tests {
         }
         // Its own size, as stored, whatever its density: what is fitted.
         assert_eq!(inline((400, 300), 2.0).natural(), (400, 300));
+        // A set lays it at its own density, or at the one it is given.
+        let page = Budget::new(64 << 20).unwrap();
+        let tree =
+            crate::tree::Tree::parse("<img src=a>", crate::tree::Source::Markup, &page).unwrap();
+        let node = tree.pictures()[0];
+        let set = |at: Option<f64>| {
+            let shared = BudgetShared::new(&term, inline((400, 300), 2.0)).unwrap();
+            let shown = Shown::new(node, shared);
+            let shown = match at {
+                Some(density) => shown.at(density),
+                None => shown,
+            };
+            let mut all = BudgetVec::new(&term).unwrap();
+            all.try_push(shown).unwrap();
+            Set::new(all, &term, 0).unwrap()
+        };
+        let own = set(None).intrinsic(node).unwrap();
+        assert_eq!((own.width, own.height), (Some(200 * 64), Some(150 * 64)));
+        let given = set(Some(4.0)).intrinsic(node).unwrap();
+        assert_eq!((given.width, given.height), (Some(100 * 64), Some(75 * 64)));
         // No larger than it was without a density.
         assert_eq!(std::mem::size_of::<Inline>(), 112);
     }

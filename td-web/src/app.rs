@@ -1085,8 +1085,9 @@ impl App {
 
     /// The pictures of the page just shown, to be fetched as slots free:
     /// a markup page's, laid with its own sheets or the user agent's, each
-    /// `srcset` candidate chosen here, once, for the environment the page
-    /// is laid for now (DESIGN.md §10, "Subresources").
+    /// `srcset` candidate chosen here for the environment the page is
+    /// laid for now, and again by `rechoose` for another (DESIGN.md §10,
+    /// "Subresources").
     fn start_pictures(&mut self) {
         let Some(url) = self.current.doc.url.as_ref() else {
             return;
@@ -1111,6 +1112,23 @@ impl App {
         ) {
             self.current.pictures = pictures;
         }
+    }
+
+    /// The page's pictures chosen again for the layout shown, as it was
+    /// laid for its width, height and scale (DESIGN.md §10, "Choosing
+    /// again").
+    fn rechoose(&mut self) {
+        let Some(want) = self.current.laid().map(|laid| laid.want) else {
+            return;
+        };
+        let environment =
+            td_page::sheets::environment(want.width, want.height, u32::from(want.scale));
+        let (Some(page), Some(pictures)) =
+            (self.current.doc.page(), self.current.pictures.as_mut())
+        else {
+            return;
+        };
+        pictures.rechoose(&page.tree, &environment);
     }
 
     /// The page's pictures: those come taken, those wanted asked for while
@@ -1148,7 +1166,8 @@ impl App {
         }
         let due = pictures.due(now) && self.current.relayout.is_none() && !self.current.again;
         if due {
-            pictures.settle();
+            let renderer = &self.renderer;
+            pictures.settle(|old| renderer.let_go(old));
             self.relayout();
             self.redraw = true;
         }
@@ -1458,12 +1477,6 @@ impl App {
             self.current.again = false;
             return;
         };
-        let pictures = self
-            .current
-            .pictures
-            .as_ref()
-            .map(|pictures| pictures.set(&page.budget))
-            .transpose();
         if let Some(running) = &self.current.relayout {
             // The one running is for this unless it was cancelled; else it
             // is cancelled and another asked once it ends.
@@ -1485,6 +1498,18 @@ impl App {
             return;
         }
         self.current.again = false;
+        // Made only for a relayout asked: a resize while one runs, or back
+        // to the layout shown, evaluates no `sizes`.
+        #[cfg(test)]
+        tests::SETS.with(|sets| sets.set(sets.get() + 1));
+        let environment =
+            td_page::sheets::environment(want.width, want.height, u32::from(want.scale));
+        let pictures = self
+            .current
+            .pictures
+            .as_ref()
+            .map(|pictures| pictures.set(&page.tree, &environment, &page.budget))
+            .transpose();
         let root = self.renderer.budget();
         let headroom = root.limit().saturating_sub(root.used());
         // None shown: a relayout that let it go first was cancelled.
@@ -1671,6 +1696,12 @@ impl App {
         if self.current.again || running.let_go && self.current.laid().is_none() {
             let top = self.anchor().or(running.top);
             self.relayout_from(top);
+        }
+        // No relayout out, the newest asked come or nothing left to redo:
+        // the pictures chosen again for the layout shown, if its width,
+        // height or scale is another than they were chosen for.
+        if self.current.relayout.is_none() && !self.current.again {
+            self.rechoose();
         }
     }
 
@@ -3017,6 +3048,11 @@ pub fn run(start: Option<String>, control: Option<PathBuf>) -> Result<(), String
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
     use super::*;
+
+    thread_local! {
+        /// How many pictures sets this thread's relayouts asked made.
+        pub(super) static SETS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
     use crate::memory;
     use std::sync::Mutex;
     use td_alloc::Budget;
@@ -7525,6 +7561,874 @@ mod tests {
             Some("https://example.org/w.webp")
         );
         slots_free(&app);
+    }
+
+    // Choosing again (DESIGN.md §10, "Choosing again").
+
+    /// The `.png` URLs asked for, in order.
+    fn png_asks(table: &Table) -> Vec<String> {
+        asks(table, ".png")
+            .into_iter()
+            .map(|(url, _)| url)
+            .collect()
+    }
+
+    /// The address the first picture shows.
+    fn first_shown(app: &App) -> Option<String> {
+        let img = laid(app).tree().pictures()[0];
+        app.src_shown(img)
+    }
+
+    /// The width the layout shown lays the first picture at, in CSS px,
+    /// and the width the page is laid for.
+    fn first_width(app: &App) -> (f64, f64) {
+        let node = picture_nodes(app)[0];
+        let width = laid(app)
+            .lines()
+            .iter()
+            .flat_map(|line| line.replaced.iter())
+            .find(|r| r.node.index() == node)
+            .map(|r| r.width)
+            .unwrap();
+        (width, laid(app).want.width)
+    }
+
+    /// The window resized to `surface` and its pictures come and laid.
+    fn resized(app: &mut App, surface: Surface) {
+        app.input(Input::Resize(surface), &mut Board::default());
+        pictured(app);
+    }
+
+    /// A `w` set at 100vw, each candidate a tenth its width in pixels.
+    const SWING: &str =
+        "<body style=margin:0><img srcset='/s.png 400w, /m.png 800w, /l.png 1600w'>";
+
+    fn swing(table: Table) -> Table {
+        table
+            .picture("https://example.org/s.png", &png(40, 10, [255, 0, 0]))
+            .picture("https://example.org/m.png", &png(80, 20, [0, 255, 0]))
+            .picture("https://example.org/l.png", &png(160, 40, [0, 0, 255]))
+    }
+
+    fn app_of(table: Arc<dyn Fetcher>, width: usize) -> App {
+        let mut app = App::new(table, surface(width), None).unwrap();
+        app.style_wait = std::time::Duration::from_secs(60);
+        app
+    }
+
+    /// A wider window chooses a denser candidate of the set shown, asked
+    /// for once the relayout for it has come and shown in place of the
+    /// one it replaces; its laid size follows `sizes`.
+    #[test]
+    fn a_wider_window_asks_a_denser_candidate() {
+        let table = Arc::new(swing(Table::default().page(
+            "https://example.org/w",
+            "text/html",
+            SWING,
+        )));
+        let mut app = app_of(table.clone(), 300);
+        typed(&mut app, "example.org/w");
+        pictured(&mut app);
+        assert_eq!(png_asks(&table), ["https://example.org/s.png"]);
+        let (laid_at, width) = first_width(&app);
+        assert!((laid_at - width / 10.0).abs() < 0.1, "{laid_at} at {width}");
+        resized(&mut app, surface(700));
+        assert_eq!(
+            png_asks(&table),
+            ["https://example.org/s.png", "https://example.org/m.png"]
+        );
+        assert_eq!(
+            first_shown(&app).as_deref(),
+            Some("https://example.org/m.png")
+        );
+        let (laid_at, width) = first_width(&app);
+        assert!((laid_at - width / 10.0).abs() < 0.1, "{laid_at} at {width}");
+        let nodes = picture_nodes(&app);
+        assert_eq!(
+            fits(&app),
+            vec![(
+                nodes[0],
+                laid_at.round() as usize,
+                (laid_at / 4.0).round() as usize
+            )]
+        );
+        slots_free(&app);
+    }
+
+    /// A narrower window asks for nothing: the denser picture shown
+    /// stays, laid at its density for the new `sizes`.
+    #[test]
+    fn a_narrower_window_keeps_the_denser_picture() {
+        let table = Arc::new(swing(Table::default().page(
+            "https://example.org/n",
+            "text/html",
+            SWING,
+        )));
+        let mut app = app_of(table.clone(), 700);
+        typed(&mut app, "example.org/n");
+        pictured(&mut app);
+        assert_eq!(png_asks(&table), ["https://example.org/m.png"]);
+        resized(&mut app, surface(300));
+        assert_eq!(png_asks(&table), ["https://example.org/m.png"]);
+        assert_eq!(
+            first_shown(&app).as_deref(),
+            Some("https://example.org/m.png")
+        );
+        let (laid_at, width) = first_width(&app);
+        assert!(width < 300.0);
+        assert!((laid_at - width / 10.0).abs() < 0.1, "{laid_at} at {width}");
+        slots_free(&app);
+    }
+
+    /// A set's only candidate, shown, is asked for once however the
+    /// window is resized; its laid size follows its `sizes`.
+    #[test]
+    fn the_same_candidate_is_laid_again_not_asked_again() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/one",
+                    "text/html",
+                    "<body style=margin:0><img sizes=50vw srcset='/a.png 400w'>",
+                )
+                .picture("https://example.org/a.png", &png(40, 10, [255, 0, 0])),
+        );
+        let mut app = app_of(table.clone(), 300);
+        typed(&mut app, "example.org/one");
+        pictured(&mut app);
+        for width in [700, 400, 900] {
+            resized(&mut app, surface(width));
+            let (laid_at, want) = first_width(&app);
+            assert!((laid_at - want / 20.0).abs() < 0.1, "{laid_at} at {want}");
+        }
+        assert_eq!(png_asks(&table), ["https://example.org/a.png"]);
+        slots_free(&app);
+    }
+
+    /// A scale of two asks for the 2x candidate; back at one, the denser
+    /// picture stays.
+    #[test]
+    fn a_greater_scale_asks_a_denser_candidate() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/x",
+                    "text/html",
+                    "<body style=margin:0><img src=/a.png srcset='/b.png 2x'>",
+                )
+                .picture("https://example.org/a.png", &png(3, 2, [255, 0, 0]))
+                .picture("https://example.org/b.png", &png(6, 4, [0, 255, 0])),
+        );
+        // The same width in CSS px at each scale: the scale alone changes.
+        let at = |scale: usize| {
+            let width = 400 * scale + 2 * td_ui::CELL_WIDTH * scale;
+            Surface::new(width, 600, Scale::new(scale as u8).unwrap()).unwrap()
+        };
+        let mut app = App::new(table.clone(), at(1), None).unwrap();
+        app.style_wait = std::time::Duration::from_secs(60);
+        typed(&mut app, "example.org/x");
+        pictured(&mut app);
+        assert_eq!(laid(&app).want.width, 400.0);
+        resized(&mut app, at(2));
+        assert_eq!(laid(&app).want.width, 400.0);
+        assert_eq!(
+            png_asks(&table),
+            ["https://example.org/a.png", "https://example.org/b.png"]
+        );
+        let nodes = picture_nodes(&app);
+        assert_eq!(fits(&app), vec![(nodes[0], 6, 4)]);
+        resized(&mut app, at(1));
+        assert_eq!(png_asks(&table).len(), 2);
+        assert_eq!(
+            first_shown(&app).as_deref(),
+            Some("https://example.org/b.png")
+        );
+        slots_free(&app);
+    }
+
+    /// A source whose `media` stops matching gives way to the `img`'s
+    /// `src`, though it is less dense: another holder is always asked.
+    #[test]
+    fn a_source_whose_media_stops_matching_is_switched() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/m",
+                    "text/html",
+                    "<body style=margin:0><picture>\
+                     <source media='(min-width: 600px)' srcset='/wide.png 2x'>\
+                     <img src=/narrow.png></picture>",
+                )
+                .picture("https://example.org/wide.png", &png(12, 4, [0, 255, 0]))
+                .picture("https://example.org/narrow.png", &png(4, 4, [255, 0, 0])),
+        );
+        let mut app = app_of(table.clone(), 1200);
+        typed(&mut app, "example.org/m");
+        pictured(&mut app);
+        resized(&mut app, surface(400));
+        assert_eq!(
+            png_asks(&table),
+            [
+                "https://example.org/wide.png",
+                "https://example.org/narrow.png"
+            ]
+        );
+        assert_eq!(
+            first_shown(&app).as_deref(),
+            Some("https://example.org/narrow.png")
+        );
+        let nodes = picture_nodes(&app);
+        assert_eq!(fits(&app), vec![(nodes[0], 4, 4)]);
+        slots_free(&app);
+    }
+
+    /// Choosing waits for the newest relayout asked: one for a width
+    /// another overtook, though it came, chooses nothing.
+    #[test]
+    fn choosing_again_waits_for_the_newest_relayout() {
+        let table = Arc::new(swing(Table::default().page(
+            "https://example.org/d",
+            "text/html",
+            SWING,
+        )));
+        let mut app = app_of(table.clone(), 300);
+        typed(&mut app, "example.org/d");
+        pictured(&mut app);
+        app.input(Input::Resize(surface(700)), &mut Board::default());
+        until(&mut app, "the relayout for 700 did not come", |app| {
+            app.current
+                .relayout
+                .as_ref()
+                .is_some_and(|running| running.answer.lock().unwrap().is_some())
+        });
+        app.input(Input::Resize(surface(1700)), &mut Board::default());
+        pictured(&mut app);
+        assert_eq!(
+            png_asks(&table),
+            ["https://example.org/s.png", "https://example.org/l.png"]
+        );
+        slots_free(&app);
+    }
+
+    /// A picture still out when it is chosen again is chosen again once
+    /// it comes: shown, and counted shown while its replacement is out.
+    #[test]
+    fn a_picture_out_is_chosen_again_once_it_comes() {
+        let table = swing(Table::default().page("https://example.org/o", "text/html", SWING));
+        let s = "https://example.org/s.png";
+        let m = "https://example.org/m.png";
+        let (gate, _, mut apart) = gate_apart(table, &[], &[s, m]);
+        let mut app = app_of(gate.clone(), 300);
+        typed(&mut app, "example.org/o");
+        asked(&mut app, &gate, s);
+        app.input(Input::Resize(surface(700)), &mut Board::default());
+        relaid(&mut app);
+        assert_eq!(
+            started(&gate)
+                .iter()
+                .filter(|url| url.ends_with(".png"))
+                .count(),
+            1
+        );
+        apart.remove(0).send(()).unwrap();
+        asked(&mut app, &gate, m);
+        until(&mut app, "s was not laid", |app| fits(app).len() == 1);
+        assert_eq!(first_shown(&app).as_deref(), Some(s));
+        let count = app.current.pictures.as_ref().unwrap().count(|_| true);
+        assert_eq!((count.shown, count.of, count.not), (1, 1, 0));
+        apart.remove(0).send(()).unwrap();
+        pictured(&mut app);
+        assert_eq!(first_shown(&app).as_deref(), Some(m));
+        let pngs: Vec<_> = started(&gate)
+            .into_iter()
+            .filter(|url| url.ends_with(".png"))
+            .collect();
+        assert_eq!(pngs, [s, m]);
+        slots_free(&app);
+    }
+
+    /// The picture a replacement takes the place of goes on the render
+    /// thread, its charge with it: the term holds what a window opened
+    /// at the new width holds.
+    #[test]
+    fn a_replaced_picture_goes_on_the_render_thread_with_its_charge() {
+        let table = Arc::new(swing(
+            Table::default()
+                .page("https://example.org/r", "text/html", SWING)
+                .page("https://example.org/f", "text/html", SWING),
+        ));
+        let told = pictures::tests::watch("https://example.org/r");
+        let mut app = app_of(table.clone(), 300);
+        typed(&mut app, "example.org/r");
+        pictured(&mut app);
+        assert!(told.try_iter().all(|(what, _)| what != "inline"));
+        resized(&mut app, surface(700));
+        let inline =
+            std::iter::from_fn(|| told.recv_timeout(std::time::Duration::from_secs(20)).ok())
+                .find(|(what, _)| *what == "inline");
+        assert_eq!(inline, Some(("inline", true)));
+        let mut fresh = app_of(table.clone(), 700);
+        typed(&mut fresh, "example.org/f");
+        pictured(&mut fresh);
+        let held = |app: &App| app.current.pictures.as_ref().unwrap().term().used();
+        let want = held(&fresh);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while held(&app) != want {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{} held, {want} wanted",
+                held(&app)
+            );
+            app.poll(0);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        slots_free(&app);
+        slots_free(&fresh);
+    }
+
+    /// The window at `surface`, its relayout come, and nothing more
+    /// taken: a replacement come is not laid before `PICTURE_SETTLE`
+    /// with the clock held.
+    fn resized_held(app: &mut App, surface: Surface) {
+        app.input(Input::Resize(surface), &mut Board::default());
+        relaid(app);
+    }
+
+    /// `pictured`, the held clock moved on `PICTURE_SETTLE` each poll.
+    fn pictured_ticking(app: &mut App) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while app.current.pictures.as_ref().is_some_and(Pictures::busy)
+            || app.current.relayout.is_some()
+            || app.current.again
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the pictures did not come"
+            );
+            let now = app.clock.fixed.unwrap_or(0) + pictures::PICTURE_SETTLE;
+            app.clock.fixed = Some(now);
+            app.poll(0);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// Waits for `n` pictures to have come, laid or not.
+    fn come(app: &mut App, n: u32) {
+        until(app, "the pictures did not come", |app| {
+            pictures::tests::came(app.current.pictures.as_ref().unwrap()) == n
+        });
+    }
+
+    /// A replacement come but not yet laid is chosen again against: a
+    /// wider window still asks the densest, which is shown and laid at
+    /// its density; a narrower one keeps it, shown and laid at its own.
+    #[test]
+    fn a_replacement_come_and_not_laid_is_chosen_again_against() {
+        let table = Arc::new(swing(Table::default().page(
+            "https://example.org/c",
+            "text/html",
+            SWING,
+        )));
+        let mut app = app_of(table.clone(), 300);
+        app.clock.fixed = Some(1_000);
+        typed(&mut app, "example.org/c");
+        pictured(&mut app);
+        resized_held(&mut app, surface(700));
+        come(&mut app, 2);
+        resized_held(&mut app, surface(1700));
+        pictured_ticking(&mut app);
+        assert_eq!(
+            png_asks(&table),
+            [
+                "https://example.org/s.png",
+                "https://example.org/m.png",
+                "https://example.org/l.png"
+            ]
+        );
+        assert_eq!(
+            first_shown(&app).as_deref(),
+            Some("https://example.org/l.png")
+        );
+        let (laid_at, width) = first_width(&app);
+        assert!((laid_at - width / 10.0).abs() < 0.1, "{laid_at} at {width}");
+        slots_free(&app);
+
+        let table = Arc::new(swing(Table::default().page(
+            "https://example.org/b",
+            "text/html",
+            SWING,
+        )));
+        let mut app = app_of(table.clone(), 300);
+        app.clock.fixed = Some(1_000);
+        typed(&mut app, "example.org/b");
+        pictured(&mut app);
+        resized_held(&mut app, surface(700));
+        come(&mut app, 2);
+        resized_held(&mut app, surface(300));
+        pictured_ticking(&mut app);
+        assert_eq!(
+            first_shown(&app).as_deref(),
+            Some("https://example.org/m.png")
+        );
+        let (laid_at, width) = first_width(&app);
+        assert!((laid_at - width / 10.0).abs() < 0.1, "{laid_at} at {width}");
+        app.input(Input::Resize(surface(320)), &mut Board::default());
+        pictured_ticking(&mut app);
+        assert_eq!(
+            png_asks(&table),
+            ["https://example.org/s.png", "https://example.org/m.png"]
+        );
+        let (laid_at, width) = first_width(&app);
+        assert!((laid_at - width / 10.0).abs() < 0.1, "{laid_at} at {width}");
+        slots_free(&app);
+    }
+
+    /// A relayout taken with another asked after it, that one wanting
+    /// what the first laid, chooses again: no relayout follows it.
+    #[test]
+    fn a_relayout_with_nothing_after_it_to_redo_chooses_again() {
+        let table = Arc::new(swing(Table::default().page(
+            "https://example.org/r",
+            "text/html",
+            SWING,
+        )));
+        let mut app = app_of(table.clone(), 300);
+        typed(&mut app, "example.org/r");
+        pictured(&mut app);
+        app.input(Input::Resize(surface(1700)), &mut Board::default());
+        until(&mut app, "the relayout for 1700 did not come", |app| {
+            app.current
+                .relayout
+                .as_ref()
+                .is_some_and(|running| running.answer.lock().unwrap().is_some())
+        });
+        app.input(Input::Resize(surface(700)), &mut Board::default());
+        app.input(Input::Resize(surface(1700)), &mut Board::default());
+        pictured(&mut app);
+        assert_eq!(
+            png_asks(&table),
+            ["https://example.org/s.png", "https://example.org/l.png"]
+        );
+        let (laid_at, width) = first_width(&app);
+        assert!((laid_at - width / 10.0).abs() < 0.1, "{laid_at} at {width}");
+        slots_free(&app);
+    }
+
+    /// A replacement whose ask the term refuses leaves the picture shown,
+    /// and puts no answer for it.
+    #[test]
+    fn a_replacement_refused_before_it_is_asked_leaves_the_picture_shown() {
+        let table = Arc::new(swing(Table::default().page(
+            "https://example.org/f",
+            "text/html",
+            SWING,
+        )));
+        let mut app = app_of(table.clone(), 300);
+        typed(&mut app, "example.org/f");
+        pictured(&mut app);
+        app.input(Input::Resize(surface(700)), &mut Board::default());
+        until(&mut app, "no replacement was chosen", |app| {
+            app.current.pictures.as_ref().unwrap().wanted()
+        });
+        let term = app
+            .current
+            .pictures
+            .as_ref()
+            .unwrap()
+            .term()
+            .try_clone()
+            .unwrap();
+        let hold = term.charge(term.limit() - term.used()).unwrap();
+        pictures::tests::PUTS.with(|puts| puts.set(0));
+        for _ in 0..20 {
+            app.poll(0);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(pictures::tests::PUTS.with(std::cell::Cell::get), 0);
+        assert_eq!(refused(&app, 0), None);
+        let count = app.current.pictures.as_ref().unwrap().count(|_| true);
+        assert_eq!((count.shown, count.of, count.not), (1, 1, 0));
+        assert_eq!(png_asks(&table), ["https://example.org/s.png"]);
+        drop(hold);
+        relaid(&mut app);
+        assert_eq!(
+            first_shown(&app).as_deref(),
+            Some("https://example.org/s.png")
+        );
+        slots_free(&app);
+    }
+
+    /// A `sizes` the pictures term has not the room to answer keeps the
+    /// density its picture was chosen at, and its choice: no 100vw.
+    #[test]
+    fn a_sizes_refused_for_memory_keeps_the_choice_and_its_density() {
+        let markup = "<body style=margin:0><img sizes='(min-width: 5000px) calc(10vw + 3px),                       (min-width: 4000px) and (max-width: 4500px) 20vw,                       (orientation: portrait) and (min-width: 9000px) 30vw, 50vw'                       srcset='/s.png 400w, /m.png 800w, /l.png 1600w, /x.png 4000w'>";
+        let table = Arc::new(swing(Table::default().page(
+            "https://example.org/z",
+            "text/html",
+            markup,
+        )));
+        let mut app = app_of(table.clone(), 700);
+        typed(&mut app, "example.org/z");
+        pictured(&mut app);
+        assert_eq!(png_asks(&table), ["https://example.org/s.png"]);
+        let (was, width) = first_width(&app);
+        assert!((was - width / 20.0).abs() < 0.1, "{was} at {width}");
+        let term = app
+            .current
+            .pictures
+            .as_ref()
+            .unwrap()
+            .term()
+            .try_clone()
+            .unwrap();
+        let hold = term.charge(term.limit() - term.used() - 1024).unwrap();
+        resized(&mut app, surface(1700));
+        let (laid_at, width) = first_width(&app);
+        assert!(width > 1600.0);
+        assert!(
+            (laid_at - was).abs() < 0.1,
+            "{laid_at} at {width}, was {was}"
+        );
+        let pictures = app.current.pictures.as_ref().unwrap();
+        assert_eq!(pictures::tests::replacement(pictures, 0), None);
+        assert_eq!(png_asks(&table), ["https://example.org/s.png"]);
+        drop(hold);
+        slots_free(&app);
+    }
+
+    /// A replacement refused gives way to a choice made while it was out
+    /// only if that is worth asking over the picture shown: not the one
+    /// shown itself.
+    #[test]
+    fn a_refused_replacement_asks_nothing_already_shown() {
+        let wide = "https://example.org/wide.png";
+        let narrow = "https://example.org/narrow.png";
+        let table = Table::default()
+            .page(
+                "https://example.org/m",
+                "text/html",
+                "<body style=margin:0><picture>\
+                 <source media='(min-width: 600px)' srcset='/wide.png 2x'>\
+                 <img src=/narrow.png></picture>",
+            )
+            .picture(wide, &png(12, 4, [0, 255, 0]));
+        let (gate, _, mut apart) = gate_apart(table, &[], &[narrow]);
+        let mut app = app_of(gate.clone(), 1200);
+        typed(&mut app, "example.org/m");
+        pictured(&mut app);
+        app.input(Input::Resize(surface(400)), &mut Board::default());
+        relaid(&mut app);
+        asked(&mut app, &gate, narrow);
+        app.input(Input::Resize(surface(1200)), &mut Board::default());
+        relaid(&mut app);
+        // narrow is no picture the table has: refused.
+        apart.remove(0).send(()).unwrap();
+        pictured(&mut app);
+        let pngs: Vec<_> = started(&gate)
+            .into_iter()
+            .filter(|url| url.ends_with(".png"))
+            .collect();
+        assert_eq!(pngs, [wide, narrow]);
+        assert_eq!(first_shown(&app).as_deref(), Some(wide));
+        slots_free(&app);
+    }
+
+    /// A choice kept for a replacement's refusal goes once that
+    /// replacement has come: a later refusal asks nothing it held.
+    #[test]
+    fn a_choice_kept_for_a_refusal_goes_once_the_replacement_has_come() {
+        let s = "https://example.org/s.png";
+        let m = "https://example.org/m.png";
+        let l = "https://example.org/l.png";
+        // No l.png: asked for, refused.
+        let short_of_l = |page: &str| {
+            Arc::new(
+                Table::default()
+                    .page(page, "text/html", SWING)
+                    .picture(s, &png(40, 10, [255, 0, 0]))
+                    .picture(m, &png(80, 20, [0, 255, 0])),
+            )
+        };
+        let table = short_of_l("https://example.org/a");
+        let mut app = app_of(table.clone(), 300);
+        app.clock.fixed = Some(1_000);
+        typed(&mut app, "example.org/a");
+        pictured(&mut app);
+        resized_held(&mut app, surface(700));
+        come(&mut app, 2);
+        resized_held(&mut app, surface(1700));
+        pictured_ticking(&mut app);
+        assert_eq!(png_asks(&table), [s, m, l]);
+        assert_eq!(first_shown(&app).as_deref(), Some(m));
+        slots_free(&app);
+
+        let table = short_of_l("https://example.org/b");
+        let mut app = app_of(table.clone(), 300);
+        app.clock.fixed = Some(1_000);
+        typed(&mut app, "example.org/b");
+        pictured(&mut app);
+        resized_held(&mut app, surface(700));
+        come(&mut app, 2);
+        resized_held(&mut app, surface(710));
+        pictured_ticking(&mut app);
+        app.input(Input::Resize(surface(1700)), &mut Board::default());
+        pictured_ticking(&mut app);
+        assert_eq!(png_asks(&table), [s, m, l]);
+        assert_eq!(first_shown(&app).as_deref(), Some(m));
+        slots_free(&app);
+    }
+
+    /// A picture short of memory for its `sizes` keeps its choice; one
+    /// after it whose set needs none is chosen again.
+    #[test]
+    fn a_picture_short_of_memory_holds_back_no_other() {
+        let markup = "<body style=margin:0><img sizes='(min-width: 5000px) calc(10vw + 3px), \
+                      (min-width: 4000px) and (max-width: 4500px) 20vw, \
+                      (orientation: portrait) and (min-width: 9000px) 30vw, 50vw' \
+                      srcset='/s.png 400w, /m.png 800w, /l.png 1600w'>\
+                      <img src=/a.png srcset='/b.png 2x'>";
+        let table = Arc::new(swing(
+            Table::default()
+                .page("https://example.org/q", "text/html", markup)
+                .picture("https://example.org/a.png", &png(3, 2, [255, 0, 0]))
+                .picture("https://example.org/b.png", &png(6, 4, [0, 255, 0])),
+        ));
+        let at = |scale: usize| {
+            let width = 400 * scale + 2 * td_ui::CELL_WIDTH * scale;
+            Surface::new(width, 600, Scale::new(scale as u8).unwrap()).unwrap()
+        };
+        let mut app = App::new(table.clone(), at(1), None).unwrap();
+        app.style_wait = std::time::Duration::from_secs(60);
+        typed(&mut app, "example.org/q");
+        pictured(&mut app);
+        assert_eq!(
+            png_asks(&table),
+            ["https://example.org/s.png", "https://example.org/a.png"]
+        );
+        let term = app
+            .current
+            .pictures
+            .as_ref()
+            .unwrap()
+            .term()
+            .try_clone()
+            .unwrap();
+        let hold = term.charge(term.limit() - term.used() - 1024).unwrap();
+        resized(&mut app, at(2));
+        assert_eq!(
+            png_asks(&table),
+            [
+                "https://example.org/s.png",
+                "https://example.org/a.png",
+                "https://example.org/b.png"
+            ]
+        );
+        drop(hold);
+        slots_free(&app);
+    }
+
+    /// A `source` whose `media` is short of memory holds every `img` of
+    /// its picture to its choice: a later one is not chosen past it.
+    #[test]
+    fn a_source_short_of_memory_holds_its_pictures_imgs() {
+        let markup = "<body style=margin:0><picture>\
+                      <source media='(min-width: 5000px) and (max-width: 6000px), \
+                      (min-width: 4000px) and (max-width: 4500px), \
+                      (orientation: portrait) and (min-width: 9000px), (min-width: 1px)' \
+                      srcset=/wide.png><img src=/a.png><img src=/c.png></picture>";
+        let table = Arc::new(
+            Table::default()
+                .page("https://example.org/k", "text/html", markup)
+                .picture("https://example.org/wide.png", &png(4, 4, [0, 255, 0]))
+                .picture("https://example.org/a.png", &png(4, 4, [255, 0, 0]))
+                .picture("https://example.org/c.png", &png(4, 4, [0, 0, 255])),
+        );
+        let mut app = app_of(table.clone(), 700);
+        typed(&mut app, "example.org/k");
+        pictured(&mut app);
+        let wide = "https://example.org/wide.png";
+        assert_eq!(png_asks(&table), [wide, wide]);
+        let term = app
+            .current
+            .pictures
+            .as_ref()
+            .unwrap()
+            .term()
+            .try_clone()
+            .unwrap();
+        let hold = term.charge(term.limit() - term.used() - 512).unwrap();
+        resized(&mut app, surface(900));
+        assert_eq!(png_asks(&table), [wide, wide]);
+        drop(hold);
+        slots_free(&app);
+    }
+
+    /// A page whose `sizes` is in `vh` chooses again on a height alone.
+    #[test]
+    fn a_taller_window_chooses_again_by_a_height_sizes() {
+        let markup = "<body style=margin:0><img sizes=50vh                       srcset='/s.png 400w, /m.png 800w, /l.png 1600w'>";
+        let table = Arc::new(swing(Table::default().page(
+            "https://example.org/h",
+            "text/html",
+            markup,
+        )));
+        let mut app = app_of(table.clone(), 700);
+        typed(&mut app, "example.org/h");
+        pictured(&mut app);
+        assert_eq!(png_asks(&table), ["https://example.org/s.png"]);
+        resized(
+            &mut app,
+            Surface::new(700, 2400, Scale::new(1).unwrap()).unwrap(),
+        );
+        assert_eq!(
+            png_asks(&table),
+            ["https://example.org/s.png", "https://example.org/l.png"]
+        );
+        slots_free(&app);
+    }
+
+    /// One settle's replaced pictures go to the render thread together,
+    /// though its lane is held full: none is dropped on the window's.
+    #[test]
+    fn a_settles_replaced_pictures_go_on_the_render_thread_together() {
+        let page = "https://example.org/many";
+        let mut markup = String::from("<body style=margin:0>");
+        let mut table = Table::default();
+        for n in 0..16 {
+            // Laid at a width of its own, from a copy: the layout holds
+            // the copy, the pictures the picture.
+            markup.push_str(&format!(
+                "<img width=7 src=/a{n}.png srcset='/b{n}.png 2x'>"
+            ));
+            table = table
+                .picture(
+                    &format!("https://example.org/a{n}.png"),
+                    &png(3, 2, [255, 0, 0]),
+                )
+                .picture(
+                    &format!("https://example.org/b{n}.png"),
+                    &png(6, 4, [0, 255, 0]),
+                );
+        }
+        let table = Arc::new(table.page(page, "text/html", &markup));
+        let told = pictures::tests::watch(page);
+        let at = |scale: usize| {
+            let width = 400 * scale + 2 * td_ui::CELL_WIDTH * scale;
+            Surface::new(width, 600, Scale::new(scale as u8).unwrap()).unwrap()
+        };
+        let mut app = App::new(table.clone(), at(1), None).unwrap();
+        app.style_wait = std::time::Duration::from_secs(60);
+        app.clock.fixed = Some(1_000);
+        typed(&mut app, "example.org/many");
+        pictured_ticking(&mut app);
+        resized_held(&mut app, at(2));
+        come(&mut app, 32);
+        let held = hold_render(&app);
+        let now = app.clock.fixed.unwrap() + pictures::PICTURE_SETTLE;
+        app.clock.fixed = Some(now);
+        app.poll(0);
+        drop(held);
+        pictured_ticking(&mut app);
+        slots_free(&app);
+        app.renderer.idle();
+        app.renderer.release();
+        app.renderer.idle();
+        let inlines: Vec<_> = told
+            .try_iter()
+            .filter(|(what, _)| *what == "inline")
+            .collect();
+        assert_eq!(inlines, vec![("inline", true); 16]);
+    }
+
+    /// A resize while a relayout runs makes no pictures set: only the
+    /// relayout asked evaluates the pictures' `sizes`.
+    #[test]
+    fn a_resize_while_a_relayout_runs_evaluates_no_sizes() {
+        let table = Arc::new(swing(Table::default().page(
+            "https://example.org/e",
+            "text/html",
+            SWING,
+        )));
+        let mut app = app_of(table.clone(), 300);
+        typed(&mut app, "example.org/e");
+        pictured(&mut app);
+        let _held = hold_render(&app);
+        SETS.with(|sets| sets.set(0));
+        for width in [500, 600, 700] {
+            app.input(Input::Resize(surface(width)), &mut Board::default());
+        }
+        assert!(app.current.relayout.is_some());
+        assert_eq!(SETS.with(std::cell::Cell::get), 1);
+    }
+
+    /// A `data:` replacement is not held back by a fetched one out for a
+    /// picture that was a `data:` one.
+    #[test]
+    fn a_data_replacement_is_not_held_by_a_fetched_one() {
+        let one = base64(&png(3, 2, [255, 0, 0]));
+        let two = base64(&png(6, 4, [0, 255, 0]));
+        let big = "https://example.org/big.png";
+        let markup = format!(
+            "<body style=margin:0><img src=\"data:image/png;base64,{one}\" srcset='/big.png 2x'>\
+             <img src=/x.png srcset=\"data:image/png;base64,{two} 2x\">"
+        );
+        let table = Table::default()
+            .page("https://example.org/d", "text/html", &markup)
+            .picture(big, &png(6, 4, [0, 0, 255]))
+            .picture("https://example.org/x.png", &png(3, 2, [0, 0, 255]));
+        let (gate, _, mut apart) = gate_apart(table, &[], &[big]);
+        let at = |scale: usize| {
+            let width = 400 * scale + 2 * td_ui::CELL_WIDTH * scale;
+            Surface::new(width, 600, Scale::new(scale as u8).unwrap()).unwrap()
+        };
+        let mut app = App::new(gate.clone(), at(1), None).unwrap();
+        app.style_wait = std::time::Duration::from_secs(60);
+        typed(&mut app, "example.org/d");
+        pictured(&mut app);
+        app.input(Input::Resize(at(2)), &mut Board::default());
+        relaid(&mut app);
+        asked(&mut app, &gate, big);
+        come(&mut app, 3);
+        apart.remove(0).send(()).unwrap();
+        pictured(&mut app);
+        slots_free(&app);
+    }
+
+    /// A page with no `srcset` and no `picture` source asks for nothing
+    /// again on a resize, and its pictures term holds what it held.
+    #[test]
+    fn a_resize_asks_a_page_with_no_candidates_for_nothing() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/p",
+                    "text/html",
+                    "<body style=margin:0><img src=/a.png>\
+                     <picture><img src=/b.png></picture>",
+                )
+                .picture("https://example.org/a.png", &png(40, 10, [255, 0, 0]))
+                .picture("https://example.org/b.png", &png(80, 20, [0, 255, 0])),
+        );
+        let mut app = app_of(table.clone(), 300);
+        typed(&mut app, "example.org/p");
+        pictured(&mut app);
+        slots_free(&app);
+        let held = |app: &App| app.current.pictures.as_ref().unwrap().term().used();
+        let before = held(&app);
+        for (width, scale) in [(700, 1), (700, 2), (400, 1)] {
+            resized(
+                &mut app,
+                Surface::new(width, 600, Scale::new(scale).unwrap()).unwrap(),
+            );
+            assert_eq!(
+                png_asks(&table),
+                ["https://example.org/a.png", "https://example.org/b.png"]
+            );
+        }
+        slots_free(&app);
+        app.renderer.idle();
+        assert_eq!(held(&app), before);
     }
 
     /// A source's `media` is answered for the width the page is laid at:

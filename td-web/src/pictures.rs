@@ -1,25 +1,26 @@
 //! A page's inline pictures (DESIGN.md §10, "Subresources" and "Slots"):
 //! each `img` with a `src`, a `srcset` or a `picture`'s `source`, in tree
-//! order, at most `MAX_PICTURES`, its candidate chosen once for the
-//! page's environment, fetched once the page is shown within the
-//! window's subresource slots, each on a thread of its own that hands
-//! its body to the render thread; decoded there under the page's
-//! pictures term; and taken by the window, which lays the page out
-//! again for those come, at most once every `PICTURE_SETTLE`. A decoded
-//! picture's last drop is the render thread's, as a page's is.
+//! order, at most `MAX_PICTURES`, its candidate chosen for the page's
+//! environment, and again for a relayout at another width, height or
+//! scale, fetched once the page is shown within the window's
+//! subresource slots, each on a thread of its own that hands its body
+//! to the render thread; decoded there under the page's pictures term;
+//! and taken by the window, which lays the page out again for those
+//! come, at most once every `PICTURE_SETTLE`. A decoded picture's last
+//! drop is the render thread's, as a page's is.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::document::{Lane, Renderer};
+use crate::document::{Dropped, Lane, Renderer};
 use crate::fetch::{self, Ask, Failure, Loaded};
 use crate::picture::{self, Format};
 use crate::subresource::{Slot, Slots};
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString, BudgetVec};
 use td_html::document::NodeId;
-use td_page::inline::{Inline, Set, Witness, MAX_PICTURES};
-use td_page::sources::{self, Chosen, Environment};
+use td_page::inline::{Inline, Set, Shown, Witness, MAX_PICTURES};
+use td_page::sources::{self, Attribute, Chosen, Environment};
 use td_page::tree::Tree;
 use td_url::{Reference, Url};
 /// How often, at most, pictures that came lay the page out again, in ms.
@@ -118,6 +119,8 @@ impl Inbox {
     /// `outcome` for picture `at`, given back when the page has gone or
     /// the picture was answered already, for the caller to let go.
     fn put(&self, at: usize, outcome: Outcome) -> Option<Outcome> {
+        #[cfg(test)]
+        tests::PUTS.with(|puts| puts.set(puts.get() + 1));
         let mut places = self.places.lock().unwrap_or_else(PoisonError::into_inner);
         if self.gone.load(Ordering::SeqCst) {
             return Some(outcome);
@@ -128,6 +131,20 @@ impl Inbox {
                 None
             }
             _ => Some(outcome),
+        }
+    }
+
+    /// Picture `at`'s place emptied to be asked again: what it holds is
+    /// an answer taken, or a refusal put as a thread failed to start.
+    /// False when it holds a picture not taken, which is not let go here.
+    fn rearm(&self, at: usize) -> bool {
+        let mut places = self.places.lock().unwrap_or_else(PoisonError::into_inner);
+        match places.get_mut(at) {
+            Some(Place::Ready(Outcome::Shown(_))) | None => false,
+            Some(place) => {
+                *place = Place::Empty;
+                true
+            }
         }
     }
 
@@ -150,10 +167,19 @@ impl Inbox {
 }
 
 /// Moves the answers ready in `places` into `entries`, those shown
-/// numbered from `came` in the order taken; whether any was.
-fn take_into(places: &mut [Place], entries: &mut [Entry], came: &mut u32) -> bool {
+/// numbered from `came` in the order taken; whether any was. A
+/// replacement come is kept in its `choices` entry until the next
+/// settle; one refused leaves the picture shown. A choice made again
+/// while one was out is wanted now, `next` lowered to it.
+fn take_into(
+    places: &mut [Place],
+    entries: &mut [Entry],
+    choices: &mut [Choice],
+    came: &mut u32,
+    next: &mut usize,
+) -> bool {
     let mut any = false;
-    for (place, entry) in places.iter_mut().zip(entries.iter_mut()) {
+    for (at, (place, entry)) in places.iter_mut().zip(entries.iter_mut()).enumerate() {
         if !matches!(place, Place::Ready(_)) {
             continue;
         }
@@ -161,6 +187,30 @@ fn take_into(places: &mut [Place], entries: &mut [Entry], came: &mut u32) -> boo
             continue;
         };
         any = true;
+        let choice = choices.get_mut(at);
+        if let Some(choice) = choice.filter(|choice| choice.asked) {
+            choice.asked = false;
+            match outcome {
+                Outcome::Shown(inline) => {
+                    *came = came.saturating_add(1);
+                    choice.arrived = Some((inline, *came));
+                    choice.instead = None;
+                }
+                Outcome::Refused(_) => {
+                    choice.next = choice.instead.take();
+                    choice.then = None;
+                    if choice.next.is_some() {
+                        *next = (*next).min(at);
+                    }
+                }
+            }
+            continue;
+        }
+        // A refusal no ask is out for says nothing of the picture: one is
+        // put only for an ask, and its state is the ask's own.
+        if !matches!(entry.state, State::Asked) && matches!(outcome, Outcome::Refused(_)) {
+            continue;
+        }
         entry.state = match outcome {
             Outcome::Shown(inline) => {
                 *came = came.saturating_add(1);
@@ -171,8 +221,87 @@ fn take_into(places: &mut [Place], entries: &mut [Entry], came: &mut u32) -> boo
             }
             Outcome::Refused(why) => State::Refused(why),
         };
+        let Some((choice, then)) = choices
+            .get_mut(at)
+            .and_then(|choice| choice.then.take().map(|then| (choice, then)))
+        else {
+            continue;
+        };
+        match entry.state {
+            State::Shown { .. } => choice.next = Some(then),
+            _ => {
+                entry.state = State::Wanted;
+                choice.is = Some(then);
+            }
+        }
+        *next = (*next).min(at);
     }
     any
+}
+
+/// What a page whose `img`s have candidates keeps of each picture's
+/// choice, beside its entry (DESIGN.md §10, "Choosing again").
+struct Choice {
+    /// The candidate its entry's state is of: wanted, asked, shown or
+    /// refused.
+    is: Option<Chosen>,
+    /// One chosen again to replace the picture shown, and whether it is
+    /// asked for.
+    next: Option<Chosen>,
+    asked: bool,
+    /// That replacement come, numbered as it came, shown from the next
+    /// settle on.
+    arrived: Option<(BudgetShared<Inline>, u32)>,
+    /// Chosen again while `is` or `next` was out or come: wanted once it
+    /// is shown, judged against it.
+    then: Option<Chosen>,
+    /// Chosen again while `next` was out, judged against the picture
+    /// shown: wanted if `next` is refused.
+    instead: Option<Chosen>,
+}
+
+impl Choice {
+    fn new(is: Option<Chosen>) -> Self {
+        Self {
+            is,
+            next: None,
+            asked: false,
+            arrived: None,
+            then: None,
+            instead: None,
+        }
+    }
+
+    /// A replacement chosen and not yet asked for.
+    fn wanted(&self) -> Option<Chosen> {
+        self.next.filter(|_| !self.asked && self.arrived.is_none())
+    }
+
+    /// A replacement asked for or to be.
+    fn out(&self) -> bool {
+        self.next.is_some() && self.arrived.is_none()
+    }
+}
+
+/// Whether `new`, chosen again for `img` in `env`, is worth asking for
+/// over `was`: another holder's, a `source` whose `media` or `type` now
+/// chooses otherwise; or of the same set, another candidate denser than
+/// `was` is now. A picture shown denser stays.
+fn worth(
+    tree: &Tree,
+    img: NodeId,
+    was: Chosen,
+    new: Chosen,
+    env: &Environment,
+    memory: &Budget,
+) -> bool {
+    if was.holder != new.holder {
+        return true;
+    }
+    if was.attribute == new.attribute && was.span == new.span {
+        return false;
+    }
+    new.density > sources::density_in(tree, img, was, env, memory)
 }
 
 /// A picture of the page, by its place in the tree's list.
@@ -196,11 +325,14 @@ struct Entry {
 /// The window's pictures of the page it shows.
 pub struct Pictures {
     entries: BudgetVec<Entry>,
-    /// Each entry's candidate, chosen once as the pictures are made; empty
-    /// when no `img` has a `srcset` or a `picture`'s `source` with one,
-    /// each then its `src`, so such a page's pictures hold what they held
-    /// before `srcset` was read.
-    chosen: BudgetVec<Option<Chosen>>,
+    /// Each entry's choice, made as the pictures are made and again as a
+    /// relayout for another width or scale comes; empty when no `img` has
+    /// a `srcset` or a `picture`'s `source` with one, each then its `src`,
+    /// so such a page's pictures hold what they held before `srcset` was
+    /// read.
+    choices: BudgetVec<Choice>,
+    /// The width, height and resolution the choices were last made for.
+    chosen_for: (f64, f64, f64),
     inbox: BudgetShared<Inbox>,
     /// The pictures term: pixels, fitted copies, decoding's peak, and
     /// this bookkeeping.
@@ -279,12 +411,12 @@ impl Pictures {
         let any = nodes
             .iter()
             .any(|&node| sources::has_candidates(tree, &mut walk, node));
-        let mut chosen =
+        let mut choices =
             td_alloc::BudgetVec::with_capacity(&term, if any { nodes.len() } else { 0 })?;
         if any {
             let mut walk = tree.source_walk();
             for &node in nodes {
-                chosen.try_push(sources::select(
+                choices.try_push(Choice::new(sources::select(
                     tree,
                     &mut walk,
                     node,
@@ -292,7 +424,7 @@ impl Pictures {
                     &term,
                     fetchable,
                     source_type,
-                ))?;
+                )))?;
             }
         }
         let inbox = Inbox {
@@ -305,7 +437,12 @@ impl Pictures {
         };
         Ok(Some(Self {
             entries,
-            chosen,
+            choices,
+            chosen_for: (
+                environment.width,
+                environment.height,
+                environment.resolution_dppx,
+            ),
             inbox: BudgetShared::new(&term, inbox)?,
             term,
             https: url.https,
@@ -319,12 +456,81 @@ impl Pictures {
         }))
     }
 
-    /// Picture `at`'s candidate: its `src` when none has a `srcset`.
+    /// Picture `at`'s candidate, the one its state is of: its `src` when
+    /// none has a `srcset`.
     fn chosen(&self, at: usize) -> Option<Chosen> {
-        if self.chosen.as_slice().is_empty() {
+        if self.choices.as_slice().is_empty() {
             return self.entries.get(at).map(|entry| Chosen::src(entry.node));
         }
-        self.chosen.get(at).copied().flatten()
+        self.choices.get(at).and_then(|choice| choice.is)
+    }
+
+    /// Each picture chosen again for `env`, `tree` the page's, when a
+    /// relayout for another width, height or resolution than the last
+    /// choice's has come; nothing for a page with no candidates, or
+    /// stopped. What `worth` takes is wanted, to replace the picture
+    /// shown once it comes; one out or come is chosen again against it.
+    /// A picture short of memory for a `media` or `sizes` stays as it is,
+    /// the others chosen; all are chosen again by the next call.
+    pub fn rechoose(&mut self, tree: &Tree, env: &Environment) {
+        let for_env = (env.width, env.height, env.resolution_dppx);
+        if self.choices.as_slice().is_empty()
+            || self.inbox.gone.load(Ordering::SeqCst)
+            || self.chosen_for == for_env
+        {
+            return;
+        }
+        let term = &self.term;
+        let mut walk = tree.source_walk();
+        let mut lowest = self.next;
+        let mut whole = true;
+        let pairs = self.entries.iter_mut().zip(self.choices.iter_mut());
+        for (at, (entry, choice)) in pairs.enumerate() {
+            let img = entry.node;
+            // Refused memory to answer a `media` or `sizes`: this choice
+            // stays as it is, all of them chosen again by the next
+            // relayout that comes. The walk starts again, so a later
+            // `img` of the same picture is not chosen past a `source`
+            // left unanswered.
+            let Ok(new) =
+                sources::reselect(tree, &mut walk, img, env, term, fetchable, source_type)
+            else {
+                whole = false;
+                walk = tree.source_walk();
+                continue;
+            };
+            let over = |was: Option<Chosen>| {
+                new.filter(|&new| was.is_none_or(|was| worth(tree, img, was, new, env, term)))
+            };
+            match entry.state {
+                State::Wanted => choice.is = new,
+                State::Asked => choice.then = over(choice.is),
+                // A replacement out or come: chosen again against it, and,
+                // out, against the picture shown should it be refused.
+                State::Shown { .. } if choice.asked || choice.arrived.is_some() => {
+                    choice.then = over(choice.next);
+                    choice.instead = if choice.asked { over(choice.is) } else { None };
+                }
+                State::Shown { .. } => {
+                    choice.next = over(choice.is);
+                    if choice.next.is_some() {
+                        lowest = lowest.min(at);
+                    }
+                }
+                State::Refused(Why::Stopped) => {}
+                State::Refused(_) => {
+                    if let Some(new) = over(choice.is) {
+                        entry.state = State::Wanted;
+                        choice.is = Some(new);
+                        lowest = lowest.min(at);
+                    }
+                }
+            }
+        }
+        self.next = lowest;
+        if whole {
+            self.chosen_for = for_env;
+        }
     }
 
     /// The candidate chosen for `img`, if it is one of the pictures.
@@ -340,28 +546,39 @@ impl Pictures {
             .places
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        take_into(places.as_mut_slice(), &mut self.entries, &mut self.came)
+        take_into(
+            places.as_mut_slice(),
+            &mut self.entries,
+            &mut self.choices,
+            &mut self.came,
+            &mut self.next,
+        )
     }
 
-    /// Asks for the pictures wanted, in tree order, while slots last.
+    /// Asks for the pictures wanted, and the replacements chosen, in tree
+    /// order, while slots last.
     pub fn ask(&mut self, asker: &Asker<'_>) {
         while let Some(entry) = self.entries.get(self.next) {
-            if !matches!(entry.state, State::Wanted) {
-                self.next += 1;
-                continue;
-            }
             let at = self.next;
-            let chosen = self.chosen(at);
+            let replacement = self.choices.get(at).and_then(Choice::wanted);
+            let (chosen, replacing) = match entry.state {
+                State::Wanted => (self.chosen(at), false),
+                State::Shown { .. } if replacement.is_some() => (replacement, true),
+                _ => {
+                    self.next += 1;
+                    continue;
+                }
+            };
             let Some((chosen, src)) =
                 chosen.and_then(|chosen| Some((chosen, asker.tree.candidate(chosen)?)))
             else {
-                self.refuse(at, Why::Skipped);
+                self.refuse_ask(at, replacing, Why::Skipped);
                 continue;
             };
             // A `data:` picture before it is joined, whatever its length;
             // one on the lane at a time.
             if is_data(src) {
-                if self.data_out() || !self.data(asker, at, chosen) {
+                if self.data_out() || !self.data(asker, at, chosen, replacing) {
                     return;
                 }
                 continue;
@@ -373,29 +590,35 @@ impl Pictures {
             let url = match td_url::resolve(asker.base, src) {
                 Ok(Reference::Fetch { url, .. }) => url,
                 Ok(Reference::Other { .. }) | Err(_) => {
-                    self.refuse(at, Why::Skipped);
+                    self.refuse_ask(at, replacing, Why::Skipped);
                     continue;
                 }
             };
             let text = url.text();
             drop(url);
             if svg(&text) {
-                self.refuse(at, Why::Skipped);
+                self.refuse_ask(at, replacing, Why::Skipped);
                 continue;
             }
             let Some(slot) = asker.slots.take_within(asker.most) else {
                 return;
             };
             let Some(deadline) = Instant::now().checked_add(asker.wait) else {
-                self.refuse(at, Why::Failed);
+                self.refuse_ask(at, replacing, Why::Failed);
                 continue;
             };
+            if !self.inbox.rearm(at) {
+                self.refuse_ask(at, replacing, Why::Failed);
+                continue;
+            }
+            // Not armed until its thread runs: an ask never started puts
+            // nothing, its picture's state its own.
             let asked = (|| {
                 Ok::<_, BudgetError>(Asked {
                     owed: Owed {
                         at,
                         inbox: self.inbox.try_clone()?,
-                        armed: true,
+                        armed: false,
                     },
                     url: BudgetString::copy(&self.term, &text)?,
                     density: chosen.density,
@@ -410,50 +633,67 @@ impl Pictures {
                 Ok(asked) => spawn(asker.fetcher, asked, slot),
                 Err(_) => Err(()),
             };
-            // A thread not started has put its picture `Failed`.
             match spawned {
-                Ok(()) => self.mark(at, State::Asked),
-                Err(()) => self.refuse(at, Why::Room),
+                Ok(()) => self.asked(at, replacing),
+                Err(()) => self.refuse_ask(at, replacing, Why::Room),
             }
         }
     }
 
-    /// Whether any is still to be asked for.
+    /// Whether any is still to be asked for, or a replacement.
     pub fn wanted(&self) -> bool {
         self.entries
             .get(self.next..)
             .is_some_and(|rest| rest.iter().any(|e| matches!(e.state, State::Wanted)))
+            || self
+                .choices
+                .get(self.next..)
+                .is_some_and(|rest| rest.iter().any(|choice| choice.wanted().is_some()))
+    }
+
+    /// Whether picture `at`, or its replacement, is asked for.
+    fn asked_at(&self, at: usize) -> bool {
+        self.entries
+            .get(at)
+            .is_some_and(|entry| matches!(entry.state, State::Asked))
+            || self.choices.get(at).is_some_and(|choice| choice.asked)
     }
 
     /// Whether a `data:` picture is on the lane or being decoded.
     fn data_out(&self) -> bool {
-        self.data_at
-            .and_then(|at| self.entries.get(at))
-            .is_some_and(|entry| matches!(entry.state, State::Asked))
+        self.data_at.is_some_and(|at| self.asked_at(at))
     }
 
     /// A `data:` picture handed to the render thread to decode, taking no
     /// slot; false when the lane is full, to be handed again.
-    fn data(&mut self, asker: &Asker<'_>, at: usize, chosen: Chosen) -> bool {
+    fn data(&mut self, asker: &Asker<'_>, at: usize, chosen: Chosen, replacing: bool) -> bool {
+        if !self.inbox.rearm(at) {
+            self.refuse_ask(at, replacing, Why::Failed);
+            return true;
+        }
+        // Its answer owed last, once nothing can fail before it is posted.
         let data = (|| {
+            let tree = asker.tree.try_clone()?;
+            let term = self.term.try_clone()?;
+            let inbox = self.inbox.try_clone()?;
             Ok::<_, BudgetError>(Data {
                 owed: Owed {
                     at,
-                    inbox: self.inbox.try_clone()?,
+                    inbox,
                     armed: true,
                 },
-                tree: asker.tree.try_clone()?,
+                tree,
                 chosen,
-                term: self.term.try_clone()?,
+                term,
             })
         })();
         let Ok(data) = data else {
-            self.refuse(at, Why::Room);
+            self.refuse_ask(at, replacing, Why::Room);
             return true;
         };
         match asker.renderer.post(Lane::Picture(data)) {
             Ok(()) => {
-                self.mark(at, State::Asked);
+                self.asked(at, replacing);
                 self.data_at = Some(at);
                 true
             }
@@ -476,6 +716,34 @@ impl Pictures {
         self.mark(at, State::Refused(why));
     }
 
+    /// Picture `at`, or its replacement, asked for; `data_at` is a
+    /// `data:` ask's alone, and `data` sets it after.
+    fn asked(&mut self, at: usize, replacing: bool) {
+        if self.data_at == Some(at) {
+            self.data_at = None;
+        }
+        match self.choices.get_mut(at).filter(|_| replacing) {
+            Some(choice) => {
+                choice.asked = true;
+                self.next = self.next.max(at + 1);
+            }
+            None => self.mark(at, State::Asked),
+        }
+    }
+
+    /// Picture `at` refused before it is asked for; a replacement so is
+    /// let go, the picture shown kept.
+    fn refuse_ask(&mut self, at: usize, replacing: bool, why: Why) {
+        match self.choices.get_mut(at).filter(|_| replacing) {
+            Some(choice) => {
+                choice.next = None;
+                choice.then = None;
+                self.next = self.next.max(at + 1);
+            }
+            None => self.refuse(at, why),
+        }
+    }
+
     /// Whether pictures have come since the last settle and the last
     /// relayout came at least `PICTURE_SETTLE` before `now`: the render
     /// thread is left that long between them, however long each takes.
@@ -486,9 +754,51 @@ impl Pictures {
                 .is_none_or(|at| now.saturating_sub(at) >= PICTURE_SETTLE)
     }
 
-    /// Those come so far laid by the next relayout.
-    pub fn settle(&mut self) {
+    /// Those come so far laid by the next relayout: a replacement come
+    /// takes its picture's place, the one it replaces handed to
+    /// `let_go`, and a choice made again while it was out is wanted.
+    ///
+    /// Those replaced go to `let_go` together, one `Dropped::Inlines`, so
+    /// a page's worth takes one place in the render thread's lane; each
+    /// alone only if the term refuses their list.
+    pub fn settle(&mut self, mut let_go: impl FnMut(Dropped)) {
         self.settled = self.came;
+        let replaced = self
+            .choices
+            .iter()
+            .filter(|choice| choice.arrived.is_some())
+            .count();
+        let mut all = match replaced {
+            0 => None,
+            _ => td_alloc::BudgetVec::with_capacity(&self.term, replaced).ok(),
+        };
+        let mut lowest = self.next;
+        let pairs = self.entries.iter_mut().zip(self.choices.iter_mut());
+        for (at, (entry, choice)) in pairs.enumerate() {
+            let Some((inline, came)) = choice.arrived.take() else {
+                continue;
+            };
+            let old = std::mem::replace(&mut entry.state, State::Shown { inline, came });
+            if let State::Shown { inline, .. } = old {
+                let alone = match all.as_mut() {
+                    Some(all) => all.push_within_capacity(inline).err(),
+                    None => Some(inline),
+                };
+                if let Some(inline) = alone {
+                    let_go(Dropped::Inline(inline));
+                }
+            }
+            choice.is = choice.next.take();
+            choice.next = choice.then.take();
+            choice.instead = None;
+            if choice.next.is_some() {
+                lowest = lowest.min(at);
+            }
+        }
+        if let Some(all) = all.filter(|all| !all.as_slice().is_empty()) {
+            let_go(Dropped::Inlines(all));
+        }
+        self.next = lowest;
     }
 
     /// A relayout of the page came at `now`.
@@ -501,25 +811,36 @@ impl Pictures {
         self.settled
     }
 
-    /// The pictures a relayout lays: those come by the last settle, by
-    /// node, in `memory`.
-    pub fn set(&self, memory: &Budget) -> Result<Set, BudgetError> {
+    /// The pictures a relayout for `env` lays: those come by the last
+    /// settle, by node, in `memory`, a `srcset` candidate at its density
+    /// in `env` (`sources::density_in`), `tree` the page's.
+    pub fn set(&self, tree: &Tree, env: &Environment, memory: &Budget) -> Result<Set, BudgetError> {
         let mut shown = BudgetVec::new(memory)?;
-        for entry in self.entries.iter() {
+        for (at, entry) in self.entries.iter().enumerate() {
             if let State::Shown { inline, came } = &entry.state {
                 if *came <= self.settled {
-                    shown.try_push((entry.node.index(), inline.try_clone()?))?;
+                    let laid = Shown::new(entry.node, inline.try_clone()?);
+                    let is = self.choices.get(at).and_then(|choice| choice.is);
+                    let laid = match is.filter(|is| is.attribute == Attribute::Srcset) {
+                        Some(is) => {
+                            laid.at(sources::density_in(tree, entry.node, is, env, &self.term))
+                        }
+                        None => laid,
+                    };
+                    shown.try_push(laid)?;
                 }
             }
         }
         Set::new(shown, &self.term, self.work)
     }
 
-    /// Whether a picture is still to be asked for or to come.
+    /// Whether a picture, or a replacement, is still to be asked for or
+    /// to come.
     pub fn out(&self) -> bool {
         self.entries
             .iter()
             .any(|entry| matches!(entry.state, State::Wanted | State::Asked))
+            || self.choices.iter().any(Choice::out)
     }
 
     /// Whether the window has pictures to ask for, take or lay.
@@ -541,7 +862,13 @@ impl Pictures {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         self.inbox.gone.store(true, Ordering::SeqCst);
-        take_into(places.as_mut_slice(), &mut self.entries, &mut self.came);
+        take_into(
+            places.as_mut_slice(),
+            &mut self.entries,
+            &mut self.choices,
+            &mut self.came,
+            &mut self.next,
+        );
         drop(places);
         let mut any = false;
         for entry in self.entries.iter_mut() {
@@ -549,6 +876,15 @@ impl Pictures {
                 entry.state = State::Refused(Why::Stopped);
                 any = true;
             }
+        }
+        // A replacement not come is let go; the picture shown stays.
+        for choice in self.choices.iter_mut() {
+            if choice.out() {
+                choice.next = None;
+                choice.asked = false;
+                any = true;
+            }
+            choice.then = None;
         }
         any
     }
@@ -680,9 +1016,11 @@ impl Owed {
         self.inbox.gone.load(Ordering::SeqCst)
     }
 
-    /// `outcome` put; one given back, the page gone or the picture
-    /// answered, is let go here.
-    fn answer(&self, outcome: Outcome) {
+    /// `outcome` put, and owed no more: each picture asked is put once,
+    /// so its place can be emptied and asked again once it is taken. One
+    /// given back, the page gone or the picture answered, is let go here.
+    fn answer(mut self, outcome: Outcome) {
+        self.armed = false;
         drop(self.inbox.put(self.at, outcome));
     }
 }
@@ -690,7 +1028,7 @@ impl Owed {
 impl Drop for Owed {
     fn drop(&mut self) {
         if self.armed {
-            self.answer(Outcome::Refused(Why::Failed));
+            drop(self.inbox.put(self.at, Outcome::Refused(Why::Failed)));
         }
     }
 }
@@ -706,7 +1044,7 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
     builder
         .spawn(move || {
             let Asked {
-                owed,
+                mut owed,
                 url,
                 density,
                 https,
@@ -714,6 +1052,7 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                 term,
                 renderer,
             } = asked;
+            owed.armed = true;
             let ask = Ask {
                 deadline: Some(deadline),
                 ..PICTURE
@@ -867,6 +1206,11 @@ pub(crate) fn decode_data(job: Data) {
 pub(crate) mod tests {
     use super::*;
 
+    thread_local! {
+        /// How many answers this thread has put into an inbox.
+        pub(crate) static PUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     /// The pages watched, by URL: each one's pictures, decoded pictures
     /// and fitted copies tell where they are dropped.
     static WATCHED: Mutex<Vec<(String, Told)>> = Mutex::new(Vec::new());
@@ -881,6 +1225,11 @@ pub(crate) mod tests {
     /// How many of `pictures` have come, laid or not.
     pub(crate) fn came(pictures: &Pictures) -> u32 {
         pictures.came
+    }
+
+    /// The replacement chosen for picture `at`, asked for or not.
+    pub(crate) fn replacement(pictures: &Pictures, at: usize) -> Option<Chosen> {
+        pictures.choices.get(at).and_then(|choice| choice.next)
     }
 
     /// A handle on `pictures`' inbox, as a fetch thread holds one.
@@ -1100,6 +1449,87 @@ pub(crate) mod tests {
         assert!(inbox.put(0, Outcome::Refused(Why::Failed)).is_some());
     }
 
+    /// A refusal put for a picture no ask is out for, as a thread that
+    /// failed to start once put, is let go: a picture shown stays shown
+    /// and one wanted again stays wanted.
+    #[test]
+    fn a_refusal_no_ask_is_out_for_is_let_go() {
+        let laid = crate::made::laid("<img src=/a.png srcset='/b.png 2x'><img src=/c.png>");
+        let url = Url::parse("https://stale.example/").unwrap();
+        let page = Budget::new(64 << 20).unwrap();
+        let mut pictures = Pictures::new(
+            laid.tree(),
+            &url,
+            &page,
+            16 << 20,
+            FIT_WORK,
+            &Environment::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let held = inbox(&pictures);
+        let shown = decoded(&png(2, 2), None, 1.0, &pictures.term, &held);
+        pictures.entries[0].state = State::Asked;
+        assert!(held.put(0, shown).is_none());
+        assert!(pictures.take());
+        assert!(held.rearm(0));
+        assert!(held.put(0, Outcome::Refused(Why::Failed)).is_none());
+        assert!(held.put(1, Outcome::Refused(Why::Failed)).is_none());
+        assert!(pictures.take());
+        assert!(matches!(pictures.entries[0].state, State::Shown { .. }));
+        assert!(matches!(pictures.entries[1].state, State::Wanted));
+        assert_eq!(pictures.refused(0), None);
+        assert_eq!(pictures.refused(1), None);
+        let renderer = crate::document::Renderer::start(None).unwrap();
+        renderer.let_go(crate::document::Dropped::Pictures(pictures));
+    }
+
+    /// An answer owed is put once: answered, it is owed no more, so its
+    /// drop puts no `Failed` after it, which an answer taken and its
+    /// place emptied to be asked again would take. Dropped unanswered,
+    /// it puts `Failed`, once. Before, an answer's drop put again.
+    #[test]
+    fn an_answer_owed_is_put_once() {
+        let inbox = BudgetShared::new(
+            &Budget::new(1 << 20).unwrap(),
+            Inbox {
+                places: Mutex::new(std::array::from_fn(|_| Place::Empty)),
+                gone: AtomicBool::new(false),
+                told: None,
+                witness: None,
+            },
+        )
+        .unwrap();
+        let owed = |at| Owed {
+            at,
+            inbox: inbox.try_clone().unwrap(),
+            armed: true,
+        };
+        PUTS.with(|puts| puts.set(0));
+        owed(0).answer(Outcome::Refused(Why::Room));
+        assert_eq!(PUTS.with(std::cell::Cell::get), 1);
+        drop(owed(1));
+        assert_eq!(PUTS.with(std::cell::Cell::get), 2);
+        let places = inbox.places.lock().unwrap();
+        assert!(matches!(
+            places[0],
+            Place::Ready(Outcome::Refused(Why::Room))
+        ));
+        assert!(matches!(
+            places[1],
+            Place::Ready(Outcome::Refused(Why::Failed))
+        ));
+        drop(places);
+        // Emptied to be asked again, it holds what the new ask puts.
+        assert!(inbox.rearm(0));
+        owed(0).answer(Outcome::Refused(Why::Skipped));
+        let places = inbox.places.lock().unwrap();
+        assert!(matches!(
+            places[0],
+            Place::Ready(Outcome::Refused(Why::Skipped))
+        ));
+    }
+
     /// A picture with a pixel not opaque is blended, and charged so; an
     /// opaque one is copied.
     #[test]
@@ -1143,6 +1573,10 @@ pub(crate) mod tests {
         )
         .unwrap()
         .unwrap();
+        // Each asked for, as an answer is put only for an ask.
+        for entry in pictures.entries.iter_mut() {
+            entry.state = State::Asked;
+        }
         let held = inbox(&pictures);
         let outcome = decoded(&png(2, 2), None, 1.0, &pictures.term, &held);
         assert!(matches!(outcome, Outcome::Shown(_)));
@@ -1232,12 +1666,12 @@ pub(crate) mod tests {
             (laid, pictures)
         };
         let (laid, bare) = made("<img src=/a.png><img src=/b.svg srcset=' '>");
-        assert_eq!(bare.chosen.capacity(), 0);
+        assert_eq!(bare.choices.capacity(), 0);
         let nodes = laid.tree().pictures();
         assert_eq!(bare.chosen(0), Some(Chosen::src(nodes[0])));
         assert_eq!(bare.chosen_for(nodes[1]), Some(Chosen::src(nodes[1])));
         let (laid, some) = made("<img src=/a.png><img src=/b.png srcset='/c.png 2x, /d.svg 3x'>");
-        assert_eq!(some.chosen.as_slice().len(), 2);
+        assert_eq!(some.choices.as_slice().len(), 2);
         let nodes = laid.tree().pictures();
         assert_eq!(some.chosen(0), Some(Chosen::src(nodes[0])));
         let chosen = some.chosen(1).unwrap();
