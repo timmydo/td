@@ -177,7 +177,7 @@ impl Sheets {
             tally: Tally::default(),
         };
         for &id in tree.sheets() {
-            let media = match tree.media(id) {
+            let media = match tree.attribute(id, "media") {
                 Some(_) => Media::Attribute(id),
                 None => Media::None,
             };
@@ -571,7 +571,7 @@ impl Sheets {
         while let Some(entry) = on {
             let list = match &entry.media {
                 Media::None => None,
-                Media::Attribute(id) => tree.media(*id),
+                Media::Attribute(id) => tree.attribute(*id, "media"),
                 Media::Own(list) => Some(list.as_str()),
             };
             if let Some(list) = list {

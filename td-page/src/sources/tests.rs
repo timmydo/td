@@ -6,7 +6,7 @@
 mod cases {
     use super::super::*;
     use crate::tree::Source;
-    use td_css::conditions::Environment;
+    use td_css::conditions::{self, Environment};
 
     fn tree(markup: &str) -> Tree {
         let page = Budget::new(64 << 20).unwrap();
@@ -26,6 +26,24 @@ mod cases {
         Budget::new(1 << 20).unwrap()
     }
 
+    /// `sources::select` for one `img`, on a walk of its own.
+    fn select(
+        tree: &Tree,
+        img: NodeId,
+        env: &Environment,
+        memory: &Budget,
+        fetchable: impl Fn(&str) -> bool,
+        source_type: impl Fn(&str) -> bool,
+    ) -> Option<Chosen> {
+        let mut walk = tree.source_walk();
+        super::super::select(tree, &mut walk, img, env, memory, fetchable, source_type)
+    }
+
+    /// `sources::has_candidates` for one `img`, on a walk of its own.
+    fn has_candidates(tree: &Tree, img: NodeId) -> bool {
+        super::super::has_candidates(tree, &mut tree.source_walk(), img)
+    }
+
     /// The first `img` of `markup`.
     fn first_img(tree: &Tree) -> NodeId {
         let document = tree.document();
@@ -40,7 +58,7 @@ mod cases {
     fn chosen(markup: &str, env: &Environment) -> Option<(String, f64)> {
         let tree = tree(markup);
         let img = first_img(&tree);
-        let chosen = select(&tree, img, env, &memory(), |_| true)?;
+        let chosen = select(&tree, img, env, &memory(), |_| true, |_| true)?;
         Some((tree.candidate(chosen).unwrap().to_string(), chosen.density))
     }
 
@@ -312,7 +330,7 @@ mod cases {
             let tree = tree(&markup);
             let img = first_img(&tree);
             let want = tree.alt(img).unwrap();
-            let got = select(&tree, img, &at, &memory(), |_| true)
+            let got = select(&tree, img, &at, &memory(), |_| true, |_| true)
                 .map(|chosen| tree.candidate(chosen).unwrap().to_string());
             let want = (!want.is_empty()).then(|| want.to_string());
             assert_eq!(got, want, "srcset {srcset:?}");
@@ -452,18 +470,21 @@ mod cases {
         let img = first_img(&mixed);
         let png = |url: &str| !url.ends_with(".svg");
         let pick = |dppx| {
-            select(&mixed, img, &env(800.0, dppx), &memory(), png)
+            select(&mixed, img, &env(800.0, dppx), &memory(), png, |_| true)
                 .and_then(|chosen| mixed.candidate(chosen))
         };
         assert_eq!(pick(1.0), Some("c.png"));
         assert_eq!(pick(2.0), Some("b.png"));
         let svg = tree("<img src=c.svg srcset='a.svg 1x, b.svg 2x'>");
         let img = first_img(&svg);
-        assert_eq!(select(&svg, img, &env(800.0, 1.0), &memory(), png), None);
+        assert_eq!(
+            select(&svg, img, &env(800.0, 1.0), &memory(), png, |_| true),
+            None
+        );
         let bare = tree("<img src=c.svg>");
         let img = first_img(&bare);
         assert_eq!(
-            select(&bare, img, &env(800.0, 1.0), &memory(), png),
+            select(&bare, img, &env(800.0, 1.0), &memory(), png, |_| true),
             Some(Chosen::src(img))
         );
     }
@@ -510,11 +531,11 @@ mod cases {
         let tree = tree(&small);
         let img = first_img(&tree);
         let tiny = Budget::new(Budget::metadata_bytes() + 16).unwrap();
-        let chosen = select(&tree, img, &at, &tiny, |_| true).unwrap();
+        let chosen = select(&tree, img, &at, &tiny, |_| true, |_| true).unwrap();
         assert_eq!(tree.candidate(chosen), Some("b.png"));
         let ample = memory();
         let before = ample.used();
-        let chosen = select(&tree, img, &at, &ample, |_| true).unwrap();
+        let chosen = select(&tree, img, &at, &ample, |_| true, |_| true).unwrap();
         assert_eq!(tree.candidate(chosen), Some("a.png"));
         assert_eq!(ample.used(), before);
     }
@@ -533,5 +554,375 @@ mod cases {
         assert_eq!(tree.src(pictures[0]), None);
         assert_eq!(tree.srcset(pictures[0]), Some("a.png 2x"));
         assert_eq!(tree.src(pictures[2]), Some("b.png"));
+    }
+
+    /// The types td-web takes, for these cases.
+    fn decoded(essence: &str) -> bool {
+        matches!(
+            essence,
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        )
+    }
+
+    /// The URL chosen for the `index`th `img` of `markup`, with `decoded`
+    /// as the type filter, and the element it is in.
+    fn pick(markup: &str, index: usize, at: &Environment) -> Option<(String, String)> {
+        let tree = tree(markup);
+        let img = tree
+            .document()
+            .nodes()
+            .filter(|(_, node)| node.element().is_some_and(|e| e.name.as_str() == "img"))
+            .map(|(id, _)| id)
+            .nth(index)
+            .unwrap();
+        let chosen = select(&tree, img, at, &memory(), |_| true, decoded)?;
+        let holder = tree
+            .document()
+            .node(chosen.holder)?
+            .element()?
+            .name
+            .as_str()
+            .to_string();
+        Some((tree.candidate(chosen)?.to_string(), holder))
+    }
+
+    fn url_of(markup: &str, at: &Environment) -> Option<String> {
+        pick(markup, 0, at).map(|(url, _)| url)
+    }
+
+    /// HTML's `picture` examples: art direction by `media`, with and
+    /// without densities, and a format by `type`.
+    #[test]
+    fn a_pictures_sources_follow_media_and_type() {
+        let chef = "<picture><source srcset=pic-large.jpg media='(min-width: 45em)'>\
+                    <source srcset=pic-medium.jpg media='(min-width: 32em)'>\
+                    <img src=pic-small.jpg alt='Swedish Chef'></picture>";
+        for (width, want) in [
+            (400.0, "pic-small.jpg"),
+            (512.0, "pic-medium.jpg"),
+            (719.0, "pic-medium.jpg"),
+            (720.0, "pic-large.jpg"),
+        ] {
+            assert_eq!(
+                url_of(chef, &env(width, 1.0)).as_deref(),
+                Some(want),
+                "{width}"
+            );
+        }
+        let dense = "<picture>\
+                     <source srcset='pic-large1x.jpg, pic-large2x.jpg 2x' media='(min-width: 45em)'>\
+                     <source srcset='pic-medium1x.jpg, pic-medium2x.jpg 2x' media='(min-width: 32em)'>\
+                     <img src=pic-small1x.jpg srcset='pic-small2x.jpg 2x'></picture>";
+        for (width, dppx, want) in [
+            (800.0, 1.0, "pic-large1x.jpg"),
+            (800.0, 2.0, "pic-large2x.jpg"),
+            (600.0, 2.0, "pic-medium2x.jpg"),
+            (400.0, 1.0, "pic-small1x.jpg"),
+            (400.0, 2.0, "pic-small2x.jpg"),
+        ] {
+            assert_eq!(url_of(dense, &env(width, dppx)).as_deref(), Some(want));
+        }
+        let pitbull = "<picture><source srcset=pitbull.webp type=image/webp>\
+                       <img src=pitbull.jpg></picture>";
+        assert_eq!(
+            pick(pitbull, 0, &env(800.0, 1.0)),
+            Some(("pitbull.webp".to_string(), "source".to_string()))
+        );
+        // A type td does not take, alone: the `img`.
+        let svg = "<picture><source srcset=pitbull.svgz type=image/svg+xml>\
+                   <img src=pitbull.jpg></picture>";
+        assert_eq!(
+            pick(svg, 0, &env(800.0, 1.0)),
+            Some(("pitbull.jpg".to_string(), "img".to_string()))
+        );
+        // A blank `media` is an empty media query list, which matches.
+        for media in ["", "  \t "] {
+            let markup =
+                format!("<picture><source media='{media}' srcset=s.png><img src=i.png></picture>");
+            assert_eq!(
+                url_of(&markup, &env(800.0, 1.0)).as_deref(),
+                Some("s.png"),
+                "{media:?}"
+            );
+        }
+    }
+
+    /// The first source whose type is taken: AVIF passed over for WebP,
+    /// a JPEG after it unread; a type's parameters and case do not count,
+    /// nor does an empty one; one past the essence bound is not taken.
+    #[test]
+    fn a_sources_type_is_its_essence() {
+        let at = env(800.0, 1.0);
+        let formats = "<picture><source srcset=a.avif type=image/avif>\
+                       <source srcset=w.webp type=image/webp>\
+                       <source srcset=j.jpg type=image/jpeg><img src=i.png></picture>";
+        assert_eq!(url_of(formats, &at).as_deref(), Some("w.webp"));
+        for kind in [
+            "image/webp; codecs=x",
+            "IMAGE/WebP",
+            " image/webp ;q=1",
+            "",
+            " ",
+        ] {
+            let markup =
+                format!("<picture><source srcset=w.webp type='{kind}'><img src=i.png></picture>");
+            assert_eq!(url_of(&markup, &at).as_deref(), Some("w.webp"), "{kind:?}");
+        }
+        let long = format!("image/{}", "x".repeat(64));
+        for kind in ["image/webpx", "webp", "image/svg+xml", long.as_str()] {
+            let markup =
+                format!("<picture><source srcset=w.webp type='{kind}'><img src=i.png></picture>");
+            assert_eq!(url_of(&markup, &at).as_deref(), Some("i.png"), "{kind:?}");
+        }
+    }
+
+    /// Only the `source`s before the `img`, in its own `picture`, count:
+    /// one after it, other children between them and a nested picture's
+    /// are not its; a source with no candidate is passed over; the
+    /// `img`'s `src` is never a candidate of a source's set.
+    #[test]
+    fn only_the_sources_before_the_img_in_its_picture_count() {
+        let at = env(800.0, 1.0);
+        let after = "<picture><img src=i.png><source srcset=s.png></picture>";
+        assert_eq!(url_of(after, &at).as_deref(), Some("i.png"));
+        let between = "<picture><source media='(max-width: 1px)' srcset=a.png>\
+                       <span>x</span> text <!-- c --><source srcset=b.png>\
+                       <img src=c.png></picture>";
+        assert_eq!(url_of(between, &at).as_deref(), Some("b.png"));
+        let nested = "<picture><source srcset=outer.png>\
+                      <picture><source srcset=inner.png><img src=i.png></picture>\
+                      <img src=o.png></picture>";
+        assert_eq!(pick(nested, 0, &at).unwrap().0, "inner.png");
+        assert_eq!(pick(nested, 1, &at).unwrap().0, "outer.png");
+        let outside = "<div><source srcset=s.png><img src=i.png></div>";
+        assert_eq!(url_of(outside, &at).as_deref(), Some("i.png"));
+        let empty = "<picture><source><source srcset=' '><source srcset=','>\
+                     <source srcset=x.svg><source srcset=ok.png><img src=i.png></picture>";
+        let tree = tree(empty);
+        let img = first_img(&tree);
+        let png = |url: &str| !url.ends_with(".svg");
+        let chosen = select(&tree, img, &at, &memory(), png, decoded).unwrap();
+        assert_eq!(tree.candidate(chosen), Some("ok.png"));
+        let no_src = "<picture><source srcset='a.png 2x'><img src=s.png></picture>";
+        assert_eq!(url_of(no_src, &at).as_deref(), Some("a.png"));
+    }
+
+    /// A `picture` with sources alone, its `img` with no `src` or
+    /// `srcset`, is a picture and chooses a source; one with only a source
+    /// after its `img`, or none, is not.
+    #[test]
+    fn a_picture_with_sources_only_is_a_picture() {
+        let at = env(800.0, 1.0);
+        let only = "<picture><source srcset=s.png><img alt=x></picture>";
+        assert_eq!(tree(only).pictures().len(), 1);
+        assert_eq!(url_of(only, &at).as_deref(), Some("s.png"));
+        let none = "<picture><source><img alt=x></picture>\
+                    <picture><img alt=y><source srcset=s.png></picture><picture><img></picture>";
+        assert!(tree(none).pictures().is_empty());
+    }
+
+    /// A source's `sizes` sizes its `w` candidates, not the `img`'s; a
+    /// source with none takes the `img`'s, and one blank is 100vw.
+    #[test]
+    fn a_sources_sizes_are_its_own() {
+        let markup = "<picture><source sizes=100px srcset='a.png 200w, b.png 400w'>\
+                      <img sizes=400px srcset='c.png 200w, d.png 400w'></picture>";
+        assert_eq!(url_of(markup, &env(1000.0, 1.0)).as_deref(), Some("a.png"));
+        let tree = tree(markup);
+        let img = first_img(&tree);
+        let chosen = select(&tree, img, &env(1000.0, 1.0), &memory(), |_| true, decoded).unwrap();
+        assert_eq!(chosen.density, 2.0);
+        let bare = "<picture><source sizes=100px srcset=s.png media=print>\
+                    <img sizes=400px srcset='c.png 200w, d.png 400w'></picture>";
+        assert_eq!(url_of(bare, &env(1000.0, 1.0)).as_deref(), Some("d.png"));
+        let inherited = "<picture><source srcset='a.png 200w, b.png 400w'>\
+                         <img sizes=100px src=i.png></picture>";
+        assert_eq!(
+            url_of(inherited, &env(1000.0, 1.0)).as_deref(),
+            Some("a.png")
+        );
+        let blank = "<picture><source sizes='' srcset='a.png 200w, b.png 400w'>\
+                     <img sizes=100px src=i.png></picture>";
+        assert_eq!(url_of(blank, &env(1000.0, 1.0)).as_deref(), Some("b.png"));
+    }
+
+    /// One walk serves a page's `img`s in tree order, as the tree's build
+    /// and td-web ask: each takes what a walk of its own would, a source
+    /// found kept for the picture's later `img`s, a source between two
+    /// only the second's, the children before an earlier `img` counted
+    /// toward a later one's bound, and a nested `picture` its own.
+    #[test]
+    fn one_walk_serves_the_imgs_in_tree_order() {
+        let at = env(800.0, 1.0);
+        let filler = "<span></span>".repeat(MAX_PICTURE_CHILDREN - 3);
+        for markup in [
+            "<picture><source srcset=a.png><img src=1.png><img src=2.png></picture>".to_string(),
+            "<picture><img src=1.png><source srcset=a.png><img src=2.png>\
+             <source srcset=b.png><img src=3.png></picture>"
+                .to_string(),
+            "<picture><source media=print srcset=p.png><img src=1.png>\
+             <span><img src=s.png></span><source srcset=a.png><img src=2.png></picture>"
+                .to_string(),
+            "<picture><source srcset=outer.png><img src=1.png>\
+             <picture><source srcset=inner.png><img src=2.png></picture>\
+             <img src=3.png></picture>"
+                .to_string(),
+            format!(
+                "<picture>{filler}<img src=1.png><source media=print srcset=a.png>\
+                 <img src=2.png><source srcset=b.png><img src=3.png></picture>"
+            ),
+        ] {
+            let tree = tree(&markup);
+            let mut walk = tree.source_walk();
+            let mut candidates = tree.source_walk();
+            for &img in tree.pictures() {
+                let alone = select(&tree, img, &at, &memory(), |_| true, decoded);
+                let walked =
+                    super::super::select(&tree, &mut walk, img, &at, &memory(), |_| true, decoded);
+                assert_eq!(walked, alone, "{markup:.60}");
+                assert_eq!(
+                    super::super::has_candidates(&tree, &mut candidates, img),
+                    has_candidates(&tree, img),
+                    "{markup:.60}"
+                );
+            }
+        }
+        let urls = |markup: &str| {
+            let tree = tree(markup);
+            let mut walk = tree.source_walk();
+            let pictures = tree.pictures().to_vec();
+            pictures
+                .into_iter()
+                .map(|img| {
+                    let chosen = super::super::select(
+                        &tree,
+                        &mut walk,
+                        img,
+                        &at,
+                        &memory(),
+                        |_| true,
+                        decoded,
+                    )
+                    .unwrap();
+                    tree.candidate(chosen).unwrap().to_string()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            urls(
+                "<picture><img src=1.png><source srcset=a.png><img src=2.png>\
+                 <source srcset=b.png><img src=3.png></picture>"
+            ),
+            ["1.png", "a.png", "a.png"]
+        );
+        assert_eq!(
+            urls(&format!(
+                "<picture>{filler}<img src=1.png><source media=print srcset=a.png>\
+                 <img src=2.png><source srcset=b.png><img src=3.png></picture>"
+            )),
+            ["1.png", "2.png", "3.png"]
+        );
+        assert_eq!(
+            urls(
+                "<picture><source srcset=outer.png><img src=1.png>\
+                 <picture><source srcset=inner.png><img src=2.png></picture>\
+                 <img src=3.png></picture>"
+            ),
+            ["outer.png", "inner.png", "outer.png"]
+        );
+        // The tree's build walks so too: a bare `img` is a picture only
+        // with a source before it, within the bound.
+        let bare = format!(
+            "<picture><img alt=1><source srcset=a.png><img alt=2><img alt=3></picture>\
+             <picture>{filler}<img alt=4><img alt=5><source srcset=b.png><img alt=6></picture>\
+             <picture>{filler}<img alt=7><img alt=8><img alt=9><source srcset=c.png>\
+             <img alt=10></picture>"
+        );
+        let tree = tree(&bare);
+        let alts: Vec<_> = tree
+            .pictures()
+            .iter()
+            .map(|&img| tree.alt(img).unwrap().to_string())
+            .collect();
+        assert_eq!(alts, ["2", "3", "6"]);
+    }
+
+    /// Past MAX_SOURCES sources, or MAX_PICTURE_CHILDREN children, the
+    /// rest are not read; a `media` refused is no match; its charge is
+    /// returned.
+    #[test]
+    fn picture_bounds() {
+        let at = env(800.0, 1.0);
+        let sources = |misses: usize| {
+            format!(
+                "<picture>{}<source srcset=hit.png><img src=i.png></picture>",
+                "<source media=print srcset=miss.png>".repeat(misses)
+            )
+        };
+        assert_eq!(
+            url_of(&sources(MAX_SOURCES - 1), &at).as_deref(),
+            Some("hit.png")
+        );
+        assert_eq!(url_of(&sources(MAX_SOURCES), &at).as_deref(), Some("i.png"));
+        let children = |n: usize| {
+            format!(
+                "<picture>{}<source srcset=hit.png><img src=i.png></picture>",
+                "<span></span>".repeat(n)
+            )
+        };
+        assert_eq!(
+            url_of(&children(MAX_PICTURE_CHILDREN - 1), &at).as_deref(),
+            Some("hit.png")
+        );
+        assert_eq!(
+            url_of(&children(MAX_PICTURE_CHILDREN), &at).as_deref(),
+            Some("i.png")
+        );
+        let long = format!("{}screen", " ".repeat(conditions::MAX_MEDIA_BYTES));
+        let deep = format!("{}width{}", "(".repeat(40), ")".repeat(40));
+        for media in [long.as_str(), deep.as_str(), "(width >", "screen and"] {
+            let markup = format!(
+                "<picture><source media='{media}' srcset=m.png>\
+                 <source srcset=next.png><img src=i.png></picture>"
+            );
+            assert_eq!(
+                url_of(&markup, &at).as_deref(),
+                Some("next.png"),
+                "{media:.20}"
+            );
+        }
+        let markup = "<picture><source media='(min-width: 1px)' srcset=m.png>\
+                      <img src=i.png></picture>";
+        let tree = tree(markup);
+        let img = first_img(&tree);
+        let tiny = Budget::new(Budget::metadata_bytes() + 16).unwrap();
+        let chosen = select(&tree, img, &at, &tiny, |_| true, decoded).unwrap();
+        assert_eq!(tree.candidate(chosen), Some("i.png"));
+        let ample = memory();
+        let before = ample.used();
+        let chosen = select(&tree, img, &at, &ample, |_| true, decoded).unwrap();
+        assert_eq!(tree.candidate(chosen), Some("m.png"));
+        assert_eq!(ample.used(), before);
+    }
+
+    /// An `img` in a `picture` with no source chooses as one in none:
+    /// its `src`, with nothing else to choose.
+    #[test]
+    fn a_picture_with_no_source_is_its_img() {
+        let at = env(800.0, 2.0);
+        for markup in [
+            "<picture><img src=i.png></picture>",
+            "<picture> <span></span><img src=i.png><source srcset=s.png></picture>",
+        ] {
+            let tree = tree(markup);
+            let img = first_img(&tree);
+            assert!(!has_candidates(&tree, img), "{markup}");
+            assert_eq!(
+                select(&tree, img, &at, &memory(), |_| true, decoded),
+                Some(Chosen::src(img))
+            );
+        }
+        let with = tree("<picture><source srcset=s.png><img src=i.png></picture>");
+        assert!(has_candidates(&with, first_img(&with)));
     }
 }

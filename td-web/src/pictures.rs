@@ -1,13 +1,12 @@
 //! A page's inline pictures (DESIGN.md §10, "Subresources" and "Slots"):
-//! each `img` with a `src` or a `srcset`, in tree order, at most
-//! `MAX_PICTURES`, its candidate chosen once for the page's environment,
-//! fetched
-//! once the page is shown within the window's subresource slots, each on
-//! a thread of its own that hands its body to the render thread; decoded
-//! there under the page's pictures term; and taken by the window, which
-//! lays the page out again for those come, at most once every
-//! `PICTURE_SETTLE`. A decoded picture's last drop is the render
-//! thread's, as a page's is.
+//! each `img` with a `src`, a `srcset` or a `picture`'s `source`, in tree
+//! order, at most `MAX_PICTURES`, its candidate chosen once for the
+//! page's environment, fetched once the page is shown within the
+//! window's subresource slots, each on a thread of its own that hands
+//! its body to the render thread; decoded there under the page's
+//! pictures term; and taken by the window, which lays the page out
+//! again for those come, at most once every `PICTURE_SETTLE`. A decoded
+//! picture's last drop is the render thread's, as a page's is.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -198,8 +197,9 @@ struct Entry {
 pub struct Pictures {
     entries: BudgetVec<Entry>,
     /// Each entry's candidate, chosen once as the pictures are made; empty
-    /// when no `img` has a `srcset`, each then its `src`, so such a page's
-    /// pictures hold what they held before `srcset` was read.
+    /// when no `img` has a `srcset` or a `picture`'s `source` with one,
+    /// each then its `src`, so such a page's pictures hold what they held
+    /// before `srcset` was read.
     chosen: BudgetVec<Option<Chosen>>,
     inbox: BudgetShared<Inbox>,
     /// The pictures term: pixels, fitted copies, decoding's peak, and
@@ -217,7 +217,8 @@ pub struct Pictures {
     came: u32,
     settled: u32,
     laid_at: Option<u64>,
-    /// `img`s with a `src` or a `srcset` past `MAX_PICTURES`.
+    /// `img`s with a `src`, a `srcset` or a `picture`'s `source` past
+    /// `MAX_PICTURES`.
     past: usize,
     /// The `data:` picture last handed to the render thread.
     data_at: Option<usize>,
@@ -274,12 +275,24 @@ impl Pictures {
                 state: State::Wanted,
             })?;
         }
-        let any = nodes.iter().any(|&node| tree.srcset(node).is_some());
+        let mut walk = tree.source_walk();
+        let any = nodes
+            .iter()
+            .any(|&node| sources::has_candidates(tree, &mut walk, node));
         let mut chosen =
             td_alloc::BudgetVec::with_capacity(&term, if any { nodes.len() } else { 0 })?;
         if any {
+            let mut walk = tree.source_walk();
             for &node in nodes {
-                chosen.try_push(sources::select(tree, node, environment, &term, fetchable))?;
+                chosen.try_push(sources::select(
+                    tree,
+                    &mut walk,
+                    node,
+                    environment,
+                    &term,
+                    fetchable,
+                    source_type,
+                ))?;
             }
         }
         let inbox = Inbox {
@@ -606,6 +619,22 @@ impl Drop for Pictures {
 /// path names an SVG file, as it is written.
 fn fetchable(url: &str) -> bool {
     !svg(url)
+}
+
+/// Whether a `<source>`'s `type` is one td-web takes: PNG, JPEG, GIF or
+/// WebP, with the `image/jpg` and `image/x-png` pages write for them,
+/// not AVIF, whose coverage is partial (DESIGN.md §5). A source is
+/// chosen before it is fetched and no other is tried once it fails, so
+/// a type td-web might not decode would show nothing where a later
+/// source or the `img` would have shown; of these, td-jpeg still
+/// refuses arithmetic-coded, lossless and CMYK or YCCK pictures, and an
+/// animated WebP shows its first frame.
+fn source_type(essence: &str) -> bool {
+    matches!(essence, "image/jpg" | "image/x-png")
+        || matches!(
+            Format::from_mime(essence),
+            Some(Format::Png | Format::Jpeg | Format::Gif | Format::Webp)
+        )
 }
 
 /// Whether a URL's path names an SVG file, which td-web does not fetch.
@@ -1155,6 +1184,33 @@ pub(crate) mod tests {
         assert!(gone(&held));
         assert!(held.put(1, Outcome::Refused(Why::Failed)).is_some());
         drop(held);
+    }
+
+    /// A `source`'s type is taken for each format td-web decodes, by its
+    /// registered name or the one pages write, and not for AVIF or one it
+    /// does not decode.
+    #[test]
+    fn a_sources_type_names_a_format_decoded() {
+        for essence in [
+            "image/png",
+            "image/x-png",
+            "image/jpeg",
+            "image/jpg",
+            "image/pjpeg",
+            "image/gif",
+            "image/webp",
+        ] {
+            assert!(source_type(essence), "{essence}");
+        }
+        for essence in [
+            "image/avif",
+            "image/svg+xml",
+            "image/jxl",
+            "image/x-jpg",
+            "",
+        ] {
+            assert!(!source_type(essence), "{essence}");
+        }
     }
 
     /// A page with no `srcset` keeps no chosen candidates, so its

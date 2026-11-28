@@ -7485,6 +7485,121 @@ mod tests {
         slots_free(&app);
     }
 
+    /// A `picture`'s first source of a type td-web decodes whole is asked
+    /// for: not its AVIF, nor its JPEG after it, nor its `img`'s `src`.
+    #[test]
+    fn a_pictures_webp_source_is_asked_not_its_jpeg() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/t",
+                    "text/html",
+                    "<body style=margin:0><picture>\
+                     <source srcset=/a.avif type=image/avif>\
+                     <source srcset=/w.webp type='image/webp; codecs=vp8'>\
+                     <source srcset=/j.jpg type=image/jpeg>\
+                     <img src=/i.png alt=qqq></picture>",
+                )
+                // Sniffed by its signature: a PNG's bytes at each URL.
+                .picture("https://example.org/w.webp", &png(8, 6, [0, 255, 0]))
+                .picture("https://example.org/j.jpg", &png(4, 4, [255, 0, 0]))
+                .picture("https://example.org/i.png", &png(4, 4, [255, 0, 0])),
+        );
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/t");
+        pictured(&mut app);
+        let asked: Vec<_> = table
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(url, _)| url.clone())
+            .filter(|url| !url.ends_with("/t"))
+            .collect();
+        assert_eq!(asked, ["https://example.org/w.webp"]);
+        let nodes = picture_nodes(&app);
+        assert_eq!(fits(&app), vec![(nodes[0], 8, 6)]);
+        let img = laid(&app).tree().pictures()[0];
+        assert_eq!(
+            app.src_shown(img).as_deref(),
+            Some("https://example.org/w.webp")
+        );
+        slots_free(&app);
+    }
+
+    /// A source's `media` is answered for the width the page is laid at:
+    /// a wide window takes it, a narrow one the `img`'s `src`.
+    #[test]
+    fn a_pictures_media_source_follows_the_width() {
+        for (width, want, size) in [
+            (1200, "https://example.org/wide.png", (12, 4)),
+            (400, "https://example.org/narrow.png", (4, 4)),
+        ] {
+            let table = Arc::new(
+                Table::default()
+                    .page(
+                        "https://example.org/m",
+                        "text/html",
+                        "<body style=margin:0><picture>\
+                         <source media='(min-width: 600px)' srcset=/wide.png>\
+                         <img src=/narrow.png></picture>",
+                    )
+                    .picture("https://example.org/wide.png", &png(12, 4, [0, 255, 0]))
+                    .picture("https://example.org/narrow.png", &png(4, 4, [255, 0, 0])),
+            );
+            let surface = Surface::new(width, 600, Scale::new(1).unwrap()).unwrap();
+            let mut app = App::new(table.clone(), surface, None).unwrap();
+            app.style_wait = std::time::Duration::from_secs(60);
+            typed(&mut app, "example.org/m");
+            pictured(&mut app);
+            let urls: Vec<_> = asks(&table, ".png")
+                .into_iter()
+                .map(|(url, _)| url)
+                .collect();
+            assert_eq!(urls, [want], "at {width}");
+            let nodes = picture_nodes(&app);
+            assert_eq!(fits(&app), vec![(nodes[0], size.0, size.1)], "at {width}");
+            slots_free(&app);
+        }
+    }
+
+    /// A `picture` with sources alone, its `img` with no `src`, is shown
+    /// in place of the `img`'s alt text, and opens its source's address.
+    #[test]
+    fn a_picture_with_sources_only_shows_one() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/o",
+                    "text/html",
+                    "<body style=margin:0><p>top<p><picture>\
+                     <source media=print srcset=/print.png>\
+                     <source srcset='/one.png, /two.png 2x'><img alt=qqq></picture>",
+                )
+                .picture("https://example.org/one.png", &png(30, 20, [255, 0, 0]))
+                .picture("https://example.org/two.png", &png(60, 40, [0, 255, 0])),
+        );
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/o");
+        assert!(glyph_text(&mut app).contains("qqq"));
+        pictured(&mut app);
+        let nodes = picture_nodes(&app);
+        assert_eq!(fits(&app), vec![(nodes[0], 30, 20)]);
+        assert_eq!(glyph_text(&mut app), "top");
+        let urls: Vec<_> = asks(&table, ".png")
+            .into_iter()
+            .map(|(url, _)| url)
+            .collect();
+        assert_eq!(urls, ["https://example.org/one.png"]);
+        let img = laid(&app).tree().pictures()[0];
+        assert_eq!(
+            app.src_shown(img).as_deref(),
+            Some("https://example.org/one.png")
+        );
+        assert_eq!(notes(&mut app), "");
+        slots_free(&app);
+    }
+
     #[test]
     fn a_refused_picture_keeps_its_placeholder_and_is_noted() {
         let good = png(4, 4, [0, 255, 0]);

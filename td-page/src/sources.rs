@@ -1,10 +1,11 @@
 //! An `img`'s sources (td-web/DESIGN.md §10, "Subresources"): HTML's
 //! "parse a srcset attribute", read lazily with no allocation, and the
-//! one candidate chosen for an environment. Parsing and choosing only:
+//! one candidate chosen for an environment, from its `picture`'s
+//! `source`s or its own. Parsing and choosing only:
 //! the caller fetches, and td-mail, which takes only `src`, never calls
 //! it.
 
-use crate::tree::Tree;
+use crate::tree::{SourceWalk, Tree};
 use td_alloc::Budget;
 use td_css::conditions;
 use td_html::document::NodeId;
@@ -19,6 +20,11 @@ pub const MAX_SRCSET_BYTES: usize = 64 * 1024;
 pub const MAX_CANDIDATES: usize = 64;
 /// The greatest `x` descriptor taken; a greater one drops its candidate.
 pub const MAX_DENSITY: f64 = 1000.0;
+/// The most `source`s of a `picture` read before its `img`.
+pub const MAX_SOURCES: usize = 16;
+/// The most children of a `picture` walked before its `img`, sources
+/// among them.
+pub const MAX_PICTURE_CHILDREN: usize = 256;
 
 /// A candidate's descriptor: a pixel density, or a width in pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -271,8 +277,9 @@ pub enum Attribute {
     Srcset,
 }
 
-/// The candidate chosen for an image: where its URL is in the tree, and
-/// its density, image pixels to a CSS px. Read with `Tree::candidate`.
+/// The candidate chosen for an image: where its URL is in the tree, an
+/// `img`'s `src` or `srcset` or a `source`'s `srcset`, and its density,
+/// image pixels to a CSS px. Read with `Tree::candidate`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Chosen {
     pub holder: NodeId,
@@ -294,26 +301,113 @@ impl Chosen {
     }
 }
 
-/// The candidate `img` shows in `env`: HTML's source set of its `srcset`
-/// and its `src`, as "update the source set" and "select an image
-/// source" make it, among the candidates `fetchable` takes. A `w`
-/// candidate's density is its width over `sizes` (td-css's
-/// `source_size`, charged to `memory`; absent or refused, 100vw). `src`
-/// is the source set's last, at 1x, unless a candidate is 1x or has a
-/// width. Chosen: the least density at least the environment's
-/// resolution, else the greatest; of equal densities, the first. With no
-/// `srcset`, its `src`, whatever `fetchable` says; none without either.
+/// The candidate `img` shows in `env`: HTML's "select an image source"
+/// and "update the source set", among the candidates `fetchable` takes.
+/// `walk` is one `Tree::source_walk` for a run of `select`s, their
+/// `img`s in tree order.
+///
+/// An `img` whose parent is a `picture` takes the first of the
+/// picture's `source`s before it (`tree::PictureSources`) whose
+/// `srcset` has a candidate, whose `media`, if any, matches `env`
+/// (td-css's `media_matches_with_budget`, charged to `memory`; refused,
+/// it does not), and whose `type`'s essence, if any, `source_type`
+/// takes, ASCII-lowercased; the source's `sizes`, else the `img`'s,
+/// sizes its `w` candidates, and the `img`'s `src` is no candidate of
+/// it. Else the `img`'s own: its `srcset`, its `w` candidates sized by
+/// its `sizes`, with `src` the set's last, at 1x, unless a candidate is
+/// 1x or has a width. With no `srcset`, its `src`, whatever `fetchable`
+/// says; none without either. A `sizes` is td-css's `source_size`,
+/// charged to `memory`; absent or refused, 100vw.
+///
+/// Chosen: the least density at least the environment's resolution,
+/// else the greatest; of equal densities, the first.
 pub fn select(
     tree: &Tree,
+    walk: &mut SourceWalk<'_>,
     img: NodeId,
     env: &Environment,
     memory: &Budget,
     fetchable: impl Fn(&str) -> bool,
+    source_type: impl Fn(&str) -> bool,
 ) -> Option<Chosen> {
+    let chosen = |holder: NodeId, srcset: &str, sizes: Option<&str>, src: Option<&str>| {
+        from_set(holder, srcset, sizes, src, env, memory, &fetchable)
+    };
+    let source = walk.first(img, |&source| {
+        let Some(srcset) = tree.srcset(source) else {
+            return false;
+        };
+        // In HTML's order: candidates, then media, then type.
+        Candidates::new(srcset)
+            .take(MAX_CANDIDATES)
+            .any(|candidate| fetchable(candidate.url))
+            && tree.attribute(source, "media").is_none_or(|media| {
+                conditions::media_matches_with_budget(media, env, memory).unwrap_or(false)
+            })
+            && typed(tree.attribute(source, "type"), &source_type)
+    });
+    if let Some(source) = source {
+        let srcset = tree.srcset(source)?;
+        let sizes = tree.sizes(source).or_else(|| tree.sizes(img));
+        return chosen(source, srcset, sizes, None);
+    }
     let src = tree.src(img).filter(|src| !src.is_empty());
     let Some(srcset) = tree.srcset(img) else {
         return src.map(|_| Chosen::src(img));
     };
+    chosen(img, srcset, tree.sizes(img), src)
+}
+
+/// Whether `select` may choose other than an `img`'s `src`: it has a
+/// `srcset`, or a `source` of its `picture` before it has one. `walk`
+/// is one `Tree::source_walk` for a run of these, in tree order.
+pub fn has_candidates(tree: &Tree, walk: &mut SourceWalk<'_>, img: NodeId) -> bool {
+    tree.srcset(img).is_some()
+        || walk
+            .first(img, |&source| tree.srcset(source).is_some())
+            .is_some()
+}
+
+/// The most bytes of a `source`'s `type` essence read; a longer one is no
+/// type td takes.
+const MAX_ESSENCE: usize = 64;
+
+/// Whether a `source`'s `type`, if any, is one `source_type` takes: its
+/// MIME essence, before any `;`, ASCII white space trimmed and
+/// lowercased; an empty one is no type, taken.
+fn typed(kind: Option<&str>, source_type: &impl Fn(&str) -> bool) -> bool {
+    let Some(kind) = kind else {
+        return true;
+    };
+    let essence = kind
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| c.is_ascii_whitespace());
+    if essence.is_empty() {
+        return true;
+    }
+    let mut lower = [0u8; MAX_ESSENCE];
+    let Some(slot) = lower.get_mut(..essence.len()) else {
+        return false;
+    };
+    slot.copy_from_slice(essence.as_bytes());
+    slot.make_ascii_lowercase();
+    std::str::from_utf8(slot).is_ok_and(source_type)
+}
+
+/// The candidate chosen from `holder`'s `srcset`, its `w` candidates
+/// sized by `sizes`, with `src`, an `img`'s, the set's last at 1x unless
+/// a candidate is 1x or has a width.
+fn from_set(
+    holder: NodeId,
+    srcset: &str,
+    sizes: Option<&str>,
+    src: Option<&str>,
+    env: &Environment,
+    memory: &Budget,
+    fetchable: &impl Fn(&str) -> bool,
+) -> Option<Chosen> {
     let candidates = || {
         Candidates::new(srcset)
             .take(MAX_CANDIDATES)
@@ -327,7 +421,7 @@ pub fn select(
         }
     }
     let size = if widths {
-        tree.sizes(img)
+        sizes
             .and_then(|sizes| conditions::source_size(sizes, env, memory).ok())
             .unwrap_or(env.width)
     } else {
@@ -353,14 +447,14 @@ pub fn select(
         let start = u32::try_from(candidate.at).unwrap_or(u32::MAX);
         let end = u32::try_from(candidate.at.saturating_add(candidate.url.len()));
         consider(Chosen {
-            holder: img,
+            holder,
             attribute: Attribute::Srcset,
             span: (start, end.unwrap_or(u32::MAX)),
             density,
         });
     }
     if src.is_some_and(|src| !widths && !one && fetchable(src)) {
-        consider(Chosen::src(img));
+        consider(Chosen::src(holder));
     }
     least.or(most)
 }

@@ -39,9 +39,9 @@ pub struct Tree {
     /// `style` elements whose type is CSS's and `<link rel=stylesheet>`s
     /// with an `href`, in tree order.
     sheets: BudgetVec<NodeId>,
-    /// `img` elements with a `src` not blank or a `srcset`, in tree
-    /// order: the first `MAX_PICTURES` of them, and how many more there
-    /// are.
+    /// `img` elements with a `src` not blank, a `srcset` or a
+    /// `picture`'s `source` with one, in tree order: the first
+    /// `MAX_PICTURES` of them, and how many more there are.
     pictures: BudgetVec<NodeId>,
     past: usize,
     base: Option<NodeId>,
@@ -113,13 +113,124 @@ fn linked(element: &td_html::document::Element) -> bool {
 }
 
 /// Whether an `img` names a picture to fetch: a `src` that is not blank,
-/// or a `srcset` (td-web/DESIGN.md §10, "Subresources"). Which of them
-/// it shows is `sources::select`'s; td-mail reads its `src` alone.
-fn picture(element: &td_html::document::Element) -> bool {
+/// a `srcset`, or, its parent a `picture`, a `source` before it with a
+/// `srcset` (td-web/DESIGN.md §10, "Subresources"). Which of them it
+/// shows is `sources::select`'s; td-mail reads its `src` alone. `walk`
+/// is the build's, its `img`s asked in tree order.
+fn picture(walk: &mut SourceWalk<'_>, id: NodeId, element: &td_html::document::Element) -> bool {
+    let document = walk.sources.document;
     element.attribute("src").is_some_and(|src| {
         !src.trim_matches(|c: char| c.is_ascii_whitespace())
             .is_empty()
     }) || srcset(element).is_some()
+        || walk
+            .first(id, |&source| {
+                html_element(document, source).and_then(srcset).is_some()
+            })
+            .is_some()
+}
+
+/// The `source` elements an `img` whose parent is a `picture` may take
+/// its candidates from: the picture's children before it, in tree order,
+/// at most `MAX_SOURCES` of them among at most `MAX_PICTURE_CHILDREN`
+/// children; none for an `img` in no `picture`. Those after it and the
+/// picture's other children are not HTML's sources.
+pub struct PictureSources<'a> {
+    document: &'a Document,
+    img: NodeId,
+    at: Option<NodeId>,
+    sources: usize,
+    children: usize,
+}
+
+impl<'a> PictureSources<'a> {
+    fn new(document: &'a Document, img: NodeId) -> Self {
+        let at = picture_of(document, img).and_then(|parent| document.node(parent)?.first_child());
+        Self {
+            document,
+            img,
+            at,
+            sources: 0,
+            children: 0,
+        }
+    }
+}
+
+/// An element's parent, if it is a `picture`.
+fn picture_of(document: &Document, id: NodeId) -> Option<NodeId> {
+    document.node(id)?.parent().filter(|&parent| {
+        html_element(document, parent).is_some_and(|e| e.name.as_str() == "picture")
+    })
+}
+
+/// One walk of each `picture`'s `source`s for `img`s asked in tree order:
+/// an `img` takes the first of its `PictureSources` that passes, the walk
+/// going on from where the picture's last `img` left it, so a picture's
+/// children are walked once however many `img`s it has. A source that
+/// passed for an earlier `img` is before each later one and is theirs;
+/// an `img` of another `picture` starts that picture's walk afresh. One
+/// walk serves one test of passing.
+pub struct SourceWalk<'a> {
+    picture: Option<NodeId>,
+    sources: PictureSources<'a>,
+    found: Option<NodeId>,
+}
+
+impl<'a> SourceWalk<'a> {
+    fn new(document: &'a Document) -> Self {
+        Self {
+            picture: None,
+            sources: PictureSources {
+                document,
+                img: document.root(),
+                at: None,
+                sources: 0,
+                children: 0,
+            },
+            found: None,
+        }
+    }
+
+    /// The first of `img`'s `PictureSources` that `passes`.
+    pub fn first(&mut self, img: NodeId, passes: impl FnMut(&NodeId) -> bool) -> Option<NodeId> {
+        let picture = picture_of(self.sources.document, img)?;
+        if self.picture == Some(picture) {
+            if self.found.is_some() {
+                return self.found;
+            }
+            self.sources.img = img;
+        } else {
+            self.picture = Some(picture);
+            self.sources = PictureSources::new(self.sources.document, img);
+        }
+        self.found = self.sources.find(passes);
+        self.found
+    }
+}
+
+impl Iterator for PictureSources<'_> {
+    type Item = NodeId;
+
+    fn next(&mut self) -> Option<NodeId> {
+        loop {
+            let id = self.at.filter(|&id| id != self.img)?;
+            if self.children == crate::sources::MAX_PICTURE_CHILDREN {
+                self.at = None;
+                return None;
+            }
+            self.children += 1;
+            self.at = self.document.node(id).and_then(|node| node.next_sibling());
+            if !html_element(self.document, id).is_some_and(|e| e.name.as_str() == "source") {
+                continue;
+            }
+            if self.sources == crate::sources::MAX_SOURCES {
+                self.at = None;
+                return None;
+            }
+            self.sources += 1;
+            return Some(id);
+        }
+    }
 }
 
 /// An `img`'s `srcset`: one not blank and within `MAX_SRCSET_BYTES`, a
@@ -210,6 +321,7 @@ impl Tree {
         let mut preferred: Option<&str> = None;
         let mut at = Some(document.root());
         let mut order = 0u32;
+        let mut walk = SourceWalk::new(&document);
         while let Some(id) = at {
             if let Some(slot) = rank.get_mut(id.index()) {
                 *slot = order;
@@ -234,7 +346,7 @@ impl Tree {
                     "link" if linked(element) && in_set(element, &mut preferred) => {
                         sheets.try_push(id)?
                     }
-                    "img" if picture(element) => {
+                    "img" if picture(&mut walk, id, element) => {
                         if pictures.len() < crate::inline::MAX_PICTURES {
                             pictures.try_push(id)?;
                         } else {
@@ -325,13 +437,15 @@ impl Tree {
         self.sheets.as_slice()
     }
 
-    /// The `img` elements with a `src` or a `srcset` fetched, in tree
-    /// order, at most `MAX_PICTURES`.
+    /// The `img` elements that name a picture to fetch (a `src`, a
+    /// `srcset`, or a `source` of its `picture` with one), in tree order,
+    /// at most `MAX_PICTURES`.
     pub fn pictures(&self) -> &[NodeId] {
         self.pictures.as_slice()
     }
 
-    /// The `img` elements with a `src` or a `srcset` past `MAX_PICTURES`.
+    /// How many `img` elements that name a picture are past
+    /// `MAX_PICTURES`.
     pub fn past(&self) -> usize {
         self.past
     }
@@ -343,18 +457,31 @@ impl Tree {
         Some(src.trim_matches(|c: char| c.is_ascii_whitespace()))
     }
 
-    /// An `img`'s `srcset`, as written: none blank or past
-    /// `MAX_SRCSET_BYTES`.
+    /// An `img`'s or a `source`'s `srcset`, as written: none blank or
+    /// past `MAX_SRCSET_BYTES`.
     pub fn srcset(&self, id: NodeId) -> Option<&str> {
         srcset(html_element(&self.document, id)?)
     }
 
-    /// An `img`'s `sizes`, as written.
+    /// An `img`'s or a `source`'s `sizes`, as written.
     pub fn sizes(&self, id: NodeId) -> Option<&str> {
         html_element(&self.document, id)?.attribute("sizes")
     }
 
-    /// The URL a chosen candidate names, as written.
+    /// An element's attribute, as written: a sheet's or a `source`'s
+    /// `media`, a `source`'s `type`.
+    pub fn attribute(&self, id: NodeId, name: &str) -> Option<&str> {
+        html_element(&self.document, id)?.attribute(name)
+    }
+
+    /// A walk of the `picture`s' `source`s for `img`s asked in tree order
+    /// (`SourceWalk`).
+    pub fn source_walk(&self) -> SourceWalk<'_> {
+        SourceWalk::new(&self.document)
+    }
+
+    /// The URL a chosen candidate names, as written: in an `img`'s `src`
+    /// or `srcset`, or a `source`'s `srcset`.
     pub fn candidate(&self, chosen: crate::sources::Chosen) -> Option<&str> {
         match chosen.attribute {
             crate::sources::Attribute::Src => self.src(chosen.holder),
@@ -380,11 +507,6 @@ impl Tree {
             .find_map(|(_, child)| child.text())
             .unwrap_or("");
         Some(Sheet::Inline { text, media })
-    }
-
-    /// An element's `media` attribute.
-    pub fn media(&self, id: NodeId) -> Option<&str> {
-        html_element(&self.document, id)?.attribute("media")
     }
 
     /// The element a URL's fragment names: the first whose `id` it is,

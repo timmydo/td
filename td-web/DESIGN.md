@@ -1417,32 +1417,62 @@ URL is joined against the page's `<base href>`, else the page's URL;
 an import's against the URL its sheet answered from, after redirects.
 Inline pictures (increment 9) are each `img` whose `src`, ASCII white
 space trimmed, is not blank, or with a `srcset` not blank and within
-`MAX_SRCSET_BYTES` (64 KiB, a longer one counted absent), in tree
-order, at most `MAX_PICTURES` (128) a page, those past it keeping their
-placeholders. Each is one candidate (td-page's `sources`), chosen once,
-as the page's pictures are made, for the environment the page is laid
-for. HTML's "parse a srcset attribute" reads the `srcset`'s candidates,
-lazily and with no allocation, its first `MAX_CANDIDATES` (64)
-considered: an `x` candidate past `MAX_DENSITY` (1000) or a `w` past
-u32 is dropped as an error is. A `w` candidate's density is its width
-over the `sizes` attribute's size (td-css's `conditions::source_size`,
-its parse charged to the pictures term and returned; 100vw when absent
-or refused), and `src` joins the set at 1x unless a candidate is 1x or
-has a width, as "update the source set" has it. A candidate whose path,
-as written, names an SVG file counts as absent, `src` among them once a
-`srcset` is read. Of those left, the one chosen has the least density
-at least the window's scale, else the greatest, the first of equal
-densities. An `img` with no `srcset` is its `src`, chosen and fetched
-as before. A picture is laid at its pixels over its density, in 1/64
-CSS px (td-page's `Inline::intrinsic`), so a 2x candidate at scale two
-is laid at its own size in device pixels and drawn with no copy; a
-size of 0 makes a `w` candidate infinitely dense, laid 0x0 with no
-ratio, and a `0x` one is laid at 1x. An `img` in a `<picture>` takes its own `srcset` and
-`src`; `<source>` is not read yet. A `srcset` of commas alone, with no
-`src`, makes a picture that shows none, counted not shown. td-mail reads
-an `img`'s `src` alone (td-page/DESIGN.md §4). The rule is the spec's
-text, as Firefox has it, not Chrome's, which takes a lower density
-within a geometric-mean tolerance of the screen's; td does not take it.
+`MAX_SRCSET_BYTES` (64 KiB, a longer one counted absent), or whose
+parent `<picture>` has such a `srcset` on a `<source>` before it, in
+tree order, at most `MAX_PICTURES` (128) a page, those past it keeping
+their placeholders. Each is one candidate (td-page's `sources`),
+chosen once, as the page's pictures are made, for the environment the
+page is laid for. HTML's "parse a srcset attribute" reads the
+`srcset`'s candidates, lazily and with no allocation, its first
+`MAX_CANDIDATES` (64) considered: an `x` candidate past `MAX_DENSITY`
+(1000) or a `w` past u32 is dropped as an error is. A `w` candidate's
+density is its width over the `sizes` attribute's size (td-css's
+`conditions::source_size`, its parse charged to the pictures term and
+returned; 100vw when absent or refused), and `src` joins the set at 1x
+unless a candidate is 1x or has a width, as "update the source set"
+has it. A candidate whose path, as written, names an SVG file counts
+as absent, `src` among them once a `srcset` is read. Of those left,
+the one chosen has the least density at least the window's scale,
+else the greatest, the first of equal densities: the spec's text, as
+Firefox has it, not Chrome's, which takes a lower density within a
+geometric-mean tolerance of the screen's; td does not take it. An
+`img` with no `srcset` is its `src`, chosen and fetched as before. A
+picture is laid at its pixels over its density, in 1/64 CSS px
+(td-page's `Inline::intrinsic`), so a 2x candidate at scale two is
+laid at its own size in device pixels and drawn with no copy; a size
+of 0 makes a `w` candidate infinitely dense, laid 0x0 with no ratio,
+and a `0x` one is laid at 1x. A `srcset` of commas alone, with no
+`src`, makes a picture that shows none, counted not shown.
+
+An `img` whose parent is a `<picture>` first reads the picture's
+`<source>`s before it, as HTML's "select an image source" has it: in
+tree order, at most `MAX_SOURCES` (16) among at most
+`MAX_PICTURE_CHILDREN` (256) children, the picture's other children,
+its sources after the `img` and a nested picture's not its own. The
+first source whose `srcset` has a candidate td-web would fetch, whose
+`media`, if any, matches the page's environment (td-css's
+`media_matches_with_budget`, charged to the pictures term and
+returned; a list it refuses does not match, a blank one does), and
+whose `type`, if any, is one td-web takes gives the candidates, and
+the `img`'s `src` is no candidate of it; with none, the `img`'s own
+`srcset` and `src`, as above, so a `<picture>` with no source chooses
+as an `img` alone does. The source's `sizes` sizes its `w`
+candidates, else the `img`'s, as HTML's text has it since whatwg/html
+PR 13211, which Chromium and Gecko do not yet follow; a blank one is
+100vw, not the `img`'s. A `type` is taken by its MIME essence, before
+any `;`, ASCII white space trimmed and lowercased, an empty one taken:
+PNG (`image/png`, `image/x-png`), JPEG (`image/jpeg`, `image/pjpeg`,
+`image/jpg`), GIF and WebP, not AVIF, whose coverage is partial (§5),
+nor SVG. A source is chosen before it is fetched, and HTML tries no
+other once its fetch fails, so a source td-web might not decode would
+show nothing where a later source or the `img` would have shown; of
+those it takes, td-jpeg still refuses arithmetic-coded, lossless and
+CMYK or YCCK pictures, and an animated WebP shows its first frame.
+The tree's build and the choosing each walk a picture's children once
+for all its `img`s, in tree order, a source found kept for the later
+ones; an `img` of a picture nested in it starts the outer picture's
+walk again at its next `img`, at most the walk each `img` had alone.
+td-mail reads an `img`'s `src` alone (td-page/DESIGN.md §4).
 A candidate td-web's own bounds refuse (past `MAX_PICTURE_BODY`, or
 the pictures term had not the room) keeps its placeholder, though a
 lower one or the 1x `src` might have fit: no other is tried yet. A
@@ -1733,8 +1763,8 @@ let go, overtaken, reloaded or stepped down to rung 3 lets its pictures
 go on the render thread, their fetches told first, as its layouts go
 (above, "Handover"). An unlinked picture opens its candidate chosen,
 else its `src`, on a click as its placeholder did, and the status row
-shows that address (below, "Links"). `<picture>`'s sources, CSS
-background images and SVG are not fetched.
+shows that address (below, "Links"), a `<source>`'s candidate among
+them. CSS background images and SVG are not fetched.
 
 ### Places, find, selection and links
 
@@ -2627,9 +2657,10 @@ order; each is its own design amendment when it starts:
   pseudo-elements and
   generated content; element state (`:hover`, `:focus`) reported to
   the cascade.
-- **Pictures.** `<picture>`; a `srcset` chosen again on a resize or
-  scale change, and a lower candidate tried when td's bounds refuse
-  one; an SVG subset.
+- **Pictures.** A `srcset` or a `<picture>`'s sources chosen again on
+  a resize or scale change, and a lower candidate tried when td's
+  bounds refuse one; AVIF sources once its coverage is whole; an SVG
+  subset.
 - **Downloads past `MAX_DOCUMENT`.** The fetch service already streams
   a reply in frames to a `stream` request, `public` ones included, so a
   larger save needs no protocol: td-fetch-client's `get_stream` taking

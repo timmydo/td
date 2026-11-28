@@ -580,6 +580,16 @@ pub(crate) mod tests {
         assert!(Pictures::of(&email, "<img src='https://e.example/a'>").is_none());
         // A `srcset` elsewhere asks for nothing.
         assert!(Pictures::of(&email, "<img srcset='https://e.example/a 2x'>").is_none());
+        // Nor does a `picture`'s source: its `img`'s `cid:` part alone.
+        let picture = "<picture><source srcset='https://e.example/a 2x'>\
+                       <img src='cid:a%40x'></picture>";
+        let asked: Vec<String> = Pictures::of(&email, picture)
+            .unwrap()
+            .asked
+            .iter()
+            .map(|p| p.cid.clone())
+            .collect();
+        assert_eq!(asked, ["a@x"]);
         let many: Vec<BodyPart> = (0..MAX_PICTURES + 4)
             .map(|n| part(&format!("b{n}"), "image/gif", Some(&format!("p{n}")), None))
             .collect();

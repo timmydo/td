@@ -1585,6 +1585,26 @@ mod tests {
         assert!(set_of(&laid.page.tree, &laid.page.budget, &come).is_none());
     }
 
+    /// A `picture`'s sources are not td-mail's: one naming a remote
+    /// picture is passed over, and its `img`'s `cid:` picture is laid.
+    #[test]
+    fn a_pictures_remote_source_is_passed_over_for_its_cid_src() {
+        use crate::ui::pictures::tests::{come, png};
+        let one = Scale::default();
+        let html = "<picture><source srcset='https://e.example/a.png'>\
+                    <img src='cid:a%40x' alt=x></picture>";
+        let make = |pictures| {
+            Paged::make("m", "Subject: Hi", html, BODY, one, None, BUDGET, pictures).expect("made")
+        };
+        let bare = make(None);
+        let tall = come("a@x", &png(40, 3000));
+        let laid = make(Some(&tall));
+        // A 3000 px tall picture laid makes the page scroll.
+        assert!(laid.most() > bare.most());
+        let come = tall.come().expect("come");
+        assert!(names_any(&laid.page.tree, &come));
+    }
+
     /// td-page's `MAX_PICTURES` counts an `img` with only a `srcset`, so
     /// that many of them before a `cid:` picture leave it unlaid, as that
     /// many `src`s would; one fewer, and it is laid.

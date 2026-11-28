@@ -18,8 +18,10 @@ A page made, laid out and painted, and the places over it:
   refusal, and laid out again for a new viewport, scale, face or styles;
 - `inline`, `memory`: the pictures a layout lays, each at its density,
   and the terms a page is made in;
-- `sources`: an `img`'s `srcset` parsed and one candidate chosen for an
-  environment, parsing and choosing only;
+- `sources`: an `img`'s `srcset`, or its `picture`'s `source`s',
+  parsed and one candidate chosen for an environment and a caller's
+  type filter, a picture's children walked once for its `img`s in tree
+  order (`tree::SourceWalk`), parsing and choosing only;
 - `paint`: a layout painted into a td-ui raster, bounded;
 - `text`, `search`, `view`: places, text, find, selection, links and
   scrolling over a layout.
@@ -76,7 +78,9 @@ among the message's own parts are decoded through td-picture at
 td-mail's limits and laid by `pipeline::again` with an `inline::Set`,
 as td-web lays a page's. td-mail reads an `img`'s `src` alone
 (`tree::Tree::src`), never calling `sources`: an `img` with only a
-`srcset` is in `Tree::pictures` but lays no picture there. It still
+`srcset`, or only a `picture`'s `source`s, is in `Tree::pictures` but
+lays no picture there, and a `source`'s candidates, wherever they
+point, are never fetched or laid; its `src` is laid as any. It still
 takes one of the tree's `MAX_PICTURES` (128) places, so that many
 `srcset`-only `img`s before a `cid:` one leave it unlaid, as that many
 `src`s would: only a sender degrading their own message meets it. Each
