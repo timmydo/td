@@ -648,8 +648,10 @@ port. The case kills one supervisor, verifies the guest retains both locks
 and stops the two instances independently. The `native-boot-server`
 step boots the server selector and checks a
 synced write across two cold boots of a private Btrfs disk. On a fresh disk
-it checks candidate installation, three guest-requested reboots and unattended
-rollback to a healthy previous deployment with the same machine identity. All three
+it installs a signed release fixture and copies the stopped disk. A healthy
+candidate stays current across a cold boot with its attempt counter cleared.
+On the other copy, three guest-requested reboots lead to unattended rollback
+to a healthy previous deployment with the same machine identity. All three
 steps run before desktop image warming, including on a memo hit. To
 run just the native server oracle from a checkout, invoke
 `td-recipe-eval native-boot-server /absolute/path/to/td-vmm`.

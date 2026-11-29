@@ -1225,6 +1225,7 @@ pub fn native_boot_server_cli(args: &[String]) -> Result<(), String> {
     };
     let targets = &[
         crate::checks::qemu_boot::server::STEM,
+        "td-net",
         "td-btrfs",
         "td-jail-seccomp-probe",
     ];

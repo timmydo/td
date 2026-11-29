@@ -316,8 +316,8 @@ delivery tests; they do not claim an installed-machine or boot oracle.
 
 ## Boot oracle
 
-`qemu-boot-system` and `qemu-boot-server` publish their transaction candidates with ephemeral fixture
-keys, acquires them from a local static repository, and independently verifies
+`qemu-boot-system` and `native-boot-server` publish their transaction candidates with ephemeral fixture
+keys, acquire them from a local static repository, and independently verify
 them with a separate state before staging the guest installation offer.
 Each existing failed-health-boot rollback case then exercises an acquired
 candidate. The headless profile exercises this without the desktop oracle's

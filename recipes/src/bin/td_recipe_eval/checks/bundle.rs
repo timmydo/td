@@ -703,7 +703,7 @@ fn publish_private_file(from: &Path, to: &Path) -> Result<(), String> {
 
 /// Scan the private staged file, leaving all-zero chunks unallocated. This
 /// still reads its full logical length; it bounds writes, not read time.
-fn copy_sparse_new(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(super) fn copy_sparse_new(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut source = fs::File::open(from)?;
     let permissions = source.metadata()?.permissions();
     let mut destination = fs::OpenOptions::new()

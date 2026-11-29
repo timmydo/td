@@ -1,8 +1,8 @@
-//! Power-loss persistence and unattended deployment rollback on the native KVM machine.
+//! Power-loss persistence, candidate acknowledgement and unattended rollback on KVM.
 use super::{
     autotest_wait_token, build_td_jail_seccomp_probe, check_persistent_volume,
     create_persistent_volume_layout, kernel_append, provision_selector,
-    release_delivery::fixture_temp::TempDir,
+    release_delivery::{fixture_temp::TempDir, Delivery},
     server_image::{root_owned_identity, ImageInputs},
     RecipeCheckRunner, VolumeLayout, VolumePurpose, AUTOTEST_CMDLINE_TOKEN,
     BOOT_FAIL_TARGET_CMDLINE_TOKEN, DEPLOY_INSTALL_CMDLINE_TOKEN, PERSIST_READ_CMDLINE_TOKEN,
@@ -92,6 +92,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
     }
 
     let probe = build_td_jail_seccomp_probe(runner)?;
+    let mut delivery = Delivery::new(runner, super::server::STEM)?;
     let fixture = create_persistent_volume_layout(
         &inputs.deployment,
         &inputs.mkfs,
@@ -104,9 +105,10 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
         VolumePurpose::Fixture,
         None,
         None,
-        None,
+        Some(&mut delivery),
     )?;
-    let key = machine.rollback(&fixture.initial_id, &fixture.alternate_id)?;
+    let trial = PathBuf::from(line(format_args!("{parent}/healthy-trial.btrfs"))?);
+    let key = machine.transactions(&fixture.initial_id, &fixture.alternate_id, &trial)?;
     if original_key == Some(key) {
         return Err(message(
             "independent server volumes reported the same host key",
@@ -116,9 +118,14 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
 }
 
 impl Machine<'_> {
-    fn rollback(&self, initial: &str, candidate: &str) -> Result<Fingerprint, String> {
+    fn transactions(
+        &self,
+        initial: &str,
+        candidate: &str,
+        trial: &Path,
+    ) -> Result<Fingerprint, String> {
         if initial == candidate {
-            return Err(message("rollback fixture has identical deployments"));
+            return Err(message("transaction fixture has identical deployments"));
         }
         let current = protocol::SELECTED_CURRENT_MARKER;
         let select_initial = line(format_args!("{current} {initial}"))?;
@@ -141,12 +148,18 @@ impl Machine<'_> {
             ],
             End::Cut,
         )?;
+        // Fork the stopped, checked disk before either boot can consume the first attempt.
+        crate::checks::bundle::copy_sparse_new(self.volume, trial)
+            .map_err(|e| error("copy installed candidate disk", e))?;
+        let successful = Machine {
+            volume: trial,
+            ..*self
+        };
+        successful.acknowledge(&healthy, candidate, &select_candidate, key)?;
+
         let fail = line(format_args!("{healthy} {BOOT_FAIL_TARGET_CMDLINE_TOKEN}"))?;
         for remaining in (0..protocol::DEFAULT_BOOT_ATTEMPTS).rev() {
-            let consumed = line(format_args!(
-                "{} {candidate} remaining={remaining}",
-                protocol::ATTEMPT_CONSUMED_MARKER
-            ))?;
+            let consumed = attempt_record(candidate, remaining)?;
             let seen = self.boot(
                 &fail,
                 &[
@@ -188,6 +201,38 @@ impl Machine<'_> {
         }
         Ok(key)
     }
+
+    fn acknowledge(
+        &self,
+        healthy: &str,
+        candidate: &str,
+        selected: &str,
+        key: Fingerprint,
+    ) -> Result<(), String> {
+        let consumed = attempt_record(candidate, protocol::DEFAULT_BOOT_ATTEMPTS - 1)?;
+        let pending = [
+            consumed.as_str(),
+            selected,
+            KEXEC,
+            TD_FIRSTBOOT_STABLE_MARKER,
+            SYSTEM_BOOT_SUCCESS_MARKER,
+            SERVER_HEALTH_STEADY_MARKER,
+        ];
+        let [_, acknowledged @ ..] = &pending;
+        for markers in [pending.as_slice(), acknowledged.as_slice()] {
+            if self.boot(healthy, markers, End::Cut)? != key {
+                return Err(message("healthy candidate changed the machine host key"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn attempt_record(candidate: &str, remaining: u8) -> Result<String, String> {
+    line(format_args!(
+        "{} {candidate} remaining={remaining}",
+        protocol::ATTEMPT_CONSUMED_MARKER
+    ))
 }
 
 fn message(text: &str) -> String {
@@ -343,6 +388,9 @@ fn observe(
         return Err(error("server started a desktop service", marker));
     }
     if markers.last() == Some(&SERVER_HEALTH_STEADY_MARKER) {
+        if let Some(missing) = super::server::UNSEEDED.get(records.metadata) {
+            return Err(error("unseeded server did not report", missing));
+        }
         if let Some(marker) = super::server::missing_runtime_marker(&records.evidence) {
             return Err(error("healthy server did not report", marker));
         }
@@ -352,6 +400,7 @@ fn observe(
 
 #[derive(Default)]
 struct Records {
+    metadata: usize,
     key: Option<Fingerprint>,
     evidence: super::ConsoleEvidence,
 }
@@ -398,6 +447,15 @@ impl Records {
             self.key = Some(key);
         }
         let text = std::str::from_utf8(record).unwrap_or_default();
+        if record.starts_with(b"TD-METADATA-") || record.starts_with(b"TD-CLOUD-METADATA-") {
+            if !super::server::UNSEEDED
+                .get(self.metadata)
+                .is_some_and(|marker| super::reports_marker(text, marker))
+            {
+                return Err(error("unexpected metadata on the unseeded server", text));
+            }
+            self.metadata += 1;
+        }
         if let Some(marker) = expected.filter(|s| super::reports_marker(text, s)) {
             println!("native-boot-server: {marker}");
             return Ok(true);
@@ -423,6 +481,22 @@ impl Records {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn acknowledged_boot_must_skip_attempt_consumption_and_report_unseeded_metadata_in_order() {
+        let mut records = Records::default();
+        let selected = "TD-BOOT-SELECTED-CURRENT candidate";
+        let consumed = "TD-BOOT-ATTEMPT-CONSUMED candidate remaining=2\n";
+        assert!(records.accept(consumed.as_bytes(), Some(selected)).is_err());
+        assert!(records.accept(b"TD-CLOUD-METADATA-NONE\n", None).is_err());
+        for marker in super::super::server::UNSEEDED {
+            assert!(!records
+                .accept(format!("{marker}\r\n").as_bytes(), None)
+                .unwrap());
+        }
+        assert_eq!(records.metadata, super::super::server::UNSEEDED.len());
+        assert!(records.accept(b"TD-METADATA-NONE\n", None).is_err());
+    }
 
     #[test]
     fn kernel_output_between_record_and_newline_preserves_the_guest_verdict() {

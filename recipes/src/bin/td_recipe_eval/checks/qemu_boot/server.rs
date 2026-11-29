@@ -5,18 +5,11 @@
 //! completes with the network, td-sshd and the confinement probes up and
 //! nothing graphical started.
 //!
-//! An installed candidate boots pending, records health and is then current.
-//! Each healthy boot ends once healthwatch has read the success record.
-//!
-//! Then the published form: the deployment composed by `server-image` into
-//! a disk image for a provisioned account, cold-booted by UEFI firmware from
-//! its ESP with no command line injected, to the steady state and the
-//! host's SSH logins. That boot carries a NoCloud seed, whose hostname it
-//! takes and whose key admits the provisioned account. The acknowledged
-//! boot instead reads a mock EC2 IMDSv2 its DMI names, with the same
-//! effect, and the pending candidate's boot a mock Azure IMDS, then reports
-//! ready to a mock wireserver. Every other boot has none, and the metadata
-//! key is refused.
+//! Azure and EC2 boots of the same disk must reach steady health, apply their
+//! respective metadata and preserve the machine identity. The EC2 boot also
+//! admits the provisioned account's SSH keys. UEFI boots of the published
+//! disk and live ISO exercise installation media, account provisioning and
+//! SSH login. The disk receives a NoCloud seed.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,13 +21,12 @@ use super::server_image::{self, Format, ImageInputs};
 use super::{
     autotest_wait_token, boot_headless, boot_source, boot_timeout, build_btrfs_tools,
     build_system_stem, build_td_jail_seccomp_probe, check_persistent_volume,
-    create_persistent_volume_layout, efi, find_qemu, provision_selector, require_action_marker,
-    require_same_identity, require_selected_deployment, tail, validate_primary_selection, BootDisk,
-    BootPlan, BootResult, BootSource, Devices, FirmwareAttachment, RunVolume, VolumeLayout,
-    VolumePurpose, AUTOTEST_CMDLINE_TOKEN, DEPLOY_INSTALL_CMDLINE_TOKEN, GIT_RUNTIME_MARKER,
-    GREETER_MARKER, RIPGREP_FD_RUNTIME_MARKER, ROOT_SSH_REFUSED_MARKER, SSHD_JAIL_MARKER,
-    SSHD_MARKER, SU_ABSENT_MARKER, SYSTEM_BOOT_SUCCESS_MARKER, SYSTEM_DEPLOY_INSTALL_MARKER,
-    SYSTEM_DEPLOY_ROLLBACK_MARKER, SYSTEM_ETC_MUTABLE_MARKER, SYSTEM_ETC_RO_MARKER,
+    create_persistent_volume_layout, efi, find_qemu, provision_selector, require_same_identity,
+    require_selected_deployment, tail, validate_primary_selection, BootDisk, BootPlan, BootResult,
+    BootSource, Devices, FirmwareAttachment, RunVolume, VolumeLayout, VolumePurpose,
+    AUTOTEST_CMDLINE_TOKEN, GIT_RUNTIME_MARKER, GREETER_MARKER, RIPGREP_FD_RUNTIME_MARKER,
+    ROOT_SSH_REFUSED_MARKER, SSHD_JAIL_MARKER, SSHD_MARKER, SU_ABSENT_MARKER,
+    SYSTEM_BOOT_SUCCESS_MARKER, SYSTEM_ETC_MUTABLE_MARKER, SYSTEM_ETC_RO_MARKER,
     SYSTEM_GUEST_MEMORY_MIB, SYSTEM_LOGIN_DIRECTORY_MARKER, SYSTEM_ROOT_RO_MARKER,
     SYSTEM_STATE_OWNER_MARKER, SYSTEM_STATE_WRITABLE_MARKER, TD_BUSD_RUNTIME_MARKER,
     TD_COMPOSITOR_KMS_MARKER, TD_FIREFOX_BOOT_MARKER, TD_FIRSTBOOT_NEW_MARKER,
@@ -66,7 +58,7 @@ const CLOUD_METADATA_NONE_MARKER: &str = "TD-CLOUD-METADATA-NONE";
 const AZURE_KEY: &str =
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGmTjqOMdHoPzoqbE+wEE5Q4aNmEGC0tgJbQOkxqdgUi td-azure";
 /// A boot with no seed and no cloud.
-const UNSEEDED: &[&str] = &[METADATA_NONE_MARKER, CLOUD_METADATA_NONE_MARKER];
+pub(super) const UNSEEDED: &[&str] = &[METADATA_NONE_MARKER, CLOUD_METADATA_NONE_MARKER];
 /// A live boot's volume is half of RAM, as `qemu-boot-live` gives it.
 const LIVE_MEMORY_MIB: &str = "4096";
 
@@ -101,39 +93,11 @@ struct Boot<'a> {
 }
 
 impl Boot<'_> {
-    /// One boot past the health acknowledgement to healthwatch's steady
-    /// state, which ends it.
-    fn healthy(&self, tokens: &str, label: &str) -> Result<BootResult, String> {
-        self.run(tokens, None, None, label)
-    }
-
-    /// `healthy` on a cloud `mock`.
-    fn healthy_on(
-        &self,
-        tokens: &str,
-        mock: &CloudMock,
-        label: &str,
-    ) -> Result<BootResult, String> {
-        self.run(tokens, None, Some(mock), label)
-    }
-
-    /// `healthy` on a cloud `mock`, then the host's SSH logins before the
-    /// boot ends.
-    fn healthy_with_login(
-        &self,
-        tokens: &str,
-        login: &HostLogin,
-        mock: &CloudMock,
-        label: &str,
-    ) -> Result<BootResult, String> {
-        self.run(tokens, Some(login), Some(mock), label)
-    }
-
     fn run(
         &self,
         tokens: &str,
         host_login: Option<&HostLogin>,
-        cloud: Option<&CloudMock>,
+        cloud: &CloudMock,
         label: &str,
     ) -> Result<BootResult, String> {
         let result = boot_headless(
@@ -143,7 +107,7 @@ impl Boot<'_> {
             BootPlan {
                 disk: Some(BootDisk::new(self.volume, false)),
                 seed: None,
-                cloud,
+                cloud: Some(cloud),
                 mem: SYSTEM_GUEST_MEMORY_MIB,
                 target_marker: HEALTH_STEADY_MARKER,
                 kill_on_marker: true,
@@ -182,7 +146,6 @@ impl Boot<'_> {
 
 pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
     let qemu = find_qemu()?;
-    let mut delivery = super::release_delivery::Delivery::new(runner, STEM)?;
     // Resolved first: the image boot that needs it runs last.
     let firmware = efi::firmware(&qemu)?;
     let (bzimage, selector, deployment) = build_system_stem(runner, STEM)?;
@@ -206,25 +169,18 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
         &mkfs,
         &btrfs,
         &volume,
-        VolumeLayout::Transactional,
+        VolumeLayout::Basic,
         true,
         &identity,
         Some(&seccomp_probe),
         VolumePurpose::Fixture,
         None,
         Some(login.account()),
-        Some(&mut delivery),
+        None,
     )?;
-    if fixture.initial_id == fixture.alternate_id {
-        return Err("transaction fixture candidate did not change the deployment id".into());
-    }
     println!(
-        "   [qemu-boot-server] {qemu} boots the headless deployment with no display: selector -> verified kexec -> loop-mounted root.erofs + persistent @var -> td-svc system units, td-sshd and the health transaction\n              kernel:        {}\n              initramfs:     {}\n              Btrfs volume:  {}\n              initial:       {}\n              candidate:     {}",
-        bzimage.display(),
-        initramfs.display(),
-        volume.display(),
-        fixture.initial_id,
-        fixture.alternate_id
+        "   [qemu-boot-server] booting Azure and EC2 metadata fixtures on deployment {}",
+        fixture.initial_id
     );
     let boot = Boot {
         qemu: &qemu,
@@ -237,19 +193,10 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
     // carries; the wait token bounds the health loop by this host's timeout.
     let wait_token = autotest_wait_token(boot_timeout());
     let healthy_tokens = format!("{AUTOTEST_CMDLINE_TOKEN} {wait_token}");
-    let install_tokens = format!("{healthy_tokens} {DEPLOY_INSTALL_CMDLINE_TOKEN}");
-
-    // The healthy sequence: install, then a pending candidate that records
-    // health, then the same deployment acknowledged.
-    let install = boot.healthy(&install_tokens, "install boot")?;
-    validate_healthy(&install, Identity::Fresh, "install boot", UNSEEDED)?;
-    validate_install(&install, &fixture.initial_id, "install boot")?;
-    check_persistent_volume(&btrfs, &volume)?;
-
     // On Azure: named and keyed by its IMDS, and reported ready.
     let azure_dir = fresh_dir(&runner.scratch_dir().join("server-azure"))?;
     let azure = CloudMock::azure(&azure_dir, AZURE_KEY)?;
-    let pending = boot.healthy_on(&healthy_tokens, &azure, "pending candidate boot")?;
+    let azure_boot = boot.run(&healthy_tokens, None, &azure, "Azure boot")?;
     let applied = format!(
         "TD-CLOUD-METADATA-APPLIED azure hostname={} keys=1",
         cloud_mock::AZURE_HOSTNAME
@@ -259,15 +206,15 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
         cloud_mock::AZURE_INCARNATION
     );
     validate_healthy(
-        &pending,
-        Identity::Reused,
-        "pending candidate boot",
+        &azure_boot,
+        Identity::Fresh,
+        "Azure boot",
         &[METADATA_NONE_MARKER, &applied, &ready],
     )?;
     let requests = azure.requests()?;
     if requests != cloud_mock::EXPECTED_AZURE {
         return Err(format!(
-            "the pending candidate boot should have asked the mock Azure IMDS and \
+            "the Azure boot should have asked the mock Azure IMDS and \
              wireserver {:?}, but asked {requests:?}",
             cloud_mock::EXPECTED_AZURE
         ));
@@ -275,18 +222,12 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
     fs::remove_dir_all(&azure_dir)
         .map_err(|error| format!("remove {}: {error}", azure_dir.display()))?;
     require_selected_deployment(
-        &pending,
+        &azure_boot,
         td_boot_protocol::SELECTED_CURRENT_MARKER,
-        &fixture.alternate_id,
-        "pending candidate boot",
+        &fixture.initial_id,
+        "Azure boot",
     )?;
-    require_action_marker(
-        &pending,
-        pending.evidence.attempt_consumed,
-        td_boot_protocol::ATTEMPT_CONSUMED_MARKER,
-        "pending candidate",
-    )?;
-    require_same_identity(&install, &pending, "install", "pending candidate")?;
+    no_attempt_state(&azure_boot, "Azure boot")?;
     check_persistent_volume(&btrfs, &volume)?;
 
     // The provisioned account is the primary, and the host logs in as it
@@ -294,38 +235,37 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
     // is refused with any other.
     let imds = fresh_dir(&runner.scratch_dir().join("server-imds"))?;
     let mock = CloudMock::ec2(&imds, &login.seed_key()?)?;
-    let acknowledged =
-        boot.healthy_with_login(&healthy_tokens, &login, &mock, "acknowledged boot")?;
+    let ec2_boot = boot.run(&healthy_tokens, Some(&login), &mock, "EC2 boot")?;
     let applied = format!(
         "TD-CLOUD-METADATA-APPLIED ec2 hostname={} keys=1",
         cloud_mock::HOSTNAME_LABEL
     );
     validate_healthy(
-        &acknowledged,
+        &ec2_boot,
         Identity::Reused,
-        "acknowledged boot",
+        "EC2 boot",
         &[METADATA_NONE_MARKER, &applied],
     )?;
     let requests = mock.requests()?;
     if requests != cloud_mock::EXPECTED {
         return Err(format!(
-            "the acknowledged boot should have asked the mock IMDS for a token and then \
+            "the EC2 boot should have asked the mock IMDS for a token and then \
              {:?} with it, but asked {requests:?}",
             cloud_mock::EXPECTED
         ));
     }
     fs::remove_dir_all(&imds).map_err(|error| format!("remove {}: {error}", imds.display()))?;
-    login.verdict(acknowledged.evidence.host_key.as_deref())?;
+    login.verdict(ec2_boot.evidence.host_key.as_deref())?;
     // The run's private keys are kept only for a failure's diagnosis.
     fs::remove_dir_all(&client).map_err(|error| format!("remove {}: {error}", client.display()))?;
     require_selected_deployment(
-        &acknowledged,
+        &ec2_boot,
         td_boot_protocol::SELECTED_CURRENT_MARKER,
-        &fixture.alternate_id,
-        "acknowledged boot",
+        &fixture.initial_id,
+        "EC2 boot",
     )?;
-    no_attempt_state(&acknowledged, "acknowledged boot")?;
-    require_same_identity(&install, &acknowledged, "install", "acknowledged")?;
+    no_attempt_state(&ec2_boot, "EC2 boot")?;
+    require_same_identity(&azure_boot, &ec2_boot, "Azure", "EC2")?;
     check_persistent_volume(&btrfs, &volume)?;
 
     let inputs = ImageInputs {
@@ -339,20 +279,9 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
     image_boot(runner, &qemu, &firmware, &inputs, Published::Iso)?;
 
     println!(
-        "PASS: server-x86-64 boots headless under qemu - an installed candidate boots pending, \
-         records health ({SYSTEM_BOOT_SUCCESS_MARKER}, then {HEALTH_STEADY_MARKER}) with the \
-         same host identity and is then \
-         current, where the host logs in over SSH as the provisioned account {ACCOUNT:?} with \
-         its provisioned key and with the key a mock EC2 IMDSv2 offers, which also names \
-         the host, as a mock Azure IMDS did on the pending boot before it reported ready \
-         to a mock wireserver, on the host key the console reported; and the disk image and live medium server-image \
-         composes, each for its own account ({IMAGE_ACCOUNT:?}, {ISO_ACCOUNT:?}), cold-boot \
-         under UEFI firmware to the same steady state and logins, the disk image named and \
-         keyed by its NoCloud seed. Every healthy boot reports the read-only root and \
-         /etc, writable state, td-sshd loopback ({SSHD_MARKER}), root's refusal \
-         ({ROOT_SSH_REFUSED_MARKER}) and a live pre-auth worker's jail ({SSHD_JAIL_MARKER}), \
-         the userland and confinement probes, and no greeter, \
-         compositor, session bus or application"
+        "PASS: server-x86-64 boots headless under QEMU; Azure and EC2 metadata provision the \
+         same machine, the provisioned account {ACCOUNT:?} logs in over SSH, and both the \
+         published disk and live ISO cold-boot under UEFI to steady health and verified logins"
     );
     Ok(())
 }
@@ -375,8 +304,8 @@ fn image_boot(
             IMAGE_ACCOUNT,
             "server.img",
             "image firmware boot",
-            // As EC2 Nitro presents an EBS root volume; the installed
-            // candidate's boots above use virtio.
+            // EC2 Nitro exposes EBS root volumes over NVMe. The Azure and
+            // EC2 metadata boots above exercise virtio.
             FirmwareAttachment::Nvme,
             SYSTEM_GUEST_MEMORY_MIB,
         ),
@@ -616,30 +545,6 @@ fn validate_metadata(result: &BootResult, label: &str, expected: &[&str]) -> Res
         ));
     }
     Ok(())
-}
-
-/// A boot that installed the channel's candidate and rolled the trial
-/// back, all from the initial deployment, with no attempt state.
-fn validate_install(result: &BootResult, initial: &str, label: &str) -> Result<(), String> {
-    require_selected_deployment(
-        result,
-        td_boot_protocol::SELECTED_CURRENT_MARKER,
-        initial,
-        label,
-    )?;
-    require_action_marker(
-        result,
-        result.evidence.deploy_install,
-        SYSTEM_DEPLOY_INSTALL_MARKER,
-        label,
-    )?;
-    require_action_marker(
-        result,
-        result.evidence.deploy_rollback,
-        SYSTEM_DEPLOY_ROLLBACK_MARKER,
-        label,
-    )?;
-    no_attempt_state(result, label)
 }
 
 fn no_attempt_state(result: &BootResult, label: &str) -> Result<(), String> {

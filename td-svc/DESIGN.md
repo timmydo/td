@@ -1798,9 +1798,10 @@ not become ready in time fails the boot even if its restart would
 have recovered; on a server that is the right answer for a candidate
 and one extra reboot for an acknowledged deployment.
 
-`qemu-boot-server` checks that a pending candidate is acknowledged and
-reaches healthwatch’s steady marker. `native-boot-server` runs the
-failure sequence on td-vmm. It checks the remaining count on each
+`native-boot-server` checks both outcomes on td-vmm. A pending
+candidate must reach healthwatch’s steady marker and boot again as
+current with its attempt counter cleared. For failure, the oracle starts
+from the same installed candidate and checks the remaining count on each
 candidate attempt, healthwatch’s reboot request, td-svc’s shutdown and
 the guest’s reset. The next boot selects the previous deployment and
 reaches steady health with the same host key.
@@ -2071,7 +2072,7 @@ that cloud but whose firmware claims to be, and whose network answers
 at 169.254.169.254, is one whose hypervisor or physical holder chose
 that (td-login/THREAT-MODEL.md §1).
 
-`qemu-boot-server`'s acknowledged boot carries EC2's system vendor.
+The second cloud boot in `qemu-boot-server` carries EC2's system vendor.
 QEMU's user network, moved to 168.0.0.0/7 so that libslirp may
 forward 169.254.169.254, runs `td-recipe-eval cloud-mock` for each
 connection there. The mock answers as IMDSv2 does, refusing a GET
@@ -2079,8 +2080,8 @@ without its token, with the full name `td-ec2-host.ec2.internal` and a
 key made for the run. The boot must report the name's first label
 and one key applied, the mock must have seen the token requested first
 and every later request carry it (a retried request counts once), and
-the run's key must log in as the provisioned account. The pending
-candidate's boot carries Azure's system vendor and chassis asset tag,
+the run's key must log in as the provisioned account. The first
+cloud boot carries Azure's system vendor and chassis asset tag,
 and the mock serves both of Azure's addresses: the IMDS refuses a
 request without `Metadata: true`, names the host `td-azure-host` and
 offers one key, and the wireserver refuses a request without its
