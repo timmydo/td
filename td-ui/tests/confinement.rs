@@ -66,6 +66,7 @@ const PURE: &[&str] = &[
     "rich.rs",
     "sfnt.rs",
     "split.rs",
+    "stroke.rs",
     "text.rs",
     "theme.rs",
     "tree_table.rs",

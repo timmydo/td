@@ -408,6 +408,9 @@ of its own files may name each module.
   (`new`, `left`), the sink `Spans` (`span`, `solid`), `FillError`
   (`Work`, `Edges`, `Size`, `Alloc`), and `BAND_ROWS`, `MAX_BAND_WIDTH`,
   `MAX_FILL_EDGES` and `DEFAULT_FILL_WORK`.
+- `stroke`: `Stroke` (`width`, `join`, `cap`, `miter_limit`, `dashes`,
+  `dash_offset`), `Join` (`Miter`, `Round`, `Bevel`), `Cap` (`Butt`,
+  `Round`, `Square`) and `Rasterizer::stroke`; under "Strokes".
 - `atlas`: `Atlas` (`new`, `with_keys` for an atlas resetting at fewer
   keys, `keys`, `page`, `epoch`, `len`, `is_empty`, `get`, `record`,
   `place`, `reset` and `take_dirty`), `Style` (`Regular`,
@@ -1766,8 +1769,50 @@ scratch the allocator refuses at each reservation, for a glyph and a
 fill, refusing with the mask untouched and covering alike on a retry;
 and a fill, finished or refused, leaving the scratch clean for the glyph
 or fill after it. `tests/coverage_pins.rs` pins glyph coverage byte for
-byte (see "Reader and coverage"). `tests/fonts` is the encoder those
-fonts come from, shared with `tests/face.rs`.
+byte (see "Reader and coverage"). `tests/stroke.rs` holds strokes to the
+fill of the polygon each should be, or to its closed-form area: a butt
+line, slanted and a quarter pixel wide; round and square caps; dots of
+zero-length subpaths under each cap, a lone move undrawn and a square
+dot along the direction before it; a miter past its limit equal to the
+bevel and within it adding its tip; a closed rectangle under each join;
+dashes at an offset, a negative offset, an odd count, all zero and
+restarting per subpath; a closed subpath's last dash joined to its
+first; a non-uniform and a skewed map, and round caps under a map
+eight times larger, within the device tolerance; a cusp swept round; a
+dash pattern too fine refused for its work, one a billion units long
+off the region costing what its offset does, and one through the region
+cut near it alone; a pen of 10⁹ round-capped and joined for under 500
+units; the work of a butt line pinned exactly; strokes refused
+at their last row and finished leaving fills after them clean;
+coincident points changing nothing; a mirror and a crossing; the edge
+bound; and every refusal. It pins too a fine pattern's quarter-pixel
+period along the map's greatest stretch and its duty in spans and runs,
+a round cap whose arc alone reaches the region, the stroke's band of
+fine cells, the work of a dashed line off the region, of held dots and
+of a curve's steps, a wide and a hairline round cap's halvings, the held
+dots' bound, a line traced out and back off the fine rows, a smooth line
+and curve junction, a curve's ends read once, a disc whole at its centre
+and a last dash joined across a curve's start; the tolerance a join is
+let go within, a hundredth either side of it under maps a quarter to
+four times, rotated and stretched one way, and a line turned back
+within it from a curve's end; and closings within it, solid and dashed,
+ending along the first step, whole and in tiles.
+`tests/stroke_oracle.rs` mounts the review's independent oracle
+(`tests/stroke_oracle/`, a stroke as the union of convex pieces sampled
+under the map's inverse, and a second sweeping the pen along the true
+cubic) and its seeded batteries: no cell wholly inside a random
+polyline's, dashed polyline's, curve's, arc's or closed polygon's stroke
+under 253; polylines and dashes within the oracle's measured bounds, no
+cell read past the stroke by its guard; strokes whole and in tiles
+within two levels; closed lines and curves turning into their start at
+0.9 to 2 times the tolerance, solid and dashed, under mirrors, swaps,
+rotations and skews, none read 2 pixels past the oracle's stroke, the
+solid ones without holes, and all the same in tiles; a circle's cubic
+junctions over-reading at most an eighth; lines run on exactly into curves under a
+rotation within 12 levels of the oracle; the named regressions of closed
+and wide strokes; and the costliest strokes' charges a cycle. Its long
+batteries, timing and memory probes are `#[ignore]`. `tests/fonts` is
+the encoder those fonts come from, shared with `tests/face.rs`.
 `tests/atlas.rs` holds the page over hand-built masks: placement apart
 with its gutter, the coverage copied intact, shelf sharing, the dirty
 band, blank and missing slots taking no space, the reset of a full page
@@ -4229,7 +4274,28 @@ takes `Segment`s in their own units, an `Affine` to device pixels, a
   so, as in FreeType, a cell is exact only where its windings do not
   differ inside it: an even-odd wall thinner than a cell reads its
   winding's fold rather than its area, and a +1 and a −1 lobe in one
-  cell cancel.
+  cell cancel. A stroke's pieces overlap (see "Strokes"), so a stroke is
+  covered on cells half a pixel each way (`MAX_FINE`, 2), each folded
+  nonzero on its own and a pixel the mean of its four: where two pieces'
+  edges cross one fine cell, it reads at most their overlap's area
+  within it more than the exact area, so a pixel at most the overlap
+  within such fine cells, where on whole cells it was all the overlap in
+  the pixel. Where a turn's inner sides meet the pieces do not overlap
+  there at all. On a ring of radius 10 and width 4, the inner edge reads
+  +0.0054 on the mean and 0.022 at most off a 256-sample oracle (+0.079
+  and 0.203 on whole cells); a hole of radius 2 in a ring of width 4 is
+  1.6% short of its area (26%); holes of radius 1 in rings of width 4 to
+  32 are 2 to 5% short (9 to 16% at 29a22cf06), of radius 2 under 2.1%
+  and of 3 and 4 under 1.3%. A line traced out and back reads as once,
+  128 (255 on whole cells), where its sides fall on fine rows' edges;
+  where they fall inside a fine row both pieces cover that row's part of
+  its cells, and a pixel row a side crosses reads up to a quarter of a
+  pixel more (at 8.25, 128 and 255 where once reads 64 and 191). Four
+  cells a pixel each way read +0.0065 and 0.042 on the ring, when two
+  read +0.010 and 0.099, but cost 5.8 times the corpus's stroke time on
+  whole cells; two cost 3.1 times at 4096 pixels and 3.4 at 8192. Stroke
+  tests that turn compare within half a square pixel a shape, or one
+  level a cell.
 - Reports. Each row of the region an edge crosses is reported top to
   bottom as one `span` from its first to its last cell written, and,
   when the winding past that is not zero, one `solid` run to the
@@ -4240,14 +4306,224 @@ takes `Segment`s in their own units, an `Affine` to device pixels, a
   and per line flattened, the rows and columns each clipped line crosses
   plus two, and the cells each reported row writes plus one. Spent, the
   fill is `FillError::Work` and its picture is refused whole, after part
-  of it may have been reported. `DEFAULT_FILL_WORK` is 2²⁶, four times a
-  4096-pixel square's cells; the costliest of 2630 fills over 650
-  icon-theme and diagram drawings fitted to 4096 pixels spent 11.7
-  million. It is a fill's budget, not a picture's: a painter drawing a
-  picture's many fills keeps a budget across them, and a fill's fixed
-  cost (its region's row and accumulator) is not charged. A glyph is not
-  charged: its mask axis and outline bounds already bound it, and none is
-  refused for work.
+  of it may have been reported. `DEFAULT_FILL_WORK`, one budget for a
+  fill or a stroke, is 2²⁸, sixteen times a 4096-pixel square's cells.
+  The costliest of 2630 fills over 650 icon-theme and diagram drawings
+  spent 11.7 million fitted to 4096 pixels and 46.5 million at 8192,
+  1/23 and 1/5.8 of it; the costliest stroke 1/7.3 and 1/1.8
+  ("Strokes"). Its bound is time: a unit takes about a nanosecond in the
+  corpus, and at most 4.9 ns in the hostile ops measured spending it
+  all, so one op is refused within about 1.3 s. Those were a fill of 2²⁸
+  segments zigzagging above the region (4.9 ns a unit, 1.32 s) or of
+  cubics there (4.5 ns, 1.21 s), and the strokes under "Strokes" (at
+  most 4.3 ns, 1.16 s). Ops whose edges reach the region at once (cubics
+  looping left of it, a zigzag within a row, fine round dashes across
+  it) were refused at `MAX_FILL_EDGES` within 50 ms; one whose edges
+  reach it only after work spent off it is refused when they do, that
+  work spent first. It is an op's budget, not a picture's: a painter
+  drawing a picture's many fills and strokes keeps a budget across them,
+  and an op's fixed cost (its region's row and accumulator) is not
+  charged. A glyph is not charged: its mask axis and outline bounds
+  already bound it, and none is refused for work.
+
+### Strokes
+
+`Rasterizer::stroke` fills the shape a pen sweeps along a path through
+`fill`'s accumulator, scratch, edge bound and release, on cells twice
+as fine each way (see "Rules"). It takes the path's `Segment`s, the
+`Affine`, a `Stroke` (`width`, `join`, `cap`, `miter_limit`, `dashes`
+and `dash_offset`, in the path's units), the `Region`, a `Work` and a
+`Spans` sink; td-page maps td-svg's `Stroke` onto it field for field.
+It lives in `stroke.rs`, td-ui's alone: td-compositor and
+td-recipe-eval mount `coverage` without it, and the crate-visible
+`cover`, its fine cells and the `Flattener` it draws through go unused
+there.
+
+- Outline. The outline is made in the path's units and each of its lines
+  mapped and clipped as a fill's are, so under a map stretching one way
+  more the pen is an ellipse in device pixels. Each segment adds its two
+  sides a half width out; each turn its join on the outer side; each end
+  of an open subpath or of a dash its cap. On the inner side of a turn
+  the two sides meet h tan(θ/2) from the vertex, θ the turn and h the
+  half width, and the two rectangles' overlap there, a kite, reaches h
+  sin θ back along each as well. Where the larger is within both
+  segments (within the dash there), the inner side runs through where
+  they meet and the kite is taken out; otherwise it is two edges through
+  the vertex, a pivot, and the kite is kept. Edge for edge that is a
+  rectangle per segment and a wedge per join and cap, all wound alike,
+  less the kites taken out, each within both its rectangles; filled
+  `NonZero`, so where pieces overlap they wind twice and cover once. A
+  point of a piece winds once for each rectangle, join and cap holding
+  it, less once for each kite: on an open piece the kites holding a
+  point link the rectangles holding it as a path's do, one fewer than
+  they, so it winds at least once. A closed piece's last turn meets only
+  where some other turn's kite stands clear of its own (their discs
+  about the vertices, of radius h / cos(θ/2), apart), else pivots, so no
+  point is in every kite.
+- Curves. A curve is flattened by Wang's bound on its device points, in
+  pixels, rounded up to a power of two and at most 4096 steps a piece;
+  each step turns to the next by the pen swept round about the vertex:
+  the outer side's arc and, where neither step's rectangle holds it (one
+  does once it is h sin θ long, θ the turn, or h past a quarter turn,
+  where the wedge reaches h along it), the wedge between the two inner
+  sides. Past a quarter turn that is conservative: on a curve the step
+  before a short one holds what it does not, and at hairline cusps the
+  wedge over-reads the swept pen by up to 17 levels where h sin θ would
+  not (92 of 160 cusps measured; 11 of 6000 random strokes, by 4 to 8).
+  No stroke was found that h sin θ leaves a hole in, so no test pins
+  the choice; it is kept because the winding proof needs it. Its
+  stroke is so the pen's normals swept along the flattened curve and
+  turned round on both sides at each vertex, whose
+  sides are within the flattening's thirty-second of a pixel of the true
+  stroke's at any width: where the curve is tighter than the half width,
+  so its normals cross past its centre of curvature, the wedges hold
+  what the normals sweep there, and at a cusp the pen turns about the
+  point. Its ends turn round to its true end tangents, so its joins and
+  caps are the curve's; the last step's rectangle still ends across its
+  chord, so its corner reaches past a butt or square end by up to the
+  half width times the angle between that chord and the tangent, read
+  once (the step holds the turn's wedge); so does the first step's, and
+  past a bevel's edge (a half width of 10 px at a 166° turn read 197
+  against 39 in one cell). Where a curve's end tangent is
+  the next segment's start, or within the tolerance of it (h F (1 − cos
+  θ) at most a thirty-second of a pixel, F the map's stretch below: the
+  arc or a miter's tip between them at most so far out), the last step
+  turns to the next segment's first in one, as a step within a curve
+  does, so a smooth junction's inner sides meet as a step's do; a line
+  turned back within it toward the last step turns from that step in
+  one corner too. A closed piece's first turn, from its first direction
+  to its first step's, waits for its end to be turned likewise, whatever
+  the piece starts with; and where a closing join within the tolerance
+  is let go, the piece still turns to its first direction before it
+  ends, since its first rectangle starts along that, not along the
+  tangent the let-go join came from, and an outline left open by the
+  difference reads along the row to the region's edge. A closed piece
+  that starts with a line and closes into it from a curve pivots there
+  instead, its closing turn having nothing ahead: under a rotation such
+  a junction reads up to 27 levels over in a cell (a rounded rectangle
+  begun at a corner, r 8, width 15), within the fine-cell rule, where
+  one begun mid-side is within 4 of the true stroke. Offsetting the
+  curve itself is not attempted.
+- Joins. At a vertex of the path SVG 2's join (painting §13.5.7): a
+  miter "If 1 / sin(θ / 2) ≤ stroke-miterlimit", θ the angle between the
+  two segments, else the bevel; a round join the arc between the two
+  sides. A reversal is beveled under `Miter`; segments in line add
+  nothing. Arcs, here and in caps, are chords straying at most a
+  thirty-second of a pixel, under the map's greatest stretch (taken as
+  its Frobenius norm, at most √2 times more), as is the tolerance a
+  smooth junction is joined within.
+- Caps. `Butt` adds nothing past the end, `Square` half a width,
+  `Round` a half disc. "Any other type of zero-length subpath, such as
+  'M 10,10 L 10,10' or 'M 30,30 Z' will also not be stroked if the
+  stroke-linecap property has a value of butt" (§13.5.1, note); under
+  round "the stroke for that subpath consists solely of a full circle
+  centered at the subpath's point", and under square "a square with side
+  length equal to the stroke width, centered at the subpath's point, and
+  oriented such that two of its sides are parallel to the effective
+  tangent at that subpath's point" (§13.5.4). That tangent is the
+  direction at the end of the closest segment before it; with none, at
+  the start of the closest one after it; the x axis for a path of no
+  length (paths §9.4). A moveto alone draws nothing: "any subpath
+  consisting of a moveto but no following line drawing command will not
+  be stroked" (§13.5.1, note).
+- Dashes. As SVG 2's dash positions (§13.5.7): an odd count "is repeated
+  to yield an even number of values"; a negative offset is the sum less
+  it, then the offset is taken modulo the sum; "The dashing pattern is
+  reset and begins again at the start of each subpath"; and "If all of
+  the values in the list are zero, then the stroke is rendered as a
+  solid line without any dashing" (those three, §13.5.6). Each dash is
+  capped at both ends and joined within; a dash of no length is a dot
+  under round and square caps. An offset exactly at a dash's end starts
+  each subpath with that dash at no length, the first entry "whose
+  running sum reaches it", so a dot there; a dash beginning exactly at
+  an open subpath's end is one too. A dash ending exactly at a vertex
+  ends there, capped, without the join; one beginning there starts
+  along the next segment. On a curve the pattern runs along the
+  flattened curve, so its phase drifts from the curve's by up to about
+  a tenth of a pixel over a tight one, and a dash's caps there are
+  across the chord of the step it falls in, not the curve's normal. The
+  positions and the ideal stroke shape have no case for a closed subpath
+  (applied to one undashed they would cap it, which paths §9.3.4's join
+  of "the end of the final segment of the subpath" with "the start of
+  the initial segment" rules out), so td does as cairo does: a closed
+  subpath in a dash at both its start and its end joins that last dash
+  to the first across the start, uncapped. Skia's dasher, as its source
+  is remembered, does the same, appending the first dash to the last
+  without a moveto.
+- Fine patterns (a deviation). A pattern whose sum, under the map's
+  greatest stretch (its larger singular value, so a quarter pixel along
+  the way it is longest), is under a quarter of a pixel is drawn as the
+  solid stroke at the coverage its dashes average: their share of the
+  sum, each lengthened by its two caps (a square's width, a round's π/4
+  of it), at most 1. SVG draws each dash; at that scale their coverage
+  is that average, and cutting them would cost a unit each and sum
+  thousands of overlapping caps' edges in f32, which left residues past
+  the pen (at width 30 under square caps, [10⁻⁴, 10⁻⁴] read above 2 in
+  406 cells past it). A pattern under square caps whose every gap is
+  under the width is solid too at any scale, its caps closing the gaps;
+  td does not yet draw it so.
+- Culling. What the stroke puts in place of a part outside the region
+  stays outside it: within √2 half widths under the map's stretch, a
+  square cap's corner, and a pixel. An arc piece whose triangle of ends
+  and tangents misses the region is its chord; a curve piece whose
+  control points, so grown, miss it is its chord, turned to and from as
+  its steps would be. A curve piece with more steps than 4096, or far
+  larger than the region, is halved, each half taking half its steps,
+  so its points and turns are its whole's whatever the region: a
+  stroke drawn whole and in tiles is the same within two levels. A
+  dashed line has its dashes cut only along the part within the grown
+  region (Liang and Barsky's clip); past the rest the pattern moves in a
+  step, modulo its sum, the line drawn solid there and its dashes' ends
+  moved to the region's side. A dashed curve outside it moves the
+  pattern by its flattened length. Dashes far off the region so cost
+  nothing, and a pen of 10⁹ about a hundred units.
+- Bounds. A width, limit, offset or dash that is not finite, a negative
+  width or dash, a limit below 1, or a point not finite refuses the
+  stroke, `FillError::Size`, as do the fill's region, map and point
+  bounds; a width of 0 draws nothing. A stroke is bounded by
+  `MAX_FILL_EDGES` and its arcs by 48 halvings, past which a piece of
+  under 2⁻⁵⁰ of a turn is its chord. It holds at most a quarter of
+  `MAX_FILL_EDGES` square dots waiting for a direction, 16 bytes each (4
+  MiB), and is refused `FillError::Edges` at one more: placed in the
+  region, each is a square of six edges, so as many would pass the edge
+  bound. Its accumulator is 8 fine rows of twice the region's width, a
+  fill's 16 rows' cells; it adds a float a column for the pixels' sums
+  (32 KiB at 8192) and a band bucket per 4 pixel rows.
+- Cost. A stroke charges its `Work` 8 units per edge it makes, whether
+  or not it reaches the region (making, keeping and sweeping one costs
+  about as much as eight cells resolved), 3 per segment, a unit per
+  turn, 10 per curve's set-up (its tangents, device points and steps), 2
+  per curve piece, a unit per flattened step, 3 per arc piece, a unit
+  per dashed line clipped and per step of the dash pattern, 3 for a
+  pattern wrapped past a skipped length in its exact remainder, the
+  steps of a culled dashed curve's length, a unit per square dot held
+  until a segment gives it a direction, and a fill's charges for each
+  line and for each fine row and pixel row reported. Lengths are summed
+  as square roots of squares, not `hypot` (the path's points are f32s,
+  so the squares stay finite), and a culled curve's length by forward
+  differences: `hypot` cost a stroke of short segments several times
+  more. A unit is a nanosecond or so: the 481 corpus strokes below spent
+  1.0 ns a unit and 0.95 at 4096 pixels and 8192. The costliest hostile
+  strokes per unit measured spending the whole budget
+  (`tests/stroke_oracle/time_probe.rs`) were four segments under a pen
+  of 10¹⁵⁰ whose cubic is halved through the region (4.2 ns a unit, 1.13
+  s), quadratics and cubics above the region in a gap of the pattern
+  (3.3 and 2.9 ns), lines there (3.4, along its rows 3.7), subpaths of a
+  moveto and a close (2.4), movetos alone (2.1), culled dashed cubics
+  (2.0) and dashed cubics above it (1.8); hairline dots 0.26 pixels
+  apart on lines 8192 long just past the margin (3.7 along the region's
+  row, 3.5 down its column, 0.98 s; 5.0 to 5.5 ns and 1.46 s while the
+  wrap was a unit); and zigzags above it (1.6 ns mitered, 1.7 round),
+  round dashes 0.26 pixels apart within its margin (1.9) and a wide
+  pen's dashes along its margin (1.3 butt, 2.0 round). The same
+  hairline dots on lines 10⁹ long ran 4.3 ns (1.16 s), and from 10²² to
+  10²⁹ long 4.1, for the remainder's cost. The worst measured are so
+  the four segments and those dots, 4.2 to 4.3 ns a unit, about 1.2 s. Dashes along a wide
+  pen's margin can still be refused for their work, `FillError::Work`.
+  It shares `DEFAULT_FILL_WORK`: the costliest of the 481 strokes over
+  the 650 corpus drawings spent 37 million at 4096 pixels (p99 5.0
+  million), 1/7.3 of it, and 148 million at 8192 (p99 20 million),
+  1/1.8. The most edges one made was 2558 and 5118.
 
 ### The atlas executor
 

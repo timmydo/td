@@ -35,10 +35,13 @@ pub const BAND_ROWS: usize = 16;
 /// here because td-compositor and td-recipe-eval mount this file without
 /// `picture`.
 pub const MAX_BAND_WIDTH: usize = 8192;
-/// A fill's default work: four times the cells of a 4096-pixel square
-/// region. The costliest of 2630 fills, over 650 icon theme and diagram
-/// drawings fitted to 4096 pixels, spent 11.7 million, under a fifth.
-pub const DEFAULT_FILL_WORK: u64 = 1 << 26;
+/// A fill's or a stroke's default work: 2²⁸, sixteen times the cells of a
+/// 4096-pixel square region. A unit takes 1 to 5 ns, so an op spending it
+/// all takes at most about 1.4 s (td-ui/DESIGN.md, "Reader and
+/// coverage"). The costliest of the corpus's 2630 fills spent 11.7
+/// million at 4096 pixels and 46.5 million at 8192; of its 481 strokes,
+/// 37 and 148 million.
+pub const DEFAULT_FILL_WORK: u64 = 1 << 28;
 /// Edges one fill keeps at most: with its two band indices each is 32
 /// bytes, so 32 MiB. Past it the fill is refused.
 pub const MAX_FILL_EDGES: usize = 1 << 20;
@@ -55,7 +58,19 @@ const RETAINED_EDGES: usize = 1 << 14;
 /// place is lost to f64's precision.
 const MAX_POINT: f64 = (1u128 << 100) as f64;
 /// Halvings of one cubic at most before it is flattened as it is.
-const MAX_SPLITS: u32 = 40;
+pub(crate) const MAX_SPLITS: u32 = 40;
+/// The finest a stroke's cells may be: so many to a pixel each way.
+pub(crate) const MAX_FINE: usize = 2;
+
+/// The cells a cover resolves its lines on.
+#[derive(Clone, Copy)]
+pub(crate) enum Cells {
+    /// A pixel each, folded by the rule: a fill's.
+    Whole(Rule),
+    /// `MAX_FINE` a pixel each way (the map already so scaled), each
+    /// folded nonzero and a pixel their mean: a stroke's.
+    Fine,
+}
 /// Lines one cubic piece is flattened into, at most: past what any piece
 /// within four region diagonals needs, so it binds only at `MAX_SPLITS`.
 const MAX_PIECE_SEGMENTS: usize = 4096;
@@ -128,7 +143,10 @@ impl Affine {
     };
 
     fn apply(&self, (x, y): (f32, f32)) -> (f64, f64) {
-        let (x, y) = (f64::from(x), f64::from(y));
+        self.apply_f64((f64::from(x), f64::from(y)))
+    }
+
+    fn apply_f64(&self, (x, y): (f64, f64)) -> (f64, f64) {
         (
             self.a * x + self.c * y + self.e,
             self.b * x + self.d * y + self.f,
@@ -574,7 +592,64 @@ impl Rasterizer {
         work: &mut Work,
         out: &mut impl Spans,
     ) -> Result<(), FillError> {
-        let filled = self.fill_region(path, map, rule, region, work, out);
+        self.cover(map, Cells::Whole(rule), region, work, out, |flat| {
+            let mut start = flat.place(map, (0.0, 0.0));
+            let mut pen = start;
+            for segment in path {
+                flat.work.charge(1)?;
+                match segment {
+                    Segment::Move(to) => {
+                        flat.line(pen, start)?;
+                        start = flat.place(map, to);
+                        pen = start;
+                    }
+                    Segment::Line(to) => {
+                        let to = flat.place(map, to);
+                        flat.line(pen, to)?;
+                        pen = to;
+                    }
+                    Segment::Quad(control, to) => {
+                        let (control, to) = (flat.place(map, control), flat.place(map, to));
+                        // Raised to the cubic it is exactly.
+                        let lift = |end: (f64, f64)| {
+                            (
+                                end.0 + 2.0 / 3.0 * (control.0 - end.0),
+                                end.1 + 2.0 / 3.0 * (control.1 - end.1),
+                            )
+                        };
+                        flat.cubic([pen, lift(pen), lift(to), to], 0)?;
+                        pen = to;
+                    }
+                    Segment::Cubic(first, second, to) => {
+                        let (first, second) = (flat.place(map, first), flat.place(map, second));
+                        let to = flat.place(map, to);
+                        flat.cubic([pen, first, second, to], 0)?;
+                        pen = to;
+                    }
+                    Segment::Close => {
+                        flat.line(pen, start)?;
+                        pen = start;
+                    }
+                }
+            }
+            flat.line(pen, start)
+        })
+    }
+
+    /// The accumulator over the lines `draw` makes in `region` under
+    /// `map`, resolved on `cells` into `out`: `fill`'s and `stroke`'s one
+    /// course. Room for more than `RETAINED_EDGES` edges is let go when
+    /// it ends, on `Ok` or `Err`.
+    pub(crate) fn cover(
+        &mut self,
+        map: &Affine,
+        cells: Cells,
+        region: Region,
+        work: &mut Work,
+        out: &mut impl Spans,
+        draw: impl FnOnce(&mut Flattener<'_>) -> Result<(), FillError>,
+    ) -> Result<(), FillError> {
+        let covered = self.cover_region(map, cells, region, work, out, draw);
         let Bands { order, active, .. } = &mut self.bands;
         if self.edges.capacity() > RETAINED_EDGES {
             std::mem::take(&mut self.edges);
@@ -584,17 +659,17 @@ impl Rasterizer {
                 std::mem::take(indices);
             }
         }
-        filled
+        covered
     }
 
-    fn fill_region(
+    fn cover_region(
         &mut self,
-        path: impl IntoIterator<Item = Segment>,
         map: &Affine,
-        rule: Rule,
+        cells: Cells,
         region: Region,
         work: &mut Work,
         out: &mut impl Spans,
+        draw: impl FnOnce(&mut Flattener<'_>) -> Result<(), FillError>,
     ) -> Result<(), FillError> {
         let width = i64::from(region.right) - i64::from(region.left);
         let height = i64::from(region.bottom) - i64::from(region.top);
@@ -614,6 +689,10 @@ impl Rasterizer {
         crate::allocation::resize(&mut self.row, columns, 0)?;
         // Lines are made before the rows they reach are known.
         self.edges.clear();
+        let rule = match cells {
+            Cells::Whole(rule) => rule,
+            Cells::Fine => return self.cover_fine(region, work, out, draw),
+        };
         self.grid.begin(columns, rows, rows.min(BAND_ROWS))?;
         let mut flat = Flattener {
             edges: &mut self.edges,
@@ -622,46 +701,7 @@ impl Rasterizer {
             size: (columns as f64, rows as f64),
             diagonal: (columns as f64).hypot(rows as f64),
         };
-        let mut start = flat.place(map, (0.0, 0.0));
-        let mut pen = start;
-        for segment in path {
-            flat.work.charge(1)?;
-            match segment {
-                Segment::Move(to) => {
-                    flat.line(pen, start)?;
-                    start = flat.place(map, to);
-                    pen = start;
-                }
-                Segment::Line(to) => {
-                    let to = flat.place(map, to);
-                    flat.line(pen, to)?;
-                    pen = to;
-                }
-                Segment::Quad(control, to) => {
-                    let (control, to) = (flat.place(map, control), flat.place(map, to));
-                    // Raised to the cubic it is exactly.
-                    let lift = |end: (f64, f64)| {
-                        (
-                            end.0 + 2.0 / 3.0 * (control.0 - end.0),
-                            end.1 + 2.0 / 3.0 * (control.1 - end.1),
-                        )
-                    };
-                    flat.cubic([pen, lift(pen), lift(to), to], 0)?;
-                    pen = to;
-                }
-                Segment::Cubic(first, second, to) => {
-                    let (first, second) = (flat.place(map, first), flat.place(map, second));
-                    let to = flat.place(map, to);
-                    flat.cubic([pen, first, second, to], 0)?;
-                    pen = to;
-                }
-                Segment::Close => {
-                    flat.line(pen, start)?;
-                    pen = start;
-                }
-            }
-        }
-        flat.line(pen, start)?;
+        draw(&mut flat)?;
         let (left, top) = (region.left, region.top);
         let row_out = &mut self.row;
         let resolve = |grid: &mut Grid, band_top: usize, end: usize| {
@@ -701,7 +741,143 @@ impl Rasterizer {
             }
             Ok::<(), FillError>(())
         };
-        sweep(&mut self.grid, &self.edges, &mut self.bands, resolve)
+        sweep(
+            &mut self.grid,
+            &self.edges,
+            &mut self.bands,
+            BAND_ROWS,
+            resolve,
+        )
+    }
+
+    /// `cover_region` on `Cells::Fine`: a band is `BAND_ROWS / MAX_FINE`
+    /// fine rows, 4 pixel rows of `MAX_FINE` each, of fine cells twice the
+    /// region's width, so the accumulator holds no more cells than a
+    /// fill's 16 rows. Each fine cell's running sum is folded nonzero on
+    /// its own, and a pixel is the mean of its fine cells.
+    fn cover_fine(
+        &mut self,
+        region: Region,
+        work: &mut Work,
+        out: &mut impl Spans,
+        draw: impl FnOnce(&mut Flattener<'_>) -> Result<(), FillError>,
+    ) -> Result<(), FillError> {
+        let fine = MAX_FINE;
+        let (columns, rows) = (self.row.len(), {
+            let height = i64::from(region.bottom) - i64::from(region.top);
+            height.max(0) as usize
+        });
+        let (wide, tall) = (columns * fine, rows * fine);
+        let band_rows = BAND_ROWS / fine;
+        self.columns.clear();
+        crate::allocation::resize(&mut self.columns, columns, 0.0)?;
+        self.grid.begin(wide, tall, tall.min(band_rows))?;
+        let scale = fine as f64;
+        let mut flat = Flattener {
+            edges: &mut self.edges,
+            work,
+            origin: (
+                f64::from(region.left) * scale,
+                f64::from(region.top) * scale,
+            ),
+            size: (wide as f64, tall as f64),
+            diagonal: (wide as f64).hypot(tall as f64),
+        };
+        draw(&mut flat)?;
+        let (left, top) = (region.left, region.top);
+        let (row_out, sums) = (&mut self.row, &mut self.columns);
+        let share = 1.0 / (fine * fine) as f32;
+        let resolve = |grid: &mut Grid, band_top: usize, end: usize| {
+            let stride = grid.stride;
+            // A band's pixel rows, each of `fine` fine rows from its first.
+            for pixel_top in (0..end - band_top).step_by(fine) {
+                // Each fine row's folded coverage past its last cell
+                // written, from the fine column after it.
+                let mut rests = [(0usize, 0.0f32); MAX_FINE];
+                let (mut first, mut last) = (usize::MAX, 0usize);
+                for (band_row, rest) in (pixel_top..end - band_top).zip(&mut rests) {
+                    let Some(touched) = grid.touched.get_mut(band_row) else {
+                        break;
+                    };
+                    let (low, high) = std::mem::replace(touched, UNTOUCHED);
+                    if low > high {
+                        continue;
+                    }
+                    let base = band_row * stride;
+                    work.charge((high - low + 2) as u64)?;
+                    if low < wide {
+                        // Whole pixels: the fine cells before `low` and
+                        // past `high` in them are zero.
+                        let (from, to) = (low / fine, ((high + 1).min(wide) - 1) / fine);
+                        let cells = grid
+                            .cells
+                            .get(base + from * fine..base + (to + 1) * fine)
+                            .unwrap_or_default();
+                        let totals = sums.get_mut(from..=to).unwrap_or_default();
+                        let sum = fold_fine(cells, totals, |s| s.abs().min(1.0));
+                        *rest = ((to + 1) * fine, sum.abs().min(1.0));
+                        first = first.min(from);
+                        last = last.max(to);
+                    }
+                    grid.cells
+                        .get_mut(base + low..(base + high + 1).min(base + stride))
+                        .unwrap_or_default()
+                        .fill(0.0);
+                }
+                if first > last {
+                    continue;
+                }
+                // Within the reported pixels, each fine row's rest fills
+                // its fine cells past its last; past them it is constant.
+                let mut beyond = 0.0f32;
+                for &(from, rest) in &rests {
+                    if rest == 0.0 {
+                        continue;
+                    }
+                    beyond += rest * fine as f32;
+                    let mut column = from;
+                    while column < (last + 1) * fine {
+                        let pixel = column / fine;
+                        let next = ((pixel + 1) * fine).min((last + 1) * fine);
+                        if let Some(total) = sums.get_mut(pixel) {
+                            *total += rest * (next - column) as f32;
+                        }
+                        column = next;
+                    }
+                }
+                work.charge((last - first + 2) as u64)?;
+                let pixels = sums.get_mut(first..=last).unwrap_or_default();
+                for (total, alpha) in pixels.iter_mut().zip(row_out.iter_mut()) {
+                    *alpha = to_byte(*total * share);
+                    *total = 0.0;
+                }
+                // Within the region, so these fit its i32 edges.
+                let y = top + ((band_top + pixel_top) / fine) as i32;
+                let seen = last - first + 1;
+                out.span(
+                    y,
+                    left + first as i32,
+                    row_out.get(..seen).unwrap_or_default(),
+                );
+                let solid = to_byte(beyond * share);
+                if last + 1 < columns && solid > 0 {
+                    out.solid(
+                        y,
+                        left + (last + 1) as i32,
+                        (columns - last - 1) as u32,
+                        solid,
+                    );
+                }
+            }
+            Ok::<(), FillError>(())
+        };
+        sweep(
+            &mut self.grid,
+            &self.edges,
+            &mut self.bands,
+            band_rows,
+            resolve,
+        )
     }
 
     /// A glyph's edge in grid units, added as it is made to the one band
@@ -785,10 +961,12 @@ fn sweep(
     grid: &mut Grid,
     edges: &[Edge],
     bands: &mut Bands,
+    band_rows: usize,
     mut resolve: impl FnMut(&mut Grid, usize, usize) -> Result<(), FillError>,
 ) -> Result<(), FillError> {
     let rows = grid.rows;
-    let count = rows.div_ceil(BAND_ROWS);
+    let band_rows = band_rows.max(1);
+    let count = rows.div_ceil(band_rows);
     let Bands {
         starts,
         order,
@@ -798,7 +976,7 @@ fn sweep(
     crate::allocation::resize(starts, count + 1, 0)?;
     let live = |edge: &Edge| edge.first_row() < edge.end_row(rows);
     for edge in edges.iter().filter(|edge| live(edge)) {
-        if let Some(start) = starts.get_mut(edge.first_row() / BAND_ROWS + 1) {
+        if let Some(start) = starts.get_mut(edge.first_row() / band_rows + 1) {
             *start += 1;
         }
     }
@@ -810,7 +988,7 @@ fn sweep(
     order.clear();
     crate::allocation::resize(order, total, 0)?;
     for (index, edge) in edges.iter().enumerate().filter(|(_, edge)| live(edge)) {
-        if let Some(start) = starts.get_mut(edge.first_row() / BAND_ROWS) {
+        if let Some(start) = starts.get_mut(edge.first_row() / band_rows) {
             if let Some(slot) = order.get_mut(*start) {
                 // Below `MAX_FILL_EDGES`, so it fits.
                 *slot = index as u32;
@@ -822,8 +1000,8 @@ fn sweep(
     active.clear();
     let mut begun = 0;
     for band in 0..count {
-        let top = band * BAND_ROWS;
-        let end = (top + BAND_ROWS).min(rows);
+        let top = band * band_rows;
+        let end = (top + band_rows).min(rows);
         let ended = starts.get(band).copied().unwrap_or(begun);
         let fresh = order.get(begun..ended).unwrap_or_default();
         begun = ended;
@@ -844,7 +1022,7 @@ fn sweep(
 
 /// A path's lines and cubics into clipped edges, in device pixels less
 /// the region's origin.
-struct Flattener<'a> {
+pub(crate) struct Flattener<'a> {
     edges: &'a mut Vec<Edge>,
     work: &'a mut Work,
     origin: (f64, f64),
@@ -860,12 +1038,27 @@ impl Flattener<'_> {
         (x - self.origin.0, y - self.origin.1)
     }
 
+    /// `place` for a point already in f64.
+    pub(crate) fn place_f64(&self, map: &Affine, point: (f64, f64)) -> (f64, f64) {
+        let (x, y) = map.apply_f64(point);
+        (x - self.origin.0, y - self.origin.1)
+    }
+
+    /// The region's width and height, and its diagonal.
+    pub(crate) fn size(&self) -> ((f64, f64), f64) {
+        (self.size, self.diagonal)
+    }
+
+    pub(crate) fn charge(&mut self, units: u64) -> Result<(), FillError> {
+        self.work.charge(units)
+    }
+
     /// Clips a line to the region: parts above, below or right of it
     /// wind none of its cells and are dropped, and parts left of it are
     /// moved onto its left edge, where they still wind the cells right of
     /// them. A row's winding past its last edge is then constant, and
     /// reported as a solid run.
-    fn line(&mut self, a: (f64, f64), b: (f64, f64)) -> Result<(), FillError> {
+    pub(crate) fn line(&mut self, a: (f64, f64), b: (f64, f64)) -> Result<(), FillError> {
         let (width, height) = self.size;
         // Before a horizontal line is passed over, so one along a row is
         // refused too.
@@ -957,14 +1150,7 @@ impl Flattener<'_> {
             self.cubic([p0, a, d, f], splits + 1)?;
             return self.cubic([f, e, c, p3], splits + 1);
         }
-        // Wang's bound: a cubic's chords after n equal steps stray at most
-        // 3/4 of its larger second difference over n², a thirty-second of
-        // a pixel at n = √(24 m).
-        let second = |p: (f64, f64), q: (f64, f64), r: (f64, f64)| {
-            (p.0 - 2.0 * q.0 + r.0).hypot(p.1 - 2.0 * q.1 + r.1)
-        };
-        let most = second(p0, p1, p2).max(second(p1, p2, p3));
-        let steps = ((24.0 * most).sqrt().ceil() as usize).clamp(1, MAX_PIECE_SEGMENTS);
+        let steps = cubic_steps(points);
         let mut pen = p0;
         for step in 1..=steps {
             let t = step as f64 / steps as f64;
@@ -986,9 +1172,48 @@ impl Flattener<'_> {
     }
 }
 
+/// Wang's bound: a cubic's chords after n equal steps stray at most 3/4
+/// of its larger second difference over n², a thirty-second of a pixel
+/// at n = √(24 m), here of device points.
+pub(crate) fn cubic_steps([p0, p1, p2, p3]: [(f64, f64); 4]) -> usize {
+    let second = |p: (f64, f64), q: (f64, f64), r: (f64, f64)| {
+        (p.0 - 2.0 * q.0 + r.0).hypot(p.1 - 2.0 * q.1 + r.1)
+    };
+    let most = second(p0, p1, p2).max(second(p1, p2, p3));
+    ((24.0 * most).sqrt().ceil() as usize).clamp(1, MAX_PIECE_SEGMENTS)
+}
+
 /// Whether a placed point is within `MAX_POINT` on both axes; NaN is not.
 fn held((x, y): (f64, f64)) -> bool {
     x.abs() <= MAX_POINT && y.abs() <= MAX_POINT
+}
+
+/// Each pixel's `fine` cells' coverage, by `fold` of their running sum,
+/// added to its total; the sum after them.
+fn fold_fine(cells: &[f32], totals: &mut [f32], fold: impl Fn(f32) -> f32) -> f32 {
+    let mut sum = 0.0f32;
+    let (pixels, _) = cells.as_chunks::<MAX_FINE>();
+    // Past an edge's cells the sum holds: its coverage is kept.
+    let mut held = fold(sum);
+    for (pixel, total) in pixels.iter().zip(totals) {
+        if pixel.iter().all(|&cell| cell == 0.0) {
+            *total += held * MAX_FINE as f32;
+            continue;
+        }
+        let mut covered = 0.0f32;
+        for cell in pixel {
+            sum += *cell;
+            covered += fold(sum);
+        }
+        *total += covered;
+        held = fold(sum);
+    }
+    sum
+}
+
+/// Coverage 0 to 1 as a byte, rounded.
+fn to_byte(coverage: f32) -> u8 {
+    (coverage.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 /// A cell's coverage from its winding sum, as a byte.

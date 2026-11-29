@@ -757,6 +757,14 @@ fn a_tall_fill_keeps_one_band_of_scratch() {
 }
 
 #[test]
+fn the_default_work_is_the_budget_its_time_bound_is_measured_for() {
+    // td-ui/DESIGN.md's "Cost" times hostile ops spending 2²⁸ units at
+    // most 1.4 s, and the corpus's costliest stroke at 8192 pixels fits
+    // it 1.8 times over: a change to it is a change to those.
+    assert_eq!(DEFAULT_FILL_WORK, 1 << 28);
+}
+
+#[test]
 fn a_fill_spends_its_work_exactly_and_is_refused_past_it() {
     // Five segments; the two vertical lines cross three rows each, two
     // more units apiece; three rows resolved from column 1 to the right

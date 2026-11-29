@@ -113,6 +113,7 @@ pub mod reportable;
 pub mod rich;
 pub mod sfnt;
 pub mod split;
+pub mod stroke;
 mod sys;
 pub mod text;
 pub mod theme;
