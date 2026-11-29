@@ -7573,6 +7573,30 @@ mod tests {
             .collect()
     }
 
+    /// `asked` with each of its runs of `runs` lengths sorted: pictures
+    /// asked together are asked on concurrent fetch slots, and reach the
+    /// fetcher in either order. The runs keep their order, as one asked
+    /// after another came does.
+    fn in_runs(mut asked: Vec<String>, runs: &[usize]) -> Vec<String> {
+        assert_eq!(runs.iter().sum::<usize>(), asked.len(), "{asked:?}");
+        let mut start = 0;
+        for run in runs {
+            asked[start..start + run].sort();
+            start += run;
+        }
+        asked
+    }
+
+    #[test]
+    fn runs_cover_the_asks_exactly() {
+        let asked = |urls: &[&str]| urls.iter().map(|url| url.to_string()).collect::<Vec<_>>();
+        assert_eq!(in_runs(asked(&["s", "b", "a"]), &[2, 1]), ["b", "s", "a"]);
+        for runs in [&[5][..], &[2, 2], &[1], &[]] {
+            let over = std::panic::catch_unwind(|| in_runs(asked(&["c", "b", "a"]), runs));
+            assert!(over.is_err(), "{runs:?}");
+        }
+    }
+
     /// The address the first picture shows.
     fn first_shown(app: &App) -> Option<String> {
         let img = laid(app).tree().pictures()[0];
@@ -8207,8 +8231,8 @@ mod tests {
         typed(&mut app, "example.org/q");
         pictured(&mut app);
         assert_eq!(
-            png_asks(&table),
-            ["https://example.org/s.png", "https://example.org/a.png"]
+            in_runs(png_asks(&table), &[2]),
+            ["https://example.org/a.png", "https://example.org/s.png"]
         );
         let term = app
             .current
@@ -8220,11 +8244,12 @@ mod tests {
             .unwrap();
         let hold = term.charge(term.limit() - term.used() - 1024).unwrap();
         resized(&mut app, at(2));
+        // The replacement after both came.
         assert_eq!(
-            png_asks(&table),
+            in_runs(png_asks(&table), &[2, 1]),
             [
-                "https://example.org/s.png",
                 "https://example.org/a.png",
+                "https://example.org/s.png",
                 "https://example.org/b.png"
             ]
         );
@@ -8969,7 +8994,7 @@ mod tests {
         typed(&mut app, "example.org/v");
         pictured(&mut app);
         assert_eq!(
-            png_asks(&table),
+            in_runs(png_asks(&table), &[2]),
             [
                 "https://example.org/big.png",
                 "https://example.org/small.png"
@@ -9141,7 +9166,7 @@ mod tests {
                 Surface::new(width, 600, Scale::new(scale).unwrap()).unwrap(),
             );
             assert_eq!(
-                png_asks(&table),
+                in_runs(png_asks(&table), &[2]),
                 ["https://example.org/a.png", "https://example.org/b.png"]
             );
         }
