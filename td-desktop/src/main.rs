@@ -13,18 +13,28 @@ fn diagnostic(why: impl std::fmt::Display) -> String {
 
 fn run() -> Result<(), String> {
     let mut words = env::args_os().skip(1);
+    const USAGE: &str = "usage: td-desktop [--fit] [user@]host";
     let arg = words.next();
+    let second = words.next();
     if words.next().is_some() {
-        return Err(diagnostic("usage: td-desktop [user@]host"));
+        return Err(diagnostic(USAGE));
     }
-    match arg.as_deref().and_then(std::ffi::OsStr::to_str) {
-        Some("--help") => {
-            println!("usage: td-desktop [user@]host\nF8 opens remote apps and workspaces. F9 copies text from the desktop. F10 sends local clipboard text.");
+    match (
+        arg.as_deref().and_then(std::ffi::OsStr::to_str),
+        second.as_deref(),
+    ) {
+        (Some("--help"), None) => {
+            println!("{USAGE}\nThe desktop matches the window. --fit keeps the remote layout and scales the whole desktop.\nF8 opens remote apps and workspaces. F9 copies text from the desktop. F10 sends local clipboard text.");
             Ok(())
         }
-        Some("--serve") => transport::serve().map_err(diagnostic),
-        Some(host) => viewer::run(Host::parse(host)?),
-        None => Err(diagnostic("usage: td-desktop [user@]host")),
+        (Some("--serve"), None) => transport::serve(td_desktop_protocol::NATIVE_VERSION),
+        (Some("--serve-viewport"), None) => transport::serve(td_desktop_protocol::VERSION),
+        (Some("--fit"), Some(host)) => viewer::run(
+            Host::parse(host.to_str().ok_or_else(|| diagnostic(USAGE))?)?,
+            false,
+        ),
+        (Some(host), None) if !host.starts_with('-') => viewer::run(Host::parse(host)?, true),
+        _ => Err(diagnostic(USAGE)),
     }
 }
 

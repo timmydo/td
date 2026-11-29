@@ -806,6 +806,7 @@ pub struct Runtime {
     /// same door `Super+Enter` uses, which is what keeps its keyboard capture
     /// and any launch outside this lock.
     launcher_button: bool,
+    pointer_in_margin: bool,
     /// A press on the bar's audio field, for the adapter to start the
     /// sound panel as `launcher_button` asks it to open the launcher.
     mixer_button: bool,
@@ -1009,6 +1010,7 @@ impl Runtime {
             client_resources: BTreeMap::new(),
             dragging: None,
             launcher_button: false,
+            pointer_in_margin: false,
             mixer_button: false,
         }
     }
@@ -1596,6 +1598,11 @@ impl Runtime {
         // The damage is cleared only on success, so a failed paint still owes
         // the whole output — which is what the backend's own shadow-copy
         // distrust did before this was the caller's to say.
+        let damage = if self.scene.viewport.is_some() {
+            Damage::Whole
+        } else {
+            damage
+        };
         let submission = self.backend.paint(&self.scene, damage)?;
         self.paints = epoch;
         match submission {
@@ -2266,7 +2273,7 @@ impl Runtime {
     }
 
     pub fn popup_constraint(&self, parent: SurfaceKey) -> Option<PopupConstraint> {
-        let size = self.backend.dimensions();
+        let size = self.desktop_dimensions();
         self.scene.popup_constraint(parent, size.width, size.height)
     }
 
@@ -3953,7 +3960,7 @@ impl Runtime {
         // hint out of the picture.
         self.dragging = None;
         self.scene.clear_hint();
-        let size = self.backend.dimensions();
+        let size = self.desktop_dimensions();
         let (width, height) = (size.width, size.height);
         let stride = width.checked_mul(4).ok_or("screenshot row overflows")?;
         let length = stride
@@ -4053,8 +4060,8 @@ impl Runtime {
     /// Otherwise the answer is whether a free press opened it from the bar.
     pub fn pointer_launcher(&mut self, pressed: bool) -> Option<LauncherAction> {
         let button = std::mem::take(&mut self.launcher_button);
-        if pressed {
-            let size = self.backend.dimensions();
+        if pressed && !self.pointer_in_margin {
+            let size = self.desktop_dimensions();
             return self.scene.launcher_press(size.width, size.height);
         }
         button.then_some(LauncherAction::Open)
@@ -4063,6 +4070,7 @@ impl Runtime {
     /// One report's answer: whatever the adapter did not collect is cleared
     /// by the next report the runtime sees, a withheld one included.
     fn forget_pointer_asks(&mut self) {
+        self.pointer_in_margin = false;
         self.launcher_button = false;
         self.mixer_button = false;
     }
@@ -4137,7 +4145,7 @@ impl Runtime {
         // outward one at the edge of the output is clamped away, and a report
         // that changed no coordinate owes no paint, re-answers no focus and
         // re-derives no drop.
-        let size = self.backend.dimensions();
+        let size = self.desktop_dimensions();
         self.physical_pointer(buttons)?;
         let moved = self.scene.move_pointer(dx, dy, size.width, size.height);
         self.pointer_report(time, moved, buttons, scroll)
@@ -4160,13 +4168,47 @@ impl Runtime {
         buttons: &[PointerButtonInput],
         scroll: PointerScroll,
     ) -> Result<(), String> {
-        let size = self.backend.dimensions();
+        let size = self.desktop_dimensions();
         if self.scene.private_screen() || self.resume_withholds() {
             self.forget_pointer_asks();
             return Ok(());
         }
         self.physical_pointer(buttons)?;
-        let moved = self.scene.place_pointer(x, y, size.width, size.height);
+        let moved = if let Some(view) = &self.scene.viewport {
+            let screen = self.backend.dimensions();
+            let px = crate::scene::across(x, screen.width) as usize;
+            let py = crate::scene::across(y, screen.height) as usize;
+            let Some((x, y)) = view.at(px, py) else {
+                self.forget_pointer_asks();
+                for button in buttons
+                    .iter()
+                    .filter(|b| b.state == PointerButtonState::Released)
+                {
+                    self.pointer_report(
+                        time,
+                        false,
+                        std::slice::from_ref(button),
+                        PointerScroll::default(),
+                    )?;
+                }
+                self.pointer_in_margin = true;
+                return Ok(());
+            };
+            self.scene.place_pointer(
+                Fraction {
+                    numerator: x as u32,
+                    denominator: size.width as u32,
+                },
+                Fraction {
+                    numerator: y as u32,
+                    denominator: size.height as u32,
+                },
+                size.width,
+                size.height,
+            )
+        } else {
+            self.scene.place_pointer(x, y, size.width, size.height)
+        };
         self.pointer_report(time, moved, buttons, scroll)
     }
 
@@ -4178,7 +4220,7 @@ impl Runtime {
         scroll: PointerScroll,
     ) -> Result<(), String> {
         self.forget_pointer_asks();
-        let size = self.backend.dimensions();
+        let size = self.desktop_dimensions();
         let overlay_modal = self.scene.modal();
         let portal_modal = self.scene.portal_modal().is_some();
         let input_modal = overlay_modal || portal_modal;
@@ -4466,7 +4508,7 @@ impl Runtime {
             return Ok(false);
         }
         let mut named_workspace = false;
-        let size = self.backend.dimensions();
+        let size = self.desktop_dimensions();
         let (width, height) = (size.width, size.height);
         // One pass, in the order the transitions happened. A frame can carry
         // several — evdev keeps every transition up to its SYN_REPORT — and a
@@ -4896,11 +4938,40 @@ impl Runtime {
         true
     }
 
+    fn desktop_dimensions(&self) -> crate::output::OutputDimensions {
+        self.scene
+            .viewport
+            .as_ref()
+            .map_or_else(|| self.backend.dimensions(), |v| v.size)
+    }
+
+    fn desktop_size(&mut self, size: crate::output::OutputDimensions) -> Result<(), String> {
+        if size == self.desktop_dimensions() {
+            return Ok(());
+        }
+        let native = self.backend.dimensions();
+        let viewport = if size == native {
+            None
+        } else {
+            Some(crate::desktop_viewport::Viewport::new(size, native)?)
+        };
+        self.desktop.geometry_epoch = self
+            .desktop
+            .geometry_epoch
+            .checked_add(1)
+            .ok_or("desktop geometry exhausted")?;
+        self.scene.viewport = viewport;
+        self.scene.move_pointer(0, 0, size.width, size.height);
+        self.owed_damage = Damage::Whole;
+        self.settle(true)
+    }
+
     pub(crate) fn detach_desktop(&mut self) -> Result<(), String> {
         self.desktop.attached = false;
         let released = self.release_desktop_input();
+        let restored = self.desktop_size(self.backend.dimensions());
         let focused = self.refresh_focus();
-        released.and(focused)
+        released.and(restored).and(focused)
     }
 
     fn clear_desktop_seat(&mut self) {
@@ -4912,13 +4983,40 @@ impl Runtime {
         self.desktop.physical_modifiers = ModifierState::default();
     }
 
+    pub(crate) fn desktop_frame(
+        &mut self,
+        request: crate::desktop_wire::Request<'_>,
+    ) -> Result<Option<crate::desktop::Image>, String> {
+        if !self.desktop_available() {
+            return Ok(None);
+        }
+        // Let an active drag finish in the same coordinate system.
+        if self.desktop.buttons == 0
+            && self.desktop.physical_buttons == 0
+            && self.dragging.is_none()
+        {
+            let size = match request {
+                crate::desktop_wire::Request::SizedFrame { width, height }
+                    if width > 0 && height > 0 =>
+                {
+                    crate::desktop_viewport::admitted_size(width, height, self.backend.dimensions())
+                }
+                crate::desktop_wire::Request::Frame => self.backend.dimensions(),
+                _ => return Err(crate::desktop::error("not a desktop frame request")),
+            };
+            self.desktop_size(size)?;
+        }
+        self.desktop_image()
+    }
+
     pub(crate) fn desktop_image(&mut self) -> Result<Option<crate::desktop::Image>, String> {
         if !self.desktop_available() {
             return Ok(None);
         }
-        let width = self.width();
-        let height = self.height();
-        let Some((w, h, output)) = crate::desktop::geometry(width, height) else {
+        let crate::output::OutputDimensions { width, height } = self.desktop_dimensions();
+        let Some((w, h, output)) =
+            crate::desktop::geometry(width, height, self.desktop.geometry_epoch)
+        else {
             return Ok(None);
         };
         let mut pixels =
@@ -5181,10 +5279,13 @@ impl Runtime {
                 self.desktop_key(code, down)?
             }
             Request::Pointer { at, .. } | Request::Scroll { at, .. } => {
-                let (w, h) = (self.width(), self.height());
-                if !crate::desktop::geometry(w, h).is_some_and(|(width, height, id)| {
-                    id == at.output && at.x < width && at.y < height
-                }) {
+                let crate::output::OutputDimensions {
+                    width: w,
+                    height: h,
+                } = self.desktop_dimensions();
+                if !crate::desktop::geometry(w, h, self.desktop.geometry_epoch).is_some_and(
+                    |(width, height, id)| id == at.output && at.x < width && at.y < height,
+                ) {
                     return Ok(Reply::StaleOutput);
                 }
                 if self.desktop.physical_buttons != 0 || self.dragging.is_some() {
@@ -5283,7 +5384,10 @@ impl Runtime {
     /// whole snapshot is still taken under one lock, so the two halves cannot
     /// describe different instants.
     pub fn control_snapshot(&self) -> ControlSnapshot {
-        let mut snapshot = self.scene.control_snapshot(self.width(), self.height());
+        let mut snapshot = self.scene.control_snapshot(
+            self.desktop_dimensions().width,
+            self.desktop_dimensions().height,
+        );
         for window in &mut snapshot.windows {
             // A parent that has no handle has never taken pixels, which for a
             // retained relationship cannot happen — every insert filters on
@@ -6614,8 +6718,8 @@ impl Runtime {
         let next: BTreeMap<SurfaceKey, ViewLayout> = self
             .scene
             .views(
-                self.backend.dimensions().width,
-                self.backend.dimensions().height,
+                self.desktop_dimensions().width,
+                self.desktop_dimensions().height,
             )
             .into_iter()
             .map(|view| (view.key, view))
@@ -6776,7 +6880,7 @@ impl Runtime {
         if self.scene.private_screen() && !self.desktop_available() {
             return None;
         }
-        let size = self.backend.dimensions();
+        let size = self.desktop_dimensions();
         if let Some(dialog) = self.scene.portal_modal() {
             return self
                 .scene
@@ -6821,8 +6925,8 @@ impl Runtime {
     fn pointer_targets(&self) -> (Option<PointerTarget>, Option<PointerTarget>) {
         let (hover, grab) = self.scene.pointer_targets(
             self.pointer.grab_surface(),
-            self.backend.dimensions().width,
-            self.backend.dimensions().height,
+            self.desktop_dimensions().width,
+            self.desktop_dimensions().height,
         );
         (
             hover.map(|point| PointerTarget {
@@ -18345,6 +18449,74 @@ mod tests {
         rt.detach_desktop().unwrap();
         let lock = lock_surface(Some(&enrolled));
         assert!(frames.lock().unwrap().iter().all(|frame| frame == &lock));
+    }
+
+    #[test]
+    fn viewer_size_configures_the_shared_scene_and_restores_native_on_detach() {
+        use crate::desktop_wire::{Position, Reply, Request};
+        let (mut rt, frames) = recorded(true);
+        rt.first_paint(None, None).unwrap();
+        let key = SurfaceKey {
+            client: 1,
+            object: 10,
+        };
+        rt.commit(key, surface([9, 8, 7, 0])).unwrap();
+        assert!(rt.attach_desktop());
+        let native = rt.desktop_frame(Request::Frame).unwrap().unwrap();
+        let small = Request::SizedFrame {
+            width: 631,
+            height: 419,
+        };
+        let resized = rt.desktop_frame(small).unwrap().unwrap();
+        assert_eq!((resized.width, resized.height), (631, 419));
+        assert_eq!(rt.width(), 800);
+        assert_eq!(rt.height(), 600);
+        let glass = frames.lock().unwrap().last().unwrap().clone();
+        assert_eq!(&glass[..4], &[0; 4]);
+        let source = 4 * (200 * 631 + 300);
+        let offset = 4 * ((90 + 200) * 800 + 84 + 300);
+        assert_eq!(
+            &glass[offset..offset + 4],
+            &resized.pixels[source..source + 4]
+        );
+        let original_position = Position {
+            output: native.output,
+            x: 50,
+            y: 80,
+        };
+        let pointer = Request::Pointer {
+            at: original_position,
+            buttons: 0,
+        };
+        assert_eq!(rt.desktop_input(pointer).unwrap(), Reply::StaleOutput);
+        let restored = rt.desktop_frame(Request::Frame).unwrap().unwrap();
+        assert_eq!((restored.width, restored.height), (800, 600));
+        assert_ne!(native.output, restored.output);
+        assert_eq!(rt.desktop_input(pointer).unwrap(), Reply::StaleOutput);
+        let zero = Fraction {
+            numerator: 0,
+            denominator: 1,
+        };
+        rt.desktop_frame(small).unwrap();
+        rt.launcher(LauncherAction::Open).unwrap();
+        rt.pointer_frame_at(1, zero, zero, &[], PointerScroll::default())
+            .unwrap();
+        assert_eq!(rt.pointer_launcher(true), None);
+        rt.launcher(LauncherAction::Close).unwrap();
+        rt.lock_session(&crate::input::test_origin()).unwrap();
+        let lock = frames.lock().unwrap().last().unwrap().clone();
+        let large = rt
+            .desktop_frame(Request::SizedFrame {
+                width: 1000,
+                height: 730,
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!((large.width, large.height), (1000, 730));
+        assert_eq!(frames.lock().unwrap().last(), Some(&lock));
+        rt.detach_desktop().unwrap();
+        assert_eq!(rt.desktop_dimensions(), rt.backend.dimensions());
+        assert!(rt.session_locked());
     }
 
     /// Every generation relocks on the same rule: a restarted compositor

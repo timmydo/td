@@ -377,6 +377,32 @@ fn changed_columns(before: &[u8], after: &[u8]) -> usize {
         .count()
 }
 
+// The host window and the guest compositor report their own geometry.
+fn matched_window(view: &mut Viewer, login: &Login) -> Result<(u16, u16)> {
+    wait("guest desktop matches the viewer window", || {
+        let layout = String::from_utf8(view.request("layout")?).map_err(error)?;
+        let dimensions = |line: &str| -> Option<(u16, u16)> {
+            let field = |name: &str| {
+                line.split_ascii_whitespace()
+                    .find_map(|s| s.strip_prefix(name))?
+                    .parse()
+                    .ok()
+            };
+            Some((field("width=")?, field("height=")?))
+        };
+        let window = layout
+            .lines()
+            .find(|line| line.contains("app_id=td-desktop "))
+            .and_then(dimensions);
+        let guest = login.read(LAYOUT)?;
+        let remote = guest
+            .as_deref()
+            .and_then(|s| s.lines().next())
+            .and_then(dimensions);
+        Ok(window.filter(|w| Some(*w) == remote))
+    })
+}
+
 fn binary(runner: &RecipeCheckRunner, name: &str) -> Result<PathBuf> {
     runner.prepare_recipe_target(name)?;
     let output = runner.build_plan(name)?;
@@ -538,6 +564,14 @@ pub(crate) fn run(runner: &RecipeCheckRunner, installed_viewer: Option<&Path>) -
             Ok((pixels.get(center..center + 3) == Some(&[0x20, 0x25, 0x30])).then_some(()))
         },
     )?;
+    let initial_size = matched_window(&mut view, &login)?;
+    view.request("fullscreen")?;
+    let fullscreen_size = matched_window(&mut view, &login)?;
+    if fullscreen_size == initial_size {
+        return Err(error("viewer fullscreen did not resize the workspace"));
+    }
+    view.request("fullscreen")?;
+    matched_window(&mut view, &login)?;
     view.tap(66)?;
     view.tap(10)?;
     wait("empty workspace nine", || {

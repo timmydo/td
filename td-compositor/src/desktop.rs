@@ -21,6 +21,7 @@ pub(crate) struct Seat {
     pub menu_keys: [u64; 4],
     pub menu_buttons: u8,
     pub attached: bool,
+    pub geometry_epoch: u32,
     pub paused: bool,
     pub protected: usize,
     pub lock_epoch: u64,
@@ -82,14 +83,15 @@ pub(crate) struct Image {
     pub pixels: Vec<u8>,
 }
 
-pub(crate) fn geometry(width: usize, height: usize) -> Option<(u16, u16, Output)> {
+pub(crate) fn geometry(width: usize, height: usize, epoch: u32) -> Option<(u16, u16, Output)> {
     if width == 0 || height == 0 || width.checked_mul(height)? > MAX_PIXELS {
         return None;
     }
     let w = u16::try_from(width).ok()?;
     let h = u16::try_from(height).ok()?;
-    // A compositor generation has a fixed output target.
-    let id = std::num::NonZeroU64::new((u64::from(w) << 16) | u64::from(h))?;
+    // The epoch also distinguishes a resize away and back.
+    let id =
+        std::num::NonZeroU64::new((u64::from(epoch) << 32) | (u64::from(w) << 16) | u64::from(h))?;
     Some((w, h, Output(id)))
 }
 
@@ -198,11 +200,11 @@ pub(crate) fn session(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
         stream.read_exact(&mut body).map_err(error)?;
         let request = Request::decode(&body).map_err(error)?;
         match request {
-            Request::Frame => {
+            Request::Frame | Request::SizedFrame { .. } => {
                 let image = runtime
                     .lock()
                     .map_err(|_| error("runtime lock poisoned"))?
-                    .desktop_image()?;
+                    .desktop_frame(request)?;
                 let reply = match image.as_ref() {
                     Some(i) if previous.as_ref() == Some(i) => Reply::Applied,
                     Some(i) => Reply::Frame {

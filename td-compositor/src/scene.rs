@@ -777,6 +777,7 @@ const MAX_POPUP_DEPTH: usize = 32;
 pub(crate) const MAX_SUBSURFACE_DEPTH: usize = 32;
 
 pub struct Scene {
+    pub(crate) viewport: Option<crate::desktop_viewport::Viewport>,
     surfaces: BTreeMap<SurfaceKey, Surface>,
     input_regions: BTreeMap<SurfaceKey, SharedInputRegion>,
     /// What each toplevel says its own bounds are, for the surfaces whose
@@ -906,6 +907,7 @@ pub struct Scene {
 impl Scene {
     pub fn new() -> Scene {
         Scene {
+            viewport: None,
             surfaces: BTreeMap::new(),
             input_regions: BTreeMap::new(),
             geometries: BTreeMap::new(),
@@ -3660,7 +3662,21 @@ impl Scene {
         stride: usize,
         omitted: Option<SurfaceKey>,
     ) {
-        self.paint_scene(frame, width, height, stride, omitted, Furniture::Drawn);
+        if let Some(view) = &self.viewport {
+            let size = view.size;
+            view.paint(frame, stride, |pixels| {
+                self.paint_scene(
+                    pixels,
+                    size.width,
+                    size.height,
+                    size.width * 4,
+                    omitted,
+                    Furniture::Drawn,
+                )
+            });
+        } else {
+            self.paint_scene(frame, width, height, stride, omitted, Furniture::Drawn);
+        }
     }
 
     fn paint_scene(
@@ -3984,7 +4000,7 @@ const _: () = assert!(
     "a wider output loses columns to QEMU's flooring; see `across`"
 );
 
-fn across(fraction: Fraction, extent: usize) -> i32 {
+pub(crate) fn across(fraction: Fraction, extent: usize) -> i32 {
     if fraction.denominator == 0 {
         return 0;
     }

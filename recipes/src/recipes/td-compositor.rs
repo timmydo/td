@@ -63,6 +63,10 @@ const MODULES: &[(&str, &str)] = &[
         include_str!("../../../td-compositor/src/desktop.rs"),
     ),
     (
+        "desktop_viewport",
+        include_str!("../../../td-compositor/src/desktop_viewport.rs"),
+    ),
+    (
         "desktop_wire",
         include_str!("../../../td-desktop-protocol/src/lib.rs"),
     ),

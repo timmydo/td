@@ -51,6 +51,7 @@ mod png_encode;
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-alloc/src/lib.rs")]
 mod allocation;
 mod desktop;
+mod desktop_viewport;
 #[allow(dead_code)]
 #[cfg_attr(
     not(feature = "target-recipe"),
@@ -1286,6 +1287,7 @@ mod confinement {
         ("crc32.rs", include_str!("../../engine/src/crc32.rs")),
         ("deflate.rs", include_str!("../../td-util/src/deflate.rs")),
         ("desktop.rs", include_str!("desktop.rs")),
+        ("desktop_viewport.rs", include_str!("desktop_viewport.rs")),
         (
             "desktop_wire.rs",
             include_str!("../../td-desktop-protocol/src/lib.rs"),

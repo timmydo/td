@@ -2259,6 +2259,13 @@ each consumer's manifest names the crate.
 
 ## Widget window
 
+A Wayland client can opt into preferred integer buffer scale before registry
+initialization. `present_geometry` accepts buffer dimensions and the
+corresponding xdg window size in surface coordinates for a client using
+buffer scale or a viewport. Existing unscaled clients pass the buffer size
+as their surface size.
+
+
 A program that lays the toolkit's widgets out over its surface, td-news
 and td-mail with their lists and the editor core's document pane, has no grid
 to draw in: it paints compositions into a raster over the surface and

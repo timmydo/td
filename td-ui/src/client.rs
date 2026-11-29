@@ -271,6 +271,8 @@ pub struct Client<T: Tag> {
     bound: bool,
     closed: bool,
     temporary: PathBuf,
+    prefer_buffer_scale: bool,
+    buffer_scale: u32,
     retry_live_pools: bool,
     frame_retry: PoolRetry,
     cursor_retry: PoolRetry,
@@ -458,6 +460,8 @@ impl<T: Tag> Client<T> {
             bound: false,
             closed: false,
             temporary,
+            prefer_buffer_scale: false,
+            buffer_scale: 1,
         })
     }
 
@@ -694,8 +698,23 @@ impl<T: Tag> Client<T> {
         self.connection.send(REGISTRY, 0, body, None)
     }
 
+    /// Opt into wl_surface's preferred integer buffer scale when available.
+    /// Call before the initial registry roundtrip.
+    pub fn request_buffer_scale(&mut self) {
+        self.prefer_buffer_scale = true;
+    }
+    pub fn preferred_buffer_scale(&self) -> u32 {
+        self.buffer_scale
+    }
+
     fn initialize(&mut self) -> Result<()> {
-        self.bind("wl_compositor", 4, COMPOSITOR)?;
+        let version = if self.prefer_buffer_scale && self.find_global("wl_compositor", 6).is_some()
+        {
+            6
+        } else {
+            4
+        };
+        self.bind("wl_compositor", version, COMPOSITOR)?;
         self.bind("wl_shm", 1, SHM)?;
         self.bind("xdg_wm_base", 1, WM)?;
         // Fill fixed ids 7..9 before any dynamic id is published.
@@ -1523,6 +1542,26 @@ impl<T: Tag> Client<T> {
         height: usize,
         paint: &mut dyn FnMut(&mut [u8], bool) -> Result<Changed>,
     ) -> Result<bool> {
+        self.present_geometry(width, height, (width, height), paint)
+    }
+
+    /// Present buffer pixels while advertising window geometry in surface
+    /// coordinates. The caller sets the matching viewport or buffer scale.
+    pub fn present_geometry(
+        &mut self,
+        width: usize,
+        height: usize,
+        geometry: (usize, usize),
+        paint: &mut dyn FnMut(&mut [u8], bool) -> Result<Changed>,
+    ) -> Result<bool> {
+        let gw = i32::try_from(geometry.0)
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or("window width")?;
+        let gh = i32::try_from(geometry.1)
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or("window height")?;
         if !self.can_present() {
             return Ok(false);
         }
@@ -1651,7 +1690,8 @@ impl<T: Tag> Client<T> {
             u32::try_from(height).map_err(error)?,
         );
         let callback = self.allocate_kind(Kind::Frame)?;
-        self.connection.words(XDG_SURFACE, 3, &[0, 0, w, h])?;
+        self.connection
+            .words(XDG_SURFACE, 3, &[0, 0, gw as u32, gh as u32])?;
         self.connection.words(SURFACE, 1, &[id, 0, 0])?;
         // A frame that changed nothing still damages a row, so a compositor
         // that repaints only for damage still repaints and calls back.
@@ -1874,6 +1914,21 @@ impl<T: Tag> Client<T> {
                     size: self.pending_size.take(),
                     serial,
                 }
+            }
+            (SURFACE, 2) if self.prefer_buffer_scale => {
+                self.buffer_scale = u32::try_from(cursor.i32()?)
+                    .ok()
+                    .filter(|v| *v > 0)
+                    .ok_or("invalid preferred buffer scale")?;
+                Handled::Done
+            }
+            (SURFACE, 3) if self.prefer_buffer_scale => {
+                cursor.u32()?;
+                Handled::Done
+            }
+            (id, 2 | 3) if self.prefer_buffer_scale && self.kind(id)? == Kind::CursorSurface => {
+                cursor.u32()?;
+                Handled::Done
             }
             (SURFACE, 0 | 1) if self.bound => {
                 cursor.u32()?;

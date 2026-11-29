@@ -4,7 +4,8 @@
 use std::io::{self, Write};
 
 pub const PROGRAM: &str = "td-desktop";
-pub const VERSION: u32 = 2;
+pub const NATIVE_VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 pub const MAX_TEXT: usize = 64 * 1024;
 pub const MAX_PIXELS: usize = 4096 * 2160;
 pub const MAX_REPLY: usize = 1 + 8 + 4 + MAX_PIXELS * 4;
@@ -52,6 +53,11 @@ pub enum Request<'a> {
         at: Position,
         x: i16,
         y: i16,
+    },
+    /// Set ordinary workspace dimensions in viewer buffer pixels.
+    SizedFrame {
+        width: u16,
+        height: u16,
     },
     ReleaseAll,
     ReadText,
@@ -163,6 +169,12 @@ impl<'a> Request<'a> {
                     text: text(bytes)?,
                 });
             }
+            [9] => {
+                let width = u16::from_be_bytes(take(&mut bytes)?);
+                let height = u16::from_be_bytes(take(&mut bytes)?);
+                frame_size(width, height)?;
+                Self::SizedFrame { width, height }
+            }
             _ => return Err(Invalid),
         };
         end(bytes)?;
@@ -171,6 +183,11 @@ impl<'a> Request<'a> {
 
     pub fn write(self, writer: &mut impl Write) -> io::Result<()> {
         match self {
+            Self::SizedFrame { width, height } if frame_size(width, height).is_ok() => {
+                writer.write_all(&[9])?;
+                writer.write_all(&width.to_be_bytes())?;
+                writer.write_all(&height.to_be_bytes())
+            }
             Self::Frame => writer.write_all(&[1]),
             Self::Key { code, down } => {
                 let [hi, lo] = code.to_be_bytes();

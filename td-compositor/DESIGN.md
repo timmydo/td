@@ -8388,6 +8388,16 @@ The shared td-authd channel module also contains the root workspace
 intake's fixed `POLLRDHUP` lifetime check (UNSAFE.md §16). The compositor
 never calls it; its own authority-channel operations are unchanged.
 
+## Remote desktop layout
+
+The primary session's ordinary layout can follow the attached viewer's
+buffer size (REMOTE-DESKTOP.md). A resize publishes toplevel configures.
+Public rendering and input use that layout, and physical presentation
+centers its pixels inside the unchanged scanout mode. Only ordinary frames
+use this projection. Private lock and attention rendering use native scanout
+geometry, as does admission of client surface buffers. Disconnect restores
+the output layout before admitting another viewer.
+
 ## Remote application navigation
 
 `REMOTE-DESKTOP.md` specifies the viewer’s F8 launcher, ordinary program

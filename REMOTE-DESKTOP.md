@@ -60,8 +60,21 @@ a workspace and Left or Right focuses a neighboring window. Escape closes
 the launcher. The launcher appears only in the viewer. The workspace and
 application focus are shared with an unlocked console.
 
-Coordinates refer to the remote output. The viewer scales the image to fit
-and maps pointer coordinates back through the same transform. Input aimed
+By default `td-desktop HOST` matches the ordinary desktop to the viewer's
+content area. After a resize settles for 150 ms the next frame requests its
+pixel dimensions. Applications receive new layout configures. An unlocked
+physical monitor centers the same desktop at native pixel density, scaling
+it down only if necessary to fit. Lock and attention screens use the full
+physical output. Detaching restores the native layout.
+
+`td-desktop --fit HOST` preserves the native desktop size and scales its
+picture to fit the window. This mode also works with version 2 hosts.
+The viewer accounts for the Wayland fractional-scale and viewporter pair,
+or its preferred integer buffer scale on a version 6 compositor. Older hosts
+without those facilities use one buffer pixel per surface unit. The viewer
+limits raster density to its SHM budget. The server fits oversized requests
+within the existing two-times-scanout per-axis surface bound. Pointer
+coordinates map back through the displayed frame. Input aimed
 at a superseded output geometry is discarded. Losing viewer focus, ending
 the link or entering a protected interaction releases held input and cancels
 grabs. A replacement connection starts with all keys and buttons up.

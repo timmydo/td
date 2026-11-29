@@ -15,6 +15,10 @@ const AT: Position = Position {
 fn input_transitions_and_clipboard_round_trip() {
     for request in [
         Request::Frame,
+        Request::SizedFrame {
+            width: 1277,
+            height: 699,
+        },
         Request::Key {
             code: 42,
             down: true,
@@ -81,6 +85,14 @@ fn frame_extent_and_payload_must_agree_exactly() {
         let mut dst = Vec::new();
         assert!(bad.write(&mut dst).is_err());
         assert!(dst.is_empty());
+    }
+    for (width, height) in [(0, 1), (1, 0), (u16::MAX, u16::MAX)] {
+        assert!(Request::SizedFrame { width, height }
+            .write(&mut Vec::new())
+            .is_err());
+        let [a, b] = width.to_be_bytes();
+        let [c, d] = height.to_be_bytes();
+        assert!(Request::decode(&[9, a, b, c, d]).is_err());
     }
     assert_eq!(MAX_REPLY, 13 + 4 * MAX_PIXELS);
 }

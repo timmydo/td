@@ -6,7 +6,18 @@ use td_remote::{Host, Link, RemoteProgram};
 use td_ui::client::{self, App, Client, ClipboardEvent, Handled, KeyboardEvent};
 use td_ui::clipboard::{Incoming, Outgoing, OwnedText};
 use td_ui::pointer::Event as Pointer;
-use td_ui::window::Object;
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum Object {
+    ScaleManager,
+    FractionalScale,
+    Viewporter,
+    Viewport,
+}
+impl client::Tag for Object {
+    fn retired(self) -> bool {
+        false
+    }
+}
 use td_ui::wire::{Cursor, Message};
 
 type Result<T> = std::result::Result<T, String>;
@@ -23,6 +34,7 @@ enum Update {
 
 fn connect(
     host: Host,
+    match_size: bool,
     updates: &td_alloc::BudgetShared<SyncSender<Update>>,
     display: Receiver<Command>,
     control: Receiver<Command>,
@@ -30,8 +42,19 @@ fn connect(
     let mut link = Link::ssh(
         &host,
         &RemoteProgram::parse("/bin/td-desktop")?,
-        &["--serve"],
-        transport::options(MAX_REPLY),
+        &[if match_size {
+            "--serve-viewport"
+        } else {
+            "--serve"
+        }],
+        transport::options(
+            MAX_REPLY,
+            if match_size {
+                td_desktop_protocol::VERSION
+            } else {
+                td_desktop_protocol::NATIVE_VERSION
+            },
+        ),
     )
     .map_err(diagnostic)?;
     for (channel, commands) in [(transport::DISPLAY, display), (transport::CONTROL, control)] {
@@ -149,6 +172,11 @@ struct Viewer {
     control: SyncSender<Command>,
     link: Option<Link>,
     window: (usize, usize),
+    match_size: bool,
+    viewport: Option<u32>,
+    scale_120: u32,
+    requested: Option<(u16, u16)>,
+    resize_after: u64,
     frame: Option<Vec<u8>>,
     shown: Option<View>,
     dirty: bool,
@@ -168,7 +196,7 @@ struct Viewer {
     wheel: td_ui::pointer::Wheel,
 }
 
-pub fn run(host: Host) -> Result<()> {
+pub fn run(host: Host, match_size: bool) -> Result<()> {
     let title =
         td_alloc::format(format_args!("td-desktop — {}", host.as_str())).map_err(diagnostic)?;
     let endpoint = td_ui::wayland::endpoint(
@@ -176,7 +204,8 @@ pub fn run(host: Host) -> Result<()> {
         std::env::var_os("WAYLAND_DISPLAY"),
         std::env::var_os("XDG_RUNTIME_DIR"),
     )?;
-    let client = Client::new(td_ui::wayland::connect(endpoint)?, std::env::temp_dir())?;
+    let mut client = Client::new(td_ui::wayland::connect(endpoint)?, std::env::temp_dir())?;
+    client.request_buffer_scale();
     let (display, frames) = mpsc::sync_channel(1);
     let (control, commands) = mpsc::sync_channel(64);
     let (tx, updates) = mpsc::sync_channel(4);
@@ -184,7 +213,7 @@ pub fn run(host: Host) -> Result<()> {
     let tx = td_alloc::BudgetShared::new(&budget, tx).map_err(diagnostic)?;
     std::thread::Builder::new()
         .spawn(move || {
-            if let Err(error) = connect(host, &tx, frames, commands) {
+            if let Err(error) = connect(host, match_size, &tx, frames, commands) {
                 let _ = tx.send(Update::End(error));
             }
         })
@@ -198,6 +227,11 @@ pub fn run(host: Host) -> Result<()> {
         control,
         link: None,
         window: (800, 600),
+        match_size,
+        viewport: None,
+        scale_120: 120,
+        requested: None,
+        resize_after: 0,
         frame: None,
         shown: None,
         dirty: true,
@@ -219,12 +253,87 @@ pub fn run(host: Host) -> Result<()> {
     client::run(&mut viewer)
 }
 
+// Use the preferred pixel density up to the shared SHM frame budget.
+fn raster(window: (usize, usize), preferred: u32, unit: u32) -> Option<((usize, usize), u32)> {
+    let extent = |scale: u32| {
+        let axis = |n: usize| {
+            usize::try_from(
+                (u64::try_from(n)
+                    .ok()?
+                    .checked_mul(u64::from(scale))?
+                    .checked_add(u64::from(unit / 2))?
+                    / u64::from(unit))
+                .max(1),
+            )
+            .ok()
+        };
+        let (w, h) = (axis(window.0)?, axis(window.1)?);
+        (w <= td_ui::raster::MAX_AXIS
+            && h <= td_ui::raster::MAX_AXIS
+            && w.checked_mul(h)? <= td_ui::raster::MAX_FRAME_BYTES / 4)
+            .then_some((w, h))
+    };
+    if let Some(size) = extent(preferred) {
+        return Some((size, preferred));
+    }
+    let (mut low, mut high) = (1, preferred);
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        if extent(mid).is_some() {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    Some((extent(low)?, low))
+}
+
 impl Viewer {
+    fn raster(&self) -> Result<((usize, usize), u32)> {
+        let fractional = self.viewport.is_some();
+        let unit = if fractional { 120 } else { 1 };
+        let scale = if fractional {
+            self.scale_120
+        } else {
+            self.client.preferred_buffer_scale()
+        };
+        raster(self.window, scale, unit)
+            .ok_or_else(|| diagnostic("desktop window exceeds raster limits"))
+    }
+
+    fn bind_scale(&mut self) -> Result<()> {
+        if self.client.find_global("wp_viewporter", 1).is_none()
+            || self
+                .client
+                .find_global("wp_fractional_scale_manager_v1", 1)
+                .is_none()
+        {
+            return Ok(());
+        }
+        let manager = self.client.allocate(Object::Viewporter)?;
+        self.client.bind("wp_viewporter", 1, manager)?;
+        let viewport = self.client.allocate(Object::Viewport)?;
+        self.client
+            .words(manager, 1, &[viewport, client::SURFACE])?;
+        let manager = self.client.allocate(Object::ScaleManager)?;
+        self.client
+            .bind("wp_fractional_scale_manager_v1", 1, manager)?;
+        let scale = self.client.allocate(Object::FractionalScale)?;
+        self.client.words(manager, 1, &[scale, client::SURFACE])?;
+        self.viewport = Some(viewport);
+        Ok(())
+    }
+
+    fn changed_size(&mut self) {
+        self.resize_after = self.clock.saturating_add(150);
+        self.shown = None;
+        self.dirty = true;
+    }
     fn submit(&mut self, request: Request<'_>, copy: Option<u32>) -> Result<()> {
         if self.link.is_none() {
             return Ok(());
         }
-        let display = matches!(request, Request::Frame);
+        let display = matches!(request, Request::Frame | Request::SizedFrame { .. });
         let sender = if display {
             &self.display
         } else {
@@ -251,9 +360,14 @@ impl Viewer {
         self.submit(Request::ReleaseAll, None)
     }
     fn position(&self) -> Option<Position> {
+        let ((w, h), _) = self.raster().ok()?;
+        let pixel = |fixed: i32, buffer: usize, logical: usize| {
+            usize::try_from(u64::try_from(fixed).ok()? * buffer as u64 / (256 * logical as u64))
+                .ok()
+        };
         self.shown?.at(
-            usize::try_from(self.point.0.div_euclid(256)).ok()?,
-            usize::try_from(self.point.1.div_euclid(256)).ok()?,
+            pixel(self.point.0, w, self.window.0)?,
+            pixel(self.point.1, h, self.window.1)?,
         )
     }
     fn pointer(&mut self, event: Pointer) -> Result<()> {
@@ -324,7 +438,7 @@ impl Viewer {
     }
 
     fn key(&mut self, message: &Message) -> Result<()> {
-        if self.shown.is_none() || !self.client.input().focused {
+        if !self.client.input().focused {
             return Ok(());
         }
         let mut cursor = Cursor::new(&message.payload);
@@ -332,6 +446,11 @@ impl Viewer {
         let _time = cursor.u32()?;
         let code = u16::try_from(cursor.u32()?).map_err(diagnostic)?;
         let down = cursor.u32()? == 1;
+        // A resize invalidates the picture while keys can still be held.
+        // The remote seat ignores a release it did not receive a press for.
+        if down && self.shown.is_none() {
+            return Ok(());
+        }
         match code {
             67 if down => {
                 self.copy = Some(serial);
@@ -463,8 +582,30 @@ impl App for Viewer {
     }
     fn event(&mut self, message: Message) -> Result<()> {
         let key = self.client.keyboard() == Some(message.object) && message.opcode == 3;
-        match self.client.handle(&message, self.clock)? {
+        let old_scale = self.client.preferred_buffer_scale();
+        let handled = self.client.handle(&message, self.clock)?;
+        if self.viewport.is_none() && self.client.preferred_buffer_scale() != old_scale {
+            self.changed_size();
+        }
+        match handled {
+            Handled::Unhandled
+                if self.client.kind(message.object)?
+                    == client::Kind::App(Object::FractionalScale)
+                    && message.opcode == 0 =>
+            {
+                let mut cursor = Cursor::new(&message.payload);
+                let scale = cursor.u32()?;
+                cursor.finish()?;
+                if scale == 0 {
+                    return Err(diagnostic("zero fractional scale"));
+                }
+                if scale != self.scale_120 {
+                    self.scale_120 = scale;
+                    self.changed_size();
+                }
+            }
             Handled::Bound => {
+                self.bind_scale()?;
                 self.client.set_title(if self.link.is_some() {
                     &self.title
                 } else {
@@ -474,6 +615,7 @@ impl App for Viewer {
                 self.client.commit()?;
             }
             Handled::Configure { size, serial } => {
+                let old = self.window;
                 if let Some((w, h)) = size {
                     if w > 0 {
                         self.window.0 = usize::try_from(w).map_err(diagnostic)?;
@@ -483,6 +625,9 @@ impl App for Viewer {
                     }
                     self.shown = None;
                     self.dirty = true;
+                }
+                if self.window != old {
+                    self.changed_size();
                 }
                 self.client.acknowledge(serial)?;
             }
@@ -548,7 +693,20 @@ impl App for Viewer {
             }
         }
         if self.link.is_some() && !self.pending_frame && now >= self.next_frame {
-            self.submit(Request::Frame, None)?;
+            if self.match_size && self.client.configured() && now >= self.resize_after {
+                let ((w, h), _) = self.raster()?;
+                self.requested = Some((
+                    u16::try_from(w).map_err(diagnostic)?,
+                    u16::try_from(h).map_err(diagnostic)?,
+                ));
+            }
+            let frame =
+                self.requested
+                    .map_or(Request::Frame, |(width, height)| Request::SizedFrame {
+                        width,
+                        height,
+                    });
+            self.submit(frame, None)?;
             self.pending_frame = true;
         }
         if let Some(out) = &mut self.outgoing {
@@ -586,7 +744,13 @@ impl App for Viewer {
         if !self.dirty || !self.client.can_present() {
             return Ok(());
         }
-        let window = self.window;
+        let (window, scale) = self.raster()?;
+        if let Some(viewport) = self.viewport {
+            self.client
+                .words(viewport, 2, &[self.window.0 as u32, self.window.1 as u32])?;
+        } else {
+            self.client.words(client::SURFACE, 8, &[scale])?;
+        }
         let mut next = None;
         let frame = self
             .frame
@@ -594,22 +758,24 @@ impl App for Viewer {
             .map(Reply::decode)
             .transpose()
             .map_err(diagnostic)?;
-        let shown = self.client.present(window.0, window.1, &mut |bytes| {
-            bytes.fill(0);
-            if let Some(Reply::Frame {
-                output,
-                width,
-                height,
-                pixels,
-            }) = frame
-            {
-                next = View::fit(output, width, height, window);
-                if let Some(view) = next {
-                    view.paint(bytes, window.0 * 4, pixels);
-                }
-            }
-            Ok(())
-        })?;
+        let shown =
+            self.client
+                .present_geometry(window.0, window.1, self.window, &mut |bytes, _| {
+                    bytes.fill(0);
+                    if let Some(Reply::Frame {
+                        output,
+                        width,
+                        height,
+                        pixels,
+                    }) = frame
+                    {
+                        next = View::fit(output, width, height, window);
+                        if let Some(view) = next {
+                            view.paint(bytes, window.0 * 4, pixels);
+                        }
+                    }
+                    Ok(client::Changed::All)
+                })?;
         if shown {
             self.shown = next;
             self.dirty = false;
@@ -622,6 +788,18 @@ impl App for Viewer {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    #[test]
+    fn preferred_density_rounds_fractional_pixels_and_obeys_the_buffer_limit() {
+        assert_eq!(
+            super::raster((801, 599), 150, 120),
+            Some(((1001, 749), 150))
+        );
+        assert_eq!(super::raster((640, 480), 2, 1), Some(((1280, 960), 2)));
+        let ((w, h), scale) = super::raster((3840, 2160), 240, 120).unwrap();
+        assert!(w * h * 4 <= td_ui::raster::MAX_FRAME_BYTES);
+        assert!(scale < 240);
+    }
+
     #[test]
     fn pointer_maps_to_the_pixel_shown_and_letterboxing_has_no_target() {
         let output = Output(std::num::NonZeroU64::MIN);
