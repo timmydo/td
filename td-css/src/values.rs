@@ -475,6 +475,24 @@ impl Color {
     };
 }
 
+/// One CSS Color 4 value read outside the cascade (td-svg's paints):
+/// `currentColor` is the caller's to resolve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorValue {
+    Color(Color),
+    CurrentColor,
+}
+
+/// `values`, one component with no white space about it, as a color;
+/// none for any other value, a refusal only for memory.
+pub fn color_value(values: &[Component]) -> Result<Option<ColorValue>, Error> {
+    Ok(match parse_color(values)? {
+        Some(Specified::CurrentColor) => Some(ColorValue::CurrentColor),
+        Some(Specified::Ready(ComputedValue::Color(color))) => Some(ColorValue::Color(color)),
+        _ => None,
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Length {
     Px(f64),
@@ -1625,3 +1643,35 @@ pub(crate) fn justify_items(
 
 #[cfg(test)]
 mod rare_tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod color_value_tests {
+    use super::*;
+
+    fn value(text: &str) -> Option<ColorValue> {
+        let parsed = syntax::parse_components(text).unwrap();
+        color_value(parsed.value()).unwrap()
+    }
+
+    /// A color read outside the cascade: its value, `currentColor` the
+    /// caller's, anything else none.
+    #[test]
+    fn a_color_value_is_read_alone() {
+        let rgba = |red, green, blue, alpha| {
+            Some(ColorValue::Color(Color {
+                red,
+                green,
+                blue,
+                alpha,
+            }))
+        };
+        assert_eq!(value("#f00"), rgba(255, 0, 0, 255));
+        assert_eq!(value("rgb(0 0 255 / 50%)"), rgba(0, 0, 255, 128));
+        assert_eq!(value("transparent"), rgba(0, 0, 0, 0));
+        assert_eq!(value("currentColor"), Some(ColorValue::CurrentColor));
+        assert_eq!(value("red blue"), None);
+        assert_eq!(value("url(#a)"), None);
+        assert_eq!(value("nocolor"), None);
+    }
+}

@@ -1,0 +1,523 @@
+# td-svg
+
+## 1. Boundary
+
+td-svg reads one SVG document into a `Drawing`: geometry in user units,
+paints, clips and layers, ready to rasterize. It is a library with path
+dependencies on td-alloc, td-css and td-html only, and no external
+dependency. It does not rasterize, decode raster images, lay out text, run
+scripts, animate, or fetch anything. A test pins its dependency list and
+lock, so it can never reach td-fetch-client, td-url, td-net or a crate that
+does.
+
+Its references are [SVG 2][svg2] for the document structure, shapes, path
+data (§9), painting (§13), paint servers (§14), viewports (§8) and
+clipping ([CSS Masking 1][masking] §6), and [CSS Transforms 1][transforms]
+for the `transform` attribute's syntax. It is an explicitly bounded subset
+(§4), not a claim to implement SVG.
+
+[svg2]: https://www.w3.org/TR/SVG2/
+[masking]: https://www.w3.org/TR/css-masking-1/
+[transforms]: https://www.w3.org/TR/css-transforms-1/
+
+## 2. Entry
+
+```text
+td_svg::parse(markup: &str, memory: &Budget, options: Options)
+    -> Result<Drawing, Error>
+```
+
+The markup goes through td-html's tree builder under td-svg's limits
+(§7). td-html's foreign-content rules do three things:
+- they give `svg` and its descendants the SVG namespace;
+- they give element and attribute names SVG's case (`linearGradient`,
+  `viewBox`);
+- they put `xlink:href` in the XLink attribute namespace.
+
+td-html adjusts no other prefix, so `xml:href` and `xmlns:href` are
+plain attributes by those names and are never an `href`. td-html never
+expands an entity it does not know, so a DTD's entities cannot multiply
+the input. The first SVG-namespace `svg` element in tree order is the
+root; a document with none is `Error::NotSvg`. The public API names no
+td-html type: td-html's refusals are wrapped in `Markup`.
+
+`Options` has three fields:
+- `color`: the `color` property's value at the root, which
+  `currentColor` resolves to. It is black for an `<img>` picture, and
+  will be the element's own color for inline SVG later.
+- `environment`: the td-css `Environment` that `<style media>` is
+  evaluated against (§5).
+- `max_work`: the work bound (§7), `MAX_WORK` by default.
+
+Everything reading holds is charged to `memory`. On return only the
+`Drawing` remains charged, and dropping it returns its charge. A budget
+short of room gives `Error::Memory`, never a partial drawing.
+
+## 3. The model
+
+`Drawing` is a flat display list. Its types are the contract that
+rasterizing (commit b) and painting (commit c) are written against.
+
+**Values.** Every f32 a drawing holds is finite and within ±`MAX_VALUE`
+(10⁹). The invariant is kept as follows:
+- Coordinates and lengths are clamped to half of that where they are
+  read: each parsed number, each percentage once resolved, and each path
+  point and pen position. A size between two coordinates therefore stays
+  within `MAX_VALUE`.
+- An arc whose corrected radii pass the clamp is out of range and drawn
+  as a line.
+- A composed transform with an entry past `MAX_VALUE`, or one that is
+  not finite or collapses the plane, is degenerate. Its subtree draws
+  nothing.
+- The same rules hold for a gradient transform (the gradient is then no
+  paint server) and a clip transform (the clip then clips everything).
+- Bounds mapped into another space are clamped again. A union of bounds
+  is kept as its edges and made a `Rect` once, rounded outward and
+  clamped, so it holds every part and its size stays within `MAX_VALUE`.
+- Opacities and stop offsets are within 0 to 1.
+
+A test checks every value of 300 fuzzed drawings.
+
+**The viewport.** `viewport()` gives:
+- the root's `width` and `height`, as absolute lengths in CSS px (none
+  for a percentage, auto or an invalid value);
+- its `viewBox`, none unless its width and height are positive;
+- its `preserveAspectRatio`.
+
+A root viewBox of zero width or height draws nothing. `fit(width,
+height)` gives the map from the root's user space to a box of that size
+at the origin. It fits the viewBox under SVG 2 §8.2's algorithm, gives
+the identity when there is no viewBox, and gives none for a box of no
+size or a map past the invariant. The root is not clipped: the consumer
+clips to its box.
+
+**The intrinsic size.** `intrinsic()` gives width, height and ratio for
+layout. The ratio comes from the width and height when both are
+positive, else from the viewBox. A ratio with no size is a valid answer,
+and layout's default object size then applies.
+
+**Ops.** `ops()` lists ops in paint order. `ops().len()` is at most
+`MAX_OPS`. There are three kinds:
+- `Shape` carries:
+  - a path, a `Span` of `segments`;
+  - its transform to the root's user space;
+  - its bounds in its own user space;
+  - an optional `Fill`: paint, rule and opacity;
+  - an optional `Stroke`: paint, width, join, cap, miter limit, a `Span`
+    of `dashes`, dash offset and opacity;
+  - its opacity;
+  - `clip`, a `Span` of `clip_uses`.
+- `Push { opacity, bounds }` starts a layer, which the following ops draw
+  into. `bounds` holds everything drawn in it, strokes included, in the
+  root's user space: each shape's bounds, grown by half its stroke width
+  times its miter limit (or √2 for a square cap), then mapped and
+  clamped.
+- `Pop` composites that layer at its opacity.
+
+Pushes and pops nest and balance, at most `MAX_LAYERS` deep.
+
+**Segments.** `segments` are `Move`, `Line`, `Quad`, `Cubic` and
+`Close`, in user units. Arcs and the basic shapes are already cubics.
+A closed subpath of no length (`M5 5 Z`) is kept, for a round or square
+cap to draw as a dot.
+
+**Paint.** `Paint` is a `Color` (straight-alpha `Rgba`) or
+`Gradient(index)`.
+
+**Gradients.** `gradient(i)` gives:
+- the geometry: linear (x1, y1, x2, y2) or radial (cx, cy, r, fx, fy,
+  fr, with fr at most r);
+- its units, its gradient transform and its spread;
+- a `Span` of `stops`.
+
+Each stop has an offset from 0 to 1, non-decreasing, and its color, with
+`stop-opacity` already in its alpha. Every gradient has at least two
+stops and some extent: a gradient of one stop, a linear one with x1 = x2
+and y1 = y2, and a radial one with r = 0 are already the color of their
+last stop. An object-bounding-box gradient maps the unit square to the
+shape's `bounds`. A user-space gradient's percentages are already
+resolved against the viewport of the shape it paints.
+
+**Clips.** A shape is clipped by the intersection of every `ClipUse` in
+its span, outermost first, at most `MAX_CLIP_NEST` of them. A shape
+that needs more is not drawn, rather than drawn less clipped than it
+is. A `ClipUse { clip, transform, bounds }` clips by `clip(clip)`, and
+the clip's shapes are mapped to the root in this order:
+1. `transform`: the user space of the element that names the clip;
+2. for `Units::ObjectBoundingBox`, the map of the unit square to
+   `bounds`, that element's bounding box in that space (for
+   `Units::UserSpaceOnUse`, `bounds` means nothing);
+3. the clip's own `transform` attribute;
+4. each clip shape's own transform, which includes a `use`'s.
+
+Each clip shape is filled by its `clip-rule`. Their union is a coverage
+mask that the shape's coverage is multiplied by; a clip with no shapes
+clips everything.
+
+A nested `svg` or a used `symbol` clips its content to its viewport
+unless its `overflow` is `visible` or `auto` (the UA sheet's `hidden` is
+the default). The viewport clip is a `ClipUse` of one shared unit-square
+clip, with the viewport rectangle as its `bounds`. A viewport clip
+axis-aligned to one already in the chain is merged into it: the two
+rectangles intersect into one, so nested viewports, as sprite sheets
+nest them, take one place of `MAX_CLIP_NEST`. Viewports that do not
+meet clip everything, and what they hold is not drawn.
+
+**Spans are masks.** Equal clip spans are equal masks: shapes drawn
+through the same clips one after another share one span, and a
+rasterizer builds one mask per span, not per shape.
+
+**What raster work the model bounds:**
+- the segments drawn, a span drawn twice counted twice, are at most
+  `MAX_SEGMENTS`;
+- the clip segments rasterized, over every clip span written the
+  segments of every clip in it, are at most `MAX_CLIP_WORK`;
+- the ops are at most `MAX_OPS`;
+- layers nest at most `MAX_LAYERS` deep and carry their content's bounds;
+- every coordinate is within the invariant above.
+
+Pixel area is the consumer's: it chooses the scale.
+
+## 4. The walk and the subset
+
+The walk starts at the root `svg`, under the identity transform and the
+initial style. With no viewBox and no width and height, percentages are
+of 300 by 150. Each element's style is computed (§5) before its
+children, and `display: none` skips the element and everything below it.
+
+What an element's markup says is read once, on its first visit, and kept
+per node:
+- its winning declarations;
+- its transform;
+- its length attributes, as given: a viewport's and a `use`'s x, y,
+  width and height, the basic shapes', and a gradient's;
+- what its kind reads besides: a viewport's `viewBox` and
+  `preserveAspectRatio`, a `use`'s target, the child a `switch` draws, a
+  gradient's units, spread, transform, `href` and whether it has stops,
+  a `clipPath`'s units, a stop's offset;
+- its geometry: for every viewport if it read no percentage, else for
+  the size of each axis of the viewport it read (width, height, or both
+  for the diagonal) last drawn in.
+
+A later visit, as through a `use`, costs only resolving those against
+its parent and viewport, a constant per length, and the ops it emits.
+Gradients and clips are kept per node, and per size of each axis of the
+viewport that reading one took a percentage of, so one relative only to
+the height is one for every width; an index finds them (§7).
+
+- `g` and `a` are groups.
+- `switch` draws its first child that td-svg draws and that names no
+  `requiredExtensions`, `requiredFeatures` or `systemLanguage`. It
+  evaluates none of them.
+- A nested `svg` maps its `viewBox` to its x, y, width and height, and
+  clips to that viewport.
+- `use` draws the element its `href` names, `href` before `xlink:href`.
+  - Its `x` and `y` are a translation after its own transform, and the
+    target is styled as the `use`'s child.
+  - A used `symbol` or `svg` maps its viewBox to the `use`'s positive
+    width and height, falling back to its own, then to 100%.
+  - A width or height of zero disables rendering; a negative one is in
+    error and falls back.
+  - A `use` whose target is or holds one of its shadow-including
+    ancestors is in error and skipped: itself or an ancestor, or a `use`
+    it is drawn within. A branch past `MAX_USE_DEPTH` is not drawn.
+- A nested `svg` or `symbol` of zero width or height, or a zero
+  `viewBox` size, is not rendered. A negative size is in error and
+  ignored.
+- `path`, `rect`, `circle`, `ellipse`, `line`, `polyline` and `polygon`
+  are shapes.
+  - Lengths take CSS's absolute units; `em` and `rem` are 16 px and `ex`
+    is 8 px.
+  - A percentage is of the nearest viewport's width, its height, or its
+    diagonal over √2.
+  - A rect of no width or height is not rendered, nor is a circle or
+    ellipse with a radius of zero or less.
+  - A shape with `visibility: hidden`, or with neither fill nor stroke,
+    draws nothing. Its geometry is not even read, unless a group's
+    object bounding box needs it.
+- `defs`, `symbol`, `clipPath`, `linearGradient` and `radialGradient`
+  draw only when referenced.
+- Everything else draws nothing, nor do its descendants:
+  - `text`, `tspan` and `textPath` (text is not laid out);
+  - `image` and `foreignObject`;
+  - `script`, and `style` as content;
+  - `filter`, `mask`, `pattern` and `marker`;
+  - the animation elements;
+  - `title`, `desc` and `metadata`;
+  - unknown elements.
+
+Path data follows SVG 2's grammar, its error handling included: what
+parsed before the first error is drawn, and the command it occurs in is
+dropped.
+- The data must begin with a moveto. Implicit repeats continue the
+  command, and a moveto's repeats are linetos.
+- A comma separates arguments, never commands: one before a command is
+  an error.
+- A point takes digits after it, so `1.` is an error.
+- `S` and `T` reflect only the previous command's control point.
+- After `Z`, the next command starts at the subpath's start.
+- An arc follows SVG 2's appendix B.2.4: radii corrected, at most four
+  cubics, a zero radius a line, and radii out of range a line.
+
+Transform function names are case-sensitive. A malformed `transform` is
+the identity, a trailing comma or an empty argument after a comma among
+the errors. A malformed `viewBox` or `preserveAspectRatio` is absent.
+
+Group opacity is exact. A group whose opacity is below 1 pushes a layer
+while fewer than `MAX_LAYERS` are open. Deeper, its opacity multiplies
+its shapes' instead, which is exact only where they do not overlap. A
+layer that would hold nothing is not emitted. A shape with both a fill
+and a stroke and an opacity below 1 is its own layer, since its stroke
+overlaps its fill. With one paint, the opacity is simply the shape's. An
+opacity of zero emits nothing.
+
+A group's (or `use`'s) object-bounding-box clip is of its bounding box,
+in its user space. That box is the union of all its descendants'
+geometry, including geometry that paints nothing, carries its own clip
+or is under an opacity of zero. `display: none` subtrees and those under
+a degenerate transform are left out.
+
+## 5. Styles
+
+**Properties.** These are read: fill, fill-opacity, fill-rule, stroke,
+stroke-width, stroke-opacity, stroke-linejoin, stroke-linecap,
+stroke-miterlimit, stroke-dasharray, stroke-dashoffset, color,
+visibility, clip-rule, opacity, display, overflow, stop-color,
+stop-opacity and clip-path. Their initial values and inheritance are SVG
+2's; opacity, display, overflow, the stop properties and clip-path are
+not inherited. `overflow` is read only by an `svg` or `symbol`. CSS
+`transform` in a `style` is not read; the `transform` attribute is.
+
+A percentage `stroke-width`, `stroke-dashoffset` or `stroke-dasharray`
+is inherited as the percentage, and resolved against the viewport of the
+shape it strokes.
+
+**Cascade.** Declarations apply in cascade order, each later one
+winning:
+1. presentation attributes;
+2. `<style>` rules' normal declarations, ordered by specificity, then
+   source order;
+3. the `style` attribute's normal declarations;
+4. `<style>` rules' `!important` declarations, in the same order;
+5. the `style` attribute's `!important` declarations.
+
+A rule matched by several selectors applies once, at its last place.
+`inherit`, `initial` and `unset` are honoured. An invalid value, such as
+`display: bogus`, is ignored and leaves the property as it was. `color:
+currentColor` is the parent's color.
+
+**Sheets.** Each text child of each SVG `<style>` is one sheet, parsed
+by td-css's syntax, when two conditions hold:
+- its `type` is absent or `text/css`, read without regard to ASCII case
+  or surrounding spaces;
+- its `media` is absent or matches.
+
+`media` is evaluated by td-css (`media_matches_with_budget`) against
+`Options::environment`. That defaults to a light screen whose size is
+the root's intrinsic size: its width and height, else its viewBox's,
+else 300 by 150, clamped to td-css's `MAX_ABSOLUTE_VALUE`. A media list
+td-css refuses for one of its bounds matches nothing; one it had not the
+memory for refuses the document for memory.
+
+**Rules.** Each rule's declarations are read once. Only qualified rules
+apply: an at-rule, `@import` and `@media` among them, is dropped.
+Selector lists are split at commas. Each part is a compound: a type or
+`*`, at most one `#id`, and at most four `.class`es. A part with any
+other selector (combinators, attributes, pseudo-classes) matches
+nothing, and the list's other parts still apply. Selectors are indexed
+by id, first class, type or none, and an element tries only those under
+its own keys, each at most once. Colors are td-css's
+(`td_css::values::color_value`).
+
+**Paint.** A paint is `none`, a color, `currentColor`, or `url(#id)` with
+an optional fallback color. The paint server is taken as follows:
+- A reference to an element that is no gradient takes the fallback,
+  else none. So does a URL that is not `#id`.
+- A gradient's `href` chain is followed to at most `MAX_GRADIENT_CHAIN`
+  links, a loop's links among them, and the gradient paints with what it
+  collected, as browsers do. A chain cut there before any stops is in
+  error: the fallback, else none. One that ends without stops paints
+  none.
+- An object-bounding-box gradient on a box of no width or height is in
+  error: the fallback, else none.
+- A gradient with no stops paints none.
+
+**Dashes.** A stroke dash array of an odd count is repeated to an even
+one. A negative value, or more than `MAX_DASHES` values, invalidates the
+declaration, which is ignored: an earlier or inherited value stands. An
+all-zero array is solid. `Stroke::dashes` therefore holds at most
+2 × `MAX_DASHES`.
+
+## 6. References and inertness
+
+A reference is `#id` within this document, or nothing. The id matched
+is the first element in tree order whose `id` is exactly that text, not
+trimmed. An `href` loses the C0 controls and spaces about it, as a URL
+parser removes them. td-svg resolves no other URL and reports none to
+its caller, so it has nothing to fetch:
+- `href` or `xlink:href` naming another document, a data URL or a
+  fragment of either draws nothing;
+- a gradient `href` to another document ends its chain;
+- `url(…)` to anything but `#id` is no paint or no clip, even when this
+  document has an element with the fragment's id;
+- `@import` and `@font-face` are dropped with the other at-rules, and a
+  `<style>` of another type is no sheet;
+- `<image>`, `<script>`, `<foreignObject>` and everything inside them
+  draw nothing;
+- event attributes (`onload`, `onclick`, …) and animation elements are
+  never read.
+
+A test pins each of these: a drawing with one added equals the one
+without.
+
+**Gradient chains.** A gradient's `href` chain lends the attributes and
+stops a gradient lacks: each attribute from the first element in the
+chain that has it, and the stops from the first with `stop` children.
+A geometry attribute is lent only by a gradient of the same kind.
+
+**Where definitions inherit from.** Stops, and a clip's children,
+inherit from where the definition is: its ancestors' cascade, not the
+referencing element's. `display` does not apply to a `clipPath` or its
+ancestors, though a child that inherits it inherits its value.
+
+**Clip children.** A clip's children are shapes, and `use` elements
+naming a shape directly. Its other children, groups among them, are
+ignored. A clip-path naming no `clipPath` leaves the element unclipped.
+
+## 7. Bounds
+
+Every bound is `Error::Limit` with its own `Limit`, refused whole. The
+bound itself is accepted and one past it refused, and a test pins both
+sides. Where the spec makes one reference invalid rather than the
+document, only that reference fails: a cyclic or too-deep `use`, a
+gradient chain, and a dash array.
+
+| Bound                | Value   | What                                            |
+| -------------------- | ------- | ----------------------------------------------- |
+| `MAX_INPUT`          | 1 MiB   | bytes of markup                                 |
+| `MAX_NODES`          | 32 768  | td-html nodes, the document and body included   |
+| `MAX_DEPTH`          | 64      | element depth drawn, a `use` target one deeper  |
+| `MAX_ELEMENTS`       | 65 536  | elements visited, again for each `use`          |
+| `MAX_OPS`            | 16 384  | ops: shapes, pushes and pops                    |
+| `MAX_SEGMENTS`       | 262 144 | segments drawn (per use), and segments held     |
+| `MAX_CLIP_WORK`      | 262 144 | over clip spans, segments of the clips in each  |
+| `MAX_GRADIENTS`      | 256     | gradients painted with                          |
+| `MAX_STOPS`          | 32      | stops in one gradient                           |
+| `MAX_CLIPS`          | 256     | `clipPath`s used, with the viewport clip        |
+| `MAX_SELECTORS`      | 4096    | selector parts in every `<style>` together      |
+| `MAX_WORK`           | 2²⁴     | the default `Options::max_work` (below)         |
+
+These bound one reference, or how a shape is drawn, and refuse nothing:
+
+| Bound                | Value | What                                             |
+| -------------------- | ----- | ------------------------------------------------ |
+| `MAX_USE_DEPTH`      | 8     | `use` inside `use`; a branch deeper is not drawn |
+| `MAX_GRADIENT_CHAIN` | 4     | a gradient's `href` chain; longer is broken      |
+| `MAX_DASHES`         | 16    | values in one dash array; more is ignored        |
+| `MAX_CLIP_NEST`      | 4     | clips a shape is drawn through; more not drawn   |
+| `MAX_LAYERS`         | 2     | open layers; deeper opacity is folded (§4)       |
+
+A bound of td-css's while it reads a sheet or a `style` is `Limit::Style`.
+Other td-html bounds are `Error::Markup`.
+
+**Work.** `Limit::Work` bounds the CPU time reading takes. Each unit
+costs a bounded constant:
+- one byte of markup, and one node of the document, for its few scans;
+- one attribute passed, and one byte of an attribute's value read;
+- one byte of a sheet;
+- one declaration or component read, and one value applied;
+- one selector tried, one byte of a `class` searched for one, and one
+  byte of a key per step of a binary search (an id or a selector key);
+- one entry per step of a sort, ⌈log2⌉ steps: the ids, the selectors,
+  and an element's matched rules, sorted twice;
+- one element visit (8 units), and one op emitted (8 units);
+- one child stepped over, text, comments and elements not drawn among
+  them;
+- one entry probed in the gradient and clip index;
+- one pending clip use passed as a group settles its bounding box: a
+  group passes only those written while it was open, so each is passed
+  at most `MAX_CLIP_NEST` times;
+- one segment made;
+- one step up the tree.
+
+Every attribute is read through one accessor (`attribute.rs`), which
+charges the attributes it passes and the bytes it returns; nothing else
+in td-svg reads td-html's attributes. A unit test pins that over every
+source file: outside comments, no `attributes`, and no `attribute` as a
+method or a path's last segment but the module's own. What is read is kept per node (§4), so a document's
+bytes are charged once however often it is drawn, and a visit costs a
+constant besides what it steps over and emits. The gradient and clip
+index is open-addressed with every probe charged, so no lookup scans its
+entries. A document's work is thus linear in its size plus its visits,
+children stepped over and ops, and those have their own bounds or meet
+`Limit::Work`. A test pins the count: a document reads at `max_work`
+equal to its `Drawing::work()`, and is refused at one less; others pin,
+for every attribute read, that it costs its bytes once, and pin the
+exact work of small documents, since the charges are the contract.
+
+Release timings on the reviewers' adversarial inputs, every one within
+1 MiB; the second table's rows are scaled to td-css's token bounds:
+
+| Input                                                   | Before | After  |
+| ------------------------------------------------------- | ------ | ------ |
+| 256 selectors on a rule of 30k declarations × 100 paths | 30.1 s | 0.03 s |
+| a 65k-segment `fill=none` path, 180×180 `use` tree      | 72.5 s | 0.01 s |
+| `style='fill:red;'`×30k on a path used 100×100          | 98.1 s | 0.02 s |
+| `fill='a a a …'` (120k tokens) on a path used 100×100   | 51.7 s | 0.02 s |
+| `transform` ×60k on a group used 100×100                | 12.5 s | 0.01 s |
+| a 900 KB `class`, 16 selectors, a path used 100×100     | 94.4 s | 0.01 s |
+| a 16 KB number on a path used 128×128                   | 1.0 s  | 0.01 s |
+| 4096 universal rules over 30000 elements (`Work`)       | —      | 0.09 s |
+
+| Input                                                       | Before  | After           |
+| ----------------------------------------------------------- | ------- | --------------- |
+| a 780 KB `gradientTransform` over 120×120 viewports         | 4.7 s   | 0.01 s          |
+| a 900 KB `preserveAspectRatio` under a 147×147 `use` tree   | 13.4 s  | 0.01 s (`Ops`)  |
+| a 500 KB-digit `use` x, used 20000 times                    | 7.1 s   | 0.02 s          |
+| a 900 KB `viewBox` under a 147×147 `use` tree               | 5.0 s   | 0.01 s (`Ops`)  |
+| a 500 KB stop offset over 130×130 viewports                 | 4.6 s   | 0.01 s (`Ops`)  |
+| a 400 KB rect width in alternating viewports, used 5000×    | 3.8 s   | 0.01 s          |
+| 28k comments in a `g` used 4000 times                       | 0.37 s  | 0.07 s (`Work`) |
+| a `switch` of 16k children, used 16000 times                | 0.52 s  | 0.02 s          |
+| `*{}rect{}` ×2048 over 2000 rects                           | 0.33 s  | 0.03 s (`Work`) |
+| 6000 object-bounding-box groups in one                      | `Work`  | 0.02 s          |
+
+## 8. Known limits
+
+- Text is not drawn.
+- `mask`, `filter`, `pattern` and `marker` are not drawn. A `mask` or
+  `filter` property is ignored, and its element still draws unmasked and
+  unfiltered.
+- A clip inside a clip (`clip-path` on a `clipPath` or on its children)
+  is ignored. A shape that needs more than `MAX_CLIP_NEST` clips, after
+  aligned viewports merge, is not drawn.
+- Group opacity deeper than `MAX_LAYERS` is folded into its shapes.
+- `switch` evaluates no condition: it skips a child that names one.
+- Font-relative units take the initial font size.
+- Selectors are the compound subset of §5.
+- `vector-effect`, `paint-order`, `shape-rendering`, `mix-blend-mode`
+  and the CSS `transform` property are not read.
+- Reading recurses with the walk: at the depth bound it needs about
+  200 KB of stack in release builds. A consumer must not read on a
+  thread with a small stack.
+- td-html builds the tree as HTML's foreign content does, not as an XML
+  parser would. A document that is malformed XML may still draw, and a
+  CDATA section in `<style>` is read as its text.
+- HTML's tree builder loses what follows two kinds of markup, and a test
+  pins each case:
+  - **An HTML element outside an integration point ends the SVG
+    entirely.** Following content is HTML and draws nothing. The
+    elements are `b`, `big`, `blockquote`, `body`, `br`, `center`,
+    `code`, `dd`, `div`, `dl`, `dt`, `em`, `embed`, `h1`–`h6`, `head`,
+    `hr`, `i`, `img`, `li`, `listing`, `menu`, `meta`, `nobr`, `ol`,
+    `p`, `pre`, `ruby`, `s`, `small`, `span`, `strong`, `strike`, `sub`,
+    `sup`, `table`, `tt`, `u`, `ul` and `var`, and `font` with a
+    `color`, `face` or `size` attribute. For example,
+    `<metadata><meta/></metadata>` and `<g><p/></g>`.
+  - **An HTML element left open inside an integration point keeps the
+    content after it.** The integration points are `foreignObject`,
+    `desc` and `title`, and `/>` does not close an HTML element. For
+    example, `<foreignObject><div/></foreignObject>` and
+    `<title><tspan/></title>` swallow what follows, which is then
+    skipped with them. A closed HTML element, as in
+    `<desc><b>x</b></desc>`, loses nothing.

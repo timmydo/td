@@ -1,0 +1,32 @@
+[package]
+name = "td-svg"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "A bounded SVG subset read into a resolved drawing: viewport, shapes, paints, clips and layers"
+
+# Own workspace root, as every roster crate is.
+[workspace]
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# td-html's foreign content parses the markup; td-css's syntax reads the
+# `style` attribute, `<style>` sheets and colors; td-alloc's budgets hold
+# the drawing. Nothing that fetches or resolves a URL (DESIGN.md, "Inert").
+[dependencies]
+td-alloc = { path = "../td-alloc" }
+td-css = { path = "../td-css" }
+td-html = { path = "../td-html" }

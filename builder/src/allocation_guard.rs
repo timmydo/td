@@ -262,9 +262,15 @@ pub(crate) fn check(root: &Path) -> Result<(), String> {
         budgeted_source(&fs::read_to_string(root.join(path)).map_err(|e| e.to_string())?)
             .map_err(|error| format!("{path}: {error}"))?;
     }
-    for path in CSS_STORAGE_SOURCES {
-        css_source(&fs::read_to_string(root.join(path)).map_err(|e| e.to_string())?)
-            .map_err(|error| format!("{path}: {error}"))?;
+    let css = CSS_STORAGE_SOURCES.iter().map(|path| (path, false));
+    for (path, svg) in css.chain(SVG_STORAGE_SOURCES.iter().map(|path| (path, true))) {
+        let source = fs::read_to_string(root.join(path)).map_err(|e| e.to_string())?;
+        let checked = if svg {
+            svg_source(&source)
+        } else {
+            css_source(&source)
+        };
+        checked.map_err(|error| format!("{path}: {error}"))?;
     }
     for path in METHOD_STORAGE_SOURCES {
         method_source(&fs::read_to_string(root.join(path)).map_err(|e| e.to_string())?)
@@ -333,6 +339,18 @@ const CSS_STORAGE_SOURCES: &[&str] = &[
     "td-css/src/sharing.rs",
     "td-css/src/calc.rs",
 ];
+/// td-svg names td-css's `Token::String` variant and no other owner.
+const SVG_STORAGE_SOURCES: &[&str] = &[
+    "td-svg/src/lib.rs",
+    "td-svg/src/attribute.rs",
+    "td-svg/src/build.rs",
+    "td-svg/src/index.rs",
+    "td-svg/src/model.rs",
+    "td-svg/src/number.rs",
+    "td-svg/src/path.rs",
+    "td-svg/src/style.rs",
+    "td-svg/src/transform.rs",
+];
 const METHOD_STORAGE_SOURCES: &[&str] = &[
     "td-mta/src/jmap_request/creation_ids.rs",
     "td-mta/src/jmap_request/email_create.rs",
@@ -394,6 +412,37 @@ fn worker_source(source: &str) -> Result<(), String> {
         .any(|token| matches!(token, "mpsc" | "channel" | "sync_channel"))
     {
         return Err("render handoff requires its budget-owned mailbox, not std channels".into());
+    }
+    Ok(())
+}
+/// As `css_source`, but `String` only as `Token::String`: td-svg matches
+/// td-css's quoted token by it and defines no variant of its own.
+fn svg_source(source: &str) -> Result<(), String> {
+    css_source(source)?;
+    let code =
+        td_engine::embed_scan::blank_literals(&td_engine::embed_scan::production_code(source));
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut offset = 0;
+    while let Some(found) = code.get(offset..).and_then(|rest| rest.find("String")) {
+        let start = offset + found;
+        let end = start + "String".len();
+        let before = code.get(..start).unwrap_or("");
+        let whole = !before.chars().next_back().is_some_and(word)
+            && !code
+                .get(end..)
+                .and_then(|r| r.chars().next())
+                .is_some_and(word);
+        if whole {
+            let path = before
+                .trim_end()
+                .strip_suffix("::")
+                .map(str::trim_end)
+                .and_then(|b| b.strip_suffix("Token"));
+            if !path.is_some_and(|b| !b.chars().next_back().is_some_and(word)) {
+                return Err("guarded SVG storage names String only as Token::String".into());
+            }
+        }
+        offset = end;
     }
     Ok(())
 }
@@ -643,6 +692,20 @@ mod tests {
     }
 
     #[test]
+    fn svg_storage_allows_only_the_quoted_token_pattern() {
+        assert!(svg_source("fn f() { match t { Token::String(url) => url } }").is_ok());
+        for source in [
+            "enum Token { String(Text) }",
+            "fn f() { Self::String(value); }",
+            "fn f() { String::new(); }",
+            "fn f() { values.clone(); }",
+            "fn f() { let v: Vec<u8> = Default::default(); }",
+        ] {
+            assert!(svg_source(source).is_err(), "{source}");
+        }
+    }
+
+    #[test]
     fn css_storage_allows_only_the_quoted_token_variant() {
         assert!(css_source(
             "enum Token { String(Text) } fn f() { Token::String(value); Self::String(value); }"
@@ -669,6 +732,7 @@ mod tests {
         for path in TREE_STORAGE_SOURCES
             .iter()
             .chain(CSS_STORAGE_SOURCES)
+            .chain(SVG_STORAGE_SOURCES)
             .chain(LAYOUT_STORAGE_SOURCES)
             .chain(UI_STORAGE_SOURCES)
         {

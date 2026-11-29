@@ -1,0 +1,264 @@
+//! td-svg: an SVG subset read into a `Drawing` (DESIGN.md). It fetches
+//! nothing and resolves no URL: a reference is `#id` within the document
+//! or nothing.
+
+mod attribute;
+mod build;
+mod index;
+mod model;
+mod number;
+mod path;
+mod style;
+mod transform;
+
+pub use model::{
+    Align, AspectRatio, Cap, Clip, ClipShape, ClipUse, Drawing, Fill, FillRule, Gradient,
+    GradientKind, Intrinsic, Join, Op, Paint, Point, Rect, Rgba, Segment, Shape, Span, Spread,
+    Stop, Stroke, Transform, Units, Viewport,
+};
+pub use td_css::conditions::Environment;
+
+use std::cell::Cell;
+use td_alloc::{Budget, BudgetVec};
+
+/// The largest magnitude of any f32 a drawing holds; every one is finite
+/// (DESIGN.md §3).
+pub const MAX_VALUE: f32 = 1.0e9;
+/// The most bytes of markup read.
+pub const MAX_INPUT: usize = 1 << 20;
+/// The most nodes td-html builds of it: elements, text and comments.
+pub const MAX_NODES: usize = 32_768;
+/// The deepest an element is drawn at, the root `svg` 1, a `use`'s
+/// target one below the `use`.
+pub const MAX_DEPTH: usize = 64;
+/// The most elements visited, each `use` visiting its target again.
+pub const MAX_ELEMENTS: usize = 65_536;
+/// The most ops in a drawing: shapes, pushes and pops.
+pub const MAX_OPS: usize = 16_384;
+/// The most path segments drawn: each shape's, a span drawn twice
+/// counted twice, and every one a drawing holds.
+pub const MAX_SEGMENTS: usize = 1 << 18;
+/// The most `use` elements one inside another; a branch deeper is not
+/// drawn.
+pub const MAX_USE_DEPTH: usize = 8;
+/// The most gradients a drawing paints with.
+pub const MAX_GRADIENTS: usize = 256;
+/// The longest gradient `href` chain, the gradient itself included; a
+/// longer one, a loop among them, is followed no further.
+pub const MAX_GRADIENT_CHAIN: usize = 4;
+/// The most stops in one gradient.
+pub const MAX_STOPS: usize = 32;
+/// The most `clipPath`s a drawing clips by.
+pub const MAX_CLIPS: usize = 256;
+/// The most clips one shape is drawn through, nested viewports that are
+/// axis-aligned to each other counting as one; a shape that needs more is
+/// not drawn.
+pub const MAX_CLIP_NEST: usize = 4;
+/// The most clip segments rasterized: over every shape, the segments of
+/// every clip it is drawn through.
+pub const MAX_CLIP_WORK: usize = 1 << 18;
+/// The most values one `stroke-dasharray` gives, before an odd count is
+/// repeated; more is invalid, and the declaration is ignored.
+pub const MAX_DASHES: usize = 16;
+/// The most selectors in every `<style>` together.
+pub const MAX_SELECTORS: usize = 4096;
+/// The deepest group opacity is drawn in a layer of its own; deeper it is
+/// folded into its shapes'.
+pub const MAX_LAYERS: usize = 2;
+/// The default bound of `Options::max_work`: bytes read, attributes
+/// passed, declarations applied, selectors tried, children stepped,
+/// elements visited, entries probed and segments made.
+pub const MAX_WORK: u64 = 1 << 24;
+
+/// A bound a document passed (DESIGN.md §7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Limit {
+    Input,
+    Nodes,
+    Depth,
+    Elements,
+    Ops,
+    Segments,
+    Gradients,
+    Stops,
+    Clips,
+    ClipWork,
+    Selectors,
+    /// `Options::max_work`.
+    Work,
+    /// One of td-css's own bounds, reading a sheet or a `style`.
+    Style,
+}
+
+/// td-html's refusal of the markup for one of its own bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Markup(td_html::html5::ParseError);
+
+impl std::fmt::Display for Markup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Limit(Limit),
+    /// The budget had not the room.
+    Memory,
+    Markup(Markup),
+    /// No `svg` element in it.
+    NotSvg,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Limit(limit) => write!(f, "the SVG passes a bound: {limit:?}"),
+            Self::Memory => f.write_str("there is not the memory to read this SVG"),
+            Self::Markup(error) => write!(f, "{error}"),
+            Self::NotSvg => f.write_str("no svg element"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// What the caller decides.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Options {
+    /// The `color` property's value at the root, which `currentColor`
+    /// is: black for a picture, the box's color inline.
+    pub color: Rgba,
+    /// What a `<style media>` is evaluated against; none for a light
+    /// screen the drawing's intrinsic size (DESIGN.md §5).
+    pub environment: Option<Environment>,
+    /// The work reading may take before `Limit::Work`.
+    pub max_work: u64,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            color: Rgba::BLACK,
+            environment: None,
+            max_work: MAX_WORK,
+        }
+    }
+}
+
+/// The work counter: each charge is a unit of time bounded by a
+/// constant (DESIGN.md §7).
+pub(crate) struct Work {
+    used: Cell<u64>,
+    limit: u64,
+}
+
+impl Work {
+    pub(crate) fn charge(&self, units: usize) -> Result<(), Error> {
+        let used = self
+            .used
+            .get()
+            .saturating_add(u64::try_from(units).unwrap_or(u64::MAX));
+        self.used.set(used);
+        if used > self.limit {
+            return Err(Error::Limit(Limit::Work));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn used(&self) -> u64 {
+        self.used.get()
+    }
+}
+
+fn parse_limits() -> td_html::html5::ParseLimits {
+    td_html::html5::ParseLimits {
+        input: MAX_INPUT,
+        nodes: MAX_NODES,
+        // The root `svg` sits under `html` and `body`: room for them, and
+        // the walk's own bound is the one met first.
+        depth: MAX_DEPTH + 8,
+        ..td_html::html5::ParseLimits::default()
+    }
+}
+
+/// `markup`, an SVG document, read into a drawing charged to `memory`;
+/// what reading it held besides is returned before this returns.
+pub fn parse(markup: &str, memory: &Budget, options: Options) -> Result<Drawing, Error> {
+    if markup.len() > MAX_INPUT {
+        return Err(Error::Limit(Limit::Input));
+    }
+    let work = Work {
+        used: Cell::new(0),
+        limit: options.max_work,
+    };
+    work.charge(markup.len())?;
+    let document =
+        td_html::document::parse_with_budget(markup, parse_limits(), memory).map_err(|error| {
+            match error {
+                td_html::html5::ParseError::Input => Error::Limit(Limit::Input),
+                td_html::html5::ParseError::Nodes => Error::Limit(Limit::Nodes),
+                td_html::html5::ParseError::Depth => Error::Limit(Limit::Depth),
+                td_html::html5::ParseError::Allocation | td_html::html5::ParseError::Bytes => {
+                    Error::Memory
+                }
+                other => Error::Markup(Markup(other)),
+            }
+        })?;
+    // Each of the few scans of the whole document below.
+    work.charge(document.len())?;
+    let root = build::root(&document).ok_or(Error::NotSvg)?;
+    let root_element = document
+        .node(root)
+        .and_then(|node| node.element())
+        .ok_or(Error::NotSvg)?;
+    let environment = match options.environment {
+        Some(environment) => environment,
+        None => {
+            // Within what td-css evaluates a media query against.
+            let (width, height) = build::root_size(root_element, &work)?;
+            let most = td_css::values::MAX_ABSOLUTE_VALUE;
+            Environment {
+                width: f64::from(width).min(most),
+                height: f64::from(height).min(most),
+                ..Environment::default()
+            }
+        }
+    };
+    let mut sheets = BudgetVec::new(memory).map_err(|_| Error::Memory)?;
+    for (id, node) in document.nodes() {
+        let Some(element) = node.element() else {
+            continue;
+        };
+        let Some(media) = build::style_media(element, &work)? else {
+            continue;
+        };
+        if let Some(media) = media {
+            // A media list td-css refuses for its own bounds matches
+            // nothing; one it had not the memory for is refused.
+            match td_css::conditions::media_matches_with_budget(media, &environment, memory) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(td_css::Error::Memory(_)) => return Err(Error::Memory),
+                Err(_) => continue,
+            }
+        }
+        for text in build::style_texts(&document, id) {
+            work.charge(text.len())?;
+            let sheet =
+                td_css::syntax::parse_stylesheet_with_budget(text, memory).map_err(style::css)?;
+            sheets.try_push(sheet).map_err(|_| Error::Memory)?;
+        }
+    }
+    let ids = build::ids(&document, memory, &work)?;
+    let mut pool = BudgetVec::new(memory).map_err(|_| Error::Memory)?;
+    let mut dashes = BudgetVec::new(memory).map_err(|_| Error::Memory)?;
+    let mut reader = style::Reader {
+        memory,
+        ids: &ids,
+        work: &work,
+        dashes: &mut dashes,
+    };
+    let read = style::read_sheets(&sheets, &mut reader, &mut pool)?;
+    build::Builder::new(&document, memory, options, &work, &ids, &read, pool, dashes)?.build(root)
+}
