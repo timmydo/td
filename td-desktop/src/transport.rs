@@ -14,21 +14,21 @@ pub const DISPLAY: u32 = 1;
 pub const CONTROL: u32 = 2;
 const SOCKET: &str = "/run/td-compositor/1000/desktop";
 
-pub fn options(incoming: usize, version: u32) -> Options {
+pub fn options() -> Options {
     Options {
         hello: Hello {
             program: td_desktop_protocol::PROGRAM,
-            version,
+            version: td_desktop_protocol::VERSION,
         },
         streams: &[DISPLAY, CONTROL],
-        max_message: incoming,
+        max_message: MAX_REPLY,
         unread: 1,
     }
 }
 
 // td-remote uses one bound for sending and receiving. Enforce each
 // direction's smaller bound before dispatch or copying into the local socket.
-pub fn serve(version: u32) -> Result<(), String> {
+pub fn serve() -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let socket = td_fs::unix_connect_until(Path::new(SOCKET), deadline).map_err(diagnostic)?;
     socket
@@ -37,8 +37,7 @@ pub fn serve(version: u32) -> Result<(), String> {
     socket
         .set_write_timeout(Some(Duration::from_secs(10)))
         .map_err(diagnostic)?;
-    let mut link =
-        Link::over(io::stdin(), io::stdout(), options(MAX_REPLY, version)).map_err(diagnostic)?;
+    let mut link = Link::over(io::stdin(), io::stdout(), options()).map_err(diagnostic)?;
     let budget = Budget::new(4096).map_err(diagnostic)?;
     let socket = BudgetShared::new(&budget, Mutex::new(socket)).map_err(diagnostic)?;
     let frames = link

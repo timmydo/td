@@ -193,6 +193,18 @@ impl Link {
         Self::spawn(command(host, program, words), options)
     }
 
+    /// Reads the helper's hello first and answers in its version if the caller
+    /// speaks it. The helper must send its hello without waiting for ours.
+    pub fn ssh_accepting_versions(
+        host: &Host,
+        program: &RemoteProgram,
+        words: &[&'static str],
+        options: Options,
+        additional: &[u32],
+    ) -> Result<Self, Error> {
+        Self::spawn_with_versions(command(host, program, words), options, Some(additional))
+    }
+
     /// `ssh` for a try nobody asked for: a key that needs a passphrase is a
     /// failure, not a dialog out of nowhere. `BatchMode` does not reach the ssh a
     /// `ProxyJump` runs, which has only the environment to go by. On a terminal

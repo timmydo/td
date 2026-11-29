@@ -1,7 +1,7 @@
 use crate::{diagnostic, transport};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::time::Duration;
-use td_desktop_protocol::{Output, Position, Reply, Request, MAX_REPLY};
+use td_desktop_protocol::{Output, Position, Reply, Request};
 use td_remote::{Host, Link, RemoteProgram};
 use td_ui::client::{self, App, Client, ClipboardEvent, Handled, KeyboardEvent};
 use td_ui::clipboard::{Incoming, Outgoing, OwnedText};
@@ -34,27 +34,16 @@ enum Update {
 
 fn connect(
     host: Host,
-    match_size: bool,
     updates: &td_alloc::BudgetShared<SyncSender<Update>>,
     display: Receiver<Command>,
     control: Receiver<Command>,
 ) -> Result<()> {
-    let mut link = Link::ssh(
+    let mut link = Link::ssh_accepting_versions(
         &host,
         &RemoteProgram::parse("/bin/td-desktop")?,
-        &[if match_size {
-            "--serve-viewport"
-        } else {
-            "--serve"
-        }],
-        transport::options(
-            MAX_REPLY,
-            if match_size {
-                td_desktop_protocol::VERSION
-            } else {
-                td_desktop_protocol::NATIVE_VERSION
-            },
-        ),
+        &["--serve"],
+        transport::options(),
+        &[td_desktop_protocol::NATIVE_VERSION],
     )
     .map_err(diagnostic)?;
     for (channel, commands) in [(transport::DISPLAY, display), (transport::CONTROL, control)] {
@@ -213,7 +202,7 @@ pub fn run(host: Host, match_size: bool) -> Result<()> {
     let tx = td_alloc::BudgetShared::new(&budget, tx).map_err(diagnostic)?;
     std::thread::Builder::new()
         .spawn(move || {
-            if let Err(error) = connect(host, match_size, &tx, frames, commands) {
+            if let Err(error) = connect(host, &tx, frames, commands) {
                 let _ = tx.send(Update::End(error));
             }
         })
@@ -472,6 +461,10 @@ impl Viewer {
     fn update(&mut self, update: Update) -> Result<()> {
         match update {
             Update::Connected(link) => {
+                if self.match_size && link.version() == td_desktop_protocol::NATIVE_VERSION {
+                    self.match_size = false;
+                    eprintln!("td-desktop: this host uses its native desktop size");
+                }
                 self.link = Some(link);
                 if self.client.bound() {
                     self.client.set_title(&self.title)?;

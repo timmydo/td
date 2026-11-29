@@ -4,7 +4,7 @@
 //! or anything else that reads and writes; a test uses a socket pair.
 
 use std::collections::BTreeMap;
-use std::io::{Chain, Cursor, Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
@@ -274,6 +274,7 @@ fn printable_bytes(bytes: &[u8]) -> String {
 
 /// An owned connection. Dropping it ends any child it started.
 pub struct Link {
+    version: u32,
     sender: Sender,
     inboxes: BTreeMap<u32, Inbox>,
     child: Option<Child>,
@@ -337,7 +338,15 @@ impl Link {
 
     /// Starts `command` with its standard streams as the link: `ssh` in
     /// production, the program itself in a test.
-    pub fn spawn(mut command: Command, options: Options) -> Result<Self, Error> {
+    pub fn spawn(command: Command, options: Options) -> Result<Self, Error> {
+        Self::spawn_with_versions(command, options, None)
+    }
+
+    pub(crate) fn spawn_with_versions(
+        mut command: Command,
+        options: Options,
+        accept_peer: Option<&[u32]>,
+    ) -> Result<Self, Error> {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -360,7 +369,8 @@ impl Link {
                 _ => Err(Error::Io("the child's streams are missing".into())),
             });
         let writer = ChildInput(Arc::clone(&input));
-        let started = streams.and_then(|(output, tail)| Self::start(output, writer, options, tail));
+        let started = streams
+            .and_then(|(output, tail)| Self::start(output, writer, options, tail, accept_peer));
         match started {
             Ok(mut link) => {
                 link.child = Some(child);
@@ -382,7 +392,7 @@ impl Link {
         writer: impl Write + Send + 'static,
         options: Options,
     ) -> Result<Self, Error> {
-        Self::start(reader, writer, options, None)
+        Self::start(reader, writer, options, None, None)
     }
 
     fn start(
@@ -390,22 +400,34 @@ impl Link {
         mut writer: impl Write + Send + 'static,
         options: Options,
         tail: Option<Tail>,
+        accept_peer: Option<&[u32]>,
     ) -> Result<Self, Error> {
-        // Each side writes before it reads, and both hellos fit in any pipe.
-        write_hello(&mut writer, options.hello).or_else(|error| match error {
-            // A child that died at once is explained by its reader's end.
-            Error::Io(_) if tail.is_some() => Ok(()),
-            error => Err(error),
-        })?;
-        let reader = match read_hello(reader, options.hello) {
-            Ok(reader) => reader,
-            Err(error) => {
-                return Err(match (error, tail.as_ref()) {
-                    (Error::Closed(_), Some(tail)) => Error::Closed(tail.said()),
-                    (error, _) => error,
-                })
-            }
-        };
+        if accept_peer.is_none() {
+            write_hello(&mut writer, options.hello).or_else(|error| match error {
+                // A child that died at once is explained by its reader's end.
+                Error::Io(_) if tail.is_some() => Ok(()),
+                error => Err(error),
+            })?;
+        }
+        let (version, reader) =
+            match read_hello(reader, options.hello, accept_peer.unwrap_or_default()) {
+                Ok(peer) => peer,
+                Err(error) => {
+                    return Err(match (error, tail.as_ref()) {
+                        (Error::Closed(_), Some(tail)) => Error::Closed(tail.said()),
+                        (error, _) => error,
+                    })
+                }
+            };
+        if accept_peer.is_some() {
+            write_hello(
+                &mut writer,
+                Hello {
+                    version,
+                    ..options.hello
+                },
+            )?;
+        }
         let end = Arc::new(Mutex::new(None));
         let mut senders = BTreeMap::new();
         let mut inboxes = BTreeMap::new();
@@ -448,6 +470,7 @@ impl Link {
             writer: Mutex::new(writer),
         });
         Ok(Self {
+            version,
             sender: Sender {
                 turns,
                 sending: Arc::new(sending),
@@ -457,6 +480,11 @@ impl Link {
             child: None,
             input: None,
         })
+    }
+
+    /// The application protocol version agreed during the hello.
+    pub fn version(&self) -> u32 {
+        self.version
     }
 
     pub fn sender(&self) -> Sender {
@@ -485,7 +513,11 @@ fn write_hello(writer: &mut impl Write, hello: Hello) -> Result<(), Error> {
 /// Reads the other side's hello, and hands back the reader, holding whatever
 /// came with it. A read takes what has arrived, so what a shell printed is
 /// quoted without waiting on a far side that then says nothing more.
-fn read_hello<R: Read>(mut reader: R, expected: Hello) -> Result<Chain<Cursor<Vec<u8>>, R>, Error> {
+fn read_hello(
+    mut reader: impl Read,
+    expected: Hello,
+    additional: &[u32],
+) -> Result<(u32, impl Read), Error> {
     let mut seen = Vec::with_capacity(SEEN_BYTES);
     let mut buffer = [0u8; SEEN_BYTES];
     while seen.len() < MAGIC.len() {
@@ -527,14 +559,14 @@ fn read_hello<R: Read>(mut reader: R, expected: Hello) -> Result<Chain<Cursor<Ve
             expected.program
         )));
     }
-    if version != expected.version {
+    if version != expected.version && !additional.contains(&version) {
         return Err(Error::Refused(format!(
             "{} protocol {} here and {version} on the remote machine; \
              install the same td on both",
             expected.program, expected.version
         )));
     }
-    Ok(reader)
+    Ok((version, reader))
 }
 
 /// Reads frames into whole messages until the connection ends, and says why it
@@ -768,9 +800,65 @@ mod tests {
     }
 
     #[test]
+    fn a_client_answers_in_the_version_its_helper_announces() {
+        finishes(|| {
+            for version in [2, HELLO.version] {
+                let (client, server) = UnixStream::pair().unwrap();
+                let end = client.try_clone().unwrap();
+                let peer = std::thread::spawn(move || {
+                    let options = Options {
+                        hello: Hello { version, ..HELLO },
+                        ..OPTIONS
+                    };
+                    Link::over(server.try_clone().unwrap(), server, options).unwrap()
+                });
+                let near = Link::start(
+                    client.try_clone().unwrap(),
+                    client,
+                    OPTIONS,
+                    None,
+                    Some(&[2]),
+                )
+                .unwrap();
+                let mut far = peer.join().unwrap();
+                assert_eq!(near.version(), version);
+                near.sender().send(1, b"frame").unwrap();
+                assert_eq!(far.take_inbox(1).unwrap().recv().unwrap(), b"frame");
+                end.shutdown(Shutdown::Both).unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn a_client_sends_nothing_for_an_unknown_program_or_version() {
+        for hello in [
+            Hello {
+                version: 4,
+                ..HELLO
+            },
+            Hello {
+                program: "other",
+                version: 2,
+            },
+        ] {
+            let (client, mut server) = UnixStream::pair().unwrap();
+            write_hello(&mut server, hello).unwrap();
+            let result = Link::start(
+                client.try_clone().unwrap(),
+                client,
+                OPTIONS,
+                None,
+                Some(&[2]),
+            );
+            assert!(matches!(result, Err(Error::Refused(_))));
+            assert_eq!(server.read(&mut [0]).unwrap(), 0);
+        }
+    }
+
+    #[test]
     fn a_banner_before_the_protocol_is_named_not_parsed() {
         let reader = Cursor::new(b"Welcome to \x1b[1mhost\x1b[0m\nlast login\n".to_vec());
-        match read_hello(reader, HELLO).err() {
+        match read_hello(reader, HELLO, &[]).err() {
             Some(Error::Garbage(seen)) => {
                 assert!(seen.contains("Welcome"), "{seen}");
                 assert!(!seen.contains('\x1b'), "no control character survives");
@@ -781,12 +869,12 @@ mod tests {
         // Cut off inside the magic is a connection cut, which ssh explains.
         let short = Cursor::new(b"td-rem".to_vec());
         assert!(matches!(
-            read_hello(short, HELLO).err(),
+            read_hello(short, HELLO, &[]).err(),
             Some(Error::Closed(_))
         ));
         let empty = Cursor::new(Vec::new());
         assert!(matches!(
-            read_hello(empty, HELLO).err(),
+            read_hello(empty, HELLO, &[]).err(),
             Some(Error::Closed(_))
         ));
     }
@@ -807,7 +895,7 @@ mod tests {
     #[test]
     fn a_banner_is_quoted_without_waiting_for_a_far_side_that_then_says_nothing() {
         let said = Said(vec![b"td-".to_vec(), b"Welcome to host\n".to_vec()]);
-        match read_hello(said, HELLO).err() {
+        match read_hello(said, HELLO, &[]).err() {
             Some(Error::Garbage(seen)) => assert!(seen.contains("Welcome to host"), "{seen}"),
             other => panic!("{other:?}"),
         }
@@ -843,7 +931,7 @@ mod tests {
         let mut wire = MAGIC.to_vec();
         wire.extend_from_slice(&frame::encode(&payload).unwrap());
         assert!(matches!(
-            read_hello(Cursor::new(wire), HELLO).err(),
+            read_hello(Cursor::new(wire), HELLO, &[]).err(),
             Some(Error::Protocol(_))
         ));
     }
@@ -853,7 +941,7 @@ mod tests {
         let mut wire = Vec::new();
         write_hello(&mut wire, HELLO).unwrap();
         wire.extend_from_slice(b"next");
-        let mut reader = read_hello(Cursor::new(wire), HELLO).ok().unwrap();
+        let (_, mut reader) = read_hello(Cursor::new(wire), HELLO, &[]).ok().unwrap();
         let mut rest = Vec::new();
         reader.read_to_end(&mut rest).unwrap();
         assert_eq!(rest, b"next");

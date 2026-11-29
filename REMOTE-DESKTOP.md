@@ -68,7 +68,12 @@ it down only if necessary to fit. Lock and attention screens use the full
 physical output. Detaching restores the native layout.
 
 `td-desktop --fit HOST` preserves the native desktop size and scales its
-picture to fit the window. This mode also works with version 2 hosts.
+picture to fit the window. Both modes start the same SSH helper,
+`/bin/td-desktop --serve`. Its hello identifies the desktop protocol.
+Version 3 supports sized frames. With a version 2 helper the viewer fits
+the native image automatically, using the same SSH connection. Update the
+viewer first when upgrading from a version 2 installation. Window matching
+becomes available once the host advertises version 3 through `--serve`.
 The viewer accounts for the Wayland fractional-scale and viewporter pair,
 or its preferred integer buffer scale on a version 6 compositor. Older hosts
 without those facilities use one buffer pixel per surface unit. The viewer

@@ -51,11 +51,16 @@ bidirectional overrides among them, replaced.
 
 ## Handshake
 
-Each side writes before it reads: the magic `td-remote 1\n`, then one frame
-holding a version and a program name. Both must match exactly, and a mismatch is
-refused on both sides naming both programs or both versions. There is no negotiation: a program
-whose protocol changes bumps its version, and the person installs the same td
-on both machines.
+The hello starts with the magic `td-remote 1\n`, then one frame holding a
+version and a program name. Both sides must agree on both fields. Normally
+each side writes before it reads and requires its own exact version.
+
+An SSH client that implements several versions can use
+`Link::ssh_accepting_versions`. The helper announces its version first.
+The client verifies the program name and checks the version against its
+current and explicitly supported additional versions, then replies with
+that same hello. The caller uses the agreed version for the lifetime of
+the link. An unsupported version or a different program ends the handshake.
 
 A login shell's startup file can write to standard output ahead of the program,
 which would otherwise read as a length. The magic is why that is told apart:

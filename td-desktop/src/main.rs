@@ -24,11 +24,11 @@ fn run() -> Result<(), String> {
         second.as_deref(),
     ) {
         (Some("--help"), None) => {
-            println!("{USAGE}\nThe desktop matches the window. --fit keeps the remote layout and scales the whole desktop.\nF8 opens remote apps and workspaces. F9 copies text from the desktop. F10 sends local clipboard text.");
+            println!("{USAGE}\nThe desktop matches the window when the host supports resizing. --fit keeps the remote layout and scales the whole desktop.\nF8 opens remote apps and workspaces. F9 copies text from the desktop. F10 sends local clipboard text.");
             Ok(())
         }
-        (Some("--serve"), None) => transport::serve(td_desktop_protocol::NATIVE_VERSION),
-        (Some("--serve-viewport"), None) => transport::serve(td_desktop_protocol::VERSION),
+        // Previously installed viewport viewers invoke the second spelling.
+        (Some("--serve" | "--serve-viewport"), None) => transport::serve(),
         (Some("--fit"), Some(host)) => viewer::run(
             Host::parse(host.to_str().ok_or_else(|| diagnostic(USAGE))?)?,
             false,
