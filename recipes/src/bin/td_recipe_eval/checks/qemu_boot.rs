@@ -8438,8 +8438,10 @@ fn latch_console_evidence_from(
         buf,
         KEXEC_STAGE1_MARKER.as_bytes(),
     );
-    latch_marker(&mut evidence.kernel_panic, buf, b"Kernel panic");
+    latch_marker(&mut evidence.kernel_panic, buf, KERNEL_PANIC);
 }
+
+const KERNEL_PANIC: &[u8] = b"Kernel panic";
 
 fn latch_marker(found: &mut bool, haystack: &[u8], marker: &[u8]) {
     if !*found {

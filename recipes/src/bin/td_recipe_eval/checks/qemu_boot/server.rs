@@ -5,14 +5,8 @@
 //! completes with the network, td-sshd and the confinement probes up and
 //! nothing graphical started.
 //!
-//! Two transactional sequences, as `qemu-boot-system` runs them. In the
-//! first an installed candidate boots pending, records health and is then
-//! current. In the second every attempt the candidate gets ends in health
-//! failure, and with no console or greeter on the machine it is healthwatch
-//! that reboots each one, until td-boot falls back to the previous
-//! deployment unattended. A healthy boot ends only once healthwatch has read
-//! the recorded success and left the machine up, so a record the two
-//! disagree on fails here rather than reboot-looping a healthy server.
+//! An installed candidate boots pending, records health and is then current.
+//! Each healthy boot ends once healthwatch has read the success record.
 //!
 //! Then the published form: the deployment composed by `server-image` into
 //! a disk image for a provisioned account, cold-booted by UEFI firmware from
@@ -23,11 +17,6 @@
 //! effect, and the pending candidate's boot a mock Azure IMDS, then reports
 //! ready to a mock wireserver. Every other boot has none, and the metadata
 //! key is refused.
-//!
-//! The failing boots exercise one of healthwatch's inputs, a health
-//! transaction that ended without a record (the fail-target token). A
-//! recorded failure, a timeout and a skip over an unmet requirement reach it
-//! through the same `after=` decision, which td-svc's own tests hold.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -40,20 +29,19 @@ use super::{
     autotest_wait_token, boot_headless, boot_source, boot_timeout, build_btrfs_tools,
     build_system_stem, build_td_jail_seccomp_probe, check_persistent_volume,
     create_persistent_volume_layout, efi, find_qemu, provision_selector, require_action_marker,
-    require_distinct_identity, require_same_identity, require_selected_deployment, tail,
-    validate_primary_selection, BootDisk, BootPlan, BootResult, BootSource, Devices,
-    FirmwareAttachment, RunVolume, VolumeLayout, VolumePurpose, AUTOTEST_CMDLINE_TOKEN,
-    BOOT_FAIL_TARGET_CMDLINE_TOKEN, DEPLOY_INSTALL_CMDLINE_TOKEN, GIT_RUNTIME_MARKER,
+    require_same_identity, require_selected_deployment, tail, validate_primary_selection, BootDisk,
+    BootPlan, BootResult, BootSource, Devices, FirmwareAttachment, RunVolume, VolumeLayout,
+    VolumePurpose, AUTOTEST_CMDLINE_TOKEN, DEPLOY_INSTALL_CMDLINE_TOKEN, GIT_RUNTIME_MARKER,
     GREETER_MARKER, RIPGREP_FD_RUNTIME_MARKER, ROOT_SSH_REFUSED_MARKER, SSHD_JAIL_MARKER,
     SSHD_MARKER, SU_ABSENT_MARKER, SYSTEM_BOOT_SUCCESS_MARKER, SYSTEM_DEPLOY_INSTALL_MARKER,
     SYSTEM_DEPLOY_ROLLBACK_MARKER, SYSTEM_ETC_MUTABLE_MARKER, SYSTEM_ETC_RO_MARKER,
     SYSTEM_GUEST_MEMORY_MIB, SYSTEM_LOGIN_DIRECTORY_MARKER, SYSTEM_ROOT_RO_MARKER,
-    SYSTEM_SHUTDOWN_MARKER, SYSTEM_STATE_OWNER_MARKER, SYSTEM_STATE_WRITABLE_MARKER,
-    TD_BUSD_RUNTIME_MARKER, TD_COMPOSITOR_KMS_MARKER, TD_FIREFOX_BOOT_MARKER,
-    TD_FIRSTBOOT_NEW_MARKER, TD_FIRSTBOOT_STABLE_MARKER, TD_INIT_RUNTIME_MARKER,
-    TD_JAIL_KILL_REAPS_MARKER, TD_JAIL_SECCOMP_PROBE_MARKER, TD_JAIL_TRANSITION_MARKER,
-    TD_LOGIN_RUNTIME_MARKER, TD_PRINCIPALS_MARKER, TD_SANDBOX_KERNEL_MARKER, TD_TXT_RUNTIME_MARKER,
-    TD_UTIL_RUNTIME_MARKER, UUTILS_RUNTIME_MARKER,
+    SYSTEM_STATE_OWNER_MARKER, SYSTEM_STATE_WRITABLE_MARKER, TD_BUSD_RUNTIME_MARKER,
+    TD_COMPOSITOR_KMS_MARKER, TD_FIREFOX_BOOT_MARKER, TD_FIRSTBOOT_NEW_MARKER,
+    TD_FIRSTBOOT_STABLE_MARKER, TD_INIT_RUNTIME_MARKER, TD_JAIL_KILL_REAPS_MARKER,
+    TD_JAIL_SECCOMP_PROBE_MARKER, TD_JAIL_TRANSITION_MARKER, TD_LOGIN_RUNTIME_MARKER,
+    TD_PRINCIPALS_MARKER, TD_SANDBOX_KERNEL_MARKER, TD_TXT_RUNTIME_MARKER, TD_UTIL_RUNTIME_MARKER,
+    UUTILS_RUNTIME_MARKER,
 };
 use crate::check_runner::RecipeCheckRunner;
 use td_recipe::td_boot_protocol;
@@ -116,7 +104,7 @@ impl Boot<'_> {
     /// One boot past the health acknowledgement to healthwatch's steady
     /// state, which ends it.
     fn healthy(&self, tokens: &str, label: &str) -> Result<BootResult, String> {
-        self.run(tokens, HEALTH_STEADY_MARKER, true, None, None, label)
+        self.run(tokens, None, None, label)
     }
 
     /// `healthy` on a cloud `mock`.
@@ -126,7 +114,7 @@ impl Boot<'_> {
         mock: &CloudMock,
         label: &str,
     ) -> Result<BootResult, String> {
-        self.run(tokens, HEALTH_STEADY_MARKER, true, None, Some(mock), label)
+        self.run(tokens, None, Some(mock), label)
     }
 
     /// `healthy` on a cloud `mock`, then the host's SSH logins before the
@@ -138,27 +126,12 @@ impl Boot<'_> {
         mock: &CloudMock,
         label: &str,
     ) -> Result<BootResult, String> {
-        self.run(
-            tokens,
-            HEALTH_STEADY_MARKER,
-            true,
-            Some(login),
-            Some(mock),
-            label,
-        )
-    }
-
-    /// One boot that must end itself: health fails, healthwatch reboots,
-    /// and QEMU (`-no-reboot`) exits.
-    fn failing(&self, tokens: &str, label: &str) -> Result<BootResult, String> {
-        self.run(tokens, HEALTH_REBOOT_MARKER, false, None, None, label)
+        self.run(tokens, Some(login), Some(mock), label)
     }
 
     fn run(
         &self,
         tokens: &str,
-        target: &str,
-        kill_on_marker: bool,
         host_login: Option<&HostLogin>,
         cloud: Option<&CloudMock>,
         label: &str,
@@ -172,8 +145,8 @@ impl Boot<'_> {
                 seed: None,
                 cloud,
                 mem: SYSTEM_GUEST_MEMORY_MIB,
-                target_marker: target,
-                kill_on_marker,
+                target_marker: HEALTH_STEADY_MARKER,
+                kill_on_marker: true,
                 extra_append: tokens,
                 user_net: true,
                 audio: false,
@@ -228,23 +201,20 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
         _ => {}
     }
     let login = HostLogin::prepare(&client, STEM, ACCOUNT)?;
-    let mut fresh_volume = || {
-        create_persistent_volume_layout(
-            &deployment,
-            &mkfs,
-            &btrfs,
-            &volume,
-            VolumeLayout::Transactional,
-            true,
-            &identity,
-            Some(&seccomp_probe),
-            VolumePurpose::Fixture,
-            None,
-            Some(login.account()),
-            Some(&mut delivery),
-        )
-    };
-    let fixture = fresh_volume()?;
+    let fixture = create_persistent_volume_layout(
+        &deployment,
+        &mkfs,
+        &btrfs,
+        &volume,
+        VolumeLayout::Transactional,
+        true,
+        &identity,
+        Some(&seccomp_probe),
+        VolumePurpose::Fixture,
+        None,
+        Some(login.account()),
+        Some(&mut delivery),
+    )?;
     if fixture.initial_id == fixture.alternate_id {
         return Err("transaction fixture candidate did not change the deployment id".into());
     }
@@ -358,79 +328,6 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
     require_same_identity(&install, &acknowledged, "install", "acknowledged")?;
     check_persistent_volume(&btrfs, &volume)?;
 
-    // The failure sequence, on a new machine: every attempt fails health
-    // and reboots itself, and the boot after the last selects previous.
-    let failure_fixture = fresh_volume()?;
-    if failure_fixture.initial_id != fixture.initial_id
-        || failure_fixture.alternate_id != fixture.alternate_id
-    {
-        return Err("recreated transaction fixture changed deployment ids".into());
-    }
-    let failure_install = boot.healthy(&install_tokens, "failure-sequence install boot")?;
-    validate_healthy(
-        &failure_install,
-        Identity::Fresh,
-        "failure-sequence install boot",
-        UNSEEDED,
-    )?;
-    validate_install(
-        &failure_install,
-        &fixture.initial_id,
-        "failure-sequence install boot",
-    )?;
-    require_distinct_identity(&install, &failure_install, "install", "failure install")?;
-    check_persistent_volume(&btrfs, &volume)?;
-
-    // The autotest token keeps the profiler's first capture as prompt as on the
-    // healthy boots; without it an idle candidate waits out profiler evidence.
-    let failing_tokens = format!("{healthy_tokens} {BOOT_FAIL_TARGET_CMDLINE_TOKEN}");
-    for attempt in 1..=td_boot_protocol::DEFAULT_BOOT_ATTEMPTS {
-        let label = format!("failing candidate attempt {attempt}");
-        let failed = boot.failing(&failing_tokens, &label)?;
-        validate_health_reboot(&failed, &label)?;
-        require_selected_deployment(
-            &failed,
-            td_boot_protocol::SELECTED_CURRENT_MARKER,
-            &fixture.alternate_id,
-            &label,
-        )?;
-        require_action_marker(
-            &failed,
-            failed.evidence.attempt_consumed,
-            td_boot_protocol::ATTEMPT_CONSUMED_MARKER,
-            &label,
-        )?;
-        if failed.evidence.attempts_exhausted {
-            return Err(format!(
-                "the {label} exhausted the candidate before every attempt ran. \
-                 Last serial output:\n{}",
-                tail(&failed.console, 80)
-            ));
-        }
-        check_persistent_volume(&btrfs, &volume)?;
-    }
-
-    let rollback = boot.healthy(&healthy_tokens, "automatic rollback boot")?;
-    validate_health(&rollback, Identity::Reused, "automatic rollback boot")?;
-    if !rollback.evidence.selected_previous
-        || rollback.evidence.selected_current
-        || !rollback.evidence.attempts_exhausted
-    {
-        return Err(format!(
-            "the boot after every failed attempt did not fall back to previous with the \
-             candidate's attempts exhausted. Last serial output:\n{}",
-            tail(&rollback.console, 80)
-        ));
-    }
-    require_selected_deployment(
-        &rollback,
-        td_boot_protocol::SELECTED_PREVIOUS_MARKER,
-        &fixture.initial_id,
-        "automatic rollback boot",
-    )?;
-    require_same_identity(&failure_install, &rollback, "failure install", "rollback")?;
-    check_persistent_volume(&btrfs, &volume)?;
-
     let inputs = ImageInputs {
         kernel: bzimage,
         selector,
@@ -448,10 +345,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
          current, where the host logs in over SSH as the provisioned account {ACCOUNT:?} with \
          its provisioned key and with the key a mock EC2 IMDSv2 offers, which also names \
          the host, as a mock Azure IMDS did on the pending boot before it reported ready \
-         to a mock wireserver, on the host key the console reported, and is refused as root \
-         and with another key; one whose every attempt fails health is rebooted by healthwatch \
-         ({HEALTH_REBOOT_MARKER}, {SYSTEM_SHUTDOWN_MARKER}) until td-boot falls back to the \
-         previous deployment unattended; and the disk image and live medium server-image \
+         to a mock wireserver, on the host key the console reported; and the disk image and live medium server-image \
          composes, each for its own account ({IMAGE_ACCOUNT:?}, {ISO_ACCOUNT:?}), cold-boot \
          under UEFI firmware to the same steady state and logins, the disk image named and \
          keyed by its NoCloud seed. Every healthy boot reports the read-only root and \
@@ -794,6 +688,25 @@ fn validate_health(result: &BootResult, identity: Identity, label: &str) -> Resu
         Identity::Fresh => (evidence.firstboot_new, TD_FIRSTBOOT_NEW_MARKER),
         Identity::Reused => (evidence.firstboot_stable, TD_FIRSTBOOT_STABLE_MARKER),
     };
+    if let Some(missing) = (!firstboot)
+        .then_some(firstboot_marker)
+        .or_else(|| missing_runtime_marker(evidence))
+    {
+        return Err(format!(
+            "the server's {label} recorded health without {missing}. Last serial output:\n{}",
+            console()
+        ));
+    }
+    if evidence.host_key.is_none() {
+        return Err(format!(
+            "the server's {label} reported no per-machine host key. Last serial output:\n{}",
+            console()
+        ));
+    }
+    no_desktop(result, label)
+}
+
+pub(super) fn missing_runtime_marker(evidence: &super::ConsoleEvidence) -> Option<&'static str> {
     let required = [
         (evidence.root_read_only, SYSTEM_ROOT_RO_MARKER),
         (evidence.etc_read_only, SYSTEM_ETC_RO_MARKER),
@@ -801,7 +714,6 @@ fn validate_health(result: &BootResult, identity: Identity, label: &str) -> Resu
         (evidence.state_writable, SYSTEM_STATE_WRITABLE_MARKER),
         (evidence.state_owner, SYSTEM_STATE_OWNER_MARKER),
         (evidence.login_directory, SYSTEM_LOGIN_DIRECTORY_MARKER),
-        (firstboot, firstboot_marker),
         (evidence.uutils_runtime, UUTILS_RUNTIME_MARKER),
         (evidence.ripgrep_fd_runtime, RIPGREP_FD_RUNTIME_MARKER),
         (evidence.git_runtime, GIT_RUNTIME_MARKER),
@@ -818,54 +730,22 @@ fn validate_health(result: &BootResult, identity: Identity, label: &str) -> Resu
         (evidence.td_jail_seccomp, TD_JAIL_SECCOMP_PROBE_MARKER),
         (evidence.td_jail_kill_reaps, TD_JAIL_KILL_REAPS_MARKER),
     ];
-    let missing: Vec<&str> = required
-        .iter()
-        .filter(|(seen, _)| !seen)
-        .map(|(_, marker)| *marker)
-        .collect();
-    if !missing.is_empty() {
-        return Err(format!(
-            "the server's {label} recorded health without {missing:?}. Last serial output:\n{}",
-            console()
-        ));
-    }
-    if evidence.host_key.is_none() {
-        return Err(format!(
-            "the server's {label} reported no per-machine host key. Last serial output:\n{}",
-            console()
-        ));
-    }
-    no_desktop(result, label)
-}
-
-/// A boot that failed health must have been rebooted by healthwatch: its
-/// marker, td-svc's teardown through `/etc/shutdown`, and QEMU's own exit.
-fn validate_health_reboot(result: &BootResult, label: &str) -> Result<(), String> {
-    let printed = |marker: &str| {
-        result
-            .console
-            .lines()
-            .any(|line| super::reports_marker(line, marker))
-    };
-    if !result.evidence.target
-        || !result.exited_clean
-        || !printed(SYSTEM_SHUTDOWN_MARKER)
-        || printed(SYSTEM_BOOT_SUCCESS_MARKER)
-    {
-        return Err(format!(
-            "the server's {label} was not rebooted by healthwatch after failing health: \
-             {HEALTH_REBOOT_MARKER:?} and {SYSTEM_SHUTDOWN_MARKER:?} must be printed and QEMU \
-             must exit by itself, without {SYSTEM_BOOT_SUCCESS_MARKER:?} - {}. \
-             Last serial output:\n{}",
-            result.reason,
-            tail(&result.console, 80)
-        ));
-    }
-    no_desktop(result, label)
+    required
+        .into_iter()
+        .find_map(|(seen, marker)| (!seen).then_some(marker))
 }
 
 fn no_desktop(result: &BootResult, label: &str) -> Result<(), String> {
-    let evidence = &result.evidence;
+    if let Some(marker) = desktop_marker(&result.evidence) {
+        return Err(format!(
+            "the server's {label} printed desktop evidence {marker}. Last serial output:\n{}",
+            tail(&result.console, 80)
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn desktop_marker(evidence: &super::ConsoleEvidence) -> Option<&'static str> {
     let desktop = [
         (evidence.greeter, GREETER_MARKER),
         (
@@ -876,17 +756,7 @@ fn no_desktop(result: &BootResult, label: &str) -> Result<(), String> {
         (evidence.td_firefox, TD_FIREFOX_BOOT_MARKER),
         (evidence.principals_enrolled, TD_PRINCIPALS_MARKER),
     ];
-    let present: Vec<&str> = desktop
-        .iter()
-        .filter(|(seen, _)| *seen)
-        .map(|(_, marker)| *marker)
-        .collect();
-    if !present.is_empty() {
-        return Err(format!(
-            "the server's {label} printed desktop evidence {present:?}: something graphical, \
-             a session or a console login started. Last serial output:\n{}",
-            tail(&result.console, 80)
-        ));
-    }
-    Ok(())
+    desktop
+        .into_iter()
+        .find_map(|(seen, marker)| seen.then_some(marker))
 }

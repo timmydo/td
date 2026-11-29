@@ -1,18 +1,26 @@
-//! Two cold boots of the real headless deployment on a private writable volume.
+//! Power-loss persistence and unattended deployment rollback on the native KVM machine.
 use super::{
-    check_persistent_volume, create_persistent_volume_layout, kernel_append, provision_selector,
+    autotest_wait_token, build_td_jail_seccomp_probe, check_persistent_volume,
+    create_persistent_volume_layout, kernel_append, provision_selector,
     release_delivery::fixture_temp::TempDir,
     server_image::{root_owned_identity, ImageInputs},
-    RecipeCheckRunner, VolumeLayout, VolumePurpose, PERSIST_READ_CMDLINE_TOKEN,
-    PERSIST_WRITE_CMDLINE_TOKEN, SYSTEM_GUEST_MEMORY_MIB, SYSTEM_PERSIST_READ_MARKER,
-    SYSTEM_PERSIST_WRITE_MARKER, SYSTEM_ROOT_RO_MARKER, SYSTEM_STATE_WRITABLE_MARKER,
-    TD_FIRSTBOOT_NEW_MARKER, TD_FIRSTBOOT_STABLE_MARKER,
+    RecipeCheckRunner, VolumeLayout, VolumePurpose, AUTOTEST_CMDLINE_TOKEN,
+    BOOT_FAIL_TARGET_CMDLINE_TOKEN, DEPLOY_INSTALL_CMDLINE_TOKEN, PERSIST_READ_CMDLINE_TOKEN,
+    PERSIST_WRITE_CMDLINE_TOKEN, SYSTEM_BOOT_SUCCESS_MARKER, SYSTEM_DEPLOY_INSTALL_MARKER,
+    SYSTEM_DEPLOY_ROLLBACK_MARKER, SYSTEM_GUEST_MEMORY_MIB, SYSTEM_PERSIST_READ_MARKER,
+    SYSTEM_PERSIST_WRITE_MARKER, SYSTEM_ROOT_RO_MARKER, SYSTEM_SHUTDOWN_MARKER,
+    SYSTEM_STATE_WRITABLE_MARKER, TD_FIRSTBOOT_HOST_KEY_PREFIX, TD_FIRSTBOOT_NEW_MARKER,
+    TD_FIRSTBOOT_STABLE_MARKER,
 };
 use std::io::{self, Read};
 use std::os::{fd::OwnedFd, unix::net::UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+use td_recipe::{
+    shared::{SERVER_HEALTH_REBOOT_MARKER, SERVER_HEALTH_STEADY_MARKER},
+    td_boot_protocol as protocol,
+};
 
 fn error(context: &str, cause: impl std::fmt::Display) -> String {
     td_engine::allocation::format(format_args!("{context}: {cause}")).unwrap_or_default()
@@ -25,10 +33,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
     let identity = root_owned_identity(runner)?;
     let selector = provision_selector(&inputs.selector, scratch.path(), &identity)?;
     let parent = scratch.to_str().ok_or("non-UTF-8 server scratch path")?;
-    let volume = PathBuf::from(
-        td_engine::allocation::format(format_args!("{parent}/server.btrfs"))
-            .map_err(|_| String::new())?,
-    );
+    let volume = PathBuf::from(line(format_args!("{parent}/server.btrfs"))?);
     let fixture = create_persistent_volume_layout(
         &inputs.deployment,
         &inputs.mkfs,
@@ -43,13 +48,20 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
         None,
         None,
     )?;
-    let selection = td_engine::allocation::format(format_args!(
+    let selection = line(format_args!(
         "{} {}",
-        td_recipe::td_boot_protocol::SELECTED_CURRENT_MARKER,
+        protocol::SELECTED_CURRENT_MARKER,
         fixture.initial_id
-    ))
-    .map_err(|_| String::new())?;
-    for (token, identity, persist) in [
+    ))?;
+    let machine = Machine {
+        vmm,
+        kernel: &inputs.kernel,
+        btrfs: &inputs.btrfs,
+        selector: &selector,
+        volume: &volume,
+    };
+    let mut original_key = None;
+    for (token, firstboot, persist) in [
         (
             PERSIST_WRITE_CMDLINE_TOKEN,
             TD_FIRSTBOOT_NEW_MARKER,
@@ -61,35 +73,189 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
             SYSTEM_PERSIST_READ_MARKER,
         ),
     ] {
+        let key = machine.boot(
+            token,
+            &[
+                &selection,
+                KEXEC,
+                firstboot,
+                SYSTEM_ROOT_RO_MARKER,
+                SYSTEM_STATE_WRITABLE_MARKER,
+                persist,
+            ],
+            End::Cut,
+        )?;
+        if original_key.as_ref().is_some_and(|first| first != &key) {
+            return Err(message("host key changed after power loss"));
+        }
+        original_key = Some(key);
+    }
+
+    let probe = build_td_jail_seccomp_probe(runner)?;
+    let fixture = create_persistent_volume_layout(
+        &inputs.deployment,
+        &inputs.mkfs,
+        &inputs.btrfs,
+        &volume,
+        VolumeLayout::Transactional,
+        true,
+        &identity,
+        Some(&probe),
+        VolumePurpose::Fixture,
+        None,
+        None,
+        None,
+    )?;
+    let key = machine.rollback(&fixture.initial_id, &fixture.alternate_id)?;
+    if original_key == Some(key) {
+        return Err(message(
+            "independent server volumes reported the same host key",
+        ));
+    }
+    Ok(())
+}
+
+impl Machine<'_> {
+    fn rollback(&self, initial: &str, candidate: &str) -> Result<Fingerprint, String> {
+        if initial == candidate {
+            return Err(message("rollback fixture has identical deployments"));
+        }
+        let current = protocol::SELECTED_CURRENT_MARKER;
+        let select_initial = line(format_args!("{current} {initial}"))?;
+        let select_candidate = line(format_args!("{current} {candidate}"))?;
+        let healthy = line(format_args!(
+            "{AUTOTEST_CMDLINE_TOKEN} {}",
+            autotest_wait_token(super::boot_timeout())
+        ))?;
+        let install = line(format_args!("{healthy} {DEPLOY_INSTALL_CMDLINE_TOKEN}"))?;
+        let key = self.boot(
+            &install,
+            &[
+                &select_initial,
+                KEXEC,
+                TD_FIRSTBOOT_NEW_MARKER,
+                SYSTEM_DEPLOY_INSTALL_MARKER,
+                SYSTEM_DEPLOY_ROLLBACK_MARKER,
+                SYSTEM_BOOT_SUCCESS_MARKER,
+                SERVER_HEALTH_STEADY_MARKER,
+            ],
+            End::Cut,
+        )?;
+        let fail = line(format_args!("{healthy} {BOOT_FAIL_TARGET_CMDLINE_TOKEN}"))?;
+        for remaining in (0..protocol::DEFAULT_BOOT_ATTEMPTS).rev() {
+            let consumed = line(format_args!(
+                "{} {candidate} remaining={remaining}",
+                protocol::ATTEMPT_CONSUMED_MARKER
+            ))?;
+            let seen = self.boot(
+                &fail,
+                &[
+                    &consumed,
+                    &select_candidate,
+                    KEXEC,
+                    TD_FIRSTBOOT_STABLE_MARKER,
+                    SERVER_HEALTH_REBOOT_MARKER,
+                    SYSTEM_SHUTDOWN_MARKER,
+                ],
+                End::Reboot,
+            )?;
+            if seen != key {
+                return Err(message("candidate changed the machine host key"));
+            }
+        }
+        let exhausted = line(format_args!(
+            "{} {candidate} -> {initial}",
+            protocol::ATTEMPTS_EXHAUSTED_MARKER
+        ))?;
+        let previous = line(format_args!(
+            "{} {initial}",
+            protocol::SELECTED_PREVIOUS_MARKER
+        ))?;
+        let seen = self.boot(
+            &healthy,
+            &[
+                &exhausted,
+                &previous,
+                KEXEC,
+                TD_FIRSTBOOT_STABLE_MARKER,
+                SYSTEM_BOOT_SUCCESS_MARKER,
+                SERVER_HEALTH_STEADY_MARKER,
+            ],
+            End::Cut,
+        )?;
+        if seen != key {
+            return Err(message("rollback changed the machine host key"));
+        }
+        Ok(key)
+    }
+}
+
+fn message(text: &str) -> String {
+    td_engine::allocation::string(text).unwrap_or_default()
+}
+
+fn line(args: std::fmt::Arguments<'_>) -> Result<String, String> {
+    td_engine::allocation::format(args).map_err(|_| String::new())
+}
+
+const KEXEC: &str = "kexec_core: Starting new kernel";
+type Fingerprint = [u8; super::SHA256_FINGERPRINT_LEN];
+
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    Cut,
+    Reboot,
+}
+
+struct Machine<'a> {
+    vmm: &'a Path,
+    kernel: &'a Path,
+    btrfs: &'a Path,
+    selector: &'a Path,
+    volume: &'a Path,
+}
+
+impl Machine<'_> {
+    fn boot(&self, token: &str, markers: &[&str], end: End) -> Result<Fingerprint, String> {
         let (mut serial, guest) =
             UnixStream::pair().map_err(|e| error("create serial channel", e))?;
-        let mut command = Command::new(vmm);
+        let mut command = Command::new(self.vmm);
         command
-            .arg(&inputs.kernel)
-            .arg(&selector)
+            .arg(self.kernel)
+            .arg(self.selector)
             .arg(kernel_append(token))
             .args(["--memory-mib", SYSTEM_GUEST_MEMORY_MIB, "--disk-rw"])
-            .arg(&volume)
+            .arg(self.volume)
             .stdin(Stdio::null())
             .stdout(Stdio::from(OwnedFd::from(guest)));
         let mut child = Guest(command.spawn().map_err(|e| error("start td-vmm", e))?);
         drop(command);
-        let markers = [
-            selection.as_str(),
-            "kexec_core: Starting new kernel",
-            identity,
-            SYSTEM_ROOT_RO_MARKER,
-            SYSTEM_STATE_WRITABLE_MARKER,
-            persist,
-        ];
+        let start = Instant::now();
         let timeout = super::boot_timeout();
-        observe(&mut serial, &markers, timeout).map_err(|e| error(token, e))?;
-        child
-            .stop()
-            .map_err(|e| error("stop td-vmm at the guest marker", e))?;
-        check_persistent_volume(&inputs.btrfs, &volume)?;
+        let key =
+            observe(&mut serial, markers, end, start, timeout).map_err(|e| error(token, e))?;
+        match end {
+            End::Cut => child.stop().map_err(|e| error("cut power", e))?,
+            End::Reboot => loop {
+                if let Some(status) = child
+                    .0
+                    .try_wait()
+                    .map_err(|e| error("wait for guest reset", e))?
+                {
+                    if !status.success() {
+                        return Err(error("guest reset", status));
+                    }
+                    break;
+                }
+                if start.elapsed() >= timeout {
+                    return Err(message("td-vmm did not exit on guest reset"));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            },
+        }
+        check_persistent_volume(self.btrfs, self.volume)?;
+        key.ok_or_else(|| message("boot reported no host key"))
     }
-    Ok(())
 }
 
 struct Guest(Child);
@@ -116,14 +282,22 @@ impl Drop for Guest {
 
 // Only complete serial lines count. Retain at most one marker-sized prefix
 // and discard the rest of an oversized line through its newline.
-fn observe(serial: &mut UnixStream, markers: &[&str], timeout: Duration) -> Result<(), String> {
-    let start = Instant::now();
+fn observe(
+    serial: &mut UnixStream,
+    markers: &[&str],
+    end: End,
+    start: Instant,
+    timeout: Duration,
+) -> Result<Option<Fingerprint>, String> {
+    let mut records = Records::default();
     let mut expected = markers.iter().copied();
     let mut next = expected.next();
     let mut chunk = [0; 4096];
-    let mut line = [0; 128];
+    let mut overlap = 0;
+    let mut line = [0; 256 + super::KERNEL_RECORD_MAX];
     let mut length = 0usize;
-    while let Some(waiting) = next {
+    while next.is_some() || end == End::Reboot {
+        let waiting = next.unwrap_or("guest reset");
         let remaining = timeout
             .checked_sub(start.elapsed())
             .filter(|t| !t.is_zero())
@@ -131,17 +305,26 @@ fn observe(serial: &mut UnixStream, markers: &[&str], timeout: Duration) -> Resu
         serial
             .set_read_timeout(Some(remaining))
             .map_err(|e| error("serial timeout", e))?;
-        let count = match serial.read(&mut chunk) {
+        let available = chunk.get_mut(overlap..).ok_or("invalid serial overlap")?;
+        let count = match serial.read(available) {
+            Ok(0) if next.is_none() => break,
             Ok(0) => return Err(error("serial closed while waiting for", waiting)),
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(error(waiting, e)),
         };
-        for &byte in chunk.get(..count).ok_or("invalid serial read size")? {
+        // A panic also resets this machine. Detect it even across reads or in an unfinished line.
+        let total = overlap + count;
+        let received = chunk.get(..total).ok_or("invalid serial read size")?;
+        if super::contains(received, super::KERNEL_PANIC) {
+            return Err(message("server kernel panicked"));
+        }
+        for &byte in received.get(overlap..).ok_or("invalid serial overlap")? {
             if byte == b'\n' {
-                if let (Some(record), Some(marker)) = (line.get(..length), next) {
-                    if record.strip_suffix(b"\r").unwrap_or(record) == marker.as_bytes() {
-                        println!("native-boot-server: {marker}");
+                if let Some(slot) = line.get_mut(length) {
+                    *slot = b'\n';
+                    let terminated = line.get(..=length).ok_or("invalid serial line")?;
+                    if records.accept(terminated, next)? {
                         next = expected.next();
                     }
                 }
@@ -153,8 +336,87 @@ fn observe(serial: &mut UnixStream, markers: &[&str], timeout: Duration) -> Resu
                 length = line.len() + 1;
             }
         }
+        overlap = total.min(super::KERNEL_PANIC.len() - 1);
+        chunk.copy_within(total - overlap..total, 0);
     }
-    Ok(())
+    if let Some(marker) = super::server::desktop_marker(&records.evidence) {
+        return Err(error("server started a desktop service", marker));
+    }
+    if markers.last() == Some(&SERVER_HEALTH_STEADY_MARKER) {
+        if let Some(marker) = super::server::missing_runtime_marker(&records.evidence) {
+            return Err(error("healthy server did not report", marker));
+        }
+    }
+    Ok(records.key)
+}
+
+#[derive(Default)]
+struct Records {
+    key: Option<Fingerprint>,
+    evidence: super::ConsoleEvidence,
+}
+
+const DECISIONS: &[&str] = &[
+    protocol::ATTEMPT_CONSUMED_MARKER,
+    protocol::ATTEMPTS_EXHAUSTED_MARKER,
+    protocol::BOOKKEEPING_UNAVAILABLE_MARKER,
+    protocol::CURRENT_REJECTED_MARKER,
+    protocol::SELECTED_CURRENT_MARKER,
+    protocol::SELECTED_PREVIOUS_MARKER,
+    SERVER_HEALTH_REBOOT_MARKER,
+    SERVER_HEALTH_STEADY_MARKER,
+    SYSTEM_BOOT_SUCCESS_MARKER,
+    SYSTEM_SHUTDOWN_MARKER,
+    TD_FIRSTBOOT_NEW_MARKER,
+    TD_FIRSTBOOT_STABLE_MARKER,
+];
+
+impl Records {
+    fn accept(&mut self, terminated: &[u8], expected: Option<&str>) -> Result<bool, String> {
+        let record = terminated
+            .strip_suffix(b"\n")
+            .ok_or("unterminated boot record")?;
+        let record = record.strip_suffix(b"\r").unwrap_or(record);
+        super::latch_console_evidence_from(
+            &mut self.evidence,
+            terminated,
+            SERVER_HEALTH_STEADY_MARKER.as_bytes(),
+            true,
+        );
+        if let Some(rest) = terminated.strip_prefix(TD_FIRSTBOOT_HOST_KEY_PREFIX.as_bytes()) {
+            if self.key.is_some() {
+                return Err(message("duplicate host key"));
+            }
+            let key = super::sha256_fingerprint(rest)
+                .filter(|s| {
+                    record
+                        .get(TD_FIRSTBOOT_HOST_KEY_PREFIX.len() + s.len()..)
+                        .is_some_and(|tail| tail.is_empty() || super::is_kernel_record(tail))
+                })
+                .and_then(|s| s.as_bytes().try_into().ok())
+                .ok_or_else(|| message("invalid host key fingerprint"))?;
+            self.key = Some(key);
+        }
+        let text = std::str::from_utf8(record).unwrap_or_default();
+        if let Some(marker) = expected.filter(|s| super::reports_marker(text, s)) {
+            println!("native-boot-server: {marker}");
+            return Ok(true);
+        }
+        let verb = record
+            .split(|b| matches!(b, b' ' | b':'))
+            .next()
+            .unwrap_or_default();
+        if DECISIONS
+            .iter()
+            .any(|marker| marker.as_bytes() == verb || super::reports_marker(text, marker))
+        {
+            return Err(error(
+                "unexpected boot record",
+                std::str::from_utf8(record).unwrap_or("non-UTF-8"),
+            ));
+        }
+        Ok(false)
+    }
 }
 
 #[cfg(test)]
@@ -163,18 +425,119 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn kernel_output_between_record_and_newline_preserves_the_guest_verdict() {
+        let mut records = Records::default();
+        let fingerprint = "SHA256:4lqaECIkRUNj0elPdI5ADeldChXHFOGuogerW1L1iAU";
+        let key = format!("{TD_FIRSTBOOT_HOST_KEY_PREFIX}{fingerprint}btrfs: mounted\r\n");
+        assert!(!records.accept(key.as_bytes(), None).unwrap());
+        assert_eq!(records.key.unwrap().as_slice(), fingerprint.as_bytes());
+        let selected = "TD-BOOT-ATTEMPT-CONSUMED candidate remaining=2";
+        assert!(records
+            .accept(
+                format!("{selected}btrfs: mounted\n").as_bytes(),
+                Some(selected)
+            )
+            .unwrap());
+        assert!(records
+            .accept(format!("{selected}0\n").as_bytes(), Some(selected))
+            .is_err());
+        assert!(records
+            .accept(b"TD-BOOT-SUCCESS-OKbtrfs: mounted\n", None)
+            .is_err());
+        assert!(Records::default()
+            .accept(
+                format!("{TD_FIRSTBOOT_HOST_KEY_PREFIX}{fingerprint}x\n").as_bytes(),
+                None
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn reboot_rejects_a_panic_in_an_oversize_or_unterminated_final_line() -> io::Result<()> {
+        for ending in [&b""[..], &b"\n"[..]] {
+            let (mut reader, mut writer) = UnixStream::pair()?;
+            writer.write_all(b"done\n")?;
+            writer.write_all(&[b'x'; 4086])?;
+            writer.write_all(b"Kernel panic - not syncing")?;
+            writer.write_all(ending)?;
+            drop(writer);
+            let result = observe(
+                &mut reader,
+                &["done"],
+                End::Reboot,
+                Instant::now(),
+                Duration::from_secs(1),
+            );
+            assert_eq!(result.unwrap_err(), "server kernel panicked");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retry_drains_through_reset_and_rejects_contradictory_health() -> io::Result<()> {
+        for (after_shutdown, ok) in [("", true), (SYSTEM_BOOT_SUCCESS_MARKER, false)] {
+            let (mut reader, mut writer) = UnixStream::pair()?;
+            writeln!(
+                writer,
+                "{SERVER_HEALTH_REBOOT_MARKER}\n{SYSTEM_SHUTDOWN_MARKER}\n{after_shutdown}"
+            )?;
+            drop(writer);
+            let result = observe(
+                &mut reader,
+                &[SERVER_HEALTH_REBOOT_MARKER, SYSTEM_SHUTDOWN_MARKER],
+                End::Reboot,
+                Instant::now(),
+                Duration::from_secs(1),
+            );
+            assert_eq!(result.is_ok(), ok);
+        }
+        let mut records = Records::default();
+        assert!(records
+            .accept(
+                b"TD-BOOT-ATTEMPT-CONSUMED a remaining=2\n",
+                Some("TD-BOOT-ATTEMPT-CONSUMED a remaining=1")
+            )
+            .is_err());
+        assert!(records
+            .accept(b"TD-FIRSTBOOT-HOSTKEY SHA256:bad\n", None)
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
     fn serial_requires_complete_ordered_lines_within_the_deadline() -> io::Result<()> {
         let (mut reader, mut writer) = UnixStream::pair()?;
         writer.write_all(b"second\nfirstish\n")?;
-        writer.write_all(&[b'x'; 150])?;
+        writer.write_all(&[b'x'; 300])?;
         writer.write_all(b"first\nfir")?;
         writer.write_all(b"st\r\nsecond")?;
         drop(writer);
-        assert!(observe(&mut reader, &["first", "second"], Duration::from_secs(1)).is_err());
+        assert!(observe(
+            &mut reader,
+            &["first", "second"],
+            End::Cut,
+            Instant::now(),
+            Duration::from_secs(1)
+        )
+        .is_err());
         let (mut reader, mut writer) = UnixStream::pair()?;
         writer.write_all(b"first\r\nsecond\n")?;
-        assert!(observe(&mut reader, &["first", "second"], Duration::from_secs(1)).is_ok());
-        assert!(observe(&mut writer, &["absent"], Duration::ZERO).is_err());
+        assert!(observe(
+            &mut reader,
+            &["first", "second"],
+            End::Cut,
+            Instant::now(),
+            Duration::from_secs(1)
+        )
+        .is_ok());
+        assert!(observe(
+            &mut writer,
+            &["absent"],
+            End::Cut,
+            Instant::now(),
+            Duration::ZERO
+        )
+        .is_err());
         Ok(())
     }
 }

@@ -51,7 +51,7 @@ const STEPS: &[Step] = &[
     Step {
         name: NATIVE_SERVER,
         argv: &[],
-        proves: "the server selector hands off to the expected deployment on KVM and its writable Btrfs state survives a cold boot",
+        proves: "the KVM server retains Btrfs state after power loss and reboots failed candidates until the previous deployment is healthy",
     },
     Step {
         name: "warm",
@@ -69,7 +69,7 @@ const STEPS: &[Step] = &[
     Step {
         name: "qemu-boot-server",
         argv: &["qemu-boot-server"],
-        proves: "the headless server image boots to its system units and td-sshd with nothing graphical, and a candidate that fails health reboots itself until it rolls back",
+        proves: "the headless server acknowledges a healthy candidate, provisions cloud metadata and SSH access, and boots its published disk and ISO under UEFI",
     },
     Step {
         name: "qemu-boot-audio",

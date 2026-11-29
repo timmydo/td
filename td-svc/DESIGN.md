@@ -1798,12 +1798,12 @@ not become ready in time fails the boot even if its restart would
 have recovered; on a server that is the right answer for a candidate
 and one extra reboot for an acknowledged deployment.
 
-`qemu-boot-server` boots both sequences. In the first a pending
-candidate is acknowledged, and every healthy boot runs until
-healthwatch's steady marker, so a record bootsuccess and healthwatch
-disagreed on would fail it. In the second every attempt a candidate
-gets is rebooted by healthwatch, until the previous deployment is
-selected.
+`qemu-boot-server` checks that a pending candidate is acknowledged and
+reaches healthwatch’s steady marker. `native-boot-server` runs the
+failure sequence on td-vmm. It checks the remaining count on each
+candidate attempt, healthwatch’s reboot request, td-svc’s shutdown and
+the guest’s reset. The next boot selects the previous deployment and
+reaches steady health with the same host key.
 
 The shape check asserts the server's start order — metadata before
 hostname, cloud-metadata between netup and bootsuccess, profiler

@@ -531,8 +531,8 @@ recipes/src/bin/td_recipe_eval/checks/qemu_boot/secret/login_system.rs	allocatin
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/secret/login_system.rs	allocation-macro	17
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/serial_shell.rs	allocating-conversion	2
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/serial_shell.rs	allocation-macro	15
-recipes/src/bin/td_recipe_eval/checks/qemu_boot/server.rs	allocating-conversion	16
-recipes/src/bin/td_recipe_eval/checks/qemu_boot/server.rs	allocation-macro	36
+recipes/src/bin/td_recipe_eval/checks/qemu_boot/server.rs	allocating-conversion	14
+recipes/src/bin/td_recipe_eval/checks/qemu_boot/server.rs	allocation-macro	31
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/server_image.rs	allocating-constructor	1
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/server_image.rs	allocating-conversion	15
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/server_image.rs	allocation-macro	56

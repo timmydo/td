@@ -1223,7 +1223,11 @@ pub fn native_boot_server_cli(args: &[String]) -> Result<(), String> {
     let [vmm] = args else {
         return Err("usage: native-boot-server TD-VMM".into());
     };
-    let targets = &[crate::checks::qemu_boot::server::STEM, "td-btrfs"];
+    let targets = &[
+        crate::checks::qemu_boot::server::STEM,
+        "td-btrfs",
+        "td-jail-seccomp-probe",
+    ];
     ensure_targets_provenance(targets)?;
     let root = env::current_dir().map_err(|e| {
         td_engine::allocation::format(format_args!("current dir: {e}")).unwrap_or_default()

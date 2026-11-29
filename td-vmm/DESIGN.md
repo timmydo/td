@@ -82,7 +82,12 @@ and boots the same private writable disk twice with 2 GiB of RAM. Each
 boot must report the expected deployment manifest hash, the kexec
 handoff, a read-only EROFS root and writable Btrfs state. The first
 boot creates and syncs a marker under `/var`. After a power cut the
-second must report the retained identity and read that marker. Cloud
+second must report the retained identity and read that marker. On a fresh
+transactional volume the running server installs a candidate. Each failed boot
+must report the exact remaining attempt count, healthwatch’s reboot decision
+and completed shutdown, then reset the machine. After exhaustion the selector
+must boot the expected previous deployment, which must reach steady health
+with the original host key. Each boot is followed by an offline Btrfs check. Cloud
 metadata, SSH and firmware boots are covered by `qemu-boot-server`.
 
 With `--control SOCKET`, the initialized machine binds a mode-0600 Unix
