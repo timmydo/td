@@ -1,14 +1,19 @@
-//! Antialiased coverage of a quadratic outline (`sfnt::Outline`): each
-//! pixel's alpha is the exact area the outline's edges enclose inside it,
-//! accumulated per row from signed edge contributions, curves flattened to
-//! within a thirty-second of a pixel. The fill is nonzero: a pixel inside
-//! any winding is covered whole, whatever the count. An edge pixel shared
-//! by two overlapping contours sums their areas and so reads darker than
-//! their union, as FreeType's smooth rasterizer does; like it, an outline
-//! the font flags as overlapping is covered on a grid four times finer
-//! each way, where that sum resolves. No hinting, no gamma: alpha is
-//! linear area. Nothing here reads the environment, a clock, a descriptor
-//! or the filesystem.
+//! Antialiased coverage: each pixel's alpha is the exact area the edges
+//! enclose inside it, accumulated per row from signed edge contributions,
+//! curves flattened to within a thirty-second of a pixel. Two front ends
+//! share the accumulator: a glyph's quadratic outline (`sfnt::Outline`)
+//! into a `Mask`, in one band of its whole grid, and a path of lines,
+//! quadratics and cubics under an affine map, filled by a rule into a
+//! device region as spans in bands of `BAND_ROWS` rows
+//! (`Rasterizer::fill`).
+//!
+//! A glyph's fill is nonzero: a pixel inside any winding is covered whole,
+//! whatever the count. An edge pixel shared by two overlapping contours
+//! sums their areas and so reads darker than their union, as FreeType's
+//! smooth rasterizer does; like it, an outline the font flags as
+//! overlapping is covered on a grid four times finer each way, where that
+//! sum resolves. No hinting, no gamma: alpha is linear area. Nothing here
+//! reads the environment, a clock, a descriptor or the filesystem.
 
 use crate::sfnt::{Error, Outline, Point};
 
@@ -22,6 +27,38 @@ const OVERSAMPLE: usize = 4;
 /// for the thirty-second bound on any curve whose points fit a mask (the
 /// largest second difference inside 512 pixels square is 1449 pixels).
 const MAX_CURVE_SEGMENTS: usize = 128;
+/// Rows accumulated at once: the scratch is this many rows of the
+/// region's width (and two spare columns), whatever its height.
+pub const BAND_ROWS: usize = 16;
+/// A fill region's width and height at most: a picture's longest axis,
+/// `picture::MAX_PICTURE_AXIS`, which a test holds it to. It is stated
+/// here because td-compositor and td-recipe-eval mount this file without
+/// `picture`.
+pub const MAX_BAND_WIDTH: usize = 8192;
+/// A fill's default work: four times the cells of a 4096-pixel square
+/// region. The costliest of 2630 fills, over 650 icon theme and diagram
+/// drawings fitted to 4096 pixels, spent 11.7 million, under a fifth.
+pub const DEFAULT_FILL_WORK: u64 = 1 << 26;
+/// Edges one fill keeps at most: with its two band indices each is 32
+/// bytes, so 32 MiB. Past it the fill is refused.
+pub const MAX_FILL_EDGES: usize = 1 << 20;
+/// Edges a rasterizer keeps room for between fills (512 KiB); a fill that
+/// needed more lets its room go when it ends.
+const RETAINED_EDGES: usize = 1 << 14;
+/// How far from the region's origin a mapped point may lie, on either
+/// axis: 2^100, about 1.3e30. Past it, or not finite, the fill is
+/// refused. Clipping multiplies two coordinate differences, so within it
+/// every product stays below 2^202, far inside f64's range, where points
+/// past about 1e154 would overflow it. td-svg's points, at most 5e8 under
+/// transforms whose entries are at most 1e9, map within about 1e18. The
+/// bound keeps the clip finite, not exact: far past 1e15 pixels a point's
+/// place is lost to f64's precision.
+const MAX_POINT: f64 = (1u128 << 100) as f64;
+/// Halvings of one cubic at most before it is flattened as it is.
+const MAX_SPLITS: u32 = 40;
+/// Lines one cubic piece is flattened into, at most: past what any piece
+/// within four region diagonals needs, so it binds only at `MAX_SPLITS`.
+const MAX_PIECE_SEGMENTS: usize = 4096;
 
 /// One glyph's coverage: `width * height` alpha bytes, row-major, top row
 /// first, placed `left` pixels right of the pen and with its top row
@@ -55,14 +92,331 @@ impl Mask {
     }
 }
 
-/// The area accumulator, kept between glyphs so a steady state allocates
-/// nothing.
+/// One step of a path, in its own units; a subpath starts at a `Move`
+/// and is closed for filling whether or not it ends in `Close`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Segment {
+    Move((f32, f32)),
+    Line((f32, f32)),
+    /// A control point, then the end.
+    Quad((f32, f32), (f32, f32)),
+    /// Two control points, then the end.
+    Cubic((f32, f32), (f32, f32), (f32, f32)),
+    Close,
+}
+
+/// The map from a path's units to device pixels: `(x, y)` goes to
+/// `(a x + c y + e, b x + d y + f)`, SVG's matrix order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Affine {
+    pub a: f64,
+    pub b: f64,
+    pub c: f64,
+    pub d: f64,
+    pub e: f64,
+    pub f: f64,
+}
+
+impl Affine {
+    pub const IDENTITY: Self = Self {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        e: 0.0,
+        f: 0.0,
+    };
+
+    fn apply(&self, (x, y): (f32, f32)) -> (f64, f64) {
+        let (x, y) = (f64::from(x), f64::from(y));
+        (
+            self.a * x + self.c * y + self.e,
+            self.b * x + self.d * y + self.f,
+        )
+    }
+}
+
+/// Device pixels from `left` and `top` up to, not including, `right` and
+/// `bottom`: the only cells a fill reports.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Region {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// Which cells a path's winding covers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Rule {
+    NonZero,
+    EvenOdd,
+}
+
+/// What a fill may spend: a unit per segment, per cubic piece, per line
+/// it is flattened into, per row and column each line crosses and two
+/// more, and per cell each reported row writes and one more. Spent, the
+/// fill is refused.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Work {
+    left: u64,
+}
+
+impl Work {
+    pub const fn new(units: u64) -> Self {
+        Self { left: units }
+    }
+
+    /// The units not yet spent.
+    pub fn left(&self) -> u64 {
+        self.left
+    }
+
+    fn charge(&mut self, units: u64) -> Result<(), FillError> {
+        self.left = self.left.checked_sub(units).ok_or(FillError::Work)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FillError {
+    /// The fill's `Work` was spent: its picture is refused whole.
+    Work,
+    /// The fill made more than `MAX_FILL_EDGES` edges: its picture is
+    /// refused whole.
+    Edges,
+    /// A region axis past `MAX_BAND_WIDTH`, or a map or a point it maps
+    /// that is not finite.
+    Size,
+    /// Scratch the allocator refused.
+    Alloc,
+}
+
+impl std::fmt::Display for FillError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Work => "fill work spent",
+            Self::Edges => "fill edges past their bound",
+            Self::Size => "fill region or map out of range",
+            Self::Alloc => "fill scratch refused",
+        })
+    }
+}
+
+impl std::error::Error for FillError {}
+
+impl From<crate::allocation::Error> for FillError {
+    fn from(_: crate::allocation::Error) -> Self {
+        Self::Alloc
+    }
+}
+
+/// Where a fill's coverage goes, row by row from the top, each row's
+/// reports left to right and never overlapping. Cells not reported are
+/// uncovered.
+pub trait Spans {
+    /// One coverage byte for each cell along row `y` from column `x`.
+    fn span(&mut self, y: i32, x: i32, alpha: &[u8]);
+    /// `len` cells along row `y` from column `x`, all covered `alpha`.
+    fn solid(&mut self, y: i32, x: i32, len: u32, alpha: u8);
+}
+
+/// One edge in grid units, top to bottom, its winding in `direction`.
+#[derive(Clone, Copy, Debug)]
+struct Edge {
+    direction: f32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    slope: f32,
+}
+
+impl Edge {
+    /// None for a horizontal edge, which adds nothing.
+    fn new(from: (f32, f32), to: (f32, f32)) -> Option<Self> {
+        if from.1 == to.1 {
+            return None;
+        }
+        let (direction, (x0, y0), (x1, y1)) = if from.1 < to.1 {
+            (1.0, from, to)
+        } else {
+            (-1.0, to, from)
+        };
+        Some(Self {
+            direction,
+            x0,
+            y0,
+            x1,
+            y1,
+            slope: (x1 - x0) / (y1 - y0),
+        })
+    }
+
+    fn first_row(&self) -> usize {
+        self.y0 as usize
+    }
+
+    fn end_row(&self, rows: usize) -> usize {
+        (self.y1.ceil() as usize).min(rows)
+    }
+}
+
+/// The accumulator: one band of rows, each `stride` cells, and per row
+/// the first and last cell written.
+#[derive(Clone, Debug, Default)]
+struct Grid {
+    cells: Vec<f32>,
+    touched: Vec<(usize, usize)>,
+    stride: usize,
+    rows: usize,
+    right: f32,
+    /// Cells may hold an unfinished cover's sums.
+    dirty: bool,
+}
+
+const UNTOUCHED: (usize, usize) = (usize::MAX, 0);
+
+impl Grid {
+    /// Ready for `rows` rows of `columns` cells in bands of `band_rows`,
+    /// every cell zero. A finished cover leaves every cell it wrote zero,
+    /// so only an unfinished one's are cleared again, whatever the stride.
+    fn begin(
+        &mut self,
+        columns: usize,
+        rows: usize,
+        band_rows: usize,
+    ) -> Result<(), crate::allocation::Error> {
+        // Two spare columns: an edge's remainder lands right of the last
+        // cell and is never read, so rows need no carry between them.
+        let stride = columns + 2;
+        let band = stride * band_rows;
+        if self.dirty {
+            self.cells.fill(0.0);
+            self.touched.fill(UNTOUCHED);
+        }
+        if self.cells.len() < band {
+            crate::allocation::resize(&mut self.cells, band, 0.0)?;
+        }
+        if self.touched.len() < BAND_ROWS {
+            crate::allocation::resize(&mut self.touched, BAND_ROWS, UNTOUCHED)?;
+        }
+        self.stride = stride;
+        self.rows = rows;
+        self.right = columns as f32;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Adds `edge`'s signed area to its rows from `top` up to `end`, the
+    /// band whose first row is `top`: the cells it passes through get the
+    /// part of their area left of it, and the cell after it the
+    /// remainder, so a row's running sum is the coverage. Each row's x is
+    /// computed from the endpoint as the row above computed it, so an
+    /// edge is added alike whichever band it starts in. With `TRACK` each
+    /// row's first and last cell written are kept, for a fill's spans; a
+    /// glyph reads every cell and skips that.
+    fn accumulate<const TRACK: bool>(&mut self, edge: &Edge, top: usize, end: usize) {
+        let Edge {
+            direction,
+            x0,
+            y0,
+            x1,
+            y1,
+            slope,
+        } = *edge;
+        let right = self.right;
+        // From the endpoint, not stepped, and held inside the grid: a
+        // drift below zero would floor to the previous cell.
+        let along = |bottom: f32| {
+            if bottom >= y1 {
+                x1
+            } else {
+                (x0 + slope * (bottom - y0)).clamp(0.0, right)
+            }
+        };
+        let first_row = edge.first_row();
+        let start = first_row.max(top);
+        let last = edge.end_row(self.rows).min(end);
+        let mut x = if start == first_row {
+            x0
+        } else {
+            along((start as f32).min(y1))
+        };
+        for row in start..last {
+            let band_row = row - top;
+            let base = band_row * self.stride;
+            let bottom = ((row + 1) as f32).min(y1);
+            let dy = bottom - (row as f32).max(y0);
+            let next = along(bottom);
+            let d = dy * direction;
+            let (low, high) = if x < next { (x, next) } else { (next, x) };
+            let low_floor = low.floor();
+            let first = low_floor as usize;
+            let high_ceil = high.ceil();
+            let end = high_ceil as usize;
+            let reach = if end <= first + 1 {
+                // Within one cell: split by the edge's mean position.
+                let inside = 0.5 * (x + next) - low_floor;
+                self.add(base + first, d - d * inside);
+                self.add(base + first + 1, d * inside);
+                first + 1
+            } else {
+                let step = (high - low).recip();
+                let low_fraction = low - low_floor;
+                let head = 0.5 * step * (1.0 - low_fraction) * (1.0 - low_fraction);
+                let high_fraction = high - high_ceil + 1.0;
+                let tail = 0.5 * step * high_fraction * high_fraction;
+                self.add(base + first, d * head);
+                if end == first + 2 {
+                    self.add(base + first + 1, d * (1.0 - head - tail));
+                } else {
+                    let second = step * (1.5 - low_fraction);
+                    self.add(base + first + 1, d * (second - head));
+                    for column in first + 2..end - 1 {
+                        self.add(base + column, d * step);
+                    }
+                    let before_tail = second + (end - first - 3) as f32 * step;
+                    self.add(base + end - 1, d * (1.0 - before_tail - tail));
+                }
+                self.add(base + end, d * tail);
+                end
+            };
+            if TRACK {
+                if let Some(touched) = self.touched.get_mut(band_row) {
+                    *touched = (touched.0.min(first), touched.1.max(reach));
+                }
+            }
+            x = next;
+        }
+    }
+
+    fn add(&mut self, at: usize, value: f32) {
+        if let Some(cell) = self.cells.get_mut(at) {
+            *cell += value;
+        }
+    }
+}
+
+/// The band sweep's scratch: edges bucketed by the band they start in,
+/// and the edges that reach the band being run.
+#[derive(Clone, Debug, Default)]
+struct Bands {
+    starts: Vec<usize>,
+    /// Edge indices, each below `MAX_FILL_EDGES`.
+    order: Vec<u32>,
+    active: Vec<u32>,
+}
+
+/// The scratch every cover reuses, kept between glyphs and fills so a
+/// steady state allocates nothing.
 #[derive(Clone, Debug, Default)]
 pub struct Rasterizer {
-    area: Vec<f32>,
+    grid: Grid,
+    edges: Vec<Edge>,
+    bands: Bands,
     columns: Vec<f32>,
-    stride: usize,
-    height: usize,
+    row: Vec<u8>,
 }
 
 impl Rasterizer {
@@ -70,10 +424,36 @@ impl Rasterizer {
         Self::default()
     }
 
+    /// The accumulator's cells now held: the largest of a fill's
+    /// `BAND_ROWS` rows of its region's width, whatever its height, and a
+    /// glyph's whole grid, at most 514 by 512.
+    pub fn band_cells(&self) -> usize {
+        self.grid.cells.len()
+    }
+
+    /// The bytes of scratch held between covers: the accumulator and,
+    /// after a fill, room for at most `RETAINED_EDGES` edges.
+    pub fn held_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let Bands {
+            starts,
+            order,
+            active,
+        } = &self.bands;
+        self.grid.cells.capacity() * size_of::<f32>()
+            + self.grid.touched.capacity() * size_of::<(usize, usize)>()
+            + self.edges.capacity() * size_of::<Edge>()
+            + starts.capacity() * size_of::<usize>()
+            + (order.capacity() + active.capacity()) * size_of::<u32>()
+            + self.columns.capacity() * size_of::<f32>()
+            + self.row.capacity()
+    }
+
     /// Covers `outline` at `scale` pixels per font unit into `mask`,
     /// replacing what it held. An empty or zero-area outline is an empty
     /// mask; a scale that is not positive and finite is refused, and so is
-    /// a mask past `MAX_MASK_AXIS`, before `mask` is touched.
+    /// a mask past `MAX_MASK_AXIS` or scratch the allocator refuses,
+    /// before `mask` is touched.
     pub fn rasterize(
         &mut self,
         outline: &Outline,
@@ -108,14 +488,10 @@ impl Rasterizer {
         // Bounded above, so these conversions are exact.
         let width = (right - left) as usize;
         let height = (top - bottom) as usize;
-        mask.clear();
         if width == 0 || height == 0 {
+            mask.clear();
             return Ok(());
         }
-        mask.width = width;
-        mask.height = height;
-        mask.left = left as i32;
-        mask.top = top as i32;
         let factor =
             if outline.overlap() && width <= MAX_OVERSAMPLED_AXIS && height <= MAX_OVERSAMPLED_AXIS
             {
@@ -124,12 +500,14 @@ impl Rasterizer {
                 1
             };
         let (columns, rows) = (width * factor, height * factor);
-        // Two spare columns: an edge's remainder lands right of the last
-        // pixel and is never read, so rows need no carry between them.
-        self.stride = columns + 2;
-        self.height = rows;
-        self.area.clear();
-        self.area.resize(self.stride * rows, 0.0);
+        let refused = |_| Error::Limit("coverage");
+        let short = (width * height).saturating_sub(mask.alpha.len());
+        crate::allocation::reserve(&mut mask.alpha, short).map_err(refused)?;
+        self.columns.clear();
+        crate::allocation::resize(&mut self.columns, width, 0.0).map_err(refused)?;
+        // One band of the whole grid, at most 514 by 512: banding a glyph
+        // gives the same bytes but costs a fifth more at text sizes.
+        self.grid.begin(columns, rows, rows).map_err(refused)?;
         let (w, h, f) = (columns as f32, rows as f32, factor as f32);
         let place = |point: &Point| {
             (
@@ -140,28 +518,198 @@ impl Rasterizer {
         for contour in outline.contours() {
             self.contour(contour, &place);
         }
-        // Each grid pixel's winding clamps before a mask pixel averages
+        mask.clear();
+        crate::allocation::resize(&mut mask.alpha, width * height, 0).map_err(refused)?;
+        mask.width = width;
+        mask.height = height;
+        mask.left = left as i32;
+        mask.top = top as i32;
+        // Each grid cell's winding clamps before a mask pixel averages
         // its factor-by-factor block.
-        mask.alpha.reserve(width * height);
-        self.columns.clear();
-        self.columns.resize(width, 0.0);
         let block = (factor * factor) as f32;
-        for (index, row) in self.area.chunks(self.stride).enumerate() {
+        let (alpha, totals) = (&mut mask.alpha[..], &mut self.columns[..]);
+        let grid = &mut self.grid;
+        let stride = grid.stride;
+        for (index, row) in grid.cells.chunks(stride).take(rows).enumerate() {
             let mut sum = 0.0f32;
             for (column, &delta) in row.iter().take(columns).enumerate() {
                 sum += delta;
-                if let Some(total) = self.columns.get_mut(column / factor) {
+                if let Some(total) = totals.get_mut(column / factor) {
                     *total += sum.abs().min(1.0);
                 }
             }
             if (index + 1) % factor == 0 {
-                for total in &mut self.columns {
-                    mask.alpha.push((*total / block * 255.0 + 0.5) as u8);
+                let at = index / factor * width;
+                let out = alpha.get_mut(at..at + width).unwrap_or_default();
+                for (pixel, total) in out.iter_mut().zip(totals.iter_mut()) {
+                    *pixel = (*total / block * 255.0 + 0.5) as u8;
                     *total = 0.0;
                 }
             }
         }
+        // Left zero, so the next cover needs no clearing at any width.
+        if let Some(used) = grid.cells.get_mut(..stride * rows) {
+            used.fill(0.0);
+        }
+        grid.dirty = false;
         Ok(())
+    }
+
+    /// Fills `path` mapped by `map` into `region` by `rule`, reporting
+    /// each covered row of the region to `out`. Lines are clipped to the
+    /// region in f64 before they are accumulated in f32, so coordinates
+    /// far past it (to 10⁹ and beyond) cost no accuracy; a cubic wholly
+    /// left of the region is its chord, one otherwise missing it adds
+    /// nothing, and one far larger than it is halved until its pieces are
+    /// near its size or miss it.
+    /// A region of no area is nothing to fill. On `Err` part of the fill
+    /// may have been reported, and the picture is refused whole. Room for
+    /// more than `RETAINED_EDGES` edges is let go when the fill ends.
+    pub fn fill(
+        &mut self,
+        path: impl IntoIterator<Item = Segment>,
+        map: &Affine,
+        rule: Rule,
+        region: Region,
+        work: &mut Work,
+        out: &mut impl Spans,
+    ) -> Result<(), FillError> {
+        let filled = self.fill_region(path, map, rule, region, work, out);
+        let Bands { order, active, .. } = &mut self.bands;
+        if self.edges.capacity() > RETAINED_EDGES {
+            std::mem::take(&mut self.edges);
+        }
+        for indices in [order, active] {
+            if indices.capacity() > RETAINED_EDGES {
+                std::mem::take(indices);
+            }
+        }
+        filled
+    }
+
+    fn fill_region(
+        &mut self,
+        path: impl IntoIterator<Item = Segment>,
+        map: &Affine,
+        rule: Rule,
+        region: Region,
+        work: &mut Work,
+        out: &mut impl Spans,
+    ) -> Result<(), FillError> {
+        let width = i64::from(region.right) - i64::from(region.left);
+        let height = i64::from(region.bottom) - i64::from(region.top);
+        if width <= 0 || height <= 0 {
+            return Ok(());
+        }
+        let axis = MAX_BAND_WIDTH as i64;
+        let finite = [map.a, map.b, map.c, map.d, map.e, map.f]
+            .iter()
+            .all(|value| value.is_finite());
+        if width > axis || height > axis || !finite {
+            return Err(FillError::Size);
+        }
+        // Bounded above, so these conversions are exact.
+        let (columns, rows) = (width as usize, height as usize);
+        self.row.clear();
+        crate::allocation::resize(&mut self.row, columns, 0)?;
+        // Lines are made before the rows they reach are known.
+        self.edges.clear();
+        self.grid.begin(columns, rows, rows.min(BAND_ROWS))?;
+        let mut flat = Flattener {
+            edges: &mut self.edges,
+            work,
+            origin: (f64::from(region.left), f64::from(region.top)),
+            size: (columns as f64, rows as f64),
+            diagonal: (columns as f64).hypot(rows as f64),
+        };
+        let mut start = flat.place(map, (0.0, 0.0));
+        let mut pen = start;
+        for segment in path {
+            flat.work.charge(1)?;
+            match segment {
+                Segment::Move(to) => {
+                    flat.line(pen, start)?;
+                    start = flat.place(map, to);
+                    pen = start;
+                }
+                Segment::Line(to) => {
+                    let to = flat.place(map, to);
+                    flat.line(pen, to)?;
+                    pen = to;
+                }
+                Segment::Quad(control, to) => {
+                    let (control, to) = (flat.place(map, control), flat.place(map, to));
+                    // Raised to the cubic it is exactly.
+                    let lift = |end: (f64, f64)| {
+                        (
+                            end.0 + 2.0 / 3.0 * (control.0 - end.0),
+                            end.1 + 2.0 / 3.0 * (control.1 - end.1),
+                        )
+                    };
+                    flat.cubic([pen, lift(pen), lift(to), to], 0)?;
+                    pen = to;
+                }
+                Segment::Cubic(first, second, to) => {
+                    let (first, second) = (flat.place(map, first), flat.place(map, second));
+                    let to = flat.place(map, to);
+                    flat.cubic([pen, first, second, to], 0)?;
+                    pen = to;
+                }
+                Segment::Close => {
+                    flat.line(pen, start)?;
+                    pen = start;
+                }
+            }
+        }
+        flat.line(pen, start)?;
+        let (left, top) = (region.left, region.top);
+        let row_out = &mut self.row;
+        let resolve = |grid: &mut Grid, band_top: usize, end: usize| {
+            let stride = grid.stride;
+            for band_row in 0..end - band_top {
+                let Some(touched) = grid.touched.get_mut(band_row) else {
+                    break;
+                };
+                let (low, high) = std::mem::replace(touched, UNTOUCHED);
+                if low > high {
+                    continue;
+                }
+                let base = band_row * stride;
+                work.charge((high - low + 2) as u64)?;
+                let cells = grid
+                    .cells
+                    .get_mut(base + low..(base + high + 1).min(base + stride))
+                    .unwrap_or_default();
+                if low < columns {
+                    let seen = (high + 1).min(columns) - low;
+                    let mut sum = 0.0f32;
+                    for (cell, alpha) in cells.iter().zip(row_out.iter_mut()).take(seen) {
+                        sum += *cell;
+                        *alpha = fold(rule, sum);
+                    }
+                    // Within the region, so these fit its i32 edges.
+                    let y = top + (band_top + band_row) as i32;
+                    let x = left + low as i32;
+                    out.span(y, x, row_out.get(..seen).unwrap_or_default());
+                    let after = high + 1;
+                    let rest = fold(rule, sum);
+                    if after < columns && rest > 0 {
+                        out.solid(y, left + after as i32, (columns - after) as u32, rest);
+                    }
+                }
+                cells.fill(0.0);
+            }
+            Ok::<(), FillError>(())
+        };
+        sweep(&mut self.grid, &self.edges, &mut self.bands, resolve)
+    }
+
+    /// A glyph's edge in grid units, added as it is made to the one band
+    /// that holds every row.
+    fn edge(&mut self, from: (f32, f32), to: (f32, f32)) {
+        if let Some(edge) = Edge::new(from, to) {
+            self.grid.accumulate::<false>(&edge, 0, self.grid.rows);
+        }
     }
 
     /// TrueType's quadratic contour: consecutive off-curve points imply
@@ -187,7 +735,7 @@ impl Rasterizer {
             if point.on {
                 match control.take() {
                     Some(control) => self.curve(pen, control, here),
-                    None => self.line(pen, here),
+                    None => self.edge(pen, here),
                 }
                 pen = here;
             } else {
@@ -201,7 +749,7 @@ impl Rasterizer {
         }
         match control {
             Some(control) => self.curve(pen, control, start),
-            None => self.line(pen, start),
+            None => self.edge(pen, start),
         }
     }
 
@@ -224,79 +772,239 @@ impl Rasterizer {
                     u * u * from.1 + 2.0 * u * t * control.1 + t * t * to.1,
                 )
             };
-            self.line(pen, next);
+            self.edge(pen, next);
             pen = next;
         }
     }
+}
 
-    /// Adds one edge's signed area to every pixel row it crosses: the
-    /// pixels it passes through get the part of their area left of it, and
-    /// the pixel after it the remainder, so a row's running sum is the
-    /// coverage. Endpoints are inside the mask.
-    fn line(&mut self, from: (f32, f32), to: (f32, f32)) {
-        if from.1 == to.1 {
-            return;
+/// Runs a fill's bands from the top: the edges that reach each, those
+/// carried from the band above and those starting in it, are added to it
+/// and `resolve` reports it and leaves it zero.
+fn sweep(
+    grid: &mut Grid,
+    edges: &[Edge],
+    bands: &mut Bands,
+    mut resolve: impl FnMut(&mut Grid, usize, usize) -> Result<(), FillError>,
+) -> Result<(), FillError> {
+    let rows = grid.rows;
+    let count = rows.div_ceil(BAND_ROWS);
+    let Bands {
+        starts,
+        order,
+        active,
+    } = bands;
+    starts.clear();
+    crate::allocation::resize(starts, count + 1, 0)?;
+    let live = |edge: &Edge| edge.first_row() < edge.end_row(rows);
+    for edge in edges.iter().filter(|edge| live(edge)) {
+        if let Some(start) = starts.get_mut(edge.first_row() / BAND_ROWS + 1) {
+            *start += 1;
         }
-        let (direction, (x0, y0), (x1, y1)) = if from.1 < to.1 {
-            (1.0, from, to)
-        } else {
-            (-1.0, to, from)
-        };
-        let slope = (x1 - x0) / (y1 - y0);
-        let right = self.stride.saturating_sub(2) as f32;
-        let mut x = x0;
-        let last = (y1.ceil() as usize).min(self.height);
-        for row in (y0 as usize)..last {
-            let base = row * self.stride;
-            let bottom = ((row + 1) as f32).min(y1);
-            let dy = bottom - (row as f32).max(y0);
-            // From the endpoint, not stepped, and held inside the mask: a
-            // drift below zero would floor to the previous pixel.
-            let next = if bottom >= y1 {
-                x1
-            } else {
-                (x0 + slope * (bottom - y0)).clamp(0.0, right)
-            };
-            let d = dy * direction;
-            let (low, high) = if x < next { (x, next) } else { (next, x) };
-            let low_floor = low.floor();
-            let first = low_floor as usize;
-            let high_ceil = high.ceil();
-            let end = high_ceil as usize;
-            if end <= first + 1 {
-                // Within one pixel: split by the edge's mean position.
-                let inside = 0.5 * (x + next) - low_floor;
-                self.add(base + first, d - d * inside);
-                self.add(base + first + 1, d * inside);
-            } else {
-                let step = (high - low).recip();
-                let low_fraction = low - low_floor;
-                let head = 0.5 * step * (1.0 - low_fraction) * (1.0 - low_fraction);
-                let high_fraction = high - high_ceil + 1.0;
-                let tail = 0.5 * step * high_fraction * high_fraction;
-                self.add(base + first, d * head);
-                if end == first + 2 {
-                    self.add(base + first + 1, d * (1.0 - head - tail));
-                } else {
-                    let second = step * (1.5 - low_fraction);
-                    self.add(base + first + 1, d * (second - head));
-                    for column in first + 2..end - 1 {
-                        self.add(base + column, d * step);
-                    }
-                    let before_tail = second + (end - first - 3) as f32 * step;
-                    self.add(base + end - 1, d * (1.0 - before_tail - tail));
-                }
-                self.add(base + end, d * tail);
+    }
+    let mut total = 0;
+    for start in starts.iter_mut() {
+        total += *start;
+        *start = total;
+    }
+    order.clear();
+    crate::allocation::resize(order, total, 0)?;
+    for (index, edge) in edges.iter().enumerate().filter(|(_, edge)| live(edge)) {
+        if let Some(start) = starts.get_mut(edge.first_row() / BAND_ROWS) {
+            if let Some(slot) = order.get_mut(*start) {
+                // Below `MAX_FILL_EDGES`, so it fits.
+                *slot = index as u32;
             }
-            x = next;
+            *start += 1;
         }
+    }
+    // Each band's bucket now ends where the next one's began.
+    active.clear();
+    let mut begun = 0;
+    for band in 0..count {
+        let top = band * BAND_ROWS;
+        let end = (top + BAND_ROWS).min(rows);
+        let ended = starts.get(band).copied().unwrap_or(begun);
+        let fresh = order.get(begun..ended).unwrap_or_default();
+        begun = ended;
+        active.retain(|&index| {
+            edges
+                .get(index as usize)
+                .is_some_and(|edge| edge.end_row(rows) > top)
+        });
+        crate::allocation::extend_from_slice(active, fresh)?;
+        for edge in active.iter().filter_map(|&index| edges.get(index as usize)) {
+            grid.accumulate::<true>(edge, top, end);
+        }
+        resolve(grid, top, end)?;
+    }
+    grid.dirty = false;
+    Ok(())
+}
+
+/// A path's lines and cubics into clipped edges, in device pixels less
+/// the region's origin.
+struct Flattener<'a> {
+    edges: &'a mut Vec<Edge>,
+    work: &'a mut Work,
+    origin: (f64, f64),
+    size: (f64, f64),
+    diagonal: f64,
+}
+
+impl Flattener<'_> {
+    /// `point` mapped, less the region's origin. Every placed point
+    /// reaches `line` or `cubic`, which refuse one past `MAX_POINT`.
+    fn place(&self, map: &Affine, point: (f32, f32)) -> (f64, f64) {
+        let (x, y) = map.apply(point);
+        (x - self.origin.0, y - self.origin.1)
     }
 
-    fn add(&mut self, at: usize, value: f32) {
-        if let Some(cell) = self.area.get_mut(at) {
-            *cell += value;
+    /// Clips a line to the region: parts above, below or right of it
+    /// wind none of its cells and are dropped, and parts left of it are
+    /// moved onto its left edge, where they still wind the cells right of
+    /// them. A row's winding past its last edge is then constant, and
+    /// reported as a solid run.
+    fn line(&mut self, a: (f64, f64), b: (f64, f64)) -> Result<(), FillError> {
+        let (width, height) = self.size;
+        // Before a horizontal line is passed over, so one along a row is
+        // refused too.
+        if !(held(a) && held(b)) {
+            return Err(FillError::Size);
         }
+        if a.1 == b.1 || (a.1 <= 0.0 && b.1 <= 0.0) || (a.1 >= height && b.1 >= height) {
+            return Ok(());
+        }
+        let at_y = |y: f64| (a.0 + (b.0 - a.0) * (y - a.1) / (b.1 - a.1), y);
+        let cut = |point: (f64, f64)| {
+            if point.1 < 0.0 {
+                at_y(0.0)
+            } else if point.1 > height {
+                at_y(height)
+            } else {
+                point
+            }
+        };
+        let (a, b) = (cut(a), cut(b));
+        // Where the line crosses each vertical edge, in order along it.
+        let mut stops = [(0.0f64, a), (1.0, b), (1.0, b), (1.0, b)];
+        let mut count = 1;
+        for edge in [0.0, width] {
+            let t = (edge - a.0) / (b.0 - a.0);
+            if t > 0.0 && t < 1.0 {
+                if let Some(stop) = stops.get_mut(count) {
+                    *stop = (t, (edge, a.1 + (b.1 - a.1) * t));
+                }
+                count += 1;
+            }
+        }
+        if let Some(last) = stops.get_mut(count) {
+            *last = (1.0, b);
+        }
+        let used = stops.get_mut(..=count).unwrap_or_default();
+        used.sort_unstable_by(|p, q| p.0.total_cmp(&q.0));
+        let hold = |(x, y): (f64, f64)| (x.clamp(0.0, width) as f32, y.clamp(0.0, height) as f32);
+        for pair in used.windows(2) {
+            if let [(_, from), (_, to)] = pair {
+                if from.0 >= width && to.0 >= width {
+                    continue;
+                }
+                let (from, to) = (hold(*from), hold(*to));
+                let crossed = (to.1 - from.1).abs() + (to.0 - from.0).abs();
+                self.work.charge(crossed as u64 + 2)?;
+                if let Some(edge) = Edge::new(from, to) {
+                    if self.edges.len() >= MAX_FILL_EDGES {
+                        return Err(FillError::Edges);
+                    }
+                    crate::allocation::push(self.edges, edge)?;
+                }
+            }
+        }
+        Ok(())
     }
+
+    /// A cubic whose control points miss the region's rows, or lie wholly
+    /// right of it, adds nothing to it, and one wholly left of it adds
+    /// what its chord does: the two close a loop outside the region,
+    /// which winds none of it.
+    /// One much larger than the region is halved first, so each piece
+    /// flattened is within four diagonals of it and its lines are few.
+    fn cubic(&mut self, points: [(f64, f64); 4], splits: u32) -> Result<(), FillError> {
+        self.work.charge(1)?;
+        if !points.iter().all(|&point| held(point)) {
+            return Err(FillError::Size);
+        }
+        let [p0, p1, p2, p3] = points;
+        let xs = [p0.0, p1.0, p2.0, p3.0];
+        let ys = [p0.1, p1.1, p2.1, p3.1];
+        let low = |values: [f64; 4]| values.iter().copied().fold(f64::INFINITY, f64::min);
+        let high = |values: [f64; 4]| values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let (left, right, top, bottom) = (low(xs), high(xs), low(ys), high(ys));
+        let (width, height) = self.size;
+        if bottom <= 0.0 || top >= height || left >= width {
+            return Ok(());
+        }
+        if right <= 0.0 {
+            return self.line(p0, p3);
+        }
+        if (right - left).max(bottom - top) > 4.0 * self.diagonal && splits < MAX_SPLITS {
+            // Within `MAX_POINT` the sum could not overflow either; halved
+            // first or after, a midpoint is the same value.
+            let mid = |p: (f64, f64), q: (f64, f64)| (0.5 * p.0 + 0.5 * q.0, 0.5 * p.1 + 0.5 * q.1);
+            let (a, b, c) = (mid(p0, p1), mid(p1, p2), mid(p2, p3));
+            let (d, e) = (mid(a, b), mid(b, c));
+            let f = mid(d, e);
+            self.cubic([p0, a, d, f], splits + 1)?;
+            return self.cubic([f, e, c, p3], splits + 1);
+        }
+        // Wang's bound: a cubic's chords after n equal steps stray at most
+        // 3/4 of its larger second difference over n², a thirty-second of
+        // a pixel at n = √(24 m).
+        let second = |p: (f64, f64), q: (f64, f64), r: (f64, f64)| {
+            (p.0 - 2.0 * q.0 + r.0).hypot(p.1 - 2.0 * q.1 + r.1)
+        };
+        let most = second(p0, p1, p2).max(second(p1, p2, p3));
+        let steps = ((24.0 * most).sqrt().ceil() as usize).clamp(1, MAX_PIECE_SEGMENTS);
+        let mut pen = p0;
+        for step in 1..=steps {
+            let t = step as f64 / steps as f64;
+            let u = 1.0 - t;
+            let next = if step == steps {
+                p3
+            } else {
+                let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+                (
+                    a * p0.0 + b * p1.0 + c * p2.0 + d * p3.0,
+                    a * p0.1 + b * p1.1 + c * p2.1 + d * p3.1,
+                )
+            };
+            self.work.charge(1)?;
+            self.line(pen, next)?;
+            pen = next;
+        }
+        Ok(())
+    }
+}
+
+/// Whether a placed point is within `MAX_POINT` on both axes; NaN is not.
+fn held((x, y): (f64, f64)) -> bool {
+    x.abs() <= MAX_POINT && y.abs() <= MAX_POINT
+}
+
+/// A cell's coverage from its winding sum, as a byte.
+fn fold(rule: Rule, sum: f32) -> u8 {
+    let coverage = match rule {
+        Rule::NonZero => sum.abs().min(1.0),
+        Rule::EvenOdd => {
+            let wound = sum.abs() % 2.0;
+            if wound > 1.0 {
+                2.0 - wound
+            } else {
+                wound
+            }
+        }
+    };
+    (coverage * 255.0 + 0.5) as u8
 }
 
 fn midpoint(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {

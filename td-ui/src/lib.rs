@@ -51,6 +51,11 @@
 pub const CELL_WIDTH: usize = 8;
 pub const CELL_HEIGHT: usize = 16;
 
+// td-alloc at the root as `allocation`, the path `coverage` grows its
+// scratch through: td-compositor and td-recipe-eval, which mount that
+// file, give the same name.
+use td_alloc as allocation;
+
 pub mod atlas;
 pub mod charts;
 pub mod chrome;

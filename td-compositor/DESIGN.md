@@ -1321,12 +1321,13 @@ wrote it.
 
 The compositor mounts td-ui's `sfnt`, `coverage`, `atlas`, `face` and
 `face_file` sources by path, as td-ui mounts this crate's `font` and `wire`,
-and the target recipe stages them flat like any module. They are std-only,
-carry no `unsafe` and name only each other and this crate's `font` (whose
-`stand_in` the face draws for a symbol it lacks), which the compositor's build
-holds them to; a change to them selects the compositor's checks. The
-recipe's session-tests build also compiles text.rs's tests, so it stages
-td-ui's test font encoder, `tests/fonts/mod.rs`, at `tests/fonts.rs`.
+and the target recipe stages them flat like any module. They use only `std`
+and td-alloc, carry no `unsafe` and name only each other, this crate's
+`allocation` (its mount of td-alloc) and its `font` (whose `stand_in` the face
+draws for a symbol it lacks), which the compositor's build holds them to; a
+change to them selects the compositor's checks. The recipe's session-tests
+build also compiles text.rs's tests, so it stages td-ui's test font encoder,
+`tests/fonts/mod.rs`, at `tests/fonts.rs`.
 
 td-recipe-eval mounts the same five modules, with this crate's `font` and
 `font_data`, so `qemu-boot-live` draws the status bar's expected clock as

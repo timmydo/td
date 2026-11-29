@@ -397,10 +397,17 @@ of its own files may name each module.
   `MAX_COMPONENTS` and `MAX_DEPTH`; the bounded TrueType reader under
   "Outline faces and the glyph atlas".
 - `coverage`: `Rasterizer` (`new`, `rasterize` an outline at a scale in
-  pixels per font unit), `Mask` (its `width`, `height`, `left`, `top`
-  and row-major `alpha`, with `clear` and a bounded `get`) and
-  `MAX_MASK_AXIS` and `MAX_OVERSAMPLED_AXIS`; refusals are
-  `sfnt::Error`.
+  pixels per font unit, `fill` a path, `band_cells`, the accumulator's
+  cells, and `held_bytes`, the scratch it holds between covers), `Mask`
+  (its `width`, `height`, `left`, `top` and row-major `alpha`, with
+  `clear` and a bounded `get`), `MAX_MASK_AXIS` and
+  `MAX_OVERSAMPLED_AXIS`; a glyph's refusals are `sfnt::Error`. For
+  paths: `Segment` (`Move`, `Line`, `Quad`, `Cubic`, `Close`), `Affine`
+  (SVG's matrix in f64, with `IDENTITY`), `Region` (device pixels,
+  right and bottom exclusive), `Rule` (`NonZero`, `EvenOdd`), `Work`
+  (`new`, `left`), the sink `Spans` (`span`, `solid`), `FillError`
+  (`Work`, `Edges`, `Size`, `Alloc`), and `BAND_ROWS`, `MAX_BAND_WIDTH`,
+  `MAX_FILL_EDGES` and `DEFAULT_FILL_WORK`.
 - `atlas`: `Atlas` (`new`, `with_keys` for an atlas resetting at fewer
   keys, `keys`, `page`, `epoch`, `len`, `is_empty`, `get`, `record`,
   `place`, `reset` and `take_dirty`), `Style` (`Regular`,
@@ -1732,8 +1739,35 @@ area, a curve and an all-off-curve contour against their closed-form
 areas, start-point independence, empty and degenerate outlines, every
 refusal leaving the mask untouched, reuse across sizes, flagged overlaps
 resolving to their union on the finer grid (and past its axis covered
-unrefined), and a mask reading zero outside itself. `tests/fonts` is
-the encoder those fonts come from, shared with `tests/face.rs`.
+unrefined), and a mask reading zero outside itself. For fills, every
+report checked inside the region, in order and over no cell twice: a
+rectangle at fractional offsets covering each pixel by its overlap,
+circles against their exact area within a 48th of the perimeter, a ring
+a hole by even-odd and by opposite windings and a disc by nonzero, a
+path box-filtered from twice the scale equal to itself across band
+seams, a shape past the right edge reported as a span and a solid run,
+a triangle with vertices at ±2²⁹ and an f64 offset of 0.3 against its
+integrated coverage, a circle of radius 5·10⁸ crossing the region at a
+bounded cost, a 4096-row fill holding one band of scratch, the work of
+one rectangle, of a straight cubic and of a slanted line pinned
+exactly, the rectangle refused one unit short (the rasterizer then
+filling as before), and the region axis and map refusals; against each
+cell's exact area, slanted edges across the left edge and edges right to
+left across both, each shape wound both ways, a rotated and skewed map,
+open subpaths closed at each move and at the end, a quadratic as the
+cubic it is, and a curve reaching less than a cell into each side of the
+region; solid runs of fractional rows under both rules; points not
+finite, mapped past f64's range or past 2¹⁰⁰ refused, along a row too,
+and a shape with vertices at 2¹⁰⁰ filled; a fill of exactly
+`MAX_FILL_EDGES` edges filled and one more refused, and a refused fill
+past the bound letting its room go; room for exactly 16384 edges kept
+after a fill and more let go, also after one that finished across bands;
+scratch the allocator refuses at each reservation, for a glyph and a
+fill, refusing with the mask untouched and covering alike on a retry;
+and a fill, finished or refused, leaving the scratch clean for the glyph
+or fill after it. `tests/coverage_pins.rs` pins glyph coverage byte for
+byte (see "Reader and coverage"). `tests/fonts` is the encoder those
+fonts come from, shared with `tests/face.rs`.
 `tests/atlas.rs` holds the page over hand-built masks: placement apart
 with its gutter, the coverage copied intact, shelf sharing, the dirty
 band, blank and missing slots taking no space, the reset of a full page
@@ -4127,14 +4161,93 @@ font flags as overlapping is covered on a grid four times finer each
 way, where each grid pixel clamps before the mask pixel averages them;
 masks past 128 pixels on an axis stay unrefined. The Mono Regular and
 Bold faces flag no glyph. The resulting mask is at most 512 pixels on an
-axis and carries its bearing from the pen and the baseline. A refusal
-leaves the caller's mask untouched. A face asks for no mask past that
-axis: an outline that would pass it at the face's scale is covered at
-the largest scale at which it fits, scaled about the pen, so its ink
-stays inside what the outline spans at full scale, inside its advance
-where the outline is and inside `prose`'s reach (see "Sizes"). Both the
-rasterizer and the outline are reused, so a steady state allocates
-nothing.
+axis and carries its bearing from the pen and the baseline. A refusal,
+scratch the allocator refuses among them, leaves the caller's mask
+untouched. A face asks for no mask past that axis: an outline that would
+pass it at the face's scale is covered at the largest scale at which it
+fits, scaled about the pen, so its ink stays inside what the outline
+spans at full scale, inside its advance where the outline is and inside
+`prose`'s reach (see "Sizes"). Both the rasterizer and the outline are
+reused, so a steady state allocates nothing.
+
+One accumulator serves glyphs and fills. A glyph is covered in one band
+of its whole grid, at most 514 by 512 cells, each edge added as it is
+made: banding it in 16 rows gave the same bytes but cost a fifth more
+at text sizes. A fill accumulates in bands of `BAND_ROWS` (16) rows, so
+its accumulator is 16 rows of the region's width plus two spare columns,
+whatever the height. It keeps its edges, at most `MAX_FILL_EDGES`
+(2²⁰, 32 bytes each with their band indices, so 32 MiB), buckets them by
+the band their first row is in, and runs the bands from the top, each
+adding the edges carried from the band above and those starting in it.
+A fill that made more is refused, `FillError::Edges`; one that needed
+room for more than 16384 lets that room go when it ends, so a
+rasterizer holds at most about a mebibyte between fills of the widest
+region: its 512 KiB accumulator and room for 16384 edges. The costliest
+of the 2630 corpus fills below made 14,272 edges at 4096 pixels and
+19,904 at 8192, about 1/73 and 1/53 of the bound.
+An edge's x at a band's top row is computed from its endpoint as the
+row above computed it, so an edge adds the same areas whichever band it
+starts in. A finished cover leaves every cell it wrote zero, so the next
+reuses the scratch at any width without clearing it; only an unfinished
+one's (a refusal part way) are cleared again. `tests/coverage_pins.rs`
+pins a glyph's coverage byte for byte: hashes of 4096 seeded outlines'
+masks and of the suites' `tests/fonts` glyphs at every size from 6 to
+256 pixels per em, which a change to any glyph's coverage, placement or
+refusal fails.
+
+`fill` is the same accumulator over a path for td-page's SVG painter;
+td-svg makes the drawing and draws nothing (td-svg/DESIGN.md §1). It
+takes `Segment`s in their own units, an `Affine` to device pixels, a
+`Rule`, the `Region` of device pixels it may report, a `Work` and a
+`Spans` sink:
+
+- Precision. Points are mapped and curves flattened in f64, and each
+  line is clipped to the region in f64 before it becomes an f32 edge
+  relative to the region's origin, so coordinates at 10⁹, far past the
+  region, cost no accuracy. A mapped point more than 2¹⁰⁰ (about
+  1.3·10³⁰) from the region's origin on either axis, or not finite,
+  refuses the fill, `FillError::Size`: the clip multiplies two
+  coordinate differences, which within the bound stay below 2²⁰², where
+  points past about 10¹⁵⁴ would overflow f64. td-svg's points, at most
+  5·10⁸ under transforms whose entries are at most 10⁹, map within about
+  10¹⁸. Within the bound the clip is finite, not exact: far past 10¹⁵
+  pixels a point's place is lost to f64's spacing, a few hundred pixels
+  at 10¹⁸. Parts of a line above, below or right of the region are
+  dropped; parts left of it are moved onto its left edge, where they still wind
+  the cells right of them. A cubic whose control points miss the
+  region's rows or lie right of it adds nothing; one left of it adds its
+  chord, which closes a loop outside the region and so winds the same.
+  One whose control points span more than four region diagonals is
+  halved, at most 40 times, so each piece flattened is near the region's
+  size. A quadratic is raised to the cubic it is.
+- Flattening. A cubic's chords stray at most 1/32 of a pixel: after n
+  equal steps a chord strays 3/4 of the larger second difference over
+  n², so n = √(24 m), at most 4096 for a piece.
+- Rules. A cell's winding sum s covers `min(|s|, 1)` under `NonZero`;
+  under `EvenOdd`, `|s|` modulo 2 folded about 1. Coverage is a byte,
+  rounded, as a glyph's is. The sum is of signed areas within the cell,
+  so, as in FreeType, a cell is exact only where its windings do not
+  differ inside it: an even-odd wall thinner than a cell reads its
+  winding's fold rather than its area, and a +1 and a −1 lobe in one
+  cell cancel.
+- Reports. Each row of the region an edge crosses is reported top to
+  bottom as one `span` from its first to its last cell written, and,
+  when the winding past that is not zero, one `solid` run to the
+  region's right edge. Cells not reported are uncovered. A region is at
+  most `MAX_BAND_WIDTH` (8192, the picture axis) on each axis, and a map
+  that is not finite is refused, both `FillError::Size`.
+- Cost. A fill charges its `Work` a unit per segment, per cubic piece
+  and per line flattened, the rows and columns each clipped line crosses
+  plus two, and the cells each reported row writes plus one. Spent, the
+  fill is `FillError::Work` and its picture is refused whole, after part
+  of it may have been reported. `DEFAULT_FILL_WORK` is 2²⁶, four times a
+  4096-pixel square's cells; the costliest of 2630 fills over 650
+  icon-theme and diagram drawings fitted to 4096 pixels spent 11.7
+  million. It is a fill's budget, not a picture's: a painter drawing a
+  picture's many fills keeps a budget across them, and a fill's fixed
+  cost (its region's row and accumulator) is not charged. A glyph is not
+  charged: its mask axis and outline bounds already bound it, and none is
+  refused for work.
 
 ### The atlas executor
 
@@ -4320,7 +4433,11 @@ fields are zero (td-pty's `grid_size`), whatever the cell.
 The compositor's chrome fits the outline face to the same cell, through
 `sfnt`, `coverage`, `atlas`, `face` and `face_file` mounted by path
 (td-compositor/DESIGN.md, "Chrome text"); those five modules name only
-each other, `font` (the compositor's own, which td-ui mounts) and `std`.
+each other, `font` (the compositor's own, which td-ui mounts),
+`allocation` and `std`. `allocation` is td-alloc at the crate root: td-ui
+names it so, the compositor mounts it so, and td-recipe-eval takes
+td-engine's mount of it. `coverage` states its region bound itself
+rather than reading `picture`, and a test holds the two equal.
 td-recipe-eval mounts them as well, to draw the status bar text its
 `qemu-boot-live` screen oracle expects. td-term/DESIGN.md §3's rule that
 host tests and the target consume the same face bytes holds for Unifont.

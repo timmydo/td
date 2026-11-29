@@ -115,8 +115,9 @@ mod warm;
 // td-ui's outline face and td-compositor's Unifont, so a screen check draws
 // the compositor's chrome text as td-compositor/src/text.rs draws it
 // (qemu_boot/update.rs, `BarText`). Each sits at the root, where its
-// `crate::` paths look: `face` asks `font` for a stand-in, and `font` reads
-// `font_data`.
+// `crate::` paths look: `face` asks `font` for a stand-in, `font` reads
+// `font_data`, and `coverage` grows its scratch through `allocation`,
+// td-engine's mount of td-alloc.
 #[allow(dead_code, reason = "shared td-ui outline face")]
 #[path = "../../../td-ui/src/atlas.rs"]
 mod atlas;
@@ -142,6 +143,7 @@ mod sfnt;
 #[cfg(test)]
 #[path = "../../../td-ui/tests/fonts/mod.rs"]
 mod test_fonts;
+use td_engine::allocation;
 // SHA-256 lives in the shared, std-only td-engine (one copy for td-recipe-eval +
 // td-builder). Re-exported at crate root so existing `crate::sha256::` paths are
 // unchanged.
