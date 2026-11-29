@@ -59,6 +59,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
         btrfs: &inputs.btrfs,
         selector: &selector,
         volume: &volume,
+        seed: None,
     };
     let mut original_key = None;
     for (token, firstboot, persist) in [
@@ -107,6 +108,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
         None,
         Some(&mut delivery),
     )?;
+    machine.nocloud(scratch.path(), &fixture.initial_id)?;
     let trial = PathBuf::from(line(format_args!("{parent}/healthy-trial.btrfs"))?);
     let key = machine.transactions(&fixture.initial_id, &fixture.alternate_id, &trial)?;
     if original_key == Some(key) {
@@ -118,6 +120,56 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
 }
 
 impl Machine<'_> {
+    fn nocloud(&self, parent: &Path, initial: &str) -> Result<(), String> {
+        let scratch =
+            TempDir::new_in(parent, "nocloud").map_err(|e| error("create NoCloud fixture", e))?;
+        let parent = scratch.to_str().ok_or("non-UTF-8 NoCloud scratch path")?;
+        let volume = PathBuf::from(line(format_args!("{parent}/seeded.btrfs"))?);
+        let seed = PathBuf::from(line(format_args!("{parent}/seed.iso"))?);
+        let key = super::server::AZURE_KEY;
+        super::server::write_server_seed(&seed, key)?;
+        let digest = crate::sha256::sha256_file(&seed).map_err(|e| error("hash seed", e))?;
+        crate::checks::bundle::copy_sparse_new(self.volume, &volume)
+            .map_err(|e| error("copy fresh server volume", e))?;
+        let expected = super::server::seeded_markers("/dev/vdb");
+        let metadata = expected.each_ref().map(String::as_str);
+        let seeded = Machine {
+            volume: &volume,
+            seed: Some((&seed, &metadata)),
+            ..*self
+        };
+        let healthy = line(format_args!(
+            "{AUTOTEST_CMDLINE_TOKEN} {} {}",
+            autotest_wait_token(super::boot_timeout()),
+            td_recipe::shared::NOCLOUD_KEY_CHECK_TOKEN
+        ))?;
+        let contents = line(format_args!("{key}\n"))?;
+        let readback = line(format_args!(
+            "{}  /run/td-metadata-authorized-keys",
+            crate::sha256::hex_digest(contents.as_bytes())
+        ))?;
+        let selected = line(format_args!(
+            "{} {initial}",
+            protocol::SELECTED_CURRENT_MARKER
+        ))?;
+        seeded.boot(
+            &healthy,
+            &[
+                &selected,
+                KEXEC,
+                TD_FIRSTBOOT_NEW_MARKER,
+                &readback,
+                SYSTEM_BOOT_SUCCESS_MARKER,
+                SERVER_HEALTH_STEADY_MARKER,
+            ],
+            End::Cut,
+        )?;
+        if crate::sha256::sha256_file(&seed).map_err(|e| error("rehash seed", e))? != digest {
+            return Err(message("server modified the read-only NoCloud seed"));
+        }
+        Ok(())
+    }
+
     fn transactions(
         &self,
         initial: &str,
@@ -258,6 +310,7 @@ struct Machine<'a> {
     btrfs: &'a Path,
     selector: &'a Path,
     volume: &'a Path,
+    seed: Option<(&'a Path, &'a [&'a str])>,
 }
 
 impl Machine<'_> {
@@ -273,12 +326,22 @@ impl Machine<'_> {
             .arg(self.volume)
             .stdin(Stdio::null())
             .stdout(Stdio::from(OwnedFd::from(guest)));
+        if let Some((path, _)) = self.seed {
+            command.arg("--seed-ro").arg(path);
+        }
         let mut child = Guest(command.spawn().map_err(|e| error("start td-vmm", e))?);
         drop(command);
         let start = Instant::now();
         let timeout = super::boot_timeout();
-        let key =
-            observe(&mut serial, markers, end, start, timeout).map_err(|e| error(token, e))?;
+        let key = observe(
+            &mut serial,
+            markers,
+            end,
+            start,
+            timeout,
+            self.seed.map(|(_, metadata)| metadata),
+        )
+        .map_err(|e| error(token, e))?;
         match end {
             End::Cut => child.stop().map_err(|e| error("cut power", e))?,
             End::Reboot => loop {
@@ -333,8 +396,12 @@ fn observe(
     end: End,
     start: Instant,
     timeout: Duration,
+    seeded: Option<&[&str]>,
 ) -> Result<Option<Fingerprint>, String> {
-    let mut records = Records::default();
+    let mut records = Records {
+        seeded,
+        ..Records::default()
+    };
     let mut expected = markers.iter().copied();
     let mut next = expected.next();
     let mut chunk = [0; 4096];
@@ -388,8 +455,8 @@ fn observe(
         return Err(error("server started a desktop service", marker));
     }
     if markers.last() == Some(&SERVER_HEALTH_STEADY_MARKER) {
-        if let Some(missing) = super::server::UNSEEDED.get(records.metadata) {
-            return Err(error("unseeded server did not report", missing));
+        if let Some(missing) = records.expected_metadata().get(records.metadata) {
+            return Err(error("server did not report metadata record", missing));
         }
         if let Some(marker) = super::server::missing_runtime_marker(&records.evidence) {
             return Err(error("healthy server did not report", marker));
@@ -399,7 +466,8 @@ fn observe(
 }
 
 #[derive(Default)]
-struct Records {
+struct Records<'a> {
+    seeded: Option<&'a [&'a str]>,
     metadata: usize,
     key: Option<Fingerprint>,
     evidence: super::ConsoleEvidence,
@@ -420,7 +488,11 @@ const DECISIONS: &[&str] = &[
     TD_FIRSTBOOT_STABLE_MARKER,
 ];
 
-impl Records {
+impl Records<'_> {
+    fn expected_metadata(&self) -> &[&str] {
+        self.seeded.unwrap_or(super::server::UNSEEDED)
+    }
+
     fn accept(&mut self, terminated: &[u8], expected: Option<&str>) -> Result<bool, String> {
         let record = terminated
             .strip_suffix(b"\n")
@@ -447,12 +519,16 @@ impl Records {
             self.key = Some(key);
         }
         let text = std::str::from_utf8(record).unwrap_or_default();
-        if record.starts_with(b"TD-METADATA-") || record.starts_with(b"TD-CLOUD-METADATA-") {
-            if !super::server::UNSEEDED
+        if record.starts_with(b"TD-METADATA-")
+            || record.starts_with(b"TD-CLOUD-METADATA-")
+            || (self.seeded.is_some() && record.starts_with(b"TD-HOSTNAME-READY "))
+        {
+            if !self
+                .expected_metadata()
                 .get(self.metadata)
                 .is_some_and(|marker| super::reports_marker(text, marker))
             {
-                return Err(error("unexpected metadata on the unseeded server", text));
+                return Err(error("unexpected server metadata", text));
             }
             self.metadata += 1;
         }
@@ -541,6 +617,7 @@ mod tests {
                 End::Reboot,
                 Instant::now(),
                 Duration::from_secs(1),
+                None,
             );
             assert_eq!(result.unwrap_err(), "server kernel panicked");
         }
@@ -562,6 +639,7 @@ mod tests {
                 End::Reboot,
                 Instant::now(),
                 Duration::from_secs(1),
+                None,
             );
             assert_eq!(result.is_ok(), ok);
         }
@@ -591,7 +669,8 @@ mod tests {
             &["first", "second"],
             End::Cut,
             Instant::now(),
-            Duration::from_secs(1)
+            Duration::from_secs(1),
+            None
         )
         .is_err());
         let (mut reader, mut writer) = UnixStream::pair()?;
@@ -601,7 +680,8 @@ mod tests {
             &["first", "second"],
             End::Cut,
             Instant::now(),
-            Duration::from_secs(1)
+            Duration::from_secs(1),
+            None
         )
         .is_ok());
         assert!(observe(
@@ -609,7 +689,8 @@ mod tests {
             &["absent"],
             End::Cut,
             Instant::now(),
-            Duration::ZERO
+            Duration::ZERO,
+            None
         )
         .is_err());
         Ok(())

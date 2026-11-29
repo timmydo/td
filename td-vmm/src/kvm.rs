@@ -240,7 +240,7 @@ fn set_cpu(kvm: &File, cpu: &File, entry: usize) -> io::Result<()> {
 pub(super) fn execute(
     ram: Ram,
     entry: usize,
-    mut disk: Option<crate::block::Block>,
+    mut disks: crate::block::Bus,
     control: Option<&std::path::Path>,
 ) -> io::Result<()> {
     let kvm = OpenOptions::new()
@@ -312,13 +312,11 @@ pub(super) fn execute(
                     if direction == 0 {
                         word.fill(0xff);
                     }
-                    if let Some(device) = disk.as_mut() {
-                        let before = device.irq();
-                        device.port(port, word, direction == 0, &ram.1)?;
-                        let irq = device.irq();
-                        if irq != before {
-                            set_irq(&vm, irq)?;
-                        }
+                    let before = disks.irq();
+                    disks.port(port, word, direction == 0, &ram.1)?;
+                    let irq = disks.irq();
+                    if irq != before {
+                        set_irq(&vm, irq)?;
                     }
                     if let [value] = word {
                         match port {

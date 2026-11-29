@@ -1986,8 +1986,12 @@ optical drive. Its `meta-data` names the host `td-seeded`, and its
 and an RSA key. The boot must report the RSA key skipped, the seed
 applied from `/dev/sr0` with one key, and `TD-HOSTNAME-READY
 td-seeded`, and the run's key must log in as the image's account.
-Every other boot attaches none and must report `TD-METADATA-NONE`, and
-each one that logs in must refuse that key.
+The native server check attaches the same seed format as a read-only
+virtio disk. It checks the records for `/dev/vdb` and requests the
+`td.test.nocloud-key` boot probe, which hashes the live key file sshd
+reads. Its digest must match the single offered Ed25519 key and newline.
+The server must reach steady health and leave the seed unchanged. Unseeded
+boots report `TD-METADATA-NONE`; unseeded SSH logins refuse the seed key.
 
 Not yet: seeds named by the kernel command line or fetched over the
 network, `vendor-data`, and every other cloud-config key, `fqdn` and

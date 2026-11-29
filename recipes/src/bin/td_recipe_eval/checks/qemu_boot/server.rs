@@ -55,7 +55,7 @@ const SEED_HOSTNAME: &str = "td-seeded";
 const METADATA_NONE_MARKER: &str = "TD-METADATA-NONE";
 const CLOUD_METADATA_NONE_MARKER: &str = "TD-CLOUD-METADATA-NONE";
 /// The one public key the mock Azure IMDS offers; no login uses it.
-const AZURE_KEY: &str =
+pub(super) const AZURE_KEY: &str =
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGmTjqOMdHoPzoqbE+wEE5Q4aNmEGC0tgJbQOkxqdgUi td-azure";
 /// A boot with no seed and no cloud.
 pub(super) const UNSEEDED: &[&str] = &[METADATA_NONE_MARKER, CLOUD_METADATA_NONE_MARKER];
@@ -347,20 +347,7 @@ fn image_boot(
     let seed = match form {
         Published::Disk => {
             let path = dir.join("seed.iso");
-            let user = format!(
-                "#cloud-config\n\
-                 users:\n  \
-                 - name: someone-else\n    \
-                 ssh_authorized_keys:\n      \
-                 - {}\n      \
-                 - ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQ== not-ed25519\n",
-                login.seed_key()?
-            );
-            nocloud::write_seed(
-                &path,
-                &format!("instance-id: td-qemu-boot-server\nlocal-hostname: {SEED_HOSTNAME}\n"),
-                &user,
-            )?;
+            write_server_seed(&path, &login.seed_key()?)?;
             Some(path)
         }
         Published::Iso => None,
@@ -489,16 +476,37 @@ fn image_boot(
     fs::remove_dir_all(&dir).map_err(|error| format!("remove {}: {error}", dir.display()))
 }
 
+pub(super) fn write_server_seed(path: &Path, key: &str) -> Result<(), String> {
+    let user = format!(
+        "#cloud-config\n\
+                 users:\n  \
+                 - name: someone-else\n    \
+                 ssh_authorized_keys:\n      \
+                 - {}\n      \
+                 - ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQ== not-ed25519\n",
+        key
+    );
+    nocloud::write_seed(
+        path,
+        &format!("instance-id: td-qemu-boot-server\nlocal-hostname: {SEED_HOSTNAME}\n"),
+        &user,
+    )
+}
+
+pub(super) fn seeded_markers(device: &str) -> [String; 4] {
+    [
+        "TD-METADATA-SKIPPED 1 key(s) other than plain ssh-ed25519".to_string(),
+        format!("TD-METADATA-APPLIED nocloud {device} hostname={SEED_HOSTNAME} keys=1"),
+        format!("TD-HOSTNAME-READY {SEED_HOSTNAME}"),
+        "TD-CLOUD-METADATA-SKIPPED nocloud".to_string(),
+    ]
+}
+
 /// The seed, /dev/sr0 on q35's AHCI, was read once, its hostname
 /// taken and applied, one key written and the RSA key skipped, and the
 /// cloud sources stood aside.
 fn validate_seeded(result: &BootResult, label: &str) -> Result<(), String> {
-    let expected = [
-        "TD-METADATA-SKIPPED 1 key(s) other than plain ssh-ed25519".to_string(),
-        format!("TD-METADATA-APPLIED nocloud /dev/sr0 hostname={SEED_HOSTNAME} keys=1"),
-        format!("TD-HOSTNAME-READY {SEED_HOSTNAME}"),
-        "TD-CLOUD-METADATA-SKIPPED nocloud".to_string(),
-    ];
+    let expected = seeded_markers("/dev/sr0");
     let metadata: Vec<&str> = result
         .console
         .lines()

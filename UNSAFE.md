@@ -4363,7 +4363,7 @@ The ioctl requests are GET_API_VERSION, GET_VCPU_MMAP_SIZE,
 GET_SUPPORTED_CPUID, CREATE_VM, SET_TSS_ADDR, SET_IDENTITY_MAP_ADDR,
 SET_USER_MEMORY_REGION, CREATE_IRQCHIP, CREATE_PIT2, CREATE_VCPU,
 SET_CPUID2, GET_SREGS, SET_SREGS, SET_REGS, RUN and IRQ_LINE in the KVM
-namespace. The monitor drives COM1 IRQ 4 and the block device on IRQ 11.
+namespace. The monitor drives COM1 IRQ 4 and the shared block-device interrupt on IRQ 11.
 The mapping and descriptor lifetimes and the guest interface are specified
 in `td-vmm/DESIGN.md`.
 

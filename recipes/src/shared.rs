@@ -1585,6 +1585,9 @@ pub const AUTOTEST_CMDLINE_TOKEN: &str = "td.autotest=1";
 /// Boot time consumes the same host budget, whose deadline remains the final backstop.
 pub const BOOT_SUCCESS_WAIT_CMDLINE_PREFIX: &str = "td.boot-success-wait=";
 
+/// Ask bootsuccess to read back the metadata keys installed for this boot.
+pub const NOCLOUD_KEY_CHECK_TOKEN: &str = "td.test.nocloud-key";
+
 /// Kernel-cmdline token for boot one of the persistence oracle. `/etc/rootcheck`
 /// writes and syncs the fixed marker below `/var` before the greeter self-exits.
 pub const PERSIST_WRITE_CMDLINE_TOKEN: &str = "td.persist=write";

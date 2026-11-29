@@ -40,8 +40,11 @@ and takes an exclusive file lock. Use a disposable copy for installation
 and recovery tests. Read-only sessions use a shared lock and open the
 image read-only. Images have a nonzero size in whole 512-byte sectors.
 
-The guest kernel's legacy virtio PCI driver discovers one block function,
-one 128-entry split queue, an I/O BAR and INTx on IRQ 11. Device requests
+With a primary disk attached, `--seed-ro IMAGE` adds a second raw disk on
+`/dev/vdb`. It has a read-only descriptor, shared lock and read-only
+virtio feature. Each disk has a separate PCI slot, I/O BAR, device ID and
+128-entry split queue. The devices share INTx on IRQ 11, asserted until
+both devices have cleared or masked their interrupt. Device requests
 use checked guest physical offsets and sector ranges. A malformed ring
 fails the run. The disk supports scatter/gather reads and writes, flush
 and device identity. Every request is served while the vCPU is stopped.
@@ -92,8 +95,11 @@ copy each failed boot
 must report the exact remaining attempt count, healthwatch’s reboot decision
 and completed shutdown, then reset the machine. After exhaustion the selector
 must boot the expected previous deployment, which must reach steady health
-with the original host key. Each boot is followed by an offline Btrfs check. Cloud
-metadata, SSH and firmware boots are covered by `qemu-boot-server`.
+with the original host key. Each boot is followed by an offline Btrfs check. A separate
+first boot attaches a read-only NoCloud seed to a private copy of the fresh
+disk. It checks the applied hostname, skipped RSA key, exact installed
+Ed25519 key file digest, steady health and unchanged seed bytes.
+`qemu-boot-server` covers Azure and EC2, SSH login and firmware boots.
 
 With `--control SOCKET`, the initialized machine binds a mode-0600 Unix
 datagram socket in a private directory. The four bytes `stop` request a

@@ -51,7 +51,7 @@ const STEPS: &[Step] = &[
     Step {
         name: NATIVE_SERVER,
         argv: &[],
-        proves: "the KVM server retains Btrfs state after power loss, keeps a healthy candidate across reboot and rolls a failed candidate back",
+        proves: "the KVM server provisions a read-only NoCloud seed, retains Btrfs state after power loss, keeps a healthy candidate across reboot and rolls a failed candidate back",
     },
     Step {
         name: "warm",

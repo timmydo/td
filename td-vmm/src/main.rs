@@ -41,19 +41,22 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm KERNEL INITRAMFS 'kernel command line' [--disk-ro RAW | --disk-rw RAW] [--control SOCKET] [--memory-mib 256..2048]",
+            "usage: td-vmm KERNEL INITRAMFS 'kernel command line' [--disk-ro RAW | --disk-rw RAW] [--seed-ro RAW] [--control SOCKET] [--memory-mib 256..2048]",
         )
     };
     let kernel = args.next().ok_or_else(usage)?;
     let initrd = args.next().ok_or_else(usage)?;
     let append = args.next().ok_or_else(usage)?;
     let mut disk = None;
+    let mut seed = None;
     let mut control = None;
     let mut memory_mib = None;
     while let Some(flag) = args.next() {
         let path = args.next().ok_or_else(usage)?;
         if (flag == "--disk-rw" || flag == "--disk-ro") && disk.is_none() {
             disk = Some(block::Block::open(path.as_ref(), flag == "--disk-rw")?);
+        } else if flag == "--seed-ro" && seed.is_none() {
+            seed = Some(path);
         } else if flag == "--control" && control.is_none() {
             control = Some(path);
         } else if flag == "--memory-mib" && memory_mib.is_none() {
@@ -67,6 +70,7 @@ fn run() -> io::Result<()> {
             return Err(usage());
         }
     }
+    let disks = block::Bus::new(disk, seed.as_deref().map(Path::new))?;
     let mut memory = kvm::Ram::new(memory_mib.unwrap_or(256) << 20)?;
     let entry = boot::load(
         memory.bytes(),
@@ -74,7 +78,7 @@ fn run() -> io::Result<()> {
         File::open(initrd)?,
         append.as_bytes(),
     )?;
-    kvm::execute(memory, entry, disk, control.as_deref().map(Path::new))
+    kvm::execute(memory, entry, disks, control.as_deref().map(Path::new))
 }
 
 fn main() -> ExitCode {

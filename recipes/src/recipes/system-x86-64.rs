@@ -4037,6 +4037,8 @@ fn td_util_probe_command(applet: &str) -> String {
 }
 
 fn build_bootsuccess(sys: &SystemDef) -> String {
+    let nocloud_key_token = crate::shared::NOCLOUD_KEY_CHECK_TOKEN;
+    let metadata_keys = ssh_policy::SSHD_METADATA_AUTHORIZED_KEYS;
     let netd_credentials = netd_credentials();
     // A failed health transaction reboots a server (healthwatch), so a
     // token-free server boot retries its probes for the full ceiling.
@@ -4122,6 +4124,7 @@ fn build_bootsuccess(sys: &SystemDef) -> String {
          wait={retry_default}; refusal_fixture=0\n\
          for token in $(/bin/td-util cat /proc/cmdline); do \
          case \"$token\" in \
+         {nocloud_key_token}) /bin/sha256sum {metadata_keys} || fail;; \
          {AUTOTEST_CMDLINE_TOKEN}) refusal_fixture=1;; \
          {BOOT_SUCCESS_WAIT_CMDLINE_PREFIX}*) \
          wait=${{token#{BOOT_SUCCESS_WAIT_CMDLINE_PREFIX}}};; esac; done\n\
