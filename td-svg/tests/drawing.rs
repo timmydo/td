@@ -3155,3 +3155,180 @@ fn matched_rules_are_charged_their_sorts() {
     let per_rect = work(&at(2048, 3)) - work(&at(2048, 2));
     assert!(per_rect >= 2 * 4096 * 12, "{per_rect}");
 }
+
+/// Each shape drawn, as what of it can follow its viewport: its path,
+/// transform and bounds, its fill's gradient, and its clips.
+fn drawn_as(drawing: &Drawing) -> Vec<String> {
+    shapes(drawing)
+        .iter()
+        .map(|shape| {
+            let mut out = format!(
+                "{:?} {:?} {:?}",
+                drawing.segments(shape.path),
+                shape.transform,
+                shape.bounds
+            );
+            if let Some(Fill {
+                paint: Paint::Gradient(index),
+                ..
+            }) = shape.fill
+            {
+                out.push_str(&format!(" {:?}", drawing.gradient(index).unwrap().kind));
+            }
+            for clip_use in drawing.clip_uses(shape.clip) {
+                out.push_str(&format!(" {:?} {:?}", clip_use.bounds, clip_use.transform));
+                let clip = drawing.clip(clip_use.clip).unwrap();
+                for clip_shape in drawing.clip_shapes(clip.shapes) {
+                    out.push_str(&format!(
+                        " {:?} {:?}",
+                        clip_shape.transform,
+                        drawing.segments(clip_shape.path)
+                    ));
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+/// Every percentage length td-svg reads is of its own axis of the
+/// viewport: drawn in viewports of 10 by 10, 10 by 20 and 20 by 10, one
+/// definition, the drawing changes across widths for a width's, across
+/// heights for a height's, and across both for a diagonal's, and nowhere
+/// else, however its reading is kept.
+#[test]
+fn every_percentage_follows_its_own_axis() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Axis {
+        Width,
+        Height,
+        Both,
+    }
+    use Axis::*;
+    let rect = "<rect id='r' width='1' height='1'/>";
+    let painted = "<rect id='e' width='1' height='1' fill='url(#g)'/>";
+    let clipped = "<rect id='e' width='9' height='9' clip-path='url(#c)'/>";
+    let linear = |attributes: &str| {
+        format!(
+            "<linearGradient id='g' gradientUnits='userSpaceOnUse' {attributes}>\
+             <stop/><stop offset='1' stop-color='red'/></linearGradient>{painted}"
+        )
+    };
+    let radial = |attributes: &str| {
+        format!(
+            "<radialGradient id='g' gradientUnits='userSpaceOnUse' {attributes}>\
+             <stop/><stop offset='1' stop-color='red'/></radialGradient>{painted}"
+        )
+    };
+    let clip = |children: &str| format!("{rect}<clipPath id='c'>{children}</clipPath>{clipped}");
+    let cases: Vec<(String, Axis)> = vec![
+        // The basic shapes.
+        ("<rect id='e' x='10%' width='5' height='5'/>".into(), Width),
+        ("<rect id='e' y='10%' width='5' height='5'/>".into(), Height),
+        ("<rect id='e' width='10%' height='5'/>".into(), Width),
+        ("<rect id='e' width='5' height='10%'/>".into(), Height),
+        ("<rect id='e' width='5' height='5' rx='10%'/>".into(), Width),
+        (
+            "<rect id='e' width='5' height='5' ry='10%'/>".into(),
+            Height,
+        ),
+        ("<circle id='e' cx='10%' r='1'/>".into(), Width),
+        ("<circle id='e' cy='10%' r='1'/>".into(), Height),
+        ("<circle id='e' r='10%'/>".into(), Both),
+        ("<ellipse id='e' cx='10%' rx='1' ry='1'/>".into(), Width),
+        ("<ellipse id='e' cy='10%' rx='1' ry='1'/>".into(), Height),
+        ("<ellipse id='e' rx='10%' ry='1'/>".into(), Width),
+        ("<ellipse id='e' rx='1' ry='10%'/>".into(), Height),
+        ("<line id='e' x1='10%' x2='5' stroke='red'/>".into(), Width),
+        ("<line id='e' y1='10%' x2='5' stroke='red'/>".into(), Height),
+        ("<line id='e' x2='10%' y2='5' stroke='red'/>".into(), Width),
+        ("<line id='e' x2='5' y2='10%' stroke='red'/>".into(), Height),
+        // A `use`, a nested `svg` and a used `symbol`.
+        (format!("{rect}<use id='e' href='#r' x='10%'/>"), Width),
+        (format!("{rect}<use id='e' href='#r' y='10%'/>"), Height),
+        (
+            "<svg id='e' x='10%' width='5' height='5'><rect width='9' height='9'/></svg>".into(),
+            Width,
+        ),
+        (
+            "<svg id='e' y='10%' width='5' height='5'><rect width='9' height='9'/></svg>".into(),
+            Height,
+        ),
+        (
+            "<svg id='e' width='10%' height='5'><rect width='9' height='9'/></svg>".into(),
+            Width,
+        ),
+        (
+            "<svg id='e' width='5' height='10%'><rect width='9' height='9'/></svg>".into(),
+            Height,
+        ),
+        (
+            "<symbol id='s' viewBox='0 0 1 1'><rect width='1' height='1'/></symbol>\
+             <use id='e' href='#s' width='10%' height='5'/>"
+                .into(),
+            Width,
+        ),
+        (
+            "<symbol id='s' viewBox='0 0 1 1'><rect width='1' height='1'/></symbol>\
+             <use id='e' href='#s' width='5' height='10%'/>"
+                .into(),
+            Height,
+        ),
+        // Gradients.
+        (linear("x1='10%' y1='0' x2='5' y2='5'"), Width),
+        (linear("x1='0' y1='10%' x2='5' y2='5'"), Height),
+        (linear("x1='0' y1='0' x2='10%' y2='5'"), Width),
+        (linear("x1='0' y1='0' x2='5' y2='10%'"), Height),
+        (radial("cx='10%' cy='1' r='5' fx='1' fy='1' fr='0'"), Width),
+        (radial("cx='1' cy='10%' r='5' fx='1' fy='1' fr='0'"), Height),
+        (radial("cx='1' cy='1' r='50%' fx='1' fy='1' fr='0'"), Both),
+        (radial("cx='1' cy='1' r='5' fx='10%' fy='1' fr='0'"), Width),
+        (radial("cx='1' cy='1' r='5' fx='1' fy='10%' fr='0'"), Height),
+        (radial("cx='1' cy='1' r='5' fx='1' fy='1' fr='10%'"), Both),
+        // Defaults that are percentages.
+        (linear("x1='0' y1='0' y2='5'"), Width),
+        (radial("cy='1' r='5' fx='1' fy='1' fr='0'"), Width),
+        (radial("cx='1' r='5' fx='1' fy='1' fr='0'"), Height),
+        (radial("cx='1' cy='1' fx='1' fy='1' fr='0'"), Both),
+        // Clips: a child's lengths, a `use`'s offset, and both at once.
+        (clip("<rect width='10%' height='1'/>"), Width),
+        (clip("<rect width='1' height='10%'/>"), Height),
+        (clip("<use href='#r' x='10%'/>"), Width),
+        (clip("<use href='#r' y='10%'/>"), Height),
+        (
+            clip("<rect width='10%' height='1'/><rect width='1' height='10%'/>"),
+            Both,
+        ),
+        (
+            clip("<rect width='1' height='10%'/><rect width='10%' height='1'/>"),
+            Both,
+        ),
+    ];
+    for (defs, axis) in cases {
+        // Each viewport drawn twice, and the shape before the clip.
+        let viewport = |(w, h): (u32, u32)| {
+            format!(
+                "<svg width='{w}' height='{h}' overflow='visible'><use href='#e'/><use href='#e'/></svg>"
+            )
+        };
+        let views = [(10, 10), (10, 20), (20, 10), (10, 10)];
+        let body: String = views.iter().map(|v| viewport(*v)).collect();
+        let drawing = read(&svg(&format!("<defs>{defs}</defs>{body}")));
+        let drawn = drawn_as(&drawing);
+        assert_eq!(drawn.len(), 2 * views.len(), "{defs}");
+        for pair in drawn.chunks(2) {
+            assert_eq!(pair[0], pair[1], "{defs}");
+        }
+        let (square, tall, wide, again) = (&drawn[0], &drawn[2], &drawn[4], &drawn[6]);
+        assert_eq!(square, again, "{defs}");
+        let across_heights = square != tall;
+        let across_widths = square != wide;
+        let changes = match (across_widths, across_heights) {
+            (true, false) => Some(Width),
+            (false, true) => Some(Height),
+            (true, true) => Some(Both),
+            (false, false) => None,
+        };
+        assert_eq!(changes, Some(axis), "{defs}");
+    }
+}

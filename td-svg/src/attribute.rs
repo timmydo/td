@@ -93,6 +93,17 @@ mod tests {
             "element.attributes.iter()",
             "let Element { attributes: held, .. } = element;",
             "let Element { attributes, .. } = element;",
+            "element.r#attribute(\"d\")",
+            "Some(\"//\").and(element.attribute(\"d\"))",
+            "element./* d */attribute(\"d\")",
+            "element./* a /* nested */ one */attribute(\"d\")",
+            "let c = '/'; let d = '/'; element.attribute(\"d\")",
+            "let c = '\\''; let d = '\"'; element.attribute(\"d\")",
+            "let s = r#\"//\"#; element.attribute(\"d\")",
+            r#"let raw = br"\"; let skip = element.attribute("d"); let quote = "\"";"#,
+            r##"let raw = br#"""#; let skip = element.attribute("d"); let quote = "\"";"##,
+            r#"let raw = cr"\"; let skip = element.attribute("d"); let quote = "\"";"#,
+            r#"let c = ['\'','"']; let s = ""; element.attribute("d")"#,
         ] {
             assert!(bypass(way).is_some(), "{way}");
         }
@@ -103,6 +114,11 @@ mod tests {
             "use crate::attribute;\nmod attribute;",
             "attribute::get(element, \"d\", work)?",
             "style::attribute_property",
+            "let s = \"element.attributes\";",
+            "/* element.attribute(\"d\") */",
+            "fn f<'e>(e: &'e str) -> &'e str { e }",
+            r#"let s = br"\"; let t = "element.attributes";"#,
+            r#"let c = ['\'','"']; let t = "element.attributes";"#,
         ] {
             assert_eq!(bypass(fine), None, "{fine}");
         }
@@ -113,16 +129,108 @@ mod tests {
         assert_eq!(listed, sources.len() + 1);
     }
 
-    /// The first word of `source`, outside its comments, that reaches an
-    /// attribute other than through this module: `attributes` anywhere,
-    /// and `attribute` as a method or a path's last segment, unless the
-    /// path is this module's.
+    /// `source` with its comments a space each, its string and char
+    /// literals' contents blanked, and the `r#` of its raw identifiers
+    /// dropped: what is left is code.
+    fn code(source: &str) -> String {
+        let chars: Vec<char> = source.chars().collect();
+        let mut out = String::new();
+        let mut at = 0;
+        let ident = |c: char| c.is_alphanumeric() || c == '_';
+        while at < chars.len() {
+            let c = chars[at];
+            let next = chars.get(at + 1).copied();
+            if c == '/' && next == Some('/') {
+                while at < chars.len() && chars[at] != '\n' {
+                    at += 1;
+                }
+                out.push(' ');
+            } else if c == '/' && next == Some('*') {
+                let mut depth = 0;
+                while at < chars.len() {
+                    if chars[at] == '/' && chars.get(at + 1) == Some(&'*') {
+                        depth += 1;
+                        at += 2;
+                    } else if chars[at] == '*' && chars.get(at + 1) == Some(&'/') {
+                        depth -= 1;
+                        at += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        at += 1;
+                    }
+                }
+                out.push(' ');
+            } else if c == 'r'
+                && (next == Some('"') || next == Some('#'))
+                && match at.checked_sub(1).map(|b| chars[b]) {
+                    // A raw byte or C string's prefix.
+                    Some('b' | 'c') => !at.checked_sub(2).is_some_and(|b| ident(chars[b])),
+                    Some(before) => !ident(before),
+                    None => true,
+                }
+            {
+                // A raw string, or a raw identifier.
+                let mut hashes = 0;
+                let mut end = at + 1;
+                while chars.get(end) == Some(&'#') {
+                    hashes += 1;
+                    end += 1;
+                }
+                if chars.get(end) == Some(&'"') {
+                    at = end + 1;
+                    while at < chars.len() {
+                        if chars[at] == '"' && (1..=hashes).all(|k| chars.get(at + k) == Some(&'#'))
+                        {
+                            at += 1 + hashes;
+                            break;
+                        }
+                        at += 1;
+                    }
+                    out.push_str("\"\"");
+                } else {
+                    at = end;
+                }
+            } else if c == '"' {
+                at += 1;
+                while at < chars.len() && chars[at] != '"' {
+                    at += if chars[at] == '\\' { 2 } else { 1 };
+                }
+                at += 1;
+                out.push_str("\"\"");
+            } else if c == '\'' {
+                // A char literal, else a lifetime.
+                let close = match next {
+                    // Past the escaped char, which may be a quote.
+                    Some('\\') => (at + 3..chars.len()).find(|&k| chars[k] == '\''),
+                    Some(_) if chars.get(at + 2) == Some(&'\'') => Some(at + 2),
+                    _ => None,
+                };
+                match close {
+                    Some(close) => {
+                        at = close + 1;
+                        out.push_str("' '");
+                    }
+                    None => {
+                        out.push(c);
+                        at += 1;
+                    }
+                }
+            } else {
+                out.push(c);
+                at += 1;
+            }
+        }
+        out
+    }
+
+    /// The first word of `source`, outside its comments and literals, that
+    /// reaches an attribute other than through this module: `attributes`
+    /// anywhere, and `attribute` as a method or a path's last segment,
+    /// unless the path is this module's.
     fn bypass(source: &str) -> Option<String> {
-        let code: String = source
-            .lines()
-            .map(|line| line.split("//").next().unwrap_or(""))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let code = code(source);
         let bytes = code.as_bytes();
         let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
         let mut at = 0;
