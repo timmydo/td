@@ -1,0 +1,1195 @@
+# td-db — a bounded relational store
+
+This file is the normative specification for the crates `td-db` (the
+embeddable engine), `td-db-client` (the wire codec and the blocking
+client a service links) and `td-db-server` (the process that owns a
+store's file and serves it over Unix sockets). Where code and this document
+disagree, one of them is a bug. A change to a format, limit, protocol
+message or invariant stated here amends this file in the same landing.
+
+Status: this is a target contract. A passage binds code from the landing
+that implements it; until both crates exist nothing here is a claim about
+a shipped store, and td-mta's storage authority remains PostgreSQL
+(`td-mta/POSTGRES.md`).
+
+## 1. Scope
+
+td-db is a single-host relational store for td services: tens of GiB,
+tens of connections to a few hundred, tens of writes per second, every
+operation bounded in time, memory and I/O. Its first intended consumer is
+td-mta; section 21 maps what td-mta uses.
+
+All three are pure `std` plus sibling crates: `td-db` on `td-alloc` (all
+growth) and `td-primitives` (SHA-256); `td-db-client` on `td-alloc`,
+`td-primitives` and `td-fs` (socket dialing and checks); `td-db-server`
+on all of those and `td-db-client`. A consumer such as td-mta depends on
+`td-db-client` alone and never links the engine. Tests use
+`td_fs::TempDir`. `td-db` and `td-db-client` are
+`#![forbid(unsafe_code)]`. `td-db-server` `deny`s it and carries exactly
+one recorded surface, the btrfs no-copy-on-write file flag (section 3,
+`UNSAFE.md` §30); section 20 states what evidence would justify
+proposing any other.
+
+Not goals: ad-hoc SQL, a query optimizer, interactive write transactions,
+multi-writer concurrency, network transports, multi-store servers,
+at-rest encryption (the disk layer owns it), triggers, user functions,
+JSON, analytic scans, automatic repair of damaged data.
+
+## 2. Architecture in one page
+
+| Concern | Decision |
+| --- | --- |
+| File | One preallocated fixed-size file: superblocks, log ring, grid |
+| Unit | 8,192-byte blocks; 4,096-byte log sectors |
+| Integrity | SHA-256 truncated to 128 bits on every block, log entry and pointer |
+| Tables, indexes | Copy-on-write B+trees of immutable sealed pages |
+| Durability | Logical tree-operation log, group commit, one `sync_data` per group |
+| Checkpoint | Write new pages to free blocks, then flip a superblock pair |
+| Concurrency | One writer thread; readers on pinned immutable roots |
+| Writes | One-shot guarded transactions of declared commands; no client round trip inside |
+| Uncertainty | Operation receipts are engine state; `Resolve` fences |
+| Blobs | Content-addressed refcounted extents in the grid, written before commit |
+| Queries | Declared, planned at migration, statically bounded |
+| Execution | Row-at-a-time over fixed arenas |
+| Memory | Everything allocated at open; nothing grows on a request path |
+| Server | Thread per connection slot; one socket directory per role |
+| Backup | Physical checkpoint image, log archive, canonical logical export |
+
+The shape is LMDB's copy-on-write tree and reader table, with
+TigerBeetle's fixed file, checksummed pointers, log ring, static
+allocation and simulation testing, restricted to a declared workload as
+neither is.
+
+Rejected as a whole:
+
+- **Write-ahead log with in-place pages (PostgreSQL, InnoDB, SQLite
+  WAL).** Needs full-page images or a doublewrite buffer against torn
+  pages, undo or versioned tuples plus vacuum for snapshots, and physical
+  redo tied to page layout. Copy-on-write gives torn-write immunity and
+  snapshots from one mechanism.
+- **LSM tree (RocksDB, WiredTiger LSM, TigerBeetle's forest).** Optimizes
+  write throughput td does not need; costs compaction scheduling, write
+  stalls, read amplification and space bounds that are hard to state.
+  Only the trigram index, whose write pattern demands it, has a
+  two-level form (section 14).
+- **Bε-tree.** Same trade at smaller scale; message buffers complicate
+  the node format and the bound on a read.
+- **mmap (LMDB's I/O path).** Safe Rust cannot map a file; and CIDR'22's
+  objections hold: I/O errors arrive as signals, page faults stall
+  threads without a deadline, eviction is not ours to bound.
+- **Variable-size pages and pointer swizzling (LeanStore, Umbra).**
+  They win when data far exceeds memory under high concurrency; here
+  they would add unsafe-shaped machinery for no measured need.
+- **Pure LMDB commit (no log; sync tree pages per commit).** A commit
+  would write a root-to-leaf path per touched key and there would be no
+  shippable change stream. The log makes a commit one sequential write
+  and is the unit of archive and replication.
+
+## 3. The store file
+
+A store is one regular file, exclusively locked (`File::try_lock`) by the
+process that opens it. Its size is fixed at creation and changes only by
+the operator's `grow`. Layout, in blocks of 8,192 bytes:
+
+```text
+block 0..3            superblock copies A0, B0, A1, B1
+block 4..4+L          log ring, L blocks
+block 4+L..N          grid: tree pages, free-set pages, blob extents
+```
+
+A block address is a `u64` block index; 0 is null. A **pointer** is 24
+bytes: address `u64` LE, then the 16-byte checksum of the block it names.
+A page is trusted only when its checksum equals the one in the pointer
+that led to it; the superblock anchors the chain. This detects lost and
+misdirected writes as well as damage (ZFS, TigerBeetle).
+
+Block size 8,192: with the 1,024-byte key limit an internal node keeps a
+fan-out of at least 7 and typically hundreds; a 128 GiB grid stays under
+height 8; a block is a whole number of 4 KiB device sectors. 4 KiB
+forces a key limit near 500 bytes, below td-mta's 1,004-byte message-id
+keys; 16 KiB or more multiplies copy-on-write volume for no gain here.
+
+Creation writes zeros over the whole file in 1 MiB writes, `sync_all`s
+the file and its directory, then writes the first checkpoint. This is
+what preallocation means with std alone. Compared with `fallocate` it is
+slow (minutes at tens of GiB) and, like `fallocate`, it guarantees
+nothing on a copy-on-write filesystem.
+
+On btrfs, td's default, an overwrite of a copy-on-write file allocates
+new extents and can fail with `ENOSPC` however full the store is.
+`td-db-server create` therefore makes the file no-copy-on-write before
+its first byte is written, since btrfs honours the flag only on an
+empty file: `fstatfs` on the new descriptor; if `f_type` is
+`BTRFS_SUPER_MAGIC`, `FS_IOC_GETFLAGS`, set `FS_NOCOW_FL`,
+`FS_IOC_SETFLAGS`, then `FS_IOC_GETFLAGS` again and require the bit.
+Any failure refuses creation and removes the empty file. Every open
+repeats the `fstatfs` and the read-only check and refuses a btrfs store
+without the bit. Other filesystems overwrite in place and are accepted
+as they are. The flag also disables btrfs data checksums and
+compression for the file, which td-db's own checksums replace; a btrfs
+snapshot of the subvolume still makes the next write to each shared
+extent copy once, so a store must not live in a subvolume that is
+snapshotted while it serves. These four value-pinned calls are
+`td-db-server`'s whole unsafe surface (`UNSAFE.md` §30); the engine
+receives an opened `File` and never makes them. A later `ENOSPC` is an
+I/O failure (section 7).
+
+The file never grows on a request path and never shrinks. `grow --to`
+appends zeros, `sync_all`s, and publishes the new block count in the next
+superblock. Shrinking is export and import. Sizes: 64 MiB to 128 GiB,
+default 8 GiB; ring 16 MiB to 4 GiB, default 256 MiB.
+
+All I/O is `FileExt::read_exact_at` and `write_all_at` on whole sectors
+or blocks, `sync_data` for durability. There is no `O_DIRECT`: the kernel
+page cache double-buffers and section 7's fsync rule compensates.
+
+### Superblock
+
+A checkpoint with sequence `n` writes its superblock to pair A (`n`
+even) or B (`n` odd): both copies, then one `sync_data`. The other pair
+still holds `n-1`, whose pages and log stay untouched until `n` is
+durable, so a torn superblock write falls back to a complete older
+checkpoint. Two copies per pair cover later damage to one.
+
+Only the first 4,096 bytes are used; the rest is zero.
+
+```text
+off  len  field
+0    16   checksum        H128 of bytes 16..4096
+16   8    magic           "TDDBSUP1"
+24   4    format          u32, 1
+28   4    copy            u32, 0..3
+32   16   store_id        random at creation, never changes
+48   16   store_epoch     random; replaced by restore, import, promotion
+64   8    sequence        checkpoint number
+72   16   parent          H128 of bytes 32..4096 of sequence-1
+88   8    block_count     file size in blocks
+96   8    log_first       first ring block (4)
+104  8    log_blocks      L
+112  8    commit_seq      last commit this checkpoint contains
+120  8    log_lsn         LSN where replay starts
+128  16   log_chain       checksum of the last entry up to commit_seq
+144  8    now_ms          clock floor (section 16)
+152  24   directory_root  pointer to the tree directory's root
+176  24   free_set_root   pointer to the free-set index page
+200  8    blocks_used
+208  8    flags           bit 0 barrier, bit 1 follower
+216  8    schema_version
+224  32   schema_digest   SHA-256 of the active schema source
+256  ..   zero
+```
+
+Integers are little endian in every format here except inside keys.
+Open reads all four copies, takes the highest valid sequence whose two
+copies agree, repairs a damaged twin from its sibling before serving,
+and refuses a file whose valid copies disagree on `store_id`.
+
+## 4. Checksums
+
+One function everywhere: `H128(x)` = the first 16 bytes of SHA-256(x),
+from td-primitives, which already uses SHA-NI where a runtime check
+finds it. Blob identity is the full 32 bytes.
+
+CRC32C was rejected: 32 bits are too few for a pointer that must
+identify its target, td has no shared implementation, and its hardware
+form would need a new instruction-family proof in td-primitives. An
+AES-based MAC (TigerBeetle's Aegis) is a new primitive. SHA-256 costs
+about 5 µs per block with SHA-NI and 25 µs without; a page is hashed
+once when sealed and once per cache miss. Section 20 measures whether
+that is ever a bottleneck.
+
+Checksums are unkeyed. They defend against the storage stack, not
+against a writer of the file; a role's data cannot forge structure
+because every structural check is a pointer chain from the superblock.
+
+## 5. Commit log
+
+The log is a ring of 4,096-byte sectors. An LSN is a byte offset in the
+unbounded log; ring position is `lsn mod (L * 8192)`. One entry is one
+commit group. It starts on a sector boundary and is zero-padded to one,
+so no durable sector is ever rewritten. An entry crossing the ring end
+continues at its start.
+
+```text
+off  len  field
+0    16   checksum     H128 of bytes 16..96+len
+16   8    magic        "TDDBLOG1"
+24   8    lsn          this entry's own LSN
+32   16   prev         checksum of the previous entry
+48   16   store_epoch
+64   8    first_seq    commit sequence of the first transaction
+72   4    count        transactions, 1..64
+76   4    len          payload bytes, at most 8 MiB
+80   8    now_ms       the group's clock reading
+88   8    zero
+96   len  payload      count transaction records
+```
+
+```text
+transaction := op_id[16] digest[32] expires_ms:u64 result_len:u16
+               result[result_len] n_ops:u32 op*
+op := 1 put       tree:u32 klen:u16 vlen:u32 key value
+    | 2 delete    tree:u32 klen:u16 key
+    | 3 blob_link id[32] length:u64 n:u16 (start:u64 blocks:u32)*n
+    | 4 blob_ref  id[32] delta:i32
+    | 5 tree_new  tree:u32 kind:u8
+    | 6 tree_drop tree:u32
+```
+
+The log is **logical at tree level**: an operation names a tree, a key
+and a value, never a block. Replay needs the B+tree, the free set and
+this decoder, and no schema compiler, planner or expression evaluator:
+index entries, cascades, counters and receipts are already in the
+record. Page allocation during replay is free to differ from the
+original run.
+
+Rejected: physical page redo (ties the stream to layout, so followers
+and point-in-time recovery would need byte-identical files, and needs
+page images); row-level redo that re-derives index entries (smaller,
+but recovery would depend on the evaluator behaving identically across
+builds); statement-level redo (replay would need the planner and
+deterministic execution of every expression).
+
+`blob_link` carries extents so local recovery can re-reserve them.
+Archive and follower replay ignore them and take the bytes from the
+stream (section 17).
+
+### Group commit
+
+The writer thread loops: take up to 64 queued transactions (or 8 MiB of
+payload); validate and apply each to the in-memory tree (section 12);
+seal the group's pages; append one entry; `sync_data`; publish the new
+root; answer every waiter. It never waits to fill a group: transactions
+that arrive during a sync form the next one. Commit sequences are dense
+`u64`s; a group's transactions take consecutive ones; a snapshot is a
+group boundary. Readers never observe state that is not durable.
+
+Log space is reclaimed up to the smallest of the durable checkpoint's
+`log_lsn` and, when `archive = required`, the archived LSN. An entry
+that does not fit is refused with `Busy(LogFull)` before it is applied.
+A checkpoint starts when the ring is 25% used.
+
+## 6. Checkpoints and free space
+
+### Free set
+
+One bit per block, held in memory (1 MiB per 64 GiB), allocating lowest
+address first for pages and highest first for blob extents. Three
+in-memory states refine it:
+
+- **live**: reachable from the newest root;
+- **released at commit f**: superseded or unlinked by commit `f`, still
+  needed by an older snapshot or by the durable superblock;
+- **reserved**: a blob upload in progress (section 11).
+
+A released block becomes free when `f` is at most the durable
+checkpoint's `commit_seq` and at most every pinned snapshot. A block born
+and released between checkpoints with no pin on it is freed without ever
+being written. The release queue holds at most 65,536 runs; when it is
+full the writer revokes the oldest snapshots (section 10) and forces a
+checkpoint.
+
+The persisted free set is the live bitmap as of the checkpoint, in
+bitmap pages of 65,152 bits behind one index page of pointers. Only
+changed bitmap pages are rewritten. The index page bounds the file at
+128 GiB in this format. `verify` rebuilds the bitmap by reachability
+and requires equality.
+
+Rejected: a free list stored in the tree it describes (LMDB; reentrant
+and historically fragile); rebuilding by reachability at every open
+(start time proportional to data); extent trees (the bitmap is a
+megabyte).
+
+A **space reserve** of 2% of the grid, at least 1,024 blocks, is
+withheld from ordinary transactions so that deletes, which also consume
+blocks under copy-on-write, and checkpoints always proceed. Commands
+declared `reclaim` and admin operations may use it. An ordinary
+transaction that would enter it aborts with `Space`.
+
+### Checkpoint
+
+Triggers: ring 25% used; half the cache dirty; 1 GiB of blob bytes
+linked; 60 s since the last one with commits pending; admin request.
+
+1. At a group boundary the writer records commit `C`, its root, the
+   log position and chain checksum, and a copy of the live bitmap.
+2. The checkpoint thread writes every page reachable from that root
+   that is not yet on disk, paced, then the changed bitmap pages and
+   the index page. Pages are sealed and immutable (section 8), so this
+   races nothing.
+3. `sync_data`.
+4. It writes both copies of the next superblock pair, then `sync_data`.
+5. Blocks released at or before `C` and ring space before `log_lsn`
+   become reclaimable under the rules above.
+
+A crash anywhere leaves the previous superblock pair, its pages and its
+log intact. A dirty page may also be written to its own address early,
+at any time, to make its frame evictable: nothing durable references
+that address yet.
+
+## 7. Recovery and I/O failure
+
+### Recovery
+
+1. Select the superblock (section 3). Load the free set.
+2. Pass one: from `log_lsn`, read entries while magic, `lsn`,
+   `store_epoch`, the `prev` chain (starting at `log_chain`), dense
+   `first_seq` and checksum all hold. Reserve every `blob_link` extent,
+   requiring each to be free in the checkpoint bitmap.
+3. At the first entry that fails, probe each following sector boundary
+   for 8 MiB for a header that is valid with an `lsn` equal to its own
+   position. Finding one means a durable entry is damaged in the middle
+   of the log: refuse with `Corrupt` and require restore. Otherwise the
+   failure is the torn tail of an unacknowledged group and the log ends
+   there. A stale entry from an earlier lap fails the `lsn` test. The
+   probe can only cause refusal; nothing it finds is applied.
+4. Pass two: apply each entry's operations to the trees.
+5. Rewrite, with their own bytes, every log sector replayed and every
+   blob extent linked since the checkpoint; then take a full checkpoint.
+   Serve only after its syncs succeed.
+
+Step 5 is the answer std allows to "fsyncgate": after a failed `fsync`
+Linux may mark dirty pages clean, so a restarted process can read from
+the page cache bytes that never reached the device (Rebello et al.,
+"Can Applications Recover from fsync Failures?"). Rewriting re-dirties
+them, and the checkpoint moves all tree state to freshly written blocks,
+so nothing durable afterwards rests on a read that was never backed by a
+successful sync. `O_DIRECT` would remove the problem at its root and is
+the first candidate in section 20.
+
+Recovery work is bounded by the ring size plus 1 GiB of blob rewrite.
+Replayed transactions were acknowledged or were `Unknown` to their
+clients; both are consistent with being committed.
+
+### I/O failure
+
+Any error from a write or sync, and any short write, is fatal: the
+engine enters `Failed`, performs no further write or sync, answers every
+caller `Fatal`, and the server exits non-zero. It never retries, never
+calls sync again, and never acknowledges a commit whose sync did not
+return success. A read error or checksum mismatch on a page fails that
+operation with `Corrupt` and marks the store degraded in `Stats`; it is
+not fatal, since snapshots of undamaged data remain servable, and a
+failed read is not retried at another address because there is no second
+copy. Detection is the contract; repair is restore, point-in-time
+recovery or a follower.
+
+Torn writes: a log entry is validated as a whole; a page is never
+overwritten in place while referenced; a superblock pair is never the
+only valid one while being written. Sector atomicity is not assumed.
+
+A scrub slice, paced by the checkpoint thread, verifies every reachable
+page and blob chunk in a cycle (default seven days) to find latent
+sector errors while a backup that predates them still exists.
+
+## 8. B+tree
+
+Every table, index and system relation is a tree identified by a `u32`.
+The **directory** tree maps tree id to root pointer, height, row count,
+page count and byte count; its root is the snapshot. Reserved ids:
+0 directory, 1 catalog, 2 schema ledger, 3 receipts, 4 blobs,
+5 statistics. Height is at most 8.
+
+A page is an immutable serialized node. It is **sealed** (checksums of
+its children filled in, then its own computed) bottom-up when its group
+publishes, and never changes afterwards. Within one group the writer
+may rebuild a page it created in that group. Every modification
+rewrites the whole node compactly: there is no in-page free space,
+slot reuse or fragmentation.
+
+```text
+off  len  field
+0    16   checksum     H128 of bytes 16..8192
+16   8    address      this block
+24   8    birth_seq    last commit sequence of the creating group
+32   4    tree
+36   1    kind         1 leaf, 2 internal, 3 overflow, 4 bitmap,
+                       5 bitmap index, 6 blob manifest
+37   1    level        0 for a leaf
+38   2    count        n
+40   2    prefix_len   p, bytes shared by every key in the node
+42   2    cells_start
+44   4    zero
+48   p    prefix       then zero padding to a multiple of 4
+     4n   heads        u32 LE each: key bytes p..p+4 read big endian,
+                       zero padded
+     2n   ends         u16 LE each: end offset of cell i from cells_start
+     ..   cells        packed, in key order
+```
+
+Leaf cell: `klen:u16 flags:u8 suffix[klen] value`; flag bit 0 marks an
+overflow value, stored as `total:u32` and a pointer to a chain of
+overflow pages. Internal cell: `klen:u16 suffix[klen] pointer[24]`;
+child `i` holds keys at or above separator `i` and below separator
+`i+1`; separator 0 is minus infinity; separators are the shortest
+prefix that separates (suffix truncation). There are no sibling links,
+which copy-on-write cannot maintain; a cursor keeps a stack of at most
+8 (page, index) pairs.
+
+Search is in two steps. Let `h` be the probe's head. `lo` is the count
+of heads below `h` and `hi` the count at or below it, each a branch-free
+loop over a contiguous `u32` array that the compiler vectorizes; the
+answer lies in `lo..hi` and is resolved by comparing full suffixes,
+which for composite keys led by a shared account prefix is usually zero
+or one comparison. This is the k-ary idea of FAST restricted to what
+safe Rust expresses; explicit SIMD is a section 20 candidate.
+
+Split: a node that does not fit is split at the byte midpoint into two
+new pages. Merge: a node under 25% full joins its right sibling under
+the same parent when the result is at most 50% full; an empty node is
+removed. No other rebalancing.
+
+A leaf holds at least two cells: key at most 1,024 bytes, key plus
+inline value at most 4,000. A larger value, up to 64 KiB, goes to an
+overflow chain. Anything larger is a blob.
+
+## 9. Key and row encoding
+
+Keys compare with `memcmp`. A composite key is the concatenation of its
+columns:
+
+| Type | Key bytes |
+| --- | --- |
+| `bool`, `u8`..`u64` | big endian |
+| `i64`, `time` | big endian, sign bit flipped |
+| `bytes(N)` | the N bytes |
+| `text(N)` | the bytes, then `00`; text never contains NUL |
+| `bytes(..N)` | `00` escaped as `00 FF`, then `00 00` |
+| nullable column | `00` for null (sorts first), else `01` then the value |
+| descending column | bitwise complement of the above |
+
+A secondary index key is its columns followed by the primary key
+columns not already present; its value is empty. A unique index omits
+the primary key suffix unless an indexed column is null, so nulls are
+distinct as in SQL. A partial index holds only rows whose `where`
+predicate is true. The schema compiler computes each key's worst-case
+length from declared bounds and rejects one over 1,024.
+
+A row value is: `format:u16` (the table's row format number), a null
+bitmap, fixed-width columns at fixed offsets, a `u16` offset per
+variable column, then the variable bytes. Primary-key columns are not
+repeated in the value. A `blob` column is the 32-byte blob id. An added
+column is absent from older formats and decodes as its default.
+
+## 10. Snapshots, cache and memory
+
+### Snapshots
+
+The published state is `(commit_seq, directory root pointer, now_ms)`
+under a mutex, replaced at each group. A reader slot, one per
+connection, holds an atomic pinned sequence and a deadline. To begin, a
+reader stores the published sequence in its slot, re-reads the
+published state, and retries if it moved; the writer computes the
+oldest pin over all slots. Readers take no lock a writer waits on, and
+the writer takes none a reader holds beyond one page copy.
+
+A snapshot lives at most `snapshot_max` (default 30 s, ceiling 300 s),
+checked at every page fetch; past it the operation ends with
+`SnapshotExpired`. The writer may revoke a slot past its deadline, or
+the oldest slots under release-queue pressure, by setting a flag and
+then ignoring its pin. A revoked reader that follows a pointer into a
+reused block sees a checksum mismatch; under a revoked pin that is
+reported as `SnapshotExpired`, never `Corrupt`. So one stuck reader
+costs at most `snapshot_max` of deferred reclamation and bounded space.
+This is MVCC by root versioning: no per-row versions, no vacuum, no
+visibility checks.
+
+### Page cache
+
+A fixed array of frames allocated at open (default 8,192, 64 MiB). A
+frame is a block of bytes under an `RwLock` with its address, a dirty
+bit and a reference bit. A fixed-capacity open-addressed table in 64
+mutex shards maps address to frame. Readers hold a frame's read lock
+only while searching or copying out of it and re-check its address
+after locking. Eviction is a clock sweep using `try_write`; a dirty
+frame is written to its address first. A miss reads the block, verifies
+it against the pointer that named it, and installs it. When no frame can
+be freed within the caller's deadline the caller gets `Busy`.
+
+Rejected: the kernel page cache alone via `pread` per access (a syscall
+and a copy per node visit, and unwritten pages need a home anyway);
+`Arc` per page (an allocation per load).
+
+### Memory
+
+Everything is allocated at open through td-alloc under one `Budget`
+whose limit is computed from the configuration; a child budget per
+subsystem. After open no request path reserves: per-connection arenas,
+the writer's overlay, the group buffer, the release queue, reader slots
+and plan storage are fixed. An exhausted arena is a typed error
+(`Busy`, `Budget`, `TooLarge`), never growth.
+
+| Region | Size |
+| --- | --- |
+| Page frames | `cache_frames` × 8,292 B |
+| Connection slot | 768 KiB: request, response and execution arenas of 256 KiB |
+| Thread stacks | 256 KiB per connection thread |
+| Free set | 2 bitmaps of `block_count` / 8 B |
+| Writer overlay and group buffer | 16 MiB + 8 MiB |
+| Plans and catalog | 4 MiB |
+| Release queue, blob reservations | 2 MiB |
+
+With defaults (8,192 frames, 128 slots) that is about 230 MiB.
+
+## 11. Blobs
+
+A blob is an immutable byte string identified by its SHA-256, stored in
+grid extents and referenced from `blob` columns. The blobs tree maps id
+to `length:u64 refs:u64 chunk:u32` and a manifest: the extent list
+(at most 64 runs of `start:u64 blocks:u32`) and one H128 per 64 KiB
+chunk. A manifest that fits is inline in the leaf; otherwise it is a
+manifest page chain named by a pointer. Size limit: `blob_max`, default
+64 MiB, ceiling 1 GiB.
+
+Write path, entirely on the connection thread:
+
+1. `BlobBegin(length, sha256)`: reserve extents (contiguous when
+   possible) under the free-set mutex. Reservations are in memory, at
+   most 16 at once and 2 GiB in total, and die with the connection or
+   its deadline.
+2. `BlobData` frames of at most 64 KiB are written with `write_all_at`;
+   the thread hashes as it goes.
+3. `BlobEnd`: length and SHA-256 must match; the thread calls
+   `sync_data`, so the writer's later group sync does not pay for these
+   bytes; the reply is a ticket valid on this connection.
+4. A transaction passes the ticket as a `blob` parameter. The writer
+   emits `blob_link` if the id is new, or drops the duplicate extents
+   if not, and `blob_ref` for each row reference gained or lost. At
+   zero references the extents are released at that commit.
+
+The client always uploads; whether the bytes already existed is not
+revealed, so a role cannot probe for another's content. Rejected: blobs
+as chunk rows in a tree (PostgreSQL's shape in td-mta: every byte
+passes through the log and the writer); a file per blob (a second
+durability domain with directory syncs, not covered by snapshot or
+backup atomically).
+
+Read path: a query that returns a `blob` column yields a handle bound to
+the connection's snapshot. `BlobRead(handle, offset, length ≤ 256 KiB)`
+verifies each touched chunk against the manifest before sending. A
+role cannot read a blob by id; reach is whatever its granted queries
+return. Extents released by later commits stay intact while the
+snapshot is pinned.
+
+## 12. Transactions
+
+There are no interactive write transactions. A client sends one `Txn`
+message: an operation id, a request digest, an expiry, a deadline, and
+1 to 64 calls of declared commands with their parameters. The writer
+runs the calls in order against the newest state and commits all or
+none. Write transactions are therefore strictly serializable, and the
+writer never waits on a client.
+
+Read-modify-write is a snapshot read, client computation, then a
+transaction whose commands begin with `require` guards on what was
+read, typically an account's sequence. A failed guard aborts with the
+command's declared code and the client starts over from a new snapshot.
+This is optimistic concurrency with the application's own version
+column as the serialization point; a command can also do the whole
+step server-side (`update .. set sequence = sequence + 1 .. returning`).
+
+This is the store owner's decision, taken knowing that every td-mta
+publication flow is restructured by it. Rejected: interactive
+transactions with a deadline (the single writer
+would idle for up to that deadline per slow or dead client, a
+head-of-line stall PostgreSQL only avoids with multi-writer row locks);
+row locks and multiple writers (a lock manager, deadlock handling, and
+write-write MVCC, for throughput td does not need).
+
+### Execution in the writer
+
+Each transaction runs against an **overlay**: an ordered write set of
+tree operations (table rows and the index entries, blob reference
+changes and cascades they imply) consulted before the tree by every
+read in the transaction. Constraints are checked against the overlay:
+`check` and uniqueness per row, foreign keys once at the end. Only a
+transaction that passed everything is applied, and application cannot
+fail: the writer first reserves worst-case blocks and frames. The
+overlay is then the log record. A failed transaction leaves no trace
+and does not disturb its group.
+
+Bounds per transaction: 4,096 row writes, 32,768 tree operations, 4 MiB
+of log payload, 65,536 row visits, 256 storage reads. A cache miss in
+the writer stalls every commit, so at the storage-read bound the
+transaction aborts with `Budget`; the pages it loaded stay cached and a
+retry proceeds. A transaction whose deadline passed in the queue is
+dropped unapplied.
+
+### Outcomes
+
+The server's answer is `Committed(commit_seq, results)` or
+`Aborted(call, code)`, where code is a declared abort code or one of
+`Constraint`, `Budget`, `Space`, `Deadline`, `Expired`, `Abandoned`,
+`Mismatch`. Both are definite. The client library reports:
+
+| Outcome | Meaning |
+| --- | --- |
+| `Committed` | Durable; the answer was read |
+| `Aborted` | Definitely not applied |
+| `NotSent` | The request was not fully written to the socket |
+| `Unknown` | Sent, and the connection failed before an answer |
+
+### Receipts
+
+Uncertainty is resolved by the engine, not by application tables. The
+receipts tree maps `op_id` to `digest`, `commit_seq`, `expires_ms` and
+the transaction's result (at most 16 KiB), written in the same commit.
+
+- A `Txn` whose `op_id` has a receipt with the same digest returns the
+  stored outcome and applies nothing; with a different digest it aborts
+  with `Mismatch`.
+- `Resolve(op_id)` goes through the writer queue. If a receipt exists
+  it returns it. Otherwise it commits an `Abandoned` receipt and
+  returns `Absent`: the original, if still in flight anywhere, will
+  abort with `Abandoned` when it arrives. Absence is therefore proven,
+  not sampled.
+- `expires_ms` is at most 24 hours ahead. The writer aborts a
+  transaction past its expiry (`Expired`) and deletes receipts an hour
+  after theirs, so a receipt outlives every moment its operation could
+  still commit.
+
+An all-zero `op_id` requests no receipt and is for operations that are
+idempotent by construction.
+
+## 13. Schema, statements and planning
+
+A store has one schema: a source file that declares everything a client
+can do. The server compiles it at migration, stores the source in the
+catalog, and serves only what it declares. Clients compile the same
+file into their binary, present its SHA-256 in `Hello`, and call
+statements by declaration index with typed parameters.
+
+```text
+store mail version 47;
+
+role frontend; role relay;
+channel relay_wake;
+abort stale = 1;
+
+table accounts {
+    id        bytes(16),
+    sequence  u64,
+    floor     u64,
+    primary key (id),
+    check (floor <= sequence),
+}
+
+table mailboxes {
+    account   bytes(16),
+    id        bytes(16),
+    name      text(1024),
+    parent    bytes(16)?,
+    role      text(64)?,
+    changed   u64,
+    primary key (account, id),
+    foreign key (account) references accounts,
+    foreign key (account, parent) references mailboxes,
+    index by_parent (account, parent),
+    unique index by_role (account, role) where role is not null,
+}
+
+table changes {
+    account bytes(16), sequence u64, operation u32,
+    kind u8, object bytes(16),
+    primary key (account, sequence, operation),
+    foreign key (account) references accounts on delete cascade(4096),
+}
+
+query changes_page(account bytes(16), seq u64, op u32) for frontend {
+    select sequence, operation, kind, object from changes
+    where account = $account and (sequence, operation) > ($seq, $op)
+    order by key limit 128
+}
+
+command rename(account bytes(16), expect u64, ids [bytes(16); 256],
+               name text(1024)) for frontend notify relay_wake {
+    require one accounts where id = $account and sequence = $expect
+        else stale;
+    let seq = update accounts set sequence = sequence + 1
+        where id = $account returning sequence;
+    for box, n in $ids {
+        update mailboxes set name = $name, changed = seq
+            where account = $account and id = box;
+        insert changes (account, sequence, operation, kind, object)
+            values ($account, seq, n, 3, box) on conflict ignore;
+    }
+    return seq;
+}
+```
+
+### Types and constraints
+
+Column types: `bool`, `u8`, `u16`, `u32`, `u64`, `i64`, `time` (`i64`
+milliseconds since the Unix epoch), `bytes(N)` (exactly N), `bytes(..N)`,
+`text(N)` (at most N bytes of UTF-8 without NUL, ordered bytewise),
+`blob`. A trailing `?` admits null. Parameters add arrays
+`[T; N]` of at most N ≤ 1,024 elements. There is no implicit
+conversion; arithmetic is checked and overflow aborts.
+
+Constraints: `primary key`; `unique index`; `check (expr)` over the
+row; `foreign key (..) references table [on delete cascade(N)]`. Every
+foreign key is checked at the end of the transaction, which subsumes
+PostgreSQL's deferred and immediate modes for a one-shot transaction.
+The referencing columns must be an index prefix, so a parent delete
+checks or cascades by a bounded range; a cascade past N rows aborts.
+
+Expressions: column and parameter references, literals, comparison
+(including row comparison for keyset pages), `and or not`,
+`+ -`, `is null`, `in (..)`, `len()`, `coalesce`, `case`, `now()`,
+`caller()` (the role name), `exists(select ..)`. `now()` is the
+group's `now_ms`, one value per transaction.
+
+### Statements
+
+A `query` is one `select`. A `command` is a sequence of steps:
+`require one|none <select> else <code>`; `let name = <select or
+returning step>` (at most 1,024 rows); `for x[, ordinal] in <array or
+let>`; `insert .. [on conflict ignore | on conflict update set ..]`;
+`update .. set .. where ..`; `delete from .. where ..`; `return`.
+There is no loop but `for` over a bounded sequence and no recursion.
+`for <roles>` is the whole privilege model: a role may call exactly
+the statements that name it. There are no table or column grants;
+a statement's projection and fixed predicates are the view.
+
+### Boundedness rules
+
+The compiler rejects any statement it cannot bound. For each `select`,
+`update` and `delete`:
+
+1. The `where` clause must fix, by equality with parameters or outer
+   values, a prefix of the primary key or of one index, optionally
+   followed by a range or row comparison on the next columns. That
+   index is the access path; there is no other choice to make and no
+   statistics.
+2. `order by` is `key` or `key desc`: the access path's order.
+3. A full unique key yields at most one row. Anything else needs
+   `limit N`, N ≤ 4,096.
+4. Predicates beyond the access path are residual filters and require
+   `scan M`: at most M rows are visited. A query that reaches M
+   before its limit returns its rows marked `partial` with a
+   continuation key; a command aborts with `Budget`.
+5. A join is a nested lookup of an inner table under rules 1 to 4, at
+   most 4 deep. `exists` is a lookup with `limit 1`.
+6. `contains` (section 14) requires a trigram index and `scan M`.
+7. `count` counts at most its `limit`.
+
+From these the compiler derives each statement's worst-case row visits,
+row writes, tree operations, result bytes and log bytes, multiplying
+through `for` and joins, and rejects a statement over a section 18
+limit. The derived bounds are stored in the catalog, shown by
+`explain`, and enforced again at run time together with the deadline
+and the storage-read budget. Planning happens once, at migration; a
+plan is a small fixed program over cursors.
+
+Execution is row at a time: every plan touches a few to a few thousand
+rows by index. Vectorized batches (DuckDB) pay off on scans the rules
+forbid. The vectorizable work is inside node search, checksums and
+trigram intersection.
+
+## 14. Trigram index
+
+`trigram index name (scope columns; column)` supports
+`column contains $term` for byte-exact substring candidates within a
+scope fixed by equality (for mail, the account). The indexed column is
+`text` or `blob`. Results are candidates: every row containing the term
+is returned, some rows may not contain it, and the caller verifies.
+
+Each indexed row gets a `u32` document number, never reused within an
+index. Trees: number to primary key and back; **pending**, keyed by
+(scope, number), holding the row's sorted distinct trigrams as packed
+`u32`s; **postings**, keyed by (scope, trigram, first number), holding
+blocks of up to 1,000 ascending `u32` numbers; **counts**, by (scope,
+trigram).
+
+- Insert: the connection thread extracts the trigram set (from the
+  parameter or the uploaded blob) before queueing; the writer stores
+  one pending entry. A row with more than 65,536 distinct trigrams is
+  stored as `overflow` and is always a candidate.
+- Merge: when pending exceeds 256 rows, the writer runs maintenance
+  transactions between client groups, each moving a bounded slice of
+  pending rows into postings in trigram order, so each posting page is
+  rewritten once per slice rather than once per row. Pending is capped
+  at 1,024 rows; at the cap an insert aborts with `Busy`.
+- Delete removes the number mapping; stale postings are dropped when a
+  merge next rewrites their block, and a candidate whose number no
+  longer maps is skipped.
+- Query: the term's trigrams are ranked by count; the four rarest
+  posting lists are intersected block by block (branch-free merge over
+  sorted `u32` arrays, galloping when lengths differ by more than 16×);
+  pending and overflow rows in scope are tested directly. Work is
+  charged per posting block and per pending row against `scan M`; at
+  the bound the result is `partial` with a continuation number.
+
+This is GIN with its pending list. A row-per-posting B+tree was
+rejected because one message insert would dirty thousands of leaf pages
+under copy-on-write; per-row signature files were rejected because
+large documents saturate them.
+
+## 15. Migration
+
+The schema ledger holds one row per applied version: version, SHA-256
+of the schema source, SHA-256 of the migration program, `store_epoch`,
+commit sequence and time. A migration from `v` to `v+1` is a new source
+plus a program of one-shot commands. Only the admin role migrates.
+
+- **Prepare**, online: the compiler validates the new source against
+  the old catalog and classifies each difference. New tables, new
+  nullable or defaulted columns, new or removed statements, roles,
+  channels and grants are instant. A new index, `check` or foreign key
+  is built or validated by maintenance transactions in bounded slices
+  while the writer maintains it for concurrent writes. Program commands
+  run as ordinary bounded transactions and must be written resumably.
+- **Activate**: one transaction swaps the catalog, appends the ledger
+  row and bumps `schema_version`. From that commit every connection
+  bound to the old digest is answered `SchemaChanged` and must
+  reconnect with the new one. There is no window with two live schemas.
+- Removing a column or changing a type is not online in this format:
+  add the new column, copy by program, drop the old in a later version,
+  which rewrites lazily as rows are next written.
+
+Activation has an operation id like any transaction, so an uncertain
+activation is resolved by `Resolve`. A store whose ledger or digest
+does not match what a client presents refuses it; a server refuses to
+open a store whose catalog format it does not know.
+
+## 16. Server
+
+### Process
+
+`td-db-server serve --store FILE --run DIR --config FILE`, one store per
+process, supervised by td-svc. Threads, all created at start:
+
+- one **writer**;
+- one **checkpoint** thread (checkpoints, early write-out, scrub,
+  archive);
+- one **acceptor** per role socket;
+- `connections` **connection** threads (default 128, ceiling 1,024),
+  each owning a slot's arenas and reader slot.
+
+std has no readiness API, so each connection is a blocking thread with
+`set_read_timeout` and `set_write_timeout`. An acceptor hands a stream
+to a free slot within its role's quota or closes it after one `Busy`
+frame. Each role has a reserved slot count so that one role's pool
+cannot exhaust another's, and the admin role always has two. A
+connection idle inside a snapshot past 10 s, or outside one past its
+role's idle limit, is closed.
+
+Rejected: an event loop (needs `epoll` or `io_uring`, a syscall
+surface); a small worker pool with queued requests (a blob transfer or
+slow peer would hold a worker, so it degenerates to thread per
+connection plus a queue).
+
+### Roles
+
+The role is the socket. For each role the server binds
+`DIR/<role>/socket`, mode 0660, in a directory of mode 0750, both owned
+by the server's UID and the role's group, which is the form
+`td_fs::check_server_socket` verifies on the client side. The kernel's
+permission check on `connect` is the authentication; there are no
+passwords or tokens and nothing to rotate. The admin socket is private
+to the server's UID. Peer credentials (`UnixStream::peer_cred`) are
+unstable in the pinned toolchain and are not used; if stabilized they
+may be added as a second check, not a replacement. Processes that share
+a group share a role and are not distinguished.
+
+### Protocol
+
+`td-db-client` owns the frame codec, the typed value encoding, the
+schema source parser a client needs to resolve statement names to
+declaration indexes and to compute the digest it presents, and a
+blocking `Client` with the outcome classification of section 12. The
+server decodes with the same module, so the two sides cannot drift.
+
+Strict request and response over the stream, one request outstanding
+per connection. A frame is `length:u32 LE` (of what follows, at most
+256 KiB), `type:u8`, `flags:u8`, `zero:u16`, body. Values are encoded
+by the declared parameter and result types, with no self-description.
+
+| Request | Answer |
+| --- | --- |
+| `Hello(protocol, schema_digest, name)` | `Ready(store_id, store_epoch, schema_version, commit_seq, limits)`, `SchemaChanged`, `Barrier` |
+| `Begin(max_age_ms)` / `End` | `Snapshot(commit_seq, now_ms)` |
+| `Query(statement, params[, continuation])` | `Rows`* then `Done(partial, continuation, work)` |
+| `Txn(op_id, digest, expires_ms, deadline_ms, calls)` | `Committed`, `Aborted` |
+| `Resolve(op_id)` | `Committed`, `Aborted`, `Absent` |
+| `BlobBegin`, `BlobData`*, `BlobEnd` | `Ticket` |
+| `BlobRead(handle, offset, length)` | `Bytes` |
+| `Wait(channels, since, timeout_ms)` | `Woken(counters)` |
+| `Now` | `Time(now_ms)` |
+| admin: `Stats`, `Checkpoint`, `Verify`, `Backup`, `Follow`, `Prepare`, `Activate`, `SetBarrier`, `Grow` | streams or status |
+
+A `Query` outside `Begin` runs on its own snapshot. Any request may be
+answered `Busy`, `Deadline`, `Denied`, `TooLarge`, `Corrupt` or
+`Fatal`. Statement deadline: default 5 s, ceiling 30 s; transaction
+deadline at most 10 s including queueing. A malformed frame closes the
+connection.
+
+### Wake hints, clock, observation
+
+A command's `notify` increments its channel's in-memory counter when
+the transaction commits. `Wait` blocks for at most 30 s until a named
+counter exceeds `since`. Counters start at a random value per server
+start, so a restart reads as a wake. They are hints: a waiter must
+also poll on its own period.
+
+The store clock is the server's: `now_ms` is the wall clock read by the
+writer once per group, forced to be at least the previous group's and
+the superblock's `now_ms`, and recorded in the log entry. Lease and
+expiry columns compare against `now()`, so every client sees one
+monotone clock regardless of its own. Deadlines and snapshot ages use
+`Instant`. A wall clock that is behind the floor leaves `now_ms`
+stationary until it catches up, and `Stats` reports the gap.
+
+`Stats` returns, per tree: rows, pages, bytes; per blob store: count,
+bytes, reserved; per slot: role, state, snapshot age, current
+statement, work counters; and log, cache, checkpoint, scrub and clock
+state.
+
+## 17. Backup, shipping and export
+
+**Physical backup**, online: `Backup` forces a checkpoint `C`, pins
+it, and streams a header, a superblock for `C`, then every block the
+checkpoint bitmap marks, in address order, as runs. Frames of at most
+1 MiB each carry an H128 chained to the previous frame; a trailer
+carries counts and the chain value. The writer keeps running; blocks
+released after `C` are held until the stream ends or `backup_max`
+(default one hour) passes. `restore` writes a new file of at least the
+source size and a **new store epoch**, sets the barrier flag, and runs
+`verify`.
+
+**Log archive**: the checkpoint thread (or an admin `Follow` stream)
+emits each durable log entry, byte for byte, preceded by `BlobData`
+frames for every blob it links, into 64 MiB segment files named by
+first LSN and completed by rename after `sync_all`. With
+`archive = required` log space is not reclaimed past the archived LSN
+and a full ring refuses commits; with `archive = best-effort` the gap
+is recorded and the archive is invalid past it.
+
+**Point-in-time recovery**: restore a physical backup, replay archive
+entries through recovery's own apply path up to a commit sequence or a
+`now_ms`, new epoch, barrier set.
+
+**Follower**: a server opened with the follower flag applies a `Follow`
+stream continuously and serves queries read-only. Promotion clears the
+flag under a new epoch. Because the log is logical the follower's file
+is not byte-identical; equality is by state digest.
+
+**State digest**: SHA-256 over every tree's (key, value) pairs in
+order, with blob entries reduced to id, length and reference count.
+Primary, follower, restored backup and import of an export must agree
+at the same commit sequence.
+
+**Logical export**: a canonical stream from one snapshot: header
+(format, store id, epoch, commit sequence, schema version and source,
+ledger); per table in name order, its column names and types, then
+rows in key order as typed values; referenced blobs by id; trailer with
+counts and the SHA-256 of all that precedes. The same state yields the
+same bytes. `import` loads into an empty store whose schema is the
+exported version or a later one, matching columns by name, through the
+ordinary insert path so every index and constraint is rebuilt and
+checked; the new store has a new epoch. Receipts are not exported.
+
+`verify` exists for each artifact: store (pointer chain, free set by
+reachability, index entries against rows, foreign keys, blob chunks and
+reference counts), backup stream, archive segment chain, export.
+
+The **barrier** flag makes `Hello` answer `Barrier` to every role but
+admin. Restore, recovery to a point in time and import set it; only
+the operator clears it, after whatever reconciliation the application
+requires.
+
+## 18. Limits
+
+| Limit | Value |
+| --- | --- |
+| Block / log sector | 8,192 / 4,096 bytes |
+| Store file | 64 MiB – 128 GiB, default 8 GiB |
+| Log ring | 16 MiB – 4 GiB, default 256 MiB |
+| Tree height | 8 |
+| Encoded key | 1,024 bytes |
+| Inline key + value | 4,000 bytes |
+| Row value | 64 KiB |
+| Blob | default 64 MiB, ceiling 1 GiB; 64 KiB chunks; 64 extents |
+| Blob uploads in progress | 16, 2 GiB reserved in total |
+| Tables / trees | 256 / 4,096 |
+| Columns per table | 64 |
+| Indexes per table | 16; key columns 8 |
+| Statements | 2,048 |
+| Roles / channels | 16 / 64 |
+| Parameters per statement | 32; array elements 1,024 |
+| `limit` / `let` rows | 4,096 / 1,024 |
+| Join depth | 4 |
+| Row visits per statement | 65,536 |
+| Storage reads | 4,096 per query; 256 per transaction |
+| Calls per transaction | 64 |
+| Row writes / tree operations per transaction | 4,096 / 32,768 |
+| Log payload per transaction / group | 4 MiB / 8 MiB |
+| Transactions per group | 64 |
+| Transaction result (receipt) | 16 KiB |
+| Operation lifetime | 24 h |
+| Frame | 256 KiB; blob data 64 KiB |
+| Connections | default 128, ceiling 1,024 |
+| Snapshot age | default 30 s, ceiling 300 s |
+| Statement / transaction deadline | default 5 s, ceiling 30 s / 10 s |
+| Cache frames | 1,024 minimum, default 8,192 |
+| Release queue | 65,536 runs |
+| Trigrams indexed per row | 65,536 |
+| Trigram pending rows | merge above 256, refuse at 1,024 |
+| Backup pin | default 1 h |
+
+Every loop in the engine is bounded by one of these or by the file
+size; a bound reached is a typed outcome, never a wait without a
+deadline.
+
+## 19. Testing
+
+### I/O boundary
+
+The engine reaches the world only through two traits, passed at open:
+
+```text
+trait Storage {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<(), IoError>;
+    fn write_at(&self, buf: &[u8], offset: u64) -> Result<(), IoError>;
+    fn sync(&self) -> Result<(), IoError>;
+    fn len(&self) -> Result<u64, IoError>;
+    fn extend(&self, new_len: u64) -> Result<(), IoError>;
+}
+trait Clock {
+    fn wall_ms(&self) -> i64;
+    fn monotonic_ns(&self) -> u64;
+}
+```
+
+`FileStorage` and `SystemClock` are the production forms. The engine's
+core is a state machine with explicit steps (`run_group`,
+`checkpoint_step`, `maintenance_step`, snapshot reads); the server's
+threads only call them. A simulation therefore drives one engine on
+one thread, deterministically from a seed.
+
+### Simulated storage
+
+`SimStorage` keeps, per 512-byte unit, the durable bytes and any
+unsynced write. Faults, all seeded: at a crash each unsynced unit is
+independently kept, dropped or replaced by garbage; a sync may fail,
+after which unsynced writes read back as written until the crash and
+are then dropped (the fsyncgate model); a write may fail or be short; a
+durable unit may rot or return a read error; a write may land at
+another address. Faults that exceed what the design tolerates (both
+copies of the live superblock pair, any single data page) must produce
+`Corrupt` or a refusal, never a wrong answer.
+
+### Oracles
+
+- **Model**: an in-memory reference (one `BTreeMap` per tree, applying
+  the same logical operations) runs beside the engine; after every
+  group and every recovery the state digests match, and every query
+  result equals the model's.
+- **Durability**: every acknowledged commit survives every crash; the
+  recovered state is the model's at some commit at or after the last
+  acknowledgement; receipts agree with applied transactions.
+- **Structure**: `verify` passes after every recovery.
+- **Crash-point enumeration** (after ALICE): for recorded workloads,
+  recover from every prefix of the write and sync trace, under each of:
+  no unsynced write kept, all kept, each one alone torn at each unit
+  boundary.
+- **Bounds**: no statement exceeds its compiled bounds; allocation
+  counters do not move after open (`td_alloc::with_reservation_limit(0)`
+  around request paths).
+- **Allocation failure**: open is stepped through td-alloc's
+  reservation limit as `td-alloc/DESIGN.md` prescribes.
+- **Decoders**: superblock, page, log entry, wire frame, schema source,
+  backup, archive and export decoders take seeded mutations of valid
+  inputs and arbitrary bytes and return errors without panicking.
+- **Concurrency**: real-thread stress of readers against the writer,
+  checkpoints and revocation, checked against the model by commit
+  sequence. Only the published-state mutex, reader slots and the frame
+  cache are shared, and each is tested alone.
+- **Server**: role sockets admit only their group; a role cannot call
+  an ungranted statement; slot quotas, deadlines and idle limits hold.
+
+The gate runs fixed seeds and a bounded number of fresh ones; the
+`td-db-sim` binary runs a given seed or soaks, and prints a failing
+seed for replay.
+
+## 20. Benchmarks and unsafe surfaces
+
+`td-db-bench` (std `Instant`, no external harness) reports medians and
+tails for:
+
+- node search: binary search over full keys, the head-count loop, at
+  16 to 500 keys per node; key comparison at 16, 32, 64 and 1,024 bytes;
+- H128 of a block with and without SHA-NI, against a software CRC32C
+  reference; sealing cost per group;
+- trigram extraction (MiB/s); intersection of sorted `u32` lists by
+  merge, galloping and block, across length ratios;
+- commit latency and throughput against group size; device sync
+  latency; writer stall from cache misses;
+- td-mta shapes: receive one 75 KiB message (blob, a dozen rows,
+  receipt); a 128-row keyset page; a body read of eight 64 KiB chunks;
+  a 256-row flag update; route claim and heartbeat; substring search
+  over 33,000 rows; 256 readers against a steady writer;
+- recovery time against log volume; checkpoint, backup and export
+  throughput; resident memory against the section 10 formula.
+
+Targets, to be confirmed or amended by measurement: a commit costs one
+device sync plus under 1 ms; a cached point query under 50 µs in the
+server; the search under 20 ms (PostgreSQL's GIN path measures 154 to
+168 ms); recovery of a full default ring under 10 s.
+
+The btrfs flag of section 3 is admitted on correctness grounds, not
+measurement. A proposal to add any other `unsafe` or syscall surface
+(explicit SIMD through `std::arch`, hardware CRC, `O_DIRECT`,
+`fallocate`, `io_uring`, `peer_cred` by syscall) must show all of:
+
+1. an end-to-end benchmark above in which the component is at least 10%
+   of time or the cause of a missed target, or, for `O_DIRECT`, a
+   demonstrated correctness or memory cost of buffered I/O that the
+   owner declines to accept;
+2. at least a 2× gain over the best safe form, after that form was
+   restructured for autovectorization and its generated code inspected;
+3. for instructions, td-primitives' proof pattern (`UNSAFE.md` §26):
+   runtime detection, pointer-free intrinsics, the scalar path kept and
+   differentially tested;
+4. the `UNSAFE.md` amendment and this section's amendment in the same
+   landing, with the owner's sign-off.
+
+## 21. What td-mta uses, mapped
+
+| PostgreSQL | td-db |
+| --- | --- |
+| `bytea` ids, digests; `bigint`; `text COLLATE "C"`; 8-byte BE sequences | `bytes(N)`, `i64`/`time`, `text(N)`, `u64` |
+| `CHECK`, composite primary keys, partial unique indexes | `check`, `primary key`, `unique index .. where` |
+| `DEFERRABLE INITIALLY DEFERRED` foreign keys, `ON DELETE CASCADE` | all foreign keys checked at transaction end; `cascade(N)` |
+| `ON CONFLICT DO NOTHING / UPDATE` | `on conflict ignore / update set` |
+| `unnest($n::bytea[])` batch DML, `WITH ORDINALITY` | `for x, n in $array` |
+| Data-modifying CTEs, `RETURNING` | `let` and `returning` steps in one command |
+| Keyset pages `(a,b) > ($1,$2) LIMIT n` | the same, rule 1 |
+| `LIMIT/OFFSET` pages | none; td-mta changes to keyset continuation |
+| `count(*)` over a bounded subselect | `count .. limit` |
+| `array_agg`, `LATERAL` | none; td-mta issues the inner query per row or reshapes |
+| `SELECT .. FOR UPDATE` on the account row | `require` on the account sequence, or a server-side `update .. returning` |
+| `FOR SHARE` on `config_selection` | `require` on its generation |
+| `FOR UPDATE SKIP LOCKED` claims | a claiming `update .. where lease_until < now() .. limit n returning`; the writer serializes claimants |
+| READ COMMITTED multi-statement write, `synchronous_commit=on` | one `Txn`; always synchronous |
+| REPEATABLE READ READ ONLY snapshot, 30 s | `Begin(30000)` |
+| COMMIT outcome and receipt-table lookup | outcomes and `Resolve` (section 12); td-mta's receipt tables that exist only for this may go, those with domain meaning stay as tables |
+| 64 KiB `bytea` chunk rows, 8 per round trip | `blob` column; `BlobRead` up to 256 KiB, chunk-verified |
+| `clock_timestamp()` leases | `now()`, `Now` |
+| `statement_timeout`, `lock_timeout`, idle-in-transaction | deadlines, no locks, snapshot idle limit |
+| Advisory migration lock, shared for serving | `Prepare`/`Activate` and `SchemaChanged` |
+| `LISTEN/NOTIFY` wake | `channel`, `notify`, `Wait` |
+| `pg_trgm` GIN and `LIKE '%..%'` | `trigram index`, `contains` (candidates) |
+| Logins, grants, `security_barrier` views, grant qualification | role sockets, `for <roles>`, `caller()`; the schema digest replaces catalog qualification |
+| SCRAM passwords and connection files | none; group membership |
+| Schema ledger with checksums and store epoch | section 15 |
+| `pg_dump` / `pg_restore`, restore drills | export / import, state digest |
+| `pg_basebackup`, `pg_receivewal`, recovery points | physical backup, log archive, point-in-time recovery |
+| `pg_total_relation_size`, `pg_stat_activity` | `Stats` |
+| Triggers, JSON, sequences, COPY, large objects, SERIALIZABLE, savepoints | absent in both |
+
+Interactive transactions are the one structural difference: each
+td-mta publication (lock, look up receipt, check policy and device,
+compare state, write) becomes a snapshot read followed by one guarded
+`Txn`. Porting td-mta's SQL is its own effort with its own contract
+amendment in `td-mta/`.
