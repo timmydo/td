@@ -1,8 +1,9 @@
 # Bounded canonical composition
 
-This std-only crate owns the deterministic canonical ordering/composition
-engine. It owns no source storage, Unicode tables, decoding, filtering,
-clock, I/O, work allowance or retained output. The caller supplies one
+This `no_std` crate, over `core` alone (td-std/DESIGN.md), owns the
+deterministic canonical ordering/composition engine. It owns no source
+storage, Unicode tables, decoding, filtering, clock, I/O, work allowance
+or retained output. The caller supplies one
 immutable deterministic scalar source, its pinned Unicode decomposition,
 combining-class and composition rules, and a live original admission context.
 This is a conditional normalization engine, not a validator of arbitrary

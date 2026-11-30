@@ -37,7 +37,7 @@ td-mta (library and packaging executable)
   -> td-html (std-only bounded HTML text extraction)
   -> td-json (bounded JSON framing and td-alloc owned parser backing)
   -> td-mime (std-only MIME/header/charset/Unicode implementation)
-  -> td-nfc (std-only bounded canonical composition)
+  -> td-nfc (no_std bounded canonical composition over core)
   -> td-postgres (std-only synchronous PostgreSQL client)
   -> td-crypto (td-owned API and private backend)
        -> rustls (no built-in backend) + reviewed root data

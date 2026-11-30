@@ -1,20 +1,21 @@
 //! Bounded canonical composition; Unicode, source and admission policy are caller owned.
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error<E> {
     Source(E),
     InvalidState,
 }
-impl<E: std::fmt::Display> std::fmt::Display for Error<E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<E: core::fmt::Display> core::fmt::Display for Error<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Source(error) => write!(f, "normalization source/admission: {error}"),
             Self::InvalidState => f.write_str("invalid normalization state"),
         }
     }
 }
-impl<E: std::error::Error + 'static> std::error::Error for Error<E> {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl<E: core::error::Error + 'static> core::error::Error for Error<E> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Source(error) => Some(error),
             Self::InvalidState => None,
