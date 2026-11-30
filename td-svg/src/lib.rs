@@ -138,6 +138,33 @@ pub struct Options {
     /// root with no viewBox is fitted as if it had one of its width and
     /// height (`Drawing::fit`, DESIGN.md §3).
     pub image: bool,
+    /// The box the image is drawn into, in CSS px (CSS Images 3's
+    /// concrete object size): its viewport. A root with no viewBox is
+    /// fitted to it as if it had one of its absolute width and height,
+    /// else that share of the box's, else the box's, stretched; its
+    /// media queries are of it (DESIGN.md §3). None draws it at its
+    /// natural size, a missing side `DEFAULT_OBJECT_SIZE`'s; a side not
+    /// finite or negative is the default's.
+    pub object: Option<(f32, f32)>,
+}
+
+impl Options {
+    /// `object`, each side not finite or negative the default object
+    /// size's, and clamped within the values' invariant (§3).
+    pub(crate) fn object(&self) -> (f32, f32) {
+        let (width, height) = self.object.unwrap_or(DEFAULT_OBJECT_SIZE);
+        let side = |v: f32, default: f32| {
+            if v.is_finite() && v >= 0.0 {
+                v.min(MAX_VALUE / 2.0)
+            } else {
+                default
+            }
+        };
+        (
+            side(width, DEFAULT_OBJECT_SIZE.0),
+            side(height, DEFAULT_OBJECT_SIZE.1),
+        )
+    }
 }
 
 impl Default for Options {
@@ -147,6 +174,7 @@ impl Default for Options {
             environment: None,
             max_work: MAX_WORK,
             image: false,
+            object: None,
         }
     }
 }
@@ -221,7 +249,12 @@ pub fn parse(markup: &str, memory: &Budget, options: Options) -> Result<Drawing,
         Some(environment) => environment,
         None => {
             // Within what td-css evaluates a media query against.
-            let (width, height) = build::root_size(root_element, &work)?;
+            // An image drawn into a box is evaluated against the box, as
+            // engines size its document's view to it (DESIGN.md §3).
+            let (width, height) = match options.object {
+                Some(_) => options.object(),
+                None => build::root_size(root_element, &work)?,
+            };
             let most = td_css::values::MAX_ABSOLUTE_VALUE;
             Environment {
                 width: f64::from(width).min(most),

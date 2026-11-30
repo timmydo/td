@@ -385,10 +385,43 @@ pub struct Fit {
 /// What a picture's box draws: the picture itself at a whole multiple of
 /// its size, each pixel a square that many device pixels on a side; else
 /// a copy fitted to the box, shared with a later layout that lays it at
-/// the same size.
+/// the same size, drawn so at the multiple `within` gives, 1 for any box
+/// within td-ui's bounds.
 enum Drawn {
     Scaled(BudgetShared<Inline>, usize),
-    Copy(BudgetShared<FitCopy>),
+    Copy(BudgetShared<FitCopy>, usize),
+}
+
+/// The share of the pictures term a copy past td-ui's bounds may hold, as
+/// its denominator: a quarter, so one box laid huge leaves the rest for
+/// the pictures beside it (td-web/DESIGN.md §10, "Subresources").
+pub const SOFT_COPY_SHARE: usize = 4;
+
+/// The whole `factor` a copy of a box `width` by `height` device pixels,
+/// each side divided by it and rounded up, is made at: 1 for a box within
+/// td-ui's axis and pixel bounds; else the least that holds the copy
+/// within them and to `most` pixels (a box past them is drawn from such
+/// a copy, cut at its edge, each of its pixels `factor` on a side: soft,
+/// where its room is had, rather than its placeholder).
+fn within(width: usize, height: usize, most: usize) -> usize {
+    use td_ui::picture::{MAX_PICTURE_AXIS, MAX_PICTURE_PIXELS};
+    let pixels = |k: usize| width.div_ceil(k).saturating_mul(height.div_ceil(k));
+    if width <= MAX_PICTURE_AXIS && height <= MAX_PICTURE_AXIS && pixels(1) <= MAX_PICTURE_PIXELS {
+        return 1;
+    }
+    let most = most.clamp(1, MAX_PICTURE_PIXELS);
+    // From the least each axis needs and below the least the pixels do
+    // (rounding each side up only raises it), so few steps.
+    let area = (width as f64 * height as f64 / most as f64).sqrt() as usize;
+    let mut k = width
+        .div_ceil(MAX_PICTURE_AXIS)
+        .max(height.div_ceil(MAX_PICTURE_AXIS))
+        .max(area)
+        .max(1);
+    while pixels(k) > most {
+        k += 1;
+    }
+    k
 }
 
 /// A box's device pixels across, as a paint at `scale` places its edges:
@@ -407,9 +440,10 @@ fn device(at: f64, size: f64, scale: f64) -> usize {
 /// device pixels at `scale`, its inline boxes and then its block-level
 /// ones: drawn scaled when the box is a whole multiple of its size, else
 /// a copy `reuse` made at that size shared, else one made and charged to
-/// the pictures term within `FIT_WORK` steps a layout; one refused, for
-/// room or work, left out and counted, its placeholder drawn. By node
-/// index.
+/// the pictures term within `FIT_WORK` steps a layout, a box past td-ui's
+/// bounds by a copy within them drawn at a multiple (`within`); one
+/// refused, for room or work, left out and counted, its placeholder
+/// drawn. By node index.
 fn fit(
     layout: &Layout,
     pictures: &Set,
@@ -459,14 +493,22 @@ fn fit(
                     .and_then(|old| old.fit_of(node))
                     .filter(|old| old.width == width && old.height == height)
                     .and_then(|old| match &old.copy {
-                        Drawn::Copy(copy) => Some(copy.try_clone()),
+                        Drawn::Copy(copy, _) => Some(copy.try_clone()),
                         Drawn::Scaled(..) => None,
                     })
                     .transpose()?;
+                let most = pictures.term().limit() / SOFT_COPY_SHARE / 4;
+                let factor = within(width, height, most);
                 let made = match kept {
                     Some(copy) => Some(copy),
                     None => picture
-                        .fit(width, height, pictures.term(), &mut work, cancel)
+                        .fit(
+                            width.div_ceil(factor),
+                            height.div_ceil(factor),
+                            pictures.term(),
+                            &mut work,
+                            cancel,
+                        )
                         .and_then(|copy| BudgetShared::new(pictures.term(), copy).ok()),
                 };
                 if cancel.load(Ordering::SeqCst) {
@@ -476,7 +518,7 @@ fn fit(
                     short.try_push(index)?;
                     continue;
                 };
-                Drawn::Copy(copy)
+                Drawn::Copy(copy, factor)
             }
         };
         fits.try_push(Fit {
@@ -849,7 +891,7 @@ impl Laid {
     pub fn copies(&self) -> usize {
         self.fits
             .iter()
-            .filter(|fit| matches!(fit.copy, Drawn::Copy(_)))
+            .filter(|fit| matches!(fit.copy, Drawn::Copy(..)))
             .count()
     }
 
@@ -866,7 +908,7 @@ impl Laid {
         let fit = usize::try_from(id).ok().and_then(|at| self.fits.get(at));
         match fit.map(|fit| &fit.copy) {
             Some(Drawn::Scaled(inline, _)) => inline.opaque(),
-            Some(Drawn::Copy(copy)) => copy.opaque(),
+            Some(Drawn::Copy(copy, _)) => copy.opaque(),
             None => false,
         }
     }
@@ -883,7 +925,7 @@ impl Laid {
     /// `node`, when it is drawn from one. For tests and measurements.
     pub fn fit_copy(&self, node: usize) -> Option<&BudgetShared<FitCopy>> {
         match &self.fits.iter().find(|fit| fit.node == node)?.copy {
-            Drawn::Copy(copy) => Some(copy),
+            Drawn::Copy(copy, _) => Some(copy),
             Drawn::Scaled(..) => None,
         }
     }
@@ -894,7 +936,7 @@ impl Laid {
     pub fn factor(&self, node: usize) -> Option<usize> {
         match &self.fits.iter().find(|fit| fit.node == node)?.copy {
             Drawn::Scaled(_, factor) => Some(*factor),
-            Drawn::Copy(_) => None,
+            Drawn::Copy(..) => None,
         }
     }
 
@@ -904,7 +946,7 @@ impl Laid {
         let fit = self.fits.get(usize::try_from(id).ok()?)?;
         Some(match &fit.copy {
             Drawn::Scaled(inline, factor) => (inline.picture(), *factor),
-            Drawn::Copy(copy) => (copy.fitted(), 1),
+            Drawn::Copy(copy, factor) => (copy.fitted(), *factor),
         })
     }
 
@@ -1441,5 +1483,61 @@ pub(crate) mod tests {
         };
         assert_eq!(styled.decorations(at("b")), UNDERLINE);
         assert_eq!(styled.decorations(at("s")), LINE_THROUGH);
+    }
+
+    /// A box within td-ui's bounds is copied whole, however large; one
+    /// past them by the least whole factor holding the copy within them
+    /// and its share of the term, by an axis, by the pixels or by the
+    /// share, its copy covering the box.
+    #[test]
+    fn a_box_past_td_uis_bounds_is_copied_at_the_least_factor_within() {
+        use td_ui::picture::{MAX_PICTURE_AXIS, MAX_PICTURE_PIXELS};
+        let all = MAX_PICTURE_PIXELS;
+        assert_eq!(within(1, 1, 1), 1);
+        // Within the bounds: whole, past the share.
+        assert_eq!(within(MAX_PICTURE_AXIS, 2048, 1), 1);
+        assert_eq!(within(MAX_PICTURE_AXIS + 1, 1, all), 2);
+        assert_eq!(within(1, MAX_PICTURE_AXIS + 1, all), 2);
+        assert_eq!(within(800, 32000, all), 4);
+        // Each axis halved, then the pixels twice more.
+        assert_eq!(within(16384, 16384, all), 4);
+        // 64,000,000 pixels: a copy at 2 is 16,000,000, within.
+        assert_eq!(within(8000, 8000, all), 2);
+        assert_eq!(within(8192, 4096, all), 2);
+        // 16 Mi pixels exactly: within.
+        assert_eq!(within(8192, 2048, all), 1);
+        // A quarter of 48 MiB of pixels: the factor rises past the bounds'
+        // 3 (a 42 MiB copy) to 6, a 1667 square.
+        let share = (48 << 20) / 4 / 4;
+        assert_eq!(within(10000, 10000, all), 3);
+        assert_eq!(within(10000, 10000, share), 6);
+        // A thin one past an axis, many steps from where it starts.
+        assert_eq!(within(1, 9001, 1000), 10);
+        // A share past td-ui's pixels is held to them.
+        assert_eq!(within(8000, 8000, usize::MAX), 2);
+        // No share at all is one pixel's.
+        assert_eq!(within(9000, 9000, 0), 9000);
+        for (w, h, most) in [
+            (5000, 5000, all),
+            (8193, 8193, all),
+            (100_000, 3, all),
+            (3, 1 << 30, all),
+            (10000, 10000, share),
+            (401, 16001, share),
+            (1, 9001, 1000),
+        ] {
+            let k = within(w, h, most);
+            let (cw, ch) = (w.div_ceil(k), h.div_ceil(k));
+            assert!(cw <= MAX_PICTURE_AXIS && ch <= MAX_PICTURE_AXIS, "{w}x{h}");
+            assert!(cw * ch <= most.min(all), "{w}x{h}");
+            assert!(cw * k >= w && ch * k >= h, "{w}x{h}");
+            // The least: one fewer does not hold.
+            if k > 1 {
+                let (pw, ph) = (w.div_ceil(k - 1), h.div_ceil(k - 1));
+                let held =
+                    pw <= MAX_PICTURE_AXIS && ph <= MAX_PICTURE_AXIS && pw * ph <= most.min(all);
+                assert!(!held, "{w}x{h} {k}");
+            }
+        }
     }
 }

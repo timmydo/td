@@ -42,6 +42,7 @@ pub(crate) fn paint_inline(
 ) -> Result<td_picture::Painted, Error> {
     let paint = td_picture::Paint {
         scale,
+        object: None,
         each,
         work,
         cancel,

@@ -429,9 +429,11 @@ each clip shape, and four icons byte for byte.
 - A painted picture is an `Inline::painted`: its natural size is its
   drawing's, in 1/64 CSS px, whatever pixels it was painted in, and is
   laid over its density, its own or a relayout's (`Shown::at`); a zero
-  side lays it 0 with no ratio. `Inline` keeps its natural size as
-  `u32`s, as a layout's sizes are, so it is no larger than a raster's
-  was.
+  side lays it 0 with no ratio. One with a natural ratio and no
+  natural size is an `Inline::ratio`: its intrinsic size is the ratio
+  alone, kept to one part in 2^24, at any density, which td-layout lays
+  filling the width it has. `Inline` keeps its natural size as `u32`s,
+  as a layout's sizes are, so it is no larger than a raster's was.
 
 It is painted once, at its natural size, and a box of another size
 fits those pixels as it would a raster's; a navigated SVG document is

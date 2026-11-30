@@ -306,12 +306,12 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
     }
     /// A replaced element's border box: its size with percentages as auto,
     /// and none at all where its width or maximum is a percentage, which
-    /// may shrink it to nothing (CSS Sizing 3 §5.2.2).
+    /// may shrink it to nothing (CSS Sizing 3 §5.2.2). A ratio alone
+    /// stretches to no width, so contributes nothing, but under a
+    /// percentage width its widest is the default object size's 300, as
+    /// Blink has it (DESIGN.md §5, "Intrinsic sizes").
     fn image_intrinsic(&mut self, b: &BoxNode) -> Result<(i64, i64), Error> {
         let style = self.styled.style(b.style).ok_or(Error::Invalid)?;
-        let dims = sized(self.styled, b, style, None, None, lookup(self.request, b))?;
-        let decoration = up(dims.decoration().horizontal());
-        let most = units(dims.width) + decoration;
         let relative = |p| {
             matches!(
                 style.get(p),
@@ -320,6 +320,20 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                 ))
             )
         };
+        // No natural width or height: one with no ratio is 300 wide
+        // whatever this says.
+        let mut intrinsic = lookup(self.request, b);
+        if let Some(alone) = intrinsic
+            .as_mut()
+            .filter(|i| i.width.is_none() && i.height.is_none())
+        {
+            if relative(Property::Width) {
+                alone.width = Some(300 * 64);
+            }
+        }
+        let dims = sized(self.styled, b, style, None, None, intrinsic)?;
+        let decoration = up(dims.decoration().horizontal());
+        let most = units(dims.width) + decoration;
         let least = if relative(Property::Width) || relative(Property::MaxWidth) {
             decoration
         } else {

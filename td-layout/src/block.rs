@@ -2425,7 +2425,13 @@ mod tests {
             ..Request::new(500.0, 300.0)
         };
         let out = layout(&styled, &mut Metrics, &request).unwrap();
-        if let Some(image) = out.lines.iter().find_map(|l| l.replaced.first()) {
+        // An inline-block's placeholder is no image.
+        let image = out
+            .lines
+            .iter()
+            .flat_map(|l| l.replaced.iter())
+            .find(|r| !r.atomic);
+        if let Some(image) = image {
             return (image.width, image.height);
         }
         let image = out.boxes.iter().find(|g| g.replaced).unwrap();
@@ -2433,6 +2439,75 @@ mod tests {
     }
     fn every(size: IntrinsicSize) -> impl Fn(NodeId, StyleId) -> Option<IntrinsicSize> {
         move |_, _| Some(size)
+    }
+    /// A ratio alone stretches to its containing width, so in a
+    /// shrink-to-fit box (a float, an inline-block, a table cell) it
+    /// contributes nothing and is laid 0, as Blink's and Gecko's are; under
+    /// a percentage width, not a percentage maximum, it contributes the
+    /// default object size's 300, as Blink's does, and is that share of
+    /// it.
+    #[test]
+    fn a_ratio_alone_contributes_nothing_but_under_a_percentage_300() {
+        let ratio = every(IntrinsicSize {
+            ratio: Some((4, 1)),
+            ..IntrinsicSize::default()
+        });
+        for (html, css, want) in [
+            ("<div><img></div>", "div{float:left}", (0.0, 0.0)),
+            ("<div><img></div>", "div{display:inline-block}", (0.0, 0.0)),
+            ("<table><tr><td><img></table>", "", (0.0, 0.0)),
+            ("<div><img></div>", "div{width:0}", (0.0, 0.0)),
+            (
+                "<div><img></div>",
+                "div{float:left}img{width:50%}",
+                (150.0, 37.5),
+            ),
+            (
+                "<div><img></div>",
+                "div{display:inline-block}img{width:100%}",
+                (300.0, 75.0),
+            ),
+            // A fixed width is no percentage: its own.
+            (
+                "<div><img></div>",
+                "div{float:left}img{width:40px}",
+                (40.0, 10.0),
+            ),
+            // A percentage maximum alone, as `img{max-width:100%}` is
+            // everywhere, is no percentage width: still nothing.
+            (
+                "<div><img></div>",
+                "div{float:left}img{max-width:100%}",
+                (0.0, 0.0),
+            ),
+        ] {
+            assert_eq!(image_size(html, css, Some(&ratio)), want, "{html} {css}");
+        }
+        // A natural size is its own under a percentage, not 300.
+        let picture = every(IntrinsicSize::picture(40 * PX, 20 * PX));
+        let css = "div{float:left}img{width:50%}";
+        assert_eq!(
+            image_size("<div><img></div>", css, Some(&picture)),
+            (20.0, 10.0)
+        );
+        let width = every(IntrinsicSize {
+            width: Some(40 * PX),
+            ratio: Some((2, 1)),
+            ..IntrinsicSize::default()
+        });
+        assert_eq!(
+            image_size("<div><img></div>", css, Some(&width)),
+            (20.0, 10.0)
+        );
+        let height = every(IntrinsicSize {
+            height: Some(20 * PX),
+            ratio: Some((2, 1)),
+            ..IntrinsicSize::default()
+        });
+        assert_eq!(
+            image_size("<div><img></div>", css, Some(&height)),
+            (20.0, 10.0)
+        );
     }
     #[test]
     fn intrinsic_sizes_follow_css_2_2_replaced_sizing() {

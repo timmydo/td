@@ -65,19 +65,35 @@ impl Drop for Witnessed {
 pub struct Inline {
     picture: Resident<Fitted>,
     /// Its intrinsic size: its pixels as stored (a JPEG may be decoded at
-    /// a smaller scale), or a painted one's in 1/64 CSS px (`painted`).
-    /// Saturated to `u32`, as a layout's sizes are.
+    /// a smaller scale), a painted one's in 1/64 CSS px (`painted`), or a
+    /// painted one's ratio alone (`ratio`). Saturated to `u32`, as a
+    /// layout's sizes are.
     natural: (u32, u32),
     /// Every pixel opaque: drawn by copying, not blending.
     opaque: bool,
     /// Its pixels to a CSS px: a `srcset` candidate's, else 1. An `f32`
     /// so an `Inline` is no larger than it was without it.
     density: f32,
-    /// Its natural size is its drawing's, in 1/64 CSS px, whatever pixels
-    /// it was painted in (`Inline::painted`).
-    painted: bool,
+    /// What `natural` is.
+    kind: Natural,
     witness: Witnessed,
 }
+
+/// What an `Inline`'s natural size is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Natural {
+    /// Its pixels.
+    Pixels,
+    /// Its drawing's, in 1/64 CSS px, whatever pixels it was painted in
+    /// (`Inline::painted`).
+    Painted,
+    /// Its drawing's ratio alone, its width to its height
+    /// (`Inline::ratio`).
+    Ratio,
+}
+
+/// The larger side of a ratio as an `Inline` keeps it.
+const RATIO_SIDE: f64 = (1u32 << 24) as f64;
 
 impl Inline {
     /// `picture`, of intrinsic size `natural`; told `inline` as it drops,
@@ -94,7 +110,7 @@ impl Inline {
             natural: (saturate(natural.0), saturate(natural.1)),
             opaque,
             density: 1.0,
-            painted: false,
+            kind: Natural::Pixels,
             witness: Witnessed {
                 witness,
                 what: "inline",
@@ -125,7 +141,30 @@ impl Inline {
         let sixty_fourths = |n: f64| (n * 64.0).round() as u32;
         Self {
             natural: (sixty_fourths(natural.0), sixty_fourths(natural.1)),
-            painted: true,
+            kind: Natural::Painted,
+            ..Self::new(picture, (0, 0), witness)
+        }
+    }
+
+    /// `picture`, painted from a drawing with a natural ratio, `ratio`'s
+    /// width to its height, and no natural width or height: a layout lays
+    /// it by the ratio alone, filling the width it has (td-layout's ratio
+    /// alone), whatever pixels it was painted in and its density. Kept to
+    /// one part in `RATIO_SIDE`; one not positive and finite is no ratio,
+    /// laid as a picture of no natural size is.
+    pub fn ratio(picture: Resident<Fitted>, ratio: (f64, f64), witness: Option<Witness>) -> Self {
+        let (width, height) = ratio;
+        let most = width.max(height);
+        let natural = if width > 0.0 && height > 0.0 && most.is_finite() {
+            // `as` saturates; each at least 1, so a thin one keeps a ratio.
+            let side = |n: f64| ((n / most * RATIO_SIDE).round() as u32).max(1);
+            (side(width), side(height))
+        } else {
+            (0, 0)
+        };
+        Self {
+            natural,
+            kind: Natural::Ratio,
             ..Self::new(picture, (0, 0), witness)
         }
     }
@@ -142,6 +181,13 @@ impl Inline {
     /// `intrinsic` at `density` rather than its own.
     fn intrinsic_at(&self, density: f32) -> IntrinsicSize {
         let (width, height) = self.natural;
+        if self.kind == Natural::Ratio {
+            return IntrinsicSize {
+                width: None,
+                height: None,
+                ratio: (width > 0 && height > 0).then_some((width, height)),
+            };
+        }
         let density = f64::from(density);
         let density = if density.is_nan() || density <= 0.0 {
             1.0
@@ -149,7 +195,7 @@ impl Inline {
             density
         };
         // A painted one's natural size is already in 1/64 CSS px.
-        let density = if self.painted {
+        let density = if self.kind == Natural::Painted {
             density * 64.0
         } else {
             density
@@ -173,8 +219,9 @@ impl Inline {
         self.opaque
     }
 
-    /// Its natural size as stored: its pixels, a decoded picture's, or a
-    /// painted one's in 1/64 CSS px (`Inline::painted`).
+    /// Its natural size as stored: its pixels, a decoded picture's; a
+    /// painted one's in 1/64 CSS px (`Inline::painted`); or a painted
+    /// one's ratio alone, its larger side `RATIO_SIDE` (`Inline::ratio`).
     pub fn natural(&self) -> (usize, usize) {
         let widen = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
         (widen(self.natural.0), widen(self.natural.1))
@@ -527,6 +574,33 @@ pub(crate) mod tests {
         all.try_push(Shown::new(node, shared).at(4.0)).unwrap();
         let given = Set::new(all, &term, 0).unwrap().intrinsic(node).unwrap();
         assert_eq!((given.width, given.height), (Some(160), Some(96)));
+        // A ratio alone is laid by it at any density, kept to one part in
+        // 2^24, a thin one still a ratio; none that is not one.
+        let ratio = |ratio: (f64, f64), density: f64| {
+            let fitted = Fitted {
+                width: 1,
+                height: 1,
+                bgra: [9, 9, 9, 255].to_vec(),
+            };
+            let charge = term.charge(4).unwrap();
+            let inline = Inline::ratio(Resident::new(fitted, charge, 4).unwrap(), ratio, None)
+                .with_density(density);
+            let got = inline.intrinsic();
+            (got.width, got.height, got.ratio)
+        };
+        let side = 1 << 24;
+        assert_eq!(ratio((4.0, 1.0), 1.0), (None, None, Some((side, side / 4))));
+        assert_eq!(ratio((1.0, 4.0), 2.0), (None, None, Some((side / 4, side))));
+        assert_eq!(ratio((1e-9, 1.0), 1.0), (None, None, Some((1, side))));
+        for none in [
+            (0.0, 1.0),
+            (1.0, 0.0),
+            (1.0, f64::NAN),
+            (f64::INFINITY, 1.0),
+            (-1.0, -2.0),
+        ] {
+            assert_eq!(ratio(none, 1.0), (None, None, None), "{none:?}");
+        }
         // No larger than it was without a density.
         assert!(std::mem::size_of::<Inline>() <= 112);
     }

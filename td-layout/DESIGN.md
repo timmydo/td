@@ -532,6 +532,14 @@ at `max-height:300px`, 299 by 299 at 299 px and 200 by 200 at 200 px,
 continuous as the bound tightens, where a browser, keeping both
 attributes as hints, lays 300 by 200 at the last.
 
+A replaced box's intrinsic widths, which a float, an inline-block or a
+table cell shrinks to, are its size so laid with no containing width.
+A ratio alone stretches to none, so contributes nothing and is laid 0
+there, as Blink's `StretchFit` and Gecko's `IntrinsicISize` have it;
+under a percentage width, which has no basis there, a picture with no
+natural width or height contributes 300, the default object size's
+width, as Blink's does, and is laid that share of it.
+
 Every size derived through a ratio, and every side the rules above
 return, is clamped to 0 to MAX_VIEWPORT; a ratio is finite and
 positive, so no product or quotient of a finite size is NaN, and a

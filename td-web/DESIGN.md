@@ -1799,8 +1799,21 @@ multiple on a side (td-ui's `Raster::image_scaled`), with no copy; any
 other takes a copy fitted to it exactly (`Fitted::fit_exact`), made on
 the render thread with the layout, charged to the pictures term and
 shared by a later layout that lays it at the same size; a copy refused
-keeps the box's placeholder. Inline, block-level and floated pictures,
-in a link or not, are laid and drawn alike. A copy is made an axis at
+keeps the box's placeholder. A box past td-ui's bounds (8192 an axis,
+16 Mi pixels) takes a copy of each side over the least whole factor
+that holds it within them and to a quarter of the pictures term
+(`SOFT_COPY_SHARE`, 12 MiB of the 48), drawn at that multiple and cut
+at the box's edge: a 400 px wide SVG of a 1 by 40 viewBox alone, laid
+400 by 16000, is drawn from a 200 by 8000 copy at 2. The share is so
+one box laid huge does not starve the pictures laid after it, its
+copies being made in layout order: at td-ui's bounds alone a 7 by 5
+picture laid 5000 px square at scale 2 took a 42 MiB copy and left the
+six pictures after it their placeholders; held to the share it is a
+1667 square at 6 and all seven show. Such a box shows soft where its
+copy finds that room, else keeps its placeholder, as any copy refused
+does; a box within the bounds is copied whole, as before. Inline,
+block-level and floated pictures, in a link or not, are laid and drawn
+alike. A copy is made an axis at
 a time, in the cheaper order, so its cost is about its source's pixels
 plus its own (`Fitted::fit_exact_cost`): a 1x8192 picture laid
 8192x1 takes 16 Ki steps, not 64 Mi. A layout's copies take at most
@@ -1867,14 +1880,26 @@ window's scale, under the pictures term. It is held as an
 `Inline::painted` (td-page/DESIGN.md §5, "The caller"): laid at its
 natural size, fractions kept to 1/64 CSS px, over its candidate's
 density, as a relayout lays it too, whatever pixels it was painted in;
-at its natural size at scale two it draws with no copy. A box of
-another size fits the pixels, as a raster's are; it is not painted
-again at the box's size. svgz comes decoded by its `Content-Encoding`
-(net/src/fetchd.rs). A `data:` SVG's type is its URL's, `;base64` read
-with spaces before `base64` as Fetch reads it; a raw `#` in one ends
-the URL there, as the URL parser has it, so the drawing is cut short:
-a browser shows such a picture as broken, td-web what td-html reads of
-the rest. The painting is bounded three ways:
+at its natural size at scale two it draws with no copy. One with a
+natural ratio and no natural size, a viewBox and no width or height,
+is held as an `Inline::ratio`: laid by its ratio alone, filling the
+width it has (CSS 2.2 §10.3.2's suggestion, as browsers lay it), not
+in the default object size's box it is painted in. In a box that
+shrinks to fit (a float, an inline-block, a table cell) a ratio alone
+contributes no width, so is laid 0 there, as Blink and Gecko lay it;
+under a percentage width it contributes 300, as Blink's does
+(td-layout/DESIGN.md §5, "Intrinsic sizes"). Its pixels, painted in
+that default box, are fitted to the box it is laid in; one laid past
+td-ui's bounds, as a tall one filling its width may be, is drawn soft
+from a copy within them (above). A painting at the laid box would meet
+the same bounds in td-page's painter; what it does past them is open.
+A box of another size fits the pixels, as a raster's are; it is not
+painted again at the box's size. svgz comes decoded by its
+`Content-Encoding` (net/src/fetchd.rs). A `data:` SVG's type is its
+URL's, `;base64` read with spaces before `base64` as Fetch reads it; a
+raw `#` in one ends the URL there, as the URL parser has it, so the
+drawing is cut short: a browser shows such a picture as broken, td-web
+what td-html reads of the rest. The painting is bounded three ways:
 - **Work.** Three terms, in td-page's units (at their slowest
   measured 5 ns; the corpus's median drawing at 4096 pixels spends 36
   Mi): an attempt spends at most `PICTURE_PAINT_WORK` (64 Mi, about a
@@ -2760,9 +2785,12 @@ kinds above alone; a `data:` URL makes none. No executable memory (§2).
    type, markup not declared SVG); SVG pictures, an `img`'s, a
    `data:` one's and a `2x` candidate's of each, painted at scale two
    and laid at their natural size, a `<source type=image/svg+xml>`
-   passed over for its `img`; an unlinked picture opened by a click, a linked
-   one following its link; mixed content at a redirect, never asked, and
-   an `http` page's `http` picture shown; `MAX_PICTURES` and two past
+   passed over for its `img`; an SVG of a viewBox alone filling its
+   width at its ratio, one of a width and a viewBox at its size, a
+   tall one laid past td-ui's bounds drawn soft from a copy at 2; an
+   unlinked picture opened by a click, a linked one following its link;
+   mixed content at a redirect, never asked, and an `http` page's
+   `http` picture shown; `MAX_PICTURES` and two past
    it, the first in tree order each asked once; the pictures term
    refusing a decoding and a copy, each kept as a placeholder; a
    decoding charged its whole reckoned peak first, refused a byte short,

@@ -1214,6 +1214,132 @@ fn a_roots_percentages_take_each_missing_size_from_the_default() {
     assert!(near(got, (151.0, 76.0)), "{got:?}");
 }
 
+/// Read as an image into a box (`Options::object`), a root with no
+/// viewBox is fitted as engines draw an SVG image: as if its viewBox
+/// were each side's absolute size, else that share of the box's, else
+/// the box's, stretched to the box whatever its `preserveAspectRatio`;
+/// its percentages are of that viewBox. A root with a viewBox keeps its
+/// own `preserveAspectRatio`. A box side not finite or negative is the
+/// default object size's; a zero one draws nothing.
+#[test]
+fn an_image_in_a_box_is_fitted_as_engines_draw_it() {
+    let image = |markup: &str, object: (f32, f32)| {
+        let options = Options {
+            image: true,
+            object: Some(object),
+            ..Options::default()
+        };
+        parse(markup, &budget(), options).unwrap()
+    };
+    // Half the box wide: its 200 by 100 stretched across the 400.
+    let drawing = image(
+        "<svg width='50%' preserveAspectRatio='xMinYMin'>\
+         <circle cx='50' cy='50' r='50'/><rect width='50%' height='50%'/></svg>",
+        (400.0, 100.0),
+    );
+    let fit = drawing.fit(400.0, 100.0).unwrap();
+    assert!(near(fit.apply((0.0, 0.0)), (0.0, 0.0)));
+    assert!(near(fit.apply((100.0, 50.0)), (200.0, 50.0)));
+    assert!(near(fit.apply((200.0, 100.0)), (400.0, 100.0)));
+    let bounds = shapes(&drawing)[1].bounds;
+    assert!(
+        close(bounds.width, 100.0) && close(bounds.height, 50.0),
+        "{bounds:?}"
+    );
+    // Both given, in a box of another ratio: the whole box, not
+    // letterboxed.
+    let fit = image("<svg width='60' height='30'/>", (100.0, 100.0))
+        .fit(100.0, 100.0)
+        .unwrap();
+    assert!(near(fit.apply((0.0, 0.0)), (0.0, 0.0)));
+    assert!(near(fit.apply((60.0, 30.0)), (100.0, 100.0)));
+    // One given: its 60 and the box's 100 stretched to the box; its
+    // percentages of them.
+    let drawing = image(
+        "<svg width='60'><rect x='50%' y='50%' width='1' height='1'/></svg>",
+        (400.0, 100.0),
+    );
+    let corner = drawing
+        .segments(shapes(&drawing)[0].path)
+        .iter()
+        .filter_map(end)
+        .fold((0.0f32, 0.0f32), |(x, y), (px, py)| (x.max(px), y.max(py)));
+    assert!(near(corner, (31.0, 51.0)), "{corner:?}");
+    let fit = drawing.fit(400.0, 100.0).unwrap();
+    assert!(near(fit.apply((0.0, 0.0)), (0.0, 0.0)));
+    assert!(near(fit.apply((60.0, 100.0)), (400.0, 100.0)));
+    // A negative share is in error: the box's.
+    let fit = image("<svg width='-50%'/>", (400.0, 100.0))
+        .fit(400.0, 100.0)
+        .unwrap();
+    assert!(near(fit.apply((400.0, 100.0)), (400.0, 100.0)));
+    // Its own viewBox keeps its own preserveAspectRatio.
+    let fit = image("<svg width='50%' viewBox='0 0 10 10'/>", (400.0, 100.0))
+        .fit(400.0, 100.0)
+        .unwrap();
+    assert!(near(fit.apply((0.0, 0.0)), (150.0, 0.0)));
+    assert!(near(fit.apply((10.0, 10.0)), (250.0, 100.0)));
+    // With no box, as before: the default's, by its own ratio.
+    let options = Options {
+        image: true,
+        ..Options::default()
+    };
+    let unboxed = parse("<svg width='60' height='30'/>", &budget(), options).unwrap();
+    let fit = unboxed.fit(100.0, 100.0).unwrap();
+    assert!(near(fit.apply((0.0, 0.0)), (0.0, 25.0)));
+    // A box past the values' invariant is held within it, so it still
+    // fits.
+    assert!(image("<svg/>", (f32::MAX, 100.0))
+        .fit(400.0, 100.0)
+        .is_some());
+    // Stretched on both axes, an unclamped box's map would collapse.
+    assert!(image("<svg/>", (f32::MAX, f32::MAX))
+        .fit(400.0, 100.0)
+        .is_some());
+    // A side no box has is the default's; a zero one is kept, and draws
+    // nothing.
+    for object in [(f32::NAN, -1.0), (f32::INFINITY, -0.5)] {
+        let drawing = image("<svg><rect width='50%' height='50%'/></svg>", object);
+        let bounds = shapes(&drawing)[0].bounds;
+        assert!(
+            close(bounds.width, 150.0) && close(bounds.height, 75.0),
+            "{object:?} {bounds:?}"
+        );
+    }
+    assert_eq!(image("<svg/>", (0.0, 100.0)).fit(10.0, 100.0), None);
+    assert_eq!(image("<svg/>", (100.0, 0.0)).fit(100.0, 10.0), None);
+}
+
+/// Drawn into a box, an image's `<style media>` is evaluated against the
+/// box whatever its root's size or viewBox, as engines size its view to
+/// the box; with none, against its own size.
+#[test]
+fn an_images_media_queries_are_of_its_box() {
+    let image = |root: &str, object: Option<(f32, f32)>| {
+        let options = Options {
+            image: true,
+            object,
+            ..Options::default()
+        };
+        let markup = format!(
+            "<svg {root}><style media='(min-width:350px) and (max-width:450px)'>\
+             rect{{display:none}}</style><rect width='1' height='1'/></svg>"
+        );
+        parse(&markup, &budget(), options).unwrap().ops().len()
+    };
+    for root in [
+        "",
+        "viewBox='0 0 4 1'",
+        "width='24' height='24'",
+        "width='24'",
+    ] {
+        assert_eq!(image(root, Some((400.0, 100.0))), 0, "{root}");
+        assert_eq!(image(root, Some((200.0, 100.0))), 1, "{root}");
+    }
+    assert_eq!(image("width='400' height='24'", None), 0);
+    assert_eq!(image("width='24' height='24'", None), 1);
+}
+
 /// A nested `svg` or used `symbol` of no size, or a zero viewBox, draws
 /// nothing; a negative size is in error and ignored; its content is
 /// clipped to its viewport.

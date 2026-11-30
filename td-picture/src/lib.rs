@@ -513,9 +513,14 @@ fn decode_plan(plan: Plan, body: &[u8]) -> Result<(Picture, usize), Error> {
 /// What painting an SVG picture may take: its device pixels to a CSS px
 /// (the window's scale), the most one attempt may spend, the work all its
 /// attempts spend from (what is left of it is left there), the flag that
-/// stops it (its page left), and the most all its attempts spend.
+/// stops it (its page left), the most all its attempts spend, and the box
+/// it is painted for.
 pub struct Paint<'a> {
     pub scale: f64,
+    /// The box in CSS px it is painted for, the one a layout laid it in,
+    /// whose sides its missing or percentage ones are (td-svg's
+    /// `Options::object`); none for its natural size.
+    pub object: Option<(f64, f64)>,
     pub each: u64,
     pub work: &'a mut u64,
     pub cancel: &'a AtomicBool,
@@ -529,11 +534,15 @@ pub struct Paint<'a> {
 pub const LEAST_SHARE: f64 = 1.0 / 8.0;
 
 /// An SVG picture painted: its pixels, its natural size in CSS px, which
-/// it is laid at whatever its pixels, and the device pixels to a CSS px
-/// it was painted at.
+/// it is laid at whatever its pixels, whether that is its ratio alone,
+/// and the device pixels to a CSS px it was painted at.
 pub struct Painted {
     pub picture: td_page::memory::Resident<td_ui::picture::Fitted>,
     pub natural: (f64, f64),
+    /// It has a natural ratio and no natural width or height (a viewBox
+    /// alone): `natural` is the default object size's box of that ratio,
+    /// and a layout lays it by the ratio alone, filling the width.
+    pub ratio_only: bool,
     pub scale: f64,
 }
 
@@ -541,8 +550,9 @@ pub struct Painted {
 /// sizing algorithm, with no size specified): its width and height; one
 /// of them and its ratio, the other from them; its ratio alone, the
 /// largest box of it within the default object size; else each missing
-/// one the default object size's. A zero one is kept.
-fn natural(intrinsic: td_svg::Intrinsic) -> (f64, f64) {
+/// one the default object size's. A zero one is kept. True for a ratio
+/// alone.
+fn natural(intrinsic: td_svg::Intrinsic) -> ((f64, f64), bool) {
     let (default_width, default_height) = td_svg::DEFAULT_OBJECT_SIZE;
     let (default_width, default_height) = (f64::from(default_width), f64::from(default_height));
     let given = |v: Option<f32>| v.map(f64::from).filter(|v| *v >= 0.0);
@@ -553,17 +563,21 @@ fn natural(intrinsic: td_svg::Intrinsic) -> (f64, f64) {
         .filter(|(w, h)| *w > 0.0 && *h > 0.0)
         .map(|(w, h)| w / h);
     match (width, height, ratio) {
-        (Some(w), Some(h), _) => (w, h),
-        (Some(w), None, Some(r)) => (w, w / r),
-        (None, Some(h), Some(r)) => (h * r, h),
+        (Some(w), Some(h), _) => ((w, h), false),
+        (Some(w), None, Some(r)) => ((w, w / r), false),
+        (None, Some(h), Some(r)) => ((h * r, h), false),
         (None, None, Some(r)) => {
-            if r >= default_width / default_height {
+            let contained = if r >= default_width / default_height {
                 (default_width, default_width / r)
             } else {
                 (default_height * r, default_height)
-            }
+            };
+            (contained, true)
         }
-        (w, h, _) => (w.unwrap_or(default_width), h.unwrap_or(default_height)),
+        (w, h, _) => (
+            (w.unwrap_or(default_width), h.unwrap_or(default_height)),
+            false,
+        ),
     }
 }
 
@@ -604,9 +618,10 @@ fn empty(
 }
 
 /// An SVG picture (td-web/DESIGN.md §10, "SVG pictures"): `body` read by
-/// td-svg as an image, its drawing and scratch charged to `term`, and
-/// painted by td-page's painter at its natural size (`natural`) times
-/// `paint.scale`, into pixels kept under `term`; the drawing let go
+/// td-svg as an image into `paint.object`, its drawing and scratch
+/// charged to `term`, and painted by td-page's painter at that box, else
+/// its natural size (`natural`), times `paint.scale`, into pixels kept
+/// under `term`; the drawing let go
 /// before it returns. Each attempt spends at most `paint.each` from
 /// `paint.work`, and all of them `paint.total`; one that may be followed
 /// spends at most half of what is left, and each at first no more pixels
@@ -626,28 +641,39 @@ pub fn paint_inline(
     }
     let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
     let markup = std::str::from_utf8(body).map_err(|_| Error::Text)?;
-    let options = td_svg::Options {
-        image: true,
-        ..td_svg::Options::default()
-    };
-    let drawing = td_svg::parse(markup, term, options).map_err(Error::Svg)?;
-    let natural = natural(drawing.intrinsic());
     let Paint {
         scale: asked,
+        object,
         each,
         work,
         cancel,
         total,
     } = paint;
+    // A box not finite, or negative, is none: painted at its natural
+    // size. One past td-svg's bound is held to it here, so the box
+    // painted is the one td-svg reads, not one `as f32` made infinite.
+    let most = f64::from(td_svg::MAX_VALUE / 2.0);
+    let object = object
+        .filter(|(w, h)| w.is_finite() && h.is_finite() && *w >= 0.0 && *h >= 0.0)
+        .map(|(w, h)| (w.min(most), h.min(most)));
+    let options = td_svg::Options {
+        image: true,
+        object: object.map(|(w, h)| (w as f32, h as f32)),
+        ..td_svg::Options::default()
+    };
+    let drawing = td_svg::parse(markup, term, options).map_err(Error::Svg)?;
+    let (natural, ratio_only) = natural(drawing.intrinsic());
     let asked = if asked.is_finite() && asked > 0.0 {
         asked
     } else {
         1.0
     };
-    if !(natural.0 > 0.0 && natural.1 > 0.0) {
+    let at = object.unwrap_or(natural);
+    if !(natural.0 > 0.0 && natural.1 > 0.0 && at.0 > 0.0 && at.1 > 0.0) {
         return Ok(Painted {
             picture: empty(term)?,
             natural,
+            ratio_only,
             scale: asked,
         });
     }
@@ -666,16 +692,16 @@ pub fn paint_inline(
         // next attempt, or its least, begins.
         let clear = given / td_page::vector::PIXEL_WORK;
         let cleared = |scale: f64| {
-            let ((w, h), _) = device(natural, scale);
+            let ((w, h), _) = device(at, scale);
             (w as u64).saturating_mul(h as u64) <= clear
         };
         let lowest = if last { least } else { scale / 2.0 };
-        let mut at = scale;
-        while !cleared(at) && at * (15.0 / 16.0) >= lowest {
-            at *= 15.0 / 16.0;
+        let mut held = scale;
+        while !cleared(held) && held * (15.0 / 16.0) >= lowest {
+            held *= 15.0 / 16.0;
         }
-        let outcome = if cleared(at) {
-            let (pixels, onto) = device(natural, at);
+        let outcome = if cleared(held) {
+            let (pixels, onto) = device(at, held);
             let mut left = given;
             let painted = td_page::vector::paint_onto(
                 &drawing,
@@ -691,7 +717,8 @@ pub fn paint_inline(
             painted.map(|picture| Painted {
                 picture,
                 natural,
-                scale: onto.0 / natural.0,
+                ratio_only,
+                scale: onto.0 / at.0,
             })
         } else {
             Err(td_page::vector::Error::Work)
@@ -1023,6 +1050,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let paint = Paint {
             scale,
+            object: None,
             each,
             work: &mut work,
             cancel: &cancel,
@@ -1048,6 +1076,7 @@ mod tests {
         let stop = AtomicBool::new(true);
         let paint = Paint {
             scale,
+            object: None,
             each: work,
             work: &mut left,
             cancel: &stop,
@@ -1112,6 +1141,7 @@ mod tests {
             LIMITS,
             Paint {
                 scale: 2.0,
+                object: None,
                 each: 1 << 20,
                 work: &mut work,
                 cancel: &cancel,
@@ -1147,9 +1177,10 @@ mod tests {
     }
 
     /// Its natural size: width and height; one of them and the viewBox's
-    /// ratio; the ratio alone, within 300 by 150; neither, 300 by 150, a
-    /// percentage none; a missing one the default's. Past td-ui's bounds
-    /// it is painted smaller, as one, its natural size kept.
+    /// ratio; the ratio alone, within 300 by 150 and marked so, laid by
+    /// it; neither, 300 by 150, a percentage none; a missing one the
+    /// default's. Past td-ui's bounds it is painted smaller, as one, its
+    /// natural size kept.
     #[test]
     fn an_svgs_natural_size_is_the_default_sizing_algorithms() {
         for (root, natural, pixels) in [
@@ -1185,6 +1216,8 @@ mod tests {
                 (natural, pixels),
                 "{root}"
             );
+            // A ratio alone is laid by it, not by the box it is painted in.
+            assert_eq!(painted.ratio_only, root.starts_with("viewBox"), "{root}");
         }
         // Its scale is what it was painted at, held by td-ui's bounds.
         let body = svg("width='40000' height='10'", "");
@@ -1194,6 +1227,96 @@ mod tests {
             (scale - MAX_PICTURE_AXIS as f64 / 40000.0).abs() < 1e-9,
             "{scale}"
         );
+    }
+
+    /// `body` painted at `scale` for the box `object` within `work`, with
+    /// room to spare.
+    fn painted_for(body: &str, scale: f64, object: Option<(f64, f64)>, work: u64) -> Painted {
+        let term = td_alloc::Budget::new(64 << 20).unwrap();
+        let mut work = work;
+        let paint = Paint {
+            scale,
+            object,
+            each: work,
+            work: &mut work,
+            cancel: &AtomicBool::new(false),
+            total: u64::MAX,
+        };
+        paint_inline(body.as_bytes(), &term, LIMITS, paint).unwrap()
+    }
+
+    /// Painted for a box, an SVG fills the box's device pixels, its
+    /// natural size kept for its layout: a sized one laid larger is
+    /// painted at the larger box, sharp; a missing or percentage side,
+    /// and its percentages, are the box's, so a box-filling rect fills
+    /// it and a centred circle is centred in it. A box not finite or
+    /// negative is none; a zero one paints nothing.
+    #[test]
+    fn an_svg_is_painted_for_its_box() {
+        let sized = svg("width='24' height='12'", "<rect width='24' height='12'/>");
+        let painted = painted_for(&sized, 2.0, Some((96.0, 48.0)), 1 << 26);
+        assert_eq!(size(&painted), (192, 96));
+        assert_eq!((painted.natural, painted.scale), ((24.0, 12.0), 2.0));
+        assert!(opaque(&painted));
+        // Held to the box's pixels its share clears, 10000 of 18432,
+        // not its natural size's.
+        let empty = svg("width='24' height='12'", "");
+        let painted = painted_for(&empty, 2.0, Some((96.0, 48.0)), 20_000);
+        let (width, height) = size(&painted);
+        assert!(
+            width > 96 && width < 192 && width * height <= 10_000,
+            "{width}x{height}"
+        );
+        let filled = svg("", "<rect width='100%' height='100%'/>");
+        let painted = painted_for(&filled, 1.0, Some((40.0, 10.0)), 1 << 26);
+        assert_eq!(size(&painted), (40, 10));
+        assert!(opaque(&painted), "the rect fills the box");
+        let dot = svg("", "<circle cx='50%' cy='50%' r='5'/>");
+        let painted = painted_for(&dot, 1.0, Some((40.0, 10.0)), 1 << 26);
+        assert_eq!(alpha(&painted.picture, 20, 5), 255);
+        assert_eq!(alpha(&painted.picture, 5, 5), 0);
+        for object in [
+            Some((f64::NAN, 10.0)),
+            Some((40.0, -1.0)),
+            Some((-1.0, 10.0)),
+            Some((f64::INFINITY, 10.0)),
+            Some((10.0, f64::INFINITY)),
+            None,
+        ] {
+            let painted = painted_for(&sized, 1.0, object, 1 << 26);
+            assert_eq!(size(&painted), (24, 12), "{object:?}");
+        }
+        // A box with a zero side, or a picture of one, paints nothing; a
+        // ratio alone stays one.
+        let ratio = svg("viewBox='0 0 4 1'", "<rect width='4' height='1'/>");
+        let zero = svg("width='0' height='10'", "");
+        let flat = svg("width='10' height='0'", "");
+        for (body, object) in [
+            (&sized, (0.0, 10.0)),
+            (&sized, (40.0, 0.0)),
+            (&zero, (40.0, 10.0)),
+            (&flat, (40.0, 10.0)),
+            (&ratio, (0.0, 10.0)),
+        ] {
+            let painted = painted_for(body, 1.0, Some(object), 1 << 26);
+            assert_eq!(size(&painted), (1, 1), "{body} {object:?}");
+            assert_eq!(alpha(&painted.picture, 0, 0), 0);
+            assert_eq!(painted.ratio_only, body == &ratio, "{body}");
+        }
+        // A box past td-svg's bound is held to it, the box painted the
+        // one read: a circle 200 wide is lost in it.
+        let circle = svg("", "<circle cx='150' cy='5' r='100'/>");
+        let huge = painted_for(&circle, 1.0, Some((1e39, 10.0)), 1 << 26);
+        let held = painted_for(&circle, 1.0, Some((5e8, 10.0)), 1 << 26);
+        assert_eq!(size(&huge), size(&held));
+        assert_eq!(huge.picture.bgra, held.picture.bgra);
+        assert_eq!(alpha(&huge.picture, huge.picture.width / 2, 0), 0);
+        let circle = svg("", "<circle cx='5' cy='150' r='100'/>");
+        let huge = painted_for(&circle, 1.0, Some((10.0, 1e39)), 1 << 26);
+        let held = painted_for(&circle, 1.0, Some((10.0, 5e8)), 1 << 26);
+        assert_eq!(size(&huge), size(&held));
+        assert_eq!(huge.picture.bgra, held.picture.bgra);
+        assert_eq!(alpha(&huge.picture, 0, huge.picture.height / 2), 0);
     }
 
     /// A fractional or sub-pixel natural size is kept, its pixels each
@@ -1443,6 +1566,7 @@ mod tests {
             let mut work = 1 << 20;
             let paint = Paint {
                 scale: 1.0,
+                object: None,
                 each: 1 << 20,
                 work: &mut work,
                 cancel: &cancel,

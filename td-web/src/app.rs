@@ -9439,6 +9439,152 @@ mod tests {
         slots_free(&app);
     }
 
+    /// An SVG with a viewBox and no width or height has a natural ratio
+    /// and no natural size: it is laid filling the width it has at that
+    /// ratio, not in the default object size's 300 by 75; one sized by a
+    /// side keeps its size.
+    #[test]
+    fn a_ratio_only_svg_fills_its_width_at_its_ratio() {
+        let svg = |root: &str| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' {root}>\
+                 <rect width='100%' height='100%' fill='red'/></svg>"
+            )
+        };
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/r",
+                    "text/html",
+                    "<body style=margin:0><div style=width:400px><img src=/r.svg alt=r>\
+                     <br><img src=/w.svg alt=w></div>",
+                )
+                .reply(
+                    "https://example.org/r.svg",
+                    200,
+                    &[("content-type", "image/svg+xml")],
+                    svg("viewBox='0 0 4 1'").as_bytes(),
+                )
+                .reply(
+                    "https://example.org/w.svg",
+                    200,
+                    &[("content-type", "image/svg+xml")],
+                    svg("width='40' viewBox='0 0 4 1'").as_bytes(),
+                ),
+        );
+        let mut app = app_at(table, 2);
+        typed(&mut app, "example.org/r");
+        pictured(&mut app);
+        let nodes = picture_nodes(&app);
+        assert_eq!(fits(&app), vec![(nodes[0], 800, 200), (nodes[1], 80, 20)]);
+        slots_free(&app);
+    }
+
+    /// A ratio alone laid past td-ui's bounds, 401 by 16001 here, is
+    /// drawn soft from a copy within them at the least whole factor, each
+    /// side rounded up so its last row and column are painted, not as its
+    /// placeholder.
+    #[test]
+    fn a_tall_ratio_only_svg_is_drawn_soft_within_the_bounds() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/t",
+                    "text/html",
+                    "<body style=margin:0><div style=width:401px><img src=/t.svg alt=t></div>",
+                )
+                .reply(
+                    "https://example.org/t.svg",
+                    200,
+                    &[("content-type", "image/svg+xml")],
+                    b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 401 16001'>\
+                      <rect width='401' height='16001' fill='red'/></svg>",
+                ),
+        );
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/t");
+        pictured(&mut app);
+        let nodes = picture_nodes(&app);
+        assert_eq!(fits(&app), vec![(nodes[0], 401, 16001)]);
+        let laid = laid(&app);
+        let copy = laid.fit_copy(nodes[0]).unwrap();
+        let fitted = copy.fitted();
+        assert_eq!((fitted.width, fitted.height), (201, 8001));
+        for (x, y) in [(200, 0), (0, 8000), (200, 8000)] {
+            assert_eq!(fitted.bgra[(y * fitted.width + x) * 4 + 3], 255, "{x},{y}");
+        }
+        let (_, factor) = laid.fitted_by(0).unwrap();
+        assert_eq!(factor, 2);
+        assert_eq!(laid.copies(), 1);
+        slots_free(&app);
+    }
+
+    /// A box laid past td-ui's bounds takes at most a quarter of the
+    /// pictures term (`SOFT_COPY_SHARE`), so it does not starve the
+    /// pictures laid after it: a 7 by 5 picture laid 5000 px square at
+    /// scale 2 is drawn from a 1667 square copy at 6, not a 42 MiB one at
+    /// 3, and six 600 by 400 pictures laid 601 by 401 beside it show.
+    #[test]
+    fn a_soft_copy_leaves_the_term_to_the_pictures_after_it() {
+        let mut html = String::from(
+            "<body style=margin:0><img src=/big.png alt=b style=width:5000px;height:5000px>",
+        );
+        let mut table =
+            Table::default().picture("https://example.org/big.png", &png(7, 5, [9, 9, 9]));
+        for at in 0..6 {
+            html.push_str(&format!(
+                "<img src=/p{at}.png alt=p style=width:601px;height:401px>"
+            ));
+            table = table.picture(
+                &format!("https://example.org/p{at}.png"),
+                &png(600, 400, [at, 9, 9]),
+            );
+        }
+        let table = Arc::new(table.page("https://example.org/g", "text/html", &html));
+        let mut app = app_at(table, 2);
+        typed(&mut app, "example.org/g");
+        pictured(&mut app);
+        let nodes = picture_nodes(&app);
+        let shown: Vec<usize> = fits(&app).iter().map(|(node, ..)| *node).collect();
+        assert_eq!(shown, nodes);
+        let laid = laid(&app);
+        let copy = laid.fit_copy(nodes[0]).unwrap();
+        assert_eq!((copy.fitted().width, copy.fitted().height), (1667, 1667));
+        assert_eq!(laid.fitted_by(0).unwrap().1, 6);
+        assert_eq!(laid.copies(), 7);
+        slots_free(&app);
+    }
+
+    /// A box past td-ui's bounds whose copy, held to its share, still
+    /// finds no room in the pictures term keeps its placeholder: nine
+    /// pictures and their copies laid before it, 41 MiB, hold too much of
+    /// it for its 10.6 MiB.
+    #[test]
+    fn a_soft_copy_without_room_keeps_its_placeholder() {
+        let mut html = String::from("<body style=margin:0>");
+        let mut table =
+            Table::default().picture("https://example.org/big.png", &png(7, 5, [9, 9, 9]));
+        for at in 0..9 {
+            html.push_str(&format!(
+                "<img src=/p{at}.png alt=p style=width:601px;height:401px>"
+            ));
+            table = table.picture(
+                &format!("https://example.org/p{at}.png"),
+                &png(600, 400, [at, 9, 9]),
+            );
+        }
+        html.push_str("<img src=/big.png alt=b style=width:5000px;height:5000px>");
+        let table = Arc::new(table.page("https://example.org/r", "text/html", &html));
+        let mut app = app_at(table, 2);
+        typed(&mut app, "example.org/r");
+        pictured(&mut app);
+        let nodes = picture_nodes(&app);
+        let shown: Vec<usize> = fits(&app).iter().map(|(node, ..)| *node).collect();
+        assert_eq!(shown, nodes[..9]);
+        assert_eq!(laid(&app).copies(), 9);
+        slots_free(&app);
+    }
+
     #[test]
     fn a_picture_redirected_to_http_is_refused_at_that_hop() {
         let picture = png(3, 3, [9, 9, 9]);

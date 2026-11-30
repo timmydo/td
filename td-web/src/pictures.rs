@@ -1316,7 +1316,13 @@ fn decoded(
             &told.gone,
         );
         drop(lent);
-        painted.map(|painted| Inline::painted(painted.picture, painted.natural, told.witness()))
+        painted.map(|painted| {
+            if painted.ratio_only {
+                Inline::ratio(painted.picture, painted.natural, told.witness())
+            } else {
+                Inline::painted(painted.picture, painted.natural, told.witness())
+            }
+        })
     } else {
         picture::decode_inline(format, body, term)
             .map(|(picture, natural)| Inline::new(picture, natural, told.witness()))

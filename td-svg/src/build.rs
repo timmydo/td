@@ -435,6 +435,8 @@ impl<'d, 's> Builder<'d, 's> {
                 clip_uses: room(BudgetVec::new(memory))?,
                 work: 0,
                 image: false,
+                own: options.object(),
+                boxed: options.object.is_some(),
             },
         })
     }
@@ -679,14 +681,25 @@ impl<'d, 's> Builder<'d, 's> {
             },
             aspect,
         };
-        // Each missing size the default object size's, as `Drawing::fit`
-        // synthesizes an image's viewBox.
-        let viewport = match (view_box, self.out.viewport.width, self.out.viewport.height) {
-            (ViewBox::Rect(v), _, _) => (v.width, v.height),
-            (_, w, h) => (
-                w.unwrap_or(DEFAULT_OBJECT_SIZE.0),
-                h.unwrap_or(DEFAULT_OBJECT_SIZE.1),
-            ),
+        // The viewBox `Drawing::fit` synthesizes for an image with none,
+        // which its percentages are of: each side its absolute size; into
+        // a box, else that share of the box's; else the box's, which is
+        // the default object size's when it has none (DESIGN.md §3).
+        let (object, boxed) = (self.out.own, self.out.boxed);
+        let side = |given: Given, object: f32| match given {
+            Given::Is(Length::User(v)) if v >= 0.0 => v as f32,
+            Given::Is(Length::Percent(p)) if boxed && p >= 0.0 => {
+                Length::Percent(p).of(object) as f32
+            }
+            _ => object,
+        };
+        self.out.own = (
+            side(self.given(&node, WIDTH), object.0),
+            side(self.given(&node, HEIGHT), object.1),
+        );
+        let viewport = match view_box {
+            ViewBox::Rect(v) => (v.width, v.height),
+            _ => self.out.own,
         };
         if view_box != ViewBox::Disabled && style.display {
             if let Some(transform) = compose(Transform::IDENTITY, node.transform) {
