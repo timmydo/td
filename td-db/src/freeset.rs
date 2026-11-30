@@ -638,8 +638,8 @@ mod tests {
         let root = f.persist(&s, 1, 1).unwrap();
         let g = FreeSet::load(&s, root, blocks, grid_first).unwrap();
         assert!(g.live_equals(&f.live));
-        // Dirty only page 2; persisting then allocates on page 1 and
-        // releases on pages 0 and 1, so all three are rewritten.
+        // Dirty only page 2; persisting then allocates on page 1, a
+        // page nothing else changed, which a second pass picks up.
         let (start, n) = f.reserve_high(1).unwrap();
         f.link(start, n).unwrap();
         f.persist(&s, 2, 2).unwrap();

@@ -15,7 +15,7 @@ pub const LEN: usize = SECTOR;
 
 pub const FLAG_BARRIER: u64 = 1;
 pub const FLAG_FOLLOWER: u64 = 2;
-const KNOWN_FLAGS: u64 = FLAG_BARRIER | FLAG_FOLLOWER;
+pub(crate) const KNOWN_FLAGS: u64 = FLAG_BARRIER | FLAG_FOLLOWER;
 
 /// One checkpoint's root of trust.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

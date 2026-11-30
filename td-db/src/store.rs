@@ -8,7 +8,7 @@ use crate::io::Storage;
 use crate::layout::{
     Pointer, BLOCK64, LOG_FIRST, MAX_LOG, MAX_STORE, MIN_LOG, MIN_STORE, SUPERBLOCKS,
 };
-use crate::superblock::{self, Superblock, FLAG_BARRIER, FLAG_FOLLOWER};
+use crate::superblock::{self, Superblock, KNOWN_FLAGS};
 
 /// What a new store looks like.
 #[derive(Clone, Copy, Debug)]
@@ -183,6 +183,21 @@ impl<S: Storage> Store<S> {
         SUPERBLOCKS + self.superblock.log_blocks
     }
 
+    /// Refuse a checkpoint with unknown flags or a regression.
+    fn check(&self, next: &Checkpoint) -> Result<(), Error> {
+        if self.failed {
+            return Err(Error::Failed);
+        }
+        let sb = &self.superblock;
+        if next.flags & !KNOWN_FLAGS != 0
+            || next.commit_seq < sb.commit_seq
+            || next.log_lsn < sb.log_lsn
+        {
+            return Err(Error::Invalid("checkpoint"));
+        }
+        Ok(())
+    }
+
     /// Run `f`; an I/O failure inside it is fatal.
     fn guarded<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
         if self.failed {
@@ -203,13 +218,7 @@ impl<S: Storage> Store<S> {
     /// a commit sequence or log position behind the durable one, is
     /// refused before anything is written.
     pub fn checkpoint(&mut self, next: &Checkpoint, oldest_pin: u64) -> Result<(), Error> {
-        let sb = &self.superblock;
-        if next.flags & !(FLAG_BARRIER | FLAG_FOLLOWER) != 0
-            || next.commit_seq < sb.commit_seq
-            || next.log_lsn < sb.log_lsn
-        {
-            return Err(Error::Invalid("checkpoint"));
-        }
+        self.check(next)?;
         self.guarded(|store| {
             let sequence = store.superblock.sequence + 1;
             let root = store
@@ -243,6 +252,7 @@ impl<S: Storage> Store<S> {
     /// a checkpoint carrying `next`. A crash before the checkpoint
     /// leaves a longer file under the old count; growing again is safe.
     pub fn grow(&mut self, size: u64, next: &Checkpoint, oldest_pin: u64) -> Result<(), Error> {
+        self.check(next)?;
         let blocks = blocks_of(size, "store size")?;
         if size > MAX_STORE || blocks > MAX_BLOCKS || blocks <= self.superblock.block_count {
             return Err(Error::Invalid("store size"));
@@ -463,6 +473,29 @@ mod tests {
         drop(store);
         s.rot(index * BLOCK64 + 300, 1).unwrap();
         assert!(matches!(Store::open(&s), Err(Error::Corrupt(_))));
+    }
+
+    #[test]
+    fn grow_refuses_a_bad_checkpoint_before_extending() {
+        let s = sim();
+        let mut store = Store::create(&s, &options()).unwrap();
+        let mut next = Checkpoint::of(store.superblock());
+        next.commit_seq = 3;
+        store.checkpoint(&next, u64::MAX).unwrap();
+        for bad in [
+            Checkpoint { flags: 4, ..next },
+            Checkpoint {
+                commit_seq: 2,
+                ..next
+            },
+        ] {
+            assert_eq!(
+                store.grow(SIZE * 2, &bad, u64::MAX),
+                Err(Error::Invalid("checkpoint"))
+            );
+            assert_eq!(s.size().unwrap(), SIZE);
+            assert_eq!(store.free().blocks(), 512);
+        }
     }
 
     #[test]

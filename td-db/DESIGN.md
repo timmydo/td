@@ -469,13 +469,23 @@ columns not already present; its value is empty. A unique index omits
 the primary key suffix unless an indexed column is null, so nulls are
 distinct as in SQL. A partial index holds only rows whose `where`
 predicate is true. The schema compiler computes each key's worst-case
-length from declared bounds and rejects one over 1,024.
+length from declared bounds and rejects one over 1,024. A key has at
+most 16 columns: an index's 8 and its primary key suffix. A `bool` is
+`00` or `01`. Decoding refuses any byte no value encodes to, so a key
+that decodes re-encodes to the same bytes.
 
 A row value is: `format:u16` (the table's row format number), a null
 bitmap, fixed-width columns at fixed offsets, a `u16` offset per
-variable column, then the variable bytes. Primary-key columns are not
-repeated in the value. A `blob` column is the 32-byte blob id. An added
-column is absent from older formats and decodes as its default.
+variable column, then the variable bytes. The bitmap has one bit per
+stored column, least significant first, and its unused bits are clear;
+a null fixed column is zeros and a null variable column is empty. Each
+offset is its column's end, counted from the first variable byte; the
+last ends the value, at most 64 KiB. Primary-key columns are not
+repeated in the value. A `blob` column is the 32-byte blob id. Each
+column records the format that added it, and a row of format f stores,
+in order, the columns added at or before f; an added column is absent
+from older formats and decodes as its default. Decoding validates every
+byte, as for keys.
 
 ## 10. Snapshots, cache and memory
 
@@ -726,9 +736,10 @@ command rename(account bytes(16), expect u64, ids [bytes(16); 256],
 ### Types and constraints
 
 Column types: `bool`, `u8`, `u16`, `u32`, `u64`, `i64`, `time` (`i64`
-milliseconds since the Unix epoch), `bytes(N)` (exactly N), `bytes(..N)`,
-`text(N)` (at most N bytes of UTF-8 without NUL, ordered bytewise),
-`blob`. A trailing `?` admits null. Parameters add arrays
+milliseconds since the Unix epoch), `bytes(N)` (exactly N, N ≤ 1,024),
+`bytes(..N)`, `text(N)` (at most N bytes of UTF-8 without NUL, ordered
+bytewise), `blob`; N ≥ 1, and a variable bound N ≤ 65,535. A trailing
+`?` admits null. Parameters add arrays
 `[T; N]` of at most N ≤ 1,024 elements. There is no implicit
 conversion; arithmetic is checked and overflow aborts.
 
@@ -850,8 +861,10 @@ plus a program of one-shot commands. Only the admin role migrates.
   bound to the old digest is answered `SchemaChanged` and must
   reconnect with the new one. There is no window with two live schemas.
 - Removing a column or changing a type is not online in this format:
-  add the new column, copy by program, drop the old in a later version,
-  which rewrites lazily as rows are next written.
+  add the new column and copy by program. A row format holds every
+  column ever added, in order, so a dropped column stays stored, no
+  statement reads it, and only an export and import rewrites rows
+  without it.
 
 Activation has an operation id like any transaction, so an uncertain
 activation is resolved by `Resolve`. A store whose ledger or digest
@@ -1019,7 +1032,9 @@ requires.
 | Blob uploads in progress | 16, 2 GiB reserved in total |
 | Tables / trees | 256 / 4,096 |
 | Columns per table | 64 |
-| Indexes per table | 16; key columns 8 |
+| Indexes per table | 16; key columns 8, primary key columns 8 |
+| Encoded key columns | 16 (an index's and the primary key suffix) |
+| `bytes(N)` / variable bounds | N ≤ 1,024 / ≤ 65,535 |
 | Statements | 2,048 |
 | Roles / channels | 16 / 64 |
 | Parameters per statement | 32; array elements 1,024 |

@@ -7,7 +7,13 @@ use std::fmt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Corrupt {
     pub what: &'static str,
+    /// The block it was found in, or [`Corrupt::NO_BLOCK`] when the
+    /// decoder that found it does not know (a key or row codec).
     pub block: u64,
+}
+
+impl Corrupt {
+    pub const NO_BLOCK: u64 = u64::MAX;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +58,9 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Io(e) => write!(f, "{e}"),
+            Error::Corrupt(c) if c.block == Corrupt::NO_BLOCK => {
+                write!(f, "corrupt {}", c.what)
+            }
             Error::Corrupt(c) => write!(f, "corrupt {} at block {}", c.what, c.block),
             Error::Format(what) => write!(f, "unsupported store format: {what}"),
             Error::Invalid(what) => write!(f, "invalid: {what}"),
