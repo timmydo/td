@@ -4,9 +4,9 @@ use crate::types::Recipe;
 /// `web` application packages. Built as the other toolkit consumers are: a
 /// static Cargo build of its own tree with its path dependencies staged
 /// beside it (td-page, which makes, lays out and paints its pages, and
-/// td-css, td-dom and td-layout, which it does that with; td-picture, the
-/// picture path it decodes through), td-compositor
-/// for the font and wire sources td-ui mounts, engine for td-png's
+/// td-css, td-dom, td-layout and td-svg, which it does that with;
+/// td-picture, the picture path it decodes through), td-compositor for
+/// the font and wire sources td-ui mounts, engine for td-png's
 /// checksums, td-inflate for its decoder and td-util for its DEFLATE
 /// encoder, the dev-only td-fs its tests' scratch comes from and
 /// td-test-compositor its native cases drive the compositor with, the
@@ -31,6 +31,7 @@ pub fn recipe() -> Recipe {
             "td-page",
             "td-picture",
             "td-png",
+            "td-svg",
             "td-alloc",
             "td-ui",
             "td-url",
@@ -77,6 +78,7 @@ mod tests {
                 "td-page".into(),
                 "td-picture".into(),
                 "td-png".into(),
+                "td-svg".into(),
                 "td-alloc".into(),
                 "td-ui".into(),
                 "td-url".into(),
@@ -127,6 +129,7 @@ mod tests {
                 "td-page",
                 "td-picture",
                 "td-png",
+                "td-svg",
                 "td-test-compositor",
                 "td-ui",
                 "td-url",

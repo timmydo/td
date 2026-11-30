@@ -43,11 +43,12 @@ pub const MAX_BAND_WIDTH: usize = 8192;
 /// 37 and 148 million.
 pub const DEFAULT_FILL_WORK: u64 = 1 << 28;
 /// Edges one fill keeps at most: with its two band indices each is 32
-/// bytes, so 32 MiB. Past it the fill is refused.
+/// bytes, so 32 MiB. Past it the fill is refused. A rasterizer's caller
+/// may set a lower bound (`Rasterizer::with_edge_limit`).
 pub const MAX_FILL_EDGES: usize = 1 << 20;
 /// Edges a rasterizer keeps room for between fills (512 KiB); a fill that
 /// needed more lets its room go when it ends.
-const RETAINED_EDGES: usize = 1 << 14;
+pub(crate) const RETAINED_EDGES: usize = 1 << 14;
 /// How far from the region's origin a mapped point may lie, on either
 /// axis: 2^100, about 1.3e30. Past it, or not finite, the fill is
 /// refused. Clipping multiplies two coordinate differences, so within it
@@ -428,18 +429,92 @@ struct Bands {
 
 /// The scratch every cover reuses, kept between glyphs and fills so a
 /// steady state allocates nothing.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Rasterizer {
     grid: Grid,
     edges: Vec<Edge>,
     bands: Bands,
     columns: Vec<f32>,
     row: Vec<u8>,
+    /// A stroke's square dots held for a direction, lent to each stroke.
+    pub(crate) dots: Vec<(f64, f64)>,
+    /// Edges a fill or stroke keeps at most: `MAX_FILL_EDGES` unless set
+    /// lower.
+    edge_limit: usize,
+}
+
+impl Default for Rasterizer {
+    fn default() -> Self {
+        Self {
+            grid: Grid::default(),
+            edges: Vec::new(),
+            bands: Bands::default(),
+            columns: Vec::new(),
+            row: Vec::new(),
+            dots: Vec::new(),
+            edge_limit: MAX_FILL_EDGES,
+        }
+    }
 }
 
 impl Rasterizer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// One whose fills and strokes keep at most `edges` edges (and a
+    /// stroke a quarter as many dots held for a direction), refused
+    /// `FillError::Edges` past them: at most `MAX_FILL_EDGES`.
+    pub fn with_edge_limit(self, edges: usize) -> Self {
+        Self {
+            edge_limit: edges.min(MAX_FILL_EDGES),
+            ..self
+        }
+    }
+
+    pub fn edge_limit(&self) -> usize {
+        self.edge_limit
+    }
+
+    /// The most bytes of scratch fills and strokes over regions at most
+    /// `width` cells wide hold under this edge limit. Each part is held at
+    /// the room its growth reaches: edges and held dots, pushed one by
+    /// one, at their bounds' next powers of two; the two band indices,
+    /// reserved exactly, at the limit each; a fill's band of `BAND_ROWS`
+    /// rows of the width and two spare cells (a stroke's fine rows of
+    /// twice it are 16 cells fewer); the rows touched; the row and a
+    /// stroke's column sums; and the bands' starts over the tallest
+    /// region, a stroke's fine bands. One part grows at a time, and while
+    /// it moves it holds its old room too: the most of those, a doubled
+    /// part's half or an exactly reserved part's room but one element, is
+    /// counted once more. A glyph's grid is not counted.
+    pub fn scratch_bound(&self, width: usize) -> usize {
+        use std::mem::size_of;
+        let width = width.min(MAX_BAND_WIDTH);
+        let limit = self.edge_limit;
+        let edges = limit.max(4).next_power_of_two();
+        let dots = (limit / 4).max(4).next_power_of_two();
+        let cells = BAND_ROWS * (width + 2);
+        let starts = (MAX_BAND_WIDTH * MAX_FINE).div_ceil(BAND_ROWS / MAX_FINE) + 1;
+        let held: &[usize] = &[
+            edges * size_of::<Edge>(),
+            2 * limit * size_of::<u32>(),
+            dots * size_of::<(f64, f64)>(),
+            cells * size_of::<f32>(),
+            BAND_ROWS * size_of::<(usize, usize)>(),
+            width * size_of::<f32>(),
+            width,
+            starts * size_of::<usize>(),
+        ];
+        let moving: &[usize] = &[
+            edges / 2 * size_of::<Edge>(),
+            limit.saturating_sub(1) * size_of::<u32>(),
+            dots / 2 * size_of::<(f64, f64)>(),
+            (cells - 1) * size_of::<f32>(),
+            width.saturating_sub(1) * size_of::<f32>(),
+            (starts - 1) * size_of::<usize>(),
+        ];
+        held.iter().sum::<usize>() + moving.iter().copied().max().unwrap_or(0)
     }
 
     /// The accumulator's cells now held: the largest of a fill's
@@ -465,6 +540,7 @@ impl Rasterizer {
             + (order.capacity() + active.capacity()) * size_of::<u32>()
             + self.columns.capacity() * size_of::<f32>()
             + self.row.capacity()
+            + self.dots.capacity() * size_of::<(f64, f64)>()
     }
 
     /// Covers `outline` at `scale` pixels per font unit into `mask`,
@@ -696,6 +772,7 @@ impl Rasterizer {
         self.grid.begin(columns, rows, rows.min(BAND_ROWS))?;
         let mut flat = Flattener {
             edges: &mut self.edges,
+            limit: self.edge_limit,
             work,
             origin: (f64::from(region.left), f64::from(region.top)),
             size: (columns as f64, rows as f64),
@@ -775,6 +852,7 @@ impl Rasterizer {
         let scale = fine as f64;
         let mut flat = Flattener {
             edges: &mut self.edges,
+            limit: self.edge_limit,
             work,
             origin: (
                 f64::from(region.left) * scale,
@@ -996,8 +1074,10 @@ fn sweep(
             *start += 1;
         }
     }
-    // Each band's bucket now ends where the next one's began.
+    // Each band's bucket now ends where the next one's began. The bands
+    // hold at most every live edge, room reserved for them exactly.
     active.clear();
+    crate::allocation::reserve_exact(active, total)?;
     let mut begun = 0;
     for band in 0..count {
         let top = band * band_rows;
@@ -1024,6 +1104,8 @@ fn sweep(
 /// the region's origin.
 pub(crate) struct Flattener<'a> {
     edges: &'a mut Vec<Edge>,
+    /// Edges kept at most, at most `MAX_FILL_EDGES`.
+    limit: usize,
     work: &'a mut Work,
     origin: (f64, f64),
     size: (f64, f64),
@@ -1031,6 +1113,11 @@ pub(crate) struct Flattener<'a> {
 }
 
 impl Flattener<'_> {
+    /// The rasterizer's edge limit.
+    pub(crate) fn edge_limit(&self) -> usize {
+        self.limit
+    }
+
     /// `point` mapped, less the region's origin. Every placed point
     /// reaches `line` or `cubic`, which refuse one past `MAX_POINT`.
     fn place(&self, map: &Affine, point: (f32, f32)) -> (f64, f64) {
@@ -1106,7 +1193,7 @@ impl Flattener<'_> {
                 let crossed = (to.1 - from.1).abs() + (to.0 - from.0).abs();
                 self.work.charge(crossed as u64 + 2)?;
                 if let Some(edge) = Edge::new(from, to) {
-                    if self.edges.len() >= MAX_FILL_EDGES {
+                    if self.edges.len() >= self.limit {
                         return Err(FillError::Edges);
                     }
                     crate::allocation::push(self.edges, edge)?;

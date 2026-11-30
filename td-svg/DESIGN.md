@@ -8,9 +8,9 @@ dependencies on td-alloc, td-css and td-html only, and no external
 dependency. It does not rasterize, decode raster images, lay out text, run
 scripts, animate, or fetch anything. Rasterizing is td-ui's
 (`coverage::Rasterizer::fill`, td-ui/DESIGN.md, "Reader and coverage"),
-and td-page's painter maps a drawing's ops onto it. A test pins its
-dependency list and lock, so it can never reach td-fetch-client, td-url,
-td-net or a crate that does.
+and td-page's painter maps a drawing's ops onto it (td-page/DESIGN.md
+§5). A test pins its dependency list and lock, so it can never reach
+td-fetch-client, td-url, td-net or a crate that does.
 
 Its references are [SVG 2][svg2] for the document structure, shapes, path
 data (§9), painting (§13), paint servers (§14), viewports (§8) and
@@ -144,13 +144,22 @@ resolved against the viewport of the shape it paints.
 its span, outermost first, at most `MAX_CLIP_NEST` of them. A shape
 that needs more is not drawn, rather than drawn less clipped than it
 is. A `ClipUse { clip, transform, bounds }` clips by `clip(clip)`, and
-the clip's shapes are mapped to the root in this order:
+the clip's shapes are mapped to the root in this order, outermost
+first:
 1. `transform`: the user space of the element that names the clip;
-2. for `Units::ObjectBoundingBox`, the map of the unit square to
-   `bounds`, that element's bounding box in that space (for
-   `Units::UserSpaceOnUse`, `bounds` means nothing);
-3. the clip's own `transform` attribute;
+2. the clip's own `transform` attribute, which maps the clip's
+   coordinate system into that user space;
+3. for `Units::ObjectBoundingBox`, the map of the unit square to
+   `bounds`, that element's bounding box in that space: the clip's
+   coordinate system (for `Units::UserSpaceOnUse`, `bounds` means
+   nothing);
 4. each clip shape's own transform, which includes a `use`'s.
+
+`clipPathUnits` sets the coordinate system of the clip's contents (CSS
+Masking 1 §6.1), and an element's `transform` maps the system it
+establishes into the space it is in, so the bounding box is within the
+clip's `transform`. Blink, Gecko, WebKit and resvg apply them so;
+librsvg applies the `transform` within the box.
 
 Each clip shape is filled by its `clip-rule`. Their union is a coverage
 mask that the shape's coverage is multiplied by; a clip with no shapes

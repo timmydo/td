@@ -20,4 +20,5 @@ pub mod sheets;
 pub mod sources;
 pub mod text;
 pub mod tree;
+pub mod vector;
 pub mod view;

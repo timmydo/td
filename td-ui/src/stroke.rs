@@ -5,8 +5,8 @@
 //! reach none of it.
 
 use crate::coverage::{
-    Affine, Cells, FillError, Flattener, Rasterizer, Region, Segment, Spans, Work, MAX_FILL_EDGES,
-    MAX_FINE, MAX_SPLITS,
+    Affine, Cells, FillError, Flattener, Rasterizer, Region, Segment, Spans, Work, MAX_FINE,
+    MAX_SPLITS, RETAINED_EDGES,
 };
 
 /// How a stroke turns at a vertex between two segments.
@@ -72,13 +72,11 @@ const PIECE_WORK: u64 = 2;
 /// exact remainder of a length many periods long takes as long as a
 /// segment.
 const WRAP_WORK: u64 = 3;
-/// Square dots held for a direction at most, 16 bytes each: placed in
-/// the region, each a square of six edges, as many would pass
-/// `MAX_FILL_EDGES` too.
-const MAX_HELD_DOTS: usize = MAX_FILL_EDGES / 4;
 /// A dash pattern whose period is under this many pixels, under the
 /// map's stretch, is drawn solid at the coverage its dashes average.
 const FINEST_PERIOD: f64 = 0.25;
+/// Room for held dots kept between strokes, as for edges.
+const RETAINED_DOTS: usize = RETAINED_EDGES / 4;
 
 type P = (f64, f64);
 
@@ -254,7 +252,7 @@ impl Rasterizer {
     /// and each of its lines mapped and clipped as a fill's are, so the
     /// pen is an ellipse in device pixels under a map that stretches one
     /// way more; its winding is folded on cells `FINE` times finer each
-    /// way. A stroke charges `work` and is bounded by `MAX_FILL_EDGES` as
+    /// way. A stroke charges `work` and is bounded by the edge limit as
     /// a fill is, and refuses as it does.
     /// A width, limit, offset or dash that is not finite, a negative
     /// width or dash, or a limit below 1 refuses the stroke,
@@ -304,6 +302,9 @@ impl Rasterizer {
             e: map.e * fine,
             f: map.f * fine,
         };
+        // The rasterizer's held dots, lent to the walker and given back.
+        let mut dots = std::mem::take(&mut self.dots);
+        let held = &mut dots;
         let draw = |flat: &mut Flattener<'_>| {
             let pen = Pen {
                 flat,
@@ -337,7 +338,7 @@ impl Rasterizer {
                 at: (0.0, 0.0),
                 dir: None,
                 tangent: None,
-                dots: Vec::new(),
+                dots: std::mem::take(held),
             };
             let draws = half > 0.0 && stretch > 0.0;
             for segment in path {
@@ -360,14 +361,20 @@ impl Rasterizer {
                 // A path of no length: its square dots along the x axis.
                 walker.place_dots((1.0, 0.0))?;
             }
+            *held = std::mem::take(&mut walker.dots);
             Ok(())
         };
-        if scale < 1.0 {
+        let covered = if scale < 1.0 {
             let mut scaled_out = Scaled { out, scale };
             self.cover(&scaled, Cells::Fine, region, work, &mut scaled_out, draw)
         } else {
             self.cover(&scaled, Cells::Fine, region, work, out, draw)
+        };
+        dots.clear();
+        if dots.capacity() <= RETAINED_DOTS {
+            self.dots = dots;
         }
+        covered
     }
 }
 
@@ -1244,7 +1251,10 @@ impl Walker<'_, '_, '_> {
                     }
                     None => {
                         self.pen.flat.charge(1)?;
-                        if self.dots.len() >= MAX_HELD_DOTS {
+                        // Square dots held for a direction at most, 16
+                        // bytes each: placed in the region, each a square
+                        // of six edges, as many would pass the edge limit.
+                        if self.dots.len() >= self.pen.flat.edge_limit() / 4 {
                             return Err(FillError::Edges);
                         }
                         crate::allocation::push(&mut self.dots, self.start)?;

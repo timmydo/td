@@ -32,6 +32,8 @@ A page made, laid out and painted, and the places over it:
   one of its candidates, and a `source`'s to nothing;
   parsing and choosing only;
 - `paint`: a layout painted into a td-ui raster, bounded;
+- `vector`: a td-svg drawing painted into a picture at a device size,
+  bounded (§5);
 - `text`, `search`, `view`: places, text, find, selection, links and
   scrolling over a layout.
 
@@ -68,7 +70,7 @@ on the thread that dropped it; none is given in production.
 
 A standalone `td-*` roster crate (AGENTS.md "Rust code"): `std` and
 td's own crates by path (td-alloc, td-charset, td-css, td-html,
-td-layout, td-ui, td-url), no external dependency, and
+td-layout, td-svg, td-ui, td-url), no external dependency, and
 `#![forbid(unsafe_code)]`. Its inputs are hostile: every parser it
 feeds is bounded by td-web/DESIGN.md §10's limits and the crates' own.
 Its storage is td-alloc's, budgeted, and its sources are guarded paths
@@ -95,3 +97,262 @@ takes one of the tree's `MAX_PICTURES` (128) places, so that many
 `src`s would: only a sender degrading their own message meets it. Each
 further use is its own amendment, and the one that makes a rule here
 caller-neutral moves that rule from td-web/DESIGN.md to this file.
+
+## 5. The vector painter
+
+`vector` paints a td-svg `Drawing` (td-svg/DESIGN.md §3) into a
+picture. It lives here, not in td-svg or td-picture, because td-picture
+already depends on td-page and both td-web and td-mail reach their
+pictures through td-page: td-svg reads, td-ui covers, and this module
+maps the one onto the other. Nothing calls it yet; how a page's `img`
+reaches it is the next landing's (below, "Open for the caller").
+
+```text
+vector::paint(drawing, width, height, term: &Budget, work: &mut u64,
+              cancel: &AtomicBool) -> Result<Resident<Fitted>, Error>
+```
+
+The picture is `width` by `height` device pixels of td-ui's `Fitted`,
+premultiplied BGRA in eight bits, held as a `memory::Resident` under
+`term`. `Error` is `Work`, `Edges`, `Memory`, `Size` (no pixels, past
+`MAX_PICTURE_AXIS` or `MAX_PICTURE_PIXELS`, or a shape's points past
+td-ui's bounds under its map), `Cancelled` or `Layers`. A
+refusal is the whole picture's: nothing partly drawn is returned, and
+every charge is returned with it.
+
+**Paint.** The picture starts transparent, and the drawing's root is
+mapped onto it by `Drawing::fit(width, height)`; with no fit it stays
+transparent. The ops are drawn in order. A shape's map is the fit after
+its own transform. A fill or stroke whose opacity (its own times the
+shape's) is no level at all, below half of 1/255, is not drawn. Its fill
+is td-ui's `Rasterizer::fill` under its
+rule, then its stroke td-ui's `Rasterizer::stroke` with its width, join,
+cap, miter limit, dashes and offset, both under that map. Each covers
+only its region: the shape's bounds grown by its stroke's reach (half
+the width times the miter limit, or √2, whichever is more), mapped, a
+pixel more each way, within the target.
+
+A color is straight; each channel is rounded and premultiplied by its
+rounded alpha. A gradient's color is found at each covered pixel's
+centre, mapped back through the shape's map, the bounding box's unit
+square for `Units::ObjectBoundingBox`, and the gradient's transform,
+applied in that order. A linear gradient's t is the projection onto its
+vector. A radial gradient's t is the two-point cone's: the largest t
+whose circle, from the focal circle at 0 to the end circle at 1,
+passes through the point with a radius not negative. Where no such t
+exists, as outside the cone of a focal point beyond the end circle, the
+pixel is transparent. With the focal circle on the end circle's edge,
+the quadratic's leading term is nothing to within a millionth of its
+parts (f32's reading of the six numbers, so a focal point written on
+the circle is taken as on it), and t is the line's one root. A focal
+circle equal to the end circle about the same centre is no cone at
+all, and paints nothing, as canvas's rule has it. Spread pads, repeats
+or reflects t. At an offset
+two stops share, the later stop's color holds from it on. Between stops
+the color is interpolated in sRGB, straight, then premultiplied: SVG's
+rule, and what browsers do for SVG gradients. CSS Images 4's
+premultiplied rule is for CSS gradients, which this is not.
+
+**Compositing.** A covered cell's factor is its coverage times the clip
+mask there times the op's opacity (fill or stroke opacity times the
+shape's), rounded once: `(cover × mask × opacity + 32512) / 65025`. The
+source is each premultiplied channel times that factor, divided by 255
+rounded, and goes over the target, whose channels are kept at
+255 − its alpha, divided by 255 rounded. Division by 255 is exact
+rounding: `((v + 128) + ((v + 128) >> 8)) >> 8`.
+
+**Clips.** A shape whose clip span is not empty is drawn through that
+span's mask. A clip shape's map is the fit, then the use's transform,
+the clip's own transform, the bounding box's unit square for
+`Units::ObjectBoundingBox`, and the shape's transform, outermost first
+(td-svg/DESIGN.md §3 gives the order and the text it follows). The mask
+covers the pixels where every use's clip shapes' points, control points
+included, reach under their maps, a pixel more each way, within the
+target, and the shape's region is cut to it. Each clip shape is filled
+over the pixels its own points reach within the mask. A clip shape
+whose points td-ui refuses as past its bounds (a chain of large
+transforms reaches 10³⁴ where td-ui fills to 2¹⁰⁰) makes its use clip
+everything, and so the span, rather than refusing the picture. Each
+use's clip shapes are filled by their rules and added, a
+pixel's sum taken at most to full: the union is a saturating add,
+`min(1, a + b)`. Two clip shapes that meet at an edge then sum to full
+coverage there, with no seam, which screen (`a + b − ab`) and max would
+leave. The price is where partial edges overlap within a pixel: there
+the sum over-covers it, up to the whole pixel where two half-covering
+edges lie on one another. Two uses intersect by multiplying, rounded.
+The mask is kept, and shapes after it that share its span and target
+are drawn through it without making it again.
+
+Coverage times mask is not the area of the intersection. A shape's edge
+that lies on its clip's edge covers that pixel by its coverage squared,
+a quarter for a half, where the exact area is the half, and edges
+parallel within a pixel suffer as well as coincident ones. The review
+counted it over the corpus below: of its 58 clipped icons, 38 have a
+pixel more than 8 levels off at 16 pixels, 37 at 48 and 27 at 256,
+the worst 95 levels; across 1896 icon renderings that is 2%. The
+corpus's clips are all axis-aligned rectangles, so an exact rectangle
+clip, the shape's region cut to it before it is covered, is to land
+before SVG pictures are shown.
+
+**Layers.** A `Push` makes a layer of its bounds, mapped, a pixel more
+each way, within its parent, cleared. The ops up to its `Pop` draw into
+it, and the `Pop` composites it at its opacity over its parent or the
+picture: each pixel scaled by the opacity, rounded, then over. Layers
+nest `td_svg::MAX_LAYERS` deep. More, or a `Pop` with none open, or a
+layer open at the end, is `Error::Layers`; td-svg's drawings balance, so
+only a drawing td-svg did not make could meet it.
+
+**Memory.** Every byte is charged to `term` before it is had: the
+picture's 4 a pixel, which its `Resident` then holds; the rasterizer's
+scratch, `Rasterizer::scratch_bound(width)` at `MAX_EDGES`, while the
+picture is drawn (3.0 MiB at 256 pixels wide and 3.6 MiB at 8192,
+nearly two thirds of it edges with the half their last doubling leaves
+while it moves); each layer's 4 bytes
+a pixel of its rectangle while it is open; and a mask's byte a pixel of
+its rectangle while it is kept, with as many again while a second use
+is made. `MAX_EDGES` is 2¹⁶ edges a fill or stroke (2 MiB of edges), a
+caller's limit on td-ui's rasterizer (td-ui/DESIGN.md, "Reader and
+coverage"); the costliest op of the corpus below made 5118. Past it an
+op is `Error::Edges`, which refuses the picture. The rasterizer lets
+room above td-ui's retained 16384 edges go after each cover, so what it
+holds between ops stays within that, whatever `MAX_EDGES` admits. The
+most any corpus drawing held at once was 3.2 MiB at 256 pixels and 8.7
+MiB at 1024, 2.2 times its picture's pixels, with the scratch charged
+before td-ui's bound was made exact: 0.6 MiB above the parts at their
+most, where the bound now counts 0.75 MiB above them for a part's old
+room while it moves.
+
+**Work.** `work` is spent before what it pays for, save a fill's or
+stroke's row units when it reports its whole region (at most 5 a
+row, settled just after its cover), and the picture is refused
+`Error::Work` at the unit it would go below zero. A pixel
+cleared costs 1, a layer's pixel 2 (cleared, and composited at its pop),
+charged as the layer is pushed. An op costs 32 whatever it draws, its
+set-up td-ui does not charge. A fill or stroke is charged its region's
+cells before td-ui covers it, 1 a cell for a color and 24 for a
+gradient, whose color is found for each (50 to 75 ns against 5): every
+cell td-ui reports is paid for, a solid run's whole length included,
+whatever its coverage, mask or opacity leaves of it, and so is each of
+the region's rows, which td-ui's sweep visits whether or not it reports
+a cell of it (1 a row for a fill, 5 for a stroke's finer rows); the
+region's cells it did not report are given back after, but for those.
+A solid run of a color is composited as one, through a mask too, each
+cell rounded as a single cell is. What td-ui charges the
+cover itself is spent from what is left, at most `DEFAULT_FILL_WORK` an
+op. So the least work a picture paints with is its total or, if more,
+the most it held at once, an op's region charge with what came before; a
+unit short of that it is refused. A mask costs a unit for each segment
+of its clip shapes, read twice (for the mask's rectangle and each
+shape's own), and a pixel for its clearing as it is had, for a second
+use's, for each use past the second's clearing and for each use
+multiplied in; each clip shape costs 32, and a pixel of the region it is
+filled over, before td-ui fills it. `cancel` is read before each op and
+each clip shape, and every 64 rows a mask's use is multiplied in, a
+layer is composited or a fill or stroke reports: found there, the op
+paints no more and td-ui's sweep runs out unpainted (a radial gradient
+of 32 stops over 4096 pixels, 1.1 s whole, returned 15 to 20 ms after
+cancel was set).
+
+A unit takes 2.0 ns over the corpus at 4096 pixels, and its ten
+slowest drawings, each the best of three, at most 3.1 ns, on a machine
+with a load average of 3; on one loaded to 16 the corpus ran 2.3 to 3.3
+ns. Hostile drawings were timed by
+`hostile_drawings_take_at_most_five_ns_a_unit` (ignored; run alone with
+`--release`), at 1024 pixels with a load average of 2:
+
+```text
+faint fills (100 of 1/255 over all)        1.6 ns a unit
+fills of no level (16,000)                 0.4
+fills masked out (50 in a frame's hole)    2.0
+a clip of 30,000 shapes                    2.5
+a clip of 200 shapes over all              1.3
+16,000 small fills                         2.0
+40 layers over all                         1.8
+16,000 pairs of specks, filled             1.2
+16,000 pairs of specks, stroked            1.1
+100 fills through a clip over all          2.4
+100 half-opaque strokes through one        2.8
+radial gradients of 16 stops over all      2.6
+```
+
+Loaded to 16 the first eight ran up to 3.3 ns a unit, and at 4096
+pixels the gradients took 2.6 and the rest at most 2.5. The specks,
+two at opposite corners of each path, ran 1.0 ns a unit at 2048 by 8192
+filled and stroked. Before these charges the review measured 1900 ns a
+unit for the faint fills, 2.7 s at 256 pixels for the clip of 30,000
+shapes inside one mask (690 s at 4096, and 500 s for the 16,000 fills
+of no level, were extrapolations), 106 to 116 ns a unit for the specks
+before rows were charged, and 6.0 for the fills through a clip before
+a masked run was composited as one. A test that is
+not ignored, `hostile_drawings_are_charged_at_least_their_floors`,
+counts each at 64 pixels against a floor of the units its cost asks.
+
+Over 650 icon-theme and diagram drawings (Adwaita 40 and 44, colord,
+xorgproto's kbproto, an Apache logo and a mail server's logo), each
+given a viewBox from its width and height where it had none, nothing
+was refused at any size from 16 to 256 pixels square or at 4096. At 256
+the median drawing spent 147,185 units (0.24 ms) and the costliest 12.5
+million (11 ms); at 4096 the median 36 million (83 ms) and the costliest
+2.8 billion, about 170 units a pixel; the slowest took 3.2 to 3.4 s.
+
+**Tolerance.** `tests/vector.rs` paints drawings against an independent
+painter in f64: 16 by 16 samples a pixel, 64 by 64 where it is partly
+covered, curves in chords, the paint at the pixel's centre and
+compositing unrounded. Every channel is within 2 levels at 24 pixels,
+and within 3 at 48 and 61 in the long run, with up to five translucent
+fills rounding each by half a level. Pixels a curve crosses are let 12
+levels, the coverage td-ui's flattening to a thirty-second of a pixel
+moves; 8.0 is the most read. Against librsvg 2.58, over the 546 square
+drawings of the corpus at 16, 48 and 256 pixels, premultiplied, an
+icon's mean difference was at the median 0.20, 0.08 and 0.02 levels
+(0.87, 0.36 and 0.09 at the 95th percentile), and its share of
+channels beyond ±8 at the 95th percentile 2.0%, 1.1% and 0.2%. The
+largest were what td-svg leaves out (an embedded raster image, filters
+and masks) and the coincident clip edges above.
+
+The tests also pin each gradient's formula at every pixel (spreads, a
+gradient transform under a fit that does not commute with it, the
+bounding box, focal points inside and outside and a focal radius,
+straight interpolation and a repeated offset), clips by their exact
+area (a rectangle, the bounding box, two nested with an even-odd ring,
+an empty clip, two shapes meeting at an edge with no seam, another
+clip's mask not reused, a mask made once for shapes sharing it, nor
+one made for a nested layer's few pixels kept for the outer layer, two
+and three nested uses each its own coverage, a rectangle reaching a
+quadratic's and a cubic's control points, each of the use's, the
+clip's and the clip shape's transforms and their order about a scale,
+the clip's transform outside its bounding box, and a clip past td-ui's
+bounds clipping all, a use's other shapes too), a group's opacity as
+its layer's at two depths, one rounding for three factors and for a
+solid run, a solid run with and without a mask cell for cell as single
+cells are and whole in a layer off the device's top, strokes as td-ui's
+under the fit and the shape's transform (dashes and their offset, a
+miter within its limit reaching past √2 of the half width, stroke
+opacity and a stroke-only shape's own, a gradient in the shape's user
+space), the focal point on the end circle, relative to the circles in
+user space and off it at 10⁻⁴ and 3·10⁻⁶, and a focal circle that is
+the end circle, the work spent exactly and refused a unit short of the
+most held (a fill, a gradient, a layer, a stroke and a gradient's, a
+fill or a stroke of no level by its own or its shape's opacity, a
+clipped fill, a fill masked out, a clip of many shapes, and masks of
+two and three uses), the memory charged exactly for the pixels,
+scratch, a layer and a mask of one and two uses, a layer's work
+refused before its room, refusals for edges, size and cancel returning
+every charge, and cancel found within 64 rows of being set as a mask's
+uses are multiplied, a layer composited and an op painted, and before
+each clip shape, and four icons byte for byte.
+
+**Open for the caller.** The landing that lays an SVG `img` meets three
+things this one measured and left open:
+- td-web's `FIT_WORK` (32 Mi overlap steps a layout) bounds fitting a
+  decoded picture, not painting a drawing; the corpus's median drawing
+  at 4096 pixels spends more than that, so a drawing's work wants a
+  budget of its own.
+- `PICTURES` (48 MiB) is less than one 4096-pixel square picture's 64
+  MiB, before the rasterizer's scratch.
+- `Drawing::fit` maps user units one to one onto device pixels when
+  the root has no viewBox (td-svg/DESIGN.md, "The viewport"), and 578
+  of the corpus's 650 drawings have none. A drawing painted at a
+  density other than 1, or at a size other than its own, then covers
+  its own pixel size in the corner, as the measurements above, which
+  gave them a viewBox, did not.

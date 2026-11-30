@@ -728,6 +728,7 @@ mod tests {
                 "td-source-scan",
                 "td-ssh",
                 "td-ssh-interop",
+                "td-svg",
                 "td-taskmgr",
                 "td-term",
                 "td-test-compositor",

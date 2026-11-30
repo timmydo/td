@@ -281,6 +281,29 @@ pub struct Fitted {
 }
 
 impl Fitted {
+    /// `width` by `height` transparent pixels, for a caller to draw into:
+    /// none past `MAX_PICTURE_AXIS` or `MAX_PICTURE_PIXELS`, for no
+    /// pixels, or when its memory cannot be had.
+    pub fn transparent(width: usize, height: usize) -> Option<Fitted> {
+        if width == 0
+            || height == 0
+            || width > MAX_PICTURE_AXIS
+            || height > MAX_PICTURE_AXIS
+            || width.checked_mul(height)? > MAX_PICTURE_PIXELS
+        {
+            return None;
+        }
+        let bgra = zeroed(
+            width.checked_mul(height)?.checked_mul(4)?,
+            td_alloc::reserve_exact,
+        )?;
+        Some(Fitted {
+            width,
+            height,
+            bgra,
+        })
+    }
+
     /// It area-averaged to exactly `width` by `height`, enlarged on an
     /// axis where that is larger than its own: each output pixel the
     /// premultiplied pixels under it, each weighted by its exact overlap

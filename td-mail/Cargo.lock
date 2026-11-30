@@ -133,6 +133,7 @@ dependencies = [
  "td-css",
  "td-html",
  "td-layout",
+ "td-svg",
  "td-ui",
  "td-url",
 ]
@@ -161,6 +162,15 @@ dependencies = [
 [[package]]
 name = "td-regex"
 version = "0.1.0"
+
+[[package]]
+name = "td-svg"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-css",
+ "td-html",
+]
 
 [[package]]
 name = "td-test-compositor"

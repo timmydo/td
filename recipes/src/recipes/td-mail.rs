@@ -5,13 +5,13 @@ use crate::types::Recipe;
 /// and td-taskmgr are: a static Cargo build from the checkout's own
 /// `td-mail/` tree with the toolkit, whose editor core is the document
 /// pane a message is read in, td-page, which makes, lays out and paints
-/// a message's HTML as a page, and td-charset, td-css, td-dom, td-layout
-/// and td-url, which it does that with, td-picture and its decoders for a
-/// message's own pictures (with engine, td-inflate and td-util, whose
-/// sources td-png names), td's other shared crates it names, and the
-/// compositor's shared font and wire sources staged beside it, the
-/// `td-mail-source` seed pinned by the compiled seed-digest table, and the
-/// crate's committed lock naming itself and those crates.
+/// a message's HTML as a page, and td-charset, td-css, td-dom, td-layout,
+/// td-svg and td-url, which it does that with, td-picture and its
+/// decoders for a message's own pictures (with engine, td-inflate and
+/// td-util, whose sources td-png names), td's other shared crates it
+/// names, and the compositor's shared font and wire sources staged beside
+/// it, the `td-mail-source` seed pinned by the compiled seed-digest
+/// table, and the crate's committed lock naming itself and those crates.
 pub fn recipe() -> Recipe {
     Recipe::rust("td-mail", "0.1.0")
         .local_source("td-mail")
@@ -29,6 +29,7 @@ pub fn recipe() -> Recipe {
             "td-layout",
             "td-page",
             "td-picture",
+            "td-svg",
             "td-av1",
             "td-avif",
             "td-gif",
@@ -80,6 +81,7 @@ mod tests {
                 "td-layout".into(),
                 "td-page".into(),
                 "td-picture".into(),
+                "td-svg".into(),
                 "td-av1".into(),
                 "td-avif".into(),
                 "td-gif".into(),
@@ -142,6 +144,7 @@ mod tests {
                 "td-picture",
                 "td-png",
                 "td-regex",
+                "td-svg",
                 "td-test-compositor",
                 "td-toml",
                 "td-ui",

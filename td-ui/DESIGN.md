@@ -398,7 +398,10 @@ of its own files may name each module.
   "Outline faces and the glyph atlas".
 - `coverage`: `Rasterizer` (`new`, `rasterize` an outline at a scale in
   pixels per font unit, `fill` a path, `band_cells`, the accumulator's
-  cells, and `held_bytes`, the scratch it holds between covers), `Mask`
+  cells, `held_bytes`, the scratch it holds between covers,
+  `with_edge_limit` and `edge_limit`, the edges a fill or stroke keeps,
+  and `scratch_bound`, the most its scratch holds over a region of a
+  width), `Mask`
   (its `width`, `height`, `left`, `top` and row-major `alpha`, with
   `clear` and a bounded `get`), `MAX_MASK_AXIS` and
   `MAX_OVERSAMPLED_AXIS`; a glyph's refusals are `sfnt::Error`. For
@@ -713,7 +716,8 @@ of its own files may name each module.
   `MAX_TIME_CHARS` and `MORE`, and `Controller`, the message list under
   "Shared message list" below.
 - `picture`: `Picture` (`new`, `width`, `height`, `bytes`, `fit_size`
-  and `fit`), `Fitted` (`pixel`), `Error`, `MAX_PICTURE_AXIS` and
+  and `fit`), `Fitted` (`pixel`, and `transparent`, cleared pixels a
+  painter draws into), `Error`, `MAX_PICTURE_AXIS` and
   `MAX_PICTURE_PIXELS`, under "Pictures" below.
 - `notices`: `FONT_PROVENANCE`, `FONT_COPYING` and `FONT_LICENSE`, the
   texts beside the face in `td-compositor/assets`, embedded at compile
@@ -1763,8 +1767,13 @@ region; solid runs of fractional rows under both rules; points not
 finite, mapped past f64's range or past 2¹⁰⁰ refused, along a row too,
 and a shape with vertices at 2¹⁰⁰ filled; a fill of exactly
 `MAX_FILL_EDGES` edges filled and one more refused, and a refused fill
-past the bound letting its room go; room for exactly 16384 edges kept
-after a fill and more let go, also after one that finished across bands;
+past the bound letting its room go; a caller's lower limit kept exactly
+by a fill, a stroke and held dots, and a limit above the bound taken as
+it; the scratch within `scratch_bound` after a fill and a stroke at a
+limit, at three widths, and every part at its most to the byte, the bound that and
+the most a part holds while it moves; room for exactly 16384 edges kept
+after a fill and more let go, also after one that finished across bands,
+and for exactly 4096 held dots after a stroke and more let go;
 scratch the allocator refuses at each reservation, for a glyph and a
 fill, refusing with the mask untouched and covering alike on a retry;
 and a fill, finished or refused, leaving the scratch clean for the glyph
@@ -4224,10 +4233,32 @@ whatever the height. It keeps its edges, at most `MAX_FILL_EDGES`
 (2²⁰, 32 bytes each with their band indices, so 32 MiB), buckets them by
 the band their first row is in, and runs the bands from the top, each
 adding the edges carried from the band above and those starting in it.
-A fill that made more is refused, `FillError::Edges`; one that needed
+A fill that made more is refused, `FillError::Edges`. A caller sets a
+lower limit with `Rasterizer::with_edge_limit` (a limit above
+`MAX_FILL_EDGES` is taken as it), and `scratch_bound(width)` is the most
+the rasterizer's scratch then holds over regions at most that wide, at
+its limit, each part at exactly the room its growth reaches: the edges
+and a stroke's held dots, pushed one by one, at their bounds' next
+powers of two; the two band indices at the limit each, both reserved
+exactly (a band's growing set reserved once for every live edge, not
+doubled as it grows); the band of cells, the rows touched, the row, a
+stroke's column sums, and the bands' starts over the tallest region.
+One part grows at a time, holding its old room while it moves, so the
+bound adds the most of those once: at 2¹⁶ edges, the half the edges'
+last doubling leaves, 768 KiB. A
+stroke's held dots are the rasterizer's, lent to each stroke, and
+room for more than a quarter of 16384 is let go after it, so
+`held_bytes` sees them. A painter charges that bound before it draws.
+A test holds every part at its most to the byte: a stroke of
+a quarter of a limit that is no power of two in held dots over the
+tallest and widest region, then a fill of the limit's edges starting
+band after band, all live to the bottom. The default stays
+`MAX_FILL_EDGES`, so a rasterizer made with `new` refuses as before. A
+fill that needed
 room for more than 16384 lets that room go when it ends, so a
-rasterizer holds at most about a mebibyte between fills of the widest
-region: its 512 KiB accumulator and room for 16384 edges. The costliest
+rasterizer holds at most about 1.1 MiB between fills of the widest
+region: its 512 KiB accumulator, room for 16384 edges and their band
+indices (512 KiB) and for 4096 held dots (64 KiB). The costliest
 of the 2630 corpus fills below made 14,272 edges at 4096 pixels and
 19,904 at 8192, about 1/73 and 1/53 of the bound.
 An edge's x at a band's top row is computed from its endpoint as the
@@ -4480,11 +4511,13 @@ there.
 - Bounds. A width, limit, offset or dash that is not finite, a negative
   width or dash, a limit below 1, or a point not finite refuses the
   stroke, `FillError::Size`, as do the fill's region, map and point
-  bounds; a width of 0 draws nothing. A stroke is bounded by
-  `MAX_FILL_EDGES` and its arcs by 48 halvings, past which a piece of
+  bounds; a width of 0 draws nothing. A stroke is bounded by the
+  rasterizer's edge limit (`MAX_FILL_EDGES` unless its caller set
+  less) and its arcs by 48 halvings, past which a piece of
   under 2⁻⁵⁰ of a turn is its chord. It holds at most a quarter of
-  `MAX_FILL_EDGES` square dots waiting for a direction, 16 bytes each (4
-  MiB), and is refused `FillError::Edges` at one more: placed in the
+  the edge limit in square dots waiting for a direction, 16 bytes each
+  (4 MiB at `MAX_FILL_EDGES`), and is refused `FillError::Edges` at one
+  more: placed in the
   region, each is a square of six edges, so as many would pass the edge
   bound. Its accumulator is 8 fine rows of twice the region's width, a
   fill's 16 rows' cells; it adds a float a column for the pixels' sums

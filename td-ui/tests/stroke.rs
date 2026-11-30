@@ -2308,3 +2308,190 @@ fn a_line_turned_back_within_the_tolerance_from_a_curves_end_turns_once() {
         assert_alike(&back, &on, 1);
     }
 }
+
+/// A zigzag of `edges` edges down the region and back, none of them
+/// horizontal, all within it: a fill makes one edge of each.
+fn zigzag(edges: usize) -> Vec<Segment> {
+    let mut path = vec![Segment::Move((1.0, 0.5))];
+    let step = 60.0 / (edges as f32);
+    for i in 1..edges {
+        let x = if i % 2 == 0 { 1.0 } else { 15.0 };
+        path.push(Segment::Line((x, 0.5 + step * i as f32)));
+    }
+    path.push(Segment::Close);
+    path
+}
+
+#[test]
+fn a_rasterizer_keeps_at_most_the_edges_its_caller_sets() {
+    // The default is the fill bound; a caller's limit is taken up to it.
+    assert_eq!(Rasterizer::new().edge_limit(), MAX_FILL_EDGES);
+    let over = Rasterizer::new().with_edge_limit(MAX_FILL_EDGES + 1);
+    assert_eq!(over.edge_limit(), MAX_FILL_EDGES);
+    // 999 edges and the closing one: within a limit of 1000, one past
+    // 999, by fill and by stroke (a stroke of the same path makes more).
+    let path = zigzag(1000);
+    for (limit, want) in [(1000, Ok(())), (999, Err(FillError::Edges))] {
+        let mut work = Work::new(DEFAULT_FILL_WORK);
+        let filled = Rasterizer::new().with_edge_limit(limit).fill(
+            path.iter().copied(),
+            &Affine::IDENTITY,
+            Rule::NonZero,
+            region(0, 0, 16, 64),
+            &mut work,
+            &mut Nothing,
+        );
+        assert_eq!(filled, want, "{limit}");
+    }
+    let mut work = Work::new(DEFAULT_FILL_WORK);
+    let stroked = Rasterizer::new().with_edge_limit(1000).stroke(
+        path.iter().copied(),
+        &Affine::IDENTITY,
+        &pen(0.5, Join::Bevel, Cap::Butt),
+        region(0, 0, 16, 64),
+        &mut work,
+        &mut Nothing,
+    );
+    assert_eq!(stroked, Err(FillError::Edges));
+    // Square dots held for a direction: a quarter of the limit.
+    let dots = |dots: usize| {
+        (0..dots)
+            .flat_map(|_| [Segment::Move((3.0, -50.0)), Segment::Close])
+            .chain([Segment::Move((0.0, -80.0)), Segment::Line((9.0, -80.0))])
+    };
+    for (count, want) in [(250, Ok(())), (251, Err(FillError::Edges))] {
+        let mut work = Work::new(DEFAULT_FILL_WORK);
+        let result = Rasterizer::new().with_edge_limit(1000).stroke(
+            dots(count),
+            &Affine::IDENTITY,
+            &pen(1.0, Join::Miter, Cap::Square),
+            region(0, 0, 16, 16),
+            &mut work,
+            &mut Nothing,
+        );
+        assert_eq!(result, want, "{count}");
+    }
+}
+
+#[test]
+fn a_rasterizers_scratch_stays_within_its_bound() {
+    // Under a limit whose room is kept between fills, the room a fill and
+    // a stroke at the limit left is within the bound for their width.
+    let mut rasterizer = Rasterizer::new().with_edge_limit(4096);
+    let path = zigzag(4096);
+    for width in [16, 300, 8192] {
+        let area = region(0, 0, width, 64);
+        let mut work = Work::new(DEFAULT_FILL_WORK);
+        let filled = rasterizer.fill(
+            path.iter().copied(),
+            &Affine::IDENTITY,
+            Rule::NonZero,
+            area,
+            &mut work,
+            &mut Nothing,
+        );
+        assert_eq!(filled, Ok(()));
+        let bound = rasterizer.scratch_bound(width as usize);
+        assert!(rasterizer.held_bytes() <= bound, "{width}");
+        let mut work = Work::new(DEFAULT_FILL_WORK);
+        let _ = rasterizer.stroke(
+            path.iter().copied(),
+            &Affine::IDENTITY,
+            &pen(0.5, Join::Bevel, Cap::Butt),
+            area,
+            &mut work,
+            &mut Nothing,
+        );
+        assert!(rasterizer.held_bytes() <= bound, "{width}");
+    }
+}
+
+#[test]
+fn a_rasterizers_scratch_reaches_its_bound_exactly() {
+    // Every part at its most, each kept after its cover, at a limit that
+    // is not a power of two: a stroke of a quarter of the limit in square
+    // dots held off the region (the dots' room, a stroke's column sums
+    // and row, and its fine bands' starts over the tallest region), then
+    // a fill of the limit's edges starting band after band and all live
+    // to the bottom, over the widest region (the edges, both band
+    // indices, the bands' growing set and a fill's band of cells). The
+    // bound is then what is held, to the byte.
+    let mut rasterizer = Rasterizer::new().with_edge_limit(3000);
+    let dots = (0..750)
+        .flat_map(|_| [Segment::Move((3.0, -50.0)), Segment::Close])
+        .chain([Segment::Move((0.0, -80.0)), Segment::Line((9.0, -80.0))]);
+    let mut work = Work::new(DEFAULT_FILL_WORK);
+    let stroked = rasterizer.stroke(
+        dots,
+        &Affine::IDENTITY,
+        &pen(1.0, Join::Miter, Cap::Square),
+        region(0, 0, 8192, 8192),
+        &mut work,
+        &mut Nothing,
+    );
+    assert_eq!(stroked, Ok(()));
+    // Teeth from the bottom up to a row that falls band by band.
+    let mut saw = vec![Segment::Move((0.0, 160.0))];
+    for i in 1..3000 {
+        let top = (i / 2 * 150 / 1500) as f32 + 0.5;
+        saw.push(Segment::Line((
+            2.0 * i as f32,
+            if i % 2 == 0 { 160.0 } else { top },
+        )));
+    }
+    saw.push(Segment::Close);
+    let mut work = Work::new(DEFAULT_FILL_WORK);
+    let filled = rasterizer.fill(
+        saw,
+        &Affine::IDENTITY,
+        Rule::NonZero,
+        region(0, 0, 8192, 160),
+        &mut work,
+        &mut Nothing,
+    );
+    assert_eq!(filled, Ok(()));
+    // What is held is every part at its most; the bound adds the room a
+    // part holds while it moves, here the band of cells' but one cell.
+    let moving = (16 * (8192 + 2) - 1) * 4;
+    assert_eq!(
+        rasterizer.held_bytes() + moving,
+        rasterizer.scratch_bound(8192)
+    );
+    // At 64 Ki edges over 8192 pixels: 1.5 MiB of edges and 0.5 MiB of
+    // indices, 256 KiB of held dots, half a mebibyte of band, the rows
+    // touched, the row, the column sums and the starts; and while the
+    // edges make their last doubling, the half they leave, 768 KiB.
+    let bound = Rasterizer::new()
+        .with_edge_limit(1 << 16)
+        .scratch_bound(8192);
+    let held =
+        65_536 * 24 + 2 * 65_536 * 4 + 16_384 * 16 + 16 * 8194 * 4 + 16 * 16 + 8192 * 5 + 2049 * 8;
+    assert_eq!(bound, held + 32_768 * 24);
+}
+
+#[test]
+fn a_rasterizer_keeps_room_for_4096_held_dots_and_lets_more_go() {
+    // Square dots held off the region and then given a direction: room
+    // for 4096 (a power of two) is kept after the stroke; room for 4097,
+    // grown to 8192, is let go.
+    let held = |count: usize| {
+        let mut rasterizer = Rasterizer::new();
+        let dots = (0..count)
+            .flat_map(|_| [Segment::Move((3.0, -50.0)), Segment::Close])
+            .chain([Segment::Move((0.0, -80.0)), Segment::Line((9.0, -80.0))]);
+        let mut work = Work::new(DEFAULT_FILL_WORK);
+        let stroked = rasterizer.stroke(
+            dots,
+            &Affine::IDENTITY,
+            &pen(1.0, Join::Miter, Cap::Square),
+            region(0, 0, 16, 16),
+            &mut work,
+            &mut Nothing,
+        );
+        assert_eq!(stroked, Ok(()));
+        rasterizer.held_bytes()
+    };
+    let none = held(0);
+    assert_eq!(held(4096) - none, 4096 * 16);
+    assert_eq!(held(4097), none);
+}
