@@ -46,7 +46,7 @@ td-source-scan = { path = "../td-source-scan" }
 # 3-package lock gate never inspects it. Zero external dependencies (pure std,
 # and its sibling crates for tests alone) — a POSIX sh is a thin layer over
 # exactly the OS services std wraps, and std is the pinned toolchain, not a
-# cargo dep (AGENTS.md "std, not no_std").
+# cargo dep (AGENTS.md principle 2).
 #
 # The engine root carries no `exclude` list and never needed one: an `exclude`
 # stops cargo only at THAT manifest.

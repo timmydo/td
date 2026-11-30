@@ -1,9 +1,11 @@
 //! Bounded Markdown structure: CommonMark's blocks and inlines, as a chat
 //! model writes them, reported as byte ranges of the source so a renderer
 //! draws the source's own text and a copy takes the source.
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
-use std::ops::Range;
+use core::ops::Range;
+use td_std::prelude::*;
 
 mod block;
 mod inline;
@@ -24,15 +26,15 @@ pub enum Error {
     TooLong,
 }
 
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::TooLong => write!(f, "longer than {MAX_BYTES} bytes"),
         }
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 /// A parsed source: its leaf blocks in order, each with the containers it
 /// sits in (`levels`) and its inline spans, and the links they name.

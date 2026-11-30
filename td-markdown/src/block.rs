@@ -1,6 +1,7 @@
 //! Blocks: CommonMark's container and leaf structure, line by line.
 
-use std::ops::Range;
+use core::ops::Range;
+use td_std::prelude::*;
 
 use crate::{inline, Block, BlockKind, Document, Level, Marker, Span, SpanKind, Style, MAX_DEPTH};
 
@@ -539,7 +540,7 @@ impl<'a> Parser<'a> {
             Leaf::Paragraph(lines) => lines.push(past.pos..end),
             _ => {
                 self.close_leaf();
-                self.leaf = Leaf::Paragraph(std::iter::once(past.pos..end).collect());
+                self.leaf = Leaf::Paragraph(core::iter::once(past.pos..end).collect());
             }
         }
     }
@@ -562,7 +563,7 @@ impl<'a> Parser<'a> {
     }
 
     fn close_leaf(&mut self) {
-        match std::mem::replace(&mut self.leaf, Leaf::None) {
+        match core::mem::replace(&mut self.leaf, Leaf::None) {
             Leaf::None => {}
             Leaf::Paragraph(lines) => {
                 let source = match (lines.first(), lines.last()) {
@@ -666,7 +667,7 @@ impl<'a> Parser<'a> {
             levels: levels_start..self.doc.levels.len(),
             spans: spans_start..self.doc.spans.len(),
             source,
-            blank_before: std::mem::take(&mut self.blank),
+            blank_before: core::mem::take(&mut self.blank),
         });
     }
 }

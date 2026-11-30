@@ -34,7 +34,7 @@ native-compositor-tests = true
 # workspace. It is standalone — its own workspace root — with a lock that
 # names itself and the td siblings it draws through. No external
 # dependencies (AGENTS.md principle 2): `std` and td's own crates, and std is
-# the pinned toolchain rather than a cargo dep (AGENTS.md "std, not no_std").
+# the pinned toolchain rather than a cargo dep.
 #
 # From a nested checkout (.claude/worktrees/* lives physically under the main
 # checkout) cargo walks past this repo's root manifest and is captured by the

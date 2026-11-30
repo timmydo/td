@@ -79,6 +79,9 @@ dependencies = [
 [[package]]
 name = "td-markdown"
 version = "0.1.0"
+dependencies = [
+ "td-std",
+]
 
 [[package]]
 name = "td-png"
@@ -106,6 +109,10 @@ dependencies = [
  "td-fs",
  "td-pty",
 ]
+
+[[package]]
+name = "td-std"
+version = "0.1.0"
 
 [[package]]
 name = "td-test-compositor"

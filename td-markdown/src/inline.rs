@@ -1,8 +1,9 @@
 //! Inlines: code spans, emphasis, strikethrough, links, images, autolinks
 //! and line breaks, over a paragraph's lines joined by newlines.
 
-use std::collections::HashMap;
-use std::ops::Range;
+use core::ops::Range;
+use td_std::collections::BTreeMap;
+use td_std::prelude::*;
 
 use crate::{Link, Span, SpanKind, Style};
 
@@ -80,7 +81,7 @@ struct Inline<'a> {
     pairs: Vec<(usize, usize, Style)>,
     links: &'a mut Vec<Link>,
     /// Each backtick run's start, by its length.
-    ticks: HashMap<usize, Vec<usize>>,
+    ticks: BTreeMap<usize, Vec<usize>>,
 }
 
 fn punctuation(c: char) -> bool {
@@ -103,7 +104,7 @@ pub(crate) fn parse(source: &str, lines: &[Range<usize>], links: &mut Vec<Link>)
         segments.push((text.len(), line.start));
         text.push_str(source.get(line.clone()).unwrap_or(""));
     }
-    let mut ticks: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut ticks: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     let bytes = text.as_bytes();
     let mut at = 0;
     while at < bytes.len() {

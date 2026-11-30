@@ -45,6 +45,32 @@ must still be reviewed and guarded. There is no global allocator override,
 catch-unwind recovery from OOM, or claim to prevent a kernel/cgroup OOM kill.
 Allocator success need not mean physical pages have been committed.
 
+## Caller-supplied storage
+
+Storage belongs to the caller, who knows the operation's lifetime and
+memory limit. A new production API, or one whose signature changes, takes
+it as a parameter rather than allocating on its own account. In order of
+preference:
+
+1. A caller buffer, `&mut [T]` or `&mut [u8]`, returning the length used
+   or a typed error when it is too small. The callee allocates nothing.
+2. Growable caller storage: `&mut BudgetVec<T>`, `&mut BudgetString`, or
+   a `&mut Vec<T>` the callee grows only through this crate's helpers.
+   The caller can reuse it across calls; the callee appends and leaves
+   earlier contents alone on failure.
+3. A `&Budget` (or a child the caller made for the operation) from which
+   the callee builds and returns owned storage, charged to it.
+
+A callee that returns a `Vec`, `String` or `Box` it made itself without a
+caller-supplied context is the pattern this replaces. Scratch a callee
+needs only during the call comes from the caller's storage too, or from a
+fixed-size stack buffer. One converted API does not oblige its crate's
+others to convert, and an edit inside a function that keeps its
+signature does not oblige it either. Wider conversion follows the
+operation boundaries under "Adoption and enforcement", each operation
+cut over completely with its callers (AGENTS.md principle 4); the
+allocation guard's ratchet still records what remains.
+
 ## Scoped admission and failure tests
 
 `with_reservation_limit(n, f)` admits at most n capacity-growing reservation

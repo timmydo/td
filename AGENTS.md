@@ -275,14 +275,15 @@ message.
   `builder/src/crypto_policy.rs` pins for td-crypto, td-tls-provider and
   td-mta. `DEVELOPMENT.md`, "Crate manifests and locks", carries the full
   manifest, lock and gate-discovery rules and that admission.
-- New production buffer/string growth uses `td-alloc` or a reviewed
-  allocation-free strategy; exceptions require a specifically reviewed debt
-  amendment. Propagate reservation failures without allocating diagnostics.
-  `td-alloc/DESIGN.md` owns the source guard, recorded legacy debt, failure
-  tests and migration limits.
-- Use `std`, not `no_std`. Allocate buffers and collections outside hot loops
-  where practical. Keep comments terse and explain a non-obvious why; design
-  rationale and review history belong in the commit message or normative doc.
+- Libraries are `no_std` outside tests where possible, taking heap types
+  from `td-std` (`td-std/DESIGN.md`).
+- Callers supply storage: new or changed APIs take a buffer, td-alloc
+  storage or `Budget` instead of allocating. Production growth uses
+  `td-alloc`, a reviewed allocation-free strategy or a debt amendment;
+  propagate reservation failures without allocating diagnostics
+  (`td-alloc/DESIGN.md`). Allocate outside hot loops where practical.
+- Keep comments terse, explaining a non-obvious why; rationale and review
+  history belong in commit messages or normative docs.
 - Declare a constant list as a slice, `const NAMES: &[&str] = &[...]`: two
   branches that each add an entry and bump a `[&str; N]` can merge without
   conflict into a mis-sized array that does not compile. Keep `[T; N]` only

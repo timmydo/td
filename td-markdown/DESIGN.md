@@ -1,7 +1,8 @@
 # td-markdown: Markdown structure as source ranges
 
-This std-only crate parses Markdown, the subset a chat model writes, into
-leaf blocks and inline spans that name byte ranges of the source. It owns
+This `no_std` crate, over td-std (td-std/DESIGN.md), parses Markdown, the
+subset a chat model writes, into leaf blocks and inline spans that name
+byte ranges of the source. It owns
 no rendering, no I/O and no clock, and it decodes nothing: a span is a
 slice of the source, so a renderer draws the source's own characters and a
 copy of a selection takes the source as written. td-agent's transcript is
