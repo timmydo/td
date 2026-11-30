@@ -39,9 +39,6 @@ pub const KEY: usize = 19;
 pub const EXPIRY_KEY: usize = 26;
 const HEAD_FIXED: usize = 1 + 32 + 8 + 8 + 8 + 2 + 2;
 pub const HEAD_MAX: usize = HEAD_FIXED + 4 * MAX_STATEMENTS;
-/// Ops one receipt writes: the two trees' creation, its rows and its
-/// expiry entry.
-pub const MAX_OPS: usize = 2 + 1 + MAX_PARTS + 1;
 
 /// No receipt requested.
 pub const NO_OP_ID: [u8; 16] = [0; 16];

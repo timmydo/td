@@ -42,6 +42,9 @@ pub enum Error {
     Space,
     /// A fixed queue or table is full; the operation may succeed later.
     Busy(&'static str),
+    /// A transaction reached a run-time bound (DESIGN.md §12): it aborts
+    /// with `Budget`.
+    Budget,
     /// The engine stopped after an I/O failure and does nothing more.
     Failed,
     /// A lock was poisoned by a thread that panicked holding it.
@@ -109,6 +112,7 @@ impl fmt::Display for Error {
             Error::Alloc => f.write_str("allocation refused"),
             Error::Space => f.write_str("no space in the store"),
             Error::Busy(what) => write!(f, "busy: {what}"),
+            Error::Budget => f.write_str("transaction over its budget"),
             Error::Failed => f.write_str("store failed after an I/O error"),
             Error::Poisoned => f.write_str("lock poisoned"),
             Error::Discard(what) => write!(f, "discard the group: {what}"),

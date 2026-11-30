@@ -447,7 +447,8 @@ of an operation records, under the free-set mutex, the free blocks it
 counted on plus the blocks the group then held (allocated, less those
 of them it freed) as the group's **claim**, the largest so far; an
 upload must leave the claim less what the group holds now, and the
-group's end clears it. So the blocks an operation was promised are
+group's end clears it in the same hold, so no upload sees an ended
+group's claim. So the blocks an operation was promised are
 still free when it allocates, the check and the allocation being two
 lock holds, and a group re-applied after a discard (section 12) finds
 every block its first pass found, even past pages it freed: the first
@@ -1069,13 +1070,61 @@ transaction that passed everything is applied. The overlay is then the
 log record. A failed transaction leaves no trace and does not disturb
 its group.
 
-Before applying, the engine checks each tree operation against the
-group's state: the tree exists (or, for `tree_new`, does not), id 0 is
-the engine's own, ids 6 to 15 cannot be created, the engine's trees
-(blobs, receipts, receipt expiry) take no client operation, at most
-4,096 trees of which the client may hold 4,093, room for the engine's
-three kept until they exist, and the key and inline limits. A
-transaction that fails here is refused `Invalid` with nothing applied.
+A transaction is a **program** (`txn::Program`) the writer runs with a
+`Tx`: `get` by tree and key; up to 16 cursors, forward or reverse
+between two bounds (an edge, or a key included or excluded); `put` and
+`delete`, each a table row or another entry (`Write`); `tree_new` and
+`tree_drop`; blob reference changes; and `result`, appended into the
+request's 16 KiB answer slot, which the receipt stores. Reads see the
+group's newest state, unsealed pages included, under the overlay: a
+put replaces the tree's row, a second put the first, a delete hides
+it, and a tree dropped or created again hides every earlier row. A
+cursor seeks the overlay afresh past its last key each step, so it
+sees a write made ahead of it and not one behind. It reads the tree's
+next leaf when asked for the row there, never ahead. A cursor that
+returned its end stays ended, whatever is written after, and so does
+one whose tree is created or dropped since it opened. Tree operations
+decided before the request are the built-in program `txn::Ops`, not a
+second path.
+
+The overlay is preallocated at open for the bounds below: 32,768
+entries sorted by tree and key over a 4 MiB arena of keys and values
+(a rewrite appends only its value), 8,192 distinct trees created or
+dropped, the cursors' key and value buffers. Nothing grows on the
+request path.
+
+Each call is checked against the group's state under the overlay: the
+tree exists (or, for `tree_new`, does not), id 0 is the engine's own,
+ids 6 to 15 cannot be created, the engine's trees (blobs, receipts,
+receipt expiry) take no client operation, at most 4,096 trees of which
+the client may hold 4,093, room for the engine's three kept until they
+exist, and the key and inline limits. A refusal stops the program
+with `Stop::Error`; the program stops itself with `Stop::Abort`, a
+declared constraint (`Constraint(call, code)`, the schema's
+`abort NAME = N`, code 0 for an undeclared one), and the engine's
+bounds stop it with `Budget` or `Deadline`, each naming the call
+`Tx::set_call` last set. The first stop sticks: every later call
+returns it and the engine answers it whatever the program returns, an
+abort `Aborted` and a refusal `Rejected`, with nothing applied and the
+group going on; a fatal error fails the store.
+
+When the program returns, the engine checks its record's size against
+the payload bound, the receipt included, then its blob changes
+(section 11), then room in the group: one that does not fit the open
+group closes it and runs again in the next. Applying is canonical:
+blob changes, drops of trees the group held, creations, rows in key
+order (a delete in a tree the transaction created is left out), then
+the receipt.
+
+A program must be deterministic given what it reads through `Tx` and
+its parameters. Its only clock is `Tx::now_ms`, the group's clock,
+fixed for the group and kept when it is applied again; no counter or
+other state may outlive a run. Re-applying a discarded group (below)
+runs each member's program again from scratch against the same state,
+without the deadline and storage-read bounds, which it passed once.
+The engine keeps a digest of each member's record and result from the
+first pass; a re-run that writes or answers otherwise fails the store,
+since the members judged after it saw the first.
 
 Application is guarded, not reserved for the worst case. Before each
 transaction, if unsealed pages pin more than a quarter of the cache, or
@@ -1101,8 +1150,9 @@ re-applied member refused again `Busy` or `Space` does not fail the
 store: the engine discards the group whole, leaving the trees, the
 free set, the claim, the blob bytes linked and the tickets as at its start,
 and answers every request from the group's first on
-`Busy("group abandoned, retry")`, but for refusals of a request's own
-size, which no state decided; groups the call closed before stand.
+`Busy("group abandoned, retry")`, but for answers no group state
+decided (a request's own size, another epoch, an expiry over 24 hours
+ahead), which stand; groups the call closed before stand.
 Any other refusal on re-apply means the engine decided otherwise than
 it did, and a retry could loop for ever: like a re-applied member's
 I/O error or damage, and any write or sync error, it enters `Failed`.
@@ -1133,12 +1183,24 @@ tree id `u32` big endian:
 42  8   bytes    key plus value bytes of every row
 ```
 
-Bounds per transaction: 4,096 row writes, 32,768 tree operations, 4 MiB
-of log payload, 65,536 row visits, 256 storage reads. A cache miss in
-the writer stalls every commit, so at the storage-read bound the
-transaction aborts with `Budget`; the pages it loaded stay cached and a
-retry proceeds. A transaction whose deadline passed in the queue is
-dropped unapplied.
+Bounds per transaction, counted as the program calls, so its record's
+receipt and blob-link operations are outside the counts and within the
+payload: 65,536 row visits; 256 storage reads, the directory's pages
+included; 4,096 table-row writes; 32,768 tree operations (every put,
+delete, creation and drop, a rewrite counted again); 4 MiB of log
+payload, counted per call from the record's fixed cost and once more
+exactly when the program returns; 16 cursors open at once; 8,192
+distinct trees created or dropped; 64 blob changes; a 16 KiB result. One
+past any aborts `Budget`. A visit is one each: a get; a row of the tree
+a cursor reads within its range; an overlay entry a cursor passes or
+yields (a row only the overlay holds, a delete, a dropped tree's stale
+row); a cursor's end, and each step after it. So an index entry and the
+row it leads to, read by the planner, are two. A cache miss in the
+writer stalls every commit, so the 257th aborts before it reads; the
+pages loaded stay cached and a retry proceeds. A transaction whose
+deadline, on the monotonic clock, passed in the queue is dropped unrun
+(`Deadline`, call 0); one passing while it runs aborts `Deadline` at its
+next call.
 
 ### Outcomes
 
@@ -1148,7 +1210,8 @@ The server's answer is `Committed(commit_seq, results)` or
 `Mismatch`, `EpochChanged`. Both are definite. The client library reports:
 
 The engine's own answer per request is `Committed(commit_seq)`;
-`Aborted` with `EpochChanged`, `Expired`, `Mismatch` or `Abandoned`;
+`Aborted` with `EpochChanged`, `Expired`, `Mismatch`, `Abandoned`, or
+a program's `Constraint`, `Budget` or `Deadline` and its call;
 `Rejected` with an engine refusal, nothing applied (`Invalid`, `Space`,
 `Busy`; the server reports `Space` as that code and `Busy` as
 retryable); and, for `Resolve`, `Absent` or `Forgotten`.
@@ -1195,16 +1258,17 @@ The engine takes role and statement ids from the server as opaque
 persistent ids and stores and compares them; grants are the server's.
 `run_group` takes transactions and `Resolve`s in one queue, so a fence
 commits in its group like a transaction. For a `Txn` it checks, in
-order: the request's own bounds (section 18), the epoch, the 24-hour
-bound, the receipt, the expiry (past when below the group's clock), room
-in the log, then the tree operations (above); a `Resolve` needs room
-only for a fence. So a resend is answered from its receipt while the
-log is full. A stored outcome comes back with the receipt's result,
-copied into a buffer of 16 KiB per request allocated at open. The
-engine and every snapshot also look up a receipt's head by role and
-`op_id` alone (`receipt`), so that the server answers a resend before
-it executes the statements again; `run_group` decides again against the
-newest state.
+order: the request's own bounds (a role, at most 64 statements), the
+epoch, the 24-hour bound, the receipt, the expiry (past when below the
+group's clock), the deadline, room in the log for its fixed record, then
+runs the program (above); a `Resolve` needs room only for a fence. So a
+resend is answered from its receipt while the log is full, without
+running its program. A stored outcome comes back with the receipt's
+result, copied into a buffer of 16 KiB per request allocated at open,
+where a fresh commit's program wrote its own. The engine and every
+snapshot also look up a receipt's head by role and `op_id` alone
+(`receipt`), so that the server answers a resend before it executes the
+statements again; `run_group` decides again against the newest state.
 
 Role and statement ids are assigned by the catalog when a version
 declaring them activates, from counters in the schema ledger, and are
@@ -2045,7 +2109,7 @@ requires.
 | Blob uploads in progress | 16, 2 GiB reserved in total; deadline at most 1 h |
 | Blob changes per transaction | 64 |
 | Tables / trees | 256 / 4,096, of which a client's 4,093 |
-| Tree creations and drops per transaction | 8,192 |
+| Distinct trees created or dropped per transaction | 8,192 |
 | Trees one group touches | 8,192 |
 | Columns per table | 64 |
 | Indexes per table | 16; key columns 8, primary key columns 8 |
@@ -2070,8 +2134,10 @@ requires.
 | Values an expression program holds at once | 128 |
 | Plans of a schema | 4 MiB: at most 38,836 expressions, 108 B each |
 | Storage reads | 4,096 per query; 256 per transaction |
+| Row visits per transaction | 65,536 (section 12) |
+| Cursors a transaction holds open | 16 |
 | Calls per transaction | 64 |
-| Row writes / tree operations per transaction | 4,096 / 32,768, receipt included |
+| Row writes / tree operations per transaction | 4,096 / 32,768 program calls; receipt and blob links outside |
 | Log payload per transaction / group | 4 MiB / 8 MiB |
 | Transactions per group | 64 |
 | Transaction result (receipt) | 16 KiB |
@@ -2237,7 +2303,31 @@ answer.
   around request paths, snapshots and cursors held across groups and
   checkpoints, receipted transactions, resends, `Resolve` and
   maintenance steps included; uploads, links, blob reads, unlinks and
-  their checkpoints too).
+  their checkpoints too; programs with cursors, writes, trees, results,
+  aborts and bounds, in groups discarded and re-applied).
+- **Programs**: a transaction reads its own writes (a put replacing, a
+  second put the first, a delete hiding a row, a tree dropped and
+  created again), and cursors merge the overlay with the tree both ways
+  over every kind of range, stepping across keys only the overlay holds
+  and seeing writes ahead of them, not behind; an ended cursor stays
+  ended, one whose tree is dropped or created again ends, and none reads
+  a leaf ahead. Seeded gets, writes and four cursors at once over two
+  trees, a tree dropped and created again, run second in a group over
+  the first member's unsealed pages, agree with a map; what commits is
+  the map, through a reopen. A program aborting part way, or ignoring a
+  refusal, leaves no trace and its group goes on; one returning `Budget`
+  itself is aborted so. Each bound holds at its limit and aborts
+  `Budget` one past, naming the call (visits over deletes, stale rows
+  and empty cursors included, cursors, distinct trees, blob changes);
+  the 257th cache miss, directory pages counted, aborts unread and the
+  retry commits from the pages kept; a full log refuses a program unrun;
+  a deadline passed in the queue drops a transaction unrun, and one
+  passing as it runs aborts `Deadline`. A program that writes, answers
+  or aborts otherwise when its discarded group is applied again fails
+  the store; a deterministic one commits. A receipt holds the program's
+  result, and a resend and `Resolve` answer it without running the
+  program, through a reopen. Crash enumeration, the model and the
+  threaded uploads run their transactions as programs.
 - **Receipts**: each rule alone: a resend with the same digest returns
   the stored outcome and result and applies nothing, past its expiry
   too; another digest is `Mismatch`, another epoch `EpochChanged`, a
@@ -2255,7 +2345,8 @@ answer.
   receipt trees and no other reserved tree; a full tree table keeps
   room for the engine's trees; a discarded member's group re-applies
   receipts and fences, the receipt trees created in it, through a
-  reopen. On a full store receipted
+  reopen; an abandoned group keeps its `EpochChanged` and 24-hour
+  answers. On a full store receipted
   transactions with no ops are ordinary and receipted deletes leave half
   the reserve, so receipt-less deletes and maintenance run at once; a
   maintenance step refused with `Space` is halved until it fits, and

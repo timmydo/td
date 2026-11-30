@@ -25,8 +25,39 @@ use crate::error::{Error, BUSY_CACHE, BUSY_CACHE_TABLE};
 use crate::io::Storage;
 use crate::layout::{read_block, seal, write_block, Block, Kind, Pointer, BLOCK};
 use crate::page::Node;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, RwLock, TryLockError};
+
+/// Storage reads a caller may still make: each cache miss takes one,
+/// and a miss with none left is [`Error::Budget`] with nothing read, so
+/// what was read before stays cached (DESIGN.md §12).
+pub struct Reads(Cell<u64>);
+
+impl Reads {
+    pub const fn new(reads: u64) -> Self {
+        Self(Cell::new(reads))
+    }
+
+    pub const fn unlimited() -> Self {
+        Self::new(u64::MAX)
+    }
+
+    pub fn left(&self) -> u64 {
+        self.0.get()
+    }
+
+    /// Take one read, or refuse.
+    fn take(&self) -> Result<(), Error> {
+        match self.0.get().checked_sub(1) {
+            Some(left) => {
+                self.0.set(left);
+                Ok(())
+            }
+            None => Err(Error::Budget),
+        }
+    }
+}
 
 /// The fewest frames a production cache may have.
 pub const MIN_FRAMES: usize = 1024;
@@ -387,6 +418,17 @@ impl<S: Storage> Cache<S> {
         kind: Kind,
         f: impl FnOnce(&Block) -> R,
     ) -> Result<R, Error> {
+        self.read_within(ptr, kind, None, f)
+    }
+
+    /// [`read`](Self::read), a miss taking one of `reads`.
+    pub fn read_within<R>(
+        &self,
+        ptr: Pointer,
+        kind: Kind,
+        mut reads: Option<&Reads>,
+        f: impl FnOnce(&Block) -> R,
+    ) -> Result<R, Error> {
         if ptr.is_null() {
             return Err(Error::corrupt(
                 "null pointer",
@@ -412,6 +454,9 @@ impl<S: Storage> Cache<S> {
                 }
                 frame.referenced.store(true, Ordering::Relaxed);
                 return Ok(f(&slot.block));
+            }
+            if let Some(r) = reads.take() {
+                r.take()?;
             }
             let (i, mut slot) = self.victim()?;
             {

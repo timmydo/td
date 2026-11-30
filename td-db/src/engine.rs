@@ -15,7 +15,7 @@
 use crate::blob::{self, BlobAdd, BlobChange, Run, Taken, MAX_BLOB_CHANGES, MAX_RUNS, RUN_LEN};
 use crate::btree::{self, Budget, Cursor, Direction, Root, Start, Step, Writer, MAX_HEIGHT};
 use crate::bytes::{put, put_u64, u64_at};
-use crate::cache::Cache;
+use crate::cache::{Cache, Reads};
 use crate::checksum::H128;
 use crate::db::{Attached, Db, Snapshot};
 use crate::error::{
@@ -27,9 +27,10 @@ use crate::io::{Clock, IoOp, Storage};
 use crate::key::KEY_MAX;
 use crate::layout::{verify, Block, Header, Kind, Pointer, BLOCK, BLOCK64};
 use crate::log::{
-    ops_len, EntryHeader, GroupBuf, Mirror, Op, Ring, Seal, Txns, HEADER, MAX_COUNT, MAX_PAYLOAD,
+    EntryHeader, GroupBuf, Mirror, Op, Ring, Seal, Txns, HEADER, MAX_COUNT, MAX_PAYLOAD,
     MAX_RESULT, MAX_TXN_PAYLOAD, PROBE, SECTOR64, TXN_FIXED,
 };
+use crate::overlay::{IdTable, Overlay};
 use crate::page::{Node, INLINE_MAX};
 use crate::receipt::{
     self, Head, Status, DAY_MS, GRACE_MS, MAINTENANCE_RECEIPTS, MAX_STATEMENTS, NO_OP_ID,
@@ -37,6 +38,10 @@ use crate::receipt::{
 pub use crate::receipt::{RECEIPTS, RECEIPT_EXPIRY};
 use crate::store::{Checkpoint, CreateOptions, Store};
 use crate::superblock::{self, Superblock};
+use crate::txn::{
+    Access, Program, Slot, Stop, Tx, TxCursor, Write, MAX_CURSORS, MAX_READS, MAX_ROW_WRITES,
+    MAX_VISITS,
+};
 
 /// Reserved tree ids (DESIGN.md §8). The directory, the blobs tree and
 /// the receipt trees, [`RECEIPTS`] and [`RECEIPT_EXPIRY`], are the
@@ -151,9 +156,10 @@ pub struct Published {
     pub trees: u32,
 }
 
-/// A client transaction (DESIGN.md §12). Statements and roles are
-/// the caller's persistent ids; the engine stores and compares them.
-#[derive(Clone, Copy, Debug)]
+/// A client transaction (DESIGN.md §12): its identity and a program the
+/// writer runs. Statements and roles are the caller's persistent ids;
+/// the engine stores and compares them.
+#[derive(Clone, Copy)]
 pub struct TxnRequest<'a> {
     /// Nonzero.
     pub role: u16,
@@ -169,13 +175,12 @@ pub struct TxnRequest<'a> {
     /// The canonical calls and parameters; the request digest is
     /// SHA-256 over the role, the epoch and these bytes.
     pub request: &'a [u8],
-    /// What the receipt stores as the transaction's result, at most
-    /// 16 KiB.
-    pub result: &'a [u8],
-    pub ops: &'a [Op<'a>],
-    /// Blob references gained and lost, at most 64; applied before
-    /// `ops`, gains first (DESIGN.md §11).
-    pub blobs: &'a [BlobChange],
+    /// The monotonic time past which it is not run, or aborts
+    /// `Deadline` while it runs; `u64::MAX` for none.
+    pub deadline_ns: u64,
+    /// What it does; the precomputed operations of [`Ops`](crate::txn::Ops)
+    /// are a program too.
+    pub program: &'a dyn Program,
 }
 
 /// `Resolve` (DESIGN.md §12): what became of (`role`, `op_id`).
@@ -213,6 +218,14 @@ pub enum Abort {
     Mismatch,
     /// A `Resolve` fenced its `op_id`.
     Abandoned,
+    /// The program aborted at call `call` with a constraint: the
+    /// schema's declared abort `code`, or 0 for an undeclared one.
+    Constraint { call: u8, code: u16 },
+    /// A run-time bound (DESIGN.md §12) stopped call `call`.
+    Budget { call: u8 },
+    /// The transaction's deadline passed: in the queue (`call` 0, never
+    /// run) or while call `call` ran.
+    Deadline { call: u8 },
 }
 
 /// The engine's answer to one request (DESIGN.md §12, "Outcomes").
@@ -306,6 +319,8 @@ enum Member {
 /// What [`Engine::admit`] decided for a request.
 enum Admit {
     Answer(Outcome),
+    /// An answer no group state decided, which an abandoned group keeps.
+    Fixed(Outcome),
     Apply(Member),
 }
 
@@ -313,12 +328,19 @@ enum Admit {
 struct Members {
     first_seq: u64,
     list: [Member; GROUP_MAX],
+    /// Where each member's record ends in the group's payload.
+    ends: [usize; GROUP_MAX],
     len: usize,
 }
 
 impl Members {
-    fn iter(&self) -> impl Iterator<Item = Member> + '_ {
-        self.list.iter().copied().take(self.len)
+    fn new(first_seq: u64) -> Self {
+        Self {
+            first_seq,
+            list: [Member::Maintenance; GROUP_MAX],
+            ends: [0; GROUP_MAX],
+            len: 0,
+        }
     }
 }
 
@@ -344,88 +366,6 @@ pub struct Maintenance {
     pub more: bool,
     /// The step's commit, if it deleted anything.
     pub commit_seq: Option<u64>,
-}
-
-const NO_ID: u64 = u64::MAX;
-
-/// A fixed map from tree id to a small value, for the trees one group
-/// or transaction touches, so that each op finds its tree in constant
-/// expected time: Fibonacci hashing and linear probing in at least
-/// twice as many slots as entries, cleared through the slots it filled.
-struct IdTable {
-    keys: Vec<u64>,
-    vals: Vec<u32>,
-    filled: Vec<usize>,
-    cap: usize,
-    mask: usize,
-}
-
-impl IdTable {
-    fn new(entries: usize) -> Result<Self, Error> {
-        let slots = entries
-            .checked_mul(2)
-            .and_then(usize::checked_next_power_of_two)
-            .ok_or(Error::Invalid("id table"))?;
-        Ok(Self {
-            keys: td_alloc::filled(slots, NO_ID)?,
-            vals: td_alloc::filled(slots, 0)?,
-            filled: td_alloc::with_capacity(entries)?,
-            cap: entries,
-            mask: slots - 1,
-        })
-    }
-
-    /// The slot holding `id`, or the empty slot where it would go.
-    fn slot(&self, id: u32) -> usize {
-        let mut i = (u64::from(id).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize & self.mask;
-        // At most half the slots are filled, so an empty one is near.
-        for _ in 0..=self.mask {
-            match self.keys.get(i) {
-                Some(&k) if k != NO_ID && k != u64::from(id) => i = (i + 1) & self.mask,
-                _ => break,
-            }
-        }
-        i
-    }
-
-    fn get(&self, id: u32) -> Option<u32> {
-        let i = self.slot(id);
-        if self.keys.get(i) == Some(&u64::from(id)) {
-            self.vals.get(i).copied()
-        } else {
-            None
-        }
-    }
-
-    /// Set `id` to `val`; `Busy` when the table holds its capacity.
-    fn set(&mut self, id: u32, val: u32) -> Result<(), Error> {
-        let i = self.slot(id);
-        let key = self.keys.get_mut(i).ok_or(Error::Invalid("id table"))?;
-        if *key != u64::from(id) {
-            if self.filled.len() >= self.cap {
-                return Err(Error::Busy("too many trees"));
-            }
-            *key = u64::from(id);
-            td_alloc::push(&mut self.filled, i)?;
-        }
-        if let Some(v) = self.vals.get_mut(i) {
-            *v = val;
-        }
-        Ok(())
-    }
-
-    fn len(&self) -> usize {
-        self.filled.len()
-    }
-
-    fn clear(&mut self) {
-        for &i in &self.filled {
-            if let Some(k) = self.keys.get_mut(i) {
-                *k = NO_ID;
-            }
-        }
-        self.filled.clear();
-    }
 }
 
 /// An error after which the engine stops (DESIGN.md §7): any write or
@@ -463,9 +403,9 @@ fn check_kv(key: &[u8], value: Option<&[u8]>) -> Result<(), Error> {
     Ok(())
 }
 
-/// A request's log bytes at most, refusing what could never commit.
+/// A request's log bytes, refusing what could never commit: a fence's
+/// exactly, a transaction's least before its program ran.
 fn request_size(req: &Request<'_>) -> Result<usize, Error> {
-    let too_large = Error::Invalid("transaction too large");
     match req {
         Request::Txn(t) => {
             if t.role == 0 {
@@ -474,61 +414,7 @@ fn request_size(req: &Request<'_>) -> Result<usize, Error> {
             if t.statements.len() > MAX_STATEMENTS {
                 return Err(Error::Invalid("more than 64 statements"));
             }
-            if t.result.len() > MAX_RESULT {
-                return Err(Error::Invalid("result too large"));
-            }
-            let receipt_ops = if t.op_id == NO_OP_ID {
-                0
-            } else {
-                receipt::MAX_OPS
-            };
-            if t.blobs.len() > MAX_BLOB_CHANGES {
-                return Err(Error::Invalid("more than 64 blob references"));
-            }
-            // A gain is at most a link and a reference, after the blobs
-            // tree's creation.
-            let blob_ops = if t.blobs.is_empty() {
-                0
-            } else {
-                1 + 2 * t.blobs.len()
-            };
-            if t.ops
-                .len()
-                .saturating_add(receipt_ops)
-                .saturating_add(blob_ops)
-                > MAX_TXN_OPS
-            {
-                return Err(too_large);
-            }
-            let mut n = ops_len(t.ops).ok_or(Error::Invalid("transaction field too long"))?;
-            if !t.blobs.is_empty() {
-                n = n.saturating_add(BLOBS_TREE_LEN);
-            }
-            for change in t.blobs {
-                n = n.saturating_add(match change {
-                    BlobChange::Add(add) => add.log_len(),
-                    BlobChange::Remove(_) => blob::REF_LEN,
-                });
-            }
-            if t.op_id != NO_OP_ID {
-                let head = Head::new(
-                    Status::Committed,
-                    [0; 32],
-                    0,
-                    t.expires_ms,
-                    t.schema_version,
-                    t.statements,
-                    t.result.len(),
-                )?;
-                let rows = receipt::Rows::new(t.role, &t.op_id, &head, t.result)?;
-                n = n
-                    .saturating_add(receipt::TREES_LEN)
-                    .saturating_add(rows.encoded_len());
-            }
-            if n > MAX_TXN_PAYLOAD {
-                return Err(too_large);
-            }
-            Ok(n)
+            Ok(TXN_FIXED)
         }
         Request::Resolve(r) => {
             if r.role == 0 || r.op_id == NO_OP_ID {
@@ -538,6 +424,13 @@ fn request_size(req: &Request<'_>) -> Result<usize, Error> {
         }
     }
 }
+
+/// The refusal of an expiry over 24 h ahead, which no state decides.
+const FAR_EXPIRY: Error = Error::Invalid("expiry more than 24 h ahead");
+
+/// A re-applied transaction wrote or answered otherwise than its first
+/// pass: its program is not deterministic (DESIGN.md §12).
+const REAPPLY_DIFFERS: Error = Error::Invalid("a re-applied transaction decided otherwise");
 
 /// Log bytes of the blobs tree's creation.
 const BLOBS_TREE_LEN: usize = 6;
@@ -571,12 +464,71 @@ pub fn space_reserve(grid: u64) -> u64 {
 /// Whether a transaction reclaims space: it changes something, and only
 /// deletes rows, drops trees and loses blob references (DESIGN.md §6),
 /// until commands can declare it.
-fn reclaims(ops: &[Op<'_>], blobs: &[BlobChange]) -> bool {
-    (!ops.is_empty() || !blobs.is_empty())
-        && ops
-            .iter()
-            .all(|op| matches!(op, Op::Delete { .. } | Op::TreeDrop { .. }))
+fn reclaims(ov: &Overlay, blobs: &[BlobChange]) -> bool {
+    let changes = ov.rows().next().is_some() || !ov.trees().is_empty() || !blobs.is_empty();
+    changes
+        && ov.rows().all(|r| r.value.is_none())
+        && ov.trees().iter().all(|t| !t.exists)
         && blobs.iter().all(|b| matches!(b, BlobChange::Remove(_)))
+}
+
+/// What one run of a transaction's program has spent and holds.
+struct RunState {
+    /// The first pass: the deadline and the storage reads bind.
+    first: bool,
+    now_ms: u64,
+    deadline_ns: u64,
+    call: u8,
+    visits: u64,
+    row_writes: u64,
+    ops: u64,
+    /// Log bytes the program's writes and blob changes took.
+    payload: usize,
+    reads: Reads,
+    /// The first stop: every later call returns it.
+    stop: Option<Stop>,
+    /// The request whose answer buffer takes the result.
+    answer: usize,
+    result_len: usize,
+    /// Trees after the transaction's creations and drops so far.
+    trees: u32,
+    next_cursor: u64,
+}
+
+impl RunState {
+    fn new() -> Self {
+        Self {
+            first: false,
+            now_ms: 0,
+            deadline_ns: u64::MAX,
+            call: 0,
+            visits: 0,
+            row_writes: 0,
+            ops: 0,
+            payload: TXN_FIXED,
+            reads: Reads::unlimited(),
+            stop: None,
+            answer: 0,
+            result_len: 0,
+            trees: 0,
+            next_cursor: 0,
+        }
+    }
+}
+
+/// One more row visit, or `Budget`.
+fn visit(run: &mut RunState) -> Result<(), Error> {
+    visits(run, 1)
+}
+
+/// `n` more row visits, or `Budget`.
+fn visits(run: &mut RunState, n: u64) -> Result<(), Error> {
+    let v = run.visits.saturating_add(n);
+    if v > MAX_VISITS {
+        return Err(Error::Budget);
+    }
+    run.visits = v;
+    Ok(())
 }
 
 /// The part of the space reserve `reserve` a transaction must leave
@@ -612,10 +564,15 @@ pub struct Engine<'d, S: Storage + Copy, C: Clock> {
     /// Tree id to its index in `touched`.
     touched_ix: IdTable,
     changed_trees: u64,
-    /// Whether each tree exists after the current transaction's tree
-    /// creations and drops so far, and how many of those it carries.
-    overlay: IdTable,
-    overlay_ops: usize,
+    /// The running transaction's write set (DESIGN.md §12), its blob
+    /// changes, its cursors and what it has spent.
+    ov: Overlay,
+    txn_blobs: Vec<BlobChange>,
+    cursors: Vec<Slot>,
+    run: RunState,
+    /// What each member of a discarded group wrote and answered, to
+    /// hold its re-application to.
+    reapplied: [H128; GROUP_MAX],
     /// The current transaction changed something the group must undo.
     txn_changed: bool,
     /// Blocks of the space reserve the current transaction must leave.
@@ -758,8 +715,17 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             touched: td_alloc::with_capacity(GROUP_TREES)?,
             touched_ix: IdTable::new(GROUP_TREES)?,
             changed_trees: 0,
-            overlay: IdTable::new(TXN_TREE_OPS)?,
-            overlay_ops: 0,
+            ov: Overlay::new(MAX_TXN_OPS, MAX_TXN_PAYLOAD, TXN_TREE_OPS)?,
+            txn_blobs: td_alloc::with_capacity(MAX_BLOB_CHANGES)?,
+            cursors: {
+                let mut v = td_alloc::with_capacity(MAX_CURSORS)?;
+                for _ in 0..MAX_CURSORS {
+                    td_alloc::push(&mut v, Slot::new()?)?;
+                }
+                v
+            },
+            run: RunState::new(),
+            reapplied: [H128::ZERO; GROUP_MAX],
             txn_changed: false,
             txn_leaves: 0,
             txn_pending: 0,
@@ -986,25 +952,23 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             return Err(if fatal(&e) { self.fail(e) } else { e });
         }
         let mut out = GroupOutcome::new(reqs.len());
-        let mut g = Members {
-            first_seq: 0,
-            list: [Member::Maintenance; GROUP_MAX],
-            len: 0,
-        };
+        let mut g = Members::new(0);
         let mut now = 0;
         let mut open = false;
         // The first request the open group's outcomes may depend on.
         let mut group_from = 0;
-        // Requests refused for their own size: no state decided that.
-        let mut sized = [false; GROUP_MAX];
-        for (i, req) in reqs.iter().enumerate() {
+        // Answers no group state decided: an abandoned group keeps them.
+        let mut fixed = [false; GROUP_MAX];
+        let mut i = 0;
+        while let Some(req) = reqs.get(i) {
             let n = match request_size(req) {
                 Ok(n) => n,
                 Err(e) => {
                     out.set(i, Outcome::Rejected(e));
-                    if let Some(f) = sized.get_mut(i) {
+                    if let Some(f) = fixed.get_mut(i) {
                         *f = true;
                     }
+                    i += 1;
                     continue;
                 }
             };
@@ -1012,7 +976,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             // the cache, or when this request's bytes would not fit the
             // ring behind it.
             let ring = self.ring.bytes();
-            let fits_log = |e: &Self| {
+            let fits_log = |e: &Self, n: usize| {
                 e.log_used()
                     .saturating_add(e.group.entry_size_with(n) as u64)
                     <= ring
@@ -1021,7 +985,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 && (g.len >= GROUP_MAX
                     || self.group.payload_len().saturating_add(n) > MAX_PAYLOAD
                     || self.cache.unsealed().saturating_mul(4) > self.cache.frames()
-                    || !fits_log(self))
+                    || !fits_log(self, n))
             {
                 self.close(&mut g, now, &mut out)?;
                 open = false;
@@ -1032,10 +996,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             if g.len == 0 {
                 if self.group.entry_size_with(n) as u64 > ring {
                     no_room = Some(Error::Invalid("transaction too large for the log"));
-                    if let Some(f) = sized.get_mut(i) {
-                        *f = true;
-                    }
-                } else if !fits_log(self) {
+                } else if !fits_log(self, n) {
                     no_room = Some(Error::Busy("log full"));
                 }
             }
@@ -1050,27 +1011,81 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             }
             let now_ms = u64::try_from(now).unwrap_or(0);
             let seq = g.first_seq + g.len as u64;
-            let member = match self.admit(req, i, seq, now_ms, no_room) {
+            let member = match self.admit(req, i, now_ms, no_room) {
                 Ok(Admit::Answer(o)) => {
                     out.set(i, o);
+                    i += 1;
+                    continue;
+                }
+                Ok(Admit::Fixed(o)) => {
+                    out.set(i, o);
+                    if let Some(f) = fixed.get_mut(i) {
+                        *f = true;
+                    }
+                    i += 1;
                     continue;
                 }
                 Ok(Admit::Apply(m)) => m,
                 Err(e) if fatal(&e) => return Err(self.fail(e)),
                 Err(e) => {
                     out.set(i, Outcome::Rejected(e));
+                    i += 1;
                     continue;
                 }
             };
-            match self.apply_member(reqs, member, seq, now_ms, true) {
+            if let (Member::Txn(_), Request::Txn(t)) = (member, req) {
+                // The program runs first; its record's size is known after.
+                let refused = match self.prepare(t, i, seq, now_ms) {
+                    Ok(size) => {
+                        if g.len > 0
+                            && (self.group.payload_len().saturating_add(size) > MAX_PAYLOAD
+                                || !fits_log(self, size))
+                        {
+                            // Room only in a new group, whose clock its
+                            // program must see: it runs again there.
+                            self.close(&mut g, now, &mut out)?;
+                            open = false;
+                            continue;
+                        }
+                        if self.group.entry_size_with(size) as u64 > ring {
+                            Some(Outcome::Rejected(Error::Invalid(
+                                "transaction too large for the log",
+                            )))
+                        } else if !fits_log(self, size) {
+                            Some(Outcome::Rejected(Error::Busy("log full")))
+                        } else {
+                            None
+                        }
+                    }
+                    Err(Stop::Abort(a)) => Some(Outcome::Aborted(a)),
+                    Err(Stop::Error(e)) if fatal(&e) => return Err(self.fail(e)),
+                    Err(Stop::Error(e)) => Some(Outcome::Rejected(e)),
+                };
+                if let Some(o) = refused {
+                    // Nothing of it applied: the group goes on.
+                    out.set(i, o);
+                    i += 1;
+                    continue;
+                }
+            }
+            match self.apply_member(reqs, member, seq, now_ms, true, false) {
                 Ok(()) => {
                     if let Some(slot) = g.list.get_mut(g.len) {
                         *slot = member;
                     }
+                    if let Some(end) = g.ends.get_mut(g.len) {
+                        *end = self.group.payload_len();
+                    }
                     g.len += 1;
                     let o = match member {
                         Member::Fence(_) => Outcome::Absent,
-                        _ => Outcome::Committed(seq),
+                        Member::Txn(_) => {
+                            if let Some(a) = self.answers_len.get_mut(i) {
+                                *a = u16::try_from(self.run.result_len).ok();
+                            }
+                            Outcome::Committed(seq)
+                        }
+                        Member::Maintenance => Outcome::Committed(seq),
                     };
                     out.set(i, o);
                 }
@@ -1080,7 +1095,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                     // A refusal before the request changed anything
                     // leaves the group as it was.
                     if self.txn_changed || self.writer.must_discard() {
-                        match self.discard_and_reapply(&g, reqs, now_ms) {
+                        match self.discard_and_reapply(&mut g, reqs, now_ms) {
                             Ok(()) => {}
                             Err(Error::Busy(_) | Error::Space) => {
                                 // A second refusal, for room, of what
@@ -1092,7 +1107,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                                 if let Err(e) = self.abandon_group(&mut g) {
                                     return Err(self.fail(e));
                                 }
-                                self.retry_from(group_from, &sized, &mut out);
+                                self.retry_from(group_from, &fixed, &mut out);
                                 return Ok(out);
                             }
                             // Anything else means a re-apply decided
@@ -1103,6 +1118,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                     }
                 }
             }
+            i += 1;
         }
         if g.len > 0 {
             self.close(&mut g, now, &mut out)?;
@@ -1116,10 +1132,10 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         Ok(out)
     }
 
-    /// The stored result of request `i` of the last [`run_group`]
-    /// call, when it was answered from a receipt: a resend's, or a
-    /// `Resolve`'s whose role holds every statement the receipt lists.
-    /// Valid until the next call.
+    /// The result of request `i` of the last [`run_group`] call: its
+    /// program's when it committed, or a receipt's when it was answered
+    /// from one, a resend's or a `Resolve`'s whose role holds every
+    /// statement the receipt lists. Valid until the next call.
     ///
     /// [`run_group`]: Self::run_group
     pub fn answer_result(&self, i: usize) -> Option<&[u8]> {
@@ -1135,7 +1151,6 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         &mut self,
         req: &Request<'_>,
         i: usize,
-        seq: u64,
         now: u64,
         no_room: Option<Error>,
     ) -> Result<Admit, Error> {
@@ -1143,10 +1158,10 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         match req {
             Request::Txn(t) => {
                 if t.epoch != epoch {
-                    return Ok(Admit::Answer(Outcome::Aborted(Abort::EpochChanged)));
+                    return Ok(Admit::Fixed(Outcome::Aborted(Abort::EpochChanged)));
                 }
                 if t.expires_ms > now.saturating_add(DAY_MS) {
-                    return Err(Error::Invalid("expiry more than 24 h ahead"));
+                    return Ok(Admit::Fixed(Outcome::Rejected(FAR_EXPIRY)));
                 }
                 // Looked up before the expiry is checked: a resend of a
                 // committed operation is answered even past it.
@@ -1175,19 +1190,22 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 if t.expires_ms < now {
                     return Ok(Admit::Answer(Outcome::Aborted(Abort::Expired)));
                 }
+                // Dropped unapplied: its program never runs.
+                if self.db.clock().monotonic_ns() >= t.deadline_ns {
+                    return Ok(Admit::Answer(Outcome::Aborted(Abort::Deadline { call: 0 })));
+                }
+                // No room for even its fixed record: refused unrun.
                 if let Some(e) = no_room {
                     return Err(e);
                 }
-                self.validate(t.ops)?;
-                self.validate_blobs(t.blobs, seq)?;
                 Ok(Admit::Apply(Member::Txn(i)))
             }
             Request::Resolve(r) => {
                 if r.epoch != epoch {
-                    return Ok(Admit::Answer(Outcome::Forgotten));
+                    return Ok(Admit::Fixed(Outcome::Forgotten));
                 }
                 if r.expires_ms > now.saturating_add(DAY_MS) {
-                    return Err(Error::Invalid("expiry more than 24 h ahead"));
+                    return Ok(Admit::Fixed(Outcome::Rejected(FAR_EXPIRY)));
                 }
                 if let Some(head) = self.receipt_head(r.role, &r.op_id)? {
                     // Another expiry is another operation's receipt: the
@@ -1225,6 +1243,8 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     /// Apply one member at `seq` and append its record to the group.
     /// On an error `txn_changed` says whether anything of it reached
     /// the trees or the free set.
+    /// A transaction applies the write set its program left; `rerun`
+    /// runs the program again first, as a re-applied group does.
     fn apply_member(
         &mut self,
         reqs: &[Request<'_>],
@@ -1232,7 +1252,19 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         seq: u64,
         now: u64,
         guard: bool,
+        rerun: bool,
     ) -> Result<(), Error> {
+        if let (true, Member::Txn(i)) = (rerun, member) {
+            let Some(Request::Txn(t)) = reqs.get(i) else {
+                return Err(Error::Invalid("group member"));
+            };
+            // It passed once against this state: anything else now is a
+            // program that is not deterministic.
+            self.run_program(t, i, now, false).map_err(|s| match s {
+                Stop::Error(e) => e,
+                Stop::Abort(_) => REAPPLY_DIFFERS,
+            })?;
+        }
         self.txn_changed = false;
         self.txn_pending = self.db.free_set()?.pending_releases();
         self.group.begin_txn()?;
@@ -1260,27 +1292,16 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 let Some(Request::Txn(t)) = reqs.get(i) else {
                     return Err(Error::Invalid("group member"));
                 };
-                let receipt = t.op_id != NO_OP_ID;
-                let reclaiming = reclaims(t.ops, t.blobs);
-                self.txn_leaves = reserve_left(self.reserve, reclaiming, receipt);
-                self.apply_blobs(t.blobs, seq, guard)?;
-                for op in t.ops {
-                    self.apply_logged(*op, guard)?;
-                }
-                if t.op_id == NO_OP_ID {
-                    return Ok(());
-                }
-                let d = self.digests.get(i).copied().unwrap_or_default();
-                let head = Head::new(
-                    Status::Committed,
-                    d,
-                    seq,
-                    t.expires_ms,
-                    t.schema_version,
-                    t.statements,
-                    t.result.len(),
-                )?;
-                self.write_receipt(t.role, &t.op_id, &head, t.result, guard)
+                // Lent out while the engine changes: an empty `Vec` or
+                // overlay takes each place, allocating nothing.
+                let ov = std::mem::take(&mut self.ov);
+                let blobs = std::mem::take(&mut self.txn_blobs);
+                let answers = std::mem::take(&mut self.answers);
+                let r = self.apply_txn(t, i, seq, guard, &ov, &blobs, &answers);
+                self.ov = ov;
+                self.txn_blobs = blobs;
+                self.answers = answers;
+                r
             }
             Member::Fence(i) => {
                 let Some(Request::Resolve(r)) = reqs.get(i) else {
@@ -1295,6 +1316,195 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             }
             Member::Maintenance => self.apply_maintenance(guard),
         }
+    }
+
+    /// Apply a transaction's write set: blob changes, gains first, then
+    /// tree drops, creations and rows in key order, then its receipt.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_txn(
+        &mut self,
+        t: &TxnRequest<'_>,
+        i: usize,
+        seq: u64,
+        guard: bool,
+        ov: &Overlay,
+        blobs: &[BlobChange],
+        answers: &[u8],
+    ) -> Result<(), Error> {
+        let receipt = t.op_id != NO_OP_ID;
+        self.txn_leaves = reserve_left(self.reserve, reclaims(ov, blobs), receipt);
+        self.apply_blobs(blobs, seq, guard)?;
+        for st in ov.trees() {
+            if self.tree_now(st.tree)?.is_some() {
+                self.apply_logged(Op::TreeDrop { tree: st.tree }, guard)?;
+            }
+        }
+        for st in ov.trees() {
+            if st.exists {
+                let op = Op::TreeNew {
+                    tree: st.tree,
+                    kind: st.kind,
+                };
+                self.apply_logged(op, guard)?;
+            }
+        }
+        for row in ov.rows() {
+            let fresh = ov.tree(row.tree).is_some();
+            let op = match row.value {
+                Some(value) => Op::Put {
+                    tree: row.tree,
+                    key: row.key,
+                    value,
+                },
+                // A tree new in this transaction holds no row to delete.
+                None if fresh => continue,
+                None => Op::Delete {
+                    tree: row.tree,
+                    key: row.key,
+                },
+            };
+            self.apply_logged(op, guard)?;
+        }
+        if !receipt {
+            return Ok(());
+        }
+        let len = self.run.result_len;
+        let result = i
+            .checked_mul(MAX_RESULT)
+            .and_then(|at| answers.get(at..at.checked_add(len)?))
+            .ok_or(Error::Invalid("answer"))?;
+        let d = self.digests.get(i).copied().unwrap_or_default();
+        let head = Head::new(
+            Status::Committed,
+            d,
+            seq,
+            t.expires_ms,
+            t.schema_version,
+            t.statements,
+            len,
+        )?;
+        self.write_receipt(t.role, &t.op_id, &head, result, guard)
+    }
+
+    /// Run request `i`'s program against the group's state on its first
+    /// pass and check what it left: the record's size, within the
+    /// transaction's payload, and its blob changes.
+    fn prepare(&mut self, t: &TxnRequest<'_>, i: usize, seq: u64, now: u64) -> Result<usize, Stop> {
+        self.run_program(t, i, now, true)?;
+        let size = self.record_size(t)?;
+        let blobs = std::mem::take(&mut self.txn_blobs);
+        let r = self.validate_blobs(&blobs, seq);
+        self.txn_blobs = blobs;
+        r?;
+        Ok(size)
+    }
+
+    /// Run `t`'s program from scratch into the write set. On the first
+    /// pass the deadline and the storage reads bind; a re-run, of what
+    /// passed once, is held to the deterministic bounds alone.
+    fn run_program(
+        &mut self,
+        t: &TxnRequest<'_>,
+        i: usize,
+        now: u64,
+        first: bool,
+    ) -> Result<(), Stop> {
+        self.ov.clear();
+        self.txn_blobs.clear();
+        for c in self.cursors.iter_mut() {
+            c.id = 0;
+        }
+        self.run = RunState {
+            first,
+            now_ms: now,
+            deadline_ns: if first { t.deadline_ns } else { u64::MAX },
+            reads: Reads::new(if first { MAX_READS } else { u64::MAX }),
+            answer: i,
+            trees: self.trees,
+            next_cursor: self.run.next_cursor,
+            ..RunState::new()
+        };
+        let program = t.program;
+        let r = program.run(&mut Tx { access: self });
+        for c in self.cursors.iter_mut() {
+            c.id = 0;
+        }
+        // Directory loads outside the program are the engine's own.
+        self.run.reads = Reads::unlimited();
+        match self.run.stop.or(r.err()) {
+            None => Ok(()),
+            Some(s) => Err(self.halt(s)),
+        }
+    }
+
+    /// The log bytes of the record the write set makes, as
+    /// [`Self::apply_txn`] writes it, and at most its receipt's and blob
+    /// links': within the transaction payload or `Budget`.
+    fn record_size(&mut self, t: &TxnRequest<'_>) -> Result<usize, Stop> {
+        let budget = Stop::Abort(Abort::Budget {
+            call: self.run.call,
+        });
+        let mut n = TXN_FIXED;
+        let mut k = 0;
+        while let Some(st) = self.ov.trees().get(k).copied() {
+            k += 1;
+            if self.tree_now(st.tree)?.is_some() {
+                n += 5;
+            }
+            if st.exists {
+                n += 6;
+            }
+        }
+        for row in self.ov.rows() {
+            let op = match row.value {
+                Some(value) => Op::Put {
+                    tree: row.tree,
+                    key: row.key,
+                    value,
+                },
+                None if self.ov.tree(row.tree).is_some() => continue,
+                None => Op::Delete {
+                    tree: row.tree,
+                    key: row.key,
+                },
+            };
+            n = n.saturating_add(op.encoded_len().ok_or(budget)?);
+        }
+        if !self.txn_blobs.is_empty() {
+            n = n.saturating_add(BLOBS_TREE_LEN);
+        }
+        for change in &self.txn_blobs {
+            n = n.saturating_add(match change {
+                BlobChange::Add(add) => add.log_len(),
+                BlobChange::Remove(_) => blob::REF_LEN,
+            });
+        }
+        if t.op_id != NO_OP_ID {
+            let len = self.run.result_len;
+            let result = self
+                .run
+                .answer
+                .checked_mul(MAX_RESULT)
+                .and_then(|at| self.answers.get(at..at.checked_add(len)?))
+                .unwrap_or_default();
+            let head = Head::new(
+                Status::Committed,
+                [0; 32],
+                0,
+                t.expires_ms,
+                t.schema_version,
+                t.statements,
+                len,
+            )?;
+            let rows = receipt::Rows::new(t.role, &t.op_id, &head, result)?;
+            n = n
+                .saturating_add(receipt::TREES_LEN)
+                .saturating_add(rows.encoded_len());
+        }
+        if n > MAX_TXN_PAYLOAD {
+            return Err(budget);
+        }
+        Ok(n)
     }
 
     /// Apply one op and append it to the open record.
@@ -1506,7 +1716,13 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
 
     fn close_inner(&mut self, g: &Members, now: i64) -> Result<(), Error> {
         let directory = self.seal_trees()?;
-        self.writer.end_group(&mut *self.db.free_set()?)?;
+        {
+            // In the same hold: no upload sees the claim of a group that
+            // can no longer be discarded.
+            let mut free = self.db.free_set()?;
+            self.writer.end_group(&mut free)?;
+            free.clear_claim();
+        }
         let seal = Seal {
             lsn: self.next_lsn,
             prev: self.chain,
@@ -1593,13 +1809,12 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
 
     /// Answer every request from `from` on retryably: each outcome was
     /// judged against the abandoned group's state, or not given yet.
-    /// Refusals of a request's own size, which no state decided, stand.
-    fn retry_from(&mut self, from: usize, sized: &[bool], out: &mut GroupOutcome) {
+    /// Answers no state decided stand: refusals of a request's own size,
+    /// another epoch and an expiry over 24 h ahead.
+    fn retry_from(&mut self, from: usize, fixed: &[bool], out: &mut GroupOutcome) {
         let retry = Outcome::Rejected(Error::Busy(BUSY_GROUP_RETRY));
         for k in from..out.len {
-            let keep = sized.get(k) == Some(&true)
-                && matches!(out.results.get(k), Some(Outcome::Rejected(_)));
-            if !keep {
+            if fixed.get(k) != Some(&true) {
                 out.set(k, retry);
                 if let Some(a) = self.answers_len.get_mut(k) {
                     *a = None;
@@ -1621,10 +1836,12 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         self.group.clear();
     }
 
-    /// Discard the group's changes, then apply its other members again.
+    /// Discard the group's changes, then apply its other members again,
+    /// their programs run again from scratch. Each must write and answer
+    /// what it did the first time.
     fn discard_and_reapply(
         &mut self,
-        g: &Members,
+        g: &mut Members,
         reqs: &[Request<'_>],
         now: u64,
     ) -> Result<(), Error> {
@@ -1632,75 +1849,60 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         {
             self.discards += 1;
         }
+        for k in 0..g.len {
+            let len = match g.list.get(k) {
+                Some(Member::Txn(i)) => {
+                    self.answers_len.get(*i).copied().flatten().map(usize::from)
+                }
+                _ => None,
+            };
+            let d = self.member_digest(g, k, len);
+            if let Some(slot) = self.reapplied.get_mut(k) {
+                *slot = d;
+            }
+        }
         self.discard_writer()?;
         self.restart_trees();
         self.writer.begin(&mut *self.db.free_set()?, g.first_seq)?;
-        for (seq, member) in (g.first_seq..).zip(g.iter()) {
+        for k in 0..g.len {
+            let member = *g.list.get(k).ok_or(Error::Invalid("group member"))?;
             // They applied once against the same state, and nothing an
             // upload does meanwhile decides them (DESIGN.md §11); a
             // refusal now came from outside, as readers pinning the
             // cache, and the caller abandons the group.
-            self.apply_member(reqs, member, seq, now, true)?;
+            self.apply_member(reqs, member, g.first_seq + k as u64, now, true, true)?;
+            if let Some(end) = g.ends.get_mut(k) {
+                *end = self.group.payload_len();
+            }
+            let len = matches!(member, Member::Txn(_)).then_some(self.run.result_len);
+            if Some(&self.member_digest(g, k, len)) != self.reapplied.get(k) {
+                return Err(REAPPLY_DIFFERS);
+            }
         }
         Ok(())
     }
 
-    /// Check a transaction against the group's state before applying
-    /// any of it: limits, reserved ids, and which trees exist.
-    fn validate(&mut self, ops: &[Op<'_>]) -> Result<(), Error> {
-        self.overlay.clear();
-        self.overlay_ops = 0;
-        let mut trees = self.trees;
-        // Room is kept for the engine's trees until they exist, so that a
-        // full tree table never refuses a receipt or a link part way.
-        let mut limit = None;
-        for op in ops {
-            match *op {
-                Op::Put { tree, key, value } => {
-                    check_kv(key, Some(value))?;
-                    self.require(tree)?;
-                }
-                Op::Delete { tree, key } => {
-                    check_kv(key, None)?;
-                    self.require(tree)?;
-                }
-                Op::TreeNew { tree, .. } => {
-                    if !creatable(tree) {
-                        return Err(Error::Invalid("reserved tree id"));
-                    }
-                    if self.exists_now(tree)? {
-                        return Err(Error::Invalid("tree exists"));
-                    }
-                    let max = match limit {
-                        Some(max) => max,
-                        None => {
-                            let mut max = MAX_TREES;
-                            for t in [BLOBS, RECEIPTS, RECEIPT_EXPIRY] {
-                                if self.tree_now(t)?.is_none() {
-                                    max -= 1;
-                                }
-                            }
-                            limit = Some(max);
-                            max
-                        }
-                    };
-                    if trees >= max {
-                        return Err(Error::Invalid("too many trees"));
-                    }
-                    trees += 1;
-                    self.plan(tree, true)?;
-                }
-                Op::TreeDrop { tree } => {
-                    self.require(tree)?;
-                    trees -= 1;
-                    self.plan(tree, false)?;
-                }
-                Op::BlobLink { .. } | Op::BlobRef { .. } => {
-                    return Err(Error::Invalid("blob operations are the engine's"));
-                }
-            }
-        }
-        Ok(())
+    /// What member `k` of `g` wrote to the group's record and, for a
+    /// transaction whose result is `len` bytes, answered.
+    fn member_digest(&self, g: &Members, k: usize, len: Option<usize>) -> H128 {
+        let start = k
+            .checked_sub(1)
+            .and_then(|j| g.ends.get(j).copied())
+            .unwrap_or(0);
+        let end = g.ends.get(k).copied().unwrap_or(start);
+        let record = self
+            .group
+            .bytes()
+            .get(HEADER + start..HEADER + end)
+            .unwrap_or_default();
+        let result = match (g.list.get(k), len) {
+            (Some(Member::Txn(i)), Some(len)) => i
+                .checked_mul(MAX_RESULT)
+                .and_then(|at| self.answers.get(at..at.checked_add(len)?))
+                .unwrap_or_default(),
+            _ => &[],
+        };
+        H128::of_parts(&[record, result])
     }
 
     /// Check a transaction's blob references before applying any of it:
@@ -1736,15 +1938,11 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         Ok(())
     }
 
-    fn plan(&mut self, tree: u32, exists: bool) -> Result<(), Error> {
-        if self.overlay_ops >= TXN_TREE_OPS || self.overlay.len() >= TXN_TREE_OPS {
-            return Err(Error::Invalid("too many tree operations"));
-        }
-        self.overlay_ops += 1;
-        self.overlay.set(tree, u32::from(exists))
-    }
-
-    fn require(&mut self, tree: u32) -> Result<(), Error> {
+    /// A tree a transaction's program may read or write: a client's,
+    /// existing after the transaction's creations and drops so far.
+    /// `true` with an empty root for one the transaction created, whose
+    /// rows are all in the write set.
+    fn txn_tree(&mut self, tree: u32) -> Result<(bool, Root), Error> {
         if tree == DIRECTORY {
             return Err(Error::Invalid("the directory is the engine's"));
         }
@@ -1754,21 +1952,25 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         if tree == BLOBS {
             return Err(Error::Invalid("the blobs tree is the engine's"));
         }
-        if !self.exists_now(tree)? {
-            return Err(Error::Invalid("unknown tree"));
+        if let Some(st) = self.ov.tree(tree) {
+            if !st.exists {
+                return Err(Error::Invalid("unknown tree"));
+            }
+            return Ok((true, Root::EMPTY));
         }
-        Ok(())
+        match self.tree_now(tree)? {
+            Some(root) => Ok((false, root)),
+            None => Err(Error::Invalid("unknown tree")),
+        }
     }
 
-    /// Whether `tree` exists after the current transaction's ops so far.
+    /// Whether `tree` exists after the running transaction's creations
+    /// and drops so far.
     fn exists_now(&mut self, tree: u32) -> Result<bool, Error> {
-        if let Some(e) = self.overlay.get(tree) {
-            return Ok(e != 0);
+        if let Some(st) = self.ov.tree(tree) {
+            return Ok(st.exists);
         }
-        Ok(match self.touch(tree)? {
-            Some(i) => self.touched.get(i).is_some_and(|t| t.exists),
-            None => false,
-        })
+        Ok(self.tree_now(tree)?.is_some())
     }
 
     /// The group's entry for `tree`, loaded from the published
@@ -1778,10 +1980,12 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         if let Some(i) = self.touched_ix.get(tree) {
             return Ok(Some(i as usize));
         }
-        let found = btree::get(
+        // A running program's storage reads include the directory's.
+        let found = btree::get_within(
             self.cache,
             self.published.directory,
             &dir_key(tree),
+            Some(&self.run.reads),
             TreeInfo::decode,
         )?
         .transpose()?;
@@ -2279,11 +2483,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             });
         }
         let mut more = more;
-        let mut g = Members {
-            first_seq: self.published.commit_seq + 1,
-            list: [Member::Maintenance; GROUP_MAX],
-            len: 0,
-        };
+        let mut g = Members::new(self.published.commit_seq + 1);
         loop {
             let n = self.maintenance_size();
             if self
@@ -2296,7 +2496,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             if let Err(e) = self.begin_group(g.first_seq) {
                 return Err(self.fail(e));
             }
-            match self.apply_member(&[], Member::Maintenance, g.first_seq, now, true) {
+            match self.apply_member(&[], Member::Maintenance, g.first_seq, now, true, false) {
                 Ok(()) => break,
                 Err(e) if fatal(&e) => return Err(self.fail(e)),
                 Err(e) => {
@@ -2839,6 +3039,362 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     }
 }
 
+/// A running transaction's calls (DESIGN.md §12). Each checks the stop
+/// and the deadline first; a failure stops the transaction for good.
+impl<S: Storage + Copy, C: Clock> Engine<'_, S, C> {
+    fn enter(&mut self) -> Result<(), Stop> {
+        if let Some(s) = self.run.stop {
+            return Err(s);
+        }
+        if self.run.first && self.db.clock().monotonic_ns() >= self.run.deadline_ns {
+            return Err(self.halt(Stop::Abort(Abort::Deadline {
+                call: self.run.call,
+            })));
+        }
+        Ok(())
+    }
+
+    /// Stop the transaction: a bound is its `Budget` abort.
+    fn halt(&mut self, s: Stop) -> Stop {
+        let s = match s {
+            Stop::Error(Error::Budget) => Stop::Abort(Abort::Budget {
+                call: self.run.call,
+            }),
+            s => s,
+        };
+        self.run.stop = Some(s);
+        s
+    }
+
+    /// Count one write of `bytes` log bytes, a table row's or not.
+    fn spend(&mut self, row: bool, bytes: usize) -> Result<(), Error> {
+        let r = &mut self.run;
+        if r.ops >= MAX_TXN_OPS as u64
+            || (row && r.row_writes >= MAX_ROW_WRITES)
+            || r.payload.saturating_add(bytes) > MAX_TXN_PAYLOAD
+        {
+            return Err(Error::Budget);
+        }
+        r.ops += 1;
+        r.row_writes += u64::from(row);
+        r.payload += bytes;
+        Ok(())
+    }
+
+    fn txn_get(&mut self, tree: u32, key: &[u8], f: &mut dyn FnMut(&[u8])) -> Result<bool, Error> {
+        check_kv(key, None)?;
+        let (fresh, root) = self.txn_tree(tree)?;
+        visit(&mut self.run)?;
+        if let Some(row) = self.ov.find(tree, key) {
+            return Ok(row.map(f).is_some());
+        }
+        if fresh {
+            return Ok(false);
+        }
+        let found = self
+            .writer
+            .get_within(root, key, Some(&self.run.reads), |v| f(v))?;
+        Ok(found.is_some())
+    }
+
+    fn txn_open(
+        &mut self,
+        tree: u32,
+        dir: Direction,
+        lo: Start<'_>,
+        hi: Start<'_>,
+    ) -> Result<TxCursor, Error> {
+        let (fresh, root) = self.txn_tree(tree)?;
+        let epoch = self.ov.tree(tree).map_or(0, |t| t.epoch);
+        let k = self
+            .cursors
+            .iter()
+            .position(|c| c.id == 0)
+            .ok_or(Error::Budget)?;
+        self.run.next_cursor += 1;
+        let id = self.run.next_cursor;
+        let c = self.cursors.get_mut(k).ok_or(Error::Invalid("cursor"))?;
+        let fwd = dir == Direction::Forward;
+        c.from.set(if fwd { lo } else { hi })?;
+        c.to.set(if fwd { hi } else { lo })?;
+        c.base_done = fresh || root.is_empty();
+        if !c.base_done {
+            c.base = Cursor::writer(root, dir, c.from.start())?;
+        }
+        c.tree = tree;
+        c.epoch = epoch;
+        c.dir = dir;
+        c.peek = None;
+        c.last = None;
+        c.done = false;
+        c.id = id;
+        Ok(TxCursor { slot: k, id })
+    }
+
+    /// The cursor's next row: the tree's next and the write set's
+    /// next merged, the write set's winning a tie, a delete hiding a
+    /// row. A visit is each row of the tree it reads ahead, each entry
+    /// of the write set it passes or yields (a delete, a dropped tree's
+    /// stale row, a row only the write set holds), and its end. Once
+    /// ended, as when its tree is created or dropped, it stays ended.
+    fn txn_next(&mut self, tc: &TxCursor, f: &mut dyn FnMut(&[u8], &[u8])) -> Result<bool, Error> {
+        let c = self
+            .cursors
+            .get_mut(tc.slot)
+            .filter(|c| c.id == tc.id && tc.id != 0)
+            .ok_or(Error::Invalid("cursor closed"))?;
+        if self.ov.tree(c.tree).map_or(0, |t| t.epoch) != c.epoch {
+            c.done = true;
+        }
+        if c.done {
+            visit(&mut self.run)?;
+            return Ok(false);
+        }
+        let fwd = c.dir == Direction::Forward;
+        loop {
+            if !c.base_done && c.peek.is_none() {
+                let mut budget = Budget {
+                    rows: 1,
+                    pages: u64::MAX,
+                };
+                let (pk, pv) = (&mut c.peek_key, &mut c.peek_value);
+                let mut got = None;
+                // Stopped after the row: the next leaf is read when
+                // asked for, not ahead.
+                c.base
+                    .next_within(self.cache, &mut budget, Some(&self.run.reads), |k, v| {
+                        if let (Some(dk), Some(dv)) = (pk.get_mut(..k.len()), pv.get_mut(..v.len()))
+                        {
+                            dk.copy_from_slice(k);
+                            dv.copy_from_slice(v);
+                            got = Some((k.len(), v.len()));
+                        }
+                        false
+                    })?;
+                match got {
+                    Some((kl, vl))
+                        if c.to.admits(c.peek_key.get(..kl).unwrap_or_default(), c.dir) =>
+                    {
+                        visit(&mut self.run)?;
+                        c.peek = Some((kl, vl));
+                    }
+                    _ => c.base_done = true,
+                }
+            }
+            let mut passed = 0;
+            let next = self
+                .ov
+                .seek(c.tree, c.resume(), c.dir, &mut passed)
+                .filter(|r| c.to.admits(r.key, c.dir));
+            visits(&mut self.run, passed)?;
+            let peek_key = c.peek.and_then(|(kl, _)| c.peek_key.get(..kl));
+            let from_tree = match (peek_key, &next) {
+                (None, None) => {
+                    c.done = true;
+                    visit(&mut self.run)?;
+                    return Ok(false);
+                }
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (Some(pk), Some(r)) => match pk.cmp(r.key) {
+                    std::cmp::Ordering::Equal => {
+                        // The write set's row replaces the tree's.
+                        c.peek = None;
+                        false
+                    }
+                    std::cmp::Ordering::Less => fwd,
+                    std::cmp::Ordering::Greater => !fwd,
+                },
+            };
+            if from_tree {
+                let (kl, vl) = c.peek.take().ok_or(Error::Invalid("cursor"))?;
+                let key = c.peek_key.get(..kl).unwrap_or_default();
+                let value = c.peek_value.get(..vl).unwrap_or_default();
+                f(key, value);
+                if let Some(d) = c.last_key.get_mut(..kl) {
+                    d.copy_from_slice(key);
+                    c.last = Some(kl);
+                }
+                return Ok(true);
+            }
+            let Some(row) = next else {
+                c.done = true;
+                visit(&mut self.run)?;
+                return Ok(false);
+            };
+            let replaced = c.peek.is_none() && peek_key.is_some();
+            if let Some(d) = c.last_key.get_mut(..row.key.len()) {
+                d.copy_from_slice(row.key);
+                c.last = Some(row.key.len());
+            }
+            if let Some(value) = row.value {
+                if !replaced {
+                    visit(&mut self.run)?;
+                }
+                f(row.key, value);
+                return Ok(true);
+            }
+            // A delete passed.
+            visit(&mut self.run)?;
+        }
+    }
+
+    fn txn_write(
+        &mut self,
+        w: Write,
+        tree: u32,
+        key: &[u8],
+        value: Option<&[u8]>,
+    ) -> Result<(), Error> {
+        check_kv(key, value)?;
+        self.txn_tree(tree)?;
+        let op = match value {
+            Some(value) => Op::Put { tree, key, value },
+            None => Op::Delete { tree, key },
+        };
+        let n = op
+            .encoded_len()
+            .ok_or(Error::Invalid("transaction field too long"))?;
+        self.spend(w == Write::Row, n)?;
+        self.ov.write(tree, key, value)
+    }
+
+    fn txn_tree_change(&mut self, tree: u32, kind: Option<u8>) -> Result<(), Error> {
+        match kind {
+            Some(_) => {
+                if !creatable(tree) {
+                    return Err(Error::Invalid("reserved tree id"));
+                }
+                if self.exists_now(tree)? {
+                    return Err(Error::Invalid("tree exists"));
+                }
+                // Room is kept for the engine's trees until they exist,
+                // so that a full tree table never refuses a receipt or a
+                // link part way.
+                let mut max = MAX_TREES;
+                for t in [BLOBS, RECEIPTS, RECEIPT_EXPIRY] {
+                    if self.tree_now(t)?.is_none() {
+                        max -= 1;
+                    }
+                }
+                if self.run.trees >= max {
+                    return Err(Error::Invalid("too many trees"));
+                }
+                self.spend(false, 6)?;
+                self.run.trees += 1;
+            }
+            None => {
+                self.txn_tree(tree)?;
+                self.spend(false, 5)?;
+                self.run.trees = self.run.trees.saturating_sub(1);
+            }
+        }
+        self.ov.change_tree(tree, kind)
+    }
+
+    fn txn_blob(&mut self, change: BlobChange) -> Result<(), Error> {
+        if self.txn_blobs.len() >= MAX_BLOB_CHANGES {
+            return Err(Error::Budget);
+        }
+        let mut n = match change {
+            BlobChange::Add(add) => add.log_len(),
+            BlobChange::Remove(_) => blob::REF_LEN,
+        };
+        if self.txn_blobs.is_empty() {
+            n += BLOBS_TREE_LEN;
+        }
+        let r = &mut self.run;
+        if r.payload.saturating_add(n) > MAX_TXN_PAYLOAD {
+            return Err(Error::Budget);
+        }
+        r.payload += n;
+        // Within the capacity checked above, so nothing grows.
+        td_alloc::push(&mut self.txn_blobs, change)?;
+        Ok(())
+    }
+
+    fn txn_result(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let len = self.run.result_len;
+        let end = len.saturating_add(bytes.len());
+        if end > MAX_RESULT {
+            return Err(Error::Budget);
+        }
+        let at = self
+            .run
+            .answer
+            .checked_mul(MAX_RESULT)
+            .ok_or(Error::Invalid("answer"))?;
+        self.answers
+            .get_mut(at + len..at + end)
+            .ok_or(Error::Invalid("answer"))?
+            .copy_from_slice(bytes);
+        self.run.result_len = end;
+        Ok(())
+    }
+}
+
+impl<S: Storage + Copy, C: Clock> Access for Engine<'_, S, C> {
+    fn now_ms(&self) -> u64 {
+        self.run.now_ms
+    }
+
+    fn set_call(&mut self, call: u8) {
+        self.run.call = call;
+    }
+
+    fn get(&mut self, tree: u32, key: &[u8], f: &mut dyn FnMut(&[u8])) -> Result<bool, Stop> {
+        self.enter()?;
+        self.txn_get(tree, key, f)
+            .map_err(|e| self.halt(Stop::Error(e)))
+    }
+
+    fn open(
+        &mut self,
+        tree: u32,
+        dir: Direction,
+        lo: Start<'_>,
+        hi: Start<'_>,
+    ) -> Result<TxCursor, Stop> {
+        self.enter()?;
+        self.txn_open(tree, dir, lo, hi)
+            .map_err(|e| self.halt(Stop::Error(e)))
+    }
+
+    fn next(&mut self, c: &TxCursor, f: &mut dyn FnMut(&[u8], &[u8])) -> Result<bool, Stop> {
+        self.enter()?;
+        self.txn_next(c, f).map_err(|e| self.halt(Stop::Error(e)))
+    }
+
+    fn close(&mut self, c: TxCursor) {
+        if let Some(slot) = self.cursors.get_mut(c.slot).filter(|s| s.id == c.id) {
+            slot.id = 0;
+        }
+    }
+
+    fn write(&mut self, w: Write, tree: u32, key: &[u8], value: Option<&[u8]>) -> Result<(), Stop> {
+        self.enter()?;
+        self.txn_write(w, tree, key, value)
+            .map_err(|e| self.halt(Stop::Error(e)))
+    }
+
+    fn tree_change(&mut self, tree: u32, kind: Option<u8>) -> Result<(), Stop> {
+        self.enter()?;
+        self.txn_tree_change(tree, kind)
+            .map_err(|e| self.halt(Stop::Error(e)))
+    }
+
+    fn blob(&mut self, change: BlobChange) -> Result<(), Stop> {
+        self.enter()?;
+        self.txn_blob(change).map_err(|e| self.halt(Stop::Error(e)))
+    }
+
+    fn result(&mut self, bytes: &[u8]) -> Result<(), Stop> {
+        self.enter()?;
+        self.txn_result(bytes)
+            .map_err(|e| self.halt(Stop::Error(e)))
+    }
+}
+
 /// Whether a refused maintenance step is retried at half its size: the
 /// refusals that bound how much one transaction may change, and `Space`,
 /// since a smaller step needs fewer blocks and maintenance is what frees
@@ -2930,7 +3486,9 @@ mod tests {
         }
     }
     use crate::layout::SECTOR;
+    use crate::log::ops_len;
     use crate::sim::{Fate, Rng, SimClock, SimStorage, WriteFault};
+    use crate::txn::Ops;
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
@@ -3040,16 +3598,23 @@ mod tests {
             blobs.push(changes);
         }
         let base = plain(e);
-        let recs: Vec<Request<'_>> = ops
+        let progs: Vec<Ops<'_>> = ops
+            .iter()
+            .zip(&blobs)
+            .map(|(ops, blobs)| Ops {
+                ops,
+                blobs,
+                result: &[],
+            })
+            .collect();
+        let recs: Vec<Request<'_>> = progs
             .iter()
             .zip(txns)
-            .zip(&blobs)
-            .map(|((ops, t), blobs)| {
+            .map(|(program, t)| {
                 Request::Txn(TxnRequest {
+                    program,
                     op_id: if receipts { tag_id(t.tag) } else { NO_OP_ID },
                     request: std::slice::from_ref(&t.tag),
-                    ops,
-                    blobs,
                     ..base
                 })
             })
@@ -3089,9 +3654,8 @@ mod tests {
             schema_version: 0,
             statements: &[],
             request: &[],
-            result: &[],
-            ops: &[],
-            blobs: &[],
+            deadline_ns: u64::MAX,
+            program: &Ops::EMPTY,
         }
     }
 
@@ -3636,9 +4200,11 @@ mod tests {
             .collect();
         ops.extend(puts(16, 100..106, 900, 6));
         acts.push(group_of(ops, 16, &mut tag));
+        // One rewrite per transaction: a transaction's own rewrites of
+        // a key are one put in its record.
         acts.push(group_of(
             puts(17, std::iter::repeat_n(0, 60), 3900, 7),
-            30,
+            1,
             &mut tag,
         ));
         acts.push(Act::Checkpoint);
@@ -3647,7 +4213,7 @@ mod tests {
         for (key, fill) in [(0, 9), (1, 10)] {
             acts.push(group_of(
                 puts(17, std::iter::repeat_n(key, 60), 3900, fill),
-                30,
+                1,
                 &mut tag,
             ));
         }
@@ -4409,6 +4975,14 @@ mod tests {
         let o = run(&mut e, std::slice::from_ref(&t)).unwrap();
         assert_eq!(o.results()[0], Outcome::Rejected(Error::Busy("log full")));
         assert_eq!((e.commit_seq(), s.stats().unwrap().writes), (seq, writes));
+        // Not even its fixed record fits: its program does not run.
+        let runs = AtomicU64::new(0);
+        let p = Prog(|_: &mut Tx<'_>| {
+            runs.fetch_add(1, SeqCst);
+            Ok(())
+        });
+        assert_eq!(once(&mut e, &p), Outcome::Rejected(Error::Busy("log full")));
+        assert_eq!(runs.load(SeqCst), 0);
         e.checkpoint().unwrap();
         assert_eq!(e.log_used(), 0);
         let o = run(&mut e, std::slice::from_ref(&t)).unwrap();
@@ -4505,10 +5079,14 @@ mod tests {
         // Every transaction writes a receipt; each group also resends
         // one and resolves one, and maintenance runs.
         let base = TxnRequest {
+            program: &Ops {
+                ops: &[],
+                blobs: &[],
+                result: b"ok",
+            },
             schema_version: 7,
             statements: &[3, 4],
             request: b"calls",
-            result: b"ok",
             ..plain(&e)
         };
         let ids: Vec<Vec<[u8; 16]>> = (0..ops.len())
@@ -4538,24 +5116,36 @@ mod tests {
             })
             .collect();
         let holds = |_: &[u32]| true;
-        let recs: Vec<Vec<Request<'_>>> = ops
+        let progs: Vec<Vec<Ops<'_>>> = ops
+            .iter()
+            .map(|g| {
+                g.iter()
+                    .map(|ops| Ops {
+                        ops,
+                        result: b"ok",
+                        ..Ops::EMPTY
+                    })
+                    .collect()
+            })
+            .collect();
+        let recs: Vec<Vec<Request<'_>>> = progs
             .iter()
             .zip(&ids)
             .map(|(g, ids)| {
                 let mut reqs: Vec<Request<'_>> = g
                     .iter()
                     .zip(ids)
-                    .map(|(ops, id)| {
+                    .map(|(program, id)| {
                         Request::Txn(TxnRequest {
+                            program,
                             op_id: *id,
-                            ops,
                             ..base
                         })
                     })
                     .collect();
                 reqs.push(Request::Txn(TxnRequest {
+                    program: &g[0],
                     op_id: ids[0],
-                    ops: &g[0],
                     ..base
                 }));
                 reqs.push(Request::Resolve(ResolveRequest {
@@ -4929,7 +5519,8 @@ mod tests {
     fn damaged_maximum_entry_is_corrupt() {
         let s = SimStorage::new(0, 72 << 20, 25).unwrap();
         let clock = SimClock::new(1);
-        let db = new_db(&s, FRAMES, &clock);
+        // Two transactions of a thousand leaves each pin under a quarter.
+        let db = new_db(&s, 9000, &clock);
         // A ring of 9 MiB: the largest entry and a few more.
         let opts = CreateOptions {
             log_bytes: 18 << 20,
@@ -4938,24 +5529,31 @@ mod tests {
         let mut e = Engine::create(&db, &opts).unwrap();
         let mut model = Model::new();
         new_tree(&mut e, &mut model, 16);
+        // Distinct keys: a transaction's rewrites of one key log once.
         let value = vec![5u8; 3988];
-        let ops: Vec<Op<'_>> = (0..1048)
-            .map(|_| Op::Put {
+        let keys: Vec<[u8; 2]> = (0..1049u16).map(u16::to_be_bytes).collect();
+        let ops: Vec<Op<'_>> = keys[..1048]
+            .iter()
+            .map(|k| Op::Put {
                 tree: 16,
-                key: b"k",
+                key: k,
                 value: &value,
             })
             .collect();
-        let last = vec![5u8; 2288];
+        let last = vec![5u8; 1239];
         let mut ops = ops;
         ops.push(Op::Put {
             tree: 16,
-            key: b"k",
+            key: &keys[1048],
             value: &last,
         });
         assert_eq!(ops_len(&ops), Some(MAX_TXN_PAYLOAD));
         let txn = Request::Txn(TxnRequest {
-            ops: &ops,
+            program: &Ops {
+                ops: &ops,
+                blobs: &[],
+                result: &[],
+            },
             ..plain(&e)
         });
         let big = e.next_lsn;
@@ -5602,6 +6200,11 @@ mod tests {
         id
     }
 
+    /// A program that lives as long as the test needs: a few bytes each.
+    fn leak<'a>(p: Ops<'a>) -> &'a Ops<'a> {
+        Box::leak(Box::new(p))
+    }
+
     /// A receipted transaction of `role`, valid now.
     fn rtxn<'a>(
         e: &Sim<'_>,
@@ -5611,12 +6214,15 @@ mod tests {
         ops: &'a [Op<'a>],
     ) -> TxnRequest<'a> {
         TxnRequest {
+            program: leak(Ops {
+                ops,
+                result: b"r",
+                ..Ops::EMPTY
+            }),
             role,
             op_id,
             request,
-            ops,
             statements: &[11, 12],
-            result: b"r",
             schema_version: 2,
             ..plain(e)
         }
@@ -5660,11 +6266,8 @@ mod tests {
         let Outcome::Committed(seq) = one(&mut e, Request::Txn(a)) else {
             panic!()
         };
-        assert_eq!(
-            e.answer_result(0),
-            None,
-            "a fresh commit's result is the caller's"
-        );
+        // A fresh commit answers its program's result.
+        assert_eq!(e.answer_result(0), Some(&b"r"[..]));
         let h = head_of(&e, 1, &rid(1)).unwrap();
         assert_eq!((h.status, h.commit_seq), (Status::Committed, seq));
         assert_eq!((h.expires_ms, h.schema_version), (a.expires_ms, 2));
@@ -5751,16 +6354,25 @@ mod tests {
                 statements: &many,
                 ..rtxn(&e, 1, rid(3), b"x", &put)
             },
-            TxnRequest {
-                result: &huge,
-                ..rtxn(&e, 1, rid(3), b"x", &put)
-            },
         ] {
             assert!(matches!(
                 one(&mut e, Request::Txn(bad)),
                 Outcome::Rejected(Error::Invalid(_))
             ));
         }
+        // A result over 16 KiB is the program's bound.
+        let over = TxnRequest {
+            program: &Ops {
+                ops: &put,
+                blobs: &[],
+                result: &huge,
+            },
+            ..rtxn(&e, 1, rid(3), b"x", &put)
+        };
+        assert_eq!(
+            one(&mut e, Request::Txn(over)),
+            Outcome::Aborted(Abort::Budget { call: 0 })
+        );
         assert_eq!(e.commit_seq(), seq + 2);
         // One op id twice in a call commits once.
         let d = rtxn(&e, 1, rid(4), b"d", &put);
@@ -5774,7 +6386,11 @@ mod tests {
         // A result of 16 KiB comes back whole.
         let big: Vec<u8> = (0..MAX_RESULT).map(|i| (i * 7) as u8).collect();
         let f = TxnRequest {
-            result: &big,
+            program: &Ops {
+                ops: &put,
+                blobs: &[],
+                result: &big,
+            },
             ..rtxn(&e, 1, rid(5), b"f", &put)
         };
         assert_eq!(one(&mut e, Request::Txn(f)), Outcome::Committed(s4 + 1));
@@ -6276,12 +6892,15 @@ mod tests {
                     q
                 }
             };
+            let progs: Vec<Ops<'_>> = ops.iter().map(|ops| Ops { ops, ..Ops::EMPTY }).collect();
             let reqs: Vec<Request<'_>> = picks
                 .iter()
-                .zip(&ops)
-                .map(|(pick, ops)| {
+                .zip(&progs)
+                .map(|(pick, program)| {
                     let (ix, kind) = (pick.0, pick.1);
                     let t = TxnRequest {
+                        program,
+                        deadline_ns: u64::MAX,
                         role: role_of(ix),
                         op_id: rid(n_of(ix)),
                         epoch,
@@ -6294,9 +6913,6 @@ mod tests {
                         } else {
                             b"same"
                         },
-                        result: b"",
-                        ops,
-                        blobs: &[],
                     };
                     if kind < 8 {
                         Request::Txn(t)
@@ -6419,10 +7035,12 @@ mod tests {
             "{absents} {forgotten} {replays} {dups}"
         );
         assert!(st.iter().filter(|s| matches!(s, St::Gone(true))).count() > 3);
-        // A live receipt's own expiry is above the horizon: the same
-        // expiry is met only there.
+        // A committed receipt's own expiry is above the horizon, so the
+        // same expiry meets it only there; a fence outlives the expiry
+        // it fenced, which the horizon can then reach or pass.
         use std::cmp::Ordering::{Equal, Greater, Less};
         for txn in [false, true] {
+            assert!(covered.contains(&(txn, true, true, Less)));
             for fence in [false, true] {
                 assert!(covered.contains(&(txn, fence, true, Greater)));
                 for at in [Less, Equal, Greater] {
@@ -6453,7 +7071,11 @@ mod tests {
         // Receipts that will be due once the clock moves.
         for n in 0..8 {
             let t = TxnRequest {
-                result: &big,
+                program: &Ops {
+                    ops: &[],
+                    blobs: &[],
+                    result: &big,
+                },
                 expires_ms: e.store_now() + 60_000,
                 ..rtxn(&e, 1, rid(n), b"early", &[])
             };
@@ -6471,7 +7093,11 @@ mod tests {
         };
         // A receipted transaction with no ops is ordinary.
         let noop = TxnRequest {
-            result: &big,
+            program: &Ops {
+                ops: &[],
+                blobs: &[],
+                result: &big,
+            },
             ..rtxn(&e, 1, rid(100), b"noop", &[])
         };
         assert!(refused(one(&mut e, Request::Txn(noop))));
@@ -6486,7 +7112,11 @@ mod tests {
                 key: &absent[k],
             }];
             let t = TxnRequest {
-                result: &big,
+                program: &Ops {
+                    ops: &del,
+                    blobs: &[],
+                    result: &big,
+                },
                 ..rtxn(&e, 1, rid(200 + k as u32), b"del", &del)
             };
             let o = one(&mut e, Request::Txn(t));
@@ -6521,7 +7151,11 @@ mod tests {
                 key: &key,
             }];
             let t = TxnRequest {
-                ops: &del,
+                program: &Ops {
+                    ops: &del,
+                    blobs: &[],
+                    result: &[],
+                },
                 ..plain(&e)
             };
             assert!(matches!(
@@ -6697,7 +7331,11 @@ mod tests {
             kind: 0,
         }];
         let t = TxnRequest {
-            ops: &more,
+            program: &Ops {
+                ops: &more,
+                blobs: &[],
+                result: &[],
+            },
             ..plain(&e)
         };
         assert_eq!(
@@ -6720,7 +7358,11 @@ mod tests {
         let ticket = upload(&db, &data).unwrap();
         let add = adds(std::slice::from_ref(&ticket));
         let t = TxnRequest {
-            blobs: &add,
+            program: &Ops {
+                ops: &[],
+                blobs: &add,
+                result: &[],
+            },
             ..plain(&e)
         };
         assert!(matches!(
@@ -6729,7 +7371,11 @@ mod tests {
         ));
         assert_eq!((e.tree_count(), e.discards), (MAX_TREES, discards));
         let t = TxnRequest {
-            ops: &more,
+            program: &Ops {
+                ops: &more,
+                blobs: &[],
+                result: &[],
+            },
             ..plain(&e)
         };
         assert_eq!(
@@ -6780,7 +7426,11 @@ mod tests {
                     })
                     .collect();
                 let t = TxnRequest {
-                    ops: &ops,
+                    program: &Ops {
+                        ops: &ops,
+                        blobs: &[],
+                        result: &[],
+                    },
                     ..plain(&e)
                 };
                 match one(&mut e, Request::Txn(t)) {
@@ -6856,7 +7506,11 @@ mod tests {
             value: &[1; 1900],
         }];
         let t = TxnRequest {
-            ops: &put,
+            program: &Ops {
+                ops: &put,
+                blobs: &[],
+                result: &[],
+            },
             ..plain(&e)
         };
         assert_eq!(
@@ -6884,6 +7538,10 @@ mod tests {
         let due = MAINTENANCE_RECEIPTS as u32;
         let ids: Vec<[u8; 16]> = (0..2 * due).map(rid).collect();
         let result = [5u8; 1000];
+        let prog = Ops {
+            result: &result,
+            ..Ops::EMPTY
+        };
         for (c, chunk) in ids.chunks(GROUP_MAX).enumerate() {
             let reqs: Vec<Request<'_>> = chunk
                 .iter()
@@ -6896,8 +7554,8 @@ mod tests {
                         20 * 3_600_000
                     };
                     Request::Txn(TxnRequest {
+                        program: &prog,
                         expires_ms: e.store_now() + ahead,
-                        result: &result,
                         ..rtxn(&e, 1, *id, b"x", &[])
                     })
                 })
@@ -6933,31 +7591,36 @@ mod tests {
         check_structure(&e);
     }
 
-    /// The receipt's op allowance applies only with a receipt, and only
-    /// the refusals that bound one transaction, or `Space`, halve a
-    /// maintenance step.
+    /// A request's own refusals are its role and statement count, the
+    /// rest its program's at run time; only the refusals that bound one
+    /// transaction, or `Space`, halve a maintenance step.
     #[test]
-    fn op_allowance_and_halving_rules() {
+    fn request_refusals_and_halving_rules() {
         let s = sim(61);
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let e = Engine::create(&db, &options(4 << 20)).unwrap();
-        let ops = vec![Op::TreeDrop { tree: 16 }; MAX_TXN_OPS];
-        let t = TxnRequest {
-            ops: &ops,
-            ..plain(&e)
+        let t = plain(&e);
+        assert_eq!(request_size(&Request::Txn(t)), Ok(TXN_FIXED));
+        let ids = [7u32; MAX_STATEMENTS + 1];
+        let many = TxnRequest {
+            statements: &ids,
+            ..t
         };
-        assert!(request_size(&Request::Txn(t)).is_ok());
-        let r = TxnRequest { op_id: rid(1), ..t };
         assert_eq!(
-            request_size(&Request::Txn(r)),
-            Err(Error::Invalid("transaction too large"))
+            request_size(&Request::Txn(many)),
+            Err(Error::Invalid("more than 64 statements"))
         );
-        let fits = TxnRequest {
-            ops: &ops[receipt::MAX_OPS..],
-            ..r
+        let at = TxnRequest {
+            statements: &ids[1..],
+            ..t
         };
-        assert!(request_size(&Request::Txn(fits)).is_ok());
+        assert!(request_size(&Request::Txn(at)).is_ok());
+        let role0 = TxnRequest { role: 0, ..t };
+        assert_eq!(
+            request_size(&Request::Txn(role0)),
+            Err(Error::Invalid("role 0"))
+        );
         for e in [
             "transaction exceeds the cache",
             "cache",
@@ -7055,8 +7718,11 @@ mod tests {
             .collect();
         let changes = adds(&tickets);
         let t = TxnRequest {
-            ops: &puts,
-            blobs: &changes,
+            program: &Ops {
+                ops: &puts,
+                blobs: &changes,
+                result: &[],
+            },
             ..plain(&e)
         };
         assert!(matches!(
@@ -7116,7 +7782,11 @@ mod tests {
             value: b"x",
         }];
         let t = TxnRequest {
-            ops: &put,
+            program: &Ops {
+                ops: &put,
+                blobs: &[],
+                result: &[],
+            },
             ..plain(&e)
         };
         assert_eq!(
@@ -7128,7 +7798,11 @@ mod tests {
             delta: 1,
         }];
         let t = TxnRequest {
-            ops: &link,
+            program: &Ops {
+                ops: &link,
+                blobs: &[],
+                result: &[],
+            },
             ..plain(&e)
         };
         assert_eq!(
@@ -7149,7 +7823,11 @@ mod tests {
             kind: 0,
         }];
         let t = TxnRequest {
-            ops: &new,
+            program: &Ops {
+                ops: &new,
+                blobs: &[],
+                result: &[],
+            },
             ..plain(&e2)
         };
         assert_eq!(
@@ -7171,7 +7849,11 @@ mod tests {
         let ticket = upload(&db, &data).unwrap();
         let changes = adds(std::slice::from_ref(&ticket));
         let t = TxnRequest {
-            blobs: &changes,
+            program: &Ops {
+                ops: &[],
+                blobs: &changes,
+                result: &[],
+            },
             ..plain(&e)
         };
         assert!(matches!(
@@ -7223,7 +7905,11 @@ mod tests {
         let both = [upload(&db, &data).unwrap(), upload(&db, &data).unwrap()];
         let changes = adds(&both);
         let t = TxnRequest {
-            blobs: &changes,
+            program: &Ops {
+                ops: &[],
+                blobs: &changes,
+                result: &[],
+            },
             ..plain(&e)
         };
         assert!(matches!(
@@ -7235,7 +7921,11 @@ mod tests {
         let third = upload(&db, &data).unwrap();
         let changes = adds(std::slice::from_ref(&third));
         let t = TxnRequest {
-            blobs: &changes,
+            program: &Ops {
+                ops: &[],
+                blobs: &changes,
+                result: &[],
+            },
             ..plain(&e)
         };
         assert!(matches!(
@@ -7248,7 +7938,11 @@ mod tests {
         let ticket = upload(&db, &other).unwrap();
         let twice = [BlobChange::Add(ticket.add()), BlobChange::Add(ticket.add())];
         let t = TxnRequest {
-            blobs: &twice,
+            program: &Ops {
+                ops: &[],
+                blobs: &twice,
+                result: &[],
+            },
             ..plain(&e)
         };
         assert!(matches!(
@@ -7258,7 +7952,11 @@ mod tests {
         assert_eq!(blob_head_of(&e, &blob_id(&other)).unwrap().refs, 2);
         let again = [BlobChange::Add(ticket.add())];
         let t = TxnRequest {
-            blobs: &again,
+            program: &Ops {
+                ops: &[],
+                blobs: &again,
+                result: &[],
+            },
             ..plain(&e)
         };
         assert_eq!(
@@ -7306,15 +8004,27 @@ mod tests {
         let o = e
             .run_group(&[
                 Request::Txn(TxnRequest {
-                    ops: &a,
+                    program: &Ops {
+                        ops: &a,
+                        blobs: &[],
+                        result: &[],
+                    },
                     ..plain(&e)
                 }),
                 Request::Txn(TxnRequest {
-                    blobs: &over,
+                    program: &Ops {
+                        ops: &[],
+                        blobs: &over,
+                        result: &[],
+                    },
                     ..plain(&e)
                 }),
                 Request::Txn(TxnRequest {
-                    ops: &b,
+                    program: &Ops {
+                        ops: &b,
+                        blobs: &[],
+                        result: &[],
+                    },
                     ..plain(&e)
                 }),
             ])
@@ -7332,7 +8042,11 @@ mod tests {
         // The ticket was never taken: it links now.
         let add = [BlobChange::Add(ticket.add())];
         let t = TxnRequest {
-            blobs: &add,
+            program: &Ops {
+                ops: &[],
+                blobs: &add,
+                result: &[],
+            },
             ..plain(&e)
         };
         assert!(matches!(
@@ -7360,7 +8074,11 @@ mod tests {
         let ticket = upload(&db, &data).unwrap();
         let both = [BlobChange::Add(ticket.add()), BlobChange::Add(ticket.add())];
         let t = TxnRequest {
-            blobs: &both,
+            program: &Ops {
+                ops: &[],
+                blobs: &both,
+                result: &[],
+            },
             ..plain(&e)
         };
         assert!(matches!(
@@ -7383,7 +8101,11 @@ mod tests {
         // More references than held are refused before anything changes.
         let three = [BlobChange::Remove(id); 3];
         let t = TxnRequest {
-            blobs: &three,
+            program: &Ops {
+                ops: &[],
+                blobs: &three,
+                result: &[],
+            },
             ..plain(&e)
         };
         let discards = e.discards;
@@ -7394,7 +8116,11 @@ mod tests {
         assert_eq!(e.discards, discards);
         let one_less = [BlobChange::Remove(id)];
         let t = TxnRequest {
-            blobs: &one_less,
+            program: &Ops {
+                ops: &[],
+                blobs: &one_less,
+                result: &[],
+            },
             ..plain(&e)
         };
         assert!(matches!(
@@ -7403,7 +8129,11 @@ mod tests {
         ));
         assert_eq!(blob_head_of(&e, &id).unwrap().refs, 1);
         let t = TxnRequest {
-            blobs: &one_less,
+            program: &Ops {
+                ops: &[],
+                blobs: &one_less,
+                result: &[],
+            },
             ..plain(&e)
         };
         assert!(matches!(
@@ -7524,7 +8254,11 @@ mod tests {
         clock.advance_ms(1001);
         let changes = adds(std::slice::from_ref(&ticket));
         let t = TxnRequest {
-            blobs: &changes,
+            program: &Ops {
+                ops: &[],
+                blobs: &changes,
+                result: &[],
+            },
             ..plain(&e)
         };
         assert_eq!(
@@ -7587,17 +8321,27 @@ mod tests {
         let o = e
             .run_group(&[
                 Request::Txn(TxnRequest {
-                    ops: &small,
-                    blobs: &xs,
+                    program: &Ops {
+                        ops: &small,
+                        blobs: &xs,
+                        result: &[],
+                    },
                     ..plain(&e)
                 }),
                 Request::Txn(TxnRequest {
-                    ops: &huge,
-                    blobs: &ys,
+                    program: &Ops {
+                        ops: &huge,
+                        blobs: &ys,
+                        result: &[],
+                    },
                     ..plain(&e)
                 }),
                 Request::Txn(TxnRequest {
-                    ops: &small,
+                    program: &Ops {
+                        ops: &small,
+                        blobs: &[],
+                        result: &[],
+                    },
                     ..plain(&e)
                 }),
             ])
@@ -7616,15 +8360,22 @@ mod tests {
         // Alone, the same: linked, failed, reserved again.
         let o = e
             .run_group(&[Request::Txn(TxnRequest {
-                ops: &huge,
-                blobs: &ys,
+                program: &Ops {
+                    ops: &huge,
+                    blobs: &ys,
+                    result: &[],
+                },
                 ..plain(&e)
             })])
             .unwrap();
         assert!(matches!(o.results()[0], Outcome::Rejected(_)));
         assert_eq!(e.free_set().unwrap().reserved(), y_blocks);
         let t = TxnRequest {
-            blobs: &ys,
+            program: &Ops {
+                ops: &[],
+                blobs: &ys,
+                result: &[],
+            },
             ..plain(&e)
         };
         assert!(matches!(
@@ -7775,7 +8526,11 @@ mod tests {
                 let ticket = u.end().unwrap();
                 let add = [BlobChange::Add(ticket.add())];
                 let t = TxnRequest {
-                    blobs: &add,
+                    program: &Ops {
+                        ops: &[],
+                        blobs: &add,
+                        result: &[],
+                    },
                     ..base
                 };
                 let o = e.run_group(&[Request::Txn(t)]).unwrap();
@@ -7786,7 +8541,11 @@ mod tests {
                 drop(snap);
                 if i % 2 == 1 {
                     let t = TxnRequest {
-                        blobs: &removes[i - 1],
+                        program: &Ops {
+                            ops: &[],
+                            blobs: &removes[i - 1],
+                            result: &[],
+                        },
                         ..base
                     };
                     assert_eq!(e.run_group(&[Request::Txn(t)]).unwrap().committed, 1);
@@ -7893,16 +8652,27 @@ mod tests {
         let o = e
             .run_group(&[
                 Request::Txn(TxnRequest {
-                    ops: &a,
-                    blobs: &add,
+                    program: &Ops {
+                        ops: &a,
+                        blobs: &add,
+                        result: &[],
+                    },
                     ..plain(&e)
                 }),
                 Request::Txn(TxnRequest {
-                    ops: &huge,
+                    program: &Ops {
+                        ops: &huge,
+                        blobs: &[],
+                        result: &[],
+                    },
                     ..plain(&e)
                 }),
                 Request::Txn(TxnRequest {
-                    ops: &c,
+                    program: &Ops {
+                        ops: &c,
+                        blobs: &[],
+                        result: &[],
+                    },
                     ..plain(&e)
                 }),
             ])
@@ -8011,8 +8781,11 @@ mod tests {
             value: b"v",
         }];
         let t = TxnRequest {
-            ops: &put,
-            blobs: &add,
+            program: &Ops {
+                ops: &put,
+                blobs: &add,
+                result: &[],
+            },
             ..plain(&e)
         };
         assert!(matches!(
@@ -8048,7 +8821,11 @@ mod tests {
         let ticket = upload(&db, &g).unwrap();
         let add = adds(std::slice::from_ref(&ticket));
         let t = TxnRequest {
-            blobs: &add,
+            program: &Ops {
+                ops: &[],
+                blobs: &add,
+                result: &[],
+            },
             ..plain(&e)
         };
         assert!(matches!(
@@ -8176,7 +8953,11 @@ mod tests {
         let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
         let new = [Op::TreeNew { tree: 16, kind: 0 }];
         let t = TxnRequest {
-            ops: &new,
+            program: &Ops {
+                ops: &new,
+                blobs: &[],
+                result: &[],
+            },
             ..plain(&e)
         };
         assert!(matches!(
@@ -8203,7 +8984,11 @@ mod tests {
             // The group's first write is its log entry.
             p.armed.store(true, SeqCst);
             let t = TxnRequest {
-                ops: &put,
+                program: &Ops {
+                    ops: &put,
+                    blobs: &[],
+                    result: &[],
+                },
                 ..plain(&e)
             };
             assert_eq!(e.run_group(&[Request::Txn(t)]).err(), Some(Error::Failed));
@@ -8218,7 +9003,11 @@ mod tests {
         u.write(&data).unwrap();
         s.fail_next_sync().unwrap();
         let t = TxnRequest {
-            ops: &put,
+            program: &Ops {
+                ops: &put,
+                blobs: &[],
+                result: &[],
+            },
             ..plain(&e)
         };
         assert!(matches!(e.run_group(&[Request::Txn(t)]), Err(Error::Io(_))));
@@ -8318,21 +9107,34 @@ mod tests {
                     )]
                 });
                 let base = plain(&e);
-                let mut reqs: Vec<Request<'_>> = adds
+                let mut progs: Vec<Ops<'_>> = adds
                     .iter()
-                    .map(|a| Request::Txn(TxnRequest { blobs: a, ..base }))
+                    .map(|a| Ops {
+                        blobs: a,
+                        ..Ops::EMPTY
+                    })
                     .collect();
                 if groups % 4 == 1 {
-                    reqs.insert(1, Request::Txn(TxnRequest { ops: &huge, ..base }));
+                    let p = Ops {
+                        ops: &huge,
+                        ..Ops::EMPTY
+                    };
+                    progs.insert(1.min(progs.len()), p);
                 }
                 if let Some(r) = &remove {
-                    reqs.push(Request::Txn(TxnRequest { blobs: r, ..base }));
+                    progs.push(Ops {
+                        blobs: r,
+                        ..Ops::EMPTY
+                    });
                 }
+                let reqs: Vec<Request<'_>> = progs
+                    .iter()
+                    .map(|program| Request::Txn(TxnRequest { program, ..base }))
+                    .collect();
                 let o = e.run_group(&reqs).unwrap();
-                for (req, out) in reqs.iter().zip(o.results()) {
-                    let Request::Txn(t) = req else { continue };
+                for (p, out) in progs.iter().zip(o.results()) {
                     let Outcome::Committed(_) = out else { continue };
-                    for b in t.blobs {
+                    for b in p.blobs {
                         match b {
                             BlobChange::Add(a) => {
                                 *refs.entry(*a.id()).or_insert(0) += 1;
@@ -8484,33 +9286,62 @@ mod tests {
             key: b"c",
             value: b"3",
         }];
-        let too_many = [BlobChange::Remove([1; 32]); 65];
+        let too_many = [7u32; MAX_STATEMENTS + 1];
         let exists = [Op::TreeNew { tree: 16, kind: 0 }];
-        let size = Outcome::Rejected(Error::Invalid("more than 64 blob references"));
+        let size = Outcome::Rejected(Error::Invalid("more than 64 statements"));
         let tree_exists = Outcome::Rejected(Error::Invalid("tree exists"));
+        let epoch = Outcome::Aborted(Abort::EpochChanged);
+        let far = Outcome::Rejected(FAR_EXPIRY);
+        let p_first = Ops {
+            ops: &first,
+            ..Ops::EMPTY
+        };
+        let p_add = Ops {
+            ops: &a,
+            blobs: &add,
+            result: b"r",
+        };
+        let p_exists = Ops {
+            ops: &exists,
+            ..Ops::EMPTY
+        };
+        let p_huge = Ops {
+            ops: &huge,
+            ..Ops::EMPTY
+        };
         let call = |e: &Sim<'_>, with_first: bool| {
             let mut v = Vec::new();
             if with_first {
                 v.push(Request::Txn(TxnRequest {
-                    ops: &first,
+                    program: &p_first,
                     ..plain(e)
                 }));
             }
             v.push(Request::Txn(TxnRequest {
-                blobs: &add,
+                program: &p_add,
                 ..rtxn(e, 1, rid(1), b"a", &a)
             }));
-            // Refused for its own size, and for the group's state.
+            // Refused for its own size, answered for another epoch and
+            // refused for an expiry too far, which no state decides; then
+            // refused for the group's state.
             v.push(Request::Txn(TxnRequest {
-                blobs: &too_many,
+                statements: &too_many,
                 ..plain(e)
             }));
             v.push(Request::Txn(TxnRequest {
-                ops: &exists,
+                epoch: [9; 16],
                 ..plain(e)
             }));
             v.push(Request::Txn(TxnRequest {
-                ops: &huge,
+                expires_ms: e.store_now() + DAY_MS + 1,
+                ..plain(e)
+            }));
+            v.push(Request::Txn(TxnRequest {
+                program: &p_exists,
+                ..plain(e)
+            }));
+            v.push(Request::Txn(TxnRequest {
+                program: &p_huge,
                 ..plain(e)
             }));
             v.push(Request::Txn(rtxn(e, 1, rid(3), b"c", &c)));
@@ -8548,8 +9379,8 @@ mod tests {
                 let r = o.results();
                 assert!(matches!(r[0], Outcome::Committed(_)), "{r:?}");
                 assert!(matches!(r[1], Outcome::Committed(_)));
-                assert_eq!(&r[2..5], &[size, tree_exists, busy]);
-                assert!(matches!(r[5], Outcome::Committed(_)));
+                assert_eq!(&r[2..7], &[size, epoch, far, tree_exists, busy]);
+                assert!(matches!(r[7], Outcome::Committed(_)));
                 assert_eq!(o.groups, 2);
                 // Linked once, though applied twice.
                 assert_eq!(e.linked_bytes, linked + 70_000);
@@ -8558,8 +9389,8 @@ mod tests {
             // The first group stands; the abandoned one is retried.
             let r = o.results();
             assert!(matches!(r[0], Outcome::Committed(1..)), "{r:?}");
-            // Only the refusal of a request's own size stands.
-            assert_eq!(&r[1..], &[retry, size, retry, retry, retry]);
+            // Only the answers no state decided stand.
+            assert_eq!(&r[1..], &[retry, size, epoch, far, retry, retry, retry]);
             assert_eq!((o.groups, o.committed), (1, 1));
             assert!(e.answer_result(1).is_none());
             // Everything as at the group's start.
@@ -8581,8 +9412,8 @@ mod tests {
             let o = e.run_group(&reqs).unwrap();
             let r = o.results();
             assert!(matches!(r[0], Outcome::Committed(_)), "{r:?}");
-            assert_eq!(&r[1..4], &[size, tree_exists, busy]);
-            assert!(matches!(r[4], Outcome::Committed(_)), "{r:?}");
+            assert_eq!(&r[1..6], &[size, epoch, far, tree_exists, busy]);
+            assert!(matches!(r[6], Outcome::Committed(_)), "{r:?}");
             assert_eq!(read_blob(&e.snapshot().unwrap(), &id).unwrap(), data);
             assert!(e.receipt(1, &rid(1)).unwrap().is_some());
             drop(ticket);
@@ -8655,11 +9486,19 @@ mod tests {
             e.set_hook(&hook);
             let o = e.run_group(&[
                 Request::Txn(TxnRequest {
-                    blobs: &add,
+                    program: &Ops {
+                        ops: &[],
+                        blobs: &add,
+                        result: &[],
+                    },
                     ..plain(&e)
                 }),
                 Request::Txn(TxnRequest {
-                    ops: &huge,
+                    program: &Ops {
+                        ops: &huge,
+                        blobs: &[],
+                        result: &[],
+                    },
                     ..plain(&e)
                 }),
             ]);
@@ -8739,11 +9578,19 @@ mod tests {
             let o = e
                 .run_group(&[
                     Request::Txn(TxnRequest {
-                        ops: &a,
+                        program: &Ops {
+                            ops: &a,
+                            blobs: &[],
+                            result: &[],
+                        },
                         ..plain(&e)
                     }),
                     Request::Txn(TxnRequest {
-                        ops: &huge,
+                        program: &Ops {
+                            ops: &huge,
+                            blobs: &[],
+                            result: &[],
+                        },
                         ..plain(&e)
                     }),
                 ])
@@ -8837,6 +9684,1124 @@ mod tests {
         check_structure(&e);
     }
 
+    /// A test program from a closure.
+    struct Prog<F>(F);
+
+    impl<F: Fn(&mut Tx<'_>) -> Result<(), Stop>> Program for Prog<F> {
+        fn run(&self, tx: &mut Tx<'_>) -> Result<(), Stop> {
+            (self.0)(tx)
+        }
+    }
+
+    /// Run `program` alone in a group.
+    fn once(e: &mut Sim<'_>, program: &dyn Program) -> Outcome {
+        let t = with(e, program);
+        one(e, Request::Txn(t))
+    }
+
+    fn with<'a>(e: &Sim<'_>, program: &'a dyn Program) -> TxnRequest<'a> {
+        TxnRequest {
+            program,
+            ..plain(e)
+        }
+    }
+
+    /// The keys a cursor yields from `lo` to `hi`, and checks each
+    /// value against `values`.
+    fn keys_of(
+        tx: &mut Tx<'_>,
+        tree: u32,
+        dir: Direction,
+        lo: Start<'_>,
+        hi: Start<'_>,
+    ) -> Result<Vec<Vec<u8>>, Stop> {
+        let mut c = tx.cursor(tree, dir, lo, hi)?;
+        let mut out = Vec::new();
+        while let Some(k) = tx.next(&mut c, |k, _| k.to_vec())? {
+            out.push(k);
+        }
+        tx.close(c);
+        Ok(out)
+    }
+
+    fn strs(keys: &[&str]) -> Vec<Vec<u8>> {
+        keys.iter().map(|k| k.as_bytes().to_vec()).collect()
+    }
+
+    /// Reads see the transaction's own writes: a put replaces, a second
+    /// put replaces the first, a delete hides the tree's row, and cursors
+    /// merge the write set with the tree in both directions and over
+    /// ranges, stepping across keys only the write set holds and seeing
+    /// a write ahead of them but not behind. A tree dropped and created
+    /// again holds only its new rows. What commits is what was read.
+    #[test]
+    fn a_transaction_reads_its_own_writes() {
+        let s = sim(84);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let mut model = Model::new();
+        let row =
+            |t: u32, k: &str, v: &str| O::Put(t, k.as_bytes().to_vec(), v.as_bytes().to_vec());
+        commit_one(
+            &mut e,
+            &mut model,
+            vec![
+                O::New(16, 0),
+                O::New(17, 0),
+                row(16, "b", "tree-b"),
+                row(16, "d", "tree-d"),
+                row(16, "f", "tree-f"),
+                row(17, "x", "x"),
+            ],
+        );
+        use Direction::{Forward, Reverse};
+        use Start::{Edge, Excluded, Included};
+        let p = Prog(|tx: &mut Tx<'_>| {
+            let get = |tx: &mut Tx<'_>, t: u32, k: &str| tx.get(t, k.as_bytes(), <[u8]>::to_vec);
+            assert_eq!(get(tx, 16, "b")?, Some(b"tree-b".to_vec()));
+            tx.put(Write::Row, 16, b"b", b"one")?;
+            tx.put(Write::Row, 16, b"b", b"two")?;
+            assert_eq!(get(tx, 16, "b")?, Some(b"two".to_vec()));
+            tx.delete(Write::Row, 16, b"d")?;
+            assert_eq!(get(tx, 16, "d")?, None);
+            for k in ["a", "c", "e", "g"] {
+                tx.put(Write::Row, 16, k.as_bytes(), k.as_bytes())?;
+            }
+            tx.delete(Write::Row, 16, b"e")?;
+            tx.delete(Write::Row, 16, b"zz")?;
+            let all = strs(&["a", "b", "c", "f", "g"]);
+            assert_eq!(keys_of(tx, 16, Forward, Edge, Edge)?, all);
+            let rev: Vec<_> = all.iter().rev().cloned().collect();
+            assert_eq!(keys_of(tx, 16, Reverse, Edge, Edge)?, rev);
+            assert_eq!(
+                keys_of(tx, 16, Forward, Included(b"b"), Excluded(b"f"))?,
+                strs(&["b", "c"])
+            );
+            assert_eq!(
+                keys_of(tx, 16, Forward, Excluded(b"a"), Included(b"f"))?,
+                strs(&["b", "c", "f"])
+            );
+            assert_eq!(
+                keys_of(tx, 16, Reverse, Included(b"c"), Excluded(b"g"))?,
+                strs(&["f", "c"])
+            );
+            assert_eq!(
+                keys_of(tx, 16, Reverse, Excluded(b"a"), Included(b"bb"))?,
+                strs(&["b"])
+            );
+            // The overlay's value wins a tie.
+            let mut c = tx.cursor(16, Forward, Included(b"b"), Edge)?;
+            assert_eq!(
+                tx.next(&mut c, |k, v| (k.to_vec(), v.to_vec()))?,
+                Some((b"b".to_vec(), b"two".to_vec()))
+            );
+            // Written ahead of the cursor: seen; behind it: not.
+            tx.put(Write::Row, 16, b"bb", b"ahead")?;
+            tx.put(Write::Row, 16, b"0", b"behind")?;
+            tx.delete(Write::Row, 16, b"c")?;
+            let mut rest = Vec::new();
+            while let Some(k) = tx.next(&mut c, |k, _| k.to_vec())? {
+                rest.push(k);
+            }
+            assert_eq!(rest, strs(&["bb", "f", "g"]));
+            let mut r = tx.cursor(16, Reverse, Edge, Edge)?;
+            assert_eq!(tx.next(&mut r, |k, _| k.to_vec())?, Some(b"g".to_vec()));
+            tx.put(Write::Row, 16, b"ff", b"ahead")?;
+            tx.put(Write::Row, 16, b"h", b"behind")?;
+            assert_eq!(tx.next(&mut r, |k, _| k.to_vec())?, Some(b"ff".to_vec()));
+            tx.close(r);
+            // A tree dropped and created again holds only its new rows.
+            tx.tree_drop(17)?;
+            tx.tree_new(17, 3)?;
+            assert_eq!(get(tx, 17, "x")?, None);
+            tx.put(Write::Row, 17, b"y", b"y")?;
+            tx.delete(Write::Row, 17, b"x")?;
+            assert_eq!(keys_of(tx, 17, Forward, Edge, Edge)?, strs(&["y"]));
+            tx.tree_new(18, 1)?;
+            for k in ["q", "p"] {
+                tx.put(Write::Entry, 18, k.as_bytes(), b"1")?;
+            }
+            assert_eq!(keys_of(tx, 18, Reverse, Edge, Edge)?, strs(&["q", "p"]));
+            tx.result(b"done")
+        });
+        let o = e.run_group(&[Request::Txn(with(&e, &p))]).unwrap();
+        assert!(
+            matches!(o.results()[0], Outcome::Committed(_)),
+            "{:?}",
+            o.results()
+        );
+        assert_eq!(e.answer_result(0), Some(&b"done"[..]));
+        let got = |t| -> Vec<(String, String)> {
+            rows(&e, t)
+                .into_iter()
+                .map(|(k, v)| (String::from_utf8(k).unwrap(), String::from_utf8(v).unwrap()))
+                .collect()
+        };
+        let want = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        assert_eq!(
+            got(16),
+            want(&[
+                ("0", "behind"),
+                ("a", "a"),
+                ("b", "two"),
+                ("bb", "ahead"),
+                ("f", "tree-f"),
+                ("ff", "ahead"),
+                ("g", "g"),
+                ("h", "behind"),
+            ])
+        );
+        assert_eq!(got(17), want(&[("y", "y")]));
+        assert_eq!(got(18), want(&[("p", "1"), ("q", "1")]));
+        assert_eq!(e.tree_info(17).unwrap().unwrap().kind, 3);
+        check_structure(&e);
+    }
+
+    /// Seeded gets, writes and up to four cursors open at once over two
+    /// trees, both ways over random ranges, interleaved with writes and
+    /// with a drop and re-creation of one tree, which ends its cursors,
+    /// agree with a map of the trees under the writes. The program runs
+    /// second in its group, its reads crossing the first member's
+    /// unsealed pages; what commits is the map, through a reopen.
+    #[test]
+    fn program_reads_match_a_model() {
+        struct Open {
+            c: TxCursor,
+            tree: u32,
+            dir: Direction,
+            lo: (u64, Vec<u8>),
+            hi: (u64, Vec<u8>),
+            last: Option<Vec<u8>>,
+            done: bool,
+        }
+        struct St {
+            rng: Rng,
+            m: [Rows; 2],
+            open: Vec<Open>,
+            nexts: u32,
+            ended_by_drop: u32,
+            most_open: usize,
+        }
+        fn start(b: &(u64, Vec<u8>)) -> Start<'_> {
+            match b.0 {
+                0 => Start::Edge,
+                1 => Start::Included(&b.1),
+                _ => Start::Excluded(&b.1),
+            }
+        }
+        fn expect(m: &Rows, o: &Open) -> Option<(Vec<u8>, Vec<u8>)> {
+            if o.done {
+                return None;
+            }
+            let inside = |k: &[u8]| {
+                let above = match o.lo.0 {
+                    0 => true,
+                    1 => k >= o.lo.1.as_slice(),
+                    _ => k > o.lo.1.as_slice(),
+                };
+                let below = match o.hi.0 {
+                    0 => true,
+                    1 => k <= o.hi.1.as_slice(),
+                    _ => k < o.hi.1.as_slice(),
+                };
+                above && below
+            };
+            let past = |k: &Vec<u8>| match (&o.last, o.dir) {
+                (None, _) => true,
+                (Some(l), Direction::Forward) => k > l,
+                (Some(l), Direction::Reverse) => k < l,
+            };
+            let mut it: Box<dyn Iterator<Item = (&Vec<u8>, &Vec<u8>)>> = match o.dir {
+                Direction::Forward => Box::new(m.iter()),
+                Direction::Reverse => Box::new(m.iter().rev()),
+            };
+            it.find(|(k, _)| past(k) && inside(k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+        }
+        let s = sim(85);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0), O::New(17, 0)]);
+        let mut rng = Rng::new(21);
+        let key = |rng: &mut Rng| -> Vec<u8> {
+            (0..1 + rng.below(3))
+                .map(|_| b'a' + rng.below(12) as u8)
+                .collect()
+        };
+        for _ in 0..6 {
+            let ops: Vec<O> = (0..40)
+                .map(|_| {
+                    let t = 16 + rng.below(2) as u32;
+                    O::Put(t, key(&mut rng), vec![1; 1 + rng.below(300) as usize])
+                })
+                .collect();
+            commit_one(&mut e, &mut model, ops);
+        }
+        // The group's first member: its pages are unsealed when the
+        // program reads them.
+        let firsts: Vec<(u32, Vec<u8>, Vec<u8>)> = (0..60)
+            .map(|_| {
+                let t = 16 + rng.below(2) as u32;
+                (t, key(&mut rng), vec![2; 200 + rng.below(1500) as usize])
+            })
+            .collect();
+        let first_ops: Vec<Op<'_>> = firsts
+            .iter()
+            .map(|(tree, key, value)| Op::Put {
+                tree: *tree,
+                key,
+                value,
+            })
+            .collect();
+        let first = Ops {
+            ops: &first_ops,
+            ..Ops::EMPTY
+        };
+        let mut base = [rows(&e, 16), rows(&e, 17)];
+        for (t, k, v) in &firsts {
+            base[(*t - 16) as usize].insert(k.clone(), v.clone());
+        }
+        let state: std::cell::RefCell<Option<St>> = std::cell::RefCell::new(None);
+        let p = Prog(|tx: &mut Tx<'_>| {
+            let mut guard = state.borrow_mut();
+            let st = guard.insert(St {
+                rng: Rng::new(22),
+                m: base.clone(),
+                open: Vec::new(),
+                nexts: 0,
+                ended_by_drop: 0,
+                most_open: 0,
+            });
+            for n in 0..1500 {
+                if n == 700 {
+                    tx.tree_drop(17)?;
+                    tx.tree_new(17, 0)?;
+                    st.m[1].clear();
+                    for o in st.open.iter_mut().filter(|o| o.tree == 17 && !o.done) {
+                        o.done = true;
+                        st.ended_by_drop += 1;
+                    }
+                }
+                let tree = 16 + st.rng.below(2) as u32;
+                let t = (tree - 16) as usize;
+                let k = key(&mut st.rng);
+                match st.rng.below(12) {
+                    0..=2 => {
+                        let v = vec![st.rng.below(250) as u8; st.rng.below(100) as usize];
+                        tx.put(Write::Entry, tree, &k, &v)?;
+                        st.m[t].insert(k, v);
+                    }
+                    3 => {
+                        tx.delete(Write::Entry, tree, &k)?;
+                        st.m[t].remove(&k);
+                    }
+                    4..=6 => {
+                        let got = tx.get(tree, &k, <[u8]>::to_vec)?;
+                        assert_eq!(got, st.m[t].get(&k).cloned());
+                    }
+                    7 | 8 if st.open.len() < 4 => {
+                        let dir = if st.rng.below(2) == 0 {
+                            Direction::Forward
+                        } else {
+                            Direction::Reverse
+                        };
+                        let (a, b) = (key(&mut st.rng), key(&mut st.rng));
+                        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                        let lo = (st.rng.below(3), lo);
+                        let hi = (st.rng.below(3), hi);
+                        let c = tx.cursor(tree, dir, start(&lo), start(&hi))?;
+                        st.open.push(Open {
+                            c,
+                            tree,
+                            dir,
+                            lo,
+                            hi,
+                            last: None,
+                            done: false,
+                        });
+                        st.most_open = st.most_open.max(st.open.len());
+                    }
+                    9 if !st.open.is_empty() => {
+                        let i = st.rng.below(st.open.len() as u64) as usize;
+                        let o = st.open.swap_remove(i);
+                        tx.close(o.c);
+                    }
+                    _ if !st.open.is_empty() => {
+                        let i = st.rng.below(st.open.len() as u64) as usize;
+                        for _ in 0..1 + st.rng.below(6) {
+                            let o = &mut st.open[i];
+                            let want = expect(&st.m[(o.tree - 16) as usize], o);
+                            let got = tx.next(&mut o.c, |k, v| (k.to_vec(), v.to_vec()))?;
+                            assert_eq!(got, want);
+                            st.nexts += 1;
+                            match got {
+                                Some((k, _)) => o.last = Some(k),
+                                None => o.done = true,
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for o in st.open.drain(..) {
+                tx.close(o.c);
+            }
+            Ok(())
+        });
+        let o = e
+            .run_group(&[Request::Txn(with(&e, &first)), Request::Txn(with(&e, &p))])
+            .unwrap();
+        let r = o.results();
+        assert!(matches!(r[0], Outcome::Committed(_)), "{r:?}");
+        assert!(matches!(r[1], Outcome::Committed(_)), "{r:?}");
+        assert_eq!(o.groups, 1);
+        let st = state.borrow_mut().take().unwrap();
+        assert!(st.nexts > 700, "{} steps", st.nexts);
+        assert!(st.ended_by_drop > 0 && st.most_open == 4);
+        let check = |e: &Sim<'_>| {
+            assert_eq!(rows(e, 16), st.m[0]);
+            assert_eq!(rows(e, 17), st.m[1]);
+            check_structure(e);
+        };
+        check(&e);
+        drop(e);
+        let db = new_db(&s, FRAMES, &clock);
+        let (e, _) = Engine::open(&db).unwrap();
+        check(&e);
+    }
+
+    /// A cursor that returned its end stays there, whatever is written
+    /// before or beyond where it stood, and a cursor whose tree is
+    /// dropped or created again ends; a new one sees the new tree.
+    #[test]
+    fn a_finished_cursor_stays_finished() {
+        let s = sim(92);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(
+            &mut e,
+            &mut model,
+            vec![
+                O::New(16, 0),
+                O::New(17, 0),
+                O::Put(16, b"b".to_vec(), b"1".to_vec()),
+                O::Put(16, b"d".to_vec(), b"1".to_vec()),
+                O::Put(17, b"x".to_vec(), b"1".to_vec()),
+                O::Put(17, b"y".to_vec(), b"1".to_vec()),
+            ],
+        );
+        let p = Prog(|tx: &mut Tx<'_>| {
+            let key = |k: &[u8], _: &[u8]| k.to_vec();
+            for (dir, before, beyond) in [
+                (Direction::Forward, b"a", b"e"),
+                (Direction::Reverse, b"e", b"a"),
+            ] {
+                let mut c = tx.cursor(16, dir, Start::Edge, Start::Edge)?;
+                while tx.next(&mut c, key)?.is_some() {}
+                tx.put(Write::Row, 16, before, b"2")?;
+                tx.put(Write::Row, 16, beyond, b"2")?;
+                assert_eq!(tx.next(&mut c, key)?, None);
+                assert_eq!(tx.next(&mut c, key)?, None);
+                tx.close(c);
+                tx.delete(Write::Row, 16, before)?;
+                tx.delete(Write::Row, 16, beyond)?;
+            }
+            // Its tree dropped under it: the cursor ends, and stays so
+            // when the tree is created again.
+            let mut c = tx.cursor(17, Direction::Forward, Start::Edge, Start::Edge)?;
+            assert_eq!(tx.next(&mut c, key)?, Some(b"x".to_vec()));
+            tx.tree_drop(17)?;
+            assert_eq!(tx.next(&mut c, key)?, None);
+            tx.tree_new(17, 2)?;
+            tx.put(Write::Row, 17, b"z", b"3")?;
+            assert_eq!(tx.next(&mut c, key)?, None);
+            tx.close(c);
+            let mut fresh = tx.cursor(17, Direction::Reverse, Start::Edge, Start::Edge)?;
+            assert_eq!(tx.next(&mut fresh, key)?, Some(b"z".to_vec()));
+            // Created again under it: it ends too.
+            tx.put(Write::Row, 17, b"w", b"3")?;
+            tx.tree_drop(17)?;
+            tx.tree_new(17, 2)?;
+            tx.put(Write::Row, 17, b"v", b"3")?;
+            assert_eq!(tx.next(&mut fresh, key)?, None);
+            tx.close(fresh);
+            Ok(())
+        });
+        let o = once(&mut e, &p);
+        assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+        let keys = |t| rows(&e, t).into_keys().collect::<Vec<_>>();
+        assert_eq!(keys(16), strs(&["b", "d"]));
+        assert_eq!(keys(17), strs(&["v"]));
+        check_structure(&e);
+    }
+
+    /// Every entry of the write set a cursor passes is a visit, a delete
+    /// or a dropped tree's stale row alike, and so is a cursor's end: a
+    /// program stepping cursors over thousands of deletes, or opening
+    /// empty cursors without end, meets the bound.
+    #[test]
+    fn cursor_steps_over_the_write_set_are_visits() {
+        let s = sim(93);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(16 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(
+            &mut e,
+            &mut model,
+            vec![O::New(16, 0), O::Put(16, b"a".to_vec(), b"1".to_vec())],
+        );
+        let done = Outcome::Aborted(Abort::Constraint { call: 4, code: 1 });
+        let budget = Outcome::Aborted(Abort::Budget { call: 4 });
+        let keys: Vec<[u8; 5]> = (0..30_000u32)
+            .map(|k| {
+                let b = k.to_be_bytes();
+                [b'd', b[0], b[1], b[2], b[3]]
+            })
+            .collect();
+        // Each pass: 30,000 deletes and the end.
+        for (passes, want) in [(2, &done), (3, &budget)] {
+            let p = Prog(|tx: &mut Tx<'_>| {
+                tx.set_call(4);
+                for k in &keys {
+                    tx.delete(Write::Entry, 16, k)?;
+                }
+                for _ in 0..passes {
+                    let mut c = tx.cursor(
+                        16,
+                        Direction::Forward,
+                        Start::Included(b"d"),
+                        Start::Excluded(b"e"),
+                    )?;
+                    while tx.next(&mut c, |_, _| ())?.is_some() {}
+                    tx.close(c);
+                }
+                Err(Stop::Abort(Abort::Constraint { call: 4, code: 1 }))
+            });
+            assert_eq!(&once(&mut e, &p), want, "{passes} passes");
+        }
+        // A dropped tree's 30,000 rows, passed by a cursor over the new
+        // one.
+        for (passes, want) in [(2, &done), (3, &budget)] {
+            let p = Prog(|tx: &mut Tx<'_>| {
+                tx.set_call(4);
+                tx.tree_new(17, 0)?;
+                for k in &keys {
+                    tx.put(Write::Entry, 17, k, b"")?;
+                }
+                tx.tree_drop(17)?;
+                tx.tree_new(17, 0)?;
+                for _ in 0..passes {
+                    let mut c = tx.cursor(17, Direction::Reverse, Start::Edge, Start::Edge)?;
+                    while tx.next(&mut c, |_, _| ())?.is_some() {}
+                    tx.close(c);
+                }
+                Err(Stop::Abort(Abort::Constraint { call: 4, code: 1 }))
+            });
+            assert_eq!(&once(&mut e, &p), want, "{passes} stale passes");
+        }
+        // Empty cursors opened and stepped to their end, and a step
+        // after it.
+        for (n, want) in [(MAX_VISITS / 2, &done), (MAX_VISITS / 2 + 1, &budget)] {
+            let p = Prog(move |tx: &mut Tx<'_>| {
+                tx.set_call(4);
+                for _ in 0..n {
+                    let mut c =
+                        tx.cursor(16, Direction::Forward, Start::Excluded(b"z"), Start::Edge)?;
+                    tx.next(&mut c, |_, _| ())?;
+                    tx.next(&mut c, |_, _| ())?;
+                    tx.close(c);
+                }
+                Err(Stop::Abort(Abort::Constraint { call: 4, code: 1 }))
+            });
+            assert_eq!(&once(&mut e, &p), want, "{n} cursors");
+        }
+    }
+
+    /// A cursor reads the tree's next leaf when it is asked for its row,
+    /// not ahead: its first row costs the storage reads a get of that
+    /// key costs, whichever row of its leaf it is.
+    #[test]
+    fn a_cursor_reads_no_leaf_ahead() {
+        let s = SimStorage::new(0, 32 << 20, 94).unwrap();
+        let clock = SimClock::new(1);
+        {
+            let db = new_db(&s, 2048, &clock);
+            let mut e = Engine::create(&db, &options(32 << 20)).unwrap();
+            let mut model = Model::new();
+            commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+            commit_one(&mut e, &mut model, puts(16, 0..40, 3900, 1));
+            e.checkpoint().unwrap();
+        }
+        let reads = || s.stats().unwrap().reads;
+        let cold = |p: &dyn Program| {
+            let db = new_db(&s, 2048, &clock);
+            let (mut e, _) = Engine::open(&db).unwrap();
+            let t = with(&e, p);
+            let before = reads();
+            assert!(matches!(
+                one(&mut e, Request::Txn(t)),
+                Outcome::Committed(_)
+            ));
+            reads() - before
+        };
+        for k in [10, 11] {
+            let key = row_key(k);
+            let get = Prog(|tx: &mut Tx<'_>| {
+                assert!(tx.get(16, &key, |_| ())?.is_some());
+                Ok(())
+            });
+            for dir in [Direction::Forward, Direction::Reverse] {
+                let step = Prog(|tx: &mut Tx<'_>| {
+                    let mut c = tx.cursor(16, dir, Start::Included(&key), Start::Included(&key))?;
+                    assert!(tx.next(&mut c, |_, _| ())?.is_some());
+                    tx.close(c);
+                    Ok(())
+                });
+                assert_eq!(cold(&step), cold(&get), "key {k} {dir:?}");
+            }
+        }
+    }
+
+    /// A program that aborts part way, or meets an engine refusal it
+    /// then ignores, leaves no trace, and its group goes on.
+    #[test]
+    fn an_aborting_program_leaves_no_trace() {
+        let s = sim(86);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+        let a = Prog(|tx: &mut Tx<'_>| tx.put(Write::Row, 16, b"a", b"1"));
+        let b = Prog(|tx: &mut Tx<'_>| {
+            tx.put(Write::Row, 16, b"b", b"2")?;
+            tx.tree_new(20, 0)?;
+            tx.result(b"partial")?;
+            Err(Stop::Abort(Abort::Constraint { call: 2, code: 7 }))
+        });
+        let swallow = Prog(|tx: &mut Tx<'_>| {
+            tx.put(Write::Row, 16, b"s", b"3")?;
+            let _ = tx.get(99, b"k", |_| ());
+            let _ = tx.put(Write::Row, 16, b"t", b"4");
+            Ok(())
+        });
+        let c = Prog(|tx: &mut Tx<'_>| tx.put(Write::Row, 16, b"c", b"3"));
+        let (discards, trees) = (e.discards, e.tree_count());
+        let o = e
+            .run_group(&[
+                Request::Txn(with(&e, &a)),
+                Request::Txn(with(&e, &b)),
+                Request::Txn(with(&e, &swallow)),
+                Request::Txn(with(&e, &c)),
+            ])
+            .unwrap();
+        let r = o.results();
+        assert!(matches!(r[0], Outcome::Committed(_)), "{r:?}");
+        assert_eq!(
+            r[1],
+            Outcome::Aborted(Abort::Constraint { call: 2, code: 7 })
+        );
+        assert_eq!(r[2], Outcome::Rejected(Error::Invalid("unknown tree")));
+        assert!(matches!(r[3], Outcome::Committed(_)), "{r:?}");
+        assert_eq!((o.groups, o.committed), (1, 2));
+        assert_eq!((e.answer_result(1), e.answer_result(2)), (None, None));
+        assert_eq!((e.discards, e.tree_count()), (discards, trees));
+        let keys: Vec<Vec<u8>> = rows(&e, 16).into_keys().collect();
+        assert_eq!(keys, strs(&["a", "c"]));
+        assert_eq!(e.tree_info(20).unwrap(), None);
+        // A program returning the engine's `Budget` itself is aborted
+        // as one, never refused.
+        let own = Prog(|tx: &mut Tx<'_>| {
+            tx.set_call(6);
+            tx.put(Write::Row, 16, b"o", b"1")?;
+            Err(Stop::Error(Error::Budget))
+        });
+        assert_eq!(
+            once(&mut e, &own),
+            Outcome::Aborted(Abort::Budget { call: 6 })
+        );
+        assert_eq!(rows(&e, 16).len(), 2);
+        check_structure(&e);
+    }
+
+    /// Each run-time bound holds at its limit and stops one past it with
+    /// `Budget`, naming the call the program set, nothing applied; a
+    /// deadline passed in the queue drops a transaction unrun, and one
+    /// that passes while it runs aborts it `Deadline`.
+    #[test]
+    fn every_program_bound_holds_at_and_one_past() {
+        let s = sim(87);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(16 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(
+            &mut e,
+            &mut model,
+            vec![O::New(16, 0), O::Put(16, b"a".to_vec(), b"1".to_vec())],
+        );
+        let budget = Outcome::Aborted(Abort::Budget { call: 3 });
+        let run = |e: &mut Sim<'_>, p: &dyn Program| {
+            let before = e.commit_seq();
+            let o = one(e, Request::Txn(with(e, p)));
+            if !matches!(o, Outcome::Committed(_)) {
+                assert_eq!(e.commit_seq(), before, "nothing applied");
+            }
+            o
+        };
+        // Visits: a cursor's row, its end and a get one each.
+        for (n, want) in [(MAX_VISITS, None), (MAX_VISITS + 1, Some(budget))] {
+            let p = Prog(move |tx: &mut Tx<'_>| {
+                tx.set_call(3);
+                let mut c = tx.cursor(16, Direction::Forward, Start::Edge, Start::Edge)?;
+                while tx.next(&mut c, |_, _| ())?.is_some() {}
+                for _ in 2..n {
+                    tx.get(16, b"a", |_| ())?;
+                }
+                Ok(())
+            });
+            let o = run(&mut e, &p);
+            assert_eq!(want.unwrap_or(o), o, "visits {n}");
+            assert!(
+                want.is_some() || matches!(o, Outcome::Committed(_)),
+                "{o:?}"
+            );
+        }
+        // Row writes, and tree operations of any kind.
+        for (n, row, want) in [
+            (MAX_ROW_WRITES, Write::Row, None),
+            (MAX_ROW_WRITES + 1, Write::Row, Some(budget)),
+            (MAX_TXN_OPS as u64, Write::Entry, None),
+            (MAX_TXN_OPS as u64 + 1, Write::Entry, Some(budget)),
+        ] {
+            let p = Prog(move |tx: &mut Tx<'_>| {
+                tx.set_call(3);
+                for k in 0..n {
+                    let k = (k % MAX_ROW_WRITES) as u32;
+                    tx.put(row, 16, &k.to_be_bytes(), b"v")?;
+                }
+                Ok(())
+            });
+            let o = run(&mut e, &p);
+            assert_eq!(want.unwrap_or(o), o, "{n} {row:?}");
+            assert!(
+                want.is_some() || matches!(o, Outcome::Committed(_)),
+                "{o:?}"
+            );
+        }
+        // Log payload: rewrites of one key count whole, the record only
+        // the last.
+        let full = vec![1u8; 3000];
+        for (last, want) in [(1584, None), (1585, Some(budget))] {
+            let tail = vec![2u8; last];
+            let (full, tail) = (&full, &tail);
+            let p = Prog(move |tx: &mut Tx<'_>| {
+                tx.set_call(3);
+                for _ in 0..1392 {
+                    tx.put(Write::Entry, 16, b"k", full)?;
+                }
+                tx.put(Write::Entry, 16, b"k", tail)
+            });
+            let o = run(&mut e, &p);
+            assert_eq!(want.unwrap_or(o), o, "payload {last}");
+            assert!(
+                want.is_some() || matches!(o, Outcome::Committed(_)),
+                "{o:?}"
+            );
+        }
+        assert_eq!(TXN_FIXED + 1392 * 3012 + 1596, MAX_TXN_PAYLOAD);
+        // Cursors open at once.
+        for (n, want) in [(MAX_CURSORS, None), (MAX_CURSORS + 1, Some(budget))] {
+            let p = Prog(move |tx: &mut Tx<'_>| {
+                tx.set_call(3);
+                let mut open = Vec::new();
+                for _ in 0..n {
+                    open.push(tx.cursor(16, Direction::Reverse, Start::Edge, Start::Edge)?);
+                }
+                for c in open {
+                    tx.close(c);
+                }
+                // A closed cursor's slot is free again.
+                let c = tx.cursor(16, Direction::Forward, Start::Edge, Start::Edge)?;
+                tx.close(c);
+                Ok(())
+            });
+            let o = run(&mut e, &p);
+            assert_eq!(want.unwrap_or(o), o, "cursors {n}");
+            assert!(
+                want.is_some() || matches!(o, Outcome::Committed(_)),
+                "{o:?}"
+            );
+        }
+        // Distinct trees created or dropped.
+        for (n, want) in [(TXN_TREE_OPS, None), (TXN_TREE_OPS + 1, Some(budget))] {
+            let p = Prog(move |tx: &mut Tx<'_>| {
+                tx.set_call(3);
+                for t in 0..n as u32 {
+                    tx.tree_new(1000 + t, 0)?;
+                    tx.tree_drop(1000 + t)?;
+                }
+                Ok(())
+            });
+            let o = run(&mut e, &p);
+            assert_eq!(want.unwrap_or(o), o, "trees {n}");
+            assert!(
+                want.is_some() || matches!(o, Outcome::Committed(_)),
+                "{o:?}"
+            );
+        }
+        // Blob changes: 64 references of a 0-byte blob, linked 16 at a
+        // time, then lost at once; one change more is the bound.
+        let id = blob_id(&[]);
+        for _ in 0..MAX_BLOB_CHANGES / 16 {
+            let tickets: Vec<_> = (0..16)
+                .map(|_| db.begin_upload(0, &id, 60_000).unwrap().end().unwrap())
+                .collect();
+            let p = Prog(|tx: &mut Tx<'_>| {
+                for t in &tickets {
+                    tx.blob(BlobChange::Add(t.add()))?;
+                }
+                Ok(())
+            });
+            assert!(matches!(run(&mut e, &p), Outcome::Committed(_)));
+        }
+        for (n, want) in [
+            (MAX_BLOB_CHANGES + 1, Some(budget)),
+            (MAX_BLOB_CHANGES, None),
+        ] {
+            let p = Prog(move |tx: &mut Tx<'_>| {
+                tx.set_call(3);
+                for _ in 0..n {
+                    tx.blob(BlobChange::Remove(id))?;
+                }
+                Ok(())
+            });
+            let o = run(&mut e, &p);
+            assert_eq!(want.unwrap_or(o), o, "blob changes {n}");
+            assert!(
+                want.is_some() || matches!(o, Outcome::Committed(_)),
+                "{o:?}"
+            );
+        }
+        assert!(e.snapshot().unwrap().blob(&id).unwrap().is_none());
+        // A deadline passed in the queue: never run.
+        let runs = AtomicU64::new(0);
+        let counted = Prog(|tx: &mut Tx<'_>| {
+            runs.fetch_add(1, SeqCst);
+            tx.put(Write::Row, 16, b"d", b"1")
+        });
+        let now = clock.monotonic_ns();
+        let late = TxnRequest {
+            deadline_ns: now,
+            ..with(&e, &counted)
+        };
+        assert_eq!(
+            one(&mut e, Request::Txn(late)),
+            Outcome::Aborted(Abort::Deadline { call: 0 })
+        );
+        assert_eq!(runs.load(SeqCst), 0);
+        let in_time = TxnRequest {
+            deadline_ns: now + 1,
+            ..with(&e, &counted)
+        };
+        assert!(matches!(
+            one(&mut e, Request::Txn(in_time)),
+            Outcome::Committed(_)
+        ));
+        // One passing while it runs.
+        let slow = Prog(|tx: &mut Tx<'_>| {
+            tx.set_call(5);
+            tx.put(Write::Row, 16, b"slow", b"1")?;
+            clock.advance_ms(1);
+            tx.get(16, b"a", |_| ())?;
+            Ok(())
+        });
+        let t = TxnRequest {
+            deadline_ns: clock.monotonic_ns() + 500_000,
+            ..with(&e, &slow)
+        };
+        let before = e.commit_seq();
+        assert_eq!(
+            one(&mut e, Request::Txn(t)),
+            Outcome::Aborted(Abort::Deadline { call: 5 })
+        );
+        assert_eq!(e.commit_seq(), before);
+        assert_eq!(rows(&e, 16).get(&b"slow"[..]), None);
+        check_structure(&e);
+    }
+
+    /// The 257th cache miss of a transaction aborts it `Budget` unread;
+    /// the 256 pages it read stay cached, so the retry reads the rest and
+    /// commits.
+    #[test]
+    fn storage_reads_stop_at_256_and_stay_cached() {
+        let s = SimStorage::new(0, 32 << 20, 88).unwrap();
+        let clock = SimClock::new(1);
+        {
+            let db = new_db(&s, 2048, &clock);
+            let mut e = Engine::create(&db, &options(32 << 20)).unwrap();
+            let mut model = Model::new();
+            commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+            // A leaf a row: 400 leaves.
+            for k in (0..400u32).step_by(20) {
+                commit_one(&mut e, &mut model, puts(16, k..k + 20, 3900, 1));
+                if e.needs_checkpoint() {
+                    e.checkpoint().unwrap();
+                }
+            }
+            e.checkpoint().unwrap();
+        }
+        // A cold cache: every leaf is a miss, and the directory's pages
+        // the program loads count too.
+        let db = new_db(&s, 2048, &clock);
+        let (mut e, _) = Engine::open(&db).unwrap();
+        let keys: Vec<Vec<u8>> = (0..400).map(row_key).collect();
+        let p = Prog(|tx: &mut Tx<'_>| {
+            tx.set_call(1);
+            for k in &keys {
+                tx.get(16, k, |_| ())?;
+            }
+            Ok(())
+        });
+        let reads = || s.stats().unwrap().reads;
+        let t = with(&e, &p);
+        let before = reads();
+        assert_eq!(
+            one(&mut e, Request::Txn(t)),
+            Outcome::Aborted(Abort::Budget { call: 1 })
+        );
+        assert_eq!(reads() - before, MAX_READS);
+        let before = reads();
+        let o = one(&mut e, Request::Txn(t));
+        assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+        let rest = reads() - before;
+        assert!(rest > 0 && rest < MAX_READS, "{rest}");
+        // The directory's pages, which open read, evicted by a scan of
+        // more leaves than frames: the program's loads of them count.
+        drop(e);
+        let db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
+        let (mut e, _) = Engine::open(&db).unwrap();
+        assert_eq!(rows(&e, 16).len(), 400);
+        let t = with(&e, &p);
+        let before = reads();
+        assert_eq!(
+            one(&mut e, Request::Txn(t)),
+            Outcome::Aborted(Abort::Budget { call: 1 })
+        );
+        assert_eq!(reads() - before, MAX_READS);
+    }
+
+    /// A program must be deterministic: a group re-applied after a
+    /// discard runs it again, and one that then writes or answers
+    /// otherwise, here branching on a counter outside the group's
+    /// state, fails the store rather than commit what its first pass,
+    /// and the requests judged after it, did not see.
+    #[test]
+    fn a_program_deciding_otherwise_on_re_apply_fails_the_store() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Mode {
+            Deterministic,
+            Writes,
+            Answers,
+            Aborts,
+        }
+        for mode in [
+            Mode::Deterministic,
+            Mode::Writes,
+            Mode::Answers,
+            Mode::Aborts,
+        ] {
+            let s = sim(89);
+            let clock = SimClock::new(1);
+            let db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
+            let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+            let mut model = Model::new();
+            commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+            let runs = AtomicU64::new(0);
+            let p = Prog(|tx: &mut Tx<'_>| {
+                let again = runs.fetch_add(1, SeqCst) > 0;
+                if again && mode == Mode::Aborts {
+                    return Err(Stop::Abort(Abort::Constraint { call: 0, code: 9 }));
+                }
+                let key: &[u8] = if again && mode == Mode::Writes {
+                    b"again"
+                } else {
+                    b"first"
+                };
+                tx.put(Write::Row, 16, key, b"1")?;
+                tx.result(if again && mode == Mode::Answers {
+                    b"2"
+                } else {
+                    b"1"
+                })
+            });
+            let keys: Vec<[u8; 4]> = (0..600u32).map(u32::to_be_bytes).collect();
+            let value = [2u8; 900];
+            let huge: Vec<Op<'_>> = keys
+                .iter()
+                .map(|k| Op::Put {
+                    tree: 16,
+                    key: k,
+                    value: &value,
+                })
+                .collect();
+            let h = Ops {
+                ops: &huge,
+                ..Ops::EMPTY
+            };
+            let r = e.run_group(&[Request::Txn(with(&e, &p)), Request::Txn(with(&e, &h))]);
+            assert_eq!(runs.load(SeqCst), 2, "{mode:?}");
+            if mode == Mode::Deterministic {
+                let o = r.unwrap();
+                assert!(matches!(o.results()[0], Outcome::Committed(_)));
+                assert_eq!(
+                    o.results()[1],
+                    Outcome::Rejected(Error::Busy(BUSY_TXN_CACHE))
+                );
+                assert_eq!(e.answer_result(0), Some(&b"1"[..]));
+                assert!(rows(&e, 16).contains_key(&b"first"[..]));
+            } else {
+                assert_eq!(r.err(), Some(REAPPLY_DIFFERS), "{mode:?}");
+                assert!(e.failed() && db.failed());
+            }
+        }
+    }
+
+    /// A receipted program's result is what its receipt stores and what
+    /// a resend and a `Resolve` are answered, through a reopen; a resend
+    /// does not run the program.
+    #[test]
+    fn a_receipt_holds_the_programs_result() {
+        let s = sim(90);
+        let clock = SimClock::new(1);
+        let mut db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+        let runs = AtomicU64::new(0);
+        let p = Prog(|tx: &mut Tx<'_>| {
+            runs.fetch_add(1, SeqCst);
+            tx.put(Write::Row, 16, b"k", b"vv")?;
+            let n = tx.get(16, b"k", <[u8]>::len)?.unwrap_or(0);
+            tx.result(b"made ")?;
+            tx.result(&[n as u8])
+        });
+        let t = TxnRequest {
+            program: &p,
+            ..rtxn(&e, 1, rid(1), b"req", &[])
+        };
+        let Outcome::Committed(seq) = one(&mut e, Request::Txn(t)) else {
+            panic!()
+        };
+        let want = &b"made \x02"[..];
+        assert_eq!(e.answer_result(0), Some(want));
+        assert_eq!(head_of(&e, 1, &rid(1)).unwrap().result_len, 6);
+        for round in 0..2 {
+            assert_eq!(one(&mut e, Request::Txn(t)), Outcome::Committed(seq));
+            assert_eq!(e.answer_result(0), Some(want));
+            let yes = |_: &[u32]| true;
+            assert_eq!(
+                one(&mut e, Request::Resolve(resolve_of(&t, &yes))),
+                Outcome::Committed(seq)
+            );
+            assert_eq!(e.answer_result(0), Some(want));
+            assert_eq!(runs.load(SeqCst), 1, "round {round}");
+            if round == 0 {
+                drop(e);
+                db = new_db(&s, FRAMES, &clock);
+                e = Engine::open(&db).unwrap().0;
+            }
+        }
+    }
+
+    /// The program path allocates nothing after open: gets, cursors,
+    /// writes, trees created and dropped, results, aborts, bounds, and a
+    /// group discarded and re-applied, its programs run again.
+    #[test]
+    fn programs_allocate_nothing() {
+        let s = sim(91);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(16 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0), O::New(17, 0)]);
+        commit_one(&mut e, &mut model, puts(17, 0..40, 100, 1));
+        let work = Prog(|tx: &mut Tx<'_>| {
+            let mut c = tx.cursor(
+                17,
+                Direction::Reverse,
+                Start::Edge,
+                Start::Excluded(b"k0030"),
+            )?;
+            let mut n = 0u8;
+            while tx.next(&mut c, |_, v| v.len())?.is_some() {
+                n = n.wrapping_add(1);
+                tx.put(Write::Row, 16, &[n], b"row")?;
+            }
+            tx.close(c);
+            tx.delete(Write::Row, 16, &[1])?;
+            tx.get(16, &[2], |_| ())?;
+            tx.tree_new(30, 1)?;
+            tx.put(Write::Entry, 30, b"x", b"y")?;
+            tx.tree_drop(30)?;
+            tx.result(&[n])
+        });
+        let abort = Prog(|tx: &mut Tx<'_>| {
+            tx.put(Write::Row, 16, b"z", b"1")?;
+            Err(Stop::Abort(Abort::Constraint { call: 0, code: 1 }))
+        });
+        let over = Prog(|tx: &mut Tx<'_>| loop {
+            tx.get(16, b"z", |_| ())?;
+        });
+        let keys: Vec<[u8; 4]> = (0..600u32).map(u32::to_be_bytes).collect();
+        let value = [2u8; 900];
+        let huge: Vec<Op<'_>> = keys
+            .iter()
+            .map(|k| Op::Put {
+                tree: 16,
+                key: k,
+                value: &value,
+            })
+            .collect();
+        let h = Ops {
+            ops: &huge,
+            ..Ops::EMPTY
+        };
+        let reqs = [
+            Request::Txn(with(&e, &work)),
+            Request::Txn(with(&e, &abort)),
+            Request::Txn(with(&e, &over)),
+            Request::Txn(with(&e, &h)),
+        ];
+        let discards = e.discards;
+        td_alloc::with_reservation_limit(0, || {
+            for _ in 0..3 {
+                let o = e.run_group(&reqs).unwrap();
+                let r = o.results();
+                assert!(matches!(r[0], Outcome::Committed(_)), "{r:?}");
+                assert_eq!(
+                    r[1],
+                    Outcome::Aborted(Abort::Constraint { call: 0, code: 1 })
+                );
+                assert_eq!(r[2], Outcome::Aborted(Abort::Budget { call: 0 }));
+                assert_eq!(r[3], Outcome::Rejected(Error::Busy(BUSY_TXN_CACHE)));
+            }
+        });
+        assert_eq!(e.discards, discards + 3);
+        check_structure(&e);
+    }
+
     #[test]
     fn open_retries_a_changing_log_a_bounded_number_of_times() {
         for changes in 0..=RECOVERY_RETRIES + 1 {
@@ -8876,25 +10841,5 @@ mod tests {
         let db = new_db(&s, FRAMES, &clock);
         let (e, _) = Engine::open(&db).unwrap();
         assert_eq!(user_trees(dump(&e)), model);
-    }
-
-    #[test]
-    fn id_table_maps_and_clears() {
-        let mut t = IdTable::new(100).unwrap();
-        for id in 0..100u32 {
-            t.set(id * 7919, id).unwrap();
-        }
-        assert_eq!(t.set(5, 0), Err(Error::Busy("too many trees")));
-        t.set(7919 * 3, 42).unwrap();
-        for id in 0..100u32 {
-            let want = if id == 3 { 42 } else { id };
-            assert_eq!(t.get(id * 7919), Some(want));
-        }
-        assert_eq!(t.get(1), None);
-        t.clear();
-        assert_eq!((t.len(), t.get(7919)), (0, None));
-        assert!(t.keys.iter().all(|&k| k == NO_ID));
-        t.set(u32::MAX, 1).unwrap();
-        assert_eq!(t.get(u32::MAX), Some(1));
     }
 }

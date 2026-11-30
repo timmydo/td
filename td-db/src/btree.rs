@@ -11,7 +11,7 @@
 //! pages bottom-up, after which its root names a fully checksummed
 //! tree. A group that fails is undone with `discard_group`.
 
-use crate::cache::Cache;
+use crate::cache::{Cache, Reads};
 use crate::checksum::H128;
 use crate::error::{Error, BUSY_GROUP_ALLOCS, BUSY_RELEASES};
 use crate::freeset::{FreeSet, ReleaseMark};
@@ -86,6 +86,18 @@ fn visit<S: Storage, R>(
     writer: bool,
     f: impl FnOnce(Node<'_>) -> Result<R, Error>,
 ) -> Result<R, Error> {
+    visit_within(cache, ptr, level, writer, None, f)
+}
+
+/// [`visit`], a cache miss taking one of `reads`.
+fn visit_within<S: Storage, R>(
+    cache: &Cache<S>,
+    ptr: Pointer,
+    level: usize,
+    writer: bool,
+    reads: Option<&Reads>,
+    f: impl FnOnce(Node<'_>) -> Result<R, Error>,
+) -> Result<R, Error> {
     let run = |b: &Block| {
         let node = Node::decode(b)?;
         expect(&node, level)?;
@@ -94,7 +106,7 @@ fn visit<S: Storage, R>(
     if writer && unsealed(ptr) {
         cache.read_unsealed(ptr.address, run)?
     } else {
-        cache.read(ptr, kind_at(level), run)?
+        cache.read_within(ptr, kind_at(level), reads, run)?
     }
 }
 
@@ -106,10 +118,22 @@ fn fetch<S: Storage>(
     writer: bool,
     dst: &mut Block,
 ) -> Result<(), Error> {
+    fetch_within(cache, ptr, level, writer, None, dst)
+}
+
+/// [`fetch`], a cache miss taking one of `reads`.
+fn fetch_within<S: Storage>(
+    cache: &Cache<S>,
+    ptr: Pointer,
+    level: usize,
+    writer: bool,
+    reads: Option<&Reads>,
+    dst: &mut Block,
+) -> Result<(), Error> {
     if writer && unsealed(ptr) {
         cache.read_unsealed(ptr.address, |b| *dst = *b)?;
     } else {
-        cache.read(ptr, kind_at(level), |b| *dst = *b)?;
+        cache.read_within(ptr, kind_at(level), reads, |b| *dst = *b)?;
     }
     expect(&Node::decode(dst)?, level)
 }
@@ -119,6 +143,7 @@ fn lookup<S: Storage, R>(
     root: Root,
     key: &[u8],
     writer: bool,
+    reads: Option<&Reads>,
     f: impl FnOnce(&[u8]) -> R,
 ) -> Result<Option<R>, Error> {
     let h = root.check()?;
@@ -127,11 +152,13 @@ fn lookup<S: Storage, R>(
     }
     let mut ptr = root.ptr;
     for level in (1..h).rev() {
-        ptr = visit(cache, ptr, level, writer, |n| n.child(n.child_for(key)?))?;
+        ptr = visit_within(cache, ptr, level, writer, reads, |n| {
+            n.child(n.child_for(key)?)
+        })?;
     }
     // The value is copied out, so `f` runs with no lock held.
     let mut value = [0u8; INLINE_MAX];
-    let len = visit(cache, ptr, 0, writer, |n| {
+    let len = visit_within(cache, ptr, 0, writer, reads, |n| {
         let (i, exact) = n.lower_bound(key)?;
         if !exact {
             return Ok(None);
@@ -153,7 +180,18 @@ pub fn get<S: Storage, R>(
     key: &[u8],
     f: impl FnOnce(&[u8]) -> R,
 ) -> Result<Option<R>, Error> {
-    lookup(cache, root, key, false, f)
+    lookup(cache, root, key, false, None, f)
+}
+
+/// [`get`], each cache miss taking one of `reads`.
+pub fn get_within<S: Storage, R>(
+    cache: &Cache<S>,
+    root: Root,
+    key: &[u8],
+    reads: Option<&Reads>,
+    f: impl FnOnce(&[u8]) -> R,
+) -> Result<Option<R>, Error> {
+    lookup(cache, root, key, false, reads, f)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,9 +260,12 @@ const LAST: usize = usize::MAX;
 /// of the current leaf, so callbacks run with no lock held. It has no
 /// sibling links and is valid for as long as its snapshot is. A call
 /// that fails changes no position: the next call retries the same step.
+/// A [`Cursor::writer`] scans the writer's tree, its group's unsealed
+/// pages included, valid while the writer changes nothing.
 pub struct Cursor {
     root: Root,
     dir: Direction,
+    writer: bool,
     levels: [Level; MAX_HEIGHT],
     phase: Phase,
     bound: Bound,
@@ -251,6 +292,7 @@ impl Cursor {
         Ok(Self {
             root,
             dir,
+            writer: false,
             levels: [Level::default(); MAX_HEIGHT],
             phase: Phase::Seek,
             bound,
@@ -261,12 +303,32 @@ impl Cursor {
         })
     }
 
+    /// A scan of the writer's tree `root`, which may hold unsealed
+    /// pages of its group.
+    pub fn writer(root: Root, dir: Direction, start: Start<'_>) -> Result<Self, Error> {
+        Ok(Self {
+            writer: true,
+            ..Self::new(root, dir, start)?
+        })
+    }
+
     /// Call `f(key, value)` for each following row until the budget is
     /// spent, `f` returns false, or the rows end.
     pub fn next<S: Storage>(
         &mut self,
         cache: &Cache<S>,
         budget: &mut Budget,
+        f: impl FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<Step, Error> {
+        self.next_within(cache, budget, None, f)
+    }
+
+    /// [`next`](Self::next), each cache miss taking one of `reads`.
+    pub fn next_within<S: Storage>(
+        &mut self,
+        cache: &Cache<S>,
+        budget: &mut Budget,
+        reads: Option<&Reads>,
         mut f: impl FnMut(&[u8], &[u8]) -> bool,
     ) -> Result<Step, Error> {
         loop {
@@ -281,8 +343,8 @@ impl Cursor {
                     }
                 }
                 _ if budget.pages == 0 => return Ok(Step::Paused),
-                Phase::Seek => self.seek(cache, budget)?,
-                Phase::Advance => self.advance(cache, budget)?,
+                Phase::Seek => self.seek(cache, budget, reads)?,
+                Phase::Advance => self.advance(cache, budget, reads)?,
             }
         }
     }
@@ -296,14 +358,20 @@ impl Cursor {
         &mut self,
         cache: &Cache<S>,
         budget: &mut Budget,
+        reads: Option<&Reads>,
         ptr: Pointer,
     ) -> Result<usize, Error> {
         budget.pages = budget.pages.saturating_sub(1);
-        fetch(cache, ptr, 0, false, &mut self.leaf)?;
+        fetch_within(cache, ptr, 0, self.writer, reads, &mut self.leaf)?;
         Ok(Node::decode(&self.leaf)?.count())
     }
 
-    fn seek<S: Storage>(&mut self, cache: &Cache<S>, budget: &mut Budget) -> Result<(), Error> {
+    fn seek<S: Storage>(
+        &mut self,
+        cache: &Cache<S>,
+        budget: &mut Budget,
+        reads: Option<&Reads>,
+    ) -> Result<(), Error> {
         let h = usize::from(self.root.height);
         if h == 0 {
             self.phase = Phase::Done;
@@ -317,7 +385,7 @@ impl Cursor {
             let level = h - 1 - depth;
             budget.pages = budget.pages.saturating_sub(1);
             let start = self.key.get(..self.key_len).unwrap_or_default();
-            let (idx, count, next) = visit(cache, ptr, level, false, |n| {
+            let (idx, count, next) = visit_within(cache, ptr, level, self.writer, reads, |n| {
                 let count = n.count();
                 let idx = match bound {
                     Bound::Edge if fwd => 0,
@@ -329,7 +397,7 @@ impl Cursor {
             *slot = Level { ptr, idx, count };
             ptr = next;
         }
-        let count = self.load_leaf(cache, budget, ptr)?;
+        let count = self.load_leaf(cache, budget, reads, ptr)?;
         let node = Node::decode(&self.leaf)?;
         let start = self.key.get(..self.key_len).unwrap_or_default();
         // Before the first row wraps to `LAST`, past the end.
@@ -365,7 +433,12 @@ impl Cursor {
 
     /// Move to the next leaf in the scan's direction. The new path is
     /// built in a copy and taken only once every page was read.
-    fn advance<S: Storage>(&mut self, cache: &Cache<S>, budget: &mut Budget) -> Result<(), Error> {
+    fn advance<S: Storage>(
+        &mut self,
+        cache: &Cache<S>,
+        budget: &mut Budget,
+        reads: Option<&Reads>,
+    ) -> Result<(), Error> {
         let h = usize::from(self.root.height);
         let fwd = self.fwd();
         let mut levels = self.levels;
@@ -393,11 +466,12 @@ impl Cursor {
             let level = h - 1 - d;
             budget.pages = budget.pages.saturating_sub(1);
             let cur = levels.get(d).copied().unwrap_or_default();
-            let (idx, count, child) = visit(cache, cur.ptr, level, false, |n| {
-                let count = n.count();
-                let idx = if cur.idx == LAST { count - 1 } else { cur.idx };
-                Ok((idx, count, n.child(idx)?))
-            })?;
+            let (idx, count, child) =
+                visit_within(cache, cur.ptr, level, self.writer, reads, |n| {
+                    let count = n.count();
+                    let idx = if cur.idx == LAST { count - 1 } else { cur.idx };
+                    Ok((idx, count, n.child(idx)?))
+                })?;
             if let Some(l) = levels.get_mut(d) {
                 *l = Level {
                     ptr: cur.ptr,
@@ -416,7 +490,7 @@ impl Cursor {
                 None => leaf = child,
             }
         }
-        let count = self.load_leaf(cache, budget, leaf)?;
+        let count = self.load_leaf(cache, budget, reads, leaf)?;
         self.levels = levels;
         self.pos = if fwd { 0 } else { count - 1 };
         self.phase = Phase::Ready;
@@ -866,10 +940,21 @@ impl<'c, S: Storage> Writer<'c, S> {
         key: &[u8],
         f: impl FnOnce(&[u8]) -> R,
     ) -> Result<Option<R>, Error> {
+        self.get_within(root, key, None, f)
+    }
+
+    /// [`get`](Self::get), each cache miss taking one of `reads`.
+    pub fn get_within<R>(
+        &self,
+        root: Root,
+        key: &[u8],
+        reads: Option<&Reads>,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<Option<R>, Error> {
         if self.broken {
             return Err(Error::Discard("group failed"));
         }
-        lookup(self.cache, root, key, true, f)
+        lookup(self.cache, root, key, true, reads, f)
     }
 
     /// Insert or replace.
