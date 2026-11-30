@@ -60,8 +60,8 @@ options:
       --delete-landed with --land --push, delete the branch once it is
                       published, from the remotes the push reached
       --cleanup       list remote branches whose fetched tip commit is older
-                      than seven days, including unmerged branches. Keeps
-                      protected and -rolling branches. Delete with --yes
+                      than seven days, including unmerged and -rolling branches.
+                      Keeps the base and protected branches. Delete with --yes
       --prune-worktrees
                       show the worktrees whose branch has fully landed (clean,
                       unpushed, not -rolling); removes them with --yes
@@ -376,7 +376,7 @@ fn cleanup_branches(git: &Git, base: &str, yes: bool) -> io::Result<ExitCode> {
     if !yes {
         writeln!(
             out,
-            "Run with --yes to delete eligible branches, including unmerged work."
+            "Run with --yes to delete eligible branches, including unmerged and -rolling branches."
         )?;
         return Ok(code);
     }

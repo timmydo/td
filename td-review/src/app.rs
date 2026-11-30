@@ -405,7 +405,7 @@ impl App {
                         .to_string()
                 }
                 Prompt::Cleanup(_) => {
-                    f.push_text(" Delete all listed branches, including unmerged work?  [y] delete  [n] keep", Style::bar(YELLOW));
+                    f.push_text(" Delete candidates, including unmerged and -rolling branches?  [y] delete  [n] keep", Style::bar(YELLOW));
                     return;
                 }
                 Prompt::Delete { short, targets } => {

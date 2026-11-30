@@ -3523,13 +3523,7 @@ fn failed_deletion_output_reports_the_refs_already_removed() -> Res<()> {
 fn cleanup_deletes_only_the_previewed_old_remote_copies() -> Res<()> {
     let s = scenario("cleanup")?;
     let feature = "work-0001-feature";
-    for branch in [
-        "master",
-        "keep-rolling",
-        "trunk",
-        "integration",
-        "topic/old",
-    ] {
+    for branch in ["master", "old-rolling", "trunk", "integration", "topic/old"] {
         git(
             &s.work,
             &["push", "backup", &format!("main:refs/heads/{branch}")],
@@ -3552,12 +3546,12 @@ fn cleanup_deletes_only_the_previewed_old_remote_copies() -> Res<()> {
     assert!(before.contains("topic/old"));
     assert!(preview.contains("origin/work-0001-feature"), "{preview}");
     assert!(preview.contains("backup/topic/old"), "{preview}");
+    assert!(preview.contains("backup/old-rolling"), "{preview}");
     for kept in [
         "backup/work-0001-feature",
         "backup/trunk",
         "backup/main",
         "backup/master",
-        "backup/keep-rolling",
         "backup/integration",
         "archive/",
     ] {
@@ -3569,7 +3563,9 @@ fn cleanup_deletes_only_the_previewed_old_remote_copies() -> Res<()> {
     assert!(!refs(&s.origin)?.contains(feature));
     assert_eq!(
         refs(&s.backup)?,
-        before.replace("refs/heads/topic/old\n", "")
+        before
+            .replace("refs/heads/topic/old\n", "")
+            .replace("refs/heads/old-rolling\n", "")
     );
     assert!(refs(&s.work)?.contains("refs/heads/topic/old"));
     let (ok, empty) = review(&s.work, &mode)?;
@@ -3605,5 +3601,50 @@ fn cleanup_skips_unreachable_remotes_and_non_utf8_refs() -> Res<()> {
     );
     assert!(!remote_has_branch(&s.origin)?);
     assert!(git(&s.backup, &["show-ref", "--verify", "refs/heads/old"]).is_ok());
+    Ok(())
+}
+
+#[test]
+fn cleanup_distinguishes_stale_tracking_refs_from_delete_targets() -> Res<()> {
+    let s = scenario("cleanup-stale")?;
+    git(
+        &s.work,
+        &[
+            "push",
+            "backup",
+            "main:refs/heads/moved-rolling",
+            "main:refs/heads/gone",
+        ],
+    )?;
+    git(&s.backup, &["update-ref", "-d", "refs/heads/gone"])?;
+    git(&s.work, &["commit", "--allow-empty", "-m", "new tip"])?;
+    // A push by URL moves the real branch without updating backup's tracking ref.
+    git(
+        &s.work,
+        &[
+            "push",
+            &s.backup.to_string_lossy(),
+            "HEAD:refs/heads/moved-rolling",
+        ],
+    )?;
+    let (ok, out) = review(&s.work, &["--cleanup", "--yes"])?;
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("Skipped backup/gone") && out.contains("Skipped backup/moved-rolling"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("git push --force-with-lease=refs/heads/gone"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("git push --force-with-lease=refs/heads/moved-rolling"),
+        "{out}"
+    );
+    assert!(!remote_has_branch(&s.origin)?);
+    assert_eq!(
+        git(&s.work, &["rev-parse", "HEAD"])?,
+        git(&s.backup, &["rev-parse", "moved-rolling"])?
+    );
     Ok(())
 }

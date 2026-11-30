@@ -1189,7 +1189,7 @@ impl Git {
             if !run.ok {
                 return Err(io::Error::other(run.failure()));
             }
-            match parse_head_claim(&run.stdout, short) {
+            match parse_head_claim(run.stdout.lines(), short) {
                 // Decisive: one endpoint protecting the branch is enough.
                 HeadClaim::Default => return Ok(HeadClaim::Default),
                 HeadClaim::Unnamed => unnamed = true,
@@ -1334,10 +1334,10 @@ pub fn parse_branches(out: &str, base: &str, remotes: &[String]) -> Vec<Branch> 
 /// Ref names are compared whole. ls-remote matches its patterns by tail, so the
 /// exact compare is what keeps `refs/heads/refs/heads/<short>` from answering
 /// for `<short>` — not any assumption about what a caller passed in.
-pub fn parse_head_claim(out: &str, short: &str) -> HeadClaim {
+pub fn parse_head_claim<'a>(lines: impl Iterator<Item = &'a str>, short: &str) -> HeadClaim {
     let mut head_oid = None;
     let mut branch_oid = None;
-    for line in out.lines() {
+    for line in lines {
         let Some((value, name)) = line.split_once('\t') else {
             continue;
         };
@@ -1988,7 +1988,7 @@ mod tests {
     }
 
     fn claim(out: &str) -> HeadClaim {
-        parse_head_claim(out, "work-1")
+        parse_head_claim(out.lines(), "work-1")
     }
 
     #[test]
@@ -2000,10 +2000,19 @@ mod tests {
     #[test]
     fn head_claim_preserves_significant_unicode_whitespace() {
         let out = "ref: refs/heads/release\u{a0}\tHEAD\naaa\tHEAD\n";
-        assert_eq!(parse_head_claim(out, "release\u{a0}"), HeadClaim::Default);
-        assert_eq!(parse_head_claim(out, "release"), HeadClaim::NotDefault);
+        assert_eq!(
+            parse_head_claim(out.lines(), "release\u{a0}"),
+            HeadClaim::Default
+        );
+        assert_eq!(
+            parse_head_claim(out.lines(), "release"),
+            HeadClaim::NotDefault
+        );
         let unnamed = "aaa\tHEAD\nbbb\trefs/heads/release\u{a0}\n";
-        assert_eq!(parse_head_claim(unnamed, "release"), HeadClaim::Unnamed);
+        assert_eq!(
+            parse_head_claim(unnamed.lines(), "release"),
+            HeadClaim::Unnamed
+        );
     }
 
     #[test]

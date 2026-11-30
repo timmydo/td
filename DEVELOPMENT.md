@@ -766,8 +766,11 @@ each commit, subject, body, and review record. The post-push branch and worktree
 sweeps remove fully landed ordinary branches and skip `-rolling` workstreams.
 Press `C` to preview remote branches whose fetched tip's committer date is
 more than seven days old. The plan covers all rows across pushable remotes,
-including unmerged branches. It keeps the selected base, main, master,
-remote default branches and `-rolling` workstreams. Confirm with `y` to
+including unmerged branches and `-rolling` workstreams. It keeps the
+selected base, main, master and remote defaults. A stale tracking row is
+marked skipped if a push endpoint no longer advertises its fetched tip.
+Return to the branch list and press `F` to fetch and prune stale rows.
+Confirm the preview with `y` to
 delete the listed tips. From the command line, `td-review --cleanup` shows
 the plan and `td-review --cleanup --yes` applies it. A lease protects each
 remote copy if someone pushes to it after the last fetch. If a remote

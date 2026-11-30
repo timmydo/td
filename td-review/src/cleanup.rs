@@ -1,7 +1,8 @@
 //! A cleanup plan pins each fetched branch tip to the remote that advertised it.
+use std::collections::HashMap;
 use std::io;
 
-use crate::git::{is_rolling, parse_head_claim, split_remote, Git, HeadClaim, NO_PUSH};
+use crate::git::{parse_head_claim, split_remote, Git, HeadClaim, NO_PUSH};
 use crate::land::{delete_branch, DeleteTarget, Pushed, PROTECTED};
 
 pub struct Candidate {
@@ -33,7 +34,7 @@ impl Plan {
         td_alloc::push(&mut self.warnings, text).map_err(|_| io::ErrorKind::OutOfMemory.into())
     }
 
-    fn protect_defaults(&mut self, git: &Git, remote: &str) -> io::Result<()> {
+    fn check_endpoints(&mut self, git: &Git, remote: &str) -> io::Result<()> {
         if !self.candidates.iter().any(|c| c.target.remote == remote) {
             return Ok(());
         }
@@ -52,7 +53,7 @@ impl Plan {
             return Ok(());
         }
         for url in urls {
-            let run = git.run(&[
+            let run = git.run_raw(&[
                 "ls-remote",
                 "--symref",
                 "--end-of-options",
@@ -66,11 +67,41 @@ impl Plan {
                     "Skipped {remote}: could not query its push endpoint."
                 ));
             }
+            // Compare exact refnames: a lossy decode can alias another branch.
+            let lines = || {
+                run.stdout
+                    .split(|b| *b == b'\n')
+                    .filter_map(|line| std::str::from_utf8(line).ok())
+            };
+            let mut tips = HashMap::new();
+            for line in lines() {
+                if let Some((oid, name)) = line.split_once("\trefs/heads/") {
+                    if !oid.starts_with("ref: ") {
+                        td_alloc::insert(&mut tips, name, oid)
+                            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                    }
+                }
+            }
+            for c in self.candidates.extract_if(.., |c| {
+                c.target.remote == remote
+                    && tips.get(c.short.as_str()).copied() != Some(c.target.oid.as_str())
+            }) {
+                let reason = if tips.contains_key(c.short.as_str()) {
+                    "tip changed since fetch"
+                } else {
+                    "branch is no longer advertised"
+                };
+                let message =
+                    td_alloc::format(format_args!("Skipped {remote}/{} ({reason}).", c.short))
+                        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                td_alloc::push(&mut self.warnings, message)
+                    .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            }
             self.candidates.retain(|c| {
                 if c.target.remote != remote {
                     return true;
                 }
-                match parse_head_claim(&run.stdout, &c.short) {
+                match parse_head_claim(lines(), &c.short) {
                     HeadClaim::NotDefault => true,
                     HeadClaim::Default => false,
                     HeadClaim::Unnamed => {
@@ -124,7 +155,7 @@ pub fn plan(git: &Git, base: &str, now: i64) -> io::Result<Plan> {
         let (Some(remote), short) = split_remote(name, &remotes) else {
             continue;
         };
-        if short == base || short == "HEAD" || PROTECTED.contains(&short) || is_rolling(short) {
+        if short == base || short == "HEAD" || PROTECTED.contains(&short) {
             continue;
         }
         let owned = |s: &str| td_alloc::string(s).map_err(|_| io::ErrorKind::OutOfMemory);
@@ -143,7 +174,7 @@ pub fn plan(git: &Git, base: &str, now: i64) -> io::Result<Plan> {
         ))?;
     }
     for name in &remotes {
-        plan.protect_defaults(git, name)?;
+        plan.check_endpoints(git, name)?;
     }
     Ok(plan)
 }

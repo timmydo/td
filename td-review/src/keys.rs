@@ -35,7 +35,7 @@ const LIST: &[(&str, &str)] = &[
         "C",
         "preview cleanup across all remotes, including filtered-out rows. Confirm to \
          delete branches whose tip commit is older than seven days, even if unmerged. \
-         Protected and -rolling branches are kept.",
+         Includes -rolling workstreams. Return to the branch list and press F to refresh stale rows.",
     ),
     (
         "w",
