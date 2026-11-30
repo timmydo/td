@@ -51,7 +51,7 @@ const STEPS: &[Step] = &[
     Step {
         name: NATIVE_SERVER,
         argv: &[],
-        proves: "the KVM server provisions a NoCloud seed, obtains an isolated DHCP lease and DNS answer, admits the seed key and refuses a stranger over guest-to-guest SSH, retains Btrfs state after power loss, keeps a healthy candidate across reboot and rolls a failed candidate back",
+        proves: "the KVM server provisions a NoCloud seed, obtains an isolated DHCP lease and DNS answer, provisions Azure and EC2 against private metadata peers and verifies provisioned and metadata keys over guest-to-guest SSH, retains Btrfs state after power loss, keeps a healthy candidate across reboot and rolls a failed candidate back",
     },
     Step {
         name: "warm",
@@ -69,7 +69,7 @@ const STEPS: &[Step] = &[
     Step {
         name: "qemu-boot-server",
         argv: &["qemu-boot-server"],
-        proves: "the headless server provisions cloud metadata and SSH access, and boots its published disk and ISO under UEFI",
+        proves: "the headless server boots its published disk and ISO under UEFI and accepts provisioned SSH keys",
     },
     Step {
         name: "qemu-boot-audio",

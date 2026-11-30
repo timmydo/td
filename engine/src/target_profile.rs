@@ -101,6 +101,7 @@ pub const RUST_PROFILED_RECIPES: &[&str] = &[
     "td-boot",
     "td-btrfs",
     "td-busd",
+    "td-cloud-fixture",
     "td-compositor",
     "td-desktop",
     "td-disks",

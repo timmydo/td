@@ -137,10 +137,86 @@ pub(super) fn load(
     Ok(load)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Cloud {
+    Azure,
+    Ec2,
+}
+
+/// SMBIOS 3 entry point in the legacy scan window and its table, both
+/// inside the reserved E820 region so the selector's kexec preserves them.
+pub(super) fn cloud_identity(ram: &mut [u8], cloud: Cloud) -> io::Result<()> {
+    const ENTRY: usize = 0xf0000;
+    const TABLE: usize = ENTRY + 0x100;
+    let system: &[u8] = match cloud {
+        Cloud::Azure => b"Microsoft Corporation\0\0",
+        Cloud::Ec2 => b"Amazon EC2\0\0",
+    };
+    let mut cursor = TABLE;
+    let mut append = |data: &[u8]| -> io::Result<()> {
+        put(ram, cursor, data)?;
+        cursor += data.len();
+        Ok(())
+    };
+    let mut info = [0; 27];
+    put(&mut info, 0, &[1, 27, 1, 0, 1])?;
+    append(&info)?;
+    append(system)?;
+    if matches!(cloud, Cloud::Azure) {
+        let mut chassis = [0; 22];
+        put(&mut chassis, 0, &[3, 22, 3, 0, 0, 2, 0, 0, 1])?;
+        append(&chassis)?;
+        append(b"7783-7084-3265-9085-8269-3286-77\0\0")?;
+    }
+    append(&[127, 4, 0xff, 0xff, 0, 0])?;
+    let mut ep = [0; 24];
+    put(&mut ep, 0, b"_SM3_")?;
+    put(&mut ep, 6, &[24, 3, 0, 0, 1])?;
+    put(&mut ep, 12, &((cursor - TABLE) as u32).to_le_bytes())?;
+    put(&mut ep, 16, &(TABLE as u64).to_le_bytes())?;
+    let checksum = ep.iter().fold(0u8, |sum, byte| sum.wrapping_sub(*byte));
+    put(&mut ep, 5, &[checksum])?;
+    put(ram, ENTRY, &ep)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    #[allow(clippy::indexing_slicing)]
+    fn cloud_entry_describes_its_table_in_reserved_memory() -> io::Result<()> {
+        for (cloud, vendor, chassis) in [
+            (Cloud::Ec2, b"Amazon EC2".as_slice(), false),
+            (Cloud::Azure, b"Microsoft Corporation".as_slice(), true),
+        ] {
+            let mut memory = vec![0; HIGH_RAM];
+            cloud_identity(&mut memory, cloud)?;
+            let entry = &memory[0xf0000..0xf0018];
+            assert_eq!(&entry[..5], b"_SM3_");
+            assert_eq!(entry[6] as usize, entry.len());
+            assert_eq!(entry.iter().copied().fold(0u8, u8::wrapping_add), 0);
+            let address = u64::from_le_bytes(field(entry, 16)?) as usize;
+            let size = u32::from_le_bytes(field(entry, 12)?) as usize;
+            let table = &memory[address..address + size];
+            assert_eq!(&table[..5], &[1, 27, 1, 0, 1]);
+            let strings = &table[27..];
+            assert!(strings.starts_with(vendor));
+            let tail = &strings[vendor.len() + 2..];
+            if chassis {
+                assert_eq!(tail[0], 3);
+                assert_eq!(tail[8], 1);
+                assert!(
+                    tail[tail[1] as usize..].starts_with(b"7783-7084-3265-9085-8269-3286-77\0\0")
+                );
+            } else {
+                assert_eq!(tail.len(), 6);
+            }
+            assert!(table.ends_with(&[127, 4, 0xff, 0xff, 0, 0]));
+        }
+        Ok(())
+    }
 
     #[test]
     fn kernel_and_archive_must_fit_at_distinct_guest_addresses() -> io::Result<()> {

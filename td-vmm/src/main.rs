@@ -43,7 +43,7 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm KERNEL INITRAMFS 'kernel command line' [--disk-ro RAW | --disk-rw RAW] [--seed-ro RAW] [--net isolated|pair-server|pair-client] [--control SOCKET] [--memory-mib 256..2048]",
+            "usage: td-vmm KERNEL INITRAMFS 'kernel command line' [--disk-ro RAW | --disk-rw RAW] [--seed-ro RAW] [--net isolated|pair-server|pair-client] [--cloud azure|ec2] [--control SOCKET] [--memory-mib 256..2048]",
         )
     };
     let kernel = args.next().ok_or_else(usage)?;
@@ -52,6 +52,7 @@ fn run() -> io::Result<()> {
     let mut disk = None;
     let mut seed = None;
     let mut nic = None;
+    let mut cloud = None;
     let mut control = None;
     let mut memory_mib = None;
     while let Some(flag) = args.next() {
@@ -65,6 +66,12 @@ fn run() -> io::Result<()> {
                     let fd = io::stdin().as_fd().try_clone_to_owned()?;
                     network::Nic::paired(UnixDatagram::from(fd), role == "pair-client")?
                 }
+                _ => return Err(usage()),
+            });
+        } else if flag == "--cloud" && cloud.is_none() {
+            cloud = Some(match path.to_str() {
+                Some("azure") => boot::Cloud::Azure,
+                Some("ec2") => boot::Cloud::Ec2,
                 _ => return Err(usage()),
             });
         } else if flag == "--seed-ro" && seed.is_none() {
@@ -82,6 +89,9 @@ fn run() -> io::Result<()> {
             return Err(usage());
         }
     }
+    if cloud.is_some() {
+        nic.as_mut().ok_or_else(usage)?.cloud_route()?;
+    }
     let bus = virtio::Bus::new(disk, seed.as_deref().map(Path::new), nic)?;
     let mut memory = kvm::Ram::new(memory_mib.unwrap_or(256) << 20)?;
     let entry = boot::load(
@@ -90,6 +100,9 @@ fn run() -> io::Result<()> {
         File::open(initrd)?,
         append.as_bytes(),
     )?;
+    if let Some(cloud) = cloud {
+        boot::cloud_identity(memory.bytes(), cloud)?;
+    }
     kvm::execute(memory, entry, bus, control.as_deref().map(Path::new))
 }
 

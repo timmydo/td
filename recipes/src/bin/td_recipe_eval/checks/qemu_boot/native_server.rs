@@ -64,6 +64,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
         selector: &selector,
         volume: &volume,
         seed: None,
+        metadata: None,
         peer: None,
     };
     let mut original_key = None;
@@ -113,6 +114,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
         None,
         Some(&mut delivery),
     )?;
+    machine.clouds(runner, scratch.path(), &inputs, &identity, &probe)?;
     machine.nocloud(runner, scratch.path(), &fixture.initial_id)?;
     let trial = PathBuf::from(line(format_args!("{parent}/healthy-trial.btrfs"))?);
     let key = machine.transactions(&fixture.initial_id, &fixture.alternate_id, &trial)?;
@@ -124,7 +126,103 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
     Ok(())
 }
 
+const CLOUD_ACCOUNT: &str = "ada";
+
 impl Machine<'_> {
+    fn clouds(
+        &self,
+        runner: &RecipeCheckRunner,
+        parent: &Path,
+        inputs: &ImageInputs,
+        identity: &super::RunVolume,
+        probe: &Path,
+    ) -> Result<(), String> {
+        use crate::checks::provisioned_account::ProvisionedAccount;
+        let scratch =
+            TempDir::new_in(parent, "cloud").map_err(|e| error("create cloud fixture", e))?;
+        let root = scratch.path();
+        let provisioned = peer::child(root, "provisioned")?;
+        let keygen = peer::child(&peer::output(runner, "td-ssh")?, "bin/td-ssh-keygen")?;
+        let public = peer::keypair(&keygen, &provisioned)?;
+        let account =
+            ProvisionedAccount::new(super::server::STEM, CLOUD_ACCOUNT, public.trim_end())?;
+        let volume = peer::child(root, "cloud.btrfs")?;
+        let fixture = create_persistent_volume_layout(
+            &inputs.deployment,
+            &inputs.mkfs,
+            &inputs.btrfs,
+            &volume,
+            VolumeLayout::Basic,
+            true,
+            identity,
+            Some(probe),
+            VolumePurpose::Fixture,
+            None,
+            Some(&account),
+            None,
+        )?;
+        let selected = line(format_args!(
+            "{} {}",
+            protocol::SELECTED_CURRENT_MARKER,
+            fixture.initial_id
+        ))?;
+        let healthy = line(format_args!(
+            "{AUTOTEST_CMDLINE_TOKEN} {} {}",
+            autotest_wait_token(super::boot_timeout()),
+            td_recipe::shared::NOCLOUD_KEY_CHECK_TOKEN
+        ))?;
+        let mut original = None;
+        for (cloud, firstboot, records) in [
+            (
+                "azure",
+                TD_FIRSTBOOT_NEW_MARKER,
+                &[
+                    "TD-METADATA-NONE",
+                    "TD-CLOUD-METADATA-APPLIED azure hostname=td-azure-host keys=1",
+                    "TD-CLOUD-METADATA-READY azure incarnation=3",
+                ][..],
+            ),
+            (
+                "ec2",
+                TD_FIRSTBOOT_STABLE_MARKER,
+                &[
+                    "TD-METADATA-NONE",
+                    "TD-CLOUD-METADATA-APPLIED ec2 hostname=td-ec2-host keys=1",
+                ][..],
+            ),
+        ] {
+            let dir = TempDir::new_in(root, cloud).map_err(|e| error("create peer fixture", e))?;
+            let peer = peer::Peer::prepare(runner, dir.path(), Some((cloud, &provisioned)))?;
+            let readback = line(format_args!(
+                "{}  /run/td-metadata-authorized-keys",
+                crate::sha256::hex_digest(peer.public_key.as_bytes())
+            ))?;
+            let machine = Machine {
+                volume: &volume,
+                peer: Some(&peer),
+                metadata: Some(records),
+                ..*self
+            };
+            let key = machine.boot(
+                &healthy,
+                &[
+                    &selected,
+                    KEXEC,
+                    firstboot,
+                    &readback,
+                    SYSTEM_BOOT_SUCCESS_MARKER,
+                    SERVER_HEALTH_STEADY_MARKER,
+                ],
+                End::Cut,
+            )?;
+            if original.is_some_and(|old| old != key) {
+                return Err(message("host key changed between cloud boots"));
+            }
+            original = Some(key);
+        }
+        Ok(())
+    }
+
     fn nocloud(
         &self,
         runner: &RecipeCheckRunner,
@@ -136,7 +234,7 @@ impl Machine<'_> {
         let parent = scratch.to_str().ok_or("non-UTF-8 NoCloud scratch path")?;
         let volume = PathBuf::from(line(format_args!("{parent}/seeded.btrfs"))?);
         let seed = PathBuf::from(line(format_args!("{parent}/seed.iso"))?);
-        let peer = peer::Peer::prepare(runner, scratch.path())?;
+        let peer = peer::Peer::prepare(runner, scratch.path(), None)?;
         let key = peer.public_key.trim_end();
         super::server::write_server_seed(&seed, key)?;
         let digest = crate::sha256::sha256_file(&seed).map_err(|e| error("hash seed", e))?;
@@ -146,7 +244,8 @@ impl Machine<'_> {
         let metadata = expected.each_ref().map(String::as_str);
         let seeded = Machine {
             volume: &volume,
-            seed: Some((&seed, &metadata)),
+            seed: Some(&seed),
+            metadata: Some(&metadata),
             peer: Some(&peer),
             ..*self
         };
@@ -325,7 +424,8 @@ struct Machine<'a> {
     btrfs: &'a Path,
     selector: &'a Path,
     volume: &'a Path,
-    seed: Option<(&'a Path, &'a [&'a str])>,
+    seed: Option<&'a Path>,
+    metadata: Option<&'a [&'a str]>,
     peer: Option<&'a peer::Peer>,
 }
 
@@ -352,22 +452,26 @@ impl Machine<'_> {
         } else {
             None
         };
-        if let Some((path, _)) = self.seed {
+        if let Some(path) = self.seed {
             command.arg("--seed-ro").arg(path);
         }
+        let mut service = match (
+            self.peer,
+            self.peer.and_then(|peer| peer.cloud),
+            link.as_ref(),
+        ) {
+            (Some(peer), Some(cloud), Some(link)) => {
+                command.args(["--cloud", cloud]);
+                Some(peer.serve(self.vmm, link, cloud)?)
+            }
+            _ => None,
+        };
         let mut child = Guest(command.spawn().map_err(|e| error("start td-vmm", e))?);
         drop(command);
         let start = Instant::now();
         let timeout = super::boot_timeout();
-        let key = observe(
-            &mut serial,
-            markers,
-            end,
-            start,
-            timeout,
-            self.seed.map(|(_, metadata)| metadata),
-        )
-        .map_err(|e| error(token, e))?;
+        let key = observe(&mut serial, markers, end, start, timeout, self.metadata)
+            .map_err(|e| error(token, e))?;
         match (end, self.peer.zip(link)) {
             (End::Cut, Some((peer, link))) => {
                 let fingerprint = key
@@ -381,7 +485,12 @@ impl Machine<'_> {
                     let drain = std::thread::Builder::new()
                         .spawn_scoped(scope, move || io::copy(&mut reader, &mut io::sink()))
                         .map_err(|e| error("start server console drain", e))?;
-                    let login = peer.login(self.vmm, link, fingerprint);
+                    let login = (|| {
+                        if let Some(service) = service.as_mut() {
+                            service.finish()?;
+                        }
+                        peer.login(self.vmm, link, fingerprint)
+                    })();
                     let cut = child.stop();
                     // Also release the reader if a failed power cut left the writer open.
                     let _ = serial.shutdown(std::net::Shutdown::Read);
@@ -527,6 +636,7 @@ struct Records<'a> {
 }
 
 const DECISIONS: &[&str] = &[
+    "TD-CLOUD-PEER-FAILED",
     protocol::ATTEMPT_CONSUMED_MARKER,
     protocol::ATTEMPTS_EXHAUSTED_MARKER,
     protocol::BOOKKEEPING_UNAVAILABLE_MARKER,
@@ -574,7 +684,11 @@ impl Records<'_> {
         let text = std::str::from_utf8(record).unwrap_or_default();
         if record.starts_with(b"TD-METADATA-")
             || record.starts_with(b"TD-CLOUD-METADATA-")
-            || (self.seeded.is_some() && record.starts_with(b"TD-HOSTNAME-READY "))
+            || (self
+                .expected_metadata()
+                .iter()
+                .any(|s| s.starts_with("TD-HOSTNAME-READY "))
+                && record.starts_with(b"TD-HOSTNAME-READY "))
         {
             if !self
                 .expected_metadata()

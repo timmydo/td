@@ -30,7 +30,6 @@
 //! is absent the tool FAILS loudly rather than silently passing, so a green result
 //! always means a real boot happened.
 pub(crate) mod build_iso;
-pub(crate) mod cloud_mock;
 pub(crate) mod efi;
 pub(crate) mod encrypted;
 pub(crate) mod encrypted_boot;
@@ -865,7 +864,6 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
         BootPlan {
             disk: None,
             seed: None,
-            cloud: None,
             mem: "256",
             target_marker: MARKER,
             kill_on_marker: true,
@@ -931,7 +929,6 @@ pub(crate) fn run_erofs(runner: &RecipeCheckRunner) -> Result<(), String> {
         BootPlan {
             disk: Some(BootDisk::new(&disk, true)),
             seed: None,
-            cloud: None,
             mem: "256",
             target_marker: EROFS_MARKER,
             kill_on_marker: true,
@@ -1081,7 +1078,6 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
         BootPlan {
             disk: Some(BootDisk::new(&volume, true)),
             seed: None,
-            cloud: None,
             mem: SYSTEM_GUEST_MEMORY_MIB,
             target_marker: td_boot_protocol::SELECTED_PREVIOUS_MARKER,
             kill_on_marker: true,
@@ -1697,7 +1693,6 @@ fn boot_system_once(
         BootPlan {
             disk: Some(BootDisk::new(volume, false)),
             seed: None,
-            cloud: None,
             mem: SYSTEM_GUEST_MEMORY_MIB,
             target_marker: GREETER_MARKER,
             kill_on_marker: false,
@@ -1744,7 +1739,6 @@ fn boot_failed_target_once(
         BootPlan {
             disk: Some(BootDisk::new(volume, false)),
             seed: None,
-            cloud: None,
             mem: SYSTEM_GUEST_MEMORY_MIB,
             target_marker: SYSTEM_SHUTDOWN_MARKER,
             kill_on_marker: false,
@@ -3076,7 +3070,6 @@ pub(crate) fn run_session(runner: &RecipeCheckRunner) -> Result<(), String> {
         BootPlan {
             disk: Some(BootDisk::new(&disk, false)),
             seed: None,
-            cloud: None,
             mem: SYSTEM_GUEST_MEMORY_MIB,
             target_marker: GREETER_MARKER,
             kill_on_marker: false,
@@ -3294,7 +3287,6 @@ pub(crate) fn run_audio(runner: &RecipeCheckRunner) -> Result<(), String> {
         BootPlan {
             disk: Some(BootDisk::new(&disk, false)),
             seed: None,
-            cloud: None,
             mem: SYSTEM_GUEST_MEMORY_MIB,
             target_marker: GREETER_MARKER,
             kill_on_marker: true,
@@ -3641,7 +3633,6 @@ pub(crate) fn run_audio_hotplug(runner: &RecipeCheckRunner) -> Result<(), String
         BootPlan {
             disk: Some(BootDisk::new(&disk, false)),
             seed: None,
-            cloud: None,
             mem: SYSTEM_GUEST_MEMORY_MIB,
             target_marker: GREETER_MARKER,
             kill_on_marker: true,
@@ -3769,7 +3760,6 @@ pub(crate) fn run_net(runner: &RecipeCheckRunner) -> Result<(), String> {
         BootPlan {
             disk: Some(BootDisk::new(&disk, false)),
             seed: None,
-            cloud: None,
             mem: SYSTEM_GUEST_MEMORY_MIB,
             target_marker: GREETER_MARKER,
             kill_on_marker: false,
@@ -3925,7 +3915,6 @@ pub(crate) fn run_kexec(runner: &RecipeCheckRunner) -> Result<(), String> {
         BootPlan {
             disk: None,
             seed: None,
-            cloud: None,
             mem: "512",
             target_marker: KEXEC_STAGE2_MARKER,
             kill_on_marker: true,
@@ -5357,9 +5346,6 @@ struct BootPlan<'a> {
     /// A NoCloud seed (`nocloud::write_seed`) on the q35 machine's AHCI
     /// optical drive beside the disk, as `cloud-localds` media is attached.
     seed: Option<&'a Path>,
-    /// A mock cloud metadata service on the user network, and the DMI
-    /// identity that sends the guest to it.
-    cloud: Option<&'a cloud_mock::CloudMock>,
     /// Guest RAM in MiB (qemu `-m`). Diskless/probe and standalone kexec boots use
     /// smaller fixed plans; system boots use `SYSTEM_GUEST_MEMORY_MIB` so repeated
     /// selector handoffs retain room after the deployment populates the page cache.
@@ -5579,26 +5565,6 @@ fn boot(
     boot_with_timeout(qemu, bzimage, initramfs, plan, scratch_base, boot_timeout())
 }
 
-/// `boot` for a profile that ships no applications: no feed is served.
-fn boot_headless(
-    qemu: &str,
-    bzimage: &Path,
-    initramfs: &Path,
-    plan: BootPlan<'_>,
-    scratch_base: &Path,
-) -> Result<BootResult, String> {
-    boot_source(
-        qemu,
-        BootSource::Headless {
-            kernel: bzimage,
-            initramfs,
-        },
-        plan,
-        scratch_base,
-        boot_timeout(),
-    )
-}
-
 #[derive(Clone, Copy)]
 enum FirmwareAttachment {
     Virtio,
@@ -5627,12 +5593,6 @@ enum BootSource<'a> {
         initramfs: &'a Path,
     },
     DirectReordered {
-        kernel: &'a Path,
-        initramfs: &'a Path,
-    },
-    /// A direct boot of a profile that ships no applications (the server),
-    /// and so is served no application feed.
-    Headless {
         kernel: &'a Path,
         initramfs: &'a Path,
     },
@@ -5966,22 +5926,12 @@ fn boot_source(
     // A boot that starts the system's applications fetches them from a
     // feed of the host's (APPLICATIONS.md §W.9), reached over the user
     // network and named on its line. The guard outlives QEMU's reaping.
-    let applications = !matches!(
-        source,
-        BootSource::LiveSetup { .. } | BootSource::Headless { .. }
-    );
+    let applications = !matches!(source, BootSource::LiveSetup { .. });
     let feed = if feed::serves(applications, plan.extra_append) {
         Some(feed::FeedServer::start()?)
     } else {
         None
     };
-    if feed.is_some() && plan.cloud.is_some() {
-        return Err(
-            "the application feed's address is the default user network's, \
-                    which a mock metadata service moves"
-                .into(),
-        );
-    }
     let extra_append = match &feed {
         Some(server) => feed::append(plan.extra_append, server.endpoint()),
         None => plan.extra_append.to_string(),
@@ -6069,8 +6019,7 @@ fn boot_source(
     }
     match source {
         BootSource::Direct { kernel, initramfs }
-        | BootSource::DirectReordered { kernel, initramfs }
-        | BootSource::Headless { kernel, initramfs } => {
+        | BootSource::DirectReordered { kernel, initramfs } => {
             cmd.arg("-kernel")
                 .arg(kernel)
                 .arg("-initrd")
@@ -6113,20 +6062,11 @@ fn boot_source(
     // listens. virtio-net-pci is the NIC the guest's VIRTIO_NET driver binds; the
     // guest autodetects it (eth0) and brings it up.
     // A host login adds its one loopback forward to the guest's sshd.
-    // A mock metadata service moves the user network to hold its address.
-    let cloud = plan
-        .cloud
-        .map(cloud_mock::CloudMock::netdev_options)
-        .unwrap_or_default();
-    if let Some(mock) = plan.cloud {
-        cmd.args(mock.smbios());
-    }
     if let Some(login) = plan.host_login {
-        cmd.arg("-netdev")
-            .arg(format!("{}{cloud}", login.netdev()?));
+        cmd.arg("-netdev").arg(login.netdev()?);
         cmd.args(["-device", QEMU_USER_NET_DEVICE]);
-    } else if plan.user_net || feed.is_some() || plan.cloud.is_some() {
-        cmd.arg("-netdev").arg(format!("{QEMU_USER_NETDEV}{cloud}"));
+    } else if plan.user_net || feed.is_some() {
+        cmd.arg("-netdev").arg(QEMU_USER_NETDEV);
         cmd.args(["-device", QEMU_USER_NET_DEVICE]);
     } else {
         // -nic none: offline; qemu's default is a user-mode NIC, so disable it.
@@ -15639,7 +15579,6 @@ mod tests {
         let plan = |append: &'static str, read_only: bool| BootPlan {
             disk: Some(BootDisk::new(&medium, read_only)),
             seed: None,
-            cloud: None,
             mem: "64",
             target_marker: "never",
             kill_on_marker: false,
@@ -15725,7 +15664,6 @@ mod tests {
             let plan = BootPlan {
                 disk: None,
                 seed: None,
-                cloud: None,
                 mem: "64",
                 target_marker: "never",
                 kill_on_marker: false,

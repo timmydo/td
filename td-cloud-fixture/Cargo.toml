@@ -1,0 +1,23 @@
+[package]
+name = "td-cloud-fixture"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Cloud metadata peer for td's private KVM integration segment"
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[workspace]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"

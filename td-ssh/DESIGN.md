@@ -861,8 +861,8 @@ reach the jail.
   back; one that stays so fails the boot. `TD-SSHD-OK` cannot reach the child that reads
   an account's own keys, since its key is in the first file and the search stops there,
   or the signer's jail, since `exec` has no handshake and only a rekey asks it for
-  anything. On the EC2 metadata boot, the published disk boot and the live medium
-  boot, `qemu-boot-server` also uses the host's SSH client to check these by name: a key the account writes to its own `~/.ssh/authorized_keys`, then a login by
+  anything. On the published disk and live medium boots, `qemu-boot-server`
+  uses the host's SSH client to check these by name: a key the account writes to its own `~/.ssh/authorized_keys`, then a login by
   it; a session through `cat` under `RekeyLimit=1M`, 2 MiB by digest, with the client's
   log saying a rekey happened; `ssh -tt`, whose program finds `/dev/pts/`; and the payload
   written to a file through a command's stdin and read back through another's stdout, by

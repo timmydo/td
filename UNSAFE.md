@@ -87,7 +87,8 @@ fixed open-file-description lock operation is recorded in H3.
 
 The test-only allocation probe in `td-mta` has the separately recorded T1
 surface below (T2 is retired); T3 sends termination signals to retained test
-children; T4 is td-secret's PTY fixture for its PIN-terminal tests. They
+children; T4 is td-secret's PTY fixture for its PIN-terminal tests. T5 configures
+the two metadata addresses inside a disposable integration guest. They
 are absent from shipped binaries and libraries and do not add a target
 syscall exception to the numbered roster.
 
@@ -4380,3 +4381,14 @@ conflicts at 200 and 101–103, matching QEMU's permission-byte
 protocol. All ranges use SEEK_SET. A 32-byte initialized C flock
 outlives the synchronous call. Closing the file releases any locks.
 Confinement tests pin the raw source and its callers. Image I/O uses std.
+
+## T5. td-cloud-fixture guest metadata addresses
+
+A single function-scoped allowance in `td-cloud-fixture/src/address.rs`
+calls Linux x86-64 `ioctl(SIOCSIFADDR)` (0x8916) on a borrowed UDP
+socket. Its 40-byte, eight-byte-aligned ifreq contains one fixed alias
+name, AF_INET, a zero port and the corresponding IPv4 octets. The only
+callers set 169.254.169.254 on lo:imds and, for Azure, 168.63.129.16 on
+lo:wire. All storage lives through the call. The integration-only binary
+runs inside the private peer VM. Its source confinement test pins the
+request, call sites and raw boundary.

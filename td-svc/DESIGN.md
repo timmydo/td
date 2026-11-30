@@ -1838,8 +1838,8 @@ leave the volume unreachable. That means one outside the guest's
 grammar, a reserved session or application form, or the name of
 another account or group in the image's tables. It also refuses any
 key line that is not one `ssh-ed25519` key without options.
-`qemu-boot-server` stages the account "ada" with a key made for the
-run. It logs in from the host over a loopback-only forward as that
+`native-boot-server` stages the account "ada" with a key made for the
+run. Its diskless peer logs in over the private Ethernet link as that
 account with that key, and holds the host key the client accepted to
 the one the console reported. The same key must be refused as root,
 and a key the server was never given must be refused.
@@ -2079,23 +2079,20 @@ that cloud but whose firmware claims to be, and whose network answers
 at 169.254.169.254, is one whose hypervisor or physical holder chose
 that (td-login/THREAT-MODEL.md §1).
 
-The second cloud boot in `qemu-boot-server` carries EC2's system vendor.
-QEMU's user network, moved to 168.0.0.0/7 so that libslirp may
-forward 169.254.169.254, runs `td-recipe-eval cloud-mock` for each
-connection there. The mock answers as IMDSv2 does, refusing a GET
-without its token, with the full name `td-ec2-host.ec2.internal` and a
-key made for the run. The boot must report the name's first label
-and one key applied, the mock must have seen the token requested first
-and every later request carry it (a retried request counts once), and
-the run's key must log in as the provisioned account. The first
-cloud boot carries Azure's system vendor and chassis asset tag,
-and the mock serves both of Azure's addresses: the IMDS refuses a
-request without `Metadata: true`, names the host `td-azure-host` and
-offers one key, and the wireserver refuses a request without its
-version, serves a goal state and accepts only a report that echoes it
-and says `Ready`. The boot must report that name and one key applied
-and the ready report's incarnation, and the mock must have seen the
-name, keys 0 and 1, the goal state and the report, in that order.
+The Azure and EC2 boots in `native-boot-server` share a provisioned disk
+and a host identity. Each boot detects its provider through SMBIOS and
+contacts a diskless peer at the provider's actual IPv4 addresses over a
+private Ethernet link. On Azure the peer requires the IMDS metadata
+header, serves the hostname and one key, then returns 404 for the
+second key. At the wireserver address it requires the protocol version
+and accepts the ready report only with the goal state's incarnation,
+container and instance IDs. On EC2 it requires a token request followed
+by token-bearing reads of the full hostname, key index and selected key.
+The server must report the expected hostname's first label and one key,
+the exact installed key digest, and Azure's ready incarnation. A client
+logs in as the named account with both the baked key and the current
+provider's key, verifies the host fingerprint and checks refusal of root
+and an unrelated key. The peer protocol is in `td-cloud-fixture/DESIGN.md`.
 
 Not yet: GCE's metadata server, EC2's and Azure's user-data, EC2's
 IPv6 endpoint and Xen instance types, whose DMI names `Xen`, Azure's

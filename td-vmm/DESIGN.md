@@ -66,7 +66,7 @@ reply. Every VM has its own segment entirely inside the monitor process.
 The guest's MAC is `02:54:44:00:00:02`. Its sole peer answers ARP for
 `192.0.2.1`, offers and acknowledges the DHCP lease `192.0.2.2/24` for
 one hour, and supplies itself as the DNS server. An IPv4 A query for
-`fixture.test` returns `192.0.2.42`. The segment has no default route,
+`fixture.test` returns `192.0.2.42`. The isolated segment has no default route,
 TAP device, host sockets or packet forwarding. It works with sandbox
 network access disabled.
 
@@ -133,7 +133,15 @@ Ed25519 key file digest, steady health and unchanged seed bytes. A separate
 diskless client boots on the paired segment, logs in with the seed key,
 compares its accepted host key with the server console fingerprint, and must
 receive a public-key refusal with an unrelated key.
-`qemu-boot-server` covers Azure and EC2, SSH login and firmware boots.
+With `--cloud azure|ec2`, a paired server advertises the client address
+as its DHCP router. The VM writes a checksum-valid SMBIOS 3 entry point
+and structure table in the reserved legacy firmware region. Linux reads
+the Type 1 system manufacturer and, for Azure, the Type 3 chassis asset
+tag through its normal DMI scan. The diskless peer owns the metadata
+addresses on its own loopback and answers HTTP across the link. Both
+providers boot the same provisioned disk, reach steady health and admit
+the baked and current metadata keys over SSH. The published disk and live
+ISO cold-boot and SSH checks run under OVMF in `qemu-boot-server`.
 
 With `--control SOCKET`, the initialized machine binds a mode-0600 Unix
 datagram socket in a private directory. The four bytes `stop` request a

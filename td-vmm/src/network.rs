@@ -19,15 +19,18 @@ pub(super) const MAX_PACKET: usize = HEADER + 14 + 1500;
 struct Address {
     mac: [u8; 6],
     ip: [u8; 4],
+    router: Option<[u8; 4]>,
 }
 
 const SERVER: Address = Address {
     mac: MAC,
     ip: LEASE,
+    router: None,
 };
 const CLIENT: Address = Address {
     mac: [2, 0x54, 0x44, 0, 0, 3],
     ip: [192, 0, 2, 3],
+    router: None,
 };
 
 pub(super) struct Nic {
@@ -64,6 +67,13 @@ impl Nic {
             other,
             wire: Some(socket),
         })
+    }
+    pub(super) fn cloud_route(&mut self) -> io::Result<()> {
+        if self.wire.is_none() || self.local.mac != SERVER.mac {
+            return Err(invalid("--cloud requires --net pair-server"));
+        }
+        self.local.router = Some(self.other.ip);
+        Ok(())
     }
     pub(super) fn mac(&self) -> &[u8; 6] {
         &self.local.mac
@@ -322,14 +332,21 @@ fn dhcp(local: Address, request: &[u8], reply: &mut [u8]) -> Option<usize> {
     put(head, 16, &local.ip)?;
     put(head, 28, &local.mac)?;
     put(head, 236, &cookie)?;
-    // One on-link DNS peer and one address. There is no default route.
+    // Only a cloud server routes off-subnet requests to its paired guest.
     let options = [
         53, 1, ty, 54, 4, 192, 0, 2, 1, 1, 4, 255, 255, 255, 0, 6, 4, 192, 0, 2, 1, 51, 4, 0, 0,
-        14, 16, 255,
+        14, 16,
     ];
     let pad = tail.get_mut(..60)?;
     pad.fill(0);
     put(pad, 0, &options)?;
+    let mut end = options.len();
+    if let Some(router) = local.router {
+        put(pad, end, &[3, 4])?;
+        put(pad, end + 2, &router)?;
+        end += 6;
+    }
+    put(pad, end, &[255])?;
     Some(300)
 }
 
@@ -441,6 +458,14 @@ mod tests {
         assert_eq!(&out[4..8], &[1, 2, 3, 4]);
         assert_eq!(&out[16..20], &LEASE);
         assert_eq!(out[242], 5);
+        assert_eq!(out[267], 255);
+        let (server, client) = UnixDatagram::pair().unwrap();
+        let mut routed = Nic::paired(server, false).unwrap();
+        routed.cloud_route().unwrap();
+        assert!(Nic::paired(client, true).unwrap().cloud_route().is_err());
+        assert!(Nic::isolated().cloud_route().is_err());
+        assert_eq!(dhcp(routed.local, &packet, &mut out), Some(300));
+        assert_eq!(&out[267..274], &[3, 4, 192, 0, 2, 3, 255]);
         packet[254] = 42;
         assert_eq!(dhcp(SERVER, &packet, &mut out), None);
         packet[254] = 1;

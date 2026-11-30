@@ -1205,7 +1205,7 @@ pub fn qemu_boot_server_cli(args: &[String]) -> Result<(), String> {
     if args.len() > 1 || args.first().is_some_and(|stem| stem != STEM) {
         return Err(format!("usage: qemu-boot-server [{STEM}]"));
     }
-    oracle_host(false)?;
+    oracle_host(true)?;
     let targets = oracle_targets("qemu-boot-server")?;
     ensure_targets_provenance(targets)?;
     let root = env::current_dir().map_err(|error| format!("current dir: {error}"))?;
@@ -1225,6 +1225,7 @@ pub fn native_boot_server_cli(args: &[String]) -> Result<(), String> {
     };
     let targets = &[
         crate::checks::qemu_boot::server::STEM,
+        "td-cloud-fixture",
         "td-net",
         "td-btrfs",
         "td-jail-seccomp-probe",
@@ -11787,22 +11788,23 @@ chmod 755 '{}'
         assert!(seen >= 5, "the runner modules were not found ({seen})");
 
         // The evaluator's own dispatch reaches the harnesses only for the
-        // five host commands it routes to them directly, including the
-        // publisher and the mock metadata service the host's QEMU runs.
+        // host commands it routes to them directly.
         let main = fs::read_to_string(bin.join("td-recipe-eval.rs")).unwrap();
         let routed: Vec<String> = named_lines(&main)
             .into_iter()
             .filter(|(_, found)| !found.is_empty())
             .map(|(l, _)| l.trim().to_string())
             .collect();
-        assert_eq!(routed.len(), 5, "{routed:?}");
-        assert!(routed
-            .iter()
-            .all(|l| l.contains("checks::qemu_boot::test_iso::cli")
-                || l.contains("checks::qemu_boot::update::run_cli")
-                || l.contains("checks::qemu_boot::cloud_mock::serve_cli")
-                || l.contains("publish::cli")
-                || l.contains("publish::build_cli")));
+        let direct = [
+            "checks::qemu_boot::test_iso::cli",
+            "checks::qemu_boot::update::run_cli",
+            "publish::cli",
+            "publish::build_cli",
+        ];
+        assert_eq!(routed.len(), direct.len(), "{routed:?}");
+        for name in direct {
+            assert!(routed.iter().any(|line| line.contains(name)), "{name}");
+        }
 
         let src = fs::read_to_string(eval.join("check_runner.rs")).unwrap();
         let (production, _) = src
