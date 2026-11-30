@@ -1,0 +1,32 @@
+[package]
+name = "td-db"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "td's bounded relational store engine: copy-on-write B+trees, a logical commit log, one writer and snapshot readers in one preallocated file"
+
+# Own workspace root, so cargo behaves the same from the main checkout as
+# from a worktree nested under it.
+[workspace]
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[dependencies]
+td-alloc = { path = "../td-alloc" }
+td-primitives = { path = "../td-primitives" }
+
+[dev-dependencies]
+td-fs = { path = "../td-fs" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"

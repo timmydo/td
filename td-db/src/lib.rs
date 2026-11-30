@@ -1,0 +1,11 @@
+//! td-db: a bounded, single-host relational store engine.
+//!
+//! `DESIGN.md` beside this crate is the normative contract. This crate
+//! reaches storage and time only through [`io::Storage`] and
+//! [`io::Clock`], so the whole engine runs deterministically over
+//! [`sim::SimStorage`] in tests and simulation.
+
+mod bits;
+pub mod checksum;
+pub mod io;
+pub mod sim;

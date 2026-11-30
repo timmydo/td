@@ -1052,8 +1052,8 @@ trait Storage {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<(), IoError>;
     fn write_at(&self, buf: &[u8], offset: u64) -> Result<(), IoError>;
     fn sync(&self) -> Result<(), IoError>;
-    fn len(&self) -> Result<u64, IoError>;
-    fn extend(&self, new_len: u64) -> Result<(), IoError>;
+    fn size(&self) -> Result<u64, IoError>;
+    fn extend_to(&self, new_size: u64) -> Result<(), IoError>;
 }
 trait Clock {
     fn wall_ms(&self) -> i64;
@@ -1069,13 +1069,19 @@ one thread, deterministically from a seed.
 
 ### Simulated storage
 
-`SimStorage` keeps, per 512-byte unit, the durable bytes and any
-unsynced write. Faults, all seeded: at a crash each unsynced unit is
-independently kept, dropped or replaced by garbage; a sync may fail,
-after which unsynced writes read back as written until the crash and
-are then dropped (the fsyncgate model); a write may fail or be short; a
-durable unit may rot or return a read error; a write may land at
-another address. Faults that exceed what the design tolerates (both
+`SimStorage` keeps, per 512-byte unit, the durable bytes and the
+latest unsynced write. Faults, all seeded or scheduled: at a crash each
+unsynced unit is independently kept, dropped or replaced by garbage,
+told the unit's last write number so prefixes of the write order and
+single torn writes can be enumerated; a sync may fail, after which
+unsynced writes read back as written, are not persisted by a later
+successful sync, and are decided at the crash like any other (the
+fsyncgate model), until rewritten; a write may fail, be short, be lost
+or land at another address; a durable unit may rot or return a read
+error; an extension's size is durable only once its sync succeeds.
+Only a unit's latest unsynced bytes can survive, which matches the
+engine: it never rewrites a unit between syncs, and the simulation
+counts any rewrite so the oracles hold it to that. Faults that exceed what the design tolerates (both
 copies of the live superblock pair, any single data page) must produce
 `Corrupt` or a refusal, never a wrong answer.
 
