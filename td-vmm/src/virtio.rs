@@ -1,0 +1,462 @@
+//! Legacy virtio PCI transport shared by disk and Ethernet functions.
+use crate::{block::Block, invalid, network};
+use std::{fs::File, io, os::unix::fs::FileExt, path::Path};
+const QUEUE: u16 = 128;
+const BAR_SIZE: u16 = 64;
+const IRQ: u8 = 11;
+enum Backend {
+    Disk(Block),
+    Network,
+}
+struct Device {
+    backend: Backend,
+    command: u16,
+    bar: u32,
+    queue_select: u16,
+    queues: [Queue; 2],
+    negotiated: u32,
+    status: u8,
+    irq: bool,
+}
+#[derive(Clone, Copy, Default)]
+struct Queue {
+    pfn: u32,
+    avail: u16,
+    used: u16,
+}
+pub(super) struct Bus {
+    address: u32,
+    slots: [Option<Device>; 3],
+}
+
+impl Bus {
+    pub(super) fn new(
+        primary: Option<Block>,
+        seed: Option<&Path>,
+        isolated: bool,
+    ) -> io::Result<Self> {
+        let secondary = if let Some(path) = seed {
+            if primary.is_none() {
+                return Err(invalid("--seed-ro needs a primary disk"));
+            }
+            let mut disk = Block::open(path, false)?;
+            disk.set_seed_id();
+            Some(disk)
+        } else {
+            None
+        };
+        Ok(Self {
+            address: 0,
+            slots: [
+                primary.map(|b| Device::new(Backend::Disk(b), 0xc001)),
+                secondary.map(|b| Device::new(Backend::Disk(b), 0xc041)),
+                isolated.then(|| Device::new(Backend::Network, 0xc081)),
+            ],
+        })
+    }
+
+    pub(super) fn irq(&self) -> [u32; 2] {
+        let asserted = self
+            .slots
+            .iter()
+            .flatten()
+            .any(|d| d.irq && d.command & 0x400 == 0);
+        [u32::from(IRQ), u32::from(asserted)]
+    }
+
+    pub(super) fn port(
+        &mut self,
+        port: u16,
+        word: &mut [u8],
+        read: bool,
+        mem: &File,
+    ) -> io::Result<()> {
+        if self.slots.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        if port == 0xcf8 && word.len() == 4 {
+            if read {
+                word.copy_from_slice(&self.address.to_le_bytes());
+            } else {
+                self.address = value(word)?;
+            }
+        } else if (0xcfc..=0xcff).contains(&port) {
+            let offset = ((self.address & 0xfc) + u32::from(port - 0xcfc)) as usize;
+            match self.address & 0x80ffff00 {
+                0x80000000 if read => {
+                    let mut config = [0; 256];
+                    store(&mut config, 0, &0x12378086u32.to_le_bytes())?;
+                    store(&mut config, 8, &0x06000000u32.to_le_bytes())?;
+                    read_config(&config, offset, word);
+                }
+                slot @ (0x80000800 | 0x80001000 | 0x80001800) => {
+                    let index = ((slot >> 11) & 0x1f) as usize - 1;
+                    if let Some(Some(device)) = self.slots.get_mut(index) {
+                        device.config(offset, word, read)?;
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            for device in self
+                .slots
+                .iter_mut()
+                .flatten()
+                .filter(|d| d.command & 1 != 0)
+            {
+                let base = device.bar & !u32::from(BAR_SIZE - 1);
+                if let Some(offset) = u32::from(port)
+                    .checked_sub(base)
+                    .filter(|n| *n < u32::from(BAR_SIZE))
+                {
+                    device.register(offset as usize, word, read, mem)?;
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn read_config(config: &[u8], offset: usize, word: &mut [u8]) {
+    if let Some(part) = config.get(offset..).and_then(|b| b.get(..word.len())) {
+        word.copy_from_slice(part);
+    }
+}
+
+impl Device {
+    fn new(backend: Backend, bar: u32) -> Self {
+        Self {
+            backend,
+            command: 0,
+            bar,
+            queue_select: 0,
+            queues: [Queue::default(); 2],
+            negotiated: 0,
+            status: 0,
+            irq: false,
+        }
+    }
+    fn config(&mut self, offset: usize, word: &mut [u8], read: bool) -> io::Result<()> {
+        if !read {
+            match (offset, word.len()) {
+                (4, 2 | 4) => self.command = (value(word)? as u16) & 0x405,
+                (0x10, 4) => self.bar = (value(word)? & !u32::from(BAR_SIZE - 1)) | 1,
+                _ => {}
+            }
+            return Ok(());
+        }
+        let mut config = [0; 256];
+        let (device, class, subsystem): (u32, u32, u32) = match self.backend {
+            Backend::Disk(_) => (0x10011af4, 0x01000000, 0x00021af4),
+            Backend::Network => (0x10001af4, 0x02000000, 0x00011af4),
+        };
+        store(&mut config, 0, &device.to_le_bytes())?;
+        store(&mut config, 4, &self.command.to_le_bytes())?;
+        store(&mut config, 8, &class.to_le_bytes())?;
+        store(&mut config, 0x10, &self.bar.to_le_bytes())?;
+        store(&mut config, 0x2c, &subsystem.to_le_bytes())?;
+        store(&mut config, 0x3c, &[IRQ, 1])?;
+        read_config(&config, offset, word);
+        Ok(())
+    }
+
+    fn register(
+        &mut self,
+        offset: usize,
+        word: &mut [u8],
+        read: bool,
+        mem: &File,
+    ) -> io::Result<()> {
+        let (features, count) = match &self.backend {
+            Backend::Disk(disk) => (disk.features(), 1),
+            Backend::Network => (1 << 5, 2), // VIRTIO_NET_F_MAC
+        };
+        let queues = self
+            .queues
+            .get_mut(..count)
+            .ok_or_else(|| invalid("invalid queue count"))?;
+        if read {
+            let mut regs = [0; 64];
+            store(&mut regs, 0, &features.to_le_bytes())?;
+            store(&mut regs, 4, &self.negotiated.to_le_bytes())?;
+            if let Some(queue) = queues.get(usize::from(self.queue_select)) {
+                store(&mut regs, 8, &queue.pfn.to_le_bytes())?;
+                store(&mut regs, 12, &QUEUE.to_le_bytes())?;
+            }
+            store(&mut regs, 14, &self.queue_select.to_le_bytes())?;
+            store(&mut regs, 18, &[self.status, u8::from(self.irq)])?;
+            match &self.backend {
+                Backend::Disk(disk) => store(&mut regs, 20, &disk.sectors().to_le_bytes())?,
+                Backend::Network => store(&mut regs, 20, &network::MAC)?,
+            }
+            if let Some(b) = regs.get(offset..).and_then(|s| s.get(..word.len())) {
+                word.copy_from_slice(b);
+            }
+            if (offset..offset + word.len()).contains(&19) {
+                self.irq = false;
+            }
+        } else {
+            match (offset, word.len()) {
+                (4, 4) => self.negotiated = value(word)? & features,
+                (8, 4) => {
+                    if let Some(q) = queues.get_mut(usize::from(self.queue_select)) {
+                        *q = Queue {
+                            pfn: value(word)?,
+                            ..Queue::default()
+                        };
+                    }
+                }
+                (14, 2) => self.queue_select = value(word)? as u16,
+                (16, 2) if self.status & 0xc4 == 4 && self.command & 4 != 0 => {
+                    self.notify(value(word)?, mem)?;
+                }
+                (18, 1) => {
+                    self.status = value(word)? as u8;
+                    if self.status == 0 {
+                        self.negotiated = 0;
+                        self.irq = false;
+                        self.queues = [Queue::default(); 2];
+                        self.queue_select = 0;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn notify(&mut self, index: u32, mem: &File) -> io::Result<()> {
+        let [rx, tx] = &mut self.queues;
+        match (&self.backend, index) {
+            (Backend::Disk(disk), 0) => {
+                self.irq |= rx.drain(mem, QUEUE, |c| disk.request(mem, c, self.negotiated))?
+            }
+            (Backend::Network, 1) => {
+                let mut frame = [0; network::MAX_PACKET];
+                let mut reply = [0; network::MAX_PACKET];
+                let mut received = false;
+                let sent = tx.drain(mem, QUEUE, |chain| {
+                    if let Some(answer) = network::transmit(mem, chain, &mut frame, &mut reply)? {
+                        received |=
+                            rx.drain(mem, 1, |chain| network::receive(mem, chain, answer))?;
+                    }
+                    Ok(0)
+                })?;
+                self.irq |= sent || received;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+impl Queue {
+    fn drain(
+        &mut self,
+        mem: &File,
+        limit: u16,
+        mut service: impl FnMut(&[Descriptor]) -> io::Result<u32>,
+    ) -> io::Result<bool> {
+        if self.pfn == 0 {
+            return Ok(false);
+        }
+
+        let ram_size = mem.metadata()?.len();
+        let table = u64::from(self.pfn) << 12;
+        let avail = table + u64::from(QUEUE) * 16;
+        let used = (avail + 6 + u64::from(QUEUE) * 2 + 4095) & !4095;
+        checked(
+            ram_size,
+            table,
+            (used - table) as usize + 4 + usize::from(QUEUE) * 8,
+        )?;
+        let notify = u16::from_le_bytes(read_at(mem, avail)?) & 1 == 0;
+        let end = u16::from_le_bytes(read_at(mem, avail + 2)?);
+        if end.wrapping_sub(self.avail) > QUEUE {
+            return Err(invalid("virtio queue overrun"));
+        }
+        let count = end.wrapping_sub(self.avail).min(limit);
+        for _ in 0..count {
+            let head =
+                u16::from_le_bytes(read_at(mem, avail + 4 + u64::from(self.avail % QUEUE) * 2)?);
+            let mut chain = [Descriptor::default(); QUEUE as usize];
+            let mut index = head;
+            let mut n = 0usize;
+            loop {
+                if index >= QUEUE {
+                    return Err(invalid("virtio descriptor index outside queue"));
+                }
+                let raw: [u8; 16] = read_at(mem, table + u64::from(index) * 16)?;
+                let desc = Descriptor {
+                    addr: u64::from_le_bytes(part(&raw, 0)?),
+                    len: u32::from_le_bytes(part(&raw, 8)?),
+                    flags: u16::from_le_bytes(part(&raw, 12)?),
+                };
+                checked(ram_size, desc.addr, desc.len as usize)?;
+                if desc.flags & !3 != 0 {
+                    return Err(invalid("unnegotiated descriptor flag"));
+                }
+                *chain
+                    .get_mut(n)
+                    .ok_or_else(|| invalid("virtio descriptor chain too long"))? = desc;
+                n += 1;
+                if desc.flags & 1 == 0 {
+                    break;
+                }
+                index = u16::from_le_bytes(part(&raw, 14)?);
+            }
+            let chain = chain
+                .get(..n)
+                .ok_or_else(|| invalid("invalid chain size"))?;
+            let len = service(chain)?;
+            let item = used + 4 + u64::from(self.used % QUEUE) * 8;
+
+            mem.write_all_at(&u32::from(head).to_le_bytes(), item)?;
+            mem.write_all_at(&len.to_le_bytes(), item + 4)?;
+            self.avail = self.avail.wrapping_add(1);
+            self.used = self.used.wrapping_add(1);
+            mem.write_all_at(&self.used.to_le_bytes(), used + 2)?;
+        }
+        Ok(notify && count != 0)
+    }
+}
+#[derive(Clone, Copy, Default)]
+pub(super) struct Descriptor {
+    pub(super) addr: u64,
+    pub(super) len: u32,
+    pub(super) flags: u16,
+}
+
+fn checked(ram_size: u64, addr: u64, n: usize) -> io::Result<()> {
+    if addr.checked_add(n as u64).is_none_or(|end| end > ram_size) {
+        Err(invalid("virtio address outside guest RAM"))
+    } else {
+        Ok(())
+    }
+}
+pub(super) fn read_at<const N: usize>(mem: &File, addr: u64) -> io::Result<[u8; N]> {
+    let mut b = [0; N];
+    mem.read_exact_at(&mut b, addr)?;
+    Ok(b)
+}
+fn store(b: &mut [u8], start: usize, data: &[u8]) -> io::Result<()> {
+    b.get_mut(start..)
+        .and_then(|b| b.get_mut(..data.len()))
+        .ok_or_else(|| invalid("PCI register out of range"))?
+        .copy_from_slice(data);
+    Ok(())
+}
+pub(super) fn part<const N: usize>(b: &[u8], start: usize) -> io::Result<[u8; N]> {
+    b.get(start..)
+        .and_then(|r| r.get(..N))
+        .and_then(|r| r.try_into().ok())
+        .ok_or_else(|| invalid("short device register"))
+}
+fn value(b: &[u8]) -> io::Result<u32> {
+    let mut v = [0; 4];
+    store(&mut v, 0, b)?;
+    Ok(u32::from_le_bytes(v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    #[test]
+    fn the_seed_has_independent_registers_and_shares_the_irq_level() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("td-vmm-two-disks")?;
+        let image = dir.path().join("image");
+        let seed = dir.path().join("seed");
+        fs::write(&image, [0; 512])?;
+        fs::write(&seed, [1; 1024])?;
+        let mem = File::create_new(dir.path().join("ram"))?;
+        let mut bus = Bus::new(Some(Block::open(&image, true)?), Some(&seed), false)?;
+        assert!(Block::open(&seed, true).is_err());
+        assert!(Bus::new(None, Some(&seed), false).is_err());
+
+        for (slot, base, features) in [(1, 0xc000, 1 << 9), (2, 0xc040, (1 << 9) | (1 << 5))] {
+            let address = 0x80000004u32 | slot << 11;
+            bus.port(0xcf8, &mut address.to_le_bytes(), false, &mem)?;
+            bus.port(0xcfc, &mut 5u16.to_le_bytes(), false, &mem)?;
+            let mut buf = [0; 4];
+            bus.port(base, &mut buf, true, &mem)?;
+            assert_eq!(u32::from_le_bytes(buf), features);
+        }
+        for device in bus.slots.iter_mut().flatten() {
+            device.irq = true;
+        }
+        for (port, level) in [(0xc013, 1), (0xc053, 0)] {
+            let mut status = [0];
+            bus.port(port, &mut status, true, &mem)?;
+            assert_eq!(status, [1]);
+            assert_eq!(bus.irq(), [11, level]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn large_queue_request_can_target_ram_above_the_default_machine_size() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("td-vmm-large-io")?;
+        let disk = dir.path().join("disk");
+        let size = (8 << 20) + 512u32;
+        let image = File::create_new(&disk)?;
+        image.set_len(u64::from(size))?;
+        image.write_all_at(b"last sector", u64::from(size) - 512)?;
+        let mem = File::create_new(dir.path().join("ram"))?;
+        let data = 300u64 << 20;
+        mem.set_len(data + u64::from(size))?;
+        let mut device = Device::new(Backend::Disk(Block::open(&disk, false)?), 0xc001);
+        device.queues[0].pfn = 1;
+        let table = 4096u64;
+        let status = 0x4010;
+        for (index, (addr, len, flags, next)) in [
+            (0x4000u64, 16u32, 1u16, 1u16),
+            (data, size, 3, 2),
+            (status, 1, 2, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let entry = table + index as u64 * 16;
+            mem.write_all_at(&addr.to_le_bytes(), entry)?;
+            mem.write_all_at(&len.to_le_bytes(), entry + 8)?;
+            mem.write_all_at(&flags.to_le_bytes(), entry + 12)?;
+            mem.write_all_at(&next.to_le_bytes(), entry + 14)?;
+        }
+        mem.write_all_at(&[255], status)?;
+        mem.write_all_at(&1u16.to_le_bytes(), table + u64::from(QUEUE) * 16 + 2)?;
+        device.notify(0, &mem)?;
+        assert_eq!(read_at::<1>(&mem, status)?, [0]);
+        assert_eq!(
+            read_at::<11>(&mem, data + u64::from(size) - 512)?,
+            *b"last sector"
+        );
+        assert_eq!(read_at::<4>(&mem, 8192 + 8)?, (size + 1).to_le_bytes());
+        assert!(device.irq);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_guest_rings_fail_before_disk_io() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("td-vmm-ring")?;
+        let disk = dir.path().join("image");
+        fs::write(&disk, [0xaa; 512])?;
+        let mem = File::create_new(dir.path().join("ram"))?;
+        mem.set_len(65536)?;
+        let mut device = Device::new(Backend::Disk(Block::open(&disk, true)?), 0xc001);
+        device.queues[0].pfn = 1;
+        let table = 4096u64;
+        let avail = table + u64::from(QUEUE) * 16;
+        mem.write_all_at(&1u16.to_le_bytes(), avail + 2)?;
+        // Descriptor zero links back to itself.
+        mem.write_all_at(&1u16.to_le_bytes(), table + 12)?;
+        assert!(device.notify(0, &mem).is_err());
+        mem.write_all_at(&0u16.to_le_bytes(), table + 12)?;
+        mem.write_all_at(&u64::MAX.to_le_bytes(), table)?;
+        assert!(device.notify(0, &mem).is_err());
+        mem.write_all_at(&(QUEUE + 1).to_le_bytes(), avail + 2)?;
+        assert!(device.notify(0, &mem).is_err());
+        assert_eq!(fs::read(&disk)?, [0xaa; 512]);
+        Ok(())
+    }
+}

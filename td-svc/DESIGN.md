@@ -1990,6 +1990,9 @@ The native server check attaches the same seed format as a read-only
 virtio disk. It checks the records for `/dev/vdb` and requests the
 `td.test.nocloud-key` boot probe, which hashes the live key file sshd
 reads. Its digest must match the single offered Ed25519 key and newline.
+On the same boot, `td.test.isolated-network` reads the status written by
+`td-netd up` and runs `td-netd resolve fixture.test`. The oracle requires
+the applied lease and the answer from the monitor's private DNS peer.
 The server must reach steady health and leave the seed unchanged. Unseeded
 boots report `TD-METADATA-NONE`; unseeded SSH logins refuse the seed key.
 

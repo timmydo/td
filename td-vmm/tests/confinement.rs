@@ -111,8 +111,16 @@ fn only_the_kvm_module_owns_raw_resources() {
     }
     assert_eq!(
         sources,
-        ["block.rs", "boot.rs", "kvm.rs", "main.rs", "serial.rs"]
-            .map(String::from)
-            .into()
+        [
+            "block.rs",
+            "boot.rs",
+            "kvm.rs",
+            "main.rs",
+            "network.rs",
+            "serial.rs",
+            "virtio.rs"
+        ]
+        .map(String::from)
+        .into()
     );
 }

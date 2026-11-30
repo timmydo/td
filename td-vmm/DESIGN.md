@@ -44,7 +44,7 @@ With a primary disk attached, `--seed-ro IMAGE` adds a second raw disk on
 `/dev/vdb`. It has a read-only descriptor, shared lock and read-only
 virtio feature. Each disk has a separate PCI slot, I/O BAR, device ID and
 128-entry split queue. The devices share INTx on IRQ 11, asserted until
-both devices have cleared or masked their interrupt. Device requests
+all asserting functions have cleared or masked their interrupt. Device requests
 use checked guest physical offsets and sector ranges. A malformed ring
 fails the run. The disk supports scatter/gather reads and writes, flush
 and device identity. Every request is served while the vCPU is stopped.
@@ -52,6 +52,23 @@ The read-only EROFS fixture's initramfs prints `TD-EROFS-RO-OK` only
 after the kernel mounts the attached image and td-util reads its expected
 sentinel. Its device interface is specified by
 [Virtio 1.2](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html).
+
+## Isolated guest network
+
+`--net isolated` attaches a legacy virtio-net PCI function in slot 3.
+Without the option the machine has no NIC. Its receive and transmit queues
+use the same checked split-ring implementation and IRQ 11 as the disks.
+Only the MAC feature is offered. Each transmitted Ethernet frame can produce
+one reply in a posted receive buffer while the vCPU is stopped. Frame storage
+is bounded by the 1500-byte MTU, and an unavailable receive buffer drops the
+reply. Every VM has its own segment entirely inside the monitor process.
+
+The guest's MAC is `02:54:44:00:00:02`. Its sole peer answers ARP for
+`192.0.2.1`, offers and acknowledges the DHCP lease `192.0.2.2/24` for
+one hour, and supplies itself as the DNS server. An IPv4 A query for
+`fixture.test` returns `192.0.2.42`. The segment has no default route,
+TAP device, host sockets or packet forwarding. It works with sandbox
+network access disabled.
 
 ## Integration tier design
 

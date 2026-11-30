@@ -4037,6 +4037,7 @@ fn td_util_probe_command(applet: &str) -> String {
 }
 
 fn build_bootsuccess(sys: &SystemDef) -> String {
+    use crate::shared::{ISOLATED_DNS_MARKER, ISOLATED_LEASE_MARKER, ISOLATED_NETWORK_TOKEN};
     let nocloud_key_token = crate::shared::NOCLOUD_KEY_CHECK_TOKEN;
     let metadata_keys = ssh_policy::SSHD_METADATA_AUTHORIZED_KEYS;
     let netd_credentials = netd_credentials();
@@ -4124,6 +4125,11 @@ fn build_bootsuccess(sys: &SystemDef) -> String {
          wait={retry_default}; refusal_fixture=0\n\
          for token in $(/bin/td-util cat /proc/cmdline); do \
          case \"$token\" in \
+         {ISOLATED_NETWORK_TOKEN}) \
+         {PRIMARY_PROBE_LAUNCHER} /bin/grep -F -x -q \
+         'eth0: connected, address 192.0.2.2 netmask 255.255.255.0 gateway none dns [192.0.2.1]' /run/td-netd/status || fail; \
+         echo {ISOLATED_LEASE_MARKER}; answer=$({PRIMARY_PROBE_LAUNCHER} /bin/td-netd resolve fixture.test) || fail; \
+         [ \"$answer\" = 192.0.2.42 ] || fail; echo {ISOLATED_DNS_MARKER};; \
          {nocloud_key_token}) /bin/sha256sum {metadata_keys} || fail;; \
          {AUTOTEST_CMDLINE_TOKEN}) refusal_fixture=1;; \
          {BOOT_SUCCESS_WAIT_CMDLINE_PREFIX}*) \

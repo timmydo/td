@@ -649,7 +649,8 @@ and stops the two instances independently. The `native-boot-server`
 step boots the server selector and checks a
 synced write across two cold boots of a private Btrfs disk. A first boot
 with a read-only NoCloud disk verifies the hostname and the exact installed
-Ed25519 key, reaches steady health and leaves the seed unchanged. On a fresh disk
+Ed25519 key. It also checks the DHCP lease and DNS lookup over an isolated
+virtio NIC, reaches steady health and leaves the seed unchanged. On a fresh disk
 it installs a signed release fixture and copies the stopped disk. A healthy
 candidate stays current across a cold boot with its attempt counter cleared.
 On the other copy, three guest-requested reboots lead to unattended rollback

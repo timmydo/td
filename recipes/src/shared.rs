@@ -1588,6 +1588,11 @@ pub const BOOT_SUCCESS_WAIT_CMDLINE_PREFIX: &str = "td.boot-success-wait=";
 /// Ask bootsuccess to read back the metadata keys installed for this boot.
 pub const NOCLOUD_KEY_CHECK_TOKEN: &str = "td.test.nocloud-key";
 
+/// Read the applied lease and resolve the private virtio network's fixture.
+pub const ISOLATED_NETWORK_TOKEN: &str = "td.test.isolated-network";
+pub const ISOLATED_LEASE_MARKER: &str = "TD-ISOLATED-LEASE-OK";
+pub const ISOLATED_DNS_MARKER: &str = "TD-ISOLATED-DNS-OK";
+
 /// Kernel-cmdline token for boot one of the persistence oracle. `/etc/rootcheck`
 /// writes and syncs the fixed marker below `/var` before the greeter self-exits.
 pub const PERSIST_WRITE_CMDLINE_TOKEN: &str = "td.persist=write";

@@ -60,6 +60,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
         selector: &selector,
         volume: &volume,
         seed: None,
+        isolated_network: false,
     };
     let mut original_key = None;
     for (token, firstboot, persist) in [
@@ -136,12 +137,14 @@ impl Machine<'_> {
         let seeded = Machine {
             volume: &volume,
             seed: Some((&seed, &metadata)),
+            isolated_network: true,
             ..*self
         };
         let healthy = line(format_args!(
-            "{AUTOTEST_CMDLINE_TOKEN} {} {}",
+            "{AUTOTEST_CMDLINE_TOKEN} {} {} {}",
             autotest_wait_token(super::boot_timeout()),
-            td_recipe::shared::NOCLOUD_KEY_CHECK_TOKEN
+            td_recipe::shared::NOCLOUD_KEY_CHECK_TOKEN,
+            td_recipe::shared::ISOLATED_NETWORK_TOKEN
         ))?;
         let contents = line(format_args!("{key}\n"))?;
         let readback = line(format_args!(
@@ -159,6 +162,8 @@ impl Machine<'_> {
                 KEXEC,
                 TD_FIRSTBOOT_NEW_MARKER,
                 &readback,
+                td_recipe::shared::ISOLATED_LEASE_MARKER,
+                td_recipe::shared::ISOLATED_DNS_MARKER,
                 SYSTEM_BOOT_SUCCESS_MARKER,
                 SERVER_HEALTH_STEADY_MARKER,
             ],
@@ -311,6 +316,7 @@ struct Machine<'a> {
     selector: &'a Path,
     volume: &'a Path,
     seed: Option<(&'a Path, &'a [&'a str])>,
+    isolated_network: bool,
 }
 
 impl Machine<'_> {
@@ -326,6 +332,9 @@ impl Machine<'_> {
             .arg(self.volume)
             .stdin(Stdio::null())
             .stdout(Stdio::from(OwnedFd::from(guest)));
+        if self.isolated_network {
+            command.args(["--net", "isolated"]);
+        }
         if let Some((path, _)) = self.seed {
             command.arg("--seed-ro").arg(path);
         }

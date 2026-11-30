@@ -1,0 +1,320 @@
+//! One private Ethernet segment. All replies are computed from guest frames
+//! on the vCPU thread. No host socket, route, or packet descriptor is opened.
+use crate::{invalid, virtio::Descriptor};
+use std::{fs::File, io, os::unix::fs::FileExt};
+
+pub(super) const MAC: [u8; 6] = [0x02, 0x54, 0x44, 0, 0, 2];
+const PEER_MAC: [u8; 6] = [0x02, 0x54, 0x44, 0, 0, 1];
+const PEER: [u8; 4] = [192, 0, 2, 1];
+const LEASE: [u8; 4] = [192, 0, 2, 2];
+const BROADCAST: [u8; 6] = [255; 6];
+const HEADER: usize = 10; // Legacy virtio_net_hdr without mergeable RX buffers.
+pub(super) const MAX_PACKET: usize = HEADER + 14 + 1500;
+
+pub(super) fn transmit<'a>(
+    mem: &File,
+    chain: &[Descriptor],
+    frame: &mut [u8; MAX_PACKET],
+    reply: &'a mut [u8; MAX_PACKET],
+) -> io::Result<Option<&'a [u8]>> {
+    if chain.iter().any(|d| d.flags & 2 != 0) {
+        return Err(invalid("writable Ethernet transmit buffer"));
+    }
+    let mut used = 0;
+    for d in chain {
+        let Some(dst) = frame
+            .get_mut(used..)
+            .and_then(|b| b.get_mut(..d.len as usize))
+        else {
+            return Ok(None);
+        };
+        mem.read_exact_at(dst, d.addr)?;
+        used += dst.len();
+    }
+    let Some((hdr, ethernet)) = frame
+        .get(..used)
+        .and_then(|b| b.split_first_chunk::<HEADER>())
+    else {
+        return Ok(None);
+    };
+    // No negotiated checksum or GSO offload.
+    if hdr.get(..2) != Some(&[0, 0]) {
+        return Ok(None);
+    }
+    let (rx_header, payload) = reply.split_at_mut(HEADER);
+    rx_header.fill(0);
+    Ok(answer(ethernet, payload).and_then(|n| reply.get(..HEADER + n)))
+}
+
+pub(super) fn receive(mem: &File, chain: &[Descriptor], mut packet: &[u8]) -> io::Result<u32> {
+    if chain.iter().any(|d| d.flags & 2 == 0) {
+        return Err(invalid("read-only Ethernet receive buffer"));
+    }
+    if chain.iter().map(|d| u64::from(d.len)).sum::<u64>() < packet.len() as u64 {
+        return Ok(0);
+    }
+    let len = packet.len() as u32;
+    for d in chain {
+        let (bytes, tail) = packet.split_at(packet.len().min(d.len as usize));
+        mem.write_all_at(bytes, d.addr)?;
+        packet = tail;
+        if packet.is_empty() {
+            break;
+        }
+    }
+    Ok(len)
+}
+
+fn put(buf: &mut [u8], at: usize, data: &[u8]) -> Option<()> {
+    buf.get_mut(at..)?
+        .get_mut(..data.len())?
+        .copy_from_slice(data);
+    Some(())
+}
+
+fn word(buf: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(*buf.get(at..)?.first_chunk()?))
+}
+
+/// Internet checksum with an optional IPv4 pseudo-header sum.
+fn checksum(buf: &[u8], mut sum: u32) -> u16 {
+    let (pairs, remainder) = buf.as_chunks::<2>();
+    for pair in pairs {
+        sum += u32::from(u16::from_be_bytes(*pair));
+    }
+    if let [hi] = remainder {
+        sum += u32::from(*hi) << 8;
+    }
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn udp_sum(ip: &[u8; 20], udp: &[u8]) -> Option<u16> {
+    let addresses = u32::from(!checksum(ip.get(12..)?, 0));
+    Some(checksum(
+        udp,
+        addresses + 17 + u32::try_from(udp.len()).ok()?,
+    ))
+}
+
+fn answer(frame: &[u8], out: &mut [u8]) -> Option<usize> {
+    let (eth, payload) = frame.split_first_chunk::<14>()?;
+    if eth.get(6..12)? != MAC || !(eth.get(..6)? == PEER_MAC || eth.get(..6)? == BROADCAST) {
+        return None;
+    }
+    let (header, reply) = out.split_first_chunk_mut::<14>()?;
+    put(header, 0, &MAC)?;
+    put(header, 6, &PEER_MAC)?;
+    put(header, 12, eth.get(12..)?)?;
+    match word(eth, 12)? {
+        0x0806 => {
+            if payload.get(..8)? != [0, 1, 8, 0, 6, 4, 0, 1]
+                || payload.get(8..14)? != MAC
+                || payload.get(24..28)? != PEER
+            {
+                return None;
+            }
+            put(reply, 0, &[0, 1, 8, 0, 6, 4, 0, 2])?;
+            put(reply, 8, &PEER_MAC)?;
+            put(reply, 14, &PEER)?;
+            put(reply, 18, &MAC)?;
+            put(reply, 24, payload.get(14..18)?)?;
+            Some(42)
+        }
+        0x0800 => {
+            let packet = payload.get(..usize::from(word(payload, 2)?))?;
+            let (ip, udp) = packet.split_first_chunk::<20>()?;
+            if ip.first() != Some(&0x45)
+                || ip.get(9) != Some(&17)
+                || word(ip, 6)? & 0xbfff != 0
+                || checksum(ip, 0) != 0
+            {
+                return None;
+            }
+            if usize::from(word(udp, 4)?) != udp.len()
+                || (word(udp, 6)? != 0 && udp_sum(ip, udp)? != 0)
+            {
+                return None;
+            }
+            let (ports, data) = udp.split_first_chunk::<8>()?;
+            let (ipout, rest) = reply.split_first_chunk_mut::<20>()?;
+            let (udpout, response) = rest.split_first_chunk_mut::<8>()?;
+            let (size, dest) = match (word(ports, 0)?, word(ports, 2)?) {
+                (68, 67) if ip.get(16..20)? == [255; 4] || ip.get(16..20)? == PEER => {
+                    let size = dhcp(data, response)?;
+                    put(header, 0, &BROADCAST)?;
+                    (size, [255; 4])
+                }
+                (_, 53) if ip.get(12..16)? == LEASE && ip.get(16..20)? == PEER => {
+                    (dns(data, response)?, LEASE)
+                }
+                _ => return None,
+            };
+            let total = u16::try_from(size + 28).ok()?;
+            ipout.fill(0);
+            put(ipout, 0, &[0x45, 0])?;
+            put(ipout, 2, &total.to_be_bytes())?;
+            put(ipout, 8, &[64, 17])?;
+            put(ipout, 12, &PEER)?;
+            put(ipout, 16, &dest)?;
+            let check = checksum(ipout, 0);
+            put(ipout, 10, &check.to_be_bytes())?;
+            put(udpout, 0, ports.get(2..4)?)?;
+            put(udpout, 2, ports.get(..2)?)?;
+            put(udpout, 4, &(total - 20).to_be_bytes())?;
+            put(udpout, 6, &[0, 0])?;
+            let datagram = rest.get_mut(..usize::from(total) - 20)?;
+            let check = udp_sum(ipout, datagram)?;
+            put(
+                datagram,
+                6,
+                &(if check == 0 { 0xffff } else { check }).to_be_bytes(),
+            )?;
+            Some(14 + usize::from(total))
+        }
+        _ => None,
+    }
+}
+
+fn dhcp(request: &[u8], reply: &mut [u8]) -> Option<usize> {
+    let (boot, mut opts) = request.split_first_chunk::<240>()?;
+    let cookie = [99, 130, 83, 99];
+    if boot.get(..3)? != [1, 1, 6] || boot.get(28..34)? != MAC || boot.get(236..)? != cookie {
+        return None;
+    }
+    let mut kind = None;
+    let mut requested = None;
+    let mut server = None;
+    loop {
+        let (&code, tail) = opts.split_first()?;
+        opts = tail;
+        match code {
+            0 => continue,
+            255 => break,
+            _ => {}
+        }
+        let (&len, tail) = opts.split_first()?;
+        let (v, rest) = tail.split_at_checked(usize::from(len))?;
+        opts = rest;
+        match code {
+            53 if kind.is_none() => {
+                let [ty] = v else { return None };
+                kind = Some(*ty);
+            }
+            50 if requested.is_none() => requested = Some(v),
+            54 if server.is_none() => server = Some(v),
+            50 | 53 | 54 => return None,
+            _ => {}
+        }
+    }
+    let ty = match kind? {
+        1 => 2,
+        3 if server.is_none_or(|s| s == PEER)
+            && (requested == Some(LEASE.as_slice())
+                || (requested.is_none() && boot.get(12..16)? == LEASE)) =>
+        {
+            5
+        }
+        _ => return None,
+    };
+    let (head, tail) = reply.split_first_chunk_mut::<240>()?;
+    head.fill(0);
+    put(head, 0, &[2, 1, 6, 0])?;
+    put(head, 4, boot.get(4..8)?)?;
+    put(head, 10, boot.get(10..12)?)?;
+    put(head, 16, &LEASE)?;
+    put(head, 28, &MAC)?;
+    put(head, 236, &cookie)?;
+    // One on-link DNS peer and one address. There is no default route.
+    let options = [
+        53, 1, ty, 54, 4, 192, 0, 2, 1, 1, 4, 255, 255, 255, 0, 6, 4, 192, 0, 2, 1, 51, 4, 0, 0,
+        14, 16, 255,
+    ];
+    let pad = tail.get_mut(..60)?;
+    pad.fill(0);
+    put(pad, 0, &options)?;
+    Some(300)
+}
+
+fn dns(query: &[u8], reply: &mut [u8]) -> Option<usize> {
+    const QUESTION: &[u8] = b"\x07fixture\x04test\x00\x00\x01\x00\x01";
+    let (head, q) = query.split_first_chunk::<12>()?;
+    if q != QUESTION || word(head, 2)? & !0x0100 != 0 || head.get(4..)? != [0, 1, 0, 0, 0, 0, 0, 0]
+    {
+        return None;
+    }
+    put(reply, 0, head)?;
+    put(reply, 2, &(0x8400 | word(head, 2)?).to_be_bytes())?;
+    put(reply, 6, &[0, 1])?;
+    put(reply, 12, QUESTION)?;
+    let rr = [0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 42];
+    put(reply, 12 + q.len(), &rr)?;
+    Some(12 + q.len() + rr.len())
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dns_answers_only_the_private_question_and_address() {
+        let question=b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07fixture\x04test\x00\x00\x01\x00\x01";
+        let mut packet = vec![0; 42 + question.len()];
+        packet[..6].copy_from_slice(&PEER_MAC);
+        packet[6..12].copy_from_slice(&MAC);
+        packet[12..14].copy_from_slice(&[8, 0]);
+        let (header, udp) = packet[14..].split_at_mut(20);
+        header[0] = 0x45;
+        header[2..4].copy_from_slice(&((20 + udp.len()) as u16).to_be_bytes());
+        header[8..10].copy_from_slice(&[64, 17]);
+        header[12..16].copy_from_slice(&LEASE);
+        header[16..20].copy_from_slice(&PEER);
+        let sum = checksum(header, 0);
+        header[10..12].copy_from_slice(&sum.to_be_bytes());
+        udp[..4].copy_from_slice(&[0x05, 0x39, 0, 53]);
+        let len = (udp.len() as u16).to_be_bytes();
+        udp[4..6].copy_from_slice(&len);
+        udp[8..].copy_from_slice(question);
+        let mut reply = [0u8; 1514];
+        let end = answer(&packet, &mut reply).unwrap();
+        assert_eq!(&reply[end - 4..end], &[192, 0, 2, 42]);
+        assert_eq!(&reply[34..38], &[0, 53, 0x05, 0x39]);
+        assert_eq!(&reply[42..44], &[0x12, 0x34]);
+        assert_eq!(
+            udp_sum(reply[14..34].try_into().unwrap(), &reply[34..end]),
+            Some(0)
+        );
+        // A nonzero but incorrect UDP checksum and a different DNS name are both dropped.
+        packet[40..42].copy_from_slice(&1u16.to_be_bytes());
+        assert!(answer(&packet, &mut reply).is_none());
+        packet[40..42].fill(0);
+        packet[55] = b'x';
+        assert!(answer(&packet, &mut reply).is_none());
+        for len in 0..packet.len() {
+            assert!(answer(&packet[..len], &mut reply).is_none());
+        }
+    }
+
+    #[test]
+    fn dhcp_selects_only_the_private_lease_and_server() {
+        let mut packet = vec![0u8; 240];
+        packet[..3].copy_from_slice(&[1, 1, 6]);
+        packet[4..8].copy_from_slice(&[1, 2, 3, 4]);
+        packet[28..34].copy_from_slice(&MAC);
+        packet[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        packet.extend_from_slice(&[53, 1, 3, 50, 4, 192, 0, 2, 2, 54, 4, 192, 0, 2, 1, 255]);
+        let mut out = [0u8; 300];
+        assert_eq!(dhcp(&packet, &mut out), Some(300));
+        assert_eq!(&out[4..8], &[1, 2, 3, 4]);
+        assert_eq!(&out[16..20], &LEASE);
+        assert_eq!(out[242], 5);
+        packet[254] = 42;
+        assert_eq!(dhcp(&packet, &mut out), None);
+        packet[254] = 1;
+        packet[248] = 7;
+        assert_eq!(dhcp(&packet, &mut out), None);
+    }
+}

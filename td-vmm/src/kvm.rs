@@ -240,7 +240,7 @@ fn set_cpu(kvm: &File, cpu: &File, entry: usize) -> io::Result<()> {
 pub(super) fn execute(
     ram: Ram,
     entry: usize,
-    mut disks: crate::block::Bus,
+    mut bus: crate::virtio::Bus,
     control: Option<&std::path::Path>,
 ) -> io::Result<()> {
     let kvm = OpenOptions::new()
@@ -312,9 +312,9 @@ pub(super) fn execute(
                     if direction == 0 {
                         word.fill(0xff);
                     }
-                    let before = disks.irq();
-                    disks.port(port, word, direction == 0, &ram.1)?;
-                    let irq = disks.irq();
+                    let before = bus.irq();
+                    bus.port(port, word, direction == 0, &ram.1)?;
+                    let irq = bus.irq();
                     if irq != before {
                         set_irq(&vm, irq)?;
                     }
