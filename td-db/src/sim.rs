@@ -111,7 +111,10 @@ pub enum Fate {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unsynced {
     pub unit: u64,
-    /// The number of the last write that touched it; writes count from 1.
+    /// The number of the last write that touched it. Every write call
+    /// that passes its range and power checks takes the next number
+    /// from 1, failed and lost ones included, as `SimStats::writes`
+    /// counts them.
     pub last_write: u64,
     /// A sync failed after its last write.
     pub doomed: bool,
@@ -124,7 +127,8 @@ pub struct SimStats {
     pub syncs: u64,
     pub dirty_units: u64,
     pub doomed_units: u64,
-    /// Writes that overwrote a unit already written since its last sync.
+    /// Writes that overwrote a unit already written since its last
+    /// sync; a misdirected write, the simulation's doing, is not one.
     pub unsynced_rewrites: u64,
 }
 
@@ -181,7 +185,6 @@ struct State {
     doomed: Bits,
     bad: Bits,
     last_write: Vec<u64>,
-    writes: u64,
     capacity: u64,
     rng: Rng,
     faults: Faults,
@@ -226,8 +229,9 @@ impl State {
         }
     }
 
-    /// Store `buf` at `offset`, already range-checked.
-    fn put(&mut self, buf: &[u8], offset: u64) -> Result<(), IoError> {
+    /// Store `buf` at `offset`; `rewrite` says whether overwriting an
+    /// unsynced unit counts as the caller's rewrite.
+    fn put(&mut self, buf: &[u8], offset: u64, rewrite: bool) -> Result<(), IoError> {
         let (start, stop) = self.range(offset, buf.len(), IoOp::Write)?;
         self.current
             .get_mut(start..stop)
@@ -242,10 +246,10 @@ impl State {
                 .ok()
                 .and_then(|u| self.last_write.get_mut(u))
             {
-                *w = self.writes;
+                *w = self.stats.writes;
             }
         }
-        self.stats.unsynced_rewrites += u64::from(rewrote);
+        self.stats.unsynced_rewrites += u64::from(rewrote && rewrite);
         Ok(())
     }
 
@@ -264,6 +268,8 @@ impl State {
         } = self;
         dirty.each(|unit| copy_unit(durable, current, unit));
         dirty.clear();
+        // fdatasync flushes the size that synced data needs.
+        self.durable_size = self.current.len() as u64;
         Ok(())
     }
 
@@ -320,7 +326,6 @@ impl SimStorage {
             doomed: Bits::new(0).map_err(refused)?,
             bad: Bits::new(0).map_err(refused)?,
             last_write: Vec::new(),
-            writes: 0,
             capacity: capacity.max(size),
             rng: Rng::new(seed),
             faults: Faults::default(),
@@ -420,7 +425,8 @@ impl SimStorage {
         Ok(())
     }
 
-    /// Crash: `fate` decides every unsynced unit, ascending; the size
+    /// Crash: `fate` decides every unsynced unit within the durable
+    /// size, ascending (units past it are lost with the size); the size
     /// falls back to the durable size; power returns and scheduled
     /// faults clear. Rot and read failures persist, as on a device.
     /// `fate` runs with the storage locked and must not call back into
@@ -435,9 +441,18 @@ impl SimStorage {
             dirty,
             doomed,
             last_write,
+            durable_size,
             ..
         } = &mut *st;
-        walk_unsynced(dirty, doomed, last_write, &mut |u| match fate(u) {
+        let kept_units = durable_size.div_ceil(UNIT64);
+        let mut fate_within = |u: Unsynced| {
+            if u.unit < kept_units {
+                fate(u)
+            } else {
+                Fate::Drop
+            }
+        };
+        walk_unsynced(dirty, doomed, last_write, &mut |u| match fate_within(u) {
             Fate::Keep => copy_unit(durable, current, u.unit),
             Fate::Drop => {}
             Fate::Garbage => {
@@ -512,6 +527,9 @@ impl Storage for SimStorage {
 
     fn write_at(&self, buf: &[u8], offset: u64) -> Result<(), IoError> {
         let mut st = self.lock(IoOp::Write)?;
+        if st.off {
+            return Err(injected(IoOp::Write));
+        }
         st.range(offset, buf.len(), IoOp::Write)?;
         let f = st.faults;
         let fault = match st.next_write.take() {
@@ -533,16 +551,15 @@ impl Storage for SimStorage {
         }
         st.spend(IoOp::Write)?;
         st.stats.writes += 1;
-        st.writes += 1;
         match fault {
-            None => st.put(buf, offset),
+            None => st.put(buf, offset, true),
             Some(WriteFault::Error) => Err(eio(IoOp::Write)),
             Some(WriteFault::Short(n)) => {
-                st.put(buf.get(..n).unwrap_or(buf), offset)?;
+                st.put(buf.get(..n).unwrap_or(buf), offset, true)?;
                 Err(IoError::new(IoOp::Write, IoKind::Short))
             }
             Some(WriteFault::Lost) => Ok(()),
-            Some(WriteFault::Misdirect(at)) => st.put(buf, at),
+            Some(WriteFault::Misdirect(at)) => st.put(buf, at, false),
         }
     }
 
@@ -863,6 +880,27 @@ mod tests {
             s.write_at(&[0; 8], 2996).unwrap_err().kind,
             IoKind::OutOfRange
         );
+    }
+
+    #[test]
+    fn a_good_sync_makes_a_grown_size_durable() {
+        let s = SimStorage::new(1024, 8192, 1).unwrap();
+        s.fail_next_sync().unwrap();
+        assert!(s.extend_to(4096).is_err());
+        s.write_at(&[3; 4], 3000).unwrap();
+        s.sync().unwrap();
+        s.crash_with(|_| Fate::Drop).unwrap();
+        assert_eq!(s.size().unwrap(), 4096);
+        assert_eq!(read(&s, 3000, 4), vec![3; 4]);
+    }
+
+    #[test]
+    fn a_misdirected_write_is_not_a_rewrite() {
+        let s = sim(4096);
+        s.write_at(&[1; 8], 2048).unwrap();
+        s.fail_next_write(WriteFault::Misdirect(2048)).unwrap();
+        s.write_at(&[2; 8], 0).unwrap();
+        assert_eq!(s.stats().unwrap().unsynced_rewrites, 0);
     }
 
     #[test]

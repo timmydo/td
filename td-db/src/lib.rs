@@ -6,6 +6,12 @@
 //! [`sim::SimStorage`] in tests and simulation.
 
 mod bits;
+mod bytes;
 pub mod checksum;
+pub mod error;
+pub mod freeset;
 pub mod io;
+pub mod layout;
 pub mod sim;
+pub mod store;
+pub mod superblock;

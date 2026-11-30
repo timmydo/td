@@ -136,8 +136,9 @@ I/O failure (section 7).
 
 The file never grows on a request path and never shrinks. `grow --to`
 appends zeros, `sync_all`s, and publishes the new block count in the next
-superblock. Shrinking is export and import. Sizes: 64 MiB to 128 GiB,
-default 8 GiB; ring 16 MiB to 4 GiB, default 256 MiB.
+superblock. Shrinking is export and import. Sizes: 4 MiB to 128 GiB,
+default 8 GiB; ring 1 MiB to 4 GiB and at most a quarter of the file,
+default 256 MiB. The small minimums serve tests and tiny stores.
 
 All I/O is `FileExt::read_exact_at` and `write_all_at` on whole sectors
 or blocks, `sync_data` for durability. There is no `O_DIRECT`: the kernel
@@ -180,9 +181,14 @@ off  len  field
 ```
 
 Integers are little endian in every format here except inside keys.
-Open reads all four copies, takes the highest valid sequence whose two
-copies agree, repairs a damaged twin from its sibling before serving,
-and refuses a file whose valid copies disagree on `store_id`.
+Open reads all four copies and takes the highest valid sequence, even
+when only one of its copies is valid: that checkpoint is complete,
+since its pages were synced before either copy was written. A twin
+that is damaged or older is rewritten, alone, and synced before
+serving; the valid copy is never written, so a crash during repair
+leaves it. Open refuses a file whose valid copies disagree on
+`store_id`, twins of one sequence that differ, and a file whose copies
+carry the magic but none is valid (`Corrupt`, not "not a store").
 
 ## 4. Checksums
 
@@ -1003,8 +1009,8 @@ requires.
 | Limit | Value |
 | --- | --- |
 | Block / log sector | 8,192 / 4,096 bytes |
-| Store file | 64 MiB – 128 GiB, default 8 GiB |
-| Log ring | 16 MiB – 4 GiB, default 256 MiB |
+| Store file | 4 MiB – 128 GiB, default 8 GiB |
+| Log ring | 1 MiB – 4 GiB, at most a quarter of the file; default 256 MiB |
 | Tree height | 8 |
 | Encoded key | 1,024 bytes |
 | Inline key + value | 4,000 bytes |
@@ -1081,9 +1087,10 @@ or land at another address; a durable unit may rot or return a read
 error; an extension's size is durable only once its sync succeeds.
 Only a unit's latest unsynced bytes can survive, which matches the
 engine: it never rewrites a unit between syncs, and the simulation
-counts any rewrite so the oracles hold it to that. Faults that exceed what the design tolerates (both
-copies of the live superblock pair, any single data page) must produce
-`Corrupt` or a refusal, never a wrong answer.
+counts any rewrite so the oracles hold it to that. Faults that exceed
+what the design tolerates (both copies of the live superblock pair, any
+single data page) must produce `Corrupt` or a refusal, never a wrong
+answer.
 
 ### Oracles
 

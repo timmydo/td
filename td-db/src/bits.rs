@@ -70,6 +70,15 @@ impl Bits {
         &self.words
     }
 
+    /// Make this an exact copy of `other`, which has the same length.
+    pub(crate) fn copy_from(&mut self, other: &Bits) -> Result<(), td_alloc::Error> {
+        if other.len != self.len {
+            return Err(td_alloc::Error);
+        }
+        self.words.copy_from_slice(&other.words);
+        Ok(())
+    }
+
     /// Call `f` with every set bit, ascending.
     pub(crate) fn each(&self, mut f: impl FnMut(u64)) {
         for (i, &w) in (0u64..).zip(self.words.iter()) {
@@ -79,6 +88,45 @@ impl Bits {
                 w &= w - 1;
             }
         }
+    }
+
+    /// The lowest clear bit in `from..to`.
+    pub(crate) fn first_clear(&self, from: u64, to: u64) -> Option<u64> {
+        let to = to.min(self.len);
+        let mut i = from;
+        while i < to {
+            let word = *self.words.get(usize::try_from(i / 64).ok()?)?;
+            // Bits below `i` in this word count as set.
+            let masked = word | ((1u64 << (i % 64)) - 1);
+            if masked != u64::MAX {
+                let found = (i / 64) * 64 + u64::from((!masked).trailing_zeros());
+                return (found < to).then_some(found);
+            }
+            i = (i / 64 + 1) * 64;
+        }
+        None
+    }
+
+    /// The highest clear bit in `from..to`.
+    pub(crate) fn last_clear(&self, from: u64, to: u64) -> Option<u64> {
+        let mut end = to.min(self.len);
+        while end > from {
+            let i = end - 1;
+            let word = *self.words.get(usize::try_from(i / 64).ok()?)?;
+            // Bits above `i` in this word count as set.
+            let above = if i % 64 == 63 {
+                0
+            } else {
+                u64::MAX << (i % 64 + 1)
+            };
+            let masked = word | above;
+            if masked != u64::MAX {
+                let found = (i / 64) * 64 + 63 - u64::from((!masked).leading_zeros());
+                return (found >= from).then_some(found);
+            }
+            end = (i / 64) * 64;
+        }
+        None
     }
 }
 
@@ -102,6 +150,28 @@ mod tests {
         let mut seen = Vec::new();
         b.each(|i| seen.push(i));
         assert_eq!(seen, [0, 64, 130, 199]);
+    }
+
+    #[test]
+    fn search_both_ways() {
+        let mut b = Bits::new(200).unwrap();
+        for i in 0..200 {
+            b.set(i, true);
+        }
+        assert_eq!(b.first_clear(0, 200), None);
+        assert_eq!(b.last_clear(0, 200), None);
+        for i in [3, 64, 130, 199] {
+            b.set(i, false);
+        }
+        assert_eq!(b.first_clear(0, 200), Some(3));
+        assert_eq!(b.first_clear(4, 200), Some(64));
+        assert_eq!(b.first_clear(65, 130), None);
+        assert_eq!(b.first_clear(65, 131), Some(130));
+        assert_eq!(b.last_clear(0, 200), Some(199));
+        assert_eq!(b.last_clear(0, 199), Some(130));
+        assert_eq!(b.last_clear(131, 199), None);
+        assert_eq!(b.last_clear(0, 64), Some(3));
+        assert_eq!(b.last_clear(4, 64), None);
     }
 
     #[test]

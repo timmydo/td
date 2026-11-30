@@ -79,7 +79,7 @@ impl std::error::Error for IoError {}
 /// all its bytes or fails; the engine treats any write or sync failure
 /// as fatal and never retries (DESIGN.md §7). Reads and writes lie
 /// within `size()`; one that does not is `OutOfRange`, and only
-/// `extend` changes the size.
+/// `extend_to` changes the size.
 pub trait Storage: Send + Sync {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<(), IoError>;
     fn write_at(&self, buf: &[u8], offset: u64) -> Result<(), IoError>;
@@ -123,7 +123,7 @@ pub trait Clock: Send + Sync {
 static ZEROS: [u8; 1 << 20] = [0; 1 << 20];
 
 /// A regular file. The caller opens and locks it; this does only I/O.
-/// Its size is read once and then changed only by `extend`, so an
+/// Its size is read once and then changed only by `extend_to`, so an
 /// addressing bug cannot silently grow the file.
 pub struct FileStorage {
     file: File,
