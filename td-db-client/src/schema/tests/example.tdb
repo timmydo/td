@@ -1,0 +1,55 @@
+store mail version 47;
+
+role frontend; role relay;
+channel relay_wake;
+abort stale = 1;
+
+table accounts {
+    id        bytes(16),
+    sequence  u64,
+    floor     u64,
+    primary key (id),
+    check (floor <= sequence),
+}
+
+table mailboxes {
+    account   bytes(16),
+    id        bytes(16),
+    name      text(1024),
+    parent    bytes(16)?,
+    role      text(64)?,
+    changed   u64,
+    primary key (account, id),
+    foreign key (account) references accounts,
+    foreign key (account, parent) references mailboxes,
+    index by_parent (account, parent),
+    unique index by_role (account, role) where role is not null,
+}
+
+table changes {
+    account bytes(16), sequence u64, operation u32,
+    kind u8, object bytes(16),
+    primary key (account, sequence, operation),
+    foreign key (account) references accounts on delete cascade(4096),
+}
+
+query changes_page(account bytes(16), seq u64, op u32) for frontend {
+    select sequence, operation, kind, object from changes
+    where account = $account and (sequence, operation) > ($seq, $op)
+    order by key limit 128
+}
+
+command rename(account bytes(16), expect u64, ids [bytes(16); 256],
+               name text(1024)) for frontend notify relay_wake {
+    require one accounts where id = $account and sequence = $expect
+        else stale;
+    let seq = update accounts set sequence = sequence + 1
+        where id = $account returning sequence;
+    for box, n in $ids {
+        update mailboxes set name = $name, changed = seq
+            where account = $account and id = box;
+        insert changes (account, sequence, operation, kind, object)
+            values ($account, seq, n, 3, box) on conflict ignore;
+    }
+    return seq;
+}

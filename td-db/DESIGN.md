@@ -26,8 +26,11 @@ All four depend only on sibling crates: `td-db-types`, `no_std` over
 (all growth), `td-primitives` (SHA-256) and `td-db-types`;
 `td-db-client` on `td-alloc`, `td-primitives`, `td-db-types` and `td-fs`
 (socket dialing and checks); `td-db-server` on all of those and
-`td-db-client`. The other three are std. A consumer such as td-mta
-depends on `td-db-client` alone and never links the engine. Tests use
+`td-db-client`. The other three are std. `td-db-server`'s planner, all
+it holds so far, needs only `td-alloc`, `td-db-types` and
+`td-db-client`, and those are its dependencies until the executor and
+the process add the rest. A consumer such as td-mta depends on
+`td-db-client` alone and never links the engine. Tests use
 `td_fs::TempDir`. `td-db`, `td-db-client` and `td-db-types` are
 `#![forbid(unsafe_code)]`. `td-db-server` `deny`s it and carries exactly
 one recorded surface, the btrfs no-copy-on-write file flag (section 3,
@@ -945,7 +948,9 @@ and plan storage are fixed. An exhausted arena is a typed error
 | Release queue, blob reservations | 2 MiB |
 | Answered results, maintenance | 1 MiB + 32 KiB |
 
-With defaults (8,192 frames, 128 slots) that is about 230 MiB.
+With defaults (8,192 frames, 128 slots) that is about 230 MiB. The
+execution arena holds a statement's working memory, which planning
+bounds (section 13).
 
 ## 11. Blobs
 
@@ -1277,8 +1282,10 @@ A store has one schema: a source file that declares everything a client
 can do. The server compiles it at migration, stores the source in the
 catalog, and serves only what it declares. Clients compile the same
 file into their binary, present its SHA-256 in `Hello`, and call
-statements by declaration index with typed parameters. td-db-client's
-tests hold a copy of this example; a change here updates it.
+statements by declaration index with typed parameters.
+`td-db-client/src/schema/tests/example.tdb` holds a copy of this
+example, which the schema's and the planner's tests both read; a change
+here updates it.
 
 ```text
 store mail version 47;
@@ -1395,6 +1402,8 @@ a statement's projection and fixed predicates are the view.
   planning holds it to one row; if it has none the command aborts with
   `Constraint`. `name.field` reads a column of its row by item name:
   the item's `as` alias, else the column or parameter it is.
+- A write's `returning` is read only through a let: a bare `insert`,
+  `update` or `delete` step takes none.
 - `for x, n in $array` binds each non-null element; over a let, each
   row, whose fields read as above. The ordinal `n` is a `u32` from 0.
 - `return e, ..;` returns one row; `return name;` of a let returns its
@@ -1596,36 +1605,137 @@ and derives the bounds.
 The compiler rejects any statement it cannot bound. For each `select`,
 `update` and `delete`:
 
-1. The access path is the primary key, or the index `using` names.
-   The `where` clause must fix, by equality with parameters or outer
-   values, a prefix of it, optionally followed by a range or row
-   comparison on the next columns; there is no choice to make and no
-   statistics. `c in (..)` or `c in $array` on a path column counts as
-   equality: the lookup is one probe a value, sorted and deduplicated
-   by encoded key, so results come in key order, and the statement's
-   `limit` bounds the rows of all probes together. A partial index is
-   a path only when the `where` holds its predicate as a conjunct,
-   structurally identical.
-2. `order by` is `key` or `key desc`: the access path's order.
-3. A full unique key yields at most one row. Anything else needs
-   `limit N`, N ≤ 4,096.
+1. The access path is the primary key, or the index `using` names. The
+   `where` clause must fix, by equality with parameters, outer values,
+   let and loop values or literals, a prefix of it, possibly empty,
+   optionally followed by a range or row comparison on the next columns;
+   there is no choice to make and no statistics: each column takes the
+   first conjunct that fixes it, the range the first lower and the first
+   upper bound. `c in (..)` or `c in $array` on a path column counts as
+   equality: the lookup is one probe a value, sorted and deduplicated by
+   encoded key, so results come in key order, and the lookup's `limit`
+   bounds the rows of all probes together; each probe is also a visit,
+   as it may find nothing, and a lookup makes at most 1,024, its lists
+   multiplied. A row `=` naming the next path columns, in any order,
+   fixes them as that many equalities. A row comparison is a range only
+   over non-null columns of one direction and values that cannot be
+   null. An equality or bound whose value is null at run time matches
+   nothing. A partial index is a path only when the `where` holds its
+   predicate as a conjunct, structurally identical, which may also fix a
+   column (`k = 3` under `where k = 3`). Each conjunct of a `where` or
+   `on` filters the innermost lookup of its select whose columns it
+   reads; one reading none is a guard, tested once before them.
+2. `order by` is `key` or `key desc`: the access path's order, probes
+   included. A trigram path has none, so a `contains` query takes no
+   `order by`.
+3. A full unique key yields at most one row: every column of the
+   primary key, of a unique index, or of a plain index's key with its
+   primary key suffix, fixed by equality in one probe. Anything else
+   needs `limit N`, N ≤ 4,096.
 4. Predicates beyond the access path are residual filters and require
-   `scan M`: at most M rows are visited. A query that reaches M
-   before its limit returns its rows marked `partial` with a
-   continuation key; a command aborts with `Budget`.
+   `scan M`, but on a full unique key: at most M rows are visited. A
+   query that reaches M before its limit returns its rows marked
+   `partial` with a continuation key; a command aborts with `Budget`.
 5. A join is a nested lookup of an inner table under rules 1 to 4,
-   with its own `limit` and `scan` for each lookup, at most 4 deep.
-   `exists` and `require` are lookups with `limit 1`.
-6. `contains` (section 14) requires a trigram index and `scan M`.
+   with its own `limit` and `scan` for each lookup (a full unique key
+   needs neither), at most 4 deep; a select's own are its first
+   source's. `exists` and `require` are lookups with `limit 1`: they
+   stop at the first row, so only a residual needs `scan`, and an
+   `exists` over a join reads its first source with `scan M` unless
+   that is a full unique key.
+6. `contains` (section 14) requires a trigram index on its column
+   whose scope the `where` fixes by equality, and `scan M`. It
+   searches only a query's first source, never a join's, and that
+   source takes no `using`.
 7. `count` counts at most its `limit`.
 
-From these the compiler derives each statement's worst-case row visits,
-row writes, tree operations, result bytes and log bytes, multiplying
-through `for` and joins, and rejects a statement over a section 18
-limit. The derived bounds are stored in the catalog, shown by
-`explain`, and enforced again at run time together with the deadline
-and the storage-read budget. Planning happens once, at migration; a
-plan is a small fixed program over cursors.
+From these the planner derives each statement's worst case per call: row
+visits (an index entry and the row it names are one), row writes, tree
+operations, log bytes, blob changes, foreign key checks, result rows and
+bytes, and working memory. It multiplies through `for` (an array's
+length or a let's rows) and joins (each lookup's rows times the next
+one's visits), and refuses, located at the construct whose sum crosses
+one, a statement over a section 18 limit: 65,536 visits, 4,096 row
+writes, 32,768 tree operations, 4 MiB of log, 64 blob changes, 256 KiB
+of working memory, a let over 1,024 rows, a query's row over a frame, a
+command's result over 16 KiB. A let used as a value must be one row: a
+full unique key, a `count`, `limit 1`, or an insert. A receipt is its
+transaction's and outside these; storage reads are not derived. The
+derived bounds are stored in the catalog, shown by `explain`, and
+enforced again at run time, over the transaction's sum and with the
+receipt, together with the deadline and the storage-read budget.
+Planning happens once, at migration.
+
+A write's bounds count, per row: for an insert, a probe for a primary
+key conflict, the row, every index entry (a partial index's when its
+predicate holds), a probe per unique index, a parent check per foreign
+key at the transaction's end, and a blob link per blob column; for an
+update, the row, a delete and a put for each index whose columns or
+predicate read a column `set` changes, a parent check per foreign key
+whose columns it changes, and an unlink and a link per changed blob
+column; for `on conflict update`, the larger of the insert and the
+conflict's update; for a delete, the row, every entry, an unlink per
+blob column, and for each foreign key referencing the table either a
+child check at the end or, with `cascade(N)`, up to N children by
+range on the path its columns lead, read once more to refuse an
+N+1th, each child's delete counted the same way. A cascade that comes
+back to its own table, or nests past 4 deep, is refused. A trigram
+index's row is 71 tree operations (section 14). Log bytes are a put's
+11 and a delete's 7 beside key and value; a blob link's record is the
+engine's to admit against log room at run time.
+
+Working memory is the statement's peak in the execution arena
+(section 10), not multiplied by `for`: the rows of every let made so
+far, which stay until the statement ends; for each lookup bound at
+once (an `exists` above the one it filters), its row's key and value
+by the table's declared bounds, three key buffers of its path (prefix
+and two range bounds) and its sorted probe keys; a write's new row and
+its largest index entry or trigram pending part; a delete's cascades'
+rows and keys, level below level; and an expression's stack at 32
+bytes a value, as values are numbers or borrow their bytes.
+
+### Plans
+
+A plan is a small fixed program over cursors, in arenas sized once from
+the validated tree's counts and filled without allocating: one lookup a
+source, one select plan a select, one program slot an item and an
+assignment, one node a step, at most one program, condition or key part
+an expression, and three instructions; a schema's plans take at most
+4 MiB (section 10), computed from the counts before any is reserved. Plans
+refer to the schema's own nodes by index, so the catalog stores them
+beside the source they came from.
+
+- A **lookup** names its table, its path, its row's register (one a
+  lookup along a nesting chain, and one more for the row image a
+  `check` or partial index predicate reads), its fixed prefix (a value,
+  an `in` list or an array a column), its range as bounds on encoded
+  keys (a descending column swaps the sides; a range over a nullable
+  column starts past its nulls), its residual programs, and its rows
+  and visits per execution.
+- A **select** nests its lookups, the first outermost, after its
+  guards; its items are programs.
+- A command's **nodes** follow its steps in order: `require`, a let of
+  a select or of a write, `for` over an array or a let's rows, a
+  write, `return`. A **write** names its table, its lookup, its value
+  programs, its conflict action, the columns it changes and so the
+  indexes it maintains. Each table's plan holds its `check` programs
+  and the foreign keys referencing it; each index's, its predicate's
+  program and the columns it reads; each foreign key's, its columns,
+  the path its child is read by, and its cascade.
+- An expression compiles to a **program** of postfix instructions over
+  a value stack at most 128 deep: references to parameters, register
+  columns, let, loop and ordinal values; literals decoded once into a
+  pool; operators; `exists` as a planned lookup; and jumps, so that a
+  `case` or `coalesce` branch not taken is not evaluated, nor the
+  right operand of `false and` or `true or`, under three-valued logic
+  too, so it cannot abort.
+
+`explain` renders a statement's plan: each lookup's path, fixed
+columns, probes, range and residuals, an `exists`'s own lookups under
+the expression holding it, each write's duties (an insert's conflict
+probe, entries, unique probes, checks, parent checks and blob links;
+an update's columns and maintained indexes), and the bounds of the
+statement and of each step.
 
 Execution is row at a time: every plan touches a few to a few thousand
 rows by index. Vectorized batches (DuckDB) pay off on scans the rules
@@ -1658,7 +1768,9 @@ numbers, inline for the same reason; **counts**, by (scope, trigram).
   parameter or the uploaded blob) before queueing; the writer stores
   its pending parts. A row with more than 65,536 distinct trigrams is
   stored as `overflow` and is always a candidate. The threshold is a
-  count, and every set below it encodes in bounded parts.
+  count, and every set below it encodes in bounded parts. A row
+  written or deleted is at most 71 tree operations, the number mapped
+  both ways and 69 pending parts, which planning counts (section 13).
 - Merge: when pending exceeds 256 rows, the writer runs maintenance
   transactions between client groups, each moving a bounded slice of
   pending rows into postings in trigram order, so each posting page is
@@ -1756,8 +1868,9 @@ schema source parser a client needs to resolve statement names to
 declaration indexes and to compute the digest it presents, and a
 blocking `Client` with the outcome classification of section 12. The
 server decodes with the same module and compiles a schema with the same
-parser and validator, planning from its validated tree (section 13), so
-the two sides cannot drift.
+parser and validator, planning from its validated tree with
+td-db-server's `plan` module (section 13), so the two sides cannot
+drift.
 
 Strict request and response over the stream, one request outstanding
 per connection. A frame is `length:u32 LE` (of what follows, at most
@@ -1929,6 +2042,11 @@ requires.
 | Schema source | 1 MiB; names 64 B; literals 65,535 B |
 | Schema tree | 65,536 nodes a kind; nesting, height, chain operands 64 |
 | Row visits per statement | 65,536 |
+| A statement's working memory (section 13) | 256 KiB, the execution arena |
+| Probes a lookup makes | 1,024 |
+| Cascade depth below a deleted row | 4 |
+| Values an expression program holds at once | 128 |
+| Plans of a schema | 4 MiB: at most 38,836 expressions, 108 B each |
 | Storage reads | 4,096 per query; 256 per transaction |
 | Calls per transaction | 64 |
 | Row writes / tree operations per transaction | 4,096 / 32,768, receipt included |
@@ -2142,6 +2260,20 @@ answer.
   stays within 512 units a source byte. Parsing after setup runs under
   `td_alloc::with_reservation_limit(0)`, and setup stepped from zero
   refuses with a located `Alloc` until it succeeds.
+- **Planner**: every statement of both fixtures plans, with paths,
+  probes, ranges, residuals and bounds asserted for representative
+  ones and several worked by hand; each boundedness rule refuses a
+  case of its own, by kind, message and place (a prefix not in path
+  order, a range not on the next column, a partial index without its
+  predicate, `order by` on `contains`, no `limit`, a residual without
+  `scan`, an unbounded join or `exists` over a join, `contains`
+  without its index, scope or `scan` or on a join's source, a `for`,
+  a cascade or a join multiplying past a limit, a query row past a
+  frame, a command result past 16 KiB, let rows and working memory, a
+  cascade cycle and depth); compiled `case` and `coalesce` programs
+  run to their values; planning after setup runs under
+  `td_alloc::with_reservation_limit(0)`; seeded mutations of both
+  sources that still validate plan or refuse, located, never panic.
 - **Concurrency**: readers on four threads hold snapshots and a
   part-read cursor across two checkpoints each while the writer
   commits and checkpoints, each checked against the model at its

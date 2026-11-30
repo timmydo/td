@@ -110,23 +110,31 @@ impl Error {
 
     /// Fill in the line and column of `offset`.
     fn locate(mut self, src: &[u8]) -> Self {
-        let end = (self.offset as usize).min(src.len());
-        let before = src.get(..end).unwrap_or_default();
-        let line_start = before
-            .iter()
-            .rposition(|&b| b == b'\n')
-            .map_or(0, |i| i + 1);
-        let lines = before.iter().filter(|&&b| b == b'\n').count();
-        let chars = before
-            .get(line_start..)
-            .unwrap_or_default()
-            .iter()
-            .filter(|&&b| b & 0xC0 != 0x80)
-            .count();
-        self.line = u32::try_from(lines + 1).unwrap_or(u32::MAX);
-        self.column = u32::try_from(chars + 1).unwrap_or(u32::MAX);
+        (self.line, self.column) = line_column(src, self.offset);
         self
     }
+}
+
+/// The line and column, from 1, of byte `offset` in `src`; the column
+/// counts characters. Planning locates its refusals with it too.
+pub fn line_column(src: &[u8], offset: u32) -> (u32, u32) {
+    let end = (offset as usize).min(src.len());
+    let before = src.get(..end).unwrap_or_default();
+    let line_start = before
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1);
+    let lines = before.iter().filter(|&&b| b == b'\n').count();
+    let chars = before
+        .get(line_start..)
+        .unwrap_or_default()
+        .iter()
+        .filter(|&&b| b & 0xC0 != 0x80)
+        .count();
+    (
+        u32::try_from(lines + 1).unwrap_or(u32::MAX),
+        u32::try_from(chars + 1).unwrap_or(u32::MAX),
+    )
 }
 
 impl fmt::Display for Error {
