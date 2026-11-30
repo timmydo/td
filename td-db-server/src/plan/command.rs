@@ -4,6 +4,7 @@
 
 use super::path::Clauses;
 use super::*;
+use td_db::btree::MAX_HEIGHT;
 use td_db_client::schema::{Body as SchemaBody, Conflict, Order, Over as SchemaOver, StepKind, Ty};
 
 impl Planner<'_, '_> {
@@ -21,6 +22,7 @@ impl Planner<'_, '_> {
         self.nloops = 0;
         self.live = 0;
         self.peak = 0;
+        self.places = 0;
         self.let_base = u32::try_from(self.p.lets.len()).map_err(|_| self.bad(st.at))?;
         let (body, mut bounds) = match st.body {
             SchemaBody::Query(sel) => {
@@ -33,6 +35,25 @@ impl Planner<'_, '_> {
                     .ok_or(self.bad(st.at))?;
                 let at = self.select_node(sel)?.at;
                 self.check(&plan.bounds, at)?;
+                // Its continuation holds a position per place, and a
+                // query without one is never cut: its gets, at most
+                // `MAX_HEIGHT` pages each, stay within its reads.
+                if usize::from(self.places) > PLACES {
+                    return Err(self.err(
+                        ErrorKind::Bounds,
+                        at,
+                        "a query walks at most 8 lookups, its joins and `exists` that are not one full unique key",
+                    ));
+                }
+                if self.places == 0
+                    && plan.bounds.visits.saturating_mul(MAX_HEIGHT as u64) > QUERY_READS
+                {
+                    return Err(self.err(
+                        ErrorKind::Bounds,
+                        at,
+                        "a query of single gets makes at most 512",
+                    ));
+                }
                 if plan.width > FRAME_BODY {
                     return Err(self.err(
                         ErrorKind::Bounds,
@@ -43,7 +64,7 @@ impl Planner<'_, '_> {
                 (Body::Query(sel), plan.bounds)
             }
             SchemaBody::Command(run) => {
-                let bounds = self.block(run)?;
+                let bounds = self.command_passes(run, st.at)?;
                 (Body::Command(run), bounds)
             }
         };
@@ -58,6 +79,50 @@ impl Planner<'_, '_> {
             loops: self.nloops,
             registers: self.registers,
             bounds,
+        })
+    }
+
+    /// A command's steps, planned twice when it deletes: the first pass
+    /// learns the deletes it makes in each tree, and the second adds
+    /// what passing them costs every cursor over that tree.
+    fn command_passes(&mut self, run: Run, at: u32) -> Result<Bounds, Error> {
+        reset(&mut self.p.deletes);
+        let marks = [
+            self.p.programs.len(),
+            self.p.instrs.len(),
+            self.p.conds.len(),
+            self.p.keys.len(),
+            self.p.literals.len(),
+            self.p.writes.len(),
+            self.p.lets.len(),
+        ];
+        let first = self.block(run)?;
+        if self.p.deletes.iter().all(|&d| d == 0) {
+            return Ok(first);
+        }
+        let [programs, instrs, conds, keys, literals, writes, lets] = marks;
+        self.p.programs.truncate(programs);
+        self.p.instrs.truncate(instrs);
+        self.p.conds.truncate(conds);
+        self.p.keys.truncate(keys);
+        self.p.literals.truncate(literals);
+        self.p.writes.truncate(writes);
+        self.p.lets.truncate(lets);
+        self.nregs = 0;
+        self.registers = 0;
+        self.nlets = 0;
+        self.nloops = 0;
+        self.live = 0;
+        self.peak = 0;
+        self.second = true;
+        let r = self.block(run);
+        self.second = false;
+        r.map_err(|e| {
+            if e.offset == 0 {
+                self.err(e.kind, at, e.message)
+            } else {
+                e
+            }
         })
     }
 
@@ -79,6 +144,12 @@ impl Planner<'_, '_> {
             return Ok(());
         };
         Err(self.err(ErrorKind::Bounds, at, over))
+    }
+
+    pub(super) fn query(&self) -> bool {
+        self.statement
+            .and_then(|i| self.s.statements().get(usize::from(i)))
+            .is_some_and(|st| matches!(st.body, SchemaBody::Query(_)))
     }
 
     fn command(&self) -> bool {
@@ -201,6 +272,10 @@ impl Planner<'_, '_> {
         let slot = self.next_slot(self.nlets, step.at)?;
         self.nlets += 1;
         set(&mut self.p.slots, id, slot)?;
+        // The let's rows are filled while its select or write runs, so
+        // they are held over that step's own peak too.
+        let before = self.peak;
+        self.peak = self.live;
         let (kind, bounds, rows, width) = match select {
             Some(sel) => {
                 self.select(sel, Mode::Rows)?;
@@ -248,8 +323,10 @@ impl Planner<'_, '_> {
         if rows > LET_ROWS {
             return Err(self.err(ErrorKind::Let, step.at, "a let holds at most 1,024 rows"));
         }
+        let bytes = rows.saturating_mul(width);
+        self.peak = before.max(self.peak.saturating_add(bytes));
         // A let's rows are held for the rest of the statement.
-        self.hold(rows.saturating_mul(width), step.at)?;
+        self.hold(bytes, step.at)?;
         put(
             &mut self.p.lets,
             LetPlan {
@@ -309,7 +386,11 @@ impl Planner<'_, '_> {
             start: id + 1,
             len: end.saturating_sub(id + 1),
         };
-        let once = self.block(body)?;
+        let outer = self.mult;
+        self.mult = outer.saturating_mul(iterations);
+        let once = self.block(body);
+        self.mult = outer;
+        let once = once?;
         let bounds = once.times(iterations);
         self.check(&bounds, step.at)?;
         Ok((
@@ -351,9 +432,10 @@ impl Planner<'_, '_> {
                 .get(self.let_base as usize + usize::from(slot))
                 .copied()
                 .ok_or(self.bad(at))?;
+            // The rows after their count, a `u32`.
             let b = Bounds {
                 result_rows: l.rows,
-                result_bytes: l.rows.saturating_mul(l.width),
+                result_bytes: l.rows.saturating_mul(l.width).saturating_add(4),
                 ..Bounds::default()
             };
             self.check(&b, at)?;
@@ -427,6 +509,85 @@ impl Planner<'_, '_> {
         put(&mut self.p.writes, plan)
     }
 
+    /// Note the entries an update of `changed` columns deletes from the
+    /// indexes it maintains, `rows` times.
+    fn note_maintained(&mut self, table: u32, changed: u64, rows: u64) -> Result<(), Error> {
+        let t = self
+            .s
+            .tables()
+            .get(table as usize)
+            .copied()
+            .ok_or(self.bad(0))?;
+        let mask = self.maintained(table, changed)?;
+        for (k, i) in t.indexes.ids().enumerate() {
+            if mask & 1u16.checked_shl(k as u32).unwrap_or(0) != 0 {
+                let slot = self.tree_slot(table, i);
+                self.note_deletes(slot, rows);
+            }
+        }
+        Ok(())
+    }
+
+    /// Note `rows` rows of `table` deleted: the row, every entry, and
+    /// the children each cascade deletes.
+    fn note_delete_rows(&mut self, table: u32, rows: u64, depth: u8) -> Result<(), Error> {
+        if depth > CASCADE_DEPTH {
+            return Err(self.bad(0));
+        }
+        let t = self
+            .s
+            .tables()
+            .get(table as usize)
+            .copied()
+            .ok_or(self.bad(0))?;
+        self.note_deletes(table as usize, rows);
+        for i in t.indexes.ids() {
+            let slot = self.tree_slot(table, i);
+            self.note_deletes(slot, rows);
+        }
+        let referenced = self
+            .p
+            .tables
+            .get(table as usize)
+            .ok_or(self.bad(0))?
+            .referenced;
+        for r in referenced.ids() {
+            let f = self.p.refs.get(r as usize).copied().ok_or(self.bad(0))?;
+            let fk = self.p.foreign.get(f as usize).copied().ok_or(self.bad(0))?;
+            if fk.cascade > 0 {
+                let n = rows.saturating_mul(u64::from(fk.cascade));
+                self.note_delete_rows(fk.child, n, depth.saturating_add(1))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Visits a deleted row's child cursors may spend passing the
+    /// statement's own deletes, its cascades' included: two a delete.
+    fn cascade_passes(&self, table: u32, depth: u8) -> Result<u64, Error> {
+        if depth > CASCADE_DEPTH {
+            return Err(self.bad(0));
+        }
+        let referenced = self
+            .p
+            .tables
+            .get(table as usize)
+            .ok_or(self.bad(0))?
+            .referenced;
+        let mut total = 0u64;
+        for r in referenced.ids() {
+            let f = self.p.refs.get(r as usize).copied().ok_or(self.bad(0))?;
+            let fk = self.p.foreign.get(f as usize).copied().ok_or(self.bad(0))?;
+            let slot = self.tree_slot(fk.child, fk.child_path);
+            total = total.saturating_add(self.own_deletes(slot).saturating_mul(2));
+            if fk.cascade > 0 {
+                let below = self.cascade_passes(fk.child, depth.saturating_add(1))?;
+                total = total.saturating_add(below.saturating_mul(u64::from(fk.cascade)));
+            }
+        }
+        Ok(total)
+    }
+
     fn changed(&self, table: u32, run: Run) -> Result<u64, Error> {
         let t = self.s.tables().get(table as usize).ok_or(self.bad(0))?;
         let mut mask = 0u64;
@@ -475,8 +636,13 @@ impl Planner<'_, '_> {
                 Conflict::Abort => (OnConflict::Abort, 0, 0),
                 Conflict::Ignore => (OnConflict::Ignore, 0, 0),
                 Conflict::Update(set) => {
+                    // The stored row beside the one not inserted, and
+                    // the entry being encoded.
+                    self.raise(self.image(table).saturating_add(self.entry(table)), at)?;
                     let v = self.assigns(set)?;
-                    (OnConflict::Update(set), self.changed(table, set)?, v)
+                    let changed = self.changed(table, set)?;
+                    self.note_maintained(table, changed, 1)?;
+                    (OnConflict::Update(set), changed, v)
                 }
             };
             let returning_visits = self.items(returning)?;
@@ -532,6 +698,28 @@ impl Planner<'_, '_> {
             start: source,
             len: 1,
         };
+        // An update moving rows along the index it reads by would meet
+        // them again ahead of its cursor.
+        let changed = self.changed(table, set)?;
+        let index = self
+            .s
+            .sources()
+            .get(source as usize)
+            .map_or(PRIMARY_PATH, |s| s.index);
+        if index != PRIMARY_PATH {
+            let depends = self
+                .p
+                .indexes
+                .get(index as usize)
+                .map_or(0, |ix| ix.depends);
+            if depends & changed != 0 {
+                return Err(self.err(
+                    ErrorKind::Path,
+                    at,
+                    "an update cannot change a column of the index it reads by",
+                ));
+            }
+        }
         let chain = self.chain(run, clauses, Mode::Rows, at)?;
         let r = (|| {
             // The new row beside the old, and the entry being encoded.
@@ -540,7 +728,7 @@ impl Planner<'_, '_> {
         })();
         self.pop_regs(chain.base);
         let (set_visits, returning_visits) = r?;
-        let changed = self.changed(table, set)?;
+        self.note_maintained(table, changed, chain.rows)?;
         let per_row = self
             .update_row(table, changed)?
             .plus(Bounds::visits(set_visits.saturating_add(returning_visits)));
@@ -583,6 +771,11 @@ impl Planner<'_, '_> {
         })();
         self.pop_regs(chain.base);
         let (returning_visits, row) = r?;
+        self.note_delete_rows(table, chain.rows, 0)?;
+        // Each child cursor a deleted row runs may pass the statement's
+        // own deletes in the child's tree.
+        let passes = self.cascade_passes(table, 0)?;
+        let row = row.plus(Bounds::visits(passes));
         let per_row = row.plus(Bounds::visits(returning_visits));
         Ok(WritePlan {
             kind: WriteKind::Delete,

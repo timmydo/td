@@ -3,7 +3,7 @@ name = "td-db-server"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "td-db's server side: the statement planner, and later the executor and the process that serves a store"
+description = "td-db's server side: the statement planner and executor, and later the process that serves a store"
 
 # Own workspace root, so cargo behaves the same from the main checkout as
 # from a worktree nested under it.
@@ -14,8 +14,10 @@ clippy-all-targets = true
 
 [dependencies]
 td-alloc = { path = "../td-alloc" }
+td-db = { path = "../td-db" }
 td-db-client = { path = "../td-db-client" }
 td-db-types = { path = "../td-db-types" }
+td-primitives = { path = "../td-primitives" }
 
 [lints.rust]
 unsafe_code = "deny"

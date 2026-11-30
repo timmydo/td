@@ -150,22 +150,23 @@ fn the_design_example_plans_as_worked_by_hand() {
     //     update mailboxes (name and changed: no index maintained)
     //                                visits 1, write 1, op 1,
     //                                log 11 + 32 + 1,119 = 1,162
-    //     insert changes             visits 1 conflict + 1 parent
+    //     insert changes             visits 1 conflict + 2 parent
     //                                check, write 1, op 1,
     //                                log 11 + 28 + 20 = 59
-    //   return seq                   1 row of 8 + 1 bytes
+    //   return seq                   its let's 1 row of 8 + 1 bytes
+    //                                after their u32 count
     // Working memory peaks at the loop's update: the let's row, 9; the
     // mailboxes register, its key and row 32 + 1,119 and three key
     // buffers of 32; the new row beside it, 1,151, and the largest
     // entry, by_role's: key 16 + 66 + a 16-byte suffix when role is
     // null, value 16.
     let b = plan_of(&s, &p, "rename").bounds;
-    assert_eq!(b.visits, 1 + 1 + 256 * 3);
+    assert_eq!(b.visits, 1 + 1 + 256 * 4);
     assert_eq!(b.row_writes, 1 + 256 * 2);
     assert_eq!(b.tree_ops, 1 + 256 * 2);
     assert_eq!(b.log_bytes, 46 + 256 * (1_162 + 59));
     assert_eq!(b.fk_checks, 256);
-    assert_eq!((b.result_rows, b.result_bytes), (1, 9));
+    assert_eq!((b.result_rows, b.result_bytes), (1, 4 + 9));
     assert_eq!(b.work_bytes, 9 + (1_151 + 3 * 32) + 1_151 + (98 + 16));
     let w = writes(&s, &p, "rename");
     assert_eq!(w.len(), 3);
@@ -210,25 +211,28 @@ fn the_mta_store_plans_with_its_paths_and_bounds() {
     assert!(matches!(m.path, Path::Index(_)));
     assert_eq!(fixed(&s, &p, &m), ["account", "mailbox_id"]);
     assert_eq!(m.lo.kind, BoundKind::Exclusive);
-    assert_eq!((m.rows, m.visits), (256, 256));
+    // An index entry and the row it names are two visits.
+    assert_eq!((m.rows, m.visits), (256, 2 * 256));
     assert_eq!(fixed(&s, &p, &e), ["account", "id"]);
     assert!(e.unique);
     assert_eq!((e.rows, e.visits, e.reg), (1, 1, 1));
-    // 256 outer visits, one inner each; m.email_id, e.received and
+    // 512 outer visits, one inner each; m.email_id, e.received and
     // e.thread_id: 16 + 8 + 16 + 1 = 41 bytes a row.
-    assert_eq!(sp.bounds.visits, 256 + 256);
+    assert_eq!(sp.bounds.visits, 512 + 256);
     assert_eq!(sp.bounds.result_rows, 256);
     assert_eq!(sp.bounds.result_bytes, 256 * 41);
 
-    // The trigram path: scope fixed, `scan` the visits.
+    // The trigram path: scope fixed, `scan` its pending parts, and a
+    // candidate's number mapped and its row two visits more.
     let l = first_lookup(&s, &p, "search_text");
     assert!(matches!(l.path, Path::Trigram { .. }));
     assert_eq!(fixed(&s, &p, &l), ["account"]);
-    assert_eq!((l.rows, l.visits), (100, 4096));
+    assert_eq!((l.rows, l.visits), (100, 4096 + 2 * 100));
     assert_eq!(l.residual.len, 0);
 
     // `in $ids` probes: 64 of them, the limit bounding their rows
-    // together, and each a visit of its own; their sorted keys are
+    // together, and each probe's end a visit but the one the limit
+    // stops in; their sorted keys are
     // 64 × (16 + 1,005) bytes, held beside the register: key 16 +
     // 1,005 + 16 = 1,037, row 2 + 1 + 8 = 11, three key buffers; and
     // the key program's one value.
@@ -238,8 +242,8 @@ fn the_mta_store_plans_with_its_paths_and_bounds() {
         p.keys()[l.fixed.start as usize + 1].value,
         KeyValue::Array(1)
     ));
-    assert_eq!((l.rows, l.visits), (1024, 1024 + 64));
-    assert_eq!(plan_of(&s, &p, "anchors").bounds.visits, 1024 + 64);
+    assert_eq!((l.rows, l.visits), (1024, 1024 + 64 - 1));
+    assert_eq!(plan_of(&s, &p, "anchors").bounds.visits, 1024 + 64 - 1);
     assert_eq!(
         plan_of(&s, &p, "anchors").bounds.work_bytes,
         (1_037 + 11 + 3 * 1_037) + 64 * 1_021 + VALUE_BYTES
@@ -272,9 +276,11 @@ fn the_mta_store_plans_with_its_paths_and_bounds() {
     // expire_leases, by hand: nothing fixed, the residuals scanned.
     // recipients: key 16 + 16 + 2 = 34; index due: next_attempt 9 and
     // the key's columns 34 = 43, no suffix. A row deleted: the row
-    // and its entry, log (7 + 34) + (7 + 43) = 91.
+    // and its entry, log (7 + 34) + (7 + 43) = 91. Its cursor may pass
+    // the statement's own 512 deletes in recipients: the delete and
+    // the tree row it hides, two visits each.
     let b = plan_of(&s, &p, "expire_leases").bounds;
-    assert_eq!(b.visits, 4096);
+    assert_eq!(b.visits, 4096 + 2 * 512);
     assert_eq!(b.row_writes, 512);
     assert_eq!(b.tree_ops, 512 * 2);
     assert_eq!(b.log_bytes, 512 * 91);
@@ -314,6 +320,70 @@ fn explain_shows_paths_probes_residuals_and_bounds() {
     let text = explain(&s, &p, "search_text");
     assert!(text.contains("by trigram index by_text"), "{text}");
     assert!(text.contains("term $term"), "{text}");
+    // A column fixed by one value shows it; working memory is the
+    // statement's peak, on its line alone.
+    let text = explain(&s, &p, "rename");
+    assert!(text.contains("fix id = $account"), "{text}");
+    assert!(text.contains("fix account = $account"), "{text}");
+    assert_eq!(text.matches("memory").count(), 1, "{text}");
+    let line = text.lines().position(|l| l.contains("memory"));
+    assert_eq!(line, Some(1), "{text}");
+}
+
+#[test]
+fn an_update_cannot_move_rows_along_the_index_it_reads() {
+    let e = refuses(
+        "command m(x bytes(16), y text(64)) for r {
+            update t using by_d set d = $y where a = $x and d is not null limit 5; }",
+        ErrorKind::Path,
+        "an update cannot change a column of the index it reads by",
+    );
+    assert!(e.statement.is_some());
+    // A column outside the path moves nothing.
+    let src = with(
+        "command m(x u64, y text(64)) for r {
+            update t using by_c set d = $y where c = $x limit 5; }",
+    );
+    plans(&schema(&src));
+}
+
+#[test]
+fn a_cursor_counts_the_deletes_its_statement_made_ahead_of_it() {
+    let src = with(
+        "command d(x bytes(16)) for r {
+            delete from t where a = $x limit 10;
+            let n = select count(*) from t where a = $x limit 100; }
+        command k(x bytes(16)) for r {
+            let n = select count(*) from t where a = $x limit 100; }",
+    );
+    let s = schema(&src);
+    let p = plans(&s);
+    let w = writes(&s, &p, "d");
+    let l = p.lookups()[w[0].source as usize];
+    // Each of the ten deletes in t is a delete the cursors over t may
+    // pass and the row it hides, two visits; the delete's own lookup,
+    // 10 rows and its end, included.
+    assert_eq!(l.visits, 10 + 2 * 10);
+    let count = |name: &str| {
+        let Body::Command(run) = plan_of(&s, &p, name).body else {
+            panic!()
+        };
+        let NodeKind::LetSelect { select, .. } = p.nodes()[run.start as usize + 1].kind else {
+            panic!()
+        };
+        p.lookups()[s.selects()[select as usize].sources.start as usize].visits
+    };
+    assert_eq!(count("d"), 100 + 2 * 10);
+    let Body::Command(run) = plan_of(&s, &p, "k").body else {
+        panic!()
+    };
+    let NodeKind::LetSelect { select, .. } = p.nodes()[run.start as usize].kind else {
+        panic!()
+    };
+    assert_eq!(
+        p.lookups()[s.selects()[select as usize].sources.start as usize].visits,
+        100
+    );
 }
 
 /// A store to build refusing cases on.
@@ -547,6 +617,66 @@ fn limits_validation_already_holds_refuse_before_planning() {
     assert_eq!(
         (e.kind, e.message),
         (SchemaError::Limit, "lookups nest at most 4 deep")
+    );
+}
+
+#[test]
+fn a_query_cuts_at_most_8_lookups_and_one_without_makes_512_gets() {
+    use ErrorKind::*;
+    // Each `exists` over `by_t` walks, a place in the continuation; the
+    // outer get is one full unique key and takes none.
+    let walks = |n: usize| {
+        let x: Vec<String> = (0..n)
+            .map(|i| {
+                format!("exists(select k{i}.id from u as k{i} using by_t where k{i}.t = u.id)")
+            })
+            .collect();
+        format!(
+            "query q(x bytes(16)) for r {{ select v from u where id = $x and {} }}",
+            x.join(" and ")
+        )
+    };
+    let src = with(&walks(8));
+    let s = schema(&src);
+    let p = plans(&s);
+    let ls: Vec<&Lookup> = p.lookups().iter().filter(|l| l.planned).collect();
+    let places: Vec<u8> = ls.iter().map(|l| l.place).collect();
+    assert_eq!(places, [NO_PLACE, 0, 1, 2, 3, 4, 5, 6, 7]);
+    assert!(ls.iter().skip(1).all(|l| l.under == (l.place, l.place + 1)));
+    assert_eq!(ls[0].under, (0, 8));
+    refuses(
+        &walks(9),
+        Bounds,
+        "a query walks at most 8 lookups, its joins and `exists` that are not one full unique key",
+    );
+    // Without places, its gets stay within a query's storage reads:
+    // `exists` conjoined as a balanced tree, within an expression's
+    // height.
+    fn all(x: &[String]) -> String {
+        match x {
+            [one] => one.clone(),
+            _ => {
+                let (a, b) = x.split_at(x.len() / 2);
+                format!("({} and {})", all(a), all(b))
+            }
+        }
+    }
+    let gets = |n: usize| {
+        let x: Vec<String> = (0..n)
+            .map(|i| format!("exists(select k{i}.v from u as k{i} where k{i}.id = u.t)"))
+            .collect();
+        format!(
+            "query q(x bytes(16)) for r {{ select v from u where id = $x and {} }}",
+            all(&x)
+        )
+    };
+    let src = with(&gets(511));
+    let s = schema(&src);
+    plans(&s);
+    refuses(
+        &gets(512),
+        Bounds,
+        "a query of single gets makes at most 512",
     );
 }
 
@@ -950,15 +1080,15 @@ fn every_probe_is_a_visit_and_a_lookup_makes_at_most_1024() {
     );
     let s = schema(&src);
     let p = plans(&s);
-    // Five rows over eight probes: each probe seeks, maybe finding
-    // nothing, so 5 + 8.
+    // Five rows over eight probes: each probe is a cursor whose end is
+    // a visit, but for the one the limit stops in, so 5 + 8 - 1.
     let l = first_lookup(&s, &p, "rows");
-    assert_eq!((l.probes, l.rows, l.visits), (8, 5, 5 + 8));
-    assert_eq!(plan_of(&s, &p, "rows").bounds.visits, 13);
-    // The first row over eight probes: one row, 1 + 8 visits.
-    assert_eq!(plan_of(&s, &p, "first").bounds.visits, 1 + 8);
+    assert_eq!((l.probes, l.rows, l.visits), (8, 5, 5 + 8 - 1));
+    assert_eq!(plan_of(&s, &p, "rows").bounds.visits, 12);
+    // The first row over eight probes: seven ends, then the row.
+    assert_eq!(plan_of(&s, &p, "first").bounds.visits, 1 + 8 - 1);
     // Under a unique outer row, the inner lookup's 4 rows and 3 probes.
-    assert_eq!(plan_of(&s, &p, "joined").bounds.visits, 1 + (4 + 3));
+    assert_eq!(plan_of(&s, &p, "joined").bounds.visits, 1 + (4 + 3 - 1));
     assert_eq!(first_lookup(&s, &p, "most").probes, 1024);
     // A list's length is bounded by probes alone.
     let list: Vec<String> = (0..100).map(|n| n.to_string()).collect();
@@ -969,7 +1099,7 @@ fn every_probe_is_a_visit_and_a_lookup_makes_at_most_1024() {
     let s = schema(&src);
     let p = plans(&s);
     let l = first_lookup(&s, &p, "q");
-    assert_eq!((l.probes, l.visits), (100, 5 + 100));
+    assert_eq!((l.probes, l.visits), (100, 5 + 100 - 1));
     assert!(matches!(
         p.keys()[l.fixed.start as usize + 1].value,
         KeyValue::List(Run { len: 100, .. })
@@ -1053,12 +1183,14 @@ fn working_memory_counts_registers_probe_keys_and_nested_lookups() {
     );
     let s = schema(&src);
     let p = plans(&s);
-    // The outer register (row and three key buffers), the exists'
-    // register on by_t, its 64 sorted probe keys of 32 bytes, and its
-    // key program's one value.
+    // The outer register (row, a key scratch and two bounds); the
+    // exists' register on by_t: its row and key scratch, the index's
+    // two bounds, its entry and the entry's scratch, by_t's value
+    // empty; its 64 sorted probe keys of 32 bytes, and its key
+    // program's one value.
     assert_eq!(
         plan_of(&s, &p, "q").bounds.work_bytes,
-        (145 + 3 * 16) + (145 + 3 * 32) + 64 * 32 + VALUE_BYTES
+        (145 + 3 * 16) + (145 + 16 + 4 * 32) + 64 * 32 + VALUE_BYTES
     );
     // Four registers of nearly 64 KiB rows pass the execution arena.
     let e = refuses(

@@ -1061,6 +1061,15 @@ impl<'s, 'a> Checker<'s, 'a> {
             let ty = self.expr(assign.value, Some(c.ty))?;
             let at = self.expr_node(assign.value)?.at;
             self.assignable(ty, c, at)?;
+            // A blob is linked from the call's own upload, never copied
+            // from a stored row (DESIGN.md §11).
+            let from_call = matches!(
+                self.expr_node(assign.value)?.kind,
+                ExprKind::Param(_) | ExprKind::Null
+            );
+            if c.ty == Type::Blob && !from_call {
+                return Err(type_err(at, "a blob column takes a blob parameter or null"));
+            }
         }
         Ok(())
     }

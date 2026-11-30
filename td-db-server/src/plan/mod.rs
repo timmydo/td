@@ -37,6 +37,13 @@ pub const ROW_WRITES_MAX: u64 = 4_096;
 pub const TREE_OPS_MAX: u64 = 32_768;
 pub const LOG_MAX: u64 = 4 << 20;
 pub const BLOB_CHANGES_MAX: u64 = 64;
+/// Storage reads a query may take before it is cut.
+pub const QUERY_READS: u64 = 4_096;
+/// Lookups of a query that can be cut, each a place in its
+/// continuation (DESIGN.md §16).
+pub const PLACES: usize = 8;
+/// [`Lookup::place`] of a lookup that is one full unique key.
+pub const NO_PLACE: u8 = u8::MAX;
 /// A command's result is its transaction's receipt result.
 pub const RESULT_MAX: u64 = 16 << 10;
 /// A query streams its rows in frames: each row fits one frame's body,
@@ -51,18 +58,25 @@ pub const PROBES_MAX: u64 = 1_024;
 /// A value on an expression's stack: every value is a number or
 /// borrows the bytes of a row, a parameter or the literal pool.
 pub const VALUE_BYTES: u64 = 32;
-/// The key buffers a lookup encodes: its prefix and two range bounds.
-pub const LOOKUP_KEYS: u64 = 3;
 /// Levels of `on delete cascade` below a deleted row.
 pub const CASCADE_DEPTH: u8 = 4;
 /// What all plans of a schema may occupy (DESIGN.md §10, "Plans and
 /// catalog").
 pub const PLAN_BYTES: usize = 4 << 20;
 
-/// A trigram index's tree operations for one row (DESIGN.md §14): the
-/// number mapping both ways and at most 69 pending parts.
+/// A trigram index's tree operations for one row (DESIGN.md §14): a
+/// row put takes the index's number counter, maps the number both ways
+/// and writes at most 69 pending parts; a delete unmaps and deletes the
+/// parts. A delete reads the number (a get) and the parts (a cursor
+/// with its end).
 pub const TRIGRAM_PARTS: u64 = 69;
-pub const TRIGRAM_ROW_OPS: u64 = 2 + TRIGRAM_PARTS;
+pub const TRIGRAM_PUT_OPS: u64 = 3 + TRIGRAM_PARTS;
+pub const TRIGRAM_DELETE_OPS: u64 = 2 + TRIGRAM_PARTS;
+pub const TRIGRAM_DELETE_VISITS: u64 = 2 + TRIGRAM_PARTS;
+/// A trigram, packed: three bytes in a `u32`.
+pub const TRIGRAM_BYTES: u64 = 4;
+/// A search's scope, at most 128 bytes encoded, and a document number.
+pub const TRIGRAM_SCOPE: u64 = 128 + 4;
 /// A pending part: a key under 160 bytes and at most 3,840 bytes of
 /// trigrams; and its log bytes.
 pub const TRIGRAM_PART: u64 = 160 + 3_840;
@@ -87,6 +101,8 @@ pub enum ErrorKind {
     Contains,
     /// Rule 1: a partial index is a path only under its predicate.
     Partial,
+    /// An update changing a column of the index it reads by.
+    Path,
     /// A derived bound over a section 18 limit.
     Bounds,
     /// A cascade that cycles or nests too deep.
@@ -424,6 +440,13 @@ pub struct Lookup {
     pub probes: u64,
     pub rows: u64,
     pub visits: u64,
+    /// In a query, a lookup that walks (not one full unique key) can be
+    /// cut: its place in the continuation, or [`NO_PLACE`].
+    pub place: u8,
+    /// The places of the lookups that run under each of its rows: its
+    /// residual's `exists`, then its select's later sources and items,
+    /// those planned from its start to its select's end.
+    pub under: (u8, u8),
 }
 
 /// How a select yields.
@@ -670,6 +693,10 @@ pub struct Plans {
     /// slot.
     conj: Vec<Conj>,
     slots: Vec<u16>,
+    /// Scratch: the deletes a command makes in each tree, a table's at
+    /// its index and an index's after the tables', for its second
+    /// pass (DESIGN.md §12: a cursor passes them).
+    deletes: Vec<u64>,
 }
 
 /// What a schema's plan arenas are sized by beside its node counts.
@@ -794,6 +821,7 @@ impl Plans {
             refs: arena(s.foreign_keys().len())?,
             conj: arena(exprs)?,
             slots: filled(s.steps().len(), 0)?,
+            deletes: filled(s.tables().len() + s.indexes().len(), 0)?,
         })
     }
 
@@ -828,6 +856,7 @@ impl Plans {
             size::<u32>(s.foreign_keys().len()),
             size::<Conj>(exprs),
             size::<u16>(s.steps().len()),
+            size::<u64>(s.tables().len() + s.indexes().len()),
         ]
         .iter()
         .fold(0usize, |a, &x| a.saturating_add(x))
@@ -858,6 +887,7 @@ impl Plans {
             b(&self.refs),
             b(&self.conj),
             b(&self.slots),
+            b(&self.deletes),
         ]
         .iter()
         .fold(0usize, |a, &x| a.saturating_add(x))
@@ -897,6 +927,7 @@ impl Plans {
         reset(&mut self.indexes);
         reset(&mut self.foreign);
         reset(&mut self.slots);
+        reset(&mut self.deletes);
         for x in self.items.iter_mut().chain(self.assigns.iter_mut()) {
             *x = NONE;
         }
@@ -992,6 +1023,12 @@ struct Planner<'a, 's> {
     live: u64,
     peak: u64,
     marks: [u64; LOOKUP_DEPTH + 1],
+    /// The `for` iterations around the step being planned.
+    mult: u64,
+    /// A command's second pass, which knows its deletes.
+    second: bool,
+    /// A query's places so far.
+    places: u16,
 }
 
 impl<'a, 's> Planner<'a, 's> {
@@ -1011,6 +1048,9 @@ impl<'a, 's> Planner<'a, 's> {
             live: 0,
             peak: 0,
             marks: [0; LOOKUP_DEPTH + 1],
+            mult: 1,
+            second: false,
+            places: 0,
         }
     }
 
@@ -1050,7 +1090,19 @@ impl<'a, 's> Planner<'a, 's> {
         for i in t.indexes.ids() {
             if let Some(ix) = self.s.indexes().get(i as usize) {
                 let bytes = match ix.kind {
-                    schema::IndexKind::Trigram => TRIGRAM_PART,
+                    // A text column's trigrams are extracted beside the
+                    // part being written; a blob's come with its upload.
+                    schema::IndexKind::Trigram => {
+                        let text =
+                            self.s
+                                .columns()
+                                .get(ix.indexed.column as usize)
+                                .map_or(0, |c| match c.ty {
+                                    Type::Text(n) => u64::from(n),
+                                    _ => 0,
+                                });
+                        TRIGRAM_PART.saturating_add(text.saturating_mul(TRIGRAM_BYTES))
+                    }
                     _ => u64::from(ix.key_max).saturating_add(u64::from(ix.value_max)),
                 };
                 most = most.max(bytes);
@@ -1059,19 +1111,55 @@ impl<'a, 's> Planner<'a, 's> {
         most
     }
 
-    /// A register's row of `table` and the key buffers its path,
-    /// `index`, encodes.
+    /// A register over `table` read by `index`: its row's key and
+    /// value, a scratch to decode the key, the cursor's two bounds; and
+    /// on an index, the entry's key and value and a scratch to decode
+    /// the entry (the executor's layout, `exec::Layout`).
     fn row_image(&self, table: u32, index: u32) -> u64 {
-        let key = match self.s.indexes().get(index as usize) {
-            Some(ix) if index != PRIMARY_PATH => u64::from(ix.key_max),
-            _ => self
-                .s
-                .tables()
-                .get(table as usize)
-                .map_or(KEY_MAX as u64, |t| u64::from(t.key_max)),
-        };
-        self.image(table)
-            .saturating_add(LOOKUP_KEYS.saturating_mul(key))
+        let tk = self
+            .s
+            .tables()
+            .get(table as usize)
+            .map_or(KEY_MAX as u64, |t| u64::from(t.key_max));
+        let base = self.image(table).saturating_add(tk);
+        match self.s.indexes().get(index as usize) {
+            Some(ix) if index != PRIMARY_PATH => {
+                let ik = u64::from(ix.key_max);
+                base.saturating_add(ik.saturating_mul(4))
+                    .saturating_add(u64::from(ix.value_max))
+            }
+            _ => base.saturating_add(tk.saturating_mul(2)),
+        }
+    }
+
+    /// The deletes slot of a table read by `index`.
+    fn tree_slot(&self, table: u32, index: u32) -> usize {
+        if index == PRIMARY_PATH {
+            table as usize
+        } else {
+            self.s.tables().len().saturating_add(index as usize)
+        }
+    }
+
+    /// Deletes the statement makes in tree `slot`: known in the second
+    /// pass of a command, none in the first.
+    fn own_deletes(&self, slot: usize) -> u64 {
+        if self.second {
+            self.p.deletes.get(slot).copied().unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    /// Note `n` deletes in tree `slot` in the first pass, times the
+    /// `for` loops around them.
+    fn note_deletes(&mut self, slot: usize, n: u64) {
+        if !self.second {
+            let n = n.saturating_mul(self.mult);
+            if let Some(d) = self.p.deletes.get_mut(slot) {
+                *d = d.saturating_add(n);
+            }
+        }
     }
 
     fn err(&self, kind: ErrorKind, at: u32, message: &'static str) -> Error {

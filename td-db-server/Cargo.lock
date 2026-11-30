@@ -7,6 +7,15 @@ name = "td-alloc"
 version = "0.1.0"
 
 [[package]]
+name = "td-db"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-db-types",
+ "td-primitives",
+]
+
+[[package]]
 name = "td-db-client"
 version = "0.1.0"
 dependencies = [
@@ -20,8 +29,10 @@ name = "td-db-server"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
+ "td-db",
  "td-db-client",
  "td-db-types",
+ "td-primitives",
 ]
 
 [[package]]

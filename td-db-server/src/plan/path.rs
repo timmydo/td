@@ -146,6 +146,14 @@ impl Planner<'_, '_> {
         })();
         self.pop_regs(chain.base);
         let plan = r?;
+        // Its later sources, its items and their `exists` run under
+        // each row of a source.
+        let end = u8::try_from(self.places).unwrap_or(NO_PLACE);
+        for id in s.sources.ids() {
+            if let Some(l) = self.p.lookups.get_mut(id as usize) {
+                l.under.1 = end;
+            }
+        }
         set(&mut self.p.selects, sel, plan)?;
         Ok(())
     }
@@ -204,6 +212,26 @@ impl Planner<'_, '_> {
                 slot.reg = reg;
             }
         }
+        // Guards: conditions on no source of this select, run once
+        // before its lookups and planned so, their `exists` taking
+        // places before the sources' and outside the rows they range.
+        let mut guard_visits = 0u64;
+        for i in mark..end {
+            let c = self.conj(i)?;
+            if c.reg == GUARD {
+                self.prepare(c.expr)?;
+            }
+        }
+        let gstart = u32::try_from(self.p.conds.len()).map_err(|_| self.bad(0))?;
+        for i in mark..end {
+            let c = self.conj(i)?;
+            if c.reg == GUARD {
+                let prog = self.compile(c.expr)?;
+                guard_visits = guard_visits.saturating_add(self.program_visits(prog));
+                put(&mut self.p.conds, prog)?;
+            }
+        }
+        let gend = u32::try_from(self.p.conds.len()).map_err(|_| self.bad(0))?;
         let joins = sources.len > 1;
         let mut costs = [(0u64, 0u64); LOOKUP_DEPTH + 1];
         for (j, id) in sources.ids().enumerate() {
@@ -235,24 +263,6 @@ impl Planner<'_, '_> {
             let own_visits = l.visits.saturating_add(l.visits.saturating_mul(residual));
             *costs.get_mut(j).ok_or(self.bad(0))? = (own_visits, l.rows);
         }
-        // Guards: conditions on no source of this select.
-        let mut guard_visits = 0u64;
-        for i in mark..end {
-            let c = self.conj(i)?;
-            if c.reg == GUARD {
-                self.prepare(c.expr)?;
-            }
-        }
-        let gstart = u32::try_from(self.p.conds.len()).map_err(|_| self.bad(0))?;
-        for i in mark..end {
-            let c = self.conj(i)?;
-            if c.reg == GUARD {
-                let prog = self.compile(c.expr)?;
-                guard_visits = guard_visits.saturating_add(self.program_visits(prog));
-                put(&mut self.p.conds, prog)?;
-            }
-        }
-        let gend = u32::try_from(self.p.conds.len()).map_err(|_| self.bad(0))?;
         let mut inner = 0u64;
         let mut rows = 1u64;
         for &(visits, r) in costs.iter().take(sources.len as usize).rev() {
@@ -539,6 +549,7 @@ impl Planner<'_, '_> {
         let src = self.source_node(id)?;
         let t = self.table_node(src.table)?;
         let mut cols = [PathColumn::default(); KEY_COLUMNS];
+        let first = u8::try_from(self.places).unwrap_or(NO_PLACE);
         let mut l = Lookup {
             planned: true,
             table: src.table,
@@ -548,6 +559,7 @@ impl Planner<'_, '_> {
             limit: own.limit,
             scan: own.scan,
             probes: 1,
+            under: (first, first),
             ..Lookup::default()
         };
         let mut fixes = [(0usize, Fix::Array(0)); KEY_COLUMNS];
@@ -803,6 +815,11 @@ impl Planner<'_, '_> {
 
         // Rules 3 and 4, and `require`/`exists` taking the first row.
         let residual = first_residual.is_some();
+        let factor: u64 = if matches!(l.path, Path::Index(_)) {
+            2
+        } else {
+            1
+        };
         let at = src.table_name.at;
         let need_scan = |planner: &Self, i: usize| -> Result<Error, Error> {
             let c = planner.conj(i)?;
@@ -817,11 +834,26 @@ impl Planner<'_, '_> {
                     "a `contains` query needs `limit N`",
                 ));
             }
+            // The scan charges the pending parts and posting blocks
+            // read; each candidate then maps its number (a get) and
+            // reads its row (another), before a residual judges it, so
+            // with residuals every candidate the scan finds costs both.
             let scan = u64::from(own.scan);
-            (u64::from(own.limit).min(scan), scan)
+            let rows = u64::from(own.limit).min(scan);
+            let candidates = if residual { scan } else { rows };
+            (rows, scan.saturating_add(candidates.saturating_mul(2)))
         } else if unique {
-            (1, 1)
+            // A get, or an index entry's and then its row's.
+            (1, factor)
         } else {
+            // Each row yielded is a visit, two through an index; each
+            // probe of several is a cursor with its own end, and the
+            // last probe's end falls within the rows a limit stops at.
+            let natural = |n: u64| {
+                factor
+                    .saturating_mul(n)
+                    .saturating_add(l.probes.saturating_sub(1))
+            };
             match mode {
                 Mode::First => {
                     if joined || residual {
@@ -838,7 +870,7 @@ impl Planner<'_, '_> {
                         let scan = u64::from(own.scan);
                         (if joined { scan } else { 1 }, scan)
                     } else {
-                        (1, 1)
+                        (1, natural(1))
                     }
                 }
                 Mode::Rows => {
@@ -859,26 +891,35 @@ impl Planner<'_, '_> {
                         }
                         let scan = u64::from(own.scan);
                         (limit.min(scan), scan)
+                    } else if own.scan > 0 {
+                        let scan = u64::from(own.scan);
+                        (limit.min(scan), natural(limit).min(scan))
                     } else {
-                        let v = if own.scan > 0 {
-                            limit.min(u64::from(own.scan))
-                        } else {
-                            limit
-                        };
-                        (v, v)
+                        (limit, natural(limit))
                     }
                 }
             }
         };
-        // Each of several probes seeks, and may find nothing.
-        let visits = if l.probes > 1 {
-            visits.saturating_add(l.probes)
+        // A cursor passes the deletes the statement makes in its tree,
+        // each hiding a row it reads (DESIGN.md §12): two visits each.
+        let visits = if term.is_none() && !unique {
+            let tree = self.tree_slot(src.table, src.index);
+            visits.saturating_add(self.own_deletes(tree).saturating_mul(2))
         } else {
             visits
         };
         l.unique = unique;
         l.rows = rows;
         l.visits = visits;
+        // Its residual's `exists`, prepared above, took places first.
+        l.place = NO_PLACE;
+        if !unique && self.query() {
+            l.place = u8::try_from(self.places)
+                .ok()
+                .filter(|&n| usize::from(n) < PLACES)
+                .unwrap_or(NO_PLACE);
+            self.places = self.places.saturating_add(1);
+        }
 
         // Key parts: the fixed prefix, then the range sides.
         let mut values = [KeyValue::Array(0); KEY_COLUMNS];
@@ -954,6 +995,23 @@ impl Planner<'_, '_> {
                 index,
                 term: self.compile(term)?,
             };
+            // The term's trigrams, sorted, a pending part's key and
+            // value, and the scope with a number, held while it
+            // searches.
+            let bound = match self.expr(term)?.ty {
+                Ty::Scalar {
+                    ty: Type::Text(n) | Type::VarBytes(n),
+                    ..
+                } => u64::from(n),
+                _ => 0,
+            };
+            self.hold(
+                bound
+                    .saturating_mul(TRIGRAM_BYTES)
+                    .saturating_add(TRIGRAM_PART)
+                    .saturating_add(TRIGRAM_SCOPE),
+                at,
+            )?;
         }
         let rstart = u32::try_from(self.p.conds.len()).map_err(|_| self.bad(at))?;
         for i in from..to {

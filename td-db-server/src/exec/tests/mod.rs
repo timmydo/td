@@ -1,0 +1,2311 @@
+//! Executor oracles (DESIGN.md §19): every statement of the section 13
+//! example and of td-mta's store run against a fresh store and held to
+//! a reference that interprets the statements over in-memory tables,
+//! result bytes and every tree compared; each constraint refusing and
+//! passing; continuation paging; the derived bounds and the engine's
+//! enforced; determinism when the writer applies a group again;
+//! nothing allocated per statement; a seeded random workload.
+
+mod model;
+
+use super::resume::TAG;
+use super::*;
+use model::{Abort as MAbort, MArg, Model, O};
+use std::collections::BTreeMap;
+use td_db::btree::{Budget, Direction, Start};
+use td_db::cache::Cache;
+use td_db::db::{Db, DbConfig};
+use td_db::engine::{Engine, Outcome, Request, TxnRequest, FIRST_USER_TREE};
+use td_db::log::Op;
+use td_db::sim::{SimClock, SimStorage};
+use td_db::store::CreateOptions;
+use td_db::txn::Ops;
+
+const EXAMPLE: &str = include_str!("../../../../td-db-client/src/schema/tests/example.tdb");
+const MTA: &str = include_str!("../../../../td-db-client/src/schema/tests/mta.tdb");
+
+/// The store clock every group and snapshot reads.
+const NOW: i64 = 1_000_000;
+const FRAMES: usize = 1024;
+
+type SDb<'a> = Db<&'a SimStorage, &'a SimClock>;
+type Eng<'a> = Engine<'a, &'a SimStorage, &'a SimClock>;
+
+/// A continuation key, as the server draws one when it starts.
+fn key() -> [u8; 32] {
+    let mut k = [0; 32];
+    td_primitives::random::fill(&mut k).unwrap();
+    k
+}
+
+fn schema(src: &str) -> Schema<'_> {
+    match Schema::parse(src.as_bytes()) {
+        Ok(s) => s,
+        Err(e) => panic!("schema refused at {e} ({:?})", e.kind),
+    }
+}
+
+fn plans(s: &Schema<'_>) -> Plans {
+    match Plans::new(s) {
+        Ok(p) => p,
+        Err(e) => panic!("plan refused at {e} ({:?})", e.kind),
+    }
+}
+
+/// Stores open at once across the tests: each holds its storage twice
+/// and an engine's preallocation, and the test binary runs under a
+/// memory ceiling.
+static OPEN: (std::sync::Mutex<usize>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+const OPEN_MAX: usize = 4;
+
+/// A slot among [`OPEN_MAX`], given back when dropped.
+struct Slot;
+
+impl Slot {
+    fn take() -> Slot {
+        let mut n = OPEN.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= OPEN_MAX {
+            n = OPEN.1.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+        *n += 1;
+        Slot
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut n = OPEN.0.lock().unwrap_or_else(|e| e.into_inner());
+        *n -= 1;
+        OPEN.1.notify_one();
+    }
+}
+
+/// A fresh store.
+fn with_store<R>(f: impl FnOnce(&SDb<'_>, &mut Eng<'_>) -> R) -> R {
+    let _slot = Slot::take();
+    let s = SimStorage::new(0, 36 << 20, 1).unwrap();
+    let clock = SimClock::new(NOW);
+    let db = Db::new(
+        Cache::new(&s, FRAMES).unwrap(),
+        &clock,
+        &DbConfig::default(),
+    )
+    .unwrap();
+    let opts = CreateOptions {
+        size: 32 << 20,
+        log_bytes: 8 << 20,
+        store_id: [7; 16],
+        store_epoch: [8; 16],
+        now_ms: 1_000,
+    };
+    let mut e = Engine::create(&db, &opts).unwrap();
+    f(&db, &mut e)
+}
+
+fn req<'a>(e: &Eng<'_>, program: &'a dyn Program) -> TxnRequest<'a> {
+    TxnRequest {
+        role: 1,
+        op_id: [0; 16],
+        epoch: e.superblock().store_epoch,
+        expires_ms: NOW as u64 + 3_600_000,
+        schema_version: 0,
+        statements: &[],
+        request: &[],
+        deadline_ns: u64::MAX,
+        program,
+    }
+}
+
+/// The test helper the catalog stands in for: the schema's trees in a
+/// fresh store, from the first user tree.
+fn create_trees(e: &mut Eng<'_>, s: &Schema<'_>) -> Catalog {
+    let cat = Catalog::sequential(s, FIRST_USER_TREE).unwrap();
+    let ops: Vec<Op<'_>> = cat
+        .trees(s)
+        .map(|(tree, kind)| Op::TreeNew { tree, kind })
+        .collect();
+    let prog = Ops {
+        ops: &ops,
+        blobs: &[],
+        result: &[],
+    };
+    let r = req(e, &prog);
+    let o = e.run_group(&[Request::Txn(r)]).unwrap();
+    assert!(
+        matches!(o.results(), [Outcome::Committed(_)]),
+        "{:?}",
+        o.results()
+    );
+    cat
+}
+
+/// Values of arrays, which the arguments borrow.
+fn arrays(m: &[MArg]) -> Vec<Vec<Value<'_>>> {
+    m.iter()
+        .map(|a| match a {
+            MArg::A(xs) => xs.iter().map(O::value).collect(),
+            MArg::V(_) => vec![],
+        })
+        .collect()
+}
+
+fn args<'a>(m: &'a [MArg], arrays: &'a [Vec<Value<'a>>]) -> Vec<Arg<'a>> {
+    m.iter()
+        .zip(arrays)
+        .map(|(a, arr)| match a {
+            MArg::V(v) => Arg::Value(v.value()),
+            MArg::A(_) => Arg::Array(arr),
+        })
+        .collect()
+}
+
+fn b(x: &[u8]) -> MArg {
+    MArg::V(O::Bytes(x.to_vec()))
+}
+
+fn id(n: u8) -> MArg {
+    b(&[n; 16])
+}
+
+fn u(n: u64) -> MArg {
+    MArg::V(O::Uint(n))
+}
+
+fn t(s: &str) -> MArg {
+    MArg::V(O::Text(s.to_string()))
+}
+
+fn tm(n: i64) -> MArg {
+    MArg::V(O::Time(n))
+}
+
+fn null() -> MArg {
+    MArg::V(O::Null)
+}
+
+fn ids(ns: &[u8]) -> MArg {
+    MArg::A(ns.iter().map(|&n| O::Bytes(vec![n; 16])).collect())
+}
+
+/// Run one transaction of calls through the engine: its outcome and
+/// result.
+fn command(
+    e: &mut Eng<'_>,
+    ex: &mut Executor<'_>,
+    role: &str,
+    calls: &[(u16, &[MArg], &[Upload<'_>])],
+) -> (Outcome, Vec<u8>) {
+    let arrs: Vec<Vec<Vec<Value<'_>>>> = calls.iter().map(|(_, m, _)| arrays(m)).collect();
+    let argv: Vec<Vec<Arg<'_>>> = calls
+        .iter()
+        .zip(&arrs)
+        .map(|((_, m, _), a)| args(m, a))
+        .collect();
+    let cs: Vec<Call<'_>> = calls
+        .iter()
+        .zip(&argv)
+        .map(|((st, _, up), a)| Call {
+            statement: *st,
+            args: a,
+            uploads: up,
+        })
+        .collect();
+    let prog = ex.command(role, &cs);
+    let r = req(e, &prog);
+    let o = e.run_group(&[Request::Txn(r)]).unwrap();
+    let out = o.results()[0];
+    let res = e.answer_result(0).map(|b| b.to_vec()).unwrap_or_default();
+    (out, res)
+}
+
+/// A query's end, its rows and its continuation.
+type Page = (Done, Vec<Vec<u8>>, Vec<u8>);
+
+/// A query: its end, its rows and its continuation.
+fn query(
+    e: &Eng<'_>,
+    ex: &mut Executor<'_>,
+    role: &str,
+    st: u16,
+    m: &[MArg],
+    cont: Option<&[u8]>,
+) -> Result<Page, ExecError> {
+    let snap = e.snapshot().unwrap();
+    let arr = arrays(m);
+    let a = args(m, &arr);
+    let call = Call {
+        statement: st,
+        args: &a,
+        uploads: &[],
+    };
+    let mut rows = vec![];
+    let d = ex.query(&snap, role, &call, cont, &mut |r| {
+        rows.push(r.to_vec());
+        Ok(())
+    })?;
+    Ok((d, rows, ex.continuation().to_vec()))
+}
+
+/// Every row of `tree`.
+fn dump(e: &Eng<'_>, tree: u32) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let snap = e.snapshot().unwrap();
+    let mut c = snap.cursor(tree, Direction::Forward, Start::Edge).unwrap();
+    let mut out = BTreeMap::new();
+    let mut budget = Budget {
+        rows: u64::MAX,
+        pages: u64::MAX,
+    };
+    c.next(&mut budget, |k, v| {
+        out.insert(k.to_vec(), v.to_vec());
+        true
+    })
+    .unwrap();
+    out
+}
+
+/// The store's every tree as the reference's rows say it must be.
+fn check_state(e: &Eng<'_>, m: &Model<'_>, cat: &Catalog) {
+    for (tree, want) in m.trees(cat.tables(), cat.indexes()) {
+        let got = dump(e, tree);
+        if got != want {
+            let extra: Vec<_> = got
+                .iter()
+                .filter(|(k, v)| want.get(*k) != Some(v))
+                .take(3)
+                .collect();
+            let missing: Vec<_> = want
+                .iter()
+                .filter(|(k, v)| got.get(*k) != Some(v))
+                .take(3)
+                .collect();
+            panic!("tree {tree}: store has {extra:?}, the reference {missing:?}");
+        }
+    }
+}
+
+/// A fixture's schema, plans and reference over a fresh store.
+struct World<'s> {
+    s: &'s Schema<'s>,
+    cat: Catalog,
+    m: Model<'s>,
+}
+
+impl<'s> World<'s> {
+    fn st(&self, name: &str) -> u16 {
+        self.s.statement(name).unwrap_or_else(|| panic!("{name}"))
+    }
+
+    /// Run calls in the store and the reference; their outcomes must
+    /// agree, and the trees after.
+    fn both(
+        &mut self,
+        e: &mut Eng<'_>,
+        ex: &mut Executor<'_>,
+        role: &str,
+        calls: &[(&str, Vec<MArg>)],
+        uploads: &[Upload<'_>],
+    ) -> Result<Vec<u8>, MAbort> {
+        let numbered: Vec<(u16, Vec<MArg>)> =
+            calls.iter().map(|(n, a)| (self.st(n), a.clone())).collect();
+        let ec: Vec<(u16, &[MArg], &[Upload<'_>])> = numbered
+            .iter()
+            .map(|(s, a)| (*s, a.as_slice(), uploads))
+            .collect();
+        let (got, res) = command(e, ex, role, &ec);
+        let want = self.m.transaction(&numbered, role);
+        match (&want, got) {
+            (Ok(bytes), Outcome::Committed(_)) => assert_eq!(&res, bytes, "{calls:?}"),
+            (
+                Err(MAbort::Call(call, code)),
+                Outcome::Aborted(Abort::Constraint { call: c, code: k }),
+            ) => {
+                assert_eq!((c, k), (*call, *code), "{calls:?}")
+            }
+            (Err(MAbort::End(code)), Outcome::Aborted(Abort::Constraint { code: k, .. })) => {
+                assert_eq!(k, *code, "{calls:?}")
+            }
+            (w, g) => panic!("{calls:?}: the reference {w:?}, the store {g:?}"),
+        }
+        check_state(e, &self.m, &self.cat);
+        want
+    }
+
+    /// Run a query in the store and the reference, whole.
+    fn query(
+        &self,
+        e: &Eng<'_>,
+        ex: &mut Executor<'_>,
+        role: &str,
+        name: &str,
+        a: Vec<MArg>,
+    ) -> Vec<Vec<u8>> {
+        let (d, rows, _) = query(e, ex, role, self.st(name), &a, None).unwrap();
+        assert!(!d.partial, "{name}");
+        assert_eq!(d.rows, rows.len() as u64);
+        let want = self.m.query(self.st(name), &a, role);
+        assert_eq!(rows, want, "{name} {a:?}");
+        rows
+    }
+}
+
+/// Statements the example's tests seed it with.
+const EXAMPLE_SEED: &str = "
+command seed_account(id bytes(16), sequence u64) for frontend {
+    insert accounts (id, sequence, floor) values ($id, $sequence, 0);
+}
+command seed_mailbox(account bytes(16), id bytes(16), name text(1024),
+                     parent bytes(16)?, role text(64)?) for frontend {
+    insert mailboxes (account, id, name, parent, role, changed)
+        values ($account, $id, $name, $parent, $role, 0);
+}
+";
+
+#[test]
+fn the_design_example_runs_as_the_reference_says() {
+    let src = format!("{EXAMPLE}{EXAMPLE_SEED}");
+    let s = schema(&src);
+    let p = plans(&s);
+    with_store(|_, e| {
+        let cat = create_trees(e, &s);
+        let mut ex = Executor::new(&s, &p, &cat, &key()).unwrap();
+        let mut w = World {
+            s: &s,
+            cat,
+            m: Model::new(&s, NOW),
+        };
+        let f = "frontend";
+        for a in 1..=2u8 {
+            w.both(e, &mut ex, f, &[("seed_account", vec![id(a), u(5)])], &[])
+                .unwrap();
+            for m in 10..13u8 {
+                let role = if m == 10 { t("inbox") } else { null() };
+                let mb = vec![id(a), id(m), t("box"), null(), role];
+                w.both(e, &mut ex, f, &[("seed_mailbox", mb)], &[]).unwrap();
+            }
+        }
+        // A duplicate key and a duplicate unique role refuse.
+        let dup = w.both(e, &mut ex, f, &[("seed_account", vec![id(1), u(5)])], &[]);
+        assert_eq!(dup, Err(MAbort::Call(0, 0)));
+        let role = vec![id(1), id(20), t("x"), null(), t("inbox")];
+        let dup = w.both(e, &mut ex, f, &[("seed_mailbox", role)], &[]);
+        assert_eq!(dup, Err(MAbort::Call(0, 0)));
+        // A parent that does not exist refuses at the end.
+        let orphan = vec![id(1), id(21), t("x"), id(99), null()];
+        let r = w.both(e, &mut ex, f, &[("seed_mailbox", orphan)], &[]);
+        assert_eq!(r, Err(MAbort::End(0)));
+        // Rename: a stale sequence, then a good one, then again.
+        let rename = |expect: u64| vec![id(1), u(expect), ids(&[10, 11, 99]), t("renamed")];
+        let r = w.both(e, &mut ex, f, &[("rename", rename(4))], &[]);
+        assert_eq!(r, Err(MAbort::Call(0, 1)));
+        w.both(e, &mut ex, f, &[("rename", rename(5))], &[])
+            .unwrap();
+        w.both(
+            e,
+            &mut ex,
+            f,
+            &[("rename", rename(6)), ("rename", rename(7))],
+            &[],
+        )
+        .unwrap();
+        let rows = w.query(e, &mut ex, f, "changes_page", vec![id(1), u(0), u(0)]);
+        assert_eq!(rows.len(), 9);
+        w.query(e, &mut ex, f, "changes_page", vec![id(1), u(6), u(1)]);
+        w.query(e, &mut ex, f, "changes_page", vec![id(2), u(0), u(0)]);
+    });
+}
+
+/// Statements td-mta's store is seeded and emptied with in its tests.
+const MTA_SEED: &str = "
+command seed_account(id bytes(16), sequence u64) for maintenance {
+    insert accounts (id, sequence, floor) values ($id, $sequence, 0);
+}
+command seed_mailbox(account bytes(16), id bytes(16), name text(1024),
+                     parent bytes(16)?, role text(64)?) for maintenance {
+    insert mailboxes (account, id, name, parent, role, sort_order,
+                      subscribed, changed)
+        values ($account, $id, $name, $parent, $role, 0, true, 0);
+}
+command seed_submission(account bytes(16), id bytes(16), email bytes(16),
+                        blob bytes(16), at time, completed time?)
+        for maintenance {
+    insert submissions (account, id, email_id, identity, blob_id,
+                        reverse_path, send_at, expires_at, recipient_count,
+                        completed_at, changed)
+        values ($account, $id, $email, $id, $blob, 'a@b.c', $at, $at, 1,
+                $completed, 0);
+}
+command seed_recipient(account bytes(16), submission bytes(16), ordinal u16,
+                       state u8, uncertain bool, lease time?, next time?,
+                       reply text(4096)?) for maintenance {
+    insert recipients (account, submission, ordinal, address, state,
+                       uncertain, lease_until, next_attempt, rcpt_reply,
+                       changed)
+        values ($account, $submission, $ordinal, 'r@x.y', $state,
+                $uncertain, $lease, $next, $reply, 0);
+}
+command seed_anchor(account bytes(16), message text(1004), email bytes(16))
+        for maintenance {
+    insert thread_anchors (account, message_id, email_id, changed)
+        values ($account, $message, $email, 0);
+}
+command seed_config(generation u64) for maintenance {
+    insert config_selection (id, generation) values (0, $generation);
+}
+command drop_mailbox(account bytes(16), id bytes(16)) for maintenance {
+    delete from mailboxes where account = $account and id = $id;
+}
+command drop_submission(account bytes(16), id bytes(16)) for maintenance {
+    delete from submissions where account = $account and id = $id;
+}
+";
+
+/// An email's body, uploaded: its ticket and the bytes.
+fn upload<'d>(
+    db: &'d SDb<'_>,
+    body: &[u8],
+) -> td_db::blob::Ticket<'d, &'d SimStorage, &'d SimClock> {
+    let id = td_db::checksum::sha256(body);
+    let mut up = db.begin_upload(body.len() as u64, &id, 60_000).unwrap();
+    up.write(body).unwrap();
+    up.end().unwrap()
+}
+
+/// `receive`'s arguments.
+fn receive(account: u8, email: u8, body: &[u8], thread: u8, boxes: &[u8]) -> Vec<MArg> {
+    vec![
+        id(account),
+        id(email),
+        id(100 + email),
+        MArg::V(O::Blob(td_db::checksum::sha256(body))),
+        u(body.len() as u64),
+        id(thread),
+        tm(NOW - 5),
+        ids(boxes),
+        MArg::A(vec![O::Text("x@y.z".into()), O::Text("w@y.z".into())]),
+        t("s@r.t"),
+        t("mx.example"),
+        u(4),
+        b(&[10, 0, 0, 1]),
+        u(1),
+    ]
+}
+
+#[test]
+fn td_mtas_store_runs_as_the_reference_says() {
+    let src = format!("{MTA}{MTA_SEED}");
+    let s = schema(&src);
+    let p = plans(&s);
+    with_store(|db, e| {
+        let cat = create_trees(e, &s);
+        let mut ex = Executor::new(&s, &p, &cat, &key()).unwrap();
+        let mut w = World {
+            s: &s,
+            cat,
+            m: Model::new(&s, NOW),
+        };
+        let (mt, fe, re) = ("maintenance", "frontend", "relay");
+        for a in [1u8, 2] {
+            w.both(e, &mut ex, mt, &[("seed_account", vec![id(a), u(0)])], &[])
+                .unwrap();
+        }
+        let boxes = [
+            vec![id(1), id(10), t("Inbox"), null(), t("inbox")],
+            vec![id(1), id(11), t("Archive"), null(), null()],
+            vec![id(1), id(12), t("Sub"), id(10), null()],
+        ];
+        for mb in boxes {
+            w.both(e, &mut ex, mt, &[("seed_mailbox", mb)], &[])
+                .unwrap();
+        }
+        // A check: a mailbox its own parent; an empty name.
+        let own = vec![id(1), id(13), t("x"), id(13), null()];
+        assert_eq!(
+            w.both(e, &mut ex, mt, &[("seed_mailbox", own)], &[]),
+            Err(MAbort::Call(0, 0))
+        );
+        let empty = vec![id(1), id(13), t(""), null(), null()];
+        assert_eq!(
+            w.both(e, &mut ex, mt, &[("seed_mailbox", empty)], &[]),
+            Err(MAbort::Call(0, 0))
+        );
+        w.both(e, &mut ex, mt, &[("seed_config", vec![u(0)])], &[])
+            .unwrap();
+
+        // Mail arrives: blob, thread, email, memberships, the search
+        // document and a change, under the account's next sequence.
+        let bodies: [&[u8]; 3] = [
+            b"Subject: lunch on friday\r\n\r\nshall we meet at noon?",
+            b"Subject: the quarterly report\r\n\r\nattached, as promised",
+            b"no",
+        ];
+        let tickets: Vec<_> = bodies.iter().map(|body| upload(db, body)).collect();
+        let sets: Vec<Option<Vec<u32>>> = bodies.iter().map(|b| model::trigrams(b)).collect();
+        let ups: Vec<Upload<'_>> = tickets
+            .iter()
+            .zip(&sets)
+            .map(|(tk, set)| Upload {
+                add: tk.add(),
+                trigrams: set.as_deref(),
+            })
+            .collect();
+        for up in &ups {
+            w.m.blob_sets
+                .insert(*up.add.id(), up.trigrams.map(<[u32]>::to_vec));
+        }
+        let r = w.both(
+            e,
+            &mut ex,
+            re,
+            &[("receive", receive(1, 1, bodies[0], 50, &[10, 11]))],
+            &ups[..1],
+        );
+        assert_eq!(r.unwrap(), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+        w.both(
+            e,
+            &mut ex,
+            re,
+            &[("receive", receive(1, 2, bodies[1], 50, &[10]))],
+            &ups[1..2],
+        )
+        .unwrap();
+        // The short body is stored as an empty set: every term of no
+        // trigram finds it.
+        w.both(
+            e,
+            &mut ex,
+            re,
+            &[("receive", receive(1, 3, bodies[2], 51, &[12]))],
+            &ups[2..3],
+        )
+        .unwrap();
+        // A mailbox that does not exist: its membership's parent check
+        // fails at the end.
+        let r = w.both(
+            e,
+            &mut ex,
+            re,
+            &[("receive", receive(1, 4, bodies[0], 50, &[10, 77]))],
+            &ups[..1],
+        );
+        assert_eq!(r, Err(MAbort::End(0)));
+        // The email already there: the insert's key conflicts.
+        let r = w.both(
+            e,
+            &mut ex,
+            re,
+            &[("receive", receive(1, 1, bodies[0], 50, &[10]))],
+            &ups[..1],
+        );
+        assert_eq!(r, Err(MAbort::Call(0, 0)));
+
+        w.query(e, &mut ex, fe, "changes_page", vec![id(1), u(0), u(0)]);
+        let page = |w: &World<'_>, ex: &mut Executor<'_>, after: u8| {
+            w.query(e, ex, fe, "mailbox_page", vec![id(1), id(10), id(after)])
+                .len()
+        };
+        assert_eq!((page(&w, &mut ex, 0), page(&w, &mut ex, 1)), (2, 1));
+        // Candidates: every document holding the term's trigrams, and
+        // with none, every document of the scope.
+        for (term, n) in [
+            ("lunch", 1),
+            ("report", 1),
+            ("noon", 1),
+            ("zzz", 0),
+            ("", 3),
+            ("re", 3),
+            ("e ", 3),
+        ] {
+            let rows = w.query(e, &mut ex, fe, "search_text", vec![id(1), t(term)]);
+            assert_eq!(rows.len(), n, "{term}");
+        }
+        assert!(w
+            .query(e, &mut ex, fe, "search_text", vec![id(2), t("lunch")])
+            .is_empty());
+
+        // Keywords: a missing email aborts with its code; on conflict
+        // the keyword's change is updated.
+        let kw = |expect: u64, emails: &[u8]| vec![id(1), u(expect), ids(emails), t("seen")];
+        let r = w.both(e, &mut ex, fe, &[("set_keywords", kw(3, &[1, 9]))], &[]);
+        assert_eq!(r, Err(MAbort::Call(0, 2)));
+        let r = w.both(e, &mut ex, fe, &[("set_keywords", kw(2, &[1]))], &[]);
+        assert_eq!(r, Err(MAbort::Call(0, 1)));
+        w.both(e, &mut ex, fe, &[("set_keywords", kw(3, &[1, 2]))], &[])
+            .unwrap();
+        w.both(e, &mut ex, fe, &[("set_keywords", kw(4, &[2, 1]))], &[])
+            .unwrap();
+        w.query(e, &mut ex, fe, "keyword_count", vec![id(1), id(1)]);
+        w.query(e, &mut ex, fe, "keyword_count", vec![id(1), id(3)]);
+        let rename = vec![id(1), u(5), ids(&[11, 12, 40]), t("Renamed")];
+        w.both(e, &mut ex, fe, &[("rename", rename)], &[]).unwrap();
+
+        // Anchors by `in $ids`, probes sorted and deduplicated.
+        for (m, em) in [("<a@x>", 1u8), ("<b@x>", 1), ("<c@x>", 2)] {
+            w.both(
+                e,
+                &mut ex,
+                mt,
+                &[("seed_anchor", vec![id(1), t(m), id(em)])],
+                &[],
+            )
+            .unwrap();
+        }
+        let wanted = MArg::A(
+            ["<c@x>", "<a@x>", "<zz>", "<a@x>"]
+                .map(|x| O::Text(x.into()))
+                .to_vec(),
+        );
+        let rows = w.query(e, &mut ex, re, "anchors", vec![id(1), wanted]);
+        assert_eq!(rows.len(), 2);
+
+        // Submissions and recipients: claims, heartbeats, requeues and
+        // expiry by lease.
+        let sub = |n: u8, email: u8, done: MArg| {
+            vec![id(1), id(n), id(email), id(101), tm(NOW - 100), done]
+        };
+        w.both(
+            e,
+            &mut ex,
+            mt,
+            &[("seed_submission", sub(60, 1, null()))],
+            &[],
+        )
+        .unwrap();
+        w.both(
+            e,
+            &mut ex,
+            mt,
+            &[("seed_submission", sub(61, 3, tm(NOW)))],
+            &[],
+        )
+        .unwrap();
+        let rcpt =
+            |sub: u8, n: u64, state: u64, uncertain: bool, lease: MArg, next: MArg, reply: MArg| {
+                vec![
+                    id(1),
+                    id(sub),
+                    u(n),
+                    u(state),
+                    MArg::V(O::Bool(uncertain)),
+                    lease,
+                    next,
+                    reply,
+                ]
+            };
+        let rs = [
+            rcpt(60, 0, 7, true, null(), tm(NOW - 10), null()),
+            rcpt(60, 1, 1, false, tm(NOW - 1), tm(NOW - 20), t("250 ok")),
+            rcpt(60, 2, 1, false, tm(NOW + 50), tm(NOW - 30), null()),
+            rcpt(60, 3, 7, true, tm(NOW - 500), tm(NOW + 10), null()),
+            rcpt(61, 0, 2, false, null(), null(), null()),
+        ];
+        for r in rs {
+            w.both(e, &mut ex, mt, &[("seed_recipient", r)], &[])
+                .unwrap();
+        }
+        // A check across columns: state 7 must be uncertain.
+        let bad = rcpt(60, 9, 7, false, null(), null(), null());
+        assert_eq!(
+            w.both(e, &mut ex, mt, &[("seed_recipient", bad)], &[]),
+            Err(MAbort::Call(0, 0))
+        );
+        w.query(e, &mut ex, fe, "recipient_replies", vec![id(1), id(60)]);
+        w.query(e, &mut ex, fe, "recipient_replies", vec![id(1), id(61)]);
+        let claimed = w
+            .both(e, &mut ex, re, &[("claim_due", vec![tm(NOW + 300)])], &[])
+            .unwrap();
+        assert_eq!(&claimed[..4], &2u32.to_le_bytes());
+        let hb = |n: u64| vec![id(1), id(60), u(n), tm(NOW + 900)];
+        w.both(
+            e,
+            &mut ex,
+            re,
+            &[("heartbeat", hb(0)), ("heartbeat", hb(3))],
+            &[],
+        )
+        .unwrap();
+        w.both(e, &mut ex, re, &[("requeue", vec![id(1)])], &[])
+            .unwrap();
+        w.both(
+            e,
+            &mut ex,
+            mt,
+            &[("expire_leases", vec![tm(NOW + 1000)])],
+            &[],
+        )
+        .unwrap();
+
+        // Config: a generation guard.
+        w.both(e, &mut ex, mt, &[("publish_config", vec![u(0)])], &[])
+            .unwrap();
+        let r = w.both(e, &mut ex, mt, &[("publish_config", vec![u(0)])], &[]);
+        assert_eq!(r, Err(MAbort::Call(0, 1)));
+
+        // Destroying an email cascades to its memberships, keywords,
+        // anchors and search document; a submission of it refuses.
+        let r = w.both(
+            e,
+            &mut ex,
+            fe,
+            &[("destroy_email", vec![id(1), id(1), u(6)])],
+            &[],
+        );
+        assert_eq!(r, Err(MAbort::Call(0, 3)));
+        w.both(
+            e,
+            &mut ex,
+            fe,
+            &[("destroy_email", vec![id(1), id(2), u(6)])],
+            &[],
+        )
+        .unwrap();
+        w.query(e, &mut ex, fe, "search_text", vec![id(1), t("report")]);
+        w.query(e, &mut ex, fe, "mailbox_page", vec![id(1), id(10), id(0)]);
+
+        // Imports: inserted, then updated on conflict.
+        let imp = |digest: u8| {
+            vec![
+                id(1),
+                id(70),
+                u(1),
+                b(&[3; 32]),
+                b(b"acct"),
+                b(b"obj"),
+                id(71),
+                b(&[digest; 32]),
+            ]
+        };
+        w.both(e, &mut ex, mt, &[("import_object", imp(1))], &[])
+            .unwrap();
+        w.both(e, &mut ex, mt, &[("import_object", imp(2))], &[])
+            .unwrap();
+        // A check: kind 3 needs a historical blob.
+        let mut bad = imp(3);
+        bad[2] = u(3);
+        assert_eq!(
+            w.both(e, &mut ex, mt, &[("import_object", bad)], &[]),
+            Err(MAbort::Call(0, 0))
+        );
+
+        // Roles: a unique partial index, guarded by `require none`.
+        w.both(
+            e,
+            &mut ex,
+            fe,
+            &[("set_role", vec![id(1), id(11), t("archive")])],
+            &[],
+        )
+        .unwrap();
+        let r = w.both(
+            e,
+            &mut ex,
+            fe,
+            &[("set_role", vec![id(1), id(12), t("inbox")])],
+            &[],
+        );
+        assert_eq!(r, Err(MAbort::Call(0, 1)));
+        w.both(
+            e,
+            &mut ex,
+            fe,
+            &[("set_role", vec![id(1), id(10), null()])],
+            &[],
+        )
+        .unwrap();
+        w.both(
+            e,
+            &mut ex,
+            fe,
+            &[("set_role", vec![id(1), id(12), t("inbox")])],
+            &[],
+        )
+        .unwrap();
+
+        // Certificates: on conflict update reads the stored row.
+        let cert = |c: u8, at: i64| vec![t("mx.example"), u(25), b(&[c; 32]), tm(at)];
+        w.both(e, &mut ex, mt, &[("bind_certificate", cert(1, NOW))], &[])
+            .unwrap();
+        w.both(
+            e,
+            &mut ex,
+            mt,
+            &[("bind_certificate", cert(2, NOW + 1))],
+            &[],
+        )
+        .unwrap();
+        w.both(
+            e,
+            &mut ex,
+            mt,
+            &[("bind_certificate", cert(3, NOW - 1))],
+            &[],
+        )
+        .unwrap();
+        w.query(e, &mut ex, re, "certificate", vec![t("mx.example"), u(25)]);
+        w.query(e, &mut ex, re, "certificate", vec![t("mx.example"), u(26)]);
+
+        // A mailbox with a child or a membership refuses its delete at
+        // the end, unless the transaction removes them too; one without
+        // goes, and a submission's recipients cascade.
+        for m in [10u8, 11] {
+            let r = w.both(e, &mut ex, mt, &[("drop_mailbox", vec![id(1), id(m)])], &[]);
+            assert_eq!(r, Err(MAbort::End(0)));
+        }
+        let mb = vec![id(1), id(14), t("Empty"), null(), null()];
+        w.both(e, &mut ex, mt, &[("seed_mailbox", mb)], &[])
+            .unwrap();
+        w.both(
+            e,
+            &mut ex,
+            mt,
+            &[("drop_mailbox", vec![id(1), id(14)])],
+            &[],
+        )
+        .unwrap();
+        // Deleted and inserted again within one transaction, the parent
+        // exists at the end.
+        let again = vec![id(1), id(10), t("Inbox"), null(), null()];
+        w.both(
+            e,
+            &mut ex,
+            mt,
+            &[
+                ("drop_mailbox", vec![id(1), id(10)]),
+                ("seed_mailbox", again),
+            ],
+            &[],
+        )
+        .unwrap();
+        w.both(
+            e,
+            &mut ex,
+            mt,
+            &[("drop_submission", vec![id(1), id(60)])],
+            &[],
+        )
+        .unwrap();
+        w.query(e, &mut ex, fe, "recipient_replies", vec![id(1), id(60)]);
+        drop(tickets);
+    });
+}
+
+/// A schema for constraints, paging and bounds.
+const SMALL: &str = "store c version 1; role r; abort gone = 7; abort there = 8;
+table p { id u32, n u8, name text(32)?, primary key (id),
+          unique index by_name (name) where name is not null,
+          check (n < 200), }
+table c { p u32, k u32, v u32, primary key (p, k),
+          foreign key (p) references p on delete cascade(3),
+          index by_v (v), }
+table g { p u32, k u32, x u32, primary key (p, k, x),
+          foreign key (p, k) references c on delete cascade(2), }
+table q { id u32, p u32?, primary key (id), foreign key (p) references p,
+          index by_p (p), }
+table doc { a u32, id u32, w text(200), primary key (a, id),
+            trigram index tri (a; w), }
+command put_p(id u32, n u8, name text(32)?) for r {
+    insert p (id, n, name) values ($id, $n, $name); }
+command put_c(p u32, k u32, v u32) for r { insert c (p, k, v) values ($p, $k, $v); }
+command put_g(p u32, k u32, x u32) for r { insert g (p, k, x) values ($p, $k, $x); }
+command put_q(id u32, p u32?) for r { insert q (id, p) values ($id, $p); }
+command put_doc(a u32, id u32, w text(200)) for r {
+    insert doc (a, id, w) values ($a, $id, $w); }
+command edit_doc(a u32, id u32, w text(200)) for r {
+    update doc set w = $w where a = $a and id = $id; }
+command del_doc(a u32, id u32) for r { delete from doc where a = $a and id = $id; }
+command fill(p u32, ks [u32; 1024]) for r {
+    for x, n in $ks { insert c (p, k, v) values ($p, x, n); } }
+command del_p(id u32) for r { delete from p where id = $id; }
+command del_c(p u32, k u32) for r { delete from c where p = $p and k = $k; }
+command bump(id u32, step u8) for r { update p set n = n + $step where id = $id; }
+command rename_p(id u32, name text(32)?) for r { update p set name = $name where id = $id; }
+command upsert(id u32, n u8) for r {
+    let x = insert p (id, n) values ($id, $n) on conflict update set n = n + 1
+        returning id, n;
+    return x; }
+command ignore(id u32, n u8) for r {
+    let x = insert p (id, n) values ($id, $n) on conflict ignore returning id;
+    return x; }
+command need(id u32) for r { require one p where id = $id else gone; }
+command absent(id u32) for r { require none p where id = $id else there; }
+command copy_n(src u32, dst u32) for r {
+    let x = select n from p where id = $src;
+    update p set n = x where id = $dst; }
+command count_c(p u32) for r {
+    let n = select count(*) from c where p = $p limit 100;
+    return n; }
+command probe_all(p u32, ks [u32; 1024]) for r {
+    for x in $ks {
+        require one c where p = $p and k = x else gone;
+        require one c where p = $p and k = x else gone;
+    } }
+command trim(p u32, max u32) for r {
+    delete from c where p = $p and v > $max limit 2 scan 3; }
+query cs(p u32, min u32) for r {
+    select k, v from c where p = $p and v >= $min limit 100 scan 5 }
+query cs_desc(p u32, min u32) for r {
+    select k from c where p = $p and v >= $min order by key desc limit 100 scan 4 }
+query by_v(lo u32) for r {
+    select p, k from c using by_v where v > $lo limit 100 scan 6 }
+query probes(ps [u32; 8], min u32) for r {
+    select p, k from c where p in $ps and v >= $min limit 100 scan 4 }
+query joined(min u32) for r {
+    select p.id, c.k from p join c limit 10 scan 4 on c.p = p.id and c.v >= $min
+    where p.n < 250 limit 100 scan 50 }
+query deep(min u32) for r {
+    select p.id, c.k, g.x from p join c limit 6 scan 3 on c.p = p.id and c.v >= $min
+    join g limit 5 scan 2 on g.p = c.p and g.k = c.k
+    where p.n < 250 limit 100 scan 50 }
+query few(min u32) for r {
+    select p.id, c.k from p join c limit 10 scan 4 on c.p = p.id and c.v >= $min
+    where p.n < 250 limit 3 scan 50 }
+query guarded(min u32) for r {
+    select p.id, c.k from p join c limit 10 scan 4 on c.p = p.id and c.v >= $min
+    where not exists(select y.id from q as y using by_p where y.p = p.id and y.id + 0 > 50 scan 2)
+    limit 100 scan 50 }
+query twice() for r {
+    select p.id from p
+    where not exists(select y.id from q as y using by_p where y.p = p.id and y.id + 0 > 50 scan 2)
+    and not exists(select z.id from q as z using by_p where z.p = p.id and z.id + 0 > 60 scan 2)
+    limit 100 scan 50 }
+query verdicts() for r {
+    select c.k from p join c limit 10 scan 20 on c.p = p.id
+    and not exists(select y.id from q as y using by_p where y.p = c.v and y.id + 0 > 50 scan 2)
+    and not exists(select z.id from q as z using by_p where z.p = c.k and z.id + 0 < 3 scan 2)
+    where p.id = 1 }
+query guard_x(x u32) for r {
+    select p.id from p
+    where not exists(select y.id from q as y using by_p where y.p = $x and y.id + 0 > 50 scan 2)
+    and p.n + 0 < 250 limit 100 scan 2 }
+query guard_join(x u32) for r {
+    select p.id, c.k from p join c limit 10 scan 4 on c.p = p.id
+    where not exists(select y.id from q as y using by_p where y.p = $x and y.id + 0 > 50 scan 2)
+    and p.n + 0 < 250 limit 100 scan 2 }
+query twice40() for r {
+    select p.id from p
+    where not exists(select y.id from q as y using by_p where y.p = p.id and y.id + 0 > 50 scan 40)
+    and not exists(select z.id from q as z using by_p where z.p = p.id and z.id + 0 > 60 scan 40)
+    limit 100 scan 50 }
+query twice_joined() for r {
+    select p.id, c.k from p join c limit 10 scan 20 on c.p = p.id
+    and not exists(select z.id from q as z using by_p where z.p = c.k and z.id + 0 > 60 scan 2)
+    where not exists(select y.id from q as y using by_p where y.p = p.id and y.id + 0 > 50 scan 2)
+    limit 100 scan 50 }
+query stale(p u32) for r {
+    select c.k from c
+    where c.p = $p and c.v < 100
+    and not exists(select y.id from q as y using by_p where y.p = c.v and y.id + 1 < c.k scan 2)
+    limit 100 scan 50 }
+command set_v(p u32, k u32, v u32) for r { update c set v = $v where p = $p and k = $k; }
+query ids(ids [u32; 8]) for r {
+    select id, n from p where id in $ids and n < 250 limit 8 scan 2 }
+table m { id u32, s u32, t u32, primary key (id),
+          foreign key (s) references p, foreign key (t) references p,
+          index m_s (s), index m_t (t), }
+table ca { id u32, p u32, primary key (id), foreign key (p) references p, index ca_p (p), }
+table cb { id u32, p u32, primary key (id), foreign key (p) references p, index cb_p (p), }
+table nd { owner bytes(16), id u32, w text(100), primary key (id),
+           trigram index nd_w (owner; w), }
+table bd { a u32, id u32, body blob, primary key (a, id), trigram index bd_body (a; body), }
+command put_m(id u32, s u32, t u32) for r { insert m (id, s, t) values ($id, $s, $t); }
+command set_s(id u32, s u32) for r { update m set s = $s where id = $id; }
+command put_ca(id u32, p u32) for r { insert ca (id, p) values ($id, $p); }
+command put_cb(id u32, p u32) for r { insert cb (id, p) values ($id, $p); }
+command del_ca(id u32) for r { delete from ca where id = $id; }
+command put_nd(owner bytes(16), id u32, w text(100)) for r {
+    insert nd (owner, id, w) values ($owner, $id, $w); }
+query find_nd(owner bytes(16), term text(100)) for r {
+    select id from nd where owner = $owner and w contains $term limit 100 scan 3 }
+command put_bd(a u32, id u32, body blob) for r {
+    insert bd (a, id, body) values ($a, $id, $body); }
+query find_bd(a u32, term text(50)) for r {
+    select id from bd where a = $a and body contains $term limit 10 scan 3 }
+query refused(a u32, term text(200)) for r {
+    select id from doc where a = $a and w contains $term and id + 0 > 1000 limit 1 scan 7 }
+command fill_p(ids [u32; 1024]) for r { for x in $ids { insert p (id, n) values (x, 1); } }
+command fill_c(ps [u32; 1024]) for r { for x in $ps { insert c (p, k, v) values (x, 0, 0); } }
+query pc() for r { select p.id, c.k from p join c limit 1 on c.p = p.id limit 4096 }
+query count_cs(p u32, min u32) for r {
+    select count(*) from c where p = $p and v >= $min limit 100 scan 3 }
+query plus(x u32) for r { select id from p where id = $x + 1 }
+query one_p(id u32) for r { select n from p where id = $id }
+query find(a u32, term text(200)) for r {
+    select id from doc where a = $a and w contains $term limit 100 scan 7 }
+";
+
+fn small_world<R>(
+    f: impl FnOnce(&SDb<'_>, &mut Eng<'_>, &mut Executor<'_>, &mut World<'_>) -> R,
+) -> R {
+    let s = schema(SMALL);
+    let p = plans(&s);
+    with_store(|db, e| {
+        let cat = create_trees(e, &s);
+        let mut ex = Executor::new(&s, &p, &cat, &key()).unwrap();
+        let mut w = World {
+            s: &s,
+            cat,
+            m: Model::new(&s, NOW),
+        };
+        f(db, e, &mut ex, &mut w)
+    })
+}
+
+#[test]
+fn each_constraint_refuses_and_passes() {
+    small_world(|_, e, ex, w| {
+        let r = "r";
+        let mut ok = |w: &mut World<'_>, e: &mut Eng<'_>, name: &str, a: Vec<MArg>| {
+            w.both(e, ex, r, &[(name, a)], &[]).unwrap()
+        };
+        ok(w, e, "put_p", vec![u(1), u(10), t("one")]);
+        ok(w, e, "put_p", vec![u(2), u(20), null()]);
+        // Nulls are distinct in a unique index; a partial one holds only
+        // the rows its predicate admits.
+        ok(w, e, "put_p", vec![u(3), u(30), null()]);
+        let mut no = |w: &mut World<'_>, e: &mut Eng<'_>, calls: &[(&str, Vec<MArg>)]| {
+            w.both(e, ex, r, calls, &[]).unwrap_err()
+        };
+        // Unique: on insert and on update; freed by a delete or rename
+        // earlier in the transaction.
+        assert_eq!(
+            no(w, e, &[("put_p", vec![u(4), u(1), t("one")])]),
+            MAbort::Call(0, 0)
+        );
+        assert_eq!(
+            no(w, e, &[("rename_p", vec![u(2), t("one")])]),
+            MAbort::Call(0, 0)
+        );
+        let _ = no;
+        w.both(
+            e,
+            ex,
+            r,
+            &[
+                ("rename_p", vec![u(1), t("uno")]),
+                ("rename_p", vec![u(2), t("one")]),
+            ],
+            &[],
+        )
+        .unwrap();
+        // Check, and checked arithmetic: 190 + 20 passes the u8 but not
+        // the check; 190 + 70 overflows the u8.
+        w.both(e, ex, r, &[("put_p", vec![u(5), u(190), null()])], &[])
+            .unwrap();
+        assert_eq!(
+            w.both(e, ex, r, &[("bump", vec![u(5), u(20)])], &[]),
+            Err(MAbort::Call(0, 0))
+        );
+        assert_eq!(
+            w.both(e, ex, r, &[("bump", vec![u(5), u(70)])], &[]),
+            Err(MAbort::Call(0, 0))
+        );
+        w.both(e, ex, r, &[("bump", vec![u(5), u(9)])], &[])
+            .unwrap();
+        // Require: a declared code, naming the call.
+        assert_eq!(
+            w.both(e, ex, r, &[("need", vec![u(1)]), ("need", vec![u(9)])], &[]),
+            Err(MAbort::Call(1, 7))
+        );
+        assert_eq!(
+            w.both(e, ex, r, &[("absent", vec![u(1)])], &[]),
+            Err(MAbort::Call(0, 8))
+        );
+        w.both(
+            e,
+            ex,
+            r,
+            &[("absent", vec![u(9)]), ("need", vec![u(1)])],
+            &[],
+        )
+        .unwrap();
+        // A let read as a value must have its row.
+        assert_eq!(
+            w.both(e, ex, r, &[("copy_n", vec![u(9), u(1)])], &[]),
+            Err(MAbort::Call(0, 0))
+        );
+        w.both(e, ex, r, &[("copy_n", vec![u(2), u(1)])], &[])
+            .unwrap();
+        // On conflict: abort, ignore (no row returned), update (the
+        // stored row read, the row written returned).
+        let res = w
+            .both(e, ex, r, &[("ignore", vec![u(1), u(0)])], &[])
+            .unwrap();
+        assert_eq!(res, 0u32.to_le_bytes());
+        let res = w
+            .both(
+                e,
+                ex,
+                r,
+                &[("upsert", vec![u(1), u(0)]), ("upsert", vec![u(8), u(3)])],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(res.len(), 2 * (4 + 1 + 4 + 1));
+        // Foreign keys at the end: a missing parent refuses, one the
+        // transaction inserts later passes, and a null reference passes.
+        assert_eq!(
+            w.both(e, ex, r, &[("put_q", vec![u(1), u(40)])], &[]),
+            Err(MAbort::End(0))
+        );
+        w.both(
+            e,
+            ex,
+            r,
+            &[
+                ("put_q", vec![u(1), u(40)]),
+                ("put_p", vec![u(40), u(0), null()]),
+            ],
+            &[],
+        )
+        .unwrap();
+        w.both(e, ex, r, &[("put_q", vec![u(2), null()])], &[])
+            .unwrap();
+        // A child check: deleting a referenced parent refuses unless the
+        // child goes or the parent comes back.
+        assert_eq!(
+            w.both(e, ex, r, &[("del_p", vec![u(40)])], &[]),
+            Err(MAbort::End(0))
+        );
+        w.both(
+            e,
+            ex,
+            r,
+            &[("del_p", vec![u(40)]), ("put_p", vec![u(40), u(1), null()])],
+            &[],
+        )
+        .unwrap();
+        // Cascades: three children of p go with it, a fourth refuses;
+        // each child's own two go with it, nested.
+        for k in 0..3 {
+            w.both(e, ex, r, &[("put_c", vec![u(2), u(k), u(k)])], &[])
+                .unwrap();
+            for x in 0..2 {
+                w.both(e, ex, r, &[("put_g", vec![u(2), u(k), u(x)])], &[])
+                    .unwrap();
+            }
+        }
+        w.both(
+            e,
+            ex,
+            r,
+            &[
+                ("put_c", vec![u(3), u(0), u(0)]),
+                ("put_c", vec![u(3), u(1), u(0)]),
+            ],
+            &[],
+        )
+        .unwrap();
+        w.both(
+            e,
+            ex,
+            r,
+            &[
+                ("put_c", vec![u(3), u(2), u(0)]),
+                ("put_c", vec![u(3), u(3), u(0)]),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            w.both(e, ex, r, &[("del_p", vec![u(3)])], &[]),
+            Err(MAbort::Call(0, 0))
+        );
+        w.both(
+            e,
+            ex,
+            r,
+            &[("del_c", vec![u(3), u(3)]), ("del_p", vec![u(3)])],
+            &[],
+        )
+        .unwrap();
+        w.both(e, ex, r, &[("del_p", vec![u(2)])], &[]).unwrap();
+        assert!(w.m.st.tables[2].is_empty(), "the grandchildren cascaded");
+        let n = w.both(e, ex, r, &[("count_c", vec![u(2)])], &[]).unwrap();
+        assert_eq!(n, [1, 0, 0, 0, 0, 0, 0, 0]);
+        // A command reaching `scan` aborts Budget.
+        for k in 0..4 {
+            w.both(e, ex, r, &[("put_c", vec![u(1), u(k), u(10 + k)])], &[])
+                .unwrap();
+        }
+        let a = [(w.st("trim"), vec![u(1), u(12)])];
+        let ec: Vec<(u16, &[MArg], &[Upload<'_>])> =
+            a.iter().map(|(s, m)| (*s, m.as_slice(), &[][..])).collect();
+        let (o, _) = command(e, ex, r, &ec);
+        assert_eq!(o, Outcome::Aborted(Abort::Budget { call: 0 }));
+        w.both(e, ex, r, &[("trim", vec![u(1), u(9)])], &[])
+            .unwrap();
+    });
+}
+
+/// Run a query to its end, page by page; the rows and pages.
+fn pages(e: &Eng<'_>, ex: &mut Executor<'_>, st: u16, a: &[MArg]) -> (Vec<Vec<u8>>, usize) {
+    pages_or(e, ex, st, a).unwrap()
+}
+
+/// [`pages`], or the error a page answered.
+fn pages_or(
+    e: &Eng<'_>,
+    ex: &mut Executor<'_>,
+    st: u16,
+    a: &[MArg],
+) -> Result<(Vec<Vec<u8>>, usize), ExecError> {
+    Ok(pages_upto(e, ex, st, a, 200)?.expect("no progress"))
+}
+
+/// A query's rows over all its pages, and the pages.
+type Paged = (Vec<Vec<u8>>, usize);
+
+/// [`pages_or`], or `None` if it has not finished within `max` pages.
+fn pages_upto(
+    e: &Eng<'_>,
+    ex: &mut Executor<'_>,
+    st: u16,
+    a: &[MArg],
+    max: usize,
+) -> Result<Option<Paged>, ExecError> {
+    let mut all = vec![];
+    let mut cont: Option<Vec<u8>> = None;
+    for n in 1..=max {
+        let (d, rows, next) = query(e, ex, "r", st, a, cont.as_deref())?;
+        assert_eq!(d.partial, !next.is_empty());
+        all.extend(rows);
+        if !d.partial {
+            return Ok(Some((all, n)));
+        }
+        cont = Some(next);
+    }
+    Ok(None)
+}
+
+#[test]
+fn a_partial_query_resumes_from_its_continuation() {
+    small_world(|_, e, ex, w| {
+        let r = "r";
+        for id in [1u64, 2, 3, 5] {
+            w.both(e, ex, r, &[("put_p", vec![u(id), u(id), null()])], &[])
+                .unwrap();
+        }
+        for p in [1u64, 2, 3, 5] {
+            let ks: Vec<O> = (0..12u64).map(|k| O::Uint(k * 3 + p)).collect();
+            w.both(e, ex, r, &[("fill", vec![u(p), MArg::A(ks)])], &[])
+                .unwrap();
+        }
+        let check =
+            |e: &Eng<'_>, w: &World<'_>, ex: &mut Executor<'_>, name: &str, a: Vec<MArg>| {
+                let (rows, n) = pages(e, ex, w.st(name), &a);
+                assert_eq!(rows, w.m.query(w.st(name), &a, r), "{name} {a:?}");
+                n
+            };
+        // A residual's scan: pages of at most 5 visits.
+        assert!(check(e, w, ex, "cs", vec![u(2), u(4)]) > 2);
+        assert!(check(e, w, ex, "cs_desc", vec![u(3), u(6)]) > 2);
+        assert!(check(e, w, ex, "by_v", vec![u(3)]) > 2);
+        let ps = MArg::A([5u64, 1, 9, 3, 1].map(O::Uint).to_vec());
+        assert!(check(e, w, ex, "probes", vec![ps, u(8)]) > 2);
+        // Unique probes cut part way resume at the next probe.
+        let ids = MArg::A([5u64, 9, 1, 3, 2, 1, 7].map(O::Uint).to_vec());
+        assert!(check(e, w, ex, "ids", vec![ids]) > 2);
+        // An inner lookup reaching its scan cuts the query inside its
+        // outer row: the next page restarts that row and resumes the
+        // inner lookup past its last row, its limit counted across
+        // pages, so each outer row is cut several times and nothing is
+        // lost or repeated.
+        assert!(check(e, w, ex, "joined", vec![u(0)]) > 8);
+        assert!(check(e, w, ex, "joined", vec![u(5)]) > 4);
+        assert!(check(e, w, ex, "few", vec![u(0)]) > 4);
+        let st = w.st("joined");
+        let (d, rows, cont) = query(e, ex, r, st, &[u(0)], None).unwrap();
+        assert!(d.partial);
+        assert_eq!(rows.len(), 4);
+        let (d, rows, _) = query(e, ex, r, st, &[u(0)], Some(&cont)).unwrap();
+        assert!(d.partial && rows.len() == 4);
+        assert_eq!(rows[0][1..5], 1u32.to_le_bytes());
+        // An `exists` that cannot decide within its scan cuts the page:
+        // its outer row stays pending and the `exists` resumes past its
+        // last key on the next, so each refusing row costs pages, not a
+        // stall. p 2 has five rows its residual refuses, p 3 one it
+        // admits.
+        for id in 1..=5 {
+            w.both(e, ex, r, &[("put_q", vec![u(id), u(2)])], &[])
+                .unwrap();
+        }
+        w.both(e, ex, r, &[("put_q", vec![u(60), u(3)])], &[])
+            .unwrap();
+        assert!(check(e, w, ex, "guarded", vec![u(0)]) > 8);
+        assert!(check(e, w, ex, "guarded", vec![u(7)]) > 4);
+        // Two `exists` at one depth, each cut: each keeps its own
+        // position, so the one judged first does not cost the other
+        // its place.
+        assert!(check(e, w, ex, "twice", vec![]) > 4);
+        assert!(check(e, w, ex, "twice_joined", vec![]) > 4);
+        // Three levels, each cut: the two outer rows restart at their
+        // keys and the innermost resumes.
+        for p in [1u64, 2] {
+            for k in [p, p + 3, p + 6, p + 9] {
+                for x in 0..2 + k % 5 {
+                    w.both(e, ex, r, &[("put_g", vec![u(p), u(k), u(x)])], &[])
+                        .unwrap();
+                }
+            }
+        }
+        assert!(check(e, w, ex, "deep", vec![u(0)]) > 10);
+        assert!(check(e, w, ex, "deep", vec![u(4)]) > 4);
+        // A continuation not of this query's form is refused.
+        let bad = [7u8, 0, 0, 0, 0];
+        assert!(query(e, ex, r, st, &[u(0)], Some(&bad)).is_err());
+        // Trigram search pages by document number.
+        for id in 0..20u64 {
+            let text = if id % 3 == 0 {
+                "hello world"
+            } else {
+                "goodbye moon"
+            };
+            w.both(e, ex, r, &[("put_doc", vec![u(1), u(id), t(text)])], &[])
+                .unwrap();
+        }
+        w.both(
+            e,
+            ex,
+            r,
+            &[("edit_doc", vec![u(1), u(4), t("hello again")])],
+            &[],
+        )
+        .unwrap();
+        w.both(e, ex, r, &[("del_doc", vec![u(1), u(6)])], &[])
+            .unwrap();
+        assert!(check(e, w, ex, "find", vec![u(1), t("hello")]) > 2);
+        check(e, w, ex, "find", vec![u(1), t("moon")]);
+        check(e, w, ex, "find", vec![u(2), t("moon")]);
+    });
+}
+
+#[test]
+fn the_derived_bounds_and_the_engines_hold() {
+    small_world(|_, e, ex, w| {
+        let r = "r";
+        w.both(e, ex, r, &[("put_p", vec![u(1), u(1), null()])], &[])
+            .unwrap();
+        let calls = |w: &World<'_>, a: &[(&str, Vec<MArg>)]| -> Vec<(u16, Vec<MArg>)> {
+            a.iter().map(|(n, m)| (w.st(n), m.clone())).collect()
+        };
+        let run = |e: &mut Eng<'_>, ex: &mut Executor<'_>, c: &[(u16, Vec<MArg>)]| {
+            let ec: Vec<(u16, &[MArg], &[Upload<'_>])> =
+                c.iter().map(|(s, m)| (*s, m.as_slice(), &[][..])).collect();
+            command(e, ex, r, &ec).0
+        };
+        // What a call spends, against its plan: at the bound it passes,
+        // one under it aborts Budget.
+        let c = calls(w, &[("put_c", vec![u(1), u(1), u(1)])]);
+        assert!(matches!(run(e, ex, &c), Outcome::Committed(_)));
+        let (visits, spent) = ex.st.seen;
+        let plan = ex.p.statement(w.st("put_c")).unwrap().bounds;
+        assert!(visits <= plan.visits && spent.row_writes <= plan.row_writes);
+        assert!(spent.tree_ops <= plan.tree_ops && spent.log_bytes <= plan.log_bytes);
+        let at = crate::plan::Bounds {
+            visits,
+            row_writes: spent.row_writes,
+            tree_ops: spent.tree_ops,
+            log_bytes: spent.log_bytes,
+            fk_checks: spent.fk_checks,
+            ..plan
+        };
+        let c = calls(w, &[("put_c", vec![u(1), u(2), u(2)])]);
+        ex.st.squeeze = Some(at);
+        assert!(matches!(run(e, ex, &c), Outcome::Committed(_)));
+        for under in [
+            crate::plan::Bounds {
+                visits: visits - 1,
+                ..at
+            },
+            crate::plan::Bounds {
+                row_writes: spent.row_writes - 1,
+                ..at
+            },
+            crate::plan::Bounds {
+                tree_ops: spent.tree_ops - 1,
+                ..at
+            },
+            crate::plan::Bounds {
+                log_bytes: spent.log_bytes - 1,
+                ..at
+            },
+            crate::plan::Bounds {
+                fk_checks: spent.fk_checks - 1,
+                ..at
+            },
+        ] {
+            ex.st.squeeze = Some(under);
+            let c = calls(w, &[("put_c", vec![u(1), u(3), u(3)])]);
+            assert_eq!(run(e, ex, &c), Outcome::Aborted(Abort::Budget { call: 0 }));
+        }
+        // A statement's arena is held to its plan's working memory: at
+        // what it took it runs, one byte under it cannot.
+        ex.st.squeeze = None;
+        let st = w.st("cs");
+        let plan = ex.p.statement(st).unwrap().bounds;
+        query(e, ex, r, st, &[u(1), u(0)], None).unwrap();
+        let peak = ex.st.peak as u64;
+        assert!(peak <= plan.work_bytes);
+        for (work, ok) in [(peak, true), (peak - 1, false)] {
+            ex.st.squeeze = Some(crate::plan::Bounds {
+                work_bytes: work,
+                ..plan
+            });
+            let q = query(e, ex, r, st, &[u(1), u(0)], None);
+            assert_eq!(q.is_ok(), ok, "{q:?}");
+        }
+        ex.st.squeeze = None;
+        // A query past its visits fails rather than answer.
+        ex.st.squeeze = None;
+        let st = w.st("cs");
+        let (d, _, _) = query(e, ex, r, st, &[u(1), u(0)], None).unwrap();
+        ex.st.squeeze = Some(crate::plan::Bounds {
+            visits: d.work - 1,
+            ..plan
+        });
+        assert_eq!(
+            query(e, ex, r, st, &[u(1), u(0)], None).unwrap_err(),
+            ExecError::Budget("a bound the plan derived")
+        );
+        ex.st.squeeze = Some(crate::plan::Bounds {
+            visits: d.work,
+            ..plan
+        });
+        query(e, ex, r, st, &[u(1), u(0)], None).unwrap();
+        ex.st.squeeze = None;
+        // The engine's per transaction bounds hold over calls each within
+        // its own: 32 calls of 2,048 gets are 65,536 visits, a 33rd
+        // passes them.
+        let c = calls(w, &[("put_p", vec![u(10), u(0), null()])]);
+        assert!(matches!(run(e, ex, &c), Outcome::Committed(_)));
+        let ks = MArg::A((0..1024u64).map(O::Uint).collect());
+        let c = calls(w, &[("fill", vec![u(10), ks.clone()])]);
+        assert!(matches!(run(e, ex, &c), Outcome::Committed(_)));
+        let mut c = calls(w, &[("probe_all", vec![u(10), ks])]);
+        c = c.iter().cycle().take(32).cloned().collect();
+        assert!(matches!(run(e, ex, &c), Outcome::Committed(_)));
+        c.push(c[0].clone());
+        assert_eq!(run(e, ex, &c), Outcome::Aborted(Abort::Budget { call: 32 }));
+    });
+}
+
+#[test]
+fn a_group_applied_again_decides_the_same() {
+    let src = format!("{MTA}{MTA_SEED}");
+    let s = schema(&src);
+    let p = plans(&s);
+    with_store(|db, e| {
+        let cat = create_trees(e, &s);
+        let mut ex = Executor::new(&s, &p, &cat, &key()).unwrap();
+        let mut w = World {
+            s: &s,
+            cat,
+            m: Model::new(&s, NOW),
+        };
+        let mt = "maintenance";
+        w.both(e, &mut ex, mt, &[("seed_account", vec![id(1), u(0)])], &[])
+            .unwrap();
+        let mb = vec![id(1), id(10), t("Inbox"), null(), t("inbox")];
+        w.both(e, &mut ex, mt, &[("seed_mailbox", mb)], &[])
+            .unwrap();
+        let body: &[u8] = b"a body to search, twice over";
+        let tk = upload(db, body);
+        let set = model::trigrams(body);
+        let up = [Upload {
+            add: tk.add(),
+            trigrams: set.as_deref(),
+        }];
+        w.m.blob_sets.insert(*up[0].add.id(), set.clone());
+        // The receive, then a transaction too large for the cache: the
+        // group is discarded and the receive run again from scratch.
+        let a = receive(1, 1, body, 50, &[10]);
+        let arr = arrays(&a);
+        let argv = args(&a, &arr);
+        let calls = [Call {
+            statement: w.st("receive"),
+            args: &argv,
+            uploads: &up,
+        }];
+        let prog = ex.command("relay", &calls);
+        let ops: Vec<Op<'_>> = (0..600u32)
+            .flat_map(|i| {
+                [
+                    Op::TreeNew {
+                        tree: 5_000 + i,
+                        kind: 9,
+                    },
+                    Op::Put {
+                        tree: 5_000 + i,
+                        key: b"k",
+                        value: b"v",
+                    },
+                ]
+            })
+            .collect();
+        let huge = Ops {
+            ops: &ops,
+            blobs: &[],
+            result: &[],
+        };
+        let reqs = [Request::Txn(req(e, &prog)), Request::Txn(req(e, &huge))];
+        let o = e.run_group(&reqs).unwrap();
+        assert!(
+            matches!(o.results()[0], Outcome::Committed(_)),
+            "{:?}",
+            o.results()
+        );
+        assert!(
+            matches!(o.results()[1], Outcome::Rejected(_)),
+            "{:?}",
+            o.results()
+        );
+        assert!(!e.failed());
+        let res = e.answer_result(0).unwrap().to_vec();
+        let want =
+            w.m.transaction(&[(w.st("receive"), a.clone())], "relay")
+                .unwrap();
+        assert_eq!(res, want);
+        check_state(e, &w.m, &w.cat);
+        drop(tk);
+    });
+}
+
+#[test]
+fn statements_allocate_nothing() {
+    small_world(|_, e, ex, w| {
+        let r = "r";
+        let st = w.st("cs");
+        td_alloc::with_reservation_limit(0, || {
+            w.both(e, ex, r, &[("put_p", vec![u(1), u(1), t("x")])], &[])
+                .unwrap();
+            let ks = MArg::A((0..40u64).map(O::Uint).collect());
+            w.both(e, ex, r, &[("fill", vec![u(1), ks])], &[]).unwrap();
+            w.both(
+                e,
+                ex,
+                r,
+                &[("put_doc", vec![u(1), u(1), t("some words")])],
+                &[],
+            )
+            .unwrap();
+            w.both(e, ex, r, &[("del_p", vec![u(1)])], &[]).unwrap_err();
+            w.both(e, ex, r, &[("upsert", vec![u(1), u(0)])], &[])
+                .unwrap();
+            pages(e, ex, st, &[u(1), u(3)]);
+            pages(e, ex, w.st("find"), &[u(1), t("words")]);
+        });
+        // The executor's own memory is reserved once, at setup.
+        let s = w.s;
+        let p = plans(s);
+        let k = key();
+        assert!(td_alloc::with_reservation_limit(0, || Executor::new(
+            s, &p, &w.cat, &k
+        )
+        .is_err()));
+    });
+}
+
+/// A small deterministic generator.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    fn pick<'a, T>(&mut self, xs: &'a [T]) -> &'a T {
+        &xs[self.below(xs.len() as u64) as usize]
+    }
+}
+
+/// The account's sequence in the reference, or 0.
+fn sequence(w: &World<'_>, a: u8) -> u64 {
+    match w.m.st.tables[0].get(&[a; 16][..]).map(|r| &r[1]) {
+        Some(O::Uint(n)) => *n,
+        _ => 0,
+    }
+}
+
+#[test]
+fn a_seeded_random_workload_matches_the_reference() {
+    let src = format!("{MTA}{MTA_SEED}");
+    let s = schema(&src);
+    let p = plans(&s);
+    for seed in [1u64, 0x5eed, 0xdecaf] {
+        with_store(|db, e| {
+            let cat = create_trees(e, &s);
+            let mut ex = Executor::new(&s, &p, &cat, &key()).unwrap();
+            let mut w = World {
+                s: &s,
+                cat,
+                m: Model::new(&s, NOW),
+            };
+            let mut rng = Rng(seed);
+            let (mt, fe, re) = ("maintenance", "frontend", "relay");
+            for a in [1u8, 2] {
+                w.both(e, &mut ex, mt, &[("seed_account", vec![id(a), u(0)])], &[])
+                    .unwrap();
+            }
+            w.both(e, &mut ex, mt, &[("seed_config", vec![u(0)])], &[])
+                .unwrap();
+            let words = ["alpha", "beta", "gamma", "delta", "lunch", "noon", "ab"];
+            let mut committed = 0;
+            for step in 0..300u32 {
+                let a = 1 + rng.below(2) as u8;
+                let maybe = |rng: &mut Rng, v: MArg| if rng.below(3) == 0 { null() } else { v };
+                let mut calls: Vec<(&str, Vec<MArg>)> = vec![];
+                let mut role = mt;
+                let mut ups = vec![];
+                let mut sets = vec![];
+                for _ in 0..1 + rng.below(3) {
+                    let seq = sequence(&w, a) + u64::from(rng.below(5) == 0);
+                    let email = 1 + rng.below(6) as u8;
+                    let call = match rng.below(16) {
+                        0 => (
+                            "seed_mailbox",
+                            vec![
+                                id(a),
+                                id(10 + rng.below(4) as u8),
+                                t(rng.pick(&words)),
+                                maybe(&mut rng, id(10)),
+                                {
+                                    let role = t(rng.pick(&["inbox", "sent"]));
+                                    maybe(&mut rng, role)
+                                },
+                            ],
+                        ),
+                        1 | 2 => {
+                            role = re;
+                            let body = format!("{} {} {step}", rng.pick(&words), rng.pick(&words));
+                            sets.push((
+                                body.clone().into_bytes(),
+                                model::trigrams(body.as_bytes()),
+                            ));
+                            let boxes: Vec<u8> = (0..1 + rng.below(2))
+                                .map(|_| 10 + rng.below(4) as u8)
+                                .collect();
+                            let mut r =
+                                receive(a, email, body.as_bytes(), 50 + rng.below(2) as u8, &boxes);
+                            r[2] = b(&[
+                                step as u8,
+                                (step >> 8) as u8,
+                                1,
+                                1,
+                                1,
+                                1,
+                                1,
+                                1,
+                                1,
+                                1,
+                                1,
+                                1,
+                                1,
+                                1,
+                                1,
+                                1,
+                            ]);
+                            ("receive", r)
+                        }
+                        3 => {
+                            role = fe;
+                            let es: Vec<u8> = (0..1 + rng.below(2))
+                                .map(|_| 1 + rng.below(6) as u8)
+                                .collect();
+                            (
+                                "set_keywords",
+                                vec![id(a), u(seq), ids(&es), t(rng.pick(&words))],
+                            )
+                        }
+                        4 => {
+                            role = fe;
+                            (
+                                "rename",
+                                vec![id(a), u(seq), ids(&[10, 11, 12]), t(rng.pick(&words))],
+                            )
+                        }
+                        5 => {
+                            role = fe;
+                            ("destroy_email", vec![id(a), id(email), u(seq)])
+                        }
+                        6 => {
+                            role = fe;
+                            (
+                                "set_role",
+                                vec![
+                                    id(a),
+                                    id(10 + rng.below(4) as u8),
+                                    maybe(&mut rng, t("inbox")),
+                                ],
+                            )
+                        }
+                        7 => (
+                            "seed_submission",
+                            vec![
+                                id(a),
+                                id(60 + rng.below(3) as u8),
+                                id(email),
+                                id(100 + email),
+                                tm(NOW - 50),
+                                maybe(&mut rng, tm(NOW)),
+                            ],
+                        ),
+                        8 => {
+                            let state = *rng.pick(&[1u64, 2, 7]);
+                            (
+                                "seed_recipient",
+                                vec![
+                                    id(a),
+                                    id(60 + rng.below(3) as u8),
+                                    u(rng.below(4)),
+                                    u(state),
+                                    MArg::V(O::Bool(state == 7)),
+                                    {
+                                        let at = tm(NOW - 100 + rng.below(200) as i64);
+                                        maybe(&mut rng, at)
+                                    },
+                                    {
+                                        let at = tm(NOW - 100 + rng.below(200) as i64);
+                                        maybe(&mut rng, at)
+                                    },
+                                    maybe(&mut rng, t("250 ok")),
+                                ],
+                            )
+                        }
+                        9 => {
+                            role = re;
+                            ("claim_due", vec![tm(NOW + rng.below(100) as i64)])
+                        }
+                        10 => {
+                            role = re;
+                            ("requeue", vec![id(a)])
+                        }
+                        11 => ("expire_leases", vec![tm(NOW + rng.below(100) as i64)]),
+                        12 => ("publish_config", vec![u(rng.below(3))]),
+                        13 => (
+                            "import_object",
+                            vec![
+                                id(a),
+                                id(70),
+                                u(1),
+                                b(&[rng.below(3) as u8; 32]),
+                                b(b"acct"),
+                                b(b"obj"),
+                                id(71),
+                                b(&[rng.below(9) as u8; 32]),
+                            ],
+                        ),
+                        14 => (
+                            "bind_certificate",
+                            vec![
+                                t("mx"),
+                                u(25),
+                                b(&[rng.below(9) as u8; 32]),
+                                tm(NOW + rng.below(3) as i64 - 1),
+                            ],
+                        ),
+                        _ => ("drop_submission", vec![id(a), id(60 + rng.below(3) as u8)]),
+                    };
+                    calls.push(call);
+                }
+                for (body, set) in &sets {
+                    let tk = upload(db, body);
+                    w.m.blob_sets
+                        .insert(td_db::checksum::sha256(body), set.clone());
+                    ups.push((tk, set.clone()));
+                }
+                let uploads: Vec<Upload<'_>> = ups
+                    .iter()
+                    .map(|(tk, set)| Upload {
+                        add: tk.add(),
+                        trigrams: set.as_deref(),
+                    })
+                    .collect();
+                if w.both(e, &mut ex, role, &calls, &uploads).is_ok() {
+                    committed += 1;
+                }
+                drop(uploads);
+                // A linked upload's ticket has done its work.
+                drop(ups);
+                // And a query.
+                let q = match rng.below(7) {
+                    0 => (
+                        "changes_page",
+                        vec![id(a), u(rng.below(4)), u(rng.below(3))],
+                    ),
+                    1 => (
+                        "mailbox_page",
+                        vec![id(a), id(10 + rng.below(4) as u8), id(rng.below(4) as u8)],
+                    ),
+                    2 => ("search_text", vec![id(a), t(rng.pick(&words))]),
+                    3 => ("keyword_count", vec![id(a), id(1 + rng.below(6) as u8)]),
+                    4 => (
+                        "recipient_replies",
+                        vec![id(a), id(60 + rng.below(3) as u8)],
+                    ),
+                    5 => ("certificate", vec![t("mx"), u(25)]),
+                    _ => ("changes_page", vec![id(a), u(0), u(0)]),
+                };
+                w.query(e, &mut ex, fe, q.0, q.1);
+            }
+            assert!(committed > 60, "{committed}");
+        });
+    }
+}
+
+#[test]
+fn foreign_keys_of_one_parent_stay_distinct() {
+    small_world(|_, e, ex, w| {
+        let r = "r";
+        w.both(e, ex, r, &[("put_p", vec![u(8), u(0), null()])], &[])
+            .unwrap();
+        // Two foreign keys of one row to one missing parent: moving one
+        // leaves the other dangling.
+        let calls = [
+            ("put_m", vec![u(1), u(7), u(7)]),
+            ("set_s", vec![u(1), u(8)]),
+        ];
+        assert_eq!(w.both(e, ex, r, &calls, &[]), Err(MAbort::End(0)));
+        w.both(e, ex, r, &[("put_m", vec![u(1), u(8), u(8)])], &[])
+            .unwrap();
+        // Two tables' rows of equal keys referencing one missing parent:
+        // the one deleted does not answer for the other.
+        let calls = [
+            ("put_ca", vec![u(1), u(9)]),
+            ("put_cb", vec![u(1), u(9)]),
+            ("del_ca", vec![u(1)]),
+        ];
+        assert_eq!(w.both(e, ex, r, &calls, &[]), Err(MAbort::End(0)));
+        let calls = [("put_ca", vec![u(1), u(9)]), ("del_ca", vec![u(1)])];
+        w.both(e, ex, r, &calls, &[]).unwrap();
+    });
+}
+
+#[test]
+fn a_trigram_scope_wider_than_its_tables_key() {
+    small_world(|_, e, ex, w| {
+        let r = "r";
+        let owner = |i: u64| b(&[i as u8 + 1; 16]);
+        for id in 0..12u64 {
+            let text = if id % 2 == 0 {
+                "hello there"
+            } else {
+                "goodbye"
+            };
+            let a = vec![owner(id % 3), u(id), t(text)];
+            w.both(e, ex, r, &[("put_nd", a)], &[]).unwrap();
+        }
+        let st = w.st("find_nd");
+        for o in 0..3 {
+            let a = [owner(o), t("hello")];
+            let (rows, _) = pages(e, ex, st, &a);
+            assert_eq!(rows, w.m.query(st, &a, r));
+        }
+    });
+}
+
+#[test]
+fn contains_with_a_residual_stays_within_its_bounds() {
+    small_world(|_, e, ex, w| {
+        let r = "r";
+        for id in 0..20u64 {
+            let a = vec![u(1), u(id), t("hello world")];
+            w.both(e, ex, r, &[("put_doc", a)], &[]).unwrap();
+        }
+        // Every candidate costs its number's get and its row's before
+        // the residual refuses it, and refused ones count toward no
+        // limit: the scan's 7 and 2 a candidate it can find.
+        let st = w.st("refused");
+        let Some(Body::Query(sel)) = ex.p.statement(st).map(|x| x.body) else {
+            panic!()
+        };
+        let src = ex.p.selects()[sel as usize].sources.start;
+        assert_eq!(ex.p.lookups()[src as usize].visits, 7 + 2 * 7);
+        let a = [u(1), t("hello")];
+        let (rows, n) = pages(e, ex, st, &a);
+        assert!(rows.is_empty() && n > 2);
+    });
+}
+
+#[test]
+fn a_join_past_the_storage_reads_pages_to_its_end() {
+    small_world(|_, e, ex, w| {
+        let r = "r";
+        let ids = |c: u64| MArg::A((c * 1000..(c + 1) * 1000).map(O::Uint).collect());
+        for c in 0..4 {
+            w.both(e, ex, r, &[("fill_p", vec![ids(c)])], &[]).unwrap();
+            w.both(e, ex, r, &[("fill_c", vec![ids(c)])], &[]).unwrap();
+        }
+        // 4,000 inner cursors spend more than a query's 4,096 storage
+        // reads: each page ends where they ran out.
+        let st = w.st("pc");
+        let (rows, n) = pages(e, ex, st, &[]);
+        assert!(n > 1, "{n}");
+        assert_eq!(rows.len(), 4000);
+        assert_eq!(rows, w.m.query(st, &[], r));
+    });
+}
+
+#[test]
+fn continuations_not_of_the_query_are_refused() {
+    small_world(|_, e, ex, w| {
+        let r = "r";
+        for id in [1u64, 2] {
+            w.both(e, ex, r, &[("put_p", vec![u(id), u(id), null()])], &[])
+                .unwrap();
+            let ks = MArg::A((0..12u64).map(O::Uint).collect());
+            w.both(e, ex, r, &[("fill", vec![u(id), ks])], &[]).unwrap();
+        }
+        // Eight places at their longest and the tag ride in `Done`,
+        // within a frame.
+        assert_eq!(CONTINUATION_MAX, 9_052);
+        assert!(CONTINUATION_MAX as u64 <= FRAME_BODY);
+        let st = w.st("joined");
+        let (d, _, token) = query(e, ex, r, st, &[u(0)], None).unwrap();
+        assert!(d.partial);
+        query(e, ex, r, st, &[u(0)], Some(&token)).unwrap();
+        let refused = |c: &[u8], ex: &mut Executor<'_>, st: u16, role: &str, a: &[MArg]| {
+            assert!(
+                matches!(
+                    query(e, ex, role, st, a, Some(c)),
+                    Err(ExecError::Invalid(_))
+                ),
+                "{c:?}"
+            );
+        };
+        // The tag binds the statement, the caller and the arguments.
+        refused(&token, ex, w.st("few"), r, &[u(0)]);
+        refused(&token, ex, st, "s", &[u(0)]);
+        refused(&token, ex, st, r, &[u(5)]);
+        // A bit flipped anywhere, or a byte short.
+        for i in 0..token.len() {
+            for bit in [0u8, 7] {
+                let mut c = token.clone();
+                c[i] ^= 1 << bit;
+                refused(&c, ex, st, r, &[u(0)]);
+            }
+        }
+        refused(&token[..token.len() - 1], ex, st, r, &[u(0)]);
+        // Another key's, as after the server restarts; another
+        // connection's under the server's one key holds.
+        let mut other = Executor::new(w.s, ex.p, &w.cat, &key()).unwrap();
+        refused(&token, &mut other, st, r, &[u(0)]);
+        let mut pooled = Executor::new(w.s, ex.p, &w.cat, &ex.st.cont_key).unwrap();
+        query(e, &mut pooled, r, st, &[u(0)], Some(&token)).unwrap();
+        drop(pooled);
+        // A caller whose name its length cannot carry gets no token.
+        let long = "r".repeat(65_536);
+        assert!(matches!(
+            query(e, ex, &long, st, &[u(0)], None),
+            Err(ExecError::Invalid(_))
+        ));
+
+        // Behind the tag, the shape is still checked: forged payloads
+        // tagged as the executor would.
+        let cont = token[..token.len() - TAG].to_vec();
+        let tagged = |ex: &Executor<'_>, st: u16, a: &[MArg], c: &[u8]| {
+            let arr = arrays(a);
+            let args = args(a, &arr);
+            let mut t = c.to_vec();
+            t.extend_from_slice(&ex.tag(st, r, &args, c).unwrap());
+            t
+        };
+        let forged = |c: Vec<u8>, ex: &mut Executor<'_>| {
+            let t = tagged(ex, st, &[u(0)], &c);
+            refused(&t, ex, st, r, &[u(0)]);
+        };
+        assert_eq!(tagged(ex, st, &[u(0)], &cont), token);
+        // Its positions: the outer row, then the inner lookup's.
+        let level = |c: &[u8], at: usize| {
+            let len = u16::from_le_bytes([c[at + 7], c[at + 8]]) as usize;
+            (at, at + 9 + len)
+        };
+        let (l0, l1) = level(&cont, 4);
+        let (_, end) = level(&cont, l1);
+        assert_eq!(end, cont.len());
+        // More positions than the query nests.
+        let mut c = cont.clone();
+        for _ in 0..4 {
+            c.extend_from_slice(&cont[l1..]);
+        }
+        forged(c, ex);
+        // A mode out of range.
+        let mut c = cont.clone();
+        c[l0] = 9;
+        forged(c, ex);
+        // A verdict where no `exists` keeps one.
+        let mut c = cont[..l1].to_vec();
+        c.extend_from_slice(&[resume::DECIDED_NO, cont[l1 + 1], cont[l1 + 2], cont[l1 + 3]]);
+        c.extend_from_slice(&[cont[l1 + 4], 0, 0, 0, 0]);
+        forged(c, ex);
+        // A key one byte short of its path's.
+        let mut c = cont[..l0].to_vec();
+        let len = u16::from_le_bytes([cont[l0 + 7], cont[l0 + 8]]);
+        c.extend_from_slice(&cont[l0..l0 + 7]);
+        c.extend_from_slice(&(len - 1).to_le_bytes());
+        c.extend_from_slice(&cont[l0 + 9..l1 - 1]);
+        c.extend_from_slice(&cont[l1..]);
+        forged(c, ex);
+        // More rows before the position than the inner `limit 10`.
+        let mut c = cont.clone();
+        c[l1 + 5..l1 + 7].copy_from_slice(&11u16.to_le_bytes());
+        forged(c, ex);
+        // A count for a query without one.
+        let mut c = cont.clone();
+        c[0] = 1;
+        forged(c, ex);
+        // Each position names the lookup of its place: swapped, refused.
+        let mut c = cont[..l0].to_vec();
+        c.extend_from_slice(&cont[l1..]);
+        c.extend_from_slice(&cont[l0..l1]);
+        forged(c, ex);
+        // A plain index's position is a whole entry key, its primary
+        // key suffix included: `by_v`'s (v, p, k), each a u32.
+        let bv = w.st("by_v");
+        let (d, _, bc) = query(e, ex, r, bv, &[u(0)], None).unwrap();
+        assert!(d.partial && bc.len() == 4 + 9 + 12 + TAG);
+        query(e, ex, r, bv, &[u(0)], Some(&bc)).unwrap();
+        let mut c = bc[..4 + 7].to_vec();
+        c.extend_from_slice(&4u16.to_le_bytes());
+        c.extend_from_slice(&bc[4 + 9..4 + 9 + 4]);
+        let t = tagged(ex, bv, &[u(0)], &c);
+        refused(&t, ex, bv, r, &[u(0)]);
+        // A query of one get is never cut.
+        let one = w.st("one_p");
+        let t = tagged(ex, one, &[u(1)], &[0u8; 4]);
+        refused(&t, ex, one, r, &[u(1)]);
+    });
+}
+
+#[test]
+fn an_upload_of_65536_trigrams_commits() {
+    small_world(|db, e, ex, w| {
+        let r = "r";
+        let body: &[u8] = b"a body whose set the connection gave";
+        let tk = upload(db, body);
+        let set: Vec<u32> = (0..65_536u32).map(|i| i * 7 + 3).collect();
+        let up = [Upload {
+            add: tk.add(),
+            trigrams: Some(&set),
+        }];
+        w.m.blob_sets
+            .insert(td_db::checksum::sha256(body), Some(set.clone()));
+        let a = vec![u(1), u(1), MArg::V(O::Blob(td_db::checksum::sha256(body)))];
+        w.both(e, ex, r, &[("put_bd", a)], &up).unwrap();
+        check_state(e, &w.m, &w.cat);
+        drop(tk);
+    });
+}
+
+#[test]
+fn a_page_that_makes_no_progress_is_a_budget() {
+    const STALL: ExecError = ExecError::Budget("a row needs more than one page");
+    small_world(|db, e, ex, w| {
+        let r = "r";
+        // A document of four parts, past `find_bd`'s `scan 3`: alone,
+        // the first page is cut before its first row; after one of a
+        // part, the second page leaves its continuation as given.
+        let docs: [(u64, u64, &[u8], u32); 3] = [
+            (1, 1, b"a short body", 5),
+            (1, 2, b"a long body", 3_000),
+            (2, 1, b"another long body", 3_000),
+        ];
+        for (a, id, body, n) in docs {
+            let tk = upload(db, body);
+            let set: Vec<u32> = (0..n).map(|i| i * 7 + 3).collect();
+            let up = [Upload {
+                add: tk.add(),
+                trigrams: Some(&set),
+            }];
+            let sum = td_db::checksum::sha256(body);
+            w.m.blob_sets.insert(sum, Some(set.clone()));
+            let args = vec![u(a), u(id), MArg::V(O::Blob(sum))];
+            w.both(e, ex, r, &[("put_bd", args)], &up).unwrap();
+            drop(tk);
+        }
+        let st = w.st("find_bd");
+        let one = [u(1), t("body")];
+        let (d, _, cont) = query(e, ex, r, st, &one, None).unwrap();
+        assert!(d.partial);
+        assert_eq!(query(e, ex, r, st, &one, Some(&cont)).unwrap_err(), STALL);
+        assert!(ex.continuation().is_empty());
+        let two = [u(2), t("body")];
+        assert_eq!(query(e, ex, r, st, &two, None).unwrap_err(), STALL);
+    });
+}
+
+#[test]
+fn a_page_budget_stalls_only_where_a_page_would_repeat() {
+    const STALL: ExecError = ExecError::Budget("a row needs more than one page");
+    small_world(|_, e, ex, w| {
+        let r = "r";
+        for id in 1..=4u64 {
+            w.both(e, ex, r, &[("put_p", vec![u(id), u(id), null()])], &[])
+                .unwrap();
+            let ks: Vec<O> = (0..12u64).map(|k| O::Uint(k * 3 + id)).collect();
+            w.both(e, ex, r, &[("fill", vec![u(id), MArg::A(ks)])], &[])
+                .unwrap();
+        }
+        // Five q rows under p 2 and nine under p 3, none any `exists`
+        // admits; g rows under some of p 1 and 2's c rows.
+        for (id, p) in (1..=5u64).map(|i| (i, 2)).chain((6..=14).map(|i| (i, 3))) {
+            w.both(e, ex, r, &[("put_q", vec![u(id), u(p)])], &[])
+                .unwrap();
+        }
+        for p in [1u64, 2] {
+            for k in [p, p + 3, p + 6] {
+                for x in 0..2 + k % 3 {
+                    w.both(e, ex, r, &[("put_g", vec![u(p), u(k), u(x)])], &[])
+                        .unwrap();
+                }
+            }
+        }
+        // Each page's storage reads, lowered: a query finishes with the
+        // model's rows, or stalls only where, answered as it is, its
+        // pages would never finish. A decided `exists` keeps its
+        // verdict, so a page cut just after deciding one leaves the
+        // next the rest of its reads.
+        let mut stalls = 0;
+        let names = [
+            "twice",
+            "twice_joined",
+            "guarded",
+            "deep",
+            "twice40",
+            "guard_x",
+            "guard_join",
+        ];
+        for name in names {
+            let a: Vec<MArg> = match name {
+                "guarded" | "deep" => vec![u(0)],
+                "guard_x" | "guard_join" => vec![u(2)],
+                _ => vec![],
+            };
+            let st = w.st(name);
+            for reads in 1..=120 {
+                ex.st.reads = Some(reads);
+                match pages_upto(e, ex, st, &a, 2000) {
+                    Ok(Some((rows, _))) => {
+                        assert_eq!(rows, w.m.query(st, &a, r), "{name} {reads}")
+                    }
+                    Ok(None) => panic!("{name} {reads}: no progress"),
+                    Err(err) => {
+                        assert_eq!(err, STALL, "{name} {reads}");
+                        ex.st.no_stall = true;
+                        let run = pages_upto(e, ex, st, &a, 2000);
+                        ex.st.no_stall = false;
+                        assert_eq!(run, Ok(None), "{name} {reads}: a false stall");
+                        stalls += 1;
+                    }
+                }
+            }
+        }
+        // The reviewer's budgets, once false stalls, finish.
+        for reads in [6, 11] {
+            ex.st.reads = Some(reads);
+            let st = w.st("twice40");
+            let (rows, _) = pages_upto(e, ex, st, &[], 2000).unwrap().unwrap();
+            assert_eq!(rows, w.m.query(st, &[], r));
+        }
+        ex.st.reads = None;
+        assert!(stalls > 0);
+    });
+}
+
+#[test]
+fn a_verdict_holds_only_under_the_row_it_was_decided_for() {
+    small_world(|_, e, ex, w| {
+        let r = "r";
+        for id in [1u64, 2] {
+            w.both(e, ex, r, &[("put_p", vec![u(id), u(1), null()])], &[])
+                .unwrap();
+        }
+        for (id, p) in [(1u64, 1u64), (2, 1), (3, 2), (4, 2), (5, 2), (6, 2), (7, 2)] {
+            w.both(e, ex, r, &[("put_q", vec![u(id), u(p)])], &[])
+                .unwrap();
+        }
+        for (k, v) in [(1u64, 9u64), (2, 2)] {
+            w.both(e, ex, r, &[("put_c", vec![u(1), u(k), u(v)])], &[])
+                .unwrap();
+        }
+        // c (1, 1)'s second `exists` finds q 1; c (1, 2)'s first is cut
+        // over q 3 to 7 before its second runs, whose verdict for c
+        // (1, 1) must not carry to c (1, 2), which it admits.
+        let st = w.st("verdicts");
+        let (rows, n) = pages(e, ex, st, &[]);
+        assert!(n > 2);
+        assert_eq!(rows, w.m.query(st, &[], r));
+        assert_eq!(rows.len(), 1);
+    });
+}
+
+#[test]
+fn a_walk_off_its_given_row_spends_the_positions_under_it() {
+    small_world(|_, e, ex, w| {
+        let r = "r";
+        for id in [1u64, 2] {
+            w.both(e, ex, r, &[("put_p", vec![u(id), u(1), null()])], &[])
+                .unwrap();
+        }
+        for id in 1..=5 {
+            w.both(e, ex, r, &[("put_q", vec![u(id), u(2)])], &[])
+                .unwrap();
+        }
+        for (k, v) in [(1u64, 9u64), (2, 2), (3, 2)] {
+            w.both(e, ex, r, &[("put_c", vec![u(1), u(k), u(v)])], &[])
+                .unwrap();
+        }
+        // c (1, 2)'s `exists` refuses q 1 and 2 and is cut at its scan,
+        // a position under that row; c (1, 3)'s would admit q 1.
+        let st = w.st("stale");
+        let a = [u(1)];
+        let (d, mut rows, cont) = query(e, ex, r, st, &a, None).unwrap();
+        assert!(d.partial && rows.len() == 1);
+        // Its row no longer passes: the outer walk leaves it, and the
+        // `exists` position taken under it does not carry to c (1, 3).
+        w.both(e, ex, r, &[("set_v", vec![u(1), u(2), u(150)])], &[])
+            .unwrap();
+        let (d, more, _) = query(e, ex, r, st, &a, Some(&cont)).unwrap();
+        assert!(!d.partial);
+        rows.extend(more);
+        assert_eq!(rows, w.m.query(st, &a, r));
+        assert_eq!(rows.len(), 1);
+    });
+}
+
+#[test]
+fn a_partial_count_counts_once() {
+    small_world(|_, e, ex, w| {
+        let r = "r";
+        w.both(e, ex, r, &[("put_p", vec![u(1), u(1), null()])], &[])
+            .unwrap();
+        let ks = MArg::A((0..20u64).map(O::Uint).collect());
+        w.both(e, ex, r, &[("fill", vec![u(1), ks])], &[]).unwrap();
+        let st = w.st("count_cs");
+        for min in [0u64, 5, 30] {
+            let a = [u(1), u(min)];
+            let (rows, n) = pages(e, ex, st, &a);
+            assert!(n > 2);
+            assert_eq!(rows, w.m.query(st, &a, r));
+            assert_eq!(rows.len(), 1);
+        }
+    });
+}
+
+#[test]
+fn a_query_that_overflows_is_a_constraint() {
+    small_world(|_, e, ex, w| {
+        let st = w.st("plus");
+        assert_eq!(
+            query(e, ex, "r", st, &[u(u64::from(u32::MAX))], None).unwrap_err(),
+            ExecError::Constraint(0)
+        );
+        query(e, ex, "r", st, &[u(1)], None).unwrap();
+    });
+}

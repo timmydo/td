@@ -54,11 +54,13 @@ fn step_name<'s>(s: &Schema<'s>, id: u32) -> &'s str {
 }
 
 impl Explain<'_, '_> {
+    /// A bounds line; working memory is the statement's peak, so only
+    /// the statement's line shows it.
     fn bounds(&mut self, depth: usize, b: &Bounds) -> fmt::Result {
         self.indent(depth)?;
         write!(
             self.out,
-            "bounds: visits {}, row writes {}, tree ops {}, log {} B, blob changes {}, fk checks {}, result {} rows {} B, memory {} B",
+            "bounds: visits {}, row writes {}, tree ops {}, log {} B, blob changes {}, fk checks {}, result {} rows {} B",
             b.visits,
             b.row_writes,
             b.tree_ops,
@@ -67,8 +69,10 @@ impl Explain<'_, '_> {
             b.fk_checks,
             b.result_rows,
             b.result_bytes,
-            b.work_bytes
         )?;
+        if depth == 1 {
+            write!(self.out, ", memory {} B", b.work_bytes)?;
+        }
         writeln!(self.out)
     }
 
@@ -271,7 +275,17 @@ impl Explain<'_, '_> {
             };
             self.indent(depth + 1)?;
             self.out.write_str("fix ")?;
-            self.expr(part.expr)?;
+            // One column's value, so a row `=` shows a line a column;
+            // a list or an array shows its conjunct.
+            match part.value {
+                KeyValue::One(p) => {
+                    self.column(part.column)?;
+                    self.out.write_str(" = ")?;
+                    let value = self.p.programs.get(p as usize).map_or(NONE, |x| x.expr);
+                    self.expr(value)?;
+                }
+                KeyValue::List(_) | KeyValue::Array(_) => self.expr(part.expr)?,
+            }
             writeln!(self.out)?;
         }
         if let Path::Trigram { term, .. } = l.path {

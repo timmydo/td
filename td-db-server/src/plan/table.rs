@@ -118,21 +118,29 @@ impl Planner<'_, '_> {
             let (put_cost, delete_cost) = match ix.kind {
                 IndexKind::Trigram => {
                     depends |= Self::bit(t, ix.indexed.column);
-                    // The number mapping both ways, a key of the scope
-                    // and number one way and the primary key the other,
-                    // and the pending parts.
+                    // The counter (an empty key, a number), the number
+                    // mapping both ways, a key of the scope and number
+                    // one way and the primary key the other, and the
+                    // pending parts.
+                    let counter = PUT_LOG + 4;
                     let mapping = PUT_LOG + 2 * (u64::from(ix.key_max) + 4 + u64::from(t.key_max));
                     let parts = TRIGRAM_PARTS.saturating_mul(TRIGRAM_PART_LOG);
                     let unmap = 2 * DELETE_LOG + u64::from(ix.key_max) + 4 + u64::from(t.key_max);
                     let unparts = TRIGRAM_PARTS.saturating_mul(DELETE_LOG + 160);
                     (
                         Bounds {
-                            tree_ops: TRIGRAM_ROW_OPS,
-                            log_bytes: mapping.saturating_add(PUT_LOG).saturating_add(parts),
+                            // The counter's get.
+                            visits: 1,
+                            tree_ops: TRIGRAM_PUT_OPS,
+                            log_bytes: counter
+                                .saturating_add(mapping)
+                                .saturating_add(PUT_LOG)
+                                .saturating_add(parts),
                             ..Bounds::default()
                         },
                         Bounds {
-                            tree_ops: TRIGRAM_ROW_OPS,
+                            visits: TRIGRAM_DELETE_VISITS,
+                            tree_ops: TRIGRAM_DELETE_OPS,
                             log_bytes: unmap.saturating_add(unparts),
                             ..Bounds::default()
                         },
@@ -240,8 +248,10 @@ impl Planner<'_, '_> {
         for i in t.indexes.ids() {
             b = b.plus(self.index_plan(i)?.put);
         }
+        // A parent check at the end: the parent's get, and when it is
+        // missing the child row's, which may have gone since.
         let fks = u64::from(t.foreign.len);
-        b.visits = b.visits.saturating_add(fks);
+        b.visits = b.visits.saturating_add(fks.saturating_mul(2));
         b.fk_checks = fks;
         b.blob_changes = u64::from(tp.blobs.count_ones());
         Ok(b)
@@ -275,7 +285,7 @@ impl Planner<'_, '_> {
         for f in t.foreign.ids() {
             let fk = self.p.foreign.get(f as usize).ok_or(self.bad(t.at))?;
             if fk.columns & changed != 0 {
-                b.visits = b.visits.saturating_add(1);
+                b.visits = b.visits.saturating_add(2);
                 b.fk_checks = b.fk_checks.saturating_add(1);
             }
         }
@@ -333,8 +343,9 @@ impl Planner<'_, '_> {
                 .ok_or(self.bad(t.at))?;
             let at = self.s.foreign_keys().get(f as usize).map_or(0, |k| k.at);
             if fk.cascade == 0 {
-                // A child check at the transaction's end: one visit.
-                b.visits = b.visits.saturating_add(1);
+                // A child check at the transaction's end: the parent's
+                // get, then the child path's first step.
+                b.visits = b.visits.saturating_add(2);
                 b.fk_checks = b.fk_checks.saturating_add(1);
                 continue;
             }
@@ -358,11 +369,12 @@ impl Planner<'_, '_> {
                 return Err(self.err(ErrorKind::Cascade, at, "cascades nest at most 4 deep"));
             }
             depth = depth.max(d);
-            // Up to N children by range, one more read to refuse an
-            // N+1th.
+            // Up to N children by range, each an entry and its row on
+            // an index path, and one more read to refuse an N+1th.
             let n = u64::from(fk.cascade);
+            let factor = if fk.child_path == PRIMARY_PATH { 1 } else { 2 };
             b = b
-                .plus(Bounds::visits(n.saturating_add(1)))
+                .plus(Bounds::visits(n.saturating_mul(factor).saturating_add(1)))
                 .plus(child.times(n));
         }
         b.work_bytes = work;
