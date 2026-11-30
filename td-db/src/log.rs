@@ -583,17 +583,37 @@ impl GroupBuf {
     }
 }
 
-/// The ring's place in the file. LSN `lsn` lives at ring position
-/// `lsn mod bytes`; an access crossing the end continues at the start.
+/// One of the ring's two copies (DESIGN.md §5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mirror {
+    /// The first half of the log area.
+    A,
+    /// The second half.
+    B,
+}
+
+/// The copies, in the order a group writes them.
+pub const MIRRORS: [Mirror; 2] = [Mirror::A, Mirror::B];
+
+/// The ring's place in the file: two copies, A in the first half of the
+/// log area and B in the second. LSN `lsn` lives at position
+/// `lsn mod bytes` of each copy; an access crossing a copy's end
+/// continues at its start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ring {
     first_block: u64,
+    /// Bytes of one copy: the ring's capacity.
     bytes: u64,
 }
 
 impl Ring {
+    /// The ring over `blocks` log blocks from `first_block`, an even
+    /// number: each copy takes half.
     pub fn new(first_block: u64, blocks: u64) -> Result<Self, Error> {
-        let bytes = blocks
+        if !blocks.is_multiple_of(2) {
+            return Err(Error::Invalid("log ring"));
+        }
+        let bytes = (blocks / 2)
             .checked_mul(BLOCK64)
             .filter(|&b| b >= MIN_RING)
             .ok_or(Error::Invalid("log ring"))?;
@@ -604,27 +624,39 @@ impl Ring {
         Ok(Self { first_block, bytes })
     }
 
+    /// The ring's capacity: the bytes of one copy.
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
 
-    /// The storage spans of `len` bytes at `lsn`: up to the ring end,
-    /// then from its start.
-    fn spans(&self, lsn: u64, len: usize) -> Result<[(u64, usize); 2], Error> {
+    /// The storage spans of `len` bytes at `lsn` in `copy`: up to the
+    /// copy's end, then from its start.
+    fn spans(&self, copy: Mirror, lsn: u64, len: usize) -> Result<[(u64, usize); 2], Error> {
         let len64 = len as u64;
         if len64 > self.bytes {
             return Err(Error::Invalid("log access larger than the ring"));
         }
         let pos = lsn % self.bytes;
-        let base = self.first_block * BLOCK64;
+        let half = match copy {
+            Mirror::A => 0,
+            Mirror::B => self.bytes,
+        };
+        let base = self.first_block * BLOCK64 + half;
         let first = usize::try_from((self.bytes - pos).min(len64))
             .map_err(|_| Error::Invalid("log access"))?;
         Ok([(base + pos, first), (base, len - first)])
     }
 
-    pub fn read(&self, storage: &dyn Storage, lsn: u64, buf: &mut [u8]) -> Result<(), Error> {
+    /// Read `buf.len()` bytes at `lsn` from one copy.
+    pub fn read(
+        &self,
+        storage: &dyn Storage,
+        copy: Mirror,
+        lsn: u64,
+        buf: &mut [u8],
+    ) -> Result<(), Error> {
         let mut at = 0;
-        for (offset, n) in self.spans(lsn, buf.len())? {
+        for (offset, n) in self.spans(copy, lsn, buf.len())? {
             if n > 0 {
                 let dst = buf
                     .get_mut(at..at + n)
@@ -636,13 +668,17 @@ impl Ring {
         Ok(())
     }
 
+    /// Write `buf` at `lsn` to copy A, then, as separate writes, to
+    /// copy B. Nothing is synced.
     pub fn write(&self, storage: &dyn Storage, lsn: u64, buf: &[u8]) -> Result<(), Error> {
-        let mut at = 0;
-        for (offset, n) in self.spans(lsn, buf.len())? {
-            if n > 0 {
-                let src = buf.get(at..at + n).ok_or(Error::Invalid("log access"))?;
-                storage.write_at(src, offset)?;
-                at += n;
+        for copy in MIRRORS {
+            let mut at = 0;
+            for (offset, n) in self.spans(copy, lsn, buf.len())? {
+                if n > 0 {
+                    let src = buf.get(at..at + n).ok_or(Error::Invalid("log access"))?;
+                    storage.write_at(src, offset)?;
+                    at += n;
+                }
             }
         }
         Ok(())
@@ -905,29 +941,37 @@ mod tests {
     }
 
     #[test]
-    fn ring_wraps_at_its_end() {
-        let s = SimStorage::new(10 * BLOCK64, 10 * BLOCK64, 1).unwrap();
-        let ring = Ring::new(4, 2).unwrap();
+    fn ring_wraps_at_its_end_in_both_copies() {
+        let s = SimStorage::new(12 * BLOCK64, 12 * BLOCK64, 1).unwrap();
+        let ring = Ring::new(4, 4).unwrap();
         assert_eq!(ring.bytes(), 2 * BLOCK64);
         let mut data = vec![0u8; 3 * SECTOR];
         Rng::new(2).fill(&mut data);
         // LSN 3 laps in, one sector before the end: wraps after it.
         let lsn = 3 * ring.bytes() + 3 * SECTOR64;
+        let writes = s.stats().unwrap().writes;
         ring.write(&s, lsn, &data).unwrap();
+        // Two spans per copy, each its own write.
+        assert_eq!(s.stats().unwrap().writes - writes, 4);
         let mut raw = vec![0u8; SECTOR];
-        s.read_at(&mut raw, 4 * BLOCK64 + 3 * SECTOR64).unwrap();
-        assert_eq!(raw, data[..SECTOR]);
-        s.read_at(&mut raw, 4 * BLOCK64).unwrap();
-        assert_eq!(raw, data[SECTOR..2 * SECTOR]);
-        let mut back = vec![0u8; 3 * SECTOR];
-        ring.read(&s, lsn, &mut back).unwrap();
-        assert_eq!(back, data);
-        // Nothing outside the ring was touched.
-        s.read_at(&mut raw, 6 * BLOCK64).unwrap();
+        for base in [4 * BLOCK64, 6 * BLOCK64] {
+            s.read_at(&mut raw, base + 3 * SECTOR64).unwrap();
+            assert_eq!(raw, data[..SECTOR]);
+            s.read_at(&mut raw, base).unwrap();
+            assert_eq!(raw, data[SECTOR..2 * SECTOR]);
+        }
+        for copy in MIRRORS {
+            let mut back = vec![0u8; 3 * SECTOR];
+            ring.read(&s, copy, lsn, &mut back).unwrap();
+            assert_eq!(back, data);
+        }
+        // Nothing outside the log area was touched.
+        s.read_at(&mut raw, 8 * BLOCK64).unwrap();
         assert!(raw.iter().all(|&b| b == 0));
         let too_big = vec![0u8; 2 * BLOCK + 1];
         assert!(ring.write(&s, 0, &too_big).is_err());
         assert!(Ring::new(4, 0).is_err());
+        assert!(Ring::new(4, 3).is_err());
     }
 
     use crate::layout::BLOCK;

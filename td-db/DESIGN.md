@@ -93,7 +93,8 @@ the operator's `grow`. Layout, in blocks of 8,192 bytes:
 
 ```text
 block 0..3            superblock copies A0, B0, A1, B1
-block 4..4+L          log ring, L blocks
+block 4..4+L/2        log ring copy A
+block 4+L/2..4+L      log ring copy B; L is even
 block 4+L..N          grid: tree pages, free-set pages, blob extents
 ```
 
@@ -145,8 +146,9 @@ I/O failure (section 7).
 The file never grows on a request path and never shrinks. `grow --to`
 appends zeros, `sync_all`s, and publishes the new block count in the next
 superblock. Shrinking is export and import. Sizes: 4 MiB to 128 GiB,
-default 8 GiB; ring 1 MiB to 4 GiB and at most a quarter of the file,
-default 256 MiB. The small minimums serve tests and tiny stores.
+default 8 GiB; log area 1 MiB to 4 GiB, an even number of blocks and at
+most a quarter of the file, default 256 MiB; the ring's capacity is half
+the area. The small minimums serve tests and tiny stores.
 
 All I/O is `FileExt::read_exact_at` and `write_all_at` on whole sectors
 or blocks, `sync_data` for durability. There is no `O_DIRECT`: the kernel
@@ -218,11 +220,19 @@ because every structural check is a pointer chain from the superblock.
 
 ## 5. Commit log
 
-The log is a ring of 4,096-byte sectors. An LSN is a byte offset in the
-unbounded log; ring position is `lsn mod (L * 8192)`. One entry is one
-commit group. It starts on a sector boundary and is zero-padded to one,
-so no durable sector is ever rewritten. An entry crossing the ring end
-continues at its start.
+The log is a ring of 4,096-byte sectors, kept twice: copy A in the first
+half of the log area, copy B in the second. Its capacity `C` is one
+copy, `L * 8192 / 2` bytes. An LSN is a byte offset in the unbounded
+log; its position in each copy is `lsn mod C`. One entry is one commit
+group, written to both copies at the same position. It starts on a
+sector boundary and is zero-padded to one, so no durable sector is ever
+rewritten. An entry crossing a copy's end continues at its start.
+
+The second copy is the log's redundancy. A synced entry whose sector
+later rots, or whose write was lost or misdirected, looks to recovery
+exactly like the torn tail of a group never acknowledged, and nothing
+written in the same sync can prove that the sync completed; a twin
+written separately can still be read (section 7).
 
 ```text
 off  len  field
@@ -280,8 +290,9 @@ payload; a group at most 64 transactions and 8 MiB.
 
 The writer thread loops: take up to 64 queued transactions (or 8 MiB of
 payload); validate and apply each to the in-memory tree (section 12);
-seal the group's pages; append one entry; `sync_data`; publish the new
-root; answer every waiter. It never waits to fill a group: transactions
+seal the group's pages; write its entry to copy A, then to copy B as
+separate writes; `sync_data`; publish the new root; answer every
+waiter. It never waits to fill a group: transactions
 that arrive during a sync form the next one. One call may also close a
 group early and continue in the next (section 12). Commit sequences are
 dense `u64`s; a group's transactions take consecutive ones; a snapshot
@@ -289,14 +300,16 @@ is a group boundary. Readers never observe state that is not durable.
 
 Log space in use is the next entry's LSN minus the durable checkpoint's
 `log_lsn` or, when `archive = required`, minus the smaller of that
-`log_lsn` and the archived LSN the same checkpoint recorded (section
-17). Space is reclaimed only behind both, so log the archive has not
-copied stays intact. An entry
-fits when the space in use plus its padded size is at most the ring. A
-transaction that does not fit behind the open group closes it first; one
-that does not fit an empty ring is refused with `Busy("log full")`, one
-larger than the ring with `Invalid`, both before anything is applied. A
-checkpoint starts when the ring is 25% used.
+`log_lsn` and the archived LSN the same checkpoint recorded (a
+superblock field the archive adds, section 17; until it exists only
+`log_lsn` bounds reclaim). Space is reclaimed only behind both, so log
+the archive has not copied stays intact. An entry fits when the space in
+use plus its padded size is at most the capacity `C`. A transaction that
+does not fit behind the open group closes it first; one that does not
+fit an empty ring is refused with `Busy("log full")`, one larger than
+`C` with `Invalid`, both before anything is applied. A checkpoint starts
+when 25% of `C` is used. Only a capacity of at least 8 MiB + 4 KiB, a
+log area of 16 MiB + 8 KiB, takes the largest group.
 
 ## 6. Checkpoints and free space
 
@@ -397,27 +410,37 @@ pinned snapshot; a cursor stays valid only until the next checkpoint.
    set.
 2. Before anything else is written, rewrite each copy of `N`'s pair
    with its own bytes, one at a time, each followed by `sync_data`.
-3. Pass one: from `log_lsn`, read entries while magic, `lsn`,
-   `store_epoch`, the `prev` chain (starting at `log_chain`), dense
-   `first_seq`, a `now_ms` not below its predecessor's, an end within
-   one ring of `log_lsn`, zero padding, and checksum all hold. An entry
-   that verifies but whose payload does not decode is damage no crash
-   explains: refuse with `Corrupt` (`Format` for a code this build
-   reserves). So is one that verifies at its own `lsn` in the store's
-   epoch but fails the chain, sequence or clock test: it was written in
-   this lap after its predecessor was synced. Reserve every `blob_link`
-   extent, requiring each to be free in the checkpoint bitmap.
-4. At the first entry that fails, probe each following sector boundary
-   through one largest entry (8 MiB + 4 KiB) on, inclusive, at most one
-   ring less a sector, for an entry that verifies with an `lsn` equal
-   to its own position and the store's epoch. Finding one means a
-   durable entry is damaged in the middle of the log: refuse with
-   `Corrupt` and require restore. Otherwise the failure is the torn
-   tail of an unacknowledged group and the log ends there. A stale
-   entry from an earlier lap fails the `lsn` test. The probe can only
-   cause refusal; nothing it finds is applied.
+3. Pass one: from `log_lsn`, read entries. A copy of the entry at `L`
+   verifies when its magic, its `lsn` equal to `L`, `store_epoch`, an
+   end within one ring of `log_lsn`, zero padding and checksum hold;
+   the entry is valid when either copy verifies, and two verified
+   copies that differ are `Corrupt`. A read error in one copy counts
+   only when the other does not verify. A valid entry must hold the
+   `prev` chain (starting at `log_chain`), dense `first_seq` and a
+   `now_ms` not below its predecessor's; one that fails them was
+   written in this lap after its predecessor was synced, so it is
+   `Corrupt`. So is a valid entry whose payload does not decode,
+   damage no crash explains (`Format` for a code this build reserves).
+   Reserve every `blob_link` extent, requiring each to be free in the
+   checkpoint bitmap. The log ends without a read when the entries
+   fill the ring: the next position is `log_lsn`'s own.
+4. At the first `L` where neither copy is valid, probe both copies at
+   each following sector boundary through one largest entry (8 MiB +
+   4 KiB) on, inclusive, and before the ring comes round to `log_lsn`,
+   for an entry valid there. Finding one means a durable entry is
+   damaged in the middle of the log: refuse with `Corrupt` and require
+   restore. Otherwise the failure is the torn tail of an unacknowledged
+   group and the log ends there. A stale entry from an earlier lap
+   fails the `lsn` test. In the probe a read error in one copy, where
+   the other reads cleanly and holds no valid entry, counts as no
+   successor there, so one bad sector of idle log space does not make
+   the store unopenable; a position neither copy can read refuses.
+   The scan of step 3 stays strict. The probe can only cause refusal;
+   nothing it finds is applied.
 5. Pass two: read each entry again and apply its operations through
-   the commit path (section 12) as one group. Nothing is rewritten.
+   the commit path (section 12) as one group. Nothing is rewritten: a
+   copy that failed while its twin verified is left as it is, behind
+   step 6's `log_lsn`.
 6. Take a checkpoint of the replayed state: its pages in blocks free in
    `N`, `sync_data`, then the other pair, `sync_data`. Serve only
    after both succeed.
@@ -425,6 +448,16 @@ pinned snapshot; a cursor stays valid only until the next checkpoint.
 Nothing durable is rewritten in place but `N`'s pair, one copy at a
 time, so a crash anywhere in recovery leaves `N`, its pages, its free
 set and its log, and recovery from it is repeatable.
+
+An entry with one verifying copy is applied whether or not its group
+was acknowledged: an unacknowledged group is `Unknown` to its clients,
+so committing it is consistent. The mirror makes one damaged, lost or
+misdirected copy of an acknowledged entry harmless. The residual is
+both copies of the last acknowledged entry damaged or lost, by two
+faults or by one that spans both writes: that still reads as a torn
+tail and loses the group, its transactions and their receipts. Both
+copies of an earlier entry damaged is `Corrupt`, since a valid entry
+follows it.
 
 Steps 2 and 6 are the answer std allows to "fsyncgate": after a failed
 `fsync` Linux may mark dirty pages clean, so a restarted process can
@@ -463,7 +496,8 @@ over a limit) is `Corrupt`. The probe reads client data: a payload
 shaped as a verifying entry at a sector boundary inside a torn entry
 makes recovery refuse, never answer wrongly.
 
-Recovery work is bounded by the ring size and two superblock writes.
+Recovery work is bounded by the log area, each entry read in both
+copies by each pass, and two superblock writes.
 Replayed transactions were acknowledged or were `Unknown` to their
 clients; both are consistent with being committed.
 
@@ -1300,16 +1334,17 @@ released after `C` are held until the stream ends or `backup_max`
 source size and a **new store epoch**, sets the barrier flag, and runs
 `verify`.
 
-**Log archive**: segment files holding each durable log entry byte for
-byte, with the blobs those entries link, from which point-in-time
-recovery and followers replay. Its mechanism (segments, how and when
-blob bytes are copied, how a crashed segment resumes) is designed and
-reviewed with its own increment. What it must guarantee is fixed now:
+**Log archive**: an ordered series of files holding each durable log
+entry byte for byte, with the blobs those entries link, from which
+point-in-time recovery and followers replay. Its mechanism (segments,
+how and when blob bytes are copied, how a crashed segment resumes) is
+designed and reviewed with its own increment. What it must guarantee is
+fixed now:
 
-- Log it has not copied is kept: space in use counts it, a full ring
-  refuses with `Busy("log full")` until the archive advances, and every
-  checkpoint, with or without new commits, records the archived LSN that
-  bounds reclaim (sections 5, 6).
+- Under `required`, log it has not copied is kept: space in use counts
+  it, a full ring refuses with `Busy("log full")` until the archive
+  advances, and every checkpoint, with or without new commits, records
+  the archived LSN that bounds reclaim (sections 5, 6).
 - `archive = required` never records a gap, and has every blob's bytes
   before any extent holding them can be reused; anything it keeps from
   reuse to ensure that survives a restart and is freed once the archive
@@ -1383,7 +1418,8 @@ requires.
 | --- | --- |
 | Block / log sector | 8,192 / 4,096 bytes |
 | Store file | 4 MiB – 128 GiB, default 8 GiB |
-| Log ring | 1 MiB – 4 GiB, at most a quarter of the file; default 256 MiB |
+| Log area | 1 MiB – 4 GiB, even blocks, at most a quarter of the file; default 256 MiB |
+| Log ring capacity | half the area: two copies; the largest group needs 8 MiB + 4 KiB |
 | Tree height | 8 |
 | Encoded key | 1,120 bytes |
 | Inline key + value | 4,000 bytes |
@@ -1503,9 +1539,18 @@ answer.
   same holds for a checkpoint whose pair sync failed, with the
   restart's recovery cut at every write and sync and a crash that drops
   the doomed copies and drops or garbles the rest.
-- **Log**: a damaged entry before the tail is `Corrupt`, one of the
-  largest size included, and so is a verified entry out of sequence; a
-  torn tail ends the log and the next group's entry takes its place.
+- **Log**: an entry with one copy damaged, its write lost or
+  misdirected, or its read failing is recovered from the other, the
+  last acknowledged one included; both copies of an entry damaged
+  before the tail is `Corrupt`, one of the largest size included, and
+  so are a verified entry out of sequence and two verified copies that
+  differ; both copies of the last entry damaged reads as a torn tail
+  (section 7's residual); a torn tail ends the log and the next group's
+  entry takes its place, a shorter one over a torn one included; a
+  full ring and an unreadable copy in probed space still open, a
+  probed position neither copy can read refuses. Recovery reading copy
+  A alone fails the cases that damage copy A, and reading B alone the
+  one that damages B.
 - **Bounds**: no statement exceeds its compiled bounds; allocation
   counters do not move after open (`td_alloc::with_reservation_limit(0)`
   around request paths).

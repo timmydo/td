@@ -78,6 +78,10 @@ fn geometry(size: u64, log_bytes: u64) -> Result<(u64, u64), Error> {
     }
     let blocks = blocks_of(size, "store size")?;
     let log_blocks = blocks_of(log_bytes, "log size")?;
+    // Two copies of the ring, one per half (DESIGN.md §3).
+    if !log_blocks.is_multiple_of(2) {
+        return Err(Error::Invalid("log size"));
+    }
     if blocks > MAX_BLOCKS {
         return Err(Error::Invalid("store size"));
     }

@@ -20,7 +20,7 @@ use crate::io::{Clock, IoOp, Storage};
 use crate::key::KEY_MAX;
 use crate::layout::{verify, Block, Header, Kind, Pointer, BLOCK, BLOCK64};
 use crate::log::{
-    EntryHeader, GroupBuf, Op, Ring, Seal, TxnRecord, Txns, HEADER, MAX_COUNT, MAX_PAYLOAD,
+    EntryHeader, GroupBuf, Mirror, Op, Ring, Seal, TxnRecord, Txns, HEADER, MAX_COUNT, MAX_PAYLOAD,
     MAX_RESULT, MAX_TXN_PAYLOAD, PROBE, SECTOR64,
 };
 use crate::page::{Node, INLINE_MAX};
@@ -1206,7 +1206,7 @@ impl<'c, S: Storage + Copy, C: Clock> Engine<'c, S, C> {
         // Pass two: replay through the commit path.
         let mut lsn = sb.log_lsn;
         while lsn < end {
-            let h = match self.read_entry(lsn, self.ring.bytes())? {
+            let h = match self.read_entry(lsn, self.ring.bytes(), false)? {
                 Found::Valid(h) => h,
                 _ => return Err(Error::corrupt("log entry changed during recovery", 0)),
             };
@@ -1268,9 +1268,35 @@ impl<'c, S: Storage + Copy, C: Clock> Engine<'c, S, C> {
         })
     }
 
-    /// Read the entry at `lsn` into the group buffer if one claims that
-    /// position, fits `room` and verifies.
-    fn read_entry(&mut self, lsn: u64, room: u64) -> Result<Found, Error> {
+    /// Read the entry at `lsn` into the group buffer if a copy of it
+    /// claims that position, fits `room` and verifies (DESIGN.md §7).
+    /// Copy B is read first, so that when A verifies the buffer holds
+    /// it; B is read again only when it alone verifies. Two verified
+    /// copies that differ are damage. A read error in one copy counts
+    /// only when the other does not verify, and in the `probe` only when
+    /// the other copy cannot be read either: idle log space with one bad
+    /// sector must not leave the store unopenable (DESIGN.md §7 step 4).
+    fn read_entry(&mut self, lsn: u64, room: u64, probe: bool) -> Result<Found, Error> {
+        let b = self.read_copy(Mirror::B, lsn, room);
+        let a = self.read_copy(Mirror::A, lsn, room);
+        match (a, b) {
+            (Ok(Found::Valid(ha)), Ok(Found::Valid(hb))) if ha.checksum != hb.checksum => {
+                Err(Error::corrupt("log copies disagree", 0))
+            }
+            (Ok(Found::Valid(h)), _) => Ok(Found::Valid(h)),
+            (_, Ok(Found::Valid(hb))) => match self.read_copy(Mirror::B, lsn, room)? {
+                Found::Valid(h) if h == hb => Ok(Found::Valid(h)),
+                _ => Err(Error::corrupt("log entry changed during recovery", 0)),
+            },
+            (Err(_), Ok(_)) | (Ok(_), Err(_)) if probe => Ok(Found::Nothing),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+            (Ok(Found::Claimed), _) | (_, Ok(Found::Claimed)) => Ok(Found::Claimed),
+            (Ok(Found::Nothing), Ok(Found::Nothing)) => Ok(Found::Nothing),
+        }
+    }
+
+    /// Read one copy's entry at `lsn` into the group buffer.
+    fn read_copy(&mut self, copy: Mirror, lsn: u64, room: u64) -> Result<Found, Error> {
         let epoch = self.store.superblock().store_epoch;
         let storage = *self.store.storage();
         let ring = self.ring;
@@ -1278,7 +1304,7 @@ impl<'c, S: Storage + Copy, C: Clock> Engine<'c, S, C> {
         let head = buf
             .get_mut(..SECTOR64 as usize)
             .ok_or(Error::Invalid("group buffer"))?;
-        ring.read(&storage, lsn, head)?;
+        ring.read(&storage, copy, lsn, head)?;
         let Some(h) = EntryHeader::parse(head) else {
             return Ok(Found::Nothing);
         };
@@ -1293,7 +1319,7 @@ impl<'c, S: Storage + Copy, C: Clock> Engine<'c, S, C> {
             .get_mut(SECTOR64 as usize..size)
             .ok_or(Error::Invalid("group buffer"))?;
         if !rest.is_empty() {
-            ring.read(&storage, lsn + SECTOR64, rest)?;
+            ring.read(&storage, copy, lsn + SECTOR64, rest)?;
         }
         Ok(match crate::log::verify(buf) {
             Some(v) if v == h => Found::Valid(h),
@@ -1308,7 +1334,12 @@ impl<'c, S: Storage + Copy, C: Clock> Engine<'c, S, C> {
             (sb.log_lsn, sb.log_chain, sb.commit_seq, sb.now_ms);
         loop {
             let room = ring.saturating_sub(lsn - sb.log_lsn);
-            let found = self.read_entry(lsn, room)?;
+            // A full ring ends the log: the next position is the oldest
+            // live entry's.
+            if room < SECTOR64 {
+                break;
+            }
+            let found = self.read_entry(lsn, room, false)?;
             let h = match found {
                 Found::Valid(h) if h.prev == chain && h.first_seq == seq + 1 && h.now_ms >= now => {
                     h
@@ -1338,12 +1369,15 @@ impl<'c, S: Storage + Copy, C: Clock> Engine<'c, S, C> {
         }
         // Probe: a valid entry after the failure means the failure is a
         // damaged durable entry, not a torn tail. The next entry starts
-        // at most one largest entry on, within one ring.
+        // at most one largest entry on, and before the ring comes round
+        // to the entries already read.
         let mut p = lsn + SECTOR64;
-        let last = lsn.saturating_add(PROBE.min(ring.saturating_sub(SECTOR64)));
+        let last = lsn
+            .saturating_add(PROBE)
+            .min((sb.log_lsn + ring).saturating_sub(SECTOR64));
         while p <= last {
             let room = ring.saturating_sub(p - sb.log_lsn);
-            if let Found::Valid(_) = self.read_entry(p, room)? {
+            if let Found::Valid(_) = self.read_entry(p, room, true)? {
                 return Err(Error::corrupt("log entry damaged before the tail", 0));
             }
             p += SECTOR64;
@@ -1428,7 +1462,8 @@ mod tests {
             Kind::Internal
         }
     }
-    use crate::sim::{Fate, Rng, SimClock, SimStorage};
+    use crate::layout::SECTOR;
+    use crate::sim::{Fate, Rng, SimClock, SimStorage, WriteFault};
     use std::collections::BTreeMap;
 
     type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -1451,10 +1486,12 @@ mod tests {
         ops: Vec<O>,
     }
 
+    /// A store of `size` bytes with a log area of a quarter of it, at
+    /// most 2 MiB: a ring of at most 1 MiB.
     fn options(size: u64) -> CreateOptions {
         CreateOptions {
             size,
-            log_bytes: 1 << 20,
+            log_bytes: (size / 4).min(2 << 20),
             store_id: [7; 16],
             store_epoch: [8; 16],
             now_ms: 1_000,
@@ -1990,7 +2027,7 @@ mod tests {
     /// writes, syncs or extensions.
     fn run_acts(s: &SimStorage, clock: &SimClock, acts: &[Act], cut: u64) -> Ran {
         let cache = Cache::small(s, ENUM_FRAMES).unwrap();
-        let mut e = Engine::create(&cache, clock, &options(4 << 20)).unwrap();
+        let mut e = Engine::create(&cache, clock, &options(8 << 20)).unwrap();
         s.power_off_after(cut).unwrap();
         let mut ran = Ran {
             ring: e.log_capacity(),
@@ -2166,13 +2203,277 @@ mod tests {
         let mut e = Engine::create(&cache, &clock, &options(4 << 20)).unwrap();
         let mut model = Model::new();
         big_groups(&mut e, 4, &mut model);
+        let ring = e.log_capacity();
         drop(e);
-        // The first entry, at LSN 0, is followed by durable ones.
-        s.rot(LOG_FIRST * BLOCK64 + 1000, 1).unwrap();
+        // The first entry, at LSN 0, is followed by durable ones. One
+        // damaged copy is read from its twin.
+        let a = LOG_FIRST * BLOCK64 + 1000;
+        s.rot(a, 1).unwrap();
+        let cache = Cache::small(&s, FRAMES).unwrap();
+        let (e, report) = Engine::open(&cache, &clock).unwrap();
+        assert_eq!((report.entries_replayed, report.torn_tail), (4, false));
+        assert_eq!(dump(&e), model);
+        drop(e);
+        // The recovery checkpoint covers it; damage both copies of an
+        // entry of a store that has not checkpointed past it.
+        let s = sim(6);
+        let cache = Cache::small(&s, FRAMES).unwrap();
+        let mut e = Engine::create(&cache, &clock, &options(4 << 20)).unwrap();
+        big_groups(&mut e, 4, &mut Model::new());
+        drop(e);
+        s.rot(a, 1).unwrap();
+        s.rot(a + ring, 1).unwrap();
         let cache = Cache::small(&s, FRAMES).unwrap();
         assert!(matches!(
             Engine::open(&cache, &clock),
             Err(Error::Corrupt(c)) if c.what == "log entry damaged before the tail"
+        ));
+    }
+
+    /// The last acknowledged group's entry with one copy rotted, lost
+    /// or misdirected is recovered from the other (DESIGN.md §7), not
+    /// taken for a torn tail.
+    #[test]
+    fn one_bad_copy_of_the_last_entry_is_recovered() {
+        for fault in 0..8 {
+            let s = sim(28);
+            let clock = SimClock::new(1);
+            let cache = Cache::small(&s, FRAMES).unwrap();
+            let size = 4 << 20;
+            let mut e = Engine::create(&cache, &clock, &options(size)).unwrap();
+            let mut model = Model::new();
+            big_groups(&mut e, 3, &mut model);
+            let ring = e.log_capacity();
+            let last = e.next_lsn;
+            let a = LOG_FIRST * BLOCK64 + last % ring;
+            // The group's first write is copy A's: nothing is evicted. A
+            // misdirected one lands on an unused block, over the first
+            // live entry's copy A or the second's copy B, both still to
+            // be replayed, or on its own position in copy B.
+            let log = LOG_FIRST * BLOCK64;
+            let misdirect = match fault {
+                3 => Some(size - BLOCK64),
+                5 => Some(log),
+                6 => Some(log + ring + SECTOR64),
+                7 => Some(a + ring),
+                _ => None,
+            };
+            if fault == 2 {
+                s.fail_next_write(WriteFault::Lost).unwrap();
+            }
+            if let Some(at) = misdirect {
+                s.fail_next_write(WriteFault::Misdirect(at)).unwrap();
+            }
+            let t = T {
+                tag: 9,
+                ops: vec![O::Put(16, b"last".to_vec(), vec![9; 3000])],
+            };
+            assert_eq!(
+                committed(&run(&mut e, std::slice::from_ref(&t)).unwrap()),
+                vec![4]
+            );
+            apply(&mut model, &t);
+            drop(e);
+            match fault {
+                0 => s.rot(a + 100, 1).unwrap(),
+                1 => s.rot(a + ring + 3000, 1).unwrap(),
+                4 => s.fail_reads(a, SECTOR).unwrap(),
+                _ => {}
+            }
+            if matches!(fault, 2 | 3 | 5..=7) {
+                let mut head = [0u8; SECTOR];
+                s.read_at(&mut head, a).unwrap();
+                assert_ne!(EntryHeader::parse(&head).map(|h| h.lsn), Some(last));
+            }
+            let cache = Cache::small(&s, FRAMES).unwrap();
+            let (e, report) = Engine::open(&cache, &clock).unwrap();
+            assert!(!report.torn_tail, "fault {fault}");
+            assert_eq!(e.commit_seq(), 4, "fault {fault}");
+            assert_eq!(dump(&e), model, "fault {fault}");
+            check_structure(&e);
+        }
+    }
+
+    /// A full ring ends the log without reading the next position,
+    /// which is the oldest live entry's: one unreadable copy of it is
+    /// read from its twin once, when its turn comes.
+    #[test]
+    fn a_full_ring_with_an_unreadable_copy_opens() {
+        let s = SimStorage::new(0, 64 << 20, 31).unwrap();
+        let clock = SimClock::new(1);
+        let cache = Cache::small(&s, FRAMES).unwrap();
+        let opts = CreateOptions {
+            log_bytes: 1 << 20,
+            ..options(64 << 20)
+        };
+        let mut e = Engine::create(&cache, &clock, &opts).unwrap();
+        let mut model = Model::new();
+        big_groups(&mut e, 128, &mut model);
+        assert_eq!(e.log_used(), e.log_capacity());
+        drop(e);
+        s.fail_reads(LOG_FIRST * BLOCK64, SECTOR).unwrap();
+        let cache = Cache::small(&s, FRAMES).unwrap();
+        let (e, report) = Engine::open(&cache, &clock).unwrap();
+        assert_eq!((report.entries_replayed, report.torn_tail), (128, false));
+        assert_eq!(dump(&e), model);
+    }
+
+    /// The probe past the tail takes a sector one copy cannot read, and
+    /// the other reads cleanly without an entry, as no successor; one
+    /// neither copy can read refuses the open.
+    #[test]
+    fn an_unreadable_copy_in_probed_space_opens() {
+        for both in [false, true] {
+            let s = sim(33);
+            let clock = SimClock::new(1);
+            let cache = Cache::small(&s, FRAMES).unwrap();
+            let mut e = Engine::create(&cache, &clock, &options(4 << 20)).unwrap();
+            let mut model = Model::new();
+            big_groups(&mut e, 3, &mut model);
+            let ring = e.log_capacity();
+            let p = LOG_FIRST * BLOCK64 + (e.next_lsn + 2 * SECTOR64) % ring;
+            drop(e);
+            s.fail_reads(p, SECTOR).unwrap();
+            if both {
+                s.fail_reads(p + ring, SECTOR).unwrap();
+            }
+            let cache = Cache::small(&s, FRAMES).unwrap();
+            match Engine::open(&cache, &clock) {
+                Ok((e, report)) => {
+                    assert!(!both);
+                    assert!(!report.torn_tail);
+                    assert_eq!(dump(&e), model);
+                }
+                Err(err) => {
+                    assert!(both, "{err}");
+                    assert!(matches!(err, Error::Io(io) if io.op == IoOp::Read));
+                }
+            }
+        }
+    }
+
+    /// A torn entry X, then a shorter Y committed at its position with
+    /// one copy lost or damaged: Y is read from its other copy, and X's
+    /// remains never verify against it.
+    #[test]
+    fn a_shorter_entry_over_a_torn_one_survives_a_bad_copy() {
+        for rot in [false, true] {
+            let s = sim(32);
+            let clock = SimClock::new(1);
+            let cache = Cache::small(&s, FRAMES).unwrap();
+            let mut e = Engine::create(&cache, &clock, &options(4 << 20)).unwrap();
+            let mut model = Model::new();
+            big_groups(&mut e, 2, &mut model);
+            let ring = e.log_capacity();
+            let a = LOG_FIRST * BLOCK64 + e.next_lsn % ring;
+            // X reaches both copies; its sync never happens.
+            s.power_off_after(2).unwrap();
+            let x = T {
+                tag: 8,
+                ops: vec![O::Put(16, b"x".to_vec(), vec![8; 3000])],
+            };
+            assert!(run(&mut e, &[x]).is_err());
+            drop(e);
+            let (ua, ub) = (a / 512, (a + ring) / 512);
+            s.crash_with(|u| {
+                if u.unit == ua || u.unit == ub {
+                    Fate::Keep
+                } else {
+                    Fate::Drop
+                }
+            })
+            .unwrap();
+            let cache = Cache::small(&s, FRAMES).unwrap();
+            let (mut e, report) = Engine::open(&cache, &clock).unwrap();
+            assert!(report.torn_tail);
+            assert_eq!(e.commit_seq(), 2);
+            let y = T {
+                tag: 9,
+                ops: vec![O::Put(16, b"y".to_vec(), vec![9; 100])],
+            };
+            if !rot {
+                s.fail_next_write(WriteFault::Lost).unwrap();
+            }
+            assert_eq!(
+                committed(&run(&mut e, std::slice::from_ref(&y)).unwrap()),
+                vec![3]
+            );
+            apply(&mut model, &y);
+            drop(e);
+            if rot {
+                s.rot(a + 100, 1).unwrap();
+            }
+            let cache = Cache::small(&s, FRAMES).unwrap();
+            let (e, report) =
+                Engine::open(&cache, &clock).unwrap_or_else(|err| panic!("rot {rot}: {err}"));
+            assert!(!report.torn_tail);
+            assert_eq!(e.commit_seq(), 3);
+            assert_eq!(dump(&e), model);
+        }
+    }
+
+    /// Both copies of the last acknowledged entry damaged is the
+    /// residual DESIGN.md §7 states: it reads as a torn tail.
+    #[test]
+    fn both_bad_copies_of_the_last_entry_read_as_a_torn_tail() {
+        let s = sim(29);
+        let clock = SimClock::new(1);
+        let cache = Cache::small(&s, FRAMES).unwrap();
+        let mut e = Engine::create(&cache, &clock, &options(4 << 20)).unwrap();
+        let mut model = Model::new();
+        big_groups(&mut e, 3, &mut model);
+        let before = model.clone();
+        let ring = e.log_capacity();
+        let a = LOG_FIRST * BLOCK64 + e.next_lsn % ring;
+        big_groups(&mut e, 1, &mut model);
+        drop(e);
+        s.rot(a + 100, 1).unwrap();
+        s.rot(a + ring + 100, 1).unwrap();
+        let cache = Cache::small(&s, FRAMES).unwrap();
+        let (e, report) = Engine::open(&cache, &clock).unwrap();
+        assert!(report.torn_tail);
+        assert_eq!(e.commit_seq(), 3);
+        assert_eq!(dump(&e), before);
+    }
+
+    /// Two copies that both verify at one position but differ are
+    /// damage.
+    #[test]
+    fn verified_copies_that_differ_are_corrupt() {
+        let s = sim(30);
+        let clock = SimClock::new(1);
+        let cache = Cache::small(&s, FRAMES).unwrap();
+        let mut e = Engine::create(&cache, &clock, &options(4 << 20)).unwrap();
+        big_groups(&mut e, 2, &mut Model::new());
+        let ring = e.log_capacity();
+        let a = LOG_FIRST * BLOCK64 + e.next_lsn % ring;
+        let seal = Seal {
+            lsn: e.next_lsn,
+            prev: e.chain,
+            store_epoch: e.superblock().store_epoch,
+            first_seq: e.commit_seq() + 1,
+            now_ms: e.published().now_ms,
+        };
+        for (copy, tree) in [(a, 20), (a + ring, 21)] {
+            let ops = [Op::TreeNew { tree, kind: 0 }];
+            let mut g = GroupBuf::new().unwrap();
+            g.encode(&TxnRecord {
+                op_id: [0; 16],
+                digest: [0; 32],
+                expires_ms: 0,
+                result: &[],
+                ops: &ops,
+            })
+            .unwrap();
+            let (entry, _) = g.seal(&seal).unwrap();
+            s.write_at(entry, copy).unwrap();
+        }
+        s.sync().unwrap();
+        drop(e);
+        let cache = Cache::small(&s, FRAMES).unwrap();
+        assert!(matches!(
+            Engine::open(&cache, &clock),
+            Err(Error::Corrupt(c)) if c.what == "log copies disagree"
         ));
     }
 
@@ -2807,12 +3108,13 @@ mod tests {
     /// the probe, which reaches the entry after it.
     #[test]
     fn damaged_maximum_entry_is_corrupt() {
-        let s = SimStorage::new(0, 64 << 20, 25).unwrap();
+        let s = SimStorage::new(0, 72 << 20, 25).unwrap();
         let clock = SimClock::new(1);
         let cache = Cache::small(&s, FRAMES).unwrap();
+        // A ring of 9 MiB: the largest entry and a few more.
         let opts = CreateOptions {
-            log_bytes: 16 << 20,
-            ..options(64 << 20)
+            log_bytes: 18 << 20,
+            ..options(72 << 20)
         };
         let mut e = Engine::create(&cache, &clock, &opts).unwrap();
         let mut model = Model::new();
@@ -2839,8 +3141,11 @@ mod tests {
         assert_eq!((o.groups, o.committed), (1, 2));
         assert_eq!(e.next_lsn - big, crate::log::MAX_ENTRY as u64);
         big_groups(&mut e, 3, &mut model);
+        let ring = e.log_capacity();
         drop(e);
-        s.rot(LOG_FIRST * BLOCK64 + big + (5 << 20), 1).unwrap();
+        let a = LOG_FIRST * BLOCK64 + big + (5 << 20);
+        s.rot(a, 1).unwrap();
+        s.rot(a + ring, 1).unwrap();
         let cache = Cache::small(&s, FRAMES).unwrap();
         assert!(matches!(
             Engine::open(&cache, &clock),
