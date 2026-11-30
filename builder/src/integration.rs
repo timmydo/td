@@ -51,7 +51,7 @@ const STEPS: &[Step] = &[
     Step {
         name: NATIVE_SERVER,
         argv: &[],
-        proves: "the KVM server provisions a NoCloud seed, obtains an isolated DHCP lease and DNS answer, retains Btrfs state after power loss, keeps a healthy candidate across reboot and rolls a failed candidate back",
+        proves: "the KVM server provisions a NoCloud seed, obtains an isolated DHCP lease and DNS answer, admits the seed key and refuses a stranger over guest-to-guest SSH, retains Btrfs state after power loss, keeps a healthy candidate across reboot and rolls a failed candidate back",
     },
     Step {
         name: "warm",

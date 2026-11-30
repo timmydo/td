@@ -4355,7 +4355,9 @@ restrictions. Stage 1's device descriptors do not cross exec.
 The host tool's three function-scoped allowances in `td-vmm/src/kvm.rs`
 cover one x86-64 syscall instruction, one adoption of the fresh RAM file, VM or vCPU
 descriptor and one bounded mutable slice over a live read/write mapping.
-The raw calls are memfd_create, mmap, munmap and ioctl. memfd_create
+The raw calls are memfd_create, mmap, munmap, ioctl and getsockopt.
+The paired NIC reads only SOL_SOCKET/SO_TYPE on its cloned stdin descriptor
+and requires SOCK_DGRAM and two unnamed AF_UNIX endpoints. memfd_create
 takes one fixed name and MFD_CLOEXEC. mmap maps the private memory file
 or vCPU descriptor shared read/write at offset zero. Only the memory file
 has positioned I/O, which checks every guest range.

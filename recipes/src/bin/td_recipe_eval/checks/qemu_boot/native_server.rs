@@ -12,8 +12,12 @@ use super::{
     SYSTEM_STATE_WRITABLE_MARKER, TD_FIRSTBOOT_HOST_KEY_PREFIX, TD_FIRSTBOOT_NEW_MARKER,
     TD_FIRSTBOOT_STABLE_MARKER,
 };
+mod peer;
 use std::io::{self, Read};
-use std::os::{fd::OwnedFd, unix::net::UnixStream};
+use std::os::{
+    fd::OwnedFd,
+    unix::net::{UnixDatagram, UnixStream},
+};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -60,7 +64,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
         selector: &selector,
         volume: &volume,
         seed: None,
-        isolated_network: false,
+        peer: None,
     };
     let mut original_key = None;
     for (token, firstboot, persist) in [
@@ -109,7 +113,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
         None,
         Some(&mut delivery),
     )?;
-    machine.nocloud(scratch.path(), &fixture.initial_id)?;
+    machine.nocloud(runner, scratch.path(), &fixture.initial_id)?;
     let trial = PathBuf::from(line(format_args!("{parent}/healthy-trial.btrfs"))?);
     let key = machine.transactions(&fixture.initial_id, &fixture.alternate_id, &trial)?;
     if original_key == Some(key) {
@@ -121,13 +125,19 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
 }
 
 impl Machine<'_> {
-    fn nocloud(&self, parent: &Path, initial: &str) -> Result<(), String> {
+    fn nocloud(
+        &self,
+        runner: &RecipeCheckRunner,
+        parent: &Path,
+        initial: &str,
+    ) -> Result<(), String> {
         let scratch =
             TempDir::new_in(parent, "nocloud").map_err(|e| error("create NoCloud fixture", e))?;
         let parent = scratch.to_str().ok_or("non-UTF-8 NoCloud scratch path")?;
         let volume = PathBuf::from(line(format_args!("{parent}/seeded.btrfs"))?);
         let seed = PathBuf::from(line(format_args!("{parent}/seed.iso"))?);
-        let key = super::server::AZURE_KEY;
+        let peer = peer::Peer::prepare(runner, scratch.path())?;
+        let key = peer.public_key.trim_end();
         super::server::write_server_seed(&seed, key)?;
         let digest = crate::sha256::sha256_file(&seed).map_err(|e| error("hash seed", e))?;
         crate::checks::bundle::copy_sparse_new(self.volume, &volume)
@@ -137,7 +147,7 @@ impl Machine<'_> {
         let seeded = Machine {
             volume: &volume,
             seed: Some((&seed, &metadata)),
-            isolated_network: true,
+            peer: Some(&peer),
             ..*self
         };
         let healthy = line(format_args!(
@@ -316,7 +326,7 @@ struct Machine<'a> {
     selector: &'a Path,
     volume: &'a Path,
     seed: Option<(&'a Path, &'a [&'a str])>,
-    isolated_network: bool,
+    peer: Option<&'a peer::Peer>,
 }
 
 impl Machine<'_> {
@@ -332,9 +342,16 @@ impl Machine<'_> {
             .arg(self.volume)
             .stdin(Stdio::null())
             .stdout(Stdio::from(OwnedFd::from(guest)));
-        if self.isolated_network {
-            command.args(["--net", "isolated"]);
-        }
+        let link = if self.peer.is_some() {
+            let (server, client) =
+                UnixDatagram::pair().map_err(|e| error("create Ethernet link", e))?;
+            command
+                .args(["--net", "pair-server"])
+                .stdin(Stdio::from(OwnedFd::from(server)));
+            Some(client)
+        } else {
+            None
+        };
         if let Some((path, _)) = self.seed {
             command.arg("--seed-ro").arg(path);
         }
@@ -351,24 +368,33 @@ impl Machine<'_> {
             self.seed.map(|(_, metadata)| metadata),
         )
         .map_err(|e| error(token, e))?;
-        match end {
-            End::Cut => child.stop().map_err(|e| error("cut power", e))?,
-            End::Reboot => loop {
-                if let Some(status) = child
-                    .0
-                    .try_wait()
-                    .map_err(|e| error("wait for guest reset", e))?
-                {
-                    if !status.success() {
-                        return Err(error("guest reset", status));
-                    }
-                    break;
-                }
-                if start.elapsed() >= timeout {
-                    return Err(message("td-vmm did not exit on guest reset"));
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            },
+        match (end, self.peer.zip(link)) {
+            (End::Cut, Some((peer, link))) => {
+                let fingerprint = key
+                    .as_ref()
+                    .ok_or("server did not report its SSH host key")?;
+                serial
+                    .set_read_timeout(None)
+                    .map_err(|e| error("server console timeout", e))?;
+                std::thread::scope(|scope| {
+                    let mut reader = &serial;
+                    let drain = std::thread::Builder::new()
+                        .spawn_scoped(scope, move || io::copy(&mut reader, &mut io::sink()))
+                        .map_err(|e| error("start server console drain", e))?;
+                    let login = peer.login(self.vmm, link, fingerprint);
+                    let cut = child.stop();
+                    // Also release the reader if a failed power cut left the writer open.
+                    let _ = serial.shutdown(std::net::Shutdown::Read);
+                    let drained = std::thread::ScopedJoinHandle::join(drain)
+                        .map_err(|_| message("server console drain panicked"))?;
+                    login?;
+                    cut.map_err(|e| error("cut power", e))?;
+                    drained.map_err(|e| error("drain server console", e))?;
+                    Ok::<_, String>(())
+                })?;
+            }
+            (End::Cut, None) => child.stop().map_err(|e| error("cut power", e))?,
+            (End::Reboot, _) => child.wait_reset(start, timeout)?,
         }
         check_persistent_volume(self.btrfs, self.volume)?;
         key.ok_or_else(|| message("boot reported no host key"))
@@ -378,6 +404,24 @@ impl Machine<'_> {
 struct Guest(Child);
 
 impl Guest {
+    fn wait_reset(&mut self, start: Instant, timeout: Duration) -> Result<(), String> {
+        loop {
+            if let Some(status) = self
+                .0
+                .try_wait()
+                .map_err(|e| error("wait for guest reset", e))?
+            {
+                if !status.success() {
+                    return Err(error("guest reset", status));
+                }
+                return Ok(());
+            }
+            if start.elapsed() >= timeout {
+                return Err(message("td-vmm did not exit on guest reset"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     fn stop(&mut self) -> io::Result<()> {
         use std::os::unix::process::ExitStatusExt;
         self.0.kill()?;

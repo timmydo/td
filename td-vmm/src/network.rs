@@ -1,17 +1,94 @@
-//! One private Ethernet segment. All replies are computed from guest frames
-//! on the vCPU thread. No host socket, route, or packet descriptor is opened.
+//! Private Ethernet segments with a local DHCP/DNS peer and an optional paired NIC.
 use crate::{invalid, virtio::Descriptor};
-use std::{fs::File, io, os::unix::fs::FileExt};
+use std::{
+    fs::File,
+    io,
+    os::unix::{fs::FileExt, net::UnixDatagram},
+    time::Duration,
+};
 
 pub(super) const MAC: [u8; 6] = [0x02, 0x54, 0x44, 0, 0, 2];
 const PEER_MAC: [u8; 6] = [0x02, 0x54, 0x44, 0, 0, 1];
 const PEER: [u8; 4] = [192, 0, 2, 1];
 const LEASE: [u8; 4] = [192, 0, 2, 2];
 const BROADCAST: [u8; 6] = [255; 6];
-const HEADER: usize = 10; // Legacy virtio_net_hdr without mergeable RX buffers.
+pub(super) const HEADER: usize = 10; // Legacy virtio_net_hdr without mergeable RX buffers.
 pub(super) const MAX_PACKET: usize = HEADER + 14 + 1500;
 
+#[derive(Clone, Copy)]
+struct Address {
+    mac: [u8; 6],
+    ip: [u8; 4],
+}
+
+const SERVER: Address = Address {
+    mac: MAC,
+    ip: LEASE,
+};
+const CLIENT: Address = Address {
+    mac: [2, 0x54, 0x44, 0, 0, 3],
+    ip: [192, 0, 2, 3],
+};
+
+pub(super) struct Nic {
+    local: Address,
+    other: Address,
+    wire: Option<UnixDatagram>,
+}
+
+impl Nic {
+    pub(super) fn isolated() -> Self {
+        Self {
+            local: SERVER,
+            other: CLIENT,
+            wire: None,
+        }
+    }
+    pub(super) fn paired(socket: UnixDatagram, client: bool) -> io::Result<Self> {
+        crate::kvm::require_datagram(&socket)?;
+        if !socket.local_addr()?.is_unnamed() || !socket.peer_addr()?.is_unnamed() {
+            return Err(invalid(
+                "paired Ethernet requires a private Unix socketpair on stdin",
+            ));
+        }
+        socket.set_nonblocking(false)?;
+        socket.set_read_timeout(Some(Duration::from_millis(100)))?;
+        socket.set_write_timeout(Some(Duration::from_millis(1)))?;
+        let (local, other) = if client {
+            (CLIENT, SERVER)
+        } else {
+            (SERVER, CLIENT)
+        };
+        Ok(Self {
+            local,
+            other,
+            wire: Some(socket),
+        })
+    }
+    pub(super) fn mac(&self) -> &[u8; 6] {
+        &self.local.mac
+    }
+    pub(super) fn receiver(&self) -> io::Result<Option<UnixDatagram>> {
+        self.wire.as_ref().map(UnixDatagram::try_clone).transpose()
+    }
+    pub(super) fn accepts(&self, frame: &[u8]) -> bool {
+        self.wire.is_some() && for_peer(frame, self.other, self.local)
+    }
+}
+
+/// Unicast to the other NIC, or an ARP request for its lease. DHCP and DNS
+/// terminate locally even when a second machine is attached.
+fn for_peer(frame: &[u8], from: Address, to: Address) -> bool {
+    frame.len() >= 14
+        && frame.get(6..12) == Some(&from.mac)
+        && (frame.get(..6) == Some(&to.mac)
+            || (frame.get(..6) == Some(&BROADCAST)
+                && frame.get(12..14) == Some(&[8, 6])
+                && frame.get(38..42) == Some(&to.ip)))
+}
+
 pub(super) fn transmit<'a>(
+    nic: &Nic,
     mem: &File,
     chain: &[Descriptor],
     frame: &mut [u8; MAX_PACKET],
@@ -41,9 +118,27 @@ pub(super) fn transmit<'a>(
     if hdr.get(..2) != Some(&[0, 0]) {
         return Ok(None);
     }
+    if let Some(wire) = &nic.wire {
+        if for_peer(ethernet, nic.local, nic.other) {
+            match wire.send(ethernet) {
+                Ok(_) => (),
+                // Link congestion and a peer that has powered off lose the frame.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::ConnectionRefused
+                            | io::ErrorKind::NotConnected
+                    ) => {}
+                Err(e) => return Err(e),
+            }
+            return Ok(None);
+        }
+    }
     let (rx_header, payload) = reply.split_at_mut(HEADER);
     rx_header.fill(0);
-    Ok(answer(ethernet, payload).and_then(|n| reply.get(..HEADER + n)))
+    Ok(answer(nic.local, ethernet, payload).and_then(|n| reply.get(..HEADER + n)))
 }
 
 pub(super) fn receive(mem: &File, chain: &[Descriptor], mut packet: &[u8]) -> io::Result<u32> {
@@ -99,19 +194,19 @@ fn udp_sum(ip: &[u8; 20], udp: &[u8]) -> Option<u16> {
     ))
 }
 
-fn answer(frame: &[u8], out: &mut [u8]) -> Option<usize> {
+fn answer(local: Address, frame: &[u8], out: &mut [u8]) -> Option<usize> {
     let (eth, payload) = frame.split_first_chunk::<14>()?;
-    if eth.get(6..12)? != MAC || !(eth.get(..6)? == PEER_MAC || eth.get(..6)? == BROADCAST) {
+    if eth.get(6..12)? != local.mac || !(eth.get(..6)? == PEER_MAC || eth.get(..6)? == BROADCAST) {
         return None;
     }
     let (header, reply) = out.split_first_chunk_mut::<14>()?;
-    put(header, 0, &MAC)?;
+    put(header, 0, &local.mac)?;
     put(header, 6, &PEER_MAC)?;
     put(header, 12, eth.get(12..)?)?;
     match word(eth, 12)? {
         0x0806 => {
             if payload.get(..8)? != [0, 1, 8, 0, 6, 4, 0, 1]
-                || payload.get(8..14)? != MAC
+                || payload.get(8..14)? != local.mac
                 || payload.get(24..28)? != PEER
             {
                 return None;
@@ -119,7 +214,7 @@ fn answer(frame: &[u8], out: &mut [u8]) -> Option<usize> {
             put(reply, 0, &[0, 1, 8, 0, 6, 4, 0, 2])?;
             put(reply, 8, &PEER_MAC)?;
             put(reply, 14, &PEER)?;
-            put(reply, 18, &MAC)?;
+            put(reply, 18, &local.mac)?;
             put(reply, 24, payload.get(14..18)?)?;
             Some(42)
         }
@@ -143,12 +238,12 @@ fn answer(frame: &[u8], out: &mut [u8]) -> Option<usize> {
             let (udpout, response) = rest.split_first_chunk_mut::<8>()?;
             let (size, dest) = match (word(ports, 0)?, word(ports, 2)?) {
                 (68, 67) if ip.get(16..20)? == [255; 4] || ip.get(16..20)? == PEER => {
-                    let size = dhcp(data, response)?;
+                    let size = dhcp(local, data, response)?;
                     put(header, 0, &BROADCAST)?;
                     (size, [255; 4])
                 }
-                (_, 53) if ip.get(12..16)? == LEASE && ip.get(16..20)? == PEER => {
-                    (dns(data, response)?, LEASE)
+                (_, 53) if ip.get(12..16)? == local.ip && ip.get(16..20)? == PEER => {
+                    (dns(data, response)?, local.ip)
                 }
                 _ => return None,
             };
@@ -178,10 +273,10 @@ fn answer(frame: &[u8], out: &mut [u8]) -> Option<usize> {
     }
 }
 
-fn dhcp(request: &[u8], reply: &mut [u8]) -> Option<usize> {
+fn dhcp(local: Address, request: &[u8], reply: &mut [u8]) -> Option<usize> {
     let (boot, mut opts) = request.split_first_chunk::<240>()?;
     let cookie = [99, 130, 83, 99];
-    if boot.get(..3)? != [1, 1, 6] || boot.get(28..34)? != MAC || boot.get(236..)? != cookie {
+    if boot.get(..3)? != [1, 1, 6] || boot.get(28..34)? != local.mac || boot.get(236..)? != cookie {
         return None;
     }
     let mut kind = None;
@@ -212,8 +307,8 @@ fn dhcp(request: &[u8], reply: &mut [u8]) -> Option<usize> {
     let ty = match kind? {
         1 => 2,
         3 if server.is_none_or(|s| s == PEER)
-            && (requested == Some(LEASE.as_slice())
-                || (requested.is_none() && boot.get(12..16)? == LEASE)) =>
+            && (requested == Some(local.ip.as_slice())
+                || (requested.is_none() && boot.get(12..16)? == local.ip)) =>
         {
             5
         }
@@ -224,8 +319,8 @@ fn dhcp(request: &[u8], reply: &mut [u8]) -> Option<usize> {
     put(head, 0, &[2, 1, 6, 0])?;
     put(head, 4, boot.get(4..8)?)?;
     put(head, 10, boot.get(10..12)?)?;
-    put(head, 16, &LEASE)?;
-    put(head, 28, &MAC)?;
+    put(head, 16, &local.ip)?;
+    put(head, 28, &local.mac)?;
     put(head, 236, &cookie)?;
     // One on-link DNS peer and one address. There is no default route.
     let options = [
@@ -260,6 +355,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn paired_link_accepts_only_a_datagram_pair_and_frames_for_its_peer() -> io::Result<()> {
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+        let (a, _b) = UnixStream::pair()?;
+        assert!(Nic::paired(UnixDatagram::from(OwnedFd::from(a)), true).is_err());
+        let (a, b) = UnixDatagram::pair()?;
+        // O_NONBLOCK on the inherited description must not defeat the receive timeout.
+        a.set_nonblocking(true)?;
+        let left = Nic::paired(a, false)?;
+        let recv = left
+            .receiver()?
+            .ok_or_else(|| invalid("missing receiver"))?;
+        let started = std::time::Instant::now();
+        let idle = recv.recv(&mut [0]);
+        assert!(idle.is_err_and(|e| matches!(
+            e.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        )));
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        let right = Nic::paired(b, true)?;
+        let mut frame = [0; 42];
+        frame[..6].copy_from_slice(left.mac());
+        frame[6..12].copy_from_slice(right.mac());
+        assert!(left.accepts(&frame));
+        assert!(!left.accepts(&frame[..12]));
+        assert!(!right.accepts(&frame));
+        frame[..6].copy_from_slice(&BROADCAST);
+        frame[12..14].copy_from_slice(&[8, 6]);
+        frame[38..42].copy_from_slice(&SERVER.ip);
+        assert!(left.accepts(&frame));
+        frame[38..42].copy_from_slice(&PEER);
+        assert!(!left.accepts(&frame));
+        Ok(())
+    }
+
+    #[test]
     fn dns_answers_only_the_private_question_and_address() {
         let question=b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07fixture\x04test\x00\x00\x01\x00\x01";
         let mut packet = vec![0; 42 + question.len()];
@@ -279,7 +409,7 @@ mod tests {
         udp[4..6].copy_from_slice(&len);
         udp[8..].copy_from_slice(question);
         let mut reply = [0u8; 1514];
-        let end = answer(&packet, &mut reply).unwrap();
+        let end = answer(SERVER, &packet, &mut reply).unwrap();
         assert_eq!(&reply[end - 4..end], &[192, 0, 2, 42]);
         assert_eq!(&reply[34..38], &[0, 53, 0x05, 0x39]);
         assert_eq!(&reply[42..44], &[0x12, 0x34]);
@@ -289,12 +419,12 @@ mod tests {
         );
         // A nonzero but incorrect UDP checksum and a different DNS name are both dropped.
         packet[40..42].copy_from_slice(&1u16.to_be_bytes());
-        assert!(answer(&packet, &mut reply).is_none());
+        assert!(answer(SERVER, &packet, &mut reply).is_none());
         packet[40..42].fill(0);
         packet[55] = b'x';
-        assert!(answer(&packet, &mut reply).is_none());
+        assert!(answer(SERVER, &packet, &mut reply).is_none());
         for len in 0..packet.len() {
-            assert!(answer(&packet[..len], &mut reply).is_none());
+            assert!(answer(SERVER, &packet[..len], &mut reply).is_none());
         }
     }
 
@@ -307,14 +437,14 @@ mod tests {
         packet[236..240].copy_from_slice(&[99, 130, 83, 99]);
         packet.extend_from_slice(&[53, 1, 3, 50, 4, 192, 0, 2, 2, 54, 4, 192, 0, 2, 1, 255]);
         let mut out = [0u8; 300];
-        assert_eq!(dhcp(&packet, &mut out), Some(300));
+        assert_eq!(dhcp(SERVER, &packet, &mut out), Some(300));
         assert_eq!(&out[4..8], &[1, 2, 3, 4]);
         assert_eq!(&out[16..20], &LEASE);
         assert_eq!(out[242], 5);
         packet[254] = 42;
-        assert_eq!(dhcp(&packet, &mut out), None);
+        assert_eq!(dhcp(SERVER, &packet, &mut out), None);
         packet[254] = 1;
         packet[248] = 7;
-        assert_eq!(dhcp(&packet, &mut out), None);
+        assert_eq!(dhcp(SERVER, &packet, &mut out), None);
     }
 }

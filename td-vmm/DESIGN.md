@@ -59,7 +59,7 @@ sentinel. Its device interface is specified by
 Without the option the machine has no NIC. Its receive and transmit queues
 use the same checked split-ring implementation and IRQ 11 as the disks.
 Only the MAC feature is offered. Each transmitted Ethernet frame can produce
-one reply in a posted receive buffer while the vCPU is stopped. Frame storage
+one local reply in a posted receive buffer while the vCPU is stopped. Frame storage
 is bounded by the 1500-byte MTU, and an unavailable receive buffer drops the
 reply. Every VM has its own segment entirely inside the monitor process.
 
@@ -69,6 +69,20 @@ one hour, and supplies itself as the DNS server. An IPv4 A query for
 `fixture.test` returns `192.0.2.42`. The segment has no default route,
 TAP device, host sockets or packet forwarding. It works with sandbox
 network access disabled.
+
+With `--net pair-server` and `--net pair-client`, the caller passes the
+two ends of an unnamed connected Unix datagram socketpair as the monitors'
+standard input. Each datagram carries one Ethernet frame. Each side retains
+its private DHCP/DNS peer. The client gets `192.0.2.3` and MAC
+`02:54:44:00:00:03`. ARP for the other guest and unicast to its MAC cross
+the link. Guest Linux supplies TCP. Both guests can run inside one sandbox
+with network access off.
+
+A receive thread stages one MTU-bounded frame and raises the shared IRQ to
+wake the vCPU. The vCPU services the posted RX ring on its next I/O exit.
+IRQ level changes, queue resets and frame delivery serialize on the same
+bus lock. The receive thread never accesses guest RAM. Oversized datagrams,
+congestion, and missing RX buffers can drop frames.
 
 ## Integration tier design
 
@@ -115,7 +129,10 @@ must boot the expected previous deployment, which must reach steady health
 with the original host key. Each boot is followed by an offline Btrfs check. A separate
 first boot attaches a read-only NoCloud seed to a private copy of the fresh
 disk. It checks the applied hostname, skipped RSA key, exact installed
-Ed25519 key file digest, steady health and unchanged seed bytes.
+Ed25519 key file digest, steady health and unchanged seed bytes. A separate
+diskless client boots on the paired segment, logs in with the seed key,
+compares its accepted host key with the server console fingerprint, and must
+receive a public-key refusal with an unrelated key.
 `qemu-boot-server` covers Azure and EC2, SSH login and firmware boots.
 
 With `--control SOCKET`, the initialized machine binds a mode-0600 Unix
@@ -129,8 +146,7 @@ The guest has no access to this host endpoint.
 Only `src/kvm.rs` can enter the kernel through raw calls, adopt a newly
 created descriptor, or borrow a mapping as bytes. It opens the fixed
 `/dev/kvm` path without following its final link, verifies character
-device 10:232 and API 12, and passes only value-pinned requests. The VM
-and vCPU are private to one thread. The registered RAM mapping outlives
+device 10:232 and API 12, and passes only value-pinned requests. Only the vCPU thread enters the vCPU. The link receiver can set the VM IRQ level. The registered RAM mapping outlives
 both descriptors. Userspace borrows RAM before registration and the
 vCPU run page between synchronous runs. All exit-data ranges are checked
 against the mapping. The optional disk is an explicitly named regular file. Device I/O uses

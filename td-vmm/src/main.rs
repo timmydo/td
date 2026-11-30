@@ -10,8 +10,8 @@ mod serial;
 mod virtio;
 
 use std::{
-    env, fs::File, io, os::unix::ffi::OsStrExt, os::unix::net::UnixDatagram, path::Path,
-    process::ExitCode,
+    env, fs::File, io, os::fd::AsFd, os::unix::ffi::OsStrExt, os::unix::net::UnixDatagram,
+    path::Path, process::ExitCode,
 };
 
 fn invalid(message: &'static str) -> io::Error {
@@ -43,7 +43,7 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm KERNEL INITRAMFS 'kernel command line' [--disk-ro RAW | --disk-rw RAW] [--seed-ro RAW] [--net isolated] [--control SOCKET] [--memory-mib 256..2048]",
+            "usage: td-vmm KERNEL INITRAMFS 'kernel command line' [--disk-ro RAW | --disk-rw RAW] [--seed-ro RAW] [--net isolated|pair-server|pair-client] [--control SOCKET] [--memory-mib 256..2048]",
         )
     };
     let kernel = args.next().ok_or_else(usage)?;
@@ -51,15 +51,22 @@ fn run() -> io::Result<()> {
     let append = args.next().ok_or_else(usage)?;
     let mut disk = None;
     let mut seed = None;
-    let mut isolated = false;
+    let mut nic = None;
     let mut control = None;
     let mut memory_mib = None;
     while let Some(flag) = args.next() {
         let path = args.next().ok_or_else(usage)?;
         if (flag == "--disk-rw" || flag == "--disk-ro") && disk.is_none() {
             disk = Some(block::Block::open(path.as_ref(), flag == "--disk-rw")?);
-        } else if flag == "--net" && path == "isolated" && !isolated {
-            isolated = true;
+        } else if flag == "--net" && nic.is_none() {
+            nic = Some(match path.to_str() {
+                Some("isolated") => network::Nic::isolated(),
+                Some(role @ ("pair-server" | "pair-client")) => {
+                    let fd = io::stdin().as_fd().try_clone_to_owned()?;
+                    network::Nic::paired(UnixDatagram::from(fd), role == "pair-client")?
+                }
+                _ => return Err(usage()),
+            });
         } else if flag == "--seed-ro" && seed.is_none() {
             seed = Some(path);
         } else if flag == "--control" && control.is_none() {
@@ -75,7 +82,7 @@ fn run() -> io::Result<()> {
             return Err(usage());
         }
     }
-    let bus = virtio::Bus::new(disk, seed.as_deref().map(Path::new), isolated)?;
+    let bus = virtio::Bus::new(disk, seed.as_deref().map(Path::new), nic)?;
     let mut memory = kvm::Ram::new(memory_mib.unwrap_or(256) << 20)?;
     let entry = boot::load(
         memory.bytes(),

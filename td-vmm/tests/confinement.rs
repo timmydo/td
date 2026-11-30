@@ -71,7 +71,7 @@ fn only_the_kvm_module_owns_raw_resources() {
                     "input::<KVM_CREATE_PIT2,_>(&pit)",
                 ),
                 ("CREATE_VCPU", "0xae41", "&vm", "0"),
-                ("RUN", "0xae80", "&cpu", "0"),
+                ("RUN", "0xae80", "cpu", "0"),
                 (
                     "IRQ_LINE",
                     "0x4008ae61",
@@ -86,10 +86,11 @@ fn only_the_kvm_module_owns_raw_resources() {
                 assert!(compact.contains(&format!("constKVM_{name}:usize={value};")));
                 assert!(compact.contains(&format!("ioctl({fd},KVM_{name},{argument})")));
             }
-            assert_eq!(compact.matches("syscall(").count(), 5);
+            assert_eq!(compact.matches("syscall(").count(), 6);
             assert_eq!(compact.matches("fresh(").count(), 4);
             assert_eq!(compact.matches("Mapping::map(").count(), 2);
             for shape in [
+                "syscall(55,[socket.as_raw_fd()asusize,1,3,(&rawmutkind)asusize,(&rawmutlen)asusize,0,])",
                 "syscall(16,[file.as_raw_fd()asusize,request,value,0,0,0])",
                 "syscall(9,[0,len,3,1,file.as_raw_fd()asusize,0])",
                 "fresh(syscall(319,[name.as_ptr()asusize,1,0,0,0,0])?)",

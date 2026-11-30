@@ -1,4 +1,4 @@
-//! Linux x86-64 KVM ABI. One thread owns the VM and every mapping.
+//! Linux x86-64 KVM ABI. One thread owns the vCPU and every mapping.
 use crate::{boot, invalid, serial::Uart};
 use std::{
     fs::{File, OpenOptions},
@@ -45,6 +45,27 @@ fn syscall(n: usize, args: [usize; 6]) -> io::Result<usize> {
     } else {
         Ok(out as usize)
     }
+}
+
+/// Linux x86-64 getsockopt(SOL_SOCKET, SO_TYPE) on the cloned link descriptor.
+pub(super) fn require_datagram(socket: &std::os::unix::net::UnixDatagram) -> io::Result<()> {
+    let mut kind = 0i32;
+    let mut len = size_of::<i32>() as u32;
+    syscall(
+        55,
+        [
+            socket.as_raw_fd() as usize,
+            1,
+            3,
+            (&raw mut kind) as usize,
+            (&raw mut len) as usize,
+            0,
+        ],
+    )?;
+    if len != size_of::<i32>() as u32 || kind != 2 {
+        return Err(invalid("expected a Unix datagram socketpair on stdin"));
+    }
+    Ok(())
 }
 
 fn ioctl(file: &File, request: usize, value: usize) -> io::Result<usize> {
@@ -240,7 +261,7 @@ fn set_cpu(kvm: &File, cpu: &File, entry: usize) -> io::Result<()> {
 pub(super) fn execute(
     ram: Ram,
     entry: usize,
-    mut bus: crate::virtio::Bus,
+    bus: crate::virtio::Bus,
     control: Option<&std::path::Path>,
 ) -> io::Result<()> {
     let kvm = OpenOptions::new()
@@ -282,11 +303,96 @@ pub(super) fn execute(
     if let Some(path) = control {
         crate::listen_control(path)?;
     }
+    let receiver = bus.receiver()?;
+    let shared = SharedBus {
+        bus: std::sync::Mutex::new(bus),
+        consumed: std::sync::Condvar::new(),
+        stopped: std::sync::atomic::AtomicBool::new(false),
+    };
+    let mem = &ram.1;
+    std::thread::scope(|scope| {
+        if let Some(socket) = receiver {
+            std::thread::Builder::new().spawn_scoped(scope, || {
+                if let Err(e) = shared.listen(socket, &vm) {
+                    eprintln!("td-vmm: Ethernet receiver: {e}");
+                    std::process::exit(1);
+                }
+            })?;
+        }
+        let result = run_cpu(&cpu, &vm, &mut run, mem, &shared);
+        let _guard = shared.lock()?;
+        shared
+            .stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+        shared.consumed.notify_all();
+        result
+    })
+}
+
+struct SharedBus {
+    bus: std::sync::Mutex<crate::virtio::Bus>,
+    consumed: std::sync::Condvar,
+    stopped: std::sync::atomic::AtomicBool,
+}
+impl SharedBus {
+    fn lock(&self) -> io::Result<std::sync::MutexGuard<'_, crate::virtio::Bus>> {
+        self.bus
+            .lock()
+            .map_err(|_| invalid("virtio bus lock poisoned"))
+    }
+    fn listen(&self, socket: std::os::unix::net::UnixDatagram, vm: &File) -> io::Result<()> {
+        use std::sync::atomic::Ordering;
+        // One extra byte distinguishes an oversized datagram from an MTU-sized one.
+        let mut frame = [0; crate::network::MAX_PACKET - crate::network::HEADER + 1];
+        while !self.stopped.load(Ordering::Acquire) {
+            let n = match socket.recv(&mut frame) {
+                Ok(n) if n < frame.len() => n,
+                Ok(_) => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue
+                }
+                Err(e) => return Err(e),
+            };
+            let mut bus = self
+                .consumed
+                .wait_while(self.lock()?, |b| {
+                    b.pending() && !self.stopped.load(Ordering::Acquire)
+                })
+                .map_err(|_| invalid("virtio bus lock poisoned"))?;
+            if self.stopped.load(Ordering::Acquire) {
+                break;
+            }
+            let before = bus.irq();
+            if let Some(bytes) = frame.get(..n) {
+                bus.stage(bytes);
+            }
+            if before != bus.irq() {
+                set_irq(vm, bus.irq())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn run_cpu(
+    cpu: &File,
+    vm: &File,
+    run: &mut Mapping,
+    mem: &File,
+    shared: &SharedBus,
+) -> io::Result<()> {
     let mut uart = Uart::default();
     let mut console = io::stdout().lock();
     let mut clock_select = 0u8;
     loop {
-        match ioctl(&cpu, KVM_RUN, 0) {
+        match ioctl(cpu, KVM_RUN, 0) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             result => result?,
         };
@@ -312,11 +418,18 @@ pub(super) fn execute(
                     if direction == 0 {
                         word.fill(0xff);
                     }
-                    let before = bus.irq();
-                    bus.port(port, word, direction == 0, &ram.1)?;
-                    let irq = bus.irq();
-                    if irq != before {
-                        set_irq(&vm, irq)?;
+                    {
+                        let mut bus = shared.lock()?;
+                        let pending = bus.pending();
+                        let before = bus.irq();
+                        bus.port(port, word, direction == 0, mem)?;
+                        let irq = bus.irq();
+                        if irq != before {
+                            set_irq(vm, irq)?;
+                        }
+                        if pending {
+                            shared.consumed.notify_one();
+                        }
                     }
                     if let [value] = word {
                         match port {
@@ -327,7 +440,7 @@ pub(super) fn execute(
                                     uart.write(port, *value, &mut console)?;
                                 }
                                 let irq = [4u32, u32::from(uart.irq())];
-                                set_irq(&vm, irq)?;
+                                set_irq(vm, irq)?;
                             }
                             0x70 if direction == 1 => clock_select = *value & 0x7f,
                             0x71 if direction == 0 => {

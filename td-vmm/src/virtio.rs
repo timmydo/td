@@ -6,7 +6,7 @@ const BAR_SIZE: u16 = 64;
 const IRQ: u8 = 11;
 enum Backend {
     Disk(Block),
-    Network,
+    Network(network::Nic),
 }
 struct Device {
     backend: Backend,
@@ -26,6 +26,8 @@ struct Queue {
 }
 pub(super) struct Bus {
     address: u32,
+    incoming: [u8; network::MAX_PACKET],
+    pending: usize,
     slots: [Option<Device>; 3],
 }
 
@@ -33,7 +35,7 @@ impl Bus {
     pub(super) fn new(
         primary: Option<Block>,
         seed: Option<&Path>,
-        isolated: bool,
+        nic: Option<network::Nic>,
     ) -> io::Result<Self> {
         let secondary = if let Some(path) = seed {
             if primary.is_none() {
@@ -47,20 +49,72 @@ impl Bus {
         };
         Ok(Self {
             address: 0,
+            incoming: [0; network::MAX_PACKET],
+            pending: 0,
             slots: [
                 primary.map(|b| Device::new(Backend::Disk(b), 0xc001)),
                 secondary.map(|b| Device::new(Backend::Disk(b), 0xc041)),
-                isolated.then(|| Device::new(Backend::Network, 0xc081)),
+                nic.map(|n| Device::new(Backend::Network(n), 0xc081)),
             ],
         })
     }
 
+    pub(super) fn receiver(&self) -> io::Result<Option<std::os::unix::net::UnixDatagram>> {
+        for device in self.slots.iter().flatten() {
+            if let Backend::Network(nic) = &device.backend {
+                return nic.receiver();
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.pending != 0
+    }
+
+    // A receive thread can wake a halted vCPU. Only the vCPU thread
+    // touches descriptor rings, when it exits to inspect the interrupt.
+    pub(super) fn stage(&mut self, frame: &[u8]) {
+        let Some(Some(device)) = self.slots.last() else {
+            return;
+        };
+        let Backend::Network(nic) = &device.backend else {
+            return;
+        };
+        if device.status & 0xc4 != 4 || device.command & 4 == 0 || !nic.accepts(frame) {
+            return;
+        }
+        if let Some(dst) = self
+            .incoming
+            .get_mut(network::HEADER..)
+            .and_then(|b| b.get_mut(..frame.len()))
+        {
+            dst.copy_from_slice(frame);
+            self.pending = network::HEADER + frame.len();
+        }
+    }
+
+    fn deliver(&mut self, mem: &File) -> io::Result<()> {
+        let len = std::mem::take(&mut self.pending);
+        if len != 0 {
+            let Some(Some(device)) = self.slots.last_mut() else {
+                return Ok(());
+            };
+            let packet = self
+                .incoming
+                .get(..len)
+                .ok_or_else(|| invalid("incoming frame size"))?;
+            let [rx, _] = &mut device.queues;
+            device.irq |= rx.drain(mem, 1, |chain| network::receive(mem, chain, packet))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn irq(&self) -> [u32; 2] {
-        let asserted = self
-            .slots
-            .iter()
-            .flatten()
-            .any(|d| d.irq && d.command & 0x400 == 0);
+        let asserted = self.slots.iter().flatten().any(|d| {
+            d.command & 0x400 == 0
+                && (d.irq || (matches!(d.backend, Backend::Network(_)) && self.pending()))
+        });
         [u32::from(IRQ), u32::from(asserted)]
     }
 
@@ -71,6 +125,7 @@ impl Bus {
         read: bool,
         mem: &File,
     ) -> io::Result<()> {
+        self.deliver(mem)?;
         if self.slots.iter().all(Option::is_none) {
             return Ok(());
         }
@@ -149,7 +204,7 @@ impl Device {
         let mut config = [0; 256];
         let (device, class, subsystem): (u32, u32, u32) = match self.backend {
             Backend::Disk(_) => (0x10011af4, 0x01000000, 0x00021af4),
-            Backend::Network => (0x10001af4, 0x02000000, 0x00011af4),
+            Backend::Network(_) => (0x10001af4, 0x02000000, 0x00011af4),
         };
         store(&mut config, 0, &device.to_le_bytes())?;
         store(&mut config, 4, &self.command.to_le_bytes())?;
@@ -170,7 +225,7 @@ impl Device {
     ) -> io::Result<()> {
         let (features, count) = match &self.backend {
             Backend::Disk(disk) => (disk.features(), 1),
-            Backend::Network => (1 << 5, 2), // VIRTIO_NET_F_MAC
+            Backend::Network(_) => (1 << 5, 2), // VIRTIO_NET_F_MAC
         };
         let queues = self
             .queues
@@ -188,7 +243,7 @@ impl Device {
             store(&mut regs, 18, &[self.status, u8::from(self.irq)])?;
             match &self.backend {
                 Backend::Disk(disk) => store(&mut regs, 20, &disk.sectors().to_le_bytes())?,
-                Backend::Network => store(&mut regs, 20, &network::MAC)?,
+                Backend::Network(nic) => store(&mut regs, 20, nic.mac())?,
             }
             if let Some(b) = regs.get(offset..).and_then(|s| s.get(..word.len())) {
                 word.copy_from_slice(b);
@@ -232,12 +287,14 @@ impl Device {
             (Backend::Disk(disk), 0) => {
                 self.irq |= rx.drain(mem, QUEUE, |c| disk.request(mem, c, self.negotiated))?
             }
-            (Backend::Network, 1) => {
+            (Backend::Network(nic), 1) => {
                 let mut frame = [0; network::MAX_PACKET];
                 let mut reply = [0; network::MAX_PACKET];
                 let mut received = false;
                 let sent = tx.drain(mem, QUEUE, |chain| {
-                    if let Some(answer) = network::transmit(mem, chain, &mut frame, &mut reply)? {
+                    if let Some(answer) =
+                        network::transmit(nic, mem, chain, &mut frame, &mut reply)?
+                    {
                         received |=
                             rx.drain(mem, 1, |chain| network::receive(mem, chain, answer))?;
                     }
@@ -363,6 +420,43 @@ mod tests {
     use super::*;
     use std::fs;
     #[test]
+    fn staged_frame_wakes_the_guest_then_dma_precedes_isr_acknowledgement() -> io::Result<()> {
+        use std::os::unix::net::UnixDatagram;
+        let (a, b) = UnixDatagram::pair()?;
+        let server = network::Nic::paired(a, false)?;
+        let client = network::Nic::paired(b, true)?;
+        let mut frame = [0; 64];
+        store(&mut frame, 0, server.mac())?;
+        store(&mut frame, 6, client.mac())?;
+        let dir = td_fs::TempDir::new("td-vmm-peer-rx")?;
+        let mem = File::create_new(dir.path().join("ram"))?;
+        mem.set_len(1 << 16)?;
+        let mut bus = Bus::new(None, None, Some(server))?;
+        bus.stage(&frame);
+        assert!(!bus.pending());
+        bus.port(0xcf8, &mut 0x80001804u32.to_le_bytes(), false, &mem)?;
+        bus.port(0xcfc, &mut 5u16.to_le_bytes(), false, &mem)?;
+        bus.port(0xc088, &mut 1u32.to_le_bytes(), false, &mem)?;
+        bus.port(0xc092, &mut [4], false, &mem)?;
+        // First RX descriptor at 0x1000, avail ring at 0x1800, used at 0x2000.
+        mem.write_all_at(&0x4000u64.to_le_bytes(), 0x1000)?;
+        mem.write_all_at(&128u32.to_le_bytes(), 0x1008)?;
+        mem.write_all_at(&2u16.to_le_bytes(), 0x100c)?;
+        mem.write_all_at(&1u16.to_le_bytes(), 0x1802)?;
+        bus.stage(&frame);
+        assert_eq!(bus.irq(), [11, 1]);
+        assert_eq!(read_at::<2>(&mem, 0x2002)?, [0, 0]);
+        let mut isr = [0];
+        bus.port(0xc093, &mut isr, true, &mem)?;
+        assert_eq!(isr, [1]);
+        assert_eq!(bus.irq(), [11, 0]);
+        assert!(!bus.pending());
+        assert_eq!(read_at::<2>(&mem, 0x2002)?, [1, 0]);
+        assert_eq!(read_at::<64>(&mem, 0x4000 + network::HEADER as u64)?, frame);
+        Ok(())
+    }
+
+    #[test]
     fn the_seed_has_independent_registers_and_shares_the_irq_level() -> io::Result<()> {
         let dir = td_fs::TempDir::new("td-vmm-two-disks")?;
         let image = dir.path().join("image");
@@ -370,9 +464,9 @@ mod tests {
         fs::write(&image, [0; 512])?;
         fs::write(&seed, [1; 1024])?;
         let mem = File::create_new(dir.path().join("ram"))?;
-        let mut bus = Bus::new(Some(Block::open(&image, true)?), Some(&seed), false)?;
+        let mut bus = Bus::new(Some(Block::open(&image, true)?), Some(&seed), None)?;
         assert!(Block::open(&seed, true).is_err());
-        assert!(Bus::new(None, Some(&seed), false).is_err());
+        assert!(Bus::new(None, Some(&seed), None).is_err());
 
         for (slot, base, features) in [(1, 0xc000, 1 << 9), (2, 0xc040, (1 << 9) | (1 << 5))] {
             let address = 0x80000004u32 | slot << 11;
