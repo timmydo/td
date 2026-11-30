@@ -12,12 +12,16 @@
 //! reader slots that readers on other threads share through
 //! [`Db::snapshot`] while the writer holds the engine mutably.
 
+use crate::blob::{self, BlobAdd, BlobChange, Run, Taken, MAX_BLOB_CHANGES, MAX_RUNS, RUN_LEN};
 use crate::btree::{self, Budget, Cursor, Direction, Root, Start, Step, Writer, MAX_HEIGHT};
 use crate::bytes::{put, put_u64, u64_at};
 use crate::cache::Cache;
 use crate::checksum::H128;
 use crate::db::{Attached, Db, Snapshot};
-use crate::error::Error;
+use crate::error::{
+    Error, BUSY_CACHE, BUSY_CACHE_TABLE, BUSY_GROUP_ALLOCS, BUSY_GROUP_RETRY, BUSY_RELEASES,
+    BUSY_SPACE_WAIT, BUSY_TXN_CACHE,
+};
 use crate::freeset::{BITS_PER_PAGE, RELEASE_RUNS};
 use crate::io::{Clock, IoOp, Storage};
 use crate::key::KEY_MAX;
@@ -34,19 +38,23 @@ pub use crate::receipt::{RECEIPTS, RECEIPT_EXPIRY};
 use crate::store::{Checkpoint, CreateOptions, Store};
 use crate::superblock::{self, Superblock};
 
-/// Reserved tree ids (DESIGN.md §8). The directory and the receipt
-/// trees, [`RECEIPTS`] and [`RECEIPT_EXPIRY`], are the engine's own;
+/// Reserved tree ids (DESIGN.md §8). The directory, the blobs tree and
+/// the receipt trees, [`RECEIPTS`] and [`RECEIPT_EXPIRY`], are the
+/// engine's own;
 /// ids 7..16 are reserved for later system relations.
 pub const DIRECTORY: u32 = 0;
 pub const CATALOG: u32 = 1;
 pub const SCHEMA_LEDGER: u32 = 2;
-pub const BLOBS: u32 = 4;
+pub use crate::blob::BLOBS;
 pub const STATISTICS: u32 = 5;
 pub const FIRST_USER_TREE: u32 = 16;
 /// Trees one store may hold (DESIGN.md §18).
 pub const MAX_TREES: u32 = 4096;
 /// Tree operations one transaction may carry (DESIGN.md §18).
 pub const MAX_TXN_OPS: usize = 32_768;
+/// A checkpoint is due once this many blob bytes were linked since the
+/// last (DESIGN.md §6).
+pub const CHECKPOINT_BLOB_BYTES: u64 = 1 << 30;
 /// A checkpoint is due this long after the last with commits pending.
 pub const CHECKPOINT_INTERVAL_NS: u64 = 60_000_000_000;
 /// Opens a caller tries after `LogChanged` before treating the store as
@@ -165,6 +173,9 @@ pub struct TxnRequest<'a> {
     /// 16 KiB.
     pub result: &'a [u8],
     pub ops: &'a [Op<'a>],
+    /// Blob references gained and lost, at most 64; applied before
+    /// `ops`, gains first (DESIGN.md §11).
+    pub blobs: &'a [BlobChange],
 }
 
 /// `Resolve` (DESIGN.md §12): what became of (`role`, `op_id`).
@@ -423,13 +434,25 @@ pub(crate) fn fatal(e: &Error) -> bool {
     }
 }
 
+/// An error that is fatal when re-applied members meet it: what they
+/// read once has since become unreadable or damaged.
+fn damage(e: &Error) -> bool {
+    matches!(e, Error::Io(_) | Error::Corrupt(_))
+}
+
 fn unsealed_ptr(ptr: Pointer) -> bool {
     !ptr.is_null() && ptr.checksum == H128::ZERO
 }
 
 /// Whether a transaction may create tree `tree`.
 fn creatable(tree: u32) -> bool {
-    ((CATALOG..=STATISTICS).contains(&tree) && tree != RECEIPTS) || tree >= FIRST_USER_TREE
+    ((CATALOG..=STATISTICS).contains(&tree) && !engine_tree(tree)) || tree >= FIRST_USER_TREE
+}
+
+/// The trees the engine creates itself, in a transaction that first
+/// needs one, and replay after it.
+fn engine_tree(tree: u32) -> bool {
+    tree == BLOBS || tree == RECEIPTS || tree == RECEIPT_EXPIRY
 }
 
 fn check_kv(key: &[u8], value: Option<&[u8]>) -> Result<(), Error> {
@@ -461,10 +484,34 @@ fn request_size(req: &Request<'_>) -> Result<usize, Error> {
             } else {
                 receipt::MAX_OPS
             };
-            if t.ops.len().saturating_add(receipt_ops) > MAX_TXN_OPS {
+            if t.blobs.len() > MAX_BLOB_CHANGES {
+                return Err(Error::Invalid("more than 64 blob references"));
+            }
+            // A gain is at most a link and a reference, after the blobs
+            // tree's creation.
+            let blob_ops = if t.blobs.is_empty() {
+                0
+            } else {
+                1 + 2 * t.blobs.len()
+            };
+            if t.ops
+                .len()
+                .saturating_add(receipt_ops)
+                .saturating_add(blob_ops)
+                > MAX_TXN_OPS
+            {
                 return Err(too_large);
             }
             let mut n = ops_len(t.ops).ok_or(Error::Invalid("transaction field too long"))?;
+            if !t.blobs.is_empty() {
+                n = n.saturating_add(BLOBS_TREE_LEN);
+            }
+            for change in t.blobs {
+                n = n.saturating_add(match change {
+                    BlobChange::Add(add) => add.log_len(),
+                    BlobChange::Remove(_) => blob::REF_LEN,
+                });
+            }
             if t.op_id != NO_OP_ID {
                 let head = Head::new(
                     Status::Committed,
@@ -494,6 +541,9 @@ fn request_size(req: &Request<'_>) -> Result<usize, Error> {
     }
 }
 
+/// Log bytes of the blobs tree's creation.
+const BLOBS_TREE_LEN: usize = 6;
+
 /// Log bytes of a fence receipt's record, its trees' creation included.
 fn fence_size(role: u16, op_id: &[u8; 16]) -> usize {
     let rows = Head::new(Status::Abandoned, [0; 32], 0, 0, 0, &[], 0)
@@ -520,23 +570,26 @@ pub fn space_reserve(grid: u64) -> u64 {
         .max(RESERVE_MIN.min(grid / 4))
 }
 
-/// Whether a transaction reclaims space: it has ops and they only
-/// delete and drop (DESIGN.md §6), until commands can declare it.
-fn reclaims(ops: &[Op<'_>]) -> bool {
-    !ops.is_empty()
+/// Whether a transaction reclaims space: it changes something, and only
+/// deletes rows, drops trees and loses blob references (DESIGN.md §6),
+/// until commands can declare it.
+fn reclaims(ops: &[Op<'_>], blobs: &[BlobChange]) -> bool {
+    (!ops.is_empty() || !blobs.is_empty())
         && ops
             .iter()
             .all(|op| matches!(op, Op::Delete { .. } | Op::TreeDrop { .. }))
+        && blobs.iter().all(|b| matches!(b, BlobChange::Remove(_)))
 }
 
 /// The part of the space reserve `reserve` a transaction must leave
-/// (DESIGN.md §6): a reclaiming one may take it all without a receipt
-/// and half with one, whose puts may take up to 17 KiB; maintenance
-/// takes it all, so that it and receipt-less deletes always can run.
+/// (DESIGN.md §6): a reclaiming one may take it all without a receipt;
+/// with one, whose puts may take up to 17 KiB, it leaves half, and never
+/// less than [`RESERVE_MIN`], what one maintenance step needs, so that
+/// maintenance and receipt-less deletes always can run.
 fn reserve_left(reserve: u64, reclaiming: bool, receipt: bool) -> u64 {
     match (reclaiming, receipt) {
         (false, _) => reserve,
-        (true, true) => reserve.div_ceil(2),
+        (true, true) => reserve.div_ceil(2).max(RESERVE_MIN).min(reserve),
         (true, false) => 0,
     }
 }
@@ -587,6 +640,13 @@ pub struct Engine<'d, S: Storage + Copy, C: Clock> {
     /// Blocks withheld from ordinary transactions. Derived from the
     /// grid at open: growing the store must recompute it.
     reserve: u64,
+    /// A ticket's chunk hashes, copied for its link: `blob_max`'s worth.
+    link_hashes: Vec<u8>,
+    /// Blob bytes linked since the last checkpoint.
+    linked_bytes: u64,
+    /// The monotonic time the open group began: its members judge
+    /// tickets' deadlines by it, the first time and when re-applied.
+    group_ns: u64,
     /// Unsealed frames at which sealing seals the directory between its
     /// updates, so that a group changing many trees never pins the
     /// cache full: a quarter of the frames.
@@ -594,6 +654,12 @@ pub struct Engine<'d, S: Storage + Copy, C: Clock> {
     /// Groups discarded and applied again.
     #[cfg(test)]
     discards: u64,
+    /// Called with a count before each guarded operation's check, to
+    /// act at that point of a group.
+    #[cfg(test)]
+    hook: Option<&'d (dyn Fn(u64) + Sync)>,
+    #[cfg(test)]
+    guards: u64,
     /// Blocks a checkpoint needs: every bitmap page and the index.
     /// Derived from the block count at open: growing the store must
     /// recompute it.
@@ -609,10 +675,11 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     pub fn create(db: &'d Db<S, C>, opts: &CreateOptions) -> Result<Self, Error> {
         failing(db, || {
             let attached = db.attach()?;
-            let store = Store::create(*db.cache().storage(), opts)?;
+            let (store, free) = db.synced(|| Store::create(*db.cache().storage(), opts))?;
+            db.install_free(free)?;
             let engine = Self::assemble(db, attached, store)?;
             engine.db.publish(engine.published)?;
-            engine.db.serve()?;
+            engine.serve()?;
             Ok(engine)
         })
     }
@@ -628,10 +695,11 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     pub fn open(db: &'d Db<S, C>) -> Result<(Self, RecoveryReport), Error> {
         failing(db, || {
             let attached = db.attach()?;
-            let (store, repaired) = Store::open(*db.cache().storage())?;
+            let (store, free, repaired) = db.synced(|| Store::open(*db.cache().storage()))?;
+            db.install_free(free)?;
             let mut engine = Self::assemble(db, attached, store)?;
             let report = engine.recover(repaired)?;
-            engine.db.serve()?;
+            engine.serve()?;
             Ok((engine, report))
         })
     }
@@ -701,15 +769,44 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             victims: td_alloc::with_capacity(MAINTENANCE_RECEIPTS)?,
             new_horizon: None,
             reserve: space_reserve(sb.block_count.saturating_sub(store.grid_first())),
+            link_hashes: td_alloc::filled(
+                usize::try_from(blob::chunks(db.blob_max()?).saturating_mul(16))
+                    .map_err(|_| Error::Invalid("blob_max"))?,
+                0,
+            )?,
+            linked_bytes: 0,
+            group_ns: 0,
             dir_seal_pins: (cache.frames() / 4).max(1),
             #[cfg(test)]
             discards: 0,
+            #[cfg(test)]
+            hook: None,
+            #[cfg(test)]
+            guards: 0,
             checkpoint_need: sb.block_count.div_ceil(BITS_PER_PAGE) + 1,
             scratch: td_alloc::filled(1, [0; BLOCK])?,
             failed: false,
             last_checkpoint_ns: now,
             store,
         })
+    }
+
+    /// Call `hook` with a count before each guarded operation's check.
+    #[cfg(test)]
+    pub(crate) fn set_hook(&mut self, hook: &'d (dyn Fn(u64) + Sync)) {
+        self.hook = Some(hook);
+        self.guards = 0;
+    }
+
+    /// Let snapshots and uploads begin. An upload must leave what a
+    /// checkpoint, the space reserve and one insert need.
+    fn serve(&self) -> Result<(), Error> {
+        let floor = self
+            .checkpoint_need
+            .saturating_add(self.reserve)
+            .saturating_add(2 * OP_BLOCKS);
+        self.db.uploads_open(floor)?;
+        self.db.serve()
     }
 
     pub fn published(&self) -> Published {
@@ -745,6 +842,14 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
 
     pub fn failed(&self) -> bool {
         self.failed || self.db.failed()
+    }
+
+    /// The free set, locked: for tests, held one statement at a time.
+    #[cfg(test)]
+    pub(crate) fn free_set(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'d, crate::freeset::FreeSet>, Error> {
+        self.db.free_set()
     }
 
     /// Blocks withheld from ordinary transactions (DESIGN.md §6).
@@ -793,7 +898,10 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     /// used, half the cache dirty, the release queue half full, free
     /// blocks short while releases wait, or 60 s with commits pending.
     pub fn needs_checkpoint(&self) -> bool {
-        let free = self.store.free();
+        // A poisoned lock surfaces at the checkpoint.
+        let Ok(free) = self.db.free_set() else {
+            return true;
+        };
         let pending = free.pending_releases() as u64;
         let grid = free.blocks().saturating_sub(free.grid_first());
         let since = self
@@ -807,6 +915,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             || pending.saturating_mul(2) >= RELEASE_RUNS as u64
             || (pending > 0 && free.available().saturating_mul(4) < grid)
             || (behind && since >= CHECKPOINT_INTERVAL_NS)
+            || self.linked_bytes >= CHECKPOINT_BLOB_BYTES
     }
 
     // ---- reads ----
@@ -860,13 +969,20 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     /// this call closed before the failure are durable, but the error
     /// replaces their outcomes too, so every transaction of the call is
     /// `Unknown` to its client and resolves later through its receipt
-    /// (DESIGN.md §12).
+    /// (DESIGN.md §12). A group whose re-applied members are refused
+    /// again is abandoned instead: its requests and the call's later
+    /// ones are `Busy` to retry, the engine stays live, and groups the
+    /// call closed before keep their outcomes.
     pub fn run_group(&mut self, reqs: &[Request<'_>]) -> Result<GroupOutcome, Error> {
         self.live()?;
         if reqs.len() > GROUP_MAX {
             return Err(Error::Invalid("more than 64 transactions"));
         }
         self.answers_len = [None; GROUP_MAX];
+        // Between groups: no rollback can return what this gives back.
+        if let Err(e) = self.db.uploads_sweep() {
+            return Err(if fatal(&e) { self.fail(e) } else { e });
+        }
         let mut out = GroupOutcome::new(reqs.len());
         let mut g = Members {
             first_seq: 0,
@@ -875,6 +991,8 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         };
         let mut now = 0;
         let mut open = false;
+        // The first request the open group's outcomes may depend on.
+        let mut group_from = 0;
         for (i, req) in reqs.iter().enumerate() {
             let n = match request_size(req) {
                 Ok(n) => n,
@@ -918,9 +1036,11 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                     return Err(self.fail(e));
                 }
                 open = true;
+                group_from = i;
             }
             let now_ms = u64::try_from(now).unwrap_or(0);
-            let member = match self.admit(req, i, now_ms, no_room) {
+            let seq = g.first_seq + g.len as u64;
+            let member = match self.admit(req, i, seq, now_ms, no_room) {
                 Ok(Admit::Answer(o)) => {
                     out.set(i, o);
                     continue;
@@ -932,7 +1052,6 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                     continue;
                 }
             };
-            let seq = g.first_seq + g.len as u64;
             match self.apply_member(reqs, member, seq, now_ms, true) {
                 Ok(()) => {
                     if let Some(slot) = g.list.get_mut(g.len) {
@@ -951,8 +1070,21 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                     // A refusal before the request changed anything
                     // leaves the group as it was.
                     if self.txn_changed || self.writer.must_discard() {
-                        if let Err(e) = self.discard_and_reapply(&g, reqs, now_ms) {
-                            return Err(self.fail(e));
+                        match self.discard_and_reapply(&g, reqs, now_ms) {
+                            Ok(()) => {}
+                            Err(e) if fatal(&e) || damage(&e) => return Err(self.fail(e)),
+                            Err(_) => {
+                                // A second refusal, of what applied once:
+                                // something outside the group changed, as
+                                // readers pinning the cache. Nothing of the
+                                // group is durable or published, so it goes
+                                // whole and its members may be sent again.
+                                if let Err(e) = self.abandon_group(&mut g) {
+                                    return Err(self.fail(e));
+                                }
+                                self.retry_from(group_from, i, &mut out);
+                                return Ok(out);
+                            }
                         }
                     }
                 }
@@ -962,7 +1094,8 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             self.close(&mut g, now, &mut out)?;
         } else if open {
             // Nothing committed: nothing to undo but the mark.
-            if let Err(e) = self.writer.discard_group(self.store.free_mut()) {
+            let discarded = self.discard_writer().and_then(|()| self.group_ended());
+            if let Err(e) = discarded {
                 return Err(self.fail(e));
             }
         }
@@ -988,6 +1121,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         &mut self,
         req: &Request<'_>,
         i: usize,
+        seq: u64,
         now: u64,
         no_room: Option<Error>,
     ) -> Result<Admit, Error> {
@@ -1026,6 +1160,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                     return Err(e);
                 }
                 self.validate(t.ops)?;
+                self.validate_blobs(t.blobs, seq)?;
                 Ok(Admit::Apply(Member::Txn(i)))
             }
             Request::Resolve(r) => {
@@ -1071,7 +1206,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         guard: bool,
     ) -> Result<(), Error> {
         self.txn_changed = false;
-        self.txn_pending = self.store.free().pending_releases();
+        self.txn_pending = self.db.free_set()?.pending_releases();
         self.group.begin_txn()?;
         let r = self.apply_member_ops(reqs, member, seq, now, guard);
         self.engine_ops = false;
@@ -1098,7 +1233,9 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                     return Err(Error::Invalid("group member"));
                 };
                 let receipt = t.op_id != NO_OP_ID;
-                self.txn_leaves = reserve_left(self.reserve, reclaims(t.ops), receipt);
+                let reclaiming = reclaims(t.ops, t.blobs);
+                self.txn_leaves = reserve_left(self.reserve, reclaiming, receipt);
+                self.apply_blobs(t.blobs, seq, guard)?;
                 for op in t.ops {
                     self.apply_logged(*op, guard)?;
                 }
@@ -1156,6 +1293,100 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         }
         let rows = receipt::Rows::new(role, op_id, head, result)?;
         rows.each(|op| self.apply_logged(op, guard))
+    }
+
+    /// Apply a transaction's blob references: gains, each a link of a
+    /// new blob or a give-back of a duplicate's extents and a reference,
+    /// then losses (DESIGN.md §11).
+    fn apply_blobs(&mut self, blobs: &[BlobChange], seq: u64, guard: bool) -> Result<(), Error> {
+        let gains = blobs.iter().any(|b| matches!(b, BlobChange::Add(_)));
+        if gains && self.tree_now(BLOBS)?.is_none() {
+            self.engine_ops = true;
+            self.apply_logged(
+                Op::TreeNew {
+                    tree: BLOBS,
+                    kind: 0,
+                },
+                guard,
+            )?;
+        }
+        for change in blobs {
+            if let BlobChange::Add(add) = change {
+                self.add_blob(add, seq, guard)?;
+            }
+        }
+        for change in blobs {
+            if let BlobChange::Remove(id) = change {
+                self.apply_logged(Op::BlobRef { id, delta: -1 }, guard)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn add_blob(&mut self, add: &BlobAdd, seq: u64, guard: bool) -> Result<(), Error> {
+        let mut runs = [0u8; MAX_RUNS * RUN_LEN];
+        let mut hashes = std::mem::take(&mut self.link_hashes);
+        let r = match self
+            .db
+            .uploads_take(add, seq, self.group_ns, &mut runs, &mut hashes)
+        {
+            Ok((taken, nr, nh)) => {
+                // Taken: a discard must hand the ticket back.
+                self.txn_changed = true;
+                match (runs.get(..nr), hashes.get(..nh)) {
+                    (Some(runs), Some(h)) => self.link_taken(add, taken, runs, h, guard),
+                    _ => Err(Error::Invalid("blob link buffer")),
+                }
+            }
+            Err(e) => Err(e),
+        };
+        self.link_hashes = hashes;
+        r
+    }
+
+    fn link_taken(
+        &mut self,
+        add: &BlobAdd,
+        taken: Taken,
+        runs: &[u8],
+        hashes: &[u8],
+        guard: bool,
+    ) -> Result<(), Error> {
+        let id = add.id();
+        if taken == Taken::Fresh {
+            if self.blob_head(id)?.is_some() {
+                // Already stored: the upload's extents go back, unseen by
+                // the client, which cannot tell the two cases apart.
+                let mut free = self.db.free_set()?;
+                for r in runs.chunks(RUN_LEN) {
+                    let run = Run::decode(r).ok_or(Error::Invalid("blob extents"))?;
+                    free.give_back(run.start, run.blocks)?;
+                }
+            } else {
+                let length = add.length();
+                self.apply_logged(
+                    Op::BlobLink {
+                        id,
+                        length,
+                        runs,
+                        hashes,
+                    },
+                    guard,
+                )?;
+                self.linked_bytes = self.linked_bytes.saturating_add(length);
+            }
+        }
+        self.apply_logged(Op::BlobRef { id, delta: 1 }, guard)
+    }
+
+    /// The manifest head of blob `id` in the group's state.
+    fn blob_head(&mut self, id: &[u8; 32]) -> Result<Option<blob::Head>, Error> {
+        let Some(root) = self.tree_now(BLOBS)? else {
+            return Ok(None);
+        };
+        self.writer
+            .get(root, &blob::key(id, 0), blob::Head::decode)?
+            .transpose()
     }
 
     /// The root of `tree` in the group's state, `None` if it does not
@@ -1245,7 +1476,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
 
     fn close_inner(&mut self, g: &Members, now: i64) -> Result<(), Error> {
         let directory = self.seal_trees()?;
-        self.writer.end_group(self.store.free_mut())?;
+        self.writer.end_group(&mut *self.db.free_set()?)?;
         let seal = Seal {
             lsn: self.next_lsn,
             prev: self.chain,
@@ -1256,10 +1487,19 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         let (entry, header) = self.group.seal(&seal)?;
         self.ring
             .write(self.store.storage(), self.next_lsn, entry)?;
-        self.store.storage().sync()?;
+        let storage = *self.store.storage();
+        self.db.synced(|| storage.sync().map_err(Error::Io))?;
         self.next_lsn += header.size64();
         self.chain = header.checksum;
-        self.publish(header.last_seq(), directory, now)
+        self.publish(header.last_seq(), directory, now)?;
+        self.group_ended()
+    }
+
+    /// The open group committed or was discarded: uploads need no
+    /// longer leave it room, and its tickets are spent or free again.
+    fn group_ended(&mut self) -> Result<(), Error> {
+        self.db.free_set()?.clear_claim();
+        self.db.uploads_group_end()
     }
 
     /// Make the group's state the one new snapshots see: one swap under
@@ -1284,6 +1524,16 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         self.touched_ix.clear();
     }
 
+    /// Discard the writer's group, its free-set changes included.
+    fn discard_writer(&mut self) -> Result<(), Error> {
+        {
+            let mut free = self.db.free_set()?;
+            self.writer.discard_group(&mut free)?;
+        }
+        // After the free set rolled back its links and give-backs.
+        self.db.uploads_rollback()
+    }
+
     /// Start a group whose first commit is `first_seq`. Its pages are
     /// born at, and the pages it supersedes released after, that
     /// sequence: every snapshot and checkpoint is a group boundary, so
@@ -1293,7 +1543,48 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         self.changed_trees = 0;
         self.trees_start = self.trees;
         self.group.clear();
-        self.writer.begin(self.store.free_mut(), first_seq)
+        self.group_ns = self.db.clock().monotonic_ns();
+        let mut free = self.db.free_set()?;
+        free.clear_claim();
+        self.writer.begin(&mut free, first_seq)
+    }
+
+    /// Discard the open group whole: the trees, the free set, the
+    /// claim and the tickets are as they were when it began.
+    fn abandon_group(&mut self, g: &mut Members) -> Result<(), Error> {
+        self.discard_writer()?;
+        self.restart_trees();
+        g.len = 0;
+        self.group_ended()
+    }
+
+    /// Refuse, retryably, every request from `from` on whose outcome
+    /// rested on the abandoned group, `failed`'s own refusal and other
+    /// refusals kept, and every request after `failed`, not run.
+    fn retry_from(&mut self, from: usize, failed: usize, out: &mut GroupOutcome) {
+        let retry = Outcome::Rejected(Error::Busy(BUSY_GROUP_RETRY));
+        for k in from..out.len {
+            let refused = matches!(out.results.get(k), Some(Outcome::Rejected(_)));
+            if k > failed || !refused {
+                out.set(k, retry);
+                if let Some(a) = self.answers_len.get_mut(k) {
+                    *a = None;
+                }
+            }
+        }
+    }
+
+    /// The touched trees, the tree count and the open record as at the
+    /// group's start, its writer state discarded.
+    fn restart_trees(&mut self) {
+        for t in self.touched.iter_mut() {
+            t.info = t.start;
+            t.exists = t.start_exists;
+            t.changed = false;
+        }
+        self.changed_trees = 0;
+        self.trees = self.trees_start;
+        self.group.clear();
     }
 
     /// Discard the group's changes, then apply its other members again.
@@ -1307,19 +1598,14 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         {
             self.discards += 1;
         }
-        self.writer.discard_group(self.store.free_mut())?;
-        for t in self.touched.iter_mut() {
-            t.info = t.start;
-            t.exists = t.start_exists;
-            t.changed = false;
-        }
-        self.changed_trees = 0;
-        self.trees = self.trees_start;
-        self.group.clear();
-        self.writer.begin(self.store.free_mut(), g.first_seq)?;
+        self.discard_writer()?;
+        self.restart_trees();
+        self.writer.begin(&mut *self.db.free_set()?, g.first_seq)?;
         for (seq, member) in (g.first_seq..).zip(g.iter()) {
-            // They applied once against the same state, so they do again;
-            // a failure now is a second failure.
+            // They applied once against the same state, and nothing an
+            // upload does meanwhile decides them (DESIGN.md §11); a
+            // refusal now came from outside, as readers pinning the
+            // cache, and the caller abandons the group.
             self.apply_member(reqs, member, seq, now, true)?;
         }
         Ok(())
@@ -1331,8 +1617,8 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         self.overlay.clear();
         self.overlay_ops = 0;
         let mut trees = self.trees;
-        // Room is kept for the receipt trees until they exist, so that a
-        // full tree table never refuses a receipt part way through.
+        // Room is kept for the engine's trees until they exist, so that a
+        // full tree table never refuses a receipt or a link part way.
         let mut limit = None;
         for op in ops {
             match *op {
@@ -1355,7 +1641,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                         Some(max) => max,
                         None => {
                             let mut max = MAX_TREES;
-                            for t in [RECEIPTS, RECEIPT_EXPIRY] {
+                            for t in [BLOBS, RECEIPTS, RECEIPT_EXPIRY] {
                                 if self.tree_now(t)?.is_none() {
                                     max -= 1;
                                 }
@@ -1374,6 +1660,39 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                     self.require(tree)?;
                     trees -= 1;
                     self.plan(tree, false)?;
+                }
+                Op::BlobLink { .. } | Op::BlobRef { .. } => {
+                    return Err(Error::Invalid("blob operations are the engine's"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Check a transaction's blob references before applying any of it:
+    /// every ticket usable by it, every blob it loses a reference to
+    /// present with that many to lose.
+    fn validate_blobs(&mut self, blobs: &[BlobChange], seq: u64) -> Result<(), Error> {
+        for (i, change) in blobs.iter().enumerate() {
+            match change {
+                BlobChange::Add(add) => self.db.uploads_check(add, seq, self.group_ns)?,
+                BlobChange::Remove(id) => {
+                    let earlier = blobs.get(..i).unwrap_or_default();
+                    if earlier.iter().any(|b| b.id() == id) {
+                        continue;
+                    }
+                    let gained = blobs
+                        .iter()
+                        .filter(|b| matches!(b, BlobChange::Add(a) if a.id() == id))
+                        .count() as u64;
+                    let lost = blobs
+                        .iter()
+                        .filter(|b| matches!(b, BlobChange::Remove(r) if r == id))
+                        .count() as u64;
+                    let refs = self.blob_head(id)?.map_or(0, |h| h.refs);
+                    if refs.saturating_add(gained) < lost {
+                        return Err(Error::Invalid("blob reference not held"));
+                    }
                 }
             }
         }
@@ -1394,6 +1713,9 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         }
         if tree == RECEIPTS || tree == RECEIPT_EXPIRY {
             return Err(Error::Invalid("the receipts are the engine's"));
+        }
+        if tree == BLOBS {
+            return Err(Error::Invalid("the blobs tree is the engine's"));
         }
         if !self.exists_now(tree)? {
             return Err(Error::Invalid("unknown tree"));
@@ -1458,12 +1780,19 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     /// for the op, the directory updates the group owes, and a
     /// checkpoint after it, and, unless the transaction only deletes and
     /// drops, the space reserve beyond them (DESIGN.md §6).
-    fn guard(&self, blocks: u64, releases: u64) -> Result<(), Error> {
+    fn guard(&mut self, blocks: u64, releases: u64) -> Result<(), Error> {
+        #[cfg(test)]
+        {
+            if let Some(hook) = self.hook {
+                hook(self.guards);
+            }
+            self.guards += 1;
+        }
         let pinned = self.cache.unsealed() as u64;
         if pinned.saturating_add(blocks) > self.cache.frames() as u64 / 2 {
-            return Err(Error::Busy("transaction exceeds the cache"));
+            return Err(Error::Busy(BUSY_TXN_CACHE));
         }
-        let free = self.store.free();
+        let mut free = self.db.free_set()?;
         // One directory put per changed tree, this op's included.
         let owed = self.changed_trees + 1;
         let need_blocks = self
@@ -1477,18 +1806,21 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             .saturating_add(releases);
         if free.available() < need_blocks {
             return Err(if self.txn_pending > 0 {
-                Error::Busy("space awaits a checkpoint")
+                Error::Busy(BUSY_SPACE_WAIT)
             } else {
                 Error::Space
             });
         }
         if (free.release_room() as u64) < need_releases {
-            return Err(Error::Busy("release queue full"));
+            return Err(Error::Busy(BUSY_RELEASES));
         }
         let allocs = owed.saturating_mul(OP_BLOCKS).saturating_add(blocks);
         if (free.group_alloc_room() as u64) < allocs {
-            return Err(Error::Busy("group allocations"));
+            return Err(Error::Busy(BUSY_GROUP_ALLOCS));
         }
+        // Counted on under this lock: uploads leave it, so the op still
+        // finds it when it allocates, and so does a re-applied group.
+        free.raise_claim(need_blocks);
         Ok(())
     }
 
@@ -1532,11 +1864,11 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 }
                 self.writer.set_tree(tree);
                 let old = self.writer.get(t.info.root, key, <[u8]>::len)?;
-                let used = self.store.free().used();
+                let used = self.db.free_set()?.used();
                 let root = self
                     .writer
-                    .put(self.store.free_mut(), t.info.root, key, value)?;
-                let delta = self.store.free().used().wrapping_sub(used);
+                    .put(&mut *self.db.free_set()?, t.info.root, key, value)?;
+                let delta = self.db.free_set()?.used().wrapping_sub(used);
                 let gained = (key.len() + value.len()) as u64;
                 let entry = self.touched_mut(i)?;
                 entry.info.root = root;
@@ -1561,11 +1893,11 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 }
                 self.writer.set_tree(tree);
                 let old = self.writer.get(t.info.root, key, <[u8]>::len)?;
-                let used = self.store.free().used();
+                let used = self.db.free_set()?.used();
                 let (root, existed) =
                     self.writer
-                        .delete(self.store.free_mut(), t.info.root, key)?;
-                let delta = self.store.free().used().wrapping_sub(used);
+                        .delete(&mut *self.db.free_set()?, t.info.root, key)?;
+                let delta = self.db.free_set()?.used().wrapping_sub(used);
                 let entry = self.touched_mut(i)?;
                 entry.info.root = root;
                 entry.info.pages = entry.info.pages.wrapping_add(delta);
@@ -1576,10 +1908,9 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 self.mark_changed(i)
             }
             Op::TreeNew { tree, kind } => {
-                // The engine creates its receipt trees, and replay them;
-                // no other reserved id is ever created.
-                let engine_tree = tree == RECEIPTS || tree == RECEIPT_EXPIRY;
-                if !creatable(tree) && !(self.engine_ops && engine_tree) {
+                // The engine creates its own trees, and replay them; no
+                // other reserved id is ever created.
+                if !creatable(tree) && !(self.engine_ops && engine_tree(tree)) {
                     return Err(Error::Invalid("reserved tree id"));
                 }
                 if self.trees >= MAX_TREES {
@@ -1601,6 +1932,96 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 entry.info = TreeInfo::empty(kind);
                 self.trees += 1;
                 self.mark_changed(i)
+            }
+            Op::BlobLink {
+                id,
+                length,
+                runs,
+                hashes,
+            } => {
+                blob::check_link(length, runs, hashes)?;
+                let (_, t) = self.existing(BLOBS)?;
+                if self
+                    .writer
+                    .get(t.info.root, &blob::key(id, 0), |_| ())?
+                    .is_some()
+                {
+                    return Err(Error::Invalid("blob exists"));
+                }
+                self.txn_changed = true;
+                {
+                    let mut free = self.db.free_set()?;
+                    for r in runs.chunks(RUN_LEN) {
+                        let run = Run::decode(r).ok_or(Error::Invalid("blob extents"))?;
+                        free.link(run.start, run.blocks)?;
+                    }
+                }
+                blob::each_row(id, length, 0, runs, hashes, |key, value| {
+                    self.apply_op(
+                        Op::Put {
+                            tree: BLOBS,
+                            key,
+                            value,
+                        },
+                        guard,
+                    )
+                })
+            }
+            Op::BlobRef { id, delta } => {
+                let (_, t) = self.existing(BLOBS)?;
+                let mut v = [0u8; INLINE_MAX];
+                let key = blob::key(id, 0);
+                let len = self
+                    .writer
+                    .get(t.info.root, &key, |x| {
+                        v.get_mut(..x.len()).map(|d| {
+                            d.copy_from_slice(x);
+                            x.len()
+                        })
+                    })?
+                    .flatten()
+                    .ok_or(Error::Invalid("blob not stored"))?;
+                let old = v.get(..len).ok_or(Error::Invalid("blob manifest"))?;
+                let head = blob::Head::decode(old)?;
+                let refs = head
+                    .refs
+                    .checked_add_signed(i64::from(delta))
+                    .ok_or(Error::Invalid("blob reference not held"))?;
+                if refs > 0 {
+                    let mut out = [0u8; INLINE_MAX];
+                    let n = blob::with_refs(old, refs, &mut out)?;
+                    let value = out.get(..n).ok_or(Error::Invalid("blob manifest"))?;
+                    return self.apply_op(
+                        Op::Put {
+                            tree: BLOBS,
+                            key: &key,
+                            value,
+                        },
+                        guard,
+                    );
+                }
+                // The last reference: the rows go, and the extents are
+                // released at this commit.
+                if guard {
+                    self.guard(0, head.n as u64)?;
+                }
+                for p in 0..head.parts() {
+                    let part = u8::try_from(p).map_err(|_| Error::Invalid("blob manifest"))?;
+                    let key = blob::key(id, part);
+                    self.apply_op(
+                        Op::Delete {
+                            tree: BLOBS,
+                            key: &key,
+                        },
+                        guard,
+                    )?;
+                }
+                let commit = self.writer.commit();
+                let mut free = self.db.free_set()?;
+                for r in head.runs() {
+                    free.release(r.start, r.blocks, commit, 0)?;
+                }
+                Ok(())
             }
             Op::TreeDrop { tree } => {
                 let (i, t) = self.existing(tree)?;
@@ -1686,9 +2107,9 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     fn retire(&mut self, ptr: Pointer, commit: u64) -> Result<(), Error> {
         if unsealed_ptr(ptr) {
             self.cache.discard(ptr.address)?;
-            self.store.free_mut().free_unreferenced(ptr.address, 1)
+            self.db.free_set()?.free_unreferenced(ptr.address, 1)
         } else {
-            self.store.free_mut().release_bulk(ptr.address, commit)
+            self.db.free_set()?.release_bulk(ptr.address, commit)
         }
     }
 
@@ -1713,9 +2134,9 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             if t.exists {
                 dir = self
                     .writer
-                    .put(self.store.free_mut(), dir, &key, &t.info.encode())?;
+                    .put(&mut *self.db.free_set()?, dir, &key, &t.info.encode())?;
             } else if t.in_dir {
-                dir = self.writer.delete(self.store.free_mut(), dir, &key)?.0;
+                dir = self.writer.delete(&mut *self.db.free_set()?, dir, &key)?.0;
             }
             // Sealed frames can be evicted; the next update copies them,
             // which the guard's blocks and releases per owed update cover.
@@ -1734,6 +2155,9 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     /// against the newest state.
     pub fn receipt(&self, role: u16, op_id: &[u8; 16]) -> Result<Option<Head>, Error> {
         self.live()?;
+        if role == 0 {
+            return Err(Error::Invalid("role 0"));
+        }
         let Some(info) = self.tree_info(RECEIPTS)? else {
             return Ok(None);
         };
@@ -1838,7 +2262,8 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 Ok(()) => break,
                 Err(e) if fatal(&e) => return Err(self.fail(e)),
                 Err(e) => {
-                    if let Err(e) = self.writer.discard_group(self.store.free_mut()) {
+                    let discarded = self.discard_writer();
+                    if let Err(e) = discarded {
                         return Err(self.fail(e));
                     }
                     // A step too large for the cache, the release queue,
@@ -2105,8 +2530,11 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         // checkpoint's, and every release it reclaims came at or before
         // it, so nothing such a snapshot reaches is reclaimed.
         let oldest_pin = self.db.oldest_pin()?;
-        self.store.checkpoint(&next, oldest_pin)?;
+        let db = self.db;
+        let store = &mut self.store;
+        db.synced(|| store.checkpoint(&mut *db.free_set()?, &next, oldest_pin))?;
         self.last_checkpoint_ns = self.db.clock().monotonic_ns();
+        self.linked_bytes = 0;
         Ok(())
     }
 
@@ -2165,7 +2593,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         for slot in superblock::pair_slots(sb.sequence) {
             sb.encode(slot, &mut copy);
             storage.write_at(&copy, u64::from(slot) * BLOCK64)?;
-            storage.sync()?;
+            self.db.synced(|| storage.sync().map_err(Error::Io))?;
             bytes += superblock::LEN as u64;
         }
         Ok(bytes)
@@ -2293,6 +2721,23 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 .get(HEADER..HEADER + h.payload_len())
                 .ok_or(Error::Invalid("group buffer"))?;
             crate::log::validate(payload, h.count)?;
+            // Before replay allocates anything: every extent the log
+            // links, free in the checkpoint (DESIGN.md §7 step 3).
+            let db = self.db;
+            let mut txns = Txns::new(payload, h.count);
+            while let Some(t) = txns.next_txn()? {
+                let mut ops = t.ops();
+                while let Some(op) = ops.next_op()? {
+                    if let Op::BlobLink { runs, .. } = op {
+                        let mut free = db.free_set()?;
+                        for r in runs.chunks(RUN_LEN) {
+                            let run = Run::decode(r).ok_or(Error::corrupt("blob link", 0))?;
+                            free.reserve_run(run.start, run.blocks)
+                                .map_err(|_| Error::corrupt("blob extent not free", run.start))?;
+                        }
+                    }
+                }
+            }
             lsn += h.size64();
             chain = h.checksum;
             seq = h.last_seq();
@@ -2349,7 +2794,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         self.engine_ops = false;
         applied?;
         let directory = self.seal_trees().map_err(not_applicable)?;
-        self.writer.end_group(self.store.free_mut())?;
+        self.writer.end_group(&mut *self.db.free_set()?)?;
         self.next_lsn = h.lsn + h.size64();
         self.chain = h.checksum;
         self.publish(h.last_seq(), directory, h.now_ms)
@@ -2366,10 +2811,7 @@ fn halves(e: &Error) -> bool {
         e,
         Error::Space
             | Error::Busy(
-                "transaction exceeds the cache"
-                    | "cache"
-                    | "release queue full"
-                    | "group allocations"
+                BUSY_TXN_CACHE | BUSY_CACHE | BUSY_CACHE_TABLE | BUSY_RELEASES | BUSY_GROUP_ALLOCS
             )
     )
 }
@@ -2477,6 +2919,29 @@ mod tests {
         Del(u32, Vec<u8>),
         New(u32, u8),
         Drop(u32),
+        /// Upload these bytes and reference the blob.
+        BlobAdd(Vec<u8>),
+        /// Drop a reference to the blob of these bytes.
+        BlobDel(Vec<u8>),
+    }
+
+    /// The model's pseudo tree of blobs: id to references and bytes.
+    const BLOB_MODEL: u32 = u32::MAX;
+
+    fn blob_id(data: &[u8]) -> [u8; 32] {
+        crate::checksum::sha256(data)
+    }
+
+    /// Upload `data` whole through `db`.
+    fn upload<'d>(
+        db: &'d SimDb<'d>,
+        data: &[u8],
+    ) -> Result<crate::blob::Ticket<'d, &'d SimStorage, &'d SimClock>, Error> {
+        let mut u = db.begin_upload(data.len() as u64, &blob_id(data), 60_000)?;
+        for frame in data.chunks(crate::blob::MAX_FRAME) {
+            u.write(frame)?;
+        }
+        u.end()
     }
 
     #[derive(Clone, Debug)]
@@ -2516,45 +2981,68 @@ mod tests {
     /// Run `txns` as transactions of role 1, each with a receipt when
     /// `receipts`, its op id from its tag and its request its tag.
     fn run_with(e: &mut Sim<'_>, txns: &[T], receipts: bool) -> Result<GroupOutcome, Error> {
-        let ops: Vec<Vec<Op<'_>>> = txns
-            .iter()
-            .map(|t| {
-                t.ops
-                    .iter()
-                    .map(|o| match o {
-                        O::Put(t, k, v) => Op::Put {
-                            tree: *t,
-                            key: k,
-                            value: v,
-                        },
-                        O::Del(t, k) => Op::Delete { tree: *t, key: k },
-                        O::New(t, kind) => Op::TreeNew {
-                            tree: *t,
-                            kind: *kind,
-                        },
-                        O::Drop(t) => Op::TreeDrop { tree: *t },
-                    })
-                    .collect()
-            })
-            .collect();
+        let ops: Vec<Vec<Op<'_>>> = txns.iter().map(|t| tree_ops(&t.ops)).collect();
+        // Uploads first, as a client does before it sends the calls.
+        let db = e.db();
+        let mut tickets = Vec::new();
+        let mut blobs: Vec<Vec<BlobChange>> = Vec::new();
+        for t in txns {
+            let mut changes = Vec::new();
+            for o in &t.ops {
+                match o {
+                    O::BlobAdd(data) => {
+                        let ticket = upload(db, data)?;
+                        changes.push(BlobChange::Add(ticket.add()));
+                        tickets.push(ticket);
+                    }
+                    O::BlobDel(data) => changes.push(BlobChange::Remove(blob_id(data))),
+                    _ => {}
+                }
+            }
+            blobs.push(changes);
+        }
         let base = plain(e);
         let recs: Vec<Request<'_>> = ops
             .iter()
             .zip(txns)
-            .map(|(ops, t)| {
+            .zip(&blobs)
+            .map(|((ops, t), blobs)| {
                 Request::Txn(TxnRequest {
                     op_id: if receipts { tag_id(t.tag) } else { NO_OP_ID },
                     request: std::slice::from_ref(&t.tag),
                     ops,
+                    blobs,
                     ..base
                 })
             })
             .collect();
-        e.run_group(&recs)
+        let o = e.run_group(&recs);
+        drop(tickets);
+        o
+    }
+
+    /// The tree ops of a test transaction; its blob changes go apart.
+    fn tree_ops(ops: &[O]) -> Vec<Op<'_>> {
+        ops.iter()
+            .filter_map(|o| match o {
+                O::Put(t, k, v) => Some(Op::Put {
+                    tree: *t,
+                    key: k,
+                    value: v,
+                }),
+                O::Del(t, k) => Some(Op::Delete { tree: *t, key: k }),
+                O::New(t, kind) => Some(Op::TreeNew {
+                    tree: *t,
+                    kind: *kind,
+                }),
+                O::Drop(t) => Some(Op::TreeDrop { tree: *t }),
+                O::BlobAdd(_) | O::BlobDel(_) => None,
+            })
+            .collect()
     }
 
     /// A transaction with no receipt, valid now.
-    fn plain<'a>(e: &Sim<'_>) -> TxnRequest<'a> {
+    fn plain<'a, S: Storage + Copy, C: Clock>(e: &Engine<'_, S, C>) -> TxnRequest<'a> {
         TxnRequest {
             role: 1,
             op_id: NO_OP_ID,
@@ -2565,6 +3053,7 @@ mod tests {
             request: &[],
             result: &[],
             ops: &[],
+            blobs: &[],
         }
     }
 
@@ -2583,6 +3072,29 @@ mod tests {
                 }
                 O::Drop(t) => {
                     model.remove(t).unwrap();
+                }
+                O::BlobAdd(data) => {
+                    let rows = &mut model.entry(BLOB_MODEL).or_insert((0, Rows::new())).1;
+                    let v = rows.entry(blob_id(data).to_vec()).or_insert_with(|| {
+                        let mut v = 0u64.to_be_bytes().to_vec();
+                        v.extend_from_slice(data);
+                        v
+                    });
+                    let refs = u64::from_be_bytes(v[..8].try_into().unwrap()) + 1;
+                    v[..8].copy_from_slice(&refs.to_be_bytes());
+                }
+                O::BlobDel(data) => {
+                    let rows = &mut model.get_mut(&BLOB_MODEL).unwrap().1;
+                    let id = blob_id(data).to_vec();
+                    let v = rows.get_mut(&id).unwrap();
+                    let refs = u64::from_be_bytes(v[..8].try_into().unwrap()) - 1;
+                    v[..8].copy_from_slice(&refs.to_be_bytes());
+                    if refs == 0 {
+                        rows.remove(&id);
+                        if rows.is_empty() {
+                            model.remove(&BLOB_MODEL);
+                        }
+                    }
                 }
             }
         }
@@ -2622,6 +3134,26 @@ mod tests {
             model.insert(tree, (info.kind, try_rows_at(snap, tree)?));
         }
         assert_eq!(snap.published().trees as usize, model.len());
+        let mut blobs = Rows::new();
+        if let Some((_, rows)) = model.get(&BLOBS) {
+            for k in rows.keys().filter(|k| k[32] == 0) {
+                let id: [u8; 32] = k[..32].try_into().unwrap();
+                let b = snap.blob(&id)?.unwrap();
+                let mut v = b.refs().to_be_bytes().to_vec();
+                let mut buf = vec![0u8; crate::blob::MAX_READ];
+                let mut at = 0;
+                while at < b.len() {
+                    let n = b.read(at, &mut buf)?;
+                    v.extend_from_slice(&buf[..n]);
+                    at += n as u64;
+                }
+                assert_eq!(blob_id(&v[8..]), id);
+                blobs.insert(id.to_vec(), v);
+            }
+        }
+        if !blobs.is_empty() {
+            model.insert(BLOB_MODEL, (0, blobs));
+        }
         Ok(model)
     }
 
@@ -2630,7 +3162,8 @@ mod tests {
         let snap = e.snapshot().unwrap();
         assert_eq!(snap.published(), e.published());
         let model = try_dump_at(&snap).unwrap();
-        assert_eq!(e.tree_count() as usize, model.len());
+        let blobs = usize::from(model.contains_key(&BLOB_MODEL));
+        assert_eq!(e.tree_count() as usize, model.len() - blobs);
         model
     }
 
@@ -2663,7 +3196,7 @@ mod tests {
     /// ones (superblocks, log, free set, tree pages).
     fn check_structure(e: &Sim<'_>) {
         let cache = e.cache();
-        let free = e.store().free();
+        let free = e.free_set().unwrap();
         let mut reach = vec![false; free.blocks() as usize];
         let mut mark = |a: u64| {
             assert!(!reach[a as usize], "block {a} reached twice");
@@ -2687,6 +3220,20 @@ mod tests {
             for a in pages {
                 mark(a);
             }
+            if tree == BLOBS {
+                for (k, v) in r.iter().filter(|(k, _)| k[32] == 0) {
+                    let head = crate::blob::Head::decode(v).unwrap();
+                    assert_eq!(
+                        head.parts(),
+                        r.keys().filter(|x| x[..32] == k[..32]).count()
+                    );
+                    for run in head.runs() {
+                        for a in run.start..run.start + u64::from(run.blocks) {
+                            mark(a);
+                        }
+                    }
+                }
+            }
         }
         let index = free.index();
         let mut block = [0u8; BLOCK];
@@ -2701,6 +3248,7 @@ mod tests {
         }
         for b in 0..free.blocks() {
             assert_eq!(free.is_live(b), reach[b as usize], "block {b}");
+            assert!(!(free.is_live(b) && free.is_reserved(b)), "block {b}");
         }
         assert_eq!(cache.unsealed(), 0);
     }
@@ -3017,6 +3565,33 @@ mod tests {
             ));
         }
         acts.push(Act::Checkpoint);
+        // Blobs: two linked beside a row, then a duplicate of one while
+        // the other loses its last reference; later the first goes too,
+        // and a new upload follows a checkpoint.
+        let (b1, b2) = (blob_bytes(70_000, 11), blob_bytes(20_000, 12));
+        let mut txn = |ops: Vec<O>| {
+            tag += 1;
+            T { tag, ops }
+        };
+        acts.push(Act::Group(vec![
+            txn(vec![
+                O::BlobAdd(b1.clone()),
+                O::Put(16, b"b1".to_vec(), b1[..32].to_vec()),
+            ]),
+            txn(vec![O::BlobAdd(b2.clone())]),
+        ]));
+        acts.push(Act::Group(vec![
+            txn(vec![O::BlobAdd(b1.clone())]),
+            txn(vec![O::BlobDel(b2.clone())]),
+        ]));
+        let late = vec![
+            Act::Group(vec![txn(vec![
+                O::BlobDel(b1.clone()),
+                O::BlobDel(b1.clone()),
+            ])]),
+            Act::Checkpoint,
+            Act::Group(vec![txn(vec![O::BlobAdd(blob_bytes(30_000, 13))])]),
+        ];
         let mut ops: Vec<O> = (0..70)
             .filter(|k| k % 3 != 0)
             .map(|k| O::Del(16, row_key(k)))
@@ -3029,6 +3604,7 @@ mod tests {
             &mut tag,
         ));
         acts.push(Act::Checkpoint);
+        acts.extend(late);
         acts.push(group_of(puts(16, 200..230, 3900, 8), 10, &mut tag));
         for (key, fill) in [(0, 9), (1, 10)] {
             acts.push(group_of(
@@ -3072,7 +3648,6 @@ mod tests {
     }
 
     /// Run `acts` on a new store with the power off after `cut` more
-    /// writes, syncs or extensions.
     /// writes, syncs or extensions. Readers are present: each act runs
     /// with the snapshots taken before it and the one before that
     /// pinned, and each is checked against the model as it is let go.
@@ -3184,6 +3759,7 @@ mod tests {
             assert_eq!(rows(&e, RECEIPT_EXPIRY).len(), receipts.len(), "{at}");
         }
         check_structure(&e);
+        assert_eq!(e.free_set().unwrap().reserved(), 0, "{at}");
         drop(e);
         assert_eq!(s.stats().unwrap().unsynced_rewrites, 0, "{at}");
     }
@@ -3821,7 +4397,7 @@ mod tests {
             }],
         )
         .unwrap();
-        let used = e.store().free().used();
+        let used = e.free_set().unwrap().used();
         for g in 0..12u32 {
             let txns: Vec<T> = (0..4u32)
                 .map(|t| T {
@@ -3863,7 +4439,7 @@ mod tests {
         e.checkpoint().unwrap();
         check_structure(&e);
         // One leaf for tree 17 and the directory's root.
-        assert_eq!(e.store().free().used(), used + 1);
+        assert_eq!(e.free_set().unwrap().used(), used + 1);
     }
 
     #[test]
@@ -3886,28 +4462,7 @@ mod tests {
         // Build the records outside the limited scope.
         let ops: Vec<Vec<Vec<Op<'_>>>> = groups
             .iter()
-            .map(|g| {
-                g.iter()
-                    .map(|t| {
-                        t.ops
-                            .iter()
-                            .map(|o| match o {
-                                O::Put(t, k, v) => Op::Put {
-                                    tree: *t,
-                                    key: k,
-                                    value: v,
-                                },
-                                O::Del(t, k) => Op::Delete { tree: *t, key: k },
-                                O::New(t, kind) => Op::TreeNew {
-                                    tree: *t,
-                                    kind: *kind,
-                                },
-                                O::Drop(t) => Op::TreeDrop { tree: *t },
-                            })
-                            .collect()
-                    })
-                    .collect()
-            })
+            .map(|g| g.iter().map(|t| tree_ops(&t.ops)).collect())
             .collect();
         // Every transaction writes a receipt; each group also resends
         // one and resolves one, and maintenance runs.
@@ -4185,8 +4740,8 @@ mod tests {
         // Each op needs release room for the directory updates its
         // group owes: 50 runs with one changed tree, 74 with two, 98
         // with three. Room for one: the second tree is refused at once.
-        let pending = e.store().free().pending_releases();
-        e.store.free_mut().cap_release_queue(pending + 60);
+        let pending = e.free_set().unwrap().pending_releases();
+        e.free_set().unwrap().cap_release_queue(pending + 60);
         let put = |tag, tree: u32| T {
             tag,
             ops: vec![O::Put(tree, vec![tag], vec![tag; 10])],
@@ -4197,8 +4752,8 @@ mod tests {
         assert_eq!(e.discards, 0);
         apply(&mut model, &put(1, 16));
         // Room for two: the third is refused part way through `both`.
-        let pending = e.store().free().pending_releases();
-        e.store.free_mut().cap_release_queue(pending + 90);
+        let pending = e.free_set().unwrap().pending_releases();
+        e.free_set().unwrap().cap_release_queue(pending + 90);
         let both = T {
             tag: 4,
             ops: vec![O::Put(17, vec![4], vec![4]), O::Put(18, vec![4], vec![4])],
@@ -4224,7 +4779,7 @@ mod tests {
         new_tree(&mut e, &mut model, 16);
         new_tree(&mut e, &mut model, 17);
         e.checkpoint().unwrap();
-        let used = e.store().free().used();
+        let used = e.free_set().unwrap().used();
         let build = |e: &mut Sim<'_>, model: &mut Model, tree: u32, n: u32| {
             for chunk in (0..n).collect::<Vec<_>>().chunks(20) {
                 let t = T {
@@ -4245,8 +4800,8 @@ mod tests {
         build(&mut e, &mut model, 16, 400);
         let pages = e.tree_info(16).unwrap().unwrap().pages;
         assert!(pages > 100, "{pages}");
-        let pending = e.store().free().pending_releases();
-        e.store.free_mut().cap_release_queue(pending + 60);
+        let pending = e.free_set().unwrap().pending_releases();
+        e.free_set().unwrap().cap_release_queue(pending + 60);
         let drop16 = T {
             tag: 2,
             ops: vec![O::Drop(16)],
@@ -4256,13 +4811,13 @@ mod tests {
             1
         );
         apply(&mut model, &drop16);
-        assert_eq!(e.store().free().bulk_pending(), pages);
+        assert_eq!(e.free_set().unwrap().bulk_pending(), pages);
         e.checkpoint().unwrap();
-        assert_eq!(e.store().free().bulk_pending(), 0);
-        assert_eq!(e.store().free().used(), used);
+        assert_eq!(e.free_set().unwrap().bulk_pending(), 0);
+        assert_eq!(e.free_set().unwrap().used(), used);
         check_structure(&e);
         // In a group discarded after it, the drop is undone and redone.
-        e.store.free_mut().cap_release_queue(RELEASE_RUNS);
+        e.free_set().unwrap().cap_release_queue(RELEASE_RUNS);
         new_tree(&mut e, &mut model, 18);
         build(&mut e, &mut model, 18, 120);
         let pages = e.tree_info(18).unwrap().unwrap().pages;
@@ -4282,7 +4837,7 @@ mod tests {
         );
         assert_eq!(e.discards, 1);
         apply(&mut model, &drop18);
-        assert_eq!(e.store().free().bulk_pending(), pages);
+        assert_eq!(e.free_set().unwrap().bulk_pending(), pages);
         assert_eq!(dump(&e), model);
         check_structure(&e);
         drop(e);
@@ -4592,7 +5147,7 @@ mod tests {
         assert!(held >= READERS, "{held} snapshots held across checkpoints");
         assert_eq!(db.snapshots(), 0);
         e.checkpoint().unwrap();
-        assert_eq!(e.store().free().pending_releases(), 0);
+        assert_eq!(e.free_set().unwrap().pending_releases(), 0);
         check_structure(&e);
     }
 
@@ -4770,7 +5325,7 @@ mod tests {
             for fill in 2..5 {
                 rewrite(&mut e, &mut model, fill);
             }
-            assert!(pages.iter().all(|&a| e.store().free().is_busy(a)));
+            assert!(pages.iter().all(|&a| e.free_set().unwrap().is_busy(a)));
             assert_eq!(try_dump_at(&old).unwrap(), want);
             clock.advance_ms(DEFAULT_SNAPSHOT_MAX_MS - 1);
             assert!(old.valid());
@@ -4787,7 +5342,7 @@ mod tests {
         e.checkpoint().unwrap();
         e.checkpoint().unwrap();
         assert_eq!(db.oldest_pin().unwrap(), u64::MAX);
-        assert!(pages.iter().all(|&a| !e.store().free().is_busy(a)));
+        assert!(pages.iter().all(|&a| !e.free_set().unwrap().is_busy(a)));
         assert_eq!(db.snapshots(), 1, "the revoked slot is held until dropped");
         // Reuse its blocks: allocation takes the lowest free ones.
         for fill in 5..8 {
@@ -4795,7 +5350,7 @@ mod tests {
         }
         let reused = pages
             .iter()
-            .filter(|&&a| e.store().free().is_live(a))
+            .filter(|&&a| e.free_set().unwrap().is_live(a))
             .count();
         assert!(
             reused * 2 > pages.len(),
@@ -4869,15 +5424,11 @@ mod tests {
             }
         }
         assert!(keys > 200 && checkpoints > 0, "{keys} rows, {checkpoints}");
-        let free = e.store().free();
-        assert!(
-            free.available() >= e.space_reserve(),
-            "{}",
-            free.available()
-        );
+        let available = e.free_set().unwrap().available();
+        assert!(available >= e.space_reserve(), "{available}");
         // Refused just short of the floor plus the reserve.
         let floor = e.checkpoint_need + 2 * OP_BLOCKS;
-        assert!(free.available() < floor + e.space_reserve());
+        assert!(available < floor + e.space_reserve());
         // A transaction that also inserts may not use the reserve.
         let mixed = T {
             tag: 2,
@@ -4895,7 +5446,7 @@ mod tests {
         };
         let mut dropped = false;
         for k in 0..keys / 2 {
-            let free = e.store().free().available();
+            let free = e.free_set().unwrap().available();
             if !dropped && free < e.checkpoint_need + OP_BLOCKS + e.space_reserve() {
                 let o = run(&mut e, std::slice::from_ref(&create)).unwrap();
                 assert!(matches!(o.results()[0], Outcome::Rejected(_)));
@@ -5555,6 +6106,7 @@ mod tests {
                         },
                         result: b"",
                         ops,
+                        blobs: &[],
                     };
                     if kind < 8 {
                         Request::Txn(t)
@@ -5731,7 +6283,7 @@ mod tests {
         // With no group open the floor is the checkpoint's; above it the
         // receipted ones left at least half the reserve.
         let reserve = e.space_reserve();
-        let left = e.store().free().available() - e.checkpoint_need;
+        let left = e.free_set().unwrap().available() - e.checkpoint_need;
         assert!(left >= reserve.div_ceil(2), "{left} of {reserve}");
         // Maintenance runs at once, in one step, and so do receipt-less
         // deletes.
@@ -5896,16 +6448,17 @@ mod tests {
         }
     }
 
-    /// The tree table keeps room for the receipt trees: a full table
-    /// refuses the client's tree, never a receipt part way through.
+    /// The tree table keeps room for the engine's trees: a full table
+    /// refuses the client's tree, never a receipt or a link part way
+    /// through. A client has 4,093 trees.
     #[test]
-    fn a_full_tree_table_keeps_room_for_the_receipt_trees() {
-        let s = SimStorage::new(0, 32 << 20, 58).unwrap();
+    fn a_full_tree_table_keeps_room_for_the_engine_trees() {
+        let s = SimStorage::new(0, 20 << 20, 58).unwrap();
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
-        let mut e = Engine::create(&db, &options(32 << 20)).unwrap();
+        let mut e = Engine::create(&db, &options(20 << 20)).unwrap();
         let mut model = Model::new();
-        let client = MAX_TREES - 2;
+        let client = MAX_TREES - 3;
         for from in (0..client).step_by(64) {
             let batch = (from..client.min(from + 64))
                 .map(|i| O::New(FIRST_USER_TREE + i, 0))
@@ -5937,6 +6490,18 @@ mod tests {
         let r = rtxn(&e, 1, rid(1), b"r", &put);
         assert!(matches!(
             one(&mut e, Request::Txn(r)),
+            Outcome::Committed(_)
+        ));
+        assert_eq!((e.tree_count(), e.discards), (MAX_TREES - 1, discards));
+        let data = blob_bytes(9000, 1);
+        let ticket = upload(&db, &data).unwrap();
+        let add = adds(std::slice::from_ref(&ticket));
+        let t = TxnRequest {
+            blobs: &add,
+            ..plain(&e)
+        };
+        assert!(matches!(
+            one(&mut e, Request::Txn(t)),
             Outcome::Committed(_)
         ));
         assert_eq!((e.tree_count(), e.discards), (MAX_TREES, discards));
@@ -6029,6 +6594,12 @@ mod tests {
         let db2 = new_db(&s2, FRAMES, &clock);
         let e2 = Engine::create(&db2, &options(4 << 20)).unwrap();
         assert_eq!(e2.receipt(1, &rid(1)).unwrap(), None);
+        // Role 0 holds the horizon, not receipts.
+        assert_eq!(e.receipt(0, &rid(1)), Err(Error::Invalid("role 0")));
+        assert_eq!(
+            e.snapshot().unwrap().receipt(0, &rid(1)),
+            Err(Error::Invalid("role 0"))
+        );
         assert_eq!(e2.snapshot().unwrap().receipt(1, &rid(1)).unwrap(), None);
     }
 
@@ -6174,6 +6745,1557 @@ mod tests {
         }
         assert!(!halves(&Error::Busy("space awaits a checkpoint")));
         assert!(halves(&Error::Space));
+    }
+
+    // ---- blobs ----
+
+    /// Bytes that differ along a blob, so a misplaced block shows.
+    fn blob_bytes(n: usize, seed: u8) -> Vec<u8> {
+        (0..n)
+            .map(|i| (i as u8).wrapping_mul(31) ^ ((i >> 8) as u8).wrapping_add(seed))
+            .collect()
+    }
+
+    /// The whole blob `id` through `snap`, every chunk verified.
+    fn read_blob(snap: &Snap<'_>, id: &[u8; 32]) -> Result<Vec<u8>, Error> {
+        let b = snap.blob(id)?.unwrap();
+        let mut out = vec![0u8; b.len() as usize];
+        let mut at = 0;
+        while at < out.len() {
+            let end = (at + crate::blob::MAX_READ).min(out.len());
+            assert_eq!(b.read(at as u64, &mut out[at..end])?, end - at);
+            at = end;
+        }
+        Ok(out)
+    }
+
+    /// Blob `id`'s manifest head in the published state.
+    fn blob_head_of(e: &Sim<'_>, id: &[u8; 32]) -> Option<crate::blob::Head> {
+        e.tree_info(BLOBS).unwrap()?;
+        e.get(BLOBS, &crate::blob::key(id, 0), |v| {
+            crate::blob::Head::decode(v).unwrap()
+        })
+        .unwrap()
+    }
+
+    /// With no pin and nothing waiting, every block is live, reserved
+    /// or free: nothing leaked busy.
+    fn assert_nothing_leaked(e: &mut Sim<'_>) {
+        e.checkpoint().unwrap();
+        e.checkpoint().unwrap();
+        let free = e.free_set().unwrap();
+        assert_eq!(free.pending_releases(), 0);
+        assert_eq!(
+            free.available(),
+            free.blocks() - free.used() - free.reserved()
+        );
+    }
+
+    fn adds<S: Storage, C: Clock>(tickets: &[crate::blob::Ticket<'_, S, C>]) -> Vec<BlobChange> {
+        tickets.iter().map(|t| BlobChange::Add(t.add())).collect()
+    }
+
+    /// Uploads of every shape, linked in one transaction beside rows
+    /// that name them, read back whole and in pieces through a
+    /// snapshot and after a reopen: one byte, a block, a chunk, chunks
+    /// and a partial one, and one whose hashes overflow the manifest's
+    /// first row.
+    #[test]
+    fn blobs_upload_link_and_read_back() {
+        // Small enough for the suite's shared memory ceiling.
+        let s = SimStorage::new(0, 24 << 20, 60).unwrap();
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(24 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+        let sizes = [0, 1, 8192, 65_536, 70_000, 300_000, 16_100_000];
+        // Made again when needed, so one copy is held at a time.
+        let data = |i: usize| blob_bytes(sizes[i], i as u8);
+        assert!(crate::blob::parts(16_100_000, 1) == 2);
+        let mut ids = Vec::new();
+        let tickets: Vec<_> = (0..sizes.len())
+            .map(|i| {
+                let d = data(i);
+                ids.push(blob_id(&d));
+                upload(&db, &d).unwrap()
+            })
+            .collect();
+        assert_eq!(db.uploads_in_progress().unwrap(), sizes.len());
+        let puts: Vec<Op<'_>> = ids
+            .iter()
+            .map(|id| Op::Put {
+                tree: 16,
+                key: &id[..8],
+                value: id,
+            })
+            .collect();
+        let changes = adds(&tickets);
+        let t = TxnRequest {
+            ops: &puts,
+            blobs: &changes,
+            ..plain(&e)
+        };
+        assert!(matches!(
+            one(&mut e, Request::Txn(t)),
+            Outcome::Committed(_)
+        ));
+        // Linked: the tickets are spent and hold nothing.
+        assert_eq!(db.uploads_in_progress().unwrap(), 0);
+        assert_eq!(e.free_set().unwrap().reserved(), 0);
+        drop(tickets);
+        let check = |e: &Sim<'_>| {
+            let snap = e.snapshot().unwrap();
+            let mut buf = vec![0u8; crate::blob::MAX_READ];
+            for (i, id) in ids.iter().enumerate() {
+                let d = &data(i);
+                let b = snap.blob(id).unwrap().unwrap();
+                assert_eq!((b.len(), b.refs()), (d.len() as u64, 1));
+                for (i, want) in d.chunks(crate::blob::MAX_READ).enumerate() {
+                    let at = (i * crate::blob::MAX_READ) as u64;
+                    assert_eq!(b.read(at, &mut buf).unwrap(), want.len());
+                    assert_eq!(&buf[..want.len()], want);
+                }
+                let n = d.len() as u64;
+                for (off, len) in [
+                    (1, 10),
+                    (65_530, 20),
+                    (n.saturating_sub(5), 9),
+                    (7, 200_000),
+                ] {
+                    if off > n {
+                        continue;
+                    }
+                    let mut buf = vec![0u8; len];
+                    let got = b.read(off, &mut buf).unwrap();
+                    let want = &d[off as usize..(off as usize + len).min(d.len())];
+                    assert_eq!(&buf[..got], want);
+                }
+                let mut big = vec![0u8; crate::blob::MAX_READ + 1];
+                assert_eq!(
+                    b.read(0, &mut big),
+                    Err(Error::Invalid("read over 256 KiB"))
+                );
+                assert_eq!(
+                    b.read(n + 1, &mut big[..1]),
+                    Err(Error::Invalid("read past the blob"))
+                );
+            }
+            assert!(snap.blob(&[7; 32]).unwrap().is_none());
+        };
+        check(&e);
+        check_structure(&e);
+        // The blobs tree is the engine's: a client neither writes it nor
+        // creates it.
+        let put = [Op::Put {
+            tree: BLOBS,
+            key: &[1; 33],
+            value: b"x",
+        }];
+        let t = TxnRequest {
+            ops: &put,
+            ..plain(&e)
+        };
+        assert_eq!(
+            one(&mut e, Request::Txn(t)),
+            Outcome::Rejected(Error::Invalid("the blobs tree is the engine's"))
+        );
+        let link = [Op::BlobRef {
+            id: &ids[0],
+            delta: 1,
+        }];
+        let t = TxnRequest {
+            ops: &link,
+            ..plain(&e)
+        };
+        assert_eq!(
+            one(&mut e, Request::Txn(t)),
+            Outcome::Rejected(Error::Invalid("blob operations are the engine's"))
+        );
+        drop(e);
+        let db = new_db(&s, FRAMES, &clock);
+        let (e, _) = Engine::open(&db).unwrap();
+        check(&e);
+        check_structure(&e);
+        // Before the blobs tree exists, it is no client's to create.
+        let s2 = sim(69);
+        let db2 = new_db(&s2, FRAMES, &clock);
+        let mut e2 = Engine::create(&db2, &options(4 << 20)).unwrap();
+        let new = [Op::TreeNew {
+            tree: BLOBS,
+            kind: 0,
+        }];
+        let t = TxnRequest {
+            ops: &new,
+            ..plain(&e2)
+        };
+        assert_eq!(
+            one(&mut e2, Request::Txn(t)),
+            Outcome::Rejected(Error::Invalid("reserved tree id"))
+        );
+    }
+
+    /// A chunk whose bytes rotted is refused, naming the blob and the
+    /// chunk, while the others still read.
+    #[test]
+    fn a_damaged_chunk_is_corrupt_naming_the_blob() {
+        let s = sim(61);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let data = blob_bytes(200_000, 3);
+        let id = blob_id(&data);
+        let ticket = upload(&db, &data).unwrap();
+        let changes = adds(std::slice::from_ref(&ticket));
+        let t = TxnRequest {
+            blobs: &changes,
+            ..plain(&e)
+        };
+        assert!(matches!(
+            one(&mut e, Request::Txn(t)),
+            Outcome::Committed(_)
+        ));
+        e.checkpoint().unwrap();
+        // Byte 70,000 lies in chunk 1.
+        let head = blob_head_of(&e, &id).unwrap();
+        let mut at = 70_000u64;
+        let mut device = None;
+        for r in head.runs() {
+            let len = u64::from(r.blocks) * BLOCK64;
+            if at < len {
+                device = Some(r.start * BLOCK64 + at);
+                break;
+            }
+            at -= len;
+        }
+        s.rot(device.unwrap(), 1).unwrap();
+        let snap = e.snapshot().unwrap();
+        let b = snap.blob(&id).unwrap().unwrap();
+        let mut buf = vec![0u8; 1000];
+        assert_eq!(b.read(0, &mut buf).unwrap(), 1000);
+        assert_eq!(&buf[..], &data[..1000]);
+        let damaged = Error::BlobCorrupt(crate::error::BlobDamage { id, chunk: 1 });
+        assert_eq!(b.read(66_000, &mut buf), Err(damaged));
+        let mut wide = vec![7u8; 200_000];
+        assert_eq!(b.read(0, &mut wide), Err(damaged));
+        assert!(wide.iter().all(|&x| x == 0), "nothing unverified kept");
+        assert_eq!(b.read(140_000, &mut buf).unwrap(), 1000);
+        let text = damaged.to_string();
+        assert!(text.contains(&format!("{:02x}{:02x}", id[0], id[1])) && text.ends_with("chunk 1"));
+        assert!(!fatal(&damaged));
+    }
+
+    /// The same bytes uploaded twice, in one transaction or two, and
+    /// one ticket named twice: one stored copy with a reference each,
+    /// the duplicates' extents free once their group ends; a spent
+    /// ticket is refused.
+    #[test]
+    fn a_duplicate_upload_is_stored_once() {
+        let s = sim(62);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let data = blob_bytes(100_000, 9);
+        let id = blob_id(&data);
+        let both = [upload(&db, &data).unwrap(), upload(&db, &data).unwrap()];
+        let changes = adds(&both);
+        let t = TxnRequest {
+            blobs: &changes,
+            ..plain(&e)
+        };
+        assert!(matches!(
+            one(&mut e, Request::Txn(t)),
+            Outcome::Committed(_)
+        ));
+        assert_eq!(blob_head_of(&e, &id).unwrap().refs, 2);
+        assert_eq!(e.free_set().unwrap().reserved(), 0);
+        let third = upload(&db, &data).unwrap();
+        let changes = adds(std::slice::from_ref(&third));
+        let t = TxnRequest {
+            blobs: &changes,
+            ..plain(&e)
+        };
+        assert!(matches!(
+            one(&mut e, Request::Txn(t)),
+            Outcome::Committed(_)
+        ));
+        assert_eq!(blob_head_of(&e, &id).unwrap().refs, 3);
+        // One ticket, two references: linked once.
+        let other = blob_bytes(30_000, 1);
+        let ticket = upload(&db, &other).unwrap();
+        let twice = [BlobChange::Add(ticket.add()), BlobChange::Add(ticket.add())];
+        let t = TxnRequest {
+            blobs: &twice,
+            ..plain(&e)
+        };
+        assert!(matches!(
+            one(&mut e, Request::Txn(t)),
+            Outcome::Committed(_)
+        ));
+        assert_eq!(blob_head_of(&e, &blob_id(&other)).unwrap().refs, 2);
+        let again = [BlobChange::Add(ticket.add())];
+        let t = TxnRequest {
+            blobs: &again,
+            ..plain(&e)
+        };
+        assert_eq!(
+            one(&mut e, Request::Txn(t)),
+            Outcome::Rejected(Error::Invalid("blob ticket spent or released"))
+        );
+        let rows = rows(&e, BLOBS);
+        assert_eq!(rows.len(), 2, "one manifest row each");
+        assert_eq!(read_blob(&e.snapshot().unwrap(), &id).unwrap(), data);
+        check_structure(&e);
+        assert_nothing_leaked(&mut e);
+    }
+
+    /// References dropped to zero release the extents at that commit:
+    /// new snapshots no longer see the blob, a snapshot pinned before
+    /// still reads it through checkpoints and new uploads, and the
+    /// extents are reused only after a durable checkpoint with no pin.
+    #[test]
+    fn a_released_blob_stays_readable_under_its_pin() {
+        let s = sim(63);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let data = blob_bytes(150_000, 5);
+        let id = blob_id(&data);
+        let ticket = upload(&db, &data).unwrap();
+        let both = [BlobChange::Add(ticket.add()), BlobChange::Add(ticket.add())];
+        let t = TxnRequest {
+            blobs: &both,
+            ..plain(&e)
+        };
+        assert!(matches!(
+            one(&mut e, Request::Txn(t)),
+            Outcome::Committed(_)
+        ));
+        let runs: Vec<(u64, u32)> = blob_head_of(&e, &id)
+            .unwrap()
+            .runs()
+            .iter()
+            .map(|r| (r.start, r.blocks))
+            .collect();
+        let extent = |e: &Sim<'_>, busy: bool| {
+            let free = e.free_set().unwrap();
+            runs.iter().all(|&(s, n)| {
+                (s..s + u64::from(n)).all(|b| free.is_busy(b) == busy && !free.is_live(b))
+            })
+        };
+        let pinned = e.snapshot().unwrap();
+        // More references than held are refused before anything changes.
+        let three = [BlobChange::Remove(id); 3];
+        let t = TxnRequest {
+            blobs: &three,
+            ..plain(&e)
+        };
+        let discards = e.discards;
+        assert_eq!(
+            one(&mut e, Request::Txn(t)),
+            Outcome::Rejected(Error::Invalid("blob reference not held"))
+        );
+        assert_eq!(e.discards, discards);
+        let one_less = [BlobChange::Remove(id)];
+        let t = TxnRequest {
+            blobs: &one_less,
+            ..plain(&e)
+        };
+        assert!(matches!(
+            one(&mut e, Request::Txn(t)),
+            Outcome::Committed(_)
+        ));
+        assert_eq!(blob_head_of(&e, &id).unwrap().refs, 1);
+        let t = TxnRequest {
+            blobs: &one_less,
+            ..plain(&e)
+        };
+        assert!(matches!(
+            one(&mut e, Request::Txn(t)),
+            Outcome::Committed(_)
+        ));
+        assert!(e.snapshot().unwrap().blob(&id).unwrap().is_none());
+        assert!(rows(&e, BLOBS).is_empty());
+        assert!(extent(&e, true), "released, still held");
+        // Checkpoints, and new uploads filling the grid from the top,
+        // leave the pinned snapshot's extents alone.
+        e.checkpoint().unwrap();
+        e.checkpoint().unwrap();
+        assert!(extent(&e, true));
+        let mut later = Vec::new();
+        for i in 0..4 {
+            later.push(upload(&db, &blob_bytes(150_000, 40 + i)).unwrap());
+        }
+        assert_eq!(read_blob(&pinned, &id).unwrap(), data);
+        drop(later);
+        drop(pinned);
+        // No pin: the next durable checkpoint frees them, not before.
+        assert!(extent(&e, true));
+        e.checkpoint().unwrap();
+        assert!(extent(&e, false));
+        let reuse = upload(&db, &blob_bytes(150_000, 99)).unwrap();
+        {
+            let free = e.free_set().unwrap();
+            let taken = runs
+                .iter()
+                .any(|&(s, n)| (s..s + u64::from(n)).any(|b| free.is_reserved(b)));
+            assert!(taken, "the top of the grid is reused");
+        }
+        drop(reuse);
+        check_structure(&e);
+        assert_nothing_leaked(&mut e);
+    }
+
+    /// Bounds on uploads: 16 at once, the reserved total, `blob_max`,
+    /// space, lengths and digests; and deadlines: an expired upload or
+    /// ticket is refused and its extents go back, as dropped ones do.
+    #[test]
+    fn upload_bounds_and_deadlines() {
+        let s = sim(64);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        assert_eq!(
+            db.begin_upload(1, &[0; 32], 1000).err(),
+            Some(Error::Invalid("store not open"))
+        );
+        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
+        let small: Vec<_> = (0..16)
+            .map(|i| db.begin_upload(1, &[i; 32], 60_000).unwrap())
+            .collect();
+        assert_eq!(
+            db.begin_upload(1, &[99; 32], 60_000).err(),
+            Some(Error::Busy("uploads"))
+        );
+        drop(small);
+        assert_eq!(db.uploads_in_progress().unwrap(), 0);
+        assert_eq!(e.free_set().unwrap().reserved(), 0);
+        db.cap_upload_reservations(3 * BLOCK64);
+        let a = db.begin_upload(2 * BLOCK64, &[1; 32], 60_000).unwrap();
+        assert_eq!(
+            db.begin_upload(2 * BLOCK64, &[2; 32], 60_000).err(),
+            Some(Error::Busy("upload reservations"))
+        );
+        drop(a);
+        db.cap_upload_reservations(crate::blob::MAX_RESERVED);
+        let max = db.blob_max().unwrap();
+        assert_eq!(
+            db.begin_upload(max + 1, &[1; 32], 60_000).err(),
+            Some(Error::Invalid("blob over blob_max"))
+        );
+        assert_eq!(
+            db.begin_upload(5 << 20, &[1; 32], 60_000).err(),
+            Some(Error::Space)
+        );
+        for ms in [0, crate::blob::MAX_UPLOAD_MS + 1] {
+            assert_eq!(
+                db.begin_upload(1, &[1; 32], ms).err(),
+                Some(Error::Invalid("upload timeout"))
+            );
+        }
+        // Lengths and the digest.
+        let data = blob_bytes(20_000, 1);
+        let mut u = db.begin_upload(10, &blob_id(&data), 60_000).unwrap();
+        assert_eq!(
+            u.write(&data[..11]),
+            Err(Error::Invalid("blob longer than declared"))
+        );
+        let big = vec![0u8; crate::blob::MAX_FRAME + 1];
+        assert_eq!(u.write(&big), Err(Error::Invalid("data frame over 64 KiB")));
+        u.write(&data[..5]).unwrap();
+        assert_eq!(
+            u.end().err(),
+            Some(Error::Invalid("blob shorter than declared"))
+        );
+        let mut u = db.begin_upload(20_000, &[0; 32], 60_000).unwrap();
+        u.write(&data).unwrap();
+        assert_eq!(u.end().err(), Some(Error::Invalid("blob digest mismatch")));
+        assert_eq!(db.uploads_in_progress().unwrap(), 0);
+        // An upload past its deadline.
+        let mut u = db.begin_upload(20_000, &blob_id(&data), 1000).unwrap();
+        u.write(&data[..100]).unwrap();
+        clock.advance_ms(1001);
+        assert_eq!(
+            u.write(&data[100..200]),
+            Err(Error::Invalid("blob upload expired"))
+        );
+        drop(u);
+        // A ticket past its deadline: refused, and given back by the
+        // writer's sweep even while its handle lives.
+        let mut u = db.begin_upload(20_000, &blob_id(&data), 1000).unwrap();
+        u.write(&data).unwrap();
+        let ticket = u.end().unwrap();
+        assert!(e.free_set().unwrap().reserved() > 0);
+        clock.advance_ms(1001);
+        let changes = adds(std::slice::from_ref(&ticket));
+        let t = TxnRequest {
+            blobs: &changes,
+            ..plain(&e)
+        };
+        assert_eq!(
+            one(&mut e, Request::Txn(t)),
+            Outcome::Rejected(Error::Invalid("blob ticket spent or released"))
+        );
+        assert_eq!(db.uploads_in_progress().unwrap(), 0);
+        assert_eq!(e.free_set().unwrap().reserved(), 0);
+        // The same, found expired by the link before any sweep.
+        let mut u = db.begin_upload(20_000, &blob_id(&data), 1000).unwrap();
+        u.write(&data).unwrap();
+        let ticket2 = u.end().unwrap();
+        let changes = adds(std::slice::from_ref(&ticket2));
+        clock.advance_ms(1001);
+        assert_eq!(
+            e.db()
+                .uploads_check(&ticket2.add(), 1, clock.monotonic_ns()),
+            Err(Error::Invalid("blob ticket expired"))
+        );
+        drop((ticket, ticket2, changes));
+        check_structure(&e);
+        assert_nothing_leaked(&mut e);
+    }
+
+    /// A group whose member linked a blob and then failed is discarded
+    /// and its other members applied again: the failed member's extents
+    /// are reserved again for its ticket, which links later; the
+    /// others' links stand.
+    #[test]
+    fn a_discarded_group_returns_linked_extents_to_reserved() {
+        let s = sim(65);
+        let clock = SimClock::new(1);
+        let mut db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+        let (xd, yd) = (blob_bytes(70_000, 1), blob_bytes(40_000, 2));
+        let (x, y) = (upload(&db, &xd).unwrap(), upload(&db, &yd).unwrap());
+        let y_blocks = crate::blob::blocks_for(40_000);
+        let small = [Op::Put {
+            tree: 16,
+            key: b"a",
+            value: b"1",
+        }];
+        let keys: Vec<[u8; 4]> = (0..600u32).map(u32::to_be_bytes).collect();
+        let value = [2u8; 900];
+        let huge: Vec<Op<'_>> = keys
+            .iter()
+            .map(|k| Op::Put {
+                tree: 16,
+                key: k,
+                value: &value,
+            })
+            .collect();
+        let (xs, ys) = (
+            adds(std::slice::from_ref(&x)),
+            adds(std::slice::from_ref(&y)),
+        );
+        let discards = e.discards;
+        let o = e
+            .run_group(&[
+                Request::Txn(TxnRequest {
+                    ops: &small,
+                    blobs: &xs,
+                    ..plain(&e)
+                }),
+                Request::Txn(TxnRequest {
+                    ops: &huge,
+                    blobs: &ys,
+                    ..plain(&e)
+                }),
+                Request::Txn(TxnRequest {
+                    ops: &small,
+                    ..plain(&e)
+                }),
+            ])
+            .unwrap();
+        assert_eq!(
+            o.results(),
+            &[
+                Outcome::Committed(2),
+                Outcome::Rejected(Error::Busy("transaction exceeds the cache")),
+                Outcome::Committed(3),
+            ]
+        );
+        assert_eq!(e.discards - discards, 1);
+        assert_eq!(e.free_set().unwrap().reserved(), y_blocks);
+        assert_eq!(db.uploads_in_progress().unwrap(), 1);
+        // Alone, the same: linked, failed, reserved again.
+        let o = e
+            .run_group(&[Request::Txn(TxnRequest {
+                ops: &huge,
+                blobs: &ys,
+                ..plain(&e)
+            })])
+            .unwrap();
+        assert!(matches!(o.results()[0], Outcome::Rejected(_)));
+        assert_eq!(e.free_set().unwrap().reserved(), y_blocks);
+        let t = TxnRequest {
+            blobs: &ys,
+            ..plain(&e)
+        };
+        assert!(matches!(
+            one(&mut e, Request::Txn(t)),
+            Outcome::Committed(_)
+        ));
+        drop((x, y));
+        let check = |e: &Sim<'_>| {
+            let snap = e.snapshot().unwrap();
+            assert_eq!(read_blob(&snap, &blob_id(&xd)).unwrap(), xd);
+            assert_eq!(read_blob(&snap, &blob_id(&yd)).unwrap(), yd);
+            assert_eq!(e.free_set().unwrap().reserved(), 0);
+        };
+        check(&e);
+        check_structure(&e);
+        drop(e);
+        db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
+        let e = Engine::open(&db).unwrap().0;
+        check(&e);
+        check_structure(&e);
+    }
+
+    /// An upload whose sync fails fails the store and yields no ticket,
+    /// so nothing names bytes that may never have reached the device. A
+    /// restart reads whatever the page cache kept, links nothing, and
+    /// recovers through any crash after.
+    #[test]
+    fn a_failed_upload_sync_fails_the_store() {
+        let s = sim(66);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+        let data = blob_bytes(50_000, 4);
+        let mut u = db.begin_upload(50_000, &blob_id(&data), 60_000).unwrap();
+        u.write(&data).unwrap();
+        s.fail_next_sync().unwrap();
+        assert!(matches!(u.end(), Err(Error::Io(_))));
+        assert!(db.failed() && e.failed());
+        assert_eq!(e.run_group(&[]).err(), Some(Error::Failed));
+        assert_eq!(
+            db.begin_upload(1, &[1; 32], 1000).err(),
+            Some(Error::Failed)
+        );
+        drop(e);
+        for fate in [None, Some(Fate::Garbage)] {
+            if let Some(f) = fate {
+                s.crash_with(|_| f).unwrap();
+            }
+            let db = new_db(&s, FRAMES, &clock);
+            let (e, _) = Engine::open(&db).unwrap();
+            assert!(e.tree_info(BLOBS).unwrap().is_none());
+            assert_eq!(user_trees(dump(&e)), model);
+            check_structure(&e);
+            assert_eq!(e.free_set().unwrap().reserved(), 0);
+        }
+    }
+
+    /// Recovery reserves every extent the log links before replay
+    /// allocates: an extent the checkpoint holds live is damage.
+    #[test]
+    fn recovery_reserves_linked_extents() {
+        for live in [false, true] {
+            let s = sim(67);
+            let clock = SimClock::new(1);
+            let db = new_db(&s, FRAMES, &clock);
+            let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
+            let mut model = Model::new();
+            big_groups(&mut e, 2, &mut model);
+            e.checkpoint().unwrap();
+            let start = if live {
+                e.published().directory.ptr.address
+            } else {
+                e.free_set().unwrap().blocks() - 1
+            };
+            let run = crate::blob::Run { start, blocks: 1 }.encode();
+            let ops = [
+                Op::TreeNew {
+                    tree: BLOBS,
+                    kind: 0,
+                },
+                Op::BlobLink {
+                    id: &[5; 32],
+                    length: 100,
+                    runs: &run,
+                    hashes: &[0; 16],
+                },
+                Op::BlobRef {
+                    id: &[5; 32],
+                    delta: 1,
+                },
+            ];
+            let seal = Seal {
+                lsn: e.next_lsn,
+                prev: e.chain,
+                store_epoch: e.superblock().store_epoch,
+                first_seq: e.commit_seq() + 1,
+                now_ms: e.published().now_ms,
+            };
+            let mut g = GroupBuf::new().unwrap();
+            g.encode(&TxnRecord { ops: &ops }).unwrap();
+            let (entry, _) = g.seal(&seal).unwrap();
+            e.ring.write(e.store().storage(), seal.lsn, entry).unwrap();
+            s.sync().unwrap();
+            drop(e);
+            let db = new_db(&s, FRAMES, &clock);
+            let opened = Engine::open(&db);
+            if live {
+                assert!(matches!(
+                    opened,
+                    Err(Error::Corrupt(c)) if c.what == "blob extent not free"
+                ));
+            } else {
+                let (e, _) = opened.unwrap();
+                let b = blob_head_of(&e, &[5; 32]).unwrap();
+                assert_eq!((b.refs, b.runs()[0].start), (1, start));
+                check_structure(&e);
+                assert_eq!(e.free_set().unwrap().reserved(), 0);
+            }
+        }
+    }
+
+    /// Uploading, linking, reading, unlinking and their checkpoints
+    /// allocate nothing after open.
+    #[test]
+    fn blob_paths_do_not_allocate() {
+        let s = sim(68);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+        let datas: Vec<Vec<u8>> = (0..6)
+            .map(|i| blob_bytes(90_000 + i * 7_000, i as u8))
+            .collect();
+        let ids: Vec<[u8; 32]> = datas.iter().map(|d| blob_id(d)).collect();
+        let mut buf = vec![0u8; crate::blob::MAX_READ];
+        let removes: Vec<[BlobChange; 1]> =
+            ids.iter().map(|id| [BlobChange::Remove(*id)]).collect();
+        let base = plain(&e);
+        td_alloc::with_reservation_limit(0, || {
+            for (i, d) in datas.iter().enumerate() {
+                let mut u = db.begin_upload(d.len() as u64, &ids[i], 60_000).unwrap();
+                for f in d.chunks(crate::blob::MAX_FRAME) {
+                    u.write(f).unwrap();
+                }
+                let ticket = u.end().unwrap();
+                let add = [BlobChange::Add(ticket.add())];
+                let t = TxnRequest {
+                    blobs: &add,
+                    ..base
+                };
+                let o = e.run_group(&[Request::Txn(t)]).unwrap();
+                assert_eq!(o.committed, 1);
+                let snap = e.snapshot().unwrap();
+                let b = snap.blob(&ids[i]).unwrap().unwrap();
+                assert_eq!(b.read(1000, &mut buf).unwrap(), d.len() - 1000);
+                drop(snap);
+                if i % 2 == 1 {
+                    let t = TxnRequest {
+                        blobs: &removes[i - 1],
+                        ..base
+                    };
+                    assert_eq!(e.run_group(&[Request::Txn(t)]).unwrap().committed, 1);
+                    e.checkpoint().unwrap();
+                }
+                let _ = e.needs_checkpoint();
+            }
+        });
+        check_structure(&e);
+    }
+
+    // ---- uploads beside the writer ----
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum MidGroup {
+        /// The ticket's deadline passes.
+        Expire,
+        /// The ticket is dropped.
+        Drop,
+        /// Another upload reserves all the space it may.
+        Reserve,
+    }
+
+    type SimUpload<'a> = crate::blob::Upload<'a, &'a SimStorage, &'a SimClock>;
+
+    /// The largest upload `db` admits now, held.
+    fn reserve_all<'a>(db: &'a SimDb<'a>) -> Option<SimUpload<'a>> {
+        let (mut lo, mut hi) = (0, db.free_set().unwrap().available());
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            match db.begin_upload(mid * BLOCK64, &[0xEE; 32], 60_000) {
+                Ok(u) => {
+                    drop(u);
+                    lo = mid;
+                }
+                Err(Error::Space | Error::Busy(_)) => hi = mid - 1,
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        (lo > 0).then(|| db.begin_upload(lo * BLOCK64, &[0xEE; 32], 60_000).unwrap())
+    }
+
+    /// One group of a member linking a ticket beside a row, one that
+    /// changes trees and then is refused (`Busy`: it outgrows the
+    /// cache), so the group is discarded and re-applied, and one more
+    /// row; `act` happens at guarded operation `at`. The store never
+    /// fails. Returns the group's guarded operations.
+    fn group_with(act: MidGroup, at: u64) -> u64 {
+        let s = sim(70);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
+        let held = std::sync::Mutex::new(None);
+        let other: std::sync::Mutex<Option<SimUpload<'_>>> = std::sync::Mutex::new(None);
+        let hook = |n: u64| {
+            if n != at {
+                return;
+            }
+            match act {
+                MidGroup::Expire => clock.advance_ms(2000),
+                MidGroup::Drop => drop(held.lock().unwrap().take()),
+                MidGroup::Reserve => *other.lock().unwrap() = reserve_all(&db),
+            }
+        };
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(&mut e, &mut model, (16..28).map(|t| O::New(t, 0)).collect());
+        let data = blob_bytes(70_000, 3);
+        let id = blob_id(&data);
+        let ticket = {
+            let mut u = db.begin_upload(70_000, &id, 1000).unwrap();
+            for f in data.chunks(crate::blob::MAX_FRAME) {
+                u.write(f).unwrap();
+            }
+            u.end().unwrap()
+        };
+        let add = [BlobChange::Add(ticket.add())];
+        *held.lock().unwrap() = Some(ticket);
+        e.set_hook(&hook);
+        // Rows in twelve trees: the directory updates it owes make its
+        // last checks count on more than an upload's own floor.
+        let a: Vec<Op<'_>> = (16..28)
+            .map(|tree| Op::Put {
+                tree,
+                key: b"a",
+                value: b"1",
+            })
+            .collect();
+        let keys: Vec<[u8; 4]> = (0..600u32).map(u32::to_be_bytes).collect();
+        let value = [2u8; 900];
+        let huge: Vec<Op<'_>> = keys
+            .iter()
+            .map(|k| Op::Put {
+                tree: 16,
+                key: k,
+                value: &value,
+            })
+            .collect();
+        let c = [Op::Put {
+            tree: 16,
+            key: b"c",
+            value: b"3",
+        }];
+        let discards = e.discards;
+        let o = e
+            .run_group(&[
+                Request::Txn(TxnRequest {
+                    ops: &a,
+                    blobs: &add,
+                    ..plain(&e)
+                }),
+                Request::Txn(TxnRequest {
+                    ops: &huge,
+                    ..plain(&e)
+                }),
+                Request::Txn(TxnRequest {
+                    ops: &c,
+                    ..plain(&e)
+                }),
+            ])
+            .unwrap_or_else(|err| panic!("{act:?} at {at}: {err:?}"));
+        let guards = e.guards;
+        assert!(!e.failed && !db.failed(), "{act:?} at {at}");
+        let r = o.results();
+        // Space an upload took may refuse the later members instead.
+        let space = Outcome::Rejected(Error::Space);
+        let busy = Outcome::Rejected(Error::Busy(BUSY_TXN_CACHE));
+        assert!(
+            r[1] == busy || (act == MidGroup::Reserve && r[1] == space),
+            "{act:?} at {at}: {r:?}"
+        );
+        assert!(
+            matches!(r[2], Outcome::Committed(_)) || (act == MidGroup::Reserve && r[2] == space),
+            "{act:?} at {at}: {r:?}"
+        );
+        assert!(e.discards > discards || r[1] == space, "{act:?} at {at}");
+        let linked = matches!(r[0], Outcome::Committed(_));
+        if !linked {
+            // Only before the first pass took the ticket.
+            let want = match act {
+                MidGroup::Drop => Error::Invalid("blob ticket spent or released"),
+                MidGroup::Reserve => Error::Space,
+                MidGroup::Expire => panic!("expired at {at}: {:?}", r[0]),
+            };
+            assert_eq!(r[0], Outcome::Rejected(want), "{act:?} at {at}");
+        }
+        let snap = e.snapshot().unwrap();
+        match snap.blob(&id).unwrap() {
+            Some(b) => {
+                assert!(linked);
+                assert_eq!(b.refs(), 1);
+                assert_eq!(read_blob(&snap, &id).unwrap(), data);
+            }
+            None => assert!(!linked),
+        }
+        drop(snap);
+        // A ticket dropped mid-group goes when the group ends.
+        if act == MidGroup::Drop && at < guards {
+            assert_eq!(db.uploads_in_progress().unwrap(), 0, "at {at}");
+        }
+        drop(other.lock().unwrap().take());
+        drop(held.lock().unwrap().take());
+        assert_eq!(db.uploads_in_progress().unwrap(), 0);
+        check_structure(&e);
+        assert_nothing_leaked(&mut e);
+        guards
+    }
+
+    /// `act` at every guarded operation of the linking member's first
+    /// pass, the refused member's last ones, and the re-applied group.
+    fn mid_group(act: MidGroup) {
+        let total = group_with(act, u64::MAX);
+        assert!(total > 100, "{total}");
+        for at in (0..30).chain(total - 30..total) {
+            group_with(act, at);
+        }
+    }
+
+    /// A ticket whose deadline passes while its group runs is judged at
+    /// the group's time, the first time and when re-applied.
+    #[test]
+    fn a_ticket_expiring_mid_group_does_not_fail_the_store() {
+        mid_group(MidGroup::Expire);
+    }
+
+    /// A ticket dropped while its group runs is held until the group
+    /// ends, so a re-applied member finds it.
+    #[test]
+    fn a_ticket_dropped_mid_group_does_not_fail_the_store() {
+        mid_group(MidGroup::Drop);
+    }
+
+    /// An upload that reserves all it may while a group runs leaves
+    /// what the group's checks counted on, so the re-applied group
+    /// fits.
+    #[test]
+    fn an_upload_reserving_mid_group_does_not_fail_the_store() {
+        mid_group(MidGroup::Reserve);
+    }
+
+    /// The largest upload a store admits can still be linked beside a
+    /// row: an upload leaves what its manifest and the row need.
+    #[test]
+    fn the_largest_upload_admitted_can_be_linked() {
+        let s = sim(76);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+        let blocks = reserve_all(&db)
+            .unwrap()
+            .extents()
+            .iter()
+            .map(|r| u64::from(r.blocks))
+            .sum::<u64>();
+        let data = blob_bytes((blocks * BLOCK64) as usize, 5);
+        let ticket = upload(&db, &data).unwrap();
+        let add = adds(std::slice::from_ref(&ticket));
+        let put = [Op::Put {
+            tree: 16,
+            key: b"k",
+            value: b"v",
+        }];
+        let t = TxnRequest {
+            ops: &put,
+            blobs: &add,
+            ..plain(&e)
+        };
+        assert!(matches!(
+            one(&mut e, Request::Txn(t)),
+            Outcome::Committed(_)
+        ));
+        drop(ticket);
+        check_structure(&e);
+    }
+
+    /// An upload no longer writes once its engine is gone: not after
+    /// the store reopened and another blob took its extents, which
+    /// stay intact.
+    #[test]
+    fn an_upload_does_not_outlive_its_engine() {
+        let s = sim(72);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let e = Engine::create(&db, &options(4 << 20)).unwrap();
+        let a = blob_bytes(40_000, 1);
+        let mut u = db.begin_upload(40_000, &blob_id(&a), 60_000).unwrap();
+        let runs: Vec<(u64, u32)> = u.extents().iter().map(|r| (r.start, r.blocks)).collect();
+        u.write(&a[..8192]).unwrap();
+        drop(e);
+        let expired = Err(Error::Invalid("blob upload expired"));
+        assert_eq!(u.write(&a[8192..16_384]), expired);
+        assert_eq!(
+            db.begin_upload(1, &[1; 32], 1000).err(),
+            Some(Error::Invalid("store not open"))
+        );
+        let (mut e, _) = Engine::open(&db).unwrap();
+        let g = blob_bytes(40_000, 2);
+        let ticket = upload(&db, &g).unwrap();
+        let add = adds(std::slice::from_ref(&ticket));
+        let t = TxnRequest {
+            blobs: &add,
+            ..plain(&e)
+        };
+        assert!(matches!(
+            one(&mut e, Request::Txn(t)),
+            Outcome::Committed(_)
+        ));
+        let head = blob_head_of(&e, &blob_id(&g)).unwrap();
+        let got: Vec<(u64, u32)> = head.runs().iter().map(|r| (r.start, r.blocks)).collect();
+        assert_eq!(got, runs, "the same extents");
+        assert_eq!(u.write(&a[16_384..24_576]), expired);
+        assert_eq!(u.end().err(), Some(Error::Invalid("blob upload expired")));
+        assert_eq!(read_blob(&e.snapshot().unwrap(), &blob_id(&g)).unwrap(), g);
+        drop(ticket);
+        check_structure(&e);
+        assert_nothing_leaked(&mut e);
+    }
+
+    /// An upload writing keeps its extents: a sweep past its deadline
+    /// passes it by, so no other upload is given them, and an engine
+    /// that detaches waits for the write to end.
+    #[test]
+    fn a_write_in_flight_keeps_its_extents() {
+        let s = sim(73);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let e = Engine::create(&db, &options(4 << 20)).unwrap();
+        let mut u = db.begin_upload(40_000, &[3; 32], 1000).unwrap();
+        u.hold_in_flight().unwrap();
+        clock.advance_ms(2000);
+        // Its deadline passed: this upload's sweep would give it back.
+        let v = db.begin_upload(40_000, &[4; 32], 60_000).unwrap();
+        let blocks = |x: &SimUpload<'_>| -> Vec<u64> {
+            x.extents()
+                .iter()
+                .flat_map(|r| r.start..r.start + u64::from(r.blocks))
+                .collect()
+        };
+        let (ub, vb) = (blocks(&u), blocks(&v));
+        assert!(ub.iter().all(|b| !vb.contains(b)), "{ub:?} {vb:?}");
+        {
+            let free = e.free_set().unwrap();
+            assert!(ub.iter().all(|&b| free.is_reserved(b)));
+        }
+        drop(v);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            let h = sc.spawn(|| {
+                db.uploads_reset().unwrap();
+                done.store(true, SeqCst);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!done.load(SeqCst), "the reset waits for the write");
+            u.end_in_flight();
+            h.join().unwrap();
+        });
+        assert!(done.load(SeqCst));
+        assert_eq!(
+            u.write(&[0; 10]),
+            Err(Error::Invalid("blob upload expired"))
+        );
+        drop(u);
+        // Reset forgot the reservations; the engine's free set still
+        // holds them until it is replaced.
+        drop(e);
+        let (mut e, _) = Engine::open(&db).unwrap();
+        check_structure(&e);
+        assert_nothing_leaked(&mut e);
+    }
+
+    /// Storage that pauses the first write after it is armed, handing
+    /// control to another thread until that thread hands it back.
+    struct Pause<'a> {
+        s: &'a SimStorage,
+        armed: AtomicBool,
+        go: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+        back: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Storage for Pause<'_> {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<(), crate::io::IoError> {
+            self.s.read_at(buf, offset)
+        }
+        fn write_at(&self, buf: &[u8], offset: u64) -> Result<(), crate::io::IoError> {
+            if self.armed.swap(false, SeqCst) {
+                self.go.lock().unwrap().send(()).unwrap();
+                self.back.lock().unwrap().recv().unwrap();
+            }
+            self.s.write_at(buf, offset)
+        }
+        fn sync(&self) -> Result<(), crate::io::IoError> {
+            self.s.sync()
+        }
+        fn size(&self) -> Result<u64, crate::io::IoError> {
+            self.s.size()
+        }
+        fn extend_to(&self, new_size: u64) -> Result<(), crate::io::IoError> {
+            self.s.extend_to(new_size)
+        }
+    }
+
+    /// Every thread syncs one file description, and a writeback error
+    /// is reported to the first sync after it. An upload's sync that
+    /// fails while a group is being written takes that report, and the
+    /// writer's own sync then succeeds: the group must still not be
+    /// acknowledged. The other way round, after the writer's sync
+    /// failed, an upload yields no ticket.
+    #[test]
+    fn a_sync_failure_on_any_thread_fails_every_syncer() {
+        let s = sim(74);
+        let clock = SimClock::new(1);
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let (back_tx, back_rx) = std::sync::mpsc::channel();
+        let p = Pause {
+            s: &s,
+            armed: AtomicBool::new(false),
+            go: std::sync::Mutex::new(go_tx),
+            back: std::sync::Mutex::new(back_rx),
+        };
+        let db = Db::new(
+            Cache::small(&p, FRAMES).unwrap(),
+            &clock,
+            &DbConfig::default(),
+        )
+        .unwrap();
+        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
+        let new = [Op::TreeNew { tree: 16, kind: 0 }];
+        let t = TxnRequest {
+            ops: &new,
+            ..plain(&e)
+        };
+        assert!(matches!(
+            e.run_group(&[Request::Txn(t)]).unwrap().results()[0],
+            Outcome::Committed(_)
+        ));
+        let data = blob_bytes(50_000, 1);
+        let mut u = db.begin_upload(50_000, &blob_id(&data), 60_000).unwrap();
+        u.write(&data).unwrap();
+        let before = e.commit_seq();
+        let put = [Op::Put {
+            tree: 16,
+            key: b"k",
+            value: b"v",
+        }];
+        std::thread::scope(|sc| {
+            let s = &s;
+            sc.spawn(move || {
+                go_rx.recv().unwrap();
+                s.fail_next_sync().unwrap();
+                assert!(matches!(u.end(), Err(Error::Io(_))));
+                back_tx.send(()).unwrap();
+            });
+            // The group's first write is its log entry.
+            p.armed.store(true, SeqCst);
+            let t = TxnRequest {
+                ops: &put,
+                ..plain(&e)
+            };
+            assert_eq!(e.run_group(&[Request::Txn(t)]).err(), Some(Error::Failed));
+        });
+        assert_eq!(e.commit_seq(), before);
+        assert!(e.failed() && db.failed());
+        drop(e);
+        // The writer's sync fails; an upload after it yields nothing.
+        let db = new_db(&s, FRAMES, &clock);
+        let (mut e, _) = Engine::open(&db).unwrap();
+        let mut u = db.begin_upload(50_000, &blob_id(&data), 60_000).unwrap();
+        u.write(&data).unwrap();
+        s.fail_next_sync().unwrap();
+        let t = TxnRequest {
+            ops: &put,
+            ..plain(&e)
+        };
+        assert!(matches!(e.run_group(&[Request::Txn(t)]), Err(Error::Io(_))));
+        assert_eq!(u.end().err(), Some(Error::Failed));
+    }
+
+    /// Uploads on three threads, links, duplicates, unlinks, discarded
+    /// groups and checkpoints on the writer's, and verified reads on two
+    /// more: the store never fails, nothing is both live and reserved,
+    /// the free set equals reachability, and every linked blob reads
+    /// back verified, through a reopen.
+    #[test]
+    fn uploads_links_and_reads_on_many_threads() {
+        let s = SimStorage::new(0, 16 << 20, 75).unwrap();
+        let clock = SimClock::new(1);
+        let db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(16 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+        let linked: std::sync::Mutex<Vec<[u8; 32]>> = std::sync::Mutex::new(Vec::new());
+        let stop = AtomicBool::new(false);
+        let reads = AtomicU64::new(0);
+        let keys: Vec<[u8; 4]> = (0..600u32).map(u32::to_be_bytes).collect();
+        let value = [2u8; 900];
+        let huge: Vec<Op<'_>> = keys
+            .iter()
+            .map(|k| Op::Put {
+                tree: 16,
+                key: k,
+                value: &value,
+            })
+            .collect();
+        let mut refs: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|sc| {
+            for t in 0..3u8 {
+                let (tx, db) = (tx.clone(), &db);
+                sc.spawn(move || {
+                    let mut rng = Rng::new(100 + u64::from(t));
+                    for i in 0..24u8 {
+                        let data = if i % 6 == 5 {
+                            blob_bytes(30_000, 200)
+                        } else {
+                            blob_bytes(rng.below(150_000) as usize, t * 40 + i)
+                        };
+                        match upload(db, &data) {
+                            Ok(ticket) => tx.send(ticket).unwrap(),
+                            Err(Error::Space | Error::Busy(_)) => std::thread::yield_now(),
+                            Err(e) => panic!("{e:?}"),
+                        }
+                    }
+                });
+            }
+            drop(tx);
+            for _ in 0..2 {
+                let (db, linked, stop, reads) = (&db, &linked, &stop, &reads);
+                sc.spawn(move || {
+                    use td_primitives::sha::{Digest, Sha256};
+                    let mut buf = vec![0u8; crate::blob::MAX_READ];
+                    while !stop.load(SeqCst) {
+                        let ids = linked.lock().unwrap().clone();
+                        let Ok(snap) = db.snapshot() else { continue };
+                        for id in ids.iter().rev().take(6) {
+                            let Some(b) = snap.blob(id).unwrap() else {
+                                continue;
+                            };
+                            let mut h = Sha256::new();
+                            let mut at = 0;
+                            while at < b.len() {
+                                let n = b.read(at, &mut buf).unwrap();
+                                h.update(&buf[..n]);
+                                at += n as u64;
+                            }
+                            assert_eq!(h.finalize()[..], id[..]);
+                            reads.fetch_add(1, SeqCst);
+                        }
+                    }
+                });
+            }
+            let mut groups = 0u32;
+            let mut rng = Rng::new(9);
+            while let Ok(first) = rx.recv() {
+                let mut batch = vec![first];
+                while batch.len() < 4 {
+                    match rx.try_recv() {
+                        Ok(t) => batch.push(t),
+                        Err(_) => break,
+                    }
+                }
+                groups += 1;
+                let adds: Vec<[BlobChange; 1]> =
+                    batch.iter().map(|t| [BlobChange::Add(t.add())]).collect();
+                let held: Vec<[u8; 32]> = refs.keys().copied().collect();
+                let remove = (groups.is_multiple_of(3) && !held.is_empty()).then(|| {
+                    [BlobChange::Remove(
+                        held[rng.below(held.len() as u64) as usize],
+                    )]
+                });
+                let base = plain(&e);
+                let mut reqs: Vec<Request<'_>> = adds
+                    .iter()
+                    .map(|a| Request::Txn(TxnRequest { blobs: a, ..base }))
+                    .collect();
+                if groups % 4 == 1 {
+                    reqs.insert(1, Request::Txn(TxnRequest { ops: &huge, ..base }));
+                }
+                if let Some(r) = &remove {
+                    reqs.push(Request::Txn(TxnRequest { blobs: r, ..base }));
+                }
+                let o = e.run_group(&reqs).unwrap();
+                for (req, out) in reqs.iter().zip(o.results()) {
+                    let Request::Txn(t) = req else { continue };
+                    let Outcome::Committed(_) = out else { continue };
+                    for b in t.blobs {
+                        match b {
+                            BlobChange::Add(a) => {
+                                *refs.entry(*a.id()).or_insert(0) += 1;
+                                linked.lock().unwrap().push(*a.id());
+                            }
+                            BlobChange::Remove(id) => {
+                                let r = refs.get_mut(id).unwrap();
+                                *r -= 1;
+                                if *r == 0 {
+                                    refs.remove(id);
+                                }
+                            }
+                        }
+                    }
+                }
+                drop(batch);
+                if groups.is_multiple_of(4) {
+                    e.checkpoint().unwrap();
+                }
+            }
+            stop.store(true, SeqCst);
+        });
+        assert!(!e.failed && !db.failed());
+        assert!(refs.len() > 10, "{} blobs", refs.len());
+        assert!(reads.load(SeqCst) > 0);
+        let check = |e: &Sim<'_>| {
+            let snap = e.snapshot().unwrap();
+            for (id, n) in &refs {
+                let b = snap.blob(id).unwrap().unwrap();
+                assert_eq!(b.refs(), *n);
+                assert_eq!(blob_id(&read_blob(&snap, id).unwrap()), *id);
+            }
+            check_structure(e);
+        };
+        check(&e);
+        assert_nothing_leaked(&mut e);
+        drop(e);
+        let db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
+        let (e, _) = Engine::open(&db).unwrap();
+        check(&e);
+    }
+
+    /// Every page of the sealed tree at `root`, with its kind.
+    fn pages_of(cache: &Cache<&SimStorage>, root: Root) -> Vec<(Pointer, Kind)> {
+        let mut pages = Vec::new();
+        let mut stack = vec![(root.ptr, usize::from(root.height) - 1)];
+        while let Some((ptr, level)) = stack.pop() {
+            let children = cache
+                .read(ptr, kind_at(level), |b| {
+                    let n = Node::decode(b).unwrap();
+                    let inner = if level > 0 { n.count() } else { 0 };
+                    (0..inner).map(|i| n.child(i).unwrap()).collect::<Vec<_>>()
+                })
+                .unwrap();
+            pages.push((ptr, kind_at(level)));
+            if level > 0 {
+                stack.extend(children.into_iter().map(|c| (c, level - 1)));
+            }
+        }
+        pages
+    }
+
+    /// Hold a reader's lock on the frame of each page in turn, one
+    /// inside the other, until the cache refuses one or all are held;
+    /// then say how many and wait to be released.
+    fn pin_frames(
+        cache: &Cache<&SimStorage>,
+        pages: &[(Pointer, Kind)],
+        held: usize,
+        ready: &std::sync::mpsc::Sender<usize>,
+        release: &std::sync::mpsc::Receiver<()>,
+    ) {
+        if let Some(((ptr, kind), rest)) = pages.split_first() {
+            let inner = cache.read(*ptr, *kind, |_| {
+                pin_frames(cache, rest, held + 1, ready, release)
+            });
+            if inner.is_ok() {
+                return;
+            }
+        }
+        ready.send(held).unwrap();
+        release.recv().unwrap();
+    }
+
+    /// One call: a group the call closes (it pins a quarter of the
+    /// cache), then a receipted member linking a ticket, a member that
+    /// changes trees and outgrows the cache, so the group is discarded
+    /// and applied again, and a receipted row. With `pin_at`, readers
+    /// take every frame at that guarded operation. Returns the writer's
+    /// pinned frames at each guarded operation.
+    fn pinned_call(pin_at: Option<u64>) -> Vec<usize> {
+        let s = SimStorage::new(0, 16 << 20, 77).unwrap();
+        let clock = SimClock::new(1);
+        let db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<bool>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let ready_rx = std::sync::Mutex::new(ready_rx);
+        let seen = std::sync::Mutex::new(Vec::new());
+        let hook = |n: u64| {
+            seen.lock().unwrap().push(db.cache().unsealed());
+            if Some(n) == pin_at {
+                go_tx.send(true).unwrap();
+                assert!(ready_rx.lock().unwrap().recv().unwrap() > 0);
+            }
+        };
+        let mut e = Engine::create(&db, &options(16 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0), O::New(17, 0)]);
+        // A tree of more pages than frames, for readers to hold.
+        for k in 0..10u32 {
+            commit_one(&mut e, &mut model, puts(17, k * 40..k * 40 + 40, 3000, 9));
+            e.checkpoint().unwrap();
+        }
+        let pages = pages_of(e.cache(), e.tree_info(17).unwrap().unwrap().root);
+        assert!(pages.len() > MIN_ENGINE_FRAMES, "{}", pages.len());
+        let data = blob_bytes(70_000, 4);
+        let id = blob_id(&data);
+        let ticket = upload(&db, &data).unwrap();
+        let reserved = e.free_set().unwrap().reserved();
+        assert!(reserved > 0);
+        let keys: Vec<Vec<u8>> = (0..400).step_by(12).map(row_key).collect();
+        let first: Vec<Op<'_>> = keys
+            .iter()
+            .map(|k| Op::Put {
+                tree: 17,
+                key: k,
+                value: b"x",
+            })
+            .collect();
+        let add = adds(std::slice::from_ref(&ticket));
+        let a = [Op::Put {
+            tree: 16,
+            key: b"a",
+            value: b"1",
+        }];
+        let big: Vec<[u8; 4]> = (0..600u32).map(u32::to_be_bytes).collect();
+        let value = [2u8; 900];
+        let huge: Vec<Op<'_>> = big
+            .iter()
+            .map(|k| Op::Put {
+                tree: 16,
+                key: k,
+                value: &value,
+            })
+            .collect();
+        let c = [Op::Put {
+            tree: 16,
+            key: b"c",
+            value: b"3",
+        }];
+        let call = |e: &Sim<'_>, with_first: bool| {
+            let mut v = Vec::new();
+            if with_first {
+                v.push(Request::Txn(TxnRequest {
+                    ops: &first,
+                    ..plain(e)
+                }));
+            }
+            v.push(Request::Txn(TxnRequest {
+                blobs: &add,
+                ..rtxn(e, 1, rid(1), b"a", &a)
+            }));
+            v.push(Request::Txn(TxnRequest {
+                ops: &huge,
+                ..plain(e)
+            }));
+            v.push(Request::Txn(rtxn(e, 1, rid(3), b"c", &c)));
+            v
+        };
+        e.set_hook(&hook);
+        let busy = Outcome::Rejected(Error::Busy(BUSY_TXN_CACHE));
+        let retry = Outcome::Rejected(Error::Busy(BUSY_GROUP_RETRY));
+        std::thread::scope(|sc| {
+            let cache = e.cache();
+            let pages = &pages;
+            let ready_tx = &ready_tx;
+            sc.spawn(move || {
+                if go_rx.recv().unwrap() {
+                    pin_frames(cache, pages, 0, ready_tx, &release_rx);
+                }
+            });
+            // However this scope ends, the readers let go.
+            struct LetGo<'a>(
+                &'a std::sync::mpsc::Sender<bool>,
+                &'a std::sync::mpsc::Sender<()>,
+            );
+            impl Drop for LetGo<'_> {
+                fn drop(&mut self) {
+                    let _ = self.0.send(false);
+                    let _ = self.1.send(());
+                }
+            }
+            let _let_go = LetGo(&go_tx, &release_tx);
+            let trees = e.tree_count();
+            let reqs = call(&e, true);
+            let o = e.run_group(&reqs).unwrap();
+            assert!(!e.failed && !db.failed());
+            if pin_at.is_none() {
+                let r = o.results();
+                assert!(matches!(r[0], Outcome::Committed(_)), "{r:?}");
+                assert!(matches!(r[1], Outcome::Committed(_)));
+                assert_eq!(r[2], busy);
+                assert!(matches!(r[3], Outcome::Committed(_)));
+                assert_eq!(o.groups, 2);
+                return;
+            }
+            // The first group stands; the abandoned one is retried.
+            let r = o.results();
+            assert!(matches!(r[0], Outcome::Committed(1..)), "{r:?}");
+            assert_eq!(&r[1..], &[retry, busy, retry]);
+            assert_eq!((o.groups, o.committed), (1, 1));
+            assert!(e.answer_result(1).is_none());
+            // Everything as at the group's start.
+            assert_eq!(e.tree_count(), trees);
+            {
+                let free = e.free_set().unwrap();
+                assert_eq!((free.claim(), free.reserved()), (0, reserved));
+            }
+            assert_eq!(db.uploads_in_progress().unwrap(), 1);
+        });
+        let seen = seen.lock().unwrap().clone();
+        if pin_at.is_some() {
+            assert_eq!(e.receipt(1, &rid(1)).unwrap(), None);
+            assert_eq!(e.receipt(1, &rid(3)).unwrap(), None);
+            assert!(e.snapshot().unwrap().blob(&id).unwrap().is_none());
+            check_structure(&e);
+            // Sent again, the call commits what it can.
+            let reqs = call(&e, false);
+            let o = e.run_group(&reqs).unwrap();
+            let r = o.results();
+            assert!(matches!(r[0], Outcome::Committed(_)), "{r:?}");
+            assert_eq!(r[1], busy);
+            assert!(matches!(r[2], Outcome::Committed(_)), "{r:?}");
+            assert_eq!(read_blob(&e.snapshot().unwrap(), &id).unwrap(), data);
+            assert!(e.receipt(1, &rid(1)).unwrap().is_some());
+            drop(ticket);
+            check_structure(&e);
+            assert_nothing_leaked(&mut e);
+        }
+        seen
+    }
+
+    /// Readers holding every frame while a discarded group is applied
+    /// again refuse its re-applied member `Busy("cache")`. That fails no
+    /// store: the group is abandoned whole, its requests and the later
+    /// ones answered `Busy` to retry, the group the call closed before
+    /// kept; the ticket, the claim, the receipts and the free set are as
+    /// at its start; the call sent again commits.
+    #[test]
+    fn readers_pinning_the_cache_abandon_a_group_not_the_store() {
+        let seen = pinned_call(None);
+        // The re-applied group begins where the discard dropped the
+        // writer's pinned frames, the last such drop.
+        let at = (1..seen.len())
+            .rev()
+            .find(|&n| seen[n] + 10 < seen[n - 1])
+            .unwrap();
+        pinned_call(Some(at as u64));
     }
 
     #[test]

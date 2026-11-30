@@ -11,6 +11,13 @@ description = "td's bounded relational store engine: copy-on-write B+trees, a lo
 
 [package.metadata.td-gate]
 clippy-all-targets = true
+# glibc gives each test thread an arena that keeps its high-water mark,
+# so the binary's data grows with threads times the largest simulated
+# store a thread ran, near run-capped's 1 GiB at 16 threads. Four keep
+# it under half that; the crash enumeration bounds the wall time anyway.
+# Both legs: the host preflight and the in-sandbox gate.
+test-args = "--test-threads=4"
+gate-test-args = "-- --test-threads=4"
 
 [dependencies]
 td-alloc = { path = "../td-alloc" }

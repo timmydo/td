@@ -6,6 +6,7 @@
 //! [`sim::SimStorage`] in tests and simulation.
 
 mod bits;
+pub mod blob;
 pub mod btree;
 mod bytes;
 pub mod cache;

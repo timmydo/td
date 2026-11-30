@@ -19,7 +19,7 @@
 
 use crate::bits::Bits;
 use crate::bytes::{put, u64_at};
-use crate::error::Error;
+use crate::error::{Error, BUSY_GROUP_ALLOCS, BUSY_RELEASES};
 use crate::io::Storage;
 use crate::layout::{read_block, seal, write_block, Block, Header, Kind, Pointer, BLOCK};
 use std::collections::VecDeque;
@@ -35,6 +35,18 @@ pub const MAX_BLOCKS: u64 = BITS_PER_PAGE * INDEX_SLOTS as u64;
 pub const RELEASE_RUNS: usize = 65_536;
 /// Blocks one marked writer group may allocate.
 pub const GROUP_ALLOCS: usize = 65_536;
+/// Blob runs one marked group may link or give back: every run of
+/// every upload in progress (DESIGN.md §11, §18).
+pub const GROUP_BLOB_RUNS: usize = 1024;
+
+/// What a marked group did to a reserved blob run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlobChange {
+    Linked,
+    /// Given back as a duplicate: busy until the group ends, so that no
+    /// upload reserves it while a rollback could still return it.
+    GivenBack,
+}
 
 /// The free set's position at the start of a writer group, to which
 /// [`FreeSet::rollback`] returns it.
@@ -89,6 +101,13 @@ pub struct FreeSet {
     group_bulk_after: u64,
     /// The release queue's capacity: [`RELEASE_RUNS`], lower in tests.
     release_cap: usize,
+    reserved_count: u64,
+    /// While marked: the blob runs the group linked or gave back.
+    group_runs: Vec<(u64, u32, BlobChange)>,
+    /// The free blocks the open writer group's checks counted on: an
+    /// upload must leave this many, so that re-applying the group after
+    /// a discard finds what its first pass found (DESIGN.md §6).
+    claim: u64,
 }
 
 fn page_count(blocks: u64) -> u64 {
@@ -114,6 +133,39 @@ impl FreeSet {
             free.dirty_pages.set(p, true);
         }
         Ok(free)
+    }
+
+    /// A free set of no store, held until one is created or opened.
+    pub fn detached() -> Result<Self, Error> {
+        Ok(Self {
+            blocks: 0,
+            grid_first: 0,
+            live: Bits::new(0)?,
+            busy: Bits::new(0)?,
+            reserved: Bits::new(0)?,
+            live_count: 0,
+            busy_count: 0,
+            dirty_pages: Bits::new(0)?,
+            pages: Vec::new(),
+            index: Pointer::NULL,
+            releases: VecDeque::new(),
+            low: 0,
+            allocs: Vec::new(),
+            marked: None,
+            bulk: Bits::new(0)?,
+            bulk_count: 0,
+            bulk_after: 0,
+            closed: Bits::new(0)?,
+            closed_count: 0,
+            closed_after: 0,
+            group_bulk: Bits::new(0)?,
+            group_bulk_count: 0,
+            group_bulk_after: 0,
+            release_cap: 0,
+            reserved_count: 0,
+            group_runs: Vec::new(),
+            claim: 0,
+        })
     }
 
     fn empty(blocks: u64, grid_first: u64) -> Result<Self, Error> {
@@ -154,6 +206,9 @@ impl FreeSet {
             group_bulk_count: 0,
             group_bulk_after: 0,
             release_cap: RELEASE_RUNS,
+            reserved_count: 0,
+            group_runs: td_alloc::with_capacity(GROUP_BLOB_RUNS)?,
+            claim: 0,
         })
     }
 
@@ -197,6 +252,26 @@ impl FreeSet {
         self.busy.get(block)
     }
 
+    pub fn is_reserved(&self, block: u64) -> bool {
+        self.reserved.get(block)
+    }
+
+    /// Blocks reserved for uploads, linked in an open group excluded.
+    pub fn reserved(&self) -> u64 {
+        self.reserved_count
+    }
+
+    fn set_reserved(&mut self, block: u64, on: bool) {
+        if self.reserved.get(block) != on {
+            self.reserved.set(block, on);
+            if on {
+                self.reserved_count += 1;
+            } else {
+                self.reserved_count -= 1;
+            }
+        }
+    }
+
     fn set_live(&mut self, block: u64, on: bool) {
         if self.live.get(block) != on {
             self.live.set(block, on);
@@ -233,7 +308,7 @@ impl FreeSet {
     /// The lowest free grid block, made live: a page.
     pub fn alloc_low(&mut self) -> Result<u64, Error> {
         if self.marked.is_some() && self.allocs.len() >= GROUP_ALLOCS {
-            return Err(Error::Busy("group allocations"));
+            return Err(Error::Busy(BUSY_GROUP_ALLOCS));
         }
         let found = self
             .busy
@@ -285,6 +360,14 @@ impl FreeSet {
     pub fn unmark(&mut self) {
         self.marked = None;
         self.allocs.clear();
+        for i in 0..self.group_runs.len() {
+            if let Some(&(start, blocks, BlobChange::GivenBack)) = self.group_runs.get(i) {
+                for b in start..start + u64::from(blocks) {
+                    self.set_busy(b, false);
+                }
+            }
+        }
+        self.group_runs.clear();
         if self.group_bulk_count > 0 {
             let FreeSet {
                 bulk, group_bulk, ..
@@ -337,6 +420,16 @@ impl FreeSet {
             self.group_bulk_count = 0;
             self.group_bulk_after = 0;
         }
+        // Linked runs and runs given back are reserved again; both are
+        // still busy.
+        while let Some((start, blocks, change)) = self.group_runs.pop() {
+            for b in start..start + u64::from(blocks) {
+                if change == BlobChange::Linked {
+                    self.set_live(b, false);
+                }
+                self.set_reserved(b, true);
+            }
+        }
         for i in 0..self.allocs.len() {
             let b = self.allocs.get(i).copied().unwrap_or(0);
             // Freed and allocated again within the group: logged twice.
@@ -350,52 +443,124 @@ impl FreeSet {
         Ok(())
     }
 
-    /// Reserve the highest free run of at most `max` blocks for a blob
-    /// upload. Reserved blocks are busy but not live until linked.
-    pub fn reserve_high(&mut self, max: u32) -> Result<(u64, u32), Error> {
+    /// The free blocks the open writer group counted on.
+    pub fn claim(&self) -> u64 {
+        self.claim
+    }
+
+    /// The open writer group's check counted on `blocks` free blocks.
+    pub fn raise_claim(&mut self, blocks: u64) {
+        self.claim = self.claim.max(blocks);
+    }
+
+    /// The writer group ended, or a new one begins.
+    pub fn clear_claim(&mut self) {
+        self.claim = 0;
+    }
+
+    /// Reserve, for a blob upload, the top `max` blocks of the highest
+    /// free run below `below` that holds them all, or else the whole
+    /// highest free run below it (DESIGN.md §6, §11): blobs fill the
+    /// grid from the top, pages from the bottom. An upload passes
+    /// [`blocks`](Self::blocks) first and then each run's start, as no
+    /// free block lies above a whole run it took. Reserved blocks are
+    /// busy but not live until linked.
+    pub fn reserve_high(&mut self, max: u32, below: u64) -> Result<(u64, u32), Error> {
         if max == 0 {
             return Err(Error::Invalid("empty reservation"));
         }
-        let last = self
-            .busy
-            .last_clear(self.grid_first, self.blocks)
-            .ok_or(Error::Space)?;
-        let mut start = last;
-        while last - start + 1 < u64::from(max)
-            && start > self.grid_first
-            && !self.busy.get(start - 1)
-        {
-            start -= 1;
-        }
+        let want = u64::from(max);
+        let mut end = below.min(self.blocks);
+        let mut highest = None;
+        let (start, last) = loop {
+            let Some(last) = self.busy.last_clear(self.grid_first, end) else {
+                break highest.ok_or(Error::Space)?;
+            };
+            let bottom = self
+                .busy
+                .last_set(self.grid_first, last)
+                .map_or(self.grid_first, |b| b + 1);
+            if last - bottom + 1 >= want {
+                break (last + 1 - want, last);
+            }
+            highest.get_or_insert((bottom, last));
+            end = bottom;
+        };
         let blocks = u32::try_from(last - start + 1).map_err(|_| Error::Invalid("block run"))?;
         for b in start..=last {
             self.set_busy(b, true);
-            self.reserved.set(b, true);
+            self.set_reserved(b, true);
         }
         Ok((start, blocks))
     }
 
-    /// Make a reserved run live.
-    pub fn link(&mut self, start: u64, blocks: u32) -> Result<(), Error> {
+    /// Reserve exactly this run, every block of which must be free:
+    /// recovery's reservation of an extent the log links (DESIGN.md §7).
+    pub fn reserve_run(&mut self, start: u64, blocks: u32) -> Result<(), Error> {
         let end = self.run(start, blocks)?;
-        if (start..end).any(|b| !self.reserved.get(b)) {
-            return Err(Error::Invalid("link of an unreserved run"));
+        if (start..end).any(|b| self.busy.get(b)) {
+            return Err(Error::Invalid("reservation of a busy block"));
         }
         for b in start..end {
-            self.reserved.set(b, false);
+            self.set_busy(b, true);
+            self.set_reserved(b, true);
+        }
+        Ok(())
+    }
+
+    fn log_blob_run(&mut self, start: u64, blocks: u32, change: BlobChange) -> Result<(), Error> {
+        if self.marked.is_some() {
+            // 16 tickets of at most 64 runs, each taken once a group.
+            if self.group_runs.len() >= GROUP_BLOB_RUNS {
+                return Err(Error::Invalid("group blob runs"));
+            }
+            td_alloc::push(&mut self.group_runs, (start, blocks, change))?;
+        }
+        Ok(())
+    }
+
+    fn check_reserved(&self, start: u64, blocks: u32, what: &'static str) -> Result<u64, Error> {
+        let end = self.run(start, blocks)?;
+        if (start..end).any(|b| !self.reserved.get(b)) {
+            return Err(Error::Invalid(what));
+        }
+        Ok(end)
+    }
+
+    /// Make a reserved run live. A marked group's links are reserved
+    /// again if it rolls back.
+    pub fn link(&mut self, start: u64, blocks: u32) -> Result<(), Error> {
+        let end = self.check_reserved(start, blocks, "link of an unreserved run")?;
+        self.log_blob_run(start, blocks, BlobChange::Linked)?;
+        for b in start..end {
+            self.set_reserved(b, false);
             self.set_live(b, true);
         }
         Ok(())
     }
 
-    /// Return a reserved, never-linked run.
-    pub fn unreserve(&mut self, start: u64, blocks: u32) -> Result<(), Error> {
-        let end = self.run(start, blocks)?;
-        if (start..end).any(|b| !self.reserved.get(b)) {
-            return Err(Error::Invalid("unreserve of an unreserved run"));
-        }
+    /// Give back a reserved run a link found already stored. In a marked
+    /// group it stays busy until the group ends, and is reserved again
+    /// if the group rolls back.
+    pub fn give_back(&mut self, start: u64, blocks: u32) -> Result<(), Error> {
+        let end = self.check_reserved(start, blocks, "give back of an unreserved run")?;
+        self.log_blob_run(start, blocks, BlobChange::GivenBack)?;
+        let marked = self.marked.is_some();
         for b in start..end {
-            self.reserved.set(b, false);
+            self.set_reserved(b, false);
+            if !marked {
+                self.set_busy(b, false);
+            }
+        }
+        Ok(())
+    }
+
+    /// Return a reserved, never-linked run at once: an upload's own
+    /// release, which no group's rollback undoes.
+    pub fn unreserve(&mut self, start: u64, blocks: u32) -> Result<(), Error> {
+        let end = self.check_reserved(start, blocks, "unreserve of an unreserved run")?;
+        for b in start..end {
+            self.set_reserved(b, false);
             self.set_busy(b, false);
         }
         Ok(())
@@ -415,7 +580,7 @@ impl FreeSet {
             return Err(Error::Invalid("release of a block not live"));
         }
         if self.releases.len() >= self.release_cap {
-            return Err(Error::Busy("release queue full"));
+            return Err(Error::Busy(BUSY_RELEASES));
         }
         td_alloc::push_back(
             &mut self.releases,
@@ -549,7 +714,7 @@ impl FreeSet {
             return Err(Error::Space);
         }
         if self.releases.len() + most > RELEASE_RUNS {
-            return Err(Error::Busy("release queue full"));
+            return Err(Error::Busy(BUSY_RELEASES));
         }
         // Give every dirty page, and the index, a new block. Allocating
         // and releasing blocks dirties more pages, so repeat until no
@@ -734,16 +899,59 @@ mod tests {
         assert_eq!((f.used(), f.available()), (10, 90));
         assert_eq!(f.alloc_low().unwrap(), 10);
         assert_eq!(f.alloc_low().unwrap(), 11);
-        assert_eq!(f.reserve_high(5).unwrap(), (95, 5));
+        assert_eq!(f.reserve_high(5, u64::MAX).unwrap(), (95, 5));
         assert_eq!(f.used(), 12);
         assert_eq!(f.available(), 83);
         f.link(95, 3).unwrap();
         f.unreserve(98, 2).unwrap();
         assert!(f.unreserve(95, 1).is_err());
         assert!(f.link(98, 1).is_err());
-        // 98 and 99 are free again; 95 to 97 are linked.
-        assert_eq!(f.reserve_high(10).unwrap(), (98, 2));
-        assert_eq!(f.reserve_high(10).unwrap(), (85, 10));
+        // 98 and 99 are free again; 95 to 97 are linked. A run that
+        // holds all ten is taken before the higher one that does not.
+        assert_eq!(f.reserve_high(10, u64::MAX).unwrap(), (85, 10));
+        assert_eq!(f.reserve_high(90, u64::MAX).unwrap(), (98, 2));
+        assert_eq!(f.reserved(), 12);
+        assert!(f.reserve_run(97, 1).is_err());
+        f.reserve_run(80, 5).unwrap();
+        assert!(f.reserve_run(84, 2).is_err());
+        assert_eq!(f.reserved(), 17);
+    }
+
+    /// A marked group's links and give-backs return to reserved on
+    /// rollback; a give-back stays busy until the group ends, so no
+    /// upload reserves it meanwhile; an upload's own unreserve is not
+    /// undone.
+    #[test]
+    fn blob_runs_roll_back_to_reserved() {
+        let mut f = FreeSet::new(100, 10).unwrap();
+        let (a, _) = f.reserve_high(4, u64::MAX).unwrap();
+        let (b, _) = f.reserve_high(4, u64::MAX).unwrap();
+        let (c, _) = f.reserve_high(4, u64::MAX).unwrap();
+        let available = f.available();
+        let mark = f.mark().unwrap();
+        f.link(a, 4).unwrap();
+        f.give_back(b, 4).unwrap();
+        f.unreserve(c, 4).unwrap();
+        assert!(f.is_live(a) && !f.is_reserved(a));
+        assert!(f.is_busy(b) && !f.is_reserved(b));
+        assert_eq!(f.available(), available + 4);
+        // The upload's run is reserved again; the given-back one is not.
+        assert_eq!(f.reserve_high(4, u64::MAX).unwrap(), (c, 4));
+        f.release(a, 4, 1, 0).unwrap();
+        f.rollback(mark, |_| {}).unwrap();
+        for x in [a, b] {
+            assert!(!f.is_live(x) && f.is_busy(x) && f.is_reserved(x));
+        }
+        assert_eq!(f.reserved(), 12);
+        // Committed: the give-back frees at the group's end.
+        f.mark().unwrap();
+        f.link(a, 4).unwrap();
+        f.give_back(b, 4).unwrap();
+        f.unmark();
+        assert!(f.is_live(a) && !f.is_busy(b) && f.reserved() == 4);
+        // Unmarked, a give-back frees at once.
+        f.give_back(c, 4).unwrap();
+        assert!(!f.is_busy(c) && f.reserved() == 0);
     }
 
     #[test]
@@ -766,7 +974,7 @@ mod tests {
         assert!(f.unreserve(a, 1).is_err());
         assert!(f.link(a, 1).is_err());
         assert!(f.is_busy(a) && !f.is_live(a));
-        let (start, n) = f.reserve_high(2).unwrap();
+        let (start, n) = f.reserve_high(2, u64::MAX).unwrap();
         f.link(start, n).unwrap();
         assert!(f.link(start, n).is_err());
         assert!(f.unreserve(start, n).is_err());
@@ -915,7 +1123,7 @@ mod tests {
         for _ in 0..50 {
             f.alloc_low().unwrap();
         }
-        let (start, n) = f.reserve_high(30).unwrap();
+        let (start, n) = f.reserve_high(30, u64::MAX).unwrap();
         assert_eq!(start, blocks - 30);
         f.link(start, n).unwrap();
         let root = f.persist(&s, 1, 1).unwrap();
@@ -982,7 +1190,7 @@ mod tests {
         assert!(g.live_equals(&f.live));
         // Dirty only page 2; persisting then allocates on page 1, a
         // page nothing else changed, which a second pass picks up.
-        let (start, n) = f.reserve_high(1).unwrap();
+        let (start, n) = f.reserve_high(1, u64::MAX).unwrap();
         f.link(start, n).unwrap();
         f.persist(&s, 2, 2).unwrap();
         let root = f.index();

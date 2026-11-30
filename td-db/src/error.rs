@@ -16,12 +16,22 @@ impl Corrupt {
     pub const NO_BLOCK: u64 = u64::MAX;
 }
 
+/// A blob chunk that did not match its manifest hash: the blob's form
+/// of [`Error::Corrupt`] (DESIGN.md §11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlobDamage {
+    pub id: [u8; 32],
+    pub chunk: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// Storage failed. A write or sync failure is fatal (DESIGN.md §7).
     Io(IoError),
     /// A checksum, pointer or structure check failed.
     Corrupt(Corrupt),
+    /// A blob chunk failed verification; nothing of it was returned.
+    BlobCorrupt(BlobDamage),
     /// Not a td-db store, or a format this build does not know.
     Format(&'static str),
     /// An argument or configuration outside the limits (DESIGN.md §18).
@@ -49,6 +59,18 @@ pub enum Error {
     LogChanged,
 }
 
+/// `Busy` reasons a caller tells apart (DESIGN.md §12): shared, so that
+/// what produces one and what matches it cannot drift.
+pub const BUSY_CACHE: &str = "cache";
+pub const BUSY_CACHE_TABLE: &str = "cache table";
+pub const BUSY_TXN_CACHE: &str = "transaction exceeds the cache";
+pub const BUSY_RELEASES: &str = "release queue full";
+pub const BUSY_GROUP_ALLOCS: &str = "group allocations";
+pub const BUSY_SPACE_WAIT: &str = "space awaits a checkpoint";
+/// A group was abandoned after a re-applied member was refused: send
+/// its requests again.
+pub const BUSY_GROUP_RETRY: &str = "group abandoned, retry";
+
 impl Error {
     pub(crate) const fn corrupt(what: &'static str, block: u64) -> Self {
         Error::Corrupt(Corrupt { what, block })
@@ -75,6 +97,13 @@ impl fmt::Display for Error {
                 write!(f, "corrupt {}", c.what)
             }
             Error::Corrupt(c) => write!(f, "corrupt {} at block {}", c.what, c.block),
+            Error::BlobCorrupt(d) => {
+                f.write_str("corrupt blob ")?;
+                for b in d.id {
+                    write!(f, "{b:02x}")?;
+                }
+                write!(f, " at chunk {}", d.chunk)
+            }
             Error::Format(what) => write!(f, "unsupported store format: {what}"),
             Error::Invalid(what) => write!(f, "invalid: {what}"),
             Error::Alloc => f.write_str("allocation refused"),

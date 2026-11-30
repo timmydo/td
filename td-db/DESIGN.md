@@ -254,6 +254,7 @@ transaction := n_ops:u32 op*
 op := 1 put       tree:u32 klen:u16 vlen:u32 key value
     | 2 delete    tree:u32 klen:u16 key
     | 3 blob_link id[32] length:u64 n:u16 (start:u64 blocks:u32)*n
+                  hash[16]*chunks
     | 4 blob_ref  id[32] delta:i32
     | 5 tree_new  tree:u32 kind:u8
     | 6 tree_drop tree:u32
@@ -273,11 +274,14 @@ but recovery would depend on the evaluator behaving identically across
 builds); statement-level redo (replay would need the planner and
 deterministic execution of every expression).
 
-`blob_link` carries extents so local recovery can re-reserve them.
-Archive and follower replay allocate their own extents and take the
-bytes from the archive or the stream (section 17). Until blobs land,
-codes 3 and 4 are reserved: the decoder refuses them with `Format`, and
-the engine never writes them.
+`blob_link` carries extents so local recovery can re-reserve them, and
+one hash per 64 KiB chunk of `length`, so replay rebuilds the manifest
+from the log alone. Its runs must cover `length` in whole blocks
+exactly, at most 64 and none empty; a `blob_ref` moves by +1 or -1.
+Anything else is `Corrupt`. A link enters the blobs tree with no
+references; the `blob_ref` after it in the same record gives the
+first. Archive and follower replay allocate their own extents and take
+the bytes from the archive or the stream (section 17).
 
 A transaction record is its ops alone. Its receipt is puts among them
 (section 12), so the op id, digest, expiry and result are not repeated
@@ -320,13 +324,20 @@ log area of 16 MiB + 8 KiB, takes the largest group.
 ### Free set
 
 One bit per block, held in memory (1 MiB per 64 GiB), allocating lowest
-address first for pages and highest first for blob extents. Three
-in-memory states refine it:
+address first for pages and highest first for blob extents. An upload
+takes the top of the highest free run that holds it whole, else that
+whole run and the next below, at most 64 runs, each search starting
+below the run taken last; one that needs more is refused `Busy`. The
+free set is one mutex in `Db`, shared by the writer and uploading
+threads; nothing is locked under it. Three in-memory states refine it:
 
 - **live**: reachable from the newest root;
 - **released at commit f**: superseded or unlinked by commit `f`, still
   needed by an older snapshot or by the durable superblock;
-- **reserved**: a blob upload in progress (section 11).
+- **reserved**: an upload in progress or a ticket not yet linked
+  (section 11). Neither live nor free and never persisted, so a restart
+  forgets it; only recovery's own reservations (section 7) live through
+  replay, which links each.
 
 A released block becomes free when `f` is at most the durable
 checkpoint's `commit_seq` and at most every pinned snapshot. It is
@@ -344,7 +355,11 @@ allocated is logged, at most 65,536 per group, persisting and growing
 are refused and reclaiming waits. Discarding the group rolls back to
 the mark: every run released since is live again and every block
 allocated since is free again, so the free set is exactly as it was at
-the group's start (section 8, "Writer failure").
+the group's start (section 8, "Writer failure"). Blob runs are logged
+too, at most 1,024 per group, which 16 tickets of 64 runs each taken
+once cannot pass: a link turns reserved runs live and a duplicate's
+runs, given back, stay busy until the group ends; rollback returns
+both to reserved, for the group's re-applied members (section 11).
 
 A dropped tree's pages do not enter the queue. They go to a bulk
 bitmap of two generations, each freed as one release once the newest
@@ -368,9 +383,12 @@ and historically fragile); rebuilding by reachability at every open
 (start time proportional to data); extent trees (the bitmap is a
 megabyte).
 
-Blob extents follow the same rule. How a required archive has a blob's
-bytes before its extents can be reused is the archive's to provide
-(section 17).
+Blob extents follow the same rule: the commit that drops a blob's last
+reference deletes its manifest and releases its runs at that commit, so
+a snapshot pinned before reads it until the pin ends, and the runs are
+reused only after the next durable checkpoint with no older pin. How a
+required archive has a blob's bytes before its extents can be reused
+is the archive's to provide (section 17).
 
 A **space reserve** is withheld from ordinary transactions so that
 deletes, which also consume blocks under copy-on-write, and checkpoints
@@ -390,18 +408,39 @@ the floor the last insert left: its last operation owes a directory
 update for each of the two receipt trees beyond an insert's one tree,
 and before it the step has copied a path in each, 4 × 17 blocks. So
 even the smallest store maintains receipts once inserts are refused.
-A transaction that has operations and only deletes rows
-or drops trees may use all of it without a receipt and half of it,
-rounded down, with one, whose puts (a head and up to 16 KiB of result)
-take blocks no delete frees; receipt maintenance (section 12) may use
-all of it. Commands declared `reclaim` and admin operations will too
-when they land. An ordinary transaction that would enter it aborts with
+A transaction that has operations or blob changes and only deletes
+rows, drops trees or drops blob references may use all of it without a
+receipt. With one, whose puts (a head and up to 16 KiB of result) take
+blocks no delete frees, it must leave max(ceil(R / 2), 68) blocks of
+it, all of it when R is smaller; receipt maintenance (section 12) may
+use all of it. So when R is at most 68 a receipted delete gets none:
+a just-full small store admits no receipted delete until a receipt-less
+delete or maintenance, and a checkpoint, free space. Commands declared
+`reclaim` and admin operations will use it too when they land. An
+ordinary transaction that would enter it aborts with
 `Space`, or `Busy` while releases made before it began wait for a
 checkpoint that may free blocks; its own go with it. So receipted
-transactions never take the half that receipt-less deletes and
-maintenance need: a full store still deletes, maintains receipts and
-checkpoints, and inserts succeed again once a checkpoint reclaims what
-the deletes released.
+transactions never take the half, nor the 68 blocks, that receipt-less
+deletes and maintenance need: a full store still deletes, maintains
+receipts and checkpoints, and inserts succeed again once a checkpoint
+reclaims what the deletes released.
+
+An upload reserves only while the free blocks it leaves cover the
+floor, all of R, and 17 for each of its manifest rows, its reference,
+one client row and three directory updates, else `Space`: uploads never
+eat the reserve, and the largest admitted links beside a row. A link
+with a receipt or more rows may still be refused `Space`. A 0-byte
+upload reserves nothing and needs no room.
+
+The writer's checks and uploads run on different threads. Each check
+of an operation records, under the free-set mutex, the free blocks it
+counted on as the group's **claim**, the largest so far; an upload must
+leave at least the claim, which the group's end clears. So the blocks
+an operation was promised are still free when it allocates, the check
+and the allocation being two lock holds, and a group re-applied after
+a discard (section 12) finds every block its first pass found: the
+first pass's allocations come back, and no upload took what any of
+its checks counted on.
 
 ### Checkpoint
 
@@ -460,9 +499,10 @@ groups and checkpoints.
    `now_ms` not below its predecessor's; one that fails them was
    written in this lap after its predecessor was synced, so it is
    `Corrupt`. So is a valid entry whose payload does not decode,
-   damage no crash explains (`Format` for a code this build reserves).
-   Reserve every `blob_link` extent, requiring each to be free in the
-   checkpoint bitmap. The log ends without a read when the entries
+   damage no crash explains. Reserve every `blob_link` extent,
+   requiring each to be free in the checkpoint bitmap and in no other
+   link (`Corrupt` otherwise), before replay allocates anything; replay
+   of the link makes it live. The log ends without a read when the entries
    fill the ring: the next position is `log_lsn`'s own.
 4. At the first `L` where neither copy is valid, probe both copies at
    each following sector boundary through one largest entry (8 MiB +
@@ -534,10 +574,32 @@ The residual exposure is a pair of which one copy is durable and the
 other was read back after a failed sync (a twin repair whose sync
 failed), with a crash garbling the durable copy while step 2 rewrites
 it first: two faults. A crash at any other point of step 2 leaves a
-durable copy. Blobs, when they land, need their own defence for extents
-linked since `N`; an in-place rewrite is not one. `O_DIRECT` would
-remove the problem at its root and is the first candidate in section
-20.
+durable copy.
+
+Every thread syncs the store through one open file description, and
+Linux reports a writeback error once per description: to the first
+sync after it, whoever wrote the lost pages. An upload's failed sync
+can so take the report for the writer's dirty pages, and the writer's
+own sync then succeeds; the other way round, a writer's failed sync
+can take an upload's. So one **sync gate**, a mutex in `Db`, is held
+across every sync of the file (the group's, the checkpoint's whole
+write, recovery's, an upload's and an open's) and the failure it
+reports: the syncer that sees an error fails the store before the gate
+opens, and every syncer checks the store under the gate before and
+after its own sync, so none publishes, acknowledges or issues a ticket
+once any sync failed.
+
+Blob bytes have their own defence, since an in-place rewrite is none.
+An upload's `end` syncs the bytes under the gate before it yields a
+ticket, and a failed sync fails the store like any other. So a ticket
+exists only for bytes a sync acknowledged, and every extent a log
+entry links was durable before the entry was written. Recovery
+reserves those extents without reading them. A read verifies each
+chunk it touches, so a device that loses acknowledged bytes yields
+`BlobCorrupt` naming the blob, never wrong bytes. Bytes whose sync
+failed were never linked or recorded, so a restart finds them free.
+`O_DIRECT` would remove the problem at its root and is the first
+candidate in section 20.
 
 Replay applies without the writer's cache guard (section 12), so a store
 opened with fewer cache frames than wrote its log may answer `Busy`. A
@@ -885,29 +947,55 @@ A blob is an immutable byte string identified by its SHA-256, stored in
 grid extents and referenced from `blob` columns. The blobs tree maps id
 to `length:u64 refs:u64 chunk:u32` and a manifest: the extent list
 (at most 64 runs of `start:u64 blocks:u32`) and one H128 per 64 KiB
-chunk. A manifest that fits is inline in the leaf; otherwise it is a
-manifest page chain named by a pointer. Size limit: `blob_max`, default
-64 MiB, ceiling 1 GiB.
+chunk. The manifest is rows of the blobs tree (id 4), keyed id and a
+part byte: part 0 holds the fields, the runs and as many hashes as fit
+inline; parts 1 on hold 247 hashes each, 66 parts for 1 GiB. Rows,
+not a page chain, so the tree's copy-on-write, sealing, discard,
+replay and verification cover the manifest unchanged. Size limit:
+`blob_max`, default 64 MiB, ceiling 1 GiB.
 
-Write path, entirely on the connection thread:
+Write path, entirely on the connection thread, through the shared `Db`
+(`begin_upload`, `Upload::write`, `Upload::end`):
 
-1. `BlobBegin(length, sha256)`: reserve extents (contiguous when
-   possible) under the free-set mutex. Reservations are in memory, at
-   most 16 at once and 2 GiB in total, and die with the connection or
-   its deadline.
-2. `BlobData` frames of at most 64 KiB are written with `write_all_at`;
-   the thread hashes as it goes.
-3. `BlobEnd`: length and SHA-256 must match; the thread calls
-   `sync_data`, so the writer's later group sync does not pay for these
-   bytes; the reply is a ticket valid on this connection.
-4. A transaction passes the ticket as a `blob` parameter. The writer
-   emits `blob_link` if the id is new, or drops the duplicate extents
-   if not, and `blob_ref` for each row reference gained or lost. At
-   zero references the extents are released at that commit. Linking
-   happens inside the writer's group, so a discarded group must undo
-   it: the free set's group log records each link (and any reserve or
-   unreserve made under the mark) and rollback returns those runs to
-   their reserved state.
+1. `BlobBegin(length, sha256, timeout)`: reserve extents (contiguous
+   when possible, section 6) under the free-set mutex, into one of 16
+   slots allocated at open, 2 GiB reserved in total (`Busy`), each
+   with a deadline of at most 1 h. A dropped or expired upload or ticket
+   gives its extents back. Expired slots are swept before each group
+   and by each `BlobBegin`, never one writing or held by the open
+   group. Uploads begin only while an engine serves; one detaching
+   forgets them all, after any write in flight ends.
+2. `BlobData` frames of at most 64 KiB are written in order at their
+   extents (`Storage::write_at`); the thread hashes as it goes. Each
+   write first marks its slot writing under the uploads' mutex, if the
+   slot is still its own, at its generation, and within its deadline,
+   and clears the mark after: nothing frees the extents of a write in
+   flight, so no write lands on blocks another upload or the writer
+   took. A write error fails the store.
+3. `BlobEnd`: length and SHA-256 must match (`Invalid`, extents given
+   back); the thread syncs, so the writer's later group sync does not
+   pay for these bytes, and a failed sync fails the store (section 7);
+   the reply is a ticket valid on this connection.
+4. A transaction passes the ticket as a `blob` parameter; the engine
+   takes `BlobChange::Add` or `Remove(id)`, at most 64, applied before
+   its tree operations, gains first. A ticket that is spent, released
+   or expired, or removes beyond the references held plus gained, are
+   `Invalid` before anything applies. The writer emits `blob_link` if
+   the id is new, or gives the duplicate's extents back if not, and
+   `blob_ref` for each reference gained or lost. One ticket named twice
+   links once. At zero references the manifest is deleted and the
+   extents released at that commit. Linking happens inside the writer's
+   group, so a discarded group must undo it: the free set's group log
+   records each link and give-back, and rollback returns those runs to
+   reserved. A re-applied member must find what its first pass found
+   (section 12), so nothing that can change while the group runs
+   decides it: a ticket a discarded member took is **held** by the
+   group, past its deadline and its ticket's drop, until the group
+   ends; deadlines are judged at the time the group began; and the
+   free set's claim (section 6) keeps uploads off the blocks the group
+   counted on. When the group ends, committed or discarded, the tickets
+   it linked are spent and those it holds are unlinked again, or
+   released if dropped.
 
 The client always uploads; whether the bytes already existed is not
 revealed, so a role cannot probe for another's content. Rejected: blobs
@@ -917,8 +1005,11 @@ durability domain with directory syncs, not covered by snapshot or
 backup atomically).
 
 Read path: a query that returns a `blob` column yields a handle bound to
-the connection's snapshot. `BlobRead(handle, offset, length ≤ 256 KiB)`
-verifies each touched chunk against the manifest before sending. A
+the connection's snapshot (`Snapshot::blob`, a `BlobReader`).
+`BlobRead(handle, offset, length ≤ 256 KiB)` verifies each touched
+chunk against the manifest before sending; a mismatch is
+`BlobCorrupt` naming the blob and chunk, and no byte of the read is
+returned. A
 role cannot read a blob by id; reach is whatever its granted queries
 return. Extents released by later commits stay intact while the
 snapshot is pinned.
@@ -961,9 +1052,11 @@ its group.
 
 Before applying, the engine checks each tree operation against the
 group's state: the tree exists (or, for `tree_new`, does not), id 0 is
-the engine's own, ids 6 to 15 cannot be created, at most 4,096 trees,
-and the key and inline limits. A transaction that fails here is refused
-`Invalid` with nothing applied.
+the engine's own, ids 6 to 15 cannot be created, the engine's trees
+(blobs, receipts, receipt expiry) take no client operation, at most
+4,096 trees of which the client may hold 4,093, room for the engine's
+three kept until they exist, and the key and inline limits. A
+transaction that fails here is refused `Invalid` with nothing applied.
 
 Application is guarded, not reserved for the worst case. Before each
 transaction, if unsealed pages pin more than a quarter of the cache, or
@@ -981,8 +1074,17 @@ rejected alone and its group continues. On a refusal part way through,
 or any other discard-class error mid-transaction, the engine discards
 the group (section 8, "Writer failure") and applies the group's earlier
 transactions again, so they still commit with dense sequences and the
-failing one alone is refused. A second failure, or any write or sync
-error, enters `Failed`. A failed page read aborts its transaction only.
+failing one alone is refused. They applied once against the same
+state, and what uploads may change meanwhile cannot decide them again
+(section 11); readers pinning the cache still can. Nothing of a group
+is durable or published before it closes, so a re-applied member
+refused again does not fail the store: the engine discards the group
+whole, leaving the trees, the free set, the claim and the tickets as
+at its start, and answers its requests and the call's later ones
+`Busy("group abandoned, retry")`; refusals already given stand, as do
+groups the call closed before. A re-applied member's I/O error,
+damage or poisoned lock, and any write or sync error, enters `Failed`.
+A failed page read on a first pass aborts its transaction only.
 
 Sealing writes the directory updates the group owes after sealing its
 trees, whose frames are then evictable. When unsealed pages pin a
@@ -1567,8 +1669,9 @@ requires.
 | Inline key + value | 4,000 bytes |
 | Row value | 64 KiB |
 | Blob | default 64 MiB, ceiling 1 GiB; 64 KiB chunks; 64 extents |
-| Blob uploads in progress | 16, 2 GiB reserved in total |
-| Tables / trees | 256 / 4,096 |
+| Blob uploads in progress | 16, 2 GiB reserved in total; deadline at most 1 h |
+| Blob changes per transaction | 64 |
+| Tables / trees | 256 / 4,096, of which a client's 4,093 |
 | Tree creations and drops per transaction | 8,192 |
 | Trees one group touches | 8,192 |
 | Columns per table | 64 |
@@ -1690,6 +1793,36 @@ answer.
   after every recovery the receipts are exactly one per transaction
   through the recovered one, acknowledged or not, with its digest, and
   one expiry entry each.
+- **Blobs**: uploads of 0 bytes to 16 MB, linked beside rows, read
+  whole and in pieces through a snapshot and after a reopen; a rotted
+  chunk is `BlobCorrupt` naming blob and chunk while the others read; a
+  duplicate is stored once with a reference each and its extents freed;
+  dropped references release at that commit, a pinned snapshot still
+  reads the blob, reuse waits for a durable checkpoint and no pin;
+  upload bounds, deadlines and sweeps return extents; a discarded group
+  returns links to reserved and the ticket links later; a failed upload
+  sync fails the store and the restart links nothing; recovery
+  reserves linked extents and refuses one the checkpoint holds live;
+  the crash enumeration's workload links, duplicates and unlinks blobs,
+  every acknowledged blob reads back verified after every crash,
+  nothing is both live and reserved, no reservation survives recovery,
+  and the free set equals reachability, blob extents included.
+- **Uploads beside the writer**: a hook at every guarded operation of
+  a group whose member links a ticket and whose next member is
+  refused after changing trees, at the linking member's operations,
+  the refused member's last ones and the re-applied group's, makes
+  the ticket's deadline pass, drops the ticket, or reserves all an
+  upload may: the store never fails, and what commits reads back. An
+  upload stops writing once its engine detaches, also after another
+  blob linked its extents; a sweep passes a write in flight by and a
+  detach waits for it. An upload's failed sync during the writer's
+  group, the writer's sync then succeeding, acknowledges nothing; after
+  the writer's failed sync no ticket is issued. The largest upload
+  admitted links beside a row. Uploads on three threads, links,
+  duplicates, unlinks, discarded groups and checkpoints on the
+  writer's, and verified reads on two more keep the store live,
+  nothing both live and reserved, the free set equal to reachability
+  and every linked blob verified, through a reopen.
 - **fsyncgate**: a sync fails mid-group; the engine is `Failed` and
   acknowledges nothing; a restart without a crash reads the doomed
   bytes; then a crash keeps, drops or garbles every doomed unit. No
@@ -1715,7 +1848,8 @@ answer.
   counters do not move after open (`td_alloc::with_reservation_limit(0)`
   around request paths, snapshots and cursors held across groups and
   checkpoints, receipted transactions, resends, `Resolve` and
-  maintenance steps included).
+  maintenance steps included; uploads, links, blob reads, unlinks and
+  their checkpoints too).
 - **Receipts**: each rule alone: a resend with the same digest returns
   the stored outcome and result and applies nothing, past its expiry
   too; another digest is `Mismatch`, another epoch `EpochChanged`, a
@@ -1727,7 +1861,7 @@ answer.
   below it; a dead role's receipts go without moving it. Another expiry
   is `Mismatch`. With the log full a resend and a `Resolve` are still
   answered from receipts; replay creates the receipt trees and no other
-  reserved tree; a full tree table keeps room for the receipt trees; a
+  reserved tree; a full tree table keeps room for the engine's trees; a
   discarded member's group re-applies receipts and fences, the receipt
   trees created in it, through a reopen. On a full store receipted
   transactions with no ops are ordinary and receipted deletes leave half

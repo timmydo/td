@@ -21,7 +21,7 @@
 
 use crate::bytes::u64_at;
 use crate::checksum::H128;
-use crate::error::Error;
+use crate::error::{Error, BUSY_CACHE, BUSY_CACHE_TABLE};
 use crate::io::Storage;
 use crate::layout::{read_block, seal, write_block, Block, Kind, Pointer, BLOCK};
 use crate::page::Node;
@@ -118,7 +118,7 @@ impl Table {
     /// every probe ends.
     fn put(&mut self, address: u64, frame: usize) -> Result<(), Error> {
         if self.len + 1 >= self.keys.len() {
-            return Err(Error::Busy("cache table"));
+            return Err(Error::Busy(BUSY_CACHE_TABLE));
         }
         let frame = u32::try_from(frame).map_err(|_| Error::Invalid("frame index"))?;
         let mask = self.mask();
@@ -137,7 +137,7 @@ impl Table {
             }
             i = (i + 1) & mask;
         }
-        Err(Error::Busy("cache table"))
+        Err(Error::Busy(BUSY_CACHE_TABLE))
     }
 
     /// Unmap `address` if it maps to `frame`.
@@ -351,7 +351,7 @@ impl<S: Storage> Cache<S> {
             }
             std::thread::yield_now();
         }
-        Err(Error::Busy("cache"))
+        Err(Error::Busy(BUSY_CACHE))
     }
 
     fn load(&self, block: &mut Block, ptr: Pointer, kind: Kind) -> Result<(), Error> {
@@ -423,7 +423,7 @@ impl<S: Storage> Cache<S> {
             self.frame(i)?.referenced.store(true, Ordering::Relaxed);
             return Ok(f(&slot.block));
         }
-        Err(Error::Busy("cache"))
+        Err(Error::Busy(BUSY_CACHE))
     }
 
     /// Install `block`, whose header names `address`, as the writer's
@@ -460,7 +460,7 @@ impl<S: Storage> Cache<S> {
             self.unsealed.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
-        Err(Error::Busy("cache"))
+        Err(Error::Busy(BUSY_CACHE))
     }
 
     fn unsealed_frame(&self, address: u64) -> Result<&Frame, Error> {
@@ -554,7 +554,7 @@ impl<S: Storage> Cache<S> {
             slot.state = State::Free;
             return Ok(());
         }
-        Err(Error::Busy("cache"))
+        Err(Error::Busy(BUSY_CACHE))
     }
 
     /// Drop every unsealed frame; returns how many there were.

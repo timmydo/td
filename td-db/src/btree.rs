@@ -13,7 +13,7 @@
 
 use crate::cache::Cache;
 use crate::checksum::H128;
-use crate::error::Error;
+use crate::error::{Error, BUSY_GROUP_ALLOCS, BUSY_RELEASES};
 use crate::freeset::{FreeSet, ReleaseMark};
 use crate::io::Storage;
 use crate::key::KEY_MAX;
@@ -915,10 +915,10 @@ impl<'c, S: Storage> Writer<'c, S> {
             return Err(Error::Space);
         }
         if free.release_room() < OP_RELEASES {
-            return Err(Error::Busy("release queue full"));
+            return Err(Error::Busy(BUSY_RELEASES));
         }
         if (free.group_alloc_room() as u64) < OP_BLOCKS {
-            return Err(Error::Busy("group allocations"));
+            return Err(Error::Busy(BUSY_GROUP_ALLOCS));
         }
         Ok(h)
     }

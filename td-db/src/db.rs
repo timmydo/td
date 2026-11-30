@@ -20,14 +20,16 @@
 //! read through a snapshot found invalid afterwards is reported as
 //! `SnapshotExpired`, never as `Corrupt` and never as data.
 
+use crate::blob::{self, BlobReader, Uploads, BLOBS, DEFAULT_BLOB_MAX};
 use crate::btree::{self, Budget, Cursor, Direction, Start, Step};
 use crate::cache::Cache;
 use crate::engine::{dir_key, fatal, Published, TreeInfo, DIRECTORY};
 use crate::error::Error;
+use crate::freeset::FreeSet;
 use crate::io::{Clock, Storage};
 use crate::receipt::{self, Head, RECEIPTS};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 /// Reader slots: one per connection by default (DESIGN.md §16, §18).
 pub const DEFAULT_READERS: usize = 128;
@@ -42,6 +44,10 @@ pub struct DbConfig {
     pub readers: usize,
     /// Snapshot age limit, 1 ms to [`MAX_SNAPSHOT_MAX_MS`].
     pub snapshot_max_ms: u64,
+    /// The largest blob, 1 byte to
+    /// [`BLOB_MAX_CEILING`](crate::blob::BLOB_MAX_CEILING); its chunk
+    /// hashes are preallocated for each of the 16 upload slots.
+    pub blob_max: u64,
 }
 
 impl Default for DbConfig {
@@ -49,6 +55,7 @@ impl Default for DbConfig {
         Self {
             readers: DEFAULT_READERS,
             snapshot_max_ms: DEFAULT_SNAPSHOT_MAX_MS,
+            blob_max: DEFAULT_BLOB_MAX,
         }
     }
 }
@@ -85,6 +92,17 @@ pub struct Db<S: Storage, C: Clock> {
     cache: Cache<S>,
     clock: C,
     shared: Mutex<Shared>,
+    /// The open store's free set: the writer's allocations and the
+    /// uploads' reservations (DESIGN.md §6, §11). Lock order: the
+    /// uploads' table first, then this; nothing is locked under it.
+    free: Mutex<FreeSet>,
+    /// Uploads in progress and unlinked tickets (DESIGN.md §11).
+    uploads: Mutex<Uploads>,
+    /// Signalled when an upload's write in flight ends.
+    uploads_idle: Condvar,
+    /// Held across every sync of the store file and the failure it
+    /// reports (DESIGN.md §7).
+    sync_gate: Mutex<()>,
     slots: Vec<Slot>,
     snapshot_max_ns: u64,
     attached: AtomicBool,
@@ -118,6 +136,10 @@ impl<S: Storage, C: Clock> Db<S, C> {
                 published: Published::default(),
                 open: false,
             }),
+            free: Mutex::new(FreeSet::detached()?),
+            uploads: Mutex::new(Uploads::new(config.blob_max)?),
+            uploads_idle: Condvar::new(),
+            sync_gate: Mutex::new(()),
             slots,
             snapshot_max_ns: config.snapshot_max_ms.saturating_mul(1_000_000),
             attached: AtomicBool::new(false),
@@ -152,6 +174,47 @@ impl<S: Storage, C: Clock> Db<S, C> {
 
     fn lock(&self) -> Result<MutexGuard<'_, Shared>, Error> {
         self.shared.lock().map_err(|_| Error::Poisoned)
+    }
+
+    /// The free set, locked. Hold it for one statement: nothing that
+    /// takes it again, or the uploads' table, may run under it.
+    pub(crate) fn free_set(&self) -> Result<MutexGuard<'_, FreeSet>, Error> {
+        self.free.lock().map_err(|_| Error::Poisoned)
+    }
+
+    pub(crate) fn uploads_table(&self) -> &Mutex<Uploads> {
+        &self.uploads
+    }
+
+    pub(crate) fn uploads_idle(&self) -> &Condvar {
+        &self.uploads_idle
+    }
+
+    /// Run `f`, which syncs the store file, under the sync gate
+    /// (DESIGN.md §7). Every thread shares one open file description,
+    /// and Linux reports a writeback error to the first sync on it
+    /// after the error, whoever wrote the lost pages. So the syncer that
+    /// sees it fails the store before the gate opens, and one that
+    /// syncs after finds the store failed and succeeds at nothing.
+    pub(crate) fn synced<T>(&self, f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+        let gate = self.sync_gate.lock().map_err(|_| Error::Poisoned)?;
+        if self.failed() {
+            return Err(Error::Failed);
+        }
+        let r = f();
+        match &r {
+            Err(e) if fatal(e) => self.fail(),
+            Ok(_) if self.failed() => return Err(Error::Failed),
+            _ => {}
+        }
+        drop(gate);
+        r
+    }
+
+    /// Make `free` the open store's free set.
+    pub(crate) fn install_free(&self, free: FreeSet) -> Result<(), Error> {
+        *self.free_set()? = free;
+        Ok(())
     }
 
     fn slot(&self, i: usize) -> Result<&Slot, Error> {
@@ -213,6 +276,8 @@ impl<S: Storage, C: Clock> Db<S, C> {
             return Err(Error::Invalid("store already open"));
         }
         let attached = Attached { db: self };
+        // The new engine loads its own free set: no reservation carries.
+        self.uploads_reset()?;
         let mut shared = self.lock()?;
         shared.open = false;
         for slot in &self.slots {
@@ -292,6 +357,9 @@ impl<S: Storage, C: Clock> Db<S, C> {
         };
         shared.open = false;
         drop(shared);
+        // No upload begins, and none in progress writes again, until an
+        // engine attaches; it loads its own free set.
+        let _ = self.uploads_reset();
         self.attached.store(false, Ordering::SeqCst);
     }
 }
@@ -349,7 +417,10 @@ impl<'d, S: Storage, C: Clock> Snapshot<'d, S, C> {
     /// Run a read: refused before it starts when the snapshot is not
     /// valid, and any error it ends in reported as `SnapshotExpired`
     /// when the snapshot is not valid afterwards.
-    fn read<R>(&self, op: impl FnOnce(&Cache<S>) -> Result<R, Error>) -> Result<R, Error> {
+    pub(crate) fn read<R>(
+        &self,
+        op: impl FnOnce(&Cache<S>) -> Result<R, Error>,
+    ) -> Result<R, Error> {
         if self.db.failed() {
             return Err(Error::Failed);
         }
@@ -417,9 +488,31 @@ impl<'d, S: Storage, C: Clock> Snapshot<'d, S, C> {
         })
     }
 
+    /// The blob `id` as this snapshot sees it, `None` if it holds no
+    /// such blob (DESIGN.md §11).
+    pub fn blob(&self, id: &[u8; 32]) -> Result<Option<BlobReader<'_, 'd, S, C>>, Error> {
+        let found = self.read(|cache| {
+            let Some(info) = self.info(cache, BLOBS)? else {
+                return Ok(None);
+            };
+            let head =
+                btree::get(cache, info.root, &blob::key(id, 0), blob::Head::decode)?.transpose()?;
+            Ok(head.map(|h| (h, info.root)))
+        })?;
+        Ok(found.map(|(head, root)| BlobReader {
+            snap: self,
+            id: *id,
+            head,
+            root,
+        }))
+    }
+
     /// The head of the receipt for (`role`, `op_id`) in this snapshot
     /// (DESIGN.md §12), `None` if it has none.
     pub fn receipt(&self, role: u16, op_id: &[u8; 16]) -> Result<Option<Head>, Error> {
+        if role == 0 {
+            return Err(Error::Invalid("role 0"));
+        }
         self.read(|cache| {
             let Some(info) = self.info(cache, RECEIPTS)? else {
                 return Ok(None);
@@ -558,6 +651,7 @@ mod tests {
             let config = DbConfig {
                 readers,
                 snapshot_max_ms: ms,
+                ..DbConfig::default()
             };
             assert!(matches!(
                 Db::new(cache, &clock, &config),

@@ -128,6 +128,28 @@ impl Bits {
         }
         None
     }
+
+    /// The highest set bit in `from..to`.
+    pub(crate) fn last_set(&self, from: u64, to: u64) -> Option<u64> {
+        let mut end = to.min(self.len);
+        while end > from {
+            let i = end - 1;
+            let word = *self.words.get(usize::try_from(i / 64).ok()?)?;
+            // Bits above `i` in this word count as clear.
+            let below = if i % 64 == 63 {
+                u64::MAX
+            } else {
+                !(u64::MAX << (i % 64 + 1))
+            };
+            let masked = word & below;
+            if masked != 0 {
+                let found = (i / 64) * 64 + 63 - u64::from(masked.leading_zeros());
+                return (found >= from).then_some(found);
+            }
+            end = (i / 64) * 64;
+        }
+        None
+    }
 }
 
 fn words(len: u64) -> Result<usize, td_alloc::Error> {
@@ -150,6 +172,21 @@ mod tests {
         let mut seen = Vec::new();
         b.each(|i| seen.push(i));
         assert_eq!(seen, [0, 64, 130, 199]);
+    }
+
+    #[test]
+    fn last_set_finds_the_top_of_a_run() {
+        let mut b = Bits::new(200).unwrap();
+        assert_eq!(b.last_set(0, 200), None);
+        for i in [3, 64, 130, 131] {
+            b.set(i, true);
+        }
+        assert_eq!(b.last_set(0, 200), Some(131));
+        assert_eq!(b.last_set(0, 131), Some(130));
+        assert_eq!(b.last_set(0, 130), Some(64));
+        assert_eq!(b.last_set(65, 130), None);
+        assert_eq!(b.last_set(0, 64), Some(3));
+        assert_eq!(b.last_set(4, 64), None);
     }
 
     #[test]

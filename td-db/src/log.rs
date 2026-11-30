@@ -7,13 +7,14 @@
 //! transaction := n_ops:u32 op*   (a receipt is ordinary puts)
 //! op          := 1 put tree:u32 klen:u16 vlen:u32 key value
 //!              | 2 delete tree:u32 klen:u16 key
+//!              | 3 blob_link id[32] length:u64 n:u16 (start:u64 blocks:u32)*n
+//!                            hash[16]*chunks(length)
+//!              | 4 blob_ref id[32] delta:i32
 //!              | 5 tree_new tree:u32 kind:u8
 //!              | 6 tree_drop tree:u32
 //! ```
-//!
-//! Codes 3 (`blob_link`) and 4 (`blob_ref`) are reserved for blobs and
-//! refused as `Format` until blobs land.
 
+use crate::blob::{self, BLOBS, REF_LEN, RUN_LEN};
 use crate::bytes::{array, put, put_u32, put_u64, u32_at, u64_at};
 use crate::checksum::H128;
 use crate::error::{Corrupt, Error};
@@ -77,6 +78,21 @@ pub enum Op<'a> {
     TreeDrop {
         tree: u32,
     },
+    /// A new blob: its extents become live and its manifest rows are
+    /// written (DESIGN.md §11). `runs` holds `n` encoded extents,
+    /// `hashes` one 16-byte hash per 64 KiB chunk.
+    BlobLink {
+        id: &'a [u8; 32],
+        length: u64,
+        runs: &'a [u8],
+        hashes: &'a [u8],
+    },
+    /// A reference gained (+1) or lost (-1); at zero the extents are
+    /// released at this commit.
+    BlobRef {
+        id: &'a [u8; 32],
+        delta: i32,
+    },
 }
 
 impl Op<'_> {
@@ -86,6 +102,7 @@ impl Op<'_> {
             | Op::Delete { tree, .. }
             | Op::TreeNew { tree, .. }
             | Op::TreeDrop { tree } => tree,
+            Op::BlobLink { .. } | Op::BlobRef { .. } => BLOBS,
         }
     }
 
@@ -103,6 +120,11 @@ impl Op<'_> {
             }
             Op::TreeNew { .. } => Some(6),
             Op::TreeDrop { .. } => Some(5),
+            Op::BlobLink { runs, hashes, .. } => {
+                u16::try_from(runs.len() / RUN_LEN).ok()?;
+                43usize.checked_add(runs.len())?.checked_add(hashes.len())
+            }
+            Op::BlobRef { .. } => Some(REF_LEN),
         }
     }
 }
@@ -181,6 +203,24 @@ impl Out<'_> {
                 self.u8(OP_TREE_DROP)?;
                 self.u32(tree)
             }
+            Op::BlobLink {
+                id,
+                length,
+                runs,
+                hashes,
+            } => {
+                self.u8(OP_BLOB_LINK)?;
+                self.bytes(id)?;
+                self.bytes(&length.to_le_bytes())?;
+                self.u16(u16::try_from(runs.len() / RUN_LEN).ok()?)?;
+                self.bytes(runs)?;
+                self.bytes(hashes)
+            }
+            Op::BlobRef { id, delta } => {
+                self.u8(OP_BLOB_REF)?;
+                self.bytes(id)?;
+                self.bytes(&delta.to_le_bytes())
+            }
         }
     }
 }
@@ -216,6 +256,10 @@ impl<'a> In<'a> {
         Ok(u32::from_le_bytes(self.fixed()?))
     }
 
+    fn id(&mut self) -> Result<&'a [u8; 32], Error> {
+        self.take(32)?.try_into().map_err(|_| corrupt("log record"))
+    }
+
     fn rest(&self) -> &'a [u8] {
         self.buf.get(self.at..).unwrap_or_default()
     }
@@ -243,7 +287,32 @@ impl<'a> In<'a> {
                 kind: self.u8()?,
             }),
             OP_TREE_DROP => Ok(Op::TreeDrop { tree: self.u32()? }),
-            OP_BLOB_LINK | OP_BLOB_REF => Err(Error::Format("blob operation in the log")),
+            OP_BLOB_LINK => {
+                let id = self.id()?;
+                let length = u64::from_le_bytes(self.fixed()?);
+                let n = usize::from(self.u16()?);
+                let runs = self.take(n.checked_mul(RUN_LEN).ok_or(corrupt("log record"))?)?;
+                let hashes = usize::try_from(blob::chunks(length))
+                    .ok()
+                    .and_then(|c| c.checked_mul(16))
+                    .ok_or(corrupt("blob link"))?;
+                let hashes = self.take(hashes)?;
+                blob::check_link(length, runs, hashes).map_err(|_| corrupt("blob link"))?;
+                Ok(Op::BlobLink {
+                    id,
+                    length,
+                    runs,
+                    hashes,
+                })
+            }
+            OP_BLOB_REF => {
+                let id = self.id()?;
+                let delta = i32::from_le_bytes(self.fixed()?);
+                if delta != 1 && delta != -1 {
+                    return Err(corrupt("blob reference delta"));
+                }
+                Ok(Op::BlobRef { id, delta })
+            }
             _ => Err(corrupt("log operation code")),
         }
     }
@@ -747,8 +816,23 @@ mod tests {
                 key: b"alpha",
             },
             Op::TreeDrop { tree: 17 },
+            // 70,000 bytes: two chunks in nine blocks, two runs.
+            Op::BlobLink {
+                id: &[9; 32],
+                length: 70_000,
+                runs: &RUNS,
+                hashes: &[5; 32],
+            },
+            Op::BlobRef {
+                id: &[9; 32],
+                delta: -1,
+            },
         ]
     }
+
+    const RUNS: [u8; 24] = [
+        200, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 100, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0,
+    ];
 
     fn seal_for(lsn: u64) -> Seal {
         Seal {
@@ -868,22 +952,70 @@ mod tests {
     }
 
     #[test]
-    fn decoder_refuses_blob_ops_and_unknown_codes() {
+    fn decoder_refuses_unknown_codes() {
         let mut g = GroupBuf::new().unwrap();
         let ops = [Op::TreeDrop { tree: 5 }];
         g.encode(&TxnRecord { ops: &ops }).unwrap();
         let (entry, h) = g.seal(&seal_for(0)).unwrap();
         let mut payload = entry[HEADER..HEADER + h.payload_len()].to_vec();
         let code = TXN_FIXED;
-        for (c, want) in [
-            (OP_BLOB_LINK, Error::Format("blob operation in the log")),
-            (OP_BLOB_REF, Error::Format("blob operation in the log")),
-            (0, Error::corrupt("log operation code", Corrupt::NO_BLOCK)),
-            (7, Error::corrupt("log operation code", Corrupt::NO_BLOCK)),
-        ] {
+        for c in [0, 7] {
             payload[code] = c;
-            assert_eq!(validate(&payload, 1), Err(want));
+            assert_eq!(
+                validate(&payload, 1),
+                Err(Error::corrupt("log operation code", Corrupt::NO_BLOCK))
+            );
         }
+    }
+
+    /// A blob link's extents must cover its length exactly and its
+    /// hashes its chunks; a reference moves by one.
+    #[test]
+    fn decoder_checks_blob_ops() {
+        let encode = |op: Op<'_>| {
+            let mut g = GroupBuf::new().unwrap();
+            g.encode(&TxnRecord { ops: &[op] }).unwrap();
+            let (entry, h) = g.seal(&seal_for(0)).unwrap();
+            entry[HEADER..HEADER + h.payload_len()].to_vec()
+        };
+        let link = |length, runs: &'static [u8]| Op::BlobLink {
+            id: &[1; 32],
+            length,
+            runs,
+            hashes: &[0; 32],
+        };
+        assert!(validate(&encode(link(70_000, &RUNS)), 1).is_ok());
+        let bad = Error::corrupt("blob link", Corrupt::NO_BLOCK);
+        // Extents one block over the length, one short; a run of none.
+        assert_eq!(validate(&encode(link(73_729, &RUNS)), 1), Err(bad));
+        let one_chunk = Op::BlobLink {
+            id: &[1; 32],
+            length: 65_536,
+            runs: &RUNS,
+            hashes: &[0; 16],
+        };
+        assert_eq!(validate(&encode(one_chunk), 1), Err(bad));
+        let mut empty = RUNS;
+        empty[8] = 0;
+        empty[20] = 9;
+        let empty: &'static [u8] = Box::leak(Box::new(empty));
+        assert_eq!(validate(&encode(link(70_000, empty)), 1), Err(bad));
+        // Too few hashes for its chunks: the record runs short.
+        let short = encode(Op::BlobLink {
+            id: &[1; 32],
+            length: 70_000,
+            runs: &RUNS,
+            hashes: &[0; 16],
+        });
+        assert!(validate(&short, 1).is_err());
+        let r = encode(Op::BlobRef {
+            id: &[1; 32],
+            delta: 2,
+        });
+        assert_eq!(
+            validate(&r, 1),
+            Err(Error::corrupt("blob reference delta", Corrupt::NO_BLOCK))
+        );
     }
 
     #[test]
