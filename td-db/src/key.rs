@@ -8,10 +8,7 @@
 use crate::error::Error;
 use crate::types::{self, Column, Type, Value, BLOB_ID};
 
-/// The longest encoded key.
-pub const KEY_MAX: usize = 1120;
-/// Columns in one key: an index's 8 and up to 8 primary key columns.
-pub const KEY_COLUMNS: usize = 16;
+pub use td_db_types::{KEY_COLUMNS, KEY_MAX};
 
 const SIGN: u64 = 1 << 63;
 
@@ -194,15 +191,7 @@ pub fn encode(columns: &[Column], values: &[Value<'_>], out: &mut [u8]) -> Resul
 
 /// The longest key `columns` can encode to, from their declared bounds.
 pub fn max_len(columns: &[Column]) -> usize {
-    columns.iter().fold(0usize, |sum, column| {
-        let value = match column.ty {
-            Type::Text(max) => usize::from(max).saturating_add(1),
-            Type::VarBytes(max) => usize::from(max).saturating_mul(2).saturating_add(2),
-            ty => ty.fixed_width().unwrap_or(0),
-        };
-        sum.saturating_add(value)
-            .saturating_add(usize::from(column.nullable))
-    })
+    td_db_types::key_max_len(columns.iter().map(|c| (c.ty, c.nullable)))
 }
 
 /// Where a decoded column's value is.

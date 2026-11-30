@@ -21,6 +21,7 @@ gate-test-args = "-- --test-threads=4"
 
 [dependencies]
 td-alloc = { path = "../td-alloc" }
+td-db-types = { path = "../td-db-types" }
 td-primitives = { path = "../td-primitives" }
 
 [dev-dependencies]

@@ -1,0 +1,363 @@
+-- td-mta's store as DESIGN.md section 21 maps it: the first consumer.
+-- PostgreSQL's 8-byte sequences are u64, its bigint enums u8 or u16,
+-- its length checks declared bounds.
+store mail version 1;
+
+role frontend;
+role relay;
+role maintenance;
+channel relay_wake;
+channel changes;
+abort stale = 1;
+abort missing = 2;
+abort busy = 3;
+
+table accounts {
+    id bytes(16),
+    sequence u64,
+    floor u64,
+    primary key (id),
+    check (floor <= sequence),
+}
+
+table blobs {
+    account bytes(16), id bytes(16),
+    length u64, body blob, created time, changed u64,
+    primary key (account, id),
+    foreign key (account) references accounts,
+    check (length <= 33554432),
+}
+
+table mailboxes {
+    account bytes(16), id bytes(16), name text(1024), parent bytes(16)?,
+    role text(64)?, sort_order u32, subscribed bool, changed u64,
+    primary key (account, id),
+    foreign key (account) references accounts,
+    foreign key (account, parent) references mailboxes,
+    index by_parent (account, parent),
+    unique index by_role (account, role) where role is not null,
+    check (parent is null or parent != id),
+    check (len(name) >= 1),
+}
+
+table threads {
+    account bytes(16), id bytes(16), changed u64,
+    primary key (account, id),
+    foreign key (account) references accounts,
+}
+
+table emails {
+    account bytes(16), id bytes(16), blob_id bytes(16), thread_id bytes(16),
+    received time, origin u8, peer_family u8?, peer bytes(..16)?,
+    tls u8?, ehlo text(255)?, reverse_path text(254)?, receipt_count u32?,
+    changed u64,
+    primary key (account, id),
+    foreign key (account) references accounts,
+    foreign key (account, blob_id) references blobs,
+    foreign key (account, thread_id) references threads,
+    index by_blob (account, blob_id),
+    index by_thread (account, thread_id, id),
+    index by_received (account, received desc),
+    check (origin >= 1 and origin <= 4),
+    check (origin != 1 or (peer_family in (4, 6) and tls in (0, 1, 2)
+        and ehlo is not null and receipt_count is not null
+        and len(peer) = case when peer_family = 4 then 4 else 16 end)),
+    check (origin = 1 or (peer_family is null and peer is null and tls is null)),
+}
+
+table memberships {
+    account bytes(16), email_id bytes(16), mailbox_id bytes(16), changed u64,
+    primary key (account, email_id, mailbox_id),
+    foreign key (account) references accounts,
+    foreign key (account, email_id) references emails on delete cascade(1024),
+    foreign key (account, mailbox_id) references mailboxes,
+    index by_mailbox (account, mailbox_id, email_id),
+}
+
+table keywords {
+    account bytes(16), email_id bytes(16), keyword text(255), changed u64,
+    primary key (account, email_id, keyword),
+    foreign key (account) references accounts,
+    foreign key (account, email_id) references emails on delete cascade(256),
+    check (len(keyword) >= 1),
+}
+
+-- The largest keys kept in natural form: 16 + 1,005 + 16 = 1,037 bytes.
+table thread_anchors {
+    account bytes(16), message_id text(1004), email_id bytes(16), changed u64,
+    primary key (account, message_id, email_id),
+    foreign key (account, email_id) references emails on delete cascade(64),
+    index by_email (account, email_id),
+}
+
+table submissions {
+    account bytes(16), id bytes(16), email_id bytes(16), identity bytes(16),
+    blob_id bytes(16), reverse_path text(254), send_at time, expires_at time,
+    recipient_count u16, completed_at time?, changed u64,
+    primary key (account, id),
+    foreign key (account) references accounts,
+    foreign key (account, blob_id) references blobs,
+    index by_blob (account, blob_id),
+    index by_email (account, email_id),
+    check (expires_at >= send_at),
+    check (recipient_count >= 1 and recipient_count <= 1000),
+}
+
+table recipients {
+    account bytes(16), submission bytes(16), ordinal u16, address text(254),
+    state u8, uncertain bool, attempts u32 default 0, lease_until time?,
+    next_attempt time?, rcpt_reply text(4096)?, data_reply text(4096)?,
+    diagnostic text(512) default '', changed u64,
+    primary key (account, submission, ordinal),
+    foreign key (account, submission) references submissions on delete cascade(1000),
+    index due (next_attempt, account, submission, ordinal),
+    check (state != 7 or uncertain),
+    check (state != 6 or not uncertain),
+}
+
+-- Keyed by the digest of the two variable source identifiers, which a
+-- lookup rechecks (section 21).
+table imports {
+    account bytes(16), source_instance bytes(16), source_kind u8,
+    source_ref bytes(32),
+    source_account bytes(..998), source_object bytes(..998),
+    local_object bytes(16), historical_blob bytes(16)?,
+    source_digest bytes(32), changed u64,
+    primary key (account, source_instance, source_kind, source_ref),
+    foreign key (account) references accounts,
+    check (len(source_account) + len(source_object) <= 999),
+    check (source_kind in (1, 3)),
+    check ((source_kind = 3) = (historical_blob is not null)),
+}
+
+table changes {
+    account bytes(16), sequence u64, operation u32, kind u8, action u8,
+    object bytes(16),
+    primary key (account, sequence, operation),
+    foreign key (account) references accounts on delete cascade(4096),
+    index by_kind (account, kind, sequence, operation),
+    unique index by_object (account, sequence, kind, object),
+    check (kind in (1, 2, 3, 5) and action >= 1 and action <= 3),
+}
+
+-- What section 21 maps `FOR SHARE` on config_selection to: a require
+-- on its generation.
+table config_selection {
+    id u8, generation u64,
+    primary key (id),
+}
+
+table audit {
+    account bytes(16), at time, seq u64, role text(64), delta i64,
+    primary key (account, at, seq),
+    foreign key (account) references accounts on delete cascade(4096),
+}
+
+table certificate_bindings {
+    name text(253), port u16, certificate bytes(32), changed u64,
+    primary key (name, port),
+}
+
+table search {
+    account bytes(16), email_id bytes(16), candidate blob,
+    primary key (account, email_id),
+    foreign key (account, email_id) references emails on delete cascade(1),
+    trigram index by_text (account; candidate),
+}
+
+query changes_page(account bytes(16), seq u64, op u32) for frontend {
+    select sequence, operation, kind, action, object from changes
+    where account = $account and (sequence, operation) > ($seq, $op)
+    order by key limit 128
+}
+
+-- Keyset pages: the first passes an all-zero `after`.
+query mailbox_page(account bytes(16), mailbox bytes(16), after bytes(16))
+        for frontend {
+    select m.email_id, e.received, e.thread_id
+    from memberships as m using by_mailbox
+        join emails as e on e.account = m.account and e.id = m.email_id
+    where m.account = $account and m.mailbox_id = $mailbox
+        and m.email_id > $after
+    order by key limit 256;
+}
+
+query search_text(account bytes(16), term text(256)) for frontend {
+    select email_id from search
+    where account = $account and candidate contains $term
+    limit 100 scan 4096
+}
+
+query keyword_count(account bytes(16), email bytes(16)) for frontend {
+    select count(*) from keywords
+    where account = $account and email_id = $email limit 1000
+}
+
+query anchors(account bytes(16), ids [text(1004); 64]) for relay {
+    select message_id, email_id from thread_anchors
+    where account = $account and message_id in $ids limit 1024
+}
+
+query certificate(name text(253), port u16) for relay, frontend {
+    select certificate from certificate_bindings
+    where name = $name and port = $port
+}
+
+query recipient_replies(account bytes(16), submission bytes(16)) for frontend {
+    select ordinal, coalesce(rcpt_reply, data_reply, diagnostic) as reply,
+        exists(select id from submissions as s
+            where s.account = $account and s.id = $submission
+                and s.completed_at is null) as open
+    from recipients
+    where account = $account and submission = $submission limit 1000
+}
+
+command rename(account bytes(16), expect u64, ids [bytes(16); 256],
+               name text(1024)) for frontend notify relay_wake {
+    require one accounts where id = $account and sequence = $expect
+        else stale;
+    let seq = update accounts set sequence = sequence + 1
+        where id = $account returning sequence;
+    for box, n in $ids {
+        update mailboxes set name = $name, changed = seq
+            where account = $account and id = box;
+        insert changes (account, sequence, operation, kind, action, object)
+            values ($account, seq, n, 3, 2, box) on conflict ignore;
+    }
+    return seq;
+}
+
+command set_keywords(account bytes(16), expect u64, emails [bytes(16); 256],
+                     keyword text(255)) for frontend notify changes {
+    require one accounts where id = $account and sequence = $expect
+        else stale;
+    let seq = update accounts set sequence = sequence + 1
+        where id = $account returning sequence;
+    for email, n in $emails {
+        require one emails where account = $account and id = email
+            else missing;
+        insert keywords (account, email_id, keyword, changed)
+            values ($account, email, $keyword, seq)
+            on conflict update set changed = seq;
+        insert changes (account, sequence, operation, kind, action, object)
+            values ($account, seq, n, 1, 2, email);
+    }
+    return seq;
+}
+
+command receive(account bytes(16), id bytes(16), blob bytes(16), body blob,
+                length u64, thread bytes(16), received time,
+                mailboxes [bytes(16); 64], recipients [text(254); 1000],
+                reverse_path text(254), ehlo text(255), family u8,
+                peer bytes(..16), tls u8)
+        for relay notify changes, relay_wake {
+    let seq = update accounts set sequence = sequence + 1
+        where id = $account returning sequence;
+    insert blobs (account, id, length, body, created, changed)
+        values ($account, $blob, $length, $body, now(), seq)
+        on conflict ignore;
+    insert threads (account, id, changed) values ($account, $thread, seq)
+        on conflict ignore;
+    insert emails (account, id, blob_id, thread_id, received, origin,
+                   peer_family, peer, tls, ehlo, reverse_path,
+                   receipt_count, changed)
+        values ($account, $id, $blob, $thread, $received, 1, $family, $peer,
+                $tls, $ehlo, $reverse_path, len($recipients), seq);
+    for mailbox in $mailboxes {
+        insert memberships (account, email_id, mailbox_id, changed)
+            values ($account, $id, mailbox, seq);
+    }
+    insert search (account, email_id, candidate) values ($account, $id, $body);
+    insert changes (account, sequence, operation, kind, action, object)
+        values ($account, seq, 0, 1, 1, $id);
+    return seq;
+}
+
+command claim_due(lease time) for relay {
+    let claimed = update recipients using due set lease_until = $lease
+        where next_attempt <= now()
+            and (lease_until is null or lease_until < now())
+        order by key limit 16 scan 256
+        returning account, submission, ordinal, address;
+    return claimed;
+}
+
+command heartbeat(account bytes(16), submission bytes(16), ordinal u16,
+                  lease time) for relay {
+    let renewed = update recipients set lease_until = $lease
+        where account = $account and submission = $submission
+            and ordinal = $ordinal and lease_until > now()
+        returning lease_until;
+    return renewed;
+}
+
+command publish_config(expect u64) for maintenance {
+    require one config_selection where id = 0 and generation = $expect
+        else stale;
+    update config_selection set generation = generation + 1 where id = 0;
+}
+
+command destroy_email(account bytes(16), id bytes(16), expect u64)
+        for frontend notify changes {
+    require one accounts where id = $account and sequence = $expect
+        else stale;
+    require none submissions using by_email
+        where account = $account and email_id = $id
+        else busy;
+    delete from emails where account = $account and id = $id;
+    let seq = update accounts set sequence = sequence + 1
+        where id = $account returning sequence;
+    insert changes (account, sequence, operation, kind, action, object)
+        values ($account, seq, 0, 1, 3, $id);
+    insert audit (account, at, seq, role, delta)
+        values ($account, now(), seq, caller(), -1);
+    return seq;
+}
+
+command import_object(account bytes(16), instance bytes(16), kind u8,
+                      source_ref bytes(32), source_account bytes(..998),
+                      source_object bytes(..998), local bytes(16),
+                      digest bytes(32)) for maintenance {
+    insert imports (account, source_instance, source_kind, source_ref,
+                    source_account, source_object, local_object,
+                    source_digest, changed)
+        values ($account, $instance, $kind, $source_ref, $source_account,
+                $source_object, $local, $digest, 0)
+        on conflict update set source_digest = $digest, changed = changed + 1;
+}
+
+command set_role(account bytes(16), mailbox bytes(16), role text(64)?)
+        for frontend {
+    require none mailboxes
+        where account = $account and role = coalesce($role, '')
+            and id != $mailbox
+        scan 64 else stale;
+    update mailboxes set role = $role
+        where account = $account and id = $mailbox
+            and exists(select id from accounts where id = $account);
+}
+
+command requeue(account bytes(16)) for relay {
+    let stuck = select submission, ordinal from recipients
+        where account = $account and state = 7 limit 64 scan 1024;
+    for r in stuck {
+        update recipients set state = 1, uncertain = false
+            where account = $account and submission = r.submission
+                and ordinal = r.ordinal;
+    }
+}
+
+command expire_leases(floor time) for maintenance {
+    delete from recipients
+        where lease_until < $floor and state = 7
+        order by key limit 512 scan 4096;
+}
+
+command bind_certificate(name text(253), port u16, certificate bytes(32),
+                         at time) for maintenance {
+    insert certificate_bindings (name, port, certificate, changed)
+        values ($name, $port, $certificate, 1)
+        on conflict update set certificate = $certificate,
+            changed = case when $at > now() then changed + 1
+                           else changed end;
+}

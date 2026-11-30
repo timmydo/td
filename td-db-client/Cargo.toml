@@ -1,0 +1,30 @@
+[package]
+name = "td-db-client"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "td-db's client side, shared with its server: the schema source parser and validator"
+
+# Own workspace root, so cargo behaves the same from the main checkout as
+# from a worktree nested under it.
+[workspace]
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[dependencies]
+td-alloc = { path = "../td-alloc" }
+td-db-types = { path = "../td-db-types" }
+td-primitives = { path = "../td-primitives" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"

@@ -2,10 +2,12 @@
 
 This file is the normative specification for the crates `td-db` (the
 embeddable engine), `td-db-client` (the wire codec and the blocking
-client a service links) and `td-db-server` (the process that owns a
-store's file and serves it over Unix sockets). Where code and this document
-disagree, one of them is a bug. A change to a format, limit, protocol
-message or invariant stated here amends this file in the same landing.
+client a service links), `td-db-server` (the process that owns a
+store's file and serves it over Unix sockets) and `td-db-types` (the
+column types and their worst-case widths the others share). Where
+code and this document disagree, one of them is a bug. A change to a
+format, limit, protocol message or invariant stated here amends this
+file in the same landing.
 
 Status: this is a target contract. A passage binds code from the landing
 that implements it; until both crates exist nothing here is a claim about
@@ -19,12 +21,13 @@ tens of connections to a few hundred, tens of writes per second, every
 operation bounded in time, memory and I/O. Its first intended consumer is
 td-mta; section 21 maps what td-mta uses.
 
-All three are pure `std` plus sibling crates: `td-db` on `td-alloc` (all
-growth) and `td-primitives` (SHA-256); `td-db-client` on `td-alloc`,
-`td-primitives` and `td-fs` (socket dialing and checks); `td-db-server`
+All four are pure `std` plus sibling crates: `td-db-types` on nothing;
+`td-db` on `td-alloc` (all growth), `td-primitives` (SHA-256) and
+`td-db-types`; `td-db-client` on `td-alloc`, `td-primitives`,
+`td-db-types` and `td-fs` (socket dialing and checks); `td-db-server`
 on all of those and `td-db-client`. A consumer such as td-mta depends on
 `td-db-client` alone and never links the engine. Tests use
-`td_fs::TempDir`. `td-db` and `td-db-client` are
+`td_fs::TempDir`. `td-db`, `td-db-client` and `td-db-types` are
 `#![forbid(unsafe_code)]`. `td-db-server` `deny`s it and carries exactly
 one recorded surface, the btrfs no-copy-on-write file flag (section 3,
 `UNSAFE.md` §30); section 20 states what evidence would justify
@@ -1273,7 +1276,8 @@ A store has one schema: a source file that declares everything a client
 can do. The server compiles it at migration, stores the source in the
 catalog, and serves only what it declares. Clients compile the same
 file into their binary, present its SHA-256 in `Hello`, and call
-statements by declaration index with typed parameters.
+statements by declaration index with typed parameters. td-db-client's
+tests hold a copy of this example; a change here updates it.
 
 ```text
 store mail version 47;
@@ -1339,9 +1343,11 @@ Column types: `bool`, `u8`, `u16`, `u32`, `u64`, `i64`, `time` (`i64`
 milliseconds since the Unix epoch), `bytes(N)` (exactly N, N ≤ 1,024),
 `bytes(..N)`, `text(N)` (at most N bytes of UTF-8 without NUL, ordered
 bytewise), `blob`; N ≥ 1, and a variable bound N ≤ 65,535. A trailing
-`?` admits null. Parameters add arrays
-`[T; N]` of at most N ≤ 1,024 elements. There is no implicit
-conversion; arithmetic is checked and overflow aborts.
+`?` admits null. A column may declare `default <literal>`, which an
+insert omitting it stores and an older row format reads (section 15).
+Parameters add arrays `[T; N]` of 1 to N ≤ 1,024 non-null elements.
+There is no implicit conversion; arithmetic is checked and overflow
+aborts.
 
 Constraints: `primary key`; `unique index`; `check (expr)` over the
 row; `foreign key (..) references table [on delete cascade(N)]`. Every
@@ -1352,32 +1358,253 @@ checks or cascades by a bounded range; a cascade past N rows aborts.
 
 Expressions: column and parameter references, literals, comparison
 (including row comparison for keyset pages), `and or not`,
-`+ -`, `is null`, `in (..)`, `len()`, `coalesce`, `case`, `now()`,
-`caller()` (the role name), `exists(select ..)`. `now()` is the
-group's `now_ms`, one value per transaction.
+`+ -`, `is null`, `in (..)` and `in $array`, `len()`, `coalesce`,
+`case`, `now()`, `caller()` (the role name), `exists(select ..)`,
+`contains` (section 14), which stands only as a top-level `and`
+conjunct of a `query`'s own `where`: not in an `exists`, a join's
+`on`, or anywhere in a command, since only a query's caller verifies
+its candidates. `now()` is the group's `now_ms`, one value per
+transaction. Logic is SQL's three-valued logic.
 
 ### Statements
 
 A `query` is one `select`. A `command` is a sequence of steps:
-`require one|none <select> else <code>`; `let name = <select or
-returning step>` (at most 1,024 rows); `for x[, ordinal] in <array or
-let>`; `insert .. [on conflict ignore | on conflict update set ..]`;
-`update .. set .. where ..`; `delete from .. where ..`; `return`.
+`require one|none <table> [using I] [where ..] [scan M] else <code>`;
+`let name = <select or returning step>` (at most 1,024 rows); `for x[,
+ordinal] in <array or let>`; `insert .. [on conflict ignore | on
+conflict update set ..]`; `update .. set .. where ..`; `delete from ..
+where ..`; `return`.
 There is no loop but `for` over a bounded sequence and no recursion.
 `for <roles>` is the whole privilege model: a role may call exactly
 the statements that name it. There are no table or column grants;
 a statement's projection and fixed predicates are the view.
+
+- `using I` names the index a `select` source, `update`, `delete` or
+  `require` reads by; without it the access path is the primary key.
+  A trigram index is not an access path. A join is `join U [as b]
+  [using I] [limit N] [scan M] on ..`: its own bounds, for each inner
+  lookup, precede its `on`, so bounds after the last `on` are the
+  select's.
+- `require one` holds when at least one row matches: a lookup with
+  `limit 1`, which a full unique key makes exactly one. `require none`
+  holds when no row matches.
+- `exists(select ..)` is a lookup with `limit 1`; it takes no `count`,
+  `order by` or `limit`.
+- A `let` used as a value projects one column (or is a `count`) and
+  planning holds it to one row; if it has none the command aborts with
+  `Constraint`. `name.field` reads a column of its row by item name:
+  the item's `as` alias, else the column or parameter it is.
+- `for x, n in $array` binds each non-null element; over a let, each
+  row, whose fields read as above. The ordinal `n` is a `u32` from 0.
+- `return e, ..;` returns one row; `return name;` of a let returns its
+  rows. `return` is the command's last top-level step.
+- An insert names each column once; an omitted column is nullable,
+  stored null, or has a default. `on conflict` is a primary key
+  conflict; a unique index violation still aborts with `Constraint`.
+  An insert's values do not see its row; `on conflict update set` and
+  `returning` read the stored row. `set` cannot change a primary key
+  column.
+- A foreign key whose referencing columns include a null is not
+  checked, as SQL's `MATCH SIMPLE`.
+
+### Grammar
+
+The schema source is UTF-8, at most 1 MiB, and holds no control
+character but tab and line feed. `--` comments to the end of the
+line. A name is an ASCII letter or `_` followed by letters, digits and
+`_`, at most 64 bytes, case-sensitive; a parameter is `$` and a name.
+An integer is decimal and fits `u64`. A string is `'..'`
+with `''` for a quote, on one line; bytes are `x'..'` with an even
+number of hex digits; each at most 65,535 bytes. Keywords are
+lowercase. These cannot be names: `and as by case check contains desc
+else end exists false foreign from in index is join limit not null on
+or order primary returning scan select set then trigram true unique
+values when where`; every other keyword is read only where the grammar
+expects it, so `role`, `name`, `key` and `kind` remain column names.
+
+```text
+schema   = "store" name "version" int ";" { decl } ;
+decl     = "role" name ";" | "channel" name ";"
+         | "abort" name "=" int ";" | table | query | command ;
+table    = "table" name "{" item { "," item } [ "," ] "}" ;
+item     = name type [ "?" ] [ "default" literal ]
+         | "primary" "key" keys
+         | "foreign" "key" "(" names ")" "references" name
+           [ "on" "delete" "cascade" "(" int ")" ]
+         | [ "unique" ] "index" name keys [ "where" expr ]
+         | "trigram" "index" name "(" names ";" name ")"
+         | "check" "(" expr ")" ;
+keys     = "(" name [ "desc" ] { "," name [ "desc" ] } ")" ;
+names    = name { "," name } ;
+type     = "bool" | "u8" | "u16" | "u32" | "u64" | "i64" | "time"
+         | "blob" | "bytes" "(" [ ".." ] int ")" | "text" "(" int ")" ;
+query    = "query" name params "for" names
+           "{" "select" select [ ";" ] "}" ;
+command  = "command" name params "for" names [ "notify" names ]
+           "{" { step } [ "return" items ";" ] "}" ;
+params   = "(" [ name ptype { "," name ptype } [ "," ] ] ")" ;
+ptype    = type [ "?" ] | "[" type ";" int "]" ;
+step     = "require" ( "one" | "none" ) name [ using ] [ "where" expr ]
+           [ "scan" int ] "else" name ";"
+         | "let" name "=" ( "select" select | write ) ";"
+         | "for" name [ "," name ] "in" ( param | name )
+           "{" step { step } "}"
+         | write ";" ;
+write    = "insert" name "(" names ")" "values" "(" exprs ")"
+           [ "on" "conflict" ( "ignore" | "update" "set" sets ) ]
+           [ "returning" items ]
+         | "update" name [ using ] "set" sets bounds
+           [ "returning" items ]
+         | "delete" "from" name [ using ] bounds [ "returning" items ] ;
+sets     = name "=" expr { "," name "=" expr } ;
+select   = ( "count" "(" "*" ")" | items ) "from" source
+           { "join" source [ "limit" int ] [ "scan" int ] "on" expr }
+           bounds ;
+source   = name [ "as" name ] [ using ] ;
+using    = "using" name ;
+items    = expr [ "as" name ] { "," expr [ "as" name ] } ;
+bounds   = [ "where" expr ] [ "order" "by" "key" [ "desc" ] ]
+           [ "limit" int ] [ "scan" int ] ;
+expr     = conj { "or" conj } ;
+conj     = neg { "and" neg } ;
+neg      = "not" neg | test ;
+test     = sum [ cmp sum | "contains" sum | "is" [ "not" ] "null"
+               | [ "not" ] "in" ( param | "(" exprs ")" ) ] ;
+cmp      = "=" | "!=" | "<>" | "<" | "<=" | ">" | ">=" ;
+sum      = term { ( "+" | "-" ) term } ;
+term     = literal | param | name [ "." name ] | "(" exprs ")"
+         | "len" "(" expr ")" | "coalesce" "(" expr "," exprs ")"
+         | "now" "(" ")" | "caller" "(" ")"
+         | "exists" "(" "select" select ")"
+         | "case" "when" expr "then" expr
+           { "when" expr "then" expr } [ "else" expr ] "end" ;
+exprs    = expr { "," expr } ;
+literal  = int | "-" int | string | bytes | "true" | "false" | "null" ;
+```
+
+A block holds at least one step. A parenthesized list of 2 to 16
+values is a row, which appears only as both sides of a comparison.
+A flat chain of `and`, `or` or `+ -` has at most 64 operands; one
+inside a comparison reaches the expression height limit of 64
+(Validation, below) first, as `v + .. + v = w` is a level taller
+than its chain.
+
+### Validation
+
+`td-db-client`'s schema module parses and validates; a client runs it
+to resolve statement names to declaration indexes and compute its
+digest, and the server runs the same code before planning (section
+16). It checks, with no access to a store:
+
+- Names: tables, statements (queries and commands, one namespace
+  whose declaration order is the index), roles, channels and aborts
+  (names and codes) are unique, as are a table's columns and indexes,
+  a statement's parameters, and a command's bound names (lets, loop
+  variables, ordinals; no shadowing), and so are the item names of a
+  let's projection or `returning`. Every name resolves. A bare name
+  is a column of the innermost lookup that has one, else a bound
+  name; a column match in two sources of one lookup, or a name both a
+  column in scope and bound, is refused. `q.name` is a column of the
+  source named or aliased `q`, else a field of a let or loop row; a
+  source name is unique among the lookups enclosing it and is not
+  also a bound name. A join's `on` sees the sources up to its own; an
+  insert's values see no source. `using` names an index of its table.
+  `return name;` takes no alias.
+- Types, with no implicit conversion: a comparison takes one integer
+  type, `bool`, `blob` (`=` and `!=` only), `bytes(N)` of one N, or
+  `bytes(..)` or `text` of any bounds; `+ -` take one integer type. A
+  literal takes the type its context gives (the other operand, the
+  assigned column, the other values of a `case` or `coalesce`) and
+  must fit it, its bound included even where nothing is stored (`s =
+  'x'` against `text(N)` holds the string to N bytes); a literal with
+  no such context is refused. `null` is only a value for a nullable
+  column (assigned or its default) or of a `case` or `coalesce`, never
+  a condition, operand or `in` member; compare with `is null`. A
+  value assigned to a column is non-null if the column is, and its
+  bound no wider. `len` is a `u32` of text, bytes or an array;
+  `now()` is `time`; `caller()` is `text(64)`. `contains` takes a
+  text column and a text term, or a blob column and a text or bytes
+  term, since candidates are byte-exact (section 14). A `check` or
+  partial index predicate reads its row alone: no parameter, `now()`,
+  `caller()` or `exists`.
+- Keys: primary key columns are distinct and non-null. Each key's
+  worst-case length is computed from declared bounds by section 9's
+  table (text N + 1, `bytes(..N)` 2N + 2, a nullable column one more,
+  a descending one the same): the primary key; each index with its
+  primary key suffix; each unique index with the suffix when a column
+  is nullable, and its value; each at most 16 columns and 1,120 bytes.
+  A table's worst-case row value, `format` and bitmap and its non-key
+  columns (a variable one as its bound and offset), is at most 64 KiB.
+  A foreign key names as many columns as the referenced primary key,
+  of identical types, and they lead, in order, the primary key or a
+  plain or unique index without `where`.
+- Trees: a table, each plain or unique index one tree, each trigram
+  index five (section 14); a schema creates at most 4,093.
+- Lookups: along any nesting chain, the first table, its joins and
+  the tables of `exists` subselects inside are at most 5, so a lookup
+  is at most 4 deep. A let's `limit` is at most 1,024.
+
+The column type, its bounds and the worst-case widths (`Type`,
+`validate`, `key_width`, `row_width`, `key_max_len`, `row_max_len`)
+and the limits they meet (`BYTES_MAX`, `KEY_MAX`, `KEY_COLUMNS`,
+`ROW_MAX`, `BLOB_ID`, `TABLE_COLUMNS`) are defined once, in
+`td-db-types`. The compiler applies them to declarations; the engine's
+codec stays in td-db, encodes the same `Type`, and its `key::max_len`
+and `RowSchema::max_len` are those functions, which its encoder tests
+hold to the bytes written.
+
+Section 15's Prepare runs this validation on the new source and then
+checks it against the catalog: a table's row bound and column count
+are recomputed over the columns its row format stores, dropped ones
+included, so a source that validates alone can still be refused there.
+
+Parsing is bounded. The source is checked and tokenized once; every
+arena is then allocated with an entry per token, since every node
+consumes one, capped at 65,536; parsing and validation allocate
+nothing more. Syntactic nesting (each expression, `not` and block) is
+at most 64, a flat chain at most 64 operands, and every expression
+records its height, subselects included, also at most 64, which bounds
+the validator's recursion. Work is linear in the source: name
+resolution compares a reference with at most 5 sources of 64 columns
+and 64 names in scope, and every walk is counted against 512 units a
+source byte. A refusal is a typed error: its kind (syntax, limit,
+name, type, key, allocation), byte offset, line, column in characters
+(an allocation refusal at line 1, column 1), and a static message; no
+input panics.
+
+The digest a client presents is the SHA-256 of the source bytes, not
+of a canonical form: the ledger records the same hash of the source it
+stores (section 15), so the two compare with no canonicalizer both
+sides must agree on, and a client compiles the very file the server
+stores. Any byte changed, whitespace or a comment included, is
+therefore a new schema and needs a new version number; it activates at
+once when Prepare finds no other difference. Line ends are line feeds
+alone, so a checkout's line-end conversion cannot change the digest
+unseen: it is refused.
+
+Validation writes into the tree what it resolved: each reference's
+column, parameter, let or loop variable and each expression's type;
+each source's table and access path, key part's column and
+statement's role and channel sets; each index's and table's worst-case
+key, value and row. It plans nothing. Planning reads the validated
+tree, never the source: it holds each access path to the rules below
+and derives the bounds.
 
 ### Boundedness rules
 
 The compiler rejects any statement it cannot bound. For each `select`,
 `update` and `delete`:
 
-1. The `where` clause must fix, by equality with parameters or outer
-   values, a prefix of the primary key or of one index, optionally
-   followed by a range or row comparison on the next columns. That
-   index is the access path; there is no other choice to make and no
-   statistics.
+1. The access path is the primary key, or the index `using` names.
+   The `where` clause must fix, by equality with parameters or outer
+   values, a prefix of it, optionally followed by a range or row
+   comparison on the next columns; there is no choice to make and no
+   statistics. `c in (..)` or `c in $array` on a path column counts as
+   equality: the lookup is one probe a value, sorted and deduplicated
+   by encoded key, so results come in key order, and the statement's
+   `limit` bounds the rows of all probes together. A partial index is
+   a path only when the `where` holds its predicate as a conjunct,
+   structurally identical.
 2. `order by` is `key` or `key desc`: the access path's order.
 3. A full unique key yields at most one row. Anything else needs
    `limit N`, N ≤ 4,096.
@@ -1385,8 +1612,9 @@ The compiler rejects any statement it cannot bound. For each `select`,
    `scan M`: at most M rows are visited. A query that reaches M
    before its limit returns its rows marked `partial` with a
    continuation key; a command aborts with `Budget`.
-5. A join is a nested lookup of an inner table under rules 1 to 4, at
-   most 4 deep. `exists` is a lookup with `limit 1`.
+5. A join is a nested lookup of an inner table under rules 1 to 4,
+   with its own `limit` and `scan` for each lookup, at most 4 deep.
+   `exists` and `require` are lookups with `limit 1`.
 6. `contains` (section 14) requires a trigram index and `scan M`.
 7. `count` counts at most its `limit`.
 
@@ -1407,13 +1635,15 @@ trigram intersection.
 
 `trigram index name (scope columns; column)` supports
 `column contains $term` for byte-exact substring candidates within a
-scope fixed by equality (for mail, the account). The indexed column is
-`text` or `blob`; the scope columns encode in at most 128 bytes,
-which the compiler checks, so every pending, postings and counts key
-stays under 160 bytes and each pending part or posting block fits
-inline. Results are
-candidates: every row containing the term
-is returned, some rows may not contain it, and the caller verifies.
+scope fixed by equality (for mail, the account), in a query's own
+`where` (section 13); the term is text, or for a blob also bytes. The
+indexed column is `text` or `blob` and not in the scope; the scope is
+one to eight columns that encode in at most 128 bytes, which the
+compiler checks; the index counts among the table's 16. So every
+pending, postings and counts key stays under 160 bytes and each
+pending part or posting block fits inline. Results are candidates:
+every row containing the term is returned, some rows may not contain
+it, and the caller verifies.
 
 Each indexed row gets a `u32` document number, never reused within an
 index. Trees: number to primary key and back; **pending**, keyed by
@@ -1524,7 +1754,9 @@ a group share a role and are not distinguished.
 schema source parser a client needs to resolve statement names to
 declaration indexes and to compute the digest it presents, and a
 blocking `Client` with the outcome classification of section 12. The
-server decodes with the same module, so the two sides cannot drift.
+server decodes with the same module and compiles a schema with the same
+parser and validator, planning from its validated tree (section 13), so
+the two sides cannot drift.
 
 Strict request and response over the stream, one request outstanding
 per connection. A frame is `length:u32 LE` (of what follows, at most
@@ -1685,9 +1917,16 @@ requires.
 | `bytes(N)` / variable bounds | N ≤ 1,024 / ≤ 65,535 |
 | Statements | 2,048 |
 | Roles / channels | 16 / 64 |
+| Abort codes | 256, each 1 – 65,535 |
 | Parameters per statement | 32; array elements 1,024 |
 | `limit` / `let` rows | 4,096 / 1,024 |
-| Join depth | 4 |
+| `scan M` / `cascade(N)` | 65,536 / 4,096 |
+| Items per projection, `returning` or `return` | 64 |
+| Values in a row comparison | 16 |
+| Names in scope at once | 64 |
+| Lookup depth (joins and `exists`) | 4 |
+| Schema source | 1 MiB; names 64 B; literals 65,535 B |
+| Schema tree | 65,536 nodes a kind; nesting, height, chain operands 64 |
 | Row visits per statement | 65,536 |
 | Storage reads | 4,096 per query; 256 per transaction |
 | Calls per transaction | 64 |
@@ -1887,6 +2126,21 @@ answer.
 - **Decoders**: superblock, page, log entry, wire frame, schema source,
   backup, archive and export decoders take seeded mutations of valid
   inputs and arbitrary bytes and return errors without panicking.
+- **Schema**: section 13's example and td-mta's store (section 21), a
+  fixture, validate with every name resolved and expression typed;
+  each validation rule refuses a case of its own, by kind and message;
+  keys at 1,120 bytes and one over (primary, indexed with its suffix,
+  unique with and without a nullable column, variable bytes), rows at
+  64 KiB, trigram scopes at 128 bytes and each section 18 schema limit
+  at and one past, a schema's 4,093 trees included; each inferred
+  type and resolution (`coalesce`, `case`, `and`/`or`, a correlated
+  `exists`) is asserted directly; errors carry line and column.
+  Seeded mutations of both sources (truncations, byte flips, inserted
+  and repeated fragments, deep nesting, huge numbers, long names) and
+  arbitrary bytes never panic, under reservation limits too, and work
+  stays within 512 units a source byte. Parsing after setup runs under
+  `td_alloc::with_reservation_limit(0)`, and setup stepped from zero
+  refuses with a located `Alloc` until it succeeds.
 - **Concurrency**: readers on four threads hold snapshots and a
   part-read cursor across two checkpoints each while the writer
   commits and checkpoints, each checked against the model at its

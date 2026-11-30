@@ -1,61 +1,11 @@
-//! Column types, borrowed values and their order (DESIGN.md §9, §13).
+//! Columns, borrowed values and their order (DESIGN.md §9, §13). The
+//! types and their worst-case widths are td-db-types', shared with the
+//! schema compiler.
 
 use crate::error::Error;
 use std::cmp::Ordering;
 
-/// The largest `bytes(N)`.
-pub const BYTES_MAX: u16 = 1024;
-/// Columns per table, key columns included (DESIGN.md §18). A row
-/// schema holds only the non-key ones and is held to this alone; the
-/// schema compiler enforces the sum.
-pub const TABLE_COLUMNS: usize = 64;
-/// A blob column holds the blob's 32-byte id.
-pub const BLOB_ID: usize = 32;
-
-/// A column type. Bounds are in bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Type {
-    Bool,
-    U8,
-    U16,
-    U32,
-    U64,
-    I64,
-    /// Milliseconds since the Unix epoch.
-    Time,
-    /// `bytes(N)`: exactly N bytes, 1 ≤ N ≤ 1,024.
-    Bytes(u16),
-    /// `bytes(..N)`: at most N bytes, N ≥ 1.
-    VarBytes(u16),
-    /// `text(N)`: at most N bytes of UTF-8 without NUL, N ≥ 1.
-    Text(u16),
-    /// A blob id.
-    Blob,
-}
-
-impl Type {
-    /// Refuse a bound outside the limits.
-    pub fn validate(self) -> Result<(), Error> {
-        match self {
-            Type::Bytes(n) if n == 0 || n > BYTES_MAX => Err(Error::Invalid("bytes(N) bound")),
-            Type::VarBytes(0) | Type::Text(0) => Err(Error::Invalid("zero length bound")),
-            _ => Ok(()),
-        }
-    }
-
-    /// The width of a fixed-width type; `None` for a variable one.
-    pub fn fixed_width(self) -> Option<usize> {
-        match self {
-            Type::Bool | Type::U8 => Some(1),
-            Type::U16 => Some(2),
-            Type::U32 => Some(4),
-            Type::U64 | Type::I64 | Type::Time => Some(8),
-            Type::Bytes(n) => Some(usize::from(n)),
-            Type::Blob => Some(BLOB_ID),
-            Type::VarBytes(_) | Type::Text(_) => None,
-        }
-    }
-}
+pub use td_db_types::{Type, BLOB_ID, BYTES_MAX, TABLE_COLUMNS};
 
 /// A column: its type, whether it admits null, and, in a key, whether
 /// it sorts descending.
@@ -374,17 +324,6 @@ mod tests {
         assert!(Value::Text("a").check(c(Type::VarBytes(8))).is_err());
         assert!(Value::Blob(&[0; 32]).check(c(Type::Blob)).is_ok());
         assert!(Value::Bytes(&[0; 32]).check(c(Type::Blob)).is_err());
-    }
-
-    #[test]
-    fn type_bounds() {
-        assert!(Type::Bytes(1).validate().is_ok());
-        assert!(Type::Bytes(1024).validate().is_ok());
-        assert!(Type::Bytes(0).validate().is_err());
-        assert!(Type::Bytes(1025).validate().is_err());
-        assert!(Type::Text(0).validate().is_err());
-        assert!(Type::VarBytes(0).validate().is_err());
-        assert!(Type::Text(u16::MAX).validate().is_ok());
     }
 
     #[test]

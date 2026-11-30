@@ -10,8 +10,7 @@ use crate::bytes::{array, put, put_u16, u16_at};
 use crate::error::Error;
 use crate::types::{self, Column, Type, Value, BLOB_ID, TABLE_COLUMNS};
 
-/// The longest row value.
-pub const ROW_MAX: usize = 65_536;
+pub use td_db_types::ROW_MAX;
 
 fn corrupt(what: &'static str) -> Error {
     Error::corrupt(what, crate::error::Corrupt::NO_BLOCK)
@@ -102,7 +101,7 @@ impl<'a> RowSchema<'a> {
         }
         let mut since = 0;
         for field in fields {
-            field.column.ty.validate()?;
+            field.column.ty.validate().map_err(Error::Invalid)?;
             if field.since < since || field.since > format {
                 return Err(Error::Invalid("field format"));
             }
@@ -130,16 +129,7 @@ impl<'a> RowSchema<'a> {
 
     /// The longest row the fields can encode to, from declared bounds.
     pub fn max_len(&self) -> usize {
-        let fields = self.fields.iter().fold(0usize, |sum, f| {
-            let len = match f.column.ty {
-                Type::VarBytes(max) | Type::Text(max) => usize::from(max).saturating_add(2),
-                ty => ty.fixed_width().unwrap_or(0),
-            };
-            sum.saturating_add(len)
-        });
-        fields
-            .saturating_add(2)
-            .saturating_add(self.fields.len().div_ceil(8))
+        td_db_types::row_max_len(self.fields.iter().map(|f| f.column.ty))
     }
 
     /// Encode one value per field into `out` in the current format,
