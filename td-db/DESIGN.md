@@ -103,16 +103,19 @@ A page is trusted only when its checksum equals the one in the pointer
 that led to it; the superblock anchors the chain. This detects lost and
 misdirected writes as well as damage (ZFS, TigerBeetle).
 
-Block size 8,192: with the 1,024-byte key limit a full internal node
-holds at least 7 separators, and with suffix truncation typically
-hundreds. A midpoint split leaves each half at least 3 and deletes may
-thin nodes further, so height 8 is a limit, not a consequence: with
-maximal separators a tree reaches it at a few thousand leaves, and a
-write that would grow it past 8 is refused (section 8); with typical
-keys a 128 GiB grid stays far below it. A block is a whole number of
-4 KiB device sectors. 4 KiB
-forces a key limit near 500 bytes, below td-mta's 1,004-byte message-id
-keys; 16 KiB or more multiplies copy-on-write volume for no gain here.
+Block size 8,192: with the 1,120-byte key limit a full internal node
+holds at least 7 separators (eight 32-byte cell overheads plus seven
+maximal suffixes fit the 8,144 bytes after the header), and with suffix
+truncation typically hundreds. A midpoint split leaves each half at
+least 3 and deletes may thin nodes further, so height 8 is a limit, not
+a consequence: with maximal separators a tree reaches it at a few
+thousand leaves, and a write that would grow it past 8 is refused
+(section 8); with typical keys a 128 GiB grid stays far below it. A
+block is a whole number of 4 KiB device sectors. 4 KiB forces a key
+limit near 500 bytes, below td-mta's thread-anchor key (a 16-byte
+account, a 1,004-byte message id and its terminator, a 16-byte email id:
+1,037 bytes, the same for its email index); 16 KiB or more multiplies
+copy-on-write volume for no gain here.
 
 Creation writes zeros over the whole file in 1 MiB writes, `sync_all`s
 the file and its directory, then writes the first checkpoint. This is
@@ -262,9 +265,10 @@ builds); statement-level redo (replay would need the planner and
 deterministic execution of every expression).
 
 `blob_link` carries extents so local recovery can re-reserve them.
-Archive and follower replay ignore them and take the bytes from the
-stream (section 17). Until blobs land, codes 3 and 4 are reserved: the
-decoder refuses them with `Format`, and the engine never writes them.
+Archive and follower replay allocate their own extents and take the
+bytes from the archive or the stream (section 17). Until blobs land,
+codes 3 and 4 are reserved: the decoder refuses them with `Format`, and
+the engine never writes them.
 
 The decoder borrows every key, value and result from the entry it
 reads and validates a whole transaction, every op of it, before
@@ -284,12 +288,14 @@ dense `u64`s; a group's transactions take consecutive ones; a snapshot
 is a group boundary. Readers never observe state that is not durable.
 
 Log space in use is the next entry's LSN minus the durable checkpoint's
-`log_lsn`; it is reclaimed up to the smallest of that `log_lsn` and,
-when `archive = required`, the archived LSN. An entry fits when the
-space in use plus its padded size is at most the ring. A transaction
-that does not fit behind the open group closes it first; one that does
-not fit an empty ring is refused with `Busy("log full")`, one larger
-than the ring with `Invalid`, both before anything is applied. A
+`log_lsn` or, when `archive = required`, minus the smaller of that
+`log_lsn` and the archived LSN the same checkpoint recorded (section
+17). Space is reclaimed only behind both, so log the archive has not
+copied stays intact. An entry
+fits when the space in use plus its padded size is at most the ring. A
+transaction that does not fit behind the open group closes it first; one
+that does not fit an empty ring is refused with `Busy("log full")`, one
+larger than the ring with `Invalid`, both before anything is applied. A
 checkpoint starts when the ring is 25% used.
 
 ## 6. Checkpoints and free space
@@ -339,6 +345,10 @@ and historically fragile); rebuilding by reachability at every open
 (start time proportional to data); extent trees (the bitmap is a
 megabyte).
 
+Blob extents follow the same rule. How a required archive has a blob's
+bytes before its extents can be reused is the archive's to provide
+(section 17).
+
 A **space reserve** of 2% of the grid, at least 1,024 blocks, is
 withheld from ordinary transactions so that deletes, which also consume
 blocks under copy-on-write, and checkpoints always proceed. Commands
@@ -347,10 +357,14 @@ transaction that would enter it aborts with `Space`.
 
 ### Checkpoint
 
-Triggers: ring 25% used; half the cache dirty; the release queue half
-full; free blocks under a quarter of the grid while releases wait; 1 GiB
-of blob bytes linked; 60 s since the last one with commits pending;
-admin request. The engine reports the triggers it can see
+Triggers: ring 25% used (counting log kept for the archive) while
+commits or archive progress since the last checkpoint can free at least
+a sixteenth of it; archive progress that frees anything the archive
+keeps from reuse; half the cache dirty; the release queue half full;
+free blocks under a quarter of the grid while releases wait; 1 GiB of
+blob bytes linked; 60 s since the last one with commits pending; admin
+request. A checkpoint may carry no new commit, to record a newer
+archived LSN. The engine reports the triggers it can see
 (`needs_checkpoint`) and checkpoints when told; it never starts one
 itself, and never inside a writer group.
 
@@ -480,7 +494,7 @@ Every table, index and system relation is a tree identified by a `u32`.
 The **directory** tree maps tree id to root pointer, height, row count,
 page count and byte count; its root is the snapshot. Reserved ids:
 0 directory, 1 catalog, 2 schema ledger, 3 receipts, 4 blobs,
-5 statistics. Height is at most 8.
+5 statistics, 6 receipt expiry. Height is at most 8.
 
 A page is an immutable serialized node. It is **sealed** (checksums of
 its children filled in, then its own computed) bottom-up when its group
@@ -563,7 +577,7 @@ the parent's own checksum. A writer group may span several trees and
 ends once all are sealed.
 
 Writer failure. A put or delete refuses before changing anything: a bad
-argument (`Invalid`: key over 1,024 bytes, key plus value over 4,000,
+argument (`Invalid`: key over 1,120 bytes, key plus value over 4,000,
 an invalid root, no group in progress), and too little room for a
 worst-case operation, which takes at most 17 blocks and pinned frames
 (two per level and a new root), 24 release runs and 17 group
@@ -599,7 +613,7 @@ separator down as the right node's first. An empty
 node is removed, and a root with one child is replaced by that child,
 repeatedly. No other rebalancing.
 
-A leaf holds at least two cells: key at most 1,024 bytes, key plus
+A leaf holds at least two cells: key at most 1,120 bytes, key plus
 inline value at most 4,000. A larger value, up to 64 KiB, is to go to
 an overflow chain. Anything larger is a blob.
 
@@ -618,15 +632,20 @@ columns:
 | nullable column | `00` for null (sorts first), else `01` then the value |
 | descending column | bitwise complement of the above |
 
-A secondary index key is its columns followed by the primary key
-columns not already present; its value is empty. A unique index omits
-the primary key suffix unless an indexed column is null, so nulls are
-distinct as in SQL. A partial index holds only rows whose `where`
-predicate is true. The schema compiler computes each key's worst-case
-length from declared bounds and rejects one over 1,024. A key has at
-most 16 columns: an index's 8 and its primary key suffix. A `bool` is
-`00` or `01`. Decoding refuses any byte no value encodes to, so a key
-that decodes re-encodes to the same bytes.
+A secondary index key is its columns followed by the primary key columns
+not already present; its value is empty. A unique index omits the
+primary key suffix unless an indexed column is null, so nulls are
+distinct as in SQL. An entry whose indexed columns are all non-null has
+no suffix and holds the primary key columns its key lacks, key-encoded,
+as its value, so a lookup reaches its row; an entry with a null indexed
+column has the suffix and an empty value, so a reader tells the two
+apart by the key. The compiler bounds that value as a key, at most 1,120
+bytes, so key plus value stays within the inline limit. A partial index
+holds only rows whose `where` predicate is true. The schema compiler
+computes each key's worst-case length from declared bounds and rejects
+one over 1,120. A key has at most 16 columns: an index's 8 and its
+primary key suffix. A `bool` is `00` or `01`. Decoding refuses any byte
+no value encodes to, so a key that decodes re-encodes to the same bytes.
 
 A row value is: `format:u16` (the table's row format number), a null
 bitmap, fixed-width columns at fixed offsets, a `u16` offset per
@@ -783,7 +802,7 @@ snapshot is pinned.
 ## 12. Transactions
 
 There are no interactive write transactions. A client sends one `Txn`
-message: an operation id, a request digest, an expiry, a deadline, and
+message: an operation id, the store epoch, an expiry, a deadline, and
 1 to 64 calls of declared commands with their parameters. The writer
 runs the calls in order against the newest state and commits all or
 none. Write transactions are therefore strictly serializable, and the
@@ -877,7 +896,7 @@ dropped unapplied.
 The server's answer is `Committed(commit_seq, results)` or
 `Aborted(call, code)`, where code is a declared abort code or one of
 `Constraint`, `Budget`, `Space`, `Deadline`, `Expired`, `Abandoned`,
-`Mismatch`. Both are definite. The client library reports:
+`Mismatch`, `EpochChanged`. Both are definite. The client library reports:
 
 | Outcome | Meaning |
 | --- | --- |
@@ -886,24 +905,81 @@ The server's answer is `Committed(commit_seq, results)` or
 | `NotSent` | The request was not fully written to the socket |
 | `Unknown` | Sent, and the connection failed before an answer |
 
+`Resolve` turns `Unknown` into `Committed` or `Aborted`, into `Absent`
+(never applied, and now fenced), or into `Forgotten`: no proof either
+way, to be reconciled from application state.
+
 ### Receipts
 
 Uncertainty is resolved by the engine, not by application tables. The
-receipts tree maps `op_id` to `digest`, `commit_seq`, `expires_ms` and
-the transaction's result (at most 16 KiB), written in the same commit.
+receipts tree maps (role id `u16`, `op_id`) to the request digest,
+`commit_seq`, `expires_ms`, the schema version, the persistent ids of
+the statements called and the transaction's result (at most 16 KiB). The
+receipt is an ordinary put among the transaction's own operations, so it
+commits, replays and ships with them.
 
-- A `Txn` whose `op_id` has a receipt with the same digest returns the
-  stored outcome and applies nothing; with a different digest it aborts
-  with `Mismatch`.
-- `Resolve(op_id)` goes through the writer queue. If a receipt exists
-  it returns it. Otherwise it commits an `Abandoned` receipt and
-  returns `Absent`: the original, if still in flight anywhere, will
-  abort with `Abandoned` when it arrives. Absence is therefore proven,
-  not sampled.
-- `expires_ms` is at most 24 hours ahead. The writer aborts a
-  transaction past its expiry (`Expired`) and deletes receipts an hour
-  after theirs, so a receipt outlives every moment its operation could
-  still commit.
+Role and statement ids are assigned by the catalog when a version
+declaring them activates, from counters in the schema ledger, and are
+never reused within a store: a role or statement removed and declared
+again gets a new id. They are not declaration indexes, so a migration
+cannot move one role onto another's receipts. At most 16 roles are live;
+ids are `u16` (role 0 is never assigned) and `u32`, and a store that
+exhausts them is exported and imported, which renumbers them and drops
+receipts. Two roles presenting one `op_id` name two operations, and
+neither can read, replay or fence the other's.
+
+The request digest is computed by the server over the role id, the store
+epoch and each call's statement id and encoded parameters; the client
+sends none.
+
+- A `Txn` carries the store epoch the client read at `Hello`; another
+  epoch aborts it with `EpochChanged`, definitely not applied. It is
+  then authorized as any other: its role must hold each called
+  statement. If (role, `op_id`) has a receipt with the same digest it
+  returns the stored outcome and applies nothing, even past its expiry
+  (the receipt is looked up before the expiry is checked); with a
+  different digest it aborts with `Mismatch`. The digest covers the
+  calls, so a replay names exactly the statements the original called
+  and must hold all of them.
+- An answer to a resent `Txn` is definite about that request only. A
+  resend of an `Unknown` operation answered `Expired`, `Mismatch`,
+  `EpochChanged` or `SchemaChanged` says nothing about the original,
+  whose receipt may be gone or whose statements may have new ids or
+  parameters after a migration: the client resolves it with
+  `Resolve`.
+- `Resolve(op_id, epoch, expires_ms)`, with the epoch and expiry the
+  original `Txn` carried, goes through the writer queue and looks under
+  the caller's role only. Another epoch answers `Forgotten`. A receipt
+  found is returned with its outcome and `commit_seq` (a fence as
+  `Aborted(Abandoned)`, so a second `Resolve` agrees); its result is
+  included only while the role holds every statement the receipt lists.
+  With no receipt and `expires_ms` above the **receipt horizon** it
+  commits an `Abandoned` receipt expiring 24 hours after the `Resolve`,
+  later than any original could, and returns `Absent`: the original, if
+  still in flight anywhere, will abort with `Abandoned` when it arrives,
+  so absence is proven, not sampled. With `expires_ms` at or below the
+  horizon it returns `Forgotten`: a receipt may have existed and been
+  deleted, so neither outcome is proven.
+- `expires_ms`, on `Txn` and `Resolve` alike, is at most 24 hours ahead
+  (`Invalid` otherwise). The writer aborts a transaction past its expiry
+  (`Expired`). A second tree, keyed by (`expires_ms`, role id, `op_id`),
+  orders receipts by expiry: maintenance transactions between client
+  groups delete in that order, at most 1,024 per transaction, receipts
+  an hour past their expiry, and record in the same commit the horizon,
+  the largest expiry deleted so far, under the receipts tree's reserved
+  key (role id 0). Every receipt above the horizon is present. A caller
+  that passes another expiry than the original's misleads only itself: a
+  later one can turn `Forgotten` into a false `Absent` for its own
+  operation; the fence's expiry does not depend on it.
+- A removed role's id is dead; maintenance deletes its receipts in the
+  same bounded slices.
+
+The epoch changes only at restore, point-in-time recovery, import and
+promotion (section 17); the first three also set the barrier. After one,
+an operation issued before resolves as `Forgotten` and is reconciled by
+the application, since the new store may hold its effects without its
+receipt (import) or lack effects whose receipt the client saw (restore,
+or a promoted follower behind its primary).
 
 An all-zero `op_id` requests no receipt and is for operations that are
 idempotent by construction.
@@ -1049,20 +1125,26 @@ trigram intersection.
 `trigram index name (scope columns; column)` supports
 `column contains $term` for byte-exact substring candidates within a
 scope fixed by equality (for mail, the account). The indexed column is
-`text` or `blob`. Results are candidates: every row containing the term
+`text` or `blob`; the scope columns encode in at most 128 bytes,
+which the compiler checks, so every pending, postings and counts key
+stays under 160 bytes and each pending part or posting block fits
+inline. Results are
+candidates: every row containing the term
 is returned, some rows may not contain it, and the caller verifies.
 
 Each indexed row gets a `u32` document number, never reused within an
 index. Trees: number to primary key and back; **pending**, keyed by
-(scope, number), holding the row's sorted distinct trigrams as packed
-`u32`s; **postings**, keyed by (scope, trigram, first number), holding
-blocks of up to 1,000 ascending `u32` numbers; **counts**, by (scope,
-trigram).
+(scope, number, part `u8`), holding the row's sorted distinct trigrams
+as packed `u32`s, at most 960 per part (3,840 bytes, so key and value
+fit inline) and so at most 69 parts; **postings**, keyed by (scope,
+trigram, first number), holding blocks of up to 960 ascending `u32`
+numbers, inline for the same reason; **counts**, by (scope, trigram).
 
 - Insert: the connection thread extracts the trigram set (from the
   parameter or the uploaded blob) before queueing; the writer stores
-  one pending entry. A row with more than 65,536 distinct trigrams is
-  stored as `overflow` and is always a candidate.
+  its pending parts. A row with more than 65,536 distinct trigrams is
+  stored as `overflow` and is always a candidate. The threshold is a
+  count, and every set below it encodes in bounded parts.
 - Merge: when pending exceeds 256 rows, the writer runs maintenance
   transactions between client groups, each moving a bounded slice of
   pending rows into postings in trigram order, so each posting page is
@@ -1075,7 +1157,7 @@ trigram).
   posting lists are intersected block by block (branch-free merge over
   sorted `u32` arrays, galloping when lengths differ by more than 16×);
   pending and overflow rows in scope are tested directly. Work is
-  charged per posting block and per pending row against `scan M`; at
+  charged per posting block and per pending part against `scan M`; at
   the bound the result is `partial` with a continuation number.
 
 This is GIN with its pending list. A row-per-posting B+tree was
@@ -1087,7 +1169,8 @@ large documents saturate them.
 
 The schema ledger holds one row per applied version: version, SHA-256
 of the schema source, SHA-256 of the migration program, `store_epoch`,
-commit sequence and time. A migration from `v` to `v+1` is a new source
+commit sequence and time, and the next role and statement ids
+(section 12). A migration from `v` to `v+1` is a new source
 plus a program of one-shot commands. Only the admin role migrates.
 
 - **Prepare**, online: the compiler validates the new source against
@@ -1170,8 +1253,8 @@ by the declared parameter and result types, with no self-description.
 | `Hello(protocol, schema_digest, name)` | `Ready(store_id, store_epoch, schema_version, commit_seq, limits)`, `SchemaChanged`, `Barrier` |
 | `Begin(max_age_ms)` / `End` | `Snapshot(commit_seq, now_ms)` |
 | `Query(statement, params[, continuation])` | `Rows`* then `Done(partial, continuation, work)` |
-| `Txn(op_id, digest, expires_ms, deadline_ms, calls)` | `Committed`, `Aborted` |
-| `Resolve(op_id)` | `Committed`, `Aborted`, `Absent` |
+| `Txn(op_id, epoch, expires_ms, deadline_ms, calls)` | `Committed`, `Aborted` |
+| `Resolve(op_id, epoch, expires_ms)` | `Committed`, `Aborted`, `Absent`, `Forgotten` |
 | `BlobBegin`, `BlobData`*, `BlobEnd` | `Ticket` |
 | `BlobRead(handle, offset, length)` | `Bytes` |
 | `Wait(channels, since, timeout_ms)` | `Woken(counters)` |
@@ -1217,13 +1300,32 @@ released after `C` are held until the stream ends or `backup_max`
 source size and a **new store epoch**, sets the barrier flag, and runs
 `verify`.
 
-**Log archive**: the checkpoint thread (or an admin `Follow` stream)
-emits each durable log entry, byte for byte, preceded by `BlobData`
-frames for every blob it links, into 64 MiB segment files named by
-first LSN and completed by rename after `sync_all`. With
-`archive = required` log space is not reclaimed past the archived LSN
-and a full ring refuses commits; with `archive = best-effort` the gap
-is recorded and the archive is invalid past it.
+**Log archive**: segment files holding each durable log entry byte for
+byte, with the blobs those entries link, from which point-in-time
+recovery and followers replay. Its mechanism (segments, how and when
+blob bytes are copied, how a crashed segment resumes) is designed and
+reviewed with its own increment. What it must guarantee is fixed now:
+
+- Log it has not copied is kept: space in use counts it, a full ring
+  refuses with `Busy("log full")` until the archive advances, and every
+  checkpoint, with or without new commits, records the archived LSN that
+  bounds reclaim (sections 5, 6).
+- `archive = required` never records a gap, and has every blob's bytes
+  before any extent holding them can be reused; anything it keeps from
+  reuse to ensure that survives a restart and is freed once the archive
+  passes what it protects, archive progress alone triggering the
+  checkpoint that reclaims it (section 6). `archive = best-effort` may
+  record gaps and is invalid past one.
+- Replay from it allocates its own extents (section 5).
+- An upload no transaction links costs it nothing beyond the upload
+  limits of section 11, and its writes are atomic: a crash leaves
+  nothing that reads as a complete blob or entry it is not.
+- It is continuous only from a base backup taken in its epoch and mode.
+  After an epoch change (restore, point-in-time recovery, import,
+  promotion), a best-effort period or a gap it starts again from a new
+  backup, and `Stats` says so until one exists.
+- An admin `Follow` stream waits for nothing; a follower that falls
+  behind the ring or meets a gap starts again from a backup.
 
 **Point-in-time recovery**: restore a physical backup, replay archive
 entries through recovery's own apply path up to a commit sequence or a
@@ -1234,20 +1336,37 @@ stream continuously and serves queries read-only. Promotion clears the
 flag under a new epoch. Because the log is logical the follower's file
 is not byte-identical; equality is by state digest.
 
-**State digest**: SHA-256 over every tree's (key, value) pairs in
-order, with blob entries reduced to id, length and reference count.
-Primary, follower, restored backup and import of an export must agree
-at the same commit sequence.
+**State digest**: SHA-256 over the logical state: the schema version and
+digest; for each table in name order, its name and its live columns'
+names and types, then its rows in primary key order as typed values of
+the live columns (an older row format reads its defaults, and a dropped
+column still stored is not live, so neither counts); then each blob a
+live column references, by id, length and number of live references. It
+excludes what a correct copy may hold differently: physical roots, page
+addresses and counts in the directory, index trees (derived from rows;
+`verify` checks them against the rows), trigram document numbers, blob
+manifests and extents (`verify` checks blob chunks), receipts, the
+ledger and the store id and epoch. Primary, follower and restored backup
+agree on it at the same commit sequence. An export carries its
+snapshot's digest, and an import into the same schema version must
+reproduce it once loaded; import into a later version is checked by
+`verify` and the constraints alone. The **receipt digest**, the same
+over the receipts and expiry trees in key order, horizon included, must
+agree among primary, follower and restored backup, which keep receipts.
+Physical structure is `verify`'s, per store.
 
 **Logical export**: a canonical stream from one snapshot: header
-(format, store id, epoch, commit sequence, schema version and source,
-ledger); per table in name order, its column names and types, then
-rows in key order as typed values; referenced blobs by id; trailer with
+(format, store id, epoch, commit sequence, `now_ms`, schema version and
+source, ledger, state digest); per table in name order, its live
+columns' names and types, then rows in key order as typed values of
+those columns; blobs referenced by live columns, by id; trailer with
 counts and the SHA-256 of all that precedes. The same state yields the
 same bytes. `import` loads into an empty store whose schema is the
 exported version or a later one, matching columns by name, through the
 ordinary insert path so every index and constraint is rebuilt and
-checked; the new store has a new epoch. Receipts are not exported.
+checked; the new store has a new epoch and the export's `now_ms` as its
+clock floor (section 16). Receipts are not exported; the new epoch makes
+every earlier operation resolve as `Forgotten` (section 12).
 
 `verify` exists for each artifact: store (pointer chain, free set by
 reachability, index entries against rows, foreign keys, blob chunks and
@@ -1266,7 +1385,7 @@ requires.
 | Store file | 4 MiB – 128 GiB, default 8 GiB |
 | Log ring | 1 MiB – 4 GiB, at most a quarter of the file; default 256 MiB |
 | Tree height | 8 |
-| Encoded key | 1,024 bytes |
+| Encoded key | 1,120 bytes |
 | Inline key + value | 4,000 bytes |
 | Row value | 64 KiB |
 | Blob | default 64 MiB, ceiling 1 GiB; 64 KiB chunks; 64 extents |
@@ -1297,7 +1416,7 @@ requires.
 | Statement / transaction deadline | default 5 s, ceiling 30 s / 10 s |
 | Cache frames | 1,024 minimum, default 8,192 |
 | Release queue | 65,536 runs |
-| Trigrams indexed per row | 65,536 |
+| Trigrams indexed per row | 65,536; 960 per pending part or posting block; scope 128 bytes |
 | Trigram pending rows | merge above 256, refuse at 1,024 |
 | Backup pin | default 1 h |
 
@@ -1356,8 +1475,11 @@ answer.
 
 - **Model**: an in-memory reference (one `BTreeMap` per tree, applying
   the same logical operations) runs beside the engine; after every
-  group and every recovery the state digests match, and every query
-  result equals the model's.
+  group and every recovery the content digests match, and every query
+  result equals the model's. The content digest covers every tree's
+  pairs in order but the directory's physical fields, index, receipt
+  and trigram trees included, unlike the cross-copy state digest
+  (section 17), so a recovery bug in any tree shows.
 - **Durability**: every acknowledged commit survives every crash; the
   recovered state is the model's at some commit at or after the last
   acknowledgement; receipts agree with applied transactions.
@@ -1409,7 +1531,7 @@ seed for replay.
 tails for:
 
 - node search: binary search over full keys, the head-count loop, at
-  16 to 500 keys per node; key comparison at 16, 32, 64 and 1,024 bytes;
+  16 to 500 keys per node; key comparison at 16, 32, 64 and 1,120 bytes;
 - H128 of a block with and without SHA-NI, against a software CRC32C
   reference; sealing cost per group;
 - trigram extraction (MiB/s); intersection of sorted `u32` lists by
@@ -1482,5 +1604,17 @@ measurement. A proposal to add any other `unsafe` or syscall surface
 Interactive transactions are the one structural difference: each
 td-mta publication (lock, look up receipt, check policy and device,
 compare state, write) becomes a snapshot read followed by one guarded
-`Txn`. Porting td-mta's SQL is its own effort with its own contract
+`Txn`.
+
+Every td-mta key fits 1,120 bytes as declared but one. `imports` ends
+its primary key in two variable source identifiers (up to 998 bytes
+each, at most 999 together by a cross-column check the compiler does not
+use as a bound); it is keyed by (account, source instance, source kind,
+`source_ref bytes(32)`), where td-mta computes `source_ref` as the
+SHA-256 of the length-prefixed pair and keeps the pair as row columns
+that a lookup rechecks. `certificate_bindings` declares a bound on its
+text key columns. The thread anchors and their email index, at 1,037
+bytes, are the largest keys kept in natural form.
+
+Porting td-mta's SQL is its own effort with its own contract
 amendment in `td-mta/`.

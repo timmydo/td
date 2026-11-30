@@ -1036,8 +1036,9 @@ mod tests {
         })
         .unwrap();
         assert!(build(&mut b, &LEAF, &seq, 0, 1).is_err());
-        // Seven maximal separators fit in an internal node.
-        let seps: Vec<Vec<u8>> = (0..7u8).map(|i| vec![i; KEY_MAX]).collect();
+        // Seven maximal separators fit in an internal node, after the
+        // first child (whose key is not stored); an eighth does not.
+        let seps: Vec<Vec<u8>> = (0..9u8).map(|i| vec![i; KEY_MAX]).collect();
         let cells: Vec<Cell<'_>> = seps
             .iter()
             .enumerate()
@@ -1046,8 +1047,9 @@ mod tests {
                 body: Body::Child(ptr(i as u64)),
             })
             .collect();
-        let b = build_cells(&INTERNAL, &cells).unwrap();
+        let b = build_cells(&INTERNAL, &cells[..8]).unwrap();
         Node::decode(&b).unwrap().check().unwrap();
+        assert!(build_cells(&INTERNAL, &cells).is_none());
     }
 
     #[test]

@@ -9,7 +9,7 @@ use crate::error::Error;
 use crate::types::{self, Column, Type, Value, BLOB_ID};
 
 /// The longest encoded key.
-pub const KEY_MAX: usize = 1024;
+pub const KEY_MAX: usize = 1120;
 /// Columns in one key: an index's 8 and up to 8 primary key columns.
 pub const KEY_COLUMNS: usize = 16;
 
@@ -680,11 +680,11 @@ mod tests {
         assert_eq!(max_len(&big), 1202);
         let zeros = [0u8; 600];
         assert_eq!(
-            encode(&big, &[Value::Bytes(&zeros[..511])], &mut out),
-            Ok(1024)
+            encode(&big, &[Value::Bytes(&zeros[..559])], &mut out),
+            Ok(1120)
         );
         assert_eq!(
-            encode(&big, &[Value::Bytes(&zeros[..512])], &mut out),
+            encode(&big, &[Value::Bytes(&zeros[..560])], &mut out),
             Err(Error::Invalid("key too long"))
         );
         assert_eq!(
