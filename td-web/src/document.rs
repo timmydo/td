@@ -730,6 +730,8 @@ pub enum Lane {
     },
     /// A `data:` picture of a page, decoded with no request.
     Picture(crate::pictures::Data),
+    /// An SVG picture of a page painted again at its laid box.
+    Repaint(crate::pictures::Repaint),
 }
 
 /// Whatever the window lets go, held by value as `Lane` is.
@@ -772,6 +774,7 @@ fn lane(item: Lane, _: &Budget) {
         Lane::Drop(Dropped::Inline(inline)) => drop(inline),
         Lane::Drop(Dropped::Inlines(inlines)) => drop(inlines),
         Lane::Picture(data) => crate::pictures::decode_data(data),
+        Lane::Repaint(job) => crate::pictures::repaint(job),
         Lane::Again {
             again,
             faces,

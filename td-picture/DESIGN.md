@@ -33,7 +33,7 @@ and a browser shows an SVG image only when it is declared one, so
 markup served as `text/xml`, as a raster's type or with none is never
 read as a drawing. The raster path refuses it (`Error::Vector`).
 
-`paint_inline(body, term, limits, Paint { scale, object, each, work, cancel, total })`:
+`paint_inline(body, term, limits, Paint { scale, least, object, each, work, cancel, total })`:
 1. refuses a body past `Limits::body`, and one that is not UTF-8 (a
    leading byte-order mark is dropped);
 2. reads it with td-svg as an image (`Options::image`, td-svg/DESIGN.md
@@ -56,16 +56,23 @@ read as a drawing. The raster path refuses it (`Error::Vector`).
    positive and finite is 1), scaled down as one to td-ui's axis and
    pixel bounds, its pixels each side the box's rounded up (down where
    up passes the bounds), the box stretched onto them per axis so every
-   pixel of it is painted; its pixels, scratch and layers charged to
-   `term`;
+   pixel of it is painted; a box's side within a millionth of a whole
+   pixel is that pixel, so a box laid in whole device pixels is painted
+   in exactly them; its pixels, scratch and layers charged to `term`;
 5. lets the drawing go and returns the pixels, the natural size, which
    a caller lays it at whatever its pixels, whether that is its ratio
-   alone, and the scale it was painted at, device pixels to a CSS px
-   of the box.
+   alone, the scale it was painted at, device pixels to a CSS px of the
+   box, and whether an attempt above that scale was refused for its
+   room (`Painted::short_of_room`), so a caller that lets room go may
+   ask again higher.
 
 **Degrading.** Its attempts are at the scale asked and at its halves,
-at most three times, to `LEAST_SHARE` (an eighth) of it: at the
-window's scale of 2, a quarter of a device pixel a CSS px. Each spends
+at most three times, down to `Paint::least` of it, held within
+`LEAST_SHARE` (an eighth) and 1: an eighth for a first painting, at the
+window's scale of 2 a quarter of a device pixel a CSS px; for one
+painted again at a larger box, td-web's share of it more than a pixel
+past those it has, so no halving paints it in no more than it has (a
+`least` of 1 is one attempt). Each spends
 from `Paint::work`, all of them together at most `Paint::total`, each
 at most `Paint::each` and, unless it is the last, half of what is left,
 so the halvings after it have the rest. Each is first held to the
@@ -75,13 +82,13 @@ begins, so a page nearly spent paints a small picture at once rather
 than wasting an attempt at full size. An attempt refused for its work
 or room, or held past its range, is followed by the next; past the
 last, or refused for anything else (edges, layers, cancel), the
-picture is refused. Lending
-half has costs, accepted so each halving is funded (td-web/DESIGN.md
-§10, "SVG pictures"): a picture is painted at its full scale only with
-twice its cost left; one that spends `each` at its scale in many ops,
-and costs more at half of it than half of what its total then has
-left, lands a halving lower; and a small picture whose cost is in its
-shapes is refused with under twice its cost left.
+picture is refused. Lending half has costs, accepted so each halving is
+funded (td-web/DESIGN.md §10, "SVG pictures"): a picture is painted at
+its full scale only with twice its cost left; one that spends `each`
+at its scale in many ops, and costs more at half of it than half of
+what its total then has left, lands a halving lower; and a small
+picture whose cost is in its shapes is refused with under twice its
+cost left.
 
 Every refusal returns every charge: td-svg's (`Error::Svg`), the
 painter's (`Error::Paint`: work, edges, room, layers, cancel). Only a

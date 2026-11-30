@@ -20,6 +20,7 @@ use crate::subresource::{Slot, Slots};
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString, BudgetVec};
 use td_html::document::NodeId;
 use td_page::inline::{Inline, Set, Shown, Witness, MAX_PICTURES};
+use td_page::page::Laid;
 use td_page::sources::{self, Attribute, Chosen, Environment};
 use td_page::tree::Tree;
 use td_url::{Reference, Url};
@@ -62,6 +63,25 @@ pub const PICTURE_PAINT_TOTAL: u64 = 128 << 20;
 /// The most work a page's SVG pictures spend painting, all together, its
 /// life long: about a second at 5 ns a unit. Past it each is refused.
 pub const PAGE_PAINT_WORK: u64 = 192 << 20;
+/// The largest SVG body a picture keeps to paint again at the box a layout
+/// lays it in; one past it is not painted again, its pixels fitted to the
+/// box as a raster's are.
+pub const REPAINT_BODY: usize = 256 << 10;
+/// The most a page's kept SVG bodies hold together, charged to its
+/// pictures term; a body past what is left is not kept.
+pub const REPAINT_BODIES: usize = 4 << 20;
+/// What a page's SVG pictures may spend painting again at their laid
+/// boxes, in td-page's units: apart from `PAGE_PAINT_WORK`, so painting
+/// again never leaves a picture to come unpainted, and filled again for
+/// each width, height and scale the page is laid at.
+pub const PAGE_REPAINT_WORK: u64 = 192 << 20;
+/// How long, in ms, the page is laid at one width, height and scale
+/// before its SVG pictures are painted again at their boxes: a resize or
+/// zoom in steps paints them once, at the size it ends at.
+pub const REPAINT_SETTLE: u64 = PICTURE_SETTLE;
+/// How long, in ms, a settle waits while its pictures are painted again
+/// one after another, so they are laid by one relayout, not one each.
+pub const REPAINT_BATCH: u64 = 1000;
 /// What a picture asks: `public` whatever its page's reach; its deadline
 /// is set as it is asked.
 const PICTURE: Ask = Ask {
@@ -143,6 +163,16 @@ pub struct Inbox {
     /// What is left of `PAGE_PAINT_WORK` for its SVG pictures, spent on
     /// the render thread.
     paint: AtomicU64,
+    /// What is left of `PAGE_REPAINT_WORK` for painting them again.
+    repaint: AtomicU64,
+    /// The bodies its SVG pictures keep, `REPAINT_BODIES` of its term.
+    bodies: Budget,
+    /// The picture painted again, or refused, waiting to be taken: one at
+    /// a time.
+    repainted: Mutex<Option<Repainted>>,
+    /// How many paintings again have begun, in tests.
+    #[cfg(test)]
+    repaints: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     told: Option<Told>,
     #[cfg(test)]
@@ -150,6 +180,38 @@ pub struct Inbox {
 }
 
 impl Inbox {
+    /// An empty inbox, its pictures' bodies kept in `bodies`.
+    fn new(bodies: Budget) -> Self {
+        Self {
+            places: Mutex::new(std::array::from_fn(|_| Place::Empty)),
+            gone: AtomicBool::new(false),
+            paint: AtomicU64::new(PAGE_PAINT_WORK),
+            repaint: AtomicU64::new(PAGE_REPAINT_WORK),
+            bodies,
+            repainted: Mutex::new(None),
+            #[cfg(test)]
+            repaints: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            told: None,
+            #[cfg(test)]
+            witness: None,
+        }
+    }
+
+    /// `repainted` put for the window, given back when the page has gone,
+    /// for the caller to let go.
+    fn put_repainted(&self, repainted: Repainted) -> Option<Repainted> {
+        let mut slot = self
+            .repainted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.gone.load(Ordering::SeqCst) || slot.is_some() {
+            return Some(repainted);
+        }
+        *slot = Some(repainted);
+        None
+    }
+
     /// Told where a page's decoded pictures and their copies drop, in
     /// tests.
     fn witness(&self) -> Option<Witness> {
@@ -206,7 +268,50 @@ impl Inbox {
         let left = std::mem::replace(&mut *places, std::array::from_fn(|_| Place::Taken));
         drop(places);
         drop(left);
+        let repainted = self
+            .repainted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(repainted);
     }
+}
+
+/// A picture painted again at its laid box (`Pictures::repaint`), for its
+/// entry, or refused.
+struct Repainted {
+    at: usize,
+    /// The `came` of the picture it paints again: one since replaced is
+    /// let go.
+    came: u32,
+    /// The box, in device pixels, it was painted for.
+    laid: (usize, usize),
+    /// None: refused, for work or room, or a body that no longer reads.
+    inline: Option<BudgetShared<Inline>>,
+    /// Painted lower than asked for its room (`Painted::short_of_room`),
+    /// or refused for it.
+    short: bool,
+    /// Refused for its work.
+    work: bool,
+}
+
+/// Each entry's painting again at its laid box, of the picture it shows.
+#[derive(Default)]
+struct Again {
+    /// The box last painted for, or refused: not asked again.
+    done: Option<(usize, usize)>,
+    /// `done` is for want of work: asked again once the page's repaint
+    /// work is given again.
+    for_work: bool,
+    /// The box a painting short of room was asked again for, once its
+    /// old pixels and their copy were let go: not asked a third time.
+    reasked: Option<(usize, usize)>,
+    /// Refused for its room while those come waited to be laid, or were
+    /// laid while it was out: asked again once a relayout laying them all
+    /// has let their old pixels and copies go.
+    after_settle: bool,
+    /// Painted again, numbered as it came: shown from the next settle.
+    arrived: Option<(BudgetShared<Inline>, u32)>,
 }
 
 /// Moves the answers ready in `places` into `entries`, those shown
@@ -454,6 +559,69 @@ pub struct Pictures {
     past: usize,
     /// The `data:` picture last handed to the render thread.
     data_at: Option<usize>,
+    /// Each entry's painting again at its laid box.
+    agains: BudgetVec<Again>,
+    /// The picture whose painting again is out.
+    repaint_at: Option<usize>,
+    /// The width, height and scale the page is laid at, and when it was
+    /// first seen: `PAGE_REPAINT_WORK` is given again for each.
+    sized: Option<((f64, f64, u8), u64)>,
+    /// When the first painting again since the last settle came.
+    batch_from: Option<u64>,
+    /// One was refused for its room beside those come: none is posted
+    /// until a relayout laying them all lets their old pixels go.
+    room_wait: bool,
+    /// How many had come by the last settle when the one out was posted.
+    posted_settled: u32,
+    /// A picture's box wants it painted again, once its layout settles.
+    repaint_wanted: bool,
+    /// What `PAGE_REPAINT_WORK` is given as, in tests.
+    #[cfg(test)]
+    repaint_work: u64,
+}
+
+/// The least share of its scale a picture of `pixels` is painted again
+/// at for `target` pixels: more than a pixel past those it has on each
+/// side, the least a box is painted again for, so no halving paints it
+/// in no more than it has; 1 where that is all of them, a single attempt.
+fn repaint_least(pixels: (usize, usize), target: (usize, usize)) -> f64 {
+    let share =
+        |pixels: usize, target: usize| pixels.saturating_add(2) as f64 / target.max(1) as f64;
+    share(pixels.0, target.0)
+        .max(share(pixels.1, target.1))
+        .min(1.0)
+}
+
+/// A picture to paint again: its index, its laid box in device pixels,
+/// the factor `copy_factor` holds it to, the pixels it is painted in, and
+/// the least share of them (`repaint_least`).
+struct Next {
+    at: usize,
+    laid: (usize, usize),
+    factor: usize,
+    target: (usize, usize),
+    least: f64,
+}
+
+impl Next {
+    /// The work clearing its least attempt's pixels takes: a page with
+    /// less left refuses it unpainted.
+    fn least_work(&self) -> u64 {
+        let side = |target: usize| (target as f64 * self.least).ceil() as u64;
+        side(self.target.0)
+            .saturating_mul(side(self.target.1))
+            .saturating_mul(td_page::vector::PIXEL_WORK)
+    }
+}
+
+/// What painting a page's pictures again at their boxes needs of the
+/// window.
+pub struct Repainter<'a> {
+    pub renderer: &'a Renderer,
+    /// The page's tree, which a `data:` picture is read from again.
+    pub tree: &'a BudgetShared<Tree>,
+    /// The layout shown, whose boxes they are painted for.
+    pub laid: &'a Laid,
 }
 
 /// What a picture's fetch is given and asks with.
@@ -526,14 +694,17 @@ impl Pictures {
                 )))?;
             }
         }
+        let bodies = term.child(REPAINT_BODIES.saturating_add(Budget::metadata_bytes()))?;
+        let mut agains = td_alloc::BudgetVec::with_capacity(&term, nodes.len())?;
+        for _ in nodes {
+            agains.try_push(Again::default())?;
+        }
         let inbox = Inbox {
-            places: Mutex::new(std::array::from_fn(|_| Place::Empty)),
-            gone: AtomicBool::new(false),
-            paint: AtomicU64::new(PAGE_PAINT_WORK),
             #[cfg(test)]
             told: tests::named(url),
             #[cfg(test)]
             witness: tests::witness(url),
+            ..Inbox::new(bodies)
         };
         Ok(Some(Self {
             entries,
@@ -549,6 +720,15 @@ impl Pictures {
             laid_at: None,
             past: tree.past(),
             data_at: None,
+            agains,
+            repaint_at: None,
+            sized: None,
+            batch_from: None,
+            room_wait: false,
+            posted_settled: 0,
+            repaint_wanted: false,
+            #[cfg(test)]
+            repaint_work: PAGE_REPAINT_WORK,
         }))
     }
 
@@ -918,11 +1098,21 @@ impl Pictures {
     /// Whether pictures have come since the last settle and the last
     /// relayout came at least `PICTURE_SETTLE` before `now`: the render
     /// thread is left that long between them, however long each takes.
+    ///
+    /// While a painting again is out it waits for it, up to
+    /// `REPAINT_BATCH` from the first painting again come since the last
+    /// settle (else the last relayout), so pictures painted again one
+    /// after another are laid together.
     pub fn due(&self, now: u64) -> bool {
+        let since = |at: u64| now.saturating_sub(at);
         self.came > self.settled
-            && self
-                .laid_at
-                .is_none_or(|at| now.saturating_sub(at) >= PICTURE_SETTLE)
+            && self.laid_at.is_none_or(|at| since(at) >= PICTURE_SETTLE)
+            && (self.repaint_at.is_none()
+                || self.inbox.gone.load(Ordering::SeqCst)
+                || self
+                    .batch_from
+                    .or(self.laid_at)
+                    .is_none_or(|at| since(at) >= REPAINT_BATCH))
     }
 
     /// Those come so far laid by the next relayout: a replacement come
@@ -934,30 +1124,66 @@ impl Pictures {
     /// alone only if the term refuses their list.
     pub fn settle(&mut self, mut let_go: impl FnMut(Dropped)) {
         self.settled = self.came;
+        self.batch_from = None;
         let replaced = self
             .choices
             .iter()
             .filter(|choice| choice.arrived.is_some())
-            .count();
+            .count()
+            + self
+                .agains
+                .iter()
+                .filter(|again| again.arrived.is_some())
+                .count();
         let mut all = match replaced {
             0 => None,
             _ => td_alloc::BudgetVec::with_capacity(&self.term, replaced).ok(),
         };
+        // Those replaced go together, each alone only past the list.
+        fn gone(
+            inline: BudgetShared<Inline>,
+            all: &mut Option<BudgetVec<BudgetShared<Inline>>>,
+            let_go: &mut impl FnMut(Dropped),
+        ) {
+            let alone = match all.as_mut() {
+                Some(all) => all.push_within_capacity(inline).err(),
+                None => Some(inline),
+            };
+            if let Some(inline) = alone {
+                let_go(Dropped::Inline(inline));
+            }
+        }
+        // A picture painted again takes its place, the same picture at
+        // its box; a replacement come in the same settle takes it after.
+        for (entry, again) in self.entries.iter_mut().zip(self.agains.iter_mut()) {
+            let Some((inline, came)) = again.arrived.take() else {
+                continue;
+            };
+            match &mut entry.state {
+                State::Shown {
+                    inline: shown,
+                    came: was,
+                } => {
+                    *was = came;
+                    let old = std::mem::replace(shown, inline);
+                    gone(old, &mut all, &mut let_go);
+                }
+                _ => gone(inline, &mut all, &mut let_go),
+            }
+        }
         let mut lowest = self.next;
         let pairs = self.entries.iter_mut().zip(self.choices.iter_mut());
         for (at, (entry, choice)) in pairs.enumerate() {
             let Some((inline, came)) = choice.arrived.take() else {
                 continue;
             };
+            // Another picture: its painting again starts anew.
+            if let Some(again) = self.agains.get_mut(at) {
+                *again = Again::default();
+            }
             let old = std::mem::replace(&mut entry.state, State::Shown { inline, came });
             if let State::Shown { inline, .. } = old {
-                let alone = match all.as_mut() {
-                    Some(all) => all.push_within_capacity(inline).err(),
-                    None => Some(inline),
-                };
-                if let Some(inline) = alone {
-                    let_go(Dropped::Inline(inline));
-                }
+                gone(inline, &mut all, &mut let_go);
             }
             choice.is = choice.next.take();
             choice.next = choice.then.take();
@@ -972,9 +1198,262 @@ impl Pictures {
         self.next = lowest;
     }
 
+    /// Its SVG pictures painted again at the boxes `with.laid` lays them
+    /// in, one at a time, once that layout has been shown
+    /// `REPAINT_SETTLE` (none running, the window's to see): the first,
+    /// in tree order, whose box's pixels (over `copy_factor` past td-ui's
+    /// bounds) are more than a pixel from its own on a side, that keeps
+    /// its body or is a `data:` one, and was not painted or refused for
+    /// that box already. `PAGE_REPAINT_WORK` is given again for each
+    /// width, height and scale it is laid at. Whether one is wanted is
+    /// kept for `busy`, so the window polls until it is posted.
+    pub fn repaint(&mut self, with: &Repainter<'_>, now: u64) {
+        self.repaint_wanted = false;
+        if self.repaint_at.is_some() || self.inbox.gone.load(Ordering::SeqCst) {
+            return;
+        }
+        // Run with no relayout running or owed: with all come laid, the
+        // last relayout let their old pixels go, or was refused, and a
+        // picture asked again then is refused with nothing freed, for good.
+        if self.came == self.settled {
+            self.end_room_wait();
+        }
+        if self.room_wait {
+            return;
+        }
+        let want = with.laid.want;
+        let size = (want.width, want.height, want.scale);
+        if self.sized.is_none_or(|(was, _)| was != size) {
+            self.sized = Some((size, now));
+            #[cfg(not(test))]
+            let work = PAGE_REPAINT_WORK;
+            #[cfg(test)]
+            let work = self.repaint_work;
+            self.inbox.repaint.store(work, Ordering::SeqCst);
+            for again in self.agains.iter_mut().filter(|again| again.for_work) {
+                again.done = None;
+                again.for_work = false;
+            }
+        }
+        let Some(next) = self.repaint_next(with.laid) else {
+            return;
+        };
+        if self
+            .sized
+            .is_some_and(|(_, at)| now.saturating_sub(at) < REPAINT_SETTLE)
+        {
+            self.repaint_wanted = true;
+            return;
+        }
+        // The next is looked for by the next `repaint` whatever this one
+        // comes to.
+        self.repaint_wanted = true;
+        let left = self.inbox.repaint.load(Ordering::SeqCst);
+        let job = (left >= next.least_work())
+            .then(|| self.repaint_job(with.laid, with.tree, &next))
+            .flatten();
+        let Some(job) = job else {
+            // Its work spent, or no room to ask: not asked for this box
+            // again, unless its work is given again.
+            if let Some(again) = self.agains.get_mut(next.at) {
+                again.done = Some(next.laid);
+                again.for_work = left < next.least_work();
+            }
+            return;
+        };
+        match with.renderer.post(Lane::Repaint(job)) {
+            Ok(()) => {
+                self.repaint_at = Some(next.at);
+                self.posted_settled = self.settled;
+                self.repaint_wanted = false;
+            }
+            Err(Lane::Repaint(job)) => job.owed.disarm(),
+            Err(_) => {}
+        }
+    }
+
+    /// The job painting `next` again.
+    fn repaint_job(&self, laid: &Laid, tree: &BudgetShared<Tree>, next: &Next) -> Option<Repaint> {
+        let Some(State::Shown { inline, came }) = self.entries.get(next.at).map(|e| &e.state)
+        else {
+            return None;
+        };
+        let source = match inline.source() {
+            Some(body) => Source::Body(body.try_clone().ok()?),
+            None => {
+                let chosen = self.chosen(next.at)?;
+                Source::Data(tree.try_clone().ok()?, chosen)
+            }
+        };
+        let term = self.term.try_clone().ok()?;
+        let inbox = self.inbox.try_clone().ok()?;
+        let scale = f64::from(laid.want.scale.max(1));
+        let (width, height) = next.laid;
+        Some(Repaint {
+            owed: Reowed {
+                inbox,
+                at: next.at,
+                came: *came,
+                laid: next.laid,
+                armed: true,
+            },
+            source,
+            object: (width as f64 / scale, height as f64 / scale),
+            scale: scale / next.factor as f64,
+            least: next.least,
+            density: inline.density(),
+            term,
+        })
+    }
+
+    /// Those refused for room beside others come asked again.
+    fn end_room_wait(&mut self) {
+        self.room_wait = false;
+        for again in self.agains.iter_mut() {
+            again.after_settle = false;
+        }
+    }
+
+    /// The first picture to paint again for `laid`.
+    fn repaint_next(&self, laid: &Laid) -> Option<Next> {
+        for (at, (entry, again)) in self.entries.iter().zip(self.agains.iter()).enumerate() {
+            let State::Shown { inline, came } = &entry.state else {
+                continue;
+            };
+            let replacing = self
+                .choices
+                .get(at)
+                .is_some_and(|choice| choice.asked || choice.arrived.is_some());
+            let waits = again.arrived.is_some() || again.after_settle;
+            if *came > self.settled || waits || replacing || !inline.is_painted() {
+                continue;
+            }
+            let data = inline.source().is_none();
+            if data
+                && !self
+                    .chosen(at)
+                    .is_some_and(|chosen| self.is_data_candidate(laid, chosen))
+            {
+                continue;
+            }
+            let Some(box_) = laid.fit_box(entry.node) else {
+                continue;
+            };
+            if again.done == Some(box_) {
+                continue;
+            }
+            let factor = td_page::page::copy_factor(box_.0, box_.1, &self.term);
+            let target = (box_.0.div_ceil(factor), box_.1.div_ceil(factor));
+            let picture = inline.picture();
+            if target.0.abs_diff(picture.width) <= 1 && target.1.abs_diff(picture.height) <= 1 {
+                continue;
+            }
+            return Some(Next {
+                at,
+                laid: box_,
+                factor,
+                target,
+                least: repaint_least((picture.width, picture.height), target),
+            });
+        }
+        None
+    }
+
+    /// Whether `chosen` is a `data:` URL in `laid`'s tree.
+    fn is_data_candidate(&self, laid: &Laid, chosen: Chosen) -> bool {
+        laid.tree().candidate(chosen).is_some_and(is_data)
+    }
+
+    /// A picture painted again, or refused, taken from the inbox at
+    /// `now`: one for the picture still shown kept to replace it at the
+    /// next settle, counted as come; one for a picture since replaced
+    /// handed to `let_go`. Its box is not asked for again, but once more
+    /// for one painted lower for its room, which its old pixels and their
+    /// copy, let go by then, may have held; and, once its work is given
+    /// again, for one refused for its work. Whether one was taken.
+    pub fn repainted(&mut self, now: u64, mut let_go: impl FnMut(Dropped)) -> bool {
+        let taken = self
+            .inbox
+            .repainted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let Some(Repainted {
+            at,
+            came,
+            laid,
+            inline,
+            short,
+            work,
+        }) = taken
+        else {
+            return false;
+        };
+        self.repaint_at = None;
+        // The next is looked for by the next `repaint`.
+        self.repaint_wanted = true;
+        let shown = self.entries.get(at).is_some_and(
+            |entry| matches!(entry.state, State::Shown { came: now, .. } if now == came),
+        );
+        let again = self.agains.get_mut(at).filter(|_| shown);
+        match (again, inline) {
+            (Some(again), Some(inline)) => {
+                let reask = short && again.reasked != Some(laid);
+                again.done = (!reask).then_some(laid);
+                again.for_work = false;
+                if reask {
+                    again.reasked = Some(laid);
+                }
+                self.came = self.came.saturating_add(1);
+                again.arrived = Some((inline, self.came));
+                self.batch_from.get_or_insert(now);
+            }
+            (Some(again), None) => {
+                // Refused for its room beside those come, held with their
+                // old pixels and copies until a settle lays them, or laid
+                // while it was out: asked again once that settle's
+                // relayout lets them go, and none posted meanwhile. Each
+                // time one more is laid, so this ends.
+                let freed = self.came > self.settled || self.settled > self.posted_settled;
+                let reask = short && freed;
+                again.done = (!reask).then_some(laid);
+                again.for_work = work;
+                again.after_settle = reask;
+                self.room_wait |= reask;
+            }
+            (None, inline) => {
+                if let Some(inline) = inline {
+                    let_go(Dropped::Inline(inline));
+                }
+            }
+        }
+        true
+    }
+
     /// A relayout of the page came at `now`.
     pub fn laid(&mut self, now: u64) {
         self.laid_at = Some(now);
+    }
+
+    /// `laid` shown: whether a picture of it is to be painted again, for
+    /// `busy`, so the window polls until `repaint` posts it.
+    ///
+    /// Laid at a new width, height or scale, one refused for want of work
+    /// is to be asked again once `repaint` gives the work again.
+    pub fn looked(&mut self, laid: &Laid) {
+        // Laying all come, it let their old pixels and copies go: those
+        // refused for room meanwhile are asked again.
+        if self.came == self.settled {
+            self.end_room_wait();
+        }
+        let want = laid.want;
+        let resized = self
+            .sized
+            .is_none_or(|(was, _)| was != (want.width, want.height, want.scale));
+        let refused = resized && self.agains.iter().any(|again| again.for_work);
+        self.repaint_wanted = self.repaint_at.is_none()
+            && !self.inbox.gone.load(Ordering::SeqCst)
+            && (refused || self.repaint_next(laid).is_some());
     }
 
     /// How many have come by the last settle: what a layout is made for.
@@ -1014,9 +1493,13 @@ impl Pictures {
             || self.choices.iter().any(Choice::out)
     }
 
-    /// Whether the window has pictures to ask for, take or lay.
+    /// Whether the window has pictures to ask for, take or lay, or to
+    /// paint again: none once its inbox is closed, a painting again out
+    /// then let go where it is put.
     pub fn busy(&self) -> bool {
-        self.out() || self.came > self.settled
+        let again = (self.repaint_at.is_some() || self.repaint_wanted)
+            && !self.inbox.gone.load(Ordering::SeqCst);
+        self.out() || self.came > self.settled || again
     }
 
     /// `Escape`: those not come are let go, their fetches asking no
@@ -1111,6 +1594,70 @@ impl Pictures {
     #[cfg(test)]
     pub fn term(&self) -> &Budget {
         &self.term
+    }
+
+    /// The pixels picture `at` shows, if it is shown.
+    #[cfg(test)]
+    pub fn shown_pixels(&self, at: usize) -> Option<(usize, usize)> {
+        match &self.entries.get(at)?.state {
+            State::Shown { inline, .. } => Some((inline.picture().width, inline.picture().height)),
+            _ => None,
+        }
+    }
+
+    /// Whether a painting again is out.
+    #[cfg(test)]
+    pub fn repainting(&self) -> bool {
+        self.repaint_at.is_some()
+    }
+
+    /// How many paintings again have begun.
+    #[cfg(test)]
+    pub fn repaints(&self) -> usize {
+        self.inbox.repaints.load(Ordering::SeqCst)
+    }
+
+    /// The job `repaint` would post for `laid`: its object, scale and
+    /// least; the job let go unanswered.
+    #[cfg(test)]
+    pub fn next_repaint(
+        &self,
+        laid: &Laid,
+        tree: &BudgetShared<Tree>,
+    ) -> Option<((f64, f64), f64, f64)> {
+        let next = self.repaint_next(laid)?;
+        let job = self.repaint_job(laid, tree, &next)?;
+        let got = (job.object, job.scale, job.least);
+        job.owed.disarm();
+        Some(got)
+    }
+
+    /// What is left of the page's paint work and of its repaint work.
+    #[cfg(test)]
+    pub fn paint_left(&self) -> (u64, u64) {
+        (
+            self.inbox.paint.load(Ordering::SeqCst),
+            self.inbox.repaint.load(Ordering::SeqCst),
+        )
+    }
+
+    /// The page's repaint work spent, as many paintings again would.
+    #[cfg(test)]
+    pub fn spend_repaint(&self) {
+        self.inbox.repaint.store(0, Ordering::SeqCst);
+    }
+
+    /// `PAGE_REPAINT_WORK` given as `work` from its next giving.
+    #[cfg(test)]
+    pub fn refill_with(&mut self, work: u64) {
+        self.repaint_work = work;
+    }
+
+    /// `PAGE_REPAINT_WORK` given as `work`, now and from now on.
+    #[cfg(test)]
+    pub fn give_repaint(&mut self, work: u64) {
+        self.repaint_work = work;
+        self.inbox.repaint.store(work, Ordering::SeqCst);
     }
 }
 
@@ -1295,13 +1842,16 @@ fn format(content_type: Option<&str>, body: &[u8]) -> Option<Format> {
 /// `body` decoded under `term` into what picture `at` comes to, laid at
 /// `density` pixels to a CSS px; an SVG painted at its natural size at
 /// `scale`, within what is left of its page's paint work, stopped as its
-/// page goes.
+/// page goes, and its body kept to paint it again at its laid box
+/// (`kept`) unless `keep` is false: a `data:` one is read from its page's
+/// tree again.
 fn decoded(
     body: &[u8],
     content_type: Option<&str>,
     (density, scale): (f64, f64),
     term: &Budget,
     told: &Inbox,
+    keep: bool,
 ) -> Outcome {
     let Some(format) = format(content_type, body) else {
         return Outcome::Refused(Why::Failed);
@@ -1311,16 +1861,16 @@ fn decoded(
         let painted = picture::paint_inline(
             body,
             term,
-            scale,
+            (scale, None, td_picture::LEAST_SHARE),
             (PICTURE_PAINT_WORK, PICTURE_PAINT_TOTAL, &mut lent.left),
             &told.gone,
         );
         drop(lent);
         painted.map(|painted| {
-            if painted.ratio_only {
-                Inline::ratio(painted.picture, painted.natural, told.witness())
-            } else {
-                Inline::painted(painted.picture, painted.natural, told.witness())
+            let inline = inline_of(painted, told.witness());
+            match keep.then(|| kept(body, &told.bodies)).flatten() {
+                Some(source) => inline.with_source(source),
+                None => inline,
             }
         })
     } else {
@@ -1339,6 +1889,27 @@ fn decoded(
         Err(picture::Error::Size(..)) => Outcome::Refused(Why::Size),
         Err(_) => Outcome::Refused(Why::Failed),
     }
+}
+
+/// A painted picture as it is laid: by its natural size, or by its ratio
+/// alone.
+fn inline_of(painted: td_picture::Painted, witness: Option<Witness>) -> Inline {
+    if painted.ratio_only {
+        Inline::ratio(painted.picture, painted.natural, witness)
+    } else {
+        Inline::painted(painted.picture, painted.natural, witness)
+    }
+}
+
+/// An SVG picture's body kept to paint it again, charged to `bodies`;
+/// none past `REPAINT_BODY` or what `bodies` has left.
+fn kept(body: &[u8], bodies: &Budget) -> Option<BudgetShared<BudgetVec<u8>>> {
+    if body.len() > REPAINT_BODY {
+        return None;
+    }
+    let mut kept = td_alloc::BudgetVec::with_capacity(bodies, body.len()).ok()?;
+    kept.try_extend_from_slice(body).ok()?;
+    BudgetShared::new(bodies, kept).ok()
 }
 
 /// What a page has left of its paint work, taken whole for one picture,
@@ -1384,6 +1955,7 @@ pub(crate) fn decode(job: Decode) {
         (density, scale),
         &term,
         &owed.inbox,
+        true,
     );
     drop(loaded);
     owed.answer(outcome);
@@ -1413,6 +1985,7 @@ pub(crate) fn decode_data(job: Data) {
             (chosen.density, scale),
             &term,
             &owed.inbox,
+            false,
         ),
         // Never: no attribute is past it (the assertion beside
         // `MAX_PICTURE_BODY`); refused as a fetched body past it is.
@@ -1423,6 +1996,141 @@ pub(crate) fn decode_data(job: Data) {
     drop(tree);
     owed.answer(outcome);
 }
+/// Where a picture painted again reads its body: the one it kept, or its
+/// page's tree for a `data:` one.
+enum Source {
+    Body(BudgetShared<BudgetVec<u8>>),
+    Data(BudgetShared<Tree>, Chosen),
+}
+
+/// A picture to paint again at its laid box, on the render thread.
+pub struct Repaint {
+    owed: Reowed,
+    source: Source,
+    /// The box in CSS px it is painted for, and its device pixels to a
+    /// CSS px there: the window's scale over the copy's factor.
+    object: (f64, f64),
+    scale: f64,
+    /// No lower than the pixels it has (`td_picture::Paint::least`).
+    least: f64,
+    density: f64,
+    term: Budget,
+}
+
+/// A painting again's answer, owed to its inbox as `Owed` is: refused as
+/// it drops unless answered, so the window is not left waiting for it.
+struct Reowed {
+    inbox: BudgetShared<Inbox>,
+    at: usize,
+    came: u32,
+    laid: (usize, usize),
+    armed: bool,
+}
+
+impl Reowed {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+
+    fn answer(mut self, inline: Option<BudgetShared<Inline>>, (short, work): (bool, bool)) {
+        self.armed = false;
+        let repainted = Repainted {
+            at: self.at,
+            came: self.came,
+            laid: self.laid,
+            inline,
+            short,
+            work,
+        };
+        drop(self.inbox.put_repainted(repainted));
+    }
+}
+
+impl Drop for Reowed {
+    fn drop(&mut self) {
+        if self.armed {
+            let refused = Repainted {
+                at: self.at,
+                came: self.came,
+                laid: self.laid,
+                inline: None,
+                short: false,
+                work: false,
+            };
+            drop(self.inbox.put_repainted(refused));
+        }
+    }
+}
+
+/// On the render thread: a picture painted again at its laid box, from
+/// what is left of its page's `PAGE_REPAINT_WORK`, each attempt and all
+/// of them held as a first painting's are, stopped as its page goes; put
+/// in its page's inbox, or let go here.
+pub(crate) fn repaint(job: Repaint) {
+    let Repaint {
+        owed,
+        source,
+        object,
+        scale,
+        least,
+        density,
+        term,
+    } = job;
+    if owed.inbox.gone.load(Ordering::SeqCst) {
+        return;
+    }
+    let read;
+    let body: &[u8] = match &source {
+        Source::Body(body) => body.as_slice(),
+        Source::Data(tree, chosen) => {
+            match tree
+                .candidate(*chosen)
+                .and_then(|src| td_page::gather::data(src, &term))
+            {
+                Some(Ok(Some((essence, bytes))))
+                    if format(Some(essence), &bytes) == Some(Format::Svg) =>
+                {
+                    read = bytes;
+                    read.as_slice()
+                }
+                _ => return owed.answer(None, (false, false)),
+            }
+        }
+    };
+    let inbox = &owed.inbox;
+    let laid = owed.laid;
+    #[cfg(test)]
+    inbox.repaints.fetch_add(1, Ordering::SeqCst);
+    let mut lent = Lent::take(&inbox.repaint);
+    let painted = picture::paint_inline(
+        body,
+        &term,
+        (scale, Some(object), least),
+        (PICTURE_PAINT_WORK, PICTURE_PAINT_TOTAL, &mut lent.left),
+        &inbox.gone,
+    );
+    drop(lent);
+    let work = matches!(
+        painted,
+        Err(picture::Error::Paint(td_page::vector::Error::Work))
+    );
+    let short = match &painted {
+        Ok(painted) => painted.short_of_room,
+        Err(why) => why.resources(),
+    };
+    let inline = painted.ok().and_then(|painted| {
+        let inline = inline_of(painted, inbox.witness())
+            .with_density(density)
+            .with_box(laid);
+        let inline = match &source {
+            Source::Body(body) => inline.with_source(body.try_clone().ok()?),
+            Source::Data(..) => inline,
+        };
+        BudgetShared::new(&term, inline).ok()
+    });
+    owed.answer(inline, (short, work));
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 pub(crate) mod tests {
@@ -1560,13 +2268,7 @@ pub(crate) mod tests {
     /// failed; one past the term's room as wanting room.
     #[test]
     fn a_body_decodes_to_what_it_is() {
-        let inbox = Inbox {
-            places: Mutex::new(std::array::from_fn(|_| Place::Empty)),
-            gone: AtomicBool::new(false),
-            paint: AtomicU64::new(PAGE_PAINT_WORK),
-            told: None,
-            witness: None,
-        };
+        let inbox = empty_inbox();
         let term = Budget::new(64 << 20).unwrap();
         let why = |outcome: Outcome| match outcome {
             Outcome::Shown(_) => None,
@@ -1575,20 +2277,34 @@ pub(crate) mod tests {
         let body = png(3, 3);
         let at = (1.0, 1.0);
         assert_eq!(
-            why(decoded(&body, Some("image/gif"), at, &term, &inbox)),
+            why(decoded(&body, Some("image/gif"), at, &term, &inbox, true)),
             None
         );
         assert_eq!(
-            why(decoded(&body, Some("image/svg+xml"), at, &term, &inbox)),
+            why(decoded(
+                &body,
+                Some("image/svg+xml"),
+                at,
+                &term,
+                &inbox,
+                true
+            )),
             Some(Why::Failed)
         );
         assert_eq!(
-            why(decoded(&body[..body.len() - 8], None, at, &term, &inbox)),
+            why(decoded(
+                &body[..body.len() - 8],
+                None,
+                at,
+                &term,
+                &inbox,
+                true
+            )),
             Some(Why::Failed)
         );
         let small = Budget::new(1 << 20).unwrap();
         assert_eq!(
-            why(decoded(&body, None, at, &small, &inbox)),
+            why(decoded(&body, None, at, &small, &inbox, true)),
             Some(Why::Room)
         );
     }
@@ -1598,13 +2314,339 @@ pub(crate) mod tests {
         viewBox='0 0 2 1'><rect width='1' height='1' fill='red'/></svg>";
 
     fn empty_inbox() -> Inbox {
-        Inbox {
-            places: Mutex::new(std::array::from_fn(|_| Place::Empty)),
-            gone: AtomicBool::new(false),
-            paint: AtomicU64::new(PAGE_PAINT_WORK),
-            told: None,
-            witness: None,
+        Inbox::new(Budget::new(REPAINT_BODIES).unwrap())
+    }
+
+    /// A job painting `SVG` again at `laid` device pixels at scale 1, its
+    /// body charged to `term`, for `inbox`'s picture 0.
+    fn repaint_job(inbox: &BudgetShared<Inbox>, term: &Budget, laid: (usize, usize)) -> Repaint {
+        let mut body = BudgetVec::new(term).unwrap();
+        body.try_extend_from_slice(SVG).unwrap();
+        Repaint {
+            owed: Reowed {
+                inbox: inbox.try_clone().unwrap(),
+                at: 0,
+                came: 1,
+                laid,
+                armed: true,
+            },
+            source: Source::Body(BudgetShared::new(term, body).unwrap()),
+            object: (laid.0 as f64, laid.1 as f64),
+            scale: 1.0,
+            least: 1.0,
+            density: 2.0,
+            term: term.try_clone().unwrap(),
         }
+    }
+
+    fn taken(inbox: &Inbox) -> Option<Repainted> {
+        inbox.repainted.lock().unwrap().take()
+    }
+
+    /// Painted again, a picture is charged its new pixels while the old
+    /// are still held, each returned as it drops; refused, for its work,
+    /// every charge but its body's is returned and the work it did not
+    /// spend given back.
+    #[test]
+    fn a_painting_again_is_charged_its_pixels_and_returns_the_rest() {
+        let term = Budget::new(64 << 20).unwrap();
+        let inbox = BudgetShared::new(&term, empty_inbox()).unwrap();
+        let held = term.used();
+        repaint(repaint_job(&inbox, &term, (96, 48)));
+        let done = taken(&inbox).unwrap();
+        assert_eq!((done.at, done.came, done.laid), (0, 1, (96, 48)));
+        let inline = done.inline.unwrap();
+        assert_eq!((inline.picture().width, inline.picture().height), (96, 48));
+        assert!(inline.source().is_some());
+        // Laid at its density, as before.
+        assert_eq!(inline.density(), 2.0);
+        let charged = term.used() - held;
+        assert!(
+            (96 * 48 * 4..96 * 48 * 4 + 1024).contains(&charged),
+            "{charged}"
+        );
+        drop(inline);
+        assert_eq!(term.used(), held);
+        // Its work spent: refused, its unspent work given back.
+        inbox.repaint.store(1000, Ordering::SeqCst);
+        repaint(repaint_job(&inbox, &term, (96, 48)));
+        let refused = taken(&inbox).unwrap();
+        assert!(refused.inline.is_none());
+        assert_eq!(term.used(), held);
+        assert!(inbox.repaint.load(Ordering::SeqCst) <= 1000);
+        assert_eq!(inbox.repaints.load(Ordering::SeqCst), 2);
+    }
+
+    /// A page gone, nothing is painted again or put, and its charges
+    /// return; a job dropped unrun is answered refused, so the window is
+    /// not left waiting.
+    #[test]
+    fn a_painting_again_ends_with_its_page() {
+        let term = Budget::new(64 << 20).unwrap();
+        let inbox = BudgetShared::new(&term, empty_inbox()).unwrap();
+        let held = term.used();
+        let job = repaint_job(&inbox, &term, (96, 48));
+        drop(job);
+        let refused = taken(&inbox).unwrap();
+        assert!(refused.inline.is_none());
+        inbox.gone.store(true, Ordering::SeqCst);
+        repaint(repaint_job(&inbox, &term, (96, 48)));
+        assert!(taken(&inbox).is_none());
+        assert_eq!(inbox.repaints.load(Ordering::SeqCst), 0);
+        assert_eq!(term.used(), held);
+    }
+
+    /// Painted again, a picture goes no lower than more than a pixel past
+    /// those it has on each side, the larger share of the two: a fifth of
+    /// the box for one a fifth less two each way, all of it, one attempt,
+    /// for a box two pixels wider or taller, or a smaller one.
+    #[test]
+    fn a_painting_again_goes_no_lower_than_the_pixels_it_has() {
+        assert_eq!(repaint_least((20, 10), (80, 40)), 12.0 / 40.0);
+        assert_eq!(repaint_least((20, 5), (80, 40)), 22.0 / 80.0);
+        assert_eq!(repaint_least((78, 38), (400, 200)), 0.2);
+        // A thin one's height holds it higher than its width would.
+        assert_eq!(repaint_least((20, 18), (80, 40)), 0.5);
+        assert_eq!(repaint_least((38, 10), (40, 400)), 1.0);
+        assert_eq!(repaint_least((20, 10), (22, 12)), 1.0);
+        assert_eq!(repaint_least((800, 200), (500, 125)), 1.0);
+        assert_eq!(repaint_least((usize::MAX, 1), (0, 0)), 1.0);
+    }
+
+    /// A painting again taken for the picture still shown is kept to
+    /// replace it at the next settle, counted as come, and its box is not
+    /// asked for again; one for a picture since replaced is let go, its
+    /// box asked for again for the picture now shown.
+    #[test]
+    fn a_stale_painting_again_is_let_go() {
+        let url = Url::parse("https://again.example/").unwrap();
+        let page = Budget::new(64 << 20).unwrap();
+        let laid = crate::made::laid("<img src=/a.svg>");
+        let env = Environment::default();
+        let mut pictures = Pictures::new(laid.tree(), &url, &page, 16 << 20, FIT_WORK, &env)
+            .unwrap()
+            .unwrap();
+        let shown = |pictures: &Pictures| match decoded(
+            SVG,
+            Some("image/svg+xml"),
+            (1.0, 1.0),
+            &pictures.term,
+            &pictures.inbox,
+            true,
+        ) {
+            Outcome::Shown(inline) => inline,
+            Outcome::Refused(_) => panic!("refused"),
+        };
+        let first = shown(&pictures);
+        pictures.entries[0].state = State::Shown {
+            inline: first,
+            came: 5,
+        };
+        pictures.came = 5;
+        pictures.settled = 5;
+        let put = |pictures: &Pictures, came, (inline, short, work): (bool, bool, bool)| {
+            let repainted = Repainted {
+                at: 0,
+                came,
+                laid: (96, 48),
+                inline: inline.then(|| shown(pictures)),
+                short,
+                work,
+            };
+            assert!(pictures.inbox.put_repainted(repainted).is_none());
+        };
+        put(&pictures, 4, (true, false, false));
+        pictures.repaint_at = Some(0);
+        let mut gone = 0;
+        assert!(pictures.repainted(10, |_| gone += 1));
+        assert_eq!((gone, pictures.came), (1, 5));
+        assert!(pictures.agains[0].arrived.is_none());
+        assert_eq!(pictures.agains[0].done, None);
+        assert_eq!(pictures.repaint_at, None);
+        assert_eq!(pictures.batch_from, None);
+        put(&pictures, 5, (true, false, false));
+        assert!(pictures.repainted(10, |_| gone += 1));
+        assert_eq!((gone, pictures.came), (1, 6));
+        assert_eq!(pictures.agains[0].done, Some((96, 48)));
+        assert!(pictures.agains[0].arrived.is_some());
+        assert_eq!(pictures.batch_from, Some(10));
+        assert!(!pictures.repainted(10, |_| gone += 1));
+        pictures.settle(|_| gone += 1);
+        assert_eq!(gone, 2);
+        assert_eq!(pictures.batch_from, None);
+        assert!(matches!(
+            pictures.entries[0].state,
+            State::Shown { came: 6, .. }
+        ));
+        // Painted lower for its room: asked again once for that box, then
+        // done however it comes.
+        pictures.agains[0].done = None;
+        put(&pictures, 6, (true, true, false));
+        assert!(pictures.repainted(20, |_| gone += 1));
+        assert_eq!(pictures.agains[0].done, None);
+        assert_eq!(pictures.agains[0].reasked, Some((96, 48)));
+        pictures.settle(|_| gone += 1);
+        put(&pictures, 7, (true, true, false));
+        assert!(pictures.repainted(30, |_| gone += 1));
+        assert_eq!(pictures.agains[0].done, Some((96, 48)));
+        pictures.settle(|_| gone += 1);
+        // Refused for its work, done until its work is given again; for
+        // anything else, done.
+        pictures.agains[0].done = None;
+        put(&pictures, 8, (false, false, true));
+        assert!(pictures.repainted(40, |_| gone += 1));
+        assert_eq!(pictures.agains[0].done, Some((96, 48)));
+        assert!(pictures.agains[0].for_work);
+        put(&pictures, 8, (false, false, false));
+        assert!(pictures.repainted(40, |_| gone += 1));
+        assert!(!pictures.agains[0].for_work);
+        assert_eq!(pictures.came, 8);
+    }
+
+    /// Refused for its room beside those come, a picture waits for the
+    /// relayout laying them all: one landing while some are still to be
+    /// laid does not end the wait.
+    #[test]
+    fn a_wait_for_room_ends_with_a_relayout_laying_all_come() {
+        let url = Url::parse("https://room.example/").unwrap();
+        let page = Budget::new(64 << 20).unwrap();
+        let laid = crate::made::laid("<img src=/a.svg>");
+        let env = Environment::default();
+        let mut pictures = Pictures::new(laid.tree(), &url, &page, 16 << 20, FIT_WORK, &env)
+            .unwrap()
+            .unwrap();
+        pictures.came = 2;
+        pictures.settled = 1;
+        pictures.room_wait = true;
+        pictures.agains[0].after_settle = true;
+        pictures.looked(&laid);
+        assert!(pictures.room_wait);
+        assert!(pictures.agains[0].after_settle);
+        pictures.settled = 2;
+        pictures.looked(&laid);
+        assert!(!pictures.room_wait);
+        assert!(!pictures.agains[0].after_settle);
+    }
+
+    /// A refusal for room taken after the settle made while it was out,
+    /// and after that settle's relayout landed, or with that relayout
+    /// refused so none lands: the next `repaint`, with all come laid,
+    /// ends the wait, though no `looked` does.
+    #[test]
+    fn a_wait_for_room_ends_at_the_next_repaint_with_all_laid() {
+        let url = Url::parse("https://room.example/").unwrap();
+        let page = Budget::new(256 << 20).unwrap();
+        let made = td_page::pipeline::markup_page(
+            crate::made::markup(&page, "<img src=/a.svg>"),
+            crate::made::WANT,
+            &mut crate::made::measure(crate::made::WANT),
+            &AtomicBool::new(false),
+            &page,
+        )
+        .unwrap();
+        let laid = made.laid.as_ref().unwrap();
+        let env = Environment::default();
+        let mut pictures = Pictures::new(laid.tree(), &url, &page, 16 << 20, FIT_WORK, &env)
+            .unwrap()
+            .unwrap();
+        let first = match decoded(
+            SVG,
+            Some("image/svg+xml"),
+            (1.0, 1.0),
+            &pictures.term,
+            &pictures.inbox,
+            true,
+        ) {
+            Outcome::Shown(inline) => inline,
+            Outcome::Refused(_) => panic!("refused"),
+        };
+        pictures.entries[0].state = State::Shown {
+            inline: first,
+            came: 1,
+        };
+        // Posted at 1 laid; 2 laid while it was out; its relayout landed.
+        pictures.came = 2;
+        pictures.settled = 2;
+        pictures.posted_settled = 1;
+        pictures.repaint_at = Some(0);
+        pictures.looked(laid);
+        let refused = Repainted {
+            at: 0,
+            came: 1,
+            laid: (96, 48),
+            inline: None,
+            short: true,
+            work: false,
+        };
+        assert!(pictures.inbox.put_repainted(refused).is_none());
+        assert!(pictures.repainted(10, |_| {}));
+        assert!(pictures.room_wait);
+        assert!(pictures.agains[0].after_settle);
+        let root = Budget::new(64 << 20).unwrap();
+        let renderer = Renderer::with_budget(&root, None).unwrap();
+        let with = Repainter {
+            renderer: &renderer,
+            tree: &made.tree,
+            laid,
+        };
+        pictures.repaint(&with, 20);
+        assert!(!pictures.room_wait);
+        assert!(!pictures.agains[0].after_settle);
+        // With one come still to be laid, it waits for that settle.
+        pictures.room_wait = true;
+        pictures.came = 3;
+        pictures.repaint(&with, 30);
+        assert!(pictures.room_wait);
+    }
+
+    /// A fetched SVG keeps its body to paint again, charged to the page's
+    /// bodies: none past `REPAINT_BODY`, none past what `REPAINT_BODIES`
+    /// has left, and a `data:` one none.
+    #[test]
+    fn an_svg_keeps_its_body_within_its_limits() {
+        let bodies = Budget::new(REPAINT_BODIES).unwrap();
+        let most = vec![b'x'; REPAINT_BODY];
+        assert!(kept(&most, &bodies).is_some());
+        assert!(kept(&most[..REPAINT_BODY - 1], &bodies).is_some());
+        let past = vec![b'x'; REPAINT_BODY + 1];
+        assert!(kept(&past, &bodies).is_none());
+        // The page's bodies nearly full: one more is not kept.
+        let small = Budget::new(REPAINT_BODY + REPAINT_BODY / 2).unwrap();
+        let first = kept(&most, &small).unwrap();
+        assert!(kept(&most, &small).is_none());
+        drop(first);
+        assert!(kept(&most, &small).is_some());
+        // Through a decoding: kept, charged to the inbox's bodies.
+        let term = Budget::new(64 << 20).unwrap();
+        let inbox = empty_inbox();
+        let Outcome::Shown(inline) =
+            decoded(SVG, Some("image/svg+xml"), (1.0, 1.0), &term, &inbox, true)
+        else {
+            panic!("refused");
+        };
+        assert_eq!(inline.source().unwrap().as_slice(), SVG);
+        assert!(inbox.bodies.used() >= SVG.len());
+        let Outcome::Shown(data) =
+            decoded(SVG, Some("image/svg+xml"), (1.0, 1.0), &term, &inbox, false)
+        else {
+            panic!("refused");
+        };
+        assert!(data.source().is_none());
+        let long = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'><!--{}--></svg>",
+            "x".repeat(REPAINT_BODY)
+        );
+        let Outcome::Shown(long) = decoded(
+            long.as_bytes(),
+            Some("image/svg+xml"),
+            (1.0, 1.0),
+            &term,
+            &inbox,
+            true,
+        ) else {
+            panic!("refused");
+        };
+        assert!(long.source().is_none());
     }
 
     /// A declared SVG is painted at its natural size at the window's
@@ -1619,9 +2661,14 @@ pub(crate) mod tests {
             ((1.0, 2.0), (48, 24), (24, 12)),
             ((2.0, 2.0), (48, 24), (12, 6)),
         ] {
-            let Outcome::Shown(inline) =
-                decoded(SVG, Some("image/svg+xml"), (density, scale), &term, &inbox)
-            else {
+            let Outcome::Shown(inline) = decoded(
+                SVG,
+                Some("image/svg+xml"),
+                (density, scale),
+                &term,
+                &inbox,
+                true,
+            ) else {
                 panic!("refused at {scale}");
             };
             let picture = inline.picture();
@@ -1636,16 +2683,21 @@ pub(crate) mod tests {
         }
         // A fractional size is laid as it is, not as its pixels.
         let fractional = b"<svg xmlns='http://www.w3.org/2000/svg' width='7.5' height='12'/>";
-        let Outcome::Shown(inline) =
-            decoded(fractional, Some("image/svg+xml"), (1.0, 1.0), &term, &inbox)
-        else {
+        let Outcome::Shown(inline) = decoded(
+            fractional,
+            Some("image/svg+xml"),
+            (1.0, 1.0),
+            &term,
+            &inbox,
+            true,
+        ) else {
             panic!("refused");
         };
         let laid = inline.intrinsic();
         assert_eq!((laid.width, laid.height), (Some(480), Some(768)));
         for kind in [None, Some("text/xml"), Some("image/png")] {
             assert!(matches!(
-                decoded(SVG, kind, (1.0, 1.0), &term, &inbox),
+                decoded(SVG, kind, (1.0, 1.0), &term, &inbox, true),
                 Outcome::Refused(Why::Failed)
             ));
         }
@@ -1665,7 +2717,7 @@ pub(crate) mod tests {
         let xml = percent.replacen("image/svg+xml", "text/xml", 1);
         for (url, shown) in [(percent, true), (base64, true), (xml.as_str(), false)] {
             let (essence, bytes) = td_page::gather::data(url, &term).unwrap().unwrap().unwrap();
-            let outcome = decoded(&bytes, Some(essence), (1.0, 1.0), &term, &inbox);
+            let outcome = decoded(&bytes, Some(essence), (1.0, 1.0), &term, &inbox, true);
             match outcome {
                 Outcome::Shown(inline) => {
                     assert!(shown, "{url}");
@@ -1691,7 +2743,7 @@ pub(crate) mod tests {
         let left = |inbox: &Inbox| inbox.paint.load(Ordering::SeqCst);
         let shown = |inbox: &Inbox| {
             matches!(
-                decoded(SVG, Some("image/svg+xml"), (1.0, 1.0), &term, inbox),
+                decoded(SVG, Some("image/svg+xml"), (1.0, 1.0), &term, inbox, true),
                 Outcome::Shown(_)
             )
         };
@@ -1719,6 +2771,7 @@ pub(crate) mod tests {
             (1.0, 2.0),
             &pictures,
             &inbox,
+            true,
         ) else {
             panic!("refused");
         };
@@ -1768,6 +2821,7 @@ pub(crate) mod tests {
                 (1.0, 2.0),
                 &term,
                 inbox,
+                true,
             )
         };
         let inbox = empty_inbox();
@@ -1805,6 +2859,7 @@ pub(crate) mod tests {
             (1.0, 2.0),
             &term,
             &inbox,
+            true,
         ) else {
             panic!("refused");
         };
@@ -1829,7 +2884,8 @@ pub(crate) mod tests {
                 Some("image/svg+xml"),
                 (1.0, 2.0),
                 &term,
-                &inbox
+                &inbox,
+                true
             ),
             Outcome::Refused(Why::Failed)
         ));
@@ -1841,6 +2897,7 @@ pub(crate) mod tests {
             (1.0, 2.0),
             &term,
             &inbox,
+            true,
         ) else {
             panic!("refused");
         };
@@ -1891,6 +2948,7 @@ pub(crate) mod tests {
                 (1.0, 2.0),
                 &term,
                 &inbox,
+                true,
             ) else {
                 panic!("refused");
             };
@@ -1990,7 +3048,7 @@ pub(crate) mod tests {
                 let painted = picture::paint_inline(
                     body.as_bytes(),
                     &term,
-                    scale,
+                    (scale, None, td_picture::LEAST_SHARE),
                     (u64::MAX, u64::MAX, &mut work),
                     &AtomicBool::new(false),
                 );
@@ -2006,6 +3064,7 @@ pub(crate) mod tests {
                         (1.0, scale),
                         &pictures,
                         &inbox,
+                        true,
                     ) {
                         Outcome::Shown(inline) => {
                             let full = (inline.picture().width as f64)
@@ -2023,6 +3082,83 @@ pub(crate) mod tests {
                     "{name}\tscale {scale}\t{cost:.2} Mi\t{took:.1?}\t{:.2} ns/unit\tpage: {whole} whole, {lower} lower",
                     took.as_nanos() as f64 / (cost * f64::from(1u32 << 20)),
                 );
+            }
+        }
+    }
+
+    /// The host measurement behind DESIGN.md §10's painting again: each
+    /// typical picture, first painted at its natural size, painted again
+    /// as the window would at a 1600 by 900 CSS px box at scale 1 and 2,
+    /// under the pictures term, the layout shown holding the old pixels'
+    /// copy fitted to the box (none where the box is a whole multiple of
+    /// them): the work spent of `PAGE_REPAINT_WORK`, the time, the pixels
+    /// it comes in, the term held before it and with the new beside, and,
+    /// for one painted lower for its room, the same once more with the old
+    /// and its copy let go. Release build.
+    #[test]
+    #[ignore = "host measurement: run alone, release build"]
+    fn measure_repaints() {
+        let mib = |bytes: usize| bytes as f64 / f64::from(1u32 << 20);
+        for (name, body) in typical_svgs() {
+            for scale in [1usize, 2] {
+                let term = Budget::new(crate::memory::PICTURES).unwrap();
+                let inbox = BudgetShared::new(&term, empty_inbox()).unwrap();
+                let Outcome::Shown(mut old) = decoded(
+                    body.as_bytes(),
+                    Some("image/svg+xml"),
+                    (1.0, scale as f64),
+                    &term,
+                    &inbox,
+                    true,
+                ) else {
+                    println!("{name}\tscale {scale}\trefused at first");
+                    continue;
+                };
+                let laid = (1600 * scale, 900 * scale);
+                let factor = td_page::page::copy_factor(laid.0, laid.1, &term);
+                let target = (laid.0.div_ceil(factor), laid.1.div_ceil(factor));
+                let mut line = format!("{name}\tscale {scale}");
+                for round in 0..2 {
+                    let pixels = (old.picture().width, old.picture().height);
+                    let whole = old.factor(laid.0, laid.1).is_some()
+                        || old.painted_for() == Some(laid)
+                            && [factor, 2, 4, 8]
+                                .iter()
+                                .any(|&k| pixels == (laid.0.div_ceil(k), laid.1.div_ceil(k)));
+                    let copy = (!whole).then(|| term.charge(target.0 * target.1 * 4).unwrap());
+                    let held = term.used();
+                    let mut job = repaint_job(&inbox, &term, laid);
+                    job.source = Source::Body(old.source().unwrap().try_clone().unwrap());
+                    job.object = ((1600) as f64, 900.0);
+                    job.scale = scale as f64 / factor as f64;
+                    job.least = repaint_least(pixels, target);
+                    inbox.repaint.store(PAGE_REPAINT_WORK, Ordering::SeqCst);
+                    let started = std::time::Instant::now();
+                    repaint(job);
+                    let took = started.elapsed();
+                    let spent = PAGE_REPAINT_WORK - inbox.repaint.load(Ordering::SeqCst);
+                    let done = taken(&inbox).unwrap();
+                    let both = term.used();
+                    let work = spent as f64 / f64::from(1u32 << 20);
+                    let Some(new) = done.inline else {
+                        line.push_str(&format!("\trefused, {work:.2} Mi, {took:.1?}"));
+                        break;
+                    };
+                    line.push_str(&format!(
+                        "\t{}x{}{}, {work:.2} Mi, {took:.1?}, {:.1} MiB held, {:.1} with it",
+                        new.picture().width,
+                        new.picture().height,
+                        if done.short { " short" } else { "" },
+                        mib(held),
+                        mib(both),
+                    ));
+                    drop(copy);
+                    old = new;
+                    if !done.short || round == 1 {
+                        break;
+                    }
+                }
+                println!("{line}");
             }
         }
     }
@@ -2098,13 +3234,7 @@ pub(crate) mod tests {
     /// put twice, or after the page has gone, is given back.
     #[test]
     fn each_picture_is_answered_once_and_none_after_its_page_has_gone() {
-        let inbox = Inbox {
-            places: Mutex::new(std::array::from_fn(|_| Place::Empty)),
-            gone: AtomicBool::new(false),
-            paint: AtomicU64::new(PAGE_PAINT_WORK),
-            told: None,
-            witness: None,
-        };
+        let inbox = empty_inbox();
         for at in 0..MAX_PICTURES {
             assert!(inbox.put(at, Outcome::Refused(Why::Failed)).is_none());
         }
@@ -2139,7 +3269,7 @@ pub(crate) mod tests {
         .unwrap()
         .unwrap();
         let held = inbox(&pictures);
-        let shown = decoded(&png(2, 2), None, (1.0, 1.0), &pictures.term, &held);
+        let shown = decoded(&png(2, 2), None, (1.0, 1.0), &pictures.term, &held, true);
         pictures.entries[0].state = State::Asked;
         assert!(held.put(0, shown).is_none());
         assert!(pictures.take());
@@ -2161,17 +3291,7 @@ pub(crate) mod tests {
     /// it puts `Failed`, once. Before, an answer's drop put again.
     #[test]
     fn an_answer_owed_is_put_once() {
-        let inbox = BudgetShared::new(
-            &Budget::new(1 << 20).unwrap(),
-            Inbox {
-                places: Mutex::new(std::array::from_fn(|_| Place::Empty)),
-                gone: AtomicBool::new(false),
-                paint: AtomicU64::new(PAGE_PAINT_WORK),
-                told: None,
-                witness: None,
-            },
-        )
-        .unwrap();
+        let inbox = BudgetShared::new(&Budget::new(1 << 20).unwrap(), empty_inbox()).unwrap();
         let owed = |at| Owed {
             at,
             inbox: inbox.try_clone().unwrap(),
@@ -2206,16 +3326,11 @@ pub(crate) mod tests {
     /// opaque one is copied.
     #[test]
     fn a_picture_knows_whether_it_is_opaque() {
-        let inbox = Inbox {
-            places: Mutex::new(std::array::from_fn(|_| Place::Empty)),
-            gone: AtomicBool::new(false),
-            paint: AtomicU64::new(PAGE_PAINT_WORK),
-            told: None,
-            witness: None,
-        };
+        let inbox = empty_inbox();
         let term = Budget::new(64 << 20).unwrap();
         for (body, opaque) in [(png(3, 2), true), (picture::tests::GIF.to_vec(), false)] {
-            let Outcome::Shown(inline) = decoded(&body, None, (1.0, 1.0), &term, &inbox) else {
+            let Outcome::Shown(inline) = decoded(&body, None, (1.0, 1.0), &term, &inbox, true)
+            else {
                 panic!("not shown");
             };
             assert_eq!(inline.opaque(), opaque);
@@ -2251,7 +3366,7 @@ pub(crate) mod tests {
             entry.state = State::Asked;
         }
         let held = inbox(&pictures);
-        let outcome = decoded(&png(2, 2), None, (1.0, 1.0), &pictures.term, &held);
+        let outcome = decoded(&png(2, 2), None, (1.0, 1.0), &pictures.term, &held, true);
         assert!(matches!(outcome, Outcome::Shown(_)));
         assert!(held.put(0, outcome).is_none());
         // Owed and dropped: failed. Handed back: owed no more.
@@ -2275,7 +3390,7 @@ pub(crate) mod tests {
         .unwrap()
         .unwrap();
         let held = inbox(&pictures);
-        let outcome = decoded(&png(2, 2), None, (1.0, 1.0), &pictures.term, &held);
+        let outcome = decoded(&png(2, 2), None, (1.0, 1.0), &pictures.term, &held, true);
         assert!(held.put(0, outcome).is_none());
         Owed {
             at: 1,
@@ -2338,8 +3453,27 @@ pub(crate) mod tests {
                 .unwrap();
             (laid, pictures)
         };
-        let (laid, bare) = made("<img src=/a.png><img src=/b.svg srcset=' '>");
+        let (laid, mut bare) = made("<img src=/a.png><img src=/b.svg srcset=' '>");
         assert_eq!(bare.choices.capacity(), 0);
+        // A painting again out keeps the window polling until it comes,
+        // unless the inbox is closed, by `Escape` or leaving: what it
+        // puts is then let go, so it would never come.
+        for entry in bare.entries.iter_mut() {
+            entry.state = State::Refused(Why::Stopped);
+        }
+        assert!(!bare.busy());
+        bare.repaint_at = Some(1);
+        assert!(bare.busy());
+        bare.inbox.close();
+        assert!(!bare.busy());
+        bare.repaint_at = None;
+        bare.repaint_wanted = true;
+        assert!(!bare.busy());
+        // Its bodies kept to paint again are held to `REPAINT_BODIES`
+        // of its term, as is each entry's painting again.
+        let bodies = REPAINT_BODIES + Budget::metadata_bytes();
+        assert_eq!(bare.inbox.bodies.limit(), bodies);
+        assert_eq!(bare.agains.as_slice().len(), 2);
         let nodes = laid.tree().pictures();
         assert_eq!(bare.chosen(0), Some(Chosen::src(nodes[0])));
         assert_eq!(bare.chosen_for(nodes[1]), Some(Chosen::src(nodes[1])));

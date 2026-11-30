@@ -513,10 +513,15 @@ fn decode_plan(plan: Plan, body: &[u8]) -> Result<(Picture, usize), Error> {
 /// What painting an SVG picture may take: its device pixels to a CSS px
 /// (the window's scale), the most one attempt may spend, the work all its
 /// attempts spend from (what is left of it is left there), the flag that
-/// stops it (its page left), the most all its attempts spend, and the box
-/// it is painted for.
+/// stops it (its page left), the most all its attempts spend, the box it
+/// is painted for, and how low its attempts may go.
 pub struct Paint<'a> {
     pub scale: f64,
+    /// The least share of `scale` an attempt is painted at: `LEAST_SHARE`
+    /// for a picture's first painting, higher for one painted again at a
+    /// new box, which goes no lower than the pixels it has; held within
+    /// `LEAST_SHARE` and 1, one not a number 1.
+    pub least: f64,
     /// The box in CSS px it is painted for, the one a layout laid it in,
     /// whose sides its missing or percentage ones are (td-svg's
     /// `Options::object`); none for its natural size.
@@ -544,6 +549,9 @@ pub struct Painted {
     /// and a layout lays it by the ratio alone, filling the width.
     pub ratio_only: bool,
     pub scale: f64,
+    /// An attempt at a higher scale was refused for its room: painted
+    /// again once room is let go, it may come out higher.
+    pub short_of_room: bool,
 }
 
 /// An SVG image's natural size in CSS px (CSS Images 3 §4.3, the default
@@ -584,10 +592,20 @@ fn natural(intrinsic: td_svg::Intrinsic) -> ((f64, f64), bool) {
 /// `css` CSS px at `scale` pixels each: the box they make in device
 /// pixels, scaled down as one to td-ui's axis and pixel bounds, and the
 /// whole pixels it is painted in, each side rounded up so the box is all
-/// painted, or down where that passes the bounds.
-fn device((width, height): (f64, f64), scale: f64) -> ((usize, usize), (f64, f64)) {
+/// painted, or down where that passes the bounds. With `snap`, a side
+/// within a millionth of a pixel of a whole one is that one, so a box
+/// given as device pixels over the scale is painted in those pixels,
+/// not one more for the division's rounding.
+fn device((width, height): (f64, f64), scale: f64, snap: bool) -> ((usize, usize), (f64, f64)) {
     let axis = MAX_PICTURE_AXIS as f64;
-    let (w, h) = (width * scale, height * scale);
+    let whole = |v: f64| {
+        if snap && (v - v.round()).abs() < 1e-6 {
+            v.round()
+        } else {
+            v
+        }
+    };
+    let (w, h) = (whole(width * scale), whole(height * scale));
     let shrink = 1f64
         .min(axis / w.max(1.0))
         .min(axis / h.max(1.0))
@@ -626,7 +644,7 @@ fn empty(
 /// `paint.work`, and all of them `paint.total`; one that may be followed
 /// spends at most half of what is left, and each at first no more pixels
 /// than its share pays to clear. One refused for its work or room is
-/// painted again at half the scale, down to `LEAST_SHARE` of it. It reads
+/// painted again at half the scale, down to `paint.least` of it. It reads
 /// no other document: td-svg resolves no URL but `#id` within this one,
 /// so a picture's `<image>`, `<use>` or `url()` naming another fetches
 /// nothing and draws nothing (td-svg/DESIGN.md §6).
@@ -643,6 +661,7 @@ pub fn paint_inline(
     let markup = std::str::from_utf8(body).map_err(|_| Error::Text)?;
     let Paint {
         scale: asked,
+        least,
         object,
         each,
         work,
@@ -675,13 +694,21 @@ pub fn paint_inline(
             natural,
             ratio_only,
             scale: asked,
+            short_of_room: false,
         });
     }
-    let least = asked * LEAST_SHARE;
+    let least = asked
+        * if least.is_nan() {
+            1.0
+        } else {
+            least.clamp(LEAST_SHARE, 1.0)
+        };
+    let snap = object.is_some();
     // Each attempt's scale, halved from the one asked to its least.
     let mut scale = asked;
     // What this picture may yet spend, of `total`.
     let mut mine = total;
+    let mut short_of_room = false;
     loop {
         // One that may be halved after is lent half of what is left at
         // most, so the halving has the rest; the last, all of it.
@@ -692,7 +719,7 @@ pub fn paint_inline(
         // next attempt, or its least, begins.
         let clear = given / td_page::vector::PIXEL_WORK;
         let cleared = |scale: f64| {
-            let ((w, h), _) = device(at, scale);
+            let ((w, h), _) = device(at, scale, snap);
             (w as u64).saturating_mul(h as u64) <= clear
         };
         let lowest = if last { least } else { scale / 2.0 };
@@ -701,7 +728,7 @@ pub fn paint_inline(
             held *= 15.0 / 16.0;
         }
         let outcome = if cleared(held) {
-            let (pixels, onto) = device(at, held);
+            let (pixels, onto) = device(at, held, snap);
             let mut left = given;
             let painted = td_page::vector::paint_onto(
                 &drawing,
@@ -719,13 +746,18 @@ pub fn paint_inline(
                 natural,
                 ratio_only,
                 scale: onto.0 / at.0,
+                short_of_room,
             })
         } else {
             Err(td_page::vector::Error::Work)
         };
         match outcome {
             Ok(painted) => return Ok(painted),
-            Err(td_page::vector::Error::Work | td_page::vector::Error::Memory) if !last => {
+            Err(td_page::vector::Error::Memory) if !last => {
+                short_of_room = true;
+                scale /= 2.0;
+            }
+            Err(td_page::vector::Error::Work) if !last => {
                 scale /= 2.0;
             }
             Err(refused) => return Err(Error::Paint(refused)),
@@ -1050,6 +1082,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let paint = Paint {
             scale,
+            least: LEAST_SHARE,
             object: None,
             each,
             work: &mut work,
@@ -1076,6 +1109,7 @@ mod tests {
         let stop = AtomicBool::new(true);
         let paint = Paint {
             scale,
+            least: LEAST_SHARE,
             object: None,
             each: work,
             work: &mut left,
@@ -1141,6 +1175,7 @@ mod tests {
             LIMITS,
             Paint {
                 scale: 2.0,
+                least: LEAST_SHARE,
                 object: None,
                 each: 1 << 20,
                 work: &mut work,
@@ -1236,6 +1271,7 @@ mod tests {
         let mut work = work;
         let paint = Paint {
             scale,
+            least: LEAST_SHARE,
             object,
             each: work,
             work: &mut work,
@@ -1396,6 +1432,7 @@ mod tests {
         let (out, before, after, left) = painted_within(&costly, 4.0, (300_000, 1 << 30), 64 << 20);
         let painted = out.unwrap();
         assert_eq!((size(&painted), painted.scale), ((64, 64), 1.0));
+        assert!(!painted.short_of_room);
         assert_eq!(painted.natural, (64.0, 64.0));
         assert!((1 << 30) - left > 600_000, "{left}");
         assert_eq!(after, before);
@@ -1415,6 +1452,10 @@ mod tests {
         let (out, ..) = painted_within(&layered, 2.0, (1 << 26, 1 << 30), 24 << 20);
         let painted = out.unwrap();
         assert_eq!((size(&painted), painted.scale), ((1024, 1024), 1.0));
+        // Told it came out lower for its room, which its work does not.
+        assert!(painted.short_of_room);
+        let (out, ..) = painted_within(&layered, 1.0, (1 << 26, 1 << 30), 24 << 20);
+        assert!(!out.unwrap().short_of_room);
     }
 
     /// What one painting of `body` at `scale` spends, unbounded.
@@ -1439,6 +1480,62 @@ mod tests {
         assert_eq!((size(&painted), painted.scale), ((64, 64), 1.0));
         let (out, ..) = painted_within(&costly, 8.0, (one - 1, u64::MAX), 64 << 20);
         assert!(out.is_err());
+    }
+
+    /// Painted again, its halvings go no lower than `Paint::least` of the
+    /// scale asked: asked at 8 with work for scale 1 alone, a least of an
+    /// eighth paints it at 1, a half or a quarter refuses it. A least
+    /// below `LEAST_SHARE` is held to it, one past 1 is 1, and one not a
+    /// number is 1: a single attempt.
+    #[test]
+    fn an_svg_painted_again_goes_no_lower_than_its_least() {
+        let costly = svg(
+            "width='64' height='64'",
+            &"<rect width='64' height='64' fill-opacity='0.5'/>".repeat(40),
+        );
+        let one = cost(&costly, 1.0);
+        let at = |scale: f64, least: f64, each: u64| {
+            let term = td_alloc::Budget::new(64 << 20).unwrap();
+            let mut work = u64::MAX;
+            let paint = Paint {
+                scale,
+                least,
+                object: None,
+                each,
+                work: &mut work,
+                cancel: &AtomicBool::new(false),
+                total: u64::MAX,
+            };
+            paint_inline(costly.as_bytes(), &term, LIMITS, paint).map(|painted| painted.scale)
+        };
+        assert_eq!(at(8.0, LEAST_SHARE, one).unwrap(), 1.0);
+        assert_eq!(at(8.0, 0.0, one).unwrap(), 1.0);
+        assert!(at(8.0, 0.5, one).is_err());
+        assert!(at(8.0, 0.25, one).is_err());
+        assert!(at(8.0, f64::NAN, one).is_err());
+        assert!(at(1.0, 2.0, one - 1).is_err());
+        assert_eq!(at(1.0, f64::NAN, one).unwrap(), 1.0);
+        // A least below `LEAST_SHARE` is held to it: asked at 8 with work
+        // for scale a half, refused at 1, not painted at a half.
+        let half = cost(&costly, 0.5);
+        assert!(half < one);
+        assert_eq!(at(4.0, LEAST_SHARE, half).unwrap(), 0.5);
+        assert!(at(8.0, 0.0, half).is_err());
+        assert!(at(8.0, LEAST_SHARE / 2.0, half).is_err());
+    }
+
+    /// A box's side within a millionth of a whole pixel at the scale, as a
+    /// laid box's device pixels over the scale come back, is painted in
+    /// exactly that pixel count, not one more; past it, rounded up.
+    #[test]
+    fn a_box_of_whole_pixels_is_painted_in_them() {
+        let filled = svg("", "<rect width='100%' height='100%'/>");
+        let painted = painted_for(&filled, 3.0, Some((1001.0 / 3.0, 10.0)), 1 << 26);
+        assert_eq!(size(&painted), (1001, 30));
+        let painted = painted_for(&filled, 1.0, Some((40.000_000_1, 10.0)), 1 << 26);
+        assert_eq!(size(&painted), (40, 10));
+        let painted = painted_for(&filled, 1.0, Some((40.001, 10.0)), 1 << 26);
+        assert_eq!(size(&painted), (41, 10));
     }
 
     /// With less left than its full scale costs, an attempt that may be
@@ -1566,6 +1663,7 @@ mod tests {
             let mut work = 1 << 20;
             let paint = Paint {
                 scale: 1.0,
+                least: LEAST_SHARE,
                 object: None,
                 each: 1 << 20,
                 work: &mut work,

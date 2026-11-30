@@ -54,10 +54,11 @@ td-html type: td-html's refusals are wrapped in `Markup`.
   image's, not inline; it changes only `fit` (§3). False by default.
 - `object`: the box the image is drawn into, in CSS px (CSS Images 3's
   concrete object size): its viewport, which a root with no viewBox is
-  stretched to and its media queries are evaluated against (§3). None
-  draws it at its natural size, as before there was a box; a side not
-  finite or negative is the default object size's, 300 by 150, and one
-  past the values' invariant is clamped to it.
+  stretched to and its media queries are evaluated against (§3): td-web
+  gives a picture's laid box as it paints it again there
+  (td-web/DESIGN.md §10, "SVG pictures"). None draws it at its natural
+  size; a side not finite or negative is the default object size's, 300
+  by 150, and one past the values' invariant is clamped to it.
 
 Everything reading holds is charged to `memory`. On return only the
 `Drawing` remains charged, and dropping it returns its charge. A budget

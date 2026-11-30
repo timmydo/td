@@ -1164,9 +1164,26 @@ impl App {
             };
             pictures.ask(&asker);
         }
-        let due = pictures.due(now) && self.current.relayout.is_none() && !self.current.again;
-        if due {
-            let renderer = &self.renderer;
+        let renderer = &self.renderer;
+        if pictures.repainted(now, |old| renderer.let_go(old)) {
+            self.redraw = true;
+        }
+        if self.current.relayout.is_some() || self.current.again {
+            return;
+        }
+        // The layout shown settled, none running: its SVG pictures painted
+        // again at their boxes, one at a time, ahead of the settle that
+        // lays those come.
+        let page = self.current.doc.page();
+        if let (Some(page), Some(laid)) = (page, page.and_then(|page| page.laid.as_ref())) {
+            let with = pictures::Repainter {
+                renderer: &self.renderer,
+                tree: &page.tree,
+                laid,
+            };
+            pictures.repaint(&with, now);
+        }
+        if pictures.due(now) {
             pictures.settle(|old| renderer.let_go(old));
             self.relayout();
             self.redraw = true;
@@ -1672,6 +1689,12 @@ impl App {
                 // the old one is in it.
                 if !same {
                     self.let_go_pictures();
+                }
+                if let (Some(pictures), Some(laid)) = (
+                    self.current.pictures.as_mut(),
+                    self.current.doc.page().and_then(|page| page.laid.as_ref()),
+                ) {
+                    pictures.looked(laid);
                 }
                 if same && self.current.view.hits.is_some() && !self.current.find_refused {
                     self.remark();
@@ -9477,13 +9500,1058 @@ mod tests {
         pictured(&mut app);
         let nodes = picture_nodes(&app);
         assert_eq!(fits(&app), vec![(nodes[0], 800, 200), (nodes[1], 80, 20)]);
+        // Painted again at its full-width box; the one at its size not.
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).shown_pixels(0), Some((800, 200)));
+        assert_eq!(shown(&app).shown_pixels(1), Some((80, 20)));
+        assert_eq!(laid(&app).factor(nodes[0]), Some(1));
+        assert_eq!(shown(&app).repaints(), 1);
+        slots_free(&app);
+    }
+
+    fn shown(app: &App) -> &Pictures {
+        app.current.pictures.as_ref().unwrap()
+    }
+
+    /// A 10 by 5 SVG, its left half red and its right half blue, served
+    /// at `/h.svg` beside `html`.
+    fn halves(html: &str) -> Arc<Table> {
+        Arc::new(
+            Table::default()
+                .page("https://example.org/h", "text/html", html)
+                .reply(
+                    "https://example.org/h.svg",
+                    200,
+                    &[("content-type", "image/svg+xml")],
+                    HALVES.as_bytes(),
+                ),
+        )
+    }
+
+    const HALVES: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='5'>\
+                          <rect width='5' height='5' fill='red'/>\
+                          <rect x='5' width='5' height='5' fill='blue'/></svg>";
+
+    /// The picture drawn for the first fit of the layout shown, and the
+    /// multiple of its size it is drawn at.
+    fn drawn(app: &App) -> (&td_ui::picture::Fitted, usize) {
+        laid(app).fitted_by(0).unwrap()
+    }
+
+    /// The pixel at `x`, `y` of `fitted`.
+    fn at(fitted: &td_ui::picture::Fitted, x: usize, y: usize) -> [u8; 4] {
+        let from = (y * fitted.width + x) * 4;
+        fitted.bgra[from..from + 4].try_into().unwrap()
+    }
+
+    /// At scale 2, an SVG of a width and height laid larger by CSS is
+    /// painted again at its box once the layout settles: its 40 by 20 CSS
+    /// px box drawn with no copy from 80 by 40 pixels, its red and blue
+    /// meeting sharp at the 42nd, where the 20 by 10 it was first painted
+    /// in has a pixel of both, which a stretch would draw four wide.
+    #[test]
+    fn an_svg_laid_larger_is_painted_again_sharp_at_its_box() {
+        let table = served(
+            "<body style=margin:0><img src=/s.svg alt=s style=width:40px;height:20px>",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='5'>\
+             <rect width='5.25' height='5' fill='red'/>\
+             <rect x='5.25' width='4.75' height='5' fill='blue'/></svg>",
+        );
+        let mut app = app_at(table, 2);
+        typed(&mut app, "example.org/s");
+        pictured_ticking(&mut app);
+        let nodes = picture_nodes(&app);
+        assert_eq!(fits(&app), vec![(nodes[0], 80, 40)]);
+        assert_eq!(shown(&app).shown_pixels(0), Some((80, 40)));
+        assert_eq!(laid(&app).factor(nodes[0]), Some(1));
+        assert_eq!(laid(&app).copies(), 0);
+        let (fitted, factor) = drawn(&app);
+        assert_eq!(factor, 1);
+        for x in [0, 40, 41] {
+            assert_eq!(at(fitted, x, 20), [0, 0, 255, 255], "{x}");
+        }
+        for x in [42, 43, 79] {
+            assert_eq!(at(fitted, x, 20), [255, 0, 0, 255], "{x}");
+        }
+        assert_eq!(shown(&app).repaints(), 1);
+        slots_free(&app);
+    }
+
+    /// Until it is painted again, the picture is fitted to its box from
+    /// the pixels it has, not left a placeholder: the layout settles
+    /// `REPAINT_SETTLE` first.
+    #[test]
+    fn a_stretched_copy_shows_until_the_painting_again_comes() {
+        let table =
+            halves("<body style=margin:0><img src=/h.svg alt=h style=width:40px;height:20px>");
+        let mut app = app_at(table, 2);
+        app.clock.fixed = Some(1_000);
+        typed(&mut app, "example.org/h");
+        until(&mut app, "the picture was not laid", |app| {
+            app.current.relayout.is_none()
+                && !app.current.again
+                && app
+                    .current
+                    .laid()
+                    .is_some_and(|laid| laid.fits().count() == 1)
+        });
+        // The layout just shown keeps the window polling for it.
+        assert!(shown(&app).busy());
+        // Polled again and again, the clock held: it waits.
+        for _ in 0..20 {
+            app.poll(0);
+        }
+        let nodes = picture_nodes(&app);
+        assert_eq!(shown(&app).shown_pixels(0), Some((20, 10)));
+        assert_eq!(shown(&app).repaints(), 0);
+        assert!(shown(&app).busy());
+        // To be painted into its 40 by 20 CSS px box at the window's
+        // scale, its halvings no lower than 12 of its 40 rows.
+        let tree = &app.current.doc.page().unwrap().tree;
+        let job = shown(&app).next_repaint(laid(&app), tree);
+        assert_eq!(job, Some(((40.0, 20.0), 2.0, 12.0 / 40.0)));
+        // Drawn four times its size, not as a placeholder.
+        assert_eq!(laid(&app).factor(nodes[0]), Some(4));
+        assert!(!laid(&app).refused(laid(&app).tree().pictures()[0]));
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).shown_pixels(0), Some((80, 40)));
+        assert_eq!(laid(&app).factor(nodes[0]), Some(1));
+        slots_free(&app);
+    }
+
+    /// A box at most a pixel a side from the pixels painted, as rounding
+    /// leaves it, is not painted again; two pixels is.
+    #[test]
+    fn a_box_a_pixel_off_is_not_painted_again() {
+        for (style, pixels, repaints) in [
+            ("width:10.5px;height:5px", (20, 10), 0),
+            ("width:10px;height:5.5px", (20, 10), 0),
+            ("width:11px;height:5px", (22, 10), 1),
+            ("width:10px;height:6px", (20, 12), 1),
+        ] {
+            let table = halves(&format!(
+                "<body style=margin:0><img src=/h.svg alt=h style={style}>"
+            ));
+            let mut app = app_at(table, 2);
+            typed(&mut app, "example.org/h");
+            pictured_ticking(&mut app);
+            assert_eq!(shown(&app).shown_pixels(0), Some(pixels), "{style}");
+            assert_eq!(shown(&app).repaints(), repaints, "{style}");
+            slots_free(&app);
+        }
+    }
+
+    /// A `data:` SVG keeps no body: it is painted again from its page's
+    /// tree.
+    #[test]
+    fn a_data_svg_is_painted_again_from_its_tree() {
+        let data = "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20\
+                    width='10'%20height='5'%3E%3Crect%20width='5'%20height='5'%20\
+                    fill='red'/%3E%3Crect%20x='5'%20width='5'%20height='5'%20\
+                    fill='blue'/%3E%3C/svg%3E";
+        let table = Arc::new(Table::default().page(
+            "https://example.org/d",
+            "text/html",
+            &format!(
+                "<body style=margin:0><img src=\"{data}\" alt=d style=width:40px;height:20px>"
+            ),
+        ));
+        let mut app = app_at(table, 2);
+        typed(&mut app, "example.org/d");
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).shown_pixels(0), Some((80, 40)));
+        let (fitted, factor) = drawn(&app);
+        assert_eq!(factor, 1);
+        assert_eq!(at(fitted, 39, 20), [0, 0, 255, 255]);
+        assert_eq!(at(fitted, 40, 20), [255, 0, 0, 255]);
+        slots_free(&app);
+    }
+
+    /// Many resizes, each laid before the layout settles, paint a picture
+    /// filling its width again once, at the width they end at.
+    #[test]
+    fn a_resize_in_steps_paints_again_once() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/w",
+                    "text/html",
+                    "<body style=margin:0><img src=/w.svg alt=w>",
+                )
+                .reply(
+                    "https://example.org/w.svg",
+                    200,
+                    &[("content-type", "image/svg+xml")],
+                    b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 4 1'>\
+                      <rect width='4' height='1' fill='red'/></svg>",
+                ),
+        );
+        let mut app = app_at(table, 1);
+        app.clock.fixed = Some(1_000);
+        typed(&mut app, "example.org/w");
+        pictured_ticking(&mut app);
+        let (_, width, height) = fits(&app)[0];
+        assert_eq!(shown(&app).shown_pixels(0), Some((width, height)));
+        let before = shown(&app).repaints();
+        for width in [700, 640, 610, 600, 520, 500] {
+            let surface = Surface::new(width, 600, Scale::new(1).unwrap()).unwrap();
+            app.input(Input::Resize(surface), &mut Board::default());
+            relaid(&mut app);
+            for _ in 0..5 {
+                app.poll(0);
+            }
+        }
+        assert_eq!(shown(&app).repaints(), before);
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).repaints(), before + 1);
+        let (_, width, height) = fits(&app)[0];
+        assert!(width < 500);
+        assert_eq!(shown(&app).shown_pixels(0), Some((width, height)));
+        slots_free(&app);
+    }
+
+    /// A layout settled with a picture to paint again, a resize begun
+    /// before it is posted holds it: it is painted once, at the box the
+    /// resize lays, not at the box it is leaving.
+    #[test]
+    fn a_relayout_running_holds_the_painting_again() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/w",
+                    "text/html",
+                    "<body style=margin:0><img src=/w.svg alt=w>",
+                )
+                .reply(
+                    "https://example.org/w.svg",
+                    200,
+                    &[("content-type", "image/svg+xml")],
+                    b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 4 1'>\
+                      <rect width='4' height='1' fill='red'/></svg>",
+                ),
+        );
+        let mut app = app_at(table, 1);
+        app.clock.fixed = Some(1_000);
+        typed(&mut app, "example.org/w");
+        until(&mut app, "the picture was not laid", |app| {
+            app.current.relayout.is_none()
+                && !app.current.again
+                && app
+                    .current
+                    .laid()
+                    .is_some_and(|laid| laid.fits().count() == 1)
+        });
+        assert_eq!(shown(&app).repaints(), 0);
+        app.clock.fixed = Some(1_000 + 2 * pictures::REPAINT_SETTLE);
+        let surface = Surface::new(500, 600, Scale::new(1).unwrap()).unwrap();
+        app.input(Input::Resize(surface), &mut Board::default());
+        assert!(app.current.relayout.is_some());
+        app.poll(0);
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).repaints(), 1);
+        let (_, width, height) = fits(&app)[0];
+        assert!(width < 500);
+        assert_eq!(shown(&app).shown_pixels(0), Some((width, height)));
+        slots_free(&app);
+    }
+
+    /// An SVG served at `/s.svg` beside `html` at `/s`.
+    fn served(html: &str, svg: &str) -> Arc<Table> {
+        Arc::new(
+            Table::default()
+                .page("https://example.org/s", "text/html", html)
+                .reply(
+                    "https://example.org/s.svg",
+                    200,
+                    &[("content-type", "image/svg+xml")],
+                    svg.as_bytes(),
+                ),
+        )
+    }
+
+    /// Polls with the clock held until `done`, or panics naming `what`.
+    fn held_until(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !done(app) {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            app.poll(0);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// The clock moved on `ms`.
+    fn tick(app: &mut App, ms: u64) {
+        app.clock.fixed = Some(app.clock.fixed.unwrap_or(0) + ms);
+    }
+
+    /// A 600 by 400 SVG laid 1600 by 900 CSS px at scale 2 is first
+    /// painted again at half its box: its old pixels, 1200 by 800, and
+    /// their 3200 by 1800 copy leave the pictures term no room for its
+    /// box's pixels and the painter's scratch. Short of room, its box is
+    /// asked once more as soon as the relayout laying it lets the copy
+    /// go, with no further wait, and comes whole.
+    #[test]
+    fn an_svg_painted_lower_for_its_room_is_asked_again_once() {
+        let table = served(
+            "<body style=margin:0><img src=/s.svg alt=s style=width:1600px;height:900px>",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='600' height='400'>\
+             <rect width='600' height='400' fill='red'/></svg>",
+        );
+        let mut app = app_at(table, 2);
+        app.clock.fixed = Some(1_000);
+        typed(&mut app, "example.org/s");
+        held_until(&mut app, "the picture was not laid", |app| {
+            app.current.relayout.is_none()
+                && !app.current.again
+                && app
+                    .current
+                    .laid()
+                    .is_some_and(|laid| laid.fits().count() == 1)
+        });
+        assert_eq!(shown(&app).shown_pixels(0), Some((1200, 800)));
+        assert!(laid(&app).fit_copy(picture_nodes(&app)[0]).is_some());
+        tick(&mut app, pictures::REPAINT_SETTLE);
+        held_until(&mut app, "the first did not come", |app| {
+            shown(app).shown_pixels(0) == Some((1600, 900)) && app.current.relayout.is_none()
+        });
+        assert_eq!(shown(&app).repaints(), 1);
+        // Drawn at 2 with no copy; asked again with the clock held.
+        assert_eq!(laid(&app).factor(picture_nodes(&app)[0]), Some(2));
+        held_until(&mut app, "it was not asked again", |app| {
+            shown(app).repaints() == 2 && !shown(app).repainting()
+        });
+        tick(&mut app, pictures::PICTURE_SETTLE);
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).shown_pixels(0), Some((3200, 1800)));
+        assert_eq!(laid(&app).factor(picture_nodes(&app)[0]), Some(1));
+        assert_eq!(shown(&app).repaints(), 2);
+        slots_free(&app);
+    }
+
+    /// Two SVGs, `/h.svg` red and `/wide.svg` blue, each 10 by 5, the
+    /// second a `source` for a window 600 px wide or more.
+    fn sourced(style: &str) -> Table {
+        let svg = |fill: &str| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='5'>\
+                 <rect width='10' height='5' fill='{fill}'/></svg>"
+            )
+        };
+        Table::default()
+            .page(
+                "https://example.org/p",
+                "text/html",
+                &format!(
+                    "<body style=margin:0><picture>\
+                     <source media='(min-width: 600px)' srcset='/wide.svg'>\
+                     <img src=/h.svg alt=h style={style}></picture>"
+                ),
+            )
+            .reply(
+                "https://example.org/h.svg",
+                200,
+                &[("content-type", "image/svg+xml")],
+                svg("red").as_bytes(),
+            )
+            .reply(
+                "https://example.org/wide.svg",
+                200,
+                &[("content-type", "image/svg+xml")],
+                svg("blue").as_bytes(),
+            )
+    }
+
+    /// A picture painted again for its box and then replaced by another
+    /// candidate in the same box: the replacement is painted again too,
+    /// its entry's painting again starting anew.
+    #[test]
+    fn a_replacement_in_the_same_box_is_painted_again() {
+        let table = Arc::new(sourced("width:40px;height:20px"));
+        let mut app = app_of(table, 500);
+        typed(&mut app, "example.org/p");
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).shown_pixels(0), Some((40, 20)));
+        assert_eq!(shown(&app).repaints(), 1);
+        app.input(Input::Resize(surface(700)), &mut Board::default());
+        pictured_ticking(&mut app);
+        assert_eq!(
+            first_shown(&app).as_deref(),
+            Some("https://example.org/wide.svg")
+        );
+        assert_eq!(shown(&app).shown_pixels(0), Some((40, 20)));
+        assert_eq!(shown(&app).repaints(), 2);
+        slots_free(&app);
+    }
+
+    /// While its replacement is out, a picture is not painted again for
+    /// a box it is leaving: the replacement is, once it comes.
+    #[test]
+    fn a_picture_being_replaced_is_not_painted_again() {
+        let (gate, release) = gate(sourced("width:50%"), &["https://example.org/wide.svg"]);
+        let mut app = app_of(gate, 500);
+        typed(&mut app, "example.org/p");
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).repaints(), 1);
+        let narrow = shown(&app).shown_pixels(0);
+        assert_eq!(narrow, Some((fits(&app)[0].1, fits(&app)[0].2)));
+        app.input(Input::Resize(surface(700)), &mut Board::default());
+        relaid(&mut app);
+        for _ in 0..20 {
+            tick(&mut app, pictures::REPAINT_SETTLE);
+            app.poll(0);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_ne!(narrow, Some((fits(&app)[0].1, fits(&app)[0].2)));
+        assert_eq!(shown(&app).repaints(), 1);
+        assert_eq!(shown(&app).shown_pixels(0), narrow);
+        release.send(()).unwrap();
+        pictured_ticking(&mut app);
+        assert_eq!(
+            first_shown(&app).as_deref(),
+            Some("https://example.org/wide.svg")
+        );
+        let (_, width, height) = fits(&app)[0];
+        assert_eq!(shown(&app).shown_pixels(0), Some((width, height)));
+        assert_eq!(shown(&app).repaints(), 2);
+        slots_free(&app);
+    }
+
+    /// A picture whose box is refused for want of the page's repaint work
+    /// is asked again once the work is given again, for a new height or
+    /// scale as for a new width, though its box is the same.
+    #[test]
+    fn a_picture_refused_for_work_is_asked_again_once_it_is_given_again() {
+        for (to, scale) in [((800, 500), 1), ((1600, 1200), 2)] {
+            let table =
+                halves("<body style=margin:0><img src=/h.svg alt=h style=width:40px;height:20px>");
+            let mut app = app_at(table, 1);
+            typed(&mut app, "example.org/h");
+            until(&mut app, "the page did not come", |app| {
+                app.current.pictures.is_some()
+            });
+            app.current.pictures.as_mut().unwrap().give_repaint(50);
+            pictured_ticking(&mut app);
+            assert_eq!(shown(&app).shown_pixels(0), Some((10, 5)));
+            assert_eq!(shown(&app).repaints(), 0);
+            let before = app.want();
+            let pictures = app.current.pictures.as_mut().unwrap();
+            pictures.spend_repaint();
+            pictures.refill_with(pictures::PAGE_REPAINT_WORK);
+            let surface = Surface::new(to.0, to.1, Scale::new(scale).unwrap()).unwrap();
+            app.input(Input::Resize(surface), &mut Board::default());
+            pictured_ticking(&mut app);
+            let after = app.want();
+            assert_eq!(
+                (after.width == before.width, after.height == before.height),
+                (true, scale == 2),
+                "only the height, or only the scale, changed"
+            );
+            let box_ = (40 * usize::from(scale), 20 * usize::from(scale));
+            assert_eq!(shown(&app).shown_pixels(0), Some(box_), "{to:?}");
+            assert_eq!(shown(&app).repaints(), 1);
+            slots_free(&app);
+        }
+    }
+
+    /// A painting again the render thread's full lane did not take is
+    /// asked again, not given up.
+    #[test]
+    fn a_painting_again_the_lane_refuses_is_asked_again() {
+        let table =
+            halves("<body style=margin:0><img src=/h.svg alt=h style=width:40px;height:20px>");
+        let mut app = app_at(table, 2);
+        app.clock.fixed = Some(1_000);
+        typed(&mut app, "example.org/h");
+        held_until(&mut app, "the picture was not laid", |app| {
+            app.current.relayout.is_none()
+                && !app.current.again
+                && app
+                    .current
+                    .laid()
+                    .is_some_and(|laid| laid.fits().count() == 1)
+        });
+        let held = hold_render(&app);
+        while app
+            .renderer
+            .post(Lane::Drop(Dropped::Document(Document::blank())))
+            .is_ok()
+        {}
+        tick(&mut app, pictures::REPAINT_SETTLE);
+        for _ in 0..5 {
+            app.poll(0);
+        }
+        assert!(!shown(&app).repainting());
+        assert!(shown(&app).busy());
+        drop(held);
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).shown_pixels(0), Some((80, 40)));
+        slots_free(&app);
+    }
+
+    /// A `2x` candidate painted again keeps its density: its layout is
+    /// unchanged by it.
+    #[test]
+    fn a_dense_candidate_painted_again_is_laid_as_before() {
+        let table = served(
+            "<body style=margin:0><img srcset='/s.svg 2x' alt=s style=width:20px>",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='16' height='8'>\
+             <rect width='16' height='8' fill='red'/></svg>",
+        );
+        let mut app = app_at(table, 1);
+        app.clock.fixed = Some(1_000);
+        typed(&mut app, "example.org/s");
+        held_until(&mut app, "the picture was not laid", |app| {
+            app.current.relayout.is_none()
+                && !app.current.again
+                && app
+                    .current
+                    .laid()
+                    .is_some_and(|laid| laid.fits().count() == 1)
+        });
+        let before = fits(&app);
+        assert_eq!(before[0].1, 20);
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).repaints(), 1);
+        assert_eq!(shown(&app).shown_pixels(0), Some((20, 10)));
+        assert_eq!(fits(&app), before);
+        slots_free(&app);
+    }
+
+    /// A layout to be laid once more holds a painting again as a running
+    /// relayout does.
+    #[test]
+    fn a_layout_to_be_laid_again_holds_the_painting_again() {
+        let table =
+            halves("<body style=margin:0><img src=/h.svg alt=h style=width:40px;height:20px>");
+        let mut app = app_at(table, 2);
+        app.clock.fixed = Some(1_000);
+        typed(&mut app, "example.org/h");
+        held_until(&mut app, "the picture was not laid", |app| {
+            app.current.relayout.is_none()
+                && !app.current.again
+                && app
+                    .current
+                    .laid()
+                    .is_some_and(|laid| laid.fits().count() == 1)
+        });
+        tick(&mut app, 2 * pictures::REPAINT_SETTLE);
+        app.current.again = true;
+        app.poll(0);
+        assert!(!shown(&app).repainting());
+        assert_eq!(shown(&app).repaints(), 0);
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).shown_pixels(0), Some((80, 40)));
+        slots_free(&app);
+    }
+
+    /// Many pictures painted again one after another are laid together:
+    /// sixteen icons laid four times their size take one relayout, not
+    /// sixteen, each asked as the last comes.
+    #[test]
+    fn pictures_painted_again_together_are_laid_by_one_relayout() {
+        const ICONS: usize = 16;
+        let mut html = String::from("<body style=margin:0>");
+        let mut table = Table::default();
+        for at in 0..ICONS {
+            html.push_str(&format!(
+                "<img src=/i{at}.svg alt=i style=width:32px;height:32px>"
+            ));
+            table = table.reply(
+                &format!("https://example.org/i{at}.svg"),
+                200,
+                &[("content-type", "image/svg+xml")],
+                b"<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'>\
+                  <circle cx='4' cy='4' r='3' fill='red'/></svg>",
+            );
+        }
+        let table = Arc::new(table.page("https://example.org/i", "text/html", &html));
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/i");
+        // Shown first with no work to paint them again; then given it,
+        // for a new height.
+        until(&mut app, "the page did not come", |app| {
+            app.current.pictures.is_some()
+        });
+        app.current.pictures.as_mut().unwrap().give_repaint(0);
+        pictured_ticking(&mut app);
+        assert_eq!(fits(&app).len(), ICONS);
+        assert_eq!(shown(&app).repaints(), 0);
+        app.current
+            .pictures
+            .as_mut()
+            .unwrap()
+            .refill_with(pictures::PAGE_REPAINT_WORK);
+        let surface = Surface::new(800, 500, Scale::new(1).unwrap()).unwrap();
+        app.input(Input::Resize(surface), &mut Board::default());
+        relaid(&mut app);
+        app.poll(0);
+        tick(
+            &mut app,
+            pictures::REPAINT_SETTLE + pictures::PICTURE_SETTLE,
+        );
+        SETS.with(|sets| sets.set(0));
+        held_until(&mut app, "they were not painted again", |app| {
+            shown(app).repaints() == ICONS && !shown(app).repainting()
+        });
+        relaid(&mut app);
+        for at in 0..ICONS {
+            assert_eq!(shown(&app).shown_pixels(at), Some((32, 32)), "{at}");
+        }
+        assert_eq!(SETS.with(std::cell::Cell::get), 1);
+        slots_free(&app);
+    }
+
+    /// The host measurement behind DESIGN.md §10's batching: a page of
+    /// `TD_WEB_ICONS` (64) SVG icons laid four times their size, by the
+    /// real clock, from the page shown to every icon painted again and
+    /// laid: the wall time, the paintings again and the relayouts.
+    /// Release build.
+    #[test]
+    #[ignore = "host measurement: run alone, release build"]
+    fn measure_repaint_batches() {
+        let icons: usize = std::env::var("TD_WEB_ICONS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(64);
+        let mut html = String::from("<body style=margin:0>");
+        let mut table = Table::default();
+        for at in 0..icons {
+            html.push_str(&format!(
+                "<img src=/i{at}.svg alt=i style=width:32px;height:32px>"
+            ));
+            table = table.reply(
+                &format!("https://example.org/i{at}.svg"),
+                200,
+                &[("content-type", "image/svg+xml")],
+                b"<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'>\
+                  <circle cx='4' cy='4' r='3' fill='red'/></svg>",
+            );
+        }
+        let table = Arc::new(table.page("https://example.org/i", "text/html", &html));
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/i");
+        SETS.with(|sets| sets.set(0));
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_secs(120);
+        while (0..icons).any(|at| shown(&app).shown_pixels(at) != Some((32, 32)))
+            || app.current.relayout.is_some()
+            || shown(&app).busy()
+        {
+            assert!(std::time::Instant::now() < deadline);
+            app.poll(0);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        println!(
+            "{icons} icons: {:.2?}, {} paintings again, {} relayouts",
+            started.elapsed(),
+            shown(&app).repaints(),
+            SETS.with(std::cell::Cell::get),
+        );
+    }
+
+    /// A picture refused unposted, for want of the page's repaint work,
+    /// does not end the asking: the next picture is looked for and asked
+    /// for.
+    #[test]
+    fn a_picture_refused_unposted_leaves_the_next_asked() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/two",
+                    "text/html",
+                    "<body style=margin:0><img src=/a.svg alt=a style=width:110px;height:110px>\
+                     <img src=/b.svg alt=b style=width:40px;height:20px>",
+                )
+                .reply(
+                    "https://example.org/a.svg",
+                    200,
+                    &[("content-type", "image/svg+xml")],
+                    b"<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>\
+                      <rect width='100' height='100' fill='red'/></svg>",
+                )
+                .reply(
+                    "https://example.org/b.svg",
+                    200,
+                    &[("content-type", "image/svg+xml")],
+                    HALVES.as_bytes(),
+                ),
+        );
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/two");
+        until(&mut app, "the page did not come", |app| {
+            app.current.pictures.is_some()
+        });
+        // Too little for the first's least, 102 by 102 pixels; enough for
+        // the second's, 14 by 7.
+        app.current.pictures.as_mut().unwrap().give_repaint(1000);
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).shown_pixels(0), Some((100, 100)));
+        // The second asked, whatever its work, too little, makes of it.
+        assert_eq!(shown(&app).repaints(), 1);
+        assert!(!shown(&app).busy());
+        slots_free(&app);
+    }
+
+    /// A 600 by 400 SVG laid in a box of odd device pixels at scale 2,
+    /// 3201 by 1801: painted first at half of it short of room, in 1601
+    /// by 901, a half of the box rounded up, it is drawn at 2 with no
+    /// copy, so asked again it comes whole.
+    #[test]
+    fn an_odd_box_painted_lower_for_its_room_comes_whole() {
+        let table = served(
+            "<body style=margin:0><img src=/s.svg alt=s style=width:1600.5px;height:900.5px>",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='600' height='400'>\
+             <rect width='600' height='400' fill='red'/></svg>",
+        );
+        let mut app = app_at(table, 2);
+        typed(&mut app, "example.org/s");
+        pictured_ticking(&mut app);
+        let nodes = picture_nodes(&app);
+        assert_eq!(fits(&app), vec![(nodes[0], 3201, 1801)]);
+        assert_eq!(shown(&app).repaints(), 2);
+        assert_eq!(shown(&app).shown_pixels(0), Some((3201, 1801)));
+        assert_eq!(laid(&app).copies(), 0);
+        slots_free(&app);
+    }
+
+    /// A first painting of half its box each side rounded up was not
+    /// painted for the box: it is copied, fitted exactly, not drawn at 2
+    /// and cut; painted again for the box, it is drawn with no copy.
+    #[test]
+    fn a_first_painting_of_half_its_box_is_copied() {
+        let table = served(
+            "<body style=margin:0><img src=/s.svg alt=s style=width:99px;height:49px>",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='50' height='25'>\
+             <rect width='50' height='25' fill='red'/></svg>",
+        );
+        let mut app = app_at(table, 1);
+        app.clock.fixed = Some(1_000);
+        typed(&mut app, "example.org/s");
+        held_until(&mut app, "the picture was not laid", |app| {
+            app.current.relayout.is_none()
+                && !app.current.again
+                && app
+                    .current
+                    .laid()
+                    .is_some_and(|laid| laid.fits().count() == 1)
+        });
+        assert_eq!(shown(&app).shown_pixels(0), Some((50, 25)));
+        let node = picture_nodes(&app)[0];
+        assert_eq!(laid(&app).factor(node), None);
+        assert_eq!(laid(&app).copies(), 1);
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).shown_pixels(0), Some((99, 49)));
+        assert_eq!(laid(&app).factor(node), Some(1));
+        assert_eq!(laid(&app).copies(), 0);
+        slots_free(&app);
+    }
+
+    /// Five pictures painted again together, each beside the others'
+    /// old pixels, copies and new ones until their settle: those refused
+    /// for room meanwhile are asked once more after it, and all five come
+    /// whole.
+    #[test]
+    fn pictures_refused_for_room_beside_a_batch_are_asked_again() {
+        let mut html = String::from("<body style=margin:0>");
+        let mut table = Table::default();
+        for at in 0..5 {
+            html.push_str(&format!(
+                "<img src=/w{at}.svg alt=w style=width:1600px;height:900px>"
+            ));
+            table = table.reply(
+                &format!("https://example.org/w{at}.svg"),
+                200,
+                &[("content-type", "image/svg+xml")],
+                b"<svg xmlns='http://www.w3.org/2000/svg' width='1000' height='562'>\
+                  <rect width='1000' height='562' fill='red'/></svg>",
+            );
+        }
+        let table = Arc::new(table.page("https://example.org/w", "text/html", &html));
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/w");
+        // Shown first with no work to paint them again; then given it,
+        // for a new height, the clock held so all five are asked in one
+        // batch.
+        until(&mut app, "the page did not come", |app| {
+            app.current.pictures.is_some()
+        });
+        app.current.pictures.as_mut().unwrap().give_repaint(0);
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).repaints(), 0);
+        app.current
+            .pictures
+            .as_mut()
+            .unwrap()
+            .refill_with(pictures::PAGE_REPAINT_WORK);
+        let surface = Surface::new(800, 500, Scale::new(1).unwrap()).unwrap();
+        app.input(Input::Resize(surface), &mut Board::default());
+        relaid(&mut app);
+        app.poll(0);
+        tick(
+            &mut app,
+            pictures::REPAINT_SETTLE + pictures::PICTURE_SETTLE,
+        );
+        // A refusal for room ends the batch: those come are laid.
+        held_until(&mut app, "none was laid", |app| {
+            shown(app).shown_pixels(0) == Some((1600, 900)) && !shown(app).repainting()
+        });
+        let first = (0..5)
+            .filter(|&at| shown(&app).shown_pixels(at) == Some((1600, 900)))
+            .count();
+        assert!(first < 5, "none refused in the batch: {first}");
+        // The batch ended at its first refusal for room, none more asked.
+        assert_eq!(shown(&app).repaints(), first + 1);
+        pictured_ticking(&mut app);
+        for at in 0..5 {
+            assert_eq!(shown(&app).shown_pixels(at), Some((1600, 900)), "{at}");
+        }
+        assert!(shown(&app).repaints() > 5);
+        assert_eq!(laid(&app).copies(), 0);
+        slots_free(&app);
+    }
+
+    /// Two pictures to paint again; the first come, the second held out on
+    /// the render thread.
+    fn one_come_one_out() -> (App, impl Drop) {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/two",
+                    "text/html",
+                    "<body style=margin:0><img src=/a.svg alt=a style=width:40px;height:20px>\
+                     <img src=/b.svg alt=b style=width:40px;height:20px>",
+                )
+                .reply(
+                    "https://example.org/a.svg",
+                    200,
+                    &[("content-type", "image/svg+xml")],
+                    HALVES.as_bytes(),
+                )
+                .reply(
+                    "https://example.org/b.svg",
+                    200,
+                    &[("content-type", "image/svg+xml")],
+                    HALVES.as_bytes(),
+                ),
+        );
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/two");
+        until(&mut app, "the page did not come", |app| {
+            app.current.pictures.is_some()
+        });
+        // Shown first with no work to paint them again; then given it,
+        // for a new height, at 1000.
+        app.current.pictures.as_mut().unwrap().give_repaint(0);
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).repaints(), 0);
+        app.current
+            .pictures
+            .as_mut()
+            .unwrap()
+            .refill_with(pictures::PAGE_REPAINT_WORK);
+        app.clock.fixed = Some(1_000);
+        let surface = Surface::new(800, 500, Scale::new(1).unwrap()).unwrap();
+        app.input(Input::Resize(surface), &mut Board::default());
+        relaid(&mut app);
+        app.poll(0);
+        // Its wait ends at 1250, where the first comes.
+        tick(&mut app, pictures::REPAINT_SETTLE);
+        held_until(&mut app, "the first was not begun", |app| {
+            shown(app).repaints() == 1
+        });
+        let held = hold_render(&app);
+        let came = pictures::tests::came(shown(&app));
+        held_until(&mut app, "the first did not come", |app| {
+            pictures::tests::came(shown(app)) == came + 1
+        });
+        assert!(shown(&app).repainting());
+        assert_eq!(shown(&app).shown_pixels(0), Some((10, 5)));
+        (app, held)
+    }
+
+    /// While the next painting again is out, the one come waits to be
+    /// laid `REPAINT_BATCH` from when it came, not from the last relayout,
+    /// and no longer.
+    #[test]
+    fn a_batch_waits_its_bound_from_its_first_come() {
+        let (mut app, held) = one_come_one_out();
+        tick(&mut app, pictures::REPAINT_BATCH - 1);
+        app.poll(0);
+        assert_eq!(shown(&app).shown_pixels(0), Some((10, 5)));
+        tick(&mut app, 1);
+        app.poll(0);
+        assert_eq!(shown(&app).shown_pixels(0), Some((40, 20)));
+        assert!(shown(&app).repainting());
+        drop(held);
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).shown_pixels(1), Some((40, 20)));
+        slots_free(&app);
+    }
+
+    /// Its inbox closed, as `Escape` while pictures come or leaving
+    /// closes it, with one come waiting and the next out: the one come is
+    /// laid at once, not after the batch's bound, and the window rests.
+    #[test]
+    fn a_closed_inbox_ends_a_batch_at_once() {
+        let (mut app, held) = one_come_one_out();
+        app.current.pictures.as_mut().unwrap().leave();
+        app.poll(0);
+        assert_eq!(shown(&app).shown_pixels(0), Some((40, 20)));
+        drop(held);
+        relaid(&mut app);
+        assert!(!shown(&app).busy());
+        slots_free(&app);
+    }
+
+    /// A painting again posted, its least within the page's repaint work
+    /// though its box's pixels are not, and refused on the render thread
+    /// for its work: asked again once the work is given again.
+    #[test]
+    fn a_posted_refusal_for_work_is_asked_again_once_given_again() {
+        let table =
+            halves("<body style=margin:0><img src=/h.svg alt=h style=width:40px;height:20px>");
+        let mut app = app_at(table, 2);
+        typed(&mut app, "example.org/h");
+        until(&mut app, "the page did not come", |app| {
+            app.current.pictures.is_some()
+        });
+        // Its least, 24 by 12, is within 1000; its box, 80 by 40, is not.
+        app.current.pictures.as_mut().unwrap().give_repaint(1000);
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).repaints(), 1);
+        assert_eq!(shown(&app).shown_pixels(0), Some((20, 10)));
+        app.current
+            .pictures
+            .as_mut()
+            .unwrap()
+            .refill_with(pictures::PAGE_REPAINT_WORK);
+        let surface = Surface::new(800, 500, Scale::new(2).unwrap()).unwrap();
+        app.input(Input::Resize(surface), &mut Board::default());
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).repaints(), 2);
+        assert_eq!(shown(&app).shown_pixels(0), Some((80, 40)));
+        slots_free(&app);
+    }
+
+    /// A picture that never fits, its old pixels, their copy and its box's
+    /// pixels past the pictures term, is refused for its room for good
+    /// once none other is come or laid beside it: the picture after it is
+    /// painted again, and idle time asks no more.
+    #[test]
+    fn a_picture_that_never_fits_is_refused_once() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/big",
+                    "text/html",
+                    "<body style=margin:0><img src=/a.svg alt=a style=width:3200px;height:1800px>\
+                     <img src=/b.svg alt=b style=width:40px;height:20px>",
+                )
+                .reply(
+                    "https://example.org/a.svg",
+                    200,
+                    &[("content-type", "image/svg+xml")],
+                    b"<svg xmlns='http://www.w3.org/2000/svg' width='1700' height='956'>\
+                      <rect width='1700' height='956' fill='red'/></svg>",
+                )
+                .reply(
+                    "https://example.org/b.svg",
+                    200,
+                    &[("content-type", "image/svg+xml")],
+                    HALVES.as_bytes(),
+                ),
+        );
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/big");
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).shown_pixels(0), Some((1700, 956)));
+        assert_eq!(shown(&app).shown_pixels(1), Some((40, 20)));
+        // Asked twice at most: once more only if the other came beside it.
+        let asked = shown(&app).repaints();
+        assert!((2..=3).contains(&asked), "{asked}");
+        for _ in 0..20 {
+            tick(&mut app, pictures::REPAINT_BATCH);
+            app.poll(0);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!shown(&app).busy());
+        assert_eq!(shown(&app).repaints(), asked);
+        slots_free(&app);
+    }
+
+    /// A painting again refused for its work keeps the picture shown,
+    /// fitted to its box, and is not asked again for that box: here the
+    /// page's repaint work, too little to clear its least pixels, refuses
+    /// it before it is posted, so its body is not read in vain.
+    #[test]
+    fn a_refused_painting_again_keeps_the_picture_and_is_not_asked_again() {
+        let table =
+            halves("<body style=margin:0><img src=/h.svg alt=h style=width:40px;height:20px>");
+        let mut app = app_at(table, 2);
+        typed(&mut app, "example.org/h");
+        until(&mut app, "the page did not come", |app| {
+            app.current.pictures.is_some()
+        });
+        app.current.pictures.as_mut().unwrap().give_repaint(200);
+        pictured_ticking(&mut app);
+        let nodes = picture_nodes(&app);
+        assert_eq!(shown(&app).repaints(), 0);
+        assert_eq!(shown(&app).shown_pixels(0), Some((20, 10)));
+        assert_eq!(fits(&app), vec![(nodes[0], 80, 40)]);
+        assert_eq!(laid(&app).factor(nodes[0]), Some(4));
+        for _ in 0..4 {
+            let now = app.clock.fixed.unwrap_or(0) + pictures::REPAINT_SETTLE;
+            app.clock.fixed = Some(now);
+            app.poll(0);
+        }
+        assert!(!shown(&app).busy());
+        assert_eq!(shown(&app).repaints(), 0);
+        slots_free(&app);
+    }
+
+    /// Painting again spends its own work, given again for each size the
+    /// page is laid at: never the work pictures still to come are
+    /// painted from, and not spent out by many resizes.
+    #[test]
+    fn painting_again_spends_its_own_work_given_again_each_size() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/w",
+                    "text/html",
+                    "<body style=margin:0><img src=/w.svg alt=w>",
+                )
+                .reply(
+                    "https://example.org/w.svg",
+                    200,
+                    &[("content-type", "image/svg+xml")],
+                    b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 4 1'>\
+                      <rect width='4' height='1' fill='red'/></svg>",
+                ),
+        );
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/w");
+        pictured_ticking(&mut app);
+        let (paint, _) = shown(&app).paint_left();
+        for (at, width) in [700, 600, 500].into_iter().enumerate() {
+            // Its work spent as though many sizes had been painted.
+            shown(&app).spend_repaint();
+            let surface = Surface::new(width, 600, Scale::new(1).unwrap()).unwrap();
+            app.input(Input::Resize(surface), &mut Board::default());
+            pictured_ticking(&mut app);
+            assert_eq!(shown(&app).repaints(), at + 2, "{width}");
+            let (_, laid_width, height) = fits(&app)[0];
+            assert!(laid_width < width);
+            assert_eq!(shown(&app).shown_pixels(0), Some((laid_width, height)));
+            assert_eq!(shown(&app).paint_left().0, paint);
+        }
         slots_free(&app);
     }
 
     /// A ratio alone laid past td-ui's bounds, 401 by 16001 here, is
     /// drawn soft from a copy within them at the least whole factor, each
     /// side rounded up so its last row and column are painted, not as its
-    /// placeholder.
+    /// placeholder; then painted again sharp in the copy's pixels.
     #[test]
     fn a_tall_ratio_only_svg_is_drawn_soft_within_the_bounds() {
         let table = Arc::new(
@@ -9502,20 +10570,39 @@ mod tests {
                 ),
         );
         let mut app = app_at(table, 1);
+        app.clock.fixed = Some(1_000);
         typed(&mut app, "example.org/t");
-        pictured(&mut app);
+        until(&mut app, "the picture was not laid", |app| {
+            app.current.relayout.is_none()
+                && !app.current.again
+                && app
+                    .current
+                    .laid()
+                    .is_some_and(|laid| laid.fits().count() == 1)
+        });
         let nodes = picture_nodes(&app);
         assert_eq!(fits(&app), vec![(nodes[0], 401, 16001)]);
-        let laid = laid(&app);
-        let copy = laid.fit_copy(nodes[0]).unwrap();
-        let fitted = copy.fitted();
-        assert_eq!((fitted.width, fitted.height), (201, 8001));
-        for (x, y) in [(200, 0), (0, 8000), (200, 8000)] {
-            assert_eq!(fitted.bgra[(y * fitted.width + x) * 4 + 3], 255, "{x},{y}");
+        let edges = |fitted: &td_ui::picture::Fitted| {
+            assert_eq!((fitted.width, fitted.height), (201, 8001));
+            for (x, y) in [(200, 0), (0, 8000), (200, 8000)] {
+                assert_eq!(fitted.bgra[(y * fitted.width + x) * 4 + 3], 255, "{x},{y}");
+            }
+        };
+        {
+            let laid = laid(&app);
+            edges(laid.fit_copy(nodes[0]).unwrap().fitted());
+            assert_eq!(laid.fitted_by(0).unwrap().1, 2);
+            assert_eq!(laid.copies(), 1);
         }
-        let (_, factor) = laid.fitted_by(0).unwrap();
-        assert_eq!(factor, 2);
-        assert_eq!(laid.copies(), 1);
+        // Painted again in the copy's pixels, and drawn at the copy's
+        // factor with no copy.
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).shown_pixels(0), Some((201, 8001)));
+        assert_eq!(shown(&app).repaints(), 1);
+        let laid = laid(&app);
+        assert_eq!(laid.factor(nodes[0]), Some(2));
+        assert_eq!(laid.copies(), 0);
+        edges(laid.fitted_by(0).unwrap().0);
         slots_free(&app);
     }
 

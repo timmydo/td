@@ -397,6 +397,15 @@ enum Drawn {
 /// the pictures beside it (td-web/DESIGN.md §10, "Subresources").
 pub const SOFT_COPY_SHARE: usize = 4;
 
+/// The factor `within` gives a box `width` by `height` device pixels laid
+/// with pictures charged to `term`: its pixels held to `SOFT_COPY_SHARE`
+/// of it. A caller painting a picture again for its box paints it at the
+/// box over this, each side rounded up, which a layout draws at it with
+/// no copy (`fit`).
+pub fn copy_factor(width: usize, height: usize, term: &Budget) -> usize {
+    within(width, height, term.limit() / SOFT_COPY_SHARE / 4)
+}
+
 /// The whole `factor` a copy of a box `width` by `height` device pixels,
 /// each side divided by it and rounded up, is made at: 1 for a box within
 /// td-ui's axis and pixel bounds; else the least that holds the copy
@@ -486,7 +495,21 @@ fn fit(
         if width == 0 || height == 0 {
             continue;
         }
-        let copy = match picture.factor(width, height) {
+        // A picture painted for this very box, in its pixels over a whole
+        // factor rounded up, the copy's or a half, quarter or eighth of
+        // the box short of room, holds the box stretched onto them: drawn
+        // at that factor with no copy, it is cut at the box's edge by
+        // less than one of its pixels. Any other is copied.
+        let factor = copy_factor(width, height, pictures.term());
+        let exact = |k: usize| {
+            picture.painted_for() == Some((width, height))
+                && picture.picture().width == width.div_ceil(k)
+                && picture.picture().height == height.div_ceil(k)
+        };
+        let scaled = picture
+            .factor(width, height)
+            .or_else(|| [factor, 2, 4, 8].into_iter().find(|&k| exact(k)));
+        let copy = match scaled {
             Some(factor) => Drawn::Scaled(picture.try_clone()?, factor),
             None => {
                 let kept = reuse
@@ -497,8 +520,6 @@ fn fit(
                         Drawn::Scaled(..) => None,
                     })
                     .transpose()?;
-                let most = pictures.term().limit() / SOFT_COPY_SHARE / 4;
-                let factor = within(width, height, most);
                 let made = match kept {
                     Some(copy) => Some(copy),
                     None => picture
@@ -914,11 +935,18 @@ impl Laid {
     }
 
     /// Each picture the layout lays, in node order: its node's index and
-    /// its box's size in device pixels. For tests and measurements.
+    /// its box's size in device pixels. For tests and measurements;
+    /// `fit_box` finds one.
     pub fn fits(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
         self.fits
             .iter()
             .map(|fit| (fit.node, fit.width, fit.height))
+    }
+
+    /// The size in device pixels of the box the picture of `node` is laid
+    /// in, if it is drawn.
+    pub fn fit_box(&self, node: NodeId) -> Option<(usize, usize)> {
+        self.fit_of(node).map(|fit| (fit.width, fit.height))
     }
 
     /// The copy fitted to its box for the picture of the node of index
@@ -1511,6 +1539,11 @@ pub(crate) mod tests {
         let share = (48 << 20) / 4 / 4;
         assert_eq!(within(10000, 10000, all), 3);
         assert_eq!(within(10000, 10000, share), 6);
+        // `copy_factor` is the share of a term's limit, as `fit` holds it.
+        let term = Budget::new(48 << 20).unwrap();
+        assert_eq!(copy_factor(10000, 10000, &term), 6);
+        assert_eq!(copy_factor(401, 16001, &term), 2);
+        assert_eq!(copy_factor(800, 600, &term), 1);
         // A thin one past an axis, many steps from where it starts.
         assert_eq!(within(1, 9001, 1000), 10);
         // A share past td-ui's pixels is held to them.

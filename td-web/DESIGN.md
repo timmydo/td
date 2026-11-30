@@ -201,8 +201,9 @@ already cancelled reply allocates no handoff. The worker drops cancelled
 rendered output before taking another request. Beside the slots, a
 lane of `LANE` (4) items holds what the window posts without waiting, a
 relayout (§10, "Relayout"), a page, a layout or a page's pictures let
-go to be dropped on the render thread (§10, "Handover"), or a `data:`
-picture to decode (§10, "Subresources"); the worker takes the lane's items
+go to be dropped on the render thread (§10, "Handover"), a `data:`
+picture to decode, or an SVG picture to paint again at its box (§10,
+"Subresources"); the worker takes the lane's items
 before the slots', and a post to a full lane is refused, never waited
 for.
 
@@ -1807,16 +1808,18 @@ at the box's edge: a 400 px wide SVG of a 1 by 40 viewBox alone, laid
 400 by 16000, is drawn from a 200 by 8000 copy at 2. The share is so
 one box laid huge does not starve the pictures laid after it, its
 copies being made in layout order: at td-ui's bounds alone a 7 by 5
-picture laid 5000 px square at scale 2 took a 42 MiB copy and left the
-six pictures after it their placeholders; held to the share it is a
-1667 square at 6 and all seven show. Such a box shows soft where its
-copy finds that room, else keeps its placeholder, as any copy refused
-does; a box within the bounds is copied whole, as before. Inline,
+picture laid 5000 px square at scale 2 would take a 42 MiB copy and
+leave the six pictures after it their placeholders; held to the share
+it is a 1667 square at 6 and all seven show. Such a box shows soft
+where its copy finds that room, else keeps its placeholder, as any copy
+refused does; an SVG whose copy was made is painted again at the
+copy's size (below, "Painting again at the box"). A box within the
+bounds is copied whole. Inline,
 block-level and floated pictures, in a link or not, are laid and drawn
-alike. A copy is made an axis at
-a time, in the cheaper order, so its cost is about its source's pixels
-plus its own (`Fitted::fit_exact_cost`): a 1x8192 picture laid
-8192x1 takes 16 Ki steps, not 64 Mi. A layout's copies take at most
+alike. A copy is made an axis at a time, in the cheaper order, so its
+cost is about its source's pixels plus its own
+(`Fitted::fit_exact_cost`): a 1x8192 picture laid 8192x1 takes 16 Ki
+steps, not 64 Mi. A layout's copies take at most
 `FIT_WORK` (32 Mi) steps, 0.13 to 0.25 s at the host's measured 131 to
 246 M steps a second, a cancel read at each row; a copy past it keeps
 its placeholder, is counted not shown and noted, so a layout's fitting
@@ -1888,13 +1891,7 @@ in the default object size's box it is painted in. In a box that
 shrinks to fit (a float, an inline-block, a table cell) a ratio alone
 contributes no width, so is laid 0 there, as Blink and Gecko lay it;
 under a percentage width it contributes 300, as Blink's does
-(td-layout/DESIGN.md §5, "Intrinsic sizes"). Its pixels, painted in
-that default box, are fitted to the box it is laid in; one laid past
-td-ui's bounds, as a tall one filling its width may be, is drawn soft
-from a copy within them (above). A painting at the laid box would meet
-the same bounds in td-page's painter; what it does past them is open.
-A box of another size fits the pixels, as a raster's are; it is not
-painted again at the box's size. svgz comes decoded by its
+(td-layout/DESIGN.md §5, "Intrinsic sizes"). svgz comes decoded by its
 `Content-Encoding` (net/src/fetchd.rs). A `data:` SVG's type is its
 URL's, `;base64` read with spaces before `base64` as Fetch reads it; a
 raw `#` in one ends the URL there, as the URL parser has it, so the
@@ -1969,11 +1966,123 @@ would, in every series measured to its limit:
   refused when the page has under twice its cost left, its pixel hold
   shrinking it no cheaper.
 
+**Painting again at the box.** A picture laid in a box of other pixels
+than it was painted in, by CSS or by its ratio alone, is painted again
+at that box, so it is sharp there, as a browser's SVG image is:
+- **Kept.** A fetched SVG keeps its body, at most `REPAINT_BODY` (256
+  KiB), in the `Inline` (td-page/DESIGN.md §5, "The caller"), charged
+  to a child of the pictures term of `REPAINT_BODIES` (4 MiB) a page;
+  one past either is not kept, so not painted again, and is fitted to
+  its box as a raster is. A `data:` one keeps none: it is read from its
+  page's tree again.
+- **When.** Once the page has been laid at one width, height and scale
+  for `REPAINT_SETTLE` (250 ms, `PICTURE_SETTLE`), so a resize or zoom
+  in steps paints a picture again once, at the size it ends at, and
+  while no relayout or navigation runs, the first picture in tree order
+  whose box's device pixels are more than one from its own on a side (a
+  pixel is rounding), with no replacement out for it, and not painted
+  or refused for that box already, is painted again on the render
+  thread (`Lane::Repaint`), for the layout shown when it is posted. One
+  is out at a time a page; the next is posted as the last comes, with
+  no further wait, so many come one after another.
+- **How.** Into the box (`Paint::object`, td-svg/DESIGN.md §2) at the
+  window's scale, in the box's device pixels: past td-ui's bounds, in
+  those over `copy_factor`, the least whole factor holding it within
+  them and `SOFT_COPY_SHARE` of the term, which the layout draws at
+  that multiple with no copy (td-page/DESIGN.md §5), sharp where a
+  copy would be soft. Each attempt and the picture's attempts are held
+  as a first painting's, from a page's `PAGE_REPAINT_WORK` (192 Mi),
+  apart from `PAGE_PAINT_WORK` so painting again never leaves a picture
+  still to come unpainted, and given again whole for each width, height
+  and scale the page is laid at, so many resizes never spend it out.
+  Its halvings go no lower than more than a pixel past the pixels it
+  has on either side (td-picture's `Paint::least`), so none paints it
+  no sharper; a page with less of its repaint work left than clearing
+  that least takes refuses it unposted, its body not read in vain.
+- **Shown.** Until it comes, the pixels it has are fitted to the box,
+  as a raster's are. It comes into the inbox; those come are shown
+  together by the next settle, which waits while one is out, up to
+  `REPAINT_BATCH` (1 s) from the first come (no longer once its inbox
+  is closed), so a page's pictures painted again take one relayout, not
+  one each. The settle swaps each for the
+  old one, keeping its natural size and density, so the relayout lays
+  the same boxes, and lets the old ones go on the render thread. One
+  that comes for a picture since replaced is let go; one for a box the
+  picture has since left is shown, being nearer it than the old, and
+  its new box asked for after. A replacement shown starts its painting
+  again anew, whatever the one it replaced was painted for.
+- **Refused.** One refused keeps the picture shown and its box is not
+  asked for again: for its work, until the page's repaint work is given
+  again; for anything else, for good, but for room as below. One
+  painted lower than asked for its room is asked once more for the same
+  box, once the relayout laying it has let the old pixels' copy go
+  (below). One refused for its room while others come wait to be laid,
+  or were laid while it was out, holding their old pixels, copies and
+  new ones together, ends the batch: none more is posted, the next
+  settle lays those come, and once all come are laid, at the relayout
+  laying them or, should it be refused or taken before the refusal, at
+  the next `repaint` with none running, it is asked again. Each such
+  asking follows one more laid, so it ends; one refused with none come
+  or laid meanwhile is refused for good. A box whose copy the layout
+  refused has no fit and is not painted again: its placeholder stays.
+  Leaving the page, or `Escape` while pictures come, closes its inbox,
+  which stops the painter as a first painting's; what it puts after is
+  let go, and the page paints none again.
+
+Its memory: while it paints, the term holds the old pixels, their copy
+fitted to the box in the layout shown (none where the box is a whole
+multiple of them), the new, and the painter's scratch, drawing and
+layers; once it comes, the old, their copy and the new until the
+settle, then the new until the relayout lets the old copy go. The new
+is charged as it is painted, before the old is let go, so the peak is
+the old, their copy, the new and a first painting's scratch, and in a
+batch every other come and not yet laid with its old pixels and copy:
+for a box within td-ui's bounds and the copy share, the copy is the
+box's own size, so a box near half the term paints first at half its
+scale. Such a one is asked again once, the old copy then let go and the
+half-scale pixels, each side half the box's rounded up and marked as
+painted for the box, drawn at 2 with none (td-page/DESIGN.md §5; so at
+4 or 8), and comes whole, an odd box
+too: a 600 by 400 SVG laid 1600.5 by 900.5 CSS px at scale 2 comes in
+1601 by 901 and then 3201 by 1801 pixels. Five 1000 by 562 SVGs laid
+1600 by 900 at scale 1, painted again in one batch, come whole, those
+refused for room beside the batch asked again after it. What remains:
+a picture whose old pixels, their copy and the new pass the term with
+nothing else to let go, and no halving above the pixels it has, is
+refused for good and keeps its copy (the 200-box diagram and the
+gradient at scale 2 below). `measure_repaints`
+(ignored; run alone, release) paints each typical picture, first
+painted at its natural size, again as the window would at a 1600 by
+900 CSS px box, the term holding the old pixels' copy; each cell is
+the pixels it comes in, the work spent, the time, the term held before
+and with the new, and for one short of room its asking again:
+
+| Picture                       | Scale 1                                 | Scale 2                                                                  |
+| ----------------------------- | --------------------------------------- | ------------------------------------------------------------------------ |
+| a 48 px icon                  | 1600x900, 15.3 Mi, 28 ms, 5.5/11.0 MiB  | 1600x900 for its work, 20.8 Mi, 42 ms, 22.0/27.5 MiB                     |
+| a 600x400 diagram             | 1600x900, 6.5 Mi, 9 ms, 6.4/11.9 MiB    | 1600x900 short, 12.0 Mi, 25.6/31.1 MiB; again 3200x1800, 24.8 Mi, 30 ms |
+| an 800x600 diagram, 200 boxes | 1600x900, 10.7 Mi, 14 ms, 7.3/12.8 MiB  | refused for its room, 0 Mi                                               |
+| a 1200x600 hero               | 1600x900, 35.5 Mi, 70 ms, 8.2/13.7 MiB  | 1600x900 short, 41.0 Mi, 24.7/30.2 MiB; again refused for its work, 5.5 Mi |
+| a 1920x1080 gradient          | 1600x900, 35.7 Mi, 69 ms, 13.4/18.9 MiB | refused for its room, 0 Mi                                               |
+
+At scale 2 the icon is painted again at scale 1: its attempt at 2
+passes `PICTURE_PAINT_WORK`, which asking again would not change. The
+200-box diagram and the gradient, whose first paintings, 1600 by 1200
+and 1920 by 1080 pixels, leave no halving above them, are refused
+where the old pixels, their 22 MiB copy and the new would pass the
+term, and keep their copy. The 1024 squares are refused at first. A
+page of 64 icons laid four times their size, by the real clock
+(`measure_repaint_batches`, ignored, release), is shown and painted
+again whole in 0.51 s with three relayouts (its first, its pictures',
+and their painting again's); 128 take the same.
+
 The picture is a closed document: td-picture is given its bytes and no
 fetcher, and td-svg resolves nothing but `#id` within it (td-svg/
 DESIGN.md §6), so its `<image>`, a `<use>` or `url()` naming another
-document, an `@import` and a font fetch nothing. A navigated SVG is
-named and offered for saving as another type is, not shown.
+document, an `@import` and a font fetch nothing; painted again, it is
+read from the body it kept or its page's `data:` URL, never fetched. A
+navigated SVG is named and offered for saving as another type is, not
+shown.
 
 ### Places, find, selection and links
 
@@ -2874,8 +2983,7 @@ order; each is its own design amendment when it starts:
   the cascade.
 - **Pictures.** A lower candidate tried for a fetched body past
   `MAX_PICTURE_BODY`, once td-fetch-client refuses a limit by type;
-  AVIF sources once its coverage is whole; SVG repainted at its laid
-  size; navigated SVG.
+  AVIF sources once its coverage is whole; navigated SVG.
 - **Downloads past `MAX_DOCUMENT`.** The fetch service already streams
   a reply in frames to a `stream` request, `public` ones included, so a
   larger save needs no protocol: td-fetch-client's `get_stream` taking

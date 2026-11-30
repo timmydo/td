@@ -1638,6 +1638,72 @@ pub(crate) mod tests {
         }
     }
 
+    /// A picture painted for its very box, in its pixels over 2, 4 or 8
+    /// rounded up, is drawn at that factor with no copy; one painted for
+    /// another box, for none, decoded, or of that size on one side only
+    /// is copied, fitted to the box exactly.
+    #[test]
+    fn a_picture_painted_for_its_box_over_a_factor_is_drawn_at_it() {
+        use crate::inline::{Inline, Shown};
+        use crate::memory::Resident;
+        use td_alloc::BudgetVec;
+        use td_ui::picture::Fitted;
+        let root = Budget::new(512 << 20).unwrap();
+        let made = made("<img src=/a.svg width=99 height=49>", WANT, &root).unwrap();
+        let node = made.tree.pictures()[0];
+        let term = Budget::new(16 << 20).unwrap();
+        let picture = |(width, height): (usize, usize)| {
+            let bgra = [1, 2, 3, 255].repeat(width * height);
+            let charge = term.charge(bgra.len()).unwrap();
+            let capacity = bgra.capacity();
+            Resident::new(
+                Fitted {
+                    width,
+                    height,
+                    bgra,
+                },
+                charge,
+                capacity,
+            )
+            .unwrap()
+        };
+        let painted = |size, for_box: Option<(usize, usize)>| {
+            let inline = Inline::painted(picture(size), (99.0, 49.0), None);
+            match for_box {
+                Some(laid) => inline.with_box(laid),
+                None => inline,
+            }
+        };
+        for (inline, factor) in [
+            (painted((50, 25), Some((99, 49))), Some(2)),
+            (painted((25, 13), Some((99, 49))), Some(4)),
+            (painted((13, 7), Some((99, 49))), Some(8)),
+            (painted((50, 25), Some((99, 50))), None),
+            (painted((50, 25), None), None),
+            (painted((50, 24), Some((99, 49))), None),
+            (Inline::new(picture((50, 25)), (50, 25), None), None),
+        ] {
+            let mut shown = BudgetVec::new(&term).unwrap();
+            shown
+                .try_push(Shown::new(node, BudgetShared::new(&term, inline).unwrap()))
+                .unwrap();
+            let set = Set::new(shown, &term, 32 << 20).unwrap();
+            let want = Want {
+                pictures: 1,
+                ..WIDER
+            };
+            let page = relaid(Again {
+                pictures: Some(set),
+                ..again_of(&made, Rung::Own, None, false, want, &root)
+            })
+            .unwrap();
+            let laid = page.laid.as_ref().unwrap();
+            assert_eq!(laid.fits().next().map(|(_, w, h)| (w, h)), Some((99, 49)));
+            assert_eq!(laid.factor(node.index()), factor);
+            assert_eq!(laid.copies(), usize::from(factor.is_none()));
+        }
+    }
+
     /// A relayout stepped down to the user-agent sheets lays the
     /// pictures it was given, and says so; rung 3's text says it lays
     /// none.

@@ -71,11 +71,17 @@ pub struct Inline {
     natural: (u32, u32),
     /// Every pixel opaque: drawn by copying, not blending.
     opaque: bool,
-    /// Its pixels to a CSS px: a `srcset` candidate's, else 1. An `f32`
-    /// so an `Inline` is no larger than it was without it.
+    /// Its pixels to a CSS px: a `srcset` candidate's, else 1. An `f32`,
+    /// to keep an `Inline` small.
     density: f32,
     /// What `natural` is.
     kind: Natural,
+    /// A painted one's body, kept to paint it again at another box: the
+    /// caller's, charged where it chose (`with_source`).
+    source: Option<BudgetShared<BudgetVec<u8>>>,
+    /// The box in device pixels it was painted for (`with_box`), each
+    /// side saturated to `u32`; none, which no box laid is, as (0, 0).
+    painted_for: (u32, u32),
     witness: Witnessed,
 }
 
@@ -111,6 +117,8 @@ impl Inline {
             opaque,
             density: 1.0,
             kind: Natural::Pixels,
+            source: None,
+            painted_for: (0, 0),
             witness: Witnessed {
                 witness,
                 what: "inline",
@@ -126,6 +134,49 @@ impl Inline {
             density: density as f32,
             ..self
         }
+    }
+
+    /// Keeping `source`, the body it was painted from, to paint it again
+    /// at another box; let go with it.
+    pub fn with_source(self, source: BudgetShared<BudgetVec<u8>>) -> Self {
+        Self {
+            source: Some(source),
+            ..self
+        }
+    }
+
+    /// Painted for a box of `width` by `height` device pixels: in that
+    /// box's pixels, or each side over a whole factor rounded up, which a
+    /// layout laying it there draws at that factor with no copy.
+    pub fn with_box(self, (width, height): (usize, usize)) -> Self {
+        let saturate = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        Self {
+            painted_for: (saturate(width), saturate(height)),
+            ..self
+        }
+    }
+
+    /// The box in device pixels it was painted for, if it was.
+    pub fn painted_for(&self) -> Option<(usize, usize)> {
+        let widen = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
+        let (w, h) = self.painted_for;
+        (w > 0 && h > 0).then(|| (widen(w), widen(h)))
+    }
+
+    /// The body it was painted from, if it keeps one.
+    pub fn source(&self) -> Option<&BudgetShared<BudgetVec<u8>>> {
+        self.source.as_ref()
+    }
+
+    /// Painted from a drawing (`painted`, `ratio`), not decoded: what may
+    /// be painted again at another box.
+    pub fn is_painted(&self) -> bool {
+        self.kind != Natural::Pixels
+    }
+
+    /// Its pixels to a CSS px, as `with_density` set it.
+    pub fn density(&self) -> f64 {
+        f64::from(self.density)
     }
 
     /// `picture`, painted from a drawing whose natural size is `natural`
@@ -472,6 +523,43 @@ pub(crate) mod tests {
         drop(Witnessed::none("page"));
     }
 
+    /// A painted picture may keep the body it was painted from, shared,
+    /// charged where it is kept and let go with the last holder; a
+    /// decoded one is not painted; each keeps its density.
+    #[test]
+    fn a_painted_picture_keeps_its_body() {
+        let term = Budget::new(1 << 20).unwrap();
+        let pixel = || {
+            let fitted = Fitted {
+                width: 1,
+                height: 1,
+                bgra: [9, 9, 9, 255].to_vec(),
+            };
+            Resident::new(fitted, term.charge(4).unwrap(), 4).unwrap()
+        };
+        let decoded = Inline::new(pixel(), (1, 1), None);
+        assert!(!decoded.is_painted());
+        assert!(decoded.source().is_none());
+        assert_eq!(decoded.density(), 1.0);
+        let bodies = Budget::new(4096).unwrap();
+        let empty = bodies.used();
+        let mut body = BudgetVec::new(&bodies).unwrap();
+        body.try_extend_from_slice(b"<svg/>").unwrap();
+        let body = BudgetShared::new(&bodies, body).unwrap();
+        let kept = bodies.used();
+        let painted = Inline::painted(pixel(), (2.0, 1.0), None)
+            .with_density(2.0)
+            .with_source(body.try_clone().unwrap());
+        assert!(painted.is_painted());
+        assert!(Inline::ratio(pixel(), (2.0, 1.0), None).is_painted());
+        assert_eq!(painted.density(), 2.0);
+        assert_eq!(painted.source().unwrap().as_slice(), b"<svg/>");
+        drop(body);
+        assert_eq!(bodies.used(), kept);
+        drop(painted);
+        assert_eq!(bodies.used(), empty);
+    }
+
     /// A picture's intrinsic size is its pixels over its density, in
     /// 1/64 CSS px, its ratio its pixels'; at 1, `picture_px`'s.
     #[test]
@@ -601,7 +689,8 @@ pub(crate) mod tests {
         ] {
             assert_eq!(ratio(none, 1.0), (None, None, None), "{none:?}");
         }
-        // No larger than it was without a density.
-        assert!(std::mem::size_of::<Inline>() <= 112);
+        // No larger than it was without a density, but for the box it
+        // was painted for: 8 bytes, a KiB at `MAX_PICTURES`.
+        assert!(std::mem::size_of::<Inline>() <= 120);
     }
 }

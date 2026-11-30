@@ -433,8 +433,24 @@ each clip shape, and four icons byte for byte.
   natural size is an `Inline::ratio`: its intrinsic size is the ratio
   alone, kept to one part in 2^24, at any density, which td-layout lays
   filling the width it has. `Inline` keeps its natural size as `u32`s,
-  as a layout's sizes are, so it is no larger than a raster's was.
-
-It is painted once, at its natural size, and a box of another size
-fits those pixels as it would a raster's; a navigated SVG document is
-not shown.
+  as a layout's sizes are, and its density as an `f32`; the box a
+  picture was painted for adds 8 bytes, 120 in all.
+- An `Inline` may keep its SVG body (`Inline::with_source`), shared and
+  charged where its caller keeps it, for painting it again; it travels
+  with the picture into every `Set` and is let go with it.
+- It is painted first at its natural size; a box of another size fits
+  those pixels as it would a raster's until td-web paints it again at
+  that box (td-web/DESIGN.md §10, "SVG pictures"), in the pixels the
+  copy for it would have: the box's, or over `copy_factor` past td-ui's
+  bounds, the factor `Laid` fits the box's copy at. A picture painted
+  for its very box (`Inline::with_box`) in pixels each side the box's
+  over a factor rounded up, the copy's factor, or 2, 4 or 8, the sizes
+  a painting again halved for its room comes in, holds the box
+  stretched onto them: `fit` draws it at that factor with no copy, as
+  it draws one whose box is a whole multiple of it, cut at the box's
+  edge by less than one of its pixels. Past td-ui's bounds that is just
+  what the copy is; within them a copy would fit it to the box exactly,
+  so the cut is the cost of drawing with none. Any other picture of
+  such a size, a first painting made for no box, one painted for
+  another box or a decoded one, is copied and fitted exactly. A
+  navigated SVG document is not shown.
