@@ -1184,7 +1184,8 @@ impl App {
             pictures.repaint(&with, now);
         }
         if pictures.due(now) {
-            pictures.settle(|old| renderer.let_go(old));
+            let laid = self.current.doc.page().and_then(|page| page.laid.as_ref());
+            pictures.settle(laid.map(|laid| &**laid), |old| renderer.let_go(old));
             self.relayout();
             self.redraw = true;
         }
@@ -7829,6 +7830,44 @@ mod tests {
         slots_free(&app);
     }
 
+    /// A picture switched in a box its style fixes is drawn from a copy
+    /// of its own pixels, not the copy the one before it had there.
+    #[test]
+    fn a_switched_picture_in_a_fixed_box_shows_its_own_pixels() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/m",
+                    "text/html",
+                    "<body style=margin:0><picture>\
+                     <source media='(min-width: 600px)' srcset='/wide.png'>\
+                     <img src=/narrow.png style=width:30px;height:9px></picture>",
+                )
+                .picture("https://example.org/wide.png", &png(12, 4, [0, 255, 0]))
+                .picture("https://example.org/narrow.png", &png(4, 4, [255, 0, 0])),
+        );
+        let (green, red) = ([0, 255, 0, 255], [0, 0, 255, 255]);
+        let mut app = app_of(table.clone(), 1200);
+        typed(&mut app, "example.org/m");
+        pictured(&mut app);
+        let nodes = picture_nodes(&app);
+        assert_eq!(fits(&app), vec![(nodes[0], 30, 9)]);
+        assert_eq!(at(drawn(&app).0, 15, 4), green);
+        resized(&mut app, surface(400));
+        pictured(&mut app);
+        assert_eq!(
+            first_shown(&app).as_deref(),
+            Some("https://example.org/narrow.png")
+        );
+        assert_eq!(fits(&app), vec![(nodes[0], 30, 9)]);
+        let (fitted, factor) = drawn(&app);
+        assert_eq!((fitted.width, fitted.height, factor), (30, 9, 1));
+        for (x, y) in [(0, 0), (29, 0), (15, 4), (0, 8), (29, 8)] {
+            assert_eq!(at(fitted, x, y), red, "{x},{y}");
+        }
+        slots_free(&app);
+    }
+
     /// Choosing waits for the newest relayout asked: one for a width
     /// another overtook, though it came, chooses nothing.
     #[test]
@@ -10505,6 +10544,202 @@ mod tests {
             app.poll(0);
         }
         assert!(!shown(&app).busy());
+        assert_eq!(shown(&app).repaints(), 0);
+        slots_free(&app);
+    }
+
+    /// A 10 by 5 SVG, a red line 0.2 wide at its middle.
+    const LINE: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='5'>\
+                        <rect x='4.9' width='0.2' height='5' fill='red'/></svg>";
+
+    /// The app at scale 1 showing `LINE` in a box of `style`, its page's
+    /// repaint work given as `work`, its pictures come and painted again.
+    fn line_in(style: &str, work: u64) -> App {
+        let table = served(
+            &format!("<body style=margin:0><img src=/s.svg alt=s style={style}>"),
+            LINE,
+        );
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/s");
+        until(&mut app, "the page did not come", |app| {
+            app.current.pictures.is_some()
+        });
+        app.current.pictures.as_mut().unwrap().give_repaint(work);
+        pictured_ticking(&mut app);
+        app
+    }
+
+    /// Painted again in an odd box with work for half its pixels, a
+    /// picture comes in the box's over 2, each side rounded up, not held
+    /// by sixteenths, and replaces its first painting's stretched copy,
+    /// drawn at 2 with none: its line sharp, two of its pixels wide.
+    #[test]
+    fn a_painting_again_halved_for_its_work_is_drawn_with_no_copy() {
+        let app = line_in("width:403px;height:200px", 158_000);
+        let nodes = picture_nodes(&app);
+        assert_eq!(fits(&app), vec![(nodes[0], 403, 200)]);
+        assert_eq!(shown(&app).shown_pixels(0), Some((202, 100)));
+        assert_eq!((laid(&app).copies(), laid(&app).short()), (0, 0));
+        assert_eq!(laid(&app).factor(nodes[0]), Some(2));
+        let (fitted, factor) = drawn(&app);
+        assert_eq!((fitted.width, fitted.height, factor), (202, 100, 2));
+        for x in [100, 101] {
+            assert_eq!(at(fitted, x, 50), [0, 0, 255, 255], "{x}");
+        }
+        for x in [0, 96, 105, 201] {
+            assert_eq!(at(fitted, x, 50), [0, 0, 0, 0], "{x}");
+        }
+        slots_free(&app);
+    }
+
+    /// A box whose work clears less than its pixels, 2403 by 2000 here,
+    /// is painted again at a halving, which needs no copy, so it is
+    /// shown: held by sixteenths to 2253 by 1875, it needed one beside
+    /// its old pixels and that copy's, was refused, and kept its
+    /// placeholder for good.
+    #[test]
+    fn a_large_box_painted_again_short_of_work_is_shown() {
+        let app = line_in("width:2403px;height:2000px", 9_000_000);
+        let nodes = picture_nodes(&app);
+        assert_eq!(fits(&app), vec![(nodes[0], 2403, 2000)]);
+        assert_eq!(shown(&app).shown_pixels(0), Some((1202, 1000)));
+        assert_eq!((laid(&app).copies(), laid(&app).short()), (0, 0));
+        assert_eq!(laid(&app).factor(nodes[0]), Some(2));
+        slots_free(&app);
+    }
+
+    /// A box whose copy was refused is painted again for it, which needs
+    /// none, though its pixels are within one of the box's: a picture
+    /// painted whole the window's width and 8100 px tall, 24 MiB, then
+    /// laid a pixel wider, whose copy beside it passes the term, is
+    /// painted at half for its room beside its old pixels, then whole
+    /// once they are let go, not left its placeholder.
+    #[test]
+    fn a_box_whose_copy_was_refused_is_painted_again() {
+        let mut app = line_in("width:100%;height:8100px", pictures::PAGE_REPAINT_WORK);
+        let nodes = picture_nodes(&app);
+        let (_, was, height) = fits(&app)[0];
+        assert!(was > 700, "{was}");
+        assert_eq!(shown(&app).shown_pixels(0), Some((was, height)));
+        let before = shown(&app).repaints();
+        app.input(Input::Resize(surface(801)), &mut Board::default());
+        relaid(&mut app);
+        let node = laid(&app).tree().pictures()[0];
+        assert!(laid(&app).refused(node));
+        assert_eq!(laid(&app).laid_box(node), Some((was + 1, height)));
+        pictured_ticking(&mut app);
+        assert_eq!(fits(&app), vec![(nodes[0], was + 1, height)]);
+        assert_eq!(shown(&app).repaints(), before + 2);
+        assert_eq!(shown(&app).shown_pixels(0), Some((was + 1, height)));
+        assert_eq!((laid(&app).copies(), laid(&app).short()), (0, 0));
+        assert_eq!(laid(&app).factor(nodes[0]), Some(1));
+        slots_free(&app);
+    }
+
+    /// The app at scale 1 showing a ratio-only SVG filling its width,
+    /// whose painting again for that box, posted, came while the window
+    /// was resized to 500 and was let go by the settle just made: the
+    /// app, the pixels first painted, the box it was painted for and the
+    /// fit laid at 500.
+    fn painted_for_a_box_left() -> BoxLeft {
+        let table = served(
+            "<body style=margin:0><img src=/s.svg alt=s>",
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 4 1'>\
+             <rect width='4' height='1' fill='red'/></svg>",
+        );
+        let mut app = app_at(table, 1);
+        app.clock.fixed = Some(1_000);
+        typed(&mut app, "example.org/s");
+        held_until(&mut app, "the picture was not laid", |app| {
+            app.current.relayout.is_none()
+                && !app.current.again
+                && app
+                    .current
+                    .laid()
+                    .is_some_and(|laid| laid.fits().count() == 1)
+        });
+        let first = shown(&app).shown_pixels(0);
+        let (_, width, height) = fits(&app)[0];
+        assert_ne!(first, Some((width, height)));
+        // Posted for the box shown, then the window resized at once.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !shown(&app).repainting() {
+            assert!(std::time::Instant::now() < deadline, "none was posted");
+            let now = app.clock.fixed.unwrap_or(0) + pictures::REPAINT_SETTLE;
+            app.clock.fixed = Some(now);
+            app.poll(0);
+        }
+        app.input(Input::Resize(surface(500)), &mut Board::default());
+        held_until(&mut app, "it did not come", |app| {
+            app.current.relayout.is_none() && !app.current.again && !shown(app).repainting()
+        });
+        let left = fits(&app)[0];
+        assert!(left.1 < width);
+        assert!(pictures::tests::came(shown(&app)) > shown(&app).settled());
+        // The settle lets it go.
+        app.clock.fixed = Some(app.clock.fixed.unwrap_or(0) + pictures::PICTURE_SETTLE);
+        app.poll(0);
+        assert_eq!(pictures::tests::came(shown(&app)), shown(&app).settled());
+        (app, first, (width, height), left)
+    }
+
+    /// A node's index and its box's size, as `fits` gives them.
+    type Fitting = (usize, usize, usize);
+
+    /// What `painted_for_a_box_left` gives.
+    type BoxLeft = (App, Option<(usize, usize)>, (usize, usize), Fitting);
+
+    /// A painting again that comes for a box the picture has since left,
+    /// the window resized while it was out, is let go at the settle, not
+    /// shown, and the box it is laid in painted for after.
+    #[test]
+    fn a_painting_again_for_a_box_since_left_is_let_go() {
+        let (mut app, first, _, left) = painted_for_a_box_left();
+        // The first painting is laid again.
+        relaid(&mut app);
+        assert_eq!(fits(&app)[0], left);
+        assert_eq!(shown(&app).shown_pixels(0), first);
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).repaints(), 2);
+        assert_eq!(shown(&app).shown_pixels(0), Some((left.1, left.2)));
+        assert_eq!(laid(&app).copies(), 0);
+        slots_free(&app);
+    }
+
+    /// The window back at the box a painting again let go was made for,
+    /// before the box it went to is painted for, that box is painted
+    /// for again, not left drawn from a copy for good.
+    #[test]
+    fn a_box_come_back_to_after_its_painting_was_let_go_is_painted_again() {
+        let (mut app, _, (width, height), _) = painted_for_a_box_left();
+        app.input(Input::Resize(surface(800)), &mut Board::default());
+        pictured_ticking(&mut app);
+        assert_eq!(fits(&app)[0].1, width);
+        assert_eq!(shown(&app).shown_pixels(0), Some((width, height)));
+        assert_eq!(laid(&app).copies(), 0);
+        slots_free(&app);
+    }
+
+    /// A page with less repaint work left than the last halving at or
+    /// above a picture's least takes is refused it unposted, its body not
+    /// read: a 100 by 50 SVG in a 150 by 75 box has a least of 0.69, so
+    /// its one attempt is the whole box, 11250 pixels.
+    #[test]
+    fn a_painting_again_its_work_cannot_reach_is_not_posted() {
+        let table = served(
+            "<body style=margin:0><img src=/s.svg alt=s style=width:150px;height:75px>",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='50'/>",
+        );
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/s");
+        until(&mut app, "the page did not come", |app| {
+            app.current.pictures.is_some()
+        });
+        app.current.pictures.as_mut().unwrap().give_repaint(8_000);
+        pictured_ticking(&mut app);
+        let nodes = picture_nodes(&app);
+        assert_eq!(fits(&app), vec![(nodes[0], 150, 75)]);
+        assert_eq!(shown(&app).shown_pixels(0), Some((100, 50)));
         assert_eq!(shown(&app).repaints(), 0);
         slots_free(&app);
     }

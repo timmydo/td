@@ -1799,7 +1799,8 @@ at any scale, draws the picture itself, each pixel a square that
 multiple on a side (td-ui's `Raster::image_scaled`), with no copy; any
 other takes a copy fitted to it exactly (`Fitted::fit_exact`), made on
 the render thread with the layout, charged to the pictures term and
-shared by a later layout that lays it at the same size; a copy refused
+shared by a later layout that lays the same picture at the same size,
+not another (a `source` switched, one painted again); a copy refused
 keeps the box's placeholder. A box past td-ui's bounds (8192 an axis,
 16 Mi pixels) takes a copy of each side over the least whole factor
 that holds it within them and to a quarter of the pictures term
@@ -1812,8 +1813,8 @@ picture laid 5000 px square at scale 2 would take a 42 MiB copy and
 leave the six pictures after it their placeholders; held to the share
 it is a 1667 square at 6 and all seven show. Such a box shows soft
 where its copy finds that room, else keeps its placeholder, as any copy
-refused does; an SVG whose copy was made is painted again at the
-copy's size (below, "Painting again at the box"). A box within the
+refused does; an SVG is painted again at the copy's size, its copy
+made or refused (below, "Painting again at the box"). A box within the
 bounds is copied whole. Inline,
 block-level and floated pictures, in a link or not, are laid and drawn
 alike. A copy is made an axis at a time, in the cheaper order, so its
@@ -1995,10 +1996,22 @@ at that box, so it is sharp there, as a browser's SVG image is:
   apart from `PAGE_PAINT_WORK` so painting again never leaves a picture
   still to come unpainted, and given again whole for each width, height
   and scale the page is laid at, so many resizes never spend it out.
-  Its halvings go no lower than more than a pixel past the pixels it
-  has on either side (td-picture's `Paint::least`), so none paints it
-  no sharper; a page with less of its repaint work left than clearing
-  that least takes refuses it unposted, its body not read in vain.
+  Its attempts are the box's halvings alone, never held lower by
+  sixteenths as a first painting's are, so it comes in the box's pixels
+  over the factor or twice, four or eight times it, each side rounded
+  up, which the layout draws at that multiple with no copy when the
+  settle's relayout lays it in the box it was painted for. One short
+  of work for the box comes at the next halving below, at up to half
+  the linear resolution and drawn as squares, where a hold by
+  sixteenths would have come nearer the box and been drawn through a
+  copy, which beside the old pixels might be refused. Its halvings go
+  no lower than more than a pixel past the pixels it has on either
+  side (td-picture's `Paint::least`), so none paints it no sharper,
+  but for a box whose copy was refused, which any halving shows
+  sharper than its placeholder; a page with less of its repaint work
+  left than clearing the last halving at or above that least takes
+  (`td_picture::last_halving`), its least attempt, refuses it
+  unposted, its body not read in vain.
 - **Shown.** Until it comes, the pixels it has are fitted to the box,
   as a raster's are. It comes into the inbox; those come are shown
   together by the next settle, which waits while one is out, up to
@@ -2007,10 +2020,16 @@ at that box, so it is sharp there, as a browser's SVG image is:
   one each. The settle swaps each for the
   old one, keeping its natural size and density, so the relayout lays
   the same boxes, and lets the old ones go on the render thread. One
-  that comes for a picture since replaced is let go; one for a box the
-  picture has since left is shown, being nearer it than the old, and
-  its new box asked for after. A replacement shown starts its painting
-  again anew, whatever the one it replaced was painted for.
+  that comes for a picture since replaced is let go; so is one for a
+  box other than the one the layout shown lays the picture in, the
+  window resized while it was out, at the settle, on the render thread,
+  and that box is asked for after, as is the box it was painted for
+  should the page come back to it: shown, it would need a copy beside
+  its old pixels, which might be refused. Another picture come in the
+  same settle may still move its box in the relayout; it is then
+  copied there, or for one layout refused, until it is painted again
+  for the new box. A replacement shown starts its painting again
+  anew, whatever the one it replaced was painted for.
 - **Refused.** One refused keeps the picture shown and its box is not
   asked for again: for its work, until the page's repaint work is given
   again; for anything else, for good, but for room as below. One
@@ -2024,38 +2043,46 @@ at that box, so it is sharp there, as a browser's SVG image is:
   the next `repaint` with none running, it is asked again. Each such
   asking follows one more laid, so it ends; one refused with none come
   or laid meanwhile is refused for good. A box whose copy the layout
-  refused has no fit and is not painted again: its placeholder stays.
+  refused, its placeholder drawn, is painted again for that box, at
+  any halving down to `LEAST_SHARE`, though its pixels are within one
+  of the box's: it needs no copy, so it is shown once it comes. Its
+  placeholder shows from the relayout that refused the copy, a resize
+  say, until then: `REPAINT_SETTLE` and the painting.
   Leaving the page, or `Escape` while pictures come, closes its inbox,
   which stops the painter as a first painting's; what it puts after is
   let go, and the page paints none again.
 
 Its memory: while it paints, the term holds the old pixels, their copy
 fitted to the box in the layout shown (none where the box is a whole
-multiple of them), the new, and the painter's scratch, drawing and
-layers; once it comes, the old, their copy and the new until the
-settle, then the new until the relayout lets the old copy go. The new
-is charged as it is painted, before the old is let go, so the peak is
-the old, their copy, the new and a first painting's scratch, and in a
-batch every other come and not yet laid with its old pixels and copy:
-for a box within td-ui's bounds and the copy share, the copy is the
-box's own size, so a box near half the term paints first at half its
-scale. Such a one is asked again once, the old copy then let go and the
-half-scale pixels, each side half the box's rounded up and marked as
-painted for the box, drawn at 2 with none (td-page/DESIGN.md §5; so at
-4 or 8), and comes whole, an odd box
-too: a 600 by 400 SVG laid 1600.5 by 900.5 CSS px at scale 2 comes in
-1601 by 901 and then 3201 by 1801 pixels. Five 1000 by 562 SVGs laid
-1600 by 900 at scale 1, painted again in one batch, come whole, those
-refused for room beside the batch asked again after it. What remains:
-a picture whose old pixels, their copy and the new pass the term with
-nothing else to let go, and no halving above the pixels it has, is
-refused for good and keeps its copy (the 200-box diagram and the
-gradient at scale 2 below). `measure_repaints`
-(ignored; run alone, release) paints each typical picture, first
-painted at its natural size, again as the window would at a 1600 by
-900 CSS px box, the term holding the old pixels' copy; each cell is
-the pixels it comes in, the work spent, the time, the term held before
-and with the new, and for one short of room its asking again:
+multiple of them, or the copy was refused), the new, and the painter's
+scratch, drawing and layers; once it comes, the old, their copy and
+the new until the settle; then, while the relayout lays it, the new
+and the old copy, held by the layout shown beside it, and no copy of
+the new where the relayout lays it in the box it was painted for,
+which is drawn with none, until the relayout lets the old copy go. The
+new is charged as it is painted, before the old is let go, so the peak
+is the old, their copy, the new and a first painting's scratch, and in
+a batch every other come and not yet laid with its old pixels and
+copy: for a box within td-ui's bounds and the copy share, the copy is
+the box's own size, so a box near half the term paints first at half
+its scale. Such a one is asked again once, the old copy then let go
+and the half-scale pixels, each side half the box's rounded up and
+marked as painted for the box, drawn at 2 with none (td-page/DESIGN.md
+§5; so at 4 or 8, and past td-ui's bounds at those times the copy's
+factor), and comes whole, an odd box too: a 600 by 400 SVG laid 1600.5
+by 900.5 CSS px at scale 2 comes in 1601 by 901 and then 3201 by 1801
+pixels. Five 1000 by 562 SVGs laid 1600 by 900 at scale 1, painted
+again in one batch, come whole, those refused for room beside the
+batch asked again after it. What remains: a picture whose old pixels,
+their copy and the new pass the term with nothing else to let go, and
+no halving above the pixels it has, is refused for good and keeps its
+copy (the 200-box diagram and the gradient at scale 2 below).
+`measure_repaints` (ignored; run alone, release) paints each typical
+picture, first painted at its natural size, again as the window would
+at a 1600 by 900 CSS px box, the term holding the old pixels' copy;
+each cell is the pixels it comes in, the work spent, the time, the
+term held before and with the new, and for one short of room its
+asking again:
 
 | Picture                       | Scale 1                                 | Scale 2                                                                  |
 | ----------------------------- | --------------------------------------- | ------------------------------------------------------------------------ |

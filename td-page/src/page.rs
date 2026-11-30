@@ -321,10 +321,14 @@ pub struct Laid {
     joins: BudgetVec<(u32, u32)>,
     /// Each inline picture laid, fitted to its box, by node index.
     fits: BudgetVec<Fit>,
-    /// The node indices of pictures whose copy was refused, for room or
-    /// for `FIT_WORK`, in order: each keeps its placeholder.
-    short: BudgetVec<usize>,
+    /// The pictures whose copy was refused, for room or for `FIT_WORK`,
+    /// by node index: each node's index and its box's size in device
+    /// pixels. Each keeps its placeholder.
+    short: BudgetVec<Short>,
 }
+
+/// A picture whose copy was refused: its node's index and its box.
+type Short = (usize, usize, usize);
 
 /// `painted`, in tree order with `parents` worked out over it, ordered
 /// by how many floats, inline-blocks and flex and grid items each box
@@ -384,9 +388,9 @@ pub struct Fit {
 
 /// What a picture's box draws: the picture itself at a whole multiple of
 /// its size, each pixel a square that many device pixels on a side; else
-/// a copy fitted to the box, shared with a later layout that lays it at
-/// the same size, drawn so at the multiple `within` gives, 1 for any box
-/// within td-ui's bounds.
+/// a copy fitted to the box, shared with a later layout that lays the
+/// same picture at the same size, drawn so at the multiple `within`
+/// gives, 1 for any box within td-ui's bounds.
 enum Drawn {
     Scaled(BudgetShared<Inline>, usize),
     Copy(BudgetShared<FitCopy>, usize),
@@ -400,8 +404,8 @@ pub const SOFT_COPY_SHARE: usize = 4;
 /// The factor `within` gives a box `width` by `height` device pixels laid
 /// with pictures charged to `term`: its pixels held to `SOFT_COPY_SHARE`
 /// of it. A caller painting a picture again for its box paints it at the
-/// box over this, each side rounded up, which a layout draws at it with
-/// no copy (`fit`).
+/// box over this, or twice, four or eight times it, each side rounded up,
+/// which a layout draws at that with no copy (`fit`).
 pub fn copy_factor(width: usize, height: usize, term: &Budget) -> usize {
     within(width, height, term.limit() / SOFT_COPY_SHARE / 4)
 }
@@ -448,11 +452,11 @@ fn device(at: f64, size: f64, scale: f64) -> usize {
 /// Each picture of `pictures` that `layout` lays fitted to its box, in
 /// device pixels at `scale`, its inline boxes and then its block-level
 /// ones: drawn scaled when the box is a whole multiple of its size, else
-/// a copy `reuse` made at that size shared, else one made and charged to
-/// the pictures term within `FIT_WORK` steps a layout, a box past td-ui's
-/// bounds by a copy within them drawn at a multiple (`within`); one
-/// refused, for room or work, left out and counted, its placeholder
-/// drawn. By node index.
+/// a copy `reuse` made of that picture at that size shared, else one made
+/// and charged to the pictures term within `FIT_WORK` steps a layout, a
+/// box past td-ui's bounds by a copy within them drawn at a multiple
+/// (`within`); one refused, for room or work, left out and counted, its
+/// placeholder drawn. By node index.
 fn fit(
     layout: &Layout,
     pictures: &Set,
@@ -460,7 +464,7 @@ fn fit(
     scale: f64,
     cancel: &AtomicBool,
     memory: &Budget,
-) -> Result<(BudgetVec<Fit>, BudgetVec<usize>), Error> {
+) -> Result<(BudgetVec<Fit>, BudgetVec<Short>), Error> {
     let mut fits = BudgetVec::new(memory)?;
     let mut short = BudgetVec::new(memory)?;
     let mut work = pictures.work();
@@ -488,7 +492,9 @@ fn fit(
             return Err(Error::Cancelled);
         }
         let index = node.index();
-        if fits.iter().any(|fit: &Fit| fit.node == index) || short.contains(&index) {
+        if fits.iter().any(|fit: &Fit| fit.node == index)
+            || short.iter().any(|&(node, ..): &Short| node == index)
+        {
             continue;
         }
         let (width, height) = (device(x, w, scale), device(y, h, scale));
@@ -496,19 +502,22 @@ fn fit(
             continue;
         }
         // A picture painted for this very box, in its pixels over a whole
-        // factor rounded up, the copy's or a half, quarter or eighth of
-        // the box short of room, holds the box stretched onto them: drawn
-        // at that factor with no copy, it is cut at the box's edge by
-        // less than one of its pixels. Any other is copied.
+        // factor rounded up, the copy's or its halvings short of work or
+        // room, twice, four or eight times it, holds the box stretched
+        // onto them: drawn at that factor with no copy, it is cut at the
+        // box's edge by less than one of its pixels. Any other is copied.
         let factor = copy_factor(width, height, pictures.term());
         let exact = |k: usize| {
             picture.painted_for() == Some((width, height))
                 && picture.picture().width == width.div_ceil(k)
                 && picture.picture().height == height.div_ceil(k)
         };
-        let scaled = picture
-            .factor(width, height)
-            .or_else(|| [factor, 2, 4, 8].into_iter().find(|&k| exact(k)));
+        let scaled = picture.factor(width, height).or_else(|| {
+            [1, 2, 4, 8]
+                .into_iter()
+                .filter_map(|k: usize| factor.checked_mul(k))
+                .find(|&k| exact(k))
+        });
         let copy = match scaled {
             Some(factor) => Drawn::Scaled(picture.try_clone()?, factor),
             None => {
@@ -516,8 +525,12 @@ fn fit(
                     .and_then(|old| old.fit_of(node))
                     .filter(|old| old.width == width && old.height == height)
                     .and_then(|old| match &old.copy {
-                        Drawn::Copy(copy, _) => Some(copy.try_clone()),
-                        Drawn::Scaled(..) => None,
+                        // Another picture laid in the box, a candidate
+                        // switched or one painted again, is copied anew.
+                        Drawn::Copy(copy, _) if copy.from() == picture.serial() => {
+                            Some(copy.try_clone())
+                        }
+                        Drawn::Copy(..) | Drawn::Scaled(..) => None,
                     })
                     .transpose()?;
                 let made = match kept {
@@ -536,7 +549,7 @@ fn fit(
                     return Err(Error::Cancelled);
                 }
                 let Some(copy) = made else {
-                    short.try_push(index)?;
+                    short.try_push((index, width, height))?;
                     continue;
                 };
                 Drawn::Copy(copy, factor)
@@ -550,7 +563,7 @@ fn fit(
         })?;
     }
     fits.sort_unstable_by_key(|fit| fit.node);
-    short.sort_unstable();
+    short.sort_unstable_by_key(|&(node, ..)| node);
     Ok((fits, short))
 }
 
@@ -706,8 +719,8 @@ fn ancestry(
 impl Laid {
     /// `styled` laid out for `want` with `measure`, its output charged to
     /// `memory` beside `retained` bytes of output kept; `pictures` laid at
-    /// their size and fitted to their boxes, the copies `reuse` made at
-    /// the same size shared.
+    /// their size and fitted to their boxes, the copies `reuse` made of
+    /// the same pictures at the same size shared.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         styled: BudgetShared<Styled>,
@@ -905,7 +918,25 @@ impl Laid {
     /// Whether `node`'s picture was settled but its copy refused: its
     /// placeholder is drawn.
     pub fn refused(&self, node: NodeId) -> bool {
-        self.short.binary_search(&node.index()).is_ok()
+        self.short_box(node).is_some()
+    }
+
+    /// The size in device pixels of the box of `node`'s picture whose copy
+    /// was refused, if it was.
+    fn short_box(&self, node: NodeId) -> Option<(usize, usize)> {
+        let at = self
+            .short
+            .binary_search_by_key(&node.index(), |&(node, ..)| node)
+            .ok()?;
+        self.short
+            .get(at)
+            .map(|&(_, width, height)| (width, height))
+    }
+
+    /// The size in device pixels of the box the picture of `node` is laid
+    /// in, drawn or, its copy refused, its placeholder.
+    pub fn laid_box(&self, node: NodeId) -> Option<(usize, usize)> {
+        self.fit_box(node).or_else(|| self.short_box(node))
     }
 
     /// How many pictures it draws from copies of their own.
@@ -1062,7 +1093,7 @@ impl Laid {
                     + self.outer.capacity() * 4
                     + self.joins.capacity() * 8
                     + self.fits.capacity() * std::mem::size_of::<Fit>()
-                    + self.short.capacity() * std::mem::size_of::<usize>(),
+                    + self.short.capacity() * core::mem::size_of::<Short>(),
             )
     }
 }
@@ -1083,6 +1114,13 @@ pub(crate) mod tests {
     use std::cell::Cell;
     use td_ui::prose::Metrics;
     use td_ui::raster::Scale;
+
+    impl Laid {
+        /// The bytes `bytes` counts for its refused pictures.
+        pub(crate) fn short_bytes(&self) -> usize {
+            self.short.capacity() * core::mem::size_of::<(usize, usize, usize)>()
+        }
+    }
 
     thread_local! {
         /// Whether `Laid::new` sets its flag once laid out, before the walk.

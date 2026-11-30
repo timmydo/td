@@ -79,11 +79,18 @@ so the halvings after it have the rest. Each is first held to the
 pixels of the box its share pays to clear (td-page's `PIXEL_WORK` a
 pixel), shrinking its scale by sixteenths down to where the next
 begins, so a page nearly spent paints a small picture at once rather
-than wasting an attempt at full size. An attempt refused for its work
-or room, or held past its range, is followed by the next; past the
-last, or refused for anything else (edges, layers, cancel), the
-picture is refused. Lending half has costs, accepted so each halving is
-funded (td-web/DESIGN.md §10, "SVG pictures"): a picture is painted at
+than wasting an attempt at full size. One painted for a box
+(`Paint::object`) is not held so: its attempts are the box's halvings
+alone, an attempt its share cannot clear passed on to the next, so it
+comes in the box's pixels over the scale's power of two, each side
+rounded up, which a layout draws at that multiple with no copy
+(td-page/DESIGN.md §5); its last is at `last_halving(least)`, so a
+caller reckons the work its least attempt takes. An attempt refused
+for its work or room, or held past its range, is followed by the next;
+past the last, or refused for anything else (edges, layers, cancel),
+the picture is refused. Lending half has costs, accepted so each
+halving is funded (td-web/DESIGN.md §10, "SVG pictures"): a picture is
+painted at
 its full scale only with twice its cost left; one that spends `each`
 at its scale in many ops, and costs more at half of it than half of
 what its total then has left, lands a halving lower; and a small

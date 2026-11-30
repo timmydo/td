@@ -3,7 +3,7 @@
 //! fitted to the boxes it is laid in, and the set a layout lays, by node.
 //! Where the pictures come from, and on what thread, is the caller's.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::memory::Resident;
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetVec};
@@ -82,8 +82,13 @@ pub struct Inline {
     /// The box in device pixels it was painted for (`with_box`), each
     /// side saturated to `u32`; none, which no box laid is, as (0, 0).
     painted_for: (u32, u32),
+    /// Which picture it is (`serial`).
+    serial: u64,
     witness: Witnessed,
 }
+
+/// The next `Inline`'s serial.
+static SERIAL: AtomicU64 = AtomicU64::new(0);
 
 /// What an `Inline`'s natural size is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -119,6 +124,8 @@ impl Inline {
             kind: Natural::Pixels,
             source: None,
             painted_for: (0, 0),
+            // A 64-bit count never comes round again.
+            serial: SERIAL.fetch_add(1, Ordering::Relaxed),
             witness: Witnessed {
                 witness,
                 what: "inline",
@@ -161,6 +168,13 @@ impl Inline {
         let widen = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
         let (w, h) = self.painted_for;
         (w > 0 && h > 0).then(|| (widen(w), widen(h)))
+    }
+
+    /// Which picture it is: each made (`new`, `painted`, `ratio`) is
+    /// another, never one let go, and kept by its `with_*`s and its
+    /// copies (`FitCopy::from`).
+    pub fn serial(&self) -> u64 {
+        self.serial
     }
 
     /// The body it was painted from, if it keeps one.
@@ -314,16 +328,20 @@ impl Inline {
             fitted: Resident::new(fitted, charge, capacity).ok()?,
             // An average of opaque pixels is opaque.
             opaque: self.opaque,
+            from: self.serial,
             _witness: self.witness.also("fit"),
         })
     }
 }
 
 /// A picture fitted to the box a layout lays it in, charged to its page's
-/// pictures term, shared by the layouts that lay it at that size.
+/// pictures term, shared by the layouts that lay that picture at that
+/// size.
 pub struct FitCopy {
     fitted: Resident<Fitted>,
     opaque: bool,
+    /// The serial of the picture it was fitted from.
+    from: u64,
     /// Held for its drop.
     _witness: Witnessed,
 }
@@ -335,6 +353,11 @@ impl FitCopy {
 
     pub fn opaque(&self) -> bool {
         self.opaque
+    }
+
+    /// The serial of the picture it was fitted from (`Inline::serial`).
+    pub fn from(&self) -> u64 {
+        self.from
     }
 }
 
@@ -690,7 +713,9 @@ pub(crate) mod tests {
             assert_eq!(ratio(none, 1.0), (None, None, None), "{none:?}");
         }
         // No larger than it was without a density, but for the box it
-        // was painted for: 8 bytes, a KiB at `MAX_PICTURES`.
-        assert!(std::mem::size_of::<Inline>() <= 120);
+        // was painted for and its serial: 8 bytes each, a KiB each at
+        // `MAX_PICTURES`. A `u32` serial would save nothing: the fields
+        // beside it leave less than 4 bytes of padding.
+        assert!(std::mem::size_of::<Inline>() <= 128);
     }
 }

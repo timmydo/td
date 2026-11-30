@@ -538,6 +538,23 @@ pub struct Paint<'a> {
 /// past three halvings is refused.
 pub const LEAST_SHARE: f64 = 1.0 / 8.0;
 
+/// The divisor of its asked scale a picture painted for a box makes its
+/// last attempt at, `least` held as `Paint::least` is: the last halving
+/// at or above it, 1, 2, 4 or 8. Its pixels are the box's over this, each
+/// side rounded up, so a caller reckons the work that attempt takes.
+pub fn last_halving(least: f64) -> usize {
+    let least = if least.is_nan() {
+        1.0
+    } else {
+        least.clamp(LEAST_SHARE, 1.0)
+    };
+    let mut halving = 1;
+    while 1.0 / (2 * halving) as f64 >= least {
+        halving *= 2;
+    }
+    halving
+}
+
 /// An SVG picture painted: its pixels, its natural size in CSS px, which
 /// it is laid at whatever its pixels, whether that is its ratio alone,
 /// and the device pixels to a CSS px it was painted at.
@@ -643,8 +660,9 @@ fn empty(
 /// before it returns. Each attempt spends at most `paint.each` from
 /// `paint.work`, and all of them `paint.total`; one that may be followed
 /// spends at most half of what is left, and each at first no more pixels
-/// than its share pays to clear. One refused for its work or room is
-/// painted again at half the scale, down to `paint.least` of it. It reads
+/// than its share pays to clear, held lower by sixteenths but for a box,
+/// which is painted at its halvings alone. One refused for its work or
+/// room is painted again at half the scale, down to `paint.least` of it. It reads
 /// no other document: td-svg resolves no URL but `#id` within this one,
 /// so a picture's `<image>`, `<use>` or `url()` naming another fetches
 /// nothing and draws nothing (td-svg/DESIGN.md §6).
@@ -724,7 +742,9 @@ pub fn paint_inline(
         };
         let lowest = if last { least } else { scale / 2.0 };
         let mut held = scale;
-        while !cleared(held) && held * (15.0 / 16.0) >= lowest {
+        // For a box, only at its halvings: in the box's pixels over a
+        // power of two, which a layout draws with no copy.
+        while !snap && !cleared(held) && held * (15.0 / 16.0) >= lowest {
             held *= 15.0 / 16.0;
         }
         let outcome = if cleared(held) {
@@ -1294,10 +1314,16 @@ mod tests {
         assert_eq!(size(&painted), (192, 96));
         assert_eq!((painted.natural, painted.scale), ((24.0, 12.0), 2.0));
         assert!(opaque(&painted));
-        // Held to the box's pixels its share clears, 10000 of 18432,
-        // not its natural size's.
+        // Its share clearing 10000 of the box's 18432 pixels, not held
+        // lower by sixteenths but halved: painted in the box's pixels over
+        // 2, an odd side's rounded up, which a layout draws with no copy.
         let empty = svg("width='24' height='12'", "");
         let painted = painted_for(&empty, 2.0, Some((96.0, 48.0)), 20_000);
+        assert_eq!(size(&painted), (96, 48));
+        let painted = painted_for(&empty, 1.0, Some((101.0, 51.0)), 6_000);
+        assert_eq!(size(&painted), (51, 26));
+        // At its natural size, held to the pixels its share clears.
+        let painted = painted_for(&empty, 8.0, None, 20_000);
         let (width, height) = size(&painted);
         assert!(
             width > 96 && width < 192 && width * height <= 10_000,
@@ -1620,6 +1646,60 @@ mod tests {
         let (out, _, _, left) = painted_within(&body, 1.0, (6400, 6400), 64 << 20);
         assert_eq!(size(&out.unwrap()), (80, 80));
         assert_eq!(left, 0);
+    }
+
+    /// A picture painted for a box makes its last attempt at the last
+    /// halving at or above its least, held as `Paint::least` is: with
+    /// work for that attempt's pixels alone, it comes there.
+    #[test]
+    fn the_last_halving_is_the_least_attempts() {
+        for (least, halving) in [
+            (1.0, 1),
+            (0.69, 1),
+            (0.5, 2),
+            (0.49, 2),
+            (0.3, 2),
+            (0.25, 4),
+            (0.125, 8),
+            (0.01, 8),
+            (f64::NAN, 1),
+        ] {
+            assert_eq!(last_halving(least), halving, "{least}");
+        }
+        let body = svg("width='10' height='5'", "");
+        for least in [1.0, 0.69, 0.3, 0.2] {
+            let halving = last_halving(least);
+            let pixels = (101usize.div_ceil(halving), 51usize.div_ceil(halving));
+            let work = (pixels.0 * pixels.1) as u64 * td_page::vector::PIXEL_WORK;
+            let term = td_alloc::Budget::new(64 << 20).unwrap();
+            let mut left = work;
+            let paint = Paint {
+                scale: 1.0,
+                least,
+                object: Some((101.0, 51.0)),
+                each: work,
+                work: &mut left,
+                cancel: &AtomicBool::new(false),
+                total: u64::MAX,
+            };
+            let painted = paint_inline(body.as_bytes(), &term, LIMITS, paint).unwrap();
+            assert_eq!(size(&painted), pixels, "{least}");
+            // A unit less is refused.
+            let mut left = work - 1;
+            let paint = Paint {
+                scale: 1.0,
+                least,
+                object: Some((101.0, 51.0)),
+                each: work,
+                work: &mut left,
+                cancel: &AtomicBool::new(false),
+                total: u64::MAX,
+            };
+            assert!(
+                paint_inline(body.as_bytes(), &term, LIMITS, paint).is_err(),
+                "{least}"
+            );
+        }
     }
 
     /// Refused for its work, its room, its body, its text or a cancel:

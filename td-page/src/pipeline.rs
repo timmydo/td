@@ -1704,6 +1704,210 @@ pub(crate) mod tests {
         }
     }
 
+    /// Past td-ui's bounds, a picture painted for its box at the copy's
+    /// factor or a halving of it, twice, four or eight times the factor,
+    /// is drawn at that with no copy: a 20000 px box's copy is at 3, and
+    /// one painted at 6, a halving short of room, is drawn at 6.
+    #[test]
+    fn a_picture_painted_for_its_box_at_a_halving_of_its_factor_is_drawn_at_it() {
+        use crate::inline::{Inline, Shown};
+        use crate::memory::Resident;
+        use td_alloc::BudgetVec;
+        use td_ui::picture::Fitted;
+        let root = Budget::new(512 << 20).unwrap();
+        let made = made("<img src=/a.svg width=20000 height=10>", WANT, &root).unwrap();
+        let node = made.tree.pictures()[0];
+        let term = Budget::new(16 << 20).unwrap();
+        assert_eq!(crate::page::copy_factor(20000, 10, &term), 3);
+        for (size, factor) in [
+            ((6667, 4), Some(3)),
+            ((3334, 2), Some(6)),
+            ((1667, 1), Some(12)),
+            ((834, 1), Some(24)),
+            ((3333, 2), None),
+        ] {
+            let bgra = [1, 2, 3, 255].repeat(size.0 * size.1);
+            let charge = term.charge(bgra.len()).unwrap();
+            let capacity = bgra.capacity();
+            let picture = Resident::new(
+                Fitted {
+                    width: size.0,
+                    height: size.1,
+                    bgra,
+                },
+                charge,
+                capacity,
+            )
+            .unwrap();
+            let inline = Inline::painted(picture, (20000.0, 10.0), None).with_box((20000, 10));
+            let mut shown = BudgetVec::new(&term).unwrap();
+            shown
+                .try_push(Shown::new(node, BudgetShared::new(&term, inline).unwrap()))
+                .unwrap();
+            let want = Want {
+                pictures: 1,
+                ..WIDER
+            };
+            let page = relaid(Again {
+                pictures: Some(Set::new(shown, &term, 32 << 20).unwrap()),
+                ..again_of(&made, Rung::Own, None, false, want, &root)
+            })
+            .unwrap();
+            let laid = page.laid.as_ref().unwrap();
+            assert_eq!(laid.fit_box(node), Some((20000, 10)), "{size:?}");
+            assert_eq!(laid.factor(node.index()), factor, "{size:?}");
+            assert_eq!(laid.copies(), usize::from(factor.is_none()), "{size:?}");
+        }
+    }
+
+    /// Pictures whose copies were refused are found by node, though the
+    /// inline boxes are fitted before the block-level ones whatever their
+    /// order: each its box, its placeholder drawn, and counted in the
+    /// layout's bytes.
+    #[test]
+    fn refused_pictures_are_found_by_node_out_of_fitting_order() {
+        use crate::inline::{Inline, Shown};
+        use crate::memory::Resident;
+        use td_alloc::BudgetVec;
+        use td_ui::picture::Fitted;
+        let root = Budget::new(512 << 20).unwrap();
+        let text = "<img src=/a.png width=30 height=9 style=display:block>\
+                    <img src=/b.png width=31 height=9>";
+        let made = made(text, WANT, &root).unwrap();
+        let nodes = made.tree.pictures();
+        let (block, inline) = (nodes[0], nodes[1]);
+        assert!(block.index() < inline.index());
+        let term = Budget::new(16 << 20).unwrap();
+        let mut shown = BudgetVec::new(&term).unwrap();
+        for node in [block, inline] {
+            let bgra = [1, 2, 3, 255].repeat(6);
+            let charge = term.charge(bgra.len()).unwrap();
+            let capacity = bgra.capacity();
+            let picture = Resident::new(
+                Fitted {
+                    width: 3,
+                    height: 2,
+                    bgra,
+                },
+                charge,
+                capacity,
+            )
+            .unwrap();
+            let inline = Inline::new(picture, (3, 2), None);
+            shown
+                .try_push(Shown::new(node, BudgetShared::new(&term, inline).unwrap()))
+                .unwrap();
+        }
+        let laid_with = |pictures, count| {
+            let want = Want {
+                pictures: count,
+                ..WIDER
+            };
+            relaid(Again {
+                pictures,
+                ..again_of(&made, Rung::Own, None, false, want, &root)
+            })
+            .unwrap()
+            .laid
+            .unwrap()
+        };
+        // No work for a copy: both refused.
+        let laid = laid_with(Some(Set::new(shown, &term, 0).unwrap()), 2);
+        assert_eq!((laid.short(), laid.copies()), (2, 0));
+        assert!(laid.refused(block) && laid.refused(inline));
+        assert_eq!(laid.laid_box(block), Some((30, 9)));
+        assert_eq!(laid.laid_box(inline), Some((31, 9)));
+        assert_eq!(laid.fit_box(block), None);
+        let none = laid_with(None, 2);
+        assert!(laid.short_bytes() >= 2 * 24);
+        assert_eq!(laid.bytes() - none.bytes(), laid.short_bytes());
+    }
+
+    /// A relayout shares the old layout's copy for a box of the same size
+    /// only when it lays the same picture there: another, decoded, a
+    /// first painting, one painted for another box or one painted for
+    /// this box at 1/16, is copied anew, in its own pixels, and shared
+    /// by its own next layout.
+    #[test]
+    fn a_copy_is_shared_only_with_its_own_picture() {
+        use crate::inline::{Inline, Shown};
+        use crate::memory::Resident;
+        use td_alloc::BudgetVec;
+        use td_ui::picture::Fitted;
+        let root = Budget::new(512 << 20).unwrap();
+        let made = made("<img src=/a.png width=30 height=9>", WANT, &root).unwrap();
+        let node = made.tree.pictures()[0];
+        let term = Budget::new(16 << 20).unwrap();
+        let picture = |(width, height): (usize, usize), pixel: [u8; 4]| {
+            let bgra = pixel.repeat(width * height);
+            let charge = term.charge(bgra.len()).unwrap();
+            let capacity = bgra.capacity();
+            Resident::new(
+                Fitted {
+                    width,
+                    height,
+                    bgra,
+                },
+                charge,
+                capacity,
+            )
+            .unwrap()
+        };
+        let shared = |inline| BudgetShared::new(&term, inline).unwrap();
+        let want = Want {
+            pictures: 1,
+            ..WIDER
+        };
+        let laid_with = |inline: &BudgetShared<Inline>, old: Option<BudgetShared<Laid>>| {
+            let mut shown = BudgetVec::new(&term).unwrap();
+            shown
+                .try_push(Shown::new(node, inline.try_clone().unwrap()))
+                .unwrap();
+            // Kept: one let go first shares nothing.
+            let keep = old.is_some();
+            let page = relaid(Again {
+                pictures: Some(Set::new(shown, &term, 32 << 20).unwrap()),
+                ..again_of(&made, Rung::Own, old, keep, want, &root)
+            })
+            .unwrap();
+            page.laid.unwrap()
+        };
+        let copy_of = |laid: &Laid| laid.fit_copy(node.index()).unwrap().try_clone().unwrap();
+        let (red, green) = ([0, 0, 255, 255], [0, 255, 0, 255]);
+        let first = shared(Inline::new(picture((4, 4), red), (4, 4), None));
+        let old = laid_with(&first, None);
+        assert_eq!(old.fit_box(node), Some((30, 9)));
+        let kept = copy_of(&old);
+        assert_eq!(&kept.fitted().bgra[..4], &red);
+        let painted = |size, for_box: Option<(usize, usize)>| {
+            let inline = Inline::painted(picture(size, green), (30.0, 9.0), None);
+            match for_box {
+                Some(laid) => inline.with_box(laid),
+                None => inline,
+            }
+        };
+        for (name, other) in [
+            ("decoded", Inline::new(picture((4, 4), green), (4, 4), None)),
+            ("first painting", painted((4, 4), None)),
+            ("another box", painted((16, 5), Some((31, 9)))),
+            ("this box at 1/16", painted((2, 1), Some((30, 9)))),
+        ] {
+            let other = shared(other);
+            let laid = laid_with(&other, Some(old.try_clone().unwrap()));
+            assert_eq!(laid.copies(), 1, "{name}");
+            let copy = copy_of(&laid);
+            assert!(!BudgetShared::ptr_eq(&copy, &kept), "{name}");
+            assert_eq!(copy.fitted().width, 30, "{name}");
+            assert_eq!(&copy.fitted().bgra[..4], &green, "{name}");
+            // Its own next layout, made as a caller's relayout makes one,
+            // shares it.
+            let again = laid_with(&other, Some(laid));
+            assert!(BudgetShared::ptr_eq(&copy_of(&again), &copy), "{name}");
+        }
+        let again = laid_with(&first, Some(old));
+        assert!(BudgetShared::ptr_eq(&copy_of(&again), &kept));
+    }
+
     /// A relayout stepped down to the user-agent sheets lays the
     /// pictures it was given, and says so; rung 3's text says it lays
     /// none.

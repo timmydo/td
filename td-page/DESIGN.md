@@ -434,7 +434,18 @@ each clip shape, and four icons byte for byte.
   alone, kept to one part in 2^24, at any density, which td-layout lays
   filling the width it has. `Inline` keeps its natural size as `u32`s,
   as a layout's sizes are, and its density as an `f32`; the box a
-  picture was painted for adds 8 bytes, 120 in all.
+  picture was painted for and its serial add 8 bytes each, 128 in all;
+  a `FitCopy` keeps the serial of the picture it was fitted from, 8
+  bytes more each, charged to the pictures term with its copy.
+- Each `Inline` made has a serial of its own, from a 64-bit count that
+  never comes round again, kept by its `with_*`s and set in every copy
+  fitted from it (`FitCopy::from`). A layout shares an older one's copy
+  for a box of the same size only when the picture laid there has the
+  copy's serial: another, a `source` switched, a picture painted again
+  or one replacing it, is copied anew from its own pixels, so no copy
+  of a picture let go is drawn for the one after it. The serial is not
+  a pointer, so a new picture at a freed one's address is not mistaken
+  for it, and keeps no old picture alive past its caller's last share.
 - An `Inline` may keep its SVG body (`Inline::with_source`), shared and
   charged where its caller keeps it, for painting it again; it travels
   with the picture into every `Set` and is let go with it.
@@ -444,13 +455,14 @@ each clip shape, and four icons byte for byte.
   copy for it would have: the box's, or over `copy_factor` past td-ui's
   bounds, the factor `Laid` fits the box's copy at. A picture painted
   for its very box (`Inline::with_box`) in pixels each side the box's
-  over a factor rounded up, the copy's factor, or 2, 4 or 8, the sizes
-  a painting again halved for its room comes in, holds the box
-  stretched onto them: `fit` draws it at that factor with no copy, as
-  it draws one whose box is a whole multiple of it, cut at the box's
-  edge by less than one of its pixels. Past td-ui's bounds that is just
-  what the copy is; within them a copy would fit it to the box exactly,
-  so the cut is the cost of drawing with none. Any other picture of
-  such a size, a first painting made for no box, one painted for
-  another box or a decoded one, is copied and fitted exactly. A
-  navigated SVG document is not shown.
+  over a factor rounded up, the copy's factor or two, four or eight
+  times it, the sizes a painting again halved for its work or room
+  comes in (td-picture paints one for a box at its halvings alone),
+  holds the box stretched onto them: `fit` draws it at that factor with
+  no copy, as it draws one whose box is a whole multiple of it, cut at
+  the box's edge by less than one of its pixels. Past td-ui's bounds
+  that is just what the copy is; within them a copy would fit it to
+  the box exactly, so the cut is the cost of drawing with none. Any
+  other picture of such a size, a first painting made for no box, one
+  painted for another box or a decoded one, is copied and fitted
+  exactly. A navigated SVG document is not shown.

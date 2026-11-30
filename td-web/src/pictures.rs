@@ -604,10 +604,12 @@ struct Next {
 }
 
 impl Next {
-    /// The work clearing its least attempt's pixels takes: a page with
-    /// less left refuses it unpainted.
+    /// The work clearing its least attempt's pixels takes, the last
+    /// halving at or above its least (`td_picture::last_halving`): a page
+    /// with less left refuses it unpainted.
     fn least_work(&self) -> u64 {
-        let side = |target: usize| (target as f64 * self.least).ceil() as u64;
+        let halving = td_picture::last_halving(self.least);
+        let side = |target: usize| target.div_ceil(halving) as u64;
         side(self.target.0)
             .saturating_mul(side(self.target.1))
             .saturating_mul(td_page::vector::PIXEL_WORK)
@@ -1117,12 +1119,15 @@ impl Pictures {
 
     /// Those come so far laid by the next relayout: a replacement come
     /// takes its picture's place, the one it replaces handed to
-    /// `let_go`, and a choice made again while it was out is wanted.
+    /// `let_go`, and a choice made again while it was out is wanted. A
+    /// painting again for a box other than the one `laid`, the layout
+    /// shown, lays its picture in is handed to `let_go` instead, so one
+    /// laid is drawn with no copy, and the box it is laid in is asked for.
     ///
     /// Those replaced go to `let_go` together, one `Dropped::Inlines`, so
     /// a page's worth takes one place in the render thread's lane; each
     /// alone only if the term refuses their list.
-    pub fn settle(&mut self, mut let_go: impl FnMut(Dropped)) {
+    pub fn settle(&mut self, laid: Option<&Laid>, mut let_go: impl FnMut(Dropped)) {
         self.settled = self.came;
         self.batch_from = None;
         let replaced = self
@@ -1159,6 +1164,18 @@ impl Pictures {
             let Some((inline, came)) = again.arrived.take() else {
                 continue;
             };
+            let left = laid
+                .and_then(|laid| laid.laid_box(entry.node))
+                .is_some_and(|laid| inline.painted_for() != Some(laid));
+            if left {
+                // Its box is asked for again, should the page come back
+                // to it.
+                if again.done == inline.painted_for() {
+                    again.done = None;
+                }
+                gone(inline, &mut all, &mut let_go);
+                continue;
+            }
             match &mut entry.state {
                 State::Shown {
                     inline: shown,
@@ -1336,7 +1353,11 @@ impl Pictures {
             {
                 continue;
             }
-            let Some(box_) = laid.fit_box(entry.node) else {
+            // A box whose copy was refused too: painted for it, it is
+            // drawn with none, and at any halving sharper than its
+            // placeholder.
+            let refused = laid.refused(entry.node);
+            let Some(box_) = laid.laid_box(entry.node) else {
                 continue;
             };
             if again.done == Some(box_) {
@@ -1345,15 +1366,22 @@ impl Pictures {
             let factor = td_page::page::copy_factor(box_.0, box_.1, &self.term);
             let target = (box_.0.div_ceil(factor), box_.1.div_ceil(factor));
             let picture = inline.picture();
-            if target.0.abs_diff(picture.width) <= 1 && target.1.abs_diff(picture.height) <= 1 {
+            let near =
+                target.0.abs_diff(picture.width) <= 1 && target.1.abs_diff(picture.height) <= 1;
+            if near && !refused {
                 continue;
             }
+            let least = if refused {
+                td_picture::LEAST_SHARE
+            } else {
+                repaint_least((picture.width, picture.height), target)
+            };
             return Some(Next {
                 at,
                 laid: box_,
                 factor,
                 target,
-                least: repaint_least((picture.width, picture.height), target),
+                least,
             });
         }
         None
@@ -2471,7 +2499,7 @@ pub(crate) mod tests {
         assert!(pictures.agains[0].arrived.is_some());
         assert_eq!(pictures.batch_from, Some(10));
         assert!(!pictures.repainted(10, |_| gone += 1));
-        pictures.settle(|_| gone += 1);
+        pictures.settle(None, |_| gone += 1);
         assert_eq!(gone, 2);
         assert_eq!(pictures.batch_from, None);
         assert!(matches!(
@@ -2485,11 +2513,11 @@ pub(crate) mod tests {
         assert!(pictures.repainted(20, |_| gone += 1));
         assert_eq!(pictures.agains[0].done, None);
         assert_eq!(pictures.agains[0].reasked, Some((96, 48)));
-        pictures.settle(|_| gone += 1);
+        pictures.settle(None, |_| gone += 1);
         put(&pictures, 7, (true, true, false));
         assert!(pictures.repainted(30, |_| gone += 1));
         assert_eq!(pictures.agains[0].done, Some((96, 48)));
-        pictures.settle(|_| gone += 1);
+        pictures.settle(None, |_| gone += 1);
         // Refused for its work, done until its work is given again; for
         // anything else, done.
         pictures.agains[0].done = None;
@@ -2501,6 +2529,75 @@ pub(crate) mod tests {
         assert!(pictures.repainted(40, |_| gone += 1));
         assert!(!pictures.agains[0].for_work);
         assert_eq!(pictures.came, 8);
+    }
+
+    /// A painting again come for another box than the one the layout
+    /// shown lays its picture in, though that box's copy was refused, is
+    /// let go at the settle, the picture shown kept, and its box asked for
+    /// again should the page come back to it.
+    #[test]
+    fn a_painting_again_for_another_box_than_a_refused_ones_is_let_go() {
+        let url = Url::parse("https://again.example/").unwrap();
+        let page = Budget::new(256 << 20).unwrap();
+        let made = td_page::pipeline::markup_page(
+            crate::made::markup(&page, "<img src=/a.svg width=50 height=30>"),
+            crate::made::WANT,
+            &mut crate::made::measure(crate::made::WANT),
+            &AtomicBool::new(false),
+            &page,
+        )
+        .unwrap();
+        let node = made.tree.pictures()[0];
+        let env = Environment::default();
+        // No work for a copy: its box's is refused.
+        let mut pictures = Pictures::new(&made.tree, &url, &page, 16 << 20, 0, &env)
+            .unwrap()
+            .unwrap();
+        let first = match decoded(
+            SVG,
+            Some("image/svg+xml"),
+            (1.0, 1.0),
+            &pictures.term,
+            &pictures.inbox,
+            true,
+        ) {
+            Outcome::Shown(inline) => inline,
+            Outcome::Refused(_) => panic!("refused"),
+        };
+        pictures.entries[0].state = State::Shown {
+            inline: first,
+            came: 1,
+        };
+        pictures.came = 1;
+        pictures.settled = 1;
+        let want = td_page::page::Want {
+            pictures: 1,
+            ..crate::made::WANT
+        };
+        let set = pictures.set(&made.tree, &env, &page).unwrap();
+        let laid = td_page::pipeline::again(
+            td_page::pipeline::Again {
+                pictures: Some(set),
+                ..crate::document::tests::again_of(&made, want)
+            },
+            &mut crate::made::measure(want),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .laid
+        .unwrap();
+        assert!(laid.refused(node));
+        assert_eq!(laid.laid_box(node), Some((50, 30)));
+        repaint(repaint_job(&pictures.inbox, &pictures.term, (96, 48)));
+        pictures.repaint_at = Some(0);
+        assert!(pictures.repainted(10, |_| {}));
+        assert_eq!(pictures.agains[0].done, Some((96, 48)));
+        let mut gone = 0;
+        pictures.settle(Some(&laid), |_| gone += 1);
+        assert_eq!(gone, 1);
+        assert!(pictures.agains[0].arrived.is_none());
+        assert_eq!(pictures.shown_pixels(0), Some((24, 12)));
+        assert_eq!(pictures.agains[0].done, None);
     }
 
     /// Refused for its room beside those come, a picture waits for the
@@ -3122,9 +3219,10 @@ pub(crate) mod tests {
                     let pixels = (old.picture().width, old.picture().height);
                     let whole = old.factor(laid.0, laid.1).is_some()
                         || old.painted_for() == Some(laid)
-                            && [factor, 2, 4, 8]
-                                .iter()
-                                .any(|&k| pixels == (laid.0.div_ceil(k), laid.1.div_ceil(k)));
+                            && [1, 2, 4, 8].iter().any(|&k| {
+                                let k = factor * k;
+                                pixels == (laid.0.div_ceil(k), laid.1.div_ceil(k))
+                            });
                     let copy = (!whole).then(|| term.charge(target.0 * target.1 * 4).unwrap());
                     let held = term.used();
                     let mut job = repaint_job(&inbox, &term, laid);
