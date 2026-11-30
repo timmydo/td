@@ -11,7 +11,11 @@
 //!
 //! A dropped tree's pages are not queued as runs: `release_bulk` marks
 //! them in a bulk bitmap freed as one release, so a tree of any size
-//! can be dropped whatever room the queue has.
+//! can be dropped whatever room the queue has. The bulk has two
+//! generations: new drops join the open one, and a reclaim that finds
+//! the closed one empty closes the open one, fixing the commit it waits
+//! for. Drops that keep coming therefore never postpone a generation
+//! already closed, and a pinned snapshot delays it only until it ends.
 
 use crate::bits::Bits;
 use crate::bytes::{put, u64_at};
@@ -69,10 +73,15 @@ pub struct FreeSet {
     /// While a writer group is marked: every block `alloc_low` gave it.
     allocs: Vec<u64>,
     marked: Option<ReleaseMark>,
-    /// Bulk-released blocks: one release freed when `bulk_after` is.
+    /// Bulk-released blocks: the open generation, which drops join...
     bulk: Bits,
     bulk_count: u64,
     bulk_after: u64,
+    /// ...and the closed one, freed as one release once `closed_after`
+    /// is reclaimable.
+    closed: Bits,
+    closed_count: u64,
+    closed_after: u64,
     /// What the marked group bulk-released, merged into `bulk` when the
     /// group ends and made live again if it is rolled back.
     group_bulk: Bits,
@@ -138,6 +147,9 @@ impl FreeSet {
             bulk: Bits::new(blocks)?,
             bulk_count: 0,
             bulk_after: 0,
+            closed: Bits::new(blocks)?,
+            closed_count: 0,
+            closed_after: 0,
             group_bulk: Bits::new(blocks)?,
             group_bulk_count: 0,
             group_bulk_after: 0,
@@ -163,14 +175,14 @@ impl FreeSet {
         self.blocks - self.busy_count
     }
 
-    /// Releases waiting: queued runs, and the bulk release as one.
+    /// Releases waiting: queued runs, and each bulk generation as one.
     pub fn pending_releases(&self) -> usize {
-        self.releases.len() + usize::from(self.bulk_count > 0)
+        self.releases.len() + usize::from(self.bulk_count > 0) + usize::from(self.closed_count > 0)
     }
 
-    /// Blocks waiting in the bulk release.
+    /// Blocks waiting in the bulk release, both generations.
     pub fn bulk_pending(&self) -> u64 {
-        self.bulk_count
+        self.bulk_count + self.closed_count
     }
 
     pub fn index(&self) -> Pointer {
@@ -422,9 +434,9 @@ impl FreeSet {
 
     /// Take a live block out of the newest state into the bulk release,
     /// freed once the durable checkpoint has a commit sequence of at
-    /// least `after_commit` and no older snapshot is pinned. The bulk
-    /// waits for its newest member, which delays the others but never
-    /// frees one early.
+    /// least `after_commit` and no older snapshot is pinned. A bulk
+    /// generation waits for its newest member, which delays the others
+    /// but never frees one early.
     pub fn release_bulk(&mut self, block: u64, after_commit: u64) -> Result<(), Error> {
         self.run(block, 1)?;
         if !self.live.get(block) {
@@ -478,26 +490,40 @@ impl FreeSet {
             }
         }
         self.releases.retain(|r| !ready(r));
-        if self.bulk_count > 0 && self.bulk_after <= durable_commit && self.bulk_after <= oldest_pin
-        {
-            let FreeSet {
-                busy,
-                busy_count,
-                low,
-                bulk,
-                ..
-            } = self;
-            bulk.each(|b| {
-                if busy.get(b) {
-                    busy.set(b, false);
-                    *busy_count -= 1;
-                    *low = (*low).min(b);
-                }
-            });
-            self.bulk.clear();
-            self.bulk_count = 0;
-            self.bulk_after = 0;
+        let bulk_ready = |after: u64| after <= durable_commit && after <= oldest_pin;
+        if self.closed_count > 0 && bulk_ready(self.closed_after) {
+            self.free_closed();
         }
+        if self.closed_count == 0 && self.bulk_count > 0 {
+            // Close the open generation: its bitmap becomes the closed
+            // one, the empty closed one the open.
+            std::mem::swap(&mut self.bulk, &mut self.closed);
+            self.closed_count = std::mem::take(&mut self.bulk_count);
+            self.closed_after = std::mem::take(&mut self.bulk_after);
+            if bulk_ready(self.closed_after) {
+                self.free_closed();
+            }
+        }
+    }
+
+    fn free_closed(&mut self) {
+        let FreeSet {
+            busy,
+            busy_count,
+            low,
+            closed,
+            ..
+        } = self;
+        closed.each(|b| {
+            if busy.get(b) {
+                busy.set(b, false);
+                *busy_count -= 1;
+                *low = (*low).min(b);
+            }
+        });
+        self.closed.clear();
+        self.closed_count = 0;
+        self.closed_after = 0;
     }
 
     /// Write every changed bitmap page and a new index page to fresh
@@ -652,6 +678,7 @@ impl FreeSet {
             busy,
             reserved,
             bulk,
+            closed,
             group_bulk,
             ..
         } = self;
@@ -660,11 +687,12 @@ impl FreeSet {
             &mut *busy,
             &mut *reserved,
             &mut *bulk,
+            &mut *closed,
             &mut *group_bulk,
         ] {
             bits.make_room(blocks)?;
         }
-        for bits in [live, busy, reserved, bulk, group_bulk] {
+        for bits in [live, busy, reserved, bulk, closed, group_bulk] {
             bits.set_len(blocks)?;
         }
         td_alloc::resize(
@@ -793,6 +821,32 @@ mod tests {
         assert_eq!((f.bulk_pending(), f.pending_releases()), (0, 0));
         assert!(blocks.iter().all(|&b| !f.is_busy(b)));
         assert_eq!(f.alloc_low().unwrap(), blocks[0]);
+    }
+
+    #[test]
+    fn drops_under_a_moving_pin_do_not_starve_the_bulk() {
+        let mut f = FreeSet::new(200, 10).unwrap();
+        let blocks: Vec<u64> = (0..100).map(|_| f.alloc_low().unwrap()).collect();
+        // Each round drops at the next commit while the oldest snapshot
+        // stays one commit behind it, as readers that keep renewing do.
+        // A single generation would wait for the newest drop forever.
+        let mut freed = 0;
+        for (round, chunk) in blocks.chunks(10).enumerate() {
+            let seq = round as u64 + 1;
+            f.mark().unwrap();
+            for &b in chunk {
+                f.release_bulk(b, seq).unwrap();
+            }
+            f.unmark();
+            f.reclaim(seq, 9, seq - 1);
+            freed = blocks.iter().filter(|&&b| !f.is_busy(b)).count();
+            assert!(f.pending_releases() <= 2);
+        }
+        assert!(freed >= 80, "only {freed} freed");
+        // The closed generation was fixed before the newest drop.
+        assert!(blocks[..80].iter().all(|&b| !f.is_busy(b)));
+        f.reclaim(10, 9, u64::MAX);
+        assert_eq!((f.bulk_pending(), f.pending_releases()), (0, 0));
     }
 
     #[test]

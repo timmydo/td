@@ -330,8 +330,10 @@ reclaimed only by a checkpoint, after that checkpoint wrote every dirty
 frame (section 10), so a block born and released between checkpoints is
 written once although nothing reads it; dropping such frames instead is
 a possible later optimization. The release queue holds at most 65,536
-runs; when it is full the writer revokes the oldest snapshots (section
-10) and forces a checkpoint.
+runs; an operation that would need more is refused `Busy` until a
+checkpoint reclaims. Revoking the oldest snapshots under that pressure
+is not built: the age limit (section 10) bounds how long a pin holds
+releases back.
 
 A writer group marks the free set. Until the group ends, every block
 allocated is logged, at most 65,536 per group, persisting and growing
@@ -340,12 +342,16 @@ the mark: every run released since is live again and every block
 allocated since is free again, so the free set is exactly as it was at
 the group's start (section 8, "Writer failure").
 
-A dropped tree's pages do not enter the queue. They go to one bulk
-bitmap, freed as one release once the newest commit that added to it
-qualifies (it delays older members, never frees one early), so a drop
-needs no queue room and any tree that fits the store can be dropped. A
-group's bulk additions are kept apart until it ends and are live again
-if it is discarded.
+A dropped tree's pages do not enter the queue. They go to a bulk
+bitmap of two generations, each freed as one release once the newest
+commit that added to it qualifies (it delays older members, never frees
+one early), so a drop needs no queue room and any tree that fits the
+store can be dropped. Drops join the open generation; a reclaim that
+finds the closed one empty closes the open one, fixing the commit it
+waits for. So drops that keep coming under a pin that keeps moving
+never postpone a closed generation, which frees once every snapshot
+older than its newest drop has ended. A group's bulk additions are kept
+apart until it ends and are live again if it is discarded.
 
 The persisted free set is the live bitmap as of the checkpoint, in
 bitmap pages of 65,152 bits behind one index page of pointers. Only
@@ -362,11 +368,24 @@ Blob extents follow the same rule. How a required archive has a blob's
 bytes before its extents can be reused is the archive's to provide
 (section 17).
 
-A **space reserve** of 2% of the grid, at least 1,024 blocks, is
-withheld from ordinary transactions so that deletes, which also consume
-blocks under copy-on-write, and checkpoints always proceed. Commands
-declared `reclaim` and admin operations may use it. An ordinary
-transaction that would enter it aborts with `Space`.
+A **space reserve** is withheld from ordinary transactions so that
+deletes, which also consume blocks under copy-on-write, and checkpoints
+always proceed. Every operation already requires a floor of free
+blocks: one per bitmap page plus the index page, which the next
+checkpoint writes; 17 per directory update the group owes, this
+operation's included, each a root-to-leaf path rewrite; and the
+operation's own 17. For a grid of `G` blocks the reserve beyond that
+floor is
+
+    R = max(floor(G / 50), min(1,024, floor(G / 16)))
+
+2% of the grid, at least 1,024 blocks, or a sixteenth in a grid too
+small for that. A transaction whose operations all delete rows or drop
+trees may use it; commands declared `reclaim` and admin operations will
+too when they land. An ordinary transaction that would enter it aborts
+with `Space`, or `Busy` while releases wait for a checkpoint that may
+free blocks. So a full store still deletes and checkpoints, and inserts
+succeed again once a checkpoint reclaims what the deletes released.
 
 ### Checkpoint
 
@@ -398,9 +417,14 @@ log intact. A dirty page may also be written to its own address early,
 at any time, to make its frame evictable: nothing durable references
 that address yet.
 
-Until reader pinning lands, the single-threaded engine writes every
-dirty frame and checkpoints from the writer's own thread, with no
-pinned snapshot; a cursor stays valid only until the next checkpoint.
+No separate checkpoint thread is built: the engine writes every dirty
+frame and checkpoints on the writer's thread between groups, which is
+where the server calls it. As it begins it takes the oldest pin over
+the reader slots, revoking slots past the age limit first (section
+10), and reclaims against it. A snapshot begun after that pins the
+published state, the one being checkpointed, so nothing it can reach is
+reclaimed. A pinned snapshot's cursors stay valid across any number of
+groups and checkpoints.
 
 ## 7. Recovery and I/O failure
 
@@ -440,7 +464,13 @@ pinned snapshot; a cursor stays valid only until the next checkpoint.
 5. Pass two: read each entry again and apply its operations through
    the commit path (section 12) as one group. Nothing is rewritten: a
    copy that failed while its twin verified is left as it is, behind
-   step 6's `log_lsn`.
+   step 6's `log_lsn`. An entry pass one found valid that pass two
+   does not, or a copy B that verifies and then differs when read
+   again, means the storage changed under recovery, as a doomed tail
+   lost between the passes would: the open fails `LogChanged`, and an
+   open again judges the log afresh. The caller opens again at most
+   three times (`RECOVERY_RETRIES`), then treats the store as damaged
+   and restores; it is not `Corrupt` on the first sight.
 6. Take a checkpoint of the replayed state: its pages in blocks free in
    `N`, `sync_data`, then the other pair, `sync_data`. Serve only
    after both succeed.
@@ -474,6 +504,10 @@ it is one of three things:
   a group never acknowledged; after it, they are behind `log_lsn`.
 - Pages and free-set pages of a checkpoint whose page sync failed. No
   pair names them; they are free in `N` and replay may reuse them.
+- Dirty frames a group evicted to their addresses (section 10) before
+  its log sync failed. They are born after `N`, so free in `N`; no
+  pair names them, and only a durable entry of theirs refers to them,
+  through replay, which rebuilds its pages into blocks free in `N`.
 - `N`'s pair itself, when its sync failed. Step 2 makes it durable
   before step 6 overwrites the previous pair and before replay reuses
   blocks free in `N` that the previous checkpoint still needs; without
@@ -513,6 +547,15 @@ not fatal, since snapshots of undamaged data remain servable, and a
 failed read is not retried at another address because there is no second
 copy. Detection is the contract; repair is restore, point-in-time
 recovery or a follower.
+
+A reader's cache miss may write a dirty victim (section 10), so the
+failure can begin on any thread, and a write another thread started
+just before it may still complete. Each frame write first checks that
+the store has not failed, so at most those in flight follow it. Such a
+write puts a sealed page at its own address, a block born after the
+durable checkpoint that nothing durable names, as early write-out does
+(section 6), and no sync follows it; the next open treats the block as
+free.
 
 Torn writes: a log entry is validated as a whole; a page is never
 overwritten in place while referenced; a superblock pair is never the
@@ -698,24 +741,53 @@ byte, as for keys.
 
 ### Snapshots
 
-The published state is `(commit_seq, directory root pointer, now_ms)`
-under a mutex, replaced at each group. A reader slot, one per
-connection, holds an atomic pinned sequence and a deadline. To begin, a
-reader stores the published sequence in its slot, re-reads the
-published state, and retries if it moved; the writer computes the
-oldest pin over all slots. Readers take no lock a writer waits on, and
-the writer takes none a reader holds beyond one page copy.
+An open store is two parts. The shared part (`Db`), `Sync`, holds the
+page cache, the clock, the published state and the reader slots; any
+thread takes snapshots from it. The writer part (`Engine`) borrows it,
+is owned by one thread, and commits, checkpoints and recovers.
 
-A snapshot lives at most `snapshot_max` (default 30 s, ceiling 300 s),
-checked at every page fetch; past it the operation ends with
-`SnapshotExpired`. The writer may revoke a slot past its deadline, or
-the oldest slots under release-queue pressure, by setting a flag and
-then ignoring its pin. A revoked reader that follows a pointer into a
-reused block sees a checksum mismatch; under a revoked pin that is
-reported as `SnapshotExpired`, never `Corrupt`. So one stuck reader
-costs at most `snapshot_max` of deferred reclamation and bounded space.
-This is MVCC by root versioning: no per-row versions, no vacuum, no
-visibility checks.
+The published state is `(commit_seq, directory root, now_ms, tree
+count)` under a mutex, replaced once after each durable group. A fixed
+table of reader slots, one per connection (default 128, ceiling 1,024),
+is allocated at open. A slot holds an atomic word of generation and
+state (free, active, revoked), a pinned sequence and a start time.
+
+To begin, a reader claims a free slot by compare-and-swap, then under
+the mutex copies the published state and stores its start and pin; no
+free slot is `Busy`. The checkpoint scans the slots under the same
+mutex: it skips a slot not active or not yet pinned, moves one older
+than `snapshot_max` (default 30 s, ceiling 300 s, by the clock's
+monotonic time) from active to revoked by compare-and-swap and ignores
+its pin, and takes the oldest of the rest. A snapshot's drop clears
+its pin, then frees the slot under the next generation, so a later
+owner's pin is never undone and a stale compare-and-swap never revokes
+the later owner. Readers take the mutex only to begin; the writer takes
+it to publish and to scan.
+
+Each read through a snapshot first checks that the slot still holds
+the snapshot's word and its age is within the limit, else it ends
+`SnapshotExpired`. Revocation needs no acknowledgement, and a read that
+passed the check and is revoked during it is still safe: it follows only
+pointers carrying checksums (section 3), and a page is accepted only
+when its frame's sealed checksum and kind, or the bytes read, equal the
+pointer's. A block reused after a reclaim that ignored the pin holds
+another page or one being written, so the read gets exactly the page it
+named, correct for its state, or a mismatch. Any error of a read is
+reported as `SnapshotExpired` when the snapshot is invalid by the time
+the read returns. So a revoked reader never returns wrong data, never
+reports `Corrupt` for reuse, and one stuck reader costs at most
+`snapshot_max` of deferred reclamation and bounded space. A new engine
+on the same `Db` revokes its predecessor's snapshots, since recovery
+may reuse their blocks, and admits new ones only after recovery's
+checkpoint. Revoking the oldest slots under release-queue pressure is
+not built.
+
+A snapshot reads trees by id: `get`, `tree_info`, and resumable
+cursors that stay valid across groups and checkpoints for as long as
+the snapshot is. A reader's miss may write a dirty victim; a failure of
+that write fails the store, as any write does (section 7). This is
+MVCC by root versioning: no per-row versions, no vacuum, no visibility
+checks.
 
 ### Page cache
 
@@ -782,7 +854,8 @@ and plan storage are fixed. An exhausted arena is a typed error
 | Page frames | `cache_frames` × 8,280 B |
 | Connection slot | 768 KiB: request, response and execution arenas of 256 KiB |
 | Thread stacks | 256 KiB per connection thread |
-| Free set | 5 bitmaps of `block_count` / 8 B, 512 KiB group log |
+| Free set | 6 bitmaps of `block_count` / 8 B, 512 KiB group log |
+| Reader slots | 24 B each |
 | Writer overlay and group buffer | 16 MiB + 8 MiB |
 | Plans and catalog | 4 MiB |
 | Release queue, blob reservations | 2 MiB |
@@ -883,8 +956,10 @@ publish) and starts the next. Before each put, delete, `tree_new` and
 within half the cache, and that blocks, release-queue room and group
 allocations remain for the operation (none for a drop's pages, section
 6), for one directory update per tree the group changed, this one
-included, and for a checkpoint after it; otherwise the transaction
-aborts with `Busy` (or `Space` when no release is waiting). A
+included, and for a checkpoint after it, and beyond those the space
+reserve unless the transaction only deletes and drops (section 6);
+otherwise the transaction aborts with `Busy` (or `Space` when no
+release is waiting). A
 transaction refused before it changed anything is rejected alone and
 its group continues. On a refusal part way through, or any other
 discard-class error mid-transaction, the engine discards the group
@@ -1449,6 +1524,8 @@ requires.
 | Frame | 256 KiB; blob data 64 KiB |
 | Connections | default 128, ceiling 1,024 |
 | Snapshot age | default 30 s, ceiling 300 s |
+| Reader slots | default 128, 1 – 1,024 |
+| Space reserve | max(2%, min(1,024 blocks, 1/16)) of the grid |
 | Statement / transaction deadline | default 5 s, ceiling 30 s / 10 s |
 | Cache frames | 1,024 minimum, default 8,192 |
 | Release queue | 65,536 runs |
@@ -1483,10 +1560,12 @@ trait Clock {
 `FileStorage` and `SystemClock` are the production forms. The engine's
 core is a state machine with explicit steps (`run_group`, `checkpoint`,
 recovery inside `open`, reads; maintenance steps come with their
-features); the server's threads only call them. The page cache is
-borrowed by the engine, not owned, so reader threads share it while the
-writer holds the engine. A simulation therefore drives one engine on
-one thread, deterministically from a seed.
+features); the server's threads only call them. The cache, clock,
+published state and reader slots live in a `Db` the engine borrows, so
+reader threads take snapshots from it while the writer holds the
+engine. A simulation drives the engine and its snapshots on one
+thread, deterministically from a seed; the concurrency oracle adds
+real threads.
 
 ### Simulated storage
 
@@ -1525,13 +1604,19 @@ answer.
   checkpoints reclaimed and wrap the ring, recover from every prefix of
   the write and sync trace, checkpoints included, under each of: no
   unsynced write kept, all kept, all garbage, seeded per-unit fates,
-  and, bounded, each of up to two units per cut alone torn with the
-  others kept. Recovery is itself cut, from a sample of those states
-  and the end, at each of its first 24 writes and syncs and every
-  fourth after, under garbage and seeded fates, and recovered again.
-  After every recovery the state is the model's at a transaction
-  boundary at or after the last acknowledgement, the structure
-  verifies, and no unit was rewritten between syncs.
+  everything kept but one log copy's unsynced units, for each copy
+  where the cut leaves some, and, bounded, each of up to two units per
+  cut alone torn with the others kept. Each act runs with two
+  snapshots pinned, each checked against the model when released.
+  Recovery is itself cut, from a sample of those states and the end,
+  at each of its first 24 writes and syncs and every fourth after,
+  under garbage and seeded fates, and recovered again. After every
+  recovery the state is the model's at a transaction boundary at or
+  after the last acknowledgement, the structure verifies, and no unit
+  was rewritten between syncs. Transaction boundaries include every
+  group boundary and more, so this oracle would pass a recovery that
+  stopped inside a group; group atomicity rests on the entry checksum
+  and the log oracle.
 - **fsyncgate**: a sync fails mid-group; the engine is `Failed` and
   acknowledges nothing; a restart without a crash reads the doomed
   bytes; then a crash keeps, drops or garbles every doomed unit. No
@@ -1546,23 +1631,41 @@ answer.
   so are a verified entry out of sequence and two verified copies that
   differ; both copies of the last entry damaged reads as a torn tail
   (section 7's residual); a torn tail ends the log and the next group's
-  entry takes its place, a shorter one over a torn one included; a
+  entry takes its place, a shorter one with one bad copy over a torn
+  one of several sectors whose remnant lies past it in probed space
+  included; a
   full ring and an unreadable copy in probed space still open, a
   probed position neither copy can read refuses. Recovery reading copy
   A alone fails the cases that damage copy A, and reading B alone the
   one that damages B.
 - **Bounds**: no statement exceeds its compiled bounds; allocation
   counters do not move after open (`td_alloc::with_reservation_limit(0)`
-  around request paths).
+  around request paths, snapshots and cursors held across groups and
+  checkpoints included).
+- **Space**: a store filled until inserts get `Space` still deletes,
+  at once and after the checkpoints that needs, and checkpoints, then
+  inserts again; a transaction that deletes and inserts gets `Space`.
 - **Allocation failure**: open is stepped through td-alloc's
   reservation limit as `td-alloc/DESIGN.md` prescribes.
 - **Decoders**: superblock, page, log entry, wire frame, schema source,
   backup, archive and export decoders take seeded mutations of valid
   inputs and arbitrary bytes and return errors without panicking.
-- **Concurrency**: real-thread stress of readers against the writer,
-  checkpoints and revocation, checked against the model by commit
-  sequence. Only the published-state mutex, reader slots and the frame
-  cache are shared, and each is tested alone.
+- **Concurrency**: readers on four threads hold snapshots and a
+  part-read cursor across two checkpoints each while the writer
+  commits and checkpoints, each checked against the model at its
+  sequence before and after; slots run out with `Busy` and come back,
+  and a slot claimed but not yet pinned is skipped. Readers on four
+  threads read snapshots repeatedly while the writer rewrites every
+  row, moves the clock past the age limit and checkpoints, revoking
+  them and reusing their blocks: each read gives the model's rows at
+  its sequence or `SnapshotExpired`, some expire, and the store does
+  not fail. A snapshot past the age limit fails its reads, stops
+  holding back reclaim, and once its blocks are reused, reads it began
+  before the revocation, answered as a snapshot answers them, return
+  only correct rows or `SnapshotExpired`. A reader's eviction write that
+  fails fails the store, and nothing is written after. Only the
+  published-state mutex, reader slots and the frame cache are shared,
+  and each is tested alone.
 - **Server**: role sockets admit only their group; a role cannot call
   an ungranted statement; slot quotas, deadlines and idle limits hold.
 

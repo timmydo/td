@@ -5,15 +5,18 @@
 //! [`Engine::run_group`] commits transactions, [`Engine::checkpoint`]
 //! makes the published state the durable checkpoint, and
 //! [`Engine::open`] recovers. There are no hidden threads; the server
-//! calls these from its writer and checkpoint threads.
+//! calls these from its writer thread, checkpoints included (DESIGN.md
+//! §6).
 //!
-//! The cache is borrowed, not owned: readers on other threads share it
-//! with the writer, which holds the engine mutably.
+//! The engine borrows a [`Db`]: the cache, clock, published state and
+//! reader slots that readers on other threads share through
+//! [`Db::snapshot`] while the writer holds the engine mutably.
 
 use crate::btree::{self, Budget, Cursor, Direction, Root, Start, Step, Writer, MAX_HEIGHT};
 use crate::bytes::{put, put_u64, u64_at};
 use crate::cache::Cache;
 use crate::checksum::H128;
+use crate::db::{Attached, Db, Snapshot};
 use crate::error::Error;
 use crate::freeset::{BITS_PER_PAGE, RELEASE_RUNS};
 use crate::io::{Clock, IoOp, Storage};
@@ -42,6 +45,9 @@ pub const MAX_TREES: u32 = 4096;
 pub const MAX_TXN_OPS: usize = 32_768;
 /// A checkpoint is due this long after the last with commits pending.
 pub const CHECKPOINT_INTERVAL_NS: u64 = 60_000_000_000;
+/// Opens a caller tries after `LogChanged` before treating the store as
+/// damaged (DESIGN.md §7).
+pub const RECOVERY_RETRIES: u32 = 3;
 
 /// The most blocks and pinned frames one put or delete takes, and the
 /// most release runs it queues.
@@ -99,7 +105,7 @@ impl TreeInfo {
         v
     }
 
-    fn decode(v: &[u8]) -> Result<Self, Error> {
+    pub(crate) fn decode(v: &[u8]) -> Result<Self, Error> {
         let bad = Error::corrupt("directory entry", crate::error::Corrupt::NO_BLOCK);
         if v.len() != DIR_VALUE {
             return Err(bad);
@@ -119,16 +125,18 @@ impl TreeInfo {
     }
 }
 
-fn dir_key(tree: u32) -> [u8; 4] {
+pub(crate) fn dir_key(tree: u32) -> [u8; 4] {
     tree.to_be_bytes()
 }
 
 /// The state readers see: the last commit of the last published group.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Published {
     pub commit_seq: u64,
     pub directory: Root,
     pub now_ms: i64,
+    /// Trees that exist in it.
+    pub trees: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,7 +305,7 @@ impl IdTable {
 
 /// An error after which the engine stops (DESIGN.md §7): any write or
 /// sync failure. A read failure only fails its operation.
-fn fatal(e: &Error) -> bool {
+pub(crate) fn fatal(e: &Error) -> bool {
     match e {
         Error::Io(io) => io.op != IoOp::Read,
         Error::Poisoned | Error::Failed => true,
@@ -335,12 +343,28 @@ fn txn_size(txn: &TxnRecord<'_>) -> Result<usize, Error> {
     Ok(n)
 }
 
+/// Blocks withheld from ordinary transactions in a grid of `grid`
+/// blocks (DESIGN.md §6): 2% of it, but at least 1,024 blocks or, in a
+/// grid too small for that to leave room, a sixteenth of it.
+pub fn space_reserve(grid: u64) -> u64 {
+    (grid / 50).max((grid / 16).min(1024))
+}
+
+/// Whether a transaction may use the space reserve: one that only
+/// deletes and drops (DESIGN.md §6), until commands can declare it.
+fn reclaims(txn: &TxnRecord<'_>) -> bool {
+    txn.ops
+        .iter()
+        .all(|op| matches!(op, Op::Delete { .. } | Op::TreeDrop { .. }))
+}
+
 /// The single writer of one store.
-pub struct Engine<'c, S: Storage + Copy, C: Clock> {
+pub struct Engine<'d, S: Storage + Copy, C: Clock> {
     store: Store<S>,
-    cache: &'c Cache<S>,
-    writer: Writer<'c, S>,
-    clock: C,
+    db: &'d Db<S, C>,
+    cache: &'d Cache<S>,
+    writer: Writer<'d, S>,
+    _attached: Attached<'d, S, C>,
     ring: Ring,
     group: GroupBuf,
     /// LSN of the next entry, and the checksum of the last.
@@ -360,6 +384,11 @@ pub struct Engine<'c, S: Storage + Copy, C: Clock> {
     overlay_ops: usize,
     /// The current transaction changed something the group must undo.
     txn_changed: bool,
+    /// The current transaction may use the space reserve.
+    txn_reclaims: bool,
+    /// Blocks withheld from ordinary transactions. Derived from the
+    /// grid at open: growing the store must recompute it.
+    reserve: u64,
     /// Unsealed frames at which sealing seals the directory between its
     /// updates, so that a group changing many trees never pins the
     /// cache full: a quarter of the frames.
@@ -368,30 +397,50 @@ pub struct Engine<'c, S: Storage + Copy, C: Clock> {
     #[cfg(test)]
     discards: u64,
     /// Blocks a checkpoint needs: every bitmap page and the index.
+    /// Derived from the block count at open: growing the store must
+    /// recompute it.
     checkpoint_need: u64,
     scratch: Vec<Block>,
     failed: bool,
     last_checkpoint_ns: u64,
 }
 
-impl<'c, S: Storage + Copy, C: Clock> Engine<'c, S, C> {
-    /// Create a store on the cache's empty storage.
-    pub fn create(cache: &'c Cache<S>, clock: C, opts: &CreateOptions) -> Result<Self, Error> {
-        let store = Store::create(*cache.storage(), opts)?;
-        Self::assemble(cache, clock, store)
+impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
+    /// Create a store on the empty storage of `db`'s cache. Snapshots
+    /// may begin once it returns.
+    pub fn create(db: &'d Db<S, C>, opts: &CreateOptions) -> Result<Self, Error> {
+        let attached = db.attach()?;
+        let store = Store::create(*db.cache().storage(), opts)?;
+        let engine = Self::assemble(db, attached, store)?;
+        engine.db.publish(engine.published)?;
+        engine.db.serve()?;
+        Ok(engine)
     }
 
     /// Open a store and recover it (DESIGN.md §7). The cache must be
     /// as large as the one that wrote the log, or replay may be `Busy`.
-    pub fn open(cache: &'c Cache<S>, clock: C) -> Result<(Self, RecoveryReport), Error> {
-        let (store, repaired) = Store::open(*cache.storage())?;
-        let mut engine = Self::assemble(cache, clock, store)?;
+    /// Snapshots of an engine that held `db` before are revoked, and
+    /// new ones begin once recovery's checkpoint is durable.
+    ///
+    /// `LogChanged` means the log read differently in the two passes;
+    /// the caller opens again, on a new `Db` if this one failed, at most
+    /// [`RECOVERY_RETRIES`] times, then treats the store as damaged.
+    pub fn open(db: &'d Db<S, C>) -> Result<(Self, RecoveryReport), Error> {
+        let attached = db.attach()?;
+        let (store, repaired) = Store::open(*db.cache().storage())?;
+        let mut engine = Self::assemble(db, attached, store)?;
         let report = engine.recover(repaired)?;
+        engine.db.serve()?;
         Ok((engine, report))
     }
 
     /// Everything allocated at open.
-    fn assemble(cache: &'c Cache<S>, clock: C, store: Store<S>) -> Result<Self, Error> {
+    fn assemble(
+        db: &'d Db<S, C>,
+        attached: Attached<'d, S, C>,
+        store: Store<S>,
+    ) -> Result<Self, Error> {
+        let cache = db.cache();
         if cache.frames() < MIN_ENGINE_FRAMES {
             return Err(Error::Invalid("cache too small for the engine"));
         }
@@ -400,11 +449,12 @@ impl<'c, S: Storage + Copy, C: Clock> Engine<'c, S, C> {
         }
         let sb = *store.superblock();
         let ring = Ring::new(sb.log_first, sb.log_blocks)?;
-        let now = clock.monotonic_ns();
+        let now = db.clock().monotonic_ns();
         Ok(Self {
             writer: Writer::new(cache, DIRECTORY)?,
+            db,
             cache,
-            clock,
+            _attached: attached,
             ring,
             group: GroupBuf::new()?,
             next_lsn: sb.log_lsn,
@@ -413,6 +463,7 @@ impl<'c, S: Storage + Copy, C: Clock> Engine<'c, S, C> {
                 commit_seq: sb.commit_seq,
                 directory: Root::EMPTY,
                 now_ms: sb.now_ms,
+                trees: 0,
             },
             trees: 0,
             trees_start: 0,
@@ -422,6 +473,8 @@ impl<'c, S: Storage + Copy, C: Clock> Engine<'c, S, C> {
             overlay: IdTable::new(TXN_TREE_OPS)?,
             overlay_ops: 0,
             txn_changed: false,
+            txn_reclaims: false,
+            reserve: space_reserve(sb.block_count.saturating_sub(store.grid_first())),
             dir_seal_pins: (cache.frames() / 4).max(1),
             #[cfg(test)]
             discards: 0,
@@ -449,12 +502,28 @@ impl<'c, S: Storage + Copy, C: Clock> Engine<'c, S, C> {
         &self.store
     }
 
-    pub fn cache(&self) -> &'c Cache<S> {
+    pub fn cache(&self) -> &'d Cache<S> {
         self.cache
     }
 
+    /// What readers share; snapshots taken from it outlive no borrow of
+    /// the engine.
+    pub fn db(&self) -> &'d Db<S, C> {
+        self.db
+    }
+
+    /// A snapshot of the published state (DESIGN.md §10).
+    pub fn snapshot(&self) -> Result<Snapshot<'d, S, C>, Error> {
+        self.db.snapshot()
+    }
+
     pub fn failed(&self) -> bool {
-        self.failed
+        self.failed || self.db.failed()
+    }
+
+    /// Blocks withheld from ordinary transactions (DESIGN.md §6).
+    pub fn space_reserve(&self) -> u64 {
+        self.reserve
     }
 
     /// Trees that exist in the published state.
@@ -474,12 +543,15 @@ impl<'c, S: Storage + Copy, C: Clock> Engine<'c, S, C> {
 
     /// How far the wall clock is behind the store clock, if it is.
     pub fn clock_gap_ms(&self) -> u64 {
-        let gap = self.published.now_ms.saturating_sub(self.clock.wall_ms());
+        let gap = self
+            .published
+            .now_ms
+            .saturating_sub(self.db.clock().wall_ms());
         u64::try_from(gap).unwrap_or(0)
     }
 
     fn live(&self) -> Result<(), Error> {
-        if self.failed || self.store.failed() {
+        if self.failed || self.store.failed() || self.db.failed() {
             return Err(Error::Failed);
         }
         Ok(())
@@ -487,6 +559,7 @@ impl<'c, S: Storage + Copy, C: Clock> Engine<'c, S, C> {
 
     fn fail(&mut self, e: Error) -> Error {
         self.failed = true;
+        self.db.fail();
         e
     }
 
@@ -498,7 +571,8 @@ impl<'c, S: Storage + Copy, C: Clock> Engine<'c, S, C> {
         let pending = free.pending_releases() as u64;
         let grid = free.blocks().saturating_sub(free.grid_first());
         let since = self
-            .clock
+            .db
+            .clock()
             .monotonic_ns()
             .saturating_sub(self.last_checkpoint_ns);
         let behind = self.published.commit_seq > self.store.superblock().commit_seq;
@@ -537,7 +611,8 @@ impl<'c, S: Storage + Copy, C: Clock> Engine<'c, S, C> {
             .root)
     }
 
-    /// Run `f` on the value of `key` in `tree`, as published.
+    /// Run `f` on the value of `key` in `tree`, as published. Scans go
+    /// through a [`Snapshot`], whose cursors survive checkpoints.
     pub fn get<R>(
         &self,
         tree: u32,
@@ -546,23 +621,6 @@ impl<'c, S: Storage + Copy, C: Clock> Engine<'c, S, C> {
     ) -> Result<Option<R>, Error> {
         let root = self.root_for(tree)?;
         btree::get(self.cache, root, key, f)
-    }
-
-    /// A cursor over `tree` as published. Until snapshots are pinned it
-    /// stays valid only until the next checkpoint.
-    pub fn cursor(&self, tree: u32, dir: Direction, start: Start<'_>) -> Result<Cursor, Error> {
-        Cursor::new(self.root_for(tree)?, dir, start)
-    }
-
-    /// Advance `cursor` within `budget`.
-    pub fn scan(
-        &self,
-        cursor: &mut Cursor,
-        budget: &mut Budget,
-        f: impl FnMut(&[u8], &[u8]) -> bool,
-    ) -> Result<Step, Error> {
-        self.live()?;
-        cursor.next(self.cache, budget, f)
     }
 
     // ---- commits ----
@@ -627,7 +685,7 @@ impl<'c, S: Storage + Copy, C: Clock> Engine<'c, S, C> {
             }
             if !open {
                 g.first_seq = self.published.commit_seq + 1;
-                now = self.clock.wall_ms().max(self.published.now_ms);
+                now = self.db.clock().wall_ms().max(self.published.now_ms);
                 if let Err(e) = self.begin_group(g.first_seq) {
                     return Err(self.fail(e));
                 }
@@ -702,20 +760,24 @@ impl<'c, S: Storage + Copy, C: Clock> Engine<'c, S, C> {
         self.store.storage().sync()?;
         self.next_lsn += header.size64();
         self.chain = header.checksum;
-        self.publish(header.last_seq(), directory, now);
-        Ok(())
+        self.publish(header.last_seq(), directory, now)
     }
 
-    fn publish(&mut self, commit_seq: u64, directory: Root, now_ms: i64) {
+    /// Make the group's state the one new snapshots see: one swap under
+    /// the shared mutex, after the group is durable.
+    fn publish(&mut self, commit_seq: u64, directory: Root, now_ms: i64) -> Result<(), Error> {
         self.published = Published {
             commit_seq,
             directory,
             now_ms,
+            trees: self.trees,
         };
+        self.db.publish(self.published)?;
         self.clear_touched();
         self.changed_trees = 0;
         self.trees_start = self.trees;
         self.group.clear();
+        Ok(())
     }
 
     fn clear_touched(&mut self) {
@@ -876,6 +938,7 @@ impl<'c, S: Storage + Copy, C: Clock> Engine<'c, S, C> {
     /// drop part way through its pages or the writer must discard.
     fn apply_txn(&mut self, txn: &TxnRecord<'_>, guard: bool) -> Result<(), Error> {
         self.txn_changed = false;
+        self.txn_reclaims = reclaims(txn);
         for op in txn.ops {
             self.apply_op(*op, guard)?;
             self.txn_changed = true;
@@ -886,7 +949,8 @@ impl<'c, S: Storage + Copy, C: Clock> Engine<'c, S, C> {
     /// Refuse an op that could leave too little: half the cache pinned
     /// by the group's pages, or not enough blocks and release-queue room
     /// for the op, the directory updates the group owes, and a
-    /// checkpoint after it.
+    /// checkpoint after it, and, unless the transaction only deletes and
+    /// drops, the space reserve beyond them (DESIGN.md §6).
     fn guard(&self, blocks: u64, releases: u64) -> Result<(), Error> {
         let pinned = self.cache.unsealed() as u64;
         if pinned.saturating_add(blocks) > self.cache.frames() as u64 / 2 {
@@ -895,10 +959,12 @@ impl<'c, S: Storage + Copy, C: Clock> Engine<'c, S, C> {
         let free = self.store.free();
         // One directory put per changed tree, this op's included.
         let owed = self.changed_trees + 1;
+        let reserve = if self.txn_reclaims { 0 } else { self.reserve };
         let need_blocks = self
             .checkpoint_need
             .saturating_add(owed.saturating_mul(OP_BLOCKS))
-            .saturating_add(blocks);
+            .saturating_add(blocks)
+            .saturating_add(reserve);
         let need_releases = self
             .checkpoint_need
             .saturating_add(owed.saturating_mul(OP_RELEASES))
@@ -1177,9 +1243,13 @@ impl<'c, S: Storage + Copy, C: Clock> Engine<'c, S, C> {
             directory_root: self.published.directory.ptr,
             ..Checkpoint::of(&sb)
         };
-        // No snapshot is pinned yet: readers come with the next layer.
-        self.store.checkpoint(&next, u64::MAX)?;
-        self.last_checkpoint_ns = self.clock.monotonic_ns();
+        // Taken now, on the writer thread between groups: a snapshot
+        // that begins later pins the published sequence, which is this
+        // checkpoint's, and every release it reclaims came at or before
+        // it, so nothing such a snapshot reaches is reclaimed.
+        let oldest_pin = self.db.oldest_pin()?;
+        self.store.checkpoint(&next, oldest_pin)?;
+        self.last_checkpoint_ns = self.db.clock().monotonic_ns();
         Ok(())
     }
 
@@ -1201,20 +1271,24 @@ impl<'c, S: Storage + Copy, C: Clock> Engine<'c, S, C> {
         self.published.directory = directory;
         self.trees = count_rows(self.cache, directory)?;
         self.trees_start = self.trees;
+        self.published.trees = self.trees;
         // Pass one: how far the log is valid.
         let end = self.scan_log(&sb, &mut report)?;
         // Pass two: replay through the commit path.
         let mut lsn = sb.log_lsn;
         while lsn < end {
+            // Pass one verified it: storage changed under recovery,
+            // which an open again judges afresh.
             let h = match self.read_entry(lsn, self.ring.bytes(), false)? {
                 Found::Valid(h) => h,
-                _ => return Err(Error::corrupt("log entry changed during recovery", 0)),
+                _ => return Err(Error::LogChanged),
             };
             report.transactions_replayed += u64::from(h.count);
             self.replay(&h)?;
             report.entries_replayed += 1;
             lsn += h.size64();
         }
+        self.db.publish(self.published)?;
         // Writes the replayed pages, syncs, then the next pair, syncs.
         self.checkpoint()?;
         report.commit_seq = self.published.commit_seq;
@@ -1286,7 +1360,7 @@ impl<'c, S: Storage + Copy, C: Clock> Engine<'c, S, C> {
             (Ok(Found::Valid(h)), _) => Ok(Found::Valid(h)),
             (_, Ok(Found::Valid(hb))) => match self.read_copy(Mirror::B, lsn, room)? {
                 Found::Valid(h) if h == hb => Ok(Found::Valid(h)),
-                _ => Err(Error::corrupt("log entry changed during recovery", 0)),
+                _ => Err(Error::LogChanged),
             },
             (Err(_), Ok(_)) | (Ok(_), Err(_)) if probe => Ok(Found::Nothing),
             (Err(e), _) | (_, Err(e)) => Err(e),
@@ -1414,8 +1488,7 @@ impl<'c, S: Storage + Copy, C: Clock> Engine<'c, S, C> {
         self.writer.end_group(self.store.free_mut())?;
         self.next_lsn = h.lsn + h.size64();
         self.chain = h.checksum;
-        self.publish(h.last_seq(), directory, h.now_ms);
-        Ok(())
+        self.publish(h.last_seq(), directory, h.now_ms)
     }
 }
 
@@ -1453,6 +1526,7 @@ fn count_rows<S: Storage>(cache: &Cache<S>, root: Root) -> Result<u32, Error> {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::db::{DbConfig, DEFAULT_SNAPSHOT_MAX_MS};
     use crate::layout::{read_block, LOG_FIRST};
 
     fn kind_at(level: usize) -> Kind {
@@ -1464,13 +1538,25 @@ mod tests {
     }
     use crate::layout::SECTOR;
     use crate::sim::{Fate, Rng, SimClock, SimStorage, WriteFault};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, VecDeque};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
     type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
     type Model = BTreeMap<u32, (u8, Rows)>;
     type Sim<'a> = Engine<'a, &'a SimStorage, &'a SimClock>;
+    type SimDb<'a> = Db<&'a SimStorage, &'a SimClock>;
+    type Snap<'a> = Snapshot<'a, &'a SimStorage, &'a SimClock>;
 
     const FRAMES: usize = 256;
+
+    fn new_db<'a>(s: &'a SimStorage, frames: usize, clock: &'a SimClock) -> SimDb<'a> {
+        Db::new(
+            Cache::small(s, frames).unwrap(),
+            clock,
+            &DbConfig::default(),
+        )
+        .unwrap()
+    }
 
     #[derive(Clone, Debug)]
     enum O {
@@ -1558,32 +1644,48 @@ mod tests {
         }
     }
 
-    fn rows(e: &Sim<'_>, tree: u32) -> Rows {
-        let mut c = e.cursor(tree, Direction::Forward, Start::Edge).unwrap();
+    /// Every row of `tree` in the snapshot, by a cursor in small steps.
+    fn try_rows_at(snap: &Snap<'_>, tree: u32) -> Result<Rows, Error> {
+        let mut c = snap.cursor(tree, Direction::Forward, Start::Edge)?;
         let mut out = Rows::new();
         loop {
             let mut b = Budget { rows: 37, pages: 5 };
-            let step = e
-                .scan(&mut c, &mut b, |k, v| {
-                    out.insert(k.to_vec(), v.to_vec());
-                    true
-                })
-                .unwrap();
+            let step = c.next(&mut b, |k, v| {
+                out.insert(k.to_vec(), v.to_vec());
+                true
+            })?;
             if step == Step::Done {
-                return out;
+                return Ok(out);
             }
         }
     }
 
-    /// The engine's whole published state, as a model.
-    fn dump(e: &Sim<'_>) -> Model {
+    fn rows_at(snap: &Snap<'_>, tree: u32) -> Rows {
+        try_rows_at(snap, tree).unwrap()
+    }
+
+    fn rows(e: &Sim<'_>, tree: u32) -> Rows {
+        rows_at(&e.snapshot().unwrap(), tree)
+    }
+
+    /// A snapshot's whole state, as a model.
+    fn try_dump_at(snap: &Snap<'_>) -> Result<Model, Error> {
         let mut model = Model::new();
-        for (k, v) in rows(e, DIRECTORY) {
+        for (k, v) in try_rows_at(snap, DIRECTORY)? {
             let tree = u32::from_be_bytes(k.try_into().unwrap());
             let info = TreeInfo::decode(&v).unwrap();
-            assert_eq!(e.tree_info(tree).unwrap(), Some(info));
-            model.insert(tree, (info.kind, rows(e, tree)));
+            assert_eq!(snap.tree_info(tree)?, Some(info));
+            model.insert(tree, (info.kind, try_rows_at(snap, tree)?));
         }
+        assert_eq!(snap.published().trees as usize, model.len());
+        Ok(model)
+    }
+
+    /// The engine's whole published state, as a model.
+    fn dump(e: &Sim<'_>) -> Model {
+        let snap = e.snapshot().unwrap();
+        assert_eq!(snap.published(), e.published());
+        let model = try_dump_at(&snap).unwrap();
         assert_eq!(e.tree_count() as usize, model.len());
         model
     }
@@ -1750,8 +1852,8 @@ mod tests {
     fn groups_commit_and_survive_reopen() {
         let s = sim(1);
         let clock = SimClock::new(5_000);
-        let cache = Cache::small(&s, FRAMES).unwrap();
-        let mut e = Engine::create(&cache, &clock, &options(4 << 20)).unwrap();
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
         let txns = [
             T {
                 tag: 1,
@@ -1819,8 +1921,8 @@ mod tests {
         .unwrap();
         assert_eq!(committed(&o), vec![3]);
         drop(e);
-        let cache = Cache::small(&s, FRAMES).unwrap();
-        let (e, report) = Engine::open(&cache, &clock).unwrap();
+        let db = new_db(&s, FRAMES, &clock);
+        let (e, report) = Engine::open(&db).unwrap();
         assert_eq!(
             (report.entries_replayed, report.transactions_replayed),
             (2, 3)
@@ -1834,7 +1936,7 @@ mod tests {
         // nothing.
         assert_eq!(e.log_used(), 0);
         drop(e);
-        let (_, report) = Engine::open(&cache, &clock).unwrap();
+        let (_, report) = Engine::open(&db).unwrap();
         assert_eq!(report.entries_replayed, 0);
     }
 
@@ -1842,8 +1944,8 @@ mod tests {
     fn failed_engine_refuses_everything() {
         let s = sim(2);
         let clock = SimClock::new(0);
-        let cache = Cache::small(&s, FRAMES).unwrap();
-        let mut e = Engine::create(&cache, &clock, &options(4 << 20)).unwrap();
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
         let t = [T {
             tag: 1,
             ops: vec![O::New(16, 0)],
@@ -1867,8 +1969,8 @@ mod tests {
         let mut rng = Rng::new(77);
         let mut model = Model::new();
         let mut tag = 0u8;
-        let mut cache = Cache::small(&s, 140).unwrap();
-        let mut e = Engine::create(&cache, &clock, &options(4 << 20)).unwrap();
+        let mut db = new_db(&s, 140, &clock);
+        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
         let mut seq = 0;
         let mut reopens = 0;
         for round in 0..150 {
@@ -1899,8 +2001,8 @@ mod tests {
                 if crash {
                     s.crash_random().unwrap();
                 }
-                cache = Cache::small(&s, 140).unwrap();
-                let (opened, _) = Engine::open(&cache, &clock).unwrap();
+                db = new_db(&s, 140, &clock);
+                let (opened, _) = Engine::open(&db).unwrap();
                 e = opened;
                 reopens += 1;
                 // An unacknowledged group may have survived whole.
@@ -2021,19 +2123,39 @@ mod tests {
         group_writes: u64,
         lsn: u64,
         ring: u64,
+        /// A snapshot's read met the cut by evicting a dirty frame.
+        reader_failed: bool,
     }
 
     /// Run `acts` on a new store with the power off after `cut` more
     /// writes, syncs or extensions.
+    /// writes, syncs or extensions. Readers are present: each act runs
+    /// with the snapshots taken before it and the one before that
+    /// pinned, and each is checked against the model as it is let go.
     fn run_acts(s: &SimStorage, clock: &SimClock, acts: &[Act], cut: u64) -> Ran {
-        let cache = Cache::small(s, ENUM_FRAMES).unwrap();
-        let mut e = Engine::create(&cache, clock, &options(8 << 20)).unwrap();
+        let states = states_of(acts);
+        let db = new_db(s, ENUM_FRAMES, clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
         s.power_off_after(cut).unwrap();
         let mut ran = Ran {
             ring: e.log_capacity(),
             ..Ran::default()
         };
+        let mut snaps: VecDeque<Snap<'_>> = VecDeque::new();
         for a in acts {
+            snaps.push_back(db.snapshot().unwrap());
+            if snaps.len() > 2 {
+                let old = snaps.pop_front().unwrap();
+                match try_dump_at(&old) {
+                    Ok(m) => assert_eq!(m, states[old.commit_seq() as usize].1),
+                    // A read that evicted a dirty frame met the cut.
+                    Err(err) => {
+                        assert!(e.failed() && fatal(&err), "{err}");
+                        ran.reader_failed = true;
+                        break;
+                    }
+                }
+            }
             let writes = s.stats().unwrap().writes;
             let ok = match a {
                 Act::Group(g) => run(&mut e, g).map(|o| {
@@ -2050,16 +2172,40 @@ mod tests {
         }
         ran.completed = !e.failed();
         ran.lsn = e.next_lsn;
+        drop(snaps);
         drop(e);
         assert_eq!(s.stats().unwrap().unsynced_rewrites, 0);
         ran
     }
 
-    fn crash(s: &SimStorage, fate: u64) {
+    /// The log copy holding storage unit `unit`, if any, for a ring of
+    /// `ring` bytes per copy.
+    fn log_copy(unit: u64, ring: u64) -> Option<Mirror> {
+        let at = (unit * SECTOR64).checked_sub(LOG_FIRST * BLOCK64)?;
+        match at / ring {
+            0 => Some(Mirror::A),
+            1 => Some(Mirror::B),
+            _ => None,
+        }
+    }
+
+    /// Crash under fate 0 keep, 1 drop, 2 garbage, 3 random, or 5 and 6
+    /// keep everything but copy A's or copy B's unsynced log units.
+    fn crash(s: &SimStorage, fate: u64, ring: u64) {
         match fate {
             0 => s.crash_with(|_| Fate::Keep),
             1 => s.crash_with(|_| Fate::Drop),
             2 => s.crash_with(|_| Fate::Garbage),
+            5 | 6 => {
+                let lose = if fate == 5 { Mirror::A } else { Mirror::B };
+                s.crash_with(|u| {
+                    if log_copy(u.unit, ring) == Some(lose) {
+                        Fate::Drop
+                    } else {
+                        Fate::Keep
+                    }
+                })
+            }
             _ => s.crash_random(),
         }
         .unwrap();
@@ -2069,8 +2215,8 @@ mod tests {
     /// transaction boundary at or after `acked`, the structure verifies,
     /// and nothing was rewritten between syncs.
     fn recovered(s: &SimStorage, clock: &SimClock, states: &[(u64, Model)], acked: u64, at: &str) {
-        let cache = Cache::small(s, ENUM_FRAMES).unwrap();
-        let (e, _) = Engine::open(&cache, clock).unwrap_or_else(|err| panic!("{at}: {err}"));
+        let db = new_db(s, ENUM_FRAMES, clock);
+        let (e, _) = Engine::open(&db).unwrap_or_else(|err| panic!("{at}: {err}"));
         let seq = e.commit_seq();
         assert!(seq >= acked, "{at}: {seq} < {acked}");
         let (_, want) = states
@@ -2095,11 +2241,11 @@ mod tests {
             for rfate in [2, 3] {
                 let s = sim(cut * 8 + fate);
                 let ran = run_acts(&s, &clock, acts, cut);
-                crash(&s, fate);
+                crash(&s, fate, ran.ring);
                 s.power_off_after(rc).unwrap();
-                let cache = Cache::small(&s, ENUM_FRAMES).unwrap();
-                let opened = Engine::open(&cache, &clock).is_ok();
-                drop(cache);
+                let db = new_db(&s, ENUM_FRAMES, &clock);
+                let opened = Engine::open(&db).is_ok();
+                drop(db);
                 assert_eq!(s.stats().unwrap().unsynced_rewrites, 0);
                 let at = format!("cut {cut} fate {fate} recovery cut {rc} fate {rfate}");
                 if opened {
@@ -2107,7 +2253,7 @@ mod tests {
                     s.crash_with(|_| Fate::Garbage).unwrap();
                     done = true;
                 } else {
-                    crash(&s, rfate);
+                    crash(&s, rfate, ran.ring);
                 }
                 recovered(&s, &clock, states, ran.acked, &at);
             }
@@ -2138,14 +2284,32 @@ mod tests {
         let clock = SimClock::new(1);
         let mut cut = 0;
         let mut recovery_ops = 0;
+        let mut one_copy = [0u64; 2];
+        let mut reader_failures = 0;
         let full = loop {
             let mut ran = Ran::default();
-            for fate in 0..4 {
+            let mut log_units = [false; 2];
+            for fate in [0, 1, 2, 3, 5, 6] {
+                // Losing one copy's units is new only where some are.
+                if fate >= 5 && !log_units[fate as usize - 5] {
+                    continue;
+                }
                 let s = sim(cut * 8 + fate);
                 ran = run_acts(&s, &clock, &acts, cut);
+                reader_failures += u64::from(ran.reader_failed);
                 let mut units = Vec::new();
                 s.each_unsynced(|u| units.push(u.unit)).unwrap();
-                crash(&s, fate);
+                for &u in &units {
+                    match log_copy(u, ran.ring) {
+                        Some(Mirror::A) => log_units[0] = true,
+                        Some(Mirror::B) => log_units[1] = true,
+                        None => {}
+                    }
+                }
+                if fate >= 5 {
+                    one_copy[fate as usize - 5] += 1;
+                }
+                crash(&s, fate, ran.ring);
                 let at = format!("cut {cut} fate {fate}");
                 recovered(&s, &clock, &states, ran.acked, &at);
                 if fate == 0 && !units.is_empty() {
@@ -2179,6 +2343,8 @@ mod tests {
         assert!(full.lsn > full.ring, "the ring wrapped");
         assert!(full.group_writes > 2, "a group evicted dirty pages");
         assert!(recovery_ops > 4, "{recovery_ops} recovery operations");
+        assert!(one_copy.iter().all(|&n| n >= 5), "{one_copy:?}");
+        assert!(reader_failures > 0, "no reader met a cut");
     }
 
     fn big_groups(e: &mut Sim<'_>, n: u8, model: &mut Model) {
@@ -2199,8 +2365,8 @@ mod tests {
     fn damaged_mid_log_entry_is_corrupt() {
         let s = sim(6);
         let clock = SimClock::new(1);
-        let cache = Cache::small(&s, FRAMES).unwrap();
-        let mut e = Engine::create(&cache, &clock, &options(4 << 20)).unwrap();
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
         let mut model = Model::new();
         big_groups(&mut e, 4, &mut model);
         let ring = e.log_capacity();
@@ -2209,23 +2375,23 @@ mod tests {
         // damaged copy is read from its twin.
         let a = LOG_FIRST * BLOCK64 + 1000;
         s.rot(a, 1).unwrap();
-        let cache = Cache::small(&s, FRAMES).unwrap();
-        let (e, report) = Engine::open(&cache, &clock).unwrap();
+        let db = new_db(&s, FRAMES, &clock);
+        let (e, report) = Engine::open(&db).unwrap();
         assert_eq!((report.entries_replayed, report.torn_tail), (4, false));
         assert_eq!(dump(&e), model);
         drop(e);
         // The recovery checkpoint covers it; damage both copies of an
         // entry of a store that has not checkpointed past it.
         let s = sim(6);
-        let cache = Cache::small(&s, FRAMES).unwrap();
-        let mut e = Engine::create(&cache, &clock, &options(4 << 20)).unwrap();
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
         big_groups(&mut e, 4, &mut Model::new());
         drop(e);
         s.rot(a, 1).unwrap();
         s.rot(a + ring, 1).unwrap();
-        let cache = Cache::small(&s, FRAMES).unwrap();
+        let db = new_db(&s, FRAMES, &clock);
         assert!(matches!(
-            Engine::open(&cache, &clock),
+            Engine::open(&db),
             Err(Error::Corrupt(c)) if c.what == "log entry damaged before the tail"
         ));
     }
@@ -2238,9 +2404,9 @@ mod tests {
         for fault in 0..8 {
             let s = sim(28);
             let clock = SimClock::new(1);
-            let cache = Cache::small(&s, FRAMES).unwrap();
+            let db = new_db(&s, FRAMES, &clock);
             let size = 4 << 20;
-            let mut e = Engine::create(&cache, &clock, &options(size)).unwrap();
+            let mut e = Engine::create(&db, &options(size)).unwrap();
             let mut model = Model::new();
             big_groups(&mut e, 3, &mut model);
             let ring = e.log_capacity();
@@ -2285,8 +2451,8 @@ mod tests {
                 s.read_at(&mut head, a).unwrap();
                 assert_ne!(EntryHeader::parse(&head).map(|h| h.lsn), Some(last));
             }
-            let cache = Cache::small(&s, FRAMES).unwrap();
-            let (e, report) = Engine::open(&cache, &clock).unwrap();
+            let db = new_db(&s, FRAMES, &clock);
+            let (e, report) = Engine::open(&db).unwrap();
             assert!(!report.torn_tail, "fault {fault}");
             assert_eq!(e.commit_seq(), 4, "fault {fault}");
             assert_eq!(dump(&e), model, "fault {fault}");
@@ -2301,19 +2467,19 @@ mod tests {
     fn a_full_ring_with_an_unreadable_copy_opens() {
         let s = SimStorage::new(0, 64 << 20, 31).unwrap();
         let clock = SimClock::new(1);
-        let cache = Cache::small(&s, FRAMES).unwrap();
+        let db = new_db(&s, FRAMES, &clock);
         let opts = CreateOptions {
             log_bytes: 1 << 20,
             ..options(64 << 20)
         };
-        let mut e = Engine::create(&cache, &clock, &opts).unwrap();
+        let mut e = Engine::create(&db, &opts).unwrap();
         let mut model = Model::new();
         big_groups(&mut e, 128, &mut model);
         assert_eq!(e.log_used(), e.log_capacity());
         drop(e);
         s.fail_reads(LOG_FIRST * BLOCK64, SECTOR).unwrap();
-        let cache = Cache::small(&s, FRAMES).unwrap();
-        let (e, report) = Engine::open(&cache, &clock).unwrap();
+        let db = new_db(&s, FRAMES, &clock);
+        let (e, report) = Engine::open(&db).unwrap();
         assert_eq!((report.entries_replayed, report.torn_tail), (128, false));
         assert_eq!(dump(&e), model);
     }
@@ -2326,8 +2492,8 @@ mod tests {
         for both in [false, true] {
             let s = sim(33);
             let clock = SimClock::new(1);
-            let cache = Cache::small(&s, FRAMES).unwrap();
-            let mut e = Engine::create(&cache, &clock, &options(4 << 20)).unwrap();
+            let db = new_db(&s, FRAMES, &clock);
+            let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
             let mut model = Model::new();
             big_groups(&mut e, 3, &mut model);
             let ring = e.log_capacity();
@@ -2337,8 +2503,9 @@ mod tests {
             if both {
                 s.fail_reads(p + ring, SECTOR).unwrap();
             }
-            let cache = Cache::small(&s, FRAMES).unwrap();
-            match Engine::open(&cache, &clock) {
+            let db = new_db(&s, FRAMES, &clock);
+            let opened = Engine::open(&db);
+            match opened {
                 Ok((e, report)) => {
                     assert!(!both);
                     assert!(!report.torn_tail);
@@ -2352,41 +2519,54 @@ mod tests {
         }
     }
 
-    /// A torn entry X, then a shorter Y committed at its position with
-    /// one copy lost or damaged: Y is read from its other copy, and X's
-    /// remains never verify against it.
+    /// A torn entry X of several sectors, its first and some later units
+    /// kept, then a shorter Y committed at its position with one copy
+    /// lost or damaged: Y is read from its other copy, and X's remnant,
+    /// past Y's end in the probed space, never verifies.
     #[test]
     fn a_shorter_entry_over_a_torn_one_survives_a_bad_copy() {
+        // Storage units of 512 bytes from X's start: its third sector.
+        const KEPT: std::ops::RangeInclusive<u64> = 16..=23;
+        const UNIT: u64 = 512;
         for rot in [false, true] {
             let s = sim(32);
             let clock = SimClock::new(1);
-            let cache = Cache::small(&s, FRAMES).unwrap();
-            let mut e = Engine::create(&cache, &clock, &options(4 << 20)).unwrap();
+            let db = new_db(&s, FRAMES, &clock);
+            let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
             let mut model = Model::new();
             big_groups(&mut e, 2, &mut model);
             let ring = e.log_capacity();
-            let a = LOG_FIRST * BLOCK64 + e.next_lsn % ring;
+            let x_lsn = e.next_lsn;
+            let a = LOG_FIRST * BLOCK64 + x_lsn % ring;
             // X reaches both copies; its sync never happens.
             s.power_off_after(2).unwrap();
             let x = T {
                 tag: 8,
-                ops: vec![O::Put(16, b"x".to_vec(), vec![8; 3000])],
+                ops: (0..5u8)
+                    .map(|i| O::Put(16, vec![b'x', i], vec![8; 3000]))
+                    .collect(),
             };
             assert!(run(&mut e, &[x]).is_err());
             drop(e);
-            let (ua, ub) = (a / 512, (a + ring) / 512);
+            let (ua, ub) = (a / UNIT, (a + ring) / UNIT);
+            let mut x_units = 0;
+            s.each_unsynced(|u| x_units += u64::from((ua..ua + 64).contains(&u.unit)))
+                .unwrap();
+            assert!(x_units > *KEPT.end(), "X spans {x_units} units");
+            let kept =
+                |unit: u64, first: u64| unit == first || KEPT.contains(&unit.wrapping_sub(first));
             s.crash_with(|u| {
-                if u.unit == ua || u.unit == ub {
+                if kept(u.unit, ua) || kept(u.unit, ub) {
                     Fate::Keep
                 } else {
                     Fate::Drop
                 }
             })
             .unwrap();
-            let cache = Cache::small(&s, FRAMES).unwrap();
-            let (mut e, report) = Engine::open(&cache, &clock).unwrap();
+            let db = new_db(&s, FRAMES, &clock);
+            let (mut e, report) = Engine::open(&db).unwrap();
             assert!(report.torn_tail);
-            assert_eq!(e.commit_seq(), 2);
+            assert_eq!((e.commit_seq(), e.next_lsn), (2, x_lsn));
             let y = T {
                 tag: 9,
                 ops: vec![O::Put(16, b"y".to_vec(), vec![9; 100])],
@@ -2398,14 +2578,25 @@ mod tests {
                 committed(&run(&mut e, std::slice::from_ref(&y)).unwrap()),
                 vec![3]
             );
+            assert!(
+                e.next_lsn - x_lsn <= KEPT.start() * UNIT,
+                "Y ends before X's remnant"
+            );
             apply(&mut model, &y);
             drop(e);
+            for start in [a, a + ring] {
+                let mut unit = [0u8; 512];
+                s.read_at(&mut unit, start + KEPT.start() * UNIT).unwrap();
+                assert!(
+                    unit.iter().filter(|&&b| b == 8).count() > 400,
+                    "X's remnant"
+                );
+            }
             if rot {
                 s.rot(a + 100, 1).unwrap();
             }
-            let cache = Cache::small(&s, FRAMES).unwrap();
-            let (e, report) =
-                Engine::open(&cache, &clock).unwrap_or_else(|err| panic!("rot {rot}: {err}"));
+            let db = new_db(&s, FRAMES, &clock);
+            let (e, report) = Engine::open(&db).unwrap_or_else(|err| panic!("rot {rot}: {err}"));
             assert!(!report.torn_tail);
             assert_eq!(e.commit_seq(), 3);
             assert_eq!(dump(&e), model);
@@ -2418,8 +2609,8 @@ mod tests {
     fn both_bad_copies_of_the_last_entry_read_as_a_torn_tail() {
         let s = sim(29);
         let clock = SimClock::new(1);
-        let cache = Cache::small(&s, FRAMES).unwrap();
-        let mut e = Engine::create(&cache, &clock, &options(4 << 20)).unwrap();
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
         let mut model = Model::new();
         big_groups(&mut e, 3, &mut model);
         let before = model.clone();
@@ -2429,8 +2620,8 @@ mod tests {
         drop(e);
         s.rot(a + 100, 1).unwrap();
         s.rot(a + ring + 100, 1).unwrap();
-        let cache = Cache::small(&s, FRAMES).unwrap();
-        let (e, report) = Engine::open(&cache, &clock).unwrap();
+        let db = new_db(&s, FRAMES, &clock);
+        let (e, report) = Engine::open(&db).unwrap();
         assert!(report.torn_tail);
         assert_eq!(e.commit_seq(), 3);
         assert_eq!(dump(&e), before);
@@ -2442,8 +2633,8 @@ mod tests {
     fn verified_copies_that_differ_are_corrupt() {
         let s = sim(30);
         let clock = SimClock::new(1);
-        let cache = Cache::small(&s, FRAMES).unwrap();
-        let mut e = Engine::create(&cache, &clock, &options(4 << 20)).unwrap();
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
         big_groups(&mut e, 2, &mut Model::new());
         let ring = e.log_capacity();
         let a = LOG_FIRST * BLOCK64 + e.next_lsn % ring;
@@ -2470,9 +2661,9 @@ mod tests {
         }
         s.sync().unwrap();
         drop(e);
-        let cache = Cache::small(&s, FRAMES).unwrap();
+        let db = new_db(&s, FRAMES, &clock);
         assert!(matches!(
-            Engine::open(&cache, &clock),
+            Engine::open(&db),
             Err(Error::Corrupt(c)) if c.what == "log copies disagree"
         ));
     }
@@ -2481,8 +2672,8 @@ mod tests {
     fn torn_tail_is_dropped_and_logging_resumes() {
         let s = sim(7);
         let clock = SimClock::new(1);
-        let cache = Cache::small(&s, FRAMES).unwrap();
-        let mut e = Engine::create(&cache, &clock, &options(4 << 20)).unwrap();
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
         let mut model = Model::new();
         big_groups(&mut e, 3, &mut model);
         let before = model.clone();
@@ -2505,8 +2696,8 @@ mod tests {
             }
         })
         .unwrap();
-        let cache = Cache::small(&s, FRAMES).unwrap();
-        let (mut e, report) = Engine::open(&cache, &clock).unwrap();
+        let db = new_db(&s, FRAMES, &clock);
+        let (mut e, report) = Engine::open(&db).unwrap();
         assert!(report.torn_tail);
         assert_eq!(report.entries_replayed, 3);
         assert_eq!(dump(&e), before);
@@ -2514,7 +2705,7 @@ mod tests {
         // Logging continues over the torn entry's sectors.
         big_groups(&mut e, 2, &mut model);
         drop(e);
-        let (e, report) = Engine::open(&cache, &clock).unwrap();
+        let (e, report) = Engine::open(&db).unwrap();
         assert!(!report.torn_tail);
         assert_eq!(report.entries_replayed, 2);
         assert_eq!(dump(&e), model);
@@ -2531,8 +2722,8 @@ mod tests {
         for doomed_fate in [Fate::Drop, Fate::Garbage, Fate::Keep] {
             let s = sim(8);
             let clock = SimClock::new(1);
-            let cache = Cache::small(&s, FRAMES).unwrap();
-            let mut e = Engine::create(&cache, &clock, &options(4 << 20)).unwrap();
+            let db = new_db(&s, FRAMES, &clock);
+            let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
             let mut model = Model::new();
             big_groups(&mut e, 2, &mut model);
             e.checkpoint().unwrap();
@@ -2545,8 +2736,8 @@ mod tests {
             drop(e);
             assert!(s.stats().unwrap().doomed_units > 0);
             // Restart without a crash: the doomed entry reads back whole.
-            let cache = Cache::small(&s, FRAMES).unwrap();
-            let (mut e, report) = Engine::open(&cache, &clock).unwrap();
+            let db = new_db(&s, FRAMES, &clock);
+            let (mut e, report) = Engine::open(&db).unwrap();
             assert_eq!(report.entries_replayed, 1);
             assert!(report.bytes_rewritten > 0);
             apply(&mut model, &t);
@@ -2561,8 +2752,8 @@ mod tests {
             drop(e);
             s.crash_with(|u| if u.doomed { doomed_fate } else { Fate::Keep })
                 .unwrap();
-            let cache = Cache::small(&s, FRAMES).unwrap();
-            let (e, _) = Engine::open(&cache, &clock).unwrap();
+            let db = new_db(&s, FRAMES, &clock);
+            let (e, _) = Engine::open(&db).unwrap();
             assert_eq!(dump(&e), model, "{doomed_fate:?}");
             check_structure(&e);
         }
@@ -2572,10 +2763,10 @@ mod tests {
     fn store_clock_never_goes_back() {
         let s = sim(9);
         let clock = SimClock::new(50_000);
-        let cache = Cache::small(&s, FRAMES).unwrap();
+        let db = new_db(&s, FRAMES, &clock);
         let mut o = options(4 << 20);
         o.now_ms = 60_000;
-        let mut e = Engine::create(&cache, &clock, &o).unwrap();
+        let mut e = Engine::create(&db, &o).unwrap();
         let t = |tag, ops| T { tag, ops };
         run(&mut e, &[t(1, vec![O::New(16, 0)])]).unwrap();
         // The superblock's floor holds against a wall clock behind it.
@@ -2589,7 +2780,7 @@ mod tests {
         assert_eq!(e.published().now_ms, 70_000);
         drop(e);
         // Replay restores the floor from the log.
-        let (mut e, _) = Engine::open(&cache, &clock).unwrap();
+        let (mut e, _) = Engine::open(&db).unwrap();
         assert_eq!(e.published().now_ms, 70_000);
         assert_eq!(e.superblock().now_ms, 70_000);
         clock.set_wall_ms(80_000);
@@ -2602,8 +2793,8 @@ mod tests {
     fn full_log_refuses_before_applying() {
         let s = sim(10);
         let clock = SimClock::new(1);
-        let cache = Cache::small(&s, FRAMES).unwrap();
-        let mut e = Engine::create(&cache, &clock, &options(8 << 20)).unwrap();
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
         run(
             &mut e,
             &[T {
@@ -2645,7 +2836,7 @@ mod tests {
         assert_eq!(committed(&o), vec![seq + 1]);
         // The ring wrapped: recovery reads across its end.
         drop(e);
-        let (e, report) = Engine::open(&cache, &clock).unwrap();
+        let (e, report) = Engine::open(&db).unwrap();
         assert_eq!(report.entries_replayed, 1);
         assert_eq!(e.get(16, b"k", <[u8]>::len).unwrap(), Some(3900));
         check_structure(&e);
@@ -2655,8 +2846,8 @@ mod tests {
     fn dropping_a_tall_tree_releases_every_page() {
         let s = sim(11);
         let clock = SimClock::new(1);
-        let cache = Cache::small(&s, FRAMES).unwrap();
-        let mut e = Engine::create(&cache, &clock, &options(8 << 20)).unwrap();
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
         run(
             &mut e,
             &[T {
@@ -2714,9 +2905,9 @@ mod tests {
     fn request_paths_do_not_allocate() {
         let s = sim(12);
         let clock = SimClock::new(1);
-        let cache = Cache::small(&s, FRAMES).unwrap();
-        Engine::create(&cache, &clock, &options(4 << 20)).unwrap();
-        let (mut e, _) = Engine::open(&cache, &clock).unwrap();
+        let db = new_db(&s, FRAMES, &clock);
+        Engine::create(&db, &options(4 << 20)).unwrap();
+        let (mut e, _) = Engine::open(&db).unwrap();
         let mut rng = Rng::new(3);
         let mut model = Model::new();
         let mut tag = 0;
@@ -2769,17 +2960,23 @@ mod tests {
             .collect();
         td_alloc::with_reservation_limit(0, || {
             for (i, g) in recs.iter().enumerate() {
+                // A snapshot and its cursor, held across a group and a
+                // checkpoint, allocate nothing either.
+                let snap = e.snapshot().unwrap();
+                let mut cursor = snap.cursor(17, Direction::Reverse, Start::Edge).ok();
                 let o = e.run_group(g).unwrap();
                 assert_eq!(o.committed as usize, g.len());
                 e.get(16, b"ka", <[u8]>::len).ok();
-                if let Ok(mut c) = e.cursor(17, Direction::Reverse, Start::Edge) {
-                    let mut b = Budget { rows: 10, pages: 4 };
-                    e.scan(&mut c, &mut b, |_, _| true).unwrap();
-                }
                 if i % 6 == 5 {
                     e.checkpoint().unwrap();
                 }
                 let _ = e.needs_checkpoint();
+                snap.get(16, b"ka", <[u8]>::len).ok();
+                snap.tree_info(17).unwrap();
+                if let Some(c) = cursor.as_mut() {
+                    let mut b = Budget { rows: 10, pages: 4 };
+                    c.next(&mut b, |_, _| true).unwrap();
+                }
             }
         });
         assert_eq!(dump(&e), model);
@@ -2789,8 +2986,8 @@ mod tests {
     fn open_steps_through_allocation_refusal() {
         let s = sim(13);
         let clock = SimClock::new(1);
-        let cache = Cache::small(&s, FRAMES).unwrap();
-        let mut e = Engine::create(&cache, &clock, &options(4 << 20)).unwrap();
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
         run(
             &mut e,
             &[T {
@@ -2802,7 +2999,7 @@ mod tests {
         drop(e);
         let mut limit = 0;
         loop {
-            match td_alloc::with_reservation_limit(limit, || Engine::open(&cache, &clock)) {
+            match td_alloc::with_reservation_limit(limit, || Engine::open(&db)) {
                 Ok(_) => break,
                 Err(err) => assert_eq!(err, Error::Alloc, "limit {limit}"),
             }
@@ -2818,8 +3015,8 @@ mod tests {
     fn oversized_transaction_aborts_alone() {
         let s = sim(14);
         let clock = SimClock::new(1);
-        let cache = Cache::small(&s, MIN_ENGINE_FRAMES).unwrap();
-        let mut e = Engine::create(&cache, &clock, &options(8 << 20)).unwrap();
+        let db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
         let small = |tag: u8, k: &[u8]| T {
             tag,
             ops: vec![O::Put(16, k.to_vec(), vec![tag; 50])],
@@ -2855,7 +3052,7 @@ mod tests {
         assert_eq!(dump(&e), model);
         check_structure(&e);
         drop(e);
-        let (e, _) = Engine::open(&cache, &clock).unwrap();
+        let (e, _) = Engine::open(&db).unwrap();
         assert_eq!(dump(&e), model);
         check_structure(&e);
     }
@@ -2908,8 +3105,8 @@ mod tests {
     fn tree_creation_on_a_full_store_is_refused_not_fatal() {
         let s = sim(20);
         let clock = SimClock::new(1);
-        let cache = Cache::small(&s, FRAMES).unwrap();
-        let mut e = Engine::create(&cache, &clock, &options(4 << 20)).unwrap();
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
         let mut model = Model::new();
         new_tree(&mut e, &mut model, 16);
         fill(&mut e, &mut model, 16, 0);
@@ -2931,8 +3128,8 @@ mod tests {
         check_structure(&e);
         // Many creations commit where their worst case fits.
         let s = SimStorage::new(0, 48 << 20, 21).unwrap();
-        let cache = Cache::small(&s, MIN_ENGINE_FRAMES).unwrap();
-        let mut e = Engine::create(&cache, &clock, &options(48 << 20)).unwrap();
+        let db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(48 << 20)).unwrap();
         let t = T {
             tag: 2,
             ops: (0..300).map(|i| O::New(100 + i, 0)).collect(),
@@ -2949,8 +3146,8 @@ mod tests {
     fn refusal_before_any_change_does_not_discard() {
         let s = sim(22);
         let clock = SimClock::new(1);
-        let cache = Cache::small(&s, FRAMES).unwrap();
-        let mut e = Engine::create(&cache, &clock, &options(4 << 20)).unwrap();
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
         let mut model = Model::new();
         for tree in 16..19 {
             new_tree(&mut e, &mut model, tree);
@@ -2992,8 +3189,8 @@ mod tests {
     fn a_tree_larger_than_the_release_queue_is_dropped() {
         let s = sim(23);
         let clock = SimClock::new(1);
-        let cache = Cache::small(&s, FRAMES).unwrap();
-        let mut e = Engine::create(&cache, &clock, &options(8 << 20)).unwrap();
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
         let mut model = Model::new();
         new_tree(&mut e, &mut model, 16);
         new_tree(&mut e, &mut model, 17);
@@ -3060,7 +3257,7 @@ mod tests {
         assert_eq!(dump(&e), model);
         check_structure(&e);
         drop(e);
-        let (e, _) = Engine::open(&cache, &clock).unwrap();
+        let (e, _) = Engine::open(&db).unwrap();
         assert_eq!(dump(&e), model);
         check_structure(&e);
     }
@@ -3071,8 +3268,8 @@ mod tests {
     fn many_changed_trees_seal_the_directory_in_batches() {
         let s = sim(24);
         let clock = SimClock::new(1);
-        let cache = Cache::small(&s, FRAMES).unwrap();
-        let mut e = Engine::create(&cache, &clock, &options(8 << 20)).unwrap();
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
         e.dir_seal_pins = 2;
         let mut model = Model::new();
         let mut ops: Vec<O> = (16..40).map(|t| O::New(t, 1)).collect();
@@ -3098,7 +3295,7 @@ mod tests {
         e.checkpoint().unwrap();
         check_structure(&e);
         drop(e);
-        let (e, _) = Engine::open(&cache, &clock).unwrap();
+        let (e, _) = Engine::open(&db).unwrap();
         assert_eq!(dump(&e), model);
         check_structure(&e);
     }
@@ -3110,13 +3307,13 @@ mod tests {
     fn damaged_maximum_entry_is_corrupt() {
         let s = SimStorage::new(0, 72 << 20, 25).unwrap();
         let clock = SimClock::new(1);
-        let cache = Cache::small(&s, FRAMES).unwrap();
+        let db = new_db(&s, FRAMES, &clock);
         // A ring of 9 MiB: the largest entry and a few more.
         let opts = CreateOptions {
             log_bytes: 18 << 20,
             ..options(72 << 20)
         };
-        let mut e = Engine::create(&cache, &clock, &opts).unwrap();
+        let mut e = Engine::create(&db, &opts).unwrap();
         let mut model = Model::new();
         new_tree(&mut e, &mut model, 16);
         let value = vec![5u8; 3988];
@@ -3146,9 +3343,9 @@ mod tests {
         let a = LOG_FIRST * BLOCK64 + big + (5 << 20);
         s.rot(a, 1).unwrap();
         s.rot(a + ring, 1).unwrap();
-        let cache = Cache::small(&s, FRAMES).unwrap();
+        let db = new_db(&s, FRAMES, &clock);
         assert!(matches!(
-            Engine::open(&cache, &clock),
+            Engine::open(&db),
             Err(Error::Corrupt(c)) if c.what == "log entry damaged before the tail"
         ));
     }
@@ -3160,8 +3357,8 @@ mod tests {
         for broken in 0..3 {
             let s = sim(26);
             let clock = SimClock::new(1);
-            let cache = Cache::small(&s, FRAMES).unwrap();
-            let mut e = Engine::create(&cache, &clock, &options(4 << 20)).unwrap();
+            let db = new_db(&s, FRAMES, &clock);
+            let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
             let mut model = Model::new();
             big_groups(&mut e, 2, &mut model);
             let ops = [Op::TreeNew { tree: 20, kind: 0 }];
@@ -3190,9 +3387,9 @@ mod tests {
             e.ring.write(e.store().storage(), seal.lsn, entry).unwrap();
             s.sync().unwrap();
             drop(e);
-            let cache = Cache::small(&s, FRAMES).unwrap();
+            let db = new_db(&s, FRAMES, &clock);
             assert!(matches!(
-                Engine::open(&cache, &clock),
+                Engine::open(&db),
                 Err(Error::Corrupt(c)) if c.what == "log entry out of sequence"
             ));
         }
@@ -3211,8 +3408,8 @@ mod tests {
             let mut done = false;
             for garbage in [true, false] {
                 let s = sim(27);
-                let cache = Cache::small(&s, FRAMES).unwrap();
-                let mut e = Engine::create(&cache, &clock, &options(4 << 20)).unwrap();
+                let db = new_db(&s, FRAMES, &clock);
+                let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
                 let mut model = Model::new();
                 // Pair A then holds checkpoint 2, pair B checkpoint 3.
                 for round in 0..3u8 {
@@ -3226,18 +3423,18 @@ mod tests {
                 drop(e);
                 assert!(s.stats().unwrap().doomed_units > 0);
                 s.power_off_after(rc).unwrap();
-                let cache = Cache::small(&s, FRAMES).unwrap();
-                let opened = Engine::open(&cache, &clock).is_ok();
-                drop(cache);
+                let db = new_db(&s, FRAMES, &clock);
+                let opened = Engine::open(&db).is_ok();
+                drop(db);
                 if opened {
                     done = true;
                 }
                 let lose = if garbage { Fate::Garbage } else { Fate::Drop };
                 s.crash_with(|u| if u.doomed { Fate::Drop } else { lose })
                     .unwrap();
-                let cache = Cache::small(&s, FRAMES).unwrap();
-                let (e, _) = Engine::open(&cache, &clock)
-                    .unwrap_or_else(|err| panic!("recovery cut {rc}: {err}"));
+                let db = new_db(&s, FRAMES, &clock);
+                let (e, _) =
+                    Engine::open(&db).unwrap_or_else(|err| panic!("recovery cut {rc}: {err}"));
                 assert_eq!(dump(&e), model, "recovery cut {rc}");
                 check_structure(&e);
             }
@@ -3247,6 +3444,511 @@ mod tests {
             rc += 1;
         }
         assert!(rc > 4, "{rc}");
+    }
+
+    fn commit_one(e: &mut Sim<'_>, model: &mut Model, ops: Vec<O>) {
+        let t = T { tag: 9, ops };
+        let o = run(e, std::slice::from_ref(&t)).unwrap();
+        committed(&o);
+        apply(model, &t);
+    }
+
+    type States = std::sync::Mutex<BTreeMap<u64, Model>>;
+
+    /// The model the writer recorded for `seq`, which it does just after
+    /// publishing it; `None` once the writer is done without it.
+    fn state_at(states: &States, seq: u64, done: &AtomicBool) -> Option<Model> {
+        loop {
+            let finished = done.load(SeqCst);
+            if let Some(m) = states.lock().unwrap().get(&seq) {
+                return Some(m.clone());
+            }
+            if finished {
+                return None;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// Sets the flag when dropped, so readers stop however the writer
+    /// leaves.
+    struct DoneOnDrop<'a>(&'a AtomicBool);
+
+    impl Drop for DoneOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, SeqCst);
+        }
+    }
+
+    /// Readers on several threads hold snapshots across many groups and
+    /// checkpoints; each matches the model at its sequence before and
+    /// after two checkpoints, which reclaim everything not pinned, and a
+    /// cursor opened before them finishes after.
+    #[test]
+    fn snapshots_on_many_threads_match_the_model() {
+        const READERS: usize = 4;
+        const GROUPS: usize = 300;
+        let s = sim(41);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let states: States = std::sync::Mutex::new(BTreeMap::from([(0u64, Model::new())]));
+        let checkpoints = AtomicU64::new(0);
+        let done = AtomicBool::new(false);
+        let reader = || {
+            let mut held = 0;
+            while !done.load(SeqCst) {
+                let snap = db.snapshot().unwrap();
+                let seq = snap.commit_seq();
+                let Some(want) = state_at(&states, seq, &done) else {
+                    break;
+                };
+                assert_eq!(try_dump_at(&snap).unwrap(), want, "at {seq}");
+                let tree = *want.keys().next().unwrap_or(&16);
+                let mut part = Rows::new();
+                let mut cursor = snap.cursor(tree, Direction::Forward, Start::Edge).ok();
+                if let Some(c) = cursor.as_mut() {
+                    let mut b = Budget { rows: 3, pages: 2 };
+                    c.next(&mut b, |k, v| {
+                        part.insert(k.to_vec(), v.to_vec());
+                        true
+                    })
+                    .unwrap();
+                }
+                let c0 = checkpoints.load(SeqCst);
+                while checkpoints.load(SeqCst) < c0 + 2 && !done.load(SeqCst) {
+                    std::thread::yield_now();
+                }
+                if checkpoints.load(SeqCst) >= c0 + 2 {
+                    held += 1;
+                }
+                assert_eq!(try_dump_at(&snap).unwrap(), want, "at {seq}");
+                if let Some(c) = cursor.as_mut() {
+                    loop {
+                        let mut b = Budget { rows: 7, pages: 3 };
+                        let step = c
+                            .next(&mut b, |k, v| {
+                                part.insert(k.to_vec(), v.to_vec());
+                                true
+                            })
+                            .unwrap();
+                        if step == Step::Done {
+                            break;
+                        }
+                    }
+                    assert_eq!(part, want[&tree].1, "cursor at {seq}");
+                }
+            }
+            held
+        };
+        let held: usize = std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..READERS).map(|_| scope.spawn(reader)).collect();
+            let finish = DoneOnDrop(&done);
+            let mut rng = Rng::new(17);
+            let mut model = Model::new();
+            let mut tag = 0;
+            for i in 0..GROUPS {
+                let g = random_group(&mut rng, &model, &mut tag);
+                let o = run(&mut e, &g).unwrap();
+                // One publication per call, each recorded below.
+                assert_eq!(o.groups, 1);
+                committed(&o);
+                g.iter().for_each(|t| apply(&mut model, t));
+                states.lock().unwrap().insert(e.commit_seq(), model.clone());
+                if i % 4 == 3 || e.needs_checkpoint() {
+                    e.checkpoint().unwrap();
+                    checkpoints.fetch_add(1, SeqCst);
+                }
+            }
+            drop(finish);
+            readers.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+        assert!(held >= READERS, "{held} snapshots held across checkpoints");
+        assert_eq!(db.snapshots(), 0);
+        e.checkpoint().unwrap();
+        assert_eq!(e.store().free().pending_releases(), 0);
+        check_structure(&e);
+    }
+
+    /// Readers on several threads read snapshots again and again while
+    /// the writer rewrites every row, moves the clock past the age limit
+    /// and checkpoints, which revokes them and lets their blocks be
+    /// reused under them: every read gives the model's rows at its
+    /// sequence or `SnapshotExpired`, and some expire.
+    #[test]
+    fn revocation_under_real_threads_never_reads_wrong_data() {
+        const READERS: usize = 4;
+        const ROUNDS: u8 = 48;
+        let s = sim(45);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let mut model = Model::new();
+        let mut ops = vec![O::New(16, 0)];
+        ops.extend(puts(16, 0..40, 3000, 0));
+        commit_one(&mut e, &mut model, ops);
+        let states: States =
+            std::sync::Mutex::new(BTreeMap::from([(e.commit_seq(), model.clone())]));
+        let done = AtomicBool::new(false);
+        let (correct, expired) = (AtomicU64::new(0), AtomicU64::new(0));
+        let reader = || {
+            while !done.load(SeqCst) {
+                let snap = match db.snapshot() {
+                    Ok(snap) => snap,
+                    Err(Error::Busy(_)) => continue,
+                    Err(err) => panic!("{err}"),
+                };
+                let Some(want) = state_at(&states, snap.commit_seq(), &done) else {
+                    break;
+                };
+                for _ in 0..4 {
+                    match try_dump_at(&snap) {
+                        Ok(m) => {
+                            assert_eq!(m, want, "at {}", snap.commit_seq());
+                            correct.fetch_add(1, SeqCst);
+                        }
+                        Err(Error::SnapshotExpired) => {
+                            expired.fetch_add(1, SeqCst);
+                            break;
+                        }
+                        Err(err) => panic!("{err}"),
+                    }
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..READERS).map(|_| scope.spawn(reader)).collect();
+            let finish = DoneOnDrop(&done);
+            for round in 1..=ROUNDS {
+                for k in (0..40).step_by(10) {
+                    commit_one(&mut e, &mut model, puts(16, k..k + 10, 3000, round));
+                    states.lock().unwrap().insert(e.commit_seq(), model.clone());
+                }
+                if round % 3 == 0 {
+                    // Expire whatever is held now, then reclaim under it.
+                    while db.snapshots() == 0 && !readers.iter().all(|h| h.is_finished()) {
+                        std::thread::yield_now();
+                    }
+                    clock.advance_ms(DEFAULT_SNAPSHOT_MAX_MS + 1);
+                }
+                e.checkpoint().unwrap();
+            }
+            drop(finish);
+            readers.into_iter().for_each(|h| h.join().unwrap());
+        });
+        let (correct, expired) = (correct.into_inner(), expired.into_inner());
+        assert!(
+            correct > 0 && expired > 0,
+            "{correct} correct, {expired} expired"
+        );
+        assert!(!db.failed() && !e.failed());
+        assert_eq!(db.snapshots(), 0);
+        assert_eq!(dump(&e), model);
+        check_structure(&e);
+    }
+
+    #[test]
+    fn reader_slots_run_out_and_come_back() {
+        let s = sim(42);
+        let clock = SimClock::new(1);
+        let config = DbConfig {
+            readers: 3,
+            ..DbConfig::default()
+        };
+        let db = Db::new(Cache::small(&s, FRAMES).unwrap(), &clock, &config).unwrap();
+        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+        let mut held = Vec::new();
+        for i in 0..3u8 {
+            held.push((e.snapshot().unwrap(), model.clone()));
+            commit_one(&mut e, &mut model, vec![O::Put(16, vec![i], vec![i; 100])]);
+        }
+        assert_eq!(e.snapshot().err(), Some(Error::Busy("readers")));
+        assert_eq!(db.snapshot().err(), Some(Error::Busy("readers")));
+        assert_eq!(db.oldest_pin().unwrap(), 1);
+        e.checkpoint().unwrap();
+        for (snap, want) in &held {
+            assert_eq!(&try_dump_at(snap).unwrap(), want);
+        }
+        held.remove(0);
+        assert_eq!(db.oldest_pin().unwrap(), 2);
+        let fresh = e.snapshot().unwrap();
+        assert_eq!(try_dump_at(&fresh).unwrap(), model);
+        drop(fresh);
+        held.clear();
+        assert_eq!((db.snapshots(), db.oldest_pin().unwrap()), (0, u64::MAX));
+        // A failed store gives no snapshot.
+        s.fail_next_sync().unwrap();
+        assert!(run(
+            &mut e,
+            &[T {
+                tag: 1,
+                ops: vec![O::Del(16, vec![0])]
+            }]
+        )
+        .is_err());
+        assert_eq!(db.snapshot().err(), Some(Error::Failed));
+    }
+
+    /// Every row under a sealed root, by a cursor in small steps.
+    fn scan_root(cache: &Cache<&SimStorage>, root: Root) -> Result<Rows, Error> {
+        let mut c = Cursor::new(root, Direction::Forward, Start::Edge)?;
+        let mut out = Rows::new();
+        loop {
+            let mut b = Budget { rows: 7, pages: 3 };
+            let step = c.next(cache, &mut b, |k, v| {
+                out.insert(k.to_vec(), v.to_vec());
+                true
+            })?;
+            if step == Step::Done {
+                return Ok(out);
+            }
+        }
+    }
+
+    /// A snapshot past the age limit: its reads fail, its pin stops
+    /// holding back reclaim, and once its pages are reused, reads that
+    /// passed the check before the revocation still never return wrong
+    /// data.
+    #[test]
+    fn an_expired_snapshot_never_reads_reused_blocks() {
+        let s = sim(43);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
+        let mut model = Model::new();
+        let mut ops = vec![O::New(16, 0)];
+        ops.extend(puts(16, 0..40, 3000, 1));
+        commit_one(&mut e, &mut model, ops);
+        let want = model.clone();
+        let old = e.snapshot().unwrap();
+        let root = old.tree_info(16).unwrap().unwrap().root;
+        let mut pages = walk(e.cache(), root);
+        pages.extend(walk(e.cache(), old.published().directory));
+        let rewrite = |e: &mut Sim<'_>, model: &mut Model, fill: u8| {
+            for k in (0..40).step_by(10) {
+                commit_one(e, model, puts(16, k..k + 10, 3000, fill));
+            }
+            e.checkpoint().unwrap();
+        };
+        {
+            let mut c = old.cursor(16, Direction::Forward, Start::Edge).unwrap();
+            let mut b = Budget { rows: 5, pages: 3 };
+            assert_eq!(c.next(&mut b, |_, _| true).unwrap(), Step::Paused);
+            // Pinned: every page it reads stays busy, however often the
+            // rows are rewritten and checkpointed.
+            for fill in 2..5 {
+                rewrite(&mut e, &mut model, fill);
+            }
+            assert!(pages.iter().all(|&a| e.store().free().is_busy(a)));
+            assert_eq!(try_dump_at(&old).unwrap(), want);
+            clock.advance_ms(DEFAULT_SNAPSHOT_MAX_MS - 1);
+            assert!(old.valid());
+            clock.advance_ms(2);
+            assert!(!old.valid());
+            assert_eq!(c.next(&mut b, |_, _| true), Err(Error::SnapshotExpired));
+        }
+        assert_eq!(old.tree_info(16), Err(Error::SnapshotExpired));
+        assert_eq!(
+            old.get(16, &row_key(0), <[u8]>::len),
+            Err(Error::SnapshotExpired)
+        );
+        // The checkpoint revokes it and ignores its pin.
+        e.checkpoint().unwrap();
+        e.checkpoint().unwrap();
+        assert_eq!(db.oldest_pin().unwrap(), u64::MAX);
+        assert!(pages.iter().all(|&a| !e.store().free().is_busy(a)));
+        assert_eq!(db.snapshots(), 1, "the revoked slot is held until dropped");
+        // Reuse its blocks: allocation takes the lowest free ones.
+        for fill in 5..8 {
+            rewrite(&mut e, &mut model, fill);
+        }
+        let reused = pages
+            .iter()
+            .filter(|&&a| e.store().free().is_live(a))
+            .count();
+        assert!(
+            reused * 2 > pages.len(),
+            "{reused} of {} reused",
+            pages.len()
+        );
+        // Reads that passed the check just before the revocation: the
+        // same reads through the old roots, answered as `Snapshot`'s are
+        // once they ran.
+        let cache = e.cache();
+        let dir = old.published().directory;
+        let dumped = old.settle(
+            btree::get(cache, dir, &dir_key(16), TreeInfo::decode).and_then(|info| {
+                scan_root(cache, info.ok_or(Error::Invalid("unknown tree"))??.root)
+            }),
+        );
+        assert_eq!(dumped, Err(Error::SnapshotExpired));
+        let mut expired = 0;
+        for (k, v) in &want[&16].1 {
+            match old.settle(btree::get(cache, root, k, <[u8]>::to_vec)) {
+                Ok(got) => assert_eq!(got.as_ref(), Some(v)),
+                Err(err) => {
+                    assert_eq!(err, Error::SnapshotExpired);
+                    expired += 1;
+                }
+            }
+        }
+        assert!(expired > 0);
+        assert!(!e.failed());
+        drop(old);
+        assert_eq!(db.snapshots(), 0);
+        assert_eq!(dump(&e), model);
+        check_structure(&e);
+    }
+
+    /// The space reserve: inserts into a full store are refused with
+    /// `Space` while deletes and checkpoints still run, and once those
+    /// free blocks inserts succeed again.
+    #[test]
+    fn a_full_store_still_deletes_and_checkpoints() {
+        let s = sim(44);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+        let mut ops = vec![O::New(17, 0)];
+        ops.extend(puts(17, 0..10, 3000, 2));
+        commit_one(&mut e, &mut model, ops);
+        let put = |k: u32| T {
+            tag: 1,
+            ops: puts(16, k..k + 1, 3000, 3),
+        };
+        let mut keys = 0;
+        let mut checkpoints = 0;
+        loop {
+            let t = put(keys);
+            let o = run(&mut e, std::slice::from_ref(&t)).unwrap();
+            match &o.results()[0] {
+                TxnOutcome::Committed(_) => {
+                    apply(&mut model, &t);
+                    keys += 1;
+                }
+                TxnOutcome::Rejected(Error::Busy("space awaits a checkpoint")) => {
+                    e.checkpoint().unwrap();
+                    checkpoints += 1;
+                }
+                TxnOutcome::Rejected(Error::Space) => break,
+                TxnOutcome::Rejected(err) => panic!("{err}"),
+            }
+        }
+        assert!(keys > 200 && checkpoints > 0, "{keys} rows, {checkpoints}");
+        let free = e.store().free();
+        assert!(
+            free.available() >= e.space_reserve(),
+            "{}",
+            free.available()
+        );
+        // Refused just short of the floor plus the reserve.
+        let floor = e.checkpoint_need + 2 * OP_BLOCKS;
+        assert!(free.available() < floor + e.space_reserve());
+        // A transaction that also inserts may not use the reserve.
+        let mixed = T {
+            tag: 2,
+            ops: vec![O::Del(16, row_key(0)), O::Put(16, row_key(0), vec![1; 10])],
+        };
+        let o = run(&mut e, std::slice::from_ref(&mixed)).unwrap();
+        assert_eq!(o.results()[0], TxnOutcome::Rejected(Error::Space));
+        // Deletes may, at once and after any checkpoint they need. Once
+        // they leave too little for a tree creation, which needs no
+        // blocks of its own but may not use the reserve, a drop, which
+        // may, still commits.
+        let create = T {
+            tag: 2,
+            ops: vec![O::New(18, 0)],
+        };
+        let mut dropped = false;
+        for k in 0..keys / 2 {
+            let free = e.store().free().available();
+            if !dropped && free < e.checkpoint_need + OP_BLOCKS + e.space_reserve() {
+                let o = run(&mut e, std::slice::from_ref(&create)).unwrap();
+                assert!(matches!(o.results()[0], TxnOutcome::Rejected(_)));
+                commit_one(&mut e, &mut model, vec![O::Drop(17)]);
+                dropped = true;
+            }
+            let t = T {
+                tag: 3,
+                ops: vec![O::Del(16, row_key(k))],
+            };
+            loop {
+                let o = run(&mut e, std::slice::from_ref(&t)).unwrap();
+                match &o.results()[0] {
+                    TxnOutcome::Committed(_) => break,
+                    TxnOutcome::Rejected(Error::Busy("space awaits a checkpoint")) => {
+                        assert!(k > 0, "the first delete needs no checkpoint");
+                        e.checkpoint().unwrap();
+                    }
+                    TxnOutcome::Rejected(err) => panic!("delete {k}: {err}"),
+                }
+            }
+            apply(&mut model, &t);
+        }
+        assert!(dropped);
+        e.checkpoint().unwrap();
+        for k in keys..keys + 20 {
+            commit_one(&mut e, &mut model, puts(16, k..k + 1, 3000, 4));
+        }
+        assert_eq!(dump(&e), model);
+        check_structure(&e);
+    }
+
+    #[test]
+    fn space_reserve_breakpoints() {
+        for (grid, reserve) in [
+            (0, 0),
+            (15, 0),
+            (16, 1),
+            (1_000, 62),
+            (16_383, 1_023),
+            (16_384, 1_024),
+            (51_200, 1_024),
+            (51_250, 1_025),
+            (1_000_000, 20_000),
+        ] {
+            assert_eq!(space_reserve(grid), reserve, "grid {grid}");
+        }
+    }
+
+    /// A reader's miss that evicts a dirty frame and fails to write it
+    /// fails the whole store, and nothing is written after.
+    #[test]
+    fn a_readers_failed_eviction_fails_the_store() {
+        let s = sim(46);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+        // Rewritten without a checkpoint: more dirty pages than frames.
+        for fill in 1..4 {
+            for k in (0..70).step_by(10) {
+                commit_one(&mut e, &mut model, puts(16, k..k + 10, 3900, fill));
+            }
+        }
+        let dirty = e.cache().dirty();
+        // The failed write is the reader's: nothing else runs.
+        let snap = e.snapshot().unwrap();
+        let other = e.snapshot().unwrap();
+        assert!(dirty > 0);
+        s.fail_next_write(WriteFault::Error).unwrap();
+        let err = try_dump_at(&snap).unwrap_err();
+        assert!(
+            matches!(err, Error::Io(io) if io.op == IoOp::Write),
+            "{err}"
+        );
+        let writes = s.stats().unwrap().writes;
+        assert!(db.failed() && e.failed());
+        assert_eq!(other.get(16, &row_key(0), <[u8]>::len), Err(Error::Failed));
+        assert_eq!(db.snapshot().err(), Some(Error::Failed));
+        assert_eq!(e.checkpoint(), Err(Error::Failed));
+        assert_eq!(e.cache().flush_dirty(), Err(Error::Failed));
+        assert_eq!(s.stats().unwrap().writes, writes);
     }
 
     #[test]

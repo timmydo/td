@@ -183,6 +183,8 @@ pub struct Cache<S: Storage> {
     hand: AtomicUsize,
     dirty: AtomicUsize,
     unsealed: AtomicUsize,
+    /// Set when the store failed: no frame is written after.
+    stopped: AtomicBool,
 }
 
 /// Copy a page into a frame with its checksum field cleared: an
@@ -246,7 +248,24 @@ impl<S: Storage> Cache<S> {
             hand: AtomicUsize::new(0),
             dirty: AtomicUsize::new(0),
             unsealed: AtomicUsize::new(0),
+            stopped: AtomicBool::new(false),
         })
+    }
+
+    /// Write no frame from now on: a dirty frame stays in memory, and
+    /// evicting or flushing it is `Failed`. A write that passed this
+    /// check on another thread may still complete (DESIGN.md §7).
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    /// Write a frame's page to its address, unless stopped.
+    fn write_out(&self, block: &Block) -> Result<(), Error> {
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(Error::Failed);
+        }
+        write_block(&self.storage, block)?;
+        Ok(())
     }
 
     pub fn storage(&self) -> &S {
@@ -319,7 +338,7 @@ impl<S: Storage> Cache<S> {
                     continue;
                 }
                 if slot.state == State::Dirty {
-                    write_block(&self.storage, &slot.block)?;
+                    self.write_out(&slot.block)?;
                     slot.state = State::Clean;
                     self.leave(State::Dirty);
                 }
@@ -567,7 +586,7 @@ impl<S: Storage> Cache<S> {
             }
             let mut slot = frame.slot.write().map_err(|_| Error::Poisoned)?;
             if slot.state == State::Dirty {
-                write_block(&self.storage, &slot.block)?;
+                self.write_out(&slot.block)?;
                 slot.state = State::Clean;
                 self.leave(State::Dirty);
                 written += 1;

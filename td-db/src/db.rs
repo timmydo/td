@@ -1,0 +1,606 @@
+//! The part of an open store every thread shares (DESIGN.md §10): the
+//! page cache, the clock, the published state and the reader slots.
+//! Readers on any thread take [`Snapshot`]s from a [`Db`] while one
+//! [`Engine`](crate::engine::Engine), borrowing it, writes on its own.
+//!
+//! A snapshot claims a reader slot and pins the published commit
+//! sequence there; the writer's checkpoint reclaims only blocks no
+//! pinned snapshot can reach. A snapshot older than the age limit is
+//! revoked: the checkpoint ignores its pin, and every read through it
+//! that starts afterwards answers [`Error::SnapshotExpired`].
+//!
+//! Revocation is race-free without the reader acknowledging it, because
+//! every page a reader accepts is checked against the checksum in the
+//! pointer that led to it (DESIGN.md §3): a hit only when the frame's
+//! sealed checksum and kind equal the pointer's, a miss only when the
+//! bytes read hash to it. A block reused after the reclaim that ignored
+//! a revoked pin holds another page, or a page being written, so a read
+//! through the revoked snapshot either gets exactly the page it named,
+//! which is correct data for its state, or an error. Every error of a
+//! read through a snapshot found invalid afterwards is reported as
+//! `SnapshotExpired`, never as `Corrupt` and never as data.
+
+use crate::btree::{self, Budget, Cursor, Direction, Start, Step};
+use crate::cache::Cache;
+use crate::engine::{dir_key, fatal, Published, TreeInfo, DIRECTORY};
+use crate::error::Error;
+use crate::io::{Clock, Storage};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
+
+/// Reader slots: one per connection by default (DESIGN.md §16, §18).
+pub const DEFAULT_READERS: usize = 128;
+pub const MAX_READERS: usize = 1024;
+/// The snapshot age limit (DESIGN.md §10, §18).
+pub const DEFAULT_SNAPSHOT_MAX_MS: u64 = 30_000;
+pub const MAX_SNAPSHOT_MAX_MS: u64 = 300_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DbConfig {
+    /// Reader slots, 1 to [`MAX_READERS`]: snapshots open at once.
+    pub readers: usize,
+    /// Snapshot age limit, 1 ms to [`MAX_SNAPSHOT_MAX_MS`].
+    pub snapshot_max_ms: u64,
+}
+
+impl Default for DbConfig {
+    fn default() -> Self {
+        Self {
+            readers: DEFAULT_READERS,
+            snapshot_max_ms: DEFAULT_SNAPSHOT_MAX_MS,
+        }
+    }
+}
+
+/// A slot's word is its generation, shifted, and its state.
+const FREE: u64 = 0;
+const ACTIVE: u64 = 1;
+const REVOKED: u64 = 2;
+const STATE: u64 = 3;
+const NO_PIN: u64 = u64::MAX;
+
+fn next_free(word: u64) -> u64 {
+    ((word >> 2).wrapping_add(1) << 2) | FREE
+}
+
+/// One reader's slot. Only its owner moves it out of `ACTIVE` or
+/// `REVOKED`, and the writer moves it only from `ACTIVE` to `REVOKED`;
+/// the owner sets `pin` and `start_ns` only under the shared mutex.
+struct Slot {
+    word: AtomicU64,
+    pin: AtomicU64,
+    start_ns: AtomicU64,
+}
+
+struct Shared {
+    published: Published,
+    /// A store is open and recovered: snapshots may begin.
+    open: bool,
+}
+
+/// What every thread of an open store shares. It owns the page cache
+/// and is `Sync` when its storage and clock are.
+pub struct Db<S: Storage, C: Clock> {
+    cache: Cache<S>,
+    clock: C,
+    shared: Mutex<Shared>,
+    slots: Vec<Slot>,
+    snapshot_max_ns: u64,
+    attached: AtomicBool,
+    failed: AtomicBool,
+}
+
+impl<S: Storage, C: Clock> Db<S, C> {
+    /// Everything readers share, allocated now.
+    pub fn new(cache: Cache<S>, clock: C, config: &DbConfig) -> Result<Self, Error> {
+        if !(1..=MAX_READERS).contains(&config.readers) {
+            return Err(Error::Invalid("reader slots"));
+        }
+        if !(1..=MAX_SNAPSHOT_MAX_MS).contains(&config.snapshot_max_ms) {
+            return Err(Error::Invalid("snapshot age limit"));
+        }
+        let mut slots = td_alloc::with_capacity(config.readers)?;
+        for _ in 0..config.readers {
+            td_alloc::push(
+                &mut slots,
+                Slot {
+                    word: AtomicU64::new(FREE),
+                    pin: AtomicU64::new(NO_PIN),
+                    start_ns: AtomicU64::new(0),
+                },
+            )?;
+        }
+        Ok(Self {
+            cache,
+            clock,
+            shared: Mutex::new(Shared {
+                published: Published::default(),
+                open: false,
+            }),
+            slots,
+            snapshot_max_ns: config.snapshot_max_ms.saturating_mul(1_000_000),
+            attached: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+        })
+    }
+
+    pub fn cache(&self) -> &Cache<S> {
+        &self.cache
+    }
+
+    pub fn clock(&self) -> &C {
+        &self.clock
+    }
+
+    /// The store failed after an I/O error (DESIGN.md §7).
+    pub fn failed(&self) -> bool {
+        self.failed.load(Ordering::SeqCst)
+    }
+
+    pub fn reader_slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Slots a snapshot holds, revoked ones included.
+    pub fn snapshots(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|s| s.word.load(Ordering::SeqCst) & STATE != FREE)
+            .count()
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Shared>, Error> {
+        self.shared.lock().map_err(|_| Error::Poisoned)
+    }
+
+    fn slot(&self, i: usize) -> Result<&Slot, Error> {
+        self.slots.get(i).ok_or(Error::Invalid("reader slot"))
+    }
+
+    /// Pin the published state in a free slot. `Busy("readers")` when
+    /// every slot is held; `Invalid` while no recovered store is open.
+    pub fn snapshot(&self) -> Result<Snapshot<'_, S, C>, Error> {
+        if self.failed() {
+            return Err(Error::Failed);
+        }
+        let mut claimed = None;
+        for (i, slot) in self.slots.iter().enumerate() {
+            let w = slot.word.load(Ordering::SeqCst);
+            if w & STATE == FREE
+                && slot
+                    .word
+                    .compare_exchange(w, w | ACTIVE, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                claimed = Some((i, w | ACTIVE));
+                break;
+            }
+        }
+        let (slot, word) = claimed.ok_or(Error::Busy("readers"))?;
+        // From here the slot is released by the snapshot's drop.
+        let mut snap = Snapshot {
+            db: self,
+            slot,
+            word,
+            state: Published::default(),
+            start_ns: 0,
+        };
+        let shared = self.lock()?;
+        if !shared.open {
+            return Err(Error::Invalid("store not open"));
+        }
+        // Under the mutex the checkpoint's scan of the slots takes: it
+        // either sees this pin or runs after it on a state no older.
+        snap.state = shared.published;
+        snap.start_ns = self.clock.monotonic_ns();
+        let s = self.slot(slot)?;
+        s.start_ns.store(snap.start_ns, Ordering::SeqCst);
+        s.pin.store(snap.state.commit_seq, Ordering::SeqCst);
+        drop(shared);
+        Ok(snap)
+    }
+
+    /// Claim the store for one engine: refused while another holds it or
+    /// after a failure. Snapshots of an earlier engine are revoked, as
+    /// its recovery may reuse their blocks, and none begins until the
+    /// engine serves.
+    pub(crate) fn attach(&self) -> Result<Attached<'_, S, C>, Error> {
+        if self.failed() {
+            return Err(Error::Failed);
+        }
+        if self.attached.swap(true, Ordering::SeqCst) {
+            return Err(Error::Invalid("store already open"));
+        }
+        let attached = Attached { db: self };
+        let mut shared = self.lock()?;
+        shared.open = false;
+        for slot in &self.slots {
+            let w = slot.word.load(Ordering::SeqCst);
+            if w & STATE == ACTIVE {
+                // A failed exchange means the owner released it.
+                let _ = slot.word.compare_exchange(
+                    w,
+                    (w & !STATE) | REVOKED,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+            }
+        }
+        drop(shared);
+        Ok(attached)
+    }
+
+    /// Replace the published state; readers see it once the store
+    /// serves.
+    pub(crate) fn publish(&self, state: Published) -> Result<(), Error> {
+        self.lock()?.published = state;
+        Ok(())
+    }
+
+    /// Let snapshots begin.
+    pub(crate) fn serve(&self) -> Result<(), Error> {
+        self.lock()?.open = true;
+        Ok(())
+    }
+
+    /// Fail the store: no snapshot, engine or frame write follows.
+    pub(crate) fn fail(&self) {
+        self.failed.store(true, Ordering::SeqCst);
+        self.cache.stop();
+    }
+
+    /// The oldest pinned commit sequence, `u64::MAX` for none, for the
+    /// checkpoint to reclaim against. Slots past the age limit are
+    /// revoked first, and their pins ignored.
+    pub(crate) fn oldest_pin(&self) -> Result<u64, Error> {
+        let shared = self.lock()?;
+        let now = self.clock.monotonic_ns();
+        let mut oldest = NO_PIN;
+        for slot in &self.slots {
+            let w = slot.word.load(Ordering::SeqCst);
+            if w & STATE != ACTIVE {
+                continue;
+            }
+            // Set under the mutex, so they are this owner's or, if it
+            // has released the slot since, `NO_PIN`.
+            let pin = slot.pin.load(Ordering::SeqCst);
+            if pin == NO_PIN {
+                continue;
+            }
+            let start = slot.start_ns.load(Ordering::SeqCst);
+            if now.saturating_sub(start) > self.snapshot_max_ns {
+                // Revoked, or released meanwhile: either way not a pin.
+                let _ = slot.word.compare_exchange(
+                    w,
+                    (w & !STATE) | REVOKED,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                continue;
+            }
+            oldest = oldest.min(pin);
+        }
+        drop(shared);
+        Ok(oldest)
+    }
+
+    fn detach(&self) {
+        let mut shared = match self.shared.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        shared.open = false;
+        drop(shared);
+        self.attached.store(false, Ordering::SeqCst);
+    }
+}
+
+/// An engine's hold on its [`Db`], released when the engine drops.
+pub(crate) struct Attached<'d, S: Storage, C: Clock> {
+    db: &'d Db<S, C>,
+}
+
+impl<S: Storage, C: Clock> Drop for Attached<'_, S, C> {
+    fn drop(&mut self) {
+        self.db.detach();
+    }
+}
+
+/// A pinned, immutable view of the store at one commit sequence. Reads
+/// through it see exactly that state for as long as it is valid; it
+/// holds a reader slot until dropped.
+pub struct Snapshot<'d, S: Storage, C: Clock> {
+    db: &'d Db<S, C>,
+    slot: usize,
+    /// The slot's word while this snapshot holds it, active.
+    word: u64,
+    state: Published,
+    start_ns: u64,
+}
+
+impl<'d, S: Storage, C: Clock> Snapshot<'d, S, C> {
+    pub fn published(&self) -> Published {
+        self.state
+    }
+
+    pub fn commit_seq(&self) -> u64 {
+        self.state.commit_seq
+    }
+
+    pub fn now_ms(&self) -> i64 {
+        self.state.now_ms
+    }
+
+    pub fn age_ns(&self) -> u64 {
+        self.db.clock.monotonic_ns().saturating_sub(self.start_ns)
+    }
+
+    /// Not revoked and within the age limit.
+    pub fn valid(&self) -> bool {
+        let held = self
+            .db
+            .slots
+            .get(self.slot)
+            .is_some_and(|s| s.word.load(Ordering::SeqCst) == self.word);
+        held && self.age_ns() <= self.db.snapshot_max_ns
+    }
+
+    /// Run a read: refused before it starts when the snapshot is not
+    /// valid, and any error it ends in reported as `SnapshotExpired`
+    /// when the snapshot is not valid afterwards.
+    fn read<R>(&self, op: impl FnOnce(&Cache<S>) -> Result<R, Error>) -> Result<R, Error> {
+        if self.db.failed() {
+            return Err(Error::Failed);
+        }
+        if !self.valid() {
+            return Err(Error::SnapshotExpired);
+        }
+        let r = op(&self.db.cache);
+        self.settle(r)
+    }
+
+    /// How a read's result is answered once it ran: a fatal error fails
+    /// the store, and any error of a snapshot no longer valid is
+    /// `SnapshotExpired`.
+    pub(crate) fn settle<R>(&self, r: Result<R, Error>) -> Result<R, Error> {
+        match r {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                if fatal(&e) {
+                    self.db.fail();
+                }
+                if self.valid() {
+                    Err(e)
+                } else {
+                    Err(Error::SnapshotExpired)
+                }
+            }
+        }
+    }
+
+    fn info(&self, cache: &Cache<S>, tree: u32) -> Result<Option<TreeInfo>, Error> {
+        if tree == DIRECTORY {
+            return Ok(Some(TreeInfo {
+                root: self.state.directory,
+                rows: u64::from(self.state.trees),
+                ..TreeInfo::empty(0)
+            }));
+        }
+        btree::get(
+            cache,
+            self.state.directory,
+            &dir_key(tree),
+            TreeInfo::decode,
+        )?
+        .transpose()
+    }
+
+    /// The root and counts of `tree`, `None` if it does not exist.
+    pub fn tree_info(&self, tree: u32) -> Result<Option<TreeInfo>, Error> {
+        self.read(|cache| self.info(cache, tree))
+    }
+
+    /// Run `f` on the value of `key` in `tree`; `f` runs with no lock
+    /// held.
+    pub fn get<R>(
+        &self,
+        tree: u32,
+        key: &[u8],
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<Option<R>, Error> {
+        self.read(|cache| {
+            let info = self
+                .info(cache, tree)?
+                .ok_or(Error::Invalid("unknown tree"))?;
+            btree::get(cache, info.root, key, f)
+        })
+    }
+
+    /// A cursor over `tree`, valid for as long as this snapshot is,
+    /// across any number of the writer's groups and checkpoints.
+    pub fn cursor(
+        &self,
+        tree: u32,
+        dir: Direction,
+        start: Start<'_>,
+    ) -> Result<SnapshotCursor<'_, 'd, S, C>, Error> {
+        let info = self.read(|cache| self.info(cache, tree))?;
+        let root = info.ok_or(Error::Invalid("unknown tree"))?.root;
+        Ok(SnapshotCursor {
+            snap: self,
+            cursor: Cursor::new(root, dir, start)?,
+        })
+    }
+}
+
+impl<S: Storage, C: Clock> Drop for Snapshot<'_, S, C> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.db.slots.get(self.slot) {
+            // The pin first, so that a new owner's pin is never undone.
+            slot.pin.store(NO_PIN, Ordering::SeqCst);
+            slot.word.store(next_free(self.word), Ordering::SeqCst);
+        }
+    }
+}
+
+/// A resumable scan bound to its snapshot.
+pub struct SnapshotCursor<'s, 'd, S: Storage, C: Clock> {
+    snap: &'s Snapshot<'d, S, C>,
+    cursor: Cursor,
+}
+
+impl<S: Storage, C: Clock> SnapshotCursor<'_, '_, S, C> {
+    /// Call `f(key, value)` for following rows within `budget`, as
+    /// [`Cursor::next`]; a failed call moves no position.
+    pub fn next(
+        &mut self,
+        budget: &mut Budget,
+        f: impl FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<Step, Error> {
+        let cursor = &mut self.cursor;
+        self.snap.read(|cache| cursor.next(cache, budget, f))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::sim::{SimClock, SimStorage};
+
+    fn db<'a>(
+        s: &'a SimStorage,
+        clock: &'a SimClock,
+        readers: usize,
+    ) -> Db<&'a SimStorage, &'a SimClock> {
+        let cache = Cache::small(s, 16).unwrap();
+        let config = DbConfig {
+            readers,
+            ..DbConfig::default()
+        };
+        Db::new(cache, clock, &config).unwrap()
+    }
+
+    /// Revoke every active slot, as the checkpoint's scan does past the
+    /// age limit.
+    fn revoke_all<S: Storage, C: Clock>(d: &Db<S, C>) {
+        for slot in &d.slots {
+            let w = slot.word.load(Ordering::SeqCst);
+            if w & STATE == ACTIVE {
+                let to = (w & !STATE) | REVOKED;
+                let _ = slot
+                    .word
+                    .compare_exchange(w, to, Ordering::SeqCst, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// A slot claimed but not yet pinned, as between `snapshot`'s
+    /// compare-and-swap and its mutex, holds back nothing and is not
+    /// revoked however old its stale start time; the claim completes
+    /// after the scan on a state no older than the scan's.
+    #[test]
+    fn a_claimed_slot_not_yet_pinned_is_skipped() {
+        let s = SimStorage::new(0, 1 << 20, 1).unwrap();
+        let clock = SimClock::new(0);
+        let d = db(&s, &clock, 2);
+        let _held = d.attach().unwrap();
+        d.publish(Published {
+            commit_seq: 4,
+            ..Published::default()
+        })
+        .unwrap();
+        d.serve().unwrap();
+        let pinned = d.snapshot().unwrap();
+        let mid = &d.slots[1];
+        mid.word.store(ACTIVE, Ordering::SeqCst);
+        clock.advance_ms(DEFAULT_SNAPSHOT_MAX_MS + 1);
+        // The pinned one is revoked; the claimed one is left alone.
+        assert_eq!(d.oldest_pin().unwrap(), NO_PIN);
+        assert_eq!(mid.word.load(Ordering::SeqCst), ACTIVE);
+        assert!(!pinned.valid());
+        assert_eq!(d.snapshot().err(), Some(Error::Busy("readers")));
+        mid.word.store(FREE, Ordering::SeqCst);
+        let fresh = d.snapshot().unwrap();
+        assert_eq!(d.oldest_pin().unwrap(), 4);
+        assert!(fresh.valid());
+    }
+
+    #[test]
+    fn config_is_bounded() {
+        let s = SimStorage::new(0, 1 << 20, 1).unwrap();
+        let clock = SimClock::new(0);
+        for (readers, ms) in [
+            (0, 1),
+            (MAX_READERS + 1, 1),
+            (1, 0),
+            (1, MAX_SNAPSHOT_MAX_MS + 1),
+        ] {
+            let cache = Cache::small(&s, 16).unwrap();
+            let config = DbConfig {
+                readers,
+                snapshot_max_ms: ms,
+            };
+            assert!(matches!(
+                Db::new(cache, &clock, &config),
+                Err(Error::Invalid(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn slots_pin_expire_and_revoke() {
+        let s = SimStorage::new(0, 1 << 20, 1).unwrap();
+        let clock = SimClock::new(0);
+        let d = db(&s, &clock, 2);
+        assert_eq!(d.snapshot().err(), Some(Error::Invalid("store not open")));
+        assert_eq!(d.snapshots(), 0);
+        let held = d.attach().unwrap();
+        assert_eq!(d.attach().err(), Some(Error::Invalid("store already open")));
+        let state = |seq| Published {
+            commit_seq: seq,
+            ..Published::default()
+        };
+        d.publish(state(5)).unwrap();
+        d.serve().unwrap();
+        let a = d.snapshot().unwrap();
+        d.publish(state(7)).unwrap();
+        let b = d.snapshot().unwrap();
+        assert_eq!((a.commit_seq(), b.commit_seq()), (5, 7));
+        assert_eq!(d.snapshot().err(), Some(Error::Busy("readers")));
+        assert_eq!(d.oldest_pin().unwrap(), 5);
+        drop(a);
+        assert_eq!(d.oldest_pin().unwrap(), 7);
+        let c = d.snapshot().unwrap();
+        assert_eq!(c.commit_seq(), 7);
+        // Past the age limit: invalid at once, revoked by the scan.
+        clock.advance_ms(DEFAULT_SNAPSHOT_MAX_MS + 1);
+        assert!(!b.valid());
+        assert_eq!(d.oldest_pin().unwrap(), NO_PIN);
+        assert_eq!(d.snapshots(), 2, "revoked slots stay held");
+        let e = Error::corrupt("block checksum", 9);
+        assert_eq!(b.settle::<()>(Err(e)), Err(Error::SnapshotExpired));
+        drop(b);
+        drop(c);
+        let fresh = d.snapshot().unwrap();
+        assert!(fresh.valid());
+        // A read error through a valid snapshot is reported as itself.
+        assert_eq!(fresh.settle::<()>(Err(e)), Err(e));
+        revoke_all(&d);
+        assert!(!fresh.valid());
+        assert_eq!(fresh.settle::<()>(Err(e)), Err(Error::SnapshotExpired));
+        // A new engine revokes its predecessor's snapshots.
+        drop(held);
+        let again = d.snapshot();
+        assert_eq!(again.err(), Some(Error::Invalid("store not open")));
+        let _held = d.attach().unwrap();
+        d.serve().unwrap();
+        let g = d.snapshot().unwrap();
+        drop(_held);
+        let _held = d.attach().unwrap();
+        assert!(!g.valid());
+        drop(fresh);
+        drop(g);
+        assert_eq!(d.snapshots(), 0);
+    }
+}

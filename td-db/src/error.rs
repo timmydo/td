@@ -39,6 +39,14 @@ pub enum Error {
     /// The writer's group is unusable and must be discarded
     /// (DESIGN.md §8, "Writer failure").
     Discard(&'static str),
+    /// The snapshot passed its age limit or was revoked; take a new one
+    /// (DESIGN.md §10).
+    SnapshotExpired,
+    /// Recovery read a log entry twice and got different bytes: storage
+    /// changed under it. Open again, at most
+    /// [`RECOVERY_RETRIES`](crate::engine::RECOVERY_RETRIES) times, then
+    /// treat it as damage (DESIGN.md §7).
+    LogChanged,
 }
 
 impl Error {
@@ -75,6 +83,8 @@ impl fmt::Display for Error {
             Error::Failed => f.write_str("store failed after an I/O error"),
             Error::Poisoned => f.write_str("lock poisoned"),
             Error::Discard(what) => write!(f, "discard the group: {what}"),
+            Error::SnapshotExpired => f.write_str("snapshot expired"),
+            Error::LogChanged => f.write_str("log changed during recovery"),
         }
     }
 }

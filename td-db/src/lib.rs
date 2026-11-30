@@ -10,6 +10,7 @@ pub mod btree;
 mod bytes;
 pub mod cache;
 pub mod checksum;
+pub mod db;
 pub mod engine;
 pub mod error;
 pub mod freeset;
