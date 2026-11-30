@@ -11,7 +11,7 @@
 
 use std::f64::consts::PI;
 use td_ui::coverage::{
-    Affine, FillError, Rasterizer, Region, Rule, Segment, Spans, Work, DEFAULT_FILL_WORK,
+    Affine, ClipRect, FillError, Rasterizer, Region, Rule, Segment, Spans, Work, DEFAULT_FILL_WORK,
     MAX_FILL_EDGES,
 };
 use td_ui::stroke::{Cap, Join, Stroke};
@@ -2410,8 +2410,9 @@ fn a_rasterizers_scratch_stays_within_its_bound() {
 fn a_rasterizers_scratch_reaches_its_bound_exactly() {
     // Every part at its most, each kept after its cover, at a limit that
     // is not a power of two: a stroke of a quarter of the limit in square
-    // dots held off the region (the dots' room, a stroke's column sums
-    // and row, and its fine bands' starts over the tallest region), then
+    // dots held off the region, within a clip short of its right side
+    // (the dots' room, a stroke's column sums and row, its fine bands'
+    // starts and its rises beside the clip over the tallest region), then
     // a fill of the limit's edges starting band after band and all live
     // to the bottom, over the widest region (the edges, both band
     // indices, the bands' growing set and a fill's band of cells). The
@@ -2421,11 +2422,18 @@ fn a_rasterizers_scratch_reaches_its_bound_exactly() {
         .flat_map(|_| [Segment::Move((3.0, -50.0)), Segment::Close])
         .chain([Segment::Move((0.0, -80.0)), Segment::Line((9.0, -80.0))]);
     let mut work = Work::new(DEFAULT_FILL_WORK);
-    let stroked = rasterizer.stroke(
+    let clip = ClipRect {
+        left: 0.0,
+        top: 0.0,
+        right: 8191.5,
+        bottom: 8192.0,
+    };
+    let stroked = rasterizer.stroke_within(
         dots,
         &Affine::IDENTITY,
         &pen(1.0, Join::Miter, Cap::Square),
         region(0, 0, 8192, 8192),
+        Some(clip),
         &mut work,
         &mut Nothing,
     );
@@ -2459,13 +2467,20 @@ fn a_rasterizers_scratch_reaches_its_bound_exactly() {
     );
     // At 64 Ki edges over 8192 pixels: 1.5 MiB of edges and 0.5 MiB of
     // indices, 256 KiB of held dots, half a mebibyte of band, the rows
-    // touched, the row, the column sums and the starts; and while the
-    // edges make their last doubling, the half they leave, 768 KiB.
+    // touched, the row, the column sums, the starts and 64 KiB of rises
+    // beside a clip; and while the edges make their last doubling, the
+    // half they leave, 768 KiB.
     let bound = Rasterizer::new()
         .with_edge_limit(1 << 16)
         .scratch_bound(8192);
-    let held =
-        65_536 * 24 + 2 * 65_536 * 4 + 16_384 * 16 + 16 * 8194 * 4 + 16 * 16 + 8192 * 5 + 2049 * 8;
+    let held = 65_536 * 24
+        + 2 * 65_536 * 4
+        + 16_384 * 16
+        + 16 * 8194 * 4
+        + 16 * 16
+        + 8192 * 5
+        + 2049 * 8
+        + 16_384 * 4;
     assert_eq!(bound, held + 32_768 * 24);
 }
 
@@ -2494,4 +2509,434 @@ fn a_rasterizer_keeps_room_for_4096_held_dots_and_lets_more_go() {
     let none = held(0);
     assert_eq!(held(4096) - none, 4096 * 16);
     assert_eq!(held(4097), none);
+}
+
+fn stroked_within(path: &[Segment], stroke: &Stroke<'_>, area: Region, clip: ClipRect) -> Canvas {
+    let mut canvas = Canvas::new(area);
+    let mut work = Work::new(DEFAULT_FILL_WORK);
+    let stroked = Rasterizer::new().stroke_within(
+        path.iter().copied(),
+        &Affine::IDENTITY,
+        stroke,
+        area,
+        Some(clip),
+        &mut work,
+        &mut canvas,
+    );
+    assert_eq!(stroked, Ok(()));
+    canvas
+}
+
+#[test]
+fn a_stroke_within_a_clip_is_its_area_within_it() {
+    // A butt line 3.5 wide, from y = 4.25 to 7.75, past the clip both
+    // ways along it, the clip's top on its edge: each cell its overlap.
+    let clip = ClipRect {
+        left: 3.25,
+        top: 4.25,
+        right: 13.7,
+        bottom: 9.4,
+    };
+    let area = region(0, 0, 20, 12);
+    let pen = pen(3.5, Join::Miter, Cap::Butt);
+    let canvas = stroked_within(&line((1.0, 6.0), (30.0, 6.0)), &pen, area, clip);
+    let overlap = |low: f64, from: f64, to: f64| (to.min(low + 1.0) - from.max(low)).max(0.0);
+    for y in 0..12 {
+        for x in 0..20 {
+            let (x0, y0) = (f64::from(x), f64::from(y));
+            let want = overlap(x0, 3.25, 13.7) * overlap(y0, 4.25, 7.75) * 255.0;
+            let got = f64::from(canvas.alpha[(y * 20 + x) as usize]);
+            assert!((got - want).abs() <= 1.0, "{x},{y}: {got} for {want}");
+        }
+    }
+    // A ring of round curves: the oracle's annulus within the clip, and
+    // nothing outside it.
+    let k = 0.552_284_8f32 * 6.0;
+    let ring = [
+        Segment::Move((16.0, 8.0)),
+        Segment::Cubic((16.0, 8.0 + k), (10.0 + k, 14.0), (10.0, 14.0)),
+        Segment::Cubic((10.0 - k, 14.0), (4.0, 8.0 + k), (4.0, 8.0)),
+        Segment::Cubic((4.0, 8.0 - k), (10.0 - k, 2.0), (10.0, 2.0)),
+        Segment::Cubic((10.0 + k, 2.0), (16.0, 8.0 - k), (16.0, 8.0)),
+        Segment::Close,
+    ];
+    let clip = ClipRect {
+        left: 5.3,
+        top: 3.6,
+        right: 14.45,
+        bottom: 12.2,
+    };
+    let area = region(0, 0, 20, 16);
+    let canvas = stroked_within(&ring, &pen, area, clip);
+    // The annulus sampled 16 by 16 over each cell's part within the clip,
+    // by that part's area; the whole stroke against the whole annulus for
+    // what td's curves and the oracle's samples leave between them.
+    let annulus = |x: f64, y: f64| (4.25..=7.75).contains(&(x - 10.0).hypot(y - 8.0));
+    let mut oracle = vec![];
+    for y in 0..16 {
+        for x in 0..20 {
+            let (left, top) = (f64::from(x).max(clip.left), f64::from(y).max(clip.top));
+            let right = f64::from(x + 1).min(clip.right);
+            let bottom = f64::from(y + 1).min(clip.bottom);
+            if left >= right || top >= bottom {
+                oracle.push(0.0);
+                continue;
+            }
+            let mut hits = 0;
+            for sy in 0..16 {
+                for sx in 0..16 {
+                    let px = left + (right - left) * (f64::from(sx) + 0.5) / 16.0;
+                    let py = top + (bottom - top) * (f64::from(sy) + 0.5) / 16.0;
+                    if annulus(px, py) {
+                        hits += 1;
+                    }
+                }
+            }
+            oracle.push(f64::from(hits) / 256.0 * (right - left) * (bottom - top));
+        }
+    }
+    let (off, short, past) = against(&canvas, &oracle);
+    let whole = against(&stroked(&ring, &pen, area), &sampled(area, annulus));
+    assert_eq!((off, whole.0), (0, 0));
+    assert!(
+        short <= whole.1 && past <= whole.2,
+        "{short} {past} {whole:?}"
+    );
+    for y in 0..16 {
+        for x in 0..20 {
+            let outside = !(5..15).contains(&x) || !(3..13).contains(&y);
+            if outside {
+                assert_eq!(canvas.alpha[(y * 20 + x) as usize], 0, "{x},{y}");
+            }
+        }
+    }
+}
+
+/// Each cell's share inside `inside`, sampled 64 by 64 over its part
+/// within `clip`, by that part's area.
+fn sampled_within(area: Region, clip: ClipRect, inside: impl Fn(f64, f64) -> bool) -> Vec<f64> {
+    let mut cells = vec![];
+    for y in area.top..area.bottom {
+        for x in area.left..area.right {
+            let (left, top) = (f64::from(x).max(clip.left), f64::from(y).max(clip.top));
+            let right = f64::from(x + 1).min(clip.right);
+            let bottom = f64::from(y + 1).min(clip.bottom);
+            if left >= right || top >= bottom {
+                cells.push(0.0);
+                continue;
+            }
+            let mut hits = 0;
+            for sy in 0..64 {
+                for sx in 0..64 {
+                    let px = left + (right - left) * (f64::from(sx) + 0.5) / 64.0;
+                    let py = top + (bottom - top) * (f64::from(sy) + 0.5) / 64.0;
+                    if inside(px, py) {
+                        hits += 1;
+                    }
+                }
+            }
+            cells.push(f64::from(hits) / 4096.0 * (right - left) * (bottom - top));
+        }
+    }
+    cells
+}
+
+/// The most levels a canvas is off `truth`.
+fn most_off(canvas: &Canvas, truth: &[f64]) -> f64 {
+    canvas
+        .alpha
+        .iter()
+        .zip(truth)
+        .map(|(&a, &t)| (f64::from(a) - t * 255.0).abs())
+        .fold(0.0, f64::max)
+}
+
+#[test]
+fn a_stroke_over_itself_within_a_clip_is_folded_on_its_part_inside() {
+    // A mitered square, whose corners' pieces overlap, and two lines
+    // crossing, through a clip whose sides cut their overlaps: each cell
+    // as the 64-by-64 truth within the clip, within 4 levels.
+    let clip = ClipRect {
+        left: 2.6,
+        top: 2.3,
+        right: 13.4,
+        bottom: 12.7,
+    };
+    let area = region(0, 0, 16, 16);
+    let square = vec![
+        Segment::Move((3.0, 3.0)),
+        Segment::Line((13.0, 3.0)),
+        Segment::Line((13.0, 13.0)),
+        Segment::Line((3.0, 13.0)),
+        Segment::Close,
+    ];
+    let pen = pen(3.0, Join::Miter, Cap::Butt);
+    let frame = |x: f64, y: f64| {
+        let outer = (1.5..=14.5).contains(&x) && (1.5..=14.5).contains(&y);
+        let inner = (4.5..11.5).contains(&x) && (4.5..11.5).contains(&y);
+        outer && !inner
+    };
+    let canvas = stroked_within(&square, &pen, area, clip);
+    let off = most_off(&canvas, &sampled_within(area, clip, frame));
+    assert!(off <= 4.0, "square: {off}");
+    // Two butt lines crossing at (8, 8), 3 wide.
+    let cross = vec![
+        Segment::Move((1.0, 8.0)),
+        Segment::Line((15.0, 8.0)),
+        Segment::Move((8.0, 1.0)),
+        Segment::Line((8.0, 15.0)),
+    ];
+    let plus = |x: f64, y: f64| {
+        ((1.0..=15.0).contains(&x) && (6.5..=9.5).contains(&y))
+            || ((6.5..=9.5).contains(&x) && (1.0..=15.0).contains(&y))
+    };
+    let clip = ClipRect {
+        left: 7.3,
+        top: 7.6,
+        right: 8.9,
+        bottom: 9.2,
+    };
+    let canvas = stroked_within(&cross, &pen, area, clip);
+    let off = most_off(&canvas, &sampled_within(area, clip, plus));
+    assert!(off <= 4.0, "cross: {off}");
+}
+
+#[test]
+fn a_dash_pattern_too_fine_to_cut_is_clipped_as_its_average() {
+    // Dashes of a twentieth of a pixel, drawn at their duty: within the
+    // clip and nothing outside it.
+    let dashes = [0.05, 0.05];
+    let fine = Stroke {
+        dashes: &dashes,
+        ..pen(4.0, Join::Miter, Cap::Butt)
+    };
+    let clip = ClipRect {
+        left: 3.5,
+        top: 0.0,
+        right: 9.25,
+        bottom: 16.0,
+    };
+    let canvas = stroked_within(
+        &line((0.0, 8.0), (16.0, 8.0)),
+        &fine,
+        region(0, 0, 16, 16),
+        clip,
+    );
+    for y in 0..16 {
+        for x in 0..16 {
+            let a = canvas.alpha[(y * 16 + x) as usize];
+            if !(3..10).contains(&x) {
+                assert_eq!(a, 0, "{x},{y}");
+            }
+        }
+    }
+    assert!(canvas.alpha[8 * 16 + 5] > 0);
+}
+
+#[test]
+fn a_stroke_within_a_clip_holding_its_region_is_as_with_none() {
+    // In coverage and in work, to the unit: a triangle, and a bevelled
+    // path past the region whose clipped fold read one cell a level off.
+    let cases = [
+        (
+            vec![
+                Segment::Move((2.0, 3.0)),
+                Segment::Line((13.0, 4.0)),
+                Segment::Line((6.0, 12.0)),
+                Segment::Close,
+            ],
+            pen(2.5, Join::Round, Cap::Round),
+        ),
+        (
+            vec![
+                Segment::Move((1.6140747, 17.64556)),
+                Segment::Line((10.905606, -3.3433814)),
+                Segment::Line((14.006257, 2.7916284)),
+                Segment::Line((-5.5474744, 16.423092)),
+            ],
+            pen(3.980865637415013, Join::Bevel, Cap::Butt),
+        ),
+    ];
+    let area = region(0, 0, 16, 16);
+    let holding = ClipRect {
+        left: -0.5,
+        top: -3.0,
+        right: 16.25,
+        bottom: 40.0,
+    };
+    for (path, pen) in &cases {
+        let run = |clip: Option<ClipRect>| {
+            let mut canvas = Canvas::new(area);
+            let mut work = Work::new(DEFAULT_FILL_WORK);
+            Rasterizer::new()
+                .stroke_within(
+                    path.iter().copied(),
+                    &Affine::IDENTITY,
+                    pen,
+                    area,
+                    clip,
+                    &mut work,
+                    &mut canvas,
+                )
+                .unwrap();
+            (canvas.alpha, DEFAULT_FILL_WORK - work.left())
+        };
+        assert_eq!(run(Some(holding)), run(None));
+    }
+}
+
+#[test]
+fn a_clipped_stroke_after_a_fill_whose_side_fell_on_a_whole_cell_is_as_from_new() {
+    // The painter shares one rasterizer: a fill clipped at a whole column
+    // leaves its rises untaken, and a stroke clipped after it must not
+    // read them.
+    let area = region(0, 0, 16, 8);
+    let clip = |right| ClipRect {
+        left: 0.0,
+        top: 0.0,
+        right,
+        bottom: 8.0,
+    };
+    let square = [
+        Segment::Move((1.0, 1.0)),
+        Segment::Line((1.0, 7.0)),
+        Segment::Line((15.0, 7.0)),
+        Segment::Line((15.0, 1.0)),
+        Segment::Close,
+    ];
+    let path = line((2.0, 4.0), (14.0, 4.0));
+    let pen = pen(3.0, Join::Miter, Cap::Butt);
+    let stroke = |rasterizer: &mut Rasterizer| {
+        let mut canvas = Canvas::new(area);
+        let mut work = Work::new(DEFAULT_FILL_WORK);
+        rasterizer
+            .stroke_within(
+                path.iter().copied(),
+                &Affine::IDENTITY,
+                &pen,
+                area,
+                Some(clip(7.3)),
+                &mut work,
+                &mut canvas,
+            )
+            .unwrap();
+        canvas.alpha
+    };
+    let mut shared = Rasterizer::new();
+    let mut filled = Canvas::new(area);
+    let mut work = Work::new(DEFAULT_FILL_WORK);
+    shared
+        .fill_within(
+            square.iter().copied(),
+            &Affine::IDENTITY,
+            Rule::NonZero,
+            area,
+            Some(clip(10.0)),
+            &mut work,
+            &mut filled,
+        )
+        .unwrap();
+    assert_eq!(stroke(&mut shared), stroke(&mut Rasterizer::new()));
+}
+
+#[test]
+fn a_clipped_stroke_is_charged_its_fine_rows_and_its_cut_rows() {
+    // Cut on the left only: what the same stroke costs unclipped, 8
+    // units a pixel row its cut cells' folds cost, and a cell more each
+    // pixel row, as the cut edge's fine cells reach the pixel after.
+    let path = line((-5.0, 8.0), (40.0, 8.0));
+    let pen = pen(20.0, Join::Miter, Cap::Butt);
+    let area = region(0, 0, 32, 16);
+    let run = |clip: Option<ClipRect>| {
+        let mut work = Work::new(DEFAULT_FILL_WORK);
+        Rasterizer::new()
+            .stroke_within(
+                path.iter().copied(),
+                &Affine::IDENTITY,
+                &pen,
+                area,
+                clip,
+                &mut work,
+                &mut Nothing,
+            )
+            .unwrap();
+        DEFAULT_FILL_WORK - work.left()
+    };
+    let clip = ClipRect {
+        left: 0.5,
+        top: 0.0,
+        right: 40.0,
+        bottom: 16.0,
+    };
+    let (plain, clipped) = (run(None), run(Some(clip)));
+    assert_eq!(clipped, plain + (8 + 1) * 16);
+}
+
+#[test]
+fn rows_a_clips_top_cuts_are_their_share_past_their_cells() {
+    // Two butt lines overlapping, 3 wide, from x = 2 past the region,
+    // under a clip whose top cuts a fine row: past the lines' start each
+    // pixel row is a run of its part within the clip.
+    let path = [
+        Segment::Move((2.0, 5.5)),
+        Segment::Line((40.0, 5.5)),
+        Segment::Move((2.0, 6.5)),
+        Segment::Line((40.0, 6.5)),
+    ];
+    let area = region(0, 0, 16, 12);
+    let clip = ClipRect {
+        left: 0.0,
+        top: 5.3,
+        right: 16.0,
+        bottom: 12.0,
+    };
+    let canvas = stroked_within(&path, &pen(3.0, Join::Miter, Cap::Butt), area, clip);
+    let band = |x: f64, y: f64| (2.0..=40.0).contains(&x) && (4.0..=8.0).contains(&y);
+    let off = most_off(&canvas, &sampled_within(area, clip, band));
+    assert!(off <= 2.0, "{off}");
+    assert_eq!(canvas.get(8, 5), 178);
+}
+
+/// Reports counted.
+struct Reports(usize);
+
+impl Spans for Reports {
+    fn span(&mut self, _: i32, _: i32, _: &[u8]) {
+        self.0 += 1;
+    }
+    fn solid(&mut self, _: i32, _: i32, _: u32, _: u8) {
+        self.0 += 1;
+    }
+}
+
+#[test]
+fn a_narrow_clips_stroked_row_is_one_report() {
+    let clip = ClipRect {
+        left: 10.5,
+        top: 0.0,
+        right: 15.75,
+        bottom: 8.0,
+    };
+    let mut reports = Reports(0);
+    let mut work = Work::new(DEFAULT_FILL_WORK);
+    Rasterizer::new()
+        .stroke_within(
+            line((-5.0, 4.0), (40.0, 4.0)),
+            &Affine::IDENTITY,
+            &pen(20.0, Join::Miter, Cap::Butt),
+            region(0, 0, 24, 8),
+            Some(clip),
+            &mut work,
+            &mut reports,
+        )
+        .unwrap();
+    assert_eq!(reports.0, 8);
+    let canvas = stroked_within(
+        &line((-5.0, 4.0), (40.0, 4.0)),
+        &pen(20.0, Join::Miter, Cap::Butt),
+        region(0, 0, 24, 8),
+        clip,
+    );
+    let row: Vec<u8> = (9..17).map(|x| canvas.get(x, 3)).collect();
+    assert_eq!(row, [0, 128, 255, 255, 255, 255, 191, 0]);
 }

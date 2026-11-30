@@ -153,22 +153,39 @@ the color is interpolated in sRGB, straight, then premultiplied: SVG's
 rule, and what browsers do for SVG gradients. CSS Images 4's
 premultiplied rule is for CSS gradients, which this is not.
 
-**Compositing.** A covered cell's factor is its coverage times the clip
-mask there times the op's opacity (fill or stroke opacity times the
+**Compositing.** A covered cell's factor is its coverage (within a
+rectangle clip, of its part inside) times the clip mask there, if any, times the
+op's opacity (fill or stroke opacity times the
 shape's), rounded once: `(cover × mask × opacity + 32512) / 65025`. The
 source is each premultiplied channel times that factor, divided by 255
 rounded, and goes over the target, whose channels are kept at
 255 − its alpha, divided by 255 rounded. Division by 255 is exact
 rounding: `((v + 128) + ((v + 128) >> 8)) >> 8`.
 
-**Clips.** A shape whose clip span is not empty is drawn through that
-span's mask. A clip shape's map is the fit, then the use's transform,
+**Clips.** A clip shape's map is the fit, then the use's transform,
 the clip's own transform, the bounding box's unit square for
 `Units::ObjectBoundingBox`, and the shape's transform, outermost first
-(td-svg/DESIGN.md §3 gives the order and the text it follows). The mask
-covers the pixels where every use's clip shapes' points, control points
-included, reach under their maps, a pixel more each way, within the
-target, and the shape's region is cut to it. Each clip shape is filled
+(td-svg/DESIGN.md §3 gives the order and the text it follows). A use
+whose clip is a rectangle is exact: at most 8 shapes, each a move and
+three lines, or four back to its start, each along the other axis than
+the last (closed or not, moves after it that draw nothing allowed, so a
+`<rect>` with no radius, a path of `h` and `v`, and td-svg's viewport
+clips, a unit square under the viewport's box, all qualify), under a
+map with no rotation or skew (b and c exactly 0), and one of them
+holding the rest. Its rule does not matter. The span's rectangle uses
+meet in one device rectangle, which td-ui cuts the shape's lines to
+before it covers them (`Rasterizer::fill_within` and `stroke_within`),
+each cell it cuts folded on its part inside: the area of the shape
+within it, at any fractional edges, wherever that part winds alike (an
+even-odd hole or a nonzero overlap the clip's side crosses included),
+as a whole cell is where it does (td-ui/DESIGN.md, "Rules").
+The shape's region is cut to the pixels it reaches; a meeting of no
+area clips everything, as a rectangle past td-ui's 2¹⁰⁰ does. Every
+other use of the span is drawn into a mask, within that rectangle. The
+mask covers the pixels where every such use's clip shapes' points,
+control points included, reach under their maps, a pixel more each
+way, within the target and the rectangle, and the shape's region is
+cut to it. Each clip shape is filled
 over the pixels its own points reach within the mask. A clip shape
 whose points td-ui refuses as past its bounds (a chain of large
 transforms reaches 10³⁴ where td-ui fills to 2¹⁰⁰) makes its use clip
@@ -180,19 +197,38 @@ coverage there, with no seam, which screen (`a + b − ab`) and max would
 leave. The price is where partial edges overlap within a pixel: there
 the sum over-covers it, up to the whole pixel where two half-covering
 edges lie on one another. Two uses intersect by multiplying, rounded.
-The mask is kept, and shapes after it that share its span and target
-are drawn through it without making it again.
+The rectangle and the mask are kept, and shapes after them that share
+their span and target are drawn through them without making them again.
 
-Coverage times mask is not the area of the intersection. A shape's edge
-that lies on its clip's edge covers that pixel by its coverage squared,
-a quarter for a half, where the exact area is the half, and edges
-parallel within a pixel suffer as well as coincident ones. The review
-counted it over the corpus below: of its 58 clipped icons, 38 have a
-pixel more than 8 levels off at 16 pixels, 37 at 48 and 27 at 256,
-the worst 95 levels; across 1896 icon renderings that is 2%. The
-corpus's clips are all axis-aligned rectangles, so an exact rectangle
-clip, the shape's region cut to it before it is covered, is to land
-before SVG pictures are shown.
+Through a mask, coverage times mask is not the area of the
+intersection. A shape's edge that lies on its clip's edge covers that
+pixel by its coverage squared, a quarter for a half, where the exact
+area is the half, and edges parallel within a pixel suffer as well as
+coincident ones. Rectangle clips no longer do. What remains is the
+other clips. The icons are the Adwaita 44 and 40.1.1 scalable sets'
+files that name a clip-path, each given a viewBox from its width and
+height where it has none (4 of them): td-svg draws 29 of them through
+336 clips, 217 of which this reads as rectangles; most of the rest are
+rounded diamonds (Cairo's exports of shapes drawn twice, the clip
+inside the shape's outline by about a unit), nested within a
+rectangle, whose edges parallel the shape's within a pixel at 16 and
+48. Each icon was painted by the mask alone (the commit before the
+rectangle path) and by this, and compared with this painting it 8
+times larger, box-filtered 8 by 8, each channel's mean of 64 rounded
+to a byte (the figures hold only so). The rectangle path changed 538
+pixels in 19 icons at 16 pixels (389 nearer, 121 farther; of the
+changed, those more than 8 levels off went from 330 to 311, of all
+7424 pixels from 1053 to 1034; the worst changed 95 to 71) and 1518 at
+48 (1325 nearer, 167 farther; 839 to 571 of the changed, 2511 to 2243
+of all 66816; the worst 95 to 65); at 256 the rectangles' edges fall
+on whole pixels and 8 changed. Folding a cut cell's part inside alone
+changed none of them: no icon winds 2 where a clip cuts. Icons with any
+pixel 8 levels off stay 27, 28 and 28 of 29: the diamonds, and the same
+reference's disagreement where translucent or antialiased edges of
+separate shapes meet in a pixel, which unclipped icons show as much (41
+to 335 pixels of 2304 at 48). Against librsvg 2.58 the share of those
+icons' pixels more than 8 levels off went from 9.04% to 7.85% at 16,
+3.83% to 3.32% at 48, and stayed 1.23% at 256.
 
 **Layers.** A `Push` makes a layer of its bounds, mapped, a pixel more
 each way, within its parent, cleared. The ops up to its `Pop` draw into
@@ -205,12 +241,12 @@ only a drawing td-svg did not make could meet it.
 **Memory.** Every byte is charged to `term` before it is had: the
 picture's 4 a pixel, which its `Resident` then holds; the rasterizer's
 scratch, `Rasterizer::scratch_bound(width)` at `MAX_EDGES`, while the
-picture is drawn (3.0 MiB at 256 pixels wide and 3.6 MiB at 8192,
+picture is drawn (3.1 MiB at 256 pixels wide and 3.6 MiB at 8192,
 nearly two thirds of it edges with the half their last doubling leaves
 while it moves); each layer's 4 bytes
 a pixel of its rectangle while it is open; and a mask's byte a pixel of
 its rectangle while it is kept, with as many again while a second use
-is made. `MAX_EDGES` is 2¹⁶ edges a fill or stroke (2 MiB of edges), a
+is made. A span whose uses are all rectangles holds no mask. `MAX_EDGES` is 2¹⁶ edges a fill or stroke (2 MiB of edges), a
 caller's limit on td-ui's rasterizer (td-ui/DESIGN.md, "Reader and
 coverage"); the costliest op of the corpus below made 5118. Past it an
 op is `Error::Edges`, which refuses the picture. The rasterizer lets
@@ -223,7 +259,7 @@ most, where the bound now counts 0.75 MiB above them for a part's old
 room while it moves.
 
 **Work.** `work` is spent before what it pays for, save a fill's or
-stroke's row units when it reports its whole region (at most 5 a
+stroke's row units when it reports its whole or nearly whole region (at most 5 a
 row, settled just after its cover), and the picture is refused
 `Error::Work` at the unit it would go below zero. A pixel
 cleared costs 1, a layer's pixel 2 (cleared, and composited at its pop),
@@ -236,8 +272,8 @@ whatever its coverage, mask or opacity leaves of it, and so is each of
 the region's rows, which td-ui's sweep visits whether or not it reports
 a cell of it (1 a row for a fill, 5 for a stroke's finer rows); the
 region's cells it did not report are given back after, but for those.
-A solid run of a color is composited as one, through a mask too, each
-cell rounded as a single cell is. What td-ui charges the
+A run of a color, a span or a solid run, is composited along its row,
+through a mask too, each cell rounded as a single cell is. What td-ui charges the
 cover itself is spent from what is left, at most `DEFAULT_FILL_WORK` an
 op. So the least work a picture paints with is its total or, if more,
 the most it held at once, an op's region charge with what came before; a
@@ -246,7 +282,8 @@ of its clip shapes, read twice (for the mask's rectangle and each
 shape's own), and a pixel for its clearing as it is had, for a second
 use's, for each use past the second's clearing and for each use
 multiplied in; each clip shape costs 32, and a pixel of the region it is
-filled over, before td-ui fills it. `cancel` is read before each op and
+filled over, before td-ui fills it. A rectangle use costs 32 a shape and
+a unit a segment, read once, and no mask. `cancel` is read before each op and
 each clip shape, and every 64 rows a mask's use is multiplied in, a
 layer is composited or a fill or stroke reports: found there, the op
 paints no more and td-ui's sweep runs out unpainted (a radial gradient
@@ -258,22 +295,38 @@ slowest drawings, each the best of three, at most 3.1 ns, on a machine
 with a load average of 3; on one loaded to 16 the corpus ran 2.3 to 3.3
 ns. Hostile drawings were timed by
 `hostile_drawings_take_at_most_five_ns_a_unit` (ignored; run alone with
-`--release`), at 1024 pixels with a load average of 2:
+`--release`), at 1024 pixels with a load average of 11 to 14, each
+the most of five runs (the least was within 0.2):
 
 ```text
-faint fills (100 of 1/255 over all)        1.6 ns a unit
+faint fills (100 of 1/255 over all)        1.7 ns a unit
 fills of no level (16,000)                 0.4
-fills masked out (50 in a frame's hole)    2.0
-a clip of 30,000 shapes                    2.5
+fills masked out (50 in a frame's hole)    0.9
+a clip of 30,000 shapes                    2.8
 a clip of 200 shapes over all              1.3
-16,000 small fills                         2.0
+16,000 small fills                         2.3
 40 layers over all                         1.8
 16,000 pairs of specks, filled             1.2
-16,000 pairs of specks, stroked            1.1
+16,000 pairs of specks, stroked            1.0
 100 fills through a clip over all          2.4
-100 half-opaque strokes through one        2.8
-radial gradients of 16 stops over all      2.6
+100 half-opaque strokes through one        2.9
+100 fills through a rectangle over all     1.7
+100 half-opaque strokes through it         1.7
+200 half-opaque fills through a rectangle
+  2.25 pixels wide                         3.6
+200 half-opaque strokes through it         4.2
+40 half-opaque fills of 512 slivers 1.5
+  pixels wide every 2, every row a span    4.4
+radial gradients of 16 stops over all      2.7
 ```
+
+Through a rectangle a row's run ends at its right side and that cell is
+read alone, where before every row past it was one span (211 and 631
+million units for the fills and strokes through it, against 107 and
+109); a run of up to 8 cells is reported with the cells the sides cut,
+one report a row through the narrow one, where three made its strokes
+4.9 ns a unit; and a stroke's clipped pixel row is charged 8 units more
+for its cut cells' folds.
 
 Loaded to 16 the first eight ran up to 3.3 ns a unit, and at 4096
 pixels the gradients took 2.6 and the rest at most 2.5. The specks,
@@ -296,13 +349,13 @@ million (11 ms); at 4096 the median 36 million (83 ms) and the costliest
 2.8 billion, about 170 units a pixel; the slowest took 3.2 to 3.4 s.
 
 **Tolerance.** `tests/vector.rs` paints drawings against an independent
-painter in f64: 16 by 16 samples a pixel, 64 by 64 where it is partly
-covered, curves in chords, the paint at the pixel's centre and
-compositing unrounded. Every channel is within 2 levels at 24 pixels,
+painter in f64: a pixel whole or empty where a 17 by 17 lattice of its
+sixteenths, its sides included, agrees, else 64 by 64 samples, curves
+in chords, the paint at the pixel's centre and compositing unrounded. Every channel is within 2 levels at 24 pixels,
 and within 3 at 48 and 61 in the long run, with up to five translucent
 fills rounding each by half a level. Pixels a curve crosses are let 12
 levels, the coverage td-ui's flattening to a thirty-second of a pixel
-moves; 8.0 is the most read. Against librsvg 2.58, over the 546 square
+moves; 6.8 is the most read. Against librsvg 2.58, over the 546 square
 drawings of the corpus at 16, 48 and 256 pixels, premultiplied, an
 icon's mean difference was at the median 0.20, 0.08 and 0.02 levels
 (0.87, 0.36 and 0.09 at the 95th percentile), and its share of
@@ -322,7 +375,11 @@ and three nested uses each its own coverage, a rectangle reaching a
 quadratic's and a cubic's control points, each of the use's, the
 clip's and the clip shape's transforms and their order about a scale,
 the clip's transform outside its bounding box, and a clip past td-ui's
-bounds clipping all, a use's other shapes too), a group's opacity as
+bounds clipping all, a use's other shapes too; rectangle clips exact
+on their edges and within a pixel of them where a mask reads the
+square, two meeting exactly, apart or of no area clipping all, a
+stroke through one, and a turned, a rounded, a curved-sided and a
+four-cornered non-rectangle, nine shapes and an L masked), a group's opacity as
 its layer's at two depths, one rounding for three factors and for a
 solid run, a solid run with and without a mask cell for cell as single
 cells are and whole in a layer off the device's top, strokes as td-ui's
@@ -332,11 +389,11 @@ opacity and a stroke-only shape's own, a gradient in the shape's user
 space), the focal point on the end circle, relative to the circles in
 user space and off it at 10⁻⁴ and 3·10⁻⁶, and a focal circle that is
 the end circle, the work spent exactly and refused a unit short of the
-most held (a fill, a gradient, a layer, a stroke and a gradient's, a
+most held (a fill through rectangle clips of one, two and three uses, a fill, a gradient, a layer, a stroke and a gradient's, a
 fill or a stroke of no level by its own or its shape's opacity, a
 clipped fill, a fill masked out, a clip of many shapes, and masks of
 two and three uses), the memory charged exactly for the pixels,
-scratch, a layer and a mask of one and two uses, a layer's work
+scratch, a layer and a mask of one and two uses (none for a rectangle's clip), a layer's work
 refused before its room, refusals for edges, size and cancel returning
 every charge, and cancel found within 64 rows of being set as a mask's
 uses are multiplied, a layer composited and an op painted, and before

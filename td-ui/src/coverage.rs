@@ -57,7 +57,7 @@ pub(crate) const RETAINED_EDGES: usize = 1 << 14;
 /// transforms whose entries are at most 1e9, map within about 1e18. The
 /// bound keeps the clip finite, not exact: far past 1e15 pixels a point's
 /// place is lost to f64's precision.
-const MAX_POINT: f64 = (1u128 << 100) as f64;
+pub const MAX_POINT: f64 = (1u128 << 100) as f64;
 /// Halvings of one cubic at most before it is flattened as it is.
 pub(crate) const MAX_SPLITS: u32 = 40;
 /// The finest a stroke's cells may be: so many to a pixel each way.
@@ -163,6 +163,19 @@ pub struct Region {
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
+}
+
+/// A rectangle in device pixels, its edges anywhere within a pixel, that
+/// a fill or stroke is clipped to exactly (`Rasterizer::fill_within`):
+/// its lines are cut to it as they are to the region, so a cell's
+/// coverage is the shape's area within it, the rectangle's own edges
+/// included.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipRect {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
 }
 
 /// Which cells a path's winding covers.
@@ -438,6 +451,9 @@ pub struct Rasterizer {
     row: Vec<u8>,
     /// A stroke's square dots held for a direction, lent to each stroke.
     pub(crate) dots: Vec<(f64, f64)>,
+    /// Each row's rise right of a clip, moved onto its side and kept
+    /// here rather than as edges.
+    side: Vec<f32>,
     /// Edges a fill or stroke keeps at most: `MAX_FILL_EDGES` unless set
     /// lower.
     edge_limit: usize,
@@ -452,6 +468,7 @@ impl Default for Rasterizer {
             columns: Vec::new(),
             row: Vec::new(),
             dots: Vec::new(),
+            side: Vec::new(),
             edge_limit: MAX_FILL_EDGES,
         }
     }
@@ -483,8 +500,9 @@ impl Rasterizer {
     /// reserved exactly, at the limit each; a fill's band of `BAND_ROWS`
     /// rows of the width and two spare cells (a stroke's fine rows of
     /// twice it are 16 cells fewer); the rows touched; the row and a
-    /// stroke's column sums; and the bands' starts over the tallest
-    /// region, a stroke's fine bands. One part grows at a time, and while
+    /// stroke's column sums; the bands' starts over the tallest region, a
+    /// stroke's fine bands; and a rise beside each of its fine rows. One
+    /// part grows at a time, and while
     /// it moves it holds its old room too: the most of those, a doubled
     /// part's half or an exactly reserved part's room but one element, is
     /// counted once more. A glyph's grid is not counted.
@@ -505,6 +523,7 @@ impl Rasterizer {
             width * size_of::<f32>(),
             width,
             starts * size_of::<usize>(),
+            MAX_BAND_WIDTH * MAX_FINE * size_of::<f32>(),
         ];
         let moving: &[usize] = &[
             edges / 2 * size_of::<Edge>(),
@@ -513,6 +532,7 @@ impl Rasterizer {
             (cells - 1) * size_of::<f32>(),
             width.saturating_sub(1) * size_of::<f32>(),
             (starts - 1) * size_of::<usize>(),
+            (MAX_BAND_WIDTH * MAX_FINE - 1) * size_of::<f32>(),
         ];
         held.iter().sum::<usize>() + moving.iter().copied().max().unwrap_or(0)
     }
@@ -541,6 +561,7 @@ impl Rasterizer {
             + self.columns.capacity() * size_of::<f32>()
             + self.row.capacity()
             + self.dots.capacity() * size_of::<(f64, f64)>()
+            + self.side.capacity() * size_of::<f32>()
     }
 
     /// Covers `outline` at `scale` pixels per font unit into `mask`,
@@ -668,7 +689,26 @@ impl Rasterizer {
         work: &mut Work,
         out: &mut impl Spans,
     ) -> Result<(), FillError> {
-        self.cover(map, Cells::Whole(rule), region, work, out, |flat| {
+        self.fill_within(path, map, rule, region, None, work, out)
+    }
+
+    /// `fill`, and with `clip` only within it, exactly: lines are cut
+    /// at its top and bottom, and parts left or right of it moved onto
+    /// its side, where they wind as they did, so past it the winding is
+    /// whole. A clip not finite refuses the fill, `FillError::Size`; one
+    /// of no area within the region fills nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_within(
+        &mut self,
+        path: impl IntoIterator<Item = Segment>,
+        map: &Affine,
+        rule: Rule,
+        region: Region,
+        clip: Option<ClipRect>,
+        work: &mut Work,
+        out: &mut impl Spans,
+    ) -> Result<(), FillError> {
+        self.cover(map, Cells::Whole(rule), region, clip, work, out, |flat| {
             let mut start = flat.place(map, (0.0, 0.0));
             let mut pen = start;
             for segment in path {
@@ -716,16 +756,18 @@ impl Rasterizer {
     /// `map`, resolved on `cells` into `out`: `fill`'s and `stroke`'s one
     /// course. Room for more than `RETAINED_EDGES` edges is let go when
     /// it ends, on `Ok` or `Err`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn cover(
         &mut self,
         map: &Affine,
         cells: Cells,
         region: Region,
+        clip: Option<ClipRect>,
         work: &mut Work,
         out: &mut impl Spans,
         draw: impl FnOnce(&mut Flattener<'_>) -> Result<(), FillError>,
     ) -> Result<(), FillError> {
-        let covered = self.cover_region(map, cells, region, work, out, draw);
+        let covered = self.cover_region(map, cells, region, clip, work, out, draw);
         let Bands { order, active, .. } = &mut self.bands;
         if self.edges.capacity() > RETAINED_EDGES {
             std::mem::take(&mut self.edges);
@@ -738,11 +780,13 @@ impl Rasterizer {
         covered
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn cover_region(
         &mut self,
         map: &Affine,
         cells: Cells,
         region: Region,
+        clip: Option<ClipRect>,
         work: &mut Work,
         out: &mut impl Spans,
         draw: impl FnOnce(&mut Flattener<'_>) -> Result<(), FillError>,
@@ -767,20 +811,34 @@ impl Rasterizer {
         self.edges.clear();
         let rule = match cells {
             Cells::Whole(rule) => rule,
-            Cells::Fine => return self.cover_fine(region, work, out, draw),
+            Cells::Fine => return self.cover_fine(region, clip, work, out, draw),
         };
+        let origin = (f64::from(region.left), f64::from(region.top));
+        let size = (columns as f64, rows as f64);
+        let Some((bounds, project)) = within(clip, 1.0, origin, size)? else {
+            return Ok(());
+        };
+        if project {
+            self.side.clear();
+            crate::allocation::resize(&mut self.side, rows, 0.0)?;
+        }
         self.grid.begin(columns, rows, rows.min(BAND_ROWS))?;
         let mut flat = Flattener {
             edges: &mut self.edges,
             limit: self.edge_limit,
             work,
-            origin: (f64::from(region.left), f64::from(region.top)),
-            size: (columns as f64, rows as f64),
+            origin,
+            size,
             diagonal: (columns as f64).hypot(rows as f64),
+            bounds,
+            project,
+            side: &mut self.side,
         };
         draw(&mut flat)?;
         let (left, top) = (region.left, region.top);
         let row_out = &mut self.row;
+        let side = &mut self.side;
+        let cut = Cut::new(bounds, project, columns);
         let resolve = |grid: &mut Grid, band_top: usize, end: usize| {
             let stride = grid.stride;
             for band_row in 0..end - band_top {
@@ -788,30 +846,82 @@ impl Rasterizer {
                     break;
                 };
                 let (low, high) = std::mem::replace(touched, UNTOUCHED);
+                // A rise beside a row untouched is left: the side is
+                // cleared before each cover.
                 if low > high {
                     continue;
                 }
+                let row = band_top + band_row;
+                let beside = cut.beside(side, row);
                 let base = band_row * stride;
                 work.charge((high - low + 2) as u64)?;
                 let cells = grid
                     .cells
                     .get_mut(base + low..(base + high + 1).min(base + stride))
                     .unwrap_or_default();
-                if low < columns {
-                    let seen = (high + 1).min(columns) - low;
+                if low <= cut.last {
+                    let share = cut.row(row);
+                    let seen = high.min(cut.last) + 1 - low;
                     let mut sum = 0.0f32;
-                    for (cell, alpha) in cells.iter().zip(row_out.iter_mut()).take(seen) {
-                        sum += *cell;
-                        *alpha = fold(rule, sum);
+                    let cells_out = cells.iter().zip(row_out.iter_mut()).take(seen);
+                    if share >= 1.0 {
+                        for (cell, alpha) in cells_out {
+                            sum += *cell;
+                            *alpha = fold(rule, sum);
+                        }
+                    } else {
+                        for (cell, alpha) in cells_out {
+                            sum += *cell;
+                            *alpha = fold_within(rule, sum, share);
+                        }
+                    }
+                    // A cut column is only ever the first cell written,
+                    // the clip's left, or the last, its right side.
+                    let end = low + seen.max(1) - 1;
+                    let at_left = low == cut.first;
+                    if at_left {
+                        if let (Some(cell), Some(alpha)) = (cells.first(), row_out.first_mut()) {
+                            *alpha = cut.fold(rule, *cell, beside, share, low);
+                        }
+                    }
+                    let at_side = cut.side.is_some_and(|(column, _)| column == end);
+                    if at_side && !(at_left && end == low) {
+                        if let Some(alpha) = row_out.get_mut(end - low) {
+                            *alpha = cut.fold(rule, sum, beside, share, end);
+                        }
                     }
                     // Within the region, so these fit its i32 edges.
-                    let y = top + (band_top + band_row) as i32;
+                    let y = top + row as i32;
                     let x = left + low as i32;
-                    out.span(y, x, row_out.get(..seen).unwrap_or_default());
-                    let after = high + 1;
-                    let rest = fold(rule, sum);
-                    if after < columns && rest > 0 {
-                        out.solid(y, left + after as i32, (columns - after) as u32, rest);
+                    // Past the last cell written the sum holds, to the
+                    // clip's side, whose cell is cut.
+                    let after = low + seen;
+                    if after > cut.last {
+                        out.span(y, x, row_out.get(..seen).unwrap_or_default());
+                    } else {
+                        let to = match cut.side {
+                            Some((column, _)) if column >= after => column,
+                            _ => cut.last + 1,
+                        };
+                        let rest = fold_within(rule, sum, share);
+                        let edge = (to <= cut.last).then(|| cut.fold(rule, sum, beside, share, to));
+                        if edge.is_some() && to - after <= SHORT_RUN {
+                            // One report, not a span, a run and a cell.
+                            let run = row_out.get_mut(seen..seen + (to - after));
+                            run.unwrap_or_default().fill(rest);
+                            if let (Some(alpha), Some(edge)) = (row_out.get_mut(to - low), edge) {
+                                *alpha = edge;
+                            }
+                            out.span(y, x, row_out.get(..=to - low).unwrap_or_default());
+                        } else {
+                            out.span(y, x, row_out.get(..seen).unwrap_or_default());
+                            if to > after && rest > 0 {
+                                out.solid(y, left + after as i32, (to - after) as u32, rest);
+                            }
+                            if let Some(edge) = edge.filter(|&edge| edge > 0) {
+                                out.span(y, left + to as i32, &[edge]);
+                            }
+                        }
                     }
                 }
                 cells.fill(0.0);
@@ -835,6 +945,7 @@ impl Rasterizer {
     fn cover_fine(
         &mut self,
         region: Region,
+        clip: Option<ClipRect>,
         work: &mut Work,
         out: &mut impl Spans,
         draw: impl FnOnce(&mut Flattener<'_>) -> Result<(), FillError>,
@@ -848,23 +959,182 @@ impl Rasterizer {
         let band_rows = BAND_ROWS / fine;
         self.columns.clear();
         crate::allocation::resize(&mut self.columns, columns, 0.0)?;
-        self.grid.begin(wide, tall, tall.min(band_rows))?;
         let scale = fine as f64;
+        let origin = (
+            f64::from(region.left) * scale,
+            f64::from(region.top) * scale,
+        );
+        let size = (wide as f64, tall as f64);
+        let Some((bounds, project)) = within(clip, scale, origin, size)? else {
+            return Ok(());
+        };
+        if project {
+            self.side.clear();
+            crate::allocation::resize(&mut self.side, tall, 0.0)?;
+        }
+        self.grid.begin(wide, tall, tall.min(band_rows))?;
         let mut flat = Flattener {
             edges: &mut self.edges,
             limit: self.edge_limit,
             work,
-            origin: (
-                f64::from(region.left) * scale,
-                f64::from(region.top) * scale,
-            ),
-            size: (wide as f64, tall as f64),
+            origin,
+            size,
             diagonal: (wide as f64).hypot(tall as f64),
+            bounds,
+            project,
+            side: &mut self.side,
         };
         draw(&mut flat)?;
         let (left, top) = (region.left, region.top);
         let (row_out, sums) = (&mut self.row, &mut self.columns);
         let share = 1.0 / (fine * fine) as f32;
+        // A clip holding the region cuts nothing: covered as with none.
+        if bounds != (0.0, 0.0, size.0, size.1) {
+            let cut = Cut::new(bounds, project, wide);
+            let side_column = cut.side.map_or(usize::MAX, |(column, _)| column);
+            let side = &mut self.side;
+            let resolve = |grid: &mut Grid, band_top: usize, end: usize| {
+                let stride = grid.stride;
+                for pixel_top in (0..end - band_top).step_by(fine) {
+                    // Each fine row's cells written, rise beside, share
+                    // within the clip and sum past its cells.
+                    let mut lines = [(UNTOUCHED, 0.0f32, 0.0f32, 0.0f32); MAX_FINE];
+                    let (mut first, mut last) = (usize::MAX, 0usize);
+                    for (band_row, line) in (pixel_top..end - band_top).zip(&mut lines) {
+                        let Some(touched) = grid.touched.get_mut(band_row) else {
+                            break;
+                        };
+                        let range = std::mem::replace(touched, UNTOUCHED);
+                        let row = band_top + band_row;
+                        *line = (range, cut.beside(side, row), cut.row(row), 0.0);
+                        let (low, high) = range;
+                        if low > high {
+                            continue;
+                        }
+                        work.charge((high - low + 2) as u64)?;
+                        if low <= cut.last {
+                            first = first.min(low / fine);
+                            last = last.max(high.min(cut.last) / fine);
+                        }
+                    }
+                    if first <= last {
+                        // A clipped pixel row also folds its cut cells
+                        // and the run past them, whatever its width.
+                        work.charge((last - first + 2 + CUT_ROW_WORK) as u64)?;
+                        for (band_row, line) in (pixel_top..).zip(&mut lines) {
+                            let ((low, high), beside, rows, rest) = line;
+                            if low > high {
+                                continue;
+                            }
+                            let base = band_row * stride;
+                            let mut sum = 0.0f32;
+                            for column in first * fine..(last + 1) * fine {
+                                sum += grid.cells.get(base + column).copied().unwrap_or(0.0);
+                                let covered = if column == cut.first
+                                    || column == side_column
+                                    || column > cut.last
+                                {
+                                    cut.fine(sum, *beside, *rows, column)
+                                } else {
+                                    fold_fine_within(sum, *rows)
+                                };
+                                if let Some(total) = sums.get_mut(column / fine) {
+                                    *total += covered;
+                                }
+                            }
+                            *rest = sum;
+                        }
+                        for (total, alpha) in sums
+                            .get_mut(first..=last)
+                            .unwrap_or_default()
+                            .iter_mut()
+                            .zip(row_out.iter_mut())
+                        {
+                            *alpha = to_byte(*total * share);
+                            *total = 0.0;
+                        }
+                        // Within the region, so these fit its i32 edges.
+                        let y = top + ((band_top + pixel_top) / fine) as i32;
+                        let seen = last - first + 1;
+                        // Past them each fine row's sum holds: whole
+                        // pixels are a run, and those the clip's side
+                        // cuts are summed cell by cell.
+                        let whole = match cut.side {
+                            Some((column, _)) => column / fine,
+                            None => (cut.last + 1) / fine,
+                        };
+                        let after = last + 1;
+                        let beyond: f32 = lines
+                            .iter()
+                            .filter(|line| line.0 .0 <= line.0 .1)
+                            .map(|&(_, _, rows, rest)| fold_fine_within(rest, rows) * fine as f32)
+                            .sum();
+                        let solid = to_byte(beyond * share);
+                        let edge = |pixel: usize| {
+                            let mut total = 0.0f32;
+                            for &((low, high), beside, rows, rest) in &lines {
+                                if low > high {
+                                    continue;
+                                }
+                                for column in pixel * fine..(pixel + 1) * fine {
+                                    total += cut.fine(rest, beside, rows, column);
+                                }
+                            }
+                            to_byte(total * share)
+                        };
+                        let (cut_from, cut_to) = (after.max(whole), cut.last / fine + 1);
+                        if cut.side.is_some() && whole.saturating_sub(after) <= SHORT_RUN {
+                            // One report, not a span, a run and a pixel.
+                            let run = row_out.get_mut(seen..seen + whole.saturating_sub(after));
+                            run.unwrap_or_default().fill(solid);
+                            for pixel in cut_from..cut_to {
+                                if let Some(alpha) = row_out.get_mut(pixel - first) {
+                                    *alpha = edge(pixel);
+                                }
+                            }
+                            let reported = cut_to.max(after) - first;
+                            out.span(
+                                y,
+                                left + first as i32,
+                                row_out.get(..reported).unwrap_or_default(),
+                            );
+                        } else {
+                            out.span(
+                                y,
+                                left + first as i32,
+                                row_out.get(..seen).unwrap_or_default(),
+                            );
+                            if after < whole && solid > 0 {
+                                out.solid(y, left + after as i32, (whole - after) as u32, solid);
+                            }
+                            for pixel in cut_from..cut_to {
+                                let edge = [edge(pixel)];
+                                if edge[0] > 0 {
+                                    out.span(y, left + pixel as i32, &edge);
+                                }
+                            }
+                        }
+                    }
+                    for (band_row, &((low, high), ..)) in (pixel_top..).zip(&lines) {
+                        if low <= high {
+                            let base = band_row * stride;
+                            grid.cells
+                                .get_mut(base + low..(base + high + 1).min(base + stride))
+                                .unwrap_or_default()
+                                .fill(0.0);
+                        }
+                    }
+                }
+                Ok::<(), FillError>(())
+            };
+            return sweep(
+                &mut self.grid,
+                &self.edges,
+                &mut self.bands,
+                band_rows,
+                resolve,
+            );
+        }
         let resolve = |grid: &mut Grid, band_top: usize, end: usize| {
             let stride = grid.stride;
             // A band's pixel rows, each of `fine` fine rows from its first.
@@ -1110,6 +1380,41 @@ pub(crate) struct Flattener<'a> {
     origin: (f64, f64),
     size: (f64, f64),
     diagonal: f64,
+    /// Where lines are kept, from (left, top) to (right, bottom): the
+    /// region's cells or a clip within them, in the same units.
+    bounds: (f64, f64, f64, f64),
+    /// Whether parts right of `bounds` are moved onto its right side, as
+    /// a clip's are, rather than dropped, as the region's may be: their
+    /// rise is kept beside each row, here.
+    project: bool,
+    side: &'a mut Vec<f32>,
+}
+
+/// `clip` scaled by `scale` and less `origin`, within a region of `size`
+/// (the whole region with none), and whether its right side is inside
+/// the region; none if it holds no area there.
+#[allow(clippy::type_complexity)]
+fn within(
+    clip: Option<ClipRect>,
+    scale: f64,
+    origin: (f64, f64),
+    (width, height): (f64, f64),
+) -> Result<Option<((f64, f64, f64, f64), bool)>, FillError> {
+    let Some(clip) = clip else {
+        return Ok(Some(((0.0, 0.0, width, height), false)));
+    };
+    let sides = [clip.left, clip.top, clip.right, clip.bottom];
+    if !sides.iter().all(|side| side.is_finite()) {
+        return Err(FillError::Size);
+    }
+    let left = (clip.left * scale - origin.0).max(0.0);
+    let top = (clip.top * scale - origin.1).max(0.0);
+    let right = (clip.right * scale - origin.0).min(width);
+    let bottom = (clip.bottom * scale - origin.1).min(height);
+    if !(left < right && top < bottom) {
+        return Ok(None);
+    }
+    Ok(Some(((left, top, right, bottom), right < width)))
 }
 
 impl Flattener<'_> {
@@ -1140,27 +1445,29 @@ impl Flattener<'_> {
         self.work.charge(units)
     }
 
-    /// Clips a line to the region: parts above, below or right of it
-    /// wind none of its cells and are dropped, and parts left of it are
-    /// moved onto its left edge, where they still wind the cells right of
-    /// them. A row's winding past its last edge is then constant, and
-    /// reported as a solid run.
+    /// Clips a line to the region, or to a clip within it: parts above
+    /// or below it wind none of its cells and are dropped, and parts left
+    /// of it are moved onto its left edge, where they still wind the
+    /// cells right of them. Parts right of the region are dropped, and
+    /// right of a clip moved onto its right edge, where their winding
+    /// undoes the rest's, so past it a row winds nothing. A row's winding
+    /// past its last edge is then constant, and reported as a solid run.
     pub(crate) fn line(&mut self, a: (f64, f64), b: (f64, f64)) -> Result<(), FillError> {
-        let (width, height) = self.size;
+        let (left, top, right, bottom) = self.bounds;
         // Before a horizontal line is passed over, so one along a row is
         // refused too.
         if !(held(a) && held(b)) {
             return Err(FillError::Size);
         }
-        if a.1 == b.1 || (a.1 <= 0.0 && b.1 <= 0.0) || (a.1 >= height && b.1 >= height) {
+        if a.1 == b.1 || (a.1 <= top && b.1 <= top) || (a.1 >= bottom && b.1 >= bottom) {
             return Ok(());
         }
         let at_y = |y: f64| (a.0 + (b.0 - a.0) * (y - a.1) / (b.1 - a.1), y);
         let cut = |point: (f64, f64)| {
-            if point.1 < 0.0 {
-                at_y(0.0)
-            } else if point.1 > height {
-                at_y(height)
+            if point.1 < top {
+                at_y(top)
+            } else if point.1 > bottom {
+                at_y(bottom)
             } else {
                 point
             }
@@ -1169,7 +1476,7 @@ impl Flattener<'_> {
         // Where the line crosses each vertical edge, in order along it.
         let mut stops = [(0.0f64, a), (1.0, b), (1.0, b), (1.0, b)];
         let mut count = 1;
-        for edge in [0.0, width] {
+        for edge in [left, right] {
             let t = (edge - a.0) / (b.0 - a.0);
             if t > 0.0 && t < 1.0 {
                 if let Some(stop) = stops.get_mut(count) {
@@ -1183,15 +1490,20 @@ impl Flattener<'_> {
         }
         let used = stops.get_mut(..=count).unwrap_or_default();
         used.sort_unstable_by(|p, q| p.0.total_cmp(&q.0));
-        let hold = |(x, y): (f64, f64)| (x.clamp(0.0, width) as f32, y.clamp(0.0, height) as f32);
+        let hold = |(x, y): (f64, f64)| (x.clamp(left, right) as f32, y.clamp(top, bottom) as f32);
         for pair in used.windows(2) {
             if let [(_, from), (_, to)] = pair {
-                if from.0 >= width && to.0 >= width {
+                let right_of = from.0 >= right && to.0 >= right;
+                if right_of && !self.project {
                     continue;
                 }
                 let (from, to) = (hold(*from), hold(*to));
                 let crossed = (to.1 - from.1).abs() + (to.0 - from.0).abs();
                 self.work.charge(crossed as u64 + 2)?;
+                if right_of {
+                    self.beside(from.1, to.1);
+                    continue;
+                }
                 if let Some(edge) = Edge::new(from, to) {
                     if self.edges.len() >= self.limit {
                         return Err(FillError::Edges);
@@ -1203,10 +1515,28 @@ impl Flattener<'_> {
         Ok(())
     }
 
+    /// A rise from `from` to `to` on a clip's right side, added to the
+    /// rows it crosses, each by its part: a line there winds the side's
+    /// cell by the share of it left of the side and every cell after it
+    /// wholly, so a row's rise beside it is all the side needs.
+    fn beside(&mut self, from: f32, to: f32) {
+        let (sign, low, high) = if from < to {
+            (1.0, from, to)
+        } else {
+            (-1.0, to, from)
+        };
+        for row in low as usize..high.ceil() as usize {
+            let part = high.min((row + 1) as f32) - low.max(row as f32);
+            if let Some(rise) = self.side.get_mut(row) {
+                *rise += sign * part;
+            }
+        }
+    }
+
     /// A cubic whose control points miss the region's rows, or lie wholly
     /// right of it, adds nothing to it, and one wholly left of it adds
     /// what its chord does: the two close a loop outside the region,
-    /// which winds none of it.
+    /// which winds none of it. So does one wholly right of a clip.
     /// One much larger than the region is halved first, so each piece
     /// flattened is within four diagonals of it and its lines are few.
     fn cubic(&mut self, points: [(f64, f64); 4], splits: u32) -> Result<(), FillError> {
@@ -1220,11 +1550,11 @@ impl Flattener<'_> {
         let low = |values: [f64; 4]| values.iter().copied().fold(f64::INFINITY, f64::min);
         let high = |values: [f64; 4]| values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let (left, right, top, bottom) = (low(xs), high(xs), low(ys), high(ys));
-        let (width, height) = self.size;
-        if bottom <= 0.0 || top >= height || left >= width {
+        let (x0, y0, x1, y1) = self.bounds;
+        if bottom <= y0 || top >= y1 || (left >= x1 && !self.project) {
             return Ok(());
         }
-        if right <= 0.0 {
+        if right <= x0 || left >= x1 {
             return self.line(p0, p3);
         }
         if (right - left).max(bottom - top) > 4.0 * self.diagonal && splits < MAX_SPLITS {
@@ -1298,6 +1628,131 @@ fn fold_fine(cells: &[f32], totals: &mut [f32], fold: impl Fn(f32) -> f32) -> f3
     sum
 }
 
+/// Where a clip cuts a cover's cells, in the cover's units: its sides,
+/// the last column it reaches, and, where parts right of it are moved
+/// onto its right side, the column that side crosses and its share left
+/// of it. A cut cell's sum is folded as its mean over the part inside
+/// and scaled back, so a winding of 2 or more there is not taken as its
+/// area.
+#[derive(Clone, Copy)]
+struct Cut {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    first: usize,
+    last: usize,
+    side: Option<(usize, f32)>,
+}
+
+/// A run past a row's last cell written at most this long is reported
+/// in its span with the clip's side cell after it: one report, where a
+/// narrow clip's rows would be three.
+const SHORT_RUN: usize = 8;
+
+/// Work a stroke's clipped pixel row costs past its cells: narrow ones
+/// are mostly the cut cells' folds.
+const CUT_ROW_WORK: usize = 8;
+
+/// A cut cell's share inside below which it is taken as none: under a
+/// quarter of a level, and the mean past it is not divided out.
+const LEAST_SHARE: f32 = 1.0 / 1024.0;
+
+impl Cut {
+    fn new(
+        (left, top, right, bottom): (f64, f64, f64, f64),
+        project: bool,
+        columns: usize,
+    ) -> Self {
+        let reach = (right.ceil() as usize).clamp(1, columns.max(1));
+        let fraction = right - right.floor();
+        Self {
+            left: left as f32,
+            top: top as f32,
+            right: right as f32,
+            bottom: bottom as f32,
+            first: left as usize,
+            last: if project {
+                reach - 1
+            } else {
+                columns.max(1) - 1
+            },
+            side: (project && fraction > 0.0).then_some((right as usize, fraction as f32)),
+        }
+    }
+
+    /// Row `row`'s share within the clip.
+    fn row(&self, row: usize) -> f32 {
+        let at = row as f32;
+        ((at + 1.0).min(self.bottom) - at.max(self.top)).clamp(0.0, 1.0)
+    }
+
+    /// Column `column`'s share within the clip, its cut ones alone.
+    fn column(&self, column: usize) -> f32 {
+        if column != self.first && self.side.is_none_or(|(side, _)| side != column) {
+            return 1.0;
+        }
+        let at = column as f32;
+        ((at + 1.0).min(self.right) - at.max(self.left)).clamp(0.0, 1.0)
+    }
+
+    /// Row `row`'s rise beside the side, taken: none without one.
+    fn beside(&self, side: &mut [f32], row: usize) -> f32 {
+        match self.side {
+            Some(_) => side.get_mut(row).map_or(0.0, std::mem::take),
+            None => 0.0,
+        }
+    }
+
+    /// The sum at `column`, the rise beside added in the side's cell.
+    fn sum(&self, sum: f32, beside: f32, column: usize) -> f32 {
+        match self.side {
+            Some((side, fraction)) if side == column => sum + beside * (1.0 - fraction),
+            _ => sum,
+        }
+    }
+
+    /// A cell's byte by `rule` from its sum, of a row whose share within
+    /// the clip is `share`.
+    fn fold(&self, rule: Rule, sum: f32, beside: f32, share: f32, column: usize) -> u8 {
+        let share = share * self.column(column);
+        fold_within(rule, self.sum(sum, beside, column), share)
+    }
+
+    /// A fine cell's coverage, folded nonzero, of a fine row whose share
+    /// within the clip is `share`; none past the clip.
+    fn fine(&self, sum: f32, beside: f32, share: f32, column: usize) -> f32 {
+        if column > self.last {
+            return 0.0;
+        }
+        fold_fine_within(self.sum(sum, beside, column), share * self.column(column))
+    }
+}
+
+/// `fold` of a cell whose share within a clip is `share`: its mean over
+/// that part, folded, times it.
+fn fold_within(rule: Rule, sum: f32, share: f32) -> u8 {
+    if share >= 1.0 {
+        return fold(rule, sum);
+    }
+    if share < LEAST_SHARE {
+        return 0;
+    }
+    (coverage(rule, sum / share) * share * 255.0 + 0.5) as u8
+}
+
+/// A fine cell's coverage, nonzero, at `share` within a clip as
+/// `fold_within` takes it.
+fn fold_fine_within(sum: f32, share: f32) -> f32 {
+    if share >= 1.0 {
+        return sum.abs().min(1.0);
+    }
+    if share < LEAST_SHARE {
+        return 0.0;
+    }
+    (sum / share).abs().min(1.0) * share
+}
+
 /// Coverage 0 to 1 as a byte, rounded.
 fn to_byte(coverage: f32) -> u8 {
     (coverage.clamp(0.0, 1.0) * 255.0).round() as u8
@@ -1305,7 +1760,12 @@ fn to_byte(coverage: f32) -> u8 {
 
 /// A cell's coverage from its winding sum, as a byte.
 fn fold(rule: Rule, sum: f32) -> u8 {
-    let coverage = match rule {
+    (coverage(rule, sum) * 255.0 + 0.5) as u8
+}
+
+/// A cell's coverage, 0 to 1, from its winding sum.
+fn coverage(rule: Rule, sum: f32) -> f32 {
+    match rule {
         Rule::NonZero => sum.abs().min(1.0),
         Rule::EvenOdd => {
             let wound = sum.abs() % 2.0;
@@ -1315,8 +1775,7 @@ fn fold(rule: Rule, sum: f32) -> u8 {
                 wound
             }
         }
-    };
-    (coverage * 255.0 + 0.5) as u8
+    }
 }
 
 fn midpoint(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {

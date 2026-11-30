@@ -13,7 +13,8 @@ use td_svg::{
     Transform, Units,
 };
 use td_ui::coverage::{
-    Affine, FillError, Rasterizer, Region, Rule, Segment, Spans, Work, DEFAULT_FILL_WORK,
+    Affine, ClipRect, FillError, Rasterizer, Region, Rule, Segment, Spans, Work, DEFAULT_FILL_WORK,
+    MAX_POINT,
 };
 use td_ui::picture::{Fitted, MAX_PICTURE_AXIS, MAX_PICTURE_PIXELS};
 use td_ui::stroke::{Cap, Join, Stroke};
@@ -49,6 +50,8 @@ const MASK_WORK: u64 = 1;
 /// 5 ns).
 const FILL_ROW_WORK: u64 = 1;
 const STROKE_ROW_WORK: u64 = 5;
+/// Shapes a clip use may hold and still be read as one rectangle.
+const MAX_RECT_SHAPES: usize = 8;
 /// Rows of a mask, a layer or an op between reads of `cancel`.
 const CANCEL_ROWS: usize = 64;
 
@@ -571,15 +574,99 @@ impl<'a> Sink<'a> {
     }
 }
 
+impl Sink<'_> {
+    /// Row `y`'s cells from `x`, `len` of them, covered by `cover`, of a
+    /// color: the run within the target and the mask, each cell as `cell`
+    /// makes it, one factor and one source for an even run without a
+    /// mask.
+    fn run(&mut self, color: [u32; 4], y: i32, x: i32, len: u32, cover: Cover<'_>) {
+        let rect = self.rect;
+        let mut from = x.max(rect.left);
+        let mut to = x.saturating_add_unsigned(len).min(rect.right);
+        let mut mask: &[u8] = &[];
+        if let Some((held, m)) = self.mask {
+            from = from.max(m.left);
+            to = to.min(m.right);
+            if y < m.top || y >= m.bottom || from >= to {
+                return;
+            }
+            let row = (y - m.top) as usize * (m.right - m.left) as usize;
+            let run = (row + (from - m.left) as usize)..(row + (to - m.left) as usize);
+            let Some(run) = held.get(run) else {
+                return;
+            };
+            mask = run;
+        }
+        if y < rect.top || y >= rect.bottom || from >= to {
+            return;
+        }
+        let row = (y - rect.top) as usize * (rect.right - rect.left) as usize;
+        let run = (row + (from - rect.left) as usize) * 4..(row + (to - rect.left) as usize) * 4;
+        let Some(run) = self.pixels.get_mut(run) else {
+            return;
+        };
+        let cells = run.as_chunks_mut::<4>().0;
+        let opacity = self.opacity;
+        let paint = |dst: &mut [u8; 4], cover: u8, mask: u8| {
+            let k = (u32::from(cover) * u32::from(mask) * opacity + 32_512) / 65_025;
+            if k != 0 {
+                over(dst, color.map(|c| div255(c * k)));
+            }
+        };
+        match (cover, self.mask.is_some()) {
+            (Cover::Even(cover), false) => {
+                let k = (u32::from(cover) * 255 * opacity + 32_512) / 65_025;
+                if k == 0 {
+                    return;
+                }
+                let src = color.map(|c| div255(c * k));
+                for dst in cells {
+                    over(dst, src);
+                }
+            }
+            (Cover::Even(cover), true) => {
+                for (dst, &m) in cells.iter_mut().zip(mask) {
+                    paint(dst, cover, m);
+                }
+            }
+            (Cover::Each(each), masked) => {
+                let Some(each) = each.get((from - x) as usize..) else {
+                    return;
+                };
+                for (i, (dst, &cover)) in cells.iter_mut().zip(each).enumerate() {
+                    let m = if masked {
+                        mask.get(i).copied().unwrap_or(0)
+                    } else {
+                        255
+                    };
+                    paint(dst, cover, m);
+                }
+            }
+        }
+    }
+}
+
+/// A run's cover: one for all its cells, or each its own.
+#[derive(Clone, Copy)]
+enum Cover<'c> {
+    Even(u8),
+    Each(&'c [u8]),
+}
+
 impl Spans for Sink<'_> {
     fn span(&mut self, y: i32, x: i32, alpha: &[u8]) {
         self.visited += alpha.len() as u64;
         if !self.painting(y) {
             return;
         }
-        for (i, &cover) in alpha.iter().enumerate() {
-            self.cell(y, x.saturating_add(i as i32), cover);
-        }
+        let &Source::Solid(color) = self.source else {
+            for (i, &cover) in alpha.iter().enumerate() {
+                self.cell(y, x.saturating_add(i as i32), cover);
+            }
+            return;
+        };
+        let len = u32::try_from(alpha.len()).unwrap_or(u32::MAX);
+        self.run(color, y, x, len, Cover::Each(alpha));
     }
 
     fn solid(&mut self, y: i32, x: i32, len: u32, alpha: u8) {
@@ -593,52 +680,7 @@ impl Spans for Sink<'_> {
             }
             return;
         };
-        // The run within the target and the mask, each cell as `cell`
-        // makes it: one factor and one source for it without a mask.
-        let rect = self.rect;
-        let mut from = x.max(rect.left);
-        let mut to = x.saturating_add_unsigned(len).min(rect.right);
-        let mut mask: &[u8] = &[];
-        if let Some((cover, m)) = self.mask {
-            from = from.max(m.left);
-            to = to.min(m.right);
-            if y < m.top || y >= m.bottom || from >= to {
-                return;
-            }
-            let row = (y - m.top) as usize * (m.right - m.left) as usize;
-            let run = (row + (from - m.left) as usize)..(row + (to - m.left) as usize);
-            let Some(run) = cover.get(run) else {
-                return;
-            };
-            mask = run;
-        }
-        if alpha == 0 || y < rect.top || y >= rect.bottom || from >= to {
-            return;
-        }
-        let row = (y - rect.top) as usize * (rect.right - rect.left) as usize;
-        let run = (row + (from - rect.left) as usize) * 4..(row + (to - rect.left) as usize) * 4;
-        let Some(run) = self.pixels.get_mut(run) else {
-            return;
-        };
-        let cells = run.as_chunks_mut::<4>().0;
-        let alpha = u32::from(alpha) * self.opacity;
-        if self.mask.is_none() {
-            let k = (alpha * 255 + 32_512) / 65_025;
-            if k == 0 {
-                return;
-            }
-            let src = color.map(|c| div255(c * k));
-            for dst in cells {
-                over(dst, src);
-            }
-            return;
-        }
-        for (dst, &m) in cells.iter_mut().zip(mask) {
-            let k = (alpha * u32::from(m) + 32_512) / 65_025;
-            if k != 0 {
-                over(dst, color.map(|c| div255(c * k)));
-            }
-        }
+        self.run(color, y, x, len, Cover::Even(alpha));
     }
 }
 
@@ -676,12 +718,15 @@ impl Spans for Union<'_> {
     }
 }
 
-/// A clip span's mask over the target it was made for.
+/// A clip span over the target it was made for: the device rectangle its
+/// rectangular uses meet in, and the mask the rest make over `rect`, the
+/// pixels it can cover; none if every use is a rectangle.
 struct Mask {
     span: Span,
     target: Region,
     rect: Region,
-    cover: BudgetVec<u8>,
+    clip: Option<ClipRect>,
+    cover: Option<BudgetVec<u8>>,
 }
 
 /// An open layer: its pixels over `rect`, and the opacity it is
@@ -824,19 +869,22 @@ impl<'a> Painter<'a> {
                 let cell_cost = cell_work(&source);
                 let reserved = area(region) as u64 * cell_cost;
                 spend(self.work, reserved)?;
-                let mask = match (&self.mask, clipped) {
-                    (Some(mask), true) => Some((&*mask.cover, mask.rect)),
-                    _ => None,
+                let (mask, clip) = match (&self.mask, clipped) {
+                    (Some(mask), true) => {
+                        (mask.cover.as_deref().map(|c| (c, mask.rect)), mask.clip)
+                    }
+                    _ => (None, None),
                 };
                 let opacity = level(fill.opacity * shape.opacity);
                 let mut sink = Sink::new(&mut *pixels, rect, mask, &source, opacity, self.cancel);
                 let budget = (*self.work).min(DEFAULT_FILL_WORK);
                 let mut work = Work::new(budget);
-                let filled = self.rasterizer.fill(
+                let filled = self.rasterizer.fill_within(
                     segments.iter().map(td_segment),
                     &map,
                     rule(fill.rule),
                     region,
+                    clip,
                     &mut work,
                     &mut sink,
                 );
@@ -888,20 +936,21 @@ impl<'a> Painter<'a> {
             dashes: self.drawing.dashes(stroke.dashes),
             dash_offset: f64::from(stroke.dash_offset),
         };
-        let mask = match (&self.mask, clipped) {
-            (Some(mask), true) => Some((&*mask.cover, mask.rect)),
-            _ => None,
+        let (mask, clip) = match (&self.mask, clipped) {
+            (Some(mask), true) => (mask.cover.as_deref().map(|c| (c, mask.rect)), mask.clip),
+            _ => (None, None),
         };
         let opacity = level(stroke.opacity * shape.opacity);
         let mut sink = Sink::new(pixels, rect, mask, &source, opacity, self.cancel);
         let budget = (*self.work).min(DEFAULT_FILL_WORK);
         let mut work = Work::new(budget);
         let segments = self.drawing.segments(shape.path);
-        let stroked = self.rasterizer.stroke(
+        let stroked = self.rasterizer.stroke_within(
             segments.iter().map(td_segment),
             map,
             &pen,
             region,
+            clip,
             &mut work,
             &mut sink,
         );
@@ -942,8 +991,9 @@ impl<'a> Painter<'a> {
         }
     }
 
-    /// The device pixels the mask of clip span `span` covers within
-    /// `target`, made unless the one kept is that span's over it.
+    /// The device pixels clip span `span` lets a shape cover within
+    /// `target`: its rectangle uses met in one exact rectangle, the rest
+    /// masked within it; made unless the one kept is that span's over it.
     fn mask(&mut self, span: Span, target: Region) -> Result<Region, Error> {
         if let Some(mask) = &self.mask {
             if mask.span == span && mask.target == target {
@@ -952,9 +1002,53 @@ impl<'a> Painter<'a> {
         }
         self.mask = None;
         let uses = self.drawing.clip_uses(span);
-        // Where every use's clip shapes reach.
-        let mut rect = target;
-        for clip_use in uses {
+        // The uses that are each one rectangle meet in one, the fill's
+        // own exact clip; the rest are masked within it.
+        let mut boxed = 0u64;
+        let mut clip: Option<[f64; 4]> = None;
+        for (index, clip_use) in uses.iter().enumerate().take(64) {
+            let Some(r) = self.use_rectangle(clip_use)? else {
+                continue;
+            };
+            boxed |= 1 << index;
+            clip = Some(match clip {
+                None => r,
+                Some(c) => [
+                    c[0].max(r[0]),
+                    c[1].max(r[1]),
+                    c[2].min(r[2]),
+                    c[3].min(r[3]),
+                ],
+            });
+        }
+        let bound = clip.map_or(target, |c| intersect(target, pixels_of(c)));
+        let masked = |index: usize| index >= 64 || boxed & (1 << index) == 0;
+        let clip = clip.map(|[left, top, right, bottom]| ClipRect {
+            left,
+            top,
+            right,
+            bottom,
+        });
+        if (0..uses.len()).all(|index| !masked(index)) {
+            self.mask = Some(Mask {
+                span,
+                target,
+                rect: bound,
+                clip,
+                cover: None,
+            });
+            return Ok(bound);
+        }
+        let uses = || {
+            uses.iter()
+                .enumerate()
+                .filter(move |&(index, _)| masked(index))
+                .map(|(_, clip_use)| clip_use)
+        };
+        let count = uses().count();
+        // Where every masked use's clip shapes reach.
+        let mut rect = bound;
+        for clip_use in uses() {
             let mut extent = Extent::NONE;
             for (map, shape) in self.clip_shapes(clip_use) {
                 self.reach(&map, shape, &mut extent)?;
@@ -964,11 +1058,11 @@ impl<'a> Painter<'a> {
         let pixels = area(rect);
         let width = (rect.right - rect.left).max(0) as usize;
         // Cleared as they are had: a second use's coverage too.
-        let second = if uses.len() > 1 { pixels } else { 0 };
+        let second = if count > 1 { pixels } else { 0 };
         spend(self.work, (pixels + second) as u64 * MASK_WORK)?;
         let mut cover = BudgetVec::filled(self.term, pixels, 0u8)?;
         let mut scratch = BudgetVec::filled(self.term, second, 0u8)?;
-        'uses: for (index, clip_use) in uses.iter().enumerate() {
+        'uses: for (index, clip_use) in uses().enumerate() {
             if empty(rect) {
                 break;
             }
@@ -1034,9 +1128,58 @@ impl<'a> Painter<'a> {
             span,
             target,
             rect,
-            cover,
+            clip,
+            cover: Some(cover),
         });
         Ok(rect)
+    }
+
+    /// The device rectangle `clip_use` is, if its clip is one: at most
+    /// `MAX_RECT_SHAPES` shapes, each a rectangle under its map, one of
+    /// them holding the rest; charged as a clip shape and its segments
+    /// each. Past td-ui's bounds it is nothing, and clips everything.
+    fn use_rectangle(&mut self, clip_use: &ClipUse) -> Result<Option<[f64; 4]>, Error> {
+        let mut hull: Option<[f64; 4]> = None;
+        let (mut shapes, mut segments) = (0u64, 0u64);
+        for (map, shape) in self.clip_shapes(clip_use) {
+            let path = self.drawing.segments(shape.path);
+            if shapes as usize >= MAX_RECT_SHAPES {
+                return Ok(None);
+            }
+            let Some(r) = rectangle(path, &map) else {
+                return Ok(None);
+            };
+            shapes += 1;
+            segments += path.len() as u64;
+            hull = Some(match hull {
+                None => r,
+                Some(h) => [
+                    h[0].min(r[0]),
+                    h[1].min(r[1]),
+                    h[2].max(r[2]),
+                    h[3].max(r[3]),
+                ],
+            });
+        }
+        let Some(hull) = hull else {
+            return Ok(None);
+        };
+        // The union is a rectangle when one shape is the hull.
+        let mut holds = false;
+        for (map, shape) in self.clip_shapes(clip_use) {
+            if rectangle(self.drawing.segments(shape.path), &map) == Some(hull) {
+                holds = true;
+                break;
+            }
+        }
+        if !holds {
+            return Ok(None);
+        }
+        spend(self.work, shapes * CLIP_SHAPE_WORK + segments)?;
+        if !hull.iter().all(|v| v.abs() <= MAX_POINT) {
+            return Ok(Some([0.0; 4]));
+        }
+        Ok(Some(hull))
     }
 
     /// `shape`'s points, control points too, under `map` added to
@@ -1081,6 +1224,62 @@ impl<'a> Painter<'a> {
             .unwrap_or_default()
             .iter()
             .map(move |shape| (then(base, affine(shape.transform)), shape))
+    }
+}
+
+/// The device rectangle `path` is under `map`, if it is one: a move and
+/// three lines, or four back to the first point, each along the other
+/// axis than the last, closed or not, and moves after it that draw
+/// nothing (a `z m 0 0` ending), under a map that neither rotates nor
+/// skews. Not finite, it is none.
+fn rectangle(path: &[td_svg::Segment], map: &Affine) -> Option<[f64; 4]> {
+    if map.b != 0.0 || map.c != 0.0 || path.len() > 8 {
+        return None;
+    }
+    let mut path = path;
+    while let Some((td_svg::Segment::Move(_), rest)) = path.split_last() {
+        path = rest;
+    }
+    let mut corners = [(0.0f32, 0.0f32); 5];
+    let mut count = 0;
+    for (index, segment) in path.iter().enumerate() {
+        let corner = match (index, segment) {
+            (0, td_svg::Segment::Move(p)) => *p,
+            (1.., td_svg::Segment::Line(p)) => *p,
+            (1.., td_svg::Segment::Close) if index + 1 == path.len() => continue,
+            _ => return None,
+        };
+        *corners.get_mut(count)? = corner;
+        count += 1;
+    }
+    let [p0, p1, p2, p3, p4] = corners;
+    if !(count == 4 || (count == 5 && p4 == p0)) {
+        return None;
+    }
+    let across = |p: (f32, f32), q: (f32, f32)| p.1 == q.1;
+    let down = |p: (f32, f32), q: (f32, f32)| p.0 == q.0;
+    let turns = (across(p0, p1) && down(p1, p2) && across(p2, p3) && down(p3, p0))
+        || (down(p0, p1) && across(p1, p2) && down(p2, p3) && across(p3, p0));
+    if !turns {
+        return None;
+    }
+    let point = |(x, y): (f32, f32)| apply(map, (f64::from(x), f64::from(y)));
+    let (a, c) = (point(p0), point(p2));
+    [a.0, a.1, c.0, c.1]
+        .iter()
+        .all(|v| v.is_finite())
+        .then_some([a.0.min(c.0), a.1.min(c.1), a.0.max(c.0), a.1.max(c.1)])
+}
+
+/// The pixels a device rectangle reaches, within i32's range.
+fn pixels_of([left, top, right, bottom]: [f64; 4]) -> Region {
+    let at = |v: f64| v.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+    let (l, t) = (at(left.floor()), at(top.floor()));
+    Region {
+        left: l,
+        top: t,
+        right: at(right.ceil()).max(l),
+        bottom: at(bottom.ceil()).max(t),
     }
 }
 
@@ -1213,10 +1412,12 @@ mod tests {
         .unwrap()
     }
 
+    /// A clip through a mask: a square drawn with a fifth corner on its
+    /// top edge, which is not read as a rectangle.
     fn clipped() -> Drawing {
         parse(
             "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'>\
-             <clipPath id='c'><rect width='4' height='4'/></clipPath>\
+             <clipPath id='c'><path d='M0 0H2H4V4H0Z'/></clipPath>\
              <rect width='8' height='8' clip-path='url(#c)'/></svg>",
         )
     }
@@ -1242,7 +1443,7 @@ mod tests {
     }
 
     #[test]
-    fn a_solid_run_is_each_cell_as_cell_makes_it() {
+    fn a_run_of_a_color_is_each_cell_as_cell_makes_it() {
         // Runs across, within and past a target from (1, 0) to (7, 6) and
         // a mask of varied cover from (2, 1) to (8, 5), over pixels that
         // hold something.
@@ -1275,6 +1476,19 @@ mod tests {
                         }
                         let masked = mask.is_some();
                         assert_eq!(run, each, "{masked} {alpha} {opacity} at {x}, {y} by {len}");
+                        // A span of varied cover from the same place.
+                        let covers: Vec<u8> = (0..len)
+                            .map(|i| (u32::from(alpha) * (i % 5 + 1) / 5) as u8)
+                            .collect();
+                        let mut run = vec![17u8; 36 * 4];
+                        let mut each = run.clone();
+                        Sink::new(&mut run, rect, mask, &source, opacity, &cancel)
+                            .span(y, x, &covers);
+                        let mut sink = Sink::new(&mut each, rect, mask, &source, opacity, &cancel);
+                        for (i, &cover) in covers.iter().enumerate() {
+                            sink.cell(y, x + i as i32, cover);
+                        }
+                        assert_eq!(run, each, "span: {masked} {alpha} {opacity} at {x}, {y}");
                     }
                 }
             }
@@ -1302,10 +1516,11 @@ mod tests {
 
     #[test]
     fn a_masks_uses_are_multiplied_reading_cancel_every_64_rows() {
+        // Two uses each a rectangle of five corners, so masked.
         let drawing = parse(
             "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='200'>\
-             <clipPath id='a'><rect width='8' height='200'/></clipPath>\
-             <clipPath id='b'><rect width='8' height='200'/></clipPath>\
+             <clipPath id='a'><path d='M0 0H4H8V200H0Z'/></clipPath>\
+             <clipPath id='b'><path d='M0 0H4H8V200H0Z'/></clipPath>\
              <g clip-path='url(#a)'><rect width='8' height='200' clip-path='url(#b)'/></g></svg>",
         );
         let term = Budget::new(16 << 20).unwrap();
@@ -1415,5 +1630,45 @@ mod tests {
             Err(Error::Cancelled)
         );
         assert!(pixels.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn a_close_before_the_last_segment_is_no_rectangle() {
+        // td-svg moves to a subpath's start after a close, so only a
+        // drawing it did not make has a line straight after one.
+        use td_svg::Segment::{Close, Line, Move};
+        let corners = [Move((2.0, 2.0)), Line((10.0, 2.0))];
+        let rest = [Line((10.0, 10.0)), Line((2.0, 10.0))];
+        let early: Vec<_> = corners
+            .iter()
+            .chain(&[Close])
+            .chain(&rest)
+            .copied()
+            .collect();
+        assert_eq!(rectangle(&early, &Affine::IDENTITY), None);
+        let last: Vec<_> = corners
+            .iter()
+            .chain(&rest)
+            .chain(&[Close])
+            .copied()
+            .collect();
+        assert_eq!(
+            rectangle(&last, &Affine::IDENTITY),
+            Some([2.0, 2.0, 10.0, 10.0])
+        );
+        // A map past f64, as nested scales can make: a corner at x = 0
+        // is NaN there and one at 10 infinite, neither a rectangle.
+        let past = Affine {
+            a: f64::INFINITY,
+            ..Affine::IDENTITY
+        };
+        let from_origin = [
+            Move((0.0, 2.0)),
+            Line((10.0, 2.0)),
+            Line((10.0, 10.0)),
+            Line((0.0, 10.0)),
+        ];
+        assert_eq!(rectangle(&from_origin, &past), None);
+        assert_eq!(rectangle(&last, &past), None);
     }
 }

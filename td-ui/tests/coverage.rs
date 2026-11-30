@@ -11,7 +11,7 @@
 //! against the closed form, start-point independence and every refusal.
 
 use td_ui::coverage::{
-    Affine, FillError, Mask, Rasterizer, Region, Rule, Segment, Spans, Work, BAND_ROWS,
+    Affine, ClipRect, FillError, Mask, Rasterizer, Region, Rule, Segment, Spans, Work, BAND_ROWS,
     DEFAULT_FILL_WORK, MAX_BAND_WIDTH, MAX_MASK_AXIS, MAX_OVERSAMPLED_AXIS,
 };
 use td_ui::sfnt::{Error, Outline, Point};
@@ -677,6 +677,526 @@ fn a_shape_past_the_right_edge_is_a_solid_run_after_its_last_edge() {
         assert_eq!(row, expected, "row {y}");
     }
     assert_eq!((canvas.spans, canvas.solids), (4, 4));
+}
+
+/// The area of polygon `points` within the box from `lo` to `hi`: the
+/// polygon cut to each side in turn (Sutherland and Hodgman), then its
+/// shoelace.
+fn area_within(points: &[(f64, f64)], lo: (f64, f64), hi: (f64, f64)) -> f64 {
+    if lo.0 >= hi.0 || lo.1 >= hi.1 {
+        return 0.0;
+    }
+    let mut polygon = points.to_vec();
+    for (axis, side, low) in [
+        (0, lo.0, true),
+        (0, hi.0, false),
+        (1, lo.1, true),
+        (1, hi.1, false),
+    ] {
+        let at = |p: (f64, f64)| if axis == 0 { p.0 } else { p.1 };
+        let inside = |p: (f64, f64)| if low { at(p) >= side } else { at(p) <= side };
+        let mut cut = vec![];
+        for (i, &p) in polygon.iter().enumerate() {
+            let q = polygon[(i + 1) % polygon.len()];
+            if inside(p) {
+                cut.push(p);
+            }
+            if inside(p) != inside(q) {
+                let t = (side - at(p)) / (at(q) - at(p));
+                cut.push((p.0 + (q.0 - p.0) * t, p.1 + (q.1 - p.1) * t));
+            }
+        }
+        polygon = cut;
+        if polygon.is_empty() {
+            return 0.0;
+        }
+    }
+    let twice: f64 = (0..polygon.len())
+        .map(|i| {
+            let (p, q) = (polygon[i], polygon[(i + 1) % polygon.len()]);
+            p.0 * q.1 - q.0 * p.1
+        })
+        .sum();
+    (twice / 2.0).abs()
+}
+
+fn fill_within(path: &[Segment], area: Region, clip: ClipRect) -> Canvas {
+    fill_within_by(path, Rule::NonZero, area, clip).0
+}
+
+/// The fill within `clip` by `rule`, and what td-ui charged it.
+fn fill_within_by(path: &[Segment], rule: Rule, area: Region, clip: ClipRect) -> (Canvas, u64) {
+    let mut canvas = Canvas::new(area);
+    let mut work = Work::new(DEFAULT_FILL_WORK);
+    Rasterizer::new()
+        .fill_within(
+            path.iter().copied(),
+            &Affine::IDENTITY,
+            rule,
+            area,
+            Some(clip),
+            &mut work,
+            &mut canvas,
+        )
+        .unwrap();
+    (canvas, DEFAULT_FILL_WORK - work.left())
+}
+
+/// Every cell of `canvas` within a level of `expected`'s share of it.
+fn assert_cells(canvas: &Canvas, expected: impl Fn(f64, f64) -> f64) {
+    let r = canvas.region;
+    for y in r.top..r.bottom {
+        for x in r.left..r.right {
+            let want = expected(f64::from(x), f64::from(y)) * 255.0;
+            let got = f64::from(canvas.get(x, y));
+            assert!((got - want).abs() <= 1.0, "{x},{y}: {got} for {want}");
+        }
+    }
+}
+
+const CLIP: ClipRect = ClipRect {
+    left: 3.25,
+    top: 2.5,
+    right: 13.7,
+    bottom: 9.4,
+};
+
+#[test]
+fn a_fill_within_a_clip_is_its_area_within_it_exactly() {
+    // The clip's own rectangle, its edges in the same places; one inside
+    // it within a pixel of each side, and past it at the top and bottom
+    // within a pixel; one past every side; and a slanted arrow, not
+    // convex, across every side.
+    let polygons: &[&[(f32, f32)]] = &[
+        &[(3.25, 2.5), (13.7, 2.5), (13.7, 9.4), (3.25, 9.4)],
+        &[(3.6, 2.2), (13.4, 2.2), (13.4, 9.9), (3.6, 9.9)],
+        &[(-5.0, -5.0), (100.0, -5.0), (100.0, 100.0), (-5.0, 100.0)],
+        &[
+            (1.2, 5.1),
+            (17.6, 0.4),
+            (11.3, 6.0),
+            (18.9, 12.8),
+            (2.4, 13.1),
+        ],
+    ];
+    let area = region(0, 0, 20, 14);
+    for polygon in polygons {
+        let mut path = vec![Segment::Move(polygon[0])];
+        path.extend(polygon[1..].iter().map(|&p| Segment::Line(p)));
+        path.push(Segment::Close);
+        let points: Vec<(f64, f64)> = polygon
+            .iter()
+            .map(|&(x, y)| (f64::from(x), f64::from(y)))
+            .collect();
+        let canvas = fill_within(&path, area, CLIP);
+        assert_cells(&canvas, |x, y| {
+            let lo = (x.max(CLIP.left), y.max(CLIP.top));
+            let hi = ((x + 1.0).min(CLIP.right), (y + 1.0).min(CLIP.bottom));
+            area_within(&points, lo, hi)
+        });
+    }
+}
+
+#[test]
+fn a_curve_wholly_right_of_a_clip_winds_as_its_chord_there() {
+    // A D whose bow, from x = 12 out, is all right of the clip: within it
+    // the D is its rectangle, by either rule, and so when its left side
+    // is in the side's cell.
+    for left in [2.0f32, 9.2] {
+        let path = [
+            Segment::Move((left, 2.0)),
+            Segment::Line((12.0, 2.0)),
+            Segment::Cubic((20.0, 2.0), (20.0, 10.0), (12.0, 10.0)),
+            Segment::Line((left, 10.0)),
+            Segment::Close,
+        ];
+        let clip = ClipRect {
+            left: 0.0,
+            top: 0.0,
+            right: 9.5,
+            bottom: 12.0,
+        };
+        let square = [
+            (f64::from(left), 2.0),
+            (12.0, 2.0),
+            (12.0, 10.0),
+            (f64::from(left), 10.0),
+        ];
+        for rule in [Rule::NonZero, Rule::EvenOdd] {
+            let (canvas, _) = fill_within_by(&path, rule, region(0, 0, 24, 12), clip);
+            assert_cells(&canvas, |x, y| {
+                area_within(&square, (x, y), ((x + 1.0).min(9.5), y + 1.0))
+            });
+        }
+    }
+}
+
+#[test]
+fn a_run_past_a_clip_ends_at_its_right_side() {
+    // A shape past the region's right edge is a solid run to it; within
+    // a clip, to the clip's side, its last cell a third covered.
+    let area = region(0, 0, 16, 8);
+    let clip = ClipRect {
+        left: -4.0,
+        top: 0.0,
+        right: 9.3,
+        bottom: 8.0,
+    };
+    let canvas = fill_within(&rect(2.5, 1.0, 1000.0, 5.0), area, clip);
+    for y in 0..8 {
+        let row: Vec<u8> = (0..16).map(|x| canvas.get(x, y)).collect();
+        let mut expected = [0u8; 16];
+        if (1..5).contains(&y) {
+            expected[2] = 128;
+            expected[3..9].fill(255);
+            expected[9] = 77;
+        }
+        assert_eq!(row, expected, "row {y}");
+    }
+}
+
+#[test]
+fn a_clip_of_no_area_fills_nothing_and_one_not_finite_is_refused() {
+    let area = region(0, 0, 8, 8);
+    let square = rect(1.0, 1.0, 7.0, 7.0);
+    let clip = |left, top, right, bottom| ClipRect {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    // No width, no height, either turned about, and wholly right of the
+    // region.
+    for clip in [
+        clip(3.0, 2.0, 3.0, 6.0),
+        clip(1.0, 4.5, 7.0, 4.5),
+        clip(5.0, 1.0, 2.0, 7.0),
+        clip(1.0, 6.0, 7.0, 2.5),
+        clip(9.0, 0.0, 12.0, 8.0),
+    ] {
+        let canvas = fill_within(&square, area, clip);
+        assert_eq!(canvas.spans + canvas.solids, 0, "{clip:?}");
+    }
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for side in 0..4 {
+            let mut sides = [0.0, 0.0, 8.0, 8.0];
+            sides[side] = bad;
+            let [left, top, right, bottom] = sides;
+            let mut work = Work::new(DEFAULT_FILL_WORK);
+            let refused = Rasterizer::new().fill_within(
+                square.iter().copied(),
+                &Affine::IDENTITY,
+                Rule::NonZero,
+                area,
+                Some(clip(left, top, right, bottom)),
+                &mut work,
+                &mut Nothing,
+            );
+            assert_eq!(refused, Err(FillError::Size), "{sides:?}");
+        }
+    }
+}
+
+/// A rectangle's left, top, right and bottom.
+type Sides = (f32, f32, f32, f32);
+
+/// Rectangles, each with its winding (1 drawn clockwise, -1 the other
+/// way), as a path of their subpaths.
+fn wound(rects: &[(Sides, i32)]) -> Vec<Segment> {
+    let mut path = vec![];
+    for &((left, top, right, bottom), winding) in rects {
+        for _ in 0..winding.unsigned_abs() {
+            let mut sides = rect(left, top, right, bottom);
+            if winding < 0 {
+                sides = vec![
+                    Segment::Move((left, top)),
+                    Segment::Line((left, bottom)),
+                    Segment::Line((right, bottom)),
+                    Segment::Line((right, top)),
+                    Segment::Close,
+                ];
+            }
+            path.extend(sides);
+        }
+    }
+    path
+}
+
+/// The coverage of the cell at `x`, `y` within `clip` of rectangles each
+/// winding as `wound` makes them, by `rule`, as a cell is read: the
+/// fold of the mean winding over its part within the clip, times that
+/// part's area. Where the part winds alike throughout, that is the
+/// truth. The cell is cut at every side into parts, each winding as its
+/// centre does.
+fn wound_within(rects: &[(Sides, i32)], rule: Rule, clip: ClipRect, (x, y): (f64, f64)) -> f64 {
+    let (left, top) = (x.max(clip.left), y.max(clip.top));
+    let (right, bottom) = ((x + 1.0).min(clip.right), (y + 1.0).min(clip.bottom));
+    if left >= right || top >= bottom {
+        return 0.0;
+    }
+    let cuts = |low: f64, high: f64, sides: &dyn Fn(&Sides) -> [f32; 2]| {
+        let mut at = vec![low, high];
+        for (r, _) in rects {
+            for side in sides(r) {
+                let side = f64::from(side);
+                if side > low && side < high {
+                    at.push(side);
+                }
+            }
+        }
+        at.sort_by(f64::total_cmp);
+        at
+    };
+    let xs = cuts(left, right, &|r| [r.0, r.2]);
+    let ys = cuts(top, bottom, &|r| [r.1, r.3]);
+    let mut wound = 0.0;
+    for row in ys.windows(2) {
+        for column in xs.windows(2) {
+            let (cx, cy) = ((column[0] + column[1]) / 2.0, (row[0] + row[1]) / 2.0);
+            let winding: i32 = rects
+                .iter()
+                .filter(|((l, t, r, b), _)| {
+                    cx > f64::from(*l)
+                        && cx < f64::from(*r)
+                        && cy > f64::from(*t)
+                        && cy < f64::from(*b)
+                })
+                .map(|(_, w)| w)
+                .sum();
+            wound += f64::from(winding) * (column[1] - column[0]) * (row[1] - row[0]);
+        }
+    }
+    let part = (right - left) * (bottom - top);
+    let mean = (wound / part).abs();
+    let folded = match rule {
+        Rule::NonZero => mean.min(1.0),
+        Rule::EvenOdd => 1.0 - (mean % 2.0 - 1.0).abs(),
+    };
+    folded * part
+}
+
+#[test]
+fn a_winding_past_one_within_a_clip_is_folded_on_its_part_inside() {
+    // Overlaps winding 2 and 3, a frame whose inner square winds 2 (a
+    // hole by even-odd), and windings against each other, through clips
+    // whose sides cut cells at fractions, the frame's case at the
+    // painter's own: each cell the fold of each part's winding, not of
+    // its sum.
+    let shapes: &[&[(Sides, i32)]] = &[
+        &[((1.0, 1.0, 10.0, 7.0), 1), ((5.0, 1.0, 15.0, 7.0), 1)],
+        &[((1.0, 1.0, 15.0, 7.0), 1), ((4.0, 2.0, 12.0, 6.0), 1)],
+        &[((2.0, 0.5, 14.0, 7.5), 3)],
+        &[((1.0, 1.0, 12.0, 7.0), 2), ((4.25, 2.0, 15.0, 6.5), -1)],
+        &[((0.6, 1.2, 9.3, 6.6), -2), ((3.0, 0.0, 13.6, 8.0), -1)],
+    ];
+    let clips = [
+        ClipRect {
+            left: 0.0,
+            top: 3.5,
+            right: 16.0,
+            bottom: 8.0,
+        },
+        ClipRect {
+            left: 2.3,
+            top: 1.6,
+            right: 12.7,
+            bottom: 6.2,
+        },
+        ClipRect {
+            left: 4.6,
+            top: 0.25,
+            right: 14.4,
+            bottom: 3.75,
+        },
+    ];
+    let area = region(0, 0, 16, 8);
+    for rects in shapes {
+        let path = wound(rects);
+        for clip in clips {
+            for rule in [Rule::NonZero, Rule::EvenOdd] {
+                let (canvas, _) = fill_within_by(&path, rule, area, clip);
+                for y in 0..8 {
+                    for x in 0..16 {
+                        let want = wound_within(rects, rule, clip, (f64::from(x), f64::from(y)));
+                        let got = f64::from(canvas.get(x, y)) / 255.0;
+                        assert!(
+                            (got - want).abs() * 255.0 <= 1.0,
+                            "{rects:?} {clip:?} {rule:?} at {x},{y}: {got} for {want}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_clip_past_the_region_at_a_fraction_cuts_nothing_of_it() {
+    // The region from (2, 1); the clip's left, top and right half a cell
+    // past it, a shape's slanted side crossing the region's top and its
+    // right side between the region's and the clip's: as the region's own
+    // sides, in coverage and in work.
+    let area = region(2, 1, 14, 9);
+    let shape = vec![
+        Segment::Move((0.7, 0.2)),
+        Segment::Line((14.25, 0.2)),
+        Segment::Line((14.25, 8.6)),
+        Segment::Line((5.0, 8.6)),
+        Segment::Close,
+    ];
+    let clip = ClipRect {
+        left: 0.5,
+        top: 0.5,
+        right: 14.5,
+        bottom: 20.0,
+    };
+    let (canvas, within) = fill_within_by(&shape, Rule::NonZero, area, clip);
+    let (plain, work) = fill_by(&shape, Affine::IDENTITY, Rule::NonZero, area);
+    assert_eq!(canvas.alpha, plain.alpha);
+    assert_eq!(within, work);
+}
+
+#[test]
+fn a_slanted_edge_is_cut_at_the_clips_bottom_where_it_crosses_it() {
+    // A triangle whose slanted side crosses the clip's bottom (and top)
+    // within the region: the part above it, exactly.
+    let points = [(2.0f32, 0.5f32), (14.0, 11.5), (2.0, 11.5)];
+    let path = vec![
+        Segment::Move(points[0]),
+        Segment::Line(points[1]),
+        Segment::Line(points[2]),
+        Segment::Close,
+    ];
+    let clip = ClipRect {
+        left: 0.0,
+        top: 2.3,
+        right: 16.0,
+        bottom: 6.6,
+    };
+    let canvas = fill_within(&path, region(0, 0, 16, 12), clip);
+    let polygon: Vec<(f64, f64)> = points
+        .iter()
+        .map(|&(x, y)| (f64::from(x), f64::from(y)))
+        .collect();
+    assert_cells(&canvas, |x, y| {
+        let lo = (x.max(clip.left), y.max(clip.top));
+        let hi = ((x + 1.0).min(clip.right), (y + 1.0).min(clip.bottom));
+        area_within(&polygon, lo, hi)
+    });
+}
+
+#[test]
+fn a_clips_right_side_costs_what_the_region_does() {
+    // Past a fractional right side a row is a run to the side's cell and
+    // that cell, not a span of every cell: about the work of the same
+    // fill unclipped.
+    let area = region(0, 0, 1024, 64);
+    let shape = rect(-5.0, -5.0, 1030.0, 70.0);
+    let clip = ClipRect {
+        left: 0.5,
+        top: 0.5,
+        right: 1023.5,
+        bottom: 63.5,
+    };
+    let (canvas, within) = fill_within_by(&shape, Rule::NonZero, area, clip);
+    let (_, plain) = fill_by(&shape, Affine::IDENTITY, Rule::NonZero, area);
+    assert!(within <= plain + 8 * 64, "{within} against {plain}");
+    assert_eq!(canvas.get(1023, 10), 128);
+    assert_eq!(canvas.get(500, 10), 255);
+    assert!(canvas.solids >= 62, "{}", canvas.solids);
+}
+
+#[test]
+fn lines_right_of_a_clip_are_not_edges() {
+    // 35,000 teeth right of a clip, past an edge bound of 65,536: kept
+    // beside the rows they rise in, they make no edges.
+    let mut path = vec![Segment::Move((5.0, 0.0)), Segment::Line((500.0, 0.0))];
+    for i in 0..35_000 {
+        let y = 1024.0 * (i as f32 + 0.5) / 35_000.0;
+        path.push(Segment::Line((600.0, y)));
+        path.push(Segment::Line((500.0, y + 0.01)));
+    }
+    path.push(Segment::Line((500.0, 1024.0)));
+    path.push(Segment::Line((5.0, 1024.0)));
+    path.push(Segment::Close);
+    let area = region(0, 0, 1024, 1024);
+    let clip = ClipRect {
+        left: 10.5,
+        top: 0.0,
+        right: 12.75,
+        bottom: 1024.0,
+    };
+    let mut canvas = Canvas::new(area);
+    let mut work = Work::new(DEFAULT_FILL_WORK);
+    let mut rasterizer = Rasterizer::new().with_edge_limit(1 << 16);
+    let filled = rasterizer.fill_within(
+        path.iter().copied(),
+        &Affine::IDENTITY,
+        Rule::NonZero,
+        area,
+        Some(clip),
+        &mut work,
+        &mut canvas,
+    );
+    assert_eq!(filled, Ok(()));
+    for y in [0, 500, 1023] {
+        let row: Vec<u8> = (9..14).map(|x| canvas.get(x, y)).collect();
+        assert_eq!(row, [0, 128, 255, 191, 0], "row {y}");
+    }
+    // Each line is still charged, at least 2.
+    assert!(DEFAULT_FILL_WORK - work.left() >= 70_000 * 2);
+    // The rises are the cover's alone: one after it with a side again,
+    // after one whose side fell on a whole cell, is as from new.
+    let square = rect(1.0, 1.0, 15.0, 7.0);
+    let clip = |right| ClipRect {
+        left: 0.0,
+        top: 0.0,
+        right,
+        bottom: 8.0,
+    };
+    let area = region(0, 0, 16, 8);
+    let mut first = Canvas::new(area);
+    let mut work = Work::new(DEFAULT_FILL_WORK);
+    let rule = Rule::NonZero;
+    let map = Affine::IDENTITY;
+    let whole = rasterizer.fill_within(
+        square.iter().copied(),
+        &map,
+        rule,
+        area,
+        Some(clip(10.0)),
+        &mut work,
+        &mut first,
+    );
+    assert_eq!(whole, Ok(()));
+    let mut again = Canvas::new(area);
+    let cut = rasterizer.fill_within(
+        square.iter().copied(),
+        &map,
+        rule,
+        area,
+        Some(clip(10.5)),
+        &mut work,
+        &mut again,
+    );
+    assert_eq!(cut, Ok(()));
+    assert_eq!(again.alpha, fill_within(&square, area, clip(10.5)).alpha);
+    assert_eq!(again.get(10, 3), 128);
+}
+
+#[test]
+fn a_sliver_of_a_cell_within_a_clip_is_its_share() {
+    // A clip a hundredth of a cell into column 10: 2.55 levels, rounded
+    // to 3, not taken as none.
+    let clip = ClipRect {
+        left: 0.0,
+        top: 0.0,
+        right: 10.01,
+        bottom: 8.0,
+    };
+    let canvas = fill_within(&rect(1.0, 1.0, 15.0, 7.0), region(0, 0, 16, 8), clip);
+    assert_eq!(canvas.get(10, 3), 3);
+    assert_eq!(canvas.get(11, 3), 0);
 }
 
 /// The part of the cell at `x`, `y` where v < u - 0.3, integrated across
@@ -1601,4 +2121,21 @@ fn a_finished_fill_keeps_room_for_16384_edges_exactly_and_lets_more_go() {
     }
     assert_eq!(fill_into(&mut rasterizer, path, area), Ok(()));
     assert_eq!(rasterizer.held_bytes(), bare);
+}
+
+#[test]
+fn a_narrow_clips_row_is_one_report() {
+    // Its cut first cell, a run of three and the cut side cell are one
+    // span.
+    let area = region(0, 0, 24, 8);
+    let clip = ClipRect {
+        left: 10.5,
+        top: 0.0,
+        right: 15.75,
+        bottom: 8.0,
+    };
+    let canvas = fill_within(&rect(-5.0, -5.0, 40.0, 20.0), area, clip);
+    assert_eq!((canvas.spans, canvas.solids), (8, 0));
+    let row: Vec<u8> = (9..17).map(|x| canvas.get(x, 3)).collect();
+    assert_eq!(row, [0, 128, 255, 255, 255, 255, 191, 0]);
 }

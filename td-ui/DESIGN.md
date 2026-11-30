@@ -397,7 +397,8 @@ of its own files may name each module.
   `MAX_COMPONENTS` and `MAX_DEPTH`; the bounded TrueType reader under
   "Outline faces and the glyph atlas".
 - `coverage`: `Rasterizer` (`new`, `rasterize` an outline at a scale in
-  pixels per font unit, `fill` a path, `band_cells`, the accumulator's
+  pixels per font unit, `fill` a path and `fill_within` a clip
+  rectangle too, `band_cells`, the accumulator's
   cells, `held_bytes`, the scratch it holds between covers,
   `with_edge_limit` and `edge_limit`, the edges a fill or stroke keeps,
   and `scratch_bound`, the most its scratch holds over a region of a
@@ -408,12 +409,14 @@ of its own files may name each module.
   paths: `Segment` (`Move`, `Line`, `Quad`, `Cubic`, `Close`), `Affine`
   (SVG's matrix in f64, with `IDENTITY`), `Region` (device pixels,
   right and bottom exclusive), `Rule` (`NonZero`, `EvenOdd`), `Work`
-  (`new`, `left`), the sink `Spans` (`span`, `solid`), `FillError`
-  (`Work`, `Edges`, `Size`, `Alloc`), and `BAND_ROWS`, `MAX_BAND_WIDTH`,
-  `MAX_FILL_EDGES` and `DEFAULT_FILL_WORK`.
+  (`new`, `left`), the sink `Spans` (`span`, `solid`), `ClipRect`
+  (fractional device pixels), `FillError` (`Work`, `Edges`, `Size`,
+  `Alloc`), and `BAND_ROWS`, `MAX_BAND_WIDTH`, `MAX_FILL_EDGES`,
+  `MAX_POINT` and `DEFAULT_FILL_WORK`.
 - `stroke`: `Stroke` (`width`, `join`, `cap`, `miter_limit`, `dashes`,
   `dash_offset`), `Join` (`Miter`, `Round`, `Bevel`), `Cap` (`Butt`,
-  `Round`, `Square`) and `Rasterizer::stroke`; under "Strokes".
+  `Round`, `Square`) and `Rasterizer::stroke` and `stroke_within`;
+  under "Strokes".
 - `atlas`: `Atlas` (`new`, `with_keys` for an atlas resetting at fewer
   keys, `keys`, `page`, `epoch`, `len`, `is_empty`, `get`, `record`,
   `place`, `reset` and `take_dirty`), `Style` (`Regular`,
@@ -1763,7 +1766,12 @@ cell's exact area, slanted edges across the left edge and edges right to
 left across both, each shape wound both ways, a rotated and skewed map,
 open subpaths closed at each move and at the end, a quadratic as the
 cubic it is, and a curve reaching less than a cell into each side of the
-region; solid runs of fractional rows under both rules; points not
+region; solid runs of fractional rows under both rules; a fill within
+a clip rectangle exactly its area within it (on its edges, within a
+pixel of each, past every side, and a slanted arrow not convex), a
+cubic wholly right of it winding as its chord, a run ending at its
+side a third covered, one of no area filling nothing and one not
+finite refused; points not
 finite, mapped past f64's range or past 2¹⁰⁰ refused, along a row too,
 and a shape with vertices at 2¹⁰⁰ filled; a fill of exactly
 `MAX_FILL_EDGES` edges filled and one more refused, and a refused fill
@@ -1794,7 +1802,9 @@ cut near it alone; a pen of 10⁹ round-capped and joined for under 500
 units; the work of a butt line pinned exactly; strokes refused
 at their last row and finished leaving fills after them clean;
 coincident points changing nothing; a mirror and a crossing; the edge
-bound; and every refusal. It pins too a fine pattern's quarter-pixel
+bound; a butt line exact within a clip rectangle on its edge and a ring
+within one as near the annulus as the whole ring is; and every
+refusal. It pins too a fine pattern's quarter-pixel
 period along the map's greatest stretch and its duty in spans and runs,
 a round cap whose arc alone reaches the region, the stroke's band of
 fine cells, the work of a dashed line off the region, of held dots and
@@ -4242,7 +4252,8 @@ and a stroke's held dots, pushed one by one, at their bounds' next
 powers of two; the two band indices at the limit each, both reserved
 exactly (a band's growing set reserved once for every live edge, not
 doubled as it grows); the band of cells, the rows touched, the row, a
-stroke's column sums, and the bands' starts over the tallest region.
+stroke's column sums, and the bands' starts and a stroke's rises beside
+a clip's right side over the tallest region.
 One part grows at a time, holding its old room while it moves, so the
 bound adds the most of those once: at 2¹⁶ edges, the half the edges'
 last doubling leaves, 768 KiB. A
@@ -4251,7 +4262,7 @@ room for more than a quarter of 16384 is let go after it, so
 `held_bytes` sees them. A painter charges that bound before it draws.
 A test holds every part at its most to the byte: a stroke of
 a quarter of a limit that is no power of two in held dots over the
-tallest and widest region, then a fill of the limit's edges starting
+tallest and widest region, within a clip short of its right side, then a fill of the limit's edges starting
 band after band, all live to the bottom. The default stays
 `MAX_FILL_EDGES`, so a rasterizer made with `new` refuses as before. A
 fill that needed
@@ -4296,6 +4307,45 @@ takes `Segment`s in their own units, an `Affine` to device pixels, a
   One whose control points span more than four region diagonals is
   halved, at most 40 times, so each piece flattened is near the region's
   size. A quadratic is raised to the cubic it is.
+- Clip rectangle. `fill_within` takes a `ClipRect` too, in device
+  pixels at any fraction, and cuts each line to it in f64 as to the
+  region, within the region: parts above or below it are dropped and
+  parts left of it moved onto its left side, each keeping its rise.
+  Parts right of it would wind the right side's cell by the share of it
+  inside and every cell past it wholly, so they are kept as each row's
+  rise beside that side (a float a row, a stroke's fine rows' 64 KiB at
+  8192 pixels), not as edges: they count against neither the edge
+  bound nor a row's span, though each is still charged as a line. Past
+  the side a row then winds nothing, so after a row's last edge a solid
+  run ends at the side and the side's cell is read alone; a run of at
+  most 8 cells is reported in the row's span with that cell, one report
+  where a narrow clip's row would make three. A cell the clip cuts, its
+  share inside s, reads
+  the fold of its mean winding over that part, times s:
+  `fold(sum / s) · s`, as its sum would read a winding of 2 over half
+  the cell as all of it (an even-odd hole as solid). So a cut cell is
+  exact wherever its part inside winds alike, as a whole cell is where
+  it does (see "Rules"), the shape's own edges on the rectangle's or
+  within a pixel of them included; a share under 1/1024 reads none, and
+  a cell wholly inside reads as with no clip to rounding (its edges
+  were cut in f64 where the clip's sides cross them, so their f32 ends
+  can differ in the last bit). Only the columns a side cuts take the
+  share's fold, so a fill's row with no clip costs what it did. A cubic
+  wholly right of it adds its chord there. Where the right side is at or
+  past the region's, lines past the region are dropped as before, so a
+  rectangle holding the region changes nothing, for a fill and for a
+  stroke, which is then covered as with none, byte for byte and unit for
+  unit; one of no area within it fills nothing; one not finite refuses,
+  `FillError::Size`. `stroke_within` clips the outline's lines so on
+  the fine cells, the rectangle scaled to them, each fine cell folded on
+  its share alike; where pieces' edges cross in a fine cell it reads as
+  an uncut one does (see "Rules"). Over 200 random clips a 3-wide
+  mitered square read at most 1.9 levels off the area within each and
+  two lines crossing 1.1, where folding the sum read 64 and 99. A
+  stroke's clipped pixel row is charged 8 units more than its cells, for
+  its cut cells' folds: a clip 2.25 pixels wide made each row cost about
+  127 ns, 4.9 ns a unit before. `fill` and `stroke` are the same with
+  none, and a glyph's cover takes none.
 - Flattening. A cubic's chords stray at most 1/32 of a pixel: after n
   equal steps a chord strays 3/4 of the larger second difference over
   n², so n = √(24 m), at most 4096 for a piece.

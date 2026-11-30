@@ -5,8 +5,8 @@
 //! reach none of it.
 
 use crate::coverage::{
-    Affine, Cells, FillError, Flattener, Rasterizer, Region, Segment, Spans, Work, MAX_FINE,
-    MAX_SPLITS, RETAINED_EDGES,
+    Affine, Cells, ClipRect, FillError, Flattener, Rasterizer, Region, Segment, Spans, Work,
+    MAX_FINE, MAX_SPLITS, RETAINED_EDGES,
 };
 
 /// How a stroke turns at a vertex between two segments.
@@ -266,6 +266,23 @@ impl Rasterizer {
         work: &mut Work,
         out: &mut impl Spans,
     ) -> Result<(), FillError> {
+        self.stroke_within(path, map, stroke, region, None, work, out)
+    }
+
+    /// `stroke`, and with `clip` only within it, exactly, as
+    /// `fill_within` clips a fill: the outline's lines are cut to it on
+    /// the fine cells.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stroke_within(
+        &mut self,
+        path: impl IntoIterator<Item = Segment>,
+        map: &Affine,
+        stroke: &Stroke<'_>,
+        region: Region,
+        clip: Option<ClipRect>,
+        work: &mut Work,
+        out: &mut impl Spans,
+    ) -> Result<(), FillError> {
         let valid = stroke.width.is_finite()
             && stroke.width >= 0.0
             && stroke.miter_limit.is_finite()
@@ -366,9 +383,17 @@ impl Rasterizer {
         };
         let covered = if scale < 1.0 {
             let mut scaled_out = Scaled { out, scale };
-            self.cover(&scaled, Cells::Fine, region, work, &mut scaled_out, draw)
+            self.cover(
+                &scaled,
+                Cells::Fine,
+                region,
+                clip,
+                work,
+                &mut scaled_out,
+                draw,
+            )
         } else {
-            self.cover(&scaled, Cells::Fine, region, work, out, draw)
+            self.cover(&scaled, Cells::Fine, region, clip, work, out, draw)
         };
         dots.clear();
         if dots.capacity() <= RETAINED_DOTS {

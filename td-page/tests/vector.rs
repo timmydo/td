@@ -15,7 +15,7 @@ use td_page::vector::{paint, Error, MAX_EDGES};
 use td_svg::{
     ClipShape, ClipUse, Drawing, GradientKind, Op, Options, Paint, Shape, Spread, Transform, Units,
 };
-use td_ui::coverage::{Affine, Rasterizer, Region, Spans, Work, DEFAULT_FILL_WORK};
+use td_ui::coverage::{Affine, ClipRect, Rasterizer, Region, Spans, Work, DEFAULT_FILL_WORK};
 use td_ui::picture::Fitted;
 
 const WORK: u64 = 1 << 32;
@@ -315,8 +315,8 @@ fn share(n: usize, x: usize, y: usize, inside: impl Fn(P) -> bool) -> f64 {
 }
 
 /// The drawing's fills painted in f64: each pixel's coverage of a shape
-/// within its clips from 16 by 16 samples of the exact geometry, 64 by
-/// 64 where it is partly covered (curves
+/// within its clips whole or none where a lattice of its sixteenths, its
+/// sides included, agrees, else from 64 by 64 samples (curves
 /// in 256 chords, clips' shapes united and their uses intersected), its
 /// paint at the pixel's centre, composited premultiplied without
 /// rounding, layers at their opacity. Strokes are not drawn: the
@@ -400,10 +400,21 @@ fn reference(drawing: &Drawing, width: usize, height: usize, fine: Fineness) -> 
                                     .iter()
                                     .all(|u| u.iter().any(|(poly, eo)| inside(poly, *eo, p)))
                         };
-                        let mut cover = share(16, x, y, within);
-                        if cover > 0.0 && cover < 1.0 {
-                            cover = share(fine.refine, x, y, within);
-                        }
+                        // Whole or none only where the 17 by 17 lattice
+                        // of its sixteenths, its sides included, agrees:
+                        // an edge within a sample of a side is partial.
+                        let first = within((x as f64, y as f64));
+                        let uniform = (0..=16).all(|j| {
+                            (0..=16).all(|i| {
+                                let p = (x as f64 + i as f64 / 16.0, y as f64 + j as f64 / 16.0);
+                                within(p) == first
+                            })
+                        });
+                        let cover = match (uniform, first) {
+                            (true, true) => 1.0,
+                            (true, false) => 0.0,
+                            (false, _) => share(fine.refine, x, y, within),
+                        };
                         if cover == 0.0 {
                             continue;
                         }
@@ -526,6 +537,30 @@ const SCENES: &[&str] = &[
          <rect width='24' height='24' fill='#40a0a0' clip-path='url(#c)'/>\
          <g opacity='0.5'><rect x='3' y='3' width='10' height='10' fill='#ff0000'/>\
          <rect x='8' y='8' width='10' height='10' fill='#0000ff'/></g></svg>",
+        // Rectangle clips at fractional edges (in 64ths, where the
+        // reference's samples fall exactly): a shape on them, one within a
+        // pixel, a nested pair meeting, and a turned one, masked.
+        "<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'>\
+         <clipPath id='r'><rect x='3.375' y='2.625' width='15.5' height='11.75'/></clipPath>\
+         <clipPath id='s'><rect x='6.25' y='9.375' width='14.375' height='12.25'/></clipPath>\
+         <clipPath id='t'><rect x='5' y='5' width='12' height='12' transform='rotate(20 12 12)'/>\
+         </clipPath>\
+         <rect x='3.375' y='2.625' width='15.5' height='11.75' fill='#3070c0' clip-path='url(#r)'/>\
+         <rect x='3.5' y='2.125' width='15.125' height='12.5' fill='#e04020' fill-opacity='0.6' \
+         clip-path='url(#r)'/>\
+         <g clip-path='url(#r)'><circle cx='13' cy='13' r='8.2' fill='#20a050' \
+         clip-path='url(#s)'/></g>\
+         <rect width='24' height='24' fill='#806000' fill-opacity='0.5' clip-path='url(#t)'/></svg>",
+        // Windings of 2 and 3 cut by a rectangle clip and by a nested
+        // viewport, each at fractional edges: an even-odd path of three
+        // nested squares, and a frame whose hole covers half a viewport.
+        "<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'>\
+         <clipPath id='e'><rect x='4.375' y='3.625' width='14.5' height='9.75'/></clipPath>\
+         <path d='M2 2H20V16H2Z M3 3H19V15H3Z M6 5H15V12H6Z' fill='#3070c0' \
+         fill-rule='evenodd' clip-path='url(#e)'/>\
+         <svg x='3.5' y='14.25' width='17.125' height='8.5'>\
+         <path d='M-3 -3H20V12H-3Z M-2 -2H8.25V11H-2Z' fill='#e04020' fill-rule='evenodd'/>\
+         </svg></svg>",
 ];
 
 #[test]
@@ -839,6 +874,432 @@ fn a_rectangle_clipped_by_a_rectangle_covers_their_overlap() {
     assert_alpha(&got, |x, y| overlap(x, y, (3.25, 2.5, 10.75, 12.25)));
 }
 
+/// A rectangle drawn with a fifth corner half way along its top: not
+/// read as a rectangle, so a clip of it is masked.
+fn five_cornered(left: f64, top: f64, right: f64, bottom: f64) -> String {
+    let middle = (left + right) / 2.0;
+    format!("<path d='M{left} {top}H{middle}H{right}V{bottom}H{left}Z'/>")
+}
+
+#[test]
+fn a_rectangle_clip_is_exact_where_a_shape_meets_or_nears_its_edges() {
+    // A shape on the clip's own edges, and one within a pixel of each
+    // (inside it across, past it up and down): the area of the shape
+    // within the clip. Through a mask, the shared edges' cells read the
+    // cover times the mask, the overlap squared.
+    let clip = (2.3, 1.6, 9.7, 6.2);
+    let rect = "<rect x='2.3' y='1.6' width='7.4' height='4.6'/>";
+    for (shape, within) in [
+        (
+            "<rect x='2.3' y='1.6' width='7.4' height='4.6'",
+            (2.3, 1.6, 9.7, 6.2),
+        ),
+        (
+            "<rect x='2.6' y='1.2' width='6.8' height='5.4'",
+            (2.6, 1.6, 9.4, 6.2),
+        ),
+    ] {
+        let markup = |clip: &str| {
+            svg(
+                12,
+                8,
+                &format!(
+                    "<clipPath id='c'>{clip}</clipPath>{shape} fill='black' clip-path='url(#c)'/>"
+                ),
+            )
+        };
+        assert_alpha(&draw(&markup(rect), 12, 8), |x, y| overlap(x, y, within));
+        if within == clip {
+            let masked = draw(&markup(&five_cornered(2.3, 1.6, 9.7, 6.2)), 12, 8);
+            let edge = overlap(2, 3, clip);
+            let squared = (edge * edge * 255.0).round() as u8;
+            assert!(px(&masked, 2, 3)[3].abs_diff(squared) <= 1);
+        }
+    }
+}
+
+#[test]
+fn rectangle_clips_meet_exactly_and_nothing_where_they_do_not() {
+    // A group's and the shape's own, at fractional edges: 4.3 to 12.4.
+    let nested = |a: &str, c: &str| {
+        svg(
+            16,
+            8,
+            &format!(
+                "<clipPath id='a'>{a}</clipPath><clipPath id='c'>{c}</clipPath>\
+                 <g clip-path='url(#a)'><rect width='16' height='8' fill='black' \
+                 clip-path='url(#c)'/></g>"
+            ),
+        )
+    };
+    let got = draw(
+        &nested(
+            "<rect y='0.5' width='12.4' height='8'/>",
+            "<rect x='4.3' width='12' height='7.25'/>",
+        ),
+        16,
+        8,
+    );
+    assert_alpha(&got, |x, y| overlap(x, y, (4.3, 0.5, 12.4, 7.25)));
+    // Apart, and one of no area (a path: td-svg drops a rect of none):
+    // nothing, nor any fill's work, but the op's and each use's shape.
+    let alone = spent(&svg(16, 8, ""), 16, 8);
+    for (a, c) in [
+        (
+            "<rect width='6' height='8'/>",
+            "<rect x='8' width='8' height='8'/>",
+        ),
+        ("<rect width='16' height='8'/>", "<path d='M3 0H3V8H3Z'/>"),
+    ] {
+        assert!(draw(&nested(a, c), 16, 8).bgra.iter().all(|&b| b == 0));
+        let ops = read(&nested(a, c)).ops().len() as u64;
+        assert_eq!(
+            spent(&nested(a, c), 16, 8),
+            alone + ops * OP + 2 * (CLIP_SHAPE + 5)
+        );
+    }
+}
+
+#[test]
+fn a_rotated_rectangle_clip_is_masked() {
+    // A square turned 45° about its centre is a diamond: drawn at its
+    // centre, not at its corner's place in the box, and through a mask.
+    let markup = |transform: &str| {
+        svg(
+            16,
+            16,
+            &format!(
+                "<clipPath id='c'><rect x='4' y='4' width='8' height='8' transform='{transform}'/>\
+                 </clipPath><rect width='16' height='16' fill='black' clip-path='url(#c)'/>"
+            ),
+        )
+    };
+    let turned = read(&markup("rotate(45 8 8)"));
+    let got = drawn(&turned, 16, 16);
+    assert_eq!(px(&got, 8, 8), [0, 0, 0, 255]);
+    assert_eq!(px(&got, 4, 4), [0, 0, 0, 0]);
+    let bare = least_term(
+        &read(&svg(16, 16, "<rect width='16' height='16'/>")),
+        16,
+        16,
+    );
+    let square = least_term(&read(&markup("translate(0 0)")), 16, 16);
+    assert_eq!(square, bare);
+    assert!(least_term(&turned, 16, 16) > bare);
+}
+
+#[test]
+fn a_clip_is_read_as_a_rectangle_only_when_it_is_one() {
+    // A mask costs its bytes: held by what is not a rectangle, not by
+    // what is (a rectangle, one drawn as a path from another corner or
+    // ending in a move, as exporters write them, eight of one, one
+    // holding another).
+    let masked = |clip: &str| {
+        let markup = svg(
+            16,
+            16,
+            &format!(
+                "<clipPath id='c'>{clip}</clipPath>\
+                 <rect width='16' height='16' fill='black' clip-path='url(#c)'/>"
+            ),
+        );
+        let bare = least_term(
+            &read(&svg(16, 16, "<rect width='16' height='16'/>")),
+            16,
+            16,
+        );
+        least_term(&read(&markup), 16, 16) > bare
+    };
+    let square = "<rect x='2' y='2' width='8' height='8'/>";
+    for (clip, mask) in [
+        (square.to_string(), false),
+        ("<path d='M2 2V10H10V2H2'/>".to_string(), false),
+        ("<path d='m 2 2 h 8 v 8 h -8 z m 0 0'/>".to_string(), false),
+        (square.repeat(8), false),
+        (
+            format!("{square}<rect x='3' y='3' width='2' height='2'/>"),
+            false,
+        ),
+        (square.repeat(9), true),
+        (
+            "<rect x='2' y='2' width='8' height='8' rx='2'/>".to_string(),
+            true,
+        ),
+        ("<path d='M0 0 L8 0 L6 8 L2 8 Z'/>".to_string(), true),
+        ("<path d='M2 2H10V10H2Q0 6 2 2Z'/>".to_string(), true),
+        (
+            "<rect width='6' height='4'/><rect y='4' width='3' height='4'/>".to_string(),
+            true,
+        ),
+    ] {
+        assert_eq!(masked(&clip), mask, "{clip}");
+    }
+    // Two rectangles not holding each other are their union, not its box.
+    let got = draw(
+        &svg(
+            8,
+            8,
+            "<clipPath id='c'><rect width='6' height='4'/><rect y='4' width='3' height='4'/>\
+             </clipPath><rect width='8' height='8' fill='black' clip-path='url(#c)'/>",
+        ),
+        8,
+        8,
+    );
+    assert_alpha(&got, |x, y| {
+        overlap(x, y, (0.0, 0.0, 6.0, 4.0)) + overlap(x, y, (0.0, 4.0, 3.0, 8.0))
+    });
+}
+
+#[test]
+fn a_stroke_through_a_rectangle_clip_is_its_area_within_it() {
+    // A butt line from y = 4.25 to 7.75, the clip's top on its edge.
+    let got = draw(
+        &svg(
+            20,
+            12,
+            "<clipPath id='c'><rect x='3.25' y='4.25' width='10.45' height='5.15'/></clipPath>\
+             <path d='M1 6 H30' fill='none' stroke='black' stroke-width='3.5' \
+             clip-path='url(#c)'/>",
+        ),
+        20,
+        12,
+    );
+    assert_alpha(&got, |x, y| overlap(x, y, (3.25, 4.25, 13.7, 7.75)));
+}
+
+#[test]
+fn a_winding_past_one_through_a_rectangle_clip_is_its_part_inside() {
+    // Under a clip whose top cuts row 3 in half: an even-odd frame's
+    // hole (winding 2) is empty there, and two rectangles overlapping
+    // (winding 2) cover half of it, not all.
+    let clipped = |path: &str| {
+        draw(
+            &svg(
+                16,
+                8,
+                &format!(
+                    "<clipPath id='c'><rect x='0' y='3.5' width='16' height='8'/></clipPath>\
+                     <path {path} clip-path='url(#c)'/>"
+                ),
+            ),
+            16,
+            8,
+        )
+    };
+    let clip = (0.0, 3.5, 16.0, 11.5);
+    let within = |x, y, (l, t, r, b): (f64, f64, f64, f64)| {
+        overlap(x, y, (l.max(clip.0), t.max(clip.1), r, b.min(clip.3)))
+    };
+    let hole = clipped("fill-rule='evenodd' d='M1 1H15V7H1Z M4 2H12V6H4Z'");
+    assert_alpha(&hole, |x, y| {
+        within(x, y, (1.0, 1.0, 15.0, 7.0)) - within(x, y, (4.0, 2.0, 12.0, 6.0))
+    });
+    let overlapping = clipped("d='M1 1H10V7H1Z M5 1H15V7H5Z'");
+    assert_alpha(&overlapping, |x, y| within(x, y, (1.0, 1.0, 15.0, 7.0)));
+    // A nested viewport and a symbol's clip their content to fractional
+    // edges: an even-odd frame whose hole covers the left of each is
+    // drawn right of the hole alone, its cut cells none.
+    let frame = "<path fill-rule='evenodd' d='M-3 -3H14V10H-3Z M-2 -2H6V9H-2Z'/>";
+    for body in [
+        format!("<svg x='2.5' y='1.5' width='11' height='7'>{frame}</svg>"),
+        format!(
+            "<symbol id='s' viewBox='0 0 11 7'>{frame}</symbol>\
+             <use href='#s' x='2.5' y='1.5' width='11' height='7'/>"
+        ),
+    ] {
+        let got = draw(&svg(16, 10, &body), 16, 10);
+        assert_alpha(&got, |x, y| overlap(x, y, (8.5, 1.5, 13.5, 8.5)));
+    }
+}
+
+#[test]
+fn a_skewed_rectangle_clip_is_masked() {
+    // Skewed by 45° across and down, the clip is a parallelogram, not
+    // the box of two of its corners.
+    for (transform, (width, height), outside, inside) in [
+        ("skewX(45)", (32, 16), (9, 11), (20, 11)),
+        ("skewY(45)", (16, 32), (11, 9), (11, 20)),
+    ] {
+        let got = draw(
+            &svg(
+                width,
+                height,
+                &format!(
+                    "<clipPath id='c'><rect x='4' y='4' width='8' height='8' \
+                     transform='{transform}'/></clipPath>\
+                     <rect width='{width}' height='{height}' clip-path='url(#c)'/>"
+                ),
+            ),
+            width as usize,
+            height as usize,
+        );
+        assert_eq!(px(&got, outside.0, outside.1)[3], 0, "{transform}");
+        assert_eq!(px(&got, inside.0, inside.1)[3], 255, "{transform}");
+    }
+}
+
+#[test]
+fn a_path_almost_a_rectangle_clips_as_its_shape() {
+    // Each would be read as the box from (0, 0) to (8, 8), or (2, 2) to
+    // (10, 10), were one of its checks dropped: a side that slants (each
+    // of the four, starting across or down), a fifth corner off the
+    // first, and a close before the last segment, which ends a subpath.
+    // The first pixel named is outside the shape, the second within it
+    // and, where the box is the first and third corners', outside that.
+    for (d, empty, full) in [
+        ("M0 0L8 2V8H0Z", (7, 0), (5, 4)),
+        ("M0 0H8L6 8H0Z", (7, 7), (6, 2)),
+        ("M0 0H8V8L0 6Z", (0, 7), (5, 4)),
+        ("M0 0H8V8H2Z", (0, 7), (5, 4)),
+        ("M0 0L2 8H8V0Z", (0, 7), (5, 4)),
+        ("M0 0V8L8 6V0Z", (7, 7), (1, 6)),
+        ("M0 0V8H8L6 0Z", (7, 0), (5, 4)),
+        ("M0 0V8H8V2Z", (7, 0), (5, 4)),
+        ("M2 2H10V10H2L5 5", (2, 5), (5, 4)),
+        ("M2 2H10ZL10 10H2", (8, 3), (3, 8)),
+    ] {
+        let got = draw(
+            &svg(
+                12,
+                12,
+                &format!(
+                    "<clipPath id='c'><path d='{d}'/></clipPath>\
+                     <rect width='12' height='12' clip-path='url(#c)'/>"
+                ),
+            ),
+            12,
+            12,
+        );
+        assert_eq!(px(&got, empty.0, empty.1)[3], 0, "{d}");
+        assert_eq!(px(&got, full.0, full.1)[3], 255, "{d}");
+    }
+}
+
+#[test]
+fn a_rectangle_drawn_from_any_corner_or_mirrored_is_its_box() {
+    // From the top right and the bottom left, and mirrored across: the
+    // box from (2, 2) to (10, 10).
+    for clip in [
+        "<path d='M10 2H2V10H10Z'/>",
+        "<path d='M2 10H10V2H2Z'/>",
+        "<path d='M2 2H10V10H2Z' transform='translate(12 0) scale(-1 1)'/>",
+    ] {
+        let markup = svg(
+            12,
+            12,
+            &format!(
+                "<clipPath id='c'>{clip}</clipPath>\
+                 <rect width='12' height='12' clip-path='url(#c)'/>"
+            ),
+        );
+        assert_alpha(&draw(&markup, 12, 12), |x, y| {
+            overlap(x, y, (2.0, 2.0, 10.0, 10.0))
+        });
+        assert_eq!(
+            least_term(&read(&markup), 12, 12),
+            least_term(
+                &read(&svg(12, 12, "<rect width='12' height='12'/>")),
+                12,
+                12
+            ),
+            "{clip}"
+        );
+    }
+}
+
+#[test]
+fn rectangles_one_holding_the_rest_are_it_whichever_comes_first() {
+    // A rectangle short of each side of the 10 by 10 one after it.
+    for short in [
+        "x='5' width='5' height='10'",
+        "y='5' width='10' height='5'",
+        "width='5' height='10'",
+        "width='10' height='5'",
+    ] {
+        let got = draw(
+            &svg(
+                12,
+                12,
+                &format!(
+                    "<clipPath id='c'><rect {short}/><rect width='10' height='10'/></clipPath>\
+                     <rect width='12' height='12' clip-path='url(#c)'/>"
+                ),
+            ),
+            12,
+            12,
+        );
+        assert_alpha(&got, |x, y| overlap(x, y, (0.0, 0.0, 10.0, 10.0)));
+    }
+}
+
+/// A shape through a group's rectangle clip, 2 to 10 across, and its own
+/// masked clip over all 16 by 8.
+const MIXED: &str = "<clipPath id='a'><rect x='2' width='8' height='8'/></clipPath>\
+     <clipPath id='c'><path d='M0 0H8H16V8H0Z'/></clipPath>\
+     <g clip-path='url(#a)'><rect width='16' height='8' clip-path='url(#c)'/></g>";
+
+#[test]
+fn a_mixed_span_masks_within_its_rectangle_alone() {
+    // The rectangle's use at a clip shape and its segments; the mask
+    // over the rectangle's 8 by 8 pixels, one use, so no second; its
+    // shape filled there; then the fill within the rectangle.
+    let markup = svg(16, 8, MIXED);
+    let drawing = read(&markup);
+    let shape = first_shape(&drawing);
+    let uses = drawing.clip_uses(shape.clip);
+    let shapes = |index: usize| {
+        let clip = drawing.clip(uses[index].clip).unwrap();
+        drawing.clip_shapes(clip.shapes).to_vec()
+    };
+    let (boxed, masked) = (shapes(0), shapes(1));
+    let rect = region(2, 0, 10, 8);
+    let mut before = pixels(region(0, 0, 16, 8));
+    before += CLIP_SHAPE + drawing.segments(boxed[0].path).len() as u64;
+    before += pixels(rect);
+    for clip in &masked {
+        let own = reach(&drawing, clip, rect);
+        let segments = drawing.segments(clip.path).len() as u64;
+        before +=
+            2 * segments + CLIP_SHAPE + pixels(own) + filled(&drawing, clip.path, false, own).0;
+    }
+    let mut work = Work::new(DEFAULT_FILL_WORK);
+    let mut counted = Counted(0);
+    Rasterizer::new()
+        .fill_within(
+            drawing.segments(shape.path).iter().map(td),
+            &Affine::IDENTITY,
+            td_ui::coverage::Rule::NonZero,
+            rect,
+            Some(ClipRect {
+                left: 2.0,
+                top: 0.0,
+                right: 10.0,
+                bottom: 8.0,
+            }),
+            &mut work,
+            &mut counted,
+        )
+        .unwrap();
+    let fill = DEFAULT_FILL_WORK - work.left();
+    let total = before + fill + counted.0 + 8 * FILL_ROW;
+    let least = (before + pixels(rect) + fill).max(total);
+    assert_work(&markup, (16, 8), total + OP, least + OP);
+    // Its mask holds the rectangle's pixels, and no second use's: what
+    // the same through a rectangle for its own clip does not hold.
+    let unmasked = svg(16, 8, &MIXED.replace("M0 0H8H16V8H0Z", "M0 0H16V8H0Z"));
+    assert_eq!(
+        least_term(&drawing, 16, 8) - least_term(&read(&unmasked), 16, 8),
+        64
+    );
+    let got = drawn(&drawing, 16, 8);
+    for x in 0..16 {
+        assert_eq!(
+            px(&got, x, 4)[3],
+            if (2..10).contains(&x) { 255 } else { 0 }
+        );
+    }
+}
+
 #[test]
 fn a_clip_in_the_bounding_box_is_of_the_box() {
     let got = draw(
@@ -1019,7 +1480,7 @@ fn spent(markup: &str, width: usize, height: usize) -> u64 {
 fn a_mask_is_made_once_for_shapes_sharing_its_clips() {
     // A second shape through the same clip costs what a second shape
     // with no clip does: its mask is the first's.
-    let clip = "<clipPath id='c'><rect width='16' height='16'/></clipPath>";
+    let clip = "<clipPath id='c'><path d='M0 0H8H16V16H0Z'/></clipPath>";
     let shape =
         |clip: &str| format!("<rect x='2' y='2' width='9' height='9' fill='black' {clip}/>");
     let clipped = shape("clip-path='url(#c)'");
@@ -1029,6 +1490,13 @@ fn a_mask_is_made_once_for_shapes_sharing_its_clips() {
     let one_plain = spent(&svg(16, 16, &plain), 16, 16);
     let two_plain = spent(&svg(16, 16, &format!("{plain}{plain}")), 16, 16);
     assert_eq!(two - one, two_plain - one_plain);
+    // A rectangle's clip, kept too: the second shape costs the first's
+    // fill within it, over the pixels it reaches, not its own region's.
+    let clip = "<clipPath id='c'><rect width='8.5' height='16'/></clipPath>";
+    let alone = spent(&svg(16, 16, ""), 16, 16);
+    let one = spent(&svg(16, 16, &format!("{clip}{clipped}")), 16, 16);
+    let two = spent(&svg(16, 16, &format!("{clip}{clipped}{clipped}")), 16, 16);
+    assert_eq!(two - one, one - alone - (CLIP_SHAPE + 5));
 }
 
 // ------------------------------------------------------------- layers
@@ -1087,14 +1555,14 @@ fn a_shape_at_partial_cover_and_opacity_rounds_once() {
     assert_eq!(px(&got, 0, 0), [0, 0, 128, 128]);
     assert_eq!(px(&got, 1, 0), [0, 0, 255, 255]);
     assert_eq!(px(&got, 2, 0), [153, 153, 255, 255]);
-    // A quarter of a pixel covered (64), half of it within the clip
+    // A quarter of a pixel covered (64), half of it within a masked clip
     // (128), at 0.702 (179): 64 × 128 × 179 / 255² is 22.5 + 0.004, 23.
     // The cover and the mask rounded first, it is 22.
     let got = draw(
         &svg(
             1,
             1,
-            "<clipPath id='c'><rect y='0.5' width='1' height='0.5'/></clipPath>\
+            "<clipPath id='c'><path d='M0 0.5H0.5H1V1H0Z'/></clipPath>\
              <rect x='0.75' width='0.25' height='1' fill='black' fill-opacity='0.702' \
              clip-path='url(#c)'/>",
         ),
@@ -1288,7 +1756,7 @@ fn a_mask_kept_for_one_target_is_not_another_targets() {
         &svg(
             16,
             8,
-            "<clipPath id='c'><rect width='16' height='8'/></clipPath>\
+            "<clipPath id='c'><path d='M0 0H8H16V8H0Z'/></clipPath>\
              <g opacity='0.5' clip-path='url(#c)'><g opacity='0.5'><rect width='3' height='3'/></g>\
              <rect x='8' width='4' height='4'/></g>",
         ),
@@ -1400,15 +1868,16 @@ fn a_solid_run_is_drawn_whole_in_a_layer_off_the_device() {
         }
     }
     // Through a mask from row 5 and column 3, half covering columns 4 and
-    // 10: each cell as a gradient's of the same black makes it, cell by
-    // cell, and only within the mask.
+    // 10 (a rectangle drawn with a fifth corner, so not read as one):
+    // each cell as a gradient's of the same black makes it, cell by cell,
+    // and only within the mask.
     let masked = |fill: &str| {
         draw(
             &svg(
                 16,
                 16,
                 &format!(
-                    "{open}<clipPath id='c'><rect x='4.5' y='6' width='6' height='16'/>\
+                    "{open}<clipPath id='c'><path d='M4.5 6H7.5H10.5V22H4.5Z'/>\
                      </clipPath><g opacity='0.5'><rect x='2' y='5' width='40' height='3' \
                      fill='{fill}' clip-path='url(#c)'/></g>"
                 ),
@@ -1767,11 +2236,89 @@ fn clipped_work(drawing: &Drawing, target: Region, shape_region: Region) -> (u64
     (total, (before + pixels(within) + fill).max(total))
 }
 
+/// The work of the drawing's first shape through clip uses that are all
+/// rectangles meeting in `clip`, over `target`: each use's shapes at a
+/// clip shape's work and their segments, no mask, then the shape as a
+/// fill within the rectangle over its region within the rectangle's
+/// pixels. (total, least)
+fn boxed_work(
+    drawing: &Drawing,
+    target: Region,
+    shape_region: Region,
+    clip: ClipRect,
+) -> (u64, u64) {
+    let shape = first_shape(drawing);
+    let mut uses = 0;
+    for clip_use in drawing.clip_uses(shape.clip) {
+        let clip = drawing.clip(clip_use.clip).unwrap();
+        for clip_shape in drawing.clip_shapes(clip.shapes) {
+            uses += CLIP_SHAPE + drawing.segments(clip_shape.path).len() as u64;
+        }
+    }
+    let reach = region(
+        clip.left.floor() as i32,
+        clip.top.floor() as i32,
+        clip.right.ceil() as i32,
+        clip.bottom.ceil() as i32,
+    );
+    let within = meet(meet(shape_region, reach), target);
+    let mut work = Work::new(DEFAULT_FILL_WORK);
+    let mut counted = Counted(0);
+    Rasterizer::new()
+        .fill_within(
+            drawing.segments(shape.path).iter().map(td),
+            &Affine::IDENTITY,
+            td_ui::coverage::Rule::NonZero,
+            within,
+            Some(clip),
+            &mut work,
+            &mut counted,
+        )
+        .unwrap();
+    let fill = DEFAULT_FILL_WORK - work.left();
+    let before = pixels(target) + uses;
+    let total = before + fill + counted.0 + (within.bottom - within.top) as u64 * FILL_ROW;
+    (total, (before + pixels(within) + fill).max(total))
+}
+
+#[test]
+fn a_rectangle_clipped_fill_spends_its_shapes_and_no_mask() {
+    // One use of one rectangle: its shape and five segments, and a fill
+    // within it over its 3 by 3 pixels.
+    let one = svg(
+        8,
+        8,
+        "<clipPath id='c'><rect x='2.5' y='2' width='2.25' height='3'/></clipPath>\
+         <rect width='8' height='8' clip-path='url(#c)'/>",
+    );
+    let clip = ClipRect {
+        left: 2.5,
+        top: 2.0,
+        right: 4.75,
+        bottom: 5.0,
+    };
+    let (total, least) = boxed_work(&read(&one), region(0, 0, 8, 8), region(0, 0, 8, 8), clip);
+    assert_work(&one, (8, 8), total + OP, least + OP);
+    // Two uses and three, meeting in 4 to 12.
+    let clip = ClipRect {
+        left: 4.0,
+        top: 0.0,
+        right: 12.0,
+        bottom: 8.0,
+    };
+    for markup in [NESTED_TWO, NESTED_THREE] {
+        let markup = svg(16, 8, markup);
+        let drawing = read(&markup);
+        let (total, least) = boxed_work(&drawing, region(0, 0, 16, 8), region(0, 0, 16, 8), clip);
+        assert_work(&markup, (16, 8), total + OP, least + OP);
+    }
+}
+
 #[test]
 fn a_clipped_fill_spends_its_masks_work_exactly() {
-    // A rectangle's clip, one shape.
+    // A rectangle's clip, one shape, masked (it has five corners).
     let one = "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'>\
-               <clipPath id='c'><rect x='2' y='2' width='3' height='3'/></clipPath>\
+               <clipPath id='c'><path d='M2 2H3.5H5V5H2Z'/></clipPath>\
                <rect width='8' height='8' clip-path='url(#c)'/></svg>";
     let drawing = read(one);
     let (total, least) = clipped_work(&drawing, region(0, 0, 8, 8), region(0, 0, 8, 8));
@@ -1803,7 +2350,7 @@ fn a_clipped_fill_spends_its_masks_work_exactly() {
     // 512 pixels cleared, not 64.
     assert_work(&many, (64, 8), total + OP, least + OP);
     // Two uses and three, nested groups' and the shape's own.
-    for markup in [NESTED_TWO, NESTED_THREE] {
+    for markup in [MASKED_TWO, MASKED_THREE] {
         let markup = svg(16, 8, markup);
         let drawing = read(&markup);
         let (total, least) = clipped_work(&drawing, region(0, 0, 16, 8), region(0, 0, 16, 8));
@@ -1812,7 +2359,8 @@ fn a_clipped_fill_spends_its_masks_work_exactly() {
 }
 
 /// Clips of 0 to 12, all, and 4 to 16 across: through the first and the
-/// last, or all three, 4 to 12 is drawn.
+/// last, or all three, 4 to 12 is drawn. Rectangles, and the same drawn
+/// with a fifth corner, so masked.
 const NESTED_TWO: &str = "<clipPath id='a'><rect width='12' height='8'/></clipPath>\
      <clipPath id='c'><rect x='4' width='12' height='8'/></clipPath>\
      <g clip-path='url(#a)'><rect width='16' height='8' fill='black' clip-path='url(#c)'/></g>";
@@ -1821,12 +2369,25 @@ const NESTED_THREE: &str = "<clipPath id='a'><rect width='12' height='8'/></clip
      <clipPath id='c'><rect x='4' width='12' height='8'/></clipPath>\
      <g clip-path='url(#a)'><g clip-path='url(#b)'><rect width='16' height='8' fill='black' \
      clip-path='url(#c)'/></g></g>";
+const MASKED_TWO: &str = "<clipPath id='a'><path d='M0 0H6H12V8H0Z'/></clipPath>\
+     <clipPath id='c'><path d='M4 0H10H16V8H4Z'/></clipPath>\
+     <g clip-path='url(#a)'><rect width='16' height='8' fill='black' clip-path='url(#c)'/></g>";
+const MASKED_THREE: &str = "<clipPath id='a'><path d='M0 0H6H12V8H0Z'/></clipPath>\
+     <clipPath id='b'><path d='M0 0H8H16V8H0Z'/></clipPath>\
+     <clipPath id='c'><path d='M4 0H10H16V8H4Z'/></clipPath>\
+     <g clip-path='url(#a)'><g clip-path='url(#b)'><rect width='16' height='8' fill='black' \
+     clip-path='url(#c)'/></g></g>";
 
 #[test]
 fn every_use_of_a_clip_is_its_own_coverage() {
     // The second use covers all, the third less: what it does not cover
     // is not the second's.
-    for (markup, uses) in [(NESTED_TWO, 2), (NESTED_THREE, 3)] {
+    for (markup, uses) in [
+        (NESTED_TWO, 2),
+        (NESTED_THREE, 3),
+        (MASKED_TWO, 2),
+        (MASKED_THREE, 3),
+    ] {
         let drawing = read(&svg(16, 8, markup));
         assert_eq!(drawing.clip_uses(first_shape(&drawing).clip).len(), uses);
         let got = drawn(&drawing, 16, 8);
@@ -1880,12 +2441,18 @@ fn a_drawing_holds_its_pixels_its_rasterizers_room_and_its_layers_and_masks() {
                    <rect x='2' y='2' width='3' height='3' fill='white'/></g></svg>";
     assert_eq!(least_term(&read(layered), 8, 8) - bare, 6 * 6 * 4);
     let clipped = "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'>\
-                   <clipPath id='c'><rect x='3' y='3' width='2' height='2'/></clipPath>\
+                   <clipPath id='c'><path d='M3 3H4H5V5H3Z'/></clipPath>\
                    <rect width='8' height='8' fill='black' clip-path='url(#c)'/></svg>";
     assert_eq!(least_term(&read(clipped), 8, 8) - bare, 4 * 4);
+    // A rectangle's clip holds no mask.
+    let boxed = clipped.replace(
+        "<path d='M3 3H4H5V5H3Z'/>",
+        "<rect x='3' y='3' width='2' height='2'/>",
+    );
+    assert_eq!(least_term(&read(&boxed), 8, 8), bare);
     let nested = "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'>\
-                  <clipPath id='a'><rect x='2' y='2' width='4' height='4'/></clipPath>\
-                  <clipPath id='b'><rect x='3' y='3' width='2' height='2'/></clipPath>\
+                  <clipPath id='a'><path d='M2 2H4H6V6H2Z'/></clipPath>\
+                  <clipPath id='b'><path d='M3 3H4H5V5H3Z'/></clipPath>\
                   <g clip-path='url(#a)'><rect width='8' height='8' fill='black' \
                   clip-path='url(#b)'/></g></svg>";
     // (1..7) of the first by (2..6) of the second: 4 by 4.
@@ -2053,8 +2620,9 @@ const HOSTILE: &[(&str, Make)] = &[
         svg_square(
             n,
             &format!(
-                "<clipPath id='c'><rect width='{n}' height='{n}'/></clipPath>{}",
-                rect.repeat(100)
+                "<clipPath id='c'><path d='M0 0H{h}H{n}V{n}H0Z'/></clipPath>{}",
+                rect.repeat(100),
+                h = n / 2
             ),
         )
     }),
@@ -2069,10 +2637,81 @@ const HOSTILE: &[(&str, Make)] = &[
         svg_square(
             n,
             &format!(
-                "<clipPath id='c'><rect width='{n}' height='{n}'/></clipPath>{}",
-                line.repeat(100)
+                "<clipPath id='c'><path d='M0 0H{h}H{n}V{n}H0Z'/></clipPath>{}",
+                line.repeat(100),
+                h = n / 2
             ),
         )
+    }),
+    ("fills through a rectangle", |n| {
+        let rect = format!(
+            "<path d='M-5 -5H{m}V{m}H-5z' clip-path='url(#c)'/>",
+            m = n + 5
+        );
+        svg_square(
+            n,
+            &format!(
+                "<clipPath id='c'><rect x='0.5' y='0.5' width='{w}' height='{w}'/></clipPath>{}",
+                rect.repeat(100),
+                w = n - 1
+            ),
+        )
+    }),
+    ("strokes through a rectangle", |n| {
+        let line = format!(
+            "<path d='M-5 {h}H{m}' fill='none' stroke='black' stroke-width='{w}' \
+             stroke-opacity='0.5' clip-path='url(#c)'/>",
+            h = n / 2,
+            m = n + 5,
+            w = 2 * n
+        );
+        svg_square(
+            n,
+            &format!(
+                "<clipPath id='c'><rect x='0.5' y='0.5' width='{w}' height='{w}'/></clipPath>{}",
+                line.repeat(100),
+                w = n - 1
+            ),
+        )
+    }),
+    ("fills through a narrow rectangle", |n| {
+        // Each row three cells, the clip's sides cutting two.
+        let rect = format!(
+            "<path d='M-5 -5H{m}V{m}H-5z' fill-opacity='0.5' clip-path='url(#c)'/>",
+            m = n + 5
+        );
+        svg_square(
+            n,
+            &format!(
+                "<clipPath id='c'><rect x='10.5' width='2.25' height='{n}'/></clipPath>{}",
+                rect.repeat(200)
+            ),
+        )
+    }),
+    ("strokes through a narrow rectangle", |n| {
+        let line = format!(
+            "<path d='M-5 {h}H{m}' fill='none' stroke='black' stroke-width='{w}' \
+             stroke-opacity='0.5' clip-path='url(#c)'/>",
+            h = n / 2,
+            m = n + 5,
+            w = 2 * n
+        );
+        svg_square(
+            n,
+            &format!(
+                "<clipPath id='c'><rect x='10.5' width='2.25' height='{n}'/></clipPath>{}",
+                line.repeat(200)
+            ),
+        )
+    }),
+    ("slivers", |n| {
+        // Every row a span: half-pixel gaps between slivers 1.5 wide.
+        let mut d = String::new();
+        for i in 0..n / 2 {
+            d.push_str(&format!("M{} 0h1.5V{n}h-1.5z", 2 * i));
+        }
+        let path = format!("<path d='{d}'/>");
+        svg_square(n, &format!("<g fill-opacity='0.5'>{}</g>", path.repeat(40)))
     }),
     ("radial gradients", |n| {
         let mut stops = String::new();
@@ -2114,6 +2753,11 @@ const FLOORS: &[(&str, u64)] = &[
     ("specks stroked", 16_000 * (32 + 5 * 64)),
     ("masked fills", 100 * 64 * 64),
     ("masked strokes", 100 * 64 * 64),
+    ("fills through a rectangle", 100 * 63 * 63),
+    ("strokes through a rectangle", 100 * 63 * 63),
+    ("fills through a narrow rectangle", 200 * 3 * 64),
+    ("strokes through a narrow rectangle", 200 * 3 * 64),
+    ("slivers", 40 * 64 * 64),
     ("radial gradients", 4 * 24 * 64 * 64),
 ];
 
