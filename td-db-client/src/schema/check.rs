@@ -739,7 +739,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.items(s.items)?;
         if let Some(filter) = s.bounds.filter {
             if query {
-                self.conjuncts(filter)?;
+                self.conjuncts(filter, s.count)?;
             } else {
                 self.condition(filter)?;
             }
@@ -748,8 +748,10 @@ impl<'s, 'a> Checker<'s, 'a> {
     }
 
     /// A query's `where`: its top-level `and` conjuncts, among which a
-    /// `contains` may stand. Returns whether it can be null.
-    fn conjuncts(&mut self, id: u32) -> Result<bool, Error> {
+    /// `contains` may stand, but not under `count`: its rows are
+    /// candidates the caller verifies (section 14). Returns whether it
+    /// can be null.
+    fn conjuncts(&mut self, id: u32, count: bool) -> Result<bool, Error> {
         self.work += 1;
         let e = self.expr_node(id)?;
         match e.kind {
@@ -758,7 +760,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 left,
                 right,
             } => {
-                let nullable = self.conjuncts(left)? | self.conjuncts(right)?;
+                let nullable = self.conjuncts(left, count)? | self.conjuncts(right, count)?;
                 if let Some(x) = self.a.exprs.get_mut(id as usize) {
                     x.ty = Ty::scalar(Type::Bool, nullable);
                 }
@@ -770,6 +772,12 @@ impl<'s, 'a> Checker<'s, 'a> {
                     ..
                 } = kind
                 {
+                    if count {
+                        return Err(type_err(
+                            e.at,
+                            "a `count` discards the candidates `contains` returns, which the caller verifies",
+                        ));
+                    }
                     self.contains_ok = id;
                 }
                 let r = self.condition(id);

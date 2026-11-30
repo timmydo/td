@@ -157,9 +157,12 @@ default 8 GiB; log area 1 MiB to 4 GiB, an even number of blocks and at
 most a quarter of the file, default 256 MiB; the ring's capacity is half
 the area. The small minimums serve tests and tiny stores.
 
-All I/O is `FileExt::read_exact_at` and `write_all_at` on whole sectors
-or blocks, `sync_data` for durability. There is no `O_DIRECT`: the kernel
-page cache double-buffers and section 7's fsync rule compensates.
+All I/O is `FileExt::read_exact_at` and one `write_at` per write on
+whole sectors or blocks, `sync_data` for durability. A write that
+transfers fewer bytes is `Short` and fatal (section 7), never continued;
+only a call interrupted before writing anything is made again. There is
+no `O_DIRECT`: the kernel page cache double-buffers and section 7's
+fsync rule compensates.
 
 ### Superblock
 
@@ -637,8 +640,12 @@ recovery or a follower.
 
 A reader's cache miss may write a dirty victim (section 10), so the
 failure can begin on any thread, and a write another thread started
-just before it may still complete. Each frame write first checks that
-the store has not failed, so at most those in flight follow it. Such a
+just before it may still complete. The cache's stop is the store's one
+failure state: a failed frame write stops the cache itself, whichever
+caller's miss or flush made it (a snapshot read, the writer's own point
+read, sealing, a checkpoint), so no caller can see the error and go on
+writing. Each frame write first checks that the store has not failed,
+so at most those in flight follow it. Such a
 write puts a sealed page at its own address, a block born after the
 durable checkpoint that nothing durable names, as early write-out does
 (section 6), and no sync follows it; the next open treats the block as
@@ -991,7 +998,8 @@ Write path, entirely on the connection thread, through the shared `Db`
    takes `BlobChange::Add` or `Remove(id)`, at most 64, applied before
    its tree operations, gains first. A ticket that is spent, released
    or expired, or removes beyond the references held plus gained, are
-   `Invalid` before anything applies. The writer emits `blob_link` if
+   `Invalid` before anything applies, the balance checked once per id
+   whichever kind of change names it first. The writer emits `blob_link` if
    the id is new, or gives the duplicate's extents back if not, and
    `blob_ref` for each reference gained or lost. One ticket named twice
    links once. At zero references the manifest is deleted and the
@@ -1154,7 +1162,9 @@ retryable); and, for `Resolve`, `Absent` or `Forgotten`.
 
 `Resolve` turns `Unknown` into `Committed` or `Aborted`, into `Absent`
 (never applied, and now fenced), or into `Forgotten`: no proof either
-way, to be reconciled from application state.
+way, to be reconciled from application state. A `Resolve` answered
+`Aborted(Mismatch)` is definite about the other operation's receipt it
+found only: it neither proves nor fences the asked one.
 
 ### Receipts
 
@@ -1175,7 +1185,8 @@ receipts (3)  key role:u16be op_id[16] part:u8
 expiry (6)    key expires_ms:u64be role:u16be op_id[16], empty value
 ```
 
-Values are little endian. A result is split because a row holds at
+Values are little endian; a fence's digest is the fenced expiry,
+`u64`, then zeros. A result is split because a row holds at
 most 4,000 bytes (section 8). The engine creates both trees within the
 first transaction that writes a receipt, and refuses every client
 operation on them, as on the directory.
@@ -1220,8 +1231,10 @@ again once maintenance has deleted it.
   returns the stored outcome and applies nothing, even past its expiry
   (the receipt is looked up before the expiry is checked); with a
   different digest it aborts with `Mismatch`. The digest covers the
-  calls, so a replay names exactly the statements the original called
-  and must hold all of them.
+  calls and the expiry, so a replay names exactly the statements the
+  original called and must hold all of them. A fence for its `op_id`
+  aborts it `Abandoned` if it fenced the `Txn`'s expiry, else
+  `Mismatch`.
 - An answer to a resent `Txn` is definite about that request only. A
   resend of an `Unknown` operation answered `Expired`, `Mismatch`,
   `EpochChanged` or `SchemaChanged` says nothing about the original,
@@ -1234,14 +1247,22 @@ again once maintenance has deleted it.
   found is returned with its outcome and `commit_seq` (a fence as
   `Aborted(Abandoned)`, so a second `Resolve` agrees); its result is
   included only while the role holds every statement the receipt lists.
+  A receipt for another expiry (a committed one's own, a fence's the
+  one it fenced) is another operation's: the asked one's receipt was
+  deleted and its `op_id` reused, `Forgotten` at or below the horizon,
+  or the caller passed a wrong expiry, `Aborted(Mismatch)` above it.
+  That answer neither proves nor fences the asked operation: once the
+  other receipt is deleted, a delayed `Txn` under the asked expiry can
+  still commit. That is client misuse, as reusing the `op_id` is.
   With no receipt and `expires_ms` above the **receipt horizon** it
   commits an `Abandoned` receipt expiring 24 hours after the `Resolve`,
   later than any original could, and returns `Absent`: the original, if
   still in flight anywhere, will abort with `Abandoned` when it arrives,
   whatever its digest, so absence is proven, not sampled. The fence
-  holds a zero digest and lists no statement. With `expires_ms` at or
-  below the horizon it returns `Forgotten`: a receipt may have existed
-  and been deleted, so neither outcome is proven.
+  lists no statement, and its digest holds the expiry it fences. With
+  `expires_ms` at or below the horizon it returns `Forgotten`: a
+  receipt may have existed and been deleted, so neither outcome is
+  proven.
 - `expires_ms`, on `Txn` and `Resolve` alike, is at most 24 hours ahead
   (`Invalid` otherwise). The writer aborts a transaction past its expiry
   (`Expired`). A second tree, keyed by (`expires_ms`, role id, `op_id`),
@@ -1646,7 +1667,8 @@ The compiler rejects any statement it cannot bound. For each `select`,
 6. `contains` (section 14) requires a trigram index on its column
    whose scope the `where` fixes by equality, and `scan M`. It
    searches only a query's first source, never a join's, and that
-   source takes no `using`.
+   source takes no `using`. A `count` takes none: its rows are
+   candidates the caller verifies.
 7. `count` counts at most its `limit`.
 
 From these the planner derives each statement's worst case per call: row
@@ -2162,7 +2184,10 @@ answer.
   duplicate is stored once with a reference each and its extents freed;
   dropped references release at that commit, a pinned snapshot still
   reads the blob, reuse waits for a durable checkpoint and no pin;
-  upload bounds, deadlines and sweeps return extents; a discarded group
+  upload bounds, deadlines and sweeps return extents; removals beyond
+  the references held plus gained, a gain of the same id first
+  included, are refused alone before anything applies, the group not
+  discarded; a discarded group
   returns links to reserved and the ticket links later; a failed upload
   sync fails the store and the restart links nothing; recovery
   reserves linked extents and refuses one the checkpoint holds live;
@@ -2222,11 +2247,15 @@ answer.
   Maintenance deletes in expiry order, at most 1,024 a step, moves the
   horizon only forward, and `Resolve` is `Forgotten` exactly at and
   below it; a dead role's receipts go without moving it. Another expiry
-  is `Mismatch`. With the log full a resend and a `Resolve` are still
-  answered from receipts; replay creates the receipt trees and no other
-  reserved tree; a full tree table keeps room for the engine's trees; a
-  discarded member's group re-applies receipts and fences, the receipt
-  trees created in it, through a reopen. On a full store receipted
+  is `Mismatch`, or for `Resolve` `Forgotten` at or below the horizon:
+  an `op_id` reused after its receipt's deletion, by a fence or a
+  commit, never answers for the deleted receipt, and a resend of the
+  deleted operation is `Mismatch`. With the log full a resend and a
+  `Resolve` are still answered from receipts; replay creates the
+  receipt trees and no other reserved tree; a full tree table keeps
+  room for the engine's trees; a discarded member's group re-applies
+  receipts and fences, the receipt trees created in it, through a
+  reopen. On a full store receipted
   transactions with no ops are ordinary and receipted deletes leave half
   the reserve, so receipt-less deletes and maintenance run at once; a
   maintenance step refused with `Space` is halved until it fits, and
@@ -2287,7 +2316,8 @@ answer.
   holding back reclaim, and once its blocks are reused, reads it began
   before the revocation, answered as a snapshot answers them, return
   only correct rows or `SnapshotExpired`. A reader's eviction write that
-  fails fails the store, and nothing is written after. Only the
+  fails fails the store, and nothing is written after; so does the
+  writer's own point read's. Only the
   published-state mutex, reader slots and the frame cache are shared,
   and each is tested alone.
 - **Server**: role sockets admit only their group; a role cannot call

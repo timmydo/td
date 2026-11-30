@@ -183,7 +183,9 @@ pub struct Cache<S: Storage> {
     hand: AtomicUsize,
     dirty: AtomicUsize,
     unsealed: AtomicUsize,
-    /// Set when the store failed: no frame is written after.
+    /// Set when the store failed: no frame is written after. A failed
+    /// frame write sets it here, whoever's read or flush evicted the
+    /// frame, so it is the store's one failure state (DESIGN.md §7).
     stopped: AtomicBool,
 }
 
@@ -259,12 +261,22 @@ impl<S: Storage> Cache<S> {
         self.stopped.store(true, Ordering::SeqCst);
     }
 
-    /// Write a frame's page to its address, unless stopped.
+    /// No frame is written any more: the store failed.
+    pub fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// Write a frame's page to its address, unless stopped. A failed
+    /// write stops the cache: it is fatal to the store, whichever
+    /// caller's eviction or flush made it.
     fn write_out(&self, block: &Block) -> Result<(), Error> {
-        if self.stopped.load(Ordering::SeqCst) {
+        if self.stopped() {
             return Err(Error::Failed);
         }
-        write_block(&self.storage, block)?;
+        if let Err(e) = write_block(&self.storage, block) {
+            self.stop();
+            return Err(e);
+        }
         Ok(())
     }
 

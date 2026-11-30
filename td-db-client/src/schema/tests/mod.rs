@@ -403,6 +403,7 @@ const REFUSALS: &[(&str, ErrorKind, &str)] = &[
     ("query k(p u8) for r { select id from t where s contains $p }", ErrorKind::Type, "`contains` takes a text term, or for a blob a text or bytes term"),
     ("query k(p bytes(..8)) for r { select id from t where s contains $p }", ErrorKind::Type, "`contains` takes a text term, or for a blob a text or bytes term"),
     ("query k(p bytes(..8)) for r { select id from t where x contains $p limit 1 }", ErrorKind::Type, "__accepted__"),
+    ("query k(p text(8)) for r { select count(*) from t where s contains $p limit 9 }", ErrorKind::Type, "a `count` discards the candidates `contains` returns, which the caller verifies"),
     ("query k() for r { select id from t where x contains x'00ff11' and x contains 'abc' limit 1 }", ErrorKind::Type, "__accepted__"),
     ("query k() for r { select id from t where s contains x'00ff11' limit 1 }", ErrorKind::Type, "a bytes literal where no bytes are expected"),
     ("query k(p text(8)) for r { select id from u where not exists(select id from t where s contains $p) limit 1 }", ErrorKind::Type, "`contains` is a top-level conjunct of a query's `where`"),

@@ -106,7 +106,6 @@ pub struct Db<S: Storage, C: Clock> {
     slots: Vec<Slot>,
     snapshot_max_ns: u64,
     attached: AtomicBool,
-    failed: AtomicBool,
 }
 
 impl<S: Storage, C: Clock> Db<S, C> {
@@ -143,7 +142,6 @@ impl<S: Storage, C: Clock> Db<S, C> {
             slots,
             snapshot_max_ns: config.snapshot_max_ms.saturating_mul(1_000_000),
             attached: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
         })
     }
 
@@ -157,7 +155,9 @@ impl<S: Storage, C: Clock> Db<S, C> {
 
     /// The store failed after an I/O error (DESIGN.md §7).
     pub fn failed(&self) -> bool {
-        self.failed.load(Ordering::SeqCst)
+        // The cache's stop is the one failure state: a frame write that
+        // failed on any thread set it (DESIGN.md §7).
+        self.cache.stopped()
     }
 
     pub fn reader_slots(&self) -> usize {
@@ -311,7 +311,6 @@ impl<S: Storage, C: Clock> Db<S, C> {
 
     /// Fail the store: no new operation and no frame write follows.
     pub(crate) fn fail(&self) {
-        self.failed.store(true, Ordering::SeqCst);
         self.cache.stop();
     }
 
@@ -508,7 +507,9 @@ impl<'d, S: Storage, C: Clock> Snapshot<'d, S, C> {
     }
 
     /// The head of the receipt for (`role`, `op_id`) in this snapshot
-    /// (DESIGN.md §12), `None` if it has none.
+    /// (DESIGN.md §12), `None` if it has none. A fence's `expires_ms` is
+    /// its own; the operation it fences is
+    /// [`Head::operation_expiry`]'s.
     pub fn receipt(&self, role: u16, op_id: &[u8; 16]) -> Result<Option<Head>, Error> {
         if role == 0 {
             return Err(Error::Invalid("role 0"));

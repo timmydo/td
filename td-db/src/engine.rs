@@ -205,7 +205,11 @@ pub enum Abort {
     EpochChanged,
     /// Past its expiry, with no receipt.
     Expired,
-    /// A receipt for its `op_id` holds another request's digest.
+    /// A live receipt for its `op_id` is another operation's: another
+    /// digest, or another expiry than the one asked about. Definite
+    /// about that receipt only: for a `Resolve` it neither proves nor
+    /// fences the asked operation, which can still commit once the other
+    /// receipt is deleted (client misuse, as reusing the `op_id` is).
     Mismatch,
     /// A `Resolve` fenced its `op_id`.
     Abandoned,
@@ -1152,7 +1156,12 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                         *slot = d;
                     }
                     if let Some(head) = self.receipt_head(t.role, &t.op_id)? {
+                        // The digest covers the expiry; a fence's holds
+                        // the one it fenced.
                         let o = match head.status {
+                            Status::Abandoned if head.operation_expiry() != t.expires_ms => {
+                                Outcome::Aborted(Abort::Mismatch)
+                            }
                             Status::Abandoned => Outcome::Aborted(Abort::Abandoned),
                             Status::Committed if head.digest == d => {
                                 self.copy_result(i, t.role, &t.op_id, &head)?;
@@ -1181,6 +1190,15 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                     return Err(Error::Invalid("expiry more than 24 h ahead"));
                 }
                 if let Some(head) = self.receipt_head(r.role, &r.op_id)? {
+                    // Another expiry is another operation's receipt: the
+                    // asked one's was deleted, or the caller is wrong.
+                    if head.operation_expiry() != r.expires_ms {
+                        return Ok(Admit::Answer(if r.expires_ms > self.horizon_now()? {
+                            Outcome::Aborted(Abort::Mismatch)
+                        } else {
+                            Outcome::Forgotten
+                        }));
+                    }
                     let o = match head.status {
                         Status::Abandoned => Outcome::Aborted(Abort::Abandoned),
                         Status::Committed => {
@@ -1271,7 +1289,8 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 self.txn_leaves = self.reserve;
                 // Later than any original could expire.
                 let expires = now.saturating_add(DAY_MS);
-                let head = Head::new(Status::Abandoned, [0; 32], seq, expires, 0, &[], 0)?;
+                let fenced = receipt::fence_digest(r.expires_ms);
+                let head = Head::new(Status::Abandoned, fenced, seq, expires, 0, &[], 0)?;
                 self.write_receipt(r.role, &r.op_id, &head, &[], guard)
             }
             Member::Maintenance => self.apply_maintenance(guard),
@@ -1689,26 +1708,29 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     /// present with that many to lose.
     fn validate_blobs(&mut self, blobs: &[BlobChange], seq: u64) -> Result<(), Error> {
         for (i, change) in blobs.iter().enumerate() {
-            match change {
-                BlobChange::Add(add) => self.db.uploads_check(add, seq, self.group_ns)?,
-                BlobChange::Remove(id) => {
-                    let earlier = blobs.get(..i).unwrap_or_default();
-                    if earlier.iter().any(|b| b.id() == id) {
-                        continue;
-                    }
-                    let gained = blobs
-                        .iter()
-                        .filter(|b| matches!(b, BlobChange::Add(a) if a.id() == id))
-                        .count() as u64;
-                    let lost = blobs
-                        .iter()
-                        .filter(|b| matches!(b, BlobChange::Remove(r) if r == id))
-                        .count() as u64;
-                    let refs = self.blob_head(id)?.map_or(0, |h| h.refs);
-                    if refs.saturating_add(gained) < lost {
-                        return Err(Error::Invalid("blob reference not held"));
-                    }
-                }
+            if let BlobChange::Add(add) = change {
+                self.db.uploads_check(add, seq, self.group_ns)?;
+            }
+            // Each id's balance once, at its first change of either kind.
+            let id = change.id();
+            let earlier = blobs.get(..i).unwrap_or_default();
+            if earlier.iter().any(|b| b.id() == id) {
+                continue;
+            }
+            let gained = blobs
+                .iter()
+                .filter(|b| matches!(b, BlobChange::Add(a) if a.id() == id))
+                .count() as u64;
+            let lost = blobs
+                .iter()
+                .filter(|b| matches!(b, BlobChange::Remove(r) if r == id))
+                .count() as u64;
+            if lost == 0 {
+                continue;
+            }
+            let refs = self.blob_head(id)?.map_or(0, |h| h.refs);
+            if refs.saturating_add(gained) < lost {
+                return Err(Error::Invalid("blob reference not held"));
             }
         }
         Ok(())
@@ -2167,7 +2189,8 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     /// The head of the receipt for (`role`, `op_id`) in the published
     /// state, so that the server can answer a resend before it runs the
     /// statements again. [`run_group`](Self::run_group) decides again
-    /// against the newest state.
+    /// against the newest state. A fence's `expires_ms` is its own; the
+    /// operation it fences is [`Head::operation_expiry`]'s.
     pub fn receipt(&self, role: u16, op_id: &[u8; 16]) -> Result<Option<Head>, Error> {
         self.live()?;
         if role == 0 {
@@ -5517,9 +5540,15 @@ mod tests {
     }
 
     /// A reader's miss that evicts a dirty frame and fails to write it
-    /// fails the whole store, and nothing is written after.
+    /// fails the whole store, and nothing is written after: a
+    /// snapshot's, and the writer's own point reads.
     #[test]
     fn a_readers_failed_eviction_fails_the_store() {
+        failed_eviction(false);
+        failed_eviction(true);
+    }
+
+    fn failed_eviction(by_engine: bool) {
         let s = sim(46);
         let clock = SimClock::new(1);
         let db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
@@ -5538,18 +5567,31 @@ mod tests {
         let other = e.snapshot().unwrap();
         assert!(dirty > 0);
         s.fail_next_write(WriteFault::Error).unwrap();
-        let err = try_dump_at(&snap).unwrap_err();
+        let err = if by_engine {
+            (0..70)
+                .find_map(|k| e.get(16, &row_key(k), <[u8]>::len).err())
+                .unwrap()
+        } else {
+            try_dump_at(&snap).unwrap_err()
+        };
         assert!(
             matches!(err, Error::Io(io) if io.op == IoOp::Write),
             "{err}"
         );
-        let writes = s.stats().unwrap().writes;
+        let stats = s.stats().unwrap();
         assert!(db.failed() && e.failed());
         assert_eq!(other.get(16, &row_key(0), <[u8]>::len), Err(Error::Failed));
         assert_eq!(db.snapshot().err(), Some(Error::Failed));
+        assert_eq!(e.tree_info(16).err(), Some(Error::Failed));
         assert_eq!(e.checkpoint(), Err(Error::Failed));
+        let t = T {
+            tag: 1,
+            ops: vec![O::Put(16, b"x".to_vec(), b"y".to_vec())],
+        };
+        assert_eq!(run(&mut e, &[t]).err(), Some(Error::Failed));
         assert_eq!(e.cache().flush_dirty(), Err(Error::Failed));
-        assert_eq!(s.stats().unwrap().writes, writes);
+        let after = s.stats().unwrap();
+        assert_eq!((after.writes, after.syncs), (stats.writes, stats.syncs));
     }
 
     /// An op id from a number.
@@ -5853,6 +5895,106 @@ mod tests {
         check_structure(&e);
     }
 
+    /// A receipt under another expiry is another operation's. After
+    /// maintenance deleted A's receipt, B reuses its op id under a later
+    /// expiry, by a fence or by committing; a `Resolve` of A then proves
+    /// nothing (`Forgotten`), where it used to answer B's outcome, and
+    /// A resent is `Mismatch`. Above the horizon, another expiry is the
+    /// caller's error, `Mismatch`.
+    #[test]
+    fn a_reused_op_id_does_not_answer_for_the_deleted_receipt() {
+        for b_commits in [false, true] {
+            let s = sim(83);
+            let clock = SimClock::new(1);
+            let db = new_db(&s, FRAMES, &clock);
+            let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
+            let mut model = Model::new();
+            commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+            let put = [Op::Put {
+                tree: 16,
+                key: b"a",
+                value: b"1",
+            }];
+            let yes = |_: &[u32]| true;
+            let a = TxnRequest {
+                expires_ms: e.store_now() + 1000,
+                ..rtxn(&e, 1, rid(1), b"a", &put)
+            };
+            assert!(matches!(
+                one(&mut e, Request::Txn(a)),
+                Outcome::Committed(_)
+            ));
+            clock.set_wall_ms((a.expires_ms + GRACE_MS) as i64);
+            assert_eq!(e.maintain(&[]).unwrap().deleted, 1);
+            assert_eq!(e.receipt_horizon().unwrap(), a.expires_ms);
+            let b = TxnRequest {
+                expires_ms: e.store_now() + 5000,
+                ..rtxn(&e, 1, rid(1), b"b", &put)
+            };
+            let first = if b_commits {
+                one(&mut e, Request::Txn(b))
+            } else {
+                one(&mut e, Request::Resolve(resolve_of(&b, &yes)))
+            };
+            assert!(
+                matches!(first, Outcome::Committed(_) | Outcome::Absent),
+                "{first:?}"
+            );
+            let stored = head_of(&e, 1, &rid(1)).unwrap();
+            assert_eq!(stored.operation_expiry(), b.expires_ms);
+            // A, asked with its own expiry: its receipt is gone.
+            assert_eq!(
+                one(&mut e, Request::Resolve(resolve_of(&a, &yes))),
+                Outcome::Forgotten
+            );
+            assert_eq!(e.answer_result(0), None);
+            assert_eq!(
+                one(&mut e, Request::Txn(a)),
+                Outcome::Aborted(Abort::Mismatch)
+            );
+            // B is answered as before.
+            let again = one(&mut e, Request::Resolve(resolve_of(&b, &yes)));
+            if b_commits {
+                assert_eq!(again, first);
+            } else {
+                assert_eq!(again, Outcome::Aborted(Abort::Abandoned));
+                assert_eq!(
+                    one(&mut e, Request::Txn(b)),
+                    Outcome::Aborted(Abort::Abandoned)
+                );
+            }
+            // Above the horizon, another expiry for a live receipt.
+            let c = TxnRequest {
+                expires_ms: b.expires_ms + 1,
+                ..b
+            };
+            assert_eq!(
+                one(&mut e, Request::Resolve(resolve_of(&c, &yes))),
+                Outcome::Aborted(Abort::Mismatch)
+            );
+            assert_eq!(
+                one(&mut e, Request::Txn(c)),
+                Outcome::Aborted(Abort::Mismatch)
+            );
+            // At and below the horizon, against B's receipt, never
+            // deleted: `Forgotten` for a `Resolve`, `Mismatch` for a send.
+            let horizon = e.receipt_horizon().unwrap();
+            for expires_ms in [horizon, horizon - 1] {
+                let d = TxnRequest { expires_ms, ..b };
+                assert_eq!(
+                    one(&mut e, Request::Resolve(resolve_of(&d, &yes))),
+                    Outcome::Forgotten
+                );
+                assert_eq!(
+                    one(&mut e, Request::Txn(d)),
+                    Outcome::Aborted(Abort::Mismatch)
+                );
+            }
+            assert_eq!(head_of(&e, 1, &rid(1)).unwrap(), stored);
+            check_structure(&e);
+        }
+    }
+
     /// Maintenance deletes receipts an hour past their expiry, in expiry
     /// order and at most 1,024 a step, moves the horizon only forward,
     /// and `Resolve` answers `Forgotten` exactly at and below it; dead
@@ -5992,14 +6134,17 @@ mod tests {
     /// an op writes a row of its own, so a second application would show
     /// as a second row: no op ever applies twice, an unexpired first send
     /// commits, `Absent` is never the answer for a committed op, and
-    /// every receipt agrees with the rows its transaction wrote.
+    /// every receipt agrees with the rows its transaction wrote. Sends
+    /// and `Resolve`s sometimes carry another expiry, above, at or below
+    /// the horizon, against a fence or a commit.
     #[test]
     fn receipts_never_apply_twice_or_prove_a_committed_op_absent() {
         #[derive(Clone, Copy, Debug, PartialEq)]
         enum St {
             None,
             Committed(u64),
-            Fenced,
+            /// Fenced under this expiry.
+            Fenced(u64),
             /// Deleted by maintenance; whether it had committed.
             Gone(bool),
         }
@@ -6033,6 +6178,8 @@ mod tests {
         let mut seen = std::collections::BTreeSet::new();
         let yes = |_: &[u32]| true;
         let (mut absents, mut forgotten, mut replays, mut dups) = (0, 0, 0, 0);
+        // (a send, a fence, the same expiry, against the horizon) met.
+        let mut covered = std::collections::BTreeSet::new();
         // At most one row per op, and receipts agree with rows.
         let reconcile = |e: &Sim<'_>, st: &mut Vec<St>| {
             let rs = rows(e, 16);
@@ -6050,10 +6197,11 @@ mod tests {
                         );
                         *s = St::Committed(h.commit_seq);
                     }
-                    Some(_) => {
+                    Some(h) => {
                         assert!(!row, "{ix}: a fenced op applied");
-                        assert!(matches!(*s, St::Fenced | St::None));
-                        *s = St::Fenced;
+                        let y = h.operation_expiry();
+                        assert!(matches!(*s, St::Fenced(f) if f == y) || *s == St::None);
+                        *s = St::Fenced(y);
                     }
                     None => match *s {
                         St::None => assert!(!row, "{ix}: row without receipt"),
@@ -6070,22 +6218,30 @@ mod tests {
                 dead = true;
                 while e.maintain(&[2]).unwrap().more {}
                 for (ix, s) in st.iter_mut().enumerate().skip(OPS as usize) {
-                    if let St::Committed(_) | St::Fenced = *s {
+                    if let St::Committed(_) | St::Fenced(_) = *s {
                         assert!(head_of(&e, 2, &rid(n_of(ix))).is_none());
                         *s = St::Gone(matches!(*s, St::Committed(_)));
                     }
                 }
             }
             let roles = if dead { OPS } else { 2 * OPS };
-            let picks: Vec<(usize, u64)> = (0..1 + rng.below(6))
-                .map(|_| (rng.below(u64::from(roles)) as usize, rng.below(10)))
+            // (op, kind, which expiry, a distance from the horizon)
+            let picks: Vec<(usize, u64, u64, u64)> = (0..1 + rng.below(6))
+                .map(|_| {
+                    (
+                        rng.below(u64::from(roles)) as usize,
+                        rng.below(10),
+                        rng.below(8),
+                        1 + rng.below(60_000),
+                    )
+                })
                 .collect();
             for (i, p) in picks.iter().enumerate() {
                 dups += usize::from(picks[..i].iter().any(|q| q.0 == p.0));
             }
             let keys: Vec<Vec<u8>> = picks
                 .iter()
-                .map(|&(ix, _)| {
+                .map(|&(ix, ..)| {
                     sends[ix] += 1;
                     row_key(ix, sends[ix])
                 })
@@ -6102,15 +6258,34 @@ mod tests {
                 .collect();
             let horizon = e.receipt_horizon().unwrap();
             let start_st = st.clone();
+            // Another expiry than the op's: a send only where a receipt
+            // decides it, a `Resolve` anywhere but where it could fence
+            // an op whose receipt maintenance deleted.
+            let asked = |&(ix, kind, which, d): &(usize, u64, u64, u64)| {
+                let q = match which {
+                    5 => horizon + d,
+                    6 => horizon,
+                    7 => horizon.saturating_sub(d),
+                    _ => return expiry[ix],
+                };
+                let receipt = matches!(start_st[ix], St::Committed(_) | St::Fenced(_));
+                let gone = matches!(start_st[ix], St::Gone(_));
+                if (kind < 8 && !receipt) || (gone && q > horizon) {
+                    expiry[ix]
+                } else {
+                    q
+                }
+            };
             let reqs: Vec<Request<'_>> = picks
                 .iter()
                 .zip(&ops)
-                .map(|(&(ix, kind), ops)| {
+                .map(|(pick, ops)| {
+                    let (ix, kind) = (pick.0, pick.1);
                     let t = TxnRequest {
                         role: role_of(ix),
                         op_id: rid(n_of(ix)),
                         epoch,
-                        expires_ms: expiry[ix],
+                        expires_ms: asked(pick),
                         schema_version: 0,
                         statements: &[1],
                         // A mismatch only where a receipt decides it.
@@ -6138,15 +6313,34 @@ mod tests {
             let now = e.store_now();
             match result {
                 Ok(o) => {
-                    for (&(ix, kind), (req, got)) in picks.iter().zip(reqs.iter().zip(o.results()))
-                    {
+                    for (pick, (req, got)) in picks.iter().zip(reqs.iter().zip(o.results())) {
+                        let (ix, kind) = (pick.0, pick.1);
                         let x = expiry[ix];
+                        let q = asked(pick);
+                        // Against a receipt for another expiry: `Mismatch`,
+                        // or for `Resolve` `Forgotten` at or below the
+                        // horizon.
+                        let other = |r: &Request<'_>| match r {
+                            Request::Resolve(_) if q <= horizon => Outcome::Forgotten,
+                            _ => Outcome::Aborted(Abort::Mismatch),
+                        };
+                        let txn = matches!(req, Request::Txn(_));
+                        let receipt = match st[ix] {
+                            St::Committed(_) => Some((false, x)),
+                            St::Fenced(y) => Some((true, y)),
+                            _ => None,
+                        };
+                        if let Some((fence, y)) = receipt {
+                            covered.insert((txn, fence, q == y, q.cmp(&horizon)));
+                        }
                         let want = match (st[ix], req) {
+                            (St::Committed(_), _) if q != x => other(req),
+                            (St::Fenced(y), _) if q != y => other(req),
                             (St::Committed(_), Request::Txn(t)) if t.request == b"other" => {
                                 Outcome::Aborted(Abort::Mismatch)
                             }
                             (St::Committed(q), _) => Outcome::Committed(q),
-                            (St::Fenced, _) => Outcome::Aborted(Abort::Abandoned),
+                            (St::Fenced(_), _) => Outcome::Aborted(Abort::Abandoned),
                             (St::Gone(_), Request::Txn(_)) => Outcome::Aborted(Abort::Expired),
                             (St::Gone(_), Request::Resolve(_)) => Outcome::Forgotten,
                             (St::None, Request::Txn(_)) if x < now => {
@@ -6159,7 +6353,7 @@ mod tests {
                                 }
                                 other => panic!("round {round}: first send {other:?}"),
                             },
-                            (St::None, Request::Resolve(_)) if x > horizon => Outcome::Absent,
+                            (St::None, Request::Resolve(_)) if q > horizon => Outcome::Absent,
                             (St::None, Request::Resolve(_)) => Outcome::Forgotten,
                         };
                         assert_eq!(*got, want, "round {round} op {ix} kind {kind} {:?}", st[ix]);
@@ -6168,7 +6362,7 @@ mod tests {
                             (Outcome::Committed(_), _) => replays += 1,
                             (Outcome::Absent, _) => {
                                 absents += 1;
-                                st[ix] = St::Fenced;
+                                st[ix] = St::Fenced(q);
                             }
                             (Outcome::Forgotten, _) => forgotten += 1,
                             _ => {}
@@ -6205,7 +6399,7 @@ mod tests {
                 let now = e.store_now();
                 let horizon = e.receipt_horizon().unwrap();
                 for (ix, s) in st.iter_mut().enumerate() {
-                    if matches!(*s, St::Committed(_) | St::Fenced)
+                    if matches!(*s, St::Committed(_) | St::Fenced(_))
                         && head_of(&e, role_of(ix), &rid(n_of(ix))).is_none()
                     {
                         assert!(expiry[ix] + GRACE_MS <= now && expiry[ix] <= horizon);
@@ -6225,6 +6419,20 @@ mod tests {
             "{absents} {forgotten} {replays} {dups}"
         );
         assert!(st.iter().filter(|s| matches!(s, St::Gone(true))).count() > 3);
+        // A live receipt's own expiry is above the horizon: the same
+        // expiry is met only there.
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        for txn in [false, true] {
+            for fence in [false, true] {
+                assert!(covered.contains(&(txn, fence, true, Greater)));
+                for at in [Less, Equal, Greater] {
+                    assert!(
+                        covered.contains(&(txn, fence, false, at)),
+                        "{txn} {fence} {at:?} {covered:?}"
+                    );
+                }
+            }
+        }
         check_structure(&e);
     }
 
@@ -7060,6 +7268,79 @@ mod tests {
         let rows = rows(&e, BLOBS);
         assert_eq!(rows.len(), 2, "one manifest row each");
         assert_eq!(read_blob(&e.snapshot().unwrap(), &id).unwrap(), data);
+        check_structure(&e);
+        assert_nothing_leaked(&mut e);
+    }
+
+    /// A gain of a new blob and two losses of it are refused before
+    /// anything applies, alone: the earlier gain does not hide the
+    /// losses' balance, its group is not discarded, and the ticket can
+    /// still link.
+    #[test]
+    fn an_over_removal_after_a_gain_is_refused_alone() {
+        let s = sim(82);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+        let data = blob_bytes(20_000, 6);
+        let id = blob_id(&data);
+        let ticket = upload(&db, &data).unwrap();
+        let over = [
+            BlobChange::Add(ticket.add()),
+            BlobChange::Remove(id),
+            BlobChange::Remove(id),
+        ];
+        let a = [Op::Put {
+            tree: 16,
+            key: b"a",
+            value: b"1",
+        }];
+        let b = [Op::Put {
+            tree: 16,
+            key: b"b",
+            value: b"2",
+        }];
+        let (discards, trees) = (e.discards, e.tree_count());
+        let o = e
+            .run_group(&[
+                Request::Txn(TxnRequest {
+                    ops: &a,
+                    ..plain(&e)
+                }),
+                Request::Txn(TxnRequest {
+                    blobs: &over,
+                    ..plain(&e)
+                }),
+                Request::Txn(TxnRequest {
+                    ops: &b,
+                    ..plain(&e)
+                }),
+            ])
+            .unwrap();
+        let r = o.results();
+        assert!(matches!(r[0], Outcome::Committed(_)), "{r:?}");
+        assert_eq!(
+            r[1],
+            Outcome::Rejected(Error::Invalid("blob reference not held"))
+        );
+        assert!(matches!(r[2], Outcome::Committed(_)), "{r:?}");
+        assert_eq!((o.groups, o.committed), (1, 2));
+        assert_eq!((e.discards, e.tree_count()), (discards, trees));
+        assert!(e.snapshot().unwrap().blob(&id).unwrap().is_none());
+        // The ticket was never taken: it links now.
+        let add = [BlobChange::Add(ticket.add())];
+        let t = TxnRequest {
+            blobs: &add,
+            ..plain(&e)
+        };
+        assert!(matches!(
+            one(&mut e, Request::Txn(t)),
+            Outcome::Committed(_)
+        ));
+        assert_eq!(read_blob(&e.snapshot().unwrap(), &id).unwrap(), data);
+        drop(ticket);
         check_structure(&e);
         assert_nothing_leaked(&mut e);
     }

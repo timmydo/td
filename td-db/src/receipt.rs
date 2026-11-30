@@ -65,6 +65,14 @@ pub fn digest(role: u16, epoch: &[u8; 16], expires_ms: u64, request: &[u8]) -> [
     ])
 }
 
+/// A fence's digest: the expiry of the operation it fences, the
+/// `Resolve`'s, little endian, then zeros.
+pub fn fence_digest(fenced_ms: u64) -> [u8; 32] {
+    let mut d = [0; 32];
+    let _ = put_u64(&mut d, 0, fenced_ms);
+    d
+}
+
 pub fn key(role: u16, op_id: &[u8; 16], part: u8) -> [u8; KEY] {
     let mut k = [0; KEY];
     let _ = put(&mut k, 0, &role.to_be_bytes());
@@ -158,6 +166,16 @@ impl Head {
             statements: ids,
             n: u16::try_from(statements.len()).map_err(|_| Error::Invalid("statements"))?,
         })
+    }
+
+    /// The expiry of the operation this receipt is for: a committed
+    /// one's own, a fence's the expiry its `Resolve` carried, which
+    /// its digest holds (DESIGN.md §12).
+    pub fn operation_expiry(&self) -> u64 {
+        match self.status {
+            Status::Committed => self.expires_ms,
+            Status::Abandoned => u64_at(&self.digest, 0).unwrap_or(0),
+        }
     }
 
     pub fn statements(&self) -> &[u32] {

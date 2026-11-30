@@ -161,6 +161,28 @@ impl FileStorage {
     pub fn file(&self) -> &File {
         &self.file
     }
+
+    /// One positioned write of all of `buf`: a short one is `Short`,
+    /// never continued, as the simulator's is (DESIGN.md §7). Only an
+    /// interrupted call, which wrote nothing, is made again.
+    fn write_once(&self, buf: &[u8], offset: u64, op: IoOp) -> Result<(), IoError> {
+        loop {
+            match self.file.write_at(buf, offset) {
+                Ok(n) => return whole(op, n, buf.len()),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(IoError::from_io(op, &e)),
+            }
+        }
+    }
+}
+
+/// A write that transferred `n` of `len` bytes: anything short fails.
+fn whole(op: IoOp, n: usize, len: usize) -> Result<(), IoError> {
+    if n == len {
+        Ok(())
+    } else {
+        Err(IoError::new(op, IoKind::Short))
+    }
 }
 
 impl Storage for FileStorage {
@@ -173,9 +195,7 @@ impl Storage for FileStorage {
 
     fn write_at(&self, buf: &[u8], offset: u64) -> Result<(), IoError> {
         self.within(offset, buf.len(), IoOp::Write)?;
-        self.file
-            .write_all_at(buf, offset)
-            .map_err(|e| IoError::from_io(IoOp::Write, &e))
+        self.write_once(buf, offset, IoOp::Write)
     }
 
     fn sync(&self) -> Result<(), IoError> {
@@ -199,9 +219,7 @@ impl Storage for FileStorage {
                 .unwrap_or(usize::MAX)
                 .min(ZEROS.len());
             let zeros = ZEROS.get(..n).unwrap_or_default();
-            self.file
-                .write_all_at(zeros, at)
-                .map_err(|e| IoError::from_io(IoOp::Extend, &e))?;
+            self.write_once(zeros, at, IoOp::Extend)?;
             at += n as u64;
         }
         self.file
@@ -307,6 +325,23 @@ mod tests {
         assert_eq!(e.kind, IoKind::OutOfRange);
         let e = s.write_at(&buf, u64::MAX - 3).unwrap_err();
         assert_eq!(e.kind, IoKind::OutOfRange);
+    }
+
+    #[test]
+    fn a_short_write_is_never_continued() {
+        assert_eq!(whole(IoOp::Write, 8, 8), Ok(()));
+        for (op, n) in [(IoOp::Write, 7), (IoOp::Write, 0), (IoOp::Extend, 4095)] {
+            let e = whole(op, n, if op == IoOp::Extend { 4096 } else { 8 }).unwrap_err();
+            assert_eq!((e.op, e.kind), (op, IoKind::Short));
+        }
+        // A whole write through the file goes through the same check.
+        let dir = td_fs::TempDir::new("td-db-io").unwrap();
+        let s = storage(&dir);
+        s.extend_to(8192 + 5).unwrap();
+        s.write_at(b"whole", 8192).unwrap();
+        let mut got = [0u8; 5];
+        s.read_at(&mut got, 8192).unwrap();
+        assert_eq!(&got, b"whole");
     }
 
     #[test]
