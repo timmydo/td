@@ -434,13 +434,15 @@ upload reserves nothing and needs no room.
 
 The writer's checks and uploads run on different threads. Each check
 of an operation records, under the free-set mutex, the free blocks it
-counted on as the group's **claim**, the largest so far; an upload must
-leave at least the claim, which the group's end clears. So the blocks
-an operation was promised are still free when it allocates, the check
-and the allocation being two lock holds, and a group re-applied after
-a discard (section 12) finds every block its first pass found: the
-first pass's allocations come back, and no upload took what any of
-its checks counted on.
+counted on plus the blocks the group then held (allocated, less those
+of them it freed) as the group's **claim**, the largest so far; an
+upload must leave the claim less what the group holds now, and the
+group's end clears it. So the blocks an operation was promised are
+still free when it allocates, the check and the allocation being two
+lock holds, and a group re-applied after a discard (section 12) finds
+every block its first pass found, even past pages it freed: the first
+pass's allocations come back, and no upload took what any of its
+checks counted on.
 
 ### Checkpoint
 
@@ -1076,14 +1078,17 @@ the group (section 8, "Writer failure") and applies the group's earlier
 transactions again, so they still commit with dense sequences and the
 failing one alone is refused. They applied once against the same
 state, and what uploads may change meanwhile cannot decide them again
-(section 11); readers pinning the cache still can. Nothing of a group
-is durable or published before it closes, so a re-applied member
-refused again does not fail the store: the engine discards the group
-whole, leaving the trees, the free set, the claim and the tickets as
-at its start, and answers its requests and the call's later ones
-`Busy("group abandoned, retry")`; refusals already given stand, as do
-groups the call closed before. A re-applied member's I/O error,
-damage or poisoned lock, and any write or sync error, enters `Failed`.
+(section 11); readers pinning the cache still can, so only for room.
+Nothing of a group is durable or published before it closes, so a
+re-applied member refused again `Busy` or `Space` does not fail the
+store: the engine discards the group whole, leaving the trees, the
+free set, the claim, the blob bytes linked and the tickets as at its start,
+and answers every request from the group's first on
+`Busy("group abandoned, retry")`, but for refusals of a request's own
+size, which no state decided; groups the call closed before stand.
+Any other refusal on re-apply means the engine decided otherwise than
+it did, and a retry could loop for ever: like a re-applied member's
+I/O error or damage, and any write or sync error, it enters `Failed`.
 A failed page read on a first pass aborts its transaction only.
 
 Sealing writes the directory updates the group owes after sealing its

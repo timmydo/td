@@ -434,12 +434,6 @@ pub(crate) fn fatal(e: &Error) -> bool {
     }
 }
 
-/// An error that is fatal when re-applied members meet it: what they
-/// read once has since become unreadable or damaged.
-fn damage(e: &Error) -> bool {
-    matches!(e, Error::Io(_) | Error::Corrupt(_))
-}
-
 fn unsealed_ptr(ptr: Pointer) -> bool {
     !ptr.is_null() && ptr.checksum == H128::ZERO
 }
@@ -644,6 +638,9 @@ pub struct Engine<'d, S: Storage + Copy, C: Clock> {
     link_hashes: Vec<u8>,
     /// Blob bytes linked since the last checkpoint.
     linked_bytes: u64,
+    /// Of `linked_bytes`, what the open group linked: taken back when
+    /// it is discarded.
+    group_linked: u64,
     /// The monotonic time the open group began: its members judge
     /// tickets' deadlines by it, the first time and when re-applied.
     group_ns: u64,
@@ -776,6 +773,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             )?,
             linked_bytes: 0,
             group_ns: 0,
+            group_linked: 0,
             dir_seal_pins: (cache.frames() / 4).max(1),
             #[cfg(test)]
             discards: 0,
@@ -993,11 +991,16 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         let mut open = false;
         // The first request the open group's outcomes may depend on.
         let mut group_from = 0;
+        // Requests refused for their own size: no state decided that.
+        let mut sized = [false; GROUP_MAX];
         for (i, req) in reqs.iter().enumerate() {
             let n = match request_size(req) {
                 Ok(n) => n,
                 Err(e) => {
                     out.set(i, Outcome::Rejected(e));
+                    if let Some(f) = sized.get_mut(i) {
+                        *f = true;
+                    }
                     continue;
                 }
             };
@@ -1025,6 +1028,9 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             if g.len == 0 {
                 if self.group.entry_size_with(n) as u64 > ring {
                     no_room = Some(Error::Invalid("transaction too large for the log"));
+                    if let Some(f) = sized.get_mut(i) {
+                        *f = true;
+                    }
                 } else if !fits_log(self) {
                     no_room = Some(Error::Busy("log full"));
                 }
@@ -1072,19 +1078,23 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                     if self.txn_changed || self.writer.must_discard() {
                         match self.discard_and_reapply(&g, reqs, now_ms) {
                             Ok(()) => {}
-                            Err(e) if fatal(&e) || damage(&e) => return Err(self.fail(e)),
-                            Err(_) => {
-                                // A second refusal, of what applied once:
-                                // something outside the group changed, as
-                                // readers pinning the cache. Nothing of the
-                                // group is durable or published, so it goes
-                                // whole and its members may be sent again.
+                            Err(Error::Busy(_) | Error::Space) => {
+                                // A second refusal, for room, of what
+                                // applied once: something outside the group
+                                // took it, as readers pinning the cache.
+                                // Nothing of the group is durable or
+                                // published, so it goes whole and its
+                                // requests may be sent again.
                                 if let Err(e) = self.abandon_group(&mut g) {
                                     return Err(self.fail(e));
                                 }
-                                self.retry_from(group_from, i, &mut out);
+                                self.retry_from(group_from, &sized, &mut out);
                                 return Ok(out);
                             }
+                            // Anything else means a re-apply decided
+                            // otherwise than the first pass: stop rather
+                            // than have the client retry for ever.
+                            Err(e) => return Err(self.fail(e)),
                         }
                     }
                 }
@@ -1374,6 +1384,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                     guard,
                 )?;
                 self.linked_bytes = self.linked_bytes.saturating_add(length);
+                self.group_linked = self.group_linked.saturating_add(length);
             }
         }
         self.apply_logged(Op::BlobRef { id, delta: 1 }, guard)
@@ -1526,6 +1537,8 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
 
     /// Discard the writer's group, its free-set changes included.
     fn discard_writer(&mut self) -> Result<(), Error> {
+        self.linked_bytes = self.linked_bytes.saturating_sub(self.group_linked);
+        self.group_linked = 0;
         {
             let mut free = self.db.free_set()?;
             self.writer.discard_group(&mut free)?;
@@ -1544,6 +1557,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         self.trees_start = self.trees;
         self.group.clear();
         self.group_ns = self.db.clock().monotonic_ns();
+        self.group_linked = 0;
         let mut free = self.db.free_set()?;
         free.clear_claim();
         self.writer.begin(&mut free, first_seq)
@@ -1558,14 +1572,15 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         self.group_ended()
     }
 
-    /// Refuse, retryably, every request from `from` on whose outcome
-    /// rested on the abandoned group, `failed`'s own refusal and other
-    /// refusals kept, and every request after `failed`, not run.
-    fn retry_from(&mut self, from: usize, failed: usize, out: &mut GroupOutcome) {
+    /// Answer every request from `from` on retryably: each outcome was
+    /// judged against the abandoned group's state, or not given yet.
+    /// Refusals of a request's own size, which no state decided, stand.
+    fn retry_from(&mut self, from: usize, sized: &[bool], out: &mut GroupOutcome) {
         let retry = Outcome::Rejected(Error::Busy(BUSY_GROUP_RETRY));
         for k in from..out.len {
-            let refused = matches!(out.results.get(k), Some(Outcome::Rejected(_)));
-            if k > failed || !refused {
+            let keep = sized.get(k) == Some(&true)
+                && matches!(out.results.get(k), Some(Outcome::Rejected(_)));
+            if !keep {
                 out.set(k, retry);
                 if let Some(a) = self.answers_len.get_mut(k) {
                     *a = None;
@@ -2262,7 +2277,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 Ok(()) => break,
                 Err(e) if fatal(&e) => return Err(self.fail(e)),
                 Err(e) => {
-                    let discarded = self.discard_writer();
+                    let discarded = self.discard_writer().and_then(|()| self.group_ended());
                     if let Err(e) = discarded {
                         return Err(self.fail(e));
                     }
@@ -8188,6 +8203,10 @@ mod tests {
             key: b"c",
             value: b"3",
         }];
+        let too_many = [BlobChange::Remove([1; 32]); 65];
+        let exists = [Op::TreeNew { tree: 16, kind: 0 }];
+        let size = Outcome::Rejected(Error::Invalid("more than 64 blob references"));
+        let tree_exists = Outcome::Rejected(Error::Invalid("tree exists"));
         let call = |e: &Sim<'_>, with_first: bool| {
             let mut v = Vec::new();
             if with_first {
@@ -8199,6 +8218,15 @@ mod tests {
             v.push(Request::Txn(TxnRequest {
                 blobs: &add,
                 ..rtxn(e, 1, rid(1), b"a", &a)
+            }));
+            // Refused for its own size, and for the group's state.
+            v.push(Request::Txn(TxnRequest {
+                blobs: &too_many,
+                ..plain(e)
+            }));
+            v.push(Request::Txn(TxnRequest {
+                ops: &exists,
+                ..plain(e)
             }));
             v.push(Request::Txn(TxnRequest {
                 ops: &huge,
@@ -8231,7 +8259,7 @@ mod tests {
                 }
             }
             let _let_go = LetGo(&go_tx, &release_tx);
-            let trees = e.tree_count();
+            let (trees, linked) = (e.tree_count(), e.linked_bytes);
             let reqs = call(&e, true);
             let o = e.run_group(&reqs).unwrap();
             assert!(!e.failed && !db.failed());
@@ -8239,19 +8267,22 @@ mod tests {
                 let r = o.results();
                 assert!(matches!(r[0], Outcome::Committed(_)), "{r:?}");
                 assert!(matches!(r[1], Outcome::Committed(_)));
-                assert_eq!(r[2], busy);
-                assert!(matches!(r[3], Outcome::Committed(_)));
+                assert_eq!(&r[2..5], &[size, tree_exists, busy]);
+                assert!(matches!(r[5], Outcome::Committed(_)));
                 assert_eq!(o.groups, 2);
+                // Linked once, though applied twice.
+                assert_eq!(e.linked_bytes, linked + 70_000);
                 return;
             }
             // The first group stands; the abandoned one is retried.
             let r = o.results();
             assert!(matches!(r[0], Outcome::Committed(1..)), "{r:?}");
-            assert_eq!(&r[1..], &[retry, busy, retry]);
+            // Only the refusal of a request's own size stands.
+            assert_eq!(&r[1..], &[retry, size, retry, retry, retry]);
             assert_eq!((o.groups, o.committed), (1, 1));
             assert!(e.answer_result(1).is_none());
             // Everything as at the group's start.
-            assert_eq!(e.tree_count(), trees);
+            assert_eq!((e.tree_count(), e.linked_bytes), (trees, linked));
             {
                 let free = e.free_set().unwrap();
                 assert_eq!((free.claim(), free.reserved()), (0, reserved));
@@ -8269,8 +8300,8 @@ mod tests {
             let o = e.run_group(&reqs).unwrap();
             let r = o.results();
             assert!(matches!(r[0], Outcome::Committed(_)), "{r:?}");
-            assert_eq!(r[1], busy);
-            assert!(matches!(r[2], Outcome::Committed(_)), "{r:?}");
+            assert_eq!(&r[1..4], &[size, tree_exists, busy]);
+            assert!(matches!(r[4], Outcome::Committed(_)), "{r:?}");
             assert_eq!(read_blob(&e.snapshot().unwrap(), &id).unwrap(), data);
             assert!(e.receipt(1, &rid(1)).unwrap().is_some());
             drop(ticket);
@@ -8296,6 +8327,233 @@ mod tests {
             .find(|&n| seen[n] + 10 < seen[n - 1])
             .unwrap();
         pinned_call(Some(at as u64));
+    }
+
+    /// Where a discarded group's re-application begins, from the
+    /// writer's pinned frames at each guarded operation: after the last
+    /// drop, the discard's.
+    fn reapply_start(seen: &[usize]) -> u64 {
+        (1..seen.len())
+            .rev()
+            .find(|&n| seen[n] + 10 < seen[n - 1])
+            .unwrap() as u64
+    }
+
+    /// A group re-applied after a discard that decides otherwise than
+    /// its first pass, here because its ticket vanished (a reset no
+    /// engine would do mid-group), fails the store rather than ask the
+    /// client to retry for ever.
+    #[test]
+    fn a_reapply_deciding_otherwise_fails_the_store() {
+        let run = |reset_at: Option<u64>| -> (Vec<usize>, Result<GroupOutcome, Error>) {
+            let s = sim(79);
+            let clock = SimClock::new(1);
+            let db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
+            let seen = std::sync::Mutex::new(Vec::new());
+            let hook = |n: u64| {
+                seen.lock().unwrap().push(db.cache().unsealed());
+                if Some(n) == reset_at {
+                    db.uploads_reset().unwrap();
+                }
+            };
+            let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+            let mut model = Model::new();
+            commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+            let ticket = upload(&db, &blob_bytes(30_000, 1)).unwrap();
+            let add = adds(std::slice::from_ref(&ticket));
+            let keys: Vec<[u8; 4]> = (0..600u32).map(u32::to_be_bytes).collect();
+            let value = [2u8; 900];
+            let huge: Vec<Op<'_>> = keys
+                .iter()
+                .map(|k| Op::Put {
+                    tree: 16,
+                    key: k,
+                    value: &value,
+                })
+                .collect();
+            e.set_hook(&hook);
+            let o = e.run_group(&[
+                Request::Txn(TxnRequest {
+                    blobs: &add,
+                    ..plain(&e)
+                }),
+                Request::Txn(TxnRequest {
+                    ops: &huge,
+                    ..plain(&e)
+                }),
+            ]);
+            if o.is_err() {
+                assert!(e.failed && db.failed());
+            }
+            drop(e);
+            let seen = seen.lock().unwrap().clone();
+            (seen, o)
+        };
+        let (seen, o) = run(None);
+        assert!(o.is_ok());
+        let (_, o) = run(Some(reapply_start(&seen)));
+        assert_eq!(
+            o.err(),
+            Some(Error::Invalid("blob ticket spent or released"))
+        );
+    }
+
+    /// The claim counts the blocks the group held at each check: a
+    /// member that frees pages its group allocated, here a tree it
+    /// created and dropped, does not let an upload take the blocks its
+    /// re-application needs again at that member's peak.
+    #[test]
+    fn the_claim_holds_through_pages_a_group_freed() {
+        let run = |reserve_at: Option<u64>| -> Vec<usize> {
+            let s = sim(80);
+            let clock = SimClock::new(1);
+            let db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
+            let seen = std::sync::Mutex::new(Vec::new());
+            let other: std::sync::Mutex<Option<SimUpload<'_>>> = std::sync::Mutex::new(None);
+            let hook = |n: u64| {
+                seen.lock().unwrap().push(db.cache().unsealed());
+                if Some(n) == reserve_at {
+                    *other.lock().unwrap() = reserve_all(&db);
+                }
+            };
+            let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+            let mut model = Model::new();
+            commit_one(&mut e, &mut model, (16..28).map(|t| O::New(t, 0)).collect());
+            // Rows in twelve trees, so the checks count on more than an
+            // upload's own floor; then a tree of some fifteen pages,
+            // filled and dropped.
+            let rows: Vec<[u8; 4]> = (0..100u32).map(u32::to_be_bytes).collect();
+            let value = [3u8; 1000];
+            let mut a: Vec<Op<'_>> = (16..28)
+                .map(|tree| Op::Put {
+                    tree,
+                    key: b"a",
+                    value: b"1",
+                })
+                .collect();
+            a.push(Op::TreeNew { tree: 30, kind: 0 });
+            a.extend(rows.iter().map(|k| Op::Put {
+                tree: 30,
+                key: k,
+                value: &value,
+            }));
+            a.push(Op::TreeDrop { tree: 30 });
+            a.push(Op::Put {
+                tree: 16,
+                key: b"b",
+                value: b"2",
+            });
+            let keys: Vec<[u8; 4]> = (0..600u32).map(u32::to_be_bytes).collect();
+            let big = [2u8; 900];
+            let huge: Vec<Op<'_>> = keys
+                .iter()
+                .map(|k| Op::Put {
+                    tree: 16,
+                    key: k,
+                    value: &big,
+                })
+                .collect();
+            e.set_hook(&hook);
+            let discards = e.discards;
+            let o = e
+                .run_group(&[
+                    Request::Txn(TxnRequest {
+                        ops: &a,
+                        ..plain(&e)
+                    }),
+                    Request::Txn(TxnRequest {
+                        ops: &huge,
+                        ..plain(&e)
+                    }),
+                ])
+                .unwrap();
+            assert!(!e.failed);
+            assert!(e.discards > discards);
+            // The first member commits: re-applied, it found its blocks.
+            let r = o.results();
+            assert!(matches!(r[0], Outcome::Committed(_)), "{r:?}");
+            assert_eq!(e.free_set().unwrap().claim(), 0);
+            if reserve_at.is_some() {
+                assert!(other.lock().unwrap().is_some());
+            }
+            drop(other.lock().unwrap().take());
+            check_structure(&e);
+            let seen = seen.lock().unwrap().clone();
+            seen
+        };
+        let seen = run(None);
+        // The first check after the dropped tree's pages were freed.
+        let peak = (0..seen.len()).max_by_key(|&n| seen[n]).unwrap();
+        let freed = (peak..seen.len())
+            .find(|&n| seen[n] + 10 < seen[peak])
+            .unwrap();
+        run(Some(freed as u64));
+    }
+
+    /// A maintenance step refused (readers hold the cache) ends its
+    /// group as every discard does: the claim is cleared.
+    #[test]
+    fn a_refused_maintenance_step_ends_its_group() {
+        let s = SimStorage::new(0, 16 << 20, 81).unwrap();
+        let clock = SimClock::new(1);
+        let db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<bool>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let ready_rx = std::sync::Mutex::new(ready_rx);
+        let pin = AtomicBool::new(false);
+        let hook = |_: u64| {
+            if pin.swap(false, SeqCst) {
+                go_tx.send(true).unwrap();
+                assert!(ready_rx.lock().unwrap().recv().unwrap() > 0);
+            }
+        };
+        let mut e = Engine::create(&db, &options(16 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0), O::New(17, 0)]);
+        for k in 0..10u32 {
+            commit_one(&mut e, &mut model, puts(17, k * 40..k * 40 + 40, 3000, 9));
+            e.checkpoint().unwrap();
+        }
+        let put = [Op::Put {
+            tree: 16,
+            key: b"k",
+            value: b"v",
+        }];
+        let t = rtxn(&e, 2, rid(1), b"x", &put);
+        assert!(matches!(
+            one(&mut e, Request::Txn(t)),
+            Outcome::Committed(_)
+        ));
+        e.checkpoint().unwrap();
+        let pages = pages_of(e.cache(), e.tree_info(17).unwrap().unwrap().root);
+        e.set_hook(&hook);
+        std::thread::scope(|sc| {
+            let (cache, pages, ready_tx) = (e.cache(), &pages, &ready_tx);
+            sc.spawn(move || {
+                if go_rx.recv().unwrap() {
+                    pin_frames(cache, pages, 0, ready_tx, &release_rx);
+                }
+            });
+            struct LetGo<'a>(
+                &'a std::sync::mpsc::Sender<bool>,
+                &'a std::sync::mpsc::Sender<()>,
+            );
+            impl Drop for LetGo<'_> {
+                fn drop(&mut self) {
+                    let _ = self.0.send(false);
+                    let _ = self.1.send(());
+                }
+            }
+            let _let_go = LetGo(&go_tx, &release_tx);
+            pin.store(true, SeqCst);
+            // The dead role's one receipt: a step of one, not halved.
+            assert_eq!(e.maintain(&[2]).err(), Some(Error::Busy(BUSY_CACHE)));
+            assert!(!e.failed);
+            assert_eq!(e.free_set().unwrap().claim(), 0);
+        });
+        assert_eq!(e.maintain(&[2]).unwrap().deleted, 1);
+        check_structure(&e);
     }
 
     #[test]

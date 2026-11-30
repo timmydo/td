@@ -827,7 +827,7 @@ impl<'d, S: Storage, C: Clock> Upload<'d, S, C> {
             .uploads_table()
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(s) = up.slots.get_mut(self.slot) {
+        if let Some(s) = up.slot(self.slot, self.gen) {
             s.in_flight = false;
         }
         drop(up);

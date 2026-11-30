@@ -104,10 +104,13 @@ pub struct FreeSet {
     reserved_count: u64,
     /// While marked: the blob runs the group linked or gave back.
     group_runs: Vec<(u64, u32, BlobChange)>,
-    /// The free blocks the open writer group's checks counted on: an
-    /// upload must leave this many, so that re-applying the group after
-    /// a discard finds what its first pass found (DESIGN.md §6).
+    /// The free blocks the open writer group's checks counted on, each
+    /// plus the blocks the group then held: an upload must leave this
+    /// less what the group holds now, so that re-applying the group
+    /// after a discard finds what its first pass found (DESIGN.md §6).
     claim: u64,
+    /// Blocks the marked group allocated less those of them it freed.
+    group_net: i64,
 }
 
 fn page_count(blocks: u64) -> u64 {
@@ -165,6 +168,7 @@ impl FreeSet {
             reserved_count: 0,
             group_runs: Vec::new(),
             claim: 0,
+            group_net: 0,
         })
     }
 
@@ -209,6 +213,7 @@ impl FreeSet {
             reserved_count: 0,
             group_runs: td_alloc::with_capacity(GROUP_BLOB_RUNS)?,
             claim: 0,
+            group_net: 0,
         })
     }
 
@@ -317,6 +322,7 @@ impl FreeSet {
         if self.marked.is_some() {
             // Within the capacity checked above, so nothing grows.
             td_alloc::push(&mut self.allocs, found)?;
+            self.group_net += 1;
         }
         self.set_busy(found, true);
         self.set_live(found, true);
@@ -349,6 +355,7 @@ impl FreeSet {
             return Err(Error::Invalid("free set already marked"));
         }
         self.allocs.clear();
+        self.group_net = 0;
         let mark = ReleaseMark {
             releases: self.releases.len(),
         };
@@ -360,6 +367,7 @@ impl FreeSet {
     pub fn unmark(&mut self) {
         self.marked = None;
         self.allocs.clear();
+        self.group_net = 0;
         for i in 0..self.group_runs.len() {
             if let Some(&(start, blocks, BlobChange::GivenBack)) = self.group_runs.get(i) {
                 for b in start..start + u64::from(blocks) {
@@ -443,14 +451,15 @@ impl FreeSet {
         Ok(())
     }
 
-    /// The free blocks the open writer group counted on.
+    /// The free blocks an upload must leave for the open writer group:
+    /// what its checks counted on, less what it has allocated since.
     pub fn claim(&self) -> u64 {
-        self.claim
+        self.claim.saturating_add_signed(-self.group_net)
     }
 
     /// The open writer group's check counted on `blocks` free blocks.
     pub fn raise_claim(&mut self, blocks: u64) {
-        self.claim = self.claim.max(blocks);
+        self.claim = self.claim.max(blocks.saturating_add_signed(self.group_net));
     }
 
     /// The writer group ended, or a new one begins.
@@ -630,6 +639,9 @@ impl FreeSet {
         for b in start..end {
             self.set_live(b, false);
             self.set_busy(b, false);
+        }
+        if self.marked.is_some() {
+            self.group_net -= i64::from(blocks);
         }
         Ok(())
     }
