@@ -5070,6 +5070,16 @@ impl Runtime {
         Reply::Applied
     }
 
+    fn open_desktop_menu(&mut self) -> Result<(), String> {
+        let buttons = self.desktop.buttons | self.desktop.menu_buttons;
+        self.release_desktop_input()?;
+        self.desktop.menu_buttons = buttons;
+        self.bump_vm_revision()?;
+        self.desktop.launcher =
+            Some(crate::launcher::Launcher::remote().map_err(|_| String::new())?);
+        Ok(())
+    }
+
     fn desktop_menu_key(
         &mut self,
         code: u16,
@@ -5086,12 +5096,7 @@ impl Runtime {
             return Ok(None);
         }
         if self.desktop.launcher.is_none() {
-            let buttons = self.desktop.buttons | self.desktop.menu_buttons;
-            self.release_desktop_input()?;
-            self.desktop.menu_buttons = buttons;
-            self.bump_vm_revision()?;
-            self.desktop.launcher =
-                Some(crate::launcher::Launcher::remote().map_err(|_| String::new())?);
+            self.open_desktop_menu()?;
         } else {
             Seat::set(&mut self.desktop.menu_keys, key, true);
             match code {
@@ -5179,11 +5184,12 @@ impl Runtime {
         Ok(())
     }
 
+    /// Reports a new left press that no client owned.
     fn desktop_pointer_buttons(
         &mut self,
         buttons: u8,
         scroll: PointerScroll,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let time = self.desktop.time();
         let mut transitions = [PointerButtonInput {
             time,
@@ -5214,17 +5220,18 @@ impl Runtime {
             } else {
                 self.pointer_targets()
             };
-        let frames = self.pointer.frame(
-            time,
-            hover,
-            grab,
-            transitions.get(..count).ok_or("desktop buttons")?,
-            scroll,
-            |_| false,
-        )?;
+        let changes = transitions.get(..count).ok_or("desktop buttons")?;
+        let frames = self
+            .pointer
+            .frame(time, hover, grab, changes, scroll, |_| false)?;
+        let free_left_press = changes.iter().zip(&frames.owners).any(|(change, owner)| {
+            change.button == POINTER_BUTTON_LEFT
+                && change.state == PointerButtonState::Pressed
+                && *owner == PressOwner::Free
+        });
         self.desktop.buttons = buttons;
         self.publish_pointer(frames.frames);
-        Ok(())
+        Ok(free_left_press)
     }
 
     fn release_desktop_input(&mut self) -> Result<(), String> {
@@ -5331,7 +5338,9 @@ impl Runtime {
                     ),
                     _ => return Ok(Reply::Unavailable),
                 };
-                self.desktop_pointer_buttons(buttons, scroll)?;
+                if self.desktop_pointer_buttons(buttons, scroll)? && self.scene.launcher_pressed() {
+                    self.open_desktop_menu()?;
+                }
                 self.settle_cursor();
                 if !self.scene.locked() {
                     self.repaint()?;
@@ -18447,6 +18456,73 @@ mod tests {
             Reply::Unavailable
         );
         rt.detach_desktop().unwrap();
+        let lock = lock_surface(Some(&enrolled));
+        assert!(frames.lock().unwrap().iter().all(|frame| frame == &lock));
+    }
+
+    #[test]
+    fn viewer_click_opens_the_remote_launcher_only_on_a_free_left_press() {
+        use crate::desktop_wire::{Position, Reply, Request};
+        let (mut rt, frames) = recorded(true);
+        let enrolled = login(&[1, 1, 7, 7, 7, 7]).current().unwrap();
+        rt.first_paint(Some(&enrolled), None).unwrap();
+        let key = SurfaceKey {
+            client: 1,
+            object: 10,
+        };
+        rt.commit(key, surface([9, 8, 7, 0])).unwrap();
+        assert!(rt.attach_desktop());
+        let native = rt.desktop_image().unwrap().unwrap().output;
+        let image = rt
+            .desktop_frame(Request::SizedFrame {
+                width: 631,
+                height: 419,
+            })
+            .unwrap()
+            .unwrap();
+        let pointer = |output, x, y, buttons| Request::Pointer {
+            at: Position { output, x, y },
+            buttons,
+        };
+        assert_eq!(
+            rt.desktop_input(pointer(native, 12, 12, 1)).unwrap(),
+            Reply::StaleOutput
+        );
+        let send = |rt: &mut Runtime, x, y, buttons| {
+            rt.desktop_input(pointer(image.output, x, y, buttons))
+                .unwrap()
+        };
+        assert_eq!(send(&mut rt, 40, 60, 2), Reply::Applied);
+        assert_eq!(rt.pointer.grab_surface(), Some(key));
+        for (x, y, buttons) in [
+            (12, 12, 3),
+            (12, 12, 0),
+            (24, 12, 1),
+            (12, 12, 1),
+            (12, 12, 0),
+            (12, 12, 2),
+            (12, 12, 0),
+        ] {
+            assert_eq!(send(&mut rt, x, y, buttons), Reply::Applied);
+            assert!(rt.desktop.launcher.is_none());
+        }
+        assert_eq!(send(&mut rt, 12, 12, 1), Reply::Applied);
+        assert!(rt.desktop.launcher.is_some());
+        assert!(!rt.scene.launcher_visible());
+        let open = rt.desktop_image().unwrap().unwrap();
+        assert_eq!(&image.pixels[..4], &crate::bar::BACKGROUND);
+        assert_eq!(&open.pixels[..4], &crate::bar::INK);
+        for buttons in [1, 0] {
+            assert_eq!(send(&mut rt, 12, 12, buttons), Reply::Applied);
+            assert!(rt.desktop.launcher.is_some());
+        }
+        assert_eq!(send(&mut rt, 12, 12, 1), Reply::Applied);
+        assert!(rt.desktop.launcher.is_none());
+        assert_eq!(send(&mut rt, 12, 12, 0), Reply::Applied);
+        assert_eq!(rt.desktop_image().unwrap().unwrap().pixels, image.pixels);
+        rt.protect_desktop().unwrap();
+        assert_eq!(send(&mut rt, 12, 12, 1), Reply::Unavailable);
+        assert!(rt.desktop.launcher.is_none());
         let lock = lock_surface(Some(&enrolled));
         assert!(frames.lock().unwrap().iter().all(|frame| frame == &lock));
     }

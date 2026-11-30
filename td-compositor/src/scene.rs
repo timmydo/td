@@ -3633,6 +3633,7 @@ impl Scene {
         width: usize,
         height: usize,
     ) {
+        bar::paint_launcher_button(frame, width, height, width * 4, true);
         launcher.paint(frame, width, height, width * 4, &self.text);
     }
 

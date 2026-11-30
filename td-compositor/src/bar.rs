@@ -727,6 +727,27 @@ fn label_inset(cell_width: usize, label: &str) -> usize {
     cell_width.saturating_sub(Text::width(label)) / 2
 }
 
+pub(crate) fn paint_launcher_button(
+    frame: &mut [u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    launcher_open: bool,
+) {
+    // The button is inverted while the launcher is up, as the active
+    // workspace is: it says what the overlay came from.
+    let mark = if launcher_open {
+        let button = (0, 0, LAUNCHER_WIDTH, BAR_HEIGHT);
+        ui::fill(frame, width, height, stride, button, INK);
+        BACKGROUND
+    } else {
+        INK
+    };
+    for rect in launcher_mark() {
+        ui::fill(frame, width, height, stride, rect, mark);
+    }
+}
+
 /// Paint the strip across the top. The caller owns both the workspaces and
 /// the text, so this never reads a clock, a file, or a layout — the same
 /// split the launcher and the sheet have.
@@ -753,18 +774,7 @@ pub fn paint(
     // clamp here would read as though they did not.
     let bar = (0, 0, width, BAR_HEIGHT);
     ui::fill(frame, width, height, stride, bar, BACKGROUND);
-    // The button is inverted while the launcher is up, as the active
-    // workspace is: it says what the overlay came from.
-    let mark = if launcher_open {
-        let button = (0, 0, LAUNCHER_WIDTH, BAR_HEIGHT);
-        ui::fill(frame, width, height, stride, button, INK);
-        BACKGROUND
-    } else {
-        INK
-    };
-    for rect in launcher_mark() {
-        ui::fill(frame, width, height, stride, rect, mark);
-    }
+    paint_launcher_button(frame, width, height, stride, launcher_open);
     let mut label = [0u8; 3];
     for (number, at, cell_width) in cells(desks) {
         let cell = (at, 0, cell_width, BAR_HEIGHT);

@@ -52,7 +52,8 @@ Resolve protected surfaces by trusted compositor or launch authority.
 Root gives the notebook the protected Wayland socket. The server withholds
 the remote seat while a client on that socket can own a surface.
 
-F8 opens the viewer’s application launcher, including on an empty workspace.
+Click the top-left menu button in the remote desktop or press F8 with the
+viewer focused to open the application launcher, including on an empty workspace.
 Type to filter, then press Enter or click a row to launch a terminal,
 text editor, photo viewer or disk usage window. These use the same fixed
 launch requests as the physical launcher. With the launcher open, 1–9 select

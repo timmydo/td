@@ -8401,7 +8401,8 @@ the output layout before admitting another viewer.
 
 ## Remote application navigation
 
-`REMOTE-DESKTOP.md` specifies the viewer’s F8 launcher, ordinary program
+A free left press on the bar's launcher button or F8 opens the viewer's
+application launcher. `REMOTE-DESKTOP.md` specifies its ordinary program
 allowlist and workspace controls. Its card belongs to the remote input
 seat and is drawn into remote frames. Physical scanout and secure attention
 continue through the local presentation path.
