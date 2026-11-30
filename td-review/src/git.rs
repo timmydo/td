@@ -1189,7 +1189,7 @@ impl Git {
             if !run.ok {
                 return Err(io::Error::other(run.failure()));
             }
-            match parse_head_claim(&run.stdout, &refname) {
+            match parse_head_claim(&run.stdout, short) {
                 // Decisive: one endpoint protecting the branch is enough.
                 HeadClaim::Default => return Ok(HeadClaim::Default),
                 HeadClaim::Unnamed => unnamed = true,
@@ -1334,19 +1334,18 @@ pub fn parse_branches(out: &str, base: &str, remotes: &[String]) -> Vec<Branch> 
 /// Ref names are compared whole. ls-remote matches its patterns by tail, so the
 /// exact compare is what keeps `refs/heads/refs/heads/<short>` from answering
 /// for `<short>` — not any assumption about what a caller passed in.
-fn parse_head_claim(out: &str, refname: &str) -> HeadClaim {
+pub fn parse_head_claim(out: &str, short: &str) -> HeadClaim {
     let mut head_oid = None;
     let mut branch_oid = None;
     for line in out.lines() {
-        let (value, name) = match line.split_once('\t') {
-            Some((v, n)) => (v.trim(), n.trim()),
-            None => continue,
+        let Some((value, name)) = line.split_once('\t') else {
+            continue;
         };
         match (value.strip_prefix("ref: "), name) {
             // A symref for HEAD settles it either way, including one aimed
             // outside refs/heads: whatever it is, it is not this branch.
             (Some(target), "HEAD") => {
-                return if target == refname {
+                return if target.strip_prefix("refs/heads/") == Some(short) {
                     HeadClaim::Default
                 } else {
                     HeadClaim::NotDefault
@@ -1354,7 +1353,7 @@ fn parse_head_claim(out: &str, refname: &str) -> HeadClaim {
             }
             (Some(_), _) => {}
             (None, "HEAD") => head_oid = Some(value),
-            (None, n) if n == refname => branch_oid = Some(value),
+            (None, n) if n.strip_prefix("refs/heads/") == Some(short) => branch_oid = Some(value),
             (None, _) => {}
         }
     }
@@ -1989,13 +1988,22 @@ mod tests {
     }
 
     fn claim(out: &str) -> HeadClaim {
-        parse_head_claim(out, "refs/heads/work-1")
+        parse_head_claim(out, "work-1")
     }
 
     #[test]
     fn a_symref_naming_the_branch_is_the_default_branch() {
         let out = "ref: refs/heads/work-1\tHEAD\naaa\tHEAD\naaa\trefs/heads/work-1\n";
         assert_eq!(claim(out), HeadClaim::Default);
+    }
+
+    #[test]
+    fn head_claim_preserves_significant_unicode_whitespace() {
+        let out = "ref: refs/heads/release\u{a0}\tHEAD\naaa\tHEAD\n";
+        assert_eq!(parse_head_claim(out, "release\u{a0}"), HeadClaim::Default);
+        assert_eq!(parse_head_claim(out, "release"), HeadClaim::NotDefault);
+        let unnamed = "aaa\tHEAD\nbbb\trefs/heads/release\u{a0}\n";
+        assert_eq!(parse_head_claim(unnamed, "release"), HeadClaim::Unnamed);
     }
 
     #[test]

@@ -764,6 +764,16 @@ branches and their review records, `r` replays the branch's commits onto main,
 `p` pushes, and `w` sweeps fully landed worktrees. Rebase landing preserves
 each commit, subject, body, and review record. The post-push branch and worktree
 sweeps remove fully landed ordinary branches and skip `-rolling` workstreams.
+Press `C` to preview remote branches whose fetched tip's committer date is
+more than seven days old. The plan covers all rows across pushable remotes,
+including unmerged branches. It keeps the selected base, main, master,
+remote default branches and `-rolling` workstreams. Confirm with `y` to
+delete the listed tips. From the command line, `td-review --cleanup` shows
+the plan and `td-review --cleanup --yes` applies it. A lease protects each
+remote copy if someone pushes to it after the last fetch. If a remote
+cannot be checked, cleanup reports it, processes the other remotes, and
+returns a failure status on the command line.
+
 Started with `--choose-repo` instead of in a work tree, it first opens a
 chooser: the repositories its window opened before, most recent first
 (saved in `~/.config/td-review/repositories`, which no application view

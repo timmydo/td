@@ -5,6 +5,7 @@ use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use crate::cleanup;
 use crate::git::{self, now_unix, Branch, DefaultRemote, Git};
 use crate::land::{self, Mode, Outcome, Preview};
 use crate::record;
@@ -28,6 +29,7 @@ enum Prompt {
     /// runs on the keystroke, so it raises nothing.
     Squash,
     Conflict,
+    Cleanup(Vec<cleanup::Candidate>),
     /// Delete a hand-picked branch (`D`), whose relation to anything landed is
     /// unknown. The targets are pinned when the prompt is raised, so confirming
     /// cannot delete more than was shown. Branches landed in this session are
@@ -402,6 +404,10 @@ impl App {
                     " unfinished landing:  [l]/Esc leave it and quit   [d] discard (abort + reset --hard)"
                         .to_string()
                 }
+                Prompt::Cleanup(_) => {
+                    f.push_text(" Delete all listed branches, including unmerged work?  [y] delete  [n] keep", Style::bar(YELLOW));
+                    return;
+                }
                 Prompt::Delete { short, targets } => {
                     // The bar clips from the right, so it reads warning first,
                     // then WHAT is being deleted and from WHERE. The key hints
@@ -581,7 +587,7 @@ impl App {
         self.footer(
             f,
             &format!(
-                " {KEYS_HINT} · Return review · f/F fetch · p/P push+clean up · / filter · D delete · w worktrees · q quit"
+                " {KEYS_HINT} · Return review · f/F fetch · p/P push+clean up · / filter · D delete · C cleanup · w worktrees · q quit"
             ),
         );
     }
@@ -715,6 +721,7 @@ impl App {
                     self.offer_delete(&refname, term)?;
                 }
             }
+            Key::Char('C') => self.offer_cleanup(term)?,
             Key::Char('w') => {
                 self.log.clear();
                 self.offer_sweep(term);
@@ -1063,7 +1070,8 @@ impl App {
             at.min(total.saturating_sub(height))
         };
         match (&self.prompt, &self.screen) {
-            (Some(Prompt::Delete { .. } | Prompt::Sweep { .. }), _) | (None, Screen::Log) => {
+            (Some(Prompt::Delete { .. } | Prompt::Sweep { .. } | Prompt::Cleanup(_)), _)
+            | (None, Screen::Log) => {
                 self.log_scroll = by(self.log_scroll, view::wrapped_len(&self.log, cols));
             }
             (Some(_), _) => {}
@@ -1111,7 +1119,9 @@ impl App {
             // Scrolling the plan is not answering it: the pane lists every
             // remote the delete would reach, and that can be longer than the
             // screen.
-            Some(Prompt::Delete { .. }) if is_scroll(key) => {
+            Some(Prompt::Delete { .. } | Prompt::Sweep { .. } | Prompt::Cleanup(_))
+                if is_scroll(key) =>
+            {
                 self.log_scroll =
                     scroll_by(self.log_scroll, key, self.log_rows(term), term.size().0);
             }
@@ -1133,11 +1143,15 @@ impl App {
                     }
                 }
             }
-            // Same as a delete: the plan can outrun the screen, so scrolling it
-            // is not answering it.
-            Some(Prompt::Sweep { .. }) if is_scroll(key) => {
-                self.log_scroll =
-                    scroll_by(self.log_scroll, key, self.log_rows(term), term.size().0);
+            Some(Prompt::Cleanup(_)) => {
+                let Some(Prompt::Cleanup(plan)) = self.prompt.take() else {
+                    return Ok(Flow::Continue);
+                };
+                if matches!(key, Key::Char('y') | Key::Char('Y')) {
+                    self.run_cleanup(&plan, term)?;
+                } else {
+                    self.note("kept every branch", Style::dim());
+                }
             }
             Some(Prompt::Sweep { .. }) => {
                 let Some(Prompt::Sweep { paths }) = self.prompt.take() else {
@@ -1705,6 +1719,65 @@ impl App {
             ));
         }
         Ok(Proof::Carried(tracked))
+    }
+
+    fn offer_cleanup(&mut self, term: &mut dyn Ui) -> io::Result<()> {
+        self.screen = Screen::Log;
+        self.log_title = td_alloc::string("Remote branches older than seven days")
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        self.log.clear();
+        self.log_scroll = 0;
+        self.note("Checking remote branches…", Style::dim());
+        self.redraw(term)?;
+        let plan = match cleanup::plan(&self.git, &self.base, now_unix()) {
+            Ok(plan) => plan,
+            Err(e) => {
+                let msg = td_alloc::format(format_args!("Cleanup failed: {e}"))
+                    .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                self.note(msg, Style::fg(RED));
+                return Ok(());
+            }
+        };
+        for warning in plan.warnings {
+            td_alloc::push(&mut self.log, Line::new(warning, Style::fg(YELLOW)))
+                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        }
+        for item in &plan.candidates {
+            let text = td_alloc::format(format_args!(
+                "{}/{}  {}",
+                item.target.remote, item.short, item.target.oid
+            ))
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            td_alloc::push(&mut self.log, Line::new(text, Style::fg(YELLOW)))
+                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        }
+        if plan.candidates.is_empty() {
+            self.note("No remote branches eligible for cleanup.", Style::dim());
+        } else {
+            self.ask(Prompt::Cleanup(plan.candidates));
+        }
+        Ok(())
+    }
+
+    fn run_cleanup(&mut self, plan: &[cleanup::Candidate], term: &mut dyn Ui) -> io::Result<()> {
+        self.note("Deleting listed branches…", Style::fg(YELLOW));
+        self.redraw(term)?;
+        let mut all_ok = true;
+        for item in plan {
+            let result = item.delete(&self.git, &self.base)?;
+            all_ok &= result.all_ok;
+            for line in result.log {
+                td_alloc::push(&mut self.log, line).map_err(|_| io::ErrorKind::OutOfMemory)?;
+            }
+        }
+        self.log_to_end(term);
+        if all_ok {
+            self.note("Deleted listed branches.", Style::fg(GREEN));
+        } else {
+            self.note("Some branch deletions failed.", Style::fg(RED));
+        }
+        self.refresh_quietly();
+        Ok(())
     }
 
     /// Raise the worktree sweep (`w`): list every worktree with the reason it is
@@ -2334,6 +2407,46 @@ mod tests {
             let current = AtomicU64::new(app.checks_revision());
             app.finish_checks(job.run(app.git(), &current).unwrap().unwrap());
         }
+    }
+
+    #[test]
+    #[ignore = "drives a real git repo; the host preflight supplies git"]
+    fn cleanup_confirmation_holds_to_the_previewed_tip() {
+        let (root, work) = repo("cleanup");
+        let remote = root.join("origin.git");
+        git_in(&work, &["checkout", "-b", "old"]);
+        let commit = Command::new("git")
+            .current_dir(&work)
+            .env("GIT_COMMITTER_DATE", "2001-01-01T00:00:00Z")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["commit", "--allow-empty", "-m", "old tip"])
+            .output()
+            .unwrap();
+        assert!(commit.status.success());
+        git_in(&work, &["push", "origin", "old"]);
+        git_in(&work, &["checkout", "main"]);
+        let old = git_in(&remote, &["rev-parse", "refs/heads/old"]);
+        let mut app = app_on(&work);
+        let mut ui = FakeUi::new();
+
+        app.handle(Key::Char('C'), &mut ui).unwrap();
+        app.redraw(&mut ui).unwrap();
+        assert!(ui.last().contains("origin/old"));
+        assert!(matches!(app.prompt, Some(Prompt::Cleanup(_))));
+        app.handle(Key::Char('n'), &mut ui).unwrap();
+        assert_eq!(git_in(&remote, &["rev-parse", "refs/heads/old"]), old);
+
+        app.handle(Key::Char('q'), &mut ui).unwrap();
+        app.handle(Key::Char('C'), &mut ui).unwrap();
+        assert!(matches!(app.prompt, Some(Prompt::Cleanup(_))));
+        git_in(&remote, &["branch", "-f", "old", "main"]);
+        git_in(&work, &["fetch", "origin"]);
+        app.handle(Key::Char('y'), &mut ui).unwrap();
+        assert!(app.status.contains("failed"), "{}", app.status);
+        assert_eq!(
+            git_in(&remote, &["rev-parse", "old"]),
+            git_in(&remote, &["rev-parse", "main"])
+        );
     }
 
     #[test]

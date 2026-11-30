@@ -10,6 +10,7 @@
 
 mod app;
 mod chooser;
+mod cleanup;
 mod git;
 mod keys;
 mod land;
@@ -58,6 +59,9 @@ options:
                       not — it names a branch, not a push; needs --yes
       --delete-landed with --land --push, delete the branch once it is
                       published, from the remotes the push reached
+      --cleanup       list remote branches whose fetched tip commit is older
+                      than seven days, including unmerged branches. Keeps
+                      protected and -rolling branches. Delete with --yes
       --prune-worktrees
                       show the worktrees whose branch has fully landed (clean,
                       unpushed, not -rolling); removes them with --yes
@@ -65,7 +69,7 @@ options:
   -h, --help          this text
 
 keys (window; it opens on $WAYLAND_DISPLAY):
-  j/k move   Return review   r reload   / filter   D delete   w worktrees
+  j/k move   Return review   r reload   / filter   D delete   C cleanup   w worktrees
   ?/F1 keys, as does a click on the footer   q quit
   a click selects a row, a double click reviews it
   f fetch the base's remote   F fetch every remote
@@ -90,6 +94,7 @@ struct Args {
     expect_base: Option<String>,
     delete: Option<String>,
     delete_landed: bool,
+    cleanup: bool,
     prune_worktrees: bool,
     yes: bool,
 }
@@ -108,6 +113,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         expect_base: None,
         delete: None,
         delete_landed: false,
+        cleanup: false,
         prune_worktrees: false,
         yes: false,
     };
@@ -157,6 +163,10 @@ fn parse_args() -> Result<Option<Args>, String> {
                 bare()?;
                 args.delete_landed = true
             }
+            "--cleanup" => {
+                bare()?;
+                args.cleanup = true
+            }
             "--prune-worktrees" => {
                 bare()?;
                 args.prune_worktrees = true
@@ -204,6 +214,7 @@ fn run(args: Args) -> io::Result<ExitCode> {
             || args.preview.is_some()
             || args.land.is_some()
             || args.delete.is_some()
+            || args.cleanup
             || args.prune_worktrees
             || args.squash
             || args.push
@@ -247,10 +258,11 @@ fn run(args: Args) -> io::Result<ExitCode> {
         + u8::from(args.preview.is_some())
         + u8::from(args.land.is_some())
         + u8::from(args.delete.is_some())
+        + u8::from(args.cleanup)
         + u8::from(args.prune_worktrees);
     if modes > 1 {
         return Err(io::Error::other(
-            "--list, --preview, --land, --delete and --prune-worktrees are mutually exclusive",
+            "--list, --preview, --land, --delete, --cleanup and --prune-worktrees are mutually exclusive",
         ));
     }
     if args.land.is_none() && args.push {
@@ -264,9 +276,14 @@ fn run(args: Args) -> io::Result<ExitCode> {
             "--expect/--expect-base are only meaningful with --land",
         ));
     }
-    if args.land.is_none() && args.delete.is_none() && !args.prune_worktrees && args.yes {
+    if args.land.is_none()
+        && args.delete.is_none()
+        && !args.cleanup
+        && !args.prune_worktrees
+        && args.yes
+    {
         return Err(io::Error::other(
-            "--yes is only meaningful with --land, --delete or --prune-worktrees",
+            "--yes is only meaningful with --land, --delete, --cleanup or --prune-worktrees",
         ));
     }
     if args.delete_landed && !(args.land.is_some() && args.push) {
@@ -276,6 +293,9 @@ fn run(args: Args) -> io::Result<ExitCode> {
     }
     if args.list {
         return list_branches(&git, &args.base).map(|()| ExitCode::SUCCESS);
+    }
+    if args.cleanup {
+        return cleanup_branches(&git, &args.base, args.yes);
     }
     if args.prune_worktrees {
         return prune_worktrees(&git, &args.base, args.yes);
@@ -330,6 +350,55 @@ fn list_branches(git: &Git, base: &str) -> io::Result<()> {
         )?;
     }
     Ok(())
+}
+
+fn cleanup_branches(git: &Git, base: &str, yes: bool) -> io::Result<ExitCode> {
+    let plan = cleanup::plan(git, base, now_unix())?;
+    let mut out = io::stdout().lock();
+    let mut code = ExitCode::SUCCESS;
+    for warning in &plan.warnings {
+        writeln!(out, "{}", scrub(warning))?;
+        code = ExitCode::FAILURE;
+    }
+    if plan.candidates.is_empty() {
+        writeln!(out, "No remote branches eligible for cleanup.")?;
+        return Ok(code);
+    }
+    for item in &plan.candidates {
+        writeln!(
+            out,
+            "{}/{}  {}",
+            scrub(&item.target.remote),
+            scrub(&item.short),
+            item.target.oid
+        )?;
+    }
+    if !yes {
+        writeln!(
+            out,
+            "Run with --yes to delete eligible branches, including unmerged work."
+        )?;
+        return Ok(code);
+    }
+    out.flush()?;
+    let mut removed = 0;
+    for item in plan.candidates {
+        let result = item.delete(git, base)?;
+        removed += result.count();
+        if !result.all_ok {
+            code = ExitCode::FAILURE;
+        }
+        for line in result.log {
+            if let Err(e) = writeln!(out, "{}", scrub(&line.text)) {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "td-review: {removed} remote branch deletion(s) completed before output failed"
+                );
+                return Err(e);
+            }
+        }
+    }
+    Ok(code)
 }
 
 /// Show what the worktree sweep would remove, and with `--yes` remove it. The

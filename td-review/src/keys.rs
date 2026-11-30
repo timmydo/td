@@ -32,6 +32,12 @@ const LIST: &[(&str, &str)] = &[
          pane names the one that could not, and then it asks",
     ),
     (
+        "C",
+        "preview cleanup across all remotes, including filtered-out rows. Confirm to \
+         delete branches whose tip commit is older than seven days, even if unmerged. \
+         Protected and -rolling branches are kept.",
+    ),
+    (
         "w",
         "sweep worktrees whose branch has fully landed (clean, unpushed, not \
          -rolling); every other one says why it stays",

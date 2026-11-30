@@ -1970,11 +1970,12 @@ fn flag_combinations_that_do_nothing_are_rejected() -> Res<()> {
             ],
             "mutually exclusive",
         ),
+        (vec!["--cleanup", "--list", "--yes"], "mutually exclusive"),
         (vec!["--push"], "--push is only meaningful with --land"),
         (vec!["--squash"], "--squash is only meaningful with --land"),
         (
             vec!["--yes"],
-            "--yes is only meaningful with --land, --delete or --prune-worktrees",
+            "--yes is only meaningful with --land, --delete, --cleanup or --prune-worktrees",
         ),
         (
             vec!["--expect", "deadbeef"],
@@ -3515,5 +3516,94 @@ fn failed_deletion_output_reports_the_refs_already_removed() -> Res<()> {
         "{diagnostic}"
     );
     assert!(!remote_has_branch(&s.origin)? && !remote_has_branch(&s.backup)?);
+    Ok(())
+}
+
+#[test]
+fn cleanup_deletes_only_the_previewed_old_remote_copies() -> Res<()> {
+    let s = scenario("cleanup")?;
+    let feature = "work-0001-feature";
+    for branch in [
+        "master",
+        "keep-rolling",
+        "trunk",
+        "integration",
+        "topic/old",
+    ] {
+        git(
+            &s.work,
+            &["push", "backup", &format!("main:refs/heads/{branch}")],
+        )?;
+    }
+    git(&s.backup, &["symbolic-ref", "HEAD", "refs/heads/trunk"])?;
+    git(&s.work, &["branch", "integration"])?;
+    git(&s.work, &["branch", "topic/old"])?;
+    git(&s.work, &["commit", "--allow-empty", "-m", "fresh tip"])?;
+    git(
+        &s.work,
+        &["push", "backup", &format!("HEAD:refs/heads/{feature}")],
+    )?;
+    let mode = ["--base", "integration", "--cleanup"];
+    let (ok, preview) = review(&s.work, &mode)?;
+    assert!(ok, "{preview}");
+    let refs = |dir: &Path| git(dir, &["for-each-ref", "--format=%(refname)", "refs/heads"]);
+    let before = refs(&s.backup)?;
+    assert!(refs(&s.origin)?.contains(feature));
+    assert!(before.contains("topic/old"));
+    assert!(preview.contains("origin/work-0001-feature"), "{preview}");
+    assert!(preview.contains("backup/topic/old"), "{preview}");
+    for kept in [
+        "backup/work-0001-feature",
+        "backup/trunk",
+        "backup/main",
+        "backup/master",
+        "backup/keep-rolling",
+        "backup/integration",
+        "archive/",
+    ] {
+        assert!(!preview.contains(kept), "{preview}");
+    }
+
+    let (ok, deleted) = review(&s.work, &["--base", "integration", "--cleanup", "--yes"])?;
+    assert!(ok, "{deleted}");
+    assert!(!refs(&s.origin)?.contains(feature));
+    assert_eq!(
+        refs(&s.backup)?,
+        before.replace("refs/heads/topic/old\n", "")
+    );
+    assert!(refs(&s.work)?.contains("refs/heads/topic/old"));
+    let (ok, empty) = review(&s.work, &mode)?;
+    assert!(
+        ok && empty.contains("No remote branches eligible"),
+        "{empty}"
+    );
+    Ok(())
+}
+
+#[test]
+fn cleanup_skips_unreachable_remotes_and_non_utf8_refs() -> Res<()> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let s = scenario("cleanup-partial")?;
+    git(&s.work, &["push", "backup", "main:refs/heads/old"])?;
+    git(
+        &s.work,
+        &["remote", "set-url", "--push", "backup", "missing.git"],
+    )?;
+    let bad_name = OsStr::from_bytes(b"refs/remotes/origin/non-utf8-\xff");
+    let set = Command::new("git")
+        .current_dir(&s.work)
+        .arg("update-ref")
+        .arg(bad_name)
+        .arg("main")
+        .output()?;
+    assert!(set.status.success());
+    let (ok, log) = review(&s.work, &["--cleanup", "--yes"])?;
+    assert!(
+        !ok && log.contains("Skipped backup") && log.contains("non-UTF-8"),
+        "{log}"
+    );
+    assert!(!remote_has_branch(&s.origin)?);
+    assert!(git(&s.backup, &["show-ref", "--verify", "refs/heads/old"]).is_ok());
     Ok(())
 }
