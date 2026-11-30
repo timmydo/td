@@ -23,19 +23,23 @@ use crate::io::{Clock, IoOp, Storage};
 use crate::key::KEY_MAX;
 use crate::layout::{verify, Block, Header, Kind, Pointer, BLOCK, BLOCK64};
 use crate::log::{
-    EntryHeader, GroupBuf, Mirror, Op, Ring, Seal, TxnRecord, Txns, HEADER, MAX_COUNT, MAX_PAYLOAD,
-    MAX_RESULT, MAX_TXN_PAYLOAD, PROBE, SECTOR64,
+    ops_len, EntryHeader, GroupBuf, Mirror, Op, Ring, Seal, Txns, HEADER, MAX_COUNT, MAX_PAYLOAD,
+    MAX_RESULT, MAX_TXN_PAYLOAD, PROBE, SECTOR64, TXN_FIXED,
 };
 use crate::page::{Node, INLINE_MAX};
+use crate::receipt::{
+    self, Head, Status, DAY_MS, GRACE_MS, MAINTENANCE_RECEIPTS, MAX_STATEMENTS, NO_OP_ID,
+};
+pub use crate::receipt::{RECEIPTS, RECEIPT_EXPIRY};
 use crate::store::{Checkpoint, CreateOptions, Store};
 use crate::superblock::{self, Superblock};
 
-/// Reserved tree ids (DESIGN.md §8). The directory is the engine's own;
-/// ids 6..16 are reserved for later system relations.
+/// Reserved tree ids (DESIGN.md §8). The directory and the receipt
+/// trees, [`RECEIPTS`] and [`RECEIPT_EXPIRY`], are the engine's own;
+/// ids 7..16 are reserved for later system relations.
 pub const DIRECTORY: u32 = 0;
 pub const CATALOG: u32 = 1;
 pub const SCHEMA_LEDGER: u32 = 2;
-pub const RECEIPTS: u32 = 3;
 pub const BLOBS: u32 = 4;
 pub const STATISTICS: u32 = 5;
 pub const FIRST_USER_TREE: u32 = 16;
@@ -139,39 +143,106 @@ pub struct Published {
     pub trees: u32,
 }
 
+/// A client transaction (DESIGN.md §12). Statements and roles are
+/// the caller's persistent ids; the engine stores and compares them.
+#[derive(Clone, Copy, Debug)]
+pub struct TxnRequest<'a> {
+    /// Nonzero.
+    pub role: u16,
+    /// All zero: no receipt, for operations idempotent by construction.
+    pub op_id: [u8; 16],
+    /// The store epoch the client read; another aborts it.
+    pub epoch: [u8; 16],
+    /// At most 24 h ahead of the store clock.
+    pub expires_ms: u64,
+    pub schema_version: u64,
+    /// The statements called, at most 64.
+    pub statements: &'a [u32],
+    /// The canonical calls and parameters; the request digest is
+    /// SHA-256 over the role, the epoch and these bytes.
+    pub request: &'a [u8],
+    /// What the receipt stores as the transaction's result, at most
+    /// 16 KiB.
+    pub result: &'a [u8],
+    pub ops: &'a [Op<'a>],
+}
+
+/// `Resolve` (DESIGN.md §12): what became of (`role`, `op_id`).
+#[derive(Clone, Copy)]
+pub struct ResolveRequest<'a> {
+    pub role: u16,
+    pub op_id: [u8; 16],
+    /// The epoch and expiry the original `Txn` carried.
+    pub epoch: [u8; 16],
+    pub expires_ms: u64,
+    /// Whether the role still holds every statement a receipt lists;
+    /// its result is answered only then.
+    pub holds: &'a dyn Fn(&[u32]) -> bool,
+}
+
+/// One request of a [`Engine::run_group`] call.
+#[derive(Clone, Copy)]
+pub enum Request<'a> {
+    Txn(TxnRequest<'a>),
+    Resolve(ResolveRequest<'a>),
+}
+
+/// Why a request was definitely not applied, by the receipt rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TxnOutcome {
-    /// Durable at this commit sequence.
+pub enum Abort {
+    /// The request named another store epoch.
+    EpochChanged,
+    /// Past its expiry, with no receipt.
+    Expired,
+    /// A receipt for its `op_id` holds another request's digest.
+    Mismatch,
+    /// A `Resolve` fenced its `op_id`.
+    Abandoned,
+}
+
+/// The engine's answer to one request (DESIGN.md §12, "Outcomes").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Durable at this commit sequence: committed now, or earlier as a
+    /// receipt says.
     Committed(u64),
-    /// Definitely not applied.
+    /// Definitely not applied, by the receipt rules.
+    Aborted(Abort),
+    /// Refused by the engine with nothing applied: `Invalid`, `Space`,
+    /// `Busy` and the like.
     Rejected(Error),
+    /// `Resolve`: never applied, and now fenced.
+    Absent,
+    /// `Resolve`: no proof either way.
+    Forgotten,
 }
 
 /// What [`Engine::run_group`] did with each transaction, in order.
 #[derive(Clone, Copy, Debug)]
 pub struct GroupOutcome {
-    results: [TxnOutcome; GROUP_MAX],
+    results: [Outcome; GROUP_MAX],
     len: usize,
     /// Log entries (commit groups) written.
     pub groups: u32,
+    /// Transactions and fences committed by this call.
     pub committed: u32,
 }
 
 impl GroupOutcome {
     fn new(len: usize) -> Self {
         Self {
-            results: [TxnOutcome::Rejected(Error::Busy("not run")); GROUP_MAX],
+            results: [Outcome::Rejected(Error::Busy("not run")); GROUP_MAX],
             len,
             groups: 0,
             committed: 0,
         }
     }
 
-    pub fn results(&self) -> &[TxnOutcome] {
+    pub fn results(&self) -> &[Outcome] {
         self.results.get(..self.len).unwrap_or_default()
     }
 
-    fn set(&mut self, i: usize, outcome: TxnOutcome) {
+    fn set(&mut self, i: usize, outcome: Outcome) {
         if let Some(r) = self.results.get_mut(i) {
             *r = outcome;
         }
@@ -207,18 +278,57 @@ struct Touched {
     changed: bool,
 }
 
-/// The transactions of the group being built, by index into the call's
-/// slice, in commit order.
+/// One commit of a group, by index into the call's requests.
+#[derive(Clone, Copy, Debug)]
+enum Member {
+    Txn(usize),
+    /// A `Resolve`'s `Abandoned` receipt.
+    Fence(usize),
+    /// A maintenance step's deletions.
+    Maintenance,
+}
+
+/// What [`Engine::admit`] decided for a request.
+enum Admit {
+    Answer(Outcome),
+    Apply(Member),
+}
+
+/// The commits of the group being built, in commit order.
 struct Members {
     first_seq: u64,
-    idx: [usize; GROUP_MAX],
+    list: [Member; GROUP_MAX],
     len: usize,
 }
 
 impl Members {
-    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
-        self.idx.iter().copied().take(self.len)
+    fn iter(&self) -> impl Iterator<Item = Member> + '_ {
+        self.list.iter().copied().take(self.len)
     }
+}
+
+/// A receipt one maintenance step deletes.
+#[derive(Clone, Copy, Debug)]
+struct Victim {
+    role: u16,
+    op_id: [u8; 16],
+    expires_ms: u64,
+    parts: u8,
+    /// Its role is dead: it does not move the horizon.
+    dead: bool,
+}
+
+/// What one [`Engine::maintain`] step did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Maintenance {
+    /// Receipts deleted.
+    pub deleted: u32,
+    /// The receipt horizon after the step.
+    pub horizon: u64,
+    /// More receipts are due now: run another step.
+    pub more: bool,
+    /// The step's commit, if it deleted anything.
+    pub commit_seq: Option<u64>,
 }
 
 const NO_ID: u64 = u64::MAX;
@@ -319,7 +429,7 @@ fn unsealed_ptr(ptr: Pointer) -> bool {
 
 /// Whether a transaction may create tree `tree`.
 fn creatable(tree: u32) -> bool {
-    (CATALOG..=STATISTICS).contains(&tree) || tree >= FIRST_USER_TREE
+    ((CATALOG..=STATISTICS).contains(&tree) && tree != RECEIPTS) || tree >= FIRST_USER_TREE
 }
 
 fn check_kv(key: &[u8], value: Option<&[u8]>) -> Result<(), Error> {
@@ -332,30 +442,103 @@ fn check_kv(key: &[u8], value: Option<&[u8]>) -> Result<(), Error> {
     Ok(())
 }
 
-/// A transaction's log bytes, refusing what could never commit.
-fn txn_size(txn: &TxnRecord<'_>) -> Result<usize, Error> {
-    let n = txn
-        .encoded_len()
-        .ok_or(Error::Invalid("transaction field too long"))?;
-    if n > MAX_TXN_PAYLOAD || txn.result.len() > MAX_RESULT || txn.ops.len() > MAX_TXN_OPS {
-        return Err(Error::Invalid("transaction too large"));
+/// A request's log bytes at most, refusing what could never commit.
+fn request_size(req: &Request<'_>) -> Result<usize, Error> {
+    let too_large = Error::Invalid("transaction too large");
+    match req {
+        Request::Txn(t) => {
+            if t.role == 0 {
+                return Err(Error::Invalid("role 0"));
+            }
+            if t.statements.len() > MAX_STATEMENTS {
+                return Err(Error::Invalid("more than 64 statements"));
+            }
+            if t.result.len() > MAX_RESULT {
+                return Err(Error::Invalid("result too large"));
+            }
+            let receipt_ops = if t.op_id == NO_OP_ID {
+                0
+            } else {
+                receipt::MAX_OPS
+            };
+            if t.ops.len().saturating_add(receipt_ops) > MAX_TXN_OPS {
+                return Err(too_large);
+            }
+            let mut n = ops_len(t.ops).ok_or(Error::Invalid("transaction field too long"))?;
+            if t.op_id != NO_OP_ID {
+                let head = Head::new(
+                    Status::Committed,
+                    [0; 32],
+                    0,
+                    t.expires_ms,
+                    t.schema_version,
+                    t.statements,
+                    t.result.len(),
+                )?;
+                let rows = receipt::Rows::new(t.role, &t.op_id, &head, t.result)?;
+                n = n
+                    .saturating_add(receipt::TREES_LEN)
+                    .saturating_add(rows.encoded_len());
+            }
+            if n > MAX_TXN_PAYLOAD {
+                return Err(too_large);
+            }
+            Ok(n)
+        }
+        Request::Resolve(r) => {
+            if r.role == 0 || r.op_id == NO_OP_ID {
+                return Err(Error::Invalid("resolve needs a role and an op_id"));
+            }
+            Ok(fence_size(r.role, &r.op_id))
+        }
     }
-    Ok(n)
 }
+
+/// Log bytes of a fence receipt's record, its trees' creation included.
+fn fence_size(role: u16, op_id: &[u8; 16]) -> usize {
+    let rows = Head::new(Status::Abandoned, [0; 32], 0, 0, 0, &[], 0)
+        .and_then(|head| receipt::Rows::new(role, op_id, &head, &[]).map(|r| r.encoded_len()));
+    TXN_FIXED + receipt::TREES_LEN + rows.unwrap_or(0)
+}
+
+/// The receipt trees a maintenance step changes.
+const MAINTENANCE_TREES: u64 = 2;
+
+/// The least space reserve (DESIGN.md §6): what a one-receipt maintenance
+/// step needs beyond the floor the last insert left. Its last op owes a
+/// directory update for each receipt tree beyond an insert's one tree,
+/// and before it the step has copied a path in each.
+pub const RESERVE_MIN: u64 = 2 * MAINTENANCE_TREES * OP_BLOCKS;
 
 /// Blocks withheld from ordinary transactions in a grid of `grid`
 /// blocks (DESIGN.md §6): 2% of it, but at least 1,024 blocks or, in a
-/// grid too small for that to leave room, a sixteenth of it.
+/// grid too small for that to leave room, a sixteenth of it; and never
+/// under [`RESERVE_MIN`] unless that is over a quarter of the grid.
 pub fn space_reserve(grid: u64) -> u64 {
-    (grid / 50).max((grid / 16).min(1024))
+    (grid / 50)
+        .max((grid / 16).min(1024))
+        .max(RESERVE_MIN.min(grid / 4))
 }
 
-/// Whether a transaction may use the space reserve: one that only
-/// deletes and drops (DESIGN.md §6), until commands can declare it.
-fn reclaims(txn: &TxnRecord<'_>) -> bool {
-    txn.ops
-        .iter()
-        .all(|op| matches!(op, Op::Delete { .. } | Op::TreeDrop { .. }))
+/// Whether a transaction reclaims space: it has ops and they only
+/// delete and drop (DESIGN.md §6), until commands can declare it.
+fn reclaims(ops: &[Op<'_>]) -> bool {
+    !ops.is_empty()
+        && ops
+            .iter()
+            .all(|op| matches!(op, Op::Delete { .. } | Op::TreeDrop { .. }))
+}
+
+/// The part of the space reserve `reserve` a transaction must leave
+/// (DESIGN.md §6): a reclaiming one may take it all without a receipt
+/// and half with one, whose puts may take up to 17 KiB; maintenance
+/// takes it all, so that it and receipt-less deletes always can run.
+fn reserve_left(reserve: u64, reclaiming: bool, receipt: bool) -> u64 {
+    match (reclaiming, receipt) {
+        (false, _) => reserve,
+        (true, true) => reserve.div_ceil(2),
+        (true, false) => 0,
+    }
 }
 
 /// The single writer of one store.
@@ -384,8 +567,23 @@ pub struct Engine<'d, S: Storage + Copy, C: Clock> {
     overlay_ops: usize,
     /// The current transaction changed something the group must undo.
     txn_changed: bool,
-    /// The current transaction may use the space reserve.
-    txn_reclaims: bool,
+    /// Blocks of the space reserve the current transaction must leave.
+    txn_leaves: u64,
+    /// Releases pending when the current transaction began: only those
+    /// can a checkpoint free, the transaction's own going if it fails.
+    txn_pending: usize,
+    /// Ops being applied are the engine's own or replayed: the engine's
+    /// trees may be created.
+    engine_ops: bool,
+    /// Request digests of the current call, by index.
+    digests: [[u8; 32]; GROUP_MAX],
+    /// Stored results answered by the current call: 16 KiB per request.
+    answers: Vec<u8>,
+    answers_len: [Option<u16>; GROUP_MAX],
+    /// The receipts the current maintenance step deletes, and the
+    /// horizon it records if it moves.
+    victims: Vec<Victim>,
+    new_horizon: Option<u64>,
     /// Blocks withheld from ordinary transactions. Derived from the
     /// grid at open: growing the store must recompute it.
     reserve: u64,
@@ -409,12 +607,14 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     /// Create a store on the empty storage of `db`'s cache. Snapshots
     /// may begin once it returns.
     pub fn create(db: &'d Db<S, C>, opts: &CreateOptions) -> Result<Self, Error> {
-        let attached = db.attach()?;
-        let store = Store::create(*db.cache().storage(), opts)?;
-        let engine = Self::assemble(db, attached, store)?;
-        engine.db.publish(engine.published)?;
-        engine.db.serve()?;
-        Ok(engine)
+        failing(db, || {
+            let attached = db.attach()?;
+            let store = Store::create(*db.cache().storage(), opts)?;
+            let engine = Self::assemble(db, attached, store)?;
+            engine.db.publish(engine.published)?;
+            engine.db.serve()?;
+            Ok(engine)
+        })
     }
 
     /// Open a store and recover it (DESIGN.md §7). The cache must be
@@ -426,12 +626,31 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     /// the caller opens again, on a new `Db` if this one failed, at most
     /// [`RECOVERY_RETRIES`] times, then treats the store as damaged.
     pub fn open(db: &'d Db<S, C>) -> Result<(Self, RecoveryReport), Error> {
-        let attached = db.attach()?;
-        let (store, repaired) = Store::open(*db.cache().storage())?;
-        let mut engine = Self::assemble(db, attached, store)?;
-        let report = engine.recover(repaired)?;
-        engine.db.serve()?;
-        Ok((engine, report))
+        failing(db, || {
+            let attached = db.attach()?;
+            let (store, repaired) = Store::open(*db.cache().storage())?;
+            let mut engine = Self::assemble(db, attached, store)?;
+            let report = engine.recover(repaired)?;
+            engine.db.serve()?;
+            Ok((engine, report))
+        })
+    }
+
+    /// [`open`](Self::open), again after each `LogChanged`, at most
+    /// [`RECOVERY_RETRIES`] times; a log still changing is then
+    /// damage, `Corrupt`.
+    ///
+    /// The `Db` keeps the frames an abandoned attempt left, which is
+    /// safe. `LogChanged` comes between replayed entries, each sealed, so
+    /// none is unsealed (`assemble` would refuse one). A clean frame
+    /// holds what its block holds. A dirty one holds a page replay wrote
+    /// to a block free in the durable checkpoint: written out early it
+    /// lands on a free block, as early write-out does (DESIGN.md §6); a
+    /// later attempt that allocates the block installs over the frame
+    /// first; and a read accepts a frame only when its sealed checksum
+    /// equals the pointer's, which then names exactly those bytes.
+    pub fn open_retrying(db: &'d Db<S, C>) -> Result<(Self, RecoveryReport), Error> {
+        retry_open(|| Self::open(db))
     }
 
     /// Everything allocated at open.
@@ -473,7 +692,14 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             overlay: IdTable::new(TXN_TREE_OPS)?,
             overlay_ops: 0,
             txn_changed: false,
-            txn_reclaims: false,
+            txn_leaves: 0,
+            txn_pending: 0,
+            engine_ops: false,
+            digests: [[0; 32]; GROUP_MAX],
+            answers: td_alloc::filled(GROUP_MAX * MAX_RESULT, 0)?,
+            answers_len: [None; GROUP_MAX],
+            victims: td_alloc::with_capacity(MAINTENANCE_RECEIPTS)?,
+            new_horizon: None,
             reserve: space_reserve(sb.block_count.saturating_sub(store.grid_first())),
             dir_seal_pins: (cache.frames() / 4).max(1),
             #[cfg(test)]
@@ -625,38 +851,41 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
 
     // ---- commits ----
 
-    /// Commit `txns` in order, in one or more groups (DESIGN.md §5,
-    /// §12). Each gets a definite outcome; a group's transactions are
-    /// answered only after its entry is synced. An I/O failure is fatal:
-    /// the engine enters `Failed` and returns the error alone. Groups of
+    /// Run `reqs` in order, in one or more groups (DESIGN.md §5, §12):
+    /// transactions commit with their receipts or are answered from
+    /// one, and `Resolve`s answer from receipts or commit a fence. Each
+    /// request gets a definite outcome; a group's commits are answered
+    /// only after its entry is synced. An I/O failure is fatal: the
+    /// engine enters `Failed` and returns the error alone. Groups of
     /// this call closed before the failure are durable, but the error
     /// replaces their outcomes too, so every transaction of the call is
     /// `Unknown` to its client and resolves later through its receipt
     /// (DESIGN.md §12).
-    pub fn run_group(&mut self, txns: &[TxnRecord<'_>]) -> Result<GroupOutcome, Error> {
+    pub fn run_group(&mut self, reqs: &[Request<'_>]) -> Result<GroupOutcome, Error> {
         self.live()?;
-        if txns.len() > GROUP_MAX {
+        if reqs.len() > GROUP_MAX {
             return Err(Error::Invalid("more than 64 transactions"));
         }
-        let mut out = GroupOutcome::new(txns.len());
+        self.answers_len = [None; GROUP_MAX];
+        let mut out = GroupOutcome::new(reqs.len());
         let mut g = Members {
             first_seq: 0,
-            idx: [0; GROUP_MAX],
+            list: [Member::Maintenance; GROUP_MAX],
             len: 0,
         };
         let mut now = 0;
         let mut open = false;
-        for (i, txn) in txns.iter().enumerate() {
-            let n = match txn_size(txn) {
+        for (i, req) in reqs.iter().enumerate() {
+            let n = match request_size(req) {
                 Ok(n) => n,
                 Err(e) => {
-                    out.set(i, TxnOutcome::Rejected(e));
+                    out.set(i, Outcome::Rejected(e));
                     continue;
                 }
             };
             // Close the group first when it is full or pins a quarter of
-            // the cache, or when this transaction's bytes would not fit
-            // the ring behind it.
+            // the cache, or when this request's bytes would not fit the
+            // ring behind it.
             let ring = self.ring.bytes();
             let fits_log = |e: &Self| {
                 e.log_used()
@@ -672,15 +901,14 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 self.close(&mut g, now, &mut out)?;
                 open = false;
             }
+            // A request the log has no room for is still answered from
+            // its receipt; it is refused only where it would apply.
+            let mut no_room = None;
             if g.len == 0 {
                 if self.group.entry_size_with(n) as u64 > ring {
-                    let e = Error::Invalid("transaction too large for the log");
-                    out.set(i, TxnOutcome::Rejected(e));
-                    continue;
-                }
-                if !fits_log(self) {
-                    out.set(i, TxnOutcome::Rejected(Error::Busy("log full")));
-                    continue;
+                    no_room = Some(Error::Invalid("transaction too large for the log"));
+                } else if !fits_log(self) {
+                    no_room = Some(Error::Busy("log full"));
                 }
             }
             if !open {
@@ -691,31 +919,39 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 }
                 open = true;
             }
-            if let Err(e) = self.validate(txn) {
-                if fatal(&e) {
-                    return Err(self.fail(e));
+            let now_ms = u64::try_from(now).unwrap_or(0);
+            let member = match self.admit(req, i, now_ms, no_room) {
+                Ok(Admit::Answer(o)) => {
+                    out.set(i, o);
+                    continue;
                 }
-                out.set(i, TxnOutcome::Rejected(e));
-                continue;
-            }
-            match self.apply_txn(txn, true) {
+                Ok(Admit::Apply(m)) => m,
+                Err(e) if fatal(&e) => return Err(self.fail(e)),
+                Err(e) => {
+                    out.set(i, Outcome::Rejected(e));
+                    continue;
+                }
+            };
+            let seq = g.first_seq + g.len as u64;
+            match self.apply_member(reqs, member, seq, now_ms, true) {
                 Ok(()) => {
-                    if let Err(e) = self.group.encode(txn) {
-                        return Err(self.fail(e));
-                    }
-                    if let Some(slot) = g.idx.get_mut(g.len) {
-                        *slot = i;
+                    if let Some(slot) = g.list.get_mut(g.len) {
+                        *slot = member;
                     }
                     g.len += 1;
-                    out.set(i, TxnOutcome::Committed(g.first_seq + g.len as u64 - 1));
+                    let o = match member {
+                        Member::Fence(_) => Outcome::Absent,
+                        _ => Outcome::Committed(seq),
+                    };
+                    out.set(i, o);
                 }
                 Err(e) if fatal(&e) => return Err(self.fail(e)),
                 Err(e) => {
-                    out.set(i, TxnOutcome::Rejected(e));
-                    // A refusal before the transaction changed anything
+                    out.set(i, Outcome::Rejected(e));
+                    // A refusal before the request changed anything
                     // leaves the group as it was.
                     if self.txn_changed || self.writer.must_discard() {
-                        if let Err(e) = self.discard_and_reapply(&g, txns) {
+                        if let Err(e) = self.discard_and_reapply(&g, reqs, now_ms) {
                             return Err(self.fail(e));
                         }
                     }
@@ -725,12 +961,275 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         if g.len > 0 {
             self.close(&mut g, now, &mut out)?;
         } else if open {
-            // Every transaction was refused: nothing to undo but the mark.
+            // Nothing committed: nothing to undo but the mark.
             if let Err(e) = self.writer.discard_group(self.store.free_mut()) {
                 return Err(self.fail(e));
             }
         }
         Ok(out)
+    }
+
+    /// The stored result of request `i` of the last [`run_group`]
+    /// call, when it was answered from a receipt: a resend's, or a
+    /// `Resolve`'s whose role holds every statement the receipt lists.
+    /// Valid until the next call.
+    ///
+    /// [`run_group`]: Self::run_group
+    pub fn answer_result(&self, i: usize) -> Option<&[u8]> {
+        let len = usize::from((*self.answers_len.get(i)?)?);
+        let at = i.checked_mul(MAX_RESULT)?;
+        self.answers.get(at..at.checked_add(len)?)
+    }
+
+    /// Decide a request against the group's state before applying any
+    /// of it: answered here, or a member to apply. An error refuses it
+    /// with nothing changed.
+    fn admit(
+        &mut self,
+        req: &Request<'_>,
+        i: usize,
+        now: u64,
+        no_room: Option<Error>,
+    ) -> Result<Admit, Error> {
+        let epoch = self.store.superblock().store_epoch;
+        match req {
+            Request::Txn(t) => {
+                if t.epoch != epoch {
+                    return Ok(Admit::Answer(Outcome::Aborted(Abort::EpochChanged)));
+                }
+                if t.expires_ms > now.saturating_add(DAY_MS) {
+                    return Err(Error::Invalid("expiry more than 24 h ahead"));
+                }
+                // Looked up before the expiry is checked: a resend of a
+                // committed operation is answered even past it.
+                if t.op_id != NO_OP_ID {
+                    let d = receipt::digest(t.role, &t.epoch, t.expires_ms, t.request);
+                    if let Some(slot) = self.digests.get_mut(i) {
+                        *slot = d;
+                    }
+                    if let Some(head) = self.receipt_head(t.role, &t.op_id)? {
+                        let o = match head.status {
+                            Status::Abandoned => Outcome::Aborted(Abort::Abandoned),
+                            Status::Committed if head.digest == d => {
+                                self.copy_result(i, t.role, &t.op_id, &head)?;
+                                Outcome::Committed(head.commit_seq)
+                            }
+                            Status::Committed => Outcome::Aborted(Abort::Mismatch),
+                        };
+                        return Ok(Admit::Answer(o));
+                    }
+                }
+                if t.expires_ms < now {
+                    return Ok(Admit::Answer(Outcome::Aborted(Abort::Expired)));
+                }
+                if let Some(e) = no_room {
+                    return Err(e);
+                }
+                self.validate(t.ops)?;
+                Ok(Admit::Apply(Member::Txn(i)))
+            }
+            Request::Resolve(r) => {
+                if r.epoch != epoch {
+                    return Ok(Admit::Answer(Outcome::Forgotten));
+                }
+                if r.expires_ms > now.saturating_add(DAY_MS) {
+                    return Err(Error::Invalid("expiry more than 24 h ahead"));
+                }
+                if let Some(head) = self.receipt_head(r.role, &r.op_id)? {
+                    let o = match head.status {
+                        Status::Abandoned => Outcome::Aborted(Abort::Abandoned),
+                        Status::Committed => {
+                            if (r.holds)(head.statements()) {
+                                self.copy_result(i, r.role, &r.op_id, &head)?;
+                            }
+                            Outcome::Committed(head.commit_seq)
+                        }
+                    };
+                    return Ok(Admit::Answer(o));
+                }
+                if r.expires_ms > self.horizon_now()? {
+                    if let Some(e) = no_room {
+                        return Err(e);
+                    }
+                    Ok(Admit::Apply(Member::Fence(i)))
+                } else {
+                    Ok(Admit::Answer(Outcome::Forgotten))
+                }
+            }
+        }
+    }
+
+    /// Apply one member at `seq` and append its record to the group.
+    /// On an error `txn_changed` says whether anything of it reached
+    /// the trees or the free set.
+    fn apply_member(
+        &mut self,
+        reqs: &[Request<'_>],
+        member: Member,
+        seq: u64,
+        now: u64,
+        guard: bool,
+    ) -> Result<(), Error> {
+        self.txn_changed = false;
+        self.txn_pending = self.store.free().pending_releases();
+        self.group.begin_txn()?;
+        let r = self.apply_member_ops(reqs, member, seq, now, guard);
+        self.engine_ops = false;
+        match r {
+            Ok(()) => self.group.end_txn(),
+            Err(e) => {
+                self.group.abort_txn();
+                Err(e)
+            }
+        }
+    }
+
+    fn apply_member_ops(
+        &mut self,
+        reqs: &[Request<'_>],
+        member: Member,
+        seq: u64,
+        now: u64,
+        guard: bool,
+    ) -> Result<(), Error> {
+        match member {
+            Member::Txn(i) => {
+                let Some(Request::Txn(t)) = reqs.get(i) else {
+                    return Err(Error::Invalid("group member"));
+                };
+                let receipt = t.op_id != NO_OP_ID;
+                self.txn_leaves = reserve_left(self.reserve, reclaims(t.ops), receipt);
+                for op in t.ops {
+                    self.apply_logged(*op, guard)?;
+                }
+                if t.op_id == NO_OP_ID {
+                    return Ok(());
+                }
+                let d = self.digests.get(i).copied().unwrap_or_default();
+                let head = Head::new(
+                    Status::Committed,
+                    d,
+                    seq,
+                    t.expires_ms,
+                    t.schema_version,
+                    t.statements,
+                    t.result.len(),
+                )?;
+                self.write_receipt(t.role, &t.op_id, &head, t.result, guard)
+            }
+            Member::Fence(i) => {
+                let Some(Request::Resolve(r)) = reqs.get(i) else {
+                    return Err(Error::Invalid("group member"));
+                };
+                self.txn_leaves = self.reserve;
+                // Later than any original could expire.
+                let expires = now.saturating_add(DAY_MS);
+                let head = Head::new(Status::Abandoned, [0; 32], seq, expires, 0, &[], 0)?;
+                self.write_receipt(r.role, &r.op_id, &head, &[], guard)
+            }
+            Member::Maintenance => self.apply_maintenance(guard),
+        }
+    }
+
+    /// Apply one op and append it to the open record.
+    fn apply_logged(&mut self, op: Op<'_>, guard: bool) -> Result<(), Error> {
+        self.apply_op(op, guard)?;
+        self.txn_changed = true;
+        self.group.push_op(&op)
+    }
+
+    /// Put a receipt's rows, creating the receipt trees first if this
+    /// is the store's first receipt.
+    fn write_receipt(
+        &mut self,
+        role: u16,
+        op_id: &[u8; 16],
+        head: &Head,
+        result: &[u8],
+        guard: bool,
+    ) -> Result<(), Error> {
+        self.engine_ops = true;
+        for tree in [RECEIPTS, RECEIPT_EXPIRY] {
+            if self.tree_now(tree)?.is_none() {
+                self.apply_logged(Op::TreeNew { tree, kind: 0 }, guard)?;
+            }
+        }
+        let rows = receipt::Rows::new(role, op_id, head, result)?;
+        rows.each(|op| self.apply_logged(op, guard))
+    }
+
+    /// The root of `tree` in the group's state, `None` if it does not
+    /// exist.
+    fn tree_now(&mut self, tree: u32) -> Result<Option<Root>, Error> {
+        Ok(match self.touch(tree)? {
+            Some(i) => self
+                .touched
+                .get(i)
+                .filter(|t| t.exists)
+                .map(|t| t.info.root),
+            None => None,
+        })
+    }
+
+    /// The head of the receipt for (`role`, `op_id`) in the group's
+    /// state.
+    fn receipt_head(&mut self, role: u16, op_id: &[u8; 16]) -> Result<Option<Head>, Error> {
+        let Some(root) = self.tree_now(RECEIPTS)? else {
+            return Ok(None);
+        };
+        self.writer
+            .get(root, &receipt::key(role, op_id, 0), Head::decode)?
+            .transpose()
+    }
+
+    /// The receipt horizon in the group's state: 0 before maintenance
+    /// deleted anything.
+    fn horizon_now(&mut self) -> Result<u64, Error> {
+        let Some(root) = self.tree_now(RECEIPTS)? else {
+            return Ok(0);
+        };
+        Ok(self
+            .writer
+            .get(root, &receipt::HORIZON_KEY, receipt::decode_horizon)?
+            .transpose()?
+            .unwrap_or(0))
+    }
+
+    /// Copy a receipt's result into request `i`'s answer.
+    fn copy_result(
+        &mut self,
+        i: usize,
+        role: u16,
+        op_id: &[u8; 16],
+        head: &Head,
+    ) -> Result<(), Error> {
+        let root = self.tree_now(RECEIPTS)?.ok_or(Error::Invalid("receipts"))?;
+        let base = i.checked_mul(MAX_RESULT).ok_or(Error::Invalid("answer"))?;
+        let len = usize::from(head.result_len);
+        let bad = Error::corrupt("receipt result", crate::error::Corrupt::NO_BLOCK);
+        for (p, at) in (1u8..).zip((0..len).step_by(receipt::CHUNK)) {
+            let want = receipt::CHUNK.min(len - at);
+            let dst = self
+                .answers
+                .get_mut(base + at..base + at + want)
+                .ok_or(Error::Invalid("answer"))?;
+            let k = receipt::key(role, op_id, p);
+            let copied = self.writer.get(root, &k, |v| {
+                if v.len() == want {
+                    dst.copy_from_slice(v);
+                    true
+                } else {
+                    false
+                }
+            })?;
+            if copied != Some(true) {
+                return Err(bad);
+            }
+        }
+        if let Some(slot) = self.answers_len.get_mut(i) {
+            *slot = Some(head.result_len);
+        }
+        Ok(())
     }
 
     /// Seal, log, sync and publish the group; any failure is fatal.
@@ -798,7 +1297,12 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     }
 
     /// Discard the group's changes, then apply its other members again.
-    fn discard_and_reapply(&mut self, g: &Members, txns: &[TxnRecord<'_>]) -> Result<(), Error> {
+    fn discard_and_reapply(
+        &mut self,
+        g: &Members,
+        reqs: &[Request<'_>],
+        now: u64,
+    ) -> Result<(), Error> {
         #[cfg(test)]
         {
             self.discards += 1;
@@ -813,23 +1317,24 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         self.trees = self.trees_start;
         self.group.clear();
         self.writer.begin(self.store.free_mut(), g.first_seq)?;
-        for i in g.iter() {
-            let txn = txns.get(i).ok_or(Error::Invalid("group member"))?;
+        for (seq, member) in (g.first_seq..).zip(g.iter()) {
             // They applied once against the same state, so they do again;
             // a failure now is a second failure.
-            self.apply_txn(txn, true)?;
-            self.group.encode(txn)?;
+            self.apply_member(reqs, member, seq, now, true)?;
         }
         Ok(())
     }
 
     /// Check a transaction against the group's state before applying
     /// any of it: limits, reserved ids, and which trees exist.
-    fn validate(&mut self, txn: &TxnRecord<'_>) -> Result<(), Error> {
+    fn validate(&mut self, ops: &[Op<'_>]) -> Result<(), Error> {
         self.overlay.clear();
         self.overlay_ops = 0;
         let mut trees = self.trees;
-        for op in txn.ops {
+        // Room is kept for the receipt trees until they exist, so that a
+        // full tree table never refuses a receipt part way through.
+        let mut limit = None;
+        for op in ops {
             match *op {
                 Op::Put { tree, key, value } => {
                     check_kv(key, Some(value))?;
@@ -846,7 +1351,20 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                     if self.exists_now(tree)? {
                         return Err(Error::Invalid("tree exists"));
                     }
-                    if trees >= MAX_TREES {
+                    let max = match limit {
+                        Some(max) => max,
+                        None => {
+                            let mut max = MAX_TREES;
+                            for t in [RECEIPTS, RECEIPT_EXPIRY] {
+                                if self.tree_now(t)?.is_none() {
+                                    max -= 1;
+                                }
+                            }
+                            limit = Some(max);
+                            max
+                        }
+                    };
+                    if trees >= max {
                         return Err(Error::Invalid("too many trees"));
                     }
                     trees += 1;
@@ -873,6 +1391,9 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     fn require(&mut self, tree: u32) -> Result<(), Error> {
         if tree == DIRECTORY {
             return Err(Error::Invalid("the directory is the engine's"));
+        }
+        if tree == RECEIPTS || tree == RECEIPT_EXPIRY {
+            return Err(Error::Invalid("the receipts are the engine's"));
         }
         if !self.exists_now(tree)? {
             return Err(Error::Invalid("unknown tree"));
@@ -932,20 +1453,6 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         Ok(self.touched.len() - 1)
     }
 
-    /// Apply a transaction's ops in order. On an error `txn_changed`
-    /// says whether anything of it reached the trees or the free set:
-    /// an op that fails refuses before changing anything unless it is a
-    /// drop part way through its pages or the writer must discard.
-    fn apply_txn(&mut self, txn: &TxnRecord<'_>, guard: bool) -> Result<(), Error> {
-        self.txn_changed = false;
-        self.txn_reclaims = reclaims(txn);
-        for op in txn.ops {
-            self.apply_op(*op, guard)?;
-            self.txn_changed = true;
-        }
-        Ok(())
-    }
-
     /// Refuse an op that could leave too little: half the cache pinned
     /// by the group's pages, or not enough blocks and release-queue room
     /// for the op, the directory updates the group owes, and a
@@ -959,19 +1466,17 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         let free = self.store.free();
         // One directory put per changed tree, this op's included.
         let owed = self.changed_trees + 1;
-        let reserve = if self.txn_reclaims { 0 } else { self.reserve };
         let need_blocks = self
             .checkpoint_need
             .saturating_add(owed.saturating_mul(OP_BLOCKS))
             .saturating_add(blocks)
-            .saturating_add(reserve);
+            .saturating_add(self.txn_leaves);
         let need_releases = self
             .checkpoint_need
             .saturating_add(owed.saturating_mul(OP_RELEASES))
             .saturating_add(releases);
-        let pending = free.pending_releases() as u64;
         if free.available() < need_blocks {
-            return Err(if pending > 0 {
+            return Err(if self.txn_pending > 0 {
                 Error::Busy("space awaits a checkpoint")
             } else {
                 Error::Space
@@ -1071,7 +1576,10 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 self.mark_changed(i)
             }
             Op::TreeNew { tree, kind } => {
-                if !creatable(tree) {
+                // The engine creates its receipt trees, and replay them;
+                // no other reserved id is ever created.
+                let engine_tree = tree == RECEIPTS || tree == RECEIPT_EXPIRY;
+                if !creatable(tree) && !(self.engine_ops && engine_tree) {
                     return Err(Error::Invalid("reserved tree id"));
                 }
                 if self.trees >= MAX_TREES {
@@ -1216,6 +1724,355 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             }
         }
         self.writer.seal_group(dir)
+    }
+
+    // ---- receipt maintenance ----
+
+    /// The head of the receipt for (`role`, `op_id`) in the published
+    /// state, so that the server can answer a resend before it runs the
+    /// statements again. [`run_group`](Self::run_group) decides again
+    /// against the newest state.
+    pub fn receipt(&self, role: u16, op_id: &[u8; 16]) -> Result<Option<Head>, Error> {
+        self.live()?;
+        let Some(info) = self.tree_info(RECEIPTS)? else {
+            return Ok(None);
+        };
+        btree::get(
+            self.cache,
+            info.root,
+            &receipt::key(role, op_id, 0),
+            Head::decode,
+        )?
+        .transpose()
+    }
+
+    /// The receipt horizon of the published state (DESIGN.md §12).
+    pub fn receipt_horizon(&self) -> Result<u64, Error> {
+        let Some(info) = self.tree_info(RECEIPTS)? else {
+            return Ok(0);
+        };
+        Ok(btree::get(
+            self.cache,
+            info.root,
+            &receipt::HORIZON_KEY,
+            receipt::decode_horizon,
+        )?
+        .transpose()?
+        .unwrap_or(0))
+    }
+
+    /// Whether a receipt is an hour past its expiry, so that
+    /// [`maintain`](Self::maintain) would delete it. Dead roles'
+    /// receipts are the caller's to know about.
+    pub fn needs_maintenance(&self) -> Result<bool, Error> {
+        self.live()?;
+        let Some(info) = self.tree_info(RECEIPT_EXPIRY)? else {
+            return Ok(false);
+        };
+        let now = self.store_now();
+        let mut due = Ok(false);
+        let mut c = Cursor::new(info.root, Direction::Forward, Start::Edge)?;
+        let mut b = Budget { rows: 1, pages: 8 };
+        c.next(self.cache, &mut b, |k, _| {
+            due = receipt::parse_expiry_key(k).map(|(e, ..)| e.saturating_add(GRACE_MS) <= now);
+            false
+        })?;
+        due
+    }
+
+    /// The store clock now, as group commits read it.
+    fn store_now(&self) -> u64 {
+        let now = self.db.clock().wall_ms().max(self.published.now_ms);
+        u64::try_from(now).unwrap_or(0)
+    }
+
+    /// One bounded maintenance step (DESIGN.md §12), run between client
+    /// groups as a group of its own: delete, in expiry order, at most
+    /// 1,024 receipts an hour past their expiry, recording the horizon
+    /// in the same commit, then, within the same bound, receipts of the
+    /// `dead_roles`. Refusals change nothing; an I/O failure is fatal.
+    ///
+    /// A dead role's receipts go whatever their expiry and do not move
+    /// the horizon, so a `Resolve` under that role could answer `Absent`
+    /// for an operation that committed. That is safe only because the
+    /// server never admits a dead role again: role ids are not reused
+    /// (DESIGN.md §12), and the caller must pass only such ids.
+    pub fn maintain(&mut self, dead_roles: &[u16]) -> Result<Maintenance, Error> {
+        self.live()?;
+        if dead_roles.contains(&0) {
+            return Err(Error::Invalid("role 0"));
+        }
+        let now_ms = self.db.clock().wall_ms().max(self.published.now_ms);
+        let now = u64::try_from(now_ms).unwrap_or(0);
+        let more = match self.collect_victims(now, dead_roles) {
+            Ok(more) => more,
+            Err(e) if fatal(&e) => return Err(self.fail(e)),
+            Err(e) => return Err(e),
+        };
+        let horizon = self.receipt_horizon()?;
+        if self.victims.is_empty() {
+            return Ok(Maintenance {
+                horizon,
+                ..Maintenance::default()
+            });
+        }
+        let mut more = more;
+        let mut g = Members {
+            first_seq: self.published.commit_seq + 1,
+            list: [Member::Maintenance; GROUP_MAX],
+            len: 0,
+        };
+        loop {
+            let n = self.maintenance_size();
+            if self
+                .log_used()
+                .saturating_add(self.group.entry_size_with(n) as u64)
+                > self.ring.bytes()
+            {
+                return Err(Error::Busy("log full"));
+            }
+            if let Err(e) = self.begin_group(g.first_seq) {
+                return Err(self.fail(e));
+            }
+            match self.apply_member(&[], Member::Maintenance, g.first_seq, now, true) {
+                Ok(()) => break,
+                Err(e) if fatal(&e) => return Err(self.fail(e)),
+                Err(e) => {
+                    if let Err(e) = self.writer.discard_group(self.store.free_mut()) {
+                        return Err(self.fail(e));
+                    }
+                    // A step too large for the cache, the release queue,
+                    // the group's allocation log or the free blocks is
+                    // halved; the rest waits for the next. Blocks a
+                    // checkpoint would free are its to fix: that returns at
+                    // once.
+                    if !halves(&e) || self.victims.len() < 2 {
+                        return Err(e);
+                    }
+                    self.victims.truncate(self.victims.len() / 2);
+                    self.new_horizon = self.horizon_after(horizon);
+                    more = true;
+                }
+            }
+        }
+        g.len = 1;
+        let deleted = u32::try_from(self.victims.len()).unwrap_or(u32::MAX);
+        let commit_seq = g.first_seq;
+        self.close(&mut g, now_ms, &mut GroupOutcome::new(0))?;
+        Ok(Maintenance {
+            deleted,
+            horizon: self.new_horizon.unwrap_or(horizon),
+            more,
+            commit_seq: Some(commit_seq),
+        })
+    }
+
+    /// Find this step's receipts in the published trees, which are
+    /// sealed between groups. Returns whether more are due.
+    fn collect_victims(&mut self, now: u64, dead_roles: &[u16]) -> Result<bool, Error> {
+        self.victims.clear();
+        self.new_horizon = None;
+        let Some(receipts) = self.tree_info(RECEIPTS)?.map(|i| i.root) else {
+            return Ok(false);
+        };
+        let mut more = false;
+        if let Some(info) = self.tree_info(RECEIPT_EXPIRY)? {
+            let mut c = Cursor::new(info.root, Direction::Forward, Start::Edge)?;
+            let victims = &mut self.victims;
+            let mut bad = None;
+            let mut done = false;
+            while !done {
+                let mut b = Budget {
+                    rows: 256,
+                    pages: 64,
+                };
+                let step = c.next(self.cache, &mut b, |k, _| {
+                    let (expires_ms, role, op_id) = match receipt::parse_expiry_key(k) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            bad = Some(e);
+                            return false;
+                        }
+                    };
+                    if expires_ms.saturating_add(GRACE_MS) > now {
+                        done = true;
+                        return false;
+                    }
+                    if victims.len() >= MAINTENANCE_RECEIPTS {
+                        more = true;
+                        done = true;
+                        return false;
+                    }
+                    let v = Victim {
+                        role,
+                        op_id,
+                        expires_ms,
+                        parts: 0,
+                        dead: false,
+                    };
+                    if let Err(e) = td_alloc::push(victims, v) {
+                        bad = Some(e.into());
+                        return false;
+                    }
+                    true
+                })?;
+                if let Some(e) = bad {
+                    return Err(e);
+                }
+                done |= step == Step::Done;
+            }
+        }
+        for i in 0..self.victims.len() {
+            let Some(v) = self.victims.get(i).copied() else {
+                break;
+            };
+            let k = receipt::key(v.role, &v.op_id, 0);
+            let head = btree::get(self.cache, receipts, &k, Head::decode)?
+                .transpose()?
+                .ok_or(Error::corrupt("expiry entry without its receipt", 0))?;
+            if let Some(slot) = self.victims.get_mut(i) {
+                slot.parts = u8::try_from(head.parts()).unwrap_or(u8::MAX);
+            }
+        }
+        for &role in dead_roles {
+            if more {
+                break;
+            }
+            more = self.collect_role(receipts, role)?;
+        }
+        let old = self.receipt_horizon()?;
+        self.new_horizon = self.horizon_after(old);
+        Ok(more)
+    }
+
+    /// The horizon this step records: the largest expiry it deletes
+    /// for being past it, if above `old`.
+    fn horizon_after(&self, old: u64) -> Option<u64> {
+        self.victims
+            .iter()
+            .filter(|v| !v.dead)
+            .map(|v| v.expires_ms)
+            .max()
+            .filter(|&h| h > old)
+    }
+
+    /// Add `role`'s receipts to this step's, within its bound; whether
+    /// some are left.
+    fn collect_role(&mut self, receipts: Root, role: u16) -> Result<bool, Error> {
+        let prefix = role.to_be_bytes();
+        let mut c = Cursor::new(receipts, Direction::Forward, Start::Included(&prefix))?;
+        let victims = &mut self.victims;
+        let mut bad = None;
+        let mut more = false;
+        let mut done = false;
+        while !done {
+            let mut b = Budget {
+                rows: 256,
+                pages: 64,
+            };
+            let step = c.next(self.cache, &mut b, |k, v| {
+                let (r, op_id, part) = match receipt::parse_key(k) {
+                    Ok(x) => x,
+                    Err(e) => {
+                        bad = Some(e);
+                        return false;
+                    }
+                };
+                if r != role {
+                    done = true;
+                    return false;
+                }
+                if part != 0 {
+                    return true;
+                }
+                if victims.iter().any(|x| x.role == role && x.op_id == op_id) {
+                    return true;
+                }
+                if victims.len() >= MAINTENANCE_RECEIPTS {
+                    more = true;
+                    done = true;
+                    return false;
+                }
+                let head = match Head::decode(v) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        bad = Some(e);
+                        return false;
+                    }
+                };
+                let victim = Victim {
+                    role,
+                    op_id,
+                    expires_ms: head.expires_ms,
+                    parts: u8::try_from(head.parts()).unwrap_or(u8::MAX),
+                    dead: true,
+                };
+                if let Err(e) = td_alloc::push(victims, victim) {
+                    bad = Some(e.into());
+                    return false;
+                }
+                true
+            })?;
+            if let Some(e) = bad {
+                return Err(e);
+            }
+            done |= step == Step::Done;
+        }
+        Ok(more)
+    }
+
+    /// Log bytes of this step's record.
+    fn maintenance_size(&self) -> usize {
+        let key = 1 + 4 + 2 + receipt::KEY;
+        let expiry = 1 + 4 + 2 + receipt::EXPIRY_KEY;
+        let rows: usize = self
+            .victims
+            .iter()
+            .map(|v| (1 + usize::from(v.parts)) * key + expiry)
+            .sum();
+        TXN_FIXED + rows + 1 + 4 + 2 + 4 + receipt::KEY + 8
+    }
+
+    /// Delete this step's receipts and record the horizon.
+    fn apply_maintenance(&mut self, guard: bool) -> Result<(), Error> {
+        self.engine_ops = true;
+        // Maintenance frees space: it may use all of the reserve.
+        self.txn_leaves = 0;
+        for i in 0..self.victims.len() {
+            let Some(v) = self.victims.get(i).copied() else {
+                break;
+            };
+            for part in 0..=v.parts {
+                let key = receipt::key(v.role, &v.op_id, part);
+                self.apply_logged(
+                    Op::Delete {
+                        tree: RECEIPTS,
+                        key: &key,
+                    },
+                    guard,
+                )?;
+            }
+            let key = receipt::expiry_key(v.expires_ms, v.role, &v.op_id);
+            self.apply_logged(
+                Op::Delete {
+                    tree: RECEIPT_EXPIRY,
+                    key: &key,
+                },
+                guard,
+            )?;
+        }
+        if let Some(h) = self.new_horizon {
+            let value = h.to_le_bytes();
+            self.apply_logged(
+                Op::Put {
+                    tree: RECEIPTS,
+                    key: &receipt::HORIZON_KEY,
+                    value: &value,
+                },
+                guard,
+            )?;
+        }
+        Ok(())
     }
 
     // ---- checkpoints ----
@@ -1478,17 +2335,72 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             e => e,
         };
         let mut txns = Txns::new(payload, h.count);
-        while let Some(t) = txns.next_txn()? {
-            let mut ops = t.ops();
-            while let Some(op) = ops.next_op()? {
-                self.apply_op(op, false).map_err(not_applicable)?;
+        // The log is trusted to create the engine's trees.
+        self.engine_ops = true;
+        let applied = (|| {
+            while let Some(t) = txns.next_txn()? {
+                let mut ops = t.ops();
+                while let Some(op) = ops.next_op()? {
+                    self.apply_op(op, false).map_err(not_applicable)?;
+                }
             }
-        }
+            Ok::<(), Error>(())
+        })();
+        self.engine_ops = false;
+        applied?;
         let directory = self.seal_trees().map_err(not_applicable)?;
         self.writer.end_group(self.store.free_mut())?;
         self.next_lsn = h.lsn + h.size64();
         self.chain = h.checksum;
         self.publish(h.last_seq(), directory, h.now_ms)
+    }
+}
+
+/// Whether a refused maintenance step is retried at half its size: the
+/// refusals that bound how much one transaction may change, and `Space`,
+/// since a smaller step needs fewer blocks and maintenance is what frees
+/// receipt space. `Busy("space awaits a checkpoint")` waits for the
+/// checkpoint instead.
+fn halves(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Space
+            | Error::Busy(
+                "transaction exceeds the cache"
+                    | "cache"
+                    | "release queue full"
+                    | "group allocations"
+            )
+    )
+}
+
+/// Run an open, failing `db` when it ends in a fatal error, so a failed
+/// open never leaves a reusable store behind.
+fn failing<S: Storage, C: Clock, T>(
+    db: &Db<S, C>,
+    f: impl FnOnce() -> Result<T, Error>,
+) -> Result<T, Error> {
+    let r = f();
+    if let Err(e) = &r {
+        if fatal(e) {
+            db.fail();
+        }
+    }
+    r
+}
+
+/// Call `open` again after each `LogChanged`, at most
+/// [`RECOVERY_RETRIES`] times.
+fn retry_open<T>(mut open: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
+    for _ in 0..RECOVERY_RETRIES {
+        match open() {
+            Err(Error::LogChanged) => continue,
+            r => return r,
+        }
+    }
+    match open() {
+        Err(Error::LogChanged) => Err(Error::corrupt("log keeps changing during recovery", 0)),
+        r => r,
     }
 }
 
@@ -1528,6 +2440,7 @@ mod tests {
     use super::*;
     use crate::db::{DbConfig, DEFAULT_SNAPSHOT_MAX_MS};
     use crate::layout::{read_block, LOG_FIRST};
+    use crate::log::TxnRecord;
 
     fn kind_at(level: usize) -> Kind {
         if level == 0 {
@@ -1589,6 +2502,20 @@ mod tests {
     }
 
     fn run(e: &mut Sim<'_>, txns: &[T]) -> Result<GroupOutcome, Error> {
+        run_with(e, txns, false)
+    }
+
+    /// The op id of a workload transaction's receipt.
+    fn tag_id(tag: u8) -> [u8; 16] {
+        let mut id = [0; 16];
+        id[0] = tag;
+        id[15] = 1;
+        id
+    }
+
+    /// Run `txns` as transactions of role 1, each with a receipt when
+    /// `receipts`, its op id from its tag and its request its tag.
+    fn run_with(e: &mut Sim<'_>, txns: &[T], receipts: bool) -> Result<GroupOutcome, Error> {
         let ops: Vec<Vec<Op<'_>>> = txns
             .iter()
             .map(|t| {
@@ -1610,18 +2537,35 @@ mod tests {
                     .collect()
             })
             .collect();
-        let recs: Vec<TxnRecord<'_>> = txns
+        let base = plain(e);
+        let recs: Vec<Request<'_>> = ops
             .iter()
-            .zip(&ops)
-            .map(|(t, ops)| TxnRecord {
-                op_id: [t.tag; 16],
-                digest: [t.tag; 32],
-                expires_ms: 0,
-                result: &[],
-                ops,
+            .zip(txns)
+            .map(|(ops, t)| {
+                Request::Txn(TxnRequest {
+                    op_id: if receipts { tag_id(t.tag) } else { NO_OP_ID },
+                    request: std::slice::from_ref(&t.tag),
+                    ops,
+                    ..base
+                })
             })
             .collect();
         e.run_group(&recs)
+    }
+
+    /// A transaction with no receipt, valid now.
+    fn plain<'a>(e: &Sim<'_>) -> TxnRequest<'a> {
+        TxnRequest {
+            role: 1,
+            op_id: NO_OP_ID,
+            epoch: e.superblock().store_epoch,
+            expires_ms: e.store_now() + 3_600_000,
+            schema_version: 0,
+            statements: &[],
+            request: &[],
+            result: &[],
+            ops: &[],
+        }
     }
 
     /// Apply a transaction the engine committed to the model.
@@ -1818,8 +2762,8 @@ mod tests {
         o.results()
             .iter()
             .map(|r| match r {
-                TxnOutcome::Committed(s) => *s,
-                TxnOutcome::Rejected(e) => panic!("rejected: {e}"),
+                Outcome::Committed(s) => *s,
+                other => panic!("not committed: {other:?}"),
             })
             .collect()
     }
@@ -1876,9 +2820,9 @@ mod tests {
         assert_eq!(
             o.results(),
             &[
-                TxnOutcome::Committed(1),
-                TxnOutcome::Rejected(Error::Invalid("unknown tree")),
-                TxnOutcome::Committed(2),
+                Outcome::Committed(1),
+                Outcome::Rejected(Error::Invalid("unknown tree")),
+                Outcome::Committed(2),
             ]
         );
         assert_eq!((o.groups, o.committed, e.commit_seq()), (1, 2, 2));
@@ -1905,7 +2849,7 @@ mod tests {
             let o = run(&mut e, &[T { tag: 9, ops }]).unwrap();
             assert!(matches!(
                 o.results()[0],
-                TxnOutcome::Rejected(Error::Invalid(_))
+                Outcome::Rejected(Error::Invalid(_))
             ));
             assert_eq!(o.groups, 0);
         }
@@ -2147,7 +3091,7 @@ mod tests {
             if snaps.len() > 2 {
                 let old = snaps.pop_front().unwrap();
                 match try_dump_at(&old) {
-                    Ok(m) => assert_eq!(m, states[old.commit_seq() as usize].1),
+                    Ok(m) => assert_eq!(user_trees(m), states[old.commit_seq() as usize].1),
                     // A read that evicted a dirty frame met the cut.
                     Err(err) => {
                         assert!(e.failed() && fatal(&err), "{err}");
@@ -2158,7 +3102,7 @@ mod tests {
             }
             let writes = s.stats().unwrap().writes;
             let ok = match a {
-                Act::Group(g) => run(&mut e, g).map(|o| {
+                Act::Group(g) => run_with(&mut e, g, true).map(|o| {
                     ran.acked = *committed(&o).last().unwrap();
                     let n = s.stats().unwrap().writes - writes;
                     ran.group_writes = ran.group_writes.max(n);
@@ -2223,10 +3167,40 @@ mod tests {
             .iter()
             .find(|(s, _)| *s == seq)
             .unwrap_or_else(|| panic!("{at}: {seq} is no transaction boundary"));
-        assert_eq!(&dump(&e), want, "{at}");
+        assert_eq!(&user_trees(dump(&e)), want, "{at}");
+        // Every transaction through the recovered one has its receipt,
+        // acknowledged or not, and none after it.
+        let epoch = e.superblock().store_epoch;
+        let receipts = receipts_of(&e);
+        let mut seqs: Vec<u64> = receipts.iter().map(|(_, _, h)| h.commit_seq).collect();
+        seqs.sort_unstable();
+        assert_eq!(seqs, (1..=seq).collect::<Vec<_>>(), "{at}");
+        for (role, op_id, h) in &receipts {
+            assert_eq!((*role, h.status), (1, Status::Committed), "{at}");
+            let d = receipt::digest(1, &epoch, h.expires_ms, &op_id[..1]);
+            assert_eq!(h.digest, d, "{at}");
+        }
+        if !receipts.is_empty() {
+            assert_eq!(rows(&e, RECEIPT_EXPIRY).len(), receipts.len(), "{at}");
+        }
         check_structure(&e);
         drop(e);
         assert_eq!(s.stats().unwrap().unsynced_rewrites, 0, "{at}");
+    }
+
+    /// Every receipt head of the published state: role, op id, head.
+    fn receipts_of(e: &Sim<'_>) -> Vec<(u16, [u8; 16], Head)> {
+        if e.tree_info(RECEIPTS).unwrap().is_none() {
+            return Vec::new();
+        }
+        rows(e, RECEIPTS)
+            .into_iter()
+            .filter(|(k, _)| k[..] != receipt::HORIZON_KEY)
+            .filter_map(|(k, v)| {
+                let (role, op_id, part) = receipt::parse_key(&k).unwrap();
+                (part == 0).then(|| (role, op_id, Head::decode(&v).unwrap()))
+            })
+            .collect()
     }
 
     /// Crash the recovery from the state that `cut` and `fate` left at
@@ -2648,14 +3622,7 @@ mod tests {
         for (copy, tree) in [(a, 20), (a + ring, 21)] {
             let ops = [Op::TreeNew { tree, kind: 0 }];
             let mut g = GroupBuf::new().unwrap();
-            g.encode(&TxnRecord {
-                op_id: [0; 16],
-                digest: [0; 32],
-                expires_ms: 0,
-                result: &[],
-                ops: &ops,
-            })
-            .unwrap();
+            g.encode(&TxnRecord { ops: &ops }).unwrap();
             let (entry, _) = g.seal(&seal).unwrap();
             s.write_at(entry, copy).unwrap();
         }
@@ -2813,8 +3780,9 @@ mod tests {
             assert!(n < 300);
             let o = run(&mut e, std::slice::from_ref(&t)).unwrap();
             match o.results()[0] {
-                TxnOutcome::Committed(_) => n += 1,
-                TxnOutcome::Rejected(err) => break err,
+                Outcome::Committed(_) => n += 1,
+                Outcome::Rejected(err) => break err,
+                other => panic!("{other:?}"),
             }
             if e.log_used() * 4 >= e.log_capacity() {
                 assert!(e.needs_checkpoint());
@@ -2825,10 +3793,7 @@ mod tests {
         let seq = e.commit_seq();
         let writes = s.stats().unwrap().writes;
         let o = run(&mut e, std::slice::from_ref(&t)).unwrap();
-        assert_eq!(
-            o.results()[0],
-            TxnOutcome::Rejected(Error::Busy("log full"))
-        );
+        assert_eq!(o.results()[0], Outcome::Rejected(Error::Busy("log full")));
         assert_eq!((e.commit_seq(), s.stats().unwrap().writes), (seq, writes));
         e.checkpoint().unwrap();
         assert_eq!(e.log_used(), 0);
@@ -2944,18 +3909,70 @@ mod tests {
                     .collect()
             })
             .collect();
-        let recs: Vec<Vec<TxnRecord<'_>>> = ops
-            .iter()
-            .map(|g| {
-                g.iter()
-                    .map(|ops| TxnRecord {
-                        op_id: [1; 16],
-                        digest: [2; 32],
-                        expires_ms: 0,
-                        result: b"ok",
-                        ops,
+        // Every transaction writes a receipt; each group also resends
+        // one and resolves one, and maintenance runs.
+        let base = TxnRequest {
+            schema_version: 7,
+            statements: &[3, 4],
+            request: b"calls",
+            result: b"ok",
+            ..plain(&e)
+        };
+        let ids: Vec<Vec<[u8; 16]>> = (0..ops.len())
+            .map(|i| {
+                (0..ops[i].len())
+                    .map(|j| {
+                        [
+                            i as u8 + 1,
+                            j as u8 + 1,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            1,
+                        ]
                     })
                     .collect()
+            })
+            .collect();
+        let holds = |_: &[u32]| true;
+        let recs: Vec<Vec<Request<'_>>> = ops
+            .iter()
+            .zip(&ids)
+            .map(|(g, ids)| {
+                let mut reqs: Vec<Request<'_>> = g
+                    .iter()
+                    .zip(ids)
+                    .map(|(ops, id)| {
+                        Request::Txn(TxnRequest {
+                            op_id: *id,
+                            ops,
+                            ..base
+                        })
+                    })
+                    .collect();
+                reqs.push(Request::Txn(TxnRequest {
+                    op_id: ids[0],
+                    ops: &g[0],
+                    ..base
+                }));
+                reqs.push(Request::Resolve(ResolveRequest {
+                    role: 1,
+                    op_id: [9; 16],
+                    epoch: base.epoch,
+                    expires_ms: base.expires_ms,
+                    holds: &holds,
+                }));
+                reqs
             })
             .collect();
         td_alloc::with_reservation_limit(0, || {
@@ -2965,8 +3982,13 @@ mod tests {
                 let snap = e.snapshot().unwrap();
                 let mut cursor = snap.cursor(17, Direction::Reverse, Start::Edge).ok();
                 let o = e.run_group(g).unwrap();
-                assert_eq!(o.committed as usize, g.len());
+                // The resend is answered from its receipt; the first
+                // Resolve fences, later ones find the fence.
+                assert_eq!(o.committed as usize, g.len() - 2 + usize::from(i == 0));
+                assert_eq!(e.answer_result(g.len() - 2), Some(&b"ok"[..]));
                 e.get(16, b"ka", <[u8]>::len).ok();
+                e.maintain(&[5]).unwrap();
+                let _ = e.needs_maintenance();
                 if i % 6 == 5 {
                     e.checkpoint().unwrap();
                 }
@@ -2979,7 +4001,13 @@ mod tests {
                 }
             }
         });
-        assert_eq!(dump(&e), model);
+        assert_eq!(user_trees(dump(&e)), model);
+    }
+
+    /// The trees a client created.
+    fn user_trees(mut m: Model) -> Model {
+        m.retain(|&t, _| t >= FIRST_USER_TREE);
+        m
     }
 
     #[test]
@@ -3039,9 +4067,9 @@ mod tests {
         assert_eq!(
             o.results(),
             &[
-                TxnOutcome::Committed(2),
-                TxnOutcome::Rejected(Error::Busy("transaction exceeds the cache")),
-                TxnOutcome::Committed(3),
+                Outcome::Committed(2),
+                Outcome::Rejected(Error::Busy("transaction exceeds the cache")),
+                Outcome::Committed(3),
             ]
         );
         assert!(!e.failed());
@@ -3070,15 +4098,16 @@ mod tests {
             };
             let o = run(e, std::slice::from_ref(&t)).unwrap();
             match o.results()[0] {
-                TxnOutcome::Committed(_) => {
+                Outcome::Committed(_) => {
                     apply(model, &t);
                     k += 1;
                 }
-                TxnOutcome::Rejected(Error::Busy("space awaits a checkpoint")) => {
+                Outcome::Rejected(Error::Busy("space awaits a checkpoint")) => {
                     e.checkpoint().unwrap()
                 }
-                TxnOutcome::Rejected(Error::Space) => return k,
-                TxnOutcome::Rejected(err) => panic!("{err}"),
+                Outcome::Rejected(Error::Space) => return k,
+                Outcome::Aborted(_) | Outcome::Absent | Outcome::Forgotten => panic!(),
+                Outcome::Rejected(err) => panic!("{err}"),
             }
             if e.needs_checkpoint() {
                 e.checkpoint().unwrap();
@@ -3117,7 +4146,7 @@ mod tests {
             };
             let o = run(&mut e, &[t]).unwrap();
             assert!(
-                matches!(o.results()[0], TxnOutcome::Rejected(Error::Space)),
+                matches!(o.results()[0], Outcome::Rejected(Error::Space)),
                 "{:?}",
                 o.results()
             );
@@ -3163,8 +4192,8 @@ mod tests {
             ops: vec![O::Put(tree, vec![tag], vec![tag; 10])],
         };
         let o = run(&mut e, &[put(1, 16), put(2, 17), put(3, 16)]).unwrap();
-        let full = TxnOutcome::Rejected(Error::Busy("release queue full"));
-        assert_eq!(o.results(), &[TxnOutcome::Committed(4), full, full]);
+        let full = Outcome::Rejected(Error::Busy("release queue full"));
+        assert_eq!(o.results(), &[Outcome::Committed(4), full, full]);
         assert_eq!(e.discards, 0);
         apply(&mut model, &put(1, 16));
         // Room for two: the third is refused part way through `both`.
@@ -3175,7 +4204,7 @@ mod tests {
             ops: vec![O::Put(17, vec![4], vec![4]), O::Put(18, vec![4], vec![4])],
         };
         let o = run(&mut e, &[put(5, 16), both]).unwrap();
-        assert_eq!(o.results(), &[TxnOutcome::Committed(5), full]);
+        assert_eq!(o.results(), &[Outcome::Committed(5), full]);
         assert_eq!(e.discards, 1);
         apply(&mut model, &put(5, 16));
         assert_eq!(dump(&e), model);
@@ -3246,10 +4275,10 @@ mod tests {
             ops: vec![O::Drop(18)],
         };
         let o = run(&mut e, &[drop18.clone(), huge]).unwrap();
-        assert!(matches!(o.results()[0], TxnOutcome::Committed(_)));
+        assert!(matches!(o.results()[0], Outcome::Committed(_)));
         assert_eq!(
             o.results()[1],
-            TxnOutcome::Rejected(Error::Busy("transaction exceeds the cache"))
+            Outcome::Rejected(Error::Busy("transaction exceeds the cache"))
         );
         assert_eq!(e.discards, 1);
         apply(&mut model, &drop18);
@@ -3324,15 +4353,18 @@ mod tests {
                 value: &value,
             })
             .collect();
-        let result = vec![0u8; 2242];
-        let txn = TxnRecord {
-            op_id: [0; 16],
-            digest: [0; 32],
-            expires_ms: 0,
-            result: &result,
+        let last = vec![5u8; 2288];
+        let mut ops = ops;
+        ops.push(Op::Put {
+            tree: 16,
+            key: b"k",
+            value: &last,
+        });
+        assert_eq!(ops_len(&ops), Some(MAX_TXN_PAYLOAD));
+        let txn = Request::Txn(TxnRequest {
             ops: &ops,
-        };
-        assert_eq!(txn.encoded_len(), Some(MAX_TXN_PAYLOAD));
+            ..plain(&e)
+        });
         let big = e.next_lsn;
         let o = e.run_group(&[txn, txn]).unwrap();
         assert_eq!((o.groups, o.committed), (1, 2));
@@ -3362,13 +4394,7 @@ mod tests {
             let mut model = Model::new();
             big_groups(&mut e, 2, &mut model);
             let ops = [Op::TreeNew { tree: 20, kind: 0 }];
-            let txn = TxnRecord {
-                op_id: [0; 16],
-                digest: [0; 32],
-                expires_ms: 0,
-                result: &[],
-                ops: &ops,
-            };
+            let txn = TxnRecord { ops: &ops };
             let mut seal = Seal {
                 lsn: e.next_lsn,
                 prev: e.chain,
@@ -3611,6 +4637,9 @@ mod tests {
                             expired.fetch_add(1, SeqCst);
                             break;
                         }
+                        // Every frame locked or pinned for a moment:
+                        // retryable, and it says nothing of the data.
+                        Err(Error::Busy("cache")) => break,
                         Err(err) => panic!("{err}"),
                     }
                 }
@@ -3826,16 +4855,17 @@ mod tests {
             let t = put(keys);
             let o = run(&mut e, std::slice::from_ref(&t)).unwrap();
             match &o.results()[0] {
-                TxnOutcome::Committed(_) => {
+                Outcome::Committed(_) => {
                     apply(&mut model, &t);
                     keys += 1;
                 }
-                TxnOutcome::Rejected(Error::Busy("space awaits a checkpoint")) => {
+                Outcome::Rejected(Error::Busy("space awaits a checkpoint")) => {
                     e.checkpoint().unwrap();
                     checkpoints += 1;
                 }
-                TxnOutcome::Rejected(Error::Space) => break,
-                TxnOutcome::Rejected(err) => panic!("{err}"),
+                Outcome::Rejected(Error::Space) => break,
+                Outcome::Aborted(_) | Outcome::Absent | Outcome::Forgotten => panic!(),
+                Outcome::Rejected(err) => panic!("{err}"),
             }
         }
         assert!(keys > 200 && checkpoints > 0, "{keys} rows, {checkpoints}");
@@ -3854,7 +4884,7 @@ mod tests {
             ops: vec![O::Del(16, row_key(0)), O::Put(16, row_key(0), vec![1; 10])],
         };
         let o = run(&mut e, std::slice::from_ref(&mixed)).unwrap();
-        assert_eq!(o.results()[0], TxnOutcome::Rejected(Error::Space));
+        assert_eq!(o.results()[0], Outcome::Rejected(Error::Space));
         // Deletes may, at once and after any checkpoint they need. Once
         // they leave too little for a tree creation, which needs no
         // blocks of its own but may not use the reserve, a drop, which
@@ -3868,7 +4898,7 @@ mod tests {
             let free = e.store().free().available();
             if !dropped && free < e.checkpoint_need + OP_BLOCKS + e.space_reserve() {
                 let o = run(&mut e, std::slice::from_ref(&create)).unwrap();
-                assert!(matches!(o.results()[0], TxnOutcome::Rejected(_)));
+                assert!(matches!(o.results()[0], Outcome::Rejected(_)));
                 commit_one(&mut e, &mut model, vec![O::Drop(17)]);
                 dropped = true;
             }
@@ -3879,12 +4909,12 @@ mod tests {
             loop {
                 let o = run(&mut e, std::slice::from_ref(&t)).unwrap();
                 match &o.results()[0] {
-                    TxnOutcome::Committed(_) => break,
-                    TxnOutcome::Rejected(Error::Busy("space awaits a checkpoint")) => {
+                    Outcome::Committed(_) => break,
+                    Outcome::Rejected(Error::Busy("space awaits a checkpoint")) => {
                         assert!(k > 0, "the first delete needs no checkpoint");
                         e.checkpoint().unwrap();
                     }
-                    TxnOutcome::Rejected(err) => panic!("delete {k}: {err}"),
+                    other => panic!("delete {k}: {other:?}"),
                 }
             }
             apply(&mut model, &t);
@@ -3900,11 +4930,16 @@ mod tests {
 
     #[test]
     fn space_reserve_breakpoints() {
+        assert_eq!(RESERVE_MIN, 68);
         for (grid, reserve) in [
             (0, 0),
-            (15, 0),
-            (16, 1),
-            (1_000, 62),
+            (15, 3),
+            (16, 4),
+            (271, 67),
+            (272, 68),
+            (1_000, 68),
+            (1_088, 68),
+            (1_104, 69),
             (16_383, 1_023),
             (16_384, 1_024),
             (51_200, 1_024),
@@ -3949,6 +4984,1237 @@ mod tests {
         assert_eq!(e.checkpoint(), Err(Error::Failed));
         assert_eq!(e.cache().flush_dirty(), Err(Error::Failed));
         assert_eq!(s.stats().unwrap().writes, writes);
+    }
+
+    /// An op id from a number.
+    fn rid(n: u32) -> [u8; 16] {
+        let mut id = [0; 16];
+        id[..4].copy_from_slice(&n.to_be_bytes());
+        id[15] = 1;
+        id
+    }
+
+    /// A receipted transaction of `role`, valid now.
+    fn rtxn<'a>(
+        e: &Sim<'_>,
+        role: u16,
+        op_id: [u8; 16],
+        request: &'a [u8],
+        ops: &'a [Op<'a>],
+    ) -> TxnRequest<'a> {
+        TxnRequest {
+            role,
+            op_id,
+            request,
+            ops,
+            statements: &[11, 12],
+            result: b"r",
+            schema_version: 2,
+            ..plain(e)
+        }
+    }
+
+    fn resolve_of<'a>(t: &TxnRequest<'_>, holds: &'a dyn Fn(&[u32]) -> bool) -> ResolveRequest<'a> {
+        ResolveRequest {
+            role: t.role,
+            op_id: t.op_id,
+            epoch: t.epoch,
+            expires_ms: t.expires_ms,
+            holds,
+        }
+    }
+
+    fn one(e: &mut Sim<'_>, req: Request<'_>) -> Outcome {
+        e.run_group(&[req]).unwrap().results()[0]
+    }
+
+    fn head_of(e: &Sim<'_>, role: u16, op_id: &[u8; 16]) -> Option<Head> {
+        receipts_of(e)
+            .into_iter()
+            .find(|(r, o, _)| (*r, o) == (role, op_id))
+            .map(|(_, _, h)| h)
+    }
+
+    #[test]
+    fn receipt_rules_hold() {
+        let s = sim(50);
+        let clock = SimClock::new(1);
+        let mut db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+        let put = [Op::Put {
+            tree: 16,
+            key: b"a",
+            value: b"1",
+        }];
+        let a = rtxn(&e, 1, rid(1), b"req-a", &put);
+        let Outcome::Committed(seq) = one(&mut e, Request::Txn(a)) else {
+            panic!()
+        };
+        assert_eq!(
+            e.answer_result(0),
+            None,
+            "a fresh commit's result is the caller's"
+        );
+        let h = head_of(&e, 1, &rid(1)).unwrap();
+        assert_eq!((h.status, h.commit_seq), (Status::Committed, seq));
+        assert_eq!((h.expires_ms, h.schema_version), (a.expires_ms, 2));
+        assert_eq!(h.statements(), &[11, 12]);
+        assert_eq!(
+            h.digest,
+            receipt::digest(1, &a.epoch, a.expires_ms, b"req-a")
+        );
+        // A resend: the stored outcome, nothing applied.
+        let rows_before = rows(&e, 16);
+        assert_eq!(one(&mut e, Request::Txn(a)), Outcome::Committed(seq));
+        assert_eq!(e.answer_result(0), Some(&b"r"[..]));
+        assert_eq!(e.commit_seq(), seq);
+        assert_eq!(rows(&e, 16), rows_before);
+        // Another request under the op id; the op id under another role.
+        let b = rtxn(&e, 1, rid(1), b"req-b", &put);
+        assert_eq!(
+            one(&mut e, Request::Txn(b)),
+            Outcome::Aborted(Abort::Mismatch)
+        );
+        // The expiry is part of the operation: another one is another
+        // request.
+        let later = TxnRequest {
+            expires_ms: a.expires_ms + 1,
+            ..a
+        };
+        assert_eq!(
+            one(&mut e, Request::Txn(later)),
+            Outcome::Aborted(Abort::Mismatch)
+        );
+        let c = rtxn(&e, 2, rid(1), b"req-a", &put);
+        assert_eq!(one(&mut e, Request::Txn(c)), Outcome::Committed(seq + 1));
+        // Another epoch, an expiry too far ahead, one already past.
+        let other = TxnRequest {
+            epoch: [1; 16],
+            ..rtxn(&e, 1, rid(2), b"x", &put)
+        };
+        assert_eq!(
+            one(&mut e, Request::Txn(other)),
+            Outcome::Aborted(Abort::EpochChanged)
+        );
+        let now = e.store_now();
+        let far = TxnRequest {
+            expires_ms: now + DAY_MS + 1,
+            ..rtxn(&e, 1, rid(2), b"x", &put)
+        };
+        assert_eq!(
+            one(&mut e, Request::Txn(far)),
+            Outcome::Rejected(Error::Invalid("expiry more than 24 h ahead"))
+        );
+        let late = TxnRequest {
+            expires_ms: now - 1,
+            ..rtxn(&e, 1, rid(2), b"x", &put)
+        };
+        assert_eq!(
+            one(&mut e, Request::Txn(late)),
+            Outcome::Aborted(Abort::Expired)
+        );
+        let edge = TxnRequest {
+            expires_ms: now + DAY_MS,
+            ..rtxn(&e, 1, rid(2), b"x", &put)
+        };
+        assert_eq!(one(&mut e, Request::Txn(edge)), Outcome::Committed(seq + 2));
+        // Refused before anything: role 0, the engine's trees, limits.
+        let engine_tree = [Op::Put {
+            tree: RECEIPTS,
+            key: b"a",
+            value: b"1",
+        }];
+        let make = [Op::TreeNew {
+            tree: RECEIPT_EXPIRY,
+            kind: 0,
+        }];
+        let many = [1u32; 65];
+        let huge = vec![0u8; MAX_RESULT + 1];
+        for bad in [
+            TxnRequest {
+                role: 0,
+                ..rtxn(&e, 1, rid(3), b"x", &put)
+            },
+            rtxn(&e, 1, rid(3), b"x", &engine_tree),
+            rtxn(&e, 1, rid(3), b"x", &make),
+            TxnRequest {
+                statements: &many,
+                ..rtxn(&e, 1, rid(3), b"x", &put)
+            },
+            TxnRequest {
+                result: &huge,
+                ..rtxn(&e, 1, rid(3), b"x", &put)
+            },
+        ] {
+            assert!(matches!(
+                one(&mut e, Request::Txn(bad)),
+                Outcome::Rejected(Error::Invalid(_))
+            ));
+        }
+        assert_eq!(e.commit_seq(), seq + 2);
+        // One op id twice in a call commits once.
+        let d = rtxn(&e, 1, rid(4), b"d", &put);
+        let o = e.run_group(&[Request::Txn(d), Request::Txn(d)]).unwrap();
+        let s4 = seq + 3;
+        assert_eq!(
+            o.results(),
+            &[Outcome::Committed(s4), Outcome::Committed(s4)]
+        );
+        assert_eq!((o.committed, e.answer_result(1)), (1, Some(&b"r"[..])));
+        // A result of 16 KiB comes back whole.
+        let big: Vec<u8> = (0..MAX_RESULT).map(|i| (i * 7) as u8).collect();
+        let f = TxnRequest {
+            result: &big,
+            ..rtxn(&e, 1, rid(5), b"f", &put)
+        };
+        assert_eq!(one(&mut e, Request::Txn(f)), Outcome::Committed(s4 + 1));
+        assert_eq!(one(&mut e, Request::Txn(f)), Outcome::Committed(s4 + 1));
+        assert_eq!(e.answer_result(0), Some(&big[..]));
+        // Past its expiry a committed op's resend is still answered.
+        clock.advance_ms(2 * 3_600_000);
+        assert!(e.store_now() > a.expires_ms);
+        assert_eq!(one(&mut e, Request::Txn(a)), Outcome::Committed(seq));
+        let g = TxnRequest {
+            expires_ms: a.expires_ms,
+            ..rtxn(&e, 1, rid(6), b"g", &put)
+        };
+        assert_eq!(
+            one(&mut e, Request::Txn(g)),
+            Outcome::Aborted(Abort::Expired)
+        );
+        // Receipts replay from the log and survive a checkpoint.
+        for checkpoint in [false, true] {
+            if checkpoint {
+                e.checkpoint().unwrap();
+            }
+            drop(e);
+            db = new_db(&s, FRAMES, &clock);
+            e = Engine::open(&db).unwrap().0;
+            assert_eq!(one(&mut e, Request::Txn(a)), Outcome::Committed(seq));
+            assert_eq!(one(&mut e, Request::Txn(f)), Outcome::Committed(s4 + 1));
+            assert_eq!(e.answer_result(0), Some(&big[..]));
+        }
+        check_structure(&e);
+    }
+
+    #[test]
+    fn resolve_answers_every_branch() {
+        let s = sim(51);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+        let put = [Op::Put {
+            tree: 16,
+            key: b"a",
+            value: b"1",
+        }];
+        let yes = |ids: &[u32]| ids == [11, 12];
+        let no = |_: &[u32]| false;
+        let a = rtxn(&e, 1, rid(1), b"a", &put);
+        let Outcome::Committed(seq) = one(&mut e, Request::Txn(a)) else {
+            panic!()
+        };
+        // A receipt: its outcome, its result only while the role holds
+        // every statement it lists.
+        let r = resolve_of(&a, &yes);
+        assert_eq!(one(&mut e, Request::Resolve(r)), Outcome::Committed(seq));
+        assert_eq!(e.answer_result(0), Some(&b"r"[..]));
+        let r = resolve_of(&a, &no);
+        assert_eq!(one(&mut e, Request::Resolve(r)), Outcome::Committed(seq));
+        assert_eq!(e.answer_result(0), None);
+        // Another epoch proves nothing.
+        let r = ResolveRequest {
+            epoch: [1; 16],
+            ..resolve_of(&a, &yes)
+        };
+        assert_eq!(one(&mut e, Request::Resolve(r)), Outcome::Forgotten);
+        // No receipt above the horizon: fenced, and proven absent.
+        let b = rtxn(&e, 1, rid(2), b"b", &put);
+        let r = resolve_of(&b, &yes);
+        assert_eq!(one(&mut e, Request::Resolve(r)), Outcome::Absent);
+        assert_eq!(e.commit_seq(), seq + 1);
+        let fence = head_of(&e, 1, &rid(2)).unwrap();
+        assert_eq!(fence.status, Status::Abandoned);
+        assert_eq!(fence.expires_ms, e.store_now() + DAY_MS);
+        // A second Resolve agrees; the original, arriving late, aborts.
+        assert_eq!(
+            one(&mut e, Request::Resolve(r)),
+            Outcome::Aborted(Abort::Abandoned)
+        );
+        assert_eq!(
+            one(&mut e, Request::Txn(b)),
+            Outcome::Aborted(Abort::Abandoned)
+        );
+        // In one call: a fence, then the original, then the fence again.
+        let c = rtxn(&e, 1, rid(3), b"c", &put);
+        let rc = resolve_of(&c, &yes);
+        let o = e
+            .run_group(&[Request::Resolve(rc), Request::Txn(c), Request::Resolve(rc)])
+            .unwrap();
+        let abandoned = Outcome::Aborted(Abort::Abandoned);
+        assert_eq!(o.results(), &[Outcome::Absent, abandoned, abandoned]);
+        assert_eq!((o.committed, e.commit_seq()), (1, seq + 2));
+        assert_eq!(rows(&e, 16).len(), 1, "only the first transaction applied");
+        // Another role's op id is its own.
+        let r = ResolveRequest {
+            role: 2,
+            ..resolve_of(&a, &yes)
+        };
+        assert_eq!(one(&mut e, Request::Resolve(r)), Outcome::Absent);
+        // Refusals.
+        let far = ResolveRequest {
+            expires_ms: e.store_now() + DAY_MS + 1,
+            ..resolve_of(&a, &yes)
+        };
+        let zero_role = ResolveRequest {
+            role: 0,
+            ..resolve_of(&a, &yes)
+        };
+        let zero_op = ResolveRequest {
+            op_id: NO_OP_ID,
+            ..resolve_of(&a, &yes)
+        };
+        for bad in [far, zero_role, zero_op] {
+            assert!(matches!(
+                one(&mut e, Request::Resolve(bad)),
+                Outcome::Rejected(Error::Invalid(_))
+            ));
+        }
+        check_structure(&e);
+    }
+
+    /// Maintenance deletes receipts an hour past their expiry, in expiry
+    /// order and at most 1,024 a step, moves the horizon only forward,
+    /// and `Resolve` answers `Forgotten` exactly at and below it; dead
+    /// roles' receipts go in the same slices without moving it.
+    #[test]
+    fn maintenance_deletes_in_expiry_order() {
+        const N: u32 = 1600;
+        let s = sim(52);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let mut rng = Rng::new(5);
+        let start = e.store_now();
+        let expiry: Vec<u64> = (0..N)
+            .map(|_| start + 1 + rng.below(4 * 3_600_000))
+            .collect();
+        let role = |n: u32| if n.is_multiple_of(40) { 2 } else { 1 };
+        for chunk in (0..N).collect::<Vec<_>>().chunks(64) {
+            let reqs: Vec<Request<'_>> = chunk
+                .iter()
+                .map(|&n| {
+                    Request::Txn(TxnRequest {
+                        expires_ms: expiry[n as usize],
+                        ..rtxn(&e, role(n), rid(n), b"q", &[])
+                    })
+                })
+                .collect();
+            let o = e.run_group(&reqs).unwrap();
+            assert_eq!(o.committed as usize, chunk.len());
+        }
+        assert!(!e.needs_maintenance().unwrap());
+        clock.advance_ms(4 * 3_600_000);
+        let now = e.store_now();
+        let due = |n: u32| expiry[n as usize] + GRACE_MS <= now;
+        let due_count = (0..N).filter(|&n| due(n)).count();
+        assert!(due_count > 1024, "{due_count} due");
+        assert!(e.needs_maintenance().unwrap());
+        let mut horizon = 0;
+        let mut steps = 0;
+        loop {
+            let m = if steps == 0 {
+                td_alloc::with_reservation_limit(0, || e.maintain(&[])).unwrap()
+            } else {
+                e.maintain(&[]).unwrap()
+            };
+            assert!(m.deleted as usize <= MAINTENANCE_RECEIPTS);
+            assert!(m.horizon >= horizon);
+            assert_eq!(m.horizon, e.receipt_horizon().unwrap());
+            horizon = m.horizon;
+            // Everything below the horizon is gone, everything above it
+            // present: deletion follows expiry order.
+            let left: BTreeMap<u32, Head> = receipts_of(&e)
+                .into_iter()
+                .map(|(_, op, h)| (u32::from_be_bytes(op[..4].try_into().unwrap()), h))
+                .collect();
+            for n in 0..N {
+                let x = expiry[n as usize];
+                if x < horizon {
+                    assert!(!left.contains_key(&n), "{n} below the horizon");
+                } else if x > horizon {
+                    assert!(left.contains_key(&n), "{n} above the horizon");
+                }
+            }
+            steps += 1;
+            if steps == 1 {
+                assert!(m.more && m.deleted > 0);
+            }
+            if !m.more {
+                break;
+            }
+        }
+        assert!(steps >= 2);
+        assert!(!e.needs_maintenance().unwrap());
+        let left: Vec<u32> = receipts_of(&e)
+            .iter()
+            .map(|(_, op, _)| u32::from_be_bytes(op[..4].try_into().unwrap()))
+            .collect();
+        let want: Vec<u32> = (0..N).filter(|&n| !due(n)).collect();
+        let mut got = left.clone();
+        got.sort_unstable();
+        assert_eq!(got, want);
+        assert_eq!(
+            horizon,
+            (0..N)
+                .filter(|&n| due(n))
+                .map(|n| expiry[n as usize])
+                .max()
+                .unwrap()
+        );
+        assert_eq!(rows(&e, RECEIPT_EXPIRY).len(), want.len());
+        // Resolve: a deleted op is forgotten; a never-seen one at the
+        // horizon too, and above it absent.
+        let yes = |_: &[u32]| true;
+        let gone = (0..N).find(|&n| due(n) && role(n) == 1).unwrap();
+        let t = TxnRequest {
+            expires_ms: expiry[gone as usize],
+            ..rtxn(&e, 1, rid(gone), b"q", &[])
+        };
+        assert_eq!(
+            one(&mut e, Request::Resolve(resolve_of(&t, &yes))),
+            Outcome::Forgotten
+        );
+        let at = TxnRequest {
+            expires_ms: horizon,
+            ..rtxn(&e, 1, rid(N), b"q", &[])
+        };
+        assert_eq!(
+            one(&mut e, Request::Resolve(resolve_of(&at, &yes))),
+            Outcome::Forgotten
+        );
+        let above = TxnRequest {
+            expires_ms: horizon + 1,
+            ..at
+        };
+        assert_eq!(
+            one(&mut e, Request::Resolve(resolve_of(&above, &yes))),
+            Outcome::Absent
+        );
+        // A dead role's receipts, due or not, without the horizon.
+        let m = e.maintain(&[2]).unwrap();
+        assert!(m.deleted > 0 && !m.more);
+        assert_eq!(e.receipt_horizon().unwrap(), horizon);
+        assert!(receipts_of(&e).iter().all(|(r, _, _)| *r == 1));
+        let expiries = rows(&e, RECEIPT_EXPIRY);
+        assert!(expiries
+            .keys()
+            .all(|k| receipt::parse_expiry_key(k).unwrap().1 == 1));
+        assert_eq!(expiries.len(), receipts_of(&e).len());
+        assert_eq!(e.maintain(&[2]).unwrap().deleted, 0);
+        assert_eq!(e.maintain(&[0]), Err(Error::Invalid("role 0")));
+        check_structure(&e);
+    }
+
+    /// Random transactions, resends, mismatches and `Resolve`s of two
+    /// roles, an op sometimes twice in a call, with maintenance, a dead
+    /// role, clock steps both ways, reopens and crashes. Every send of
+    /// an op writes a row of its own, so a second application would show
+    /// as a second row: no op ever applies twice, an unexpired first send
+    /// commits, `Absent` is never the answer for a committed op, and
+    /// every receipt agrees with the rows its transaction wrote.
+    #[test]
+    fn receipts_never_apply_twice_or_prove_a_committed_op_absent() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum St {
+            None,
+            Committed(u64),
+            Fenced,
+            /// Deleted by maintenance; whether it had committed.
+            Gone(bool),
+        }
+        const OPS: u32 = 32;
+        const ALL: usize = 2 * OPS as usize;
+        let role_of = |ix: usize| if ix < OPS as usize { 1u16 } else { 2 };
+        let n_of = |ix: usize| (ix % OPS as usize) as u32;
+        let row_key = |ix: usize, send: u32| {
+            let mut k = Vec::new();
+            k.extend_from_slice(&role_of(ix).to_be_bytes());
+            k.extend_from_slice(&n_of(ix).to_be_bytes());
+            k.extend_from_slice(&send.to_be_bytes());
+            k
+        };
+        let s = sim(53);
+        let clock = SimClock::new(1);
+        let mut db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+        let mut rng = Rng::new(9);
+        let epoch = e.superblock().store_epoch;
+        let start = e.store_now();
+        let expiry: Vec<u64> = (0..ALL)
+            .map(|_| start + 60_000 + rng.below(3 * 3_600_000))
+            .collect();
+        let mut st = vec![St::None; ALL];
+        let mut sends = vec![0u32; ALL];
+        let mut dead = false;
+        let mut last_seq = e.commit_seq();
+        let mut seen = std::collections::BTreeSet::new();
+        let yes = |_: &[u32]| true;
+        let (mut absents, mut forgotten, mut replays, mut dups) = (0, 0, 0, 0);
+        // At most one row per op, and receipts agree with rows.
+        let reconcile = |e: &Sim<'_>, st: &mut Vec<St>| {
+            let rs = rows(e, 16);
+            for (ix, s) in st.iter_mut().enumerate() {
+                let prefix = &row_key(ix, 0)[..6];
+                let count = rs.keys().filter(|k| k.starts_with(prefix)).count();
+                assert!(count <= 1, "op {ix} applied {count} times");
+                let row = count == 1;
+                match head_of(e, role_of(ix), &rid(n_of(ix))) {
+                    Some(h) if h.status == Status::Committed => {
+                        assert!(row, "{ix}: receipt without its row");
+                        assert!(
+                            matches!(*s, St::Committed(q) if q == h.commit_seq) || *s == St::None,
+                            "{ix}: {s:?}"
+                        );
+                        *s = St::Committed(h.commit_seq);
+                    }
+                    Some(_) => {
+                        assert!(!row, "{ix}: a fenced op applied");
+                        assert!(matches!(*s, St::Fenced | St::None));
+                        *s = St::Fenced;
+                    }
+                    None => match *s {
+                        St::None => assert!(!row, "{ix}: row without receipt"),
+                        St::Gone(c) => assert_eq!(row, c),
+                        other => panic!("{ix}: receipt lost while {other:?}"),
+                    },
+                }
+            }
+        };
+        for round in 0..400 {
+            if round == 300 {
+                // Role 2 is removed: its receipts go, and it never sends
+                // again.
+                dead = true;
+                while e.maintain(&[2]).unwrap().more {}
+                for (ix, s) in st.iter_mut().enumerate().skip(OPS as usize) {
+                    if let St::Committed(_) | St::Fenced = *s {
+                        assert!(head_of(&e, 2, &rid(n_of(ix))).is_none());
+                        *s = St::Gone(matches!(*s, St::Committed(_)));
+                    }
+                }
+            }
+            let roles = if dead { OPS } else { 2 * OPS };
+            let picks: Vec<(usize, u64)> = (0..1 + rng.below(6))
+                .map(|_| (rng.below(u64::from(roles)) as usize, rng.below(10)))
+                .collect();
+            for (i, p) in picks.iter().enumerate() {
+                dups += usize::from(picks[..i].iter().any(|q| q.0 == p.0));
+            }
+            let keys: Vec<Vec<u8>> = picks
+                .iter()
+                .map(|&(ix, _)| {
+                    sends[ix] += 1;
+                    row_key(ix, sends[ix])
+                })
+                .collect();
+            let ops: Vec<[Op<'_>; 1]> = keys
+                .iter()
+                .map(|k| {
+                    [Op::Put {
+                        tree: 16,
+                        key: k,
+                        value: b"v",
+                    }]
+                })
+                .collect();
+            let horizon = e.receipt_horizon().unwrap();
+            let start_st = st.clone();
+            let reqs: Vec<Request<'_>> = picks
+                .iter()
+                .zip(&ops)
+                .map(|(&(ix, kind), ops)| {
+                    let t = TxnRequest {
+                        role: role_of(ix),
+                        op_id: rid(n_of(ix)),
+                        epoch,
+                        expires_ms: expiry[ix],
+                        schema_version: 0,
+                        statements: &[1],
+                        // A mismatch only where a receipt decides it.
+                        request: if kind == 7 && matches!(start_st[ix], St::Committed(_)) {
+                            b"other"
+                        } else {
+                            b"same"
+                        },
+                        result: b"",
+                        ops,
+                    };
+                    if kind < 8 {
+                        Request::Txn(t)
+                    } else {
+                        Request::Resolve(resolve_of(&t, &yes))
+                    }
+                })
+                .collect();
+            let crash = round % 37 == 36;
+            if crash {
+                s.power_off_after(rng.below(6)).unwrap();
+            }
+            let result = e.run_group(&reqs);
+            let now = e.store_now();
+            match result {
+                Ok(o) => {
+                    for (&(ix, kind), (req, got)) in picks.iter().zip(reqs.iter().zip(o.results()))
+                    {
+                        let x = expiry[ix];
+                        let want = match (st[ix], req) {
+                            (St::Committed(_), Request::Txn(t)) if t.request == b"other" => {
+                                Outcome::Aborted(Abort::Mismatch)
+                            }
+                            (St::Committed(q), _) => Outcome::Committed(q),
+                            (St::Fenced, _) => Outcome::Aborted(Abort::Abandoned),
+                            (St::Gone(_), Request::Txn(_)) => Outcome::Aborted(Abort::Expired),
+                            (St::Gone(_), Request::Resolve(_)) => Outcome::Forgotten,
+                            (St::None, Request::Txn(_)) if x < now => {
+                                Outcome::Aborted(Abort::Expired)
+                            }
+                            (St::None, Request::Txn(_)) => match *got {
+                                Outcome::Committed(q) => {
+                                    assert!(q > last_seq && seen.insert(q), "{q} reused");
+                                    *got
+                                }
+                                other => panic!("round {round}: first send {other:?}"),
+                            },
+                            (St::None, Request::Resolve(_)) if x > horizon => Outcome::Absent,
+                            (St::None, Request::Resolve(_)) => Outcome::Forgotten,
+                        };
+                        assert_eq!(*got, want, "round {round} op {ix} kind {kind} {:?}", st[ix]);
+                        match (*got, st[ix]) {
+                            (Outcome::Committed(q), St::None) => st[ix] = St::Committed(q),
+                            (Outcome::Committed(_), _) => replays += 1,
+                            (Outcome::Absent, _) => {
+                                absents += 1;
+                                st[ix] = St::Fenced;
+                            }
+                            (Outcome::Forgotten, _) => forgotten += 1,
+                            _ => {}
+                        }
+                    }
+                    last_seq = e.commit_seq();
+                }
+                Err(_) => assert!(crash),
+            }
+            if crash || round % 29 == 28 {
+                drop(e);
+                if crash {
+                    s.crash_random().unwrap();
+                }
+                db = new_db(&s, FRAMES, &clock);
+                e = Engine::open(&db).unwrap().0;
+                // Unacknowledged calls resolve to what recovery kept.
+                reconcile(&e, &mut st);
+                for h in receipts_of(&e) {
+                    seen.insert(h.2.commit_seq);
+                }
+                last_seq = e.commit_seq();
+            }
+            if round % 10 == 9 {
+                if rng.below(4) == 0 {
+                    // The wall clock steps back; the store clock holds.
+                    let wall = e.db().clock().wall_ms();
+                    clock.set_wall_ms(wall - rng.below(30 * 60_000) as i64);
+                } else {
+                    clock.advance_ms(rng.below(40 * 60_000));
+                }
+                let dead_roles: &[u16] = if dead { &[2] } else { &[] };
+                while e.maintain(dead_roles).unwrap().more {}
+                let now = e.store_now();
+                let horizon = e.receipt_horizon().unwrap();
+                for (ix, s) in st.iter_mut().enumerate() {
+                    if matches!(*s, St::Committed(_) | St::Fenced)
+                        && head_of(&e, role_of(ix), &rid(n_of(ix))).is_none()
+                    {
+                        assert!(expiry[ix] + GRACE_MS <= now && expiry[ix] <= horizon);
+                        *s = St::Gone(matches!(*s, St::Committed(_)));
+                    }
+                }
+                last_seq = e.commit_seq();
+                reconcile(&e, &mut st);
+            }
+            if e.needs_checkpoint() {
+                e.checkpoint().unwrap();
+            }
+        }
+        reconcile(&e, &mut st);
+        assert!(
+            absents > 3 && forgotten > 3 && replays > 10 && dups > 10,
+            "{absents} {forgotten} {replays} {dups}"
+        );
+        assert!(st.iter().filter(|s| matches!(s, St::Gone(true))).count() > 3);
+        check_structure(&e);
+    }
+
+    /// On a full store receipted transactions cannot take the whole
+    /// space reserve: one with no ops is ordinary, and receipted deletes,
+    /// here of absent keys so that their receipts only consume, leave
+    /// half of it. Maintenance then deletes every due receipt in one
+    /// step, and receipt-less deletes run, without a checkpoint.
+    #[test]
+    fn a_full_store_still_deletes_and_maintains_with_receipts() {
+        let s = SimStorage::new(0, 32 << 20, 55).unwrap();
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(32 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+        let big: Vec<u8> = vec![7; MAX_RESULT];
+        // Receipts that will be due once the clock moves.
+        for n in 0..8 {
+            let t = TxnRequest {
+                result: &big,
+                expires_ms: e.store_now() + 60_000,
+                ..rtxn(&e, 1, rid(n), b"early", &[])
+            };
+            assert!(matches!(
+                one(&mut e, Request::Txn(t)),
+                Outcome::Committed(_)
+            ));
+        }
+        fill(&mut e, &mut model, 16, 0);
+        let refused = |o: Outcome| {
+            matches!(
+                o,
+                Outcome::Rejected(Error::Space | Error::Busy("space awaits a checkpoint"))
+            )
+        };
+        // A receipted transaction with no ops is ordinary.
+        let noop = TxnRequest {
+            result: &big,
+            ..rtxn(&e, 1, rid(100), b"noop", &[])
+        };
+        assert!(refused(one(&mut e, Request::Txn(noop))));
+        // Receipted deletes take at most half the reserve: these delete
+        // nothing, so their receipts only consume it.
+        let absent: Vec<[u8; 4]> = (0..4096u32).map(u32::to_be_bytes).collect();
+        let mut k = 0;
+        let mut waited = false;
+        loop {
+            let del = [Op::Delete {
+                tree: 16,
+                key: &absent[k],
+            }];
+            let t = TxnRequest {
+                result: &big,
+                ..rtxn(&e, 1, rid(200 + k as u32), b"del", &del)
+            };
+            let o = one(&mut e, Request::Txn(t));
+            if refused(o) {
+                if waited {
+                    break;
+                }
+                e.checkpoint().unwrap();
+                waited = true;
+                continue;
+            }
+            waited = false;
+            assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+            k += 1;
+        }
+        assert!(k > 0, "receipted deletes may use the reserve");
+        // With no group open the floor is the checkpoint's; above it the
+        // receipted ones left at least half the reserve.
+        let reserve = e.space_reserve();
+        let left = e.store().free().available() - e.checkpoint_need;
+        assert!(left >= reserve.div_ceil(2), "{left} of {reserve}");
+        // Maintenance runs at once, in one step, and so do receipt-less
+        // deletes.
+        clock.advance_ms(3 * 3_600_000);
+        let m = e.maintain(&[]).unwrap();
+        assert_eq!((m.deleted, m.more), (8 + k as u32, false));
+        assert!(receipts_of(&e).is_empty());
+        for r in 0..3 {
+            let key = row_key(r);
+            let del = [Op::Delete {
+                tree: 16,
+                key: &key,
+            }];
+            let t = TxnRequest {
+                ops: &del,
+                ..plain(&e)
+            };
+            assert!(matches!(
+                one(&mut e, Request::Txn(t)),
+                Outcome::Committed(_)
+            ));
+            model.get_mut(&16).unwrap().1.remove(&key);
+        }
+        e.checkpoint().unwrap();
+        assert_eq!(user_trees(dump(&e)), model);
+        check_structure(&e);
+    }
+
+    /// A group whose oversized member is discarded and the ones before
+    /// it applied again: a receipt, which created the receipt trees in
+    /// that same group, and a fence; then a member and a resend after.
+    #[test]
+    fn discard_and_reapply_keeps_receipts_and_fences() {
+        let s = sim(56);
+        let clock = SimClock::new(1);
+        let mut db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+        assert!(e.tree_info(RECEIPTS).unwrap().is_none());
+        let small_a = [Op::Put {
+            tree: 16,
+            key: b"a",
+            value: &[1; 50],
+        }];
+        let small_c = [Op::Put {
+            tree: 16,
+            key: b"c",
+            value: &[3; 50],
+        }];
+        let keys: Vec<[u8; 4]> = (0..600u32).map(u32::to_be_bytes).collect();
+        let value = [2u8; 900];
+        let huge: Vec<Op<'_>> = keys
+            .iter()
+            .map(|k| Op::Put {
+                tree: 16,
+                key: k,
+                value: &value,
+            })
+            .collect();
+        let a = rtxn(&e, 1, rid(1), b"a", &small_a);
+        let b = rtxn(&e, 1, rid(2), b"b", &huge);
+        let c = rtxn(&e, 1, rid(3), b"c", &small_c);
+        let d = rtxn(&e, 1, rid(4), b"d", &small_c);
+        let yes = |_: &[u32]| true;
+        let discards = e.discards;
+        let o = e
+            .run_group(&[
+                Request::Txn(a),
+                Request::Resolve(resolve_of(&d, &yes)),
+                Request::Txn(b),
+                Request::Txn(c),
+                Request::Txn(a),
+            ])
+            .unwrap();
+        assert_eq!(
+            o.results(),
+            &[
+                Outcome::Committed(2),
+                Outcome::Absent,
+                Outcome::Rejected(Error::Busy("transaction exceeds the cache")),
+                Outcome::Committed(4),
+                Outcome::Committed(2),
+            ]
+        );
+        assert_eq!((o.groups, o.committed, e.discards - discards), (1, 3, 1));
+        assert_eq!(e.answer_result(4), Some(&b"r"[..]));
+        let check = |e: &Sim<'_>| {
+            let heads: Vec<(u16, [u8; 16], Status, u64)> = receipts_of(e)
+                .into_iter()
+                .map(|(r, op, h)| (r, op, h.status, h.commit_seq))
+                .collect();
+            assert_eq!(
+                heads,
+                vec![
+                    (1, rid(1), Status::Committed, 2),
+                    (1, rid(3), Status::Committed, 4),
+                    (1, rid(4), Status::Abandoned, 3),
+                ]
+            );
+            let rs = rows(e, 16);
+            assert_eq!(
+                rs.keys().cloned().collect::<Vec<_>>(),
+                vec![b"a".to_vec(), b"c".to_vec()]
+            );
+        };
+        check(&e);
+        check_structure(&e);
+        drop(e);
+        db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
+        let mut e = Engine::open(&db).unwrap().0;
+        check(&e);
+        assert_eq!(one(&mut e, Request::Txn(a)), Outcome::Committed(2));
+        assert_eq!(
+            one(&mut e, Request::Txn(d)),
+            Outcome::Aborted(Abort::Abandoned)
+        );
+        assert!(matches!(one(&mut e, Request::Txn(b)), Outcome::Rejected(_)));
+        check(&e);
+    }
+
+    /// Replay creates the receipt trees but no other reserved tree.
+    #[test]
+    fn replay_creates_only_the_receipt_trees() {
+        for (tree, ok) in [
+            (RECEIPTS, true),
+            (RECEIPT_EXPIRY, true),
+            (7, false),
+            (CATALOG, true),
+        ] {
+            let s = sim(57);
+            let clock = SimClock::new(1);
+            let db = new_db(&s, FRAMES, &clock);
+            let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
+            let mut model = Model::new();
+            big_groups(&mut e, 2, &mut model);
+            let ops = [Op::TreeNew { tree, kind: 0 }];
+            let seal = Seal {
+                lsn: e.next_lsn,
+                prev: e.chain,
+                store_epoch: e.superblock().store_epoch,
+                first_seq: e.commit_seq() + 1,
+                now_ms: e.published().now_ms,
+            };
+            let mut g = GroupBuf::new().unwrap();
+            g.encode(&TxnRecord { ops: &ops }).unwrap();
+            let (entry, _) = g.seal(&seal).unwrap();
+            e.ring.write(e.store().storage(), seal.lsn, entry).unwrap();
+            s.sync().unwrap();
+            drop(e);
+            let db = new_db(&s, FRAMES, &clock);
+            let opened = Engine::open(&db);
+            if ok {
+                let (e, _) = opened.unwrap();
+                assert!(e.tree_info(tree).unwrap().is_some());
+            } else {
+                assert!(matches!(
+                    opened,
+                    Err(Error::Corrupt(c)) if c.what == "log entry does not apply"
+                ));
+            }
+        }
+    }
+
+    /// The tree table keeps room for the receipt trees: a full table
+    /// refuses the client's tree, never a receipt part way through.
+    #[test]
+    fn a_full_tree_table_keeps_room_for_the_receipt_trees() {
+        let s = SimStorage::new(0, 32 << 20, 58).unwrap();
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(32 << 20)).unwrap();
+        let mut model = Model::new();
+        let client = MAX_TREES - 2;
+        for from in (0..client).step_by(64) {
+            let batch = (from..client.min(from + 64))
+                .map(|i| O::New(FIRST_USER_TREE + i, 0))
+                .collect();
+            commit_one(&mut e, &mut model, batch);
+            if e.needs_checkpoint() {
+                e.checkpoint().unwrap();
+            }
+        }
+        assert_eq!(e.tree_count(), client);
+        let more = [Op::TreeNew {
+            tree: FIRST_USER_TREE + client,
+            kind: 0,
+        }];
+        let t = TxnRequest {
+            ops: &more,
+            ..plain(&e)
+        };
+        assert_eq!(
+            one(&mut e, Request::Txn(t)),
+            Outcome::Rejected(Error::Invalid("too many trees"))
+        );
+        let discards = e.discards;
+        let put = [Op::Put {
+            tree: FIRST_USER_TREE,
+            key: b"k",
+            value: b"v",
+        }];
+        let r = rtxn(&e, 1, rid(1), b"r", &put);
+        assert!(matches!(
+            one(&mut e, Request::Txn(r)),
+            Outcome::Committed(_)
+        ));
+        assert_eq!((e.tree_count(), e.discards), (MAX_TREES, discards));
+        let t = TxnRequest {
+            ops: &more,
+            ..plain(&e)
+        };
+        assert_eq!(
+            one(&mut e, Request::Txn(t)),
+            Outcome::Rejected(Error::Invalid("too many trees"))
+        );
+        let r = rtxn(&e, 1, rid(2), b"r2", &put);
+        assert!(matches!(
+            one(&mut e, Request::Txn(r)),
+            Outcome::Committed(_)
+        ));
+    }
+
+    /// With the log full, a resend is still answered from its receipt
+    /// and a `Resolve` from a receipt; only what would apply is refused.
+    /// The published state answers receipt lookups without ops.
+    #[test]
+    fn a_resend_is_answered_when_the_log_is_full() {
+        let s = sim(59);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+        let put = [Op::Put {
+            tree: 16,
+            key: b"a",
+            value: b"1",
+        }];
+        let a = rtxn(&e, 1, rid(1), b"a", &put);
+        let Outcome::Committed(seq) = one(&mut e, Request::Txn(a)) else {
+            panic!()
+        };
+        // Fill the log with ever smaller transactions until even the
+        // smallest does not fit.
+        let value = vec![1u8; 3000];
+        let mut n = 0u32;
+        for (count, len) in [(60, 3000), (1, 3000), (1, 300), (1, 1)] {
+            loop {
+                let keys: Vec<[u8; 4]> = (n..n + count).map(u32::to_be_bytes).collect();
+                n += count;
+                let ops: Vec<Op<'_>> = keys
+                    .iter()
+                    .map(|k| Op::Put {
+                        tree: 16,
+                        key: k,
+                        value: &value[..len],
+                    })
+                    .collect();
+                let t = TxnRequest {
+                    ops: &ops,
+                    ..plain(&e)
+                };
+                match one(&mut e, Request::Txn(t)) {
+                    Outcome::Committed(_) => {}
+                    Outcome::Rejected(Error::Busy("log full")) => break,
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        let before = e.commit_seq();
+        assert_eq!(one(&mut e, Request::Txn(a)), Outcome::Committed(seq));
+        assert_eq!(e.answer_result(0), Some(&b"r"[..]));
+        let yes = |_: &[u32]| true;
+        let r = resolve_of(&a, &yes);
+        assert_eq!(one(&mut e, Request::Resolve(r)), Outcome::Committed(seq));
+        let b = rtxn(&e, 1, rid(2), b"b", &put);
+        assert_eq!(
+            one(&mut e, Request::Txn(b)),
+            Outcome::Rejected(Error::Busy("log full"))
+        );
+        assert_eq!(
+            one(&mut e, Request::Resolve(resolve_of(&b, &yes))),
+            Outcome::Rejected(Error::Busy("log full"))
+        );
+        assert_eq!(e.commit_seq(), before);
+        let h = e.receipt(1, &rid(1)).unwrap().unwrap();
+        assert_eq!((h.status, h.commit_seq), (Status::Committed, seq));
+        assert_eq!(e.receipt(1, &rid(2)).unwrap(), None);
+        let snap = e.snapshot().unwrap();
+        assert_eq!(snap.receipt(1, &rid(1)).unwrap(), Some(h));
+        assert_eq!(snap.receipt(2, &rid(1)).unwrap(), None);
+        // Before any receipt the lookups answer none.
+        let s2 = sim(60);
+        let db2 = new_db(&s2, FRAMES, &clock);
+        let e2 = Engine::create(&db2, &options(4 << 20)).unwrap();
+        assert_eq!(e2.receipt(1, &rid(1)).unwrap(), None);
+        assert_eq!(e2.snapshot().unwrap().receipt(1, &rid(1)).unwrap(), None);
+    }
+
+    /// On the smallest grid the reserve still holds a one-receipt
+    /// maintenance step: inserts filled to `Space`, the next step makes
+    /// progress.
+    #[test]
+    fn a_tiny_full_store_still_maintains() {
+        let s = sim(63);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
+        assert!(e.space_reserve() >= RESERVE_MIN, "{}", e.space_reserve());
+        let mut model = Model::new();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+        for n in 0..8 {
+            let t = TxnRequest {
+                expires_ms: e.store_now() + 60_000,
+                ..rtxn(&e, 1, rid(n), b"x", &[])
+            };
+            assert!(matches!(
+                one(&mut e, Request::Txn(t)),
+                Outcome::Committed(_)
+            ));
+        }
+        fill(&mut e, &mut model, 16, 0);
+        e.checkpoint().unwrap();
+        let put = [Op::Put {
+            tree: 16,
+            key: b"more",
+            value: &[1; 1900],
+        }];
+        let t = TxnRequest {
+            ops: &put,
+            ..plain(&e)
+        };
+        assert_eq!(
+            one(&mut e, Request::Txn(t)),
+            Outcome::Rejected(Error::Space)
+        );
+        clock.advance_ms(2 * 3_600_000);
+        let m = e.maintain(&[]).unwrap();
+        assert!(m.deleted > 0, "{m:?}");
+        check_structure(&e);
+    }
+
+    /// A maintenance step the free blocks cannot hold, with nothing a
+    /// checkpoint could free, is halved until one fits: on a full store
+    /// maintenance still makes progress. Due receipts alternate in key
+    /// order with ones not due, so a step copies every leaf it touches.
+    #[test]
+    fn a_maintenance_step_short_of_space_is_halved() {
+        let s = sim(62);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(16 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+        let due = MAINTENANCE_RECEIPTS as u32;
+        let ids: Vec<[u8; 16]> = (0..2 * due).map(rid).collect();
+        let result = [5u8; 1000];
+        for (c, chunk) in ids.chunks(GROUP_MAX).enumerate() {
+            let reqs: Vec<Request<'_>> = chunk
+                .iter()
+                .enumerate()
+                .map(|(i, id)| {
+                    let n = c * GROUP_MAX + i;
+                    let ahead = if n.is_multiple_of(2) {
+                        60_000
+                    } else {
+                        20 * 3_600_000
+                    };
+                    Request::Txn(TxnRequest {
+                        expires_ms: e.store_now() + ahead,
+                        result: &result,
+                        ..rtxn(&e, 1, *id, b"x", &[])
+                    })
+                })
+                .collect();
+            let o = e.run_group(&reqs).unwrap();
+            for r in o.results() {
+                assert!(matches!(r, Outcome::Committed(_)), "{r:?}");
+            }
+            e.checkpoint().unwrap();
+        }
+        fill(&mut e, &mut model, 16, 0);
+        e.checkpoint().unwrap();
+        clock.advance_ms(2 * 3_600_000);
+        let m = e.maintain(&[]).unwrap();
+        assert!(m.deleted > 0 && m.deleted < due && m.more, "{m:?}");
+        let mut deleted = m.deleted;
+        loop {
+            match e.maintain(&[]) {
+                Ok(m) => {
+                    deleted += m.deleted;
+                    if !m.more {
+                        break;
+                    }
+                }
+                Err(Error::Busy("space awaits a checkpoint")) => e.checkpoint().unwrap(),
+                Err(other) => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(deleted, due);
+        let left = receipts_of(&e);
+        assert_eq!(left.len(), due as usize);
+        assert!(left.iter().all(|(_, _, h)| h.expires_ms > e.store_now()));
+        check_structure(&e);
+    }
+
+    /// The receipt's op allowance applies only with a receipt, and only
+    /// the refusals that bound one transaction, or `Space`, halve a
+    /// maintenance step.
+    #[test]
+    fn op_allowance_and_halving_rules() {
+        let s = sim(61);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let e = Engine::create(&db, &options(4 << 20)).unwrap();
+        let ops = vec![Op::TreeDrop { tree: 16 }; MAX_TXN_OPS];
+        let t = TxnRequest {
+            ops: &ops,
+            ..plain(&e)
+        };
+        assert!(request_size(&Request::Txn(t)).is_ok());
+        let r = TxnRequest { op_id: rid(1), ..t };
+        assert_eq!(
+            request_size(&Request::Txn(r)),
+            Err(Error::Invalid("transaction too large"))
+        );
+        let fits = TxnRequest {
+            ops: &ops[receipt::MAX_OPS..],
+            ..r
+        };
+        assert!(request_size(&Request::Txn(fits)).is_ok());
+        for e in [
+            "transaction exceeds the cache",
+            "cache",
+            "release queue full",
+            "group allocations",
+        ] {
+            assert!(halves(&Error::Busy(e)), "{e}");
+        }
+        assert!(!halves(&Error::Busy("space awaits a checkpoint")));
+        assert!(halves(&Error::Space));
+    }
+
+    #[test]
+    fn open_retries_a_changing_log_a_bounded_number_of_times() {
+        for changes in 0..=RECOVERY_RETRIES + 1 {
+            let mut calls = 0;
+            let r = retry_open(|| {
+                calls += 1;
+                if calls <= changes {
+                    Err(Error::LogChanged)
+                } else {
+                    Ok(calls)
+                }
+            });
+            if changes <= RECOVERY_RETRIES {
+                assert_eq!(r, Ok(changes + 1));
+            } else {
+                assert!(matches!(r, Err(Error::Corrupt(_))));
+                assert_eq!(calls, RECOVERY_RETRIES + 1);
+            }
+        }
+    }
+
+    /// An open that fails fatally fails its `Db`, which no engine can
+    /// then take.
+    #[test]
+    fn a_fatal_open_fails_the_db() {
+        let s = sim(54);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
+        let mut model = Model::new();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+        drop(e);
+        s.fail_next_sync().unwrap();
+        assert!(matches!(Engine::open(&db), Err(Error::Io(_))));
+        assert!(db.failed());
+        assert_eq!(Engine::open(&db).err(), Some(Error::Failed));
+        let db = new_db(&s, FRAMES, &clock);
+        let (e, _) = Engine::open(&db).unwrap();
+        assert_eq!(user_trees(dump(&e)), model);
     }
 
     #[test]

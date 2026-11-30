@@ -250,8 +250,7 @@ off  len  field
 ```
 
 ```text
-transaction := op_id[16] digest[32] expires_ms:u64 result_len:u16
-               result[result_len] n_ops:u32 op*
+transaction := n_ops:u32 op*
 op := 1 put       tree:u32 klen:u16 vlen:u32 key value
     | 2 delete    tree:u32 klen:u16 key
     | 3 blob_link id[32] length:u64 n:u16 (start:u64 blocks:u32)*n
@@ -280,11 +279,16 @@ bytes from the archive or the stream (section 17). Until blobs land,
 codes 3 and 4 are reserved: the decoder refuses them with `Format`, and
 the engine never writes them.
 
-The decoder borrows every key, value and result from the entry it
-reads and validates a whole transaction, every op of it, before
-returning it; the payload must be exactly `count` transactions. A
-transaction carries at most 32,768 ops, a 16 KiB result and 4 MiB of
-payload; a group at most 64 transactions and 8 MiB.
+A transaction record is its ops alone. Its receipt is puts among them
+(section 12), so the op id, digest, expiry and result are not repeated
+in a header: replay, followers and point-in-time recovery see the
+receipt as rows, and the record carries nothing replay ignores.
+
+The decoder borrows every key and value from the entry it reads and
+validates a whole transaction, every op of it, before returning it;
+the payload must be exactly `count` transactions. A transaction
+carries at most 32,768 ops and 4 MiB of payload, its receipt included;
+a group at most 64 transactions and 8 MiB.
 
 ### Group commit
 
@@ -377,15 +381,27 @@ operation's included, each a root-to-leaf path rewrite; and the
 operation's own 17. For a grid of `G` blocks the reserve beyond that
 floor is
 
-    R = max(floor(G / 50), min(1,024, floor(G / 16)))
+    R = max(floor(G / 50), min(1,024, floor(G / 16)), min(68, floor(G / 4)))
 
 2% of the grid, at least 1,024 blocks, or a sixteenth in a grid too
-small for that. A transaction whose operations all delete rows or drop
-trees may use it; commands declared `reclaim` and admin operations will
-too when they land. An ordinary transaction that would enter it aborts
-with `Space`, or `Busy` while releases wait for a checkpoint that may
-free blocks. So a full store still deletes and checkpoints, and inserts
-succeed again once a checkpoint reclaims what the deletes released.
+small for that, and never under 68 blocks unless that is over a quarter
+of the grid. The 68 is what a one-receipt maintenance step needs beyond
+the floor the last insert left: its last operation owes a directory
+update for each of the two receipt trees beyond an insert's one tree,
+and before it the step has copied a path in each, 4 × 17 blocks. So
+even the smallest store maintains receipts once inserts are refused.
+A transaction that has operations and only deletes rows
+or drops trees may use all of it without a receipt and half of it,
+rounded down, with one, whose puts (a head and up to 16 KiB of result)
+take blocks no delete frees; receipt maintenance (section 12) may use
+all of it. Commands declared `reclaim` and admin operations will too
+when they land. An ordinary transaction that would enter it aborts with
+`Space`, or `Busy` while releases made before it began wait for a
+checkpoint that may free blocks; its own go with it. So receipted
+transactions never take the half that receipt-less deletes and
+maintenance need: a full store still deletes, maintains receipts and
+checkpoints, and inserts succeed again once a checkpoint reclaims what
+the deletes released.
 
 ### Checkpoint
 
@@ -859,6 +875,7 @@ and plan storage are fixed. An exhausted arena is a typed error
 | Writer overlay and group buffer | 16 MiB + 8 MiB |
 | Plans and catalog | 4 MiB |
 | Release queue, blob reservations | 2 MiB |
+| Answered results, maintenance | 1 MiB + 32 KiB |
 
 With defaults (8,192 frames, 128 slots) that is about 230 MiB.
 
@@ -956,14 +973,13 @@ publish) and starts the next. Before each put, delete, `tree_new` and
 within half the cache, and that blocks, release-queue room and group
 allocations remain for the operation (none for a drop's pages, section
 6), for one directory update per tree the group changed, this one
-included, and for a checkpoint after it, and beyond those the space
-reserve unless the transaction only deletes and drops (section 6);
-otherwise the transaction aborts with `Busy` (or `Space` when no
-release is waiting). A
-transaction refused before it changed anything is rejected alone and
-its group continues. On a refusal part way through, or any other
-discard-class error mid-transaction, the engine discards the group
-(section 8, "Writer failure") and applies the group's earlier
+included, and for a checkpoint after it, and beyond those the part of
+the space reserve the transaction may not use (section 6); otherwise the
+transaction aborts with `Busy` (or `Space` when no release from before
+it is waiting). A transaction refused before it changed anything is
+rejected alone and its group continues. On a refusal part way through,
+or any other discard-class error mid-transaction, the engine discards
+the group (section 8, "Writer failure") and applies the group's earlier
 transactions again, so they still commit with dense sequences and the
 failing one alone is refused. A second failure, or any write or sync
 error, enters `Failed`. A failed page read aborts its transaction only.
@@ -1007,6 +1023,12 @@ The server's answer is `Committed(commit_seq, results)` or
 `Constraint`, `Budget`, `Space`, `Deadline`, `Expired`, `Abandoned`,
 `Mismatch`, `EpochChanged`. Both are definite. The client library reports:
 
+The engine's own answer per request is `Committed(commit_seq)`;
+`Aborted` with `EpochChanged`, `Expired`, `Mismatch` or `Abandoned`;
+`Rejected` with an engine refusal, nothing applied (`Invalid`, `Space`,
+`Busy`; the server reports `Space` as that code and `Busy` as
+retryable); and, for `Resolve`, `Absent` or `Forgotten`.
+
 | Outcome | Meaning |
 | --- | --- |
 | `Committed` | Durable; the answer was read |
@@ -1027,6 +1049,36 @@ the statements called and the transaction's result (at most 16 KiB). The
 receipt is an ordinary put among the transaction's own operations, so it
 commits, replays and ships with them.
 
+```text
+receipts (3)  key role:u16be op_id[16] part:u8
+  part 0      status:u8 (0 committed, 1 abandoned) digest[32]
+              commit_seq:u64 expires_ms:u64 schema_version:u64
+              result_len:u16 n:u16 statement:u32*n
+  part 1..5   result, 3,968 bytes each but the last
+  (0, 0, 0)   the receipt horizon, u64
+expiry (6)    key expires_ms:u64be role:u16be op_id[16], empty value
+```
+
+Values are little endian. A result is split because a row holds at
+most 4,000 bytes (section 8). The engine creates both trees within the
+first transaction that writes a receipt, and refuses every client
+operation on them, as on the directory.
+
+The engine takes role and statement ids from the server as opaque
+persistent ids and stores and compares them; grants are the server's.
+`run_group` takes transactions and `Resolve`s in one queue, so a fence
+commits in its group like a transaction. For a `Txn` it checks, in
+order: the request's own bounds (section 18), the epoch, the 24-hour
+bound, the receipt, the expiry (past when below the group's clock), room
+in the log, then the tree operations (above); a `Resolve` needs room
+only for a fence. So a resend is answered from its receipt while the
+log is full. A stored outcome comes back with the receipt's result,
+copied into a buffer of 16 KiB per request allocated at open. The
+engine and every snapshot also look up a receipt's head by role and
+`op_id` alone (`receipt`), so that the server answers a resend before
+it executes the statements again; `run_group` decides again against the
+newest state.
+
 Role and statement ids are assigned by the catalog when a version
 declaring them activates, from counters in the schema ledger, and are
 never reused within a store: a role or statement removed and declared
@@ -1037,9 +1089,13 @@ exhausts them is exported and imported, which renumbers them and drops
 receipts. Two roles presenting one `op_id` name two operations, and
 neither can read, replay or fence the other's.
 
-The request digest is computed by the server over the role id, the store
-epoch and each call's statement id and encoded parameters; the client
-sends none.
+The request digest is computed by the engine: SHA-256 over the role id
+(`u16` big endian), the store epoch, `expires_ms` (`u64` big endian) and
+the server's canonical encoding of each call's statement id and
+parameters; the client sends none. The expiry is part of an operation's
+identity: a resend must carry the original's. One under another expiry
+is another operation, `Mismatch` while the receipt lasts and applied
+again once maintenance has deleted it.
 
 - A `Txn` carries the store epoch the client read at `Hello`; another
   epoch aborts it with `EpochChanged`, definitely not applied. It is
@@ -1066,9 +1122,10 @@ sends none.
   commits an `Abandoned` receipt expiring 24 hours after the `Resolve`,
   later than any original could, and returns `Absent`: the original, if
   still in flight anywhere, will abort with `Abandoned` when it arrives,
-  so absence is proven, not sampled. With `expires_ms` at or below the
-  horizon it returns `Forgotten`: a receipt may have existed and been
-  deleted, so neither outcome is proven.
+  whatever its digest, so absence is proven, not sampled. The fence
+  holds a zero digest and lists no statement. With `expires_ms` at or
+  below the horizon it returns `Forgotten`: a receipt may have existed
+  and been deleted, so neither outcome is proven.
 - `expires_ms`, on `Txn` and `Resolve` alike, is at most 24 hours ahead
   (`Invalid` otherwise). The writer aborts a transaction past its expiry
   (`Expired`). A second tree, keyed by (`expires_ms`, role id, `op_id`),
@@ -1076,12 +1133,22 @@ sends none.
   groups delete in that order, at most 1,024 per transaction, receipts
   an hour past their expiry, and record in the same commit the horizon,
   the largest expiry deleted so far, under the receipts tree's reserved
-  key (role id 0). Every receipt above the horizon is present. A caller
-  that passes another expiry than the original's misleads only itself: a
-  later one can turn `Forgotten` into a false `Absent` for its own
-  operation; the fence's expiry does not depend on it.
+  key (role id 0). A step is an explicit engine call (`maintain`), a
+  group of one transaction that may use the space reserve. A step too
+  large for the cache, the release queue, the group's allocations or
+  the free blocks (`Space`) is halved, the rest left for the next: a
+  smaller step needs fewer blocks, and it is what frees receipt space.
+  One short of blocks a checkpoint would free returns `Busy` at once.
+  Every receipt above the horizon is present. A caller that passes
+  another expiry than the original's misleads only itself: a later one
+  can turn `Forgotten` into a false `Absent` for its own operation; the
+  fence's expiry does not depend on it.
 - A removed role's id is dead; maintenance deletes its receipts in the
-  same bounded slices.
+  same bounded slices, the caller naming the dead ids. They do not move
+  the horizon, so a `Resolve` under a dead role could prove a committed
+  operation `Absent`. That is safe only because a dead id is never
+  reused and the server admits no session under it: the caller names
+  only such ids.
 
 The epoch changes only at restore, point-in-time recovery, import and
 promotion (section 17); the first three also set the barrier. After one,
@@ -1516,16 +1583,19 @@ requires.
 | Row visits per statement | 65,536 |
 | Storage reads | 4,096 per query; 256 per transaction |
 | Calls per transaction | 64 |
-| Row writes / tree operations per transaction | 4,096 / 32,768 |
+| Row writes / tree operations per transaction | 4,096 / 32,768, receipt included |
 | Log payload per transaction / group | 4 MiB / 8 MiB |
 | Transactions per group | 64 |
 | Transaction result (receipt) | 16 KiB |
+| Statements per receipt | 64 |
+| Receipt expiry | at most 24 h ahead; kept 1 h past it |
+| Receipts per maintenance step | 1,024 |
 | Operation lifetime | 24 h |
 | Frame | 256 KiB; blob data 64 KiB |
 | Connections | default 128, ceiling 1,024 |
 | Snapshot age | default 30 s, ceiling 300 s |
 | Reader slots | default 128, 1 – 1,024 |
-| Space reserve | max(2%, min(1,024 blocks, 1/16)) of the grid |
+| Space reserve | max(2%, min(1,024 blocks, 1/16), min(68 blocks, 1/4)) of the grid |
 | Statement / transaction deadline | default 5 s, ceiling 30 s / 10 s |
 | Cache frames | 1,024 minimum, default 8,192 |
 | Release queue | 65,536 runs |
@@ -1616,7 +1686,10 @@ answer.
   was rewritten between syncs. Transaction boundaries include every
   group boundary and more, so this oracle would pass a recovery that
   stopped inside a group; group atomicity rests on the entry checksum
-  and the log oracle.
+  and the log oracle. Every workload transaction writes a receipt:
+  after every recovery the receipts are exactly one per transaction
+  through the recovered one, acknowledged or not, with its digest, and
+  one expiry entry each.
 - **fsyncgate**: a sync fails mid-group; the engine is `Failed` and
   acknowledges nothing; a restart without a crash reads the doomed
   bytes; then a crash keeps, drops or garbles every doomed unit. No
@@ -1641,7 +1714,32 @@ answer.
 - **Bounds**: no statement exceeds its compiled bounds; allocation
   counters do not move after open (`td_alloc::with_reservation_limit(0)`
   around request paths, snapshots and cursors held across groups and
-  checkpoints included).
+  checkpoints, receipted transactions, resends, `Resolve` and
+  maintenance steps included).
+- **Receipts**: each rule alone: a resend with the same digest returns
+  the stored outcome and result and applies nothing, past its expiry
+  too; another digest is `Mismatch`, another epoch `EpochChanged`, a
+  late first send `Expired`, an expiry over 24 h ahead `Invalid`; a
+  16 KiB result survives replay and checkpoint. `Resolve` in every
+  branch, a second `Resolve` and a late `Txn` after a fence included.
+  Maintenance deletes in expiry order, at most 1,024 a step, moves the
+  horizon only forward, and `Resolve` is `Forgotten` exactly at and
+  below it; a dead role's receipts go without moving it. Another expiry
+  is `Mismatch`. With the log full a resend and a `Resolve` are still
+  answered from receipts; replay creates the receipt trees and no other
+  reserved tree; a full tree table keeps room for the receipt trees; a
+  discarded member's group re-applies receipts and fences, the receipt
+  trees created in it, through a reopen. On a full store receipted
+  transactions with no ops are ordinary and receipted deletes leave half
+  the reserve, so receipt-less deletes and maintenance run at once; a
+  maintenance step refused with `Space` is halved until it fits, and
+  on a 4 MiB store filled with inserts maintenance still runs. A
+  random mix of two roles' transactions, each send writing a row of its
+  own, an op sometimes twice in one call, with resends, mismatches,
+  `Resolve`s, maintenance with a dead role, clock steps both ways,
+  reopens and crashes, never applies an op twice (at most one row per
+  op), commits every unexpired first send, never answers `Absent` for
+  a committed op, and keeps every receipt in agreement with its rows.
 - **Space**: a store filled until inserts get `Space` still deletes,
   at once and after the checkpoints that needs, and checkpoints, then
   inserts again; a transaction that deletes and inserts gets `Space`.

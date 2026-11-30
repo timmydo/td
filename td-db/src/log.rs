@@ -4,8 +4,7 @@
 //!
 //! ```text
 //! entry       := header[96] payload[len] zero padding to a sector
-//! transaction := op_id[16] digest[32] expires_ms:u64 result_len:u16
-//!                result n_ops:u32 op*
+//! transaction := n_ops:u32 op*   (a receipt is ordinary puts)
 //! op          := 1 put tree:u32 klen:u16 vlen:u32 key value
 //!              | 2 delete tree:u32 klen:u16 key
 //!              | 5 tree_new tree:u32 kind:u8
@@ -30,7 +29,7 @@ pub const MAX_PAYLOAD: usize = 8 << 20;
 pub const MAX_TXN_PAYLOAD: usize = 4 << 20;
 /// Transactions in one entry.
 pub const MAX_COUNT: u32 = 64;
-/// A transaction's stored result (its receipt).
+/// A transaction's stored result, in its receipt (DESIGN.md §12).
 pub const MAX_RESULT: usize = 16 << 10;
 /// The largest entry on the ring, padded.
 pub const MAX_ENTRY: usize = pad(HEADER + MAX_PAYLOAD);
@@ -46,8 +45,8 @@ pub const OP_BLOB_REF: u8 = 4;
 pub const OP_TREE_NEW: u8 = 5;
 pub const OP_TREE_DROP: u8 = 6;
 
-/// Fixed bytes of a transaction record around its result and ops.
-const TXN_FIXED: usize = 16 + 32 + 8 + 2 + 4;
+/// Fixed bytes of a transaction record before its ops: the op count.
+pub const TXN_FIXED: usize = 4;
 
 /// `n` rounded up to whole sectors.
 pub const fn pad(n: usize) -> usize {
@@ -108,27 +107,28 @@ impl Op<'_> {
     }
 }
 
-/// One transaction's log record.
+/// One transaction's log record: its tree operations, receipt puts
+/// included (DESIGN.md §5, §12).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TxnRecord<'a> {
-    pub op_id: [u8; 16],
-    pub digest: [u8; 32],
-    pub expires_ms: u64,
-    pub result: &'a [u8],
     pub ops: &'a [Op<'a>],
 }
 
 impl TxnRecord<'_> {
     /// Encoded bytes, or `None` if a length does not fit its field.
     pub fn encoded_len(&self) -> Option<usize> {
-        u16::try_from(self.result.len()).ok()?;
-        u32::try_from(self.ops.len()).ok()?;
-        let mut n = TXN_FIXED.checked_add(self.result.len())?;
-        for op in self.ops {
-            n = n.checked_add(op.encoded_len()?)?;
-        }
-        Some(n)
+        ops_len(self.ops)
     }
+}
+
+/// Encoded bytes of `ops` as one transaction's record.
+pub fn ops_len(ops: &[Op<'_>]) -> Option<usize> {
+    u32::try_from(ops.len()).ok()?;
+    let mut n = TXN_FIXED;
+    for op in ops {
+        n = n.checked_add(op.encoded_len()?)?;
+    }
+    Some(n)
 }
 
 /// A bounds-checked writer over a fixed slice.
@@ -153,10 +153,6 @@ impl Out<'_> {
     }
 
     fn u32(&mut self, v: u32) -> Option<()> {
-        self.bytes(&v.to_le_bytes())
-    }
-
-    fn u64(&mut self, v: u64) -> Option<()> {
         self.bytes(&v.to_le_bytes())
     }
 
@@ -218,10 +214,6 @@ impl<'a> In<'a> {
 
     fn u32(&mut self) -> Result<u32, Error> {
         Ok(u32::from_le_bytes(self.fixed()?))
-    }
-
-    fn u64(&mut self) -> Result<u64, Error> {
-        Ok(u64::from_le_bytes(self.fixed()?))
     }
 
     fn rest(&self) -> &'a [u8] {
@@ -352,10 +344,6 @@ pub struct Txns<'a> {
 /// One decoded transaction; its ops are validated already.
 #[derive(Clone, Copy, Debug)]
 pub struct TxnView<'a> {
-    pub op_id: [u8; 16],
-    pub digest: [u8; 32],
-    pub expires_ms: u64,
-    pub result: &'a [u8],
     n_ops: u32,
     ops: &'a [u8],
 }
@@ -398,11 +386,6 @@ impl<'a> Txns<'a> {
         }
         self.left -= 1;
         let input = &mut self.input;
-        let op_id = input.fixed()?;
-        let digest = input.fixed()?;
-        let expires_ms = input.u64()?;
-        let result_len = usize::from(input.u16()?);
-        let result = input.take(result_len)?;
         let n_ops = input.u32()?;
         let start = input.at;
         for _ in 0..n_ops {
@@ -412,14 +395,7 @@ impl<'a> Txns<'a> {
             .buf
             .get(start..input.at)
             .ok_or(corrupt("log record"))?;
-        Ok(Some(TxnView {
-            op_id,
-            digest,
-            expires_ms,
-            result,
-            n_ops,
-            ops,
-        }))
+        Ok(Some(TxnView { n_ops, ops }))
     }
 }
 
@@ -460,11 +436,21 @@ pub struct Seal {
     pub now_ms: i64,
 }
 
+/// A transaction being appended: where it starts and ends in the
+/// payload, and its ops so far.
+#[derive(Clone, Copy, Debug)]
+struct OpenTxn {
+    start: usize,
+    end: usize,
+    ops: u32,
+}
+
 /// The group buffer: one entry under construction, allocated once.
 pub struct GroupBuf {
     buf: Vec<u8>,
     len: usize,
     count: u32,
+    open: Option<OpenTxn>,
 }
 
 impl GroupBuf {
@@ -473,12 +459,14 @@ impl GroupBuf {
             buf: td_alloc::filled(MAX_ENTRY, 0)?,
             len: 0,
             count: 0,
+            open: None,
         })
     }
 
     pub fn clear(&mut self) {
         self.len = 0;
         self.count = 0;
+        self.open = None;
     }
 
     pub fn payload_len(&self) -> usize {
@@ -500,36 +488,83 @@ impl GroupBuf {
         let n = txn
             .encoded_len()
             .ok_or(Error::Invalid("transaction field too long"))?;
-        if n > MAX_TXN_PAYLOAD || txn.result.len() > MAX_RESULT {
+        if n > MAX_TXN_PAYLOAD {
             return Err(Error::Invalid("transaction too large"));
         }
         if self.count >= MAX_COUNT || self.len.saturating_add(n) > MAX_PAYLOAD {
             return Err(Error::Busy("group full"));
         }
-        let start = HEADER + self.len;
+        self.begin_txn()?;
+        for op in txn.ops {
+            if let Err(e) = self.push_op(op) {
+                self.abort_txn();
+                return Err(e);
+            }
+        }
+        self.end_txn()
+    }
+
+    /// Start appending a transaction op by op; `Busy` when the group
+    /// holds 64 or its payload is full.
+    pub fn begin_txn(&mut self) -> Result<(), Error> {
+        if self.open.is_some() {
+            return Err(Error::Invalid("transaction already open"));
+        }
+        let end = self.len.saturating_add(TXN_FIXED);
+        if self.count >= MAX_COUNT || end > MAX_PAYLOAD {
+            return Err(Error::Busy("group full"));
+        }
+        self.open = Some(OpenTxn {
+            start: self.len,
+            end,
+            ops: 0,
+        });
+        Ok(())
+    }
+
+    /// Append one op to the open transaction. `Invalid` when the
+    /// transaction would pass its limits, `Busy` when the group's
+    /// payload would; nothing is appended either way.
+    pub fn push_op(&mut self, op: &Op<'_>) -> Result<(), Error> {
+        let mut t = self.open.ok_or(Error::Invalid("no open transaction"))?;
+        let n = op
+            .encoded_len()
+            .ok_or(Error::Invalid("transaction field too long"))?;
+        let end = t.end.saturating_add(n);
+        if end - t.start > MAX_TXN_PAYLOAD || t.ops == u32::MAX {
+            return Err(Error::Invalid("transaction too large"));
+        }
+        if end > MAX_PAYLOAD {
+            return Err(Error::Busy("group full"));
+        }
         let dst = self
             .buf
-            .get_mut(start..start + n)
+            .get_mut(HEADER + t.end..HEADER + end)
             .ok_or(Error::Invalid("group buffer"))?;
         let mut out = Out { buf: dst, at: 0 };
-        let written = (|| {
-            out.bytes(&txn.op_id)?;
-            out.bytes(&txn.digest)?;
-            out.u64(txn.expires_ms)?;
-            out.u16(u16::try_from(txn.result.len()).ok()?)?;
-            out.bytes(txn.result)?;
-            out.u32(u32::try_from(txn.ops.len()).ok()?)?;
-            for op in txn.ops {
-                out.op(op)?;
-            }
-            Some(out.at)
-        })();
-        if written != Some(n) {
+        if out.op(op) != Some(()) || out.at != n {
             return Err(Error::Invalid("group buffer"));
         }
-        self.len += n;
-        self.count += 1;
+        t.end = end;
+        t.ops += 1;
+        self.open = Some(t);
         Ok(())
+    }
+
+    /// Finish the open transaction: it joins the group.
+    pub fn end_txn(&mut self) -> Result<(), Error> {
+        let t = self.open.ok_or(Error::Invalid("no open transaction"))?;
+        let at = HEADER + t.start;
+        put(&mut self.buf, at, &t.ops.to_le_bytes()).ok_or(Error::Invalid("group buffer"))?;
+        self.len = t.end;
+        self.count += 1;
+        self.open = None;
+        Ok(())
+    }
+
+    /// Drop the open transaction's bytes.
+    pub fn abort_txn(&mut self) {
+        self.open = None;
     }
 
     /// Fill in the header, checksum and zero padding; returns the whole
@@ -743,20 +778,8 @@ mod tests {
     #[test]
     fn encode_decode_round_trip() {
         let ops = sample_ops();
-        let a = TxnRecord {
-            op_id: [1; 16],
-            digest: [2; 32],
-            expires_ms: 99,
-            result: b"res",
-            ops: &ops,
-        };
-        let b = TxnRecord {
-            op_id: [0; 16],
-            digest: [9; 32],
-            expires_ms: u64::MAX,
-            result: b"",
-            ops: &[],
-        };
+        let a = TxnRecord { ops: &ops };
+        let b = TxnRecord { ops: &[] };
         let mut g = GroupBuf::new().unwrap();
         g.encode(&a).unwrap();
         g.encode(&b).unwrap();
@@ -772,11 +795,7 @@ mod tests {
         assert_eq!(validate(payload, 2).unwrap(), ops.len() as u64);
         let got = decode_all(payload, 2).unwrap();
         assert_eq!(got.len(), 2);
-        assert_eq!(
-            (got[0].0.op_id, got[0].0.digest, got[0].0.expires_ms),
-            (a.op_id, a.digest, a.expires_ms)
-        );
-        assert_eq!(got[0].0.result, b"res");
+        assert_eq!(got[0].0.op_count() as usize, ops.len());
         assert_eq!(got[0].1, ops);
         assert!(got[1].1.is_empty());
         // A count that disagrees with the payload is refused.
@@ -794,30 +813,17 @@ mod tests {
     #[test]
     fn limits_refuse_before_appending() {
         let mut g = GroupBuf::new().unwrap();
-        let big = vec![0u8; MAX_RESULT + 1];
-        let t = TxnRecord {
-            op_id: [0; 16],
-            digest: [0; 32],
-            expires_ms: 0,
-            result: &big,
-            ops: &[],
-        };
-        assert_eq!(g.encode(&t), Err(Error::Invalid("transaction too large")));
         let long = vec![0u8; 70_000];
         let ops = [Op::Delete {
             tree: 1,
             key: &long,
         }];
-        let t = TxnRecord {
-            result: b"",
-            ops: &ops,
-            ..t
-        };
+        let t = TxnRecord { ops: &ops };
         assert_eq!(
             g.encode(&t),
             Err(Error::Invalid("transaction field too long"))
         );
-        let small = TxnRecord { ops: &[], ..t };
+        let small = TxnRecord { ops: &[] };
         for _ in 0..MAX_COUNT {
             g.encode(&small).unwrap();
         }
@@ -826,7 +832,7 @@ mod tests {
         // Payload: two 4 MiB transactions fill a group.
         let mut g = GroupBuf::new().unwrap();
         let value = vec![1u8; 4000];
-        let n = (MAX_TXN_PAYLOAD - 62) / (11 + 4000);
+        let n = (MAX_TXN_PAYLOAD - TXN_FIXED) / (11 + 4000);
         let ops: Vec<Op<'_>> = (0..n)
             .map(|_| Op::Put {
                 tree: 1,
@@ -834,10 +840,28 @@ mod tests {
                 value: &value,
             })
             .collect();
-        let t = TxnRecord { ops: &ops, ..small };
+        let t = TxnRecord { ops: &ops };
         g.encode(&t).unwrap();
         g.encode(&t).unwrap();
         assert_eq!(g.encode(&t), Err(Error::Busy("group full")));
+        // One op more than a transaction may hold is refused, op by op
+        // as whole.
+        let more: Vec<Op<'_>> = ops.iter().chain(&ops[..1]).copied().collect();
+        let mut h = GroupBuf::new().unwrap();
+        assert_eq!(
+            h.encode(&TxnRecord { ops: &more }),
+            Err(Error::Invalid("transaction too large"))
+        );
+        h.begin_txn().unwrap();
+        for op in &ops {
+            h.push_op(op).unwrap();
+        }
+        assert_eq!(
+            h.push_op(&ops[0]),
+            Err(Error::Invalid("transaction too large"))
+        );
+        h.abort_txn();
+        assert_eq!((h.count(), h.payload_len()), (0, 0));
         let (entry, h) = g.seal(&seal_for(0)).unwrap();
         assert!(entry.len() <= MAX_ENTRY);
         assert_eq!(verify(entry), Some(h));
@@ -847,14 +871,7 @@ mod tests {
     fn decoder_refuses_blob_ops_and_unknown_codes() {
         let mut g = GroupBuf::new().unwrap();
         let ops = [Op::TreeDrop { tree: 5 }];
-        g.encode(&TxnRecord {
-            op_id: [0; 16],
-            digest: [0; 32],
-            expires_ms: 0,
-            result: b"",
-            ops: &ops,
-        })
-        .unwrap();
+        g.encode(&TxnRecord { ops: &ops }).unwrap();
         let (entry, h) = g.seal(&seal_for(0)).unwrap();
         let mut payload = entry[HEADER..HEADER + h.payload_len()].to_vec();
         let code = TXN_FIXED;
@@ -873,15 +890,8 @@ mod tests {
     fn seeded_mutations_never_panic() {
         let ops = sample_ops();
         let mut g = GroupBuf::new().unwrap();
-        for i in 0..3 {
-            g.encode(&TxnRecord {
-                op_id: [i; 16],
-                digest: [i; 32],
-                expires_ms: u64::from(i),
-                result: b"r",
-                ops: &ops,
-            })
-            .unwrap();
+        for _ in 0..3 {
+            g.encode(&TxnRecord { ops: &ops }).unwrap();
         }
         let (entry, h) = g.seal(&seal_for(4096)).unwrap();
         let entry = entry.to_vec();
@@ -919,14 +929,7 @@ mod tests {
     #[test]
     fn header_parse_checks_its_fields() {
         let mut g = GroupBuf::new().unwrap();
-        g.encode(&TxnRecord {
-            op_id: [0; 16],
-            digest: [0; 32],
-            expires_ms: 0,
-            result: b"",
-            ops: &[],
-        })
-        .unwrap();
+        g.encode(&TxnRecord { ops: &[] }).unwrap();
         let (entry, _) = g.seal(&seal_for(0)).unwrap();
         let entry = entry.to_vec();
         for (at, v) in [(16usize, 0u8), (88, 1), (72, 0), (72, 65), (79, 1)] {

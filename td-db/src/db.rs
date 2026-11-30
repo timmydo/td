@@ -25,6 +25,7 @@ use crate::cache::Cache;
 use crate::engine::{dir_key, fatal, Published, TreeInfo, DIRECTORY};
 use crate::error::Error;
 use crate::io::{Clock, Storage};
+use crate::receipt::{self, Head, RECEIPTS};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
@@ -243,7 +244,7 @@ impl<S: Storage, C: Clock> Db<S, C> {
         Ok(())
     }
 
-    /// Fail the store: no snapshot, engine or frame write follows.
+    /// Fail the store: no new operation and no frame write follows.
     pub(crate) fn fail(&self) {
         self.failed.store(true, Ordering::SeqCst);
         self.cache.stop();
@@ -413,6 +414,23 @@ impl<'d, S: Storage, C: Clock> Snapshot<'d, S, C> {
                 .info(cache, tree)?
                 .ok_or(Error::Invalid("unknown tree"))?;
             btree::get(cache, info.root, key, f)
+        })
+    }
+
+    /// The head of the receipt for (`role`, `op_id`) in this snapshot
+    /// (DESIGN.md §12), `None` if it has none.
+    pub fn receipt(&self, role: u16, op_id: &[u8; 16]) -> Result<Option<Head>, Error> {
+        self.read(|cache| {
+            let Some(info) = self.info(cache, RECEIPTS)? else {
+                return Ok(None);
+            };
+            btree::get(
+                cache,
+                info.root,
+                &receipt::key(role, op_id, 0),
+                Head::decode,
+            )?
+            .transpose()
         })
     }
 

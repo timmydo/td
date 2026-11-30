@@ -19,6 +19,7 @@ pub mod key;
 pub mod layout;
 pub mod log;
 pub mod page;
+pub mod receipt;
 pub mod row;
 pub mod sim;
 pub mod store;
