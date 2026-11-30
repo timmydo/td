@@ -30,6 +30,26 @@ pub(crate) fn decode_with_budget(
     td_picture::decode_with_budget(format, body, memory, LIMITS)
 }
 
+/// An SVG picture painted at its natural size at `scale`, each attempt
+/// spending at most `each` from `work` and all of them `total`, stopped
+/// by `cancel`.
+pub(crate) fn paint_inline(
+    body: &[u8],
+    term: &td_alloc::Budget,
+    scale: f64,
+    (each, total, work): (u64, u64, &mut u64),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<td_picture::Painted, Error> {
+    let paint = td_picture::Paint {
+        scale,
+        each,
+        work,
+        cancel,
+        total,
+    };
+    td_picture::paint_inline(body, term, LIMITS, paint)
+}
+
 pub(crate) fn decode_inline(
     format: Format,
     body: &[u8],

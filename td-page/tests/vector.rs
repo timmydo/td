@@ -2837,3 +2837,54 @@ fn small_icons_are_pinned_byte_for_byte() {
     }
     assert_eq!(made, pins, "pinned as made: {made:?}");
 }
+
+/// `paint_onto` fits the drawing to a fractional box and stretches the
+/// box onto whole pixels per axis, its viewBox mapped before the stretch:
+/// a box filled edge to edge fills every pixel, where `paint` at those
+/// pixels letterboxes it.
+#[test]
+fn paint_onto_stretches_a_fractional_box_onto_whole_pixels() {
+    let onto = |markup: &str, pixels: (usize, usize), onto: (f32, f32)| {
+        let term = Budget::new(64 << 20).unwrap();
+        let mut work = WORK;
+        let out = td_page::vector::paint_onto(
+            &read(markup),
+            pixels,
+            onto,
+            &term,
+            &mut work,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        out.bgra.chunks(4).map(|p| p[3]).collect::<Vec<_>>()
+    };
+    let doc = |view_box: &str, rect: &str| {
+        format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='{view_box}'>{rect}</svg>")
+    };
+    for (markup, pixels, box_) in [
+        (
+            doc("0 0 1.5 100", "<rect width='1.5' height='100'/>"),
+            (2, 100),
+            (1.5, 100.0),
+        ),
+        (
+            doc("0 0 10 7.5", "<rect width='10' height='7.5'/>"),
+            (10, 8),
+            (10.0, 7.5),
+        ),
+        (
+            doc(
+                "1000 500 7.5 12",
+                "<rect x='1000' y='500' width='7.5' height='12'/>",
+            ),
+            (8, 12),
+            (7.5, 12.0),
+        ),
+    ] {
+        let alpha = onto(&markup, pixels, box_);
+        assert!(alpha.iter().all(|a| *a == 255), "{markup}");
+        // Fitted to the pixels instead, it is letterboxed.
+        let fitted = onto(&markup, pixels, (pixels.0 as f32, pixels.1 as f32));
+        assert!(fitted.iter().any(|a| *a < 255), "{markup}");
+    }
+}

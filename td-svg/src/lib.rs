@@ -14,7 +14,7 @@ mod transform;
 pub use model::{
     Align, AspectRatio, Cap, Clip, ClipShape, ClipUse, Drawing, Fill, FillRule, Gradient,
     GradientKind, Intrinsic, Join, Op, Paint, Point, Rect, Rgba, Segment, Shape, Span, Spread,
-    Stop, Stroke, Transform, Units, Viewport,
+    Stop, Stroke, Transform, Units, Viewport, DEFAULT_OBJECT_SIZE,
 };
 pub use td_css::conditions::Environment;
 
@@ -134,6 +134,10 @@ pub struct Options {
     pub environment: Option<Environment>,
     /// The work reading may take before `Limit::Work`.
     pub max_work: u64,
+    /// Read as an image, an `<img>`'s or a CSS image's, not inline: a
+    /// root with no viewBox is fitted as if it had one of its width and
+    /// height (`Drawing::fit`, DESIGN.md §3).
+    pub image: bool,
 }
 
 impl Default for Options {
@@ -142,6 +146,7 @@ impl Default for Options {
             color: Rgba::BLACK,
             environment: None,
             max_work: MAX_WORK,
+            image: false,
         }
     }
 }
@@ -260,5 +265,11 @@ pub fn parse(markup: &str, memory: &Budget, options: Options) -> Result<Drawing,
         dashes: &mut dashes,
     };
     let read = style::read_sheets(&sheets, &mut reader, &mut pool)?;
-    build::Builder::new(&document, memory, options, &work, &ids, &read, pool, dashes)?.build(root)
+    let drawing =
+        build::Builder::new(&document, memory, options, &work, &ids, &read, pool, dashes)?
+            .build(root)?;
+    Ok(Drawing {
+        image: options.image,
+        ..drawing
+    })
 }

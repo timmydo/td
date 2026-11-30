@@ -235,9 +235,11 @@ impl Document {
             "text/html" | "application/xhtml+xml" => Kind::Html,
             "" | "application/octet-stream" => sniff(&body),
             _ if media.starts_with("text/") => Kind::Text,
-            _ => Format::from_mime(&media)
-                .map(Kind::Picture)
-                .unwrap_or(Kind::Other),
+            // An SVG is shown as an `img`'s picture, not yet navigated to.
+            _ => match Format::from_mime(&media) {
+                Some(Format::Svg) | None => Kind::Other,
+                Some(format) => Kind::Picture(format),
+            },
         };
         if stopped.load(Ordering::SeqCst) {
             return None;
@@ -1672,6 +1674,14 @@ pub(crate) mod tests {
             "kept for a save"
         );
         assert!(doc.take_held().is_none(), "given up once");
+        // An SVG is a picture an `img` shows, not yet one navigated to.
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'/>";
+        let doc = reply(200, Some("image/svg+xml"), svg);
+        let text = text_of(&doc);
+        assert!(
+            text.starts_with("This is image/svg+xml, 62 bytes."),
+            "{text}"
+        );
         // What the server answered without success is neither offered nor
         // kept; nor is a page td-web shows.
         let mut doc = reply(404, Some("application/pdf"), &[1; 10]);

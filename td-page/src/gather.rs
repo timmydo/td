@@ -955,7 +955,9 @@ fn unescape(raw: &str, memory: &Budget) -> Result<BudgetString, BudgetError> {
 }
 
 /// A `data:` URL's payload, decoded.
-struct Data {
+struct Data<'h> {
+    /// Its media type's essence, as written.
+    essence: &'h str,
     /// Its type is `text/css`.
     css: bool,
     label: Option<charset::Label>,
@@ -968,7 +970,7 @@ struct Data {
 /// `None` when it is no `data:` URL; within, none when it does not
 /// decode, an error when it cannot be held. Its scratch is `memory`'s
 /// while it is decoded, and so is what it decodes to, until copied.
-fn data_url(href: &str, memory: &Budget) -> Option<Result<Option<Data>, BudgetError>> {
+fn data_url<'h>(href: &'h str, memory: &Budget) -> Option<Result<Option<Data<'h>>, BudgetError>> {
     let href = href.trim_matches(|c: char| c.is_ascii() && (space(c as u8) || c < ' '));
     let scheme = href.get(..5)?;
     if !scheme.eq_ignore_ascii_case("data:") {
@@ -981,12 +983,7 @@ fn data_url(href: &str, memory: &Budget) -> Option<Result<Option<Data>, BudgetEr
     };
     let (kind, payload) = (rest.get(..comma)?, rest.get(comma + 1..)?);
     let kind = kind.trim_matches(|c: char| c.is_ascii_whitespace());
-    let (kind, base64) = match kind.len().checked_sub(7).and_then(|n| kind.get(n..)) {
-        Some(tail) if tail.eq_ignore_ascii_case(";base64") => {
-            (kind.get(..kind.len() - 7).unwrap_or(""), true)
-        }
-        _ => (kind, false),
-    };
+    let (kind, base64) = base64_kind(kind);
     let essence = kind
         .split(';')
         .next()
@@ -995,14 +992,46 @@ fn data_url(href: &str, memory: &Budget) -> Option<Result<Option<Data>, BudgetEr
     let css = essence.eq_ignore_ascii_case("text/css");
     let label = charset::label(kind);
     let decoded = decode_data(payload, base64, memory);
-    Some(decoded.map(|bytes| bytes.map(|bytes| Data { css, label, bytes })))
+    Some(decoded.map(|bytes| {
+        bytes.map(|bytes| Data {
+            essence,
+            css,
+            label,
+            bytes,
+        })
+    }))
 }
 
-/// `href`'s payload as a `data:` URL, whatever its type: `None` when it
-/// is no `data:` URL; within, none when it does not decode, an error when
-/// it cannot be held. A `data:` picture's (td-web/DESIGN.md §10, "Requests").
-pub fn data(href: &str, memory: &Budget) -> Option<Result<Option<BudgetVec<u8>>, BudgetError>> {
-    data_url(href, memory).map(|data| data.map(|data| data.map(|data| data.bytes)))
+/// A `data:` URL's type, its whitespace trimmed, without its base64
+/// marker, and whether it had one: `;`, any spaces, then `base64` in any
+/// case, as Fetch's data: URL processor reads it.
+fn base64_kind(kind: &str) -> (&str, bool) {
+    let Some(head) = kind.len().checked_sub(6).and_then(|n| kind.get(..n)) else {
+        return (kind, false);
+    };
+    let tail = kind.get(head.len()..).unwrap_or("");
+    if !tail.eq_ignore_ascii_case("base64") {
+        return (kind, false);
+    }
+    match head.trim_end_matches(' ').strip_suffix(';') {
+        Some(kind) => (kind, true),
+        None => (kind, false),
+    }
+}
+
+/// A `data:` URL's media type essence, as written, and its payload.
+pub type Payload<'h> = (&'h str, BudgetVec<u8>);
+
+/// `href`'s media type essence and payload as a `data:` URL, whatever its
+/// type: `None` when it is no `data:` URL; within, none when it does not
+/// decode, an error when it cannot be held. A `data:` picture's
+/// (td-web/DESIGN.md §10, "Requests"), whose essence says whether it is
+/// an SVG.
+pub fn data<'h>(
+    href: &'h str,
+    memory: &Budget,
+) -> Option<Result<Option<Payload<'h>>, BudgetError>> {
+    data_url(href, memory).map(|data| data.map(|data| data.map(|data| (data.essence, data.bytes))))
 }
 
 fn hex(byte: u8) -> Option<u8> {
@@ -1251,6 +1280,24 @@ mod tests {
             Some((true, Some("windows-1252".into()), b"p{}\xc2\xa9".to_vec()))
         );
         assert_eq!(data("data:,p{}"), Some((false, None, b"p{}".to_vec())));
+        // Spaces may come between `;` and `base64`, but nothing else, and
+        // the essence is the type's without them.
+        let memory = Budget::new(1024).unwrap();
+        for spaced in [
+            "data:image/svg+xml;  BASE64,cHt9",
+            "data:image/svg+xml ; base64 ,cHt9",
+        ] {
+            let (essence, bytes) = super::data(spaced, &memory).unwrap().unwrap().unwrap();
+            assert_eq!(
+                (essence, bytes.as_slice()),
+                ("image/svg+xml", &b"p{}"[..]),
+                "{spaced}"
+            );
+        }
+        for plain in ["data:text/plain;xbase64,cHt9", "data:text/plainbase64,cHt9"] {
+            let (_, bytes) = super::data(plain, &memory).unwrap().unwrap().unwrap();
+            assert_eq!(bytes.as_slice(), b"cHt9", "{plain}");
+        }
         assert_eq!(data("data:text/css;base64,cHt9="), None, "bad padding");
         assert_eq!(data("data:text/css;base64,c"), None);
         assert_eq!(data("data:text/css"), None, "no comma");

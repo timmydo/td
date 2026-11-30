@@ -64,14 +64,18 @@ impl Drop for Witnessed {
 /// caller's pictures and the layouts that lay it.
 pub struct Inline {
     picture: Resident<Fitted>,
-    /// Its size as stored, its intrinsic size: a JPEG may be decoded at
-    /// a smaller scale.
-    natural: (usize, usize),
+    /// Its intrinsic size: its pixels as stored (a JPEG may be decoded at
+    /// a smaller scale), or a painted one's in 1/64 CSS px (`painted`).
+    /// Saturated to `u32`, as a layout's sizes are.
+    natural: (u32, u32),
     /// Every pixel opaque: drawn by copying, not blending.
     opaque: bool,
     /// Its pixels to a CSS px: a `srcset` candidate's, else 1. An `f32`
     /// so an `Inline` is no larger than it was without it.
     density: f32,
+    /// Its natural size is its drawing's, in 1/64 CSS px, whatever pixels
+    /// it was painted in (`Inline::painted`).
+    painted: bool,
     witness: Witnessed,
 }
 
@@ -84,11 +88,13 @@ impl Inline {
         witness: Option<Witness>,
     ) -> Self {
         let opaque = picture.bgra.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
+        let saturate = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         Self {
             picture,
-            natural,
+            natural: (saturate(natural.0), saturate(natural.1)),
             opaque,
             density: 1.0,
+            painted: false,
             witness: Witnessed {
                 witness,
                 what: "inline",
@@ -106,10 +112,29 @@ impl Inline {
         }
     }
 
-    /// Its intrinsic size for a layout, in 1/64 CSS px: its pixels over
-    /// its density, rounded and saturating, its ratio its pixels'. An
-    /// infinite density is 0x0 CSS px with no ratio, as HTML's natural
-    /// size is; a density of 0 or not a number is laid at 1.
+    /// `picture`, painted from a drawing whose natural size is `natural`
+    /// CSS px, each rounded to 1/64 and saturated (not a number is 0):
+    /// laid at that size over its density, whatever pixels it was
+    /// painted in, its ratio its natural size's.
+    pub fn painted(
+        picture: Resident<Fitted>,
+        natural: (f64, f64),
+        witness: Option<Witness>,
+    ) -> Self {
+        // `as` saturates, and takes NaN to 0.
+        let sixty_fourths = |n: f64| (n * 64.0).round() as u32;
+        Self {
+            natural: (sixty_fourths(natural.0), sixty_fourths(natural.1)),
+            painted: true,
+            ..Self::new(picture, (0, 0), witness)
+        }
+    }
+
+    /// Its intrinsic size for a layout, in 1/64 CSS px: its natural size
+    /// over its density, rounded and saturating, its ratio its natural
+    /// size's. An infinite density is 0x0 CSS px with no ratio, as HTML's
+    /// natural size is, and so is a painted one with a zero side; a
+    /// density of 0 or not a number is laid at 1.
     pub fn intrinsic(&self) -> IntrinsicSize {
         self.intrinsic_at(self.density)
     }
@@ -117,16 +142,25 @@ impl Inline {
     /// `intrinsic` at `density` rather than its own.
     fn intrinsic_at(&self, density: f32) -> IntrinsicSize {
         let (width, height) = self.natural;
-        let width = u32::try_from(width).unwrap_or(u32::MAX);
-        let height = u32::try_from(height).unwrap_or(u32::MAX);
         let density = f64::from(density);
-        if density == 1.0 || density.is_nan() || density <= 0.0 {
+        let density = if density.is_nan() || density <= 0.0 {
+            1.0
+        } else {
+            density
+        };
+        // A painted one's natural size is already in 1/64 CSS px.
+        let density = if self.painted {
+            density * 64.0
+        } else {
+            density
+        };
+        if density == 1.0 {
             return IntrinsicSize::picture_px(width, height);
         }
         // `as` saturates: an f64 past u32 is u32::MAX, NaN none.
         let sixty_fourths = |n: u32| (f64::from(n) * 64.0 / density).round() as u32;
         IntrinsicSize {
-            ratio: density.is_finite().then_some((width, height)),
+            ratio: (density.is_finite() && width > 0 && height > 0).then_some((width, height)),
             ..IntrinsicSize::picture(sixty_fourths(width), sixty_fourths(height))
         }
     }
@@ -139,9 +173,11 @@ impl Inline {
         self.opaque
     }
 
-    /// Its intrinsic size, as stored.
+    /// Its natural size as stored: its pixels, a decoded picture's, or a
+    /// painted one's in 1/64 CSS px (`Inline::painted`).
     pub fn natural(&self) -> (usize, usize) {
-        self.natural
+        let widen = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
+        (widen(self.natural.0), widen(self.natural.1))
     }
 
     /// The whole multiple of its size `width` by `height` device pixels
@@ -454,7 +490,44 @@ pub(crate) mod tests {
         assert_eq!((own.width, own.height), (Some(200 * 64), Some(150 * 64)));
         let given = set(Some(4.0)).intrinsic(node).unwrap();
         assert_eq!((given.width, given.height), (Some(100 * 64), Some(75 * 64)));
+        // A painted one is laid at its natural size over its density,
+        // fractions kept to 1/64, whatever its pixels (one here).
+        let painted = |natural: (f64, f64), density: f64| {
+            let fitted = Fitted {
+                width: 1,
+                height: 1,
+                bgra: [9, 9, 9, 255].to_vec(),
+            };
+            let charge = term.charge(4).unwrap();
+            Inline::painted(Resident::new(fitted, charge, 4).unwrap(), natural, None)
+                .with_density(density)
+        };
+        let laid = |natural: (f64, f64), density: f64| {
+            let got = painted(natural, density).intrinsic();
+            (got.width, got.height, got.ratio)
+        };
+        let sized = |w: u32, h: u32| (Some(w), Some(h), Some((w, h)));
+        assert_eq!(laid((7.5, 12.0), 1.0), sized(480, 768));
+        assert_eq!(laid((1.5, 100.0), 1.0), sized(96, 6400));
+        assert_eq!(laid((0.4, 40.0), 1.0), sized(26, 2560));
+        assert_eq!(laid((7.5, 12.0), 0.0), sized(480, 768));
+        let (w, h, ratio) = laid((7.5, 12.0), 2.0);
+        assert_eq!((w, h, ratio), (Some(240), Some(384), Some((480, 768))));
+        // A zero side, or one too small to keep, lays it 0 with no ratio.
+        for natural in [(0.0, 40.0), (40.0, 0.0), (1e-40, 5e8), (f64::NAN, 4.0)] {
+            let (w, h, ratio) = laid(natural, 1.0);
+            assert_eq!(ratio, None, "{natural:?}");
+            assert!(w == Some(0) || h == Some(0), "{natural:?}");
+        }
+        // One past a layout's sizes saturates.
+        let (w, _, _) = laid((2.5e57, 5e8), 1.0);
+        assert_eq!(w, Some(u32::MAX));
+        let shared = BudgetShared::new(&term, painted((10.0, 6.0), 1.0)).unwrap();
+        let mut all = BudgetVec::new(&term).unwrap();
+        all.try_push(Shown::new(node, shared).at(4.0)).unwrap();
+        let given = Set::new(all, &term, 0).unwrap().intrinsic(node).unwrap();
+        assert_eq!((given.width, given.height), (Some(160), Some(96)));
         // No larger than it was without a density.
-        assert_eq!(std::mem::size_of::<Inline>(), 112);
+        assert!(std::mem::size_of::<Inline>() <= 112);
     }
 }

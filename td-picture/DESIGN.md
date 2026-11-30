@@ -25,6 +25,70 @@ and its own `Limits`, and gets a td-ui picture or a refusal.
 4. **Pixels.** Decoded, kept at its capacity under the charge taken for
    it (`decode_with_budget`, `decode_inline`).
 
+## SVG pictures are painted
+
+`Format::Svg` is known only by its declared type, `image/svg+xml`:
+`sniff` never answers it. MIME Sniffing's image patterns have no SVG,
+and a browser shows an SVG image only when it is declared one, so
+markup served as `text/xml`, as a raster's type or with none is never
+read as a drawing. The raster path refuses it (`Error::Vector`).
+
+`paint_inline(body, term, limits, Paint { scale, each, work, cancel, total })`:
+1. refuses a body past `Limits::body`, and one that is not UTF-8 (a
+   leading byte-order mark is dropped);
+2. reads it with td-svg as an image (`Options::image`, td-svg/DESIGN.md
+   §3), its drawing charged to `term`;
+3. takes its natural size in CSS px by CSS Images 3 §4.3's default
+   sizing with nothing specified: its absolute width and height; one of
+   them and its viewBox's ratio; a ratio alone, the largest box of it
+   within 300 by 150 (`td_svg::DEFAULT_OBJECT_SIZE`); else each missing
+   one 300 or 150. A zero side is kept: such a picture is one clear
+   pixel, nothing painted and no work spent, laid at its zero side;
+4. paints it with td-page's painter (`td_page::vector::paint_onto`) into
+   a box of that size times `scale` (one not positive and finite is 1),
+   scaled down as one to td-ui's axis and pixel bounds, its pixels each
+   side the box's rounded up (down where up passes the bounds), the box
+   stretched onto them per axis so every pixel of it is painted; its pixels, scratch and layers charged to `term`;
+5. lets the drawing go and returns the pixels, the natural size, which
+   a caller lays it at whatever its pixels, and the scale it was
+   painted at.
+
+**Degrading.** Its attempts are at the scale asked and at its halves,
+at most three times, to `LEAST_SHARE` (an eighth) of it: at the
+window's scale of 2, a quarter of a device pixel a CSS px. Each spends
+from `Paint::work`, all of them together at most `Paint::total`, each
+at most `Paint::each` and, unless it is the last, half of what is left,
+so the halvings after it have the rest. Each is first held to the
+pixels its share pays to clear (td-page's `PIXEL_WORK` a pixel),
+shrinking its scale by sixteenths down to where the next begins, so a
+page nearly spent paints a small picture at once rather than wasting an
+attempt at full size. An attempt refused for its work or room, or held
+past its range, is followed by the next; past the last, or refused for
+anything else (edges, layers, cancel), the picture is refused. Lending
+half has costs, accepted so each halving is funded (td-web/DESIGN.md
+§10, "SVG pictures"): a picture is painted at its full scale only with
+twice its cost left; one that spends `each` at its scale in many ops,
+and costs more at half of it than half of what its total then has
+left, lands a halving lower; and a small picture whose cost is in its
+shapes is refused with under twice its cost left.
+
+Every refusal returns every charge: td-svg's (`Error::Svg`), the
+painter's (`Error::Paint`: work, edges, room, layers, cancel). Only a
+want of room is `resources()`, a reading's among them. The caller owns
+the bounds: the work it lends an attempt, a picture and all its
+pictures, and the term it paints under (td-web/DESIGN.md §10, "SVG pictures").
+
+**A closed document.** td-picture is given bytes, never a fetcher, and
+td-svg resolves no reference but `#id` within the document (td-svg/
+DESIGN.md §6). An SVG picture's `<image>`, `<use>` or `url()` naming
+another document, an `@import` or a font draws nothing and asks for
+nothing; a test paints each beside a document whose own element has the
+named fragment's id and finds it drawn as without it.
+
+svgz needs nothing here: a server that sends it declares
+`Content-Encoding: gzip`, which the fetch decodes (net/src/fetchd.rs),
+and a browser does not unzip a body that is not so declared.
+
 ## Limits are the caller's, and bind
 
 `Limits::body` is the largest body read as a picture; `Limits::work` the
@@ -40,6 +104,7 @@ the costliest at its limits), so td-web refuses none this way.
 ## Boundaries
 
 `std`, td-alloc's budgets, td-ui's picture, td-page's `Resident` (the
-charge a kept picture is held under) and the five decoders. No `unsafe`.
+charge a kept picture is held under) and painter, td-svg's reader and
+the five decoders. No `unsafe`.
 New production growth goes through td-alloc (td-alloc/DESIGN.md); the
 JPEG RGB-to-RGBA expansion is the one recorded debt row.

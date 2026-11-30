@@ -22,7 +22,9 @@ A page made, laid out and painted, and the places over it:
   than it was without one), and the terms a page is made in;
 - `sources`: an `img`'s `srcset`, or its `picture`'s `source`s',
   parsed and one candidate chosen for an environment and a caller's
-  type filter, a picture's children walked once for its `img`s in tree
+  type filter, every candidate written taken whatever its URL names (a
+  format is known by its `type` or its body, never its path), a
+  picture's children walked once for its `img`s in tree
   order (`tree::SourceWalk`), and a chosen candidate's density in
   another environment (`density_in`); `reselect` chooses again, or is
   `Short` where td-css was refused memory for a `media` or `sizes`,
@@ -104,8 +106,9 @@ caller-neutral moves that rule from td-web/DESIGN.md to this file.
 picture. It lives here, not in td-svg or td-picture, because td-picture
 already depends on td-page and both td-web and td-mail reach their
 pictures through td-page: td-svg reads, td-ui covers, and this module
-maps the one onto the other. Nothing calls it yet; how a page's `img`
-reaches it is the next landing's (below, "Open for the caller").
+maps the one onto the other. td-picture's `paint_inline` calls it for a
+page's SVG `img` (td-picture/DESIGN.md, "SVG pictures are painted";
+below, "The caller").
 
 ```text
 vector::paint(drawing, width, height, term: &Budget, work: &mut u64,
@@ -399,17 +402,37 @@ every charge, and cancel found within 64 rows of being set as a mask's
 uses are multiplied, a layer composited and an op painted, and before
 each clip shape, and four icons byte for byte.
 
-**Open for the caller.** The landing that lays an SVG `img` meets three
-things this one measured and left open:
-- td-web's `FIT_WORK` (32 Mi overlap steps a layout) bounds fitting a
-  decoded picture, not painting a drawing; the corpus's median drawing
-  at 4096 pixels spends more than that, so a drawing's work wants a
-  budget of its own.
-- `PICTURES` (48 MiB) is less than one 4096-pixel square picture's 64
-  MiB, before the rasterizer's scratch.
-- `Drawing::fit` maps user units one to one onto device pixels when
-  the root has no viewBox (td-svg/DESIGN.md, "The viewport"), and 578
-  of the corpus's 650 drawings have none. A drawing painted at a
-  density other than 1, or at a size other than its own, then covers
-  its own pixel size in the corner, as the measurements above, which
-  gave them a viewBox, did not.
+**The caller.** td-picture paints a page's SVG `img`
+(td-picture/DESIGN.md, "SVG pictures are painted"), and holds it so:
+- A drawing's work has its own budget, not td-web's `FIT_WORK` (which
+  bounds fitting a decoded picture): td-web lends each attempt at an
+  SVG picture at most `PICTURE_PAINT_WORK` (64 Mi units, about a third
+  of a second at their slowest 5 ns, the corpus's median at 4096 pixels
+  being 36 Mi), each picture `PICTURE_PAINT_TOTAL` (128 Mi), from its
+  page's `PAGE_PAINT_WORK` (192 Mi, about a second); one refused is
+  painted again smaller, then shown as one that failed
+  (td-web/DESIGN.md §10, "SVG pictures").
+- `PICTURES` (48 MiB) bounds it as it does a raster: an SVG is painted
+  at its natural size at the window's scale, not at 4096, and a
+  full-window one at 3840 by 2160 is 31.6 MiB of pixels and 3.33 MiB of
+  scratch, which fit; one with a layer as large again does not at that
+  scale, and is painted at half of it.
+- A drawing with no viewBox is fitted as an image (`Options::image`,
+  td-svg/DESIGN.md §3): as if it had one of its own width and height,
+  so one painted at another density is scaled whole, not drawn at its
+  own pixel size in the corner.
+- `paint_onto` fits the drawing to a box of a fractional size and
+  stretches that box onto whole pixels, each axis by its own factor, so
+  a picture whose natural size is not whole pixels is painted edge to
+  edge. `PIXEL_WORK`, a pixel's clearing, is public so a caller holds
+  an attempt to the pixels its work clears.
+- A painted picture is an `Inline::painted`: its natural size is its
+  drawing's, in 1/64 CSS px, whatever pixels it was painted in, and is
+  laid over its density, its own or a relayout's (`Shown::at`); a zero
+  side lays it 0 with no ratio. `Inline` keeps its natural size as
+  `u32`s, as a layout's sizes are, so it is no larger than a raster's
+  was.
+
+It is painted once, at its natural size, and a box of another size
+fits those pixels as it would a raster's; a navigated SVG document is
+not shown.

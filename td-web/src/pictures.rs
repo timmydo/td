@@ -9,7 +9,7 @@
 //! come, at most once every `PICTURE_SETTLE`. A decoded picture's last
 //! drop is the render thread's, as a page's is.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -48,8 +48,20 @@ pub const MAX_FALLBACKS: u8 = 4;
 // `data:` candidate is refused for its size, to fall from.
 const _: () = assert!(td_html::html5::MAX_ATTRIBUTE_BYTES as u64 <= MAX_PICTURE_BODY);
 /// What a picture asks for: the formats td-web decodes, AVIF unnamed while
-/// its coverage is partial (DESIGN.md §5), else anything, sniffed.
-pub const ACCEPT: &str = "image/png,image/jpeg,image/gif,image/webp,*/*;q=0.1";
+/// its coverage is partial (DESIGN.md §5), SVG after the rasters it is
+/// painted with no better than, else anything, sniffed.
+pub const ACCEPT: &str = "image/png,image/jpeg,image/gif,image/webp,image/svg+xml,*/*;q=0.1";
+/// The most work one attempt at painting an SVG picture spends (td-page's
+/// units, td-page/DESIGN.md §5, "Work"), about a third of a second at
+/// their slowest 5 ns: past it the picture is painted again smaller. The
+/// corpus's median drawing at 4096 pixels spends 36 million.
+pub const PICTURE_PAINT_WORK: u64 = 64 << 20;
+/// The most all of one SVG picture's attempts spend: one at full size
+/// and the halvings after it, so no picture spends its page's work.
+pub const PICTURE_PAINT_TOTAL: u64 = 128 << 20;
+/// The most work a page's SVG pictures spend painting, all together, its
+/// life long: about a second at 5 ns a unit. Past it each is refused.
+pub const PAGE_PAINT_WORK: u64 = 192 << 20;
 /// What a picture asks: `public` whatever its page's reach; its deadline
 /// is set as it is asked.
 const PICTURE: Ask = Ask {
@@ -79,12 +91,13 @@ fn tell(told: Option<&Told>, what: &'static str) {
 pub enum Why {
     /// Its fetch failed or was refused: an answer other than `2xx`, mixed
     /// content, too many redirects, a body past `MAX_PICTURE_BODY`, past
-    /// `PICTURE_WAIT`; or what came is no picture td-web decodes.
+    /// `PICTURE_WAIT`; or what came is no picture td-web decodes, or an
+    /// SVG its work could not paint even at its least scale.
     Failed,
     /// The pictures term had not the room to decode or keep it.
     Room,
-    /// Not fetched: SVG, a URL td-web does not take, a `data:` URL that
-    /// does not decode.
+    /// Not fetched: a URL td-web does not take, a `data:` URL that does
+    /// not decode.
     Skipped,
     /// `Escape` stopped it before it came.
     Stopped,
@@ -127,6 +140,9 @@ enum Place {
 pub struct Inbox {
     places: Mutex<[Place; MAX_PICTURES]>,
     gone: AtomicBool,
+    /// What is left of `PAGE_PAINT_WORK` for its SVG pictures, spent on
+    /// the render thread.
+    paint: AtomicU64,
     #[cfg(test)]
     told: Option<Told>,
     #[cfg(test)]
@@ -506,7 +522,6 @@ impl Pictures {
                     node,
                     environment,
                     &term,
-                    fetchable,
                     source_type,
                 )))?;
             }
@@ -514,6 +529,7 @@ impl Pictures {
         let inbox = Inbox {
             places: Mutex::new(std::array::from_fn(|_| Place::Empty)),
             gone: AtomicBool::new(false),
+            paint: AtomicU64::new(PAGE_PAINT_WORK),
             #[cfg(test)]
             told: tests::named(url),
             #[cfg(test)]
@@ -575,17 +591,10 @@ impl Pictures {
             // left unanswered.
             // Below a candidate td's own bounds refused, if any.
             let new = match choice.ceiling {
-                Some(ceiling) => sources::select_below(
-                    tree,
-                    &mut walk,
-                    img,
-                    env,
-                    term,
-                    fetchable,
-                    source_type,
-                    ceiling,
-                ),
-                None => sources::reselect(tree, &mut walk, img, env, term, fetchable, source_type),
+                Some(ceiling) => {
+                    sources::select_below(tree, &mut walk, img, env, term, source_type, ceiling)
+                }
+                None => sources::reselect(tree, &mut walk, img, env, term, source_type),
             };
             let Ok(new) = new else {
                 whole = false;
@@ -701,10 +710,6 @@ impl Pictures {
             };
             let text = url.text();
             drop(url);
-            if svg(&text) {
-                self.refuse_ask(at, replacing, Why::Skipped);
-                continue;
-            }
             let Some(slot) = asker.slots.take_within(asker.most) else {
                 return;
             };
@@ -727,6 +732,7 @@ impl Pictures {
                     },
                     url: BudgetString::copy(&self.term, &text)?,
                     density: chosen.density,
+                    scale: self.environment.resolution_dppx,
                     https: self.https,
                     deadline,
                     term: self.term.try_clone()?,
@@ -789,6 +795,7 @@ impl Pictures {
                 },
                 tree,
                 chosen,
+                scale: self.environment.resolution_dppx,
                 term,
             })
         })();
@@ -867,16 +874,7 @@ impl Pictures {
         };
         let mut walk = tree.source_walk();
         let (env, term) = (&self.environment, &self.term);
-        let below = sources::select_below(
-            tree,
-            &mut walk,
-            img,
-            env,
-            term,
-            fetchable,
-            source_type,
-            ceiling,
-        );
+        let below = sources::select_below(tree, &mut walk, img, env, term, source_type, ceiling);
         choice.next = below
             .ok()
             .flatten()
@@ -902,7 +900,6 @@ impl Pictures {
             img,
             &self.environment,
             &self.term,
-            fetchable,
             source_type,
             ceiling,
         );
@@ -1127,15 +1124,10 @@ impl Drop for Pictures {
     }
 }
 
-/// Whether a `srcset` candidate is one td-web may fetch: not one whose
-/// path names an SVG file, as it is written.
-fn fetchable(url: &str) -> bool {
-    !svg(url)
-}
-
 /// Whether a `<source>`'s `type` is one td-web takes: PNG, JPEG, GIF or
-/// WebP, with the `image/jpg` and `image/x-png` pages write for them,
-/// not AVIF, whose coverage is partial (DESIGN.md §5). A source is
+/// WebP, with the `image/jpg` and `image/x-png` pages write for them; not
+/// AVIF or SVG, whose coverage is partial (DESIGN.md §5, §10, "SVG
+/// pictures"), so a page's raster `img` is not given up for one. A source is
 /// chosen before it is fetched and no other is tried once it fails, so
 /// a type td-web might not decode would show nothing where a later
 /// source or the `img` would have shown; of these, td-jpeg still
@@ -1149,24 +1141,14 @@ fn source_type(essence: &str) -> bool {
         )
 }
 
-/// Whether a URL's path names an SVG file, which td-web does not fetch.
-fn svg(text: &str) -> bool {
-    let path = text.split(['?', '#']).next().unwrap_or(text);
-    let tail = |suffix: &str| {
-        path.len() >= suffix.len()
-            && path
-                .get(path.len() - suffix.len()..)
-                .is_some_and(|end| end.eq_ignore_ascii_case(suffix))
-    };
-    tail(".svg") || tail(".svgz")
-}
-
 /// What a picture's fetch thread is given.
 struct Asked {
     owed: Owed,
     url: BudgetString,
     /// The chosen candidate's density, which it is laid at.
     density: f64,
+    /// The window's device pixels to a CSS px, an SVG's painted at.
+    scale: f64,
     https: bool,
     deadline: Instant,
     term: Budget,
@@ -1223,6 +1205,7 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                 mut owed,
                 url,
                 density,
+                scale,
                 https,
                 deadline,
                 term,
@@ -1246,6 +1229,7 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                         owed,
                         loaded,
                         density,
+                        scale,
                         term,
                     });
                 }
@@ -1261,6 +1245,7 @@ pub struct Decode {
     owed: Owed,
     loaded: Loaded,
     density: f64,
+    scale: f64,
     term: Budget,
 }
 
@@ -1270,6 +1255,7 @@ pub struct Data {
     owed: Owed,
     tree: BudgetShared<Tree>,
     chosen: Chosen,
+    scale: f64,
     term: Budget,
 }
 
@@ -1283,12 +1269,17 @@ fn is_data(src: &str) -> bool {
 
 /// What a picture's body is, sniffed as browsers sniff an image (MIME
 /// Sniffing, "Sniffing in an image context"): by its signature, whatever
-/// its type says, unless that type is XML's, which SVG's is.
+/// its type says, unless that type is XML's. SVG is never sniffed, only
+/// declared: `image/svg+xml` is an SVG whatever its bytes, and markup
+/// under any other type is no picture.
 fn format(content_type: Option<&str>, body: &[u8]) -> Option<Format> {
     let essence = content_type
         .and_then(|kind| kind.split(';').next())
         .map(|kind| kind.trim_matches(|c: char| c.is_ascii_whitespace()))
         .unwrap_or("");
+    if essence.eq_ignore_ascii_case("image/svg+xml") {
+        return Some(Format::Svg);
+    }
     let xml = essence.len() >= 4
         && essence
             .get(essence.len() - 4..)
@@ -1302,20 +1293,37 @@ fn format(content_type: Option<&str>, body: &[u8]) -> Option<Format> {
 }
 
 /// `body` decoded under `term` into what picture `at` comes to, laid at
-/// `density` pixels to a CSS px.
+/// `density` pixels to a CSS px; an SVG painted at its natural size at
+/// `scale`, within what is left of its page's paint work, stopped as its
+/// page goes.
 fn decoded(
     body: &[u8],
     content_type: Option<&str>,
-    density: f64,
+    (density, scale): (f64, f64),
     term: &Budget,
     told: &Inbox,
 ) -> Outcome {
     let Some(format) = format(content_type, body) else {
         return Outcome::Refused(Why::Failed);
     };
-    match picture::decode_inline(format, body, term) {
-        Ok((picture, natural)) => {
-            let inline = Inline::new(picture, natural, told.witness()).with_density(density);
+    let decoded = if format == Format::Svg {
+        let mut lent = Lent::take(&told.paint);
+        let painted = picture::paint_inline(
+            body,
+            term,
+            scale,
+            (PICTURE_PAINT_WORK, PICTURE_PAINT_TOTAL, &mut lent.left),
+            &told.gone,
+        );
+        drop(lent);
+        painted.map(|painted| Inline::painted(painted.picture, painted.natural, told.witness()))
+    } else {
+        picture::decode_inline(format, body, term)
+            .map(|(picture, natural)| Inline::new(picture, natural, told.witness()))
+    };
+    match decoded {
+        Ok(inline) => {
+            let inline = inline.with_density(density);
             match BudgetShared::new(term, inline) {
                 Ok(inline) => Outcome::Shown(inline),
                 Err(_) => Outcome::Refused(Why::Room),
@@ -1327,6 +1335,29 @@ fn decoded(
     }
 }
 
+/// What a page has left of its paint work, taken whole for one picture,
+/// so no other painting spends it meanwhile, and what is unspent given
+/// back as it drops: on return, or as a panic unwinds past it.
+struct Lent<'a> {
+    from: &'a AtomicU64,
+    left: u64,
+}
+
+impl<'a> Lent<'a> {
+    fn take(from: &'a AtomicU64) -> Self {
+        Self {
+            left: from.swap(0, Ordering::SeqCst),
+            from,
+        }
+    }
+}
+
+impl Drop for Lent<'_> {
+    fn drop(&mut self) {
+        self.from.fetch_add(self.left, Ordering::SeqCst);
+    }
+}
+
 /// On the render thread: a fetched picture decoded, its body let go,
 /// and put in its page's inbox, or let go here when the page has gone.
 pub(crate) fn decode(job: Decode) {
@@ -1334,6 +1365,7 @@ pub(crate) fn decode(job: Decode) {
         owed,
         loaded,
         density,
+        scale,
         term,
     } = job;
     if owed.gone() {
@@ -1343,7 +1375,7 @@ pub(crate) fn decode(job: Decode) {
     let outcome = decoded(
         &reply.body,
         reply.header("content-type"),
-        density,
+        (density, scale),
         &term,
         &owed.inbox,
     );
@@ -1359,6 +1391,7 @@ pub(crate) fn decode_data(job: Data) {
         owed,
         tree,
         chosen,
+        scale,
         term,
     } = job;
     if owed.gone() {
@@ -1368,9 +1401,13 @@ pub(crate) fn decode_data(job: Data) {
         .candidate(chosen)
         .and_then(|src| td_page::gather::data(src, &term))
     {
-        Some(Ok(Some(bytes))) if bytes.len() as u64 <= MAX_PICTURE_BODY => {
-            decoded(&bytes, None, chosen.density, &term, &owed.inbox)
-        }
+        Some(Ok(Some((essence, bytes)))) if bytes.len() as u64 <= MAX_PICTURE_BODY => decoded(
+            &bytes,
+            Some(essence),
+            (chosen.density, scale),
+            &term,
+            &owed.inbox,
+        ),
         // Never: no attribute is past it (the assertion beside
         // `MAX_PICTURE_BODY`); refused as a fetched body past it is.
         Some(Ok(Some(_))) => Outcome::Refused(Why::Failed),
@@ -1520,6 +1557,7 @@ pub(crate) mod tests {
         let inbox = Inbox {
             places: Mutex::new(std::array::from_fn(|_| Place::Empty)),
             gone: AtomicBool::new(false),
+            paint: AtomicU64::new(PAGE_PAINT_WORK),
             told: None,
             witness: None,
         };
@@ -1529,23 +1567,458 @@ pub(crate) mod tests {
             Outcome::Refused(why) => Some(why),
         };
         let body = png(3, 3);
+        let at = (1.0, 1.0);
         assert_eq!(
-            why(decoded(&body, Some("image/gif"), 1.0, &term, &inbox)),
+            why(decoded(&body, Some("image/gif"), at, &term, &inbox)),
             None
         );
         assert_eq!(
-            why(decoded(&body, Some("image/svg+xml"), 1.0, &term, &inbox)),
+            why(decoded(&body, Some("image/svg+xml"), at, &term, &inbox)),
             Some(Why::Failed)
         );
         assert_eq!(
-            why(decoded(&body[..body.len() - 8], None, 1.0, &term, &inbox)),
+            why(decoded(&body[..body.len() - 8], None, at, &term, &inbox)),
             Some(Why::Failed)
         );
         let small = Budget::new(1 << 20).unwrap();
         assert_eq!(
-            why(decoded(&body, None, 1.0, &small, &inbox)),
+            why(decoded(&body, None, at, &small, &inbox)),
             Some(Why::Room)
         );
+    }
+
+    /// An SVG 24 by 12 CSS px with a red square at its left.
+    const SVG: &[u8] = b"<svg xmlns='http://www.w3.org/2000/svg' width='24' height='12' \
+        viewBox='0 0 2 1'><rect width='1' height='1' fill='red'/></svg>";
+
+    fn empty_inbox() -> Inbox {
+        Inbox {
+            places: Mutex::new(std::array::from_fn(|_| Place::Empty)),
+            gone: AtomicBool::new(false),
+            paint: AtomicU64::new(PAGE_PAINT_WORK),
+            told: None,
+            witness: None,
+        }
+    }
+
+    /// A declared SVG is painted at its natural size at the window's
+    /// scale, and laid at its natural size in CSS px, halved for a `2x`
+    /// candidate's; markup declared anything else is refused.
+    #[test]
+    fn a_declared_svg_is_painted_at_the_windows_scale() {
+        let term = Budget::new(64 << 20).unwrap();
+        let inbox = empty_inbox();
+        for ((density, scale), size, laid) in [
+            ((1.0, 1.0), (24, 12), (24, 12)),
+            ((1.0, 2.0), (48, 24), (24, 12)),
+            ((2.0, 2.0), (48, 24), (12, 6)),
+        ] {
+            let Outcome::Shown(inline) =
+                decoded(SVG, Some("image/svg+xml"), (density, scale), &term, &inbox)
+            else {
+                panic!("refused at {scale}");
+            };
+            let picture = inline.picture();
+            assert_eq!((picture.width, picture.height), size);
+            assert_eq!(picture.bgra[..4], [0, 0, 255, 255]);
+            let intrinsic = inline.intrinsic();
+            let laid = td_layout::block::IntrinsicSize::picture_px(laid.0, laid.1);
+            assert_eq!(
+                (intrinsic.width, intrinsic.height),
+                (laid.width, laid.height)
+            );
+        }
+        // A fractional size is laid as it is, not as its pixels.
+        let fractional = b"<svg xmlns='http://www.w3.org/2000/svg' width='7.5' height='12'/>";
+        let Outcome::Shown(inline) =
+            decoded(fractional, Some("image/svg+xml"), (1.0, 1.0), &term, &inbox)
+        else {
+            panic!("refused");
+        };
+        let laid = inline.intrinsic();
+        assert_eq!((laid.width, laid.height), (Some(480), Some(768)));
+        for kind in [None, Some("text/xml"), Some("image/png")] {
+            assert!(matches!(
+                decoded(SVG, kind, (1.0, 1.0), &term, &inbox),
+                Outcome::Refused(Why::Failed)
+            ));
+        }
+    }
+
+    /// A `data:` SVG, percent-encoded or base64, is painted as a fetched
+    /// one; one declared anything else is no picture.
+    #[test]
+    fn a_data_svg_is_painted_in_either_encoding() {
+        let term = Budget::new(64 << 20).unwrap();
+        let inbox = empty_inbox();
+        let percent = "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20\
+                       width='4'%20height='4'%3E%3Crect%20width='4'%20height='4'/%3E%3C/svg%3E";
+        let base64 = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcv\
+                      MjAwMC9zdmcnIHdpZHRoPSc0JyBoZWlnaHQ9JzQnPjxyZWN0IHdpZHRoPSc0JyBoZWln\
+                      aHQ9JzQnLz48L3N2Zz4=";
+        let xml = percent.replacen("image/svg+xml", "text/xml", 1);
+        for (url, shown) in [(percent, true), (base64, true), (xml.as_str(), false)] {
+            let (essence, bytes) = td_page::gather::data(url, &term).unwrap().unwrap().unwrap();
+            let outcome = decoded(&bytes, Some(essence), (1.0, 1.0), &term, &inbox);
+            match outcome {
+                Outcome::Shown(inline) => {
+                    assert!(shown, "{url}");
+                    assert_eq!(inline.picture().width, 4);
+                    assert!(inline.picture().bgra.chunks(4).all(|p| p[3] == 255));
+                }
+                Outcome::Refused(why) => assert!(!shown && why == Why::Failed, "{url}"),
+            }
+        }
+    }
+
+    /// Each SVG spends from its page's paint work, each attempt at most
+    /// `PICTURE_PAINT_WORK` and all of them `PICTURE_PAINT_TOTAL`. One past
+    /// an attempt's work is painted at a lower scale, laid at its natural
+    /// size all the same; with too little left even at its least it is
+    /// refused as failed, every charge returned; and one whose page has
+    /// gone is stopped there.
+    #[test]
+    fn an_svgs_painting_is_bounded_by_its_pages_work_and_stopped_as_it_goes() {
+        let term = Budget::new(64 << 20).unwrap();
+        let base = term.used();
+        let inbox = empty_inbox();
+        let left = |inbox: &Inbox| inbox.paint.load(Ordering::SeqCst);
+        let shown = |inbox: &Inbox| {
+            matches!(
+                decoded(SVG, Some("image/svg+xml"), (1.0, 1.0), &term, inbox),
+                Outcome::Shown(_)
+            )
+        };
+        assert!(shown(&inbox));
+        let one = PAGE_PAINT_WORK - left(&inbox);
+        assert!(one > 0 && one < PICTURE_PAINT_WORK);
+        assert!(shown(&inbox));
+        assert_eq!(left(&inbox), PAGE_PAINT_WORK - 2 * one);
+        // Too little left to clear its least share: refused unpainted.
+        inbox.paint.store(2, Ordering::SeqCst);
+        assert!(!shown(&inbox));
+        assert_eq!(left(&inbox), 2);
+        assert_eq!(term.used(), base);
+        // Past one attempt's work at scale two, and at one: painted lower,
+        // laid at its natural size, within its total.
+        let costly = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='1024' height='1024'>{}</svg>",
+            "<rect width='1024' height='1024' fill-opacity='0.5'/>".repeat(64)
+        );
+        let pictures = Budget::new(64 << 20).unwrap();
+        let inbox = empty_inbox();
+        let Outcome::Shown(inline) = decoded(
+            costly.as_bytes(),
+            Some("image/svg+xml"),
+            (1.0, 2.0),
+            &pictures,
+            &inbox,
+        ) else {
+            panic!("refused");
+        };
+        assert!(inline.picture().width < 1024, "{}", inline.picture().width);
+        let laid = inline.intrinsic();
+        assert_eq!(
+            (laid.width, laid.height),
+            (Some(1024 * 64), Some(1024 * 64))
+        );
+        let spent = PAGE_PAINT_WORK - left(&inbox);
+        assert!(
+            spent > PICTURE_PAINT_WORK && spent <= PICTURE_PAINT_TOTAL,
+            "{spent}"
+        );
+        drop(inline);
+        assert_eq!(pictures.used(), base);
+        let gone = empty_inbox();
+        gone.close();
+        assert!(!shown(&gone));
+        assert_eq!(term.used(), base);
+    }
+
+    /// An SVG of 200 stroked boxes, 800 by 600 CSS px.
+    fn diagram() -> String {
+        let mut boxes = String::new();
+        for at in 0..200 {
+            let (x, y) = ((at % 20) * 40, (at / 20) * 60);
+            boxes.push_str(&format!(
+                "<rect x='{x}' y='{y}' width='36' height='50' fill='#dbe7f5' \
+                 stroke='#1c71d8' stroke-width='2'/>"
+            ));
+        }
+        format!("<svg xmlns='http://www.w3.org/2000/svg' width='800' height='600'>{boxes}</svg>")
+    }
+
+    /// A page with less left than a picture costs at its full scale has it
+    /// painted lower, not refused having spent the rest: an attempt that
+    /// may be halved after is lent half of what is left.
+    #[test]
+    fn a_nearly_spent_page_paints_its_svg_lower() {
+        let term = Budget::new(64 << 20).unwrap();
+        let diagram = diagram();
+        let paint = |inbox: &Inbox| {
+            decoded(
+                diagram.as_bytes(),
+                Some("image/svg+xml"),
+                (1.0, 2.0),
+                &term,
+                inbox,
+            )
+        };
+        let inbox = empty_inbox();
+        let Outcome::Shown(full) = paint(&inbox) else {
+            panic!("refused");
+        };
+        assert_eq!(full.picture().width, 1600);
+        let cost = PAGE_PAINT_WORK - inbox.paint.load(Ordering::SeqCst);
+        drop(full);
+        let spent = empty_inbox();
+        spent.paint.store(cost * 2 / 3, Ordering::SeqCst);
+        let Outcome::Shown(lower) = paint(&spent) else {
+            panic!("refused");
+        };
+        assert!(lower.picture().width < 1600);
+        let laid = lower.intrinsic();
+        assert_eq!((laid.width, laid.height), (Some(800 * 64), Some(600 * 64)));
+    }
+
+    /// `PICTURE_PAINT_TOTAL` funds a full-window gradient at scale two at
+    /// scale one: refused at two, its one op reckoned past what it is lent,
+    /// and lent half of what is left of its total at one, which must pass
+    /// that painting's 49 Mi. Of 96 Mi, half would not.
+    #[test]
+    fn a_full_window_gradient_falls_to_scale_one_within_its_total() {
+        let term = Budget::new(crate::memory::PICTURES).unwrap();
+        let gradient = "<svg xmlns='http://www.w3.org/2000/svg' width='1920' height='1080'>\
+                        <defs><linearGradient id='g'><stop offset='0' stop-color='#1a5fb4'/>\
+                        <stop offset='1' stop-color='#c061cb'/></linearGradient></defs>\
+                        <rect width='1920' height='1080' fill='url(#g)'/></svg>";
+        let inbox = empty_inbox();
+        let Outcome::Shown(inline) = decoded(
+            gradient.as_bytes(),
+            Some("image/svg+xml"),
+            (1.0, 2.0),
+            &term,
+            &inbox,
+        ) else {
+            panic!("refused");
+        };
+        assert_eq!(inline.picture().width, 1920);
+        let spent = PAGE_PAINT_WORK - inbox.paint.load(Ordering::SeqCst);
+        assert!(spent > 49 << 20 && spent <= PICTURE_PAINT_TOTAL, "{spent}");
+    }
+
+    /// A picture too costly at every scale stops within
+    /// `PICTURE_PAINT_TOTAL`, and a mid-size one after it still shows.
+    #[test]
+    fn one_svg_spends_at_most_its_total_of_its_pages_work() {
+        let term = Budget::new(64 << 20).unwrap();
+        let hostile = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='1024' height='1024'>{}</svg>",
+            "<rect width='2048' height='2048' fill-opacity='0.5'/>".repeat(1024)
+        );
+        let inbox = empty_inbox();
+        assert!(matches!(
+            decoded(
+                hostile.as_bytes(),
+                Some("image/svg+xml"),
+                (1.0, 2.0),
+                &term,
+                &inbox
+            ),
+            Outcome::Refused(Why::Failed)
+        ));
+        let spent = PAGE_PAINT_WORK - inbox.paint.load(Ordering::SeqCst);
+        assert!(spent <= PICTURE_PAINT_TOTAL, "{spent}");
+        let Outcome::Shown(after) = decoded(
+            diagram().as_bytes(),
+            Some("image/svg+xml"),
+            (1.0, 2.0),
+            &term,
+            &inbox,
+        ) else {
+            panic!("refused");
+        };
+        assert_eq!(after.intrinsic().width, Some(800 * 64));
+    }
+
+    /// What a page lends one picture comes back as the lending drops, a
+    /// panic's unwinding among the ways: what was left of it, not none.
+    #[test]
+    fn the_lent_work_comes_back_as_a_panic_unwinds() {
+        let page = AtomicU64::new(1000);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut lent = Lent::take(&page);
+            assert_eq!(page.load(Ordering::SeqCst), 0);
+            lent.left -= 300;
+            panic!("in the painter");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(page.load(Ordering::SeqCst), 700);
+        let lent = Lent::take(&page);
+        drop(lent);
+        assert_eq!(page.load(Ordering::SeqCst), 700);
+    }
+
+    /// A full-window SVG, 3840 by 2160 pixels at scale two, is painted
+    /// within a page's pictures term: its pixels, 31.6 MiB, and the
+    /// painter's scratch fit. One that needs a layer as large again is
+    /// painted at scale one, laid the same; charges returned once let go.
+    #[test]
+    fn a_full_window_svg_fits_the_pictures_term_and_its_layer_at_a_lower_scale() {
+        let term = Budget::new(crate::memory::PICTURES).unwrap();
+        let base = term.used();
+        let inbox = empty_inbox();
+        let body = |inner: &str| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='1920' height='1080'>{inner}</svg>"
+            )
+        };
+        let plain = body("<rect width='1920' height='1080' fill='red'/>");
+        let layered = body(
+            "<g opacity='0.5'><rect width='1920' height='1080' fill='red'/>\
+             <rect width='960' height='1080' fill='blue'/></g>",
+        );
+        for (body, pixels) in [(plain, (3840, 2160)), (layered, (1920, 1080))] {
+            let Outcome::Shown(inline) = decoded(
+                body.as_bytes(),
+                Some("image/svg+xml"),
+                (1.0, 2.0),
+                &term,
+                &inbox,
+            ) else {
+                panic!("refused");
+            };
+            assert_eq!((inline.picture().width, inline.picture().height), pixels);
+            let laid = inline.intrinsic();
+            assert_eq!(
+                (laid.width, laid.height),
+                (Some(1920 * 64), Some(1080 * 64))
+            );
+            drop(inline);
+            assert_eq!(term.used(), base);
+        }
+    }
+
+    /// The SVG pictures DESIGN.md §10's budget table is measured over.
+    fn typical_svgs() -> Vec<(&'static str, String)> {
+        let svg = |root: &str, inner: &str| {
+            format!("<svg xmlns='http://www.w3.org/2000/svg' {root}>{inner}</svg>")
+        };
+        let icon = svg(
+            "width='48' height='48' viewBox='0 0 48 48'",
+            "<defs><linearGradient id='g' x1='0' y1='0' x2='0' y2='1'>\
+             <stop offset='0' stop-color='#8ff0a4'/><stop offset='1' stop-color='#26a269'/>\
+             </linearGradient></defs>\
+             <circle cx='24' cy='24' r='20' fill='url(#g)' stroke='#1c71d8' stroke-width='2'/>\
+             <rect x='14' y='14' width='20' height='20' rx='3' fill='#fff' opacity='0.8'/>\
+             <path d='M16 24 L22 30 L33 18' fill='none' stroke='#000' stroke-width='3'/>",
+        );
+        let mut small = String::new();
+        for at in 0..40 {
+            let (x, y) = ((at % 8) * 72 + 10, (at / 8) * 76 + 10);
+            small.push_str(&format!(
+                "<rect x='{x}' y='{y}' width='60' height='40' rx='4' fill='#dbe7f5' \
+                 stroke='#1c71d8' stroke-width='1.5'/>"
+            ));
+        }
+        for at in 0..30 {
+            let (x, y) = ((at % 6) * 100 + 40, (at / 6) * 76 + 50);
+            small.push_str(&format!(
+                "<path d='M{x} {y} C{} {} {} {} {} {}' fill='none' stroke='#555'/>",
+                x + 20,
+                y + 20,
+                x + 40,
+                y + 10,
+                x + 60,
+                y + 26
+            ));
+        }
+        for at in 0..10 {
+            small.push_str(&format!(
+                "<circle cx='{}' cy='380' r='8' fill='#e01b24'/>",
+                at * 60 + 30
+            ));
+        }
+        let ground = "<defs><linearGradient id='g'><stop offset='0' stop-color='#1a5fb4'/>\
+                      <stop offset='1' stop-color='#c061cb'/></linearGradient></defs>";
+        let hero = svg(
+            "width='1200' height='600'",
+            &format!(
+                "{ground}<rect width='1200' height='600' fill='url(#g)'/>\
+                 <circle cx='300' cy='300' r='200' fill='#fff' opacity='0.3'/>\
+                 <circle cx='800' cy='200' r='150' fill='#fff' opacity='0.2'/>\
+                 <path d='M0 500 C300 400 600 600 1200 450 L1200 600 L0 600 Z' \
+                 fill='#241f31' opacity='0.6'/>"
+            ),
+        );
+        let full = svg(
+            "width='1920' height='1080'",
+            &format!("{ground}<rect width='1920' height='1080' fill='url(#g)'/>"),
+        );
+        let hostile = svg(
+            "width='1024' height='1024'",
+            &"<rect width='2048' height='2048' fill-opacity='0.5'/>".repeat(1024),
+        );
+        vec![
+            ("a 48 px icon", icon),
+            ("a 600x400 diagram", svg("width='600' height='400'", &small)),
+            ("an 800x600 diagram of 200 boxes", diagram()),
+            ("a 1200x600 hero", hero),
+            ("a 1920x1080 gradient", full),
+            ("1024 translucent 2048 px squares", hostile),
+        ]
+    }
+
+    /// The host measurement behind DESIGN.md §10's SVG budget table: each
+    /// typical picture's work and time painted once at scales 1 and 2,
+    /// unbounded, and how many of it one page shows under td-web's terms,
+    /// at its full scale and lower, before one is refused. Release build.
+    #[test]
+    #[ignore = "host measurement: run alone, release build"]
+    fn measure_svg_pages() {
+        for (name, body) in typical_svgs() {
+            for scale in [1.0, 2.0] {
+                let term = Budget::new(256 << 20).unwrap();
+                let mut work = u64::MAX;
+                let started = std::time::Instant::now();
+                let painted = picture::paint_inline(
+                    body.as_bytes(),
+                    &term,
+                    scale,
+                    (u64::MAX, u64::MAX, &mut work),
+                    &AtomicBool::new(false),
+                );
+                let took = started.elapsed();
+                let cost = (u64::MAX - work) as f64 / f64::from(1u32 << 20);
+                let inbox = empty_inbox();
+                let pictures = Budget::new(crate::memory::PICTURES).unwrap();
+                let (mut whole, mut lower) = (0, 0);
+                while whole + lower < MAX_PICTURES {
+                    match decoded(
+                        body.as_bytes(),
+                        Some("image/svg+xml"),
+                        (1.0, scale),
+                        &pictures,
+                        &inbox,
+                    ) {
+                        Outcome::Shown(inline) => {
+                            let full = (inline.picture().width as f64)
+                                >= (painted.as_ref().map_or(0, |p| p.picture.width) as f64);
+                            if full {
+                                whole += 1;
+                            } else {
+                                lower += 1;
+                            }
+                        }
+                        Outcome::Refused(_) => break,
+                    }
+                }
+                println!(
+                    "{name}\tscale {scale}\t{cost:.2} Mi\t{took:.1?}\t{:.2} ns/unit\tpage: {whole} whole, {lower} lower",
+                    took.as_nanos() as f64 / (cost * f64::from(1u32 << 20)),
+                );
+            }
+        }
     }
 
     /// Increment 9's host measurement (DESIGN.md §10, "Memory"): each
@@ -1588,24 +2061,31 @@ pub(crate) mod tests {
         }
     }
 
+    /// A raster is sniffed whatever its type but XML's; an SVG is only
+    /// what is declared one, whatever its bytes, and markup declared
+    /// anything else, XML or a raster's type or none, is no picture.
     #[test]
-    fn an_svg_is_known_by_its_path() {
-        assert!(svg("https://example.org/a.svg"));
-        assert!(svg("https://example.org/a.SVG?x=1"));
-        assert!(svg("https://example.org/a.svgz#f"));
-        assert!(!svg("https://example.org/a.png?f=.svg"));
-        assert!(!svg("https://example.org/svg"));
-    }
-
-    #[test]
-    fn a_picture_is_sniffed_whatever_its_type_but_xml() {
+    fn a_picture_is_sniffed_whatever_its_type_but_xml_and_svg_is_declared() {
         let png = b"\x89PNG\r\n\x1a\nrest";
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg'/>";
         assert_eq!(format(Some("image/jpeg"), png), Some(Format::Png));
         assert_eq!(format(Some("text/plain"), png), Some(Format::Png));
         assert_eq!(format(None, png), Some(Format::Png));
-        assert_eq!(format(Some(" image/svg+xml "), png), None);
         assert_eq!(format(Some("Text/XML; charset=utf-8"), png), None);
-        assert_eq!(format(Some("image/png"), b"<svg>"), None);
+        assert_eq!(format(Some(" image/svg+xml "), png), Some(Format::Svg));
+        assert_eq!(
+            format(Some("Image/SVG+XML; charset=utf-8"), svg),
+            Some(Format::Svg)
+        );
+        for kind in [
+            None,
+            Some("text/xml"),
+            Some("application/xml"),
+            Some("image/png"),
+            Some("text/plain"),
+        ] {
+            assert_eq!(format(kind, svg), None, "{kind:?}");
+        }
     }
 
     /// Each picture has its own place: an answer is never lost, and one
@@ -1615,6 +2095,7 @@ pub(crate) mod tests {
         let inbox = Inbox {
             places: Mutex::new(std::array::from_fn(|_| Place::Empty)),
             gone: AtomicBool::new(false),
+            paint: AtomicU64::new(PAGE_PAINT_WORK),
             told: None,
             witness: None,
         };
@@ -1652,7 +2133,7 @@ pub(crate) mod tests {
         .unwrap()
         .unwrap();
         let held = inbox(&pictures);
-        let shown = decoded(&png(2, 2), None, 1.0, &pictures.term, &held);
+        let shown = decoded(&png(2, 2), None, (1.0, 1.0), &pictures.term, &held);
         pictures.entries[0].state = State::Asked;
         assert!(held.put(0, shown).is_none());
         assert!(pictures.take());
@@ -1679,6 +2160,7 @@ pub(crate) mod tests {
             Inbox {
                 places: Mutex::new(std::array::from_fn(|_| Place::Empty)),
                 gone: AtomicBool::new(false),
+                paint: AtomicU64::new(PAGE_PAINT_WORK),
                 told: None,
                 witness: None,
             },
@@ -1721,12 +2203,13 @@ pub(crate) mod tests {
         let inbox = Inbox {
             places: Mutex::new(std::array::from_fn(|_| Place::Empty)),
             gone: AtomicBool::new(false),
+            paint: AtomicU64::new(PAGE_PAINT_WORK),
             told: None,
             witness: None,
         };
         let term = Budget::new(64 << 20).unwrap();
         for (body, opaque) in [(png(3, 2), true), (picture::tests::GIF.to_vec(), false)] {
-            let Outcome::Shown(inline) = decoded(&body, None, 1.0, &term, &inbox) else {
+            let Outcome::Shown(inline) = decoded(&body, None, (1.0, 1.0), &term, &inbox) else {
                 panic!("not shown");
             };
             assert_eq!(inline.opaque(), opaque);
@@ -1762,7 +2245,7 @@ pub(crate) mod tests {
             entry.state = State::Asked;
         }
         let held = inbox(&pictures);
-        let outcome = decoded(&png(2, 2), None, 1.0, &pictures.term, &held);
+        let outcome = decoded(&png(2, 2), None, (1.0, 1.0), &pictures.term, &held);
         assert!(matches!(outcome, Outcome::Shown(_)));
         assert!(held.put(0, outcome).is_none());
         // Owed and dropped: failed. Handed back: owed no more.
@@ -1786,7 +2269,7 @@ pub(crate) mod tests {
         .unwrap()
         .unwrap();
         let held = inbox(&pictures);
-        let outcome = decoded(&png(2, 2), None, 1.0, &pictures.term, &held);
+        let outcome = decoded(&png(2, 2), None, (1.0, 1.0), &pictures.term, &held);
         assert!(held.put(0, outcome).is_none());
         Owed {
             at: 1,

@@ -1442,9 +1442,7 @@ density is its width over the `sizes` attribute's size (td-css's
 `conditions::source_size`, its parse charged to the pictures term and
 returned; 100vw when absent or refused), and `src` joins the set at 1x
 unless a candidate is 1x or has a width, as "update the source set"
-has it. A candidate whose path, as written, names an SVG file counts
-as absent, `src` among them once a `srcset` is read. Of those left,
-the one chosen has the least density at least the window's scale,
+has it. Of those, the one chosen has the least density at least the window's scale,
 else the greatest, the first of equal densities: the spec's text, as
 Firefox has it, not Chrome's, which takes a lower density within a
 geometric-mean tolerance of the screen's; td does not take it. An
@@ -1474,8 +1472,12 @@ PR 13211, which Chromium and Gecko do not yet follow; a blank one is
 100vw, not the `img`'s. A `type` is taken by its MIME essence, before
 any `;`, ASCII white space trimmed and lowercased, an empty one taken:
 PNG (`image/png`, `image/x-png`), JPEG (`image/jpeg`, `image/pjpeg`,
-`image/jpg`), GIF and WebP, not AVIF, whose coverage is partial (§5),
-nor SVG. A source is chosen before it is fetched, and HTML tries no
+`image/jpg`), GIF and WebP; not AVIF, whose coverage is partial (§5),
+nor SVG (`image/svg+xml`), whose coverage is td-svg's subset (below,
+"SVG pictures"): a page that offers an SVG source before a raster `img`
+has the raster shown, as one offering AVIF does, while an untyped
+source, an `img`'s `src` or a `srcset` candidate that is SVG is still
+painted. A source is chosen before it is fetched, and HTML tries no
 other once its fetch fails, so a source td-web might not decode would
 show nothing where a later source or the `img` would have shown; of
 those it takes, td-jpeg still refuses arithmetic-coded, lossless and
@@ -1623,8 +1625,9 @@ the corpus of increment 8 (below), a
 page links and imports at most 23 sheets, GitHub's, holding 3.6 MiB of
 text, the nearest the corpus comes to either bound; the others 0 to
 17 sheets and at most 0.24 MiB. A picture asks `accept:
-image/png,image/jpeg,image/gif,image/webp,*/*;q=0.1`, AVIF decoded
-but not named while td-avif covers only part of it (§5), its body at
+image/png,image/jpeg,image/gif,image/webp,image/svg+xml,*/*;q=0.1`,
+SVG after the rasters, AVIF decoded but not named while td-avif covers
+only part of it (§5), its body at
 most `MAX_PICTURE_BODY` (4 MiB, `MAX_SUBRESOURCE`), a `data:` one's
 decoded bytes the same, and each hop the `deadline` of what is left of
 its `PICTURE_WAIT` (30 s from its ask).
@@ -1746,11 +1749,8 @@ specification's, whose styling alone takes 0.8 s), so none came late at
 rung 1 or 2 (rung 3's text lays none), and asked for only while no
 navigation is out, so the next page's sheets come first; those already
 out are taken. Each candidate chosen is joined against the page's
-`<base href>`, else its URL, as a link is; one whose path ends
-`.svg` or `.svgz`
-(ASCII case-insensitively, before its query) is not fetched, td-web
-drawing no SVG, nor one of a scheme other than `http`, `https` and
-`data`. A `data:` one is known as such before it is joined, whatever
+`<base href>`, else its URL, as a link is; one of a scheme other than
+`http`, `https` and `data` is not fetched. A `data:` one is known as such before it is joined, whatever
 its length, td-url's `MAX_URL` notwithstanding: its bound is td-html's
 1 MiB attribute (`MAX_ATTRIBUTE_BYTES`), base64 to about 768 KiB
 decoded, a longer `src` dropping the page to its text (rung 3), so
@@ -1765,9 +1765,11 @@ its lane at a time. Each picture asked owes its page an answer: one
 ended any other way, a panic or a lost render thread among them, is
 answered failed as its fetch or decoding drops, so none stays out. There
 it is sniffed as MIME Sniffing sniffs an image, by its signature
-whatever its type, except that one whose type's essence is XML's
-(`text/xml`, `application/xml` or `…+xml`, SVG's among them) is
-refused; decoded one at a time through the shared picture dispatch
+whatever its type, except that one whose type's essence is
+`image/svg+xml` is an SVG picture whatever its bytes (below, "SVG
+pictures"), and one whose type is another XML type (`text/xml`,
+`application/xml` or `…+xml`) is refused; markup is never sniffed as
+an SVG. A `data:` picture's type is its URL's. Decoded one at a time through the shared picture dispatch
 (§5), its decoding's peak charged to the pictures term first ("Memory")
 and its body dropped there once decoded; and kept as its own fit,
 premultiplied in the raster's order, in place (td-ui's
@@ -1856,7 +1858,97 @@ go on the render thread, their fetches told first, as its layouts go
 (above, "Handover"). An unlinked picture opens its candidate chosen,
 else its `src`, on a click as its placeholder did, and the status row
 shows that address (below, "Links"), a `<source>`'s candidate among
-them. CSS background images and SVG are not fetched.
+them. CSS background images are not fetched.
+
+**SVG pictures.** An SVG picture is read and painted by td-picture
+(td-picture/DESIGN.md, "SVG pictures are painted"), on the render
+thread as a raster is decoded, at its natural size in CSS px times the
+window's scale, under the pictures term. It is held as an
+`Inline::painted` (td-page/DESIGN.md §5, "The caller"): laid at its
+natural size, fractions kept to 1/64 CSS px, over its candidate's
+density, as a relayout lays it too, whatever pixels it was painted in;
+at its natural size at scale two it draws with no copy. A box of
+another size fits the pixels, as a raster's are; it is not painted
+again at the box's size. svgz comes decoded by its `Content-Encoding`
+(net/src/fetchd.rs). A `data:` SVG's type is its URL's, `;base64` read
+with spaces before `base64` as Fetch reads it; a raw `#` in one ends
+the URL there, as the URL parser has it, so the drawing is cut short:
+a browser shows such a picture as broken, td-web what td-html reads of
+the rest. The painting is bounded three ways:
+- **Work.** Three terms, in td-page's units (at their slowest
+  measured 5 ns; the corpus's median drawing at 4096 pixels spends 36
+  Mi): an attempt spends at most `PICTURE_PAINT_WORK` (64 Mi, about a
+  third of a second); all of one picture's attempts at most
+  `PICTURE_PAINT_TOTAL` (128 Mi: an attempt at full size and the
+  halvings after it), so no one picture spends its page's work; and a
+  page's pictures together at most `PAGE_PAINT_WORK` (192 Mi, about a
+  second). What the page has left is taken whole for one painting and
+  its unspent part given back as the lending drops, on return or as a
+  panic unwinds.
+- **Memory.** Its drawing, the painter's scratch, layers and masks and
+  its pixels are charged to the pictures term, `PICTURES`, and all but
+  the pixels returned before it is put in the inbox; a refusal returns
+  them all. 48 MiB admits a full-window SVG at 3840 by 2160 (31.6 MiB
+  of pixels, 3.33 MiB of scratch, the drawing at most td-svg's bound).
+- **Cancel.** The painter is stopped by the page's inbox's flag, set
+  as its page is left, reloaded or stopped, so a page gone ends its
+  painting within the painter's 64 rows.
+
+An attempt refused for its work or room is not the picture's end: it
+is painted again at half the scale, down to an eighth of the window's
+(td-picture's `LEAST_SHARE`), still laid at its natural size, and only
+past that shown as one that failed (`Why::Failed`), or as one the term
+had not the room for (`Why::Room`). An attempt that may be halved after
+is lent at most half of what is left, so a nearly spent page has a
+picture painted lower rather than spent on one attempt at full size;
+the last, at its least, may take all of it. Each attempt is first held
+to the pixels its share pays to clear. `measure_svg_pages` (ignored;
+run alone, release) paints each of these once, unbounded, and counts
+how many of it one page shows under these terms, at the scale asked
+and lower, before one is refused; on the host, 1.4 to 2.3 ns a unit
+(the 48 px icon's 7 ns at scale 1 is its set-up, not its units):
+
+| Picture                                  | Scale 1                      | Scale 2                     |
+| ---------------------------------------- | ---------------------------- | --------------------------- |
+| a 48 px icon (gradient, stroke, path)    | 0.05 Mi: 128 shown           | 0.18 Mi: 128                |
+| a 600x400 diagram (40 boxes, 30 curves)  | 1.23 Mi: 128                 | 4.46 Mi: 42, then 1 lower   |
+| an 800x600 diagram of 200 stroked boxes  | 3.75 Mi: 50, then 1 lower    | 14.3 Mi: 12, then 2 lower   |
+| a 1200x600 hero over a gradient ground   | 17.7 Mi: 9, then 9 lower     | 70.9 Mi: 12 lower           |
+| a 1920x1080 gradient ground              | 49.4 Mi: 2, then 9 lower     | 198 Mi: 6 lower             |
+| 1024 translucent 2048 px squares         | 1030 Mi: none                | 4110 Mi: none               |
+
+128 is `MAX_PICTURES`. What degrades is what passes an attempt's 64 Mi
+at the window's scale, a large gradient at scale 2 above all, painted
+at 1 or lower and drawn scaled; a picture drawn in many ops that passes
+64 Mi there and costs 32 to 64 Mi at half of it; and what a nearly
+spent page still paints. What fails is what costs past its total at
+every scale, or follows once the page's work is spent.
+
+Keeping each halving funded has costs, accepted for a page that ends
+with as many pictures shown or more than spending each attempt whole
+would, in every series measured to its limit:
+- A picture costing C at its full scale is painted so only with 2C
+  left, so a page shows about one fewer at full scale and the next
+  lower: the 200-box diagram at scale 2, 12 where it was 13; the
+  full-window gradient at scale 1, 2 where it was 3.
+- One past 64 Mi at the scale asked in many ops, and 32 to 64 Mi at
+  half of it, has spent 64 Mi of its total before it is refused, is
+  lent half of the 64 left at that half, 32, and lands a halving lower
+  even on a fresh page: a 1600 by 1200 picture with `viewBox='0 0
+  800 600'`, a white ground and 200 stroked 120 by 60 rects spread
+  over it (41.4 Mi at 1600 by 1200 pixels), at scale 2 is painted at
+  0.5 for 106.6 Mi where spending whole would have reached 1; the
+  table's lighter diagram stays under 64 Mi there. A gradient escapes
+  this: its one op past what it is lent is refused before it spends.
+- A small picture whose cost is in its shapes, not its pixels, is
+  refused when the page has under twice its cost left, its pixel hold
+  shrinking it no cheaper.
+
+The picture is a closed document: td-picture is given its bytes and no
+fetcher, and td-svg resolves nothing but `#id` within it (td-svg/
+DESIGN.md §6), so its `<image>`, a `<use>` or `url()` naming another
+document, an `@import` and a font fetch nothing. A navigated SVG is
+named and offered for saving as another type is, not shown.
 
 ### Places, find, selection and links
 
@@ -2664,8 +2756,11 @@ kinds above alone; a `data:` URL makes none. No executable memory (§2).
    at its size, and a relayout for another cause laying only those
    settled; a refused picture keeping its placeholder and its `alt`
    text, noted (no route, a `404`, an XML type, a body that does not
-   decode, SVG and another scheme never asked, a picture sniffed
-   whatever its type); an unlinked picture opened by a click, a linked
+   decode, another scheme never asked, a picture sniffed whatever its
+   type, markup not declared SVG); SVG pictures, an `img`'s, a
+   `data:` one's and a `2x` candidate's of each, painted at scale two
+   and laid at their natural size, a `<source type=image/svg+xml>`
+   passed over for its `img`; an unlinked picture opened by a click, a linked
    one following its link; mixed content at a redirect, never asked, and
    an `http` page's `http` picture shown; `MAX_PICTURES` and two past
    it, the first in tree order each asked once; the pictures term
@@ -2751,7 +2846,8 @@ order; each is its own design amendment when it starts:
   the cascade.
 - **Pictures.** A lower candidate tried for a fetched body past
   `MAX_PICTURE_BODY`, once td-fetch-client refuses a limit by type;
-  AVIF sources once its coverage is whole; an SVG subset.
+  AVIF sources once its coverage is whole; SVG repainted at its laid
+  size; navigated SVG.
 - **Downloads past `MAX_DOCUMENT`.** The fetch service already streams
   a reply in frames to a `stream` request, `public` ones included, so a
   larger save needs no protocol: td-fetch-client's `get_stream` taking

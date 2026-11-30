@@ -3,10 +3,14 @@
 //! from its type or its bytes; its header read before any pixel, refused
 //! for a size td-ui cannot hold at any scale; the working peak its decoder
 //! reaches, reckoned before decoding so a caller charges it first; and its
-//! pixels, as a td-ui picture kept at its capacity. td-web shows a page's
-//! pictures through it, td-mail a message's own. Each caller states its
-//! own `Limits`: the largest body it reads and the most one decoding may
-//! hold. The memory rules this reckons with are td-web/DESIGN.md §10's.
+//! pixels, as a td-ui picture kept at its capacity. An SVG picture is
+//! read by td-svg and painted by td-page's painter instead (`paint_inline`).
+//! td-web shows a page's pictures through it, td-mail a message's own.
+//! Each caller states its own `Limits`: the largest body it reads and the
+//! most one decoding may hold. The memory rules this reckons with are
+//! td-web/DESIGN.md §10's.
+
+use std::sync::atomic::AtomicBool;
 
 use td_ui::picture::{Picture, MAX_PICTURE_AXIS, MAX_PICTURE_PIXELS};
 
@@ -17,6 +21,9 @@ pub enum Format {
     Gif,
     Webp,
     Avif,
+    /// Painted, not decoded (`paint_inline`): known only by its declared
+    /// type, never sniffed.
+    Svg,
 }
 
 impl Format {
@@ -27,10 +34,15 @@ impl Format {
             "image/gif" => Some(Self::Gif),
             "image/webp" => Some(Self::Webp),
             "image/avif" => Some(Self::Avif),
+            "image/svg+xml" => Some(Self::Svg),
             _ => None,
         }
     }
 
+    /// A raster picture by its signature. Never SVG: MIME Sniffing's
+    /// image patterns have none, and a browser takes an SVG picture only
+    /// by its declared `image/svg+xml`, so markup served as anything else
+    /// is never read as a drawing.
     pub fn sniff(body: &[u8]) -> Option<Self> {
         if body.starts_with(b"\x89PNG\r\n\x1a\n") {
             Some(Self::Png)
@@ -54,6 +66,7 @@ impl Format {
             Self::Gif => "GIF",
             Self::Webp => "WebP",
             Self::Avif => "AVIF",
+            Self::Svg => "SVG",
         }
     }
 }
@@ -94,6 +107,15 @@ pub enum Error {
     Read(Format, Cause),
     Decode(Format, Cause),
     Picture(td_ui::picture::Error),
+    /// An SVG asked of a raster path: it is painted (`paint_inline`).
+    Vector,
+    /// An SVG that is not UTF-8.
+    Text,
+    /// td-svg did not read it.
+    Svg(td_svg::Error),
+    /// td-page's painter refused it: its work spent, its edges, its
+    /// room, cancelled.
+    Paint(td_page::vector::Error),
 }
 #[derive(Debug)]
 pub enum Cause {
@@ -133,6 +155,7 @@ impl Error {
         match self {
             Self::Resources | Self::Room => true,
             Self::Read(_, c) | Self::Decode(_, c) => c.resources(),
+            Self::Svg(td_svg::Error::Memory) | Self::Paint(td_page::vector::Error::Memory) => true,
             _ => false,
         }
     }
@@ -162,6 +185,10 @@ impl std::fmt::Display for Error {
                 write!(f, "The {} could not be decoded: {cause}", format.name())
             }
             Self::Picture(cause) => write!(f, "The picture cannot be shown: {cause}"),
+            Self::Vector => f.write_str("An SVG is painted, not decoded."),
+            Self::Text => f.write_str("The SVG is not UTF-8 text."),
+            Self::Svg(cause) => write!(f, "The SVG could not be read: {cause}"),
+            Self::Paint(cause) => write!(f, "The SVG could not be painted: {cause}"),
         }
     }
 }
@@ -263,6 +290,7 @@ pub fn plan(format: Format, body: &[u8], limits: Limits) -> Result<Plan, Error> 
         Format::Gif => td_gif::header(body)
             .map(|h| (h.width, h.height, Shape::Other))
             .map_err(|e| read_error(Cause::Gif(e)))?,
+        Format::Svg => return Err(Error::Vector),
     };
     let scale = if format == Format::Jpeg {
         [
@@ -463,6 +491,7 @@ fn decode_plan(plan: Plan, body: &[u8]) -> Result<(Picture, usize), Error> {
             let image = td_gif::decode(body).map_err(|e| decode_error(Cause::Gif(e)))?;
             (image.width, image.height, image.data)
         }
+        Format::Svg => return Err(Error::Vector),
         Format::Jpeg => {
             let image = td_jpeg::decode(body, scale).map_err(|e| decode_error(Cause::Jpeg(e)))?;
             let mut rgba = Vec::new();
@@ -479,6 +508,202 @@ fn decode_plan(plan: Plan, body: &[u8]) -> Result<(Picture, usize), Error> {
     Picture::new(width, height, rgba)
         .map(|picture| (picture, capacity))
         .map_err(Error::Picture)
+}
+
+/// What painting an SVG picture may take: its device pixels to a CSS px
+/// (the window's scale), the most one attempt may spend, the work all its
+/// attempts spend from (what is left of it is left there), the flag that
+/// stops it (its page left), and the most all its attempts spend.
+pub struct Paint<'a> {
+    pub scale: f64,
+    pub each: u64,
+    pub work: &'a mut u64,
+    pub cancel: &'a AtomicBool,
+    /// The most all its attempts spend together.
+    pub total: u64,
+}
+
+/// The least share of its asked scale an SVG picture is painted at: one
+/// refused for its work or room is painted again at half the scale, and
+/// past three halvings is refused.
+pub const LEAST_SHARE: f64 = 1.0 / 8.0;
+
+/// An SVG picture painted: its pixels, its natural size in CSS px, which
+/// it is laid at whatever its pixels, and the device pixels to a CSS px
+/// it was painted at.
+pub struct Painted {
+    pub picture: td_page::memory::Resident<td_ui::picture::Fitted>,
+    pub natural: (f64, f64),
+    pub scale: f64,
+}
+
+/// An SVG image's natural size in CSS px (CSS Images 3 §4.3, the default
+/// sizing algorithm, with no size specified): its width and height; one
+/// of them and its ratio, the other from them; its ratio alone, the
+/// largest box of it within the default object size; else each missing
+/// one the default object size's. A zero one is kept.
+fn natural(intrinsic: td_svg::Intrinsic) -> (f64, f64) {
+    let (default_width, default_height) = td_svg::DEFAULT_OBJECT_SIZE;
+    let (default_width, default_height) = (f64::from(default_width), f64::from(default_height));
+    let given = |v: Option<f32>| v.map(f64::from).filter(|v| *v >= 0.0);
+    let (width, height) = (given(intrinsic.width), given(intrinsic.height));
+    let ratio = intrinsic
+        .ratio
+        .map(|(w, h)| (f64::from(w), f64::from(h)))
+        .filter(|(w, h)| *w > 0.0 && *h > 0.0)
+        .map(|(w, h)| w / h);
+    match (width, height, ratio) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some(r)) => (w, w / r),
+        (None, Some(h), Some(r)) => (h * r, h),
+        (None, None, Some(r)) => {
+            if r >= default_width / default_height {
+                (default_width, default_width / r)
+            } else {
+                (default_height * r, default_height)
+            }
+        }
+        (w, h, _) => (w.unwrap_or(default_width), h.unwrap_or(default_height)),
+    }
+}
+
+/// `css` CSS px at `scale` pixels each: the box they make in device
+/// pixels, scaled down as one to td-ui's axis and pixel bounds, and the
+/// whole pixels it is painted in, each side rounded up so the box is all
+/// painted, or down where that passes the bounds.
+fn device((width, height): (f64, f64), scale: f64) -> ((usize, usize), (f64, f64)) {
+    let axis = MAX_PICTURE_AXIS as f64;
+    let (w, h) = (width * scale, height * scale);
+    let shrink = 1f64
+        .min(axis / w.max(1.0))
+        .min(axis / h.max(1.0))
+        .min((MAX_PICTURE_PIXELS as f64 / (w.max(1.0) * h.max(1.0))).sqrt());
+    let (w, h) = (w * shrink, h * shrink);
+    // `as` saturates; each is within the axis bound but for rounding.
+    let up = (w.ceil() as usize, h.ceil() as usize);
+    let pixels = if fits(up.0, up.1) {
+        up
+    } else {
+        // Reached only where rounding up passes the bounds, which a side
+        // under a pixel never makes the other do: it is then at most the
+        // axis, and the two within the pixel bound.
+        (w.floor() as usize, h.floor() as usize)
+    };
+    (pixels, (w, h))
+}
+
+/// A picture of nothing: an SVG of a zero side, which draws nothing and
+/// is laid at its zero side.
+fn empty(
+    term: &td_alloc::Budget,
+) -> Result<td_page::memory::Resident<td_ui::picture::Fitted>, Error> {
+    let charge = term.charge(4).map_err(|_| Error::Room)?;
+    let picture = td_ui::picture::Fitted::transparent(1, 1).ok_or(Error::Resources)?;
+    let capacity = picture.bgra.capacity();
+    td_page::memory::Resident::new(picture, charge, capacity).map_err(|_| Error::Room)
+}
+
+/// An SVG picture (td-web/DESIGN.md §10, "SVG pictures"): `body` read by
+/// td-svg as an image, its drawing and scratch charged to `term`, and
+/// painted by td-page's painter at its natural size (`natural`) times
+/// `paint.scale`, into pixels kept under `term`; the drawing let go
+/// before it returns. Each attempt spends at most `paint.each` from
+/// `paint.work`, and all of them `paint.total`; one that may be followed
+/// spends at most half of what is left, and each at first no more pixels
+/// than its share pays to clear. One refused for its work or room is
+/// painted again at half the scale, down to `LEAST_SHARE` of it. It reads
+/// no other document: td-svg resolves no URL but `#id` within this one,
+/// so a picture's `<image>`, `<use>` or `url()` naming another fetches
+/// nothing and draws nothing (td-svg/DESIGN.md §6).
+pub fn paint_inline(
+    body: &[u8],
+    term: &td_alloc::Budget,
+    limits: Limits,
+    paint: Paint<'_>,
+) -> Result<Painted, Error> {
+    if body.len() as u64 > limits.body {
+        return Err(Error::Input(Format::Svg));
+    }
+    let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
+    let markup = std::str::from_utf8(body).map_err(|_| Error::Text)?;
+    let options = td_svg::Options {
+        image: true,
+        ..td_svg::Options::default()
+    };
+    let drawing = td_svg::parse(markup, term, options).map_err(Error::Svg)?;
+    let natural = natural(drawing.intrinsic());
+    let Paint {
+        scale: asked,
+        each,
+        work,
+        cancel,
+        total,
+    } = paint;
+    let asked = if asked.is_finite() && asked > 0.0 {
+        asked
+    } else {
+        1.0
+    };
+    if !(natural.0 > 0.0 && natural.1 > 0.0) {
+        return Ok(Painted {
+            picture: empty(term)?,
+            natural,
+            scale: asked,
+        });
+    }
+    let least = asked * LEAST_SHARE;
+    // Each attempt's scale, halved from the one asked to its least.
+    let mut scale = asked;
+    // What this picture may yet spend, of `total`.
+    let mut mine = total;
+    loop {
+        // One that may be halved after is lent half of what is left at
+        // most, so the halving has the rest; the last, all of it.
+        let last = scale / 2.0 < least;
+        let have = (*work).min(mine);
+        let given = if last { have } else { have / 2 }.min(each);
+        // No more pixels than its share pays to clear, down to where the
+        // next attempt, or its least, begins.
+        let clear = given / td_page::vector::PIXEL_WORK;
+        let cleared = |scale: f64| {
+            let ((w, h), _) = device(natural, scale);
+            (w as u64).saturating_mul(h as u64) <= clear
+        };
+        let lowest = if last { least } else { scale / 2.0 };
+        let mut at = scale;
+        while !cleared(at) && at * (15.0 / 16.0) >= lowest {
+            at *= 15.0 / 16.0;
+        }
+        let outcome = if cleared(at) {
+            let (pixels, onto) = device(natural, at);
+            let mut left = given;
+            let painted = td_page::vector::paint_onto(
+                &drawing,
+                pixels,
+                (onto.0 as f32, onto.1 as f32),
+                term,
+                &mut left,
+                cancel,
+            );
+            let spent = given.saturating_sub(left);
+            *work = work.saturating_sub(spent);
+            mine = mine.saturating_sub(spent);
+            painted.map(|picture| Painted {
+                picture,
+                natural,
+                scale: onto.0 / natural.0,
+            })
+        } else {
+            Err(td_page::vector::Error::Work)
+        };
+        match outcome {
+            Ok(painted) => return Ok(painted),
+            Err(td_page::vector::Error::Work | td_page::vector::Error::Memory) if !last => {
+                scale /= 2.0;
+            }
+            Err(refused) => return Err(Error::Paint(refused)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -772,6 +997,507 @@ mod tests {
         assert_eq!(
             estimate(Format::Avif, AVIF),
             (AVIF.len() + blocks * 8).max(blocks * 3 + pixels * 4) + 4 * MIB
+        );
+    }
+
+    /// What `painted` gives: the picture or the refusal, the term's use
+    /// before and after (after its picture is let go), and the work left.
+    type Outcome = (Result<Painted, Error>, usize, usize, u64);
+
+    /// `body` painted as an SVG picture at `scale`, each attempt within
+    /// `each` units of `work`, under a term of `room` bytes.
+    fn painted_within(body: &str, scale: f64, (each, work): (u64, u64), room: usize) -> Outcome {
+        painted_total(body, scale, (each, work, u64::MAX), room)
+    }
+
+    /// `painted_within`, all its attempts within `total`.
+    fn painted_total(
+        body: &str,
+        scale: f64,
+        (each, work, total): (u64, u64, u64),
+        room: usize,
+    ) -> Outcome {
+        let term = td_alloc::Budget::new(room).unwrap();
+        let before = term.used();
+        let mut work = work;
+        let cancel = AtomicBool::new(false);
+        let paint = Paint {
+            scale,
+            each,
+            work: &mut work,
+            cancel: &cancel,
+            total,
+        };
+        let out = paint_inline(body.as_bytes(), &term, LIMITS, paint);
+        let after = match &out {
+            Ok(_) => before,
+            Err(_) => term.used(),
+        };
+        (out, before, after, work)
+    }
+
+    /// `body` painted at `scale` within `work` units, under a term of
+    /// `room` bytes, `cancel` set or not.
+    fn painted(body: &str, scale: f64, work: u64, room: usize, cancel: bool) -> Outcome {
+        if !cancel {
+            return painted_within(body, scale, (work, work), room);
+        }
+        let term = td_alloc::Budget::new(room).unwrap();
+        let before = term.used();
+        let mut left = work;
+        let stop = AtomicBool::new(true);
+        let paint = Paint {
+            scale,
+            each: work,
+            work: &mut left,
+            cancel: &stop,
+            total: u64::MAX,
+        };
+        let out = paint_inline(body.as_bytes(), &term, LIMITS, paint);
+        let after = term.used();
+        (out, before, after, left)
+    }
+
+    fn svg(root: &str, inner: &str) -> String {
+        format!("<svg xmlns='http://www.w3.org/2000/svg' {root}>{inner}</svg>")
+    }
+
+    fn size(painted: &Painted) -> (usize, usize) {
+        (painted.picture.width, painted.picture.height)
+    }
+
+    fn opaque(painted: &Painted) -> bool {
+        painted.picture.bgra.chunks(4).all(|p| p[3] == 255)
+    }
+
+    fn alpha(picture: &td_ui::picture::Fitted, x: usize, y: usize) -> u8 {
+        picture.bgra[(y * picture.width + x) * 4 + 3]
+    }
+
+    /// An SVG is known by its declared type alone: its markup, with an XML
+    /// declaration or without, is never sniffed as one, and the raster
+    /// paths refuse it.
+    #[test]
+    fn an_svg_is_declared_never_sniffed() {
+        assert_eq!(Format::from_mime("image/svg+xml"), Some(Format::Svg));
+        for body in [
+            b"<svg xmlns='http://www.w3.org/2000/svg'/>".as_slice(),
+            b"<?xml version='1.0'?><svg/>",
+            b"\xef\xbb\xbf<svg/>",
+        ] {
+            assert_eq!(Format::sniff(body), None);
+        }
+        assert!(matches!(
+            plan(Format::Svg, b"<svg/>", LIMITS),
+            Err(Error::Vector)
+        ));
+    }
+
+    /// A declared SVG is read as an image and painted at its natural size
+    /// times the scale; its drawing let go, so only its pixels stay
+    /// charged.
+    #[test]
+    fn an_svg_is_painted_at_its_natural_size_times_the_scale() {
+        let body = svg(
+            "width='24' height='12' viewBox='0 0 2 1'",
+            "<rect width='1' height='1' fill='red'/>",
+        );
+        let term = td_alloc::Budget::new(64 << 20).unwrap();
+        let before = term.used();
+        let cancel = AtomicBool::new(false);
+        let mut work = 1 << 20;
+        let shown = paint_inline(
+            body.as_bytes(),
+            &term,
+            LIMITS,
+            Paint {
+                scale: 2.0,
+                each: 1 << 20,
+                work: &mut work,
+                cancel: &cancel,
+                total: u64::MAX,
+            },
+        )
+        .unwrap();
+        assert_eq!(size(&shown), (48, 24));
+        assert_eq!((shown.natural, shown.scale), ((24.0, 12.0), 2.0));
+        assert_eq!(shown.picture.bgra[..4], [0, 0, 255, 255]);
+        assert_eq!(alpha(&shown.picture, 30, 12), 0);
+        assert!(work < 1 << 20);
+        assert_eq!(term.used() - before, 48 * 24 * 4);
+        drop(shown);
+        assert_eq!(term.used(), before);
+        // A scale not positive and finite is 1.
+        for scale in [f64::NAN, 0.0, -2.0, f64::INFINITY] {
+            let (out, ..) = painted(&body, scale, 1 << 20, 64 << 20, false);
+            let painted = out.unwrap();
+            assert_eq!((size(&painted), painted.scale), ((24, 12), 1.0), "{scale}");
+        }
+    }
+
+    /// With no viewBox, an SVG picture painted at three times its size is
+    /// all of it scaled, not its own size in the corner.
+    #[test]
+    fn an_svg_with_no_view_box_is_scaled_whole() {
+        let body = svg("width='10' height='10'", "<rect width='10' height='10'/>");
+        let (out, ..) = painted(&body, 3.0, 1 << 20, 64 << 20, false);
+        let painted = out.unwrap();
+        assert_eq!(size(&painted), (30, 30));
+        assert!(opaque(&painted));
+    }
+
+    /// Its natural size: width and height; one of them and the viewBox's
+    /// ratio; the ratio alone, within 300 by 150; neither, 300 by 150, a
+    /// percentage none; a missing one the default's. Past td-ui's bounds
+    /// it is painted smaller, as one, its natural size kept.
+    #[test]
+    fn an_svgs_natural_size_is_the_default_sizing_algorithms() {
+        for (root, natural, pixels) in [
+            (
+                "width='40' height='30' viewBox='0 0 1 1'",
+                (40.0, 30.0),
+                (40, 30),
+            ),
+            ("width='60' viewBox='0 0 2 1'", (60.0, 30.0), (60, 30)),
+            ("height='60' viewBox='0 0 2 1'", (120.0, 60.0), (120, 60)),
+            ("viewBox='0 0 4 1'", (300.0, 75.0), (300, 75)),
+            ("viewBox='0 0 1 1'", (150.0, 150.0), (150, 150)),
+            ("", (300.0, 150.0), (300, 150)),
+            ("width='50%' height='20%'", (300.0, 150.0), (300, 150)),
+            ("width='60'", (60.0, 150.0), (60, 150)),
+            (
+                "width='40000' height='10'",
+                (40000.0, 10.0),
+                (MAX_PICTURE_AXIS, 3),
+            ),
+            (
+                "width='10' height='40000'",
+                (10.0, 40000.0),
+                (3, MAX_PICTURE_AXIS),
+            ),
+            ("width='5000' height='5000'", (5000.0, 5000.0), (4096, 4096)),
+        ] {
+            let body = svg(root, "");
+            let (out, ..) = painted(&body, 1.0, 1 << 26, 256 << 20, false);
+            let painted = out.unwrap();
+            assert_eq!(
+                (painted.natural, size(&painted)),
+                (natural, pixels),
+                "{root}"
+            );
+        }
+        // Its scale is what it was painted at, held by td-ui's bounds.
+        let body = svg("width='40000' height='10'", "");
+        let (out, ..) = painted(&body, 2.0, 1 << 26, 256 << 20, false);
+        let scale = out.unwrap().scale;
+        assert!(
+            (scale - MAX_PICTURE_AXIS as f64 / 40000.0).abs() < 1e-9,
+            "{scale}"
+        );
+    }
+
+    /// A fractional or sub-pixel natural size is kept, its pixels each
+    /// rounded up and the drawing stretched onto them, every pixel of a
+    /// filled box painted; where rounding up passes td-ui's bounds, down.
+    #[test]
+    fn a_fractional_natural_size_is_painted_whole() {
+        for (root, natural, pixels) in [
+            ("width='1.5' height='100'", (1.5, 100.0), (2, 100)),
+            (
+                "width='0.4' height='40'",
+                (f64::from(0.4f32), 40.0),
+                (1, 40),
+            ),
+            ("width='7.5' height='12'", (7.5, 12.0), (8, 12)),
+            ("width='10' height='7.5'", (10.0, 7.5), (10, 8)),
+            (
+                "width='7.5' height='12' viewBox='1000 500 7.5 12'",
+                (7.5, 12.0),
+                (8, 12),
+            ),
+        ] {
+            let body = svg(
+                root,
+                "<rect width='100%' height='100%'/><rect x='1000' y='500' width='7.5' height='12'/>",
+            );
+            let (out, ..) = painted(&body, 1.0, 1 << 24, 64 << 20, false);
+            let painted = out.unwrap();
+            assert_eq!(
+                (painted.natural, size(&painted)),
+                (natural, pixels),
+                "{root}"
+            );
+            assert!(opaque(&painted), "{root}");
+        }
+        // Rounded up past td-ui's pixel bound: down.
+        let body = svg(
+            "width='5000.3' height='4500.7'",
+            "<rect width='100%' height='100%'/>",
+        );
+        let (out, ..) = painted(&body, 1.0, 1 << 27, 256 << 20, false);
+        let painted = out.unwrap();
+        let natural = (f64::from(5000.3f32), f64::from(4500.7f32));
+        assert_eq!((painted.natural, size(&painted)), (natural, (4317, 3885)));
+        assert!(opaque(&painted));
+    }
+
+    /// A zero width or height is a natural size of zero: nothing painted,
+    /// no work spent, a picture of one clear pixel held.
+    #[test]
+    fn an_svg_of_a_zero_side_is_painted_empty() {
+        for (root, natural) in [
+            ("width='0' height='10'", (0.0, 10.0)),
+            ("height='0'", (300.0, 0.0)),
+            ("width='0' viewBox='0 0 2 1'", (0.0, 0.0)),
+        ] {
+            let body = svg(root, "<rect width='10' height='10'/>");
+            let (out, _, _, left) = painted(&body, 2.0, 1 << 20, 64 << 20, false);
+            let painted = out.unwrap();
+            assert_eq!(painted.natural, natural, "{root}");
+            assert_eq!(size(&painted), (1, 1));
+            assert_eq!(painted.picture.bgra[..], [0, 0, 0, 0]);
+            assert_eq!(left, 1 << 20, "{root}");
+        }
+    }
+
+    /// An attempt refused for its work or room is painted again at half
+    /// the scale, from what is left of the work, down to `LEAST_SHARE` of
+    /// the scale asked; its natural size kept. Past that, refused.
+    #[test]
+    fn a_costly_svg_is_painted_at_a_lower_scale() {
+        let costly = svg(
+            "width='64' height='64'",
+            &"<rect width='64' height='64' fill-opacity='0.5'/>".repeat(40),
+        );
+        // Each attempt within 300,000 units: at scale 4 and 2 refused.
+        let (out, before, after, left) = painted_within(&costly, 4.0, (300_000, 1 << 30), 64 << 20);
+        let painted = out.unwrap();
+        assert_eq!((size(&painted), painted.scale), ((64, 64), 1.0));
+        assert_eq!(painted.natural, (64.0, 64.0));
+        assert!((1 << 30) - left > 600_000, "{left}");
+        assert_eq!(after, before);
+        // Asked at 16, it would need a sixteenth: refused, charges back.
+        let (out, before, after, _) = painted_within(&costly, 16.0, (300_000, 1 << 30), 64 << 20);
+        assert!(matches!(
+            out,
+            Err(Error::Paint(td_page::vector::Error::Work))
+        ));
+        assert_eq!(after, before);
+        // Refused for its room, a layer as large again, at scale 2: at 1.
+        let layered = svg(
+            "width='1024' height='1024'",
+            "<g opacity='0.5'><rect width='1024' height='1024'/>\
+             <rect width='512' height='1024' fill='red'/></g>",
+        );
+        let (out, ..) = painted_within(&layered, 2.0, (1 << 26, 1 << 30), 24 << 20);
+        let painted = out.unwrap();
+        assert_eq!((size(&painted), painted.scale), ((1024, 1024), 1.0));
+    }
+
+    /// What one painting of `body` at `scale` spends, unbounded.
+    fn cost(body: &str, scale: f64) -> u64 {
+        let (out, _, _, left) = painted_within(body, scale, (u64::MAX, u64::MAX), 64 << 20);
+        assert!(out.is_ok());
+        u64::MAX - left
+    }
+
+    /// Asked at 8, painted at its least, 1: each attempt within what
+    /// scale 1 costs, the attempts at 8, 4 and 2 refused.
+    #[test]
+    fn a_costly_svg_is_painted_at_its_least_share() {
+        let costly = svg(
+            "width='64' height='64'",
+            &"<rect width='64' height='64' fill-opacity='0.5'/>".repeat(40),
+        );
+        let one = cost(&costly, 1.0);
+        assert!(cost(&costly, 2.0) > one);
+        let (out, ..) = painted_within(&costly, 8.0, (one, u64::MAX), 64 << 20);
+        let painted = out.unwrap();
+        assert_eq!((size(&painted), painted.scale), ((64, 64), 1.0));
+        let (out, ..) = painted_within(&costly, 8.0, (one - 1, u64::MAX), 64 << 20);
+        assert!(out.is_err());
+    }
+
+    /// With less left than its full scale costs, an attempt that may be
+    /// halved after is lent half of what is left, so it is painted at a
+    /// lower scale, not refused having spent it all.
+    #[test]
+    fn a_nearly_spent_page_has_it_painted_lower() {
+        let costly = svg(
+            "width='64' height='64'",
+            &"<rect width='64' height='64' fill-opacity='0.5' stroke='red'/>".repeat(40),
+        );
+        let full = cost(&costly, 2.0);
+        let (out, _, _, left) = painted_within(&costly, 2.0, (u64::MAX, full - 1), 64 << 20);
+        let painted = out.unwrap();
+        assert!(painted.scale < 2.0, "{}", painted.scale);
+        assert_eq!(painted.natural, (64.0, 64.0));
+        assert!(left < full);
+        // The last attempt, at its least, is lent all that is left.
+        let body = svg("width='64' height='64'", "");
+        let (out, _, _, left) = painted_within(&body, 1.0, (64, 64), 64 << 20);
+        let painted = out.unwrap();
+        assert_eq!((size(&painted), painted.scale), ((8, 8), 0.125));
+        assert_eq!(left, 0);
+    }
+
+    /// All its attempts spend at most `Paint::total`: a picture too costly
+    /// at every scale stops there, and leaves the rest for another.
+    #[test]
+    fn a_picture_spends_at_most_its_total() {
+        let hostile = svg(
+            "width='512' height='512'",
+            &"<rect width='512' height='512' fill-opacity='0.5'/>".repeat(200),
+        );
+        let total = 4 << 20;
+        let work = 8 << 20;
+        let (out, _, _, left) = painted_total(&hostile, 2.0, (u64::MAX, work, total), 64 << 20);
+        assert!(out.is_err());
+        let spent = work - left;
+        assert!(spent <= total && spent > total / 2, "{spent}");
+        let mid = svg("width='64' height='64'", "<circle cx='32' cy='32' r='30'/>");
+        let (out, ..) = painted_total(&mid, 2.0, (u64::MAX, left, total), 64 << 20);
+        assert_eq!(size(&out.unwrap()), (128, 128));
+    }
+
+    /// An attempt is first held to the pixels its share of the work pays
+    /// to clear: painted at once at the most it may be, not refused at
+    /// size and halved.
+    #[test]
+    fn the_first_attempt_is_held_to_what_its_work_clears() {
+        let body = svg("width='64' height='64'", "");
+        // Lent half of 1000, as it may be halved after: 22 by 22.
+        let (out, _, _, left) = painted_within(&body, 1.0, (1000, 1000), 64 << 20);
+        let painted = out.unwrap();
+        assert_eq!(size(&painted), (22, 22));
+        assert_eq!(left, 1000 - 484);
+        // Held no lower than where the next attempt begins: at 730 the
+        // first is past its range, and the second, from a half, is 18 by
+        // 18 where shrinking on from 1 would be 19.
+        let (out, _, _, left) = painted_within(&body, 1.0, (730, 730), 64 << 20);
+        assert_eq!(size(&out.unwrap()), (18, 18));
+        assert_eq!(left, 730 - 324);
+        // With too little for its least share, refused unpainted.
+        let (out, _, _, left) = painted_within(&body, 1.0, (10, 10), 64 << 20);
+        assert!(matches!(
+            out,
+            Err(Error::Paint(td_page::vector::Error::Work))
+        ));
+        assert_eq!(left, 10);
+    }
+
+    /// The last attempt is held no lower than its least share: an empty
+    /// 640 px picture at scale 1 needs 80 by 80 there, 6400 units.
+    #[test]
+    fn the_last_attempt_is_held_to_its_least_share() {
+        let body = svg("width='640' height='640'", "");
+        let (out, _, _, left) = painted_within(&body, 1.0, (6000, 6000), 64 << 20);
+        assert!(matches!(
+            out,
+            Err(Error::Paint(td_page::vector::Error::Work))
+        ));
+        assert_eq!(left, 6000);
+        let (out, _, _, left) = painted_within(&body, 1.0, (6400, 6400), 64 << 20);
+        assert_eq!(size(&out.unwrap()), (80, 80));
+        assert_eq!(left, 0);
+    }
+
+    /// Refused for its work, its room, its body, its text or a cancel:
+    /// every charge given back, and only the room a want of resources, the
+    /// reading's among them.
+    #[test]
+    fn a_refused_svg_returns_every_charge() {
+        let body = svg("width='64' height='64'", "<circle cx='32' cy='32' r='30'/>");
+        let (out, before, after, _) = painted(&body, 1.0, 10, 64 << 20, false);
+        let refused = out.err().unwrap();
+        assert!(matches!(
+            refused,
+            Error::Paint(td_page::vector::Error::Work)
+        ));
+        assert!(!refused.resources());
+        assert_eq!(after, before);
+        let (out, before, after, _) = painted(&body, 1.0, 1 << 22, 64 << 10, false);
+        let refused = out.err().unwrap();
+        assert!(matches!(refused, Error::Paint(_)), "{refused:?}");
+        assert!(refused.resources(), "{refused:?}");
+        assert_eq!(after, before);
+        // Out of room to read it.
+        let (out, before, after, _) = painted(&body, 1.0, 1 << 22, 2 << 10, false);
+        let refused = out.err().unwrap();
+        assert!(matches!(refused, Error::Svg(_)), "{refused:?}");
+        assert!(refused.resources(), "{refused:?}");
+        assert_eq!(after, before);
+        let (out, before, after, _) = painted(&body, 1.0, 1 << 22, 64 << 20, true);
+        assert!(matches!(
+            out,
+            Err(Error::Paint(td_page::vector::Error::Cancelled))
+        ));
+        assert_eq!(after, before);
+        let term = td_alloc::Budget::new(1 << 20).unwrap();
+        let cancel = AtomicBool::new(false);
+        let short = Limits {
+            body: 10,
+            work: LIMITS.work,
+        };
+        let refusal = |body: &[u8], limits: Limits| {
+            let mut work = 1 << 20;
+            let paint = Paint {
+                scale: 1.0,
+                each: 1 << 20,
+                work: &mut work,
+                cancel: &cancel,
+                total: u64::MAX,
+            };
+            paint_inline(body, &term, limits, paint).err().unwrap()
+        };
+        assert!(matches!(
+            refusal(body.as_bytes(), short),
+            Error::Input(Format::Svg)
+        ));
+        assert!(matches!(refusal(b"<svg>\xff</svg>", LIMITS), Error::Text));
+        assert!(matches!(
+            refusal(b"<html/>", LIMITS),
+            Error::Svg(td_svg::Error::NotSvg)
+        ));
+    }
+
+    /// The picture is a closed document: what it names in another, an
+    /// `<image>`, a `<use>`, a paint's `url()`, a sheet's `@import` or
+    /// font, is nothing, painted as without it, though the fragment it
+    /// names is here; a clip's leaves its element unclipped. td-picture
+    /// is given no fetcher, and td-svg resolves only `#id`.
+    #[test]
+    fn an_svg_picture_names_no_other_document() {
+        // Each fragment named elsewhere is here too, so a reference read
+        // as this document's would draw.
+        let plain = "<defs><rect id='r' width='16' height='16' fill='red'/>\
+                     <linearGradient id='g'><stop stop-color='lime'/></linearGradient>\
+                     <clipPath id='c'><rect width='2' height='2'/></clipPath></defs>\
+                     <rect x='4' y='4' width='8' height='8' fill='blue'/>";
+        let draw = |extra: &str| {
+            let body = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' \
+                 width='16' height='16'>{extra}{plain}</svg>"
+            );
+            let (out, ..) = painted(&body, 1.0, 1 << 22, 64 << 20, false);
+            out.unwrap().picture.bgra.to_vec()
+        };
+        let alone = draw("");
+        for extra in [
+            "<image href='https://example.org/a.png' width='16' height='16'/>",
+            "<image xlink:href='https://example.org/a.png' width='16' height='16'/>",
+            "<use href='https://example.org/b.svg#r'/>",
+            "<use xlink:href='b.svg#r'/>",
+            "<rect width='16' height='16' fill='url(https://example.org/g.svg#g)'/>",
+            "<style>@import url(https://example.org/s.css); rect { fill: blue }</style>",
+            "<style>@font-face { src: url(https://example.org/f.woff) }</style>",
+        ] {
+            assert_eq!(draw(extra), alone, "{extra}");
+        }
+        // A clip naming another document clips nothing.
+        assert_eq!(
+            draw("<rect width='16' height='16' clip-path='url(c.svg#c)'/>"),
+            draw("<rect width='16' height='16'/>")
         );
     }
 }

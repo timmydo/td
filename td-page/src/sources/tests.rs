@@ -32,11 +32,10 @@ mod cases {
         img: NodeId,
         env: &Environment,
         memory: &Budget,
-        fetchable: impl Fn(&str) -> bool,
         source_type: impl Fn(&str) -> bool,
     ) -> Option<Chosen> {
         let mut walk = tree.source_walk();
-        super::super::select(tree, &mut walk, img, env, memory, fetchable, source_type)
+        super::super::select(tree, &mut walk, img, env, memory, source_type)
     }
 
     /// `sources::has_candidates` for one `img`, on a walk of its own.
@@ -58,7 +57,7 @@ mod cases {
     fn chosen(markup: &str, env: &Environment) -> Option<(String, f64)> {
         let tree = tree(markup);
         let img = first_img(&tree);
-        let chosen = select(&tree, img, env, &memory(), |_| true, |_| true)?;
+        let chosen = select(&tree, img, env, &memory(), |_| true)?;
         Some((tree.candidate(chosen).unwrap().to_string(), chosen.density))
     }
 
@@ -330,7 +329,7 @@ mod cases {
             let tree = tree(&markup);
             let img = first_img(&tree);
             let want = tree.alt(img).unwrap();
-            let got = select(&tree, img, &at, &memory(), |_| true, |_| true)
+            let got = select(&tree, img, &at, &memory(), |_| true)
                 .map(|chosen| tree.candidate(chosen).unwrap().to_string());
             let want = (!want.is_empty()).then(|| want.to_string());
             assert_eq!(got, want, "srcset {srcset:?}");
@@ -462,33 +461,6 @@ mod cases {
         assert!(zero.is_infinite());
     }
 
-    /// Candidates `fetchable` refuses count as absent, `src` among them
-    /// once a `srcset` is read; with no `srcset`, `src` is not asked.
-    #[test]
-    fn unfetchable_candidates_are_left_out() {
-        let mixed = tree("<img src=c.png srcset='a.svg 1x, b.png 2x'>");
-        let img = first_img(&mixed);
-        let png = |url: &str| !url.ends_with(".svg");
-        let pick = |dppx| {
-            select(&mixed, img, &env(800.0, dppx), &memory(), png, |_| true)
-                .and_then(|chosen| mixed.candidate(chosen))
-        };
-        assert_eq!(pick(1.0), Some("c.png"));
-        assert_eq!(pick(2.0), Some("b.png"));
-        let svg = tree("<img src=c.svg srcset='a.svg 1x, b.svg 2x'>");
-        let img = first_img(&svg);
-        assert_eq!(
-            select(&svg, img, &env(800.0, 1.0), &memory(), png, |_| true),
-            None
-        );
-        let bare = tree("<img src=c.svg>");
-        let img = first_img(&bare);
-        assert_eq!(
-            select(&bare, img, &env(800.0, 1.0), &memory(), png, |_| true),
-            Some(Chosen::src(img))
-        );
-    }
-
     /// Past MAX_SRCSET_BYTES a `srcset` is absent; past MAX_CANDIDATES
     /// the rest are not read; a hostile or refused `sizes` is 100vw,
     /// its charge returned.
@@ -531,11 +503,11 @@ mod cases {
         let tree = tree(&small);
         let img = first_img(&tree);
         let tiny = Budget::new(Budget::metadata_bytes() + 16).unwrap();
-        let chosen = select(&tree, img, &at, &tiny, |_| true, |_| true).unwrap();
+        let chosen = select(&tree, img, &at, &tiny, |_| true).unwrap();
         assert_eq!(tree.candidate(chosen), Some("b.png"));
         let ample = memory();
         let before = ample.used();
-        let chosen = select(&tree, img, &at, &ample, |_| true, |_| true).unwrap();
+        let chosen = select(&tree, img, &at, &ample, |_| true).unwrap();
         assert_eq!(tree.candidate(chosen), Some("a.png"));
         assert_eq!(ample.used(), before);
     }
@@ -575,7 +547,7 @@ mod cases {
             .map(|(id, _)| id)
             .nth(index)
             .unwrap();
-        let chosen = select(&tree, img, at, &memory(), |_| true, decoded)?;
+        let chosen = select(&tree, img, at, &memory(), decoded)?;
         let holder = tree
             .document()
             .node(chosen.holder)?
@@ -697,12 +669,8 @@ mod cases {
         let outside = "<div><source srcset=s.png><img src=i.png></div>";
         assert_eq!(url_of(outside, &at).as_deref(), Some("i.png"));
         let empty = "<picture><source><source srcset=' '><source srcset=','>\
-                     <source srcset=x.svg><source srcset=ok.png><img src=i.png></picture>";
-        let tree = tree(empty);
-        let img = first_img(&tree);
-        let png = |url: &str| !url.ends_with(".svg");
-        let chosen = select(&tree, img, &at, &memory(), png, decoded).unwrap();
-        assert_eq!(tree.candidate(chosen), Some("ok.png"));
+                     <source srcset=ok.png><img src=i.png></picture>";
+        assert_eq!(url_of(empty, &at).as_deref(), Some("ok.png"));
         let no_src = "<picture><source srcset='a.png 2x'><img src=s.png></picture>";
         assert_eq!(url_of(no_src, &at).as_deref(), Some("a.png"));
     }
@@ -730,7 +698,7 @@ mod cases {
         assert_eq!(url_of(markup, &env(1000.0, 1.0)).as_deref(), Some("a.png"));
         let tree = tree(markup);
         let img = first_img(&tree);
-        let chosen = select(&tree, img, &env(1000.0, 1.0), &memory(), |_| true, decoded).unwrap();
+        let chosen = select(&tree, img, &env(1000.0, 1.0), &memory(), decoded).unwrap();
         assert_eq!(chosen.density, 2.0);
         let bare = "<picture><source sizes=100px srcset=s.png media=print>\
                     <img sizes=400px srcset='c.png 200w, d.png 400w'></picture>";
@@ -762,14 +730,14 @@ mod cases {
         ] {
             let tree = tree(markup);
             let img = first_img(&tree);
-            let chosen = select(&tree, img, &at(400.0), &memory(), |_| true, decoded).unwrap();
+            let chosen = select(&tree, img, &at(400.0), &memory(), decoded).unwrap();
             assert_eq!(tree.candidate(chosen), Some("a.png"), "{markup}");
             assert_eq!(chosen.density, 2.0);
             for width in [200.0, 400.0, 1000.0, 1600.0] {
                 let now = density_in(&tree, img, chosen, &at(width), &memory());
                 assert_eq!(now, 400.0 / (width / 2.0), "{markup} at {width}");
             }
-            let again = select(&tree, img, &at(1000.0), &memory(), |_| true, decoded).unwrap();
+            let again = select(&tree, img, &at(1000.0), &memory(), decoded).unwrap();
             assert_eq!(tree.candidate(again), Some("b.png"));
             assert_eq!(
                 density_in(&tree, img, again, &at(1000.0), &memory()),
@@ -778,7 +746,7 @@ mod cases {
         }
         let dense = tree("<img src=i.png srcset='a.png 2x'>");
         let img = first_img(&dense);
-        let chosen = select(&dense, img, &env(400.0, 2.0), &memory(), |_| true, decoded).unwrap();
+        let chosen = select(&dense, img, &env(400.0, 2.0), &memory(), decoded).unwrap();
         assert_eq!(dense.candidate(chosen), Some("a.png"));
         assert_eq!(density_in(&dense, img, chosen, &at(1600.0), &memory()), 2.0);
         let src = Chosen::src(img);
@@ -788,82 +756,62 @@ mod cases {
     /// Below a candidate refused, the one just under it in its holder's
     /// set: an `x` set to its `src` at 1x, a set with a 1x candidate to
     /// the `img`'s `src` past it, a `w` set by its densities in the
-    /// environment, a `source`'s set to nothing, what `fetchable` takes
-    /// only; another holder chosen takes its own.
+    /// environment, a `source`'s set to nothing; another holder chosen
+    /// takes its own.
     #[test]
     fn below_a_refused_candidate_is_the_one_just_under_it() {
-        let down = |markup: &str, at: &Environment, fetchable: fn(&str) -> bool| {
+        let down = |markup: &str, at: &Environment| {
             let tree = tree(markup);
             let img = first_img(&tree);
             let mut walk = tree.source_walk();
-            let mut chosen =
-                super::super::select(&tree, &mut walk, img, at, &memory(), fetchable, decoded);
+            let mut chosen = super::super::select(&tree, &mut walk, img, at, &memory(), decoded);
             let mut steps = Vec::new();
             while let Some(now) = chosen {
                 steps.push(tree.candidate(now).unwrap().to_string());
                 assert!(steps.len() < 10, "{markup}: {steps:?}");
                 let mut walk = tree.source_walk();
-                chosen = select_below(
-                    &tree,
-                    &mut walk,
-                    img,
-                    at,
-                    &memory(),
-                    fetchable,
-                    decoded,
-                    now,
-                )
-                .unwrap();
+                chosen = select_below(&tree, &mut walk, img, at, &memory(), decoded, now).unwrap();
             }
             steps
         };
-        let all = |_: &str| true;
-        let png = |url: &str| !url.ends_with(".svg");
         assert_eq!(
             down(
                 "<img src=i.png srcset='a.png 2x, b.png 3x, h.png 0.5x'>",
-                &env(800.0, 3.0),
-                all
+                &env(800.0, 3.0)
             ),
             ["b.png", "a.png", "i.png", "h.png"]
         );
         assert_eq!(
             down(
                 "<img src=i.png srcset='a.png 1x, b.png 2x'>",
-                &env(800.0, 2.0),
-                all
+                &env(800.0, 2.0)
             ),
             ["b.png", "a.png", "i.png"]
         );
         let swing = "<img src=i.png srcset='s.png 400w, m.png 800w, l.png 1600w'>";
+        assert_eq!(down(swing, &env(400.0, 2.0)), ["m.png", "s.png", "i.png"]);
         assert_eq!(
-            down(swing, &env(400.0, 2.0), all),
-            ["m.png", "s.png", "i.png"]
-        );
-        assert_eq!(
-            down(swing, &env(400.0, 5.0), all),
+            down(swing, &env(400.0, 5.0)),
             ["l.png", "m.png", "s.png", "i.png"]
         );
-        assert_eq!(down("<img src=i.png>", &env(800.0, 1.0), all), ["i.png"]);
+        assert_eq!(down("<img src=i.png>", &env(800.0, 1.0)), ["i.png"]);
         // A `src` or candidate naming a refused one's URL is not asked
         // again, in the set or as its bottom.
         assert_eq!(
-            down("<img src=r.png srcset='r.png 2x'>", &env(800.0, 2.0), all),
+            down("<img src=r.png srcset='r.png 2x'>", &env(800.0, 2.0)),
             ["r.png"]
         );
         assert_eq!(
             down(
                 "<img src=r.png srcset='r.png 3x, q.png 2x, h.png 0.5x'>",
-                &env(800.0, 3.0),
-                all
+                &env(800.0, 3.0)
             ),
             ["r.png", "q.png", "h.png"]
         );
         assert_eq!(
             down(
                 "<img srcset='r.png 2x, r.png 1x, q.png 0.5x'>",
-                &env(800.0, 2.0),
-                all
+                &env(800.0, 2.0)
             ),
             ["r.png", "q.png"]
         );
@@ -871,55 +819,33 @@ mod cases {
         assert_eq!(
             down(
                 "<img src=a.png srcset='a.png 1x, a2.png 2x'>",
-                &env(800.0, 1.0),
-                all
+                &env(800.0, 1.0)
             ),
             ["a.png"]
         );
         assert_eq!(
             down(
                 "<img src=m.png srcset='m0.png 400w, m.png 800w'>",
-                &env(800.0, 1.0),
-                all
+                &env(800.0, 1.0)
             ),
             ["m.png", "m0.png"]
         );
         // The `src` past a `w` set is its bottom, the 0.5x below it in
         // density no lower.
-        assert_eq!(
-            down(swing, &env(800.0, 1.0), all),
-            ["m.png", "s.png", "i.png"]
-        );
+        assert_eq!(down(swing, &env(800.0, 1.0)), ["m.png", "s.png", "i.png"]);
         assert_eq!(
             down(
                 "<picture><source srcset='a.png 1x, b.png 2x'><img src=i.png></picture>",
-                &env(800.0, 2.0),
-                all
+                &env(800.0, 2.0)
             ),
             ["b.png", "a.png"]
-        );
-        assert_eq!(
-            down(
-                "<img src=i.svg srcset='a.svg 2x, c.png 1x, b.png 3x'>",
-                &env(800.0, 3.0),
-                png
-            ),
-            ["b.png", "c.png"]
         );
         // A ceiling in a `w` set holds in another environment by density.
         let set = tree(swing);
         let img = first_img(&set);
         let mut walk = set.source_walk();
-        let m = super::super::select(
-            &set,
-            &mut walk,
-            img,
-            &env(400.0, 2.0),
-            &memory(),
-            all,
-            decoded,
-        )
-        .unwrap();
+        let m = super::super::select(&set, &mut walk, img, &env(400.0, 2.0), &memory(), decoded)
+            .unwrap();
         let mut walk = set.source_walk();
         let below = select_below(
             &set,
@@ -927,7 +853,6 @@ mod cases {
             img,
             &env(200.0, 1.0),
             &memory(),
-            all,
             decoded,
             m,
         )
@@ -941,16 +866,8 @@ mod cases {
         let held = tree(media);
         let img = first_img(&held);
         let mut walk = held.source_walk();
-        let w = super::super::select(
-            &held,
-            &mut walk,
-            img,
-            &env(800.0, 2.0),
-            &memory(),
-            all,
-            decoded,
-        )
-        .unwrap();
+        let w = super::super::select(&held, &mut walk, img, &env(800.0, 2.0), &memory(), decoded)
+            .unwrap();
         assert_eq!(held.candidate(w), Some("w.png"));
         let mut walk = held.source_walk();
         let below = select_below(
@@ -959,7 +876,6 @@ mod cases {
             img,
             &env(400.0, 2.0),
             &memory(),
-            all,
             decoded,
             w,
         )
@@ -977,10 +893,10 @@ mod cases {
         let tiny = Budget::new(Budget::metadata_bytes() + 16).unwrap();
         let sizes = tree("<img sizes='(min-width: 1px) 50vw' srcset='a.png 600w, b.png 1200w'>");
         let img = first_img(&sizes);
-        let chosen = select(&sizes, img, &at, &memory(), |_| true, decoded).unwrap();
+        let chosen = select(&sizes, img, &at, &memory(), decoded).unwrap();
         assert_eq!(sizes.candidate(chosen), Some("a.png"));
         let mut walk = sizes.source_walk();
-        let again = reselect(&sizes, &mut walk, img, &at, &tiny, |_| true, decoded);
+        let again = reselect(&sizes, &mut walk, img, &at, &tiny, decoded);
         assert_eq!(again, Err(Short));
         assert_eq!(density_in(&sizes, img, chosen, &at, &tiny), chosen.density);
         let wide = env(2000.0, 1.0);
@@ -991,7 +907,7 @@ mod cases {
         );
         let img = first_img(&media);
         let mut walk = media.source_walk();
-        let again = reselect(&media, &mut walk, img, &at, &tiny, |_| true, decoded);
+        let again = reselect(&media, &mut walk, img, &at, &tiny, decoded);
         assert_eq!(again, Err(Short));
         let long = format!(
             "<img sizes='{}50vw' srcset='a.png 600w, b.png 1200w'>",
@@ -1000,7 +916,7 @@ mod cases {
         let long = tree(&long);
         let img = first_img(&long);
         let mut walk = long.source_walk();
-        let again = reselect(&long, &mut walk, img, &at, &memory(), |_| true, decoded).unwrap();
+        let again = reselect(&long, &mut walk, img, &at, &memory(), decoded).unwrap();
         assert_eq!(long.candidate(again.unwrap()), Some("b.png"));
     }
 
@@ -1034,9 +950,8 @@ mod cases {
             let mut walk = tree.source_walk();
             let mut candidates = tree.source_walk();
             for &img in tree.pictures() {
-                let alone = select(&tree, img, &at, &memory(), |_| true, decoded);
-                let walked =
-                    super::super::select(&tree, &mut walk, img, &at, &memory(), |_| true, decoded);
+                let alone = select(&tree, img, &at, &memory(), decoded);
+                let walked = super::super::select(&tree, &mut walk, img, &at, &memory(), decoded);
                 assert_eq!(walked, alone, "{markup:.60}");
                 assert_eq!(
                     super::super::has_candidates(&tree, &mut candidates, img),
@@ -1052,16 +967,9 @@ mod cases {
             pictures
                 .into_iter()
                 .map(|img| {
-                    let chosen = super::super::select(
-                        &tree,
-                        &mut walk,
-                        img,
-                        &at,
-                        &memory(),
-                        |_| true,
-                        decoded,
-                    )
-                    .unwrap();
+                    let chosen =
+                        super::super::select(&tree, &mut walk, img, &at, &memory(), decoded)
+                            .unwrap();
                     tree.candidate(chosen).unwrap().to_string()
                 })
                 .collect::<Vec<_>>()
@@ -1154,11 +1062,11 @@ mod cases {
         let tree = tree(markup);
         let img = first_img(&tree);
         let tiny = Budget::new(Budget::metadata_bytes() + 16).unwrap();
-        let chosen = select(&tree, img, &at, &tiny, |_| true, decoded).unwrap();
+        let chosen = select(&tree, img, &at, &tiny, decoded).unwrap();
         assert_eq!(tree.candidate(chosen), Some("i.png"));
         let ample = memory();
         let before = ample.used();
-        let chosen = select(&tree, img, &at, &ample, |_| true, decoded).unwrap();
+        let chosen = select(&tree, img, &at, &ample, decoded).unwrap();
         assert_eq!(tree.candidate(chosen), Some("m.png"));
         assert_eq!(ample.used(), before);
     }
@@ -1176,7 +1084,7 @@ mod cases {
             let img = first_img(&tree);
             assert!(!has_candidates(&tree, img), "{markup}");
             assert_eq!(
-                select(&tree, img, &at, &memory(), |_| true, decoded),
+                select(&tree, img, &at, &memory(), decoded),
                 Some(Chosen::src(img))
             );
         }

@@ -545,7 +545,13 @@ pub struct Drawing {
     pub(crate) clip_shapes: BudgetVec<ClipShape>,
     pub(crate) clip_uses: BudgetVec<ClipUse>,
     pub(crate) work: u64,
+    /// Read as an image (`Options::image`).
+    pub(crate) image: bool,
 }
+
+/// The size an image of no width or height is drawn at, CSS's default
+/// object size (CSS Images 3 §4.3): 300 by 150 CSS px.
+pub const DEFAULT_OBJECT_SIZE: (f32, f32) = (300.0, 150.0);
 
 impl Drawing {
     pub fn viewport(&self) -> Viewport {
@@ -611,16 +617,44 @@ impl Drawing {
 
     /// The map from the root's user space to a box `width` by `height`
     /// at the origin: its viewBox fitted by its `preserveAspectRatio`
-    /// (SVG 2 §8.2), else the identity. None for a box of no size, or a
-    /// map no drawing could hold.
+    /// (SVG 2 §8.2), else the identity. Read as an image, a root with no
+    /// viewBox is fitted as if it had `0 0 width height` of its own width
+    /// and height, as browsers draw an SVG image, each missing one the
+    /// default object size's (`DEFAULT_OBJECT_SIZE`). None for a box of no
+    /// size, or a map no drawing could hold.
     pub fn fit(&self, width: f32, height: f32) -> Option<Transform> {
         if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
             return None;
         }
-        let map = match self.viewport.view_box {
-            Some(view_box) => crate::transform::fit(view_box, self.viewport.aspect, width, height),
-            None => Transform::IDENTITY,
+        let aspect = self.viewport.aspect;
+        let map = match (self.viewport.view_box, self.image) {
+            (Some(view_box), _) => crate::transform::fit(view_box, aspect, width, height),
+            (None, true) => {
+                let (own_width, own_height) = self.own_size();
+                // A zero size disables rendering, as a zero viewBox does.
+                if own_width <= 0.0 || own_height <= 0.0 {
+                    return None;
+                }
+                let view_box = Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: own_width,
+                    height: own_height,
+                };
+                crate::transform::fit(view_box, aspect, width, height)
+            }
+            (None, false) => Transform::IDENTITY,
         };
         map.usable().then_some(map)
+    }
+
+    /// Its width and height in CSS px, each given, else the default
+    /// object size's. A zero one is kept: it draws nothing.
+    fn own_size(&self) -> (f32, f32) {
+        let given = |v: Option<f32>, default: f32| v.filter(|v| *v >= 0.0).unwrap_or(default);
+        (
+            given(self.viewport.width, DEFAULT_OBJECT_SIZE.0),
+            given(self.viewport.height, DEFAULT_OBJECT_SIZE.1),
+        )
     }
 }

@@ -148,6 +148,7 @@ dependencies = [
  "td-jpeg",
  "td-page",
  "td-png",
+ "td-svg",
  "td-ui",
  "td-webp",
 ]

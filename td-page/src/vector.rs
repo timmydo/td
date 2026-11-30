@@ -30,7 +30,7 @@ pub const MAX_EDGES: usize = 1 << 16;
 
 /// Work a device pixel costs as it is cleared, and a layer's pixel as it
 /// is cleared and composited.
-const PIXEL_WORK: u64 = 1;
+pub const PIXEL_WORK: u64 = 1;
 const LAYER_WORK: u64 = 2;
 /// Work an op costs whatever it draws, and a clip shape whatever it
 /// covers: the set-up td-ui does not charge (about 200 ns).
@@ -117,6 +117,23 @@ pub fn paint(
     work: &mut u64,
     cancel: &AtomicBool,
 ) -> Result<Resident<Fitted>, Error> {
+    // Within `MAX_PICTURE_AXIS` once admitted, so exact in f32.
+    let onto = (width as f32, height as f32);
+    paint_onto(drawing, (width, height), onto, term, work, cancel)
+}
+
+/// `paint`, its viewBox fitted to a box `onto` device pixels, which may
+/// be fractional, and that box stretched onto the `width` by `height`
+/// pixels, each axis by its own factor: a box of a fractional size
+/// painted whole, its edges on the picture's.
+pub fn paint_onto(
+    drawing: &Drawing,
+    (width, height): (usize, usize),
+    onto: (f32, f32),
+    term: &Budget,
+    work: &mut u64,
+    cancel: &AtomicBool,
+) -> Result<Resident<Fitted>, Error> {
     let pixels = width.checked_mul(height).ok_or(Error::Size)?;
     if width == 0
         || height == 0
@@ -136,8 +153,17 @@ pub fn paint(
         right: width as i32,
         bottom: height as i32,
     };
-    if let Some(fit) = drawing.fit(width as f32, height as f32) {
-        let mut painter = Painter::new(drawing, term, work, cancel, affine(fit), width)?;
+    if let Some(fit) = drawing.fit(onto.0, onto.1) {
+        let stretch = Affine {
+            a: width as f64 / f64::from(onto.0),
+            b: 0.0,
+            c: 0.0,
+            d: height as f64 / f64::from(onto.1),
+            e: 0.0,
+            f: 0.0,
+        };
+        let map = then(stretch, affine(fit));
+        let mut painter = Painter::new(drawing, term, work, cancel, map, width)?;
         painter.ops(&mut picture.bgra, device)?;
     }
     let retained = picture.bgra.capacity();

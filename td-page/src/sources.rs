@@ -304,7 +304,7 @@ impl Chosen {
 }
 
 /// The candidate `img` shows in `env`: HTML's "select an image source"
-/// and "update the source set", among the candidates `fetchable` takes.
+/// and "update the source set".
 /// `walk` is one `Tree::source_walk` for a run of `select`s, their
 /// `img`s in tree order.
 ///
@@ -317,9 +317,9 @@ impl Chosen {
 /// sizes its `w` candidates, and the `img`'s `src` is no candidate of
 /// it. Else the `img`'s own: its `srcset`, its `w` candidates sized by
 /// its `sizes`, with `src` the set's last, at 1x, unless a candidate is
-/// 1x or has a width. With no `srcset`, its `src`, whatever `fetchable`
-/// says; none without either. A `sizes` is td-css's `source_size`,
-/// charged to `memory`; absent or refused, 100vw.
+/// 1x or has a width. With no `srcset`, its `src`; none without either.
+/// A `sizes` is td-css's `source_size`, charged to `memory`; absent or
+/// refused, 100vw.
 ///
 /// Chosen: the least density at least the environment's resolution,
 /// else the greatest; of equal densities, the first.
@@ -329,21 +329,10 @@ pub fn select(
     img: NodeId,
     env: &Environment,
     memory: &Budget,
-    fetchable: impl Fn(&str) -> bool,
     source_type: impl Fn(&str) -> bool,
 ) -> Option<Chosen> {
     let short = Cell::new(false);
-    choose(
-        tree,
-        walk,
-        img,
-        env,
-        memory,
-        &fetchable,
-        &source_type,
-        None,
-        &short,
-    )
+    choose(tree, walk, img, env, memory, &source_type, None, &short)
 }
 
 /// A choice `reselect` did not make: td-css was refused `memory` for a
@@ -362,21 +351,10 @@ pub fn reselect(
     img: NodeId,
     env: &Environment,
     memory: &Budget,
-    fetchable: impl Fn(&str) -> bool,
     source_type: impl Fn(&str) -> bool,
 ) -> Result<Option<Chosen>, Short> {
     let short = Cell::new(false);
-    let chosen = choose(
-        tree,
-        walk,
-        img,
-        env,
-        memory,
-        &fetchable,
-        &source_type,
-        None,
-        &short,
-    );
+    let chosen = choose(tree, walk, img, env, memory, &source_type, None, &short);
     if short.get() {
         return Err(Short);
     }
@@ -395,14 +373,12 @@ pub fn reselect(
 /// a `source`'s set falls to nothing, the `img`'s `src` no candidate of
 /// it. Another holder chosen, in another environment, takes its own
 /// candidates whatever the ceiling.
-#[allow(clippy::too_many_arguments)]
 pub fn select_below(
     tree: &Tree,
     walk: &mut SourceWalk<'_>,
     img: NodeId,
     env: &Environment,
     memory: &Budget,
-    fetchable: impl Fn(&str) -> bool,
     source_type: impl Fn(&str) -> bool,
     ceiling: Chosen,
 ) -> Result<Option<Chosen>, Short> {
@@ -413,7 +389,7 @@ pub fn select_below(
         && ceiling.attribute == Attribute::Src
         && tree
             .srcset(img)
-            .is_some_and(|srcset| shape(srcset, &fetchable) != (false, false));
+            .is_some_and(|srcset| shape(srcset) != (false, false));
     let limit = if past {
         f64::NEG_INFINITY
     } else {
@@ -430,7 +406,6 @@ pub fn select_below(
         img,
         env,
         memory,
-        &fetchable,
         &source_type,
         Some(under),
         &short,
@@ -445,7 +420,7 @@ pub fn select_below(
     let Some(srcset) = tree.srcset(img) else {
         return Ok(None);
     };
-    if shape(srcset, &fetchable) == (false, false) {
+    if shape(srcset) == (false, false) {
         return Ok(None);
     }
     // A `src` naming a candidate of the set, as written, is that one,
@@ -453,11 +428,9 @@ pub fn select_below(
     let member = |src: &str| {
         Candidates::new(srcset)
             .take(MAX_CANDIDATES)
-            .any(|candidate| candidate.url == src && fetchable(candidate.url))
+            .any(|candidate| candidate.url == src)
     };
-    let src = tree
-        .src(img)
-        .filter(|src| !src.is_empty() && fetchable(src) && !member(src));
+    let src = tree.src(img).filter(|src| !src.is_empty() && !member(src));
     Ok(src.map(|_| Chosen::src(img)))
 }
 
@@ -479,25 +452,20 @@ fn choose(
     img: NodeId,
     env: &Environment,
     memory: &Budget,
-    fetchable: &impl Fn(&str) -> bool,
     source_type: &impl Fn(&str) -> bool,
     ceiling: Option<Under<'_>>,
     short: &Cell<bool>,
 ) -> Option<Chosen> {
     let chosen = |holder: NodeId, srcset: &str, sizes: Option<&str>, src: Option<&str>| {
         let under = ceiling.filter(|under| under.ceiling.holder == holder);
-        from_set(
-            holder, srcset, sizes, src, env, memory, fetchable, under, short,
-        )
+        from_set(holder, srcset, sizes, src, env, memory, under, short)
     };
     let source = walk.first(img, |&source| {
         let Some(srcset) = tree.srcset(source) else {
             return false;
         };
         // In HTML's order: candidates, then media, then type.
-        Candidates::new(srcset)
-            .take(MAX_CANDIDATES)
-            .any(|candidate| fetchable(candidate.url))
+        Candidates::new(srcset).next().is_some()
             && tree.attribute(source, "media").is_none_or(|media| {
                 match conditions::media_matches_with_budget(media, env, memory) {
                     Ok(matches) => matches,
@@ -617,14 +585,11 @@ fn set_size(sizes: Option<&str>, env: &Environment, memory: &Budget, short: &Cel
     }
 }
 
-/// Whether a set's candidates `fetchable` takes have a width, and one
-/// 1x: either keeps an `img`'s `src` out of its set.
-fn shape(srcset: &str, fetchable: &impl Fn(&str) -> bool) -> (bool, bool) {
+/// Whether a set's candidates have a width, and one 1x: either keeps an
+/// `img`'s `src` out of its set.
+fn shape(srcset: &str) -> (bool, bool) {
     let (mut widths, mut one) = (false, false);
-    let candidates = Candidates::new(srcset)
-        .take(MAX_CANDIDATES)
-        .filter(|candidate| fetchable(candidate.url));
-    for candidate in candidates {
+    for candidate in Candidates::new(srcset).take(MAX_CANDIDATES) {
         match candidate.descriptor {
             Descriptor::Width(_) => widths = true,
             Descriptor::Density(density) => one |= density == 1.0,
@@ -646,7 +611,6 @@ fn from_set(
     src: Option<&str>,
     env: &Environment,
     memory: &Budget,
-    fetchable: &impl Fn(&str) -> bool,
     under: Option<Under<'_>>,
     short: &Cell<bool>,
 ) -> Option<Chosen> {
@@ -659,12 +623,8 @@ fn from_set(
                     && chosen.span == under.ceiling.span)
         })
     };
-    let candidates = || {
-        Candidates::new(srcset)
-            .take(MAX_CANDIDATES)
-            .filter(|candidate| fetchable(candidate.url))
-    };
-    let (widths, one) = shape(srcset, fetchable);
+    let candidates = || Candidates::new(srcset).take(MAX_CANDIDATES);
+    let (widths, one) = shape(srcset);
     let size = if widths {
         set_size(sizes, env, memory, short)
     } else {
@@ -703,7 +663,7 @@ fn from_set(
         };
         consider(chosen, candidate.url);
     }
-    if let Some(src) = src.filter(|src| !widths && !one && !covered && fetchable(src)) {
+    if let Some(src) = src.filter(|_| !widths && !one && !covered) {
         consider(Chosen::src(holder), src);
     }
     least.or(most)

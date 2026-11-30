@@ -43,13 +43,15 @@ the input. The first SVG-namespace `svg` element in tree order is the
 root; a document with none is `Error::NotSvg`. The public API names no
 td-html type: td-html's refusals are wrapped in `Markup`.
 
-`Options` has three fields:
+`Options` has four fields:
 - `color`: the `color` property's value at the root, which
   `currentColor` resolves to. It is black for an `<img>` picture, and
   will be the element's own color for inline SVG later.
 - `environment`: the td-css `Environment` that `<style media>` is
   evaluated against (§5).
 - `max_work`: the work bound (§7), `MAX_WORK` by default.
+- `image`: the document is read as an image, an `<img>`'s or a CSS
+  image's, not inline; it changes only `fit` (§3). False by default.
 
 Everything reading holds is charged to `memory`. On return only the
 `Drawing` remains charged, and dropping it returns its charge. A budget
@@ -88,10 +90,30 @@ A test checks every value of 300 fuzzed drawings.
 
 A root viewBox of zero width or height draws nothing. `fit(width,
 height)` gives the map from the root's user space to a box of that size
-at the origin. It fits the viewBox under SVG 2 §8.2's algorithm, gives
-the identity when there is no viewBox, and gives none for a box of no
-size or a map past the invariant. The root is not clipped: the consumer
-clips to its box.
+at the origin. It fits the viewBox under SVG 2 §8.2's algorithm, and
+gives none for a box of no size or a map past the invariant. The root is
+not clipped: the consumer clips to its box.
+
+With no viewBox, inline, the map is the identity: the content is drawn
+at its own size in the box's corner. Read as an image (`Options::image`)
+it is fitted as if the root had the viewBox `0 0 width height`, each of
+width and height missing taking `DEFAULT_OBJECT_SIZE`'s (300 by 150),
+so that one drawn at another size is scaled whole, not cropped or
+cornered. The aspect ratio still applies. A zero width or height draws
+nothing, as a zero viewBox does. A test pins both modes, the default
+and a zero side; inline `<svg>` stays the identity.
+
+Browsers differ here: a missing or percentage width or height is that
+share of the viewport the image is drawn into, so their synthesized
+viewBox is the box's own size there and the default's only for 100% or
+none at the image's natural size. td-svg's is the default's whatever
+the box; the two agree for an image drawn at its natural size, as td's
+pictures are (td-page/DESIGN.md §5, "The caller").
+
+The root's percentages resolve against the same size: its viewBox's,
+else each of its width and height, a missing one the default object
+size's, so a root of one given side and no viewBox reads them as its
+synthesized viewBox has them (a test pins each axis).
 
 **The intrinsic size.** `intrinsic()` gives width, height and ratio for
 layout. The ratio comes from the width and height when both are

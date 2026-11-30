@@ -11,6 +11,7 @@ use crate::index::{Index, Key};
 use crate::model::{
     AspectRatio, Clip, ClipShape, ClipUse, Drawing, Edges, Fill, Gradient, GradientKind, Op, Paint,
     Rect, Segment, Shape, Span, Spread, Stop, Stroke, Transform, Units, Viewport,
+    DEFAULT_OBJECT_SIZE,
 };
 use crate::number::{self, Length};
 use crate::path::{self, Sink};
@@ -371,7 +372,10 @@ pub(crate) fn root_size(element: &Element, work: &Work) -> Result<(f32, f32), Er
     Ok(match (given("width")?, given("height")?, view_box) {
         (Some(w), Some(h), _) => (w as f32, h as f32),
         (_, _, ViewBox::Rect(v)) => (v.width, v.height),
-        _ => (300.0, 150.0),
+        (w, h, _) => (
+            w.map_or(DEFAULT_OBJECT_SIZE.0, |w| w as f32),
+            h.map_or(DEFAULT_OBJECT_SIZE.1, |h| h as f32),
+        ),
     })
 }
 
@@ -430,6 +434,7 @@ impl<'d, 's> Builder<'d, 's> {
                 clip_shapes: room(BudgetVec::new(memory))?,
                 clip_uses: room(BudgetVec::new(memory))?,
                 work: 0,
+                image: false,
             },
         })
     }
@@ -674,10 +679,14 @@ impl<'d, 's> Builder<'d, 's> {
             },
             aspect,
         };
+        // Each missing size the default object size's, as `Drawing::fit`
+        // synthesizes an image's viewBox.
         let viewport = match (view_box, self.out.viewport.width, self.out.viewport.height) {
             (ViewBox::Rect(v), _, _) => (v.width, v.height),
-            (_, Some(w), Some(h)) => (w, h),
-            _ => (300.0, 150.0),
+            (_, w, h) => (
+                w.unwrap_or(DEFAULT_OBJECT_SIZE.0),
+                h.unwrap_or(DEFAULT_OBJECT_SIZE.1),
+            ),
         };
         if view_box != ViewBox::Disabled && style.display {
             if let Some(transform) = compose(Transform::IDENTITY, node.transform) {

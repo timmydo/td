@@ -1149,6 +1149,71 @@ fn the_root_fits_its_box() {
     );
 }
 
+/// Read as an image, a root with no viewBox fits as one of its width and
+/// height, each missing one the default object size's (300 by 150), so
+/// at another size it is scaled, not drawn at its own in the corner;
+/// one with a viewBox fits as it would inline. Inline, it is the
+/// identity.
+#[test]
+fn an_image_with_no_view_box_fits_its_own_size() {
+    let image = |markup: &str| {
+        let options = Options {
+            image: true,
+            ..Options::default()
+        };
+        parse(markup, &budget(), options).unwrap()
+    };
+    let sized = "<svg width='24' height='12'/>";
+    let fit = image(sized).fit(48.0, 24.0).unwrap();
+    assert!(near(fit.apply((24.0, 12.0)), (48.0, 24.0)));
+    // Kept its ratio, centred: 24 by 12 in a 48-pixel square.
+    let fit = image(sized).fit(48.0, 48.0).unwrap();
+    assert!(near(fit.apply((0.0, 0.0)), (0.0, 12.0)));
+    assert!(near(fit.apply((24.0, 12.0)), (48.0, 36.0)));
+    assert_eq!(read(sized).fit(48.0, 24.0), Some(Transform::IDENTITY));
+    // No height: 150; neither: 300 by 150; a percentage is none.
+    let fit = image("<svg width='60'/>").fit(120.0, 300.0).unwrap();
+    assert!(near(fit.apply((60.0, 150.0)), (120.0, 300.0)));
+    for markup in ["<svg/>", "<svg width='50%' height='10%'/>"] {
+        let fit = image(markup).fit(600.0, 300.0).unwrap();
+        assert!(near(fit.apply((300.0, 150.0)), (600.0, 300.0)), "{markup}");
+    }
+    // A zero size draws nothing, whatever the box.
+    for markup in ["<svg width='0' height='10'/>", "<svg height='0'/>"] {
+        assert_eq!(image(markup).fit(10.0, 10.0), None, "{markup}");
+    }
+    // Its own viewBox rules.
+    let fit = image("<svg width='24' height='12' viewBox='0 0 2 1'/>")
+        .fit(48.0, 24.0)
+        .unwrap();
+    assert!(near(fit.apply((2.0, 1.0)), (48.0, 24.0)));
+    assert_eq!(DEFAULT_OBJECT_SIZE, (300.0, 150.0));
+}
+
+/// With no viewBox, a root's percentages are of its own width and
+/// height, each missing one the default object size's: one axis given,
+/// the other 300 or 150, as an image's synthesized viewBox has them.
+#[test]
+fn a_roots_percentages_take_each_missing_size_from_the_default() {
+    let centre = |markup: &str| {
+        let drawing = read(markup);
+        let shape = shapes(&drawing)[0];
+        let (mut x, mut y) = (0.0f32, 0.0f32);
+        for (px, py) in drawing.segments(shape.path).iter().filter_map(end) {
+            (x, y) = (x.max(px), y.max(py));
+        }
+        (x, y)
+    };
+    // A 1-px square at (50%, 50%): its far corner one past the centre.
+    let square = "<rect x='50%' y='50%' width='1' height='1'/>";
+    let got = centre(&format!("<svg width='60'>{square}</svg>"));
+    assert!(near(got, (31.0, 76.0)), "{got:?}");
+    let got = centre(&format!("<svg height='40'>{square}</svg>"));
+    assert!(near(got, (151.0, 21.0)), "{got:?}");
+    let got = centre(&format!("<svg>{square}</svg>"));
+    assert!(near(got, (151.0, 76.0)), "{got:?}");
+}
+
 /// A nested `svg` or used `symbol` of no size, or a zero viewBox, draws
 /// nothing; a negative size is in error and ignored; its content is
 /// clipped to its viewport.
@@ -1703,6 +1768,24 @@ fn a_style_elements_media_and_type() {
         ..plain
     };
     assert_eq!(color(wide, given), Some(RED));
+    // One side given, no viewBox: that side, the other the default's.
+    let sized = |root: &str, media: &str| {
+        let markup = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' {root}><style media='{media}'>\
+             rect{{fill:red}}</style><rect width='1' height='1'/></svg>"
+        );
+        fill_color(&shapes(&parse(&markup, &budget(), plain).unwrap())[0])
+    };
+    assert_eq!(sized("width='600'", "(min-width: 500px)"), Some(RED));
+    assert_eq!(
+        sized("width='600'", "(min-height: 151px)"),
+        Some(Rgba::BLACK)
+    );
+    assert_eq!(sized("height='400'", "(min-height: 300px)"), Some(RED));
+    assert_eq!(
+        sized("height='400'", "(min-width: 301px)"),
+        Some(Rgba::BLACK)
+    );
     assert_eq!(
         color("<style media='((('>rect{fill:red}</style>", plain),
         Some(Rgba::BLACK)

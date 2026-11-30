@@ -9287,7 +9287,13 @@ mod tests {
                     &[("content-type", "image/gif")],
                     &good,
                 )
-                .picture("https://example.org/s.svg", &good)
+                // Markup that is not declared an SVG is no picture.
+                .reply(
+                    "https://example.org/s.svg",
+                    200,
+                    &[("content-type", "text/xml")],
+                    b"<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'/>",
+                )
                 .picture("http://example.org/m.png", &good),
         );
         let mut app = app_over(table.clone());
@@ -9306,20 +9312,130 @@ mod tests {
                 Some(Failed),
                 Some(Failed),
                 Some(Failed),
-                Some(Skipped),
+                Some(Failed),
                 Some(Failed),
                 None,
                 Some(Skipped)
             ]
         );
         assert_eq!(notes(&mut app), "7 of the page's 8 pictures are not shown");
-        // SVG and mixed content are never asked.
+        // An SVG is asked; mixed content never is.
         let urls = table.urls();
-        assert!(!urls.iter().any(|url| url.ends_with(".svg")), "{urls:?}");
+        assert!(urls.iter().any(|url| url.ends_with("/s.svg")), "{urls:?}");
         assert!(!urls.iter().any(|url| url.starts_with("http:")), "{urls:?}");
         // Each refused keeps its placeholder and alt text.
         let glyphs = glyph_text(&mut app);
         assert_eq!(glyphs, "a0a1a2a3a4a5a7a8");
+        slots_free(&app);
+    }
+
+    /// SVG pictures through a page: an `img`'s, a `data:` one's, a `2x`
+    /// candidate's of each and a `picture`'s `img`'s, each painted at the
+    /// window's scale and laid at its natural size over its density, at
+    /// one drawn with no copy; an SVG with no viewBox scaled whole. A
+    /// `source` of SVG's type is passed over, as AVIF's is: its `img`'s
+    /// raster, or SVG, shown, the source never asked. Each asked with SVG
+    /// in its Accept, after the rasters.
+    #[test]
+    fn svg_pictures_are_painted_at_the_windows_scale_and_laid() {
+        let svg = |w: u32, h: u32, fill: &str| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}'>\
+                 <rect width='{w}' height='{h}' fill='{fill}'/></svg>"
+            )
+        };
+        let data = "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20\
+                    width='5'%20height='3'%3E%3Crect%20width='5'%20height='3'%20\
+                    fill='lime'/%3E%3C/svg%3E";
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/s",
+                    "text/html",
+                    &format!(
+                        "<body style=margin:0><img src=/a.svg alt=qqq> \
+                         <picture><source srcset=/p.svg type=image/svg+xml>\
+                         <img src=/p.png alt=www></picture> <img src=\"{data}\" alt=eee> \
+                         <img srcset='/a.svg 2x' alt=rrr> <img srcset=\"{data} 2x\" alt=ddd> \
+                         <picture><source srcset=/only.svg type=image/svg+xml>\
+                         <img src=/b.svg alt=ttt></picture>"
+                    ),
+                )
+                .reply(
+                    "https://example.org/a.svg",
+                    200,
+                    &[("content-type", "image/svg+xml")],
+                    svg(10, 6, "red").as_bytes(),
+                )
+                .reply(
+                    "https://example.org/b.svg",
+                    200,
+                    &[("content-type", "image/svg+xml; charset=utf-8")],
+                    svg(4, 4, "blue").as_bytes(),
+                )
+                .reply(
+                    "https://example.org/p.svg",
+                    200,
+                    &[("content-type", "image/svg+xml")],
+                    svg(7, 7, "blue").as_bytes(),
+                )
+                .reply(
+                    "https://example.org/only.svg",
+                    200,
+                    &[("content-type", "image/svg+xml")],
+                    svg(7, 7, "blue").as_bytes(),
+                )
+                .picture("https://example.org/p.png", &png(4, 4, [9, 9, 9])),
+        );
+        let mut app = app_at(table.clone(), 2);
+        typed(&mut app, "example.org/s");
+        pictured(&mut app);
+        let nodes = picture_nodes(&app);
+        assert_eq!(
+            fits(&app),
+            vec![
+                (nodes[0], 20, 12),
+                (nodes[1], 8, 8),
+                (nodes[2], 10, 6),
+                (nodes[3], 10, 6),
+                (nodes[4], 5, 3),
+                (nodes[5], 8, 8)
+            ]
+        );
+        for at in [0, 2, 5] {
+            assert_eq!(laid(&app).factor(nodes[at]), Some(1), "{at}");
+        }
+        assert_eq!(laid(&app).factor(nodes[1]), Some(2));
+        let pixels = window_pixels(&mut app);
+        for (node, bgra) in [
+            (nodes[0], [0, 0, 255, 255]),
+            (nodes[1], [9, 9, 9, 255]),
+            (nodes[2], [0, 255, 0, 255]),
+            (nodes[3], [0, 0, 255, 255]),
+            (nodes[4], [0, 255, 0, 255]),
+            (nodes[5], [255, 0, 0, 255]),
+        ] {
+            assert_eq!(pixel(&app, &pixels, picture_point(&app, node)), bgra);
+        }
+        assert_eq!(notes(&mut app), "");
+        let asked = asks(&table, ".svg");
+        let mut urls: Vec<_> = asked.iter().map(|(url, _)| url.as_str()).collect();
+        urls.sort_unstable();
+        assert_eq!(
+            urls,
+            [
+                "https://example.org/a.svg",
+                "https://example.org/a.svg",
+                "https://example.org/b.svg"
+            ]
+        );
+        for (_, ask) in &asked {
+            assert_eq!(
+                ask.accept,
+                "image/png,image/jpeg,image/gif,image/webp,image/svg+xml,*/*;q=0.1"
+            );
+        }
+        assert!(table.urls().iter().any(|url| url.ends_with("/p.png")));
         slots_free(&app);
     }
 
