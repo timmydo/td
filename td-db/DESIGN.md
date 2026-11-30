@@ -103,9 +103,14 @@ A page is trusted only when its checksum equals the one in the pointer
 that led to it; the superblock anchors the chain. This detects lost and
 misdirected writes as well as damage (ZFS, TigerBeetle).
 
-Block size 8,192: with the 1,024-byte key limit an internal node keeps a
-fan-out of at least 7 and typically hundreds; a 128 GiB grid stays under
-height 8; a block is a whole number of 4 KiB device sectors. 4 KiB
+Block size 8,192: with the 1,024-byte key limit a full internal node
+holds at least 7 separators, and with suffix truncation typically
+hundreds. A midpoint split leaves each half at least 3 and deletes may
+thin nodes further, so height 8 is a limit, not a consequence: with
+maximal separators a tree reaches it at a few thousand leaves, and a
+write that would grow it past 8 is refused (section 8); with typical
+keys a 128 GiB grid stays far below it. A block is a whole number of
+4 KiB device sectors. 4 KiB
 forces a key limit near 500 bytes, below td-mta's 1,004-byte message-id
 keys; 16 KiB or more multiplies copy-on-write volume for no gain here.
 
@@ -289,11 +294,20 @@ in-memory states refine it:
 - **reserved**: a blob upload in progress (section 11).
 
 A released block becomes free when `f` is at most the durable
-checkpoint's `commit_seq` and at most every pinned snapshot. A block born
-and released between checkpoints with no pin on it is freed without ever
-being written. The release queue holds at most 65,536 runs; when it is
-full the writer revokes the oldest snapshots (section 10) and forces a
-checkpoint.
+checkpoint's `commit_seq` and at most every pinned snapshot. It is
+reclaimed only by a checkpoint, after that checkpoint wrote every dirty
+frame (section 10), so a block born and released between checkpoints is
+written once although nothing reads it; dropping such frames instead is
+a possible later optimization. The release queue holds at most 65,536
+runs; when it is full the writer revokes the oldest snapshots (section
+10) and forces a checkpoint.
+
+A writer group marks the free set. Until the group ends, every block
+allocated is logged, at most 65,536 per group, persisting and growing
+are refused and reclaiming waits. Discarding the group rolls back to
+the mark: every run released since is live again and every block
+allocated since is free again, so the free set is exactly as it was at
+the group's start (section 8, "Writer failure").
 
 The persisted free set is the live bitmap as of the checkpoint, in
 bitmap pages of 65,152 bits behind one index page of pointers. Only
@@ -423,31 +437,97 @@ off  len  field
      ..   cells        packed, in key order
 ```
 
-Leaf cell: `klen:u16 flags:u8 suffix[klen] value`; flag bit 0 marks an
-overflow value, stored as `total:u32` and a pointer to a chain of
-overflow pages. Internal cell: `klen:u16 suffix[klen] pointer[24]`;
-child `i` holds keys at or above separator `i` and below separator
-`i+1`; separator 0 is minus infinity; separators are the shortest
-prefix that separates (suffix truncation). There are no sibling links,
-which copy-on-write cannot maintain; a cursor keeps a stack of at most
-8 (page, index) pairs.
+Leaf cell: `klen:u16 flags:u8 suffix[klen] value`; flag bit 0 is
+reserved for an overflow value, stored as `total:u32` and a pointer to
+a chain of overflow pages. Overflow chains are not built yet: a set
+flag reads as `Corrupt`, and a put whose key plus value exceeds the
+inline limit is refused with `Invalid`. Internal cell:
+`klen:u16 suffix[klen] pointer[24]`; child `i` holds keys at or above
+separator `i` and below separator `i+1`; separator 0 is minus infinity,
+stored with an empty suffix and head 0; separators are the shortest
+prefix that separates (suffix truncation). `klen` counts suffix bytes.
+The prefix is exactly the longest common prefix of the node's keys
+(separators 1.. in an internal node). A node holds at least one cell.
+There are no sibling links, which copy-on-write cannot maintain; a
+cursor keeps the path of internal (page, index, count) triples, at
+most 7, and a copy of its current leaf, so its callbacks run with no
+frame locked. It scans forward or in reverse from the first row or
+from a key, inclusive or exclusive, and stops when its caller's row or
+page-read budget is spent, resumable; a seek or leaf transition reads
+up to the tree's height at once and may overrun the page budget by
+height - 1. A call that fails moves no position: the next call retries
+the same step, so no row is lost or repeated.
+
+A page read from storage is verified against its pointer (section 3)
+and then checked in full once, when it enters the cache: every offset
+and length in bounds, the key and inline limits, each head equal to its
+suffix's, keys strictly ascending, the prefix canonical, padding and
+the block's tail zero. Every accessor is also bounds checked, so a
+damaged page yields `Corrupt`, never a panic.
 
 Search is in two steps. Let `h` be the probe's head. `lo` is the count
 of heads below `h` and `hi` the count at or below it, each a branch-free
 loop over a contiguous `u32` array that the compiler vectorizes; the
 answer lies in `lo..hi` and is resolved by comparing full suffixes,
 which for composite keys led by a shared account prefix is usually zero
-or one comparison. This is the k-ary idea of FAST restricted to what
-safe Rust expresses; explicit SIMD is a section 20 candidate.
+or one comparison. A probe that does not share the node's prefix
+compares against it first and falls before or after every key. This
+is the k-ary idea of FAST restricted to what safe Rust expresses;
+explicit SIMD is a section 20 candidate.
 
-Split: a node that does not fit is split at the byte midpoint into two
-new pages. Merge: a node under 25% full joins its right sibling under
-the same parent when the result is at most 50% full; an empty node is
-removed. No other rebalancing.
+The directory records each root with its height; height 0 is the empty
+tree and its null root. Every page's kind and level are checked against
+its depth on the way down.
+
+Writer pages. A page the writer creates in a group is unsealed: pinned
+in the cache, named by a pointer whose checksum is zero, and rebuilt in
+place by later changes in the group. A sealed page the writer changes
+is rebuilt at a new block, the lowest free, and the old block is
+released after the group's commit. An unsealed page dropped in its
+group is freed at once and never written. Readers refuse zero-checksum
+pointers. Sealing at the group boundary walks the unsealed pages
+children first, writing each child's pointer into its parent before
+the parent's own checksum. A writer group may span several trees and
+ends once all are sealed.
+
+Writer failure. A put or delete refuses before changing anything: a bad
+argument (`Invalid`: key over 1,024 bytes, key plus value over 4,000,
+an invalid root, no group in progress), and too little room for a
+worst-case operation, which takes at most 17 blocks and pinned frames
+(two per level and a new root), 24 release runs and 17 group
+allocations (`Space`, `Busy`). A delete of a missing key, and a failed
+read on the way down, change nothing either. Past that point path and
+sibling reads, evictions and installs can still fail (I/O, `Corrupt`,
+`Busy` for frames), and a root split at height 8 is refused with
+`Discard`: any error a writer call returns after its refusals leaves
+the group to be discarded. The writer then answers `Discard` to every
+call until the caller discards the group, which frees every block the
+group allocated and drops its frames unwritten, makes every block the
+group released live again, and leaves no frame unsealed; the caller
+resumes from its sealed roots of before the group. The engine reserves
+blocks and frames before applying a transaction (section 12), so in
+service a discard follows only I/O failure, damage or a cache pinned
+full.
+
+Split: a node that does not fit is split at the byte midpoint, by
+uncompressed cell sizes, into two pages; if a half does not fit, the
+other split points are tried nearest first. The left half keeps an
+unsealed node's address. A leaf split's separator is the right half's
+first key cut just past its common prefix with the left half's last;
+an internal split moves the right half's first separator up and leaves
+minus infinity in its place. A root split at height 8 is refused with
+`Discard`. Merge, on a delete only: a node using under 25% of its
+block, header included, joins its right sibling under the same parent,
+or its left if it is the rightmost, when the result uses at most 50%;
+the two nodes' cell bytes bound the result from below, so a merge that
+cannot fit is not built. An internal merge pulls the parent's
+separator down as the right node's first. An empty
+node is removed, and a root with one child is replaced by that child,
+repeatedly. No other rebalancing.
 
 A leaf holds at least two cells: key at most 1,024 bytes, key plus
-inline value at most 4,000. A larger value, up to 64 KiB, goes to an
-overflow chain. Anything larger is a blob.
+inline value at most 4,000. A larger value, up to 64 KiB, is to go to
+an overflow chain. Anything larger is a blob.
 
 ## 9. Key and row encoding
 
@@ -512,15 +592,50 @@ visibility checks.
 
 ### Page cache
 
-A fixed array of frames allocated at open (default 8,192, 64 MiB). A
-frame is a block of bytes under an `RwLock` with its address, a dirty
-bit and a reference bit. A fixed-capacity open-addressed table in 64
-mutex shards maps address to frame. Readers hold a frame's read lock
-only while searching or copying out of it and re-check its address
-after locking. Eviction is a clock sweep using `try_write`; a dirty
-frame is written to its address first. A miss reads the block, verifies
-it against the pointer that named it, and installs it. When no frame can
-be freed within the caller's deadline the caller gets `Busy`.
+A fixed array of frames allocated at open: at least 1,024, default
+8,192 (64 MiB). A frame is a block of bytes under an `RwLock` with its
+address and state (free, loading, clean, dirty, unsealed), and an
+atomic reference bit. A fixed-capacity open-addressed table in 64
+mutex shards maps address to frame: Fibonacci hashing, linear probing,
+backward-shift deletion, per shard the power of two at or above 4
+slots per frame / 64, at least 16, one slot always empty. A shard that
+fills answers `Busy`. A frame (8,232 bytes) and its four table slots
+(48) come to 8,280 bytes.
+
+A hit is trusted when, under the frame's read lock, the frame still
+holds the address, is sealed, and its stored checksum and kind equal
+the pointer's; a frame found reused is looked up again, and an
+unsealed frame or another checksum is a mismatch, `Corrupt` (a revoked
+reader's `SnapshotExpired`). Readers hold a frame's read lock only
+while searching or copying out of it: a cursor copies its leaf and a
+point lookup its value, and no caller code runs under a frame lock. A
+read that fails changes nothing the reader holds. A miss takes a
+victim, maps the
+address to it under the shard lock and keeps it write-locked while it
+reads the block, verifies it against the pointer that named it and
+checks it (section 8), so concurrent misses of one address wait on one
+frame instead of loading two; a failed load unmaps it. Eviction is a
+clock sweep using `try_write`: locked, loading and unsealed frames are
+skipped, a referenced one gets a second chance, and a dirty one is
+written to its address before it is unmapped. After four full sweeps
+without a victim the caller gets `Busy`.
+
+The writer installs an unsealed page at an address it allocated,
+replacing any frame for that address, mutates it in place, and seals
+it, which fills its checksum and makes it dirty; it may also discard
+one, and forget the frame of any address without writing it. For a
+checkpoint the writer writes every dirty frame to its address and
+marks it clean, without syncing.
+
+A released page's frame may stay cached, dirty or clean, after its
+block left the tree. A released block is reclaimed only by a checkpoint
+after it wrote every dirty frame (section 6), so a frame of a reclaimed
+block is clean, is never written again, and is replaced by an install
+at its address; a block reused for a blob extent is therefore never
+overwritten from the cache. A discarded group's blocks are freed at
+once, and their frames are forgotten first. Locks are taken frame,
+then shard; no thread waits for a frame while it holds a shard and
+eviction only tries frame locks, so the cache cannot deadlock.
 
 Rejected: the kernel page cache alone via `pread` per access (a syscall
 and a copy per node visit, and unwritten pages need a home anyway);
@@ -537,10 +652,10 @@ and plan storage are fixed. An exhausted arena is a typed error
 
 | Region | Size |
 | --- | --- |
-| Page frames | `cache_frames` × 8,292 B |
+| Page frames | `cache_frames` × 8,280 B |
 | Connection slot | 768 KiB: request, response and execution arenas of 256 KiB |
 | Thread stacks | 256 KiB per connection thread |
-| Free set | 2 bitmaps of `block_count` / 8 B |
+| Free set | 3 bitmaps of `block_count` / 8 B, 512 KiB group log |
 | Writer overlay and group buffer | 16 MiB + 8 MiB |
 | Plans and catalog | 4 MiB |
 | Release queue, blob reservations | 2 MiB |

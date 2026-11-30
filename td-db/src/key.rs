@@ -502,6 +502,16 @@ mod tests {
     }
 
     #[test]
+    fn codec_corruption_names_no_block() {
+        let cols = [Column::new(Type::Bool)];
+        let mut scratch = [0u8; 4];
+        let mut out = [Value::Null];
+        let e = decode(&cols, &[2], &mut scratch, &mut out).unwrap_err();
+        assert_eq!(e, Error::corrupt("key", crate::error::Corrupt::NO_BLOCK));
+        assert_eq!(e.to_string(), "corrupt key");
+    }
+
+    #[test]
     fn keybuf_compares_only_its_bytes() {
         let mut a = KeyBuf::from_bytes(&[1, 0xFF]).unwrap();
         assert!(a.to_prefix_end());

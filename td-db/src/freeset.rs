@@ -25,6 +25,15 @@ pub const INDEX_SLOTS: usize = (BLOCK - Header::LEN) / Pointer::LEN;
 pub const MAX_BLOCKS: u64 = BITS_PER_PAGE * INDEX_SLOTS as u64;
 /// Release queue capacity, in runs.
 pub const RELEASE_RUNS: usize = 65_536;
+/// Blocks one marked writer group may allocate.
+pub const GROUP_ALLOCS: usize = 65_536;
+
+/// The free set's position at the start of a writer group, to which
+/// [`FreeSet::rollback`] returns it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleaseMark {
+    releases: usize,
+}
 
 /// Blocks no longer in the newest state, freed once the durable
 /// checkpoint has a commit sequence of at least `after_commit` and a
@@ -53,6 +62,9 @@ pub struct FreeSet {
     releases: VecDeque<Release>,
     /// No grid block below this is clear in `busy`.
     low: u64,
+    /// While a writer group is marked: every block `alloc_low` gave it.
+    allocs: Vec<u64>,
+    marked: Option<ReleaseMark>,
 }
 
 fn page_count(blocks: u64) -> u64 {
@@ -106,6 +118,8 @@ impl FreeSet {
             index: Pointer::NULL,
             releases: td_alloc::with_capacity(RELEASE_RUNS)?.into(),
             low: grid_first,
+            allocs: td_alloc::with_capacity(GROUP_ALLOCS)?,
+            marked: None,
         })
     }
 
@@ -179,14 +193,86 @@ impl FreeSet {
 
     /// The lowest free grid block, made live: a page.
     pub fn alloc_low(&mut self) -> Result<u64, Error> {
+        if self.marked.is_some() && self.allocs.len() >= GROUP_ALLOCS {
+            return Err(Error::Busy("group allocations"));
+        }
         let found = self
             .busy
             .first_clear(self.low.max(self.grid_first), self.blocks)
             .ok_or(Error::Space)?;
+        if self.marked.is_some() {
+            // Within the capacity checked above, so nothing grows.
+            td_alloc::push(&mut self.allocs, found)?;
+        }
         self.set_busy(found, true);
         self.set_live(found, true);
         self.low = found + 1;
         Ok(found)
+    }
+
+    /// Release runs the queue can still take.
+    pub fn release_room(&self) -> usize {
+        RELEASE_RUNS.saturating_sub(self.releases.len())
+    }
+
+    /// Allocations a marked group can still make.
+    pub fn group_alloc_room(&self) -> usize {
+        GROUP_ALLOCS.saturating_sub(self.allocs.len())
+    }
+
+    /// Begin a writer group. Until [`unmark`](Self::unmark) or
+    /// [`rollback`](Self::rollback), `alloc_low` logs what it gives, and
+    /// `persist` and `grow` refuse and `reclaim` waits, so that a
+    /// rollback can restore the free set exactly.
+    pub fn mark(&mut self) -> Result<ReleaseMark, Error> {
+        if self.marked.is_some() {
+            return Err(Error::Invalid("free set already marked"));
+        }
+        self.allocs.clear();
+        let mark = ReleaseMark {
+            releases: self.releases.len(),
+        };
+        self.marked = Some(mark);
+        Ok(mark)
+    }
+
+    /// End a group that succeeded.
+    pub fn unmark(&mut self) {
+        self.marked = None;
+        self.allocs.clear();
+    }
+
+    pub fn is_marked(&self) -> bool {
+        self.marked.is_some()
+    }
+
+    /// Undo everything since `mark`: runs released since are live again,
+    /// and every block allocated since is free again, `freed` being told
+    /// each one. Allocations, releases and immediate frees are the only
+    /// changes a marked group makes.
+    pub fn rollback(&mut self, mark: ReleaseMark, mut freed: impl FnMut(u64)) -> Result<(), Error> {
+        if self.marked != Some(mark) || self.releases.len() < mark.releases {
+            return Err(Error::Invalid("free set mark"));
+        }
+        while self.releases.len() > mark.releases {
+            let Some(r) = self.releases.pop_back() else {
+                break;
+            };
+            for b in r.start..r.start + u64::from(r.blocks) {
+                self.set_live(b, true);
+            }
+        }
+        for i in 0..self.allocs.len() {
+            let b = self.allocs.get(i).copied().unwrap_or(0);
+            // Freed and allocated again within the group: logged twice.
+            if self.live.get(b) {
+                self.set_live(b, false);
+                self.set_busy(b, false);
+                freed(b);
+            }
+        }
+        self.unmark();
+        Ok(())
     }
 
     /// Reserve the highest free run of at most `max` blocks for a blob
@@ -287,7 +373,11 @@ impl FreeSet {
 
     /// Free every queued run whose conditions now hold. `oldest_pin` is
     /// the oldest pinned snapshot's commit sequence, `u64::MAX` if none.
+    /// Waits while a group is marked.
     pub fn reclaim(&mut self, durable_commit: u64, durable_checkpoint: u64, oldest_pin: u64) {
+        if self.marked.is_some() {
+            return;
+        }
         let ready = |r: &Release| {
             r.after_commit <= durable_commit
                 && r.after_checkpoint <= durable_checkpoint
@@ -313,6 +403,9 @@ impl FreeSet {
         checkpoint: u64,
         birth_seq: u64,
     ) -> Result<Pointer, Error> {
+        if self.marked.is_some() {
+            return Err(Error::Invalid("free set marked"));
+        }
         let pages = self.pages.len();
         if !self.index.is_null() && self.dirty_pages.count() == 0 {
             return Ok(self.index);
@@ -440,6 +533,9 @@ impl FreeSet {
 
     /// Grow to `blocks`; the new blocks are free and their pages dirty.
     pub fn grow(&mut self, blocks: u64) -> Result<(), Error> {
+        if self.marked.is_some() {
+            return Err(Error::Invalid("free set marked"));
+        }
         if blocks < self.blocks || blocks > MAX_BLOCKS {
             return Err(Error::Invalid("free set growth"));
         }
@@ -545,6 +641,46 @@ mod tests {
         assert!(!f.is_busy(a));
         assert_eq!(f.pending_releases(), 0);
         assert!(f.release(a, 1, 0, 0).is_err());
+    }
+
+    #[test]
+    fn rollback_restores_a_marked_group() {
+        let mut f = FreeSet::new(100, 10).unwrap();
+        let kept: Vec<u64> = (0..5).map(|_| f.alloc_low().unwrap()).collect();
+        f.release(kept[0], 1, 1, 0).unwrap();
+        let before = (f.used(), f.available(), f.pending_releases());
+        let live: Vec<bool> = (0..100).map(|b| f.is_live(b)).collect();
+        let busy: Vec<bool> = (0..100).map(|b| f.is_busy(b)).collect();
+        let mark = f.mark().unwrap();
+        assert!(f.mark().is_err());
+        let a = f.alloc_low().unwrap();
+        let b = f.alloc_low().unwrap();
+        f.free_unreferenced(a, 1).unwrap();
+        assert_eq!(f.alloc_low().unwrap(), a);
+        f.release(kept[1], 1, 2, 0).unwrap();
+        f.free_unreferenced(b, 1).unwrap();
+        // Marked: no persistence, growth or reclaim.
+        let s = store(200);
+        assert!(f.persist(&s, 1, 1).is_err());
+        assert!(f.grow(120).is_err());
+        f.reclaim(9, 9, u64::MAX);
+        assert_eq!(f.pending_releases(), 2);
+        let mut freed = Vec::new();
+        f.rollback(mark, |b| freed.push(b)).unwrap();
+        assert_eq!(freed, vec![a]);
+        assert_eq!((f.used(), f.available(), f.pending_releases()), before);
+        assert!((0..100).all(|x| f.is_live(x) == live[x as usize]));
+        assert!((0..100).all(|x| f.is_busy(x) == busy[x as usize]));
+        assert!(!f.is_marked());
+        assert!(f.rollback(mark, |_| ()).is_err());
+        // The lowest block is handed out again.
+        assert_eq!(f.alloc_low().unwrap(), a.min(b));
+        // A mark ends with unmark.
+        f.mark().unwrap();
+        f.alloc_low().unwrap();
+        f.unmark();
+        f.reclaim(9, 9, u64::MAX);
+        assert_eq!(f.pending_releases(), 0);
     }
 
     #[test]

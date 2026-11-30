@@ -34,6 +34,11 @@ pub enum Error {
     Busy(&'static str),
     /// The engine stopped after an I/O failure and does nothing more.
     Failed,
+    /// A lock was poisoned by a thread that panicked holding it.
+    Poisoned,
+    /// The writer's group is unusable and must be discarded
+    /// (DESIGN.md §8, "Writer failure").
+    Discard(&'static str),
 }
 
 impl Error {
@@ -68,6 +73,8 @@ impl fmt::Display for Error {
             Error::Space => f.write_str("no space in the store"),
             Error::Busy(what) => write!(f, "busy: {what}"),
             Error::Failed => f.write_str("store failed after an I/O error"),
+            Error::Poisoned => f.write_str("lock poisoned"),
+            Error::Discard(what) => write!(f, "discard the group: {what}"),
         }
     }
 }

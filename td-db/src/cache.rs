@@ -1,0 +1,817 @@
+//! The page cache (DESIGN.md §10): a fixed array of frames, each a block
+//! under an `RwLock`, found by address through a fixed open-addressed
+//! table in 64 mutex shards, and evicted by a clock sweep.
+//!
+//! One cache serves the writer and every reader. Readers fetch sealed
+//! pages by pointer; the writer also installs unsealed pages, which are
+//! pinned until sealed, and writes dirty sealed pages back for a
+//! checkpoint. Locks are taken in one order: a frame, then a shard. No
+//! thread waits for a frame lock while it holds a shard, eviction only
+//! tries frame locks, and no caller code runs under a frame lock that
+//! could take another (the tree copies pages out before calling back),
+//! so the cache cannot deadlock.
+//!
+//! A frame may outlive its block's place in the tree: a released page
+//! stays cached, dirty or clean, until evicted. That is safe because a
+//! released block is reclaimed only by a checkpoint, which writes every
+//! dirty frame first (`flush_dirty`); after that a stale frame is clean
+//! and never written again, and an install at its address replaces it.
+//! Blocks freed at once, outside that order, are a discarded group's,
+//! whose frames the writer drops with `forget`.
+
+use crate::bytes::u64_at;
+use crate::checksum::H128;
+use crate::error::Error;
+use crate::io::Storage;
+use crate::layout::{read_block, seal, write_block, Block, Kind, Pointer, BLOCK};
+use crate::page::Node;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, RwLock, TryLockError};
+
+/// The fewest frames a production cache may have.
+pub const MIN_FRAMES: usize = 1024;
+pub const DEFAULT_FRAMES: usize = 8192;
+pub const SHARDS: usize = 64;
+/// Table slots per frame, across all shards.
+const SLOTS_PER_FRAME: usize = 4;
+const MIN_SHARD_SLOTS: usize = 16;
+/// Full clock sweeps before a caller is told `Busy`.
+const SWEEPS: usize = 4;
+/// Lookups that may find their frame reused before `Busy`.
+const RETRIES: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Free,
+    /// Write-locked by the thread reading it in.
+    Loading,
+    /// Sealed and on storage.
+    Clean,
+    /// Sealed, not yet written.
+    Dirty,
+    /// The writer's page of the current group: pinned and mutable.
+    Unsealed,
+}
+
+struct Slot {
+    address: u64,
+    state: State,
+    block: Block,
+}
+
+struct Frame {
+    slot: RwLock<Slot>,
+    referenced: AtomicBool,
+}
+
+fn hash(address: u64) -> u64 {
+    address.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+fn shard_of(address: u64) -> usize {
+    (hash(address) >> 58) as usize
+}
+
+fn home(address: u64, mask: usize) -> usize {
+    (hash(address) >> 20) as usize & mask
+}
+
+/// One shard: linear probing, backward-shift deletion, address 0 empty.
+struct Table {
+    keys: Vec<u64>,
+    frames: Vec<u32>,
+    len: usize,
+}
+
+impl Table {
+    fn new(capacity: usize) -> Result<Self, Error> {
+        Ok(Self {
+            keys: td_alloc::filled(capacity, 0)?,
+            frames: td_alloc::filled(capacity, 0)?,
+            len: 0,
+        })
+    }
+
+    fn mask(&self) -> usize {
+        self.keys.len().saturating_sub(1)
+    }
+
+    fn find_slot(&self, address: u64) -> Option<usize> {
+        let mask = self.mask();
+        let mut i = home(address, mask);
+        for _ in 0..self.keys.len() {
+            match self.keys.get(i).copied()? {
+                0 => return None,
+                k if k == address => return Some(i),
+                _ => i = (i + 1) & mask,
+            }
+        }
+        None
+    }
+
+    fn find(&self, address: u64) -> Option<usize> {
+        let i = self.find_slot(address)?;
+        self.frames.get(i).map(|&f| f as usize)
+    }
+
+    /// Map an address not yet present. One slot always stays empty, so
+    /// every probe ends.
+    fn put(&mut self, address: u64, frame: usize) -> Result<(), Error> {
+        if self.len + 1 >= self.keys.len() {
+            return Err(Error::Busy("cache table"));
+        }
+        let frame = u32::try_from(frame).map_err(|_| Error::Invalid("frame index"))?;
+        let mask = self.mask();
+        let mut i = home(address, mask);
+        for _ in 0..self.keys.len() {
+            let Some(k) = self.keys.get_mut(i) else {
+                break;
+            };
+            if *k == 0 {
+                *k = address;
+                if let Some(f) = self.frames.get_mut(i) {
+                    *f = frame;
+                }
+                self.len += 1;
+                return Ok(());
+            }
+            i = (i + 1) & mask;
+        }
+        Err(Error::Busy("cache table"))
+    }
+
+    /// Unmap `address` if it maps to `frame`.
+    fn remove(&mut self, address: u64, frame: usize) {
+        let Some(mut hole) = self.find_slot(address) else {
+            return;
+        };
+        if self.frames.get(hole).map(|&f| f as usize) != Some(frame) {
+            return;
+        }
+        let mask = self.mask();
+        let mut j = hole;
+        for _ in 0..self.keys.len() {
+            j = (j + 1) & mask;
+            let k = match self.keys.get(j) {
+                Some(&k) if k != 0 => k,
+                _ => break,
+            };
+            // Move the entry back unless its home lies after the hole.
+            let h = home(k, mask);
+            if j.wrapping_sub(h) & mask >= j.wrapping_sub(hole) & mask {
+                let f = self.frames.get(j).copied().unwrap_or(0);
+                if let Some(s) = self.keys.get_mut(hole) {
+                    *s = k;
+                }
+                if let Some(s) = self.frames.get_mut(hole) {
+                    *s = f;
+                }
+                hole = j;
+            }
+        }
+        if let Some(s) = self.keys.get_mut(hole) {
+            *s = 0;
+        }
+        self.len = self.len.saturating_sub(1);
+    }
+}
+
+pub struct Cache<S: Storage> {
+    storage: S,
+    frames: Vec<Frame>,
+    shards: Vec<Mutex<Table>>,
+    hand: AtomicUsize,
+    dirty: AtomicUsize,
+    unsealed: AtomicUsize,
+}
+
+/// Copy a page into a frame with its checksum field cleared: an
+/// unsealed frame's stored checksum is zero, which no pointer a reader
+/// follows carries.
+fn fill(dst: &mut Block, src: &Block) {
+    *dst = *src;
+    if let Some(c) = dst.get_mut(..16) {
+        c.fill(0);
+    }
+}
+
+impl<S: Storage> Cache<S> {
+    /// A cache of `frames` frames, at least [`MIN_FRAMES`], all
+    /// allocated now.
+    pub fn new(storage: S, frames: usize) -> Result<Self, Error> {
+        if frames < MIN_FRAMES {
+            return Err(Error::Invalid("cache frames"));
+        }
+        Self::with_frames(storage, frames)
+    }
+
+    /// A cache below the production minimum, for tests.
+    #[cfg(test)]
+    pub(crate) fn small(storage: S, frames: usize) -> Result<Self, Error> {
+        Self::with_frames(storage, frames)
+    }
+
+    fn with_frames(storage: S, frames: usize) -> Result<Self, Error> {
+        if frames == 0 || u32::try_from(frames).is_err() {
+            return Err(Error::Invalid("cache frames"));
+        }
+        let mut all = td_alloc::with_capacity(frames)?;
+        for _ in 0..frames {
+            td_alloc::push(
+                &mut all,
+                Frame {
+                    slot: RwLock::new(Slot {
+                        address: 0,
+                        state: State::Free,
+                        block: [0; BLOCK],
+                    }),
+                    referenced: AtomicBool::new(false),
+                },
+            )?;
+        }
+        let per_shard = frames
+            .checked_mul(SLOTS_PER_FRAME)
+            .map(|n| n.div_ceil(SHARDS))
+            .and_then(usize::checked_next_power_of_two)
+            .ok_or(Error::Invalid("cache frames"))?
+            .max(MIN_SHARD_SLOTS);
+        let mut shards = td_alloc::with_capacity(SHARDS)?;
+        for _ in 0..SHARDS {
+            td_alloc::push(&mut shards, Mutex::new(Table::new(per_shard)?))?;
+        }
+        Ok(Self {
+            storage,
+            frames: all,
+            shards,
+            hand: AtomicUsize::new(0),
+            dirty: AtomicUsize::new(0),
+            unsealed: AtomicUsize::new(0),
+        })
+    }
+
+    pub fn storage(&self) -> &S {
+        &self.storage
+    }
+
+    pub fn frames(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Sealed frames not yet written.
+    pub fn dirty(&self) -> usize {
+        self.dirty.load(Ordering::Relaxed)
+    }
+
+    /// Frames pinned by unsealed pages.
+    pub fn unsealed(&self) -> usize {
+        self.unsealed.load(Ordering::Relaxed)
+    }
+
+    fn shard(&self, address: u64) -> Result<MutexGuard<'_, Table>, Error> {
+        self.shards
+            .get(shard_of(address))
+            .ok_or(Error::Invalid("cache shard"))?
+            .lock()
+            .map_err(|_| Error::Poisoned)
+    }
+
+    fn lookup(&self, address: u64) -> Result<Option<usize>, Error> {
+        Ok(self.shard(address)?.find(address))
+    }
+
+    fn frame(&self, i: usize) -> Result<&Frame, Error> {
+        self.frames.get(i).ok_or(Error::Invalid("frame index"))
+    }
+
+    /// Account for a frame leaving `state`.
+    fn leave(&self, state: State) {
+        match state {
+            State::Dirty => {
+                self.dirty.fetch_sub(1, Ordering::Relaxed);
+            }
+            State::Unsealed => {
+                self.unsealed.fetch_sub(1, Ordering::Relaxed);
+            }
+            State::Free | State::Loading | State::Clean => {}
+        }
+    }
+
+    /// Take a free frame, write-locked and unmapped: the clock sweeps,
+    /// giving referenced frames a second chance and skipping locked and
+    /// pinned ones; a dirty victim is first written to its own address.
+    fn victim(&self) -> Result<(usize, std::sync::RwLockWriteGuard<'_, Slot>), Error> {
+        let n = self.frames.len();
+        for _ in 0..SWEEPS {
+            for _ in 0..2 * n + 1 {
+                let i = self.hand.fetch_add(1, Ordering::Relaxed) % n;
+                let frame = self.frame(i)?;
+                let mut slot = match frame.slot.try_write() {
+                    Ok(slot) => slot,
+                    Err(TryLockError::WouldBlock) => continue,
+                    Err(TryLockError::Poisoned(_)) => return Err(Error::Poisoned),
+                };
+                match slot.state {
+                    State::Free => return Ok((i, slot)),
+                    State::Loading | State::Unsealed => continue,
+                    State::Clean | State::Dirty => {}
+                }
+                if frame.referenced.swap(false, Ordering::Relaxed) {
+                    continue;
+                }
+                if slot.state == State::Dirty {
+                    write_block(&self.storage, &slot.block)?;
+                    slot.state = State::Clean;
+                    self.leave(State::Dirty);
+                }
+                // Written before it is unmapped, so a reader that misses
+                // now finds the bytes on storage.
+                self.shard(slot.address)?.remove(slot.address, i);
+                slot.address = 0;
+                slot.state = State::Free;
+                return Ok((i, slot));
+            }
+            std::thread::yield_now();
+        }
+        Err(Error::Busy("cache"))
+    }
+
+    fn load(&self, block: &mut Block, ptr: Pointer, kind: Kind) -> Result<(), Error> {
+        read_block(&self.storage, ptr, kind, block)?;
+        if matches!(kind, Kind::Leaf | Kind::Internal) {
+            Node::decode(block)?.check()?;
+        }
+        Ok(())
+    }
+
+    /// Run `f` on the sealed page `ptr` names, which must be of `kind`.
+    /// A hit is trusted when the frame still holds that address and its
+    /// stored checksum equals the pointer's, so a frame that was reused,
+    /// or a block rewritten under a revoked snapshot, reads as a
+    /// mismatch. A miss reads the block, verifies it against `ptr`, and
+    /// validates a tree node in full before installing it; concurrent
+    /// misses of one address share one frame.
+    pub fn read<R>(
+        &self,
+        ptr: Pointer,
+        kind: Kind,
+        f: impl FnOnce(&Block) -> R,
+    ) -> Result<R, Error> {
+        if ptr.is_null() {
+            return Err(Error::corrupt(
+                "null pointer",
+                crate::error::Corrupt::NO_BLOCK,
+            ));
+        }
+        if ptr.checksum == H128::ZERO {
+            return Err(Error::corrupt("unsealed pointer", ptr.address));
+        }
+        for _ in 0..RETRIES {
+            if let Some(i) = self.lookup(ptr.address)? {
+                let frame = self.frame(i)?;
+                let slot = frame.slot.read().map_err(|_| Error::Poisoned)?;
+                if slot.address != ptr.address || slot.state == State::Free {
+                    continue;
+                }
+                let sealed = matches!(slot.state, State::Clean | State::Dirty);
+                if !sealed || slot.block.get(..16) != Some(ptr.checksum.0.as_slice()) {
+                    return Err(Error::corrupt("block checksum", ptr.address));
+                }
+                if slot.block.get(36) != Some(&(kind as u8)) {
+                    return Err(Error::corrupt("block kind", ptr.address));
+                }
+                frame.referenced.store(true, Ordering::Relaxed);
+                return Ok(f(&slot.block));
+            }
+            let (i, mut slot) = self.victim()?;
+            {
+                let mut table = self.shard(ptr.address)?;
+                if table.find(ptr.address).is_some() {
+                    continue;
+                }
+                table.put(ptr.address, i)?;
+            }
+            slot.address = ptr.address;
+            slot.state = State::Loading;
+            if let Err(e) = self.load(&mut slot.block, ptr, kind) {
+                // Unmap first: should the shard be poisoned, the frame
+                // stays mapped and loading, which nothing evicts or trusts.
+                self.shard(ptr.address)?.remove(ptr.address, i);
+                slot.address = 0;
+                slot.state = State::Free;
+                return Err(e);
+            }
+            slot.state = State::Clean;
+            self.frame(i)?.referenced.store(true, Ordering::Relaxed);
+            return Ok(f(&slot.block));
+        }
+        Err(Error::Busy("cache"))
+    }
+
+    /// Install `block`, whose header names `address`, as the writer's
+    /// unsealed page there. It replaces any frame for that address and
+    /// stays pinned until sealed or discarded.
+    pub fn install(&self, address: u64, block: &Block) -> Result<(), Error> {
+        if address == 0 || u64_at(block, 16) != Some(address) {
+            return Err(Error::Invalid("install address"));
+        }
+        for _ in 0..RETRIES {
+            if let Some(i) = self.lookup(address)? {
+                let frame = self.frame(i)?;
+                let mut slot = frame.slot.write().map_err(|_| Error::Poisoned)?;
+                if slot.address != address || slot.state == State::Free {
+                    continue;
+                }
+                self.leave(slot.state);
+                fill(&mut slot.block, block);
+                slot.state = State::Unsealed;
+                self.unsealed.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+            let (i, mut slot) = self.victim()?;
+            {
+                let mut table = self.shard(address)?;
+                if table.find(address).is_some() {
+                    continue;
+                }
+                table.put(address, i)?;
+            }
+            slot.address = address;
+            fill(&mut slot.block, block);
+            slot.state = State::Unsealed;
+            self.unsealed.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        Err(Error::Busy("cache"))
+    }
+
+    fn unsealed_frame(&self, address: u64) -> Result<&Frame, Error> {
+        let i = self
+            .lookup(address)?
+            .ok_or(Error::corrupt("unsealed page", address))?;
+        self.frame(i)
+    }
+
+    fn check_unsealed(slot: &Slot, address: u64) -> Result<(), Error> {
+        if slot.address != address || slot.state != State::Unsealed {
+            return Err(Error::corrupt("unsealed page", address));
+        }
+        Ok(())
+    }
+
+    /// Run `f` on the unsealed page at `address`.
+    pub fn read_unsealed<R>(&self, address: u64, f: impl FnOnce(&Block) -> R) -> Result<R, Error> {
+        let slot = self
+            .unsealed_frame(address)?
+            .slot
+            .read()
+            .map_err(|_| Error::Poisoned)?;
+        Self::check_unsealed(&slot, address)?;
+        Ok(f(&slot.block))
+    }
+
+    /// Run `f` on the unsealed page at `address`, mutably.
+    pub fn write_unsealed<R>(
+        &self,
+        address: u64,
+        f: impl FnOnce(&mut Block) -> R,
+    ) -> Result<R, Error> {
+        let mut slot = self
+            .unsealed_frame(address)?
+            .slot
+            .write()
+            .map_err(|_| Error::Poisoned)?;
+        Self::check_unsealed(&slot, address)?;
+        Ok(f(&mut slot.block))
+    }
+
+    /// Seal the unsealed page at `address`: fill its checksum and make
+    /// it dirty, so it may be evicted once written.
+    pub fn seal(&self, address: u64) -> Result<Pointer, Error> {
+        let mut slot = self
+            .unsealed_frame(address)?
+            .slot
+            .write()
+            .map_err(|_| Error::Poisoned)?;
+        Self::check_unsealed(&slot, address)?;
+        if u64_at(&slot.block, 16) != Some(address) {
+            return Err(Error::corrupt("block address", address));
+        }
+        let ptr = seal(&mut slot.block);
+        slot.state = State::Dirty;
+        self.leave(State::Unsealed);
+        self.dirty.fetch_add(1, Ordering::Relaxed);
+        Ok(ptr)
+    }
+
+    /// Drop the unsealed page at `address`, which nothing references.
+    pub fn discard(&self, address: u64) -> Result<(), Error> {
+        let i = self
+            .lookup(address)?
+            .ok_or(Error::corrupt("unsealed page", address))?;
+        let mut slot = self.frame(i)?.slot.write().map_err(|_| Error::Poisoned)?;
+        Self::check_unsealed(&slot, address)?;
+        self.shard(address)?.remove(address, i);
+        slot.address = 0;
+        slot.state = State::Free;
+        self.leave(State::Unsealed);
+        Ok(())
+    }
+
+    /// Drop whatever frame holds `address`, in any state, without
+    /// writing it: for blocks a discarded group allocated, whose frames
+    /// must not later be written over a block reused for other data.
+    pub fn forget(&self, address: u64) -> Result<(), Error> {
+        for _ in 0..RETRIES {
+            let Some(i) = self.lookup(address)? else {
+                return Ok(());
+            };
+            let mut slot = self.frame(i)?.slot.write().map_err(|_| Error::Poisoned)?;
+            if slot.address != address || slot.state == State::Free {
+                continue;
+            }
+            self.shard(address)?.remove(address, i);
+            self.leave(slot.state);
+            slot.address = 0;
+            slot.state = State::Free;
+            return Ok(());
+        }
+        Err(Error::Busy("cache"))
+    }
+
+    /// Drop every unsealed frame; returns how many there were.
+    pub fn discard_unsealed(&self) -> Result<usize, Error> {
+        let mut dropped = 0;
+        for (i, frame) in self.frames.iter().enumerate() {
+            if self.unsealed() == 0 {
+                break;
+            }
+            let mut slot = frame.slot.write().map_err(|_| Error::Poisoned)?;
+            if slot.state == State::Unsealed {
+                self.shard(slot.address)?.remove(slot.address, i);
+                self.leave(State::Unsealed);
+                slot.address = 0;
+                slot.state = State::Free;
+                dropped += 1;
+            }
+        }
+        Ok(dropped)
+    }
+
+    /// Write every dirty sealed frame to its own address and mark it
+    /// clean. Nothing is synced. Returns the frames written.
+    pub fn flush_dirty(&self) -> Result<usize, Error> {
+        let mut written = 0;
+        for frame in &self.frames {
+            if self.dirty() == 0 {
+                break;
+            }
+            let mut slot = frame.slot.write().map_err(|_| Error::Poisoned)?;
+            if slot.state == State::Dirty {
+                write_block(&self.storage, &slot.block)?;
+                slot.state = State::Clean;
+                self.leave(State::Dirty);
+                written += 1;
+            }
+        }
+        Ok(written)
+    }
+
+    /// Whether a frame holds `address` dirty or unsealed: bytes that
+    /// would still be written there.
+    #[cfg(test)]
+    pub(crate) fn unwritten_at(&self, address: u64) -> bool {
+        self.frames.iter().any(|f| {
+            let s = f.slot.read().unwrap_or_else(|e| e.into_inner());
+            s.address == address && matches!(s.state, State::Dirty | State::Unsealed)
+        })
+    }
+
+    /// Frames holding `address`, in any state but free.
+    #[cfg(test)]
+    pub(crate) fn frames_holding(&self, address: u64) -> usize {
+        self.frames
+            .iter()
+            .filter(|f| {
+                let s = f.slot.read().unwrap_or_else(|e| e.into_inner());
+                s.address == address && s.state != State::Free
+            })
+            .count()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use crate::layout::{Header, BLOCK64};
+    use crate::sim::{Rng, SimStorage};
+    use std::collections::HashMap;
+
+    fn storage(blocks: u64) -> SimStorage {
+        SimStorage::new(blocks * BLOCK64, blocks * BLOCK64, 9).unwrap()
+    }
+
+    /// A sealed bitmap-kind block at `address` whose body names `tag`.
+    fn sealed(address: u64, tag: u64) -> (Block, Pointer) {
+        let mut b = [0u8; BLOCK];
+        Header::new(Kind::Bitmap, address, 1).encode(&mut b);
+        b[100..108].copy_from_slice(&tag.to_le_bytes());
+        let p = seal(&mut b);
+        (b, p)
+    }
+
+    fn tag(b: &Block) -> u64 {
+        u64::from_le_bytes(b[100..108].try_into().unwrap())
+    }
+
+    #[test]
+    fn table_matches_a_map() {
+        let mut t = Table::new(64).unwrap();
+        let mut model = HashMap::new();
+        let mut rng = Rng::new(5);
+        for _ in 0..20_000 {
+            let addr = 1 + rng.below(200);
+            if let Some(&f) = model.get(&addr) {
+                assert_eq!(t.find(addr), Some(f));
+                if rng.chance(500_000) {
+                    t.remove(addr, f);
+                    model.remove(&addr);
+                }
+            } else {
+                assert_eq!(t.find(addr), None);
+                let f = rng.below(1000) as usize;
+                match t.put(addr, f) {
+                    Ok(()) => {
+                        model.insert(addr, f);
+                    }
+                    Err(e) => {
+                        assert_eq!(e, Error::Busy("cache table"));
+                        assert_eq!(model.len(), 63);
+                    }
+                }
+            }
+            assert_eq!(t.len, model.len());
+        }
+        // Removing with the wrong frame leaves the entry.
+        if let Some((&a, &f)) = model.iter().next() {
+            t.remove(a, f + 1);
+            assert_eq!(t.find(a), Some(f));
+        }
+    }
+
+    #[test]
+    fn reads_miss_hit_and_evict() {
+        let s = storage(64);
+        let mut ptrs = Vec::new();
+        for a in 1..40u64 {
+            let (b, p) = sealed(a, a * 7);
+            write_block(&s, &b).unwrap();
+            ptrs.push(p);
+        }
+        let cache = Cache::small(&s, 8).unwrap();
+        assert_eq!(
+            Cache::new(&s, 8).err(),
+            Some(Error::Invalid("cache frames"))
+        );
+        for round in 0..3 {
+            for p in &ptrs {
+                let t = cache.read(*p, Kind::Bitmap, tag).unwrap();
+                assert_eq!(t, p.address * 7, "round {round}");
+            }
+        }
+        let reads = s.stats().unwrap().reads;
+        // A hit does no I/O.
+        let p = ptrs[38];
+        cache.read(p, Kind::Bitmap, tag).unwrap();
+        assert_eq!(s.stats().unwrap().reads, reads);
+        // A stale pointer, a wrong kind, an unsealed or null pointer.
+        let stale = Pointer {
+            checksum: H128::of(b"stale"),
+            ..p
+        };
+        assert!(matches!(
+            cache.read(stale, Kind::Bitmap, tag),
+            Err(Error::Corrupt(_))
+        ));
+        assert!(matches!(
+            cache.read(p, Kind::Leaf, tag),
+            Err(Error::Corrupt(_))
+        ));
+        let unsealed = Pointer {
+            checksum: H128::ZERO,
+            ..p
+        };
+        assert!(cache.read(unsealed, Kind::Bitmap, tag).is_err());
+        assert!(cache.read(Pointer::NULL, Kind::Bitmap, tag).is_err());
+        // A failed miss leaves nothing mapped.
+        let missing = Pointer {
+            address: 50,
+            checksum: H128::of(b"x"),
+        };
+        assert!(cache.read(missing, Kind::Bitmap, tag).is_err());
+        assert_eq!(cache.frames_holding(50), 0);
+        // Damage on storage is found on the next miss.
+        s.rot(3 * BLOCK64 + 500, 1).unwrap();
+        for p in &ptrs[10..20] {
+            cache.read(*p, Kind::Bitmap, tag).unwrap();
+        }
+        assert!(matches!(
+            cache.read(ptrs[2], Kind::Bitmap, tag),
+            Err(Error::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn writer_pages_pin_seal_and_write_back() {
+        let s = storage(64);
+        let cache = Cache::small(&s, 6).unwrap();
+        let mut b = [0u8; BLOCK];
+        for a in 1..=6u64 {
+            Header::new(Kind::Bitmap, a, 2).encode(&mut b);
+            b[100..108].copy_from_slice(&a.to_le_bytes());
+            cache.install(a, &b).unwrap();
+        }
+        assert_eq!(cache.unsealed(), 6);
+        // Every frame is pinned.
+        Header::new(Kind::Bitmap, 7, 2).encode(&mut b);
+        assert_eq!(cache.install(7, &b), Err(Error::Busy("cache")));
+        assert_eq!(cache.install(8, &b), Err(Error::Invalid("install address")));
+        // Mutate while unsealed, then seal.
+        cache.write_unsealed(3, |b| b[200] = 9).unwrap();
+        assert_eq!(cache.read_unsealed(3, |b| b[200]).unwrap(), 9);
+        let mut ptrs = Vec::new();
+        for a in 1..=6u64 {
+            ptrs.push(cache.seal(a).unwrap());
+        }
+        assert!(cache.seal(1).is_err());
+        assert!(cache.read_unsealed(1, |_| ()).is_err());
+        assert_eq!((cache.unsealed(), cache.dirty()), (0, 6));
+        assert_eq!(s.stats().unwrap().writes, 0);
+        // Readers see the sealed pages.
+        assert_eq!(cache.read(ptrs[2], Kind::Bitmap, |b| b[200]).unwrap(), 9);
+        // Installing more evicts dirty pages, writing them first.
+        for a in 7..=12u64 {
+            Header::new(Kind::Bitmap, a, 2).encode(&mut b);
+            cache.install(a, &b).unwrap();
+            cache.seal(a).unwrap();
+        }
+        assert!(s.stats().unwrap().writes >= 6);
+        for p in &ptrs {
+            assert_eq!(cache.read(*p, Kind::Bitmap, tag).unwrap(), p.address);
+        }
+        // A checkpoint writes the rest.
+        let n = cache.flush_dirty().unwrap();
+        assert!(n > 0);
+        assert_eq!(cache.dirty(), 0);
+        assert_eq!(cache.flush_dirty().unwrap(), 0);
+        for p in &ptrs {
+            let mut raw = [0u8; BLOCK];
+            read_block(&s, *p, Kind::Bitmap, &mut raw).unwrap();
+        }
+        // Replacing a sealed page at its address, then discarding it.
+        Header::new(Kind::Bitmap, 2, 3).encode(&mut b);
+        cache.install(2, &b).unwrap();
+        assert!(cache.read(ptrs[1], Kind::Bitmap, tag).is_err());
+        cache.discard(2).unwrap();
+        assert_eq!(cache.frames_holding(2), 0);
+        assert!(cache.discard(2).is_err());
+        assert_eq!(cache.unsealed(), 0);
+    }
+
+    #[test]
+    fn concurrent_misses_share_one_frame() {
+        let s = storage(128);
+        let mut ptrs = Vec::new();
+        for a in 1..100u64 {
+            let (b, p) = sealed(a, a);
+            write_block(&s, &b).unwrap();
+            ptrs.push(p);
+        }
+        let cache = Cache::small(&s, 24).unwrap();
+        std::thread::scope(|scope| {
+            for t in 0..6u64 {
+                let (cache, ptrs) = (&cache, &ptrs);
+                scope.spawn(move || {
+                    let mut rng = Rng::new(t);
+                    for _ in 0..3000 {
+                        // A hot set every thread misses at once, and a
+                        // cold tail that keeps the clock moving.
+                        let i = if rng.chance(700_000) {
+                            rng.below(8)
+                        } else {
+                            rng.below(ptrs.len() as u64)
+                        } as usize;
+                        let p = ptrs[i];
+                        match cache.read(p, Kind::Bitmap, tag) {
+                            Ok(v) => assert_eq!(v, p.address),
+                            Err(e) => assert!(matches!(e, Error::Busy(_)), "{e}"),
+                        }
+                    }
+                });
+            }
+        });
+        for p in &ptrs {
+            assert!(cache.frames_holding(p.address) <= 1);
+        }
+    }
+}

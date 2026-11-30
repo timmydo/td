@@ -6,13 +6,16 @@
 //! [`sim::SimStorage`] in tests and simulation.
 
 mod bits;
+pub mod btree;
 mod bytes;
+pub mod cache;
 pub mod checksum;
 pub mod error;
 pub mod freeset;
 pub mod io;
 pub mod key;
 pub mod layout;
+pub mod page;
 pub mod row;
 pub mod sim;
 pub mod store;

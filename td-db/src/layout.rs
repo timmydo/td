@@ -123,7 +123,7 @@ impl Header {
         let _ = put(block, 44, &[0; 4]);
     }
 
-    fn decode(block: &Block) -> Option<Self> {
+    pub(crate) fn decode(block: &Block) -> Option<Self> {
         let [kind, level] = array(block, 36)?;
         if u32_at(block, 44)? != 0 {
             return None;
@@ -182,7 +182,10 @@ pub fn read_block(
     block: &mut Block,
 ) -> Result<Header, Error> {
     if ptr.is_null() {
-        return Err(Error::corrupt("null pointer", 0));
+        return Err(Error::corrupt(
+            "null pointer",
+            crate::error::Corrupt::NO_BLOCK,
+        ));
     }
     let offset = ptr
         .address
