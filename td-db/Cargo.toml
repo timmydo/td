@@ -30,3 +30,10 @@ unreachable = "deny"
 todo = "deny"
 unimplemented = "deny"
 indexing_slicing = "deny"
+
+# The simulation tests initialise and checksum megabytes per store;
+# unoptimised they take a minute instead of seconds. Only the test
+# profile changes: build, check and clippy are untouched, and debug
+# assertions and overflow checks stay on.
+[profile.test]
+opt-level = 1

@@ -263,7 +263,14 @@ deterministic execution of every expression).
 
 `blob_link` carries extents so local recovery can re-reserve them.
 Archive and follower replay ignore them and take the bytes from the
-stream (section 17).
+stream (section 17). Until blobs land, codes 3 and 4 are reserved: the
+decoder refuses them with `Format`, and the engine never writes them.
+
+The decoder borrows every key, value and result from the entry it
+reads and validates a whole transaction, every op of it, before
+returning it; the payload must be exactly `count` transactions. A
+transaction carries at most 32,768 ops, a 16 KiB result and 4 MiB of
+payload; a group at most 64 transactions and 8 MiB.
 
 ### Group commit
 
@@ -271,14 +278,19 @@ The writer thread loops: take up to 64 queued transactions (or 8 MiB of
 payload); validate and apply each to the in-memory tree (section 12);
 seal the group's pages; append one entry; `sync_data`; publish the new
 root; answer every waiter. It never waits to fill a group: transactions
-that arrive during a sync form the next one. Commit sequences are dense
-`u64`s; a group's transactions take consecutive ones; a snapshot is a
-group boundary. Readers never observe state that is not durable.
+that arrive during a sync form the next one. One call may also close a
+group early and continue in the next (section 12). Commit sequences are
+dense `u64`s; a group's transactions take consecutive ones; a snapshot
+is a group boundary. Readers never observe state that is not durable.
 
-Log space is reclaimed up to the smallest of the durable checkpoint's
-`log_lsn` and, when `archive = required`, the archived LSN. An entry
-that does not fit is refused with `Busy(LogFull)` before it is applied.
-A checkpoint starts when the ring is 25% used.
+Log space in use is the next entry's LSN minus the durable checkpoint's
+`log_lsn`; it is reclaimed up to the smallest of that `log_lsn` and,
+when `archive = required`, the archived LSN. An entry fits when the
+space in use plus its padded size is at most the ring. A transaction
+that does not fit behind the open group closes it first; one that does
+not fit an empty ring is refused with `Busy("log full")`, one larger
+than the ring with `Invalid`, both before anything is applied. A
+checkpoint starts when the ring is 25% used.
 
 ## 6. Checkpoints and free space
 
@@ -309,6 +321,13 @@ the mark: every run released since is live again and every block
 allocated since is free again, so the free set is exactly as it was at
 the group's start (section 8, "Writer failure").
 
+A dropped tree's pages do not enter the queue. They go to one bulk
+bitmap, freed as one release once the newest commit that added to it
+qualifies (it delays older members, never frees one early), so a drop
+needs no queue room and any tree that fits the store can be dropped. A
+group's bulk additions are kept apart until it ends and are live again
+if it is discarded.
+
 The persisted free set is the live bitmap as of the checkpoint, in
 bitmap pages of 65,152 bits behind one index page of pointers. Only
 changed bitmap pages are rewritten. The index page bounds the file at
@@ -328,11 +347,16 @@ transaction that would enter it aborts with `Space`.
 
 ### Checkpoint
 
-Triggers: ring 25% used; half the cache dirty; 1 GiB of blob bytes
-linked; 60 s since the last one with commits pending; admin request.
+Triggers: ring 25% used; half the cache dirty; the release queue half
+full; free blocks under a quarter of the grid while releases wait; 1 GiB
+of blob bytes linked; 60 s since the last one with commits pending;
+admin request. The engine reports the triggers it can see
+(`needs_checkpoint`) and checkpoints when told; it never starts one
+itself, and never inside a writer group.
 
 1. At a group boundary the writer records commit `C`, its root, the
-   log position and chain checksum, and a copy of the live bitmap.
+   log position and chain checksum, and a copy of the live bitmap. The
+   log position is the LSN after `C`'s entry, where replay starts.
 2. The checkpoint thread writes every page reachable from that root
    that is not yet on disk, paced, then the changed bitmap pages and
    the index page. Pages are sealed and immutable (section 8), so this
@@ -347,37 +371,85 @@ log intact. A dirty page may also be written to its own address early,
 at any time, to make its frame evictable: nothing durable references
 that address yet.
 
+Until reader pinning lands, the single-threaded engine writes every
+dirty frame and checkpoints from the writer's own thread, with no
+pinned snapshot; a cursor stays valid only until the next checkpoint.
+
 ## 7. Recovery and I/O failure
 
 ### Recovery
 
-1. Select the superblock (section 3). Load the free set.
-2. Pass one: from `log_lsn`, read entries while magic, `lsn`,
+1. Select the superblock (section 3), checkpoint `N`. Load the free
+   set.
+2. Before anything else is written, rewrite each copy of `N`'s pair
+   with its own bytes, one at a time, each followed by `sync_data`.
+3. Pass one: from `log_lsn`, read entries while magic, `lsn`,
    `store_epoch`, the `prev` chain (starting at `log_chain`), dense
-   `first_seq` and checksum all hold. Reserve every `blob_link` extent,
-   requiring each to be free in the checkpoint bitmap.
-3. At the first entry that fails, probe each following sector boundary
-   for 8 MiB for a header that is valid with an `lsn` equal to its own
-   position. Finding one means a durable entry is damaged in the middle
-   of the log: refuse with `Corrupt` and require restore. Otherwise the
-   failure is the torn tail of an unacknowledged group and the log ends
-   there. A stale entry from an earlier lap fails the `lsn` test. The
-   probe can only cause refusal; nothing it finds is applied.
-4. Pass two: apply each entry's operations to the trees.
-5. Rewrite, with their own bytes, every log sector replayed and every
-   blob extent linked since the checkpoint; then take a full checkpoint.
-   Serve only after its syncs succeed.
+   `first_seq`, a `now_ms` not below its predecessor's, an end within
+   one ring of `log_lsn`, zero padding, and checksum all hold. An entry
+   that verifies but whose payload does not decode is damage no crash
+   explains: refuse with `Corrupt` (`Format` for a code this build
+   reserves). So is one that verifies at its own `lsn` in the store's
+   epoch but fails the chain, sequence or clock test: it was written in
+   this lap after its predecessor was synced. Reserve every `blob_link`
+   extent, requiring each to be free in the checkpoint bitmap.
+4. At the first entry that fails, probe each following sector boundary
+   through one largest entry (8 MiB + 4 KiB) on, inclusive, at most one
+   ring less a sector, for an entry that verifies with an `lsn` equal
+   to its own position and the store's epoch. Finding one means a
+   durable entry is damaged in the middle of the log: refuse with
+   `Corrupt` and require restore. Otherwise the failure is the torn
+   tail of an unacknowledged group and the log ends there. A stale
+   entry from an earlier lap fails the `lsn` test. The probe can only
+   cause refusal; nothing it finds is applied.
+5. Pass two: read each entry again and apply its operations through
+   the commit path (section 12) as one group. Nothing is rewritten.
+6. Take a checkpoint of the replayed state: its pages in blocks free in
+   `N`, `sync_data`, then the other pair, `sync_data`. Serve only
+   after both succeed.
 
-Step 5 is the answer std allows to "fsyncgate": after a failed `fsync`
-Linux may mark dirty pages clean, so a restarted process can read from
-the page cache bytes that never reached the device (Rebello et al.,
-"Can Applications Recover from fsync Failures?"). Rewriting re-dirties
-them, and the checkpoint moves all tree state to freshly written blocks,
-so nothing durable afterwards rests on a read that was never backed by a
-successful sync. `O_DIRECT` would remove the problem at its root and is
-the first candidate in section 20.
+Nothing durable is rewritten in place but `N`'s pair, one copy at a
+time, so a crash anywhere in recovery leaves `N`, its pages, its free
+set and its log, and recovery from it is repeatable.
 
-Recovery work is bounded by the ring size plus 1 GiB of blob rewrite.
+Steps 2 and 6 are the answer std allows to "fsyncgate": after a failed
+`fsync` Linux may mark dirty pages clean, so a restarted process can
+read from the page cache bytes that never reached the device (Rebello
+et al., "Can Applications Recover from fsync Failures?"). A failed sync
+ends every write of its process (section 7, "I/O failure"), and a pair
+is written only after the sync covering its pages and free set
+succeeded, so what a restart can read without a successful sync behind
+it is one of three things:
+
+- A log tail. Replay derives its effect into blocks free in `N`, and
+  step 6 makes that durable before anything is acknowledged on top.
+  Losing the doomed sectors before step 6 completes is the torn tail of
+  a group never acknowledged; after it, they are behind `log_lsn`.
+- Pages and free-set pages of a checkpoint whose page sync failed. No
+  pair names them; they are free in `N` and replay may reuse them.
+- `N`'s pair itself, when its sync failed. Step 2 makes it durable
+  before step 6 overwrites the previous pair and before replay reuses
+  blocks free in `N` that the previous checkpoint still needs; without
+  it a crash there could leave neither checkpoint. Its pages, free set
+  and log entries were synced before it was written.
+
+The residual exposure is a pair of which one copy is durable and the
+other was read back after a failed sync (a twin repair whose sync
+failed), with a crash garbling the durable copy while step 2 rewrites
+it first: two faults. A crash at any other point of step 2 leaves a
+durable copy. Blobs, when they land, need their own defence for extents
+linked since `N`; an in-place rewrite is not one. `O_DIRECT` would
+remove the problem at its root and is the first candidate in section
+20.
+
+Replay applies without the writer's cache guard (section 12), so a store
+opened with fewer cache frames than wrote its log may answer `Busy`. A
+replayed operation that does not apply (an unknown tree, an argument
+over a limit) is `Corrupt`. The probe reads client data: a payload
+shaped as a verifying entry at a sector boundary inside a torn entry
+makes recovery refuse, never answer wrongly.
+
+Recovery work is bounded by the ring size and two superblock writes.
 Replayed transactions were acknowledged or were `Unknown` to their
 clients; both are consistent with being committed.
 
@@ -421,7 +493,7 @@ slot reuse or fragmentation.
 off  len  field
 0    16   checksum     H128 of bytes 16..8192
 16   8    address      this block
-24   8    birth_seq    last commit sequence of the creating group
+24   8    birth_seq    first commit sequence of the creating group
 32   4    tree
 36   1    kind         1 leaf, 2 internal, 3 overflow, 4 bitmap,
                        5 bitmap index, 6 blob manifest
@@ -504,10 +576,12 @@ the group to be discarded. The writer then answers `Discard` to every
 call until the caller discards the group, which frees every block the
 group allocated and drops its frames unwritten, makes every block the
 group released live again, and leaves no frame unsealed; the caller
-resumes from its sealed roots of before the group. The engine reserves
-blocks and frames before applying a transaction (section 12), so in
-service a discard follows only I/O failure, damage or a cache pinned
-full.
+resumes from its sealed roots of before the group. Before each
+operation the engine checks room for its worst case in blocks,
+frames, releases and group log (section 12), so in service a discard
+follows only a failed read, damage, a cache pinned full or a tree at
+its height limit; the engine then rejects the transaction that
+caused it and re-applies the group's others.
 
 Split: a node that does not fit is split at the byte midpoint, by
 uncompressed cell sizes, into two pages; if a half does not fit, the
@@ -655,7 +729,7 @@ and plan storage are fixed. An exhausted arena is a typed error
 | Page frames | `cache_frames` × 8,280 B |
 | Connection slot | 768 KiB: request, response and execution arenas of 256 KiB |
 | Thread stacks | 256 KiB per connection thread |
-| Free set | 3 bitmaps of `block_count` / 8 B, 512 KiB group log |
+| Free set | 5 bitmaps of `block_count` / 8 B, 512 KiB group log |
 | Writer overlay and group buffer | 16 MiB + 8 MiB |
 | Plans and catalog | 4 MiB |
 | Release queue, blob reservations | 2 MiB |
@@ -686,7 +760,11 @@ Write path, entirely on the connection thread:
 4. A transaction passes the ticket as a `blob` parameter. The writer
    emits `blob_link` if the id is new, or drops the duplicate extents
    if not, and `blob_ref` for each row reference gained or lost. At
-   zero references the extents are released at that commit.
+   zero references the extents are released at that commit. Linking
+   happens inside the writer's group, so a discarded group must undo
+   it: the free set's group log records each link (and any reserve or
+   unreserve made under the mark) and rollback returns those runs to
+   their reserved state.
 
 The client always uploads; whether the bytes already existed is not
 revealed, so a role cannot probe for another's content. Rejected: blobs
@@ -734,10 +812,58 @@ tree operations (table rows and the index entries, blob reference
 changes and cascades they imply) consulted before the tree by every
 read in the transaction. Constraints are checked against the overlay:
 `check` and uniqueness per row, foreign keys once at the end. Only a
-transaction that passed everything is applied, and application cannot
-fail: the writer first reserves worst-case blocks and frames. The
-overlay is then the log record. A failed transaction leaves no trace
-and does not disturb its group.
+transaction that passed everything is applied. The overlay is then the
+log record. A failed transaction leaves no trace and does not disturb
+its group.
+
+Before applying, the engine checks each tree operation against the
+group's state: the tree exists (or, for `tree_new`, does not), id 0 is
+the engine's own, ids 6 to 15 cannot be created, at most 4,096 trees,
+and the key and inline limits. A transaction that fails here is refused
+`Invalid` with nothing applied.
+
+Application is guarded, not reserved for the worst case. Before each
+transaction, if unsealed pages pin more than a quarter of the cache, or
+the group is full, the engine closes the group (seal, log, sync,
+publish) and starts the next. Before each put, delete, `tree_new` and
+`tree_drop` it requires that the group's pinned frames plus 17 stay
+within half the cache, and that blocks, release-queue room and group
+allocations remain for the operation (none for a drop's pages, section
+6), for one directory update per tree the group changed, this one
+included, and for a checkpoint after it; otherwise the transaction
+aborts with `Busy` (or `Space` when no release is waiting). A
+transaction refused before it changed anything is rejected alone and
+its group continues. On a refusal part way through, or any other
+discard-class error mid-transaction, the engine discards the group
+(section 8, "Writer failure") and applies the group's earlier
+transactions again, so they still commit with dense sequences and the
+failing one alone is refused. A second failure, or any write or sync
+error, enters `Failed`. A failed page read aborts its transaction only.
+
+Sealing writes the directory updates the group owes after sealing its
+trees, whose frames are then evictable. When unsealed pages pin a
+quarter of the cache it seals the directory between updates; a later
+update copies what was sealed, within the blocks and releases reserved
+per owed update. So no transaction a client sends can make sealing
+fail: only an I/O error, damage read during sealing or a poisoned lock
+enters `Failed`.
+
+A group's pages are born at, and the pages it supersedes released after,
+the group's first commit sequence: the last is not known when the group
+begins, and since every snapshot and checkpoint is a group boundary any
+sequence of the group is equivalent there.
+
+Sealing writes each changed tree's entry into the directory, key the
+tree id `u32` big endian:
+
+```text
+0   24  root     pointer, null for the empty tree
+24  1   height   0 for the empty tree
+25  1   kind     tree_new's tag, opaque to the engine
+26  8   rows
+34  8   pages    exact: the free set's net change per operation
+42  8   bytes    key plus value bytes of every row
+```
 
 Bounds per transaction: 4,096 row writes, 32,768 tree operations, 4 MiB
 of log payload, 65,536 row visits, 256 storage reads. A cache miss in
@@ -1146,6 +1272,8 @@ requires.
 | Blob | default 64 MiB, ceiling 1 GiB; 64 KiB chunks; 64 extents |
 | Blob uploads in progress | 16, 2 GiB reserved in total |
 | Tables / trees | 256 / 4,096 |
+| Tree creations and drops per transaction | 8,192 |
+| Trees one group touches | 8,192 |
 | Columns per table | 64 |
 | Indexes per table | 16; key columns 8, primary key columns 8 |
 | Encoded key columns | 16 (an index's and the primary key suffix) |
@@ -1198,9 +1326,11 @@ trait Clock {
 ```
 
 `FileStorage` and `SystemClock` are the production forms. The engine's
-core is a state machine with explicit steps (`run_group`,
-`checkpoint_step`, `maintenance_step`, snapshot reads); the server's
-threads only call them. A simulation therefore drives one engine on
+core is a state machine with explicit steps (`run_group`, `checkpoint`,
+recovery inside `open`, reads; maintenance steps come with their
+features); the server's threads only call them. The page cache is
+borrowed by the engine, not owned, so reader threads share it while the
+writer holds the engine. A simulation therefore drives one engine on
 one thread, deterministically from a seed.
 
 ### Simulated storage
@@ -1232,10 +1362,28 @@ answer.
   recovered state is the model's at some commit at or after the last
   acknowledgement; receipts agree with applied transactions.
 - **Structure**: `verify` passes after every recovery.
-- **Crash-point enumeration** (after ALICE): for recorded workloads,
-  recover from every prefix of the write and sync trace, under each of:
-  no unsynced write kept, all kept, each one alone torn at each unit
-  boundary.
+- **Crash-point enumeration** (after ALICE): for recorded workloads
+  that split and merge pages, evict dirty frames, reuse blocks two
+  checkpoints reclaimed and wrap the ring, recover from every prefix of
+  the write and sync trace, checkpoints included, under each of: no
+  unsynced write kept, all kept, all garbage, seeded per-unit fates,
+  and, bounded, each of up to two units per cut alone torn with the
+  others kept. Recovery is itself cut, from a sample of those states
+  and the end, at each of its first 24 writes and syncs and every
+  fourth after, under garbage and seeded fates, and recovered again.
+  After every recovery the state is the model's at a transaction
+  boundary at or after the last acknowledgement, the structure
+  verifies, and no unit was rewritten between syncs.
+- **fsyncgate**: a sync fails mid-group; the engine is `Failed` and
+  acknowledges nothing; a restart without a crash reads the doomed
+  bytes; then a crash keeps, drops or garbles every doomed unit. No
+  acknowledged commit is lost and recovery never turns `Corrupt`. The
+  same holds for a checkpoint whose pair sync failed, with the
+  restart's recovery cut at every write and sync and a crash that drops
+  the doomed copies and drops or garbles the rest.
+- **Log**: a damaged entry before the tail is `Corrupt`, one of the
+  largest size included, and so is a verified entry out of sequence; a
+  torn tail ends the log and the next group's entry takes its place.
 - **Bounds**: no statement exceeds its compiled bounds; allocation
   counters do not move after open (`td_alloc::with_reservation_limit(0)`
   around request paths).

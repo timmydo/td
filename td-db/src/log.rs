@@ -1,0 +1,934 @@
+//! The commit log (DESIGN.md §5): a ring of 4,096-byte sectors holding
+//! one entry per commit group, the group buffer that encodes an entry,
+//! and a validating decoder that borrows everything it returns.
+//!
+//! ```text
+//! entry       := header[96] payload[len] zero padding to a sector
+//! transaction := op_id[16] digest[32] expires_ms:u64 result_len:u16
+//!                result n_ops:u32 op*
+//! op          := 1 put tree:u32 klen:u16 vlen:u32 key value
+//!              | 2 delete tree:u32 klen:u16 key
+//!              | 5 tree_new tree:u32 kind:u8
+//!              | 6 tree_drop tree:u32
+//! ```
+//!
+//! Codes 3 (`blob_link`) and 4 (`blob_ref`) are reserved for blobs and
+//! refused as `Format` until blobs land.
+
+use crate::bytes::{array, put, put_u32, put_u64, u32_at, u64_at};
+use crate::checksum::H128;
+use crate::error::{Corrupt, Error};
+use crate::io::Storage;
+use crate::layout::{BLOCK64, SECTOR};
+
+pub const MAGIC: &[u8; 8] = b"TDDBLOG1";
+/// Header bytes before the payload.
+pub const HEADER: usize = 96;
+/// Payload bytes in one entry (one group).
+pub const MAX_PAYLOAD: usize = 8 << 20;
+/// Payload bytes one transaction may take.
+pub const MAX_TXN_PAYLOAD: usize = 4 << 20;
+/// Transactions in one entry.
+pub const MAX_COUNT: u32 = 64;
+/// A transaction's stored result (its receipt).
+pub const MAX_RESULT: usize = 16 << 10;
+/// The largest entry on the ring, padded.
+pub const MAX_ENTRY: usize = pad(HEADER + MAX_PAYLOAD);
+/// How far past a failed entry recovery looks for a later valid one:
+/// through the start of an entry following one of the largest size.
+pub const PROBE: u64 = MAX_ENTRY as u64;
+pub const SECTOR64: u64 = SECTOR as u64;
+
+pub const OP_PUT: u8 = 1;
+pub const OP_DELETE: u8 = 2;
+pub const OP_BLOB_LINK: u8 = 3;
+pub const OP_BLOB_REF: u8 = 4;
+pub const OP_TREE_NEW: u8 = 5;
+pub const OP_TREE_DROP: u8 = 6;
+
+/// Fixed bytes of a transaction record around its result and ops.
+const TXN_FIXED: usize = 16 + 32 + 8 + 2 + 4;
+
+/// `n` rounded up to whole sectors.
+pub const fn pad(n: usize) -> usize {
+    n.div_ceil(SECTOR) * SECTOR
+}
+
+fn corrupt(what: &'static str) -> Error {
+    Error::corrupt(what, Corrupt::NO_BLOCK)
+}
+
+/// One logical tree operation, as a transaction carries it and as the
+/// decoder returns it, borrowing its bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op<'a> {
+    Put {
+        tree: u32,
+        key: &'a [u8],
+        value: &'a [u8],
+    },
+    Delete {
+        tree: u32,
+        key: &'a [u8],
+    },
+    TreeNew {
+        tree: u32,
+        kind: u8,
+    },
+    TreeDrop {
+        tree: u32,
+    },
+}
+
+impl Op<'_> {
+    pub fn tree(&self) -> u32 {
+        match *self {
+            Op::Put { tree, .. }
+            | Op::Delete { tree, .. }
+            | Op::TreeNew { tree, .. }
+            | Op::TreeDrop { tree } => tree,
+        }
+    }
+
+    /// Encoded bytes, or `None` if a length does not fit its field.
+    pub fn encoded_len(&self) -> Option<usize> {
+        match *self {
+            Op::Put { key, value, .. } => {
+                u16::try_from(key.len()).ok()?;
+                u32::try_from(value.len()).ok()?;
+                11usize.checked_add(key.len())?.checked_add(value.len())
+            }
+            Op::Delete { key, .. } => {
+                u16::try_from(key.len()).ok()?;
+                7usize.checked_add(key.len())
+            }
+            Op::TreeNew { .. } => Some(6),
+            Op::TreeDrop { .. } => Some(5),
+        }
+    }
+}
+
+/// One transaction's log record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxnRecord<'a> {
+    pub op_id: [u8; 16],
+    pub digest: [u8; 32],
+    pub expires_ms: u64,
+    pub result: &'a [u8],
+    pub ops: &'a [Op<'a>],
+}
+
+impl TxnRecord<'_> {
+    /// Encoded bytes, or `None` if a length does not fit its field.
+    pub fn encoded_len(&self) -> Option<usize> {
+        u16::try_from(self.result.len()).ok()?;
+        u32::try_from(self.ops.len()).ok()?;
+        let mut n = TXN_FIXED.checked_add(self.result.len())?;
+        for op in self.ops {
+            n = n.checked_add(op.encoded_len()?)?;
+        }
+        Some(n)
+    }
+}
+
+/// A bounds-checked writer over a fixed slice.
+struct Out<'a> {
+    buf: &'a mut [u8],
+    at: usize,
+}
+
+impl Out<'_> {
+    fn bytes(&mut self, b: &[u8]) -> Option<()> {
+        put(self.buf, self.at, b)?;
+        self.at = self.at.checked_add(b.len())?;
+        Some(())
+    }
+
+    fn u8(&mut self, v: u8) -> Option<()> {
+        self.bytes(&[v])
+    }
+
+    fn u16(&mut self, v: u16) -> Option<()> {
+        self.bytes(&v.to_le_bytes())
+    }
+
+    fn u32(&mut self, v: u32) -> Option<()> {
+        self.bytes(&v.to_le_bytes())
+    }
+
+    fn u64(&mut self, v: u64) -> Option<()> {
+        self.bytes(&v.to_le_bytes())
+    }
+
+    fn op(&mut self, op: &Op<'_>) -> Option<()> {
+        match *op {
+            Op::Put { tree, key, value } => {
+                self.u8(OP_PUT)?;
+                self.u32(tree)?;
+                self.u16(u16::try_from(key.len()).ok()?)?;
+                self.u32(u32::try_from(value.len()).ok()?)?;
+                self.bytes(key)?;
+                self.bytes(value)
+            }
+            Op::Delete { tree, key } => {
+                self.u8(OP_DELETE)?;
+                self.u32(tree)?;
+                self.u16(u16::try_from(key.len()).ok()?)?;
+                self.bytes(key)
+            }
+            Op::TreeNew { tree, kind } => {
+                self.u8(OP_TREE_NEW)?;
+                self.u32(tree)?;
+                self.u8(kind)
+            }
+            Op::TreeDrop { tree } => {
+                self.u8(OP_TREE_DROP)?;
+                self.u32(tree)
+            }
+        }
+    }
+}
+
+/// A bounds-checked reader over a borrowed slice.
+struct In<'a> {
+    buf: &'a [u8],
+    at: usize,
+}
+
+impl<'a> In<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
+        let end = self.at.checked_add(n).ok_or(corrupt("log record"))?;
+        let b = self.buf.get(self.at..end).ok_or(corrupt("log record"))?;
+        self.at = end;
+        Ok(b)
+    }
+
+    fn fixed<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+        let b = self.take(N)?;
+        array(b, 0).ok_or(corrupt("log record"))
+    }
+
+    fn u8(&mut self) -> Result<u8, Error> {
+        Ok(u8::from_le_bytes(self.fixed()?))
+    }
+
+    fn u16(&mut self) -> Result<u16, Error> {
+        Ok(u16::from_le_bytes(self.fixed()?))
+    }
+
+    fn u32(&mut self) -> Result<u32, Error> {
+        Ok(u32::from_le_bytes(self.fixed()?))
+    }
+
+    fn u64(&mut self) -> Result<u64, Error> {
+        Ok(u64::from_le_bytes(self.fixed()?))
+    }
+
+    fn rest(&self) -> &'a [u8] {
+        self.buf.get(self.at..).unwrap_or_default()
+    }
+
+    fn op(&mut self) -> Result<Op<'a>, Error> {
+        match self.u8()? {
+            OP_PUT => {
+                let tree = self.u32()?;
+                let klen = usize::from(self.u16()?);
+                let vlen = usize::try_from(self.u32()?).map_err(|_| corrupt("log record"))?;
+                let key = self.take(klen)?;
+                let value = self.take(vlen)?;
+                Ok(Op::Put { tree, key, value })
+            }
+            OP_DELETE => {
+                let tree = self.u32()?;
+                let klen = usize::from(self.u16()?);
+                Ok(Op::Delete {
+                    tree,
+                    key: self.take(klen)?,
+                })
+            }
+            OP_TREE_NEW => Ok(Op::TreeNew {
+                tree: self.u32()?,
+                kind: self.u8()?,
+            }),
+            OP_TREE_DROP => Ok(Op::TreeDrop { tree: self.u32()? }),
+            OP_BLOB_LINK | OP_BLOB_REF => Err(Error::Format("blob operation in the log")),
+            _ => Err(corrupt("log operation code")),
+        }
+    }
+}
+
+/// An entry's header fields; the checksum covers bytes 16..96+len.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntryHeader {
+    pub checksum: H128,
+    pub lsn: u64,
+    pub prev: H128,
+    pub store_epoch: [u8; 16],
+    pub first_seq: u64,
+    pub count: u32,
+    pub len: u32,
+    pub now_ms: i64,
+}
+
+impl EntryHeader {
+    /// Parse the first [`HEADER`] bytes; `None` unless the magic, the
+    /// zero field and the count and length limits all hold. The
+    /// checksum is not checked here.
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        if array::<8>(bytes, 16).as_ref() != Some(MAGIC) || u64_at(bytes, 88)? != 0 {
+            return None;
+        }
+        let h = Self {
+            checksum: H128(array(bytes, 0)?),
+            lsn: u64_at(bytes, 24)?,
+            prev: H128(array(bytes, 32)?),
+            store_epoch: array(bytes, 48)?,
+            first_seq: u64_at(bytes, 64)?,
+            count: u32_at(bytes, 72)?,
+            len: u32_at(bytes, 76)?,
+            now_ms: i64::from_le_bytes(array(bytes, 80)?),
+        };
+        let len = usize::try_from(h.len).ok()?;
+        if !(1..=MAX_COUNT).contains(&h.count) || len > MAX_PAYLOAD {
+            return None;
+        }
+        h.first_seq.checked_add(u64::from(h.count))?;
+        Some(h)
+    }
+
+    pub fn payload_len(&self) -> usize {
+        // `parse` bounds it by MAX_PAYLOAD.
+        usize::try_from(self.len).unwrap_or(MAX_PAYLOAD)
+    }
+
+    /// Bytes the entry occupies on the ring.
+    pub fn size(&self) -> usize {
+        pad(HEADER + self.payload_len())
+    }
+
+    pub fn size64(&self) -> u64 {
+        self.size() as u64
+    }
+
+    /// The commit sequence of its last transaction.
+    pub fn last_seq(&self) -> u64 {
+        self.first_seq.saturating_add(u64::from(self.count) - 1)
+    }
+
+    fn encode(&self, out: &mut [u8]) -> Option<()> {
+        put(out, 16, MAGIC)?;
+        put_u64(out, 24, self.lsn)?;
+        put(out, 32, &self.prev.0)?;
+        put(out, 48, &self.store_epoch)?;
+        put_u64(out, 64, self.first_seq)?;
+        put_u32(out, 72, self.count)?;
+        put_u32(out, 76, self.len)?;
+        put(out, 80, &self.now_ms.to_le_bytes())?;
+        put_u64(out, 88, 0)
+    }
+}
+
+/// The checksum an entry's header must carry: H128 of bytes 16..96+len.
+pub fn entry_checksum(entry: &[u8], len: usize) -> Option<H128> {
+    Some(H128::of(entry.get(16..HEADER.checked_add(len)?)?))
+}
+
+/// Parse and checksum a whole entry held at the start of `entry`, and
+/// require its padding to be zero: a sector the checksum does not cover
+/// that holds anything else was torn or damaged.
+pub fn verify(entry: &[u8]) -> Option<EntryHeader> {
+    let h = EntryHeader::parse(entry)?;
+    let padding = entry.get(HEADER + h.payload_len()..h.size())?;
+    (entry_checksum(entry, h.payload_len())? == h.checksum && padding.iter().all(|&b| b == 0))
+        .then_some(h)
+}
+
+/// The transactions of an entry's payload, decoded in place.
+pub struct Txns<'a> {
+    input: In<'a>,
+    left: u32,
+}
+
+/// One decoded transaction; its ops are validated already.
+#[derive(Clone, Copy, Debug)]
+pub struct TxnView<'a> {
+    pub op_id: [u8; 16],
+    pub digest: [u8; 32],
+    pub expires_ms: u64,
+    pub result: &'a [u8],
+    n_ops: u32,
+    ops: &'a [u8],
+}
+
+impl<'a> TxnView<'a> {
+    pub fn op_count(&self) -> u32 {
+        self.n_ops
+    }
+
+    pub fn ops(&self) -> Ops<'a> {
+        Ops {
+            input: In {
+                buf: self.ops,
+                at: 0,
+            },
+            left: self.n_ops,
+        }
+    }
+}
+
+impl<'a> Txns<'a> {
+    pub fn new(payload: &'a [u8], count: u32) -> Self {
+        Self {
+            input: In {
+                buf: payload,
+                at: 0,
+            },
+            left: count,
+        }
+    }
+
+    /// The next transaction, every op of it checked; `None` after the
+    /// last, which must end the payload exactly.
+    pub fn next_txn(&mut self) -> Result<Option<TxnView<'a>>, Error> {
+        if self.left == 0 {
+            if !self.input.rest().is_empty() {
+                return Err(corrupt("log payload length"));
+            }
+            return Ok(None);
+        }
+        self.left -= 1;
+        let input = &mut self.input;
+        let op_id = input.fixed()?;
+        let digest = input.fixed()?;
+        let expires_ms = input.u64()?;
+        let result_len = usize::from(input.u16()?);
+        let result = input.take(result_len)?;
+        let n_ops = input.u32()?;
+        let start = input.at;
+        for _ in 0..n_ops {
+            input.op()?;
+        }
+        let ops = input
+            .buf
+            .get(start..input.at)
+            .ok_or(corrupt("log record"))?;
+        Ok(Some(TxnView {
+            op_id,
+            digest,
+            expires_ms,
+            result,
+            n_ops,
+            ops,
+        }))
+    }
+}
+
+/// The ops of one decoded transaction.
+pub struct Ops<'a> {
+    input: In<'a>,
+    left: u32,
+}
+
+impl<'a> Ops<'a> {
+    pub fn next_op(&mut self) -> Result<Option<Op<'a>>, Error> {
+        if self.left == 0 {
+            return Ok(None);
+        }
+        self.left -= 1;
+        self.input.op().map(Some)
+    }
+}
+
+/// Check that `payload` is exactly `count` well-formed transactions;
+/// returns how many ops they hold.
+pub fn validate(payload: &[u8], count: u32) -> Result<u64, Error> {
+    let mut txns = Txns::new(payload, count);
+    let mut ops = 0u64;
+    while let Some(t) = txns.next_txn()? {
+        ops = ops.saturating_add(u64::from(t.op_count()));
+    }
+    Ok(ops)
+}
+
+/// What sealing a group's entry needs besides its payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seal {
+    pub lsn: u64,
+    pub prev: H128,
+    pub store_epoch: [u8; 16],
+    pub first_seq: u64,
+    pub now_ms: i64,
+}
+
+/// The group buffer: one entry under construction, allocated once.
+pub struct GroupBuf {
+    buf: Vec<u8>,
+    len: usize,
+    count: u32,
+}
+
+impl GroupBuf {
+    pub fn new() -> Result<Self, Error> {
+        Ok(Self {
+            buf: td_alloc::filled(MAX_ENTRY, 0)?,
+            len: 0,
+            count: 0,
+        })
+    }
+
+    pub fn clear(&mut self) {
+        self.len = 0;
+        self.count = 0;
+    }
+
+    pub fn payload_len(&self) -> usize {
+        self.len
+    }
+
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+
+    /// The ring bytes the entry would take with `more` payload bytes.
+    pub fn entry_size_with(&self, more: usize) -> usize {
+        pad(HEADER.saturating_add(self.len).saturating_add(more))
+    }
+
+    /// Append `txn`, or refuse with nothing appended: `Invalid` when it
+    /// could never fit an entry, `Busy` when this group is full.
+    pub fn encode(&mut self, txn: &TxnRecord<'_>) -> Result<(), Error> {
+        let n = txn
+            .encoded_len()
+            .ok_or(Error::Invalid("transaction field too long"))?;
+        if n > MAX_TXN_PAYLOAD || txn.result.len() > MAX_RESULT {
+            return Err(Error::Invalid("transaction too large"));
+        }
+        if self.count >= MAX_COUNT || self.len.saturating_add(n) > MAX_PAYLOAD {
+            return Err(Error::Busy("group full"));
+        }
+        let start = HEADER + self.len;
+        let dst = self
+            .buf
+            .get_mut(start..start + n)
+            .ok_or(Error::Invalid("group buffer"))?;
+        let mut out = Out { buf: dst, at: 0 };
+        let written = (|| {
+            out.bytes(&txn.op_id)?;
+            out.bytes(&txn.digest)?;
+            out.u64(txn.expires_ms)?;
+            out.u16(u16::try_from(txn.result.len()).ok()?)?;
+            out.bytes(txn.result)?;
+            out.u32(u32::try_from(txn.ops.len()).ok()?)?;
+            for op in txn.ops {
+                out.op(op)?;
+            }
+            Some(out.at)
+        })();
+        if written != Some(n) {
+            return Err(Error::Invalid("group buffer"));
+        }
+        self.len += n;
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Fill in the header, checksum and zero padding; returns the whole
+    /// entry as it goes on the ring, and its header.
+    pub fn seal(&mut self, seal: &Seal) -> Result<(&[u8], EntryHeader), Error> {
+        if self.count == 0 {
+            return Err(Error::Invalid("empty group"));
+        }
+        let len = u32::try_from(self.len).map_err(|_| Error::Invalid("group buffer"))?;
+        let mut h = EntryHeader {
+            checksum: H128::ZERO,
+            lsn: seal.lsn,
+            prev: seal.prev,
+            store_epoch: seal.store_epoch,
+            first_seq: seal.first_seq,
+            count: self.count,
+            len,
+            now_ms: seal.now_ms,
+        };
+        let size = h.size();
+        let entry = self
+            .buf
+            .get_mut(..size)
+            .ok_or(Error::Invalid("group buffer"))?;
+        h.encode(entry).ok_or(Error::Invalid("group buffer"))?;
+        if let Some(tail) = entry.get_mut(HEADER + self.len..) {
+            tail.fill(0);
+        }
+        h.checksum = entry_checksum(entry, self.len).ok_or(Error::Invalid("group buffer"))?;
+        put(entry, 0, &h.checksum.0).ok_or(Error::Invalid("group buffer"))?;
+        Ok((entry, h))
+    }
+
+    /// The whole buffer, for reading entries back during recovery.
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.buf
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.buf
+    }
+
+    /// Lend the buffer out (no allocation: an empty `Vec` takes its
+    /// place) so that its bytes can be decoded while the engine changes.
+    pub fn take(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.buf)
+    }
+
+    pub fn restore(&mut self, buf: Vec<u8>) {
+        self.buf = buf;
+    }
+}
+
+/// The ring's place in the file. LSN `lsn` lives at ring position
+/// `lsn mod bytes`; an access crossing the end continues at the start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ring {
+    first_block: u64,
+    bytes: u64,
+}
+
+impl Ring {
+    pub fn new(first_block: u64, blocks: u64) -> Result<Self, Error> {
+        let bytes = blocks
+            .checked_mul(BLOCK64)
+            .filter(|&b| b >= MIN_RING)
+            .ok_or(Error::Invalid("log ring"))?;
+        first_block
+            .checked_add(blocks)
+            .and_then(|e| e.checked_mul(BLOCK64))
+            .ok_or(Error::Invalid("log ring"))?;
+        Ok(Self { first_block, bytes })
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// The storage spans of `len` bytes at `lsn`: up to the ring end,
+    /// then from its start.
+    fn spans(&self, lsn: u64, len: usize) -> Result<[(u64, usize); 2], Error> {
+        let len64 = len as u64;
+        if len64 > self.bytes {
+            return Err(Error::Invalid("log access larger than the ring"));
+        }
+        let pos = lsn % self.bytes;
+        let base = self.first_block * BLOCK64;
+        let first = usize::try_from((self.bytes - pos).min(len64))
+            .map_err(|_| Error::Invalid("log access"))?;
+        Ok([(base + pos, first), (base, len - first)])
+    }
+
+    pub fn read(&self, storage: &dyn Storage, lsn: u64, buf: &mut [u8]) -> Result<(), Error> {
+        let mut at = 0;
+        for (offset, n) in self.spans(lsn, buf.len())? {
+            if n > 0 {
+                let dst = buf
+                    .get_mut(at..at + n)
+                    .ok_or(Error::Invalid("log access"))?;
+                storage.read_at(dst, offset)?;
+                at += n;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn write(&self, storage: &dyn Storage, lsn: u64, buf: &[u8]) -> Result<(), Error> {
+        let mut at = 0;
+        for (offset, n) in self.spans(lsn, buf.len())? {
+            if n > 0 {
+                let src = buf.get(at..at + n).ok_or(Error::Invalid("log access"))?;
+                storage.write_at(src, offset)?;
+                at += n;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The smallest ring: one sector.
+const MIN_RING: u64 = SECTOR64;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use crate::sim::{Rng, SimStorage};
+
+    fn sample_ops() -> Vec<Op<'static>> {
+        vec![
+            Op::TreeNew { tree: 16, kind: 1 },
+            Op::Put {
+                tree: 16,
+                key: b"alpha",
+                value: b"one",
+            },
+            Op::Put {
+                tree: 16,
+                key: b"",
+                value: &[7; 300],
+            },
+            Op::Delete {
+                tree: 16,
+                key: b"alpha",
+            },
+            Op::TreeDrop { tree: 17 },
+        ]
+    }
+
+    fn seal_for(lsn: u64) -> Seal {
+        Seal {
+            lsn,
+            prev: H128::of(b"prev"),
+            store_epoch: [3; 16],
+            first_seq: 41,
+            now_ms: -12,
+        }
+    }
+
+    /// Decode an entry back into owned ops per transaction.
+    fn decode_all(payload: &[u8], count: u32) -> Result<Vec<(TxnView<'_>, Vec<Op<'_>>)>, Error> {
+        let mut txns = Txns::new(payload, count);
+        let mut out = Vec::new();
+        while let Some(t) = txns.next_txn()? {
+            let mut ops = t.ops();
+            let mut v = Vec::new();
+            while let Some(op) = ops.next_op()? {
+                v.push(op);
+            }
+            out.push((t, v));
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn encode_decode_round_trip() {
+        let ops = sample_ops();
+        let a = TxnRecord {
+            op_id: [1; 16],
+            digest: [2; 32],
+            expires_ms: 99,
+            result: b"res",
+            ops: &ops,
+        };
+        let b = TxnRecord {
+            op_id: [0; 16],
+            digest: [9; 32],
+            expires_ms: u64::MAX,
+            result: b"",
+            ops: &[],
+        };
+        let mut g = GroupBuf::new().unwrap();
+        g.encode(&a).unwrap();
+        g.encode(&b).unwrap();
+        assert_eq!(
+            g.payload_len(),
+            a.encoded_len().unwrap() + b.encoded_len().unwrap()
+        );
+        let (entry, h) = g.seal(&seal_for(8192)).unwrap();
+        assert_eq!(entry.len() % SECTOR, 0);
+        assert_eq!(verify(entry), Some(h));
+        assert_eq!((h.first_seq, h.count, h.last_seq()), (41, 2, 42));
+        let payload = &entry[HEADER..HEADER + h.payload_len()];
+        assert_eq!(validate(payload, 2).unwrap(), ops.len() as u64);
+        let got = decode_all(payload, 2).unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(
+            (got[0].0.op_id, got[0].0.digest, got[0].0.expires_ms),
+            (a.op_id, a.digest, a.expires_ms)
+        );
+        assert_eq!(got[0].0.result, b"res");
+        assert_eq!(got[0].1, ops);
+        assert!(got[1].1.is_empty());
+        // A count that disagrees with the payload is refused.
+        assert!(validate(payload, 1).is_err());
+        assert!(validate(payload, 3).is_err());
+        // The buffer is reused: a smaller second entry pads with zeros.
+        g.clear();
+        g.encode(&b).unwrap();
+        let (entry, h) = g.seal(&seal_for(0)).unwrap();
+        assert_eq!(entry.len(), SECTOR);
+        assert!(entry[HEADER + h.payload_len()..].iter().all(|&x| x == 0));
+        assert_eq!(verify(entry), Some(h));
+    }
+
+    #[test]
+    fn limits_refuse_before_appending() {
+        let mut g = GroupBuf::new().unwrap();
+        let big = vec![0u8; MAX_RESULT + 1];
+        let t = TxnRecord {
+            op_id: [0; 16],
+            digest: [0; 32],
+            expires_ms: 0,
+            result: &big,
+            ops: &[],
+        };
+        assert_eq!(g.encode(&t), Err(Error::Invalid("transaction too large")));
+        let long = vec![0u8; 70_000];
+        let ops = [Op::Delete {
+            tree: 1,
+            key: &long,
+        }];
+        let t = TxnRecord {
+            result: b"",
+            ops: &ops,
+            ..t
+        };
+        assert_eq!(
+            g.encode(&t),
+            Err(Error::Invalid("transaction field too long"))
+        );
+        let small = TxnRecord { ops: &[], ..t };
+        for _ in 0..MAX_COUNT {
+            g.encode(&small).unwrap();
+        }
+        assert_eq!(g.encode(&small), Err(Error::Busy("group full")));
+        assert_eq!(g.count(), MAX_COUNT);
+        // Payload: two 4 MiB transactions fill a group.
+        let mut g = GroupBuf::new().unwrap();
+        let value = vec![1u8; 4000];
+        let n = (MAX_TXN_PAYLOAD - 62) / (11 + 4000);
+        let ops: Vec<Op<'_>> = (0..n)
+            .map(|_| Op::Put {
+                tree: 1,
+                key: b"",
+                value: &value,
+            })
+            .collect();
+        let t = TxnRecord { ops: &ops, ..small };
+        g.encode(&t).unwrap();
+        g.encode(&t).unwrap();
+        assert_eq!(g.encode(&t), Err(Error::Busy("group full")));
+        let (entry, h) = g.seal(&seal_for(0)).unwrap();
+        assert!(entry.len() <= MAX_ENTRY);
+        assert_eq!(verify(entry), Some(h));
+    }
+
+    #[test]
+    fn decoder_refuses_blob_ops_and_unknown_codes() {
+        let mut g = GroupBuf::new().unwrap();
+        let ops = [Op::TreeDrop { tree: 5 }];
+        g.encode(&TxnRecord {
+            op_id: [0; 16],
+            digest: [0; 32],
+            expires_ms: 0,
+            result: b"",
+            ops: &ops,
+        })
+        .unwrap();
+        let (entry, h) = g.seal(&seal_for(0)).unwrap();
+        let mut payload = entry[HEADER..HEADER + h.payload_len()].to_vec();
+        let code = TXN_FIXED;
+        for (c, want) in [
+            (OP_BLOB_LINK, Error::Format("blob operation in the log")),
+            (OP_BLOB_REF, Error::Format("blob operation in the log")),
+            (0, Error::corrupt("log operation code", Corrupt::NO_BLOCK)),
+            (7, Error::corrupt("log operation code", Corrupt::NO_BLOCK)),
+        ] {
+            payload[code] = c;
+            assert_eq!(validate(&payload, 1), Err(want));
+        }
+    }
+
+    #[test]
+    fn seeded_mutations_never_panic() {
+        let ops = sample_ops();
+        let mut g = GroupBuf::new().unwrap();
+        for i in 0..3 {
+            g.encode(&TxnRecord {
+                op_id: [i; 16],
+                digest: [i; 32],
+                expires_ms: u64::from(i),
+                result: b"r",
+                ops: &ops,
+            })
+            .unwrap();
+        }
+        let (entry, h) = g.seal(&seal_for(4096)).unwrap();
+        let entry = entry.to_vec();
+        let mut rng = Rng::new(31);
+        // The padding is outside the checksum but must be zero.
+        let mut padded = entry.clone();
+        *padded.last_mut().unwrap() = 1;
+        assert_eq!(verify(&padded), None);
+        for _ in 0..3000 {
+            let mut bad = entry.clone();
+            for _ in 0..1 + rng.below(6) {
+                let at = rng.below(bad.len() as u64) as usize;
+                bad[at] = rng.next_u64() as u8;
+            }
+            if let Some(m) = verify(&bad) {
+                // Only a mutation that rewrote the same bytes passes.
+                assert_eq!(m, h);
+                assert_eq!(bad, entry);
+            }
+            // The payload decoder alone takes arbitrary bytes.
+            let count = 1 + rng.below(70) as u32;
+            let _ = validate(&bad[HEADER..HEADER + h.payload_len()], count);
+            let _ = decode_all(&bad[HEADER..], count);
+        }
+        // Arbitrary bytes.
+        for _ in 0..2000 {
+            let mut junk = vec![0u8; rng.below(400) as usize];
+            rng.fill(&mut junk);
+            let _ = EntryHeader::parse(&junk);
+            let _ = verify(&junk);
+            let _ = validate(&junk, 1 + rng.below(4) as u32);
+        }
+    }
+
+    #[test]
+    fn header_parse_checks_its_fields() {
+        let mut g = GroupBuf::new().unwrap();
+        g.encode(&TxnRecord {
+            op_id: [0; 16],
+            digest: [0; 32],
+            expires_ms: 0,
+            result: b"",
+            ops: &[],
+        })
+        .unwrap();
+        let (entry, _) = g.seal(&seal_for(0)).unwrap();
+        let entry = entry.to_vec();
+        for (at, v) in [(16usize, 0u8), (88, 1), (72, 0), (72, 65), (79, 1)] {
+            let mut bad = entry.clone();
+            if at == 72 {
+                bad[72..76].copy_from_slice(&u32::from(v).to_le_bytes());
+            } else {
+                bad[at] = v;
+            }
+            assert_eq!(EntryHeader::parse(&bad), None, "byte {at}");
+        }
+    }
+
+    #[test]
+    fn ring_wraps_at_its_end() {
+        let s = SimStorage::new(10 * BLOCK64, 10 * BLOCK64, 1).unwrap();
+        let ring = Ring::new(4, 2).unwrap();
+        assert_eq!(ring.bytes(), 2 * BLOCK64);
+        let mut data = vec![0u8; 3 * SECTOR];
+        Rng::new(2).fill(&mut data);
+        // LSN 3 laps in, one sector before the end: wraps after it.
+        let lsn = 3 * ring.bytes() + 3 * SECTOR64;
+        ring.write(&s, lsn, &data).unwrap();
+        let mut raw = vec![0u8; SECTOR];
+        s.read_at(&mut raw, 4 * BLOCK64 + 3 * SECTOR64).unwrap();
+        assert_eq!(raw, data[..SECTOR]);
+        s.read_at(&mut raw, 4 * BLOCK64).unwrap();
+        assert_eq!(raw, data[SECTOR..2 * SECTOR]);
+        let mut back = vec![0u8; 3 * SECTOR];
+        ring.read(&s, lsn, &mut back).unwrap();
+        assert_eq!(back, data);
+        // Nothing outside the ring was touched.
+        s.read_at(&mut raw, 6 * BLOCK64).unwrap();
+        assert!(raw.iter().all(|&b| b == 0));
+        let too_big = vec![0u8; 2 * BLOCK + 1];
+        assert!(ring.write(&s, 0, &too_big).is_err());
+        assert!(Ring::new(4, 0).is_err());
+    }
+
+    use crate::layout::BLOCK;
+}

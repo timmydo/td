@@ -8,6 +8,10 @@
 //! extents reserved for uploads in progress. Allocation takes only
 //! blocks clear in `busy`. `reserved` marks the reserved runs, which
 //! are the only ones `link` and `unreserve` accept.
+//!
+//! A dropped tree's pages are not queued as runs: `release_bulk` marks
+//! them in a bulk bitmap freed as one release, so a tree of any size
+//! can be dropped whatever room the queue has.
 
 use crate::bits::Bits;
 use crate::bytes::{put, u64_at};
@@ -65,6 +69,17 @@ pub struct FreeSet {
     /// While a writer group is marked: every block `alloc_low` gave it.
     allocs: Vec<u64>,
     marked: Option<ReleaseMark>,
+    /// Bulk-released blocks: one release freed when `bulk_after` is.
+    bulk: Bits,
+    bulk_count: u64,
+    bulk_after: u64,
+    /// What the marked group bulk-released, merged into `bulk` when the
+    /// group ends and made live again if it is rolled back.
+    group_bulk: Bits,
+    group_bulk_count: u64,
+    group_bulk_after: u64,
+    /// The release queue's capacity: [`RELEASE_RUNS`], lower in tests.
+    release_cap: usize,
 }
 
 fn page_count(blocks: u64) -> u64 {
@@ -120,6 +135,13 @@ impl FreeSet {
             low: grid_first,
             allocs: td_alloc::with_capacity(GROUP_ALLOCS)?,
             marked: None,
+            bulk: Bits::new(blocks)?,
+            bulk_count: 0,
+            bulk_after: 0,
+            group_bulk: Bits::new(blocks)?,
+            group_bulk_count: 0,
+            group_bulk_after: 0,
+            release_cap: RELEASE_RUNS,
         })
     }
 
@@ -141,9 +163,14 @@ impl FreeSet {
         self.blocks - self.busy_count
     }
 
-    /// Runs waiting in the release queue.
+    /// Releases waiting: queued runs, and the bulk release as one.
     pub fn pending_releases(&self) -> usize {
-        self.releases.len()
+        self.releases.len() + usize::from(self.bulk_count > 0)
+    }
+
+    /// Blocks waiting in the bulk release.
+    pub fn bulk_pending(&self) -> u64 {
+        self.bulk_count
     }
 
     pub fn index(&self) -> Pointer {
@@ -212,7 +239,13 @@ impl FreeSet {
 
     /// Release runs the queue can still take.
     pub fn release_room(&self) -> usize {
-        RELEASE_RUNS.saturating_sub(self.releases.len())
+        self.release_cap.saturating_sub(self.releases.len())
+    }
+
+    /// Shrink the release queue, to test what fills it.
+    #[cfg(test)]
+    pub(crate) fn cap_release_queue(&mut self, runs: usize) {
+        self.release_cap = runs.min(RELEASE_RUNS);
     }
 
     /// Allocations a marked group can still make.
@@ -240,6 +273,17 @@ impl FreeSet {
     pub fn unmark(&mut self) {
         self.marked = None;
         self.allocs.clear();
+        if self.group_bulk_count > 0 {
+            let FreeSet {
+                bulk, group_bulk, ..
+            } = self;
+            group_bulk.each(|b| bulk.set(b, true));
+            self.group_bulk.clear();
+            self.bulk_count += self.group_bulk_count;
+            self.bulk_after = self.bulk_after.max(self.group_bulk_after);
+            self.group_bulk_count = 0;
+            self.group_bulk_after = 0;
+        }
     }
 
     pub fn is_marked(&self) -> bool {
@@ -261,6 +305,25 @@ impl FreeSet {
             for b in r.start..r.start + u64::from(r.blocks) {
                 self.set_live(b, true);
             }
+        }
+        if self.group_bulk_count > 0 {
+            let FreeSet {
+                live,
+                live_count,
+                dirty_pages,
+                group_bulk,
+                ..
+            } = self;
+            group_bulk.each(|b| {
+                if !live.get(b) {
+                    live.set(b, true);
+                    *live_count += 1;
+                    dirty_pages.set(page_of(b), true);
+                }
+            });
+            self.group_bulk.clear();
+            self.group_bulk_count = 0;
+            self.group_bulk_after = 0;
         }
         for i in 0..self.allocs.len() {
             let b = self.allocs.get(i).copied().unwrap_or(0);
@@ -339,7 +402,7 @@ impl FreeSet {
         if (start..end).any(|b| !self.live.get(b)) {
             return Err(Error::Invalid("release of a block not live"));
         }
-        if self.releases.len() >= RELEASE_RUNS {
+        if self.releases.len() >= self.release_cap {
             return Err(Error::Busy("release queue full"));
         }
         td_alloc::push_back(
@@ -354,6 +417,29 @@ impl FreeSet {
         for b in start..end {
             self.set_live(b, false);
         }
+        Ok(())
+    }
+
+    /// Take a live block out of the newest state into the bulk release,
+    /// freed once the durable checkpoint has a commit sequence of at
+    /// least `after_commit` and no older snapshot is pinned. The bulk
+    /// waits for its newest member, which delays the others but never
+    /// frees one early.
+    pub fn release_bulk(&mut self, block: u64, after_commit: u64) -> Result<(), Error> {
+        self.run(block, 1)?;
+        if !self.live.get(block) {
+            return Err(Error::Invalid("release of a block not live"));
+        }
+        if self.marked.is_some() {
+            self.group_bulk.set(block, true);
+            self.group_bulk_count += 1;
+            self.group_bulk_after = self.group_bulk_after.max(after_commit);
+        } else {
+            self.bulk.set(block, true);
+            self.bulk_count += 1;
+            self.bulk_after = self.bulk_after.max(after_commit);
+        }
+        self.set_live(block, false);
         Ok(())
     }
 
@@ -392,6 +478,26 @@ impl FreeSet {
             }
         }
         self.releases.retain(|r| !ready(r));
+        if self.bulk_count > 0 && self.bulk_after <= durable_commit && self.bulk_after <= oldest_pin
+        {
+            let FreeSet {
+                busy,
+                busy_count,
+                low,
+                bulk,
+                ..
+            } = self;
+            bulk.each(|b| {
+                if busy.get(b) {
+                    busy.set(b, false);
+                    *busy_count -= 1;
+                    *low = (*low).min(b);
+                }
+            });
+            self.bulk.clear();
+            self.bulk_count = 0;
+            self.bulk_after = 0;
+        }
     }
 
     /// Write every changed bitmap page and a new index page to fresh
@@ -541,10 +647,24 @@ impl FreeSet {
         }
         let old_pages = self.pages.len() as u64;
         let pages = page_count(blocks);
-        for bits in [&mut self.live, &mut self.busy, &mut self.reserved] {
+        let FreeSet {
+            live,
+            busy,
+            reserved,
+            bulk,
+            group_bulk,
+            ..
+        } = self;
+        for bits in [
+            &mut *live,
+            &mut *busy,
+            &mut *reserved,
+            &mut *bulk,
+            &mut *group_bulk,
+        ] {
             bits.make_room(blocks)?;
         }
-        for bits in [&mut self.live, &mut self.busy, &mut self.reserved] {
+        for bits in [live, busy, reserved, bulk, group_bulk] {
             bits.set_len(blocks)?;
         }
         td_alloc::resize(
@@ -641,6 +761,38 @@ mod tests {
         assert!(!f.is_busy(a));
         assert_eq!(f.pending_releases(), 0);
         assert!(f.release(a, 1, 0, 0).is_err());
+    }
+
+    #[test]
+    fn bulk_release_takes_no_queue_room_and_rolls_back() {
+        let mut f = FreeSet::new(100, 10).unwrap();
+        let blocks: Vec<u64> = (0..20).map(|_| f.alloc_low().unwrap()).collect();
+        f.cap_release_queue(2);
+        // A marked group's bulk release is undone by its rollback.
+        let mark = f.mark().unwrap();
+        for &b in &blocks[..10] {
+            f.release_bulk(b, 4).unwrap();
+        }
+        assert!(f.release_bulk(blocks[0], 4).is_err(), "not live");
+        assert_eq!((f.release_room(), f.bulk_pending()), (2, 0));
+        f.rollback(mark, |_| {}).unwrap();
+        assert!(blocks.iter().all(|&b| f.is_live(b) && f.is_busy(b)));
+        // One that ends joins the bulk, which waits for its newest.
+        f.mark().unwrap();
+        for (i, &b) in blocks.iter().enumerate() {
+            f.release_bulk(b, if i < 10 { 4 } else { 6 }).unwrap();
+        }
+        f.unmark();
+        assert_eq!((f.bulk_pending(), f.pending_releases()), (20, 1));
+        assert!(blocks.iter().all(|&b| !f.is_live(b) && f.is_busy(b)));
+        f.reclaim(5, 9, u64::MAX);
+        assert_eq!(f.bulk_pending(), 20);
+        f.reclaim(6, 9, 5);
+        assert_eq!(f.bulk_pending(), 20, "a snapshot at 5 still reads them");
+        f.reclaim(6, 9, 6);
+        assert_eq!((f.bulk_pending(), f.pending_releases()), (0, 0));
+        assert!(blocks.iter().all(|&b| !f.is_busy(b)));
+        assert_eq!(f.alloc_low().unwrap(), blocks[0]);
     }
 
     #[test]

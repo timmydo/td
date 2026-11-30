@@ -190,6 +190,8 @@ struct State {
     faults: Faults,
     next_write: Option<WriteFault>,
     next_sync_fails: bool,
+    /// `Some(n)`: n more syncs succeed, then one fails.
+    sync_fails_after: Option<u64>,
     /// `Some(n)`: n more writes, syncs or extensions succeed.
     power: Option<u64>,
     off: bool,
@@ -254,7 +256,21 @@ impl State {
     }
 
     fn sync(&mut self) -> Result<(), IoError> {
-        if std::mem::take(&mut self.next_sync_fails) || self.rng.chance(self.faults.sync_error) {
+        let scheduled = match self.sync_fails_after {
+            Some(0) => {
+                self.sync_fails_after = None;
+                true
+            }
+            Some(n) => {
+                self.sync_fails_after = Some(n - 1);
+                false
+            }
+            None => false,
+        };
+        if std::mem::take(&mut self.next_sync_fails)
+            || scheduled
+            || self.rng.chance(self.faults.sync_error)
+        {
             let State { dirty, doomed, .. } = self;
             dirty.each(|unit| doomed.set(unit, true));
             dirty.clear();
@@ -331,6 +347,7 @@ impl SimStorage {
             faults: Faults::default(),
             next_write: None,
             next_sync_fails: false,
+            sync_fails_after: None,
             power: None,
             off: false,
             stats: SimStats::default(),
@@ -359,6 +376,12 @@ impl SimStorage {
 
     pub fn fail_next_sync(&self) -> Result<(), IoError> {
         self.lock(IoOp::Sync)?.next_sync_fails = true;
+        Ok(())
+    }
+
+    /// After `syncs` more successful syncs, the next one fails.
+    pub fn fail_sync_after(&self, syncs: u64) -> Result<(), IoError> {
+        self.lock(IoOp::Sync)?.sync_fails_after = Some(syncs);
         Ok(())
     }
 
@@ -473,6 +496,7 @@ impl SimStorage {
         st.power = None;
         st.next_write = None;
         st.next_sync_fails = false;
+        st.sync_fails_after = None;
         Ok(())
     }
 

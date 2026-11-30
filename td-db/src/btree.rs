@@ -816,9 +816,10 @@ impl<'c, S: Storage> Writer<'c, S> {
     /// frame dropped unwritten, every block it released is live again,
     /// and no frame is left unsealed.
     pub fn discard_group(&mut self, free: &mut FreeSet) -> Result<(), Error> {
-        let mark = self.mark.take().ok_or(Error::Invalid("no group"))?;
+        let mark = self.mark.ok_or(Error::Invalid("no group"))?;
         let cache = self.cache;
         let mut forgot = Ok(());
+        // A refused rollback leaves the mark, so the caller may retry.
         free.rollback(mark, |b| {
             if let Err(e) = cache.forget(b) {
                 if forgot.is_ok() {
@@ -826,8 +827,12 @@ impl<'c, S: Storage> Writer<'c, S> {
                 }
             }
         })?;
+        self.mark = None;
+        // Drop the unsealed frames even when a forget failed, so no
+        // frame of a block the rollback freed survives unsealed.
+        let dropped = cache.discard_unsealed();
         forgot?;
-        cache.discard_unsealed()?;
+        dropped?;
         self.broken = false;
         Ok(())
     }

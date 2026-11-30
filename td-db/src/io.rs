@@ -119,6 +119,15 @@ pub trait Clock: Send + Sync {
     fn monotonic_ns(&self) -> u64;
 }
 
+impl<T: Clock + ?Sized> Clock for &T {
+    fn wall_ms(&self) -> i64 {
+        (**self).wall_ms()
+    }
+    fn monotonic_ns(&self) -> u64 {
+        (**self).monotonic_ns()
+    }
+}
+
 /// Zeros for extension; static, so extending allocates nothing.
 static ZEROS: [u8; 1 << 20] = [0; 1 << 20];
 
