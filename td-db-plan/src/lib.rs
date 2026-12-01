@@ -39,6 +39,10 @@ pub const ROW_REGISTER: u8 = (LOOKUP_DEPTH + 1) as u8;
 pub const STACK_MAX: u16 = 128;
 /// Section 18's limits a statement's bounds are held to.
 pub const VISITS_MAX: u64 = 65_536;
+/// A command's statement's visits: its transaction's less the catalog
+/// head's get every program the executor makes reads first (DESIGN.md
+/// §15).
+pub const COMMAND_VISITS_MAX: u64 = VISITS_MAX - 1;
 pub const ROW_WRITES_MAX: u64 = 4_096;
 pub const TREE_OPS_MAX: u64 = 32_768;
 pub const LOG_MAX: u64 = 4 << 20;

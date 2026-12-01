@@ -24,7 +24,7 @@ mod resume;
 mod run;
 mod search;
 mod vacuum;
-mod value;
+pub(crate) mod value;
 mod write;
 
 #[cfg(test)]
@@ -37,24 +37,27 @@ mod write;
 )]
 mod tests;
 
+use crate::catalog::{head_is, HEAD_KEY};
 use access::{SnapAccess, TxAccess};
 use std::cell::RefCell;
 use std::hash::BuildHasher;
+use td_alloc::{Budget, BudgetVec};
 use td_db::blob::BlobAdd;
 use td_db::db::Snapshot;
-use td_db::engine::Abort;
+use td_db::engine::{Abort, CATALOG};
 use td_db::error::Error;
 use td_db::io::{Clock, Storage};
 use td_db::key::KEY_MAX;
 use td_db::row::{Field, ROW_MAX};
 use td_db::txn::{Program, Stop, Tx};
 use td_db::types::{Column, Type};
-use td_db_client::schema::{ExprKind, IndexKind, Run, Schema, Ty, TABLE_COLUMNS};
+use td_db_client::schema::{IndexKind, Run, Schema, Ty, TABLE_COLUMNS};
 use td_db_plan::{
     Body, Plan, Plans, FRAME_BODY, PLACES, QUERY_READS, REGISTERS, TRIGRAM_PART, WORK_MAX,
 };
-use value::{Loc, Src, V};
+use value::V;
 
+pub use crate::catalog::Catalog;
 pub use merge::{Merge, TrigramState, MERGE_ROWS, MERGE_SLICE, OVERFLOW_LIST};
 pub use td_db::types::Value;
 pub use vacuum::{Vacuum, VACUUM_MIN, VACUUM_SLICE};
@@ -140,6 +143,10 @@ pub enum ExecError {
     /// The query met a constraint: arithmetic that overflows, or a value
     /// a let lacks (code 0).
     Constraint(u16),
+    /// The store's schema is no longer the one the executor was built
+    /// for: an activation committed since (DESIGN.md §15). The client
+    /// reconnects with the new schema's digest.
+    SchemaChanged,
     Store(Error),
 }
 
@@ -154,85 +161,8 @@ pub(crate) enum Fail {
     Sink(ExecError),
 }
 
-/// The engine trees of a schema's tables and indexes, a trigram index
-/// owning [`TRIGRAM_TREES`] from its id. Migration will keep this in
-/// the catalog; until then it is an input.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Catalog {
-    tables: Vec<u32>,
-    indexes: Vec<u32>,
-}
-
 const ALLOC: ExecError = ExecError::Invalid("the executor's memory");
-const TREES: ExecError = ExecError::Invalid("tree ids past u32");
 const BAD: ExecError = ExecError::Invalid("a schema validation did not produce");
-
-fn copy_ids(ids: &[u32]) -> Result<Vec<u32>, ExecError> {
-    let mut v = td_alloc::with_capacity(ids.len()).map_err(|_| ALLOC)?;
-    for &x in ids {
-        td_alloc::push(&mut v, x).map_err(|_| ALLOC)?;
-    }
-    Ok(v)
-}
-
-impl Catalog {
-    pub fn new(tables: &[u32], indexes: &[u32]) -> Result<Self, ExecError> {
-        Ok(Self {
-            tables: copy_ids(tables)?,
-            indexes: copy_ids(indexes)?,
-        })
-    }
-
-    /// Consecutive trees from `first`: each table's, then each index's.
-    pub fn sequential(s: &Schema<'_>, first: u32) -> Result<Self, ExecError> {
-        let mut t = td_alloc::with_capacity(s.tables().len()).map_err(|_| ALLOC)?;
-        let mut i = td_alloc::with_capacity(s.indexes().len()).map_err(|_| ALLOC)?;
-        let mut next = first;
-        for _ in s.tables() {
-            td_alloc::push(&mut t, next).map_err(|_| ALLOC)?;
-            next = next.checked_add(1).ok_or(TREES)?;
-        }
-        for ix in s.indexes() {
-            td_alloc::push(&mut i, next).map_err(|_| ALLOC)?;
-            let n = if ix.kind == IndexKind::Trigram {
-                TRIGRAM_TREES
-            } else {
-                1
-            };
-            next = next.checked_add(n).ok_or(TREES)?;
-        }
-        Ok(Self {
-            tables: t,
-            indexes: i,
-        })
-    }
-
-    pub fn tables(&self) -> &[u32] {
-        &self.tables
-    }
-
-    pub fn indexes(&self) -> &[u32] {
-        &self.indexes
-    }
-
-    /// Every tree with its `tree_new` kind.
-    pub fn trees<'a>(&'a self, s: &'a Schema<'_>) -> impl Iterator<Item = (u32, u8)> + 'a {
-        let tables = self.tables.iter().map(|&t| (t, KIND_TABLE));
-        let indexes = self
-            .indexes
-            .iter()
-            .zip(s.indexes().iter().map(|ix| ix.kind == IndexKind::Trigram))
-            .flat_map(|(&i, tri)| {
-                let (n, kind) = if tri {
-                    (TRIGRAM_TREES, KIND_TRIGRAM)
-                } else {
-                    (1, KIND_INDEX)
-                };
-                (0..n).map(move |k| (i.saturating_add(k), kind))
-            });
-        tables.chain(indexes)
-    }
-}
 
 /// A span of the arena.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -311,6 +241,8 @@ pub(crate) struct LoopSlot {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct TableMeta {
     pub tree: u32,
+    /// The row format new rows are written in (DESIGN.md §15).
+    pub format: u16,
     pub first: u32,
     pub ncols: usize,
     /// In [`Meta::keys`] and [`Meta::pos`].
@@ -332,17 +264,16 @@ pub(crate) struct IndexMeta {
     pub indexed: usize,
 }
 
-/// Table and index codecs, built once.
-pub(crate) struct Meta {
-    pub tables: Vec<TableMeta>,
-    pub indexes: Vec<IndexMeta>,
-    pub keys: Vec<Column>,
-    pub pos: Vec<u8>,
-    pub fields: Vec<Field<'static>>,
-    pub field_pos: Vec<u8>,
-    /// Per schema column, its default (DESIGN.md §13) in `pool`.
-    pub defaults: Vec<Option<V>>,
-    pub pool: Vec<u8>,
+/// Table and index codecs, built once. A field a migration added
+/// reads its default, from the catalog's pool, in a row of a format
+/// before it.
+pub(crate) struct Meta<'s> {
+    pub tables: BudgetVec<TableMeta>,
+    pub indexes: BudgetVec<IndexMeta>,
+    pub keys: BudgetVec<Column>,
+    pub pos: BudgetVec<u8>,
+    pub fields: BudgetVec<Field<'s>>,
+    pub field_pos: BudgetVec<u8>,
 }
 
 /// One queued foreign key check (DESIGN.md §12: once, at the end).
@@ -379,35 +310,35 @@ pub(crate) struct Spent {
 /// Fixed buffers beside the arena: a key, a row, an index entry, a
 /// pending part, a result row.
 pub(crate) struct Scr {
-    pub kbuf: Vec<u8>,
-    pub rbuf: Vec<u8>,
-    pub ekey: Vec<u8>,
-    pub evalue: Vec<u8>,
-    pub part: Vec<u8>,
-    pub out: Vec<u8>,
+    pub kbuf: BudgetVec<u8>,
+    pub rbuf: BudgetVec<u8>,
+    pub ekey: BudgetVec<u8>,
+    pub evalue: BudgetVec<u8>,
+    pub part: BudgetVec<u8>,
+    pub out: BudgetVec<u8>,
     /// A text column's trigram set, sorted: sized by the widest text a
     /// trigram index of the schema reads.
-    pub tset: Vec<u8>,
+    pub tset: BudgetVec<u8>,
     /// Posting blocks' numbers, [`SLOT`] a block: a search's lists and
     /// candidates, or a merge's old, kept and rewritten block; none for
     /// a schema without a trigram index.
-    pub blocks: Vec<u32>,
+    pub blocks: BudgetVec<u32>,
 }
 
 /// A connection's per-statement state.
 pub(crate) struct State {
-    pub arena: Vec<u8>,
+    pub arena: BudgetVec<u8>,
     pub top: usize,
-    pub regs: Vec<Reg>,
-    pub lets: Vec<LetSlot>,
-    pub loops: Vec<LoopSlot>,
+    pub regs: BudgetVec<Reg>,
+    pub lets: BudgetVec<LetSlot>,
+    pub loops: BudgetVec<LoopSlot>,
     /// The continuation a cut query resumes from.
-    pub cont: Vec<u8>,
+    pub cont: BudgetVec<u8>,
     pub cont_len: usize,
     /// A query's positions, one per place (a lookup it can cut): the
     /// last key its walk read whole, at `KEY_MAX` a place, `None` until
     /// it reads one.
-    pub pos: Vec<u8>,
+    pub pos: BudgetVec<u8>,
     pub pos_len: [Option<usize>; PLACES],
     /// Each position's mode: past a row read, or a probe's end.
     pub pos_mode: [u8; PLACES],
@@ -435,12 +366,12 @@ pub(crate) struct State {
     /// mixed with the group's clock each run.
     pub fk_key: u64,
     pub fk_seed: u64,
-    pub fk: Vec<FkCheck>,
+    pub fk: BudgetVec<FkCheck>,
     pub fk_n: usize,
-    pub fk_bytes: Vec<u8>,
+    pub fk_bytes: BudgetVec<u8>,
     pub fk_used: usize,
     /// Open addressing over `fk`, for duplicates.
-    pub fk_set: Vec<u32>,
+    pub fk_set: BudgetVec<u32>,
     pub spent: Spent,
     /// A query's: a scan stopped it, and the rows it yielded.
     pub partial: bool,
@@ -478,7 +409,8 @@ pub(crate) struct Ctx<'c> {
 pub struct Executor<'s> {
     pub(crate) s: &'s Schema<'s>,
     pub(crate) p: &'s Plans,
-    pub(crate) meta: Meta,
+    pub(crate) c: &'s Catalog,
+    pub(crate) meta: Meta<'s>,
     pub(crate) st: State,
     pub(crate) scr: Scr,
 }
@@ -498,37 +430,41 @@ fn text_trigram_bytes(s: &Schema<'_>) -> usize {
         .unwrap_or(0)
 }
 
-fn filled<T: Copy>(n: usize, v: T) -> Result<Vec<T>, ExecError> {
-    td_alloc::filled(n, v).map_err(|_| ALLOC)
+fn filled<T: Copy>(b: &Budget, n: usize, v: T) -> Result<BudgetVec<T>, ExecError> {
+    BudgetVec::filled(b, n, v).map_err(|_| ALLOC)
 }
 
 impl<'s> Executor<'s> {
-    /// Everything a connection runs statements with, allocated now.
-    /// `key` tags its continuations: the server's, drawn once from the
-    /// random source when it starts and shared by every connection, so
-    /// a token outlives its connection but not the server process.
+    /// Everything a connection runs statements with, allocated now from
+    /// `budget`, over `s`, its plans `p` and `c`, the store's catalog
+    /// bound to `s`. `key` tags its continuations: the server's, drawn
+    /// once from the random source when it starts and shared by every
+    /// connection, so a token outlives its connection but not the
+    /// server process.
     pub fn new(
         s: &'s Schema<'s>,
         p: &'s Plans,
-        catalog: &Catalog,
+        c: &'s Catalog,
         key: &[u8; 32],
+        budget: &Budget,
     ) -> Result<Self, ExecError> {
-        if catalog.tables.len() != s.tables().len() || catalog.indexes.len() != s.indexes().len() {
+        if !c.bound_to(s) {
             return Err(ExecError::Invalid("the catalog is another schema's"));
         }
-        let meta = Meta::new(s, catalog)?;
+        let b = budget;
+        let meta = Meta::new(s, c, b)?;
         let cont_key = *key;
         let lets = p.plans().iter().map(|x| x.lets.len as usize).max();
         let loops = p.plans().iter().map(|x| usize::from(x.loops)).max();
         let st = State {
-            arena: filled(WORK_MAX as usize, 0)?,
+            arena: filled(b, WORK_MAX as usize, 0)?,
             top: 0,
-            regs: filled(NREGS, Reg::default())?,
-            lets: filled(lets.unwrap_or(0), LetSlot::default())?,
-            loops: filled(loops.unwrap_or(0), LoopSlot::default())?,
-            cont: filled(CONTINUATION_MAX, 0)?,
+            regs: filled(b, NREGS, Reg::default())?,
+            lets: filled(b, lets.unwrap_or(0), LetSlot::default())?,
+            loops: filled(b, loops.unwrap_or(0), LoopSlot::default())?,
+            cont: filled(b, CONTINUATION_MAX, 0)?,
             cont_len: 0,
-            pos: filled(PLACES * KEY_MAX, 0)?,
+            pos: filled(b, PLACES * KEY_MAX, 0)?,
             pos_len: [None; PLACES],
             pos_mode: [resume::PAST; PLACES],
             pos_rows: [0; PLACES],
@@ -543,11 +479,11 @@ impl<'s> Executor<'s> {
             work_limit: 0,
             fk_key: std::collections::hash_map::RandomState::new().hash_one(0x7464_6462_u64),
             fk_seed: 0,
-            fk: filled(FK_CHECKS, FkCheck::default())?,
+            fk: filled(b, FK_CHECKS, FkCheck::default())?,
             fk_n: 0,
-            fk_bytes: filled(FK_BYTES, 0)?,
+            fk_bytes: filled(b, FK_BYTES, 0)?,
             fk_used: 0,
-            fk_set: filled(FK_CHECKS * 2, u32::MAX)?,
+            fk_set: filled(b, FK_CHECKS * 2, u32::MAX)?,
             spent: Spent::default(),
             partial: false,
             rows: 0,
@@ -563,21 +499,22 @@ impl<'s> Executor<'s> {
             peak: 0,
         };
         let scr = Scr {
-            kbuf: filled(KEY_MAX, 0)?,
-            rbuf: filled(ROW_MAX, 0)?,
-            ekey: filled(KEY_MAX, 0)?,
-            evalue: filled(KEY_MAX, 0)?,
-            part: filled(TRIGRAM_PART as usize, 0)?,
-            out: filled(FRAME_BODY as usize, 0)?,
-            tset: filled(text_trigram_bytes(s), 0)?,
+            kbuf: filled(b, KEY_MAX, 0)?,
+            rbuf: filled(b, ROW_MAX, 0)?,
+            ekey: filled(b, KEY_MAX, 0)?,
+            evalue: filled(b, KEY_MAX, 0)?,
+            part: filled(b, TRIGRAM_PART as usize, 0)?,
+            out: filled(b, FRAME_BODY as usize, 0)?,
+            tset: filled(b, text_trigram_bytes(s), 0)?,
             blocks: {
                 let any = s.indexes().iter().any(|ix| ix.kind == IndexKind::Trigram);
-                filled(if any { SLOT * SLOTS } else { 0 }, 0)?
+                filled(b, if any { SLOT * SLOTS } else { 0 }, 0)?
             },
         };
         Ok(Self {
             s,
             p,
+            c,
             meta,
             st,
             scr,
@@ -601,6 +538,7 @@ impl<'s> Executor<'s> {
         let Body::Query(sel) = plan.body else {
             return Err(ExecError::Invalid("a command runs in a transaction"));
         };
+        self.current(snap)?;
         self.check_args(call)?;
         // A continuation is this executor's for this call, or refused.
         let given = continuation.unwrap_or_default();
@@ -672,6 +610,39 @@ impl<'s> Executor<'s> {
             }
             Err(Fail::Stop(Stop::Abort(_))) => Err(ExecError::Budget("a bound the plan derived")),
         }
+    }
+
+    /// Refuse a snapshot whose catalog is not this executor's: an
+    /// activation committed since it was built.
+    /// A missing catalog or head is `SchemaChanged`; any other error
+    /// is the store's.
+    pub(crate) fn current<S: Storage, C: Clock>(
+        &self,
+        snap: &Snapshot<'_, S, C>,
+    ) -> Result<(), ExecError> {
+        if snap.tree_info(CATALOG).map_err(ExecError::Store)?.is_none() {
+            return Err(ExecError::SchemaChanged);
+        }
+        let (version, digest) = (self.c.version(), self.c.digest());
+        match snap
+            .get(CATALOG, HEAD_KEY, |v| head_is(v, version, digest))
+            .map_err(ExecError::Store)?
+        {
+            Some(true) => Ok(()),
+            _ => Err(ExecError::SchemaChanged),
+        }
+    }
+
+    /// The same in the writer, first in every program the executor
+    /// makes: an activation earlier in the group, or since the
+    /// connection bound, aborts it `SchemaChanged`. One visit of the
+    /// transaction's (DESIGN.md §18).
+    pub(crate) fn current_in(&self, tx: &mut Tx<'_>) -> Result<(), Stop> {
+        let (version, digest) = (self.c.version(), self.c.digest());
+        if tx.get(CATALOG, HEAD_KEY, |v| head_is(v, version, digest))? != Some(true) {
+            return Err(Stop::Abort(Abort::SchemaChanged));
+        }
+        Ok(())
     }
 
     /// Where the last query resumes; empty unless it was partial.
@@ -799,12 +770,12 @@ impl<'s> Executor<'s> {
     pub(crate) fn mem_scr<'m>(
         &'m mut self,
         cx: &'m Ctx<'m>,
-    ) -> (value::Mem<'m>, &'m mut Scr, &'m Meta) {
+    ) -> (value::Mem<'m>, &'m mut Scr, &'m Meta<'s>) {
         (
             value::Mem {
                 arena: &self.st.arena,
                 literals: self.p.literals(),
-                pool: &self.meta.pool,
+                pool: self.c.pool(),
                 caller: cx.caller,
                 args: cx.args,
             },
@@ -827,35 +798,26 @@ pub(crate) fn constraint(cx: &Ctx<'_>, code: u16) -> Fail {
     }))
 }
 
-fn push<T>(v: &mut Vec<T>, x: T) -> Result<(), ExecError> {
-    td_alloc::push(v, x).map_err(|_| ALLOC)
+fn push<T>(v: &mut BudgetVec<T>, x: T) -> Result<(), ExecError> {
+    v.try_push(x).map_err(|_| ALLOC)
 }
 
-impl Meta {
-    fn new(s: &Schema<'_>, catalog: &Catalog) -> Result<Self, ExecError> {
+fn room<T>(b: &Budget, n: usize) -> Result<BudgetVec<T>, ExecError> {
+    td_alloc::BudgetVec::with_capacity(b, n).map_err(|_| ALLOC)
+}
+
+impl<'s> Meta<'s> {
+    fn new(s: &Schema<'_>, c: &'s Catalog, b: &Budget) -> Result<Self, ExecError> {
         let ncols = s.columns().len();
         let nkeys = s.parts().len().saturating_mul(2);
-        let mut literal = 0usize;
-        for c in s.columns() {
-            if let Some(d) = c.default {
-                if let Some(ExprKind::Str(n) | ExprKind::Bytes(n)) =
-                    s.exprs().get(d as usize).map(|e| e.kind)
-                {
-                    literal = literal.saturating_add(n.len as usize);
-                }
-            }
-        }
         let mut m = Meta {
-            tables: td_alloc::with_capacity(s.tables().len()).map_err(|_| ALLOC)?,
-            indexes: td_alloc::with_capacity(s.indexes().len()).map_err(|_| ALLOC)?,
-            keys: td_alloc::with_capacity(nkeys).map_err(|_| ALLOC)?,
-            pos: td_alloc::with_capacity(nkeys).map_err(|_| ALLOC)?,
-            fields: td_alloc::with_capacity(ncols).map_err(|_| ALLOC)?,
-            field_pos: td_alloc::with_capacity(ncols).map_err(|_| ALLOC)?,
-            defaults: filled(ncols, None)?,
-            pool: filled(literal, 0)?,
+            tables: room(b, s.tables().len())?,
+            indexes: room(b, s.indexes().len())?,
+            keys: room(b, nkeys)?,
+            pos: room(b, nkeys)?,
+            fields: room(b, ncols)?,
+            field_pos: room(b, ncols)?,
         };
-        let mut pool_at = 0usize;
         for (ti, t) in s.tables().iter().enumerate() {
             let key_start = m.keys.len();
             let mut in_key = [false; TABLE_COLUMNS];
@@ -875,29 +837,32 @@ impl Meta {
                 *in_key.get_mut(off).ok_or(BAD)? = true;
             }
             let field_start = m.fields.len();
-            for (off, c) in t.columns.ids().enumerate() {
-                let col = s.columns().get(c as usize).ok_or(BAD)?;
-                if let Some(d) = col.default {
-                    let v = default_value(s, d, col.ty, &mut m.pool, &mut pool_at)?;
-                    *m.defaults.get_mut(c as usize).ok_or(BAD)? = Some(v);
-                }
+            for (off, col_id) in t.columns.ids().enumerate() {
+                let col = s.columns().get(col_id as usize).ok_or(BAD)?;
                 if in_key.get(off).copied().unwrap_or(false) {
                     continue;
                 }
-                push(
-                    &mut m.fields,
-                    Field::new(Column {
-                        ty: col.ty,
-                        nullable: col.nullable,
-                        descending: false,
-                    }),
-                )?;
+                let column = Column {
+                    ty: col.ty,
+                    nullable: col.nullable,
+                    descending: false,
+                };
+                let since = *c.since().get(col_id as usize).ok_or(BAD)?;
+                // An older row lacks it and reads its default, null for
+                // a nullable column without one.
+                let field = if since == 0 {
+                    Field::new(column)
+                } else {
+                    Field::added(column, since, c.default_value(col_id).ok_or(BAD)?)
+                };
+                push(&mut m.fields, field)?;
                 push(&mut m.field_pos, u8::try_from(off).map_err(|_| BAD)?)?;
             }
             push(
                 &mut m.tables,
                 TableMeta {
-                    tree: *catalog.tables.get(ti).ok_or(BAD)?,
+                    tree: *c.tables().get(ti).ok_or(BAD)?,
+                    format: *c.formats().get(ti).ok_or(BAD)?,
                     first: t.columns.start,
                     ncols: t.columns.len as usize,
                     key: (key_start, t.primary.len as usize),
@@ -950,7 +915,7 @@ impl Meta {
             push(
                 &mut m.indexes,
                 IndexMeta {
-                    tree: *catalog.indexes.get(ii).ok_or(BAD)?,
+                    tree: *c.indexes().get(ii).ok_or(BAD)?,
                     table: u32::try_from(table).map_err(|_| BAD)?,
                     kind: ix.kind,
                     parts: (parts, ix.parts.len as usize),
@@ -988,7 +953,7 @@ impl Meta {
             .unwrap_or_default()
     }
 
-    pub fn fields_of(&self, t: &TableMeta) -> &[Field<'static>] {
+    pub fn fields_of(&self, t: &TableMeta) -> &[Field<'s>] {
         self.fields
             .get(t.fields.0..t.fields.0.saturating_add(t.fields.1))
             .unwrap_or_default()
@@ -999,55 +964,6 @@ impl Meta {
             .get(t.fields.0..t.fields.0.saturating_add(t.fields.1))
             .unwrap_or_default()
     }
-}
-
-/// A column's default literal, its bytes decoded into the pool.
-fn default_value(
-    s: &Schema<'_>,
-    d: u32,
-    ty: Type,
-    pool: &mut [u8],
-    at: &mut usize,
-) -> Result<V, ExecError> {
-    let e = s.exprs().get(d as usize).ok_or(BAD)?;
-    Ok(match e.kind {
-        ExprKind::Null => V::Null,
-        ExprKind::Bool(b) => V::Bool(b),
-        ExprKind::Int(n) => match ty {
-            Type::I64 => V::Int(i64::try_from(n).map_err(|_| BAD)?),
-            Type::Time => V::Time(i64::try_from(n).map_err(|_| BAD)?),
-            _ => V::Uint(n),
-        },
-        ExprKind::NegInt(n) => {
-            let v = 0i64.checked_sub_unsigned(n).ok_or(BAD)?;
-            if ty == Type::Time {
-                V::Time(v)
-            } else {
-                V::Int(v)
-            }
-        }
-        ExprKind::Str(n) | ExprKind::Bytes(n) => {
-            let out = pool.get_mut(*at..).ok_or(BAD)?;
-            let len = if matches!(e.kind, ExprKind::Str(_)) {
-                s.string_value(n, out)
-            } else {
-                s.bytes_value(n, out)
-            }
-            .ok_or(BAD)?;
-            let loc = Loc {
-                src: Src::Pool,
-                at: u32::try_from(*at).map_err(|_| BAD)?,
-                len: u32::try_from(len).map_err(|_| BAD)?,
-            };
-            *at = at.saturating_add(len);
-            match ty {
-                Type::Text(_) => V::Text(loc),
-                Type::Blob => V::Blob(loc),
-                _ => V::Bytes(loc),
-            }
-        }
-        _ => return Err(BAD),
-    })
 }
 
 /// A transaction's calls of commands: the program the writer runs.
@@ -1084,13 +1000,14 @@ impl Executor<'_> {
         self.st.fk_set.fill(u32::MAX);
         // Slots, not outcomes, depend on the seed: the same per group.
         self.st.fk_seed = (self.st.fk_key ^ tx.now_ms()).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.current_in(tx)?;
         for (i, call) in calls.iter().enumerate() {
             let n = u8::try_from(i).map_err(|_| Stop::Error(Error::Invalid("over 64 calls")))?;
             tx.set_call(n);
             self.check_args(call).map_err(|e| match e {
                 ExecError::Invalid(m) => Stop::Error(Error::Invalid(m)),
                 ExecError::Store(e) => Stop::Error(e),
-                ExecError::Budget(_) | ExecError::Constraint(_) => {
+                ExecError::Budget(_) | ExecError::Constraint(_) | ExecError::SchemaChanged => {
                     Stop::Error(Error::Invalid("call"))
                 }
             })?;

@@ -223,6 +223,10 @@ pub enum Abort {
     Constraint { call: u8, code: u16 },
     /// A run-time bound (DESIGN.md §12) stopped call `call`.
     Budget { call: u8 },
+    /// The program was compiled for another schema than the store's
+    /// (DESIGN.md §15): an activation committed since its caller
+    /// bound it.
+    SchemaChanged,
     /// The transaction's deadline passed: in the queue (`call` 0, never
     /// run) or while call `call` ran.
     Deadline { call: u8 },
@@ -477,6 +481,8 @@ struct RunState {
     /// The first pass: the deadline and the storage reads bind.
     first: bool,
     now_ms: u64,
+    /// The sequence the transaction commits at if it commits.
+    commit_seq: u64,
     deadline_ns: u64,
     call: u8,
     visits: u64,
@@ -500,6 +506,7 @@ impl RunState {
         Self {
             first: false,
             now_ms: 0,
+            commit_seq: 0,
             deadline_ns: u64::MAX,
             call: 0,
             visits: 0,
@@ -1260,10 +1267,11 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             };
             // It passed once against this state: anything else now is a
             // program that is not deterministic.
-            self.run_program(t, i, now, false).map_err(|s| match s {
-                Stop::Error(e) => e,
-                Stop::Abort(_) => REAPPLY_DIFFERS,
-            })?;
+            self.run_program(t, i, seq, now, false)
+                .map_err(|s| match s {
+                    Stop::Error(e) => e,
+                    Stop::Abort(_) => REAPPLY_DIFFERS,
+                })?;
         }
         self.txn_changed = false;
         self.txn_pending = self.db.free_set()?.pending_releases();
@@ -1390,7 +1398,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     /// pass and check what it left: the record's size, within the
     /// transaction's payload, and its blob changes.
     fn prepare(&mut self, t: &TxnRequest<'_>, i: usize, seq: u64, now: u64) -> Result<usize, Stop> {
-        self.run_program(t, i, now, true)?;
+        self.run_program(t, i, seq, now, true)?;
         let size = self.record_size(t)?;
         let blobs = std::mem::take(&mut self.txn_blobs);
         let r = self.validate_blobs(&blobs, seq);
@@ -1406,6 +1414,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         &mut self,
         t: &TxnRequest<'_>,
         i: usize,
+        seq: u64,
         now: u64,
         first: bool,
     ) -> Result<(), Stop> {
@@ -1417,6 +1426,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         self.run = RunState {
             first,
             now_ms: now,
+            commit_seq: seq,
             deadline_ns: if first { t.deadline_ns } else { u64::MAX },
             reads: Reads::new(if first { MAX_READS } else { u64::MAX }),
             answer: i,
@@ -3336,6 +3346,15 @@ impl<S: Storage + Copy, C: Clock> Engine<'_, S, C> {
 impl<S: Storage + Copy, C: Clock> Access for Engine<'_, S, C> {
     fn now_ms(&self) -> u64 {
         self.run.now_ms
+    }
+
+    fn commit_seq(&self) -> u64 {
+        self.run.commit_seq
+    }
+
+    fn store_epoch(&self) -> [u8; 16] {
+        // A transaction runs only once its epoch is the store's.
+        self.store.superblock().store_epoch
     }
 
     fn set_call(&mut self, call: u8) {
@@ -9726,6 +9745,41 @@ mod tests {
 
     fn strs(keys: &[&str]) -> Vec<Vec<u8>> {
         keys.iter().map(|k| k.as_bytes().to_vec()).collect()
+    }
+
+    /// A program reads the sequence it commits at, dense across a group
+    /// whose member between aborts, and its epoch, as a ledger row
+    /// records them.
+    #[test]
+    fn a_program_knows_its_commit_sequence() {
+        let s = sim(85);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let base = e.commit_seq();
+        let tell = Prog(|tx: &mut Tx<'_>| {
+            assert_eq!(tx.store_epoch(), [8; 16]);
+            tx.result(&tx.commit_seq().to_le_bytes())
+        });
+        // The member after the first would commit at the next one.
+        let abort = Prog(|tx: &mut Tx<'_>| {
+            assert_eq!(tx.commit_seq(), base + 2);
+            Err(Stop::Abort(Abort::Constraint { call: 0, code: 1 }))
+        });
+        let reqs = [
+            Request::Txn(with(&e, &tell)),
+            Request::Txn(with(&e, &abort)),
+            Request::Txn(with(&e, &tell)),
+        ];
+        let o = e.run_group(&reqs).unwrap();
+        let r = o.results().to_vec();
+        assert_eq!(r[0], Outcome::Committed(base + 1));
+        assert!(matches!(r[1], Outcome::Aborted(_)));
+        assert_eq!(r[2], Outcome::Committed(base + 2));
+        for (i, want) in [(0, base + 1), (2, base + 2)] {
+            let got = e.answer_result(i).unwrap();
+            assert_eq!(u64::from_le_bytes(got.try_into().unwrap()), want);
+        }
     }
 
     /// Reads see the transaction's own writes: a put replaces, a second

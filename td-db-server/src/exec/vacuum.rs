@@ -70,6 +70,7 @@ impl Program for Vacuum<'_, '_> {
             .exec
             .try_borrow_mut()
             .map_err(|_| Stop::Error(Error::Invalid("the executor is running")))?;
+        exec.current_in(tx)?;
         let mut a = TxAccess { tx, visits: 0 };
         exec.vacuum_step(&mut a, self.index, self.slice)
             .map_err(super::stop)

@@ -218,12 +218,20 @@ impl Executor<'_> {
             .arena
             .get(r.buf.row.at..r.buf.row.at.saturating_add(r.buf.row.len))
             .ok_or_else(bad)?;
-        let schema = RowSchema::new(0, fields).map_err(|_| bad())?;
+        let schema = RowSchema::new(t.format, fields).map_err(|_| bad())?;
         let decoded = schema
             .decode(row)
             .map_err(|_| Fail::Invalid("a row that does not decode"))?;
         let rat = r.buf.row.at;
         for (i, &off) in fpos.iter().enumerate() {
+            // A field the row's format predates reads the default the
+            // catalog holds, null for none (DESIGN.md §15).
+            if i >= decoded.stored() {
+                let col = t.first.saturating_add(u32::from(off));
+                *cells.get_mut(usize::from(off)).ok_or_else(bad)? =
+                    self.c.default_of(col).unwrap_or(V::Null);
+                continue;
+            }
             let v = decoded
                 .get(i)
                 .map_err(|_| Fail::Invalid("a row that does not decode"))?;

@@ -77,6 +77,8 @@ pub struct TxCursor {
 /// What a running transaction may do; the engine's side of a [`Tx`].
 pub(crate) trait Access {
     fn now_ms(&self) -> u64;
+    fn commit_seq(&self) -> u64;
+    fn store_epoch(&self) -> [u8; 16];
     fn set_call(&mut self, call: u8);
     fn get(&mut self, tree: u32, key: &[u8], f: &mut dyn FnMut(&[u8])) -> Result<bool, Stop>;
     fn open(
@@ -107,6 +109,19 @@ impl Tx<'_> {
     /// and when it is applied again.
     pub fn now_ms(&self) -> u64 {
         self.access.now_ms()
+    }
+
+    /// The commit sequence the transaction takes if it commits: one
+    /// past the last commit before it, the same when its group is
+    /// applied again.
+    pub fn commit_seq(&self) -> u64 {
+        self.access.commit_seq()
+    }
+
+    /// The store epoch the transaction carries: it runs only when that
+    /// is the store's.
+    pub fn store_epoch(&self) -> [u8; 16] {
+        self.access.store_epoch()
     }
 
     /// The call the program is running, which the engine's own aborts

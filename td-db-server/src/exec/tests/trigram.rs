@@ -267,7 +267,7 @@ pub(super) fn merge(
     if matches!(o, Outcome::Committed(_)) {
         after(e, &mut w.m, base, ii, &b);
     }
-    check_state(e, &w.m, &w.cat);
+    check_state(e, &w.m, w.cat);
     o
 }
 
@@ -334,11 +334,11 @@ fn tri_world<R>(
     let s = schema(TRI);
     let p = plans(&s);
     with_store(|db, e| {
-        let cat = create_trees(e, &s);
-        let mut ex = Executor::new(&s, &p, &cat, &key()).unwrap();
+        let cat = bootstrap(e, &s);
+        let mut ex = Executor::new(&s, &p, &cat, &key(), &budget()).unwrap();
         let mut w = World {
             s: &s,
-            cat,
+            cat: &cat,
             m: Model::new(&s, NOW),
         };
         f(db, e, &mut ex, &mut w)
@@ -487,7 +487,7 @@ fn the_cap_refuses_at_1024_until_a_merge() {
         let busy = Outcome::Rejected(td_db::error::Error::Busy(BUSY_TRIGRAM));
         let a = put(5001);
         assert_eq!(command(e, ex, "r", &[(st, &a, &[])]).0, busy);
-        check_state(e, &w.m, &w.cat);
+        check_state(e, &w.m, w.cat);
         // A delete of a pending row frees a place; so does a merge.
         w.both(e, ex, "r", &[("del", vec![u(1), u(0)])], &[])
             .unwrap();
@@ -814,8 +814,8 @@ fn merging_searching_and_vacuuming_allocate_nothing() {
             }
         });
         assert_ne!(b, dump(e, base + POSTINGS));
-        check_state(e, &w.m, &w.cat);
-        check_state(e, &w.m, &w.cat);
+        check_state(e, &w.m, w.cat);
+        check_state(e, &w.m, w.cat);
     });
 }
 
@@ -932,7 +932,7 @@ fn vacuum(
             }
         }
     }
-    check_state(e, &w.m, &w.cat);
+    check_state(e, &w.m, w.cat);
     o
 }
 
@@ -1116,7 +1116,7 @@ fn merge_quietly(e: &mut Eng<'_>, ex: &mut Executor<'_>, w: &mut World<'_>, ii: 
     for _ in 0..100_000 {
         let s = state(e, ex, ii);
         if s.pending == 0 && !s.merging {
-            check_state(e, &w.m, &w.cat);
+            check_state(e, &w.m, w.cat);
             return;
         }
         e.checkpoint().unwrap();

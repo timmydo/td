@@ -35,7 +35,11 @@ checks with `td-fs` (section 16, "Roles"). The other two are std:
 and `td-db-plan`. Its executor runs td-db-plan's plans on `td-db`'s
 snapshots and transactions, and tags a query's continuation with
 `td-primitives`' SHA-256 and HMAC under a key the server process draws
-from its random source when it starts; the process adds `td-fs`. A
+from its random source when it starts; its catalog (section 15) hashes
+the schema source with the same SHA-256; the process adds `td-fs`.
+td-db-client's schema module also classifies a migration's
+differences (section 15), pure over two validated trees, so an admin
+tool can run it offline. A
 consumer such as td-mta depends on `td-db-client`, and `td-primitives`
 for the digest, and never links the engine. Tests use `td_fs::TempDir`.
 `td-db`, `td-db-client`, `td-db-plan` and `td-db-types` are
@@ -202,8 +206,9 @@ off  len  field
 176  24   free_set_root   pointer to the free-set index page
 200  8    blocks_used
 208  8    flags           bit 0 barrier, bit 1 follower
-216  8    schema_version
-224  32   schema_digest   SHA-256 of the active schema source
+216  40   reserved        written zero, ignored on read: the
+                          schema's version and digest are the
+                          catalog head's (section 15)
 256  ..   zero
 ```
 
@@ -949,8 +954,10 @@ whose limit is computed from the configuration and the schema limits
 (section 13); a child budget per subsystem. After open no request path
 reserves: per-connection arenas, the writer's overlay, the group
 buffer, the release queue, reader slots and plan storage are fixed. The
-schema's child holds room for two schemas and their plans, so a
-migration (section 15) builds the new beside the active one. An
+schema's child holds room for two schemas, their sources, catalogs
+and plans, so a migration (section 15) builds the new beside the
+active one; at open the server reads the stored source and parses and
+plans it there again (plans are not stored). An
 exhausted arena is a typed error (`Busy`, `Budget`, `TooLarge`), never
 growth.
 
@@ -962,6 +969,7 @@ growth.
 | Free set | 6 bitmaps of `block_count` / 8 B, 512 KiB group log |
 | Reader slots | 24 B each |
 | Writer overlay and group buffer | 16 MiB + 8 MiB |
+| Schema sources | 2 × 1 MiB |
 | Schema trees | 2 × 20.5 MiB, and 4.5 MiB while one parses |
 | Plans and catalog | 2 × 4 MiB |
 | Release queue, blob reservations | 2 MiB |
@@ -1138,15 +1146,17 @@ blob changes, drops of trees the group held, creations, rows in key
 order (a delete in a tree the transaction created is left out), then
 the receipt.
 
-A program must be deterministic given what it reads through `Tx` and
-its parameters. Its only clock is `Tx::now_ms`, the group's clock,
-fixed for the group and kept when it is applied again; no counter or
-other state may outlive a run. Re-applying a discarded group (below)
-runs each member's program again from scratch against the same state,
-without the deadline and storage-read bounds, which it passed once.
-The engine keeps a digest of each member's record and result from the
-first pass; a re-run that writes or answers otherwise fails the store,
-since the members judged after it saw the first.
+A program must be deterministic given what it reads through `Tx` and its
+parameters. Its only clock is `Tx::now_ms`, the group's clock, fixed for
+the group and kept when it is applied again; no counter or other state
+may outlive a run. `Tx::commit_seq` is the sequence it commits at if it
+commits, one past the last commit before it, the same when applied
+again; an activation's ledger row records it. Re-applying a discarded
+group (below) runs each member's program again from scratch against the
+same state, without the deadline and storage-read bounds, which it
+passed once. The engine keeps a digest of each member's record and
+result from the first pass; a re-run that writes or answers otherwise
+fails the store, since the members judged after it saw the first.
 
 Application is guarded, not reserved for the worst case. Before each
 transaction, if unsealed pages pin more than a quarter of the cache, or
@@ -1229,11 +1239,13 @@ next call.
 The server's answer is `Committed(commit_seq, results)` or
 `Aborted(call, code)`, where code is a declared abort code or one of
 `Constraint`, `Budget`, `Space`, `Deadline`, `Expired`, `Abandoned`,
-`Mismatch`, `EpochChanged`. Both are definite. The client library reports:
+`Mismatch`, `EpochChanged`, `SchemaChanged`. Both are definite. The
+client library reports:
 
 The engine's own answer per request is `Committed(commit_seq)`;
 `Aborted` with `EpochChanged`, `Expired`, `Mismatch`, `Abandoned`, or
-a program's `Constraint`, `Budget` or `Deadline` and its call;
+a program's `Constraint`, `Budget` or `Deadline` and its call, or its
+`SchemaChanged` (section 15);
 `Rejected` with an engine refusal, nothing applied (`Invalid`, `Space`,
 `Busy`; the server reports `Space` as that code and `Busy` as
 retryable); and, for `Resolve`, `Absent` or `Forgotten`.
@@ -1293,14 +1305,20 @@ snapshot also look up a receipt's head by role and `op_id` alone
 statements again; `run_group` decides again against the newest state.
 
 Role and statement ids are assigned by the catalog when a version
-declaring them activates, from counters in the schema ledger, and are
-never reused within a store: a role or statement removed and declared
-again gets a new id. They are not declaration indexes, so a migration
-cannot move one role onto another's receipts. At most 16 roles are live;
-ids are `u16` (role 0 is never assigned) and `u32`, and a store that
-exhausts them is exported and imported, which renumbers them and drops
-receipts. Two roles presenting one `op_id` name two operations, and
-neither can read, replay or fence the other's.
+declaring them activates, from counters in the catalog head that each
+ledger row records, and are never reused within a store. A role or
+statement is the same one across versions by name: declared in both, it
+keeps its id, whatever its body, parameters or grants became; a new name
+takes the next id; a removed one's id is dead, and a role or statement
+removed and declared again gets a new id. A first version numbers its
+roles and statements from 1 in declaration order. They are not
+declaration indexes, so a migration cannot move one role onto another's
+receipts. At most 16 roles are live; ids are `u16` (role 0 is never
+assigned, and 65,535 is the admin's, under which activations' receipts
+are filed) and `u32`, and a store that exhausts them is exported and
+imported, which renumbers them and drops receipts. Two roles presenting
+one `op_id` name two operations, and neither can read, replay or fence
+the other's.
 
 The request digest is computed by the engine: SHA-256 over the role id
 (`u16` big endian), the store epoch, `expires_ms` (`u64` big endian) and
@@ -1770,9 +1788,10 @@ changes, foreign key checks, result rows and bytes, and working memory.
 It multiplies through `for` (an array's length or a let's rows) and
 joins (each lookup's rows times the next one's visits), and refuses,
 located at the construct whose sum crosses one, a statement over a
-section 18 limit: 65,536 visits, 4,096 row writes, 32,768 tree
-operations, 4 MiB of log, 64 blob changes, 256 KiB of working memory, a
-let over 1,024 rows, a query's row over a frame, a command's result over
+section 18 limit: 65,536 visits (a command's 65,535, the catalog
+head's get beside them), 4,096 row writes, 32,768 tree operations, 4
+MiB of log, 64 blob changes, 256 KiB of working memory, a let over
+1,024 rows, a query's row over a frame, a command's result over
 16 KiB, a query walking more than 8 lookups that are not a full unique
 key (each a place in its continuation), or one walking none that makes
 over 512 gets, which at 8 pages a get could pass its storage reads,
@@ -1873,9 +1892,11 @@ trigram intersection.
 ### Execution
 
 td-db-server's `exec` module runs plans. An `Executor` is made once a
-connection from the schema, its plans and a `Catalog` mapping each
-table and index to its tree (a trigram index takes five consecutive
-ids), and reserves then all it uses: the 256 KiB arena, registers,
+connection from the schema, its plans and the store's `Catalog`
+(section 15), read from the store and bound to that schema: each
+table's and index's tree (a trigram index takes five consecutive ids),
+each table's row format and the column defaults. It takes from the
+caller's `Budget` all it uses: the 256 KiB arena, registers,
 let and loop slots, the continuation, the foreign key queue, and,
 with a trigram index, six slots of 1,024 numbers for the posting
 blocks a search or merge holds; it
@@ -1883,7 +1904,10 @@ takes the server's continuation key, one for every connection. A
 query runs on a `Snapshot`, handing each result row to the caller's
 sink; a command is a `txn::Program` the writer runs over `Tx`, its
 clock `Tx::now_ms` and `caller()` the role it was called as, reading
-nothing else, so a re-applied group decides the same. Grants are the
+nothing else, so a re-applied group decides the same. A query first
+reads its snapshot's catalog head and a command's program the
+writer's: another version or digest than the executor's is
+`SchemaChanged`, nothing run. Grants are the
 server's to check before either runs.
 
 - Arguments are checked against their parameters' types and bounds
@@ -1918,8 +1942,9 @@ server's to check before either runs.
   statement's derived bounds: one past aborts `Budget` naming the
   call, and fails a query. The engine counts more: a cursor's passes
   over the transaction's own deletes, which planning adds to the
-  bounds, the calls together, and the end's foreign key checks; its
-  per transaction `Budget` holds those. A statement's buffers come
+  bounds, the calls together, the end's foreign key checks and the
+  catalog head's get (section 15); its per transaction `Budget` holds
+  those. A statement's buffers come
   from the arena up to its plan's working memory and no further. A
   query meeting a constraint, arithmetic that overflows, fails
   `Constraint`.
@@ -1964,7 +1989,9 @@ server's to check before either runs.
   order, every position or verdict at or after its given one.
 - A continuation is the server's token: its payload closed by a tag,
   HMAC-SHA-256 under the 32-byte key the server draws when it starts,
-  its first 16 bytes, over a format byte, the statement, the caller
+  its first 16 bytes, over a format byte, the schema's digest (a
+  statement of the same index in another version may read
+  otherwise), the statement, the caller
   (refused past a `u16` length), a SHA-256 of the arguments (each
   value tagged by kind, a variable one by its length) and the
   payload. One whose tag does not verify, compared in constant time,
@@ -2043,9 +2070,10 @@ progress and under the key `00` a vacuum pass's cursor.
   960, the old key deleted if its first number changed, and the count put. A
   list's worst case is 962 visits, 4 tree operations and 8,264 log bytes, so
   a step stops at `slice` lists or at the first whose worst case the
-  engine's bounds no longer hold (65,536 visits less 258 for reading the
-  slice, four a row and its progress and counter; 32,768 operations; 4 MiB
-  less 64 KiB), and the next step goes on. Once every list is done, steps
+  engine's bounds no longer hold (65,536 visits less the catalog head's
+  get and 258 for reading the slice, four a row and its progress and
+  counter; 32,768 operations; 4 MiB less 64 KiB), and the next step goes
+  on. Once every list is done, steps
   delete the slice's pending parts, a part a unit, and take each row whose
   last part goes off the counter's pending. The progress (scope, the slice's
   bound, next list, rows finished, and each row's number and the part its
@@ -2131,33 +2159,116 @@ large documents saturate them.
 
 ## 15. Migration
 
-The schema ledger holds one row per applied version: version, SHA-256
-of the schema source, SHA-256 of the migration program, `store_epoch`,
-commit sequence and time, and the next role and statement ids
-(section 12). A migration from `v` to `v+1` is a new source
-plus a program of one-shot commands. Only the admin role migrates.
+A store's catalog records its active schema; its schema ledger, every
+version it ever applied. Only the admin role migrates.
 
-- **Prepare**, online: the compiler validates the new source against
-  the old catalog and classifies each difference. New tables, new
-  nullable or defaulted columns, new or removed statements, roles,
-  channels and grants are instant. A new index, `check` or foreign key
-  is built or validated by maintenance transactions in bounded slices
-  while the writer maintains it for concurrent writes. Program commands
-  run as ordinary bounded transactions and must be written resumably.
-- **Activate**: one transaction swaps the catalog, appends the ledger
-  row and bumps `schema_version`. From that commit every connection
-  bound to the old digest is answered `SchemaChanged` and must
-  reconnect with the new one. There is no window with two live schemas.
-- Removing a column or changing a type is not online in this format:
-  add the new column and copy by program. A row format holds every
-  column ever added, in order, so a dropped column stays stored, no
-  statement reads it, and only an export and import rewrites rows
-  without it.
+```text
+catalog (1)  key part:u8 [chunk:u32be]
+  (0)        head: format:u16 version:u64 digest[32] source_len:u32
+             map_len:u32 next_role:u16 next_statement:u32
+             next_tree:u32
+  (1, n)     the source, 3,968 bytes a chunk but the last
+  (2, n)     the map, chunked the same
+ledger (2)   key version:u64be
+             source_sha256[32] program_sha256[32] store_epoch[16]
+             commit_seq:u64 now_ms:u64 next_role:u16
+             next_statement:u32
+```
 
-Activation has an operation id like any transaction, so an uncertain
-activation is resolved by `Resolve`. A store whose ledger or digest
-does not match what a client presents refuses it; a server refuses to
-open a store whose catalog format it does not know.
+Values are little endian. The map counts the tables (`u16`), indexes
+(`u16`), columns (`u16`), roles (`u8`) and statements (`u16`), then
+gives, each by declaration index: a table's tree (`u32`) and row
+format (`u16`); the format that added a column (`u16`, 0 for one
+every row stores); an index's first tree (`u32`) and the trees it owns
+(`u8`, 1 or a trigram index's 5); a role's id (`u16`); a statement's
+id (`u32`). The digest is the SHA-256 of the source, the one `Hello`
+presents (section 13). A ledger row's commit sequence and time are
+its activation's own; a migration without a program records zeros
+for the program's digest. The head's format is 1: a server refuses to
+open a store whose catalog format it does not know, and a source that
+does not hash to the head's digest. Reading refuses a map whose values
+no activation writes: a tree outside 16 to the head's `next_tree` or
+held twice, an index owning other than 1 or 5, a role id 0, 65,535 or
+past `next_role`, a statement id 0 or past `next_statement`, either
+twice; binding, a source of another digest than the head's and a
+column whose format passes its table's or precedes an earlier
+column's. The head is the schema's one record: the superblock keeps
+none (section 3), and `Ready` reports the head's version.
+
+Plans are not stored. At open the server reads the source, parses,
+validates and plans it again under the schema's child budget (section
+10), and binds the catalog to the tree, which must have its counts;
+the source is the one truth, and plans cannot disagree with it.
+
+Tree ids are never reused either. A first version's tables, then its
+indexes, take ids from 16 in declaration order; afterwards a new table
+or index takes the head's `next_tree` onward, and a table or index
+present in both versions, by name, keeps its trees. Prepare refuses,
+typed, a version whose trees with the catalog's two pass the 4,093 a
+client may hold (section 12).
+
+- **Bootstrap**: a new store's first catalog is its source's, at the
+  version it declares, at least 1. One activation (below) from no
+  catalog creates the catalog and ledger trees and every tree of the
+  schema, and writes the first ledger row.
+- **Prepare**, online: the new source is parsed, validated and
+  planned beside the active one, then td-db-client's
+  `schema::migrate::classify` matches its tables, their columns and
+  their indexes to the old ones by name and classifies each
+  difference, refusing at the first that is not instant, by kind,
+  message and place. The new source names the same store and declares
+  the next version. Instant: new tables, with any indexes, checks and
+  foreign keys, since they are empty; new nullable or defaulted columns
+  after all of an existing table's; removed indexes, whose trees the
+  activation drops, checks and foreign keys; a foreign key's cascade
+  bound; the default of a column every row stores; and any change of
+  statements, roles, channels, aborts and grants. A table that gains
+  columns takes its next row format, which adds them.
+- **Activate**: one transaction swaps the catalog's head, source and
+  map and appends the ledger row, its store epoch the transaction's
+  own. It is a `txn::Program` sent under
+  the admin's role id with an operation id like any transaction, whose
+  request digest covers the new version, the new source's and the
+  program's digests and the old source's; its result is the new
+  version. It first reads the head: one that is no longer the version
+  and digest the migration was prepared from, which it records, aborts
+  `SchemaChanged`, nothing applied. From
+  its commit every connection bound to the old digest is answered
+  `SchemaChanged` and must reconnect with the new one: an executor
+  checks the head before every query and in every transaction's
+  program, so a command queued behind an activation in its own group
+  aborts too, while a snapshot taken before the activation still holds
+  the old schema and serves it. There is no window with two live
+  schemas. An uncertain activation is resolved by `Resolve` under the
+  admin's role. Dropping a removed index reads its internal pages,
+  never a leaf, outside the transaction's 256 storage reads and its
+  deadline, the writer stalled for them: a GiB of index is 131,072
+  pages, and short keys' half-full nodes of some 120 children make
+  about 1,100 of them internal, 9 MiB read; separators near the
+  1,120-byte key limit leave as few as 3 children a node, up to some
+  40% of the pages. The sim's drop of 16,384 entries in 61 pages reads
+  2 blocks.
+- **Not online** in this format: removing a table or a column,
+  changing a column's type or nullability or moving it, a new column
+  before an old one, changing a primary key, a trigram index's scope
+  or column, or the default of a column a migration added, which rows
+  of older formats read. Add the new column and copy by program
+  instead. A row format holds every column ever added, in order, so a
+  dropped column would stay stored with no statement reading it; only
+  an export and import rewrites rows without it.
+- **Built by maintenance**: a new index, `check` or foreign key on an
+  existing table, and a changed plain or unique index, are to be built
+  or validated by maintenance transactions in bounded slices while the
+  writer maintains them for concurrent writes. That is not built:
+  Prepare refuses them with a message that says so.
+- **Program**: a migration's one-shot commands, run as ordinary
+  bounded transactions and written resumably, are not built; the
+  ledger has their digest's place.
+
+Each table's rows are written in its row format, 0 at first. A row of
+an older format lacks the fields added after it and reads their
+default, null for a nullable column without one; nothing rewrites a
+row but a write to it, which writes the table's format.
 
 ## 16. Server
 
@@ -2229,7 +2340,8 @@ by the declared parameter and result types, with no self-description.
 | `Now` | `Time(now_ms)` |
 | admin: `Stats`, `Checkpoint`, `Verify`, `Backup`, `Follow`, `Prepare`, `Activate`, `SetBarrier`, `Grow` | streams or status |
 
-A `Query` outside `Begin` runs on its own snapshot. `Done`'s `work` is
+`Ready`'s schema version is the catalog head's (section 15). A
+`Query` outside `Begin` runs on its own snapshot. `Done`'s `work` is
 the visits it spent. Its continuation, a token opaque to the client
 (section 13, "Execution"), is a `count`'s running count (`u32`), then
 a position a place: a mode byte (restart at a row, resume past a key,
@@ -2237,16 +2349,20 @@ none, restart at a probe's end, resume below a probe, an `exists`
 decided false or true), the lookup (`u32`), the rows it yielded
 before (`u16`), the key's length (`u16`) and the key, none for a
 verdict; at most eight; then a 16-byte tag; so at most 9,052 bytes.
-One whose tag does not hold for this call under the server's key is
-refused. The server draws its key from td-primitives' random source
-when it starts and shares it across connections, so a token outlives
-its connection but dies with the server process: after a restart a
-client starts its query again. A page that returns the continuation
+One whose tag does not hold for this call and schema under the
+server's key is refused, so none outlives an activation. The server
+draws its key from td-primitives' random source when it starts and
+shares it across connections, so a token outlives its connection but
+dies with the server process: after a restart a client starts its
+query again. A page that returns the continuation
 it was given fails `Budget` instead. Any request may be
 answered `Busy`, `Deadline`, `Denied`, `TooLarge`, `Corrupt` or
-`Fatal`. Statement deadline: default 5 s, ceiling 30 s; transaction
-deadline at most 10 s including queueing. A malformed frame closes the
-connection.
+`Fatal`, and a `Query` or `Txn` `SchemaChanged` once an activation
+committed after its connection's `Hello`: the executor finds the
+catalog's head another version's where it runs, on the snapshot or in
+the writer (section 15), and runs nothing. Statement deadline: default
+5 s, ceiling 30 s; transaction deadline at most 10 s including
+queueing. A malformed frame closes the connection.
 
 ### Wake hints, clock, observation
 
@@ -2383,6 +2499,9 @@ requires.
 | `bytes(N)` / variable bounds | N ≤ 1,024 / ≤ 65,535 |
 | Statements | 2,048 |
 | Roles / channels | 16 / 64 |
+| Role / statement ids | 1 – 65,534, 65,535 the admin's / 1 – 2^32 − 1 |
+| Row formats per table | 65,535 |
+| Catalog format | 1; source and map in 3,968-byte chunks |
 | Abort codes | 256, each 1 – 65,535 |
 | Parameters per statement | 32; array elements 1,024 |
 | `limit` / `let` rows | 4,096 / 1,024 |
@@ -2393,7 +2512,7 @@ requires.
 | Lookup depth (joins and `exists`) | 4 |
 | Schema source | 1 MiB; names 64 B; literals 65,535 B |
 | Schema tree | 65,536 nodes a kind; nesting, height, chain operands 64 |
-| Row visits per statement | 65,536 |
+| Row visits per statement | 65,536; a command's 65,535 |
 | A statement's working memory (section 13) | 256 KiB, the execution arena |
 | Probes a lookup makes | 1,024 |
 | Foreign key checks queued per transaction | 16,384 in 512 KiB |
@@ -2403,7 +2522,7 @@ requires.
 | Values an expression program holds at once | 128 |
 | Plans of a schema | 4 MiB: at most 38,836 expressions, 108 B each |
 | Storage reads | 4,096 per query, a cut past them; 256 per transaction |
-| Row visits per transaction | 65,536 (section 12) |
+| Row visits per transaction | 65,536 (section 12), a command's head get one |
 | Cursors a transaction holds open | 16 |
 | Calls per transaction | 64 |
 | Row writes / tree operations per transaction | 4,096 / 32,768 program calls; receipt and blob links outside |
@@ -2744,6 +2863,42 @@ answer.
   writer's own point read's. Only the
   published-state mutex, reader slots and the frame cache are shared,
   and each is tested alone.
+- **Migration**: a first version of td-mta's store reopens to the
+  catalog it was made with, its trees, kinds, ids and source (in
+  chunks), and plans its source again equal to the first plans; its
+  ledger row holds its digests, epoch, commit sequence, time and next
+  ids. td-mta's store gains two defaulted columns (a number and a text),
+  a nullable one, a table with an index and a foreign key, a role and
+  statements: old rows keep format 0 and read the defaults and null, new
+  statements write the new columns in format 1, the reference model
+  carried across the migration agrees with every tree and query. Removed
+  indexes drop their trees, a trigram index's five, and the table serves
+  on. Ids: a role and statement kept by name keep theirs, new ones take
+  the next, and ones removed and declared again take new ones, through
+  three versions and their ledger rows. Classification passes each
+  instant difference with its match and counts and refuses each other
+  one by kind, message and place, the store unchanged; a default older
+  rows read is held. An activation prepared from a catalog no longer the
+  store's aborts `SchemaChanged`; a first version on a store with a
+  catalog, or another source than the one prepared, is refused. An
+  activation cut at each write and sync and crashed (kept, dropped,
+  garbage) reopens wholly at the old version or the new, the new once
+  acknowledged, and serves. `Resolve` answers a committed activation
+  with its version and fences one never sent; a resend is answered from
+  its receipt. An executor of the old digest is answered `SchemaChanged`
+  on a new snapshot and in a group after the activation, and serves a
+  snapshot from before. An unknown catalog format and a source that does
+  not hash to the head's digest are refused, and so are maps with a
+  tree, role or statement id out of range or twice, or a column's
+  format out of order, and a schema past the store's trees at Prepare.
+  A continuation of the old schema is refused by the new one's
+  executor; a trigram merge, vacuum and state read of the old digest
+  are `SchemaChanged`, the index kept or removed; a head read failing
+  otherwise is the store's error. A dropped index's activation reads
+  far fewer blocks than it held. Each catalog and executor
+  constructor stepped from an empty budget refuses `Alloc` leaving it as
+  it was, and the activation runs under
+  `td_alloc::with_reservation_limit(0)`.
 - **Server**: role sockets admit only their group; a role cannot call
   an ungranted statement; slot quotas, deadlines and idle limits hold.
 

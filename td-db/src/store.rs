@@ -31,8 +31,6 @@ pub struct Checkpoint {
     pub now_ms: i64,
     pub directory_root: Pointer,
     pub flags: u64,
-    pub schema_version: u64,
-    pub schema_digest: [u8; 32],
 }
 
 impl Checkpoint {
@@ -45,8 +43,6 @@ impl Checkpoint {
             now_ms: sb.now_ms,
             directory_root: sb.directory_root,
             flags: sb.flags,
-            schema_version: sb.schema_version,
-            schema_digest: sb.schema_digest,
         }
     }
 }
@@ -118,8 +114,6 @@ impl<S: Storage> Store<S> {
             free_set_root: root,
             blocks_used: free.used(),
             flags: 0,
-            schema_version: 0,
-            schema_digest: [0; 32],
         };
         superblock::write_pair(&storage, &sb)?;
         Ok((
@@ -240,8 +234,6 @@ impl<S: Storage> Store<S> {
                 free_set_root: root,
                 blocks_used: free.used(),
                 flags: next.flags,
-                schema_version: next.schema_version,
-                schema_digest: next.schema_digest,
                 ..store.superblock
             };
             superblock::write_pair(&store.storage, &sb)?;

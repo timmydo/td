@@ -76,7 +76,7 @@ impl Executor<'_> {
         Mem {
             arena: &self.st.arena,
             literals: self.p.literals(),
-            pool: &self.meta.pool,
+            pool: self.c.pool(),
             caller: cx.caller,
             args: cx.args,
         }

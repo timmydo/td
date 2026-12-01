@@ -389,8 +389,10 @@ impl Executor<'_> {
     }
 
     /// The continuation's tag (DESIGN.md §16): HMAC-SHA-256 under the
-    /// executor's key over the format, the statement, the caller, the
-    /// arguments' digest and `payload`, its first [`TAG`] bytes.
+    /// executor's key over the format, the catalog's schema digest, the
+    /// statement, the caller, the arguments' digest and `payload`, its
+    /// first [`TAG`] bytes. The digest makes another schema's token,
+    /// whose statement of the same index may read otherwise, forged.
     pub(crate) fn tag(
         &self,
         statement: u16,
@@ -406,6 +408,7 @@ impl Executor<'_> {
             &self.st.cont_key,
             &[
                 &[FORMAT],
+                self.c.digest(),
                 &statement.to_le_bytes(),
                 &role,
                 caller.as_bytes(),

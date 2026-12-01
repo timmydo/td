@@ -36,8 +36,6 @@ pub struct Superblock {
     pub free_set_root: Pointer,
     pub blocks_used: u64,
     pub flags: u64,
-    pub schema_version: u64,
-    pub schema_digest: [u8; 32],
 }
 
 /// The copy slots: pair A at blocks 0 and 2, pair B at 1 and 3.
@@ -72,8 +70,8 @@ impl Superblock {
         let _ = self.free_set_root.encode(out, 176);
         let _ = put_u64(out, 200, self.blocks_used);
         let _ = put_u64(out, 208, self.flags);
-        let _ = put_u64(out, 216, self.schema_version);
-        let _ = put(out, 224, &self.schema_digest);
+        // 216..256 are reserved: written zero, ignored on read. The
+        // catalog's head is the schema's one record (DESIGN.md §15).
         let checksum = H128::of(out.get(16..).unwrap_or_default());
         let _ = put(out, 0, &checksum.0);
     }
@@ -112,8 +110,6 @@ impl Superblock {
             free_set_root: Pointer::decode(buf, 176).unwrap_or_default(),
             blocks_used: field(200),
             flags: field(208),
-            schema_version: field(216),
-            schema_digest: array(buf, 224).unwrap_or_default(),
         };
         if sb.flags & !KNOWN_FLAGS != 0 {
             return Err(Error::Format("superblock flags"));
@@ -238,8 +234,6 @@ mod tests {
             },
             blocks_used: 77,
             flags: FLAG_BARRIER,
-            schema_version: 47,
-            schema_digest: [3; 32],
         }
     }
 
@@ -258,6 +252,21 @@ mod tests {
                 "byte {i}"
             );
         }
+    }
+
+    /// Bytes 216..256, where a schema version and digest once were,
+    /// are written zero and ignored on read: the catalog's head is the
+    /// schema's one record (DESIGN.md §3, §15).
+    #[test]
+    fn the_reserved_bytes_are_zero_and_ignored() {
+        let sb = sample(4);
+        let mut buf = [0u8; LEN];
+        sb.encode(2, &mut buf);
+        assert!(buf[216..256].iter().all(|&b| b == 0));
+        buf[216..256].fill(0xAB);
+        let checksum = H128::of(&buf[16..]);
+        buf[..16].copy_from_slice(&checksum.0);
+        assert_eq!(Superblock::decode(&buf, 2).unwrap(), Some(sb));
     }
 
     #[test]

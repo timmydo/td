@@ -13,6 +13,7 @@
 mod ast;
 mod check;
 mod lex;
+pub mod migrate;
 mod parse;
 
 pub use ast::*;

@@ -128,7 +128,9 @@ impl Planner<'_, '_> {
 
     /// Hold bounds to section 18's limits, refusing at `at`.
     fn check(&self, b: &Bounds, at: u32) -> Result<(), Error> {
-        let over = if b.visits > VISITS_MAX {
+        let over = if self.command() && b.visits > COMMAND_VISITS_MAX {
+            "a command's statement over 65,535 row visits"
+        } else if b.visits > VISITS_MAX {
             "over 65,536 row visits"
         } else if b.row_writes > ROW_WRITES_MAX {
             "over 4,096 row writes"

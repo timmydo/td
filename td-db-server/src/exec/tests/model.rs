@@ -84,6 +84,9 @@ pub struct State {
     /// merge has under way.
     pub ever: Vec<Ever>,
     pub slice: Vec<Option<Vec<u32>>>,
+    /// Per table, primary key bytes to the row format it was written
+    /// in (DESIGN.md §15): its table's when it was last written.
+    pub fmt: Vec<BTreeMap<Vec<u8>, u16>>,
 }
 
 /// How a transaction aborted: a call's constraint, or a foreign key
@@ -122,6 +125,10 @@ struct Env<'e> {
 pub struct Model<'a> {
     pub s: &'a Schema<'a>,
     pub st: State,
+    /// Each table's row format, and the format that added each column,
+    /// as the catalog says.
+    pub formats: Vec<u16>,
+    pub since: Vec<u16>,
     pub now: i64,
     /// A blob id's trigram set as its upload gives it.
     pub blob_sets: BTreeMap<[u8; 32], Option<Vec<u32>>>,
@@ -207,7 +214,10 @@ impl<'a> Model<'a> {
                 counters: vec![0; s.indexes().len()],
                 ever: vec![BTreeMap::new(); s.indexes().len()],
                 slice: vec![None; s.indexes().len()],
+                fmt: vec![BTreeMap::new(); s.tables().len()],
             },
+            formats: vec![0; s.tables().len()],
+            since: vec![0; s.columns().len()],
             now,
             blob_sets: BTreeMap::new(),
             any: Cell::new(false),
@@ -1338,6 +1348,7 @@ impl<'a> Model<'a> {
         self.unique(t, &row)?;
         let pk = self.pk(t, &row);
         self.index_doc(t, &row);
+        self.st.fmt[t as usize].insert(pk.clone(), self.formats[t as usize]);
         self.st.tables[t as usize].insert(pk, row);
         Ok(())
     }
@@ -1378,6 +1389,7 @@ impl<'a> Model<'a> {
             }
         }
         let _ = old;
+        self.st.fmt[t as usize].insert(pk.clone(), self.formats[t as usize]);
         self.st.tables[t as usize].insert(pk, new);
         Ok(())
     }
@@ -1387,6 +1399,7 @@ impl<'a> Model<'a> {
         let Some(row) = self.st.tables[t as usize].remove(pk) else {
             return Ok(());
         };
+        self.st.fmt[t as usize].remove(pk);
         for i in self.s.tables()[t as usize].indexes.ids() {
             self.st.docs[i as usize].remove(pk);
         }
@@ -1458,6 +1471,60 @@ impl<'a> Model<'a> {
         true
     }
 
+    /// The reference after a migration to `s2`, whose catalog gives
+    /// each table's format and each column's: rows carried, an added
+    /// column reading its default (null for none) in rows written
+    /// before it; trigram documents carried by index. `tables`,
+    /// `indexes` and `columns` map the new schema's to the old's, or
+    /// `u32::MAX` for new ones.
+    pub fn carry<'b>(
+        &self,
+        s2: &'b Schema<'b>,
+        formats: &[u16],
+        since: &[u16],
+        tables: &[u32],
+        indexes: &[u32],
+        columns: &[u32],
+    ) -> Model<'b> {
+        let mut m = Model::new(s2, self.now);
+        m.formats = formats.to_vec();
+        m.since = since.to_vec();
+        m.blob_sets = self.blob_sets.clone();
+        for (ti, t) in s2.tables().iter().enumerate() {
+            let o = tables[ti];
+            if o == u32::MAX {
+                continue;
+            }
+            let ot = self.s.tables()[o as usize];
+            for (pk, row) in &self.st.tables[o as usize] {
+                let new_row: Vec<O> = t
+                    .columns
+                    .ids()
+                    .map(|c| match columns[c as usize] {
+                        u32::MAX => match m.col(c).default {
+                            Some(d) => m.eval(&mut Env::default(), d).unwrap(),
+                            None => O::Null,
+                        },
+                        oc => row[(oc - ot.columns.start) as usize].clone(),
+                    })
+                    .collect();
+                m.st.tables[ti].insert(pk.clone(), new_row);
+            }
+            m.st.fmt[ti] = self.st.fmt[o as usize].clone();
+        }
+        for (ii, &o) in indexes.iter().enumerate() {
+            if o == u32::MAX {
+                continue;
+            }
+            let o = o as usize;
+            m.st.docs[ii] = self.st.docs[o].clone();
+            m.st.counters[ii] = self.st.counters[o];
+            m.st.ever[ii] = self.st.ever[o].clone();
+            m.st.slice[ii] = self.st.slice[o].clone();
+        }
+        m
+    }
+
     // The store as the executor must have written it.
 
     /// Every tree's rows, by the catalog's tree ids.
@@ -1486,11 +1553,17 @@ impl<'a> Model<'a> {
                     )
                 })
                 .collect();
-            let fs: Vec<Field<'_>> = fields.iter().map(|(_, f)| *f).collect();
-            let schema = RowSchema::new(0, &fs).unwrap();
             let mut rows = BTreeMap::new();
             for (k, r) in &self.st.tables[ti as usize] {
-                let vals: Vec<Value<'_>> = fields
+                // A row of an older format stores the fields it had.
+                let f = self.st.fmt[ti as usize].get(k).copied().unwrap_or(0);
+                let held: Vec<&(u32, Field<'_>)> = fields
+                    .iter()
+                    .filter(|(c, _)| self.since[*c as usize] <= f)
+                    .collect();
+                let fs: Vec<Field<'_>> = held.iter().map(|(_, x)| *x).collect();
+                let schema = RowSchema::new(f, &fs).unwrap();
+                let vals: Vec<Value<'_>> = held
                     .iter()
                     .map(|(c, _)| r[self.off(ti, *c)].value())
                     .collect();

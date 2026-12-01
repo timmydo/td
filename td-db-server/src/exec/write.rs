@@ -91,8 +91,8 @@ impl Executor<'_> {
         self.bind(reg, wp.table, PRIMARY_PATH)?;
         let mut cells = [V::Null; TABLE_COLUMNS];
         for (off, c) in (tm.first..tm.first.saturating_add(tm.ncols as u32)).enumerate() {
-            if let Some(Some(d)) = self.meta.defaults.get(c as usize) {
-                *cells.get_mut(off).ok_or_else(bad)? = *d;
+            if let Some(d) = self.c.default_of(c) {
+                *cells.get_mut(off).ok_or_else(bad)? = d;
             }
         }
         for i in wp.assigns.ids() {
@@ -578,7 +578,7 @@ impl Executor<'_> {
         let (m, scr, meta) = self.mem_scr(cx);
         let fields = meta.fields_of(&tm);
         let offs = meta.field_offs(&tm);
-        let schema = RowSchema::new(0, fields).map_err(|_| bad())?;
+        let schema = RowSchema::new(tm.format, fields).map_err(|_| bad())?;
         let mut vals = [Value::Null; TABLE_COLUMNS];
         for (v, &off) in vals.iter_mut().zip(offs) {
             *v = m.value(*cells.get(usize::from(off)).ok_or_else(bad)?)?;
@@ -959,7 +959,7 @@ impl Executor<'_> {
             *by_col.get_mut(usize::from(off)).ok_or_else(bad)? = *v;
         }
         let row = self.scr.rbuf.get(..vlen).ok_or_else(bad)?;
-        let schema = RowSchema::new(0, self.meta.fields_of(&tm)).map_err(|_| bad())?;
+        let schema = RowSchema::new(tm.format, self.meta.fields_of(&tm)).map_err(|_| bad())?;
         let decoded = schema
             .decode(row)
             .map_err(|_| Fail::Invalid("a row that does not decode"))?;

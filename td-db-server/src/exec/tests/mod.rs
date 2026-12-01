@@ -6,17 +6,19 @@
 //! enforced; determinism when the writer applies a group again;
 //! nothing allocated per statement; a seeded random workload.
 
+mod migrate;
 mod model;
 mod trigram;
 
 use super::resume::TAG;
 use super::*;
+use crate::catalog::{Activation, Prepared, ADMIN_ROLE};
 use model::{Abort as MAbort, MArg, Model, O};
 use std::collections::{BTreeMap, BTreeSet};
 use td_db::btree::{Budget, Direction, Start};
 use td_db::cache::Cache;
 use td_db::db::{Db, DbConfig};
-use td_db::engine::{Engine, Outcome, Request, TxnRequest, FIRST_USER_TREE};
+use td_db::engine::{Engine, Outcome, Request, TxnRequest};
 use td_db::log::Op;
 use td_db::sim::{SimClock, SimStorage};
 use td_db::store::CreateOptions;
@@ -123,26 +125,34 @@ fn req<'a>(e: &Eng<'_>, program: &'a dyn Program) -> TxnRequest<'a> {
     }
 }
 
-/// The test helper the catalog stands in for: the schema's trees in a
-/// fresh store, from the first user tree.
-fn create_trees(e: &mut Eng<'_>, s: &Schema<'_>) -> Catalog {
-    let cat = Catalog::sequential(s, FIRST_USER_TREE).unwrap();
-    let ops: Vec<Op<'_>> = cat
-        .trees(s)
-        .map(|(tree, kind)| Op::TreeNew { tree, kind })
-        .collect();
-    let prog = Ops {
-        ops: &ops,
-        blobs: &[],
-        result: &[],
+/// A new store's catalog for `s`: activated as its first version,
+/// then read back from the store and bound, as a server opens it.
+fn bootstrap(e: &mut Eng<'_>, s: &Schema<'_>) -> Catalog {
+    let b = budget();
+    let first = Prepared::first(s, &b).unwrap();
+    let act = Activation {
+        next: &first,
+        source: s.source(),
+        program: [0; 32],
     };
-    let r = req(e, &prog);
+    let request = act.request();
+    let r = TxnRequest {
+        role: ADMIN_ROLE,
+        request: &request,
+        schema_version: s.version(),
+        ..req(e, &act)
+    };
     let o = e.run_group(&[Request::Txn(r)]).unwrap();
     assert!(
         matches!(o.results(), [Outcome::Committed(_)]),
         "{:?}",
         o.results()
     );
+    let snap = e.snapshot().unwrap();
+    let mut src = td_alloc::BudgetVec::new(&b).unwrap();
+    let mut cat = Catalog::read(&snap, &mut src, &b).unwrap();
+    assert_eq!(src.as_slice(), s.source());
+    cat.bind(s, &b).unwrap();
     cat
 }
 
@@ -310,7 +320,7 @@ fn check_state(e: &Eng<'_>, m: &Model<'_>, cat: &Catalog) {
 /// A fixture's schema, plans and reference over a fresh store.
 struct World<'s> {
     s: &'s Schema<'s>,
-    cat: Catalog,
+    cat: &'s Catalog,
     m: Model<'s>,
 }
 
@@ -350,7 +360,7 @@ impl<'s> World<'s> {
             }
             (w, g) => panic!("{calls:?}: the reference {w:?}, the store {g:?}"),
         }
-        check_state(e, &self.m, &self.cat);
+        check_state(e, &self.m, self.cat);
         want
     }
 
@@ -394,11 +404,11 @@ fn the_design_example_runs_as_the_reference_says() {
     let s = schema(&src);
     let p = plans(&s);
     with_store(|_, e| {
-        let cat = create_trees(e, &s);
-        let mut ex = Executor::new(&s, &p, &cat, &key()).unwrap();
+        let cat = bootstrap(e, &s);
+        let mut ex = Executor::new(&s, &p, &cat, &key(), &budget()).unwrap();
         let mut w = World {
             s: &s,
-            cat,
+            cat: &cat,
             m: Model::new(&s, NOW),
         };
         let f = "frontend";
@@ -524,11 +534,11 @@ fn td_mtas_store_runs_as_the_reference_says() {
     let s = schema(&src);
     let p = plans(&s);
     with_store(|db, e| {
-        let cat = create_trees(e, &s);
-        let mut ex = Executor::new(&s, &p, &cat, &key()).unwrap();
+        let cat = bootstrap(e, &s);
+        let mut ex = Executor::new(&s, &p, &cat, &key(), &budget()).unwrap();
         let mut w = World {
             s: &s,
-            cat,
+            cat: &cat,
             m: Model::new(&s, NOW),
         };
         let (mt, fe, re) = ("maintenance", "frontend", "relay");
@@ -1066,11 +1076,11 @@ fn small_world<R>(
     let s = schema(SMALL);
     let p = plans(&s);
     with_store(|db, e| {
-        let cat = create_trees(e, &s);
-        let mut ex = Executor::new(&s, &p, &cat, &key()).unwrap();
+        let cat = bootstrap(e, &s);
+        let mut ex = Executor::new(&s, &p, &cat, &key(), &budget()).unwrap();
         let mut w = World {
             s: &s,
-            cat,
+            cat: &cat,
             m: Model::new(&s, NOW),
         };
         f(db, e, &mut ex, &mut w)
@@ -1501,18 +1511,24 @@ fn the_derived_bounds_and_the_engines_hold() {
         query(e, ex, r, st, &[u(1), u(0)], None).unwrap();
         ex.st.squeeze = None;
         // The engine's per transaction bounds hold over calls each within
-        // its own: 32 calls of 2,048 gets are 65,536 visits, a 33rd
-        // passes them.
+        // its own: the catalog head's get (DESIGN.md §15), 31 calls of
+        // 2,048 gets, one of 2,046 and one of 1 are 65,536 visits, and
+        // one get more passes them.
         let c = calls(w, &[("put_p", vec![u(10), u(0), null()])]);
         assert!(matches!(run(e, ex, &c), Outcome::Committed(_)));
         let ks = MArg::A((0..1024u64).map(O::Uint).collect());
         let c = calls(w, &[("fill", vec![u(10), ks.clone()])]);
         assert!(matches!(run(e, ex, &c), Outcome::Committed(_)));
         let mut c = calls(w, &[("probe_all", vec![u(10), ks])]);
-        c = c.iter().cycle().take(32).cloned().collect();
+        c = c.iter().cycle().take(31).cloned().collect();
+        let fewer = MArg::A((0..1023u64).map(O::Uint).collect());
+        c.extend(calls(
+            w,
+            &[("probe_all", vec![u(10), fewer]), ("need", vec![u(10)])],
+        ));
         assert!(matches!(run(e, ex, &c), Outcome::Committed(_)));
-        c.push(c[0].clone());
-        assert_eq!(run(e, ex, &c), Outcome::Aborted(Abort::Budget { call: 32 }));
+        c.push(calls(w, &[("need", vec![u(10)])])[0].clone());
+        assert_eq!(run(e, ex, &c), Outcome::Aborted(Abort::Budget { call: 33 }));
     });
 }
 
@@ -1522,11 +1538,11 @@ fn a_group_applied_again_decides_the_same() {
     let s = schema(&src);
     let p = plans(&s);
     with_store(|db, e| {
-        let cat = create_trees(e, &s);
-        let mut ex = Executor::new(&s, &p, &cat, &key()).unwrap();
+        let cat = bootstrap(e, &s);
+        let mut ex = Executor::new(&s, &p, &cat, &key(), &budget()).unwrap();
         let mut w = World {
             s: &s,
-            cat,
+            cat: &cat,
             m: Model::new(&s, NOW),
         };
         let mt = "maintenance";
@@ -1592,7 +1608,7 @@ fn a_group_applied_again_decides_the_same() {
             w.m.transaction(&[(w.st("receive"), a.clone())], "relay")
                 .unwrap();
         assert_eq!(res, want);
-        check_state(e, &w.m, &w.cat);
+        check_state(e, &w.m, w.cat);
         drop(tk);
     });
 }
@@ -1625,8 +1641,9 @@ fn statements_allocate_nothing() {
         let s = w.s;
         let p = plans(s);
         let k = key();
+        let b = budget();
         assert!(td_alloc::with_reservation_limit(0, || Executor::new(
-            s, &p, &w.cat, &k
+            s, &p, w.cat, &k, &b
         )
         .is_err()));
     });
@@ -1667,11 +1684,11 @@ fn a_seeded_random_workload_matches_the_reference() {
     let p = plans(&s);
     for seed in [1u64, 0x5eed, 0xdecaf] {
         with_store(|db, e| {
-            let cat = create_trees(e, &s);
-            let mut ex = Executor::new(&s, &p, &cat, &key()).unwrap();
+            let cat = bootstrap(e, &s);
+            let mut ex = Executor::new(&s, &p, &cat, &key(), &budget()).unwrap();
             let mut w = World {
                 s: &s,
-                cat,
+                cat: &cat,
                 m: Model::new(&s, NOW),
             };
             let mut rng = Rng(seed);
@@ -2023,9 +2040,9 @@ fn continuations_not_of_the_query_are_refused() {
         refused(&token[..token.len() - 1], ex, st, r, &[u(0)]);
         // Another key's, as after the server restarts; another
         // connection's under the server's one key holds.
-        let mut other = Executor::new(w.s, ex.p, &w.cat, &key()).unwrap();
+        let mut other = Executor::new(w.s, ex.p, w.cat, &key(), &budget()).unwrap();
         refused(&token, &mut other, st, r, &[u(0)]);
-        let mut pooled = Executor::new(w.s, ex.p, &w.cat, &ex.st.cont_key).unwrap();
+        let mut pooled = Executor::new(w.s, ex.p, w.cat, &ex.st.cont_key, &budget()).unwrap();
         query(e, &mut pooled, r, st, &[u(0)], Some(&token)).unwrap();
         drop(pooled);
         // A caller whose name its length cannot carry gets no token.
@@ -2127,7 +2144,7 @@ fn an_upload_of_65536_trigrams_commits() {
             .insert(td_db::checksum::sha256(body), Some(set.clone()));
         let a = vec![u(1), u(1), MArg::V(O::Blob(td_db::checksum::sha256(body)))];
         w.both(e, ex, r, &[("put_bd", a)], &up).unwrap();
-        check_state(e, &w.m, &w.cat);
+        check_state(e, &w.m, w.cat);
         drop(tk);
     });
 }

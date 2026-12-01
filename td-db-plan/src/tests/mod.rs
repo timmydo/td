@@ -543,11 +543,12 @@ fn every_rule_refuses_its_case() {
         Let,
         "a let used as a value must be one row: a full unique key, a `count`, `limit 1`, or an insert",
     );
-    // Visits past 65,536 through nested loops.
+    // Visits past 65,535 through nested loops: a command's transaction
+    // reads the catalog head first.
     refuses(
         "command q(xs [bytes(16); 1024]) for r { for x in $xs { for y in $xs { require one u where id = y else a; } } }",
         Bounds,
-        "over 65,536 row visits",
+        "a command's statement over 65,535 row visits",
     );
 }
 

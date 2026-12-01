@@ -22,7 +22,9 @@ use td_db::io::{Clock, Storage};
 use td_db::key::{self, KEY_MAX};
 use td_db::txn::{Program, Stop, Tx, Write};
 use td_db_client::schema::IndexKind;
-use td_db_plan::{DELETE_LOG, LOG_MAX, PUT_LOG, TREE_OPS_MAX, TRIGRAM_MERGE_ABOVE, VISITS_MAX};
+use td_db_plan::{
+    COMMAND_VISITS_MAX, DELETE_LOG, LOG_MAX, PUT_LOG, TREE_OPS_MAX, TRIGRAM_MERGE_ABOVE,
+};
 
 /// Rows one slice takes: one bit each in a list's row set.
 pub const MERGE_ROWS: usize = 64;
@@ -58,9 +60,10 @@ const TAIL_VISITS: u64 = 1;
 const TAIL_OPS: u64 = 2;
 const TAIL_LOG: u64 = (PUT_LOG + COUNTER) + (PUT_LOG + STATE_MAX as u64);
 /// What a step leaves of the engine's bounds (DESIGN.md §12): the
-/// visits a slice's rows take to read, and the record's fixed bytes.
+/// catalog head's get, the visits a slice's rows take to read, and the
+/// record's fixed bytes.
 const READ_VISITS: u64 = (MERGE_ROWS as u64) * 4 + 2;
-pub(crate) const VISITS: u64 = VISITS_MAX - READ_VISITS;
+pub(crate) const VISITS: u64 = COMMAND_VISITS_MAX - READ_VISITS;
 pub(crate) const OPS: u64 = TREE_OPS_MAX - 16;
 pub(crate) const PAYLOAD: u64 = LOG_MAX - (64 << 10);
 
@@ -184,6 +187,7 @@ impl Program for Merge<'_, '_> {
             .exec
             .try_borrow_mut()
             .map_err(|_| Stop::Error(Error::Invalid("the executor is running")))?;
+        exec.current_in(tx)?;
         let mut a = TxAccess { tx, visits: 0 };
         exec.merge_step(&mut a, self.index, self.slice)
             .map_err(super::stop)
@@ -334,6 +338,7 @@ impl<'s> Executor<'s> {
         snap: &Snapshot<'_, S, C>,
         index: u32,
     ) -> Result<TrigramState, ExecError> {
+        self.current(snap)?;
         let ix = self.trigram(index).map_err(|_| NOT_TRIGRAM)?;
         let c = snap
             .get(ix.tree.saturating_add(1), &[], Counter::decode)
