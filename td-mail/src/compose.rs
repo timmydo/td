@@ -1066,8 +1066,9 @@ mod tests {
     /// A message's pictures (`ui::pictures`) are held beside its page:
     /// their decoded term, which each decoding's peak is charged to
     /// first, the term their fitted copies are charged to, and one body
-    /// fetched at a time, held twice while the page thread takes a copy
-    /// to decode.
+    /// fetched at a time, moved to the page thread to decode, counted
+    /// twice: a job let go may still be decoding its own when the next
+    /// message's comes.
     /// `BASELINE` is td-mail's own resident memory at 2880x1800 with
     /// td-ui's three window buffers and the faces' bytes, and
     /// `MEMORY_HIGH` the jail's in recipes/src/recipes/mail.rs, both

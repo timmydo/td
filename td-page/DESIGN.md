@@ -88,7 +88,9 @@ page thread within a budget of its own measured against td-mail's
 jail, with td-mail's head as a text page above it, its links taken in
 the pane and opened outside it. The pictures its `cid:` URLs name
 among the message's own parts are decoded through td-picture at
-td-mail's limits and laid by `pipeline::again` with an `inline::Set`,
+td-mail's limits, an SVG one painted at its natural size (td-mail
+README, "HTML mail"), and laid by `pipeline::again` with an
+`inline::Set`,
 as td-web lays a page's. td-mail reads an `img`'s `src` alone
 (`tree::Tree::src`), never calling `sources`: an `img` with only a
 `srcset`, or only a `picture`'s `source`s, is in `Tree::pictures` but

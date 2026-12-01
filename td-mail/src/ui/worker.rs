@@ -17,11 +17,10 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use td_alloc::{Budget, BudgetShared};
-use td_page::inline::Inline;
 use td_page::pipeline::{Page, Refusal};
 
 use super::page::{LayJob, MakeJob, Paged};
-use super::pictures::Decode;
+use super::pictures::{Decode, Decoded};
 
 /// What the jobs' slots are charged to: a slot and its lock each, about
 /// a kilobyte, one alive for each job asked and not yet run or taken.
@@ -31,7 +30,7 @@ const SLOTS: usize = 1 << 20;
 pub enum Job {
     Make(Answering<MakeJob, Option<Paged>>),
     Lay(Answering<LayJob, Result<Page, Refusal>>),
-    Decode(Answering<Decode, Option<BudgetShared<Inline>>>),
+    Decode(Answering<Decode, Decoded>),
     #[cfg(test)]
     Test(Answering<tests::Probe, tests::Answer>),
 }
@@ -142,7 +141,7 @@ fn run(job: Job) {
     match job {
         Job::Make(job) => job.answer(|job, cancel| job.run(cancel)),
         Job::Lay(job) => job.answer(|job, cancel| job.run(cancel)),
-        Job::Decode(job) => job.answer(|job, _| job.run()),
+        Job::Decode(job) => job.answer(|job, cancel| job.run(cancel)),
         #[cfg(test)]
         Job::Test(job) => job.answer(tests::Probe::run),
     }

@@ -3045,13 +3045,15 @@ order; each is its own design amendment when it starts:
   draw one as the window does.
 - **HTML mail.** td-mail shows a message's HTML through td-page
   (td-page/DESIGN.md §4), styled, with the pictures its `cid:` URLs
-  name among the message's own parts through td-picture and nothing
-  fetched from elsewhere, its links opened in the configured browser
+  name among the message's own parts through td-picture, SVG ones
+  painted, and nothing fetched from elsewhere, nothing an SVG names
+  among it, its links opened in the configured browser
   with their real target shown first, or with Shift held in the other
   one, which td's mail package makes td-web through the portal's
   handler option (§7), its pages made and its pictures decoded on a
   thread of td-mail's own. To come: remote content only when asked
-  for.
+  for; an SVG painted again at the box it is laid in, as td-web paints
+  one, rather than fitted soft from its natural size's pixels.
 - **Primary selection**: the page's selection offered as the primary
   selection, and a middle click pasting it into the address row, once
   td-ui's widget window binds it and delivers the middle button.

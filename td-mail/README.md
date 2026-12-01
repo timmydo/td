@@ -61,9 +61,10 @@ among the message's own parts: an `img` whose `src` is a `cid:` URL
 naming a part's Content-ID shows that part, fetched from your account's
 own server when the HTML is first shown, one at a time. Only the HTML
 the page lays (to td-mail's input limit) is read for those URLs. At
-most 16 are asked for, each an image part of a type td-picture decodes
-(PNG, JPEG, GIF, WebP or AVIF) of at most 2 MiB. The message's pictures
-share one 24 MiB term, which each decoding's reckoned peak
+most 16 are asked for, each an image part of a type td-picture reads
+(PNG, JPEG, GIF, WebP, AVIF or SVG) of at most 2 MiB, an SVG of at
+most the 1 MiB td-svg reads. The message's
+pictures share one 24 MiB term, which each decoding's reckoned peak
 (td-picture/DESIGN.md) must fit beside those already kept: a large
 picture, or one past what the others left, is not shown. One that does
 not come, as when offline, or does not decode, leaves its place as the
@@ -72,6 +73,30 @@ message is open. A picture that comes lays the page out again where it
 is read, its focused link kept. No sheet, picture or font the HTML
 names elsewhere is fetched, so opening a message reaches no server but
 your account's.
+
+A part is read as its declared type says, never sniffed as SVG: one
+declared `image/svg+xml` is painted by td-picture (td-picture/DESIGN.md,
+"SVG pictures are painted"), and markup declared a raster's type is no
+picture. An SVG is painted at its natural size at the window's scale,
+as an image (a drawing with no viewBox fitted as if it had its own
+size's), and laid at that size as a raster is: a box of another size,
+by the HTML's `width`, `height` or style, or a drawing with a ratio
+alone laid filling its width, is fitted from those pixels and drawn
+soft, and so is one shown after the window moves to another scale; it
+is not painted again at the box, as td-web paints one. Each attempt at
+a part spends at most 64 Mi of td-page's units of work, all its
+attempts 128 Mi, and the message's SVG parts together 192 Mi (td-web's
+bounds); a part past them is painted lower or refused, its place left
+as a picture that does not decode. A message's SVG parts are read to
+4 MiB of their bodies together: a part whose size is past what is left
+is not fetched, and a body come past it is not read; nor is any once
+the 192 Mi are spent. Moving to another message stops the painting
+once that message's body comes and its pictures replace these, not at
+the key that moves. An SVG reads no other document: td-svg resolves no
+reference but `#id` within it and draws no `image`, so an `<image>`, a
+`<use>` or a `url()` naming anything elsewhere, a sheet's `@import` and
+a font are neither fetched nor drawn, and opening a message still
+reaches no server but your account's.
 
 Above the page, under a rule td-mail draws, is td-mail's own text of
 the headers and attachments, a document of its own: the message's
@@ -873,9 +898,26 @@ and the jail's CPU share of half a core may double that, on the page
 thread, the window meanwhile showing the status row's note. A message's
 pictures are held beside its page: 24 MiB for those decoded, each
 decoding's peak charged there before it begins, 16 MiB for the copies
-fitted to their boxes, and one 2 MiB body, the one fetch asked at a
-time, held twice while the page thread takes a copy to decode, which
-the same rule counts (`compose` test `the_html_limits_fit_the_jail`).
+fitted to their boxes, and a 2 MiB body, the one fetch asked at a
+time, moved to the page thread to decode, not copied; a job let go may
+still be decoding its body when the next message's comes, so the same
+rule counts two (`compose` test `the_html_limits_fit_the_jail`).
+An SVG part's drawing, the painter's scratch and its pixels are all
+charged to the 24 MiB, so it adds nothing to the rule. A message's SVG
+parts cost the page thread their reading and their painting. Each
+part's reading is bounded by td-svg's own work (`MAX_WORK`), not by the
+paint work, and a message's by the 4 MiB of bodies it reads
+(`ui::pictures` `MESSAGE_SVG_READ`) and its 16 parts. Bytes bound four
+1 MiB parts, which took up to 0.31 s to read on this host (unknown
+character references, which td-html reads at about 75 ms a MiB);
+parts bound sixteen of 256 KiB, each reaching td-svg's work (sheets of
+universal rules), which took up to 0.32 s; and sixteen each half
+unknown references and half such a sheet took up to 0.43 s, the most
+(release build, `ui::pictures` test `measure_svg_reading`). Painting
+them spends at most 192 Mi of work, which pictures costlier than their
+work took 0.29 to 0.40 s to spend (fills, strokes and gradients; test
+`measure_message_paint`). A hostile message holds its pages' jobs back
+by at most about 0.83 s, their sum.
 Each that an `img` of the shown page names lays it out again on the
 page thread, the old layout kept beside the new within the page's
 budget and shown until it comes; refused there, the pages are made

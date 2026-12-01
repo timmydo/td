@@ -11,7 +11,10 @@ and its own `Limits`, and gets a td-ui picture or a refusal.
 
 1. **Format.** From the body's type (`Format::from_mime`) or its bytes
    (`Format::sniff`): PNG, JPEG, GIF, WebP or AVIF, each through td's
-   own decoder crate.
+   own decoder crate. A reader of typed bodies takes
+   `declared_format(type, body)`, the rule td-web's fetched pictures
+   and td-mail's message parts share: a raster by its signature
+   whatever its type but XML's, SVG only as declared.
 2. **Plan.** The header read before any pixel (`plan`): refused for a
    body past `Limits::body`, a header that does not read, or a size
    td-ui cannot hold at any scale (`td_ui::picture`'s axis and pixel
@@ -31,11 +34,17 @@ and its own `Limits`, and gets a td-ui picture or a refusal.
 `sniff` never answers it. MIME Sniffing's image patterns have no SVG,
 and a browser shows an SVG image only when it is declared one, so
 markup served as `text/xml`, as a raster's type or with none is never
-read as a drawing. The raster path refuses it (`Error::Vector`).
+read as a drawing. The raster path refuses it (`Error::Vector`). A
+painted picture becomes what a layout lays by `Painted::into_inline`:
+an `Inline::painted` of its natural size, or an `Inline::ratio` of its
+ratio alone; its pixels move into it, charged where they were
+painted.
 
 `paint_inline(body, term, limits, Paint { scale, least, object, each, work, cancel, total })`:
 1. refuses a body past `Limits::body`, and one that is not UTF-8 (a
-   leading byte-order mark is dropped);
+   leading byte-order mark is dropped); td-svg refuses one past
+   `MAX_SVG_BODY` (its `MAX_INPUT`, 1 MiB) unread, and a caller that
+   knows a part's size, as td-mail does, need not fetch it;
 2. reads it with td-svg as an image (`Options::image`, td-svg/DESIGN.md
    §3) into `object`, the box in CSS px a layout laid it in (none, or
    one not finite or negative, for its natural size): the box is its

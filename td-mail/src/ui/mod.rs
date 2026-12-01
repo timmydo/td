@@ -2517,6 +2517,19 @@ impl Handler for Session {
                         }
                         continue;
                     }
+                    BackendResponse::PictureFetched {
+                        email_id,
+                        blob_id,
+                        result,
+                    } => {
+                        if self
+                            .stack
+                            .picture_fetched(index, &email_id, &blob_id, result)
+                        {
+                            self.redraw();
+                        }
+                        continue;
+                    }
                     BackendResponse::RefreshedMailboxes(kind, result) => {
                         if let Some(live) = self.live.get_mut(index) {
                             live.fetching_mailboxes = false;
@@ -4204,6 +4217,16 @@ mod frame_tests {
 
     /// Pushes a message's view and answers its body with `html` alone.
     fn show_html(session: &mut Session, resp_tx: &Sender<BackendResponse>, html: &str) {
+        show_html_with(session, resp_tx, html, None);
+    }
+
+    /// `show_html`, the message's attachments `attachments`.
+    fn show_html_with(
+        session: &mut Session,
+        resp_tx: &Sender<BackendResponse>,
+        html: &str,
+        attachments: Option<Vec<crate::jmap::types::BodyPart>>,
+    ) {
         let view = views::email_view::EmailView::new(
             session.cmd_tx().unwrap(),
             "me@example.com".to_string(),
@@ -4253,7 +4276,7 @@ mod frame_tests {
             mailbox_ids: std::collections::HashMap::new(),
             message_id: None,
             references: None,
-            attachments: None,
+            attachments,
             extra: std::collections::HashMap::new(),
         };
         resp_tx
@@ -4318,6 +4341,47 @@ mod frame_tests {
         key(&mut session, "h");
         assert!(!session.shown().contains("hidden words"));
         assert!(session.shown_page().is_some());
+    }
+
+    /// A picture part's answer reaches the message's view through the
+    /// window's poll, which asks for the next part once it is answered.
+    #[test]
+    fn a_picture_answered_reaches_its_view_and_the_next_is_asked() {
+        let (mut session, cmd_rx, resp_tx) = session(true);
+        let picture = |blob: &str, cid: &str| crate::jmap::types::BodyPart {
+            part_id: blob.to_string(),
+            blob_id: Some(blob.to_string()),
+            r#type: Some("image/png".to_string()),
+            name: None,
+            size: Some(10),
+            cid: Some(cid.to_string()),
+        };
+        let parts = vec![picture("blob-a", "a@x"), picture("blob-b", "b@x")];
+        show_html_with(
+            &mut session,
+            &resp_tx,
+            "<img src=cid:a@x><img src=cid:b@x>",
+            Some(parts),
+        );
+        let asked = |cmd_rx: &Receiver<BackendCommand>| -> Vec<String> {
+            cmd_rx
+                .try_iter()
+                .filter_map(|cmd| match cmd {
+                    BackendCommand::FetchPicture { blob_id, .. } => Some(blob_id),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(asked(&cmd_rx), ["blob-a"]);
+        resp_tx
+            .send(BackendResponse::PictureFetched {
+                email_id: "e1".to_string(),
+                blob_id: "blob-a".to_string(),
+                result: Err("offline".to_string()),
+            })
+            .unwrap();
+        session.poll(0);
+        assert_eq!(asked(&cmd_rx), ["blob-b"]);
     }
 
     /// The window's poll takes the pages the page thread made, and redraws.

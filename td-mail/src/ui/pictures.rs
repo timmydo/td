@@ -4,8 +4,13 @@
 //! through td-picture within `TERM`, which a decoding's reckoned peak is
 //! charged to first and the pictures kept fill; and kept for the
 //! message's pages to lay, each laid in a copy fitted to its box within
-//! `FITTED`. A picture that does not come, or does not decode or fit,
-//! leaves its `img` as the page lays one without a picture.
+//! `FITTED`. An SVG part is painted by td-picture instead, at its natural
+//! size at the window's scale, within the message's paint work; it reads
+//! no other document, so nothing it names is fetched. A picture that does
+//! not come, or does not decode, paint or fit, leaves its `img` as the
+//! page lays one without a picture.
+
+use std::sync::atomic::AtomicBool;
 
 use crate::jmap::types::{BodyPart, Email};
 use crate::ui::worker::{self, Job, Pending, Taken};
@@ -24,6 +29,25 @@ pub const TERM: usize = 24 << 20;
 pub const FITTED: usize = 16 << 20;
 /// The overlap steps one layout's fitted copies may take (td-web's).
 pub const FIT_WORK: u64 = 32 << 20;
+/// The most one attempt at painting an SVG part may spend, in td-page's
+/// units, about a third of a second at their slowest (td-web's
+/// `PICTURE_PAINT_WORK`).
+pub const PICTURE_PAINT_WORK: u64 = 64 << 20;
+/// The most all attempts at one SVG part spend together (td-web's
+/// `PICTURE_PAINT_TOTAL`).
+pub const PICTURE_PAINT_TOTAL: u64 = 128 << 20;
+/// The most a message's SVG parts spend together, on the page thread
+/// (td-web's `PAGE_PAINT_WORK`): what is left is lent to each in turn.
+pub const MESSAGE_PAINT_WORK: u64 = 192 << 20;
+/// The most SVG body bytes a message's parts have read on the page
+/// thread. td-svg bounds each part's reading by its own work, not the
+/// paint work, so a message's reading is bounded by these bytes and by
+/// `MAX_PICTURES` parts each reaching td-svg's work, whichever is less.
+/// On this host (`measure_svg_reading`) four 1 MiB parts took up to
+/// 0.31 s (unknown character references), sixteen small ones reaching
+/// td-svg's work 0.32 s, and sixteen of half references and half such a
+/// sheet 0.43 s, the most; beside it, painting's 0.40 s.
+pub const MESSAGE_SVG_READ: u64 = 4 << 20;
 /// The most distinct `cid:` URLs read from the HTML, the longest of them,
 /// and the most parts matched against them: hostile HTML or a message of
 /// many parts costs a bounded scan.
@@ -44,6 +68,7 @@ const DECODED: &[&str] = &[
     "image/gif",
     "image/webp",
     "image/avif",
+    "image/svg+xml",
 ];
 
 /// One part a message's HTML names by its Content-ID.
@@ -51,6 +76,8 @@ pub struct Wanted {
     pub blob_id: String,
     pub cid: String,
     pub content_type: String,
+    /// The size the message gives the part, if it does.
+    pub size: Option<u64>,
 }
 
 /// A message's pictures: the parts asked for, the one awaited, and those
@@ -63,9 +90,18 @@ pub struct Pictures {
     waiting: Option<usize>,
     shown: Vec<(usize, BudgetShared<Inline>)>,
     /// The body come for `asked`'s entry, decoding on the page thread.
-    decoding: Option<(usize, Pending<Decode, Option<BudgetShared<Inline>>>)>,
+    decoding: Option<(usize, Pending<Decode, Decoded>)>,
     term: Budget,
     fitted: Budget,
+    /// What is left of `MESSAGE_PAINT_WORK`, lent whole to the one
+    /// decoding and given back as it is done.
+    paint_left: u64,
+    /// What is left of `MESSAGE_SVG_READ`, each SVG body come charged
+    /// its length before it is read.
+    read_left: u64,
+    /// The most an SVG's attempt and all its attempts spend:
+    /// `PICTURE_PAINT_WORK` and `PICTURE_PAINT_TOTAL`, smaller in tests.
+    paint_bounds: (u64, u64),
 }
 
 /// What an answer for a part asks of the view.
@@ -79,20 +115,61 @@ pub enum Answered {
     Decoding,
 }
 
-/// A body to decode on the page thread into the message's term.
+/// A body to decode on the page thread into the message's term: an SVG
+/// painted at `scale` device pixels a CSS px from `work`, the message's
+/// paint work left, each attempt and all of them held to `bounds`.
 pub struct Decode {
     body: Vec<u8>,
     content_type: String,
     term: Budget,
+    scale: f64,
+    work: u64,
+    bounds: (u64, u64),
+}
+
+/// A body decoded: its picture, if one, and the paint work left.
+pub struct Decoded {
+    pub inline: Option<BudgetShared<Inline>>,
+    pub left: u64,
 }
 
 impl Decode {
-    pub fn run(self) -> Option<BudgetShared<Inline>> {
-        let format = td_picture::Format::sniff(&self.body)
-            .or_else(|| td_picture::Format::from_mime(&self.content_type))?;
-        let (picture, natural) =
-            td_picture::decode_inline(format, &self.body, &self.term, LIMITS).ok()?;
-        BudgetShared::new(&self.term, Inline::new(picture, natural, None)).ok()
+    /// The picture, its format the part's declared type's
+    /// (`td_picture::declared_format`: an SVG only as declared, a raster
+    /// by its signature); an SVG painted until `cancel`, as when the
+    /// message is let go.
+    pub fn run(self, cancel: &AtomicBool) -> Decoded {
+        let mut left = self.work;
+        let inline = self.picture(&mut left, cancel);
+        Decoded { inline, left }
+    }
+
+    fn picture(&self, left: &mut u64, cancel: &AtomicBool) -> Option<BudgetShared<Inline>> {
+        let format = td_picture::declared_format(Some(&self.content_type), &self.body)?;
+        let inline = if format == td_picture::Format::Svg {
+            // Read only with work to paint it: td-svg's reading, bounded
+            // by its own `MAX_WORK`, is not charged to the paint work.
+            if *left == 0 {
+                return None;
+            }
+            let paint = td_picture::Paint {
+                scale: self.scale,
+                least: td_picture::LEAST_SHARE,
+                object: None,
+                each: self.bounds.0,
+                work: left,
+                cancel,
+                total: self.bounds.1,
+            };
+            td_picture::paint_inline(&self.body, &self.term, LIMITS, paint)
+                .ok()?
+                .into_inline(None)
+        } else {
+            let (picture, natural) =
+                td_picture::decode_inline(format, &self.body, &self.term, LIMITS).ok()?;
+            Inline::new(picture, natural, None)
+        };
+        BudgetShared::new(&self.term, inline).ok()
     }
 }
 
@@ -156,6 +233,9 @@ impl Pictures {
             decoding: None,
             term: Budget::new(TERM + 4 * Budget::metadata_bytes()).ok()?,
             fitted: Budget::new(FITTED + 4 * Budget::metadata_bytes()).ok()?,
+            paint_left: MESSAGE_PAINT_WORK,
+            read_left: MESSAGE_SVG_READ,
+            paint_bounds: (PICTURE_PAINT_WORK, PICTURE_PAINT_TOTAL),
         })
     }
 
@@ -170,19 +250,29 @@ impl Pictures {
     }
 
     /// The next part to fetch, now awaited: each blob once, though several
-    /// Content-IDs name it; none when all have been.
+    /// Content-IDs name it; none when all have been. An SVG part is not
+    /// fetched once the message's paint work is spent, as it could not be
+    /// painted, nor when its size is past what is left of
+    /// `MESSAGE_SVG_READ`, as it would not be read.
     pub fn next_ask(&mut self) -> Option<&Wanted> {
         self.waiting = None;
         while self.next < self.asked.len() {
             let at = self.next;
             self.next += 1;
-            let blob = self.asked.get(at).map(|part| part.blob_id.as_str());
+            let part = self.asked.get(at);
+            let blob = part.map(|part| part.blob_id.as_str());
             let fetched = self.asked.get(..at).is_some_and(|before| {
                 before
                     .iter()
                     .any(|part| Some(part.blob_id.as_str()) == blob)
             });
-            if !fetched {
+            let unread = part.is_some_and(|part| {
+                is_svg(part)
+                    && (self.paint_left == 0
+                        || self.read_left == 0
+                        || part.size.is_some_and(|size| size > self.read_left))
+            });
+            if !fetched && !unread {
                 self.waiting = Some(at);
                 return self.asked.get(at);
             }
@@ -190,9 +280,34 @@ impl Pictures {
         None
     }
 
+    /// The most bytes the part awaited is fetched for: `MAX_BODY`, an
+    /// SVG's no more than td-svg reads nor what is left of
+    /// `MESSAGE_SVG_READ`, whatever size the message gives it.
+    pub fn limit(&self) -> u64 {
+        let svg = self
+            .waiting
+            .and_then(|at| self.asked.get(at))
+            .is_some_and(is_svg);
+        if svg {
+            MAX_BODY
+                .min(td_picture::MAX_SVG_BODY as u64)
+                .min(self.read_left)
+        } else {
+            MAX_BODY
+        }
+    }
+
+    /// Whether part `blob_id` is the one awaited.
+    pub fn awaits(&self, blob_id: &str) -> bool {
+        self.waiting
+            .and_then(|at| self.asked.get(at))
+            .is_some_and(|part| part.blob_id == blob_id)
+    }
+
     /// The answer for part `blob_id`, its `body` or none, when it is the
-    /// one awaited: its body is decoded on the page thread.
-    pub fn answered(&mut self, blob_id: &str, body: Option<&[u8]>) -> Answered {
+    /// one awaited: its body, the caller's, moves to the page thread to be
+    /// decoded, an SVG painted at `scale`, the window's.
+    pub fn answered(&mut self, blob_id: &str, body: Option<Vec<u8>>, scale: f64) -> Answered {
         let Some(at) = self.waiting.filter(|&at| {
             self.asked
                 .get(at)
@@ -201,7 +316,7 @@ impl Pictures {
             return Answered::Elsewhere;
         };
         self.waiting = None;
-        match body.and_then(|body| self.decode(at, body)) {
+        match body.and_then(|body| self.decode(at, body, scale)) {
             Some(pending) => {
                 self.decoding = Some((at, pending));
                 Answered::Decoding
@@ -210,18 +325,27 @@ impl Pictures {
         }
     }
 
-    fn decode(
-        &self,
-        at: usize,
-        body: &[u8],
-    ) -> Option<Pending<Decode, Option<BudgetShared<Inline>>>> {
+    /// The job decoding `body`, lent what is left of the paint work: a
+    /// job lost keeps what it was lent. An SVG body is charged its length
+    /// to what is left of `MESSAGE_SVG_READ` first, and is not read past
+    /// it.
+    fn decode(&mut self, at: usize, body: Vec<u8>, scale: f64) -> Option<Pending<Decode, Decoded>> {
+        if is_svg(self.asked.get(at)?) {
+            let length = u64::try_from(body.len()).ok()?;
+            self.read_left = self.read_left.checked_sub(length)?;
+        }
         let part = self.asked.get(at)?;
         let job = Decode {
-            body: td_alloc::copy(body).ok()?,
+            body,
             content_type: td_alloc::string(&part.content_type).ok()?,
             term: self.term.try_clone().ok()?,
+            scale,
+            work: self.paint_left,
+            bounds: self.paint_bounds,
         };
-        worker::ask(job, Job::Decode)
+        let pending = worker::ask(job, Job::Decode)?;
+        self.paint_left = 0;
+        Some(pending)
     }
 
     /// The picture decoding, once it is done: whether it was kept, shown
@@ -231,7 +355,10 @@ impl Pictures {
         let (at, pending) = self.decoding.as_ref()?;
         let inline = match pending.take() {
             Taken::Waiting => return None,
-            Taken::Done(inline) => inline,
+            Taken::Done(decoded) => {
+                self.paint_left = decoded.left;
+                decoded.inline
+            }
             Taken::Lost => None,
         };
         let at = *at;
@@ -296,13 +423,24 @@ impl Pictures {
     }
 }
 
+/// Whether `part` is declared an SVG.
+fn is_svg(part: &Wanted) -> bool {
+    svg_type(&part.content_type)
+}
+
+/// Whether `kind` is SVG's type, as td-picture reads a declared one.
+fn svg_type(kind: &str) -> bool {
+    td_picture::declared_format(Some(kind), &[]) == Some(td_picture::Format::Svg)
+}
+
 fn blob_of(asked: &[Wanted], at: usize) -> &str {
     asked.get(at).map_or("", |part| part.blob_id.as_str())
 }
 
 /// `part` as a picture one of `urls` names: one with a blob, a
 /// Content-ID (without the angle brackets a server may leave on it), a
-/// type td-picture decodes and a size within `MAX_BODY`.
+/// type td-picture reads and a size within `MAX_BODY`, an SVG's within
+/// what td-svg reads (`td_picture::MAX_SVG_BODY`).
 fn wanted(part: &BodyPart, urls: &[&str]) -> Option<Wanted> {
     let blob_id = part.blob_id.as_deref()?;
     let cid = part.cid.as_deref()?;
@@ -314,9 +452,14 @@ fn wanted(part: &BodyPart, urls: &[&str]) -> Option<Wanted> {
     let decoded = DECODED
         .iter()
         .any(|kind| kind.eq_ignore_ascii_case(content_type));
+    let most = if svg_type(content_type) {
+        MAX_BODY.min(td_picture::MAX_SVG_BODY as u64)
+    } else {
+        MAX_BODY
+    };
     if cid.is_empty()
         || !decoded
-        || part.size.is_some_and(|size| size > MAX_BODY)
+        || part.size.is_some_and(|size| size > most)
         || !urls.iter().any(|url| names(url, cid))
     {
         return None;
@@ -325,6 +468,7 @@ fn wanted(part: &BodyPart, urls: &[&str]) -> Option<Wanted> {
         blob_id: td_alloc::string(blob_id).ok()?,
         cid: td_alloc::string(cid).ok()?,
         content_type: td_alloc::string(content_type).ok()?,
+        size: part.size,
     })
 }
 
@@ -442,6 +586,12 @@ pub(crate) mod tests {
 
     /// Message `e1`'s pictures asked for: each `(blob, cid)`, a PNG.
     fn asking(parts: &[(&str, &str)]) -> Pictures {
+        asking_as(parts, "image/png")
+    }
+
+    /// Message `e1`'s pictures asked for: each `(blob, cid)`, declared
+    /// `kind`.
+    fn asking_as(parts: &[(&str, &str)], kind: &str) -> Pictures {
         Pictures {
             email: "e1".to_string(),
             asked: parts
@@ -449,7 +599,8 @@ pub(crate) mod tests {
                 .map(|(blob, cid)| Wanted {
                     blob_id: blob.to_string(),
                     cid: cid.to_string(),
-                    content_type: "image/png".to_string(),
+                    content_type: kind.to_string(),
+                    size: None,
                 })
                 .collect(),
             next: 0,
@@ -458,6 +609,9 @@ pub(crate) mod tests {
             decoding: None,
             term: Budget::new(TERM + 4 * Budget::metadata_bytes()).unwrap(),
             fitted: Budget::new(FITTED + 4 * Budget::metadata_bytes()).unwrap(),
+            paint_left: MESSAGE_PAINT_WORK,
+            read_left: MESSAGE_SVG_READ,
+            paint_bounds: (PICTURE_PAINT_WORK, PICTURE_PAINT_TOTAL),
         }
     }
 
@@ -480,7 +634,7 @@ pub(crate) mod tests {
     /// `pictures.answered`, its decoding waited for: None when the part
     /// was not the one awaited, else whether a picture was kept.
     pub(crate) fn answer(pictures: &mut Pictures, blob: &str, body: Option<&[u8]>) -> Option<bool> {
-        match pictures.answered(blob, body) {
+        match pictures.answered(blob, body.map(<[u8]>::to_vec), 1.0) {
             Answered::Elsewhere => None,
             Answered::Next => Some(false),
             Answered::Decoding => pictures.settle(),
@@ -489,10 +643,28 @@ pub(crate) mod tests {
 
     /// Message `e1`'s pictures with one come: `cid`'s, `body` decoded.
     pub(crate) fn come(cid: &str, body: &[u8]) -> Pictures {
-        let mut pictures = asking(&[("b1", cid)]);
+        come_as(cid, body, "image/png")
+    }
+
+    /// `come`, the part declared `kind`.
+    pub(crate) fn come_as(cid: &str, body: &[u8], kind: &str) -> Pictures {
+        let mut pictures = asking_as(&[("b1", cid)], kind);
         assert_eq!(pictures.next_ask().unwrap().blob_id, "b1");
         assert_eq!(answer(&mut pictures, "b1", Some(body)), Some(true));
         pictures
+    }
+
+    /// An SVG 24 by 12 CSS px, blue in its left half, and whatever
+    /// `extra` adds.
+    pub(crate) fn svg(extra: &str) -> Vec<u8> {
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' \
+             xmlns:xlink='http://www.w3.org/1999/xlink' width='24' height='12'>\
+             <defs><rect id='r' width='24' height='12' fill='red'/>\
+             <linearGradient id='g'><stop stop-color='lime'/></linearGradient></defs>\
+             {extra}<rect width='12' height='12' fill='blue'/></svg>"
+        )
+        .into_bytes()
     }
 
     fn part(blob: &str, kind: &str, cid: Option<&str>, size: Option<u64>) -> BodyPart {
@@ -546,7 +718,7 @@ pub(crate) mod tests {
         assert!(!names("cid", ""));
     }
 
-    /// Only a part with a blob, a Content-ID, a type td-picture decodes
+    /// Only a part with a blob, a Content-ID, a type td-picture reads
     /// and a size within the bound, named by a `cid:` URL in the HTML, is
     /// asked for, once each Content-ID, at most `MAX_PICTURES`, from the
     /// HTML body's parts and the attachments; a Content-ID left in angle
@@ -554,13 +726,13 @@ pub(crate) mod tests {
     #[test]
     fn only_the_pictures_the_html_names_are_asked_for() {
         let html = "<img src='cid:a%40x'><img src=\"CID:big\"><IMG src=cid:text>\
-                    <img src=cid:svg><img src=cid:jpg><img src=cid:inline>";
+                    <img src=cid:tiff><img src=cid:jpg><img src=cid:inline>";
         let mut email = email(vec![
             part("b-a", "image/png", Some("a@x"), Some(100)),
             part("b-a-again", "image/png", Some("a@x"), None),
             part("b-unnamed", "image/png", Some("unnamed"), None),
             part("b-text", "text/plain", Some("text"), None),
-            part("b-svg", "image/svg+xml", Some("svg"), None),
+            part("b-tiff", "image/tiff", Some("tiff"), None),
             part("b-jpg", "IMAGE/JPG", Some("<jpg>"), None),
             part("b-big", "image/png", Some("big"), Some(MAX_BODY + 1)),
             part("b-none", "image/png", None, None),
@@ -663,6 +835,8 @@ pub(crate) mod tests {
     fn a_picture_come_is_kept_within_the_term() {
         let pictures = come("a@x", &png(40, 60));
         assert_eq!(pictures.count(), 1);
+        // A raster is not charged to what SVG parts may read.
+        assert_eq!(pictures.read_left, MESSAGE_SVG_READ);
         let shown = pictures.come().unwrap();
         assert_eq!(shown.count(), 1);
         let inline = shown.named("cid:a%40x").unwrap();
@@ -697,5 +871,438 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(kept.first(), Some(&true));
         assert_eq!(kept.last(), Some(&false));
+    }
+
+    /// An SVG part, named by `cid:` from the HTML part's list or the
+    /// attachments, is asked for as declared and painted at its natural
+    /// size at the window's scale, not decoded as a raster: shown.
+    #[test]
+    fn an_svg_part_is_painted_at_the_windows_scale() {
+        let html = "<img src=cid:logo><img src=cid:mark>";
+        let mut email = email(vec![part("b-logo", "image/svg+xml", Some("logo"), None)]);
+        email.html_body = Some(vec![part("b-mark", "Image/SVG+XML", Some("mark"), None)]);
+        let mut pictures = Pictures::of(&email, html).unwrap();
+        let asked: Vec<&str> = pictures.asked.iter().map(|p| p.cid.as_str()).collect();
+        assert_eq!(asked, ["mark", "logo"]);
+        for (blob, scale) in [("b-mark", 1.0), ("b-logo", 2.0)] {
+            assert_eq!(pictures.next_ask().unwrap().blob_id, blob);
+            assert_eq!(
+                pictures.answered(blob, Some(svg("")), scale),
+                Answered::Decoding
+            );
+            assert_eq!(pictures.settle(), Some(true), "{blob}");
+        }
+        let come = pictures.come().unwrap();
+        let mark = come.named("cid:mark").unwrap();
+        let logo = come.named("cid:logo").unwrap();
+        assert!(mark.is_painted() && logo.is_painted());
+        assert_eq!((mark.picture().width, mark.picture().height), (24, 12));
+        assert_eq!((logo.picture().width, logo.picture().height), (48, 24));
+        // Its natural size its drawing's, in 1/64 CSS px, at any scale.
+        assert_eq!(mark.natural(), (24 * 64, 12 * 64));
+        assert_eq!(logo.natural(), mark.natural());
+        assert!(pictures.paint_left < MESSAGE_PAINT_WORK);
+    }
+
+    /// An SVG job's cancel is the one the page thread gives it: set, the
+    /// painting stops and keeps nothing.
+    #[test]
+    fn an_svg_job_stops_at_its_cancel() {
+        let job = || Decode {
+            body: svg(""),
+            content_type: "image/svg+xml".to_string(),
+            term: Budget::new(TERM).unwrap(),
+            scale: 1.0,
+            work: MESSAGE_PAINT_WORK,
+            bounds: (PICTURE_PAINT_WORK, PICTURE_PAINT_TOTAL),
+        };
+        assert!(job().run(&AtomicBool::new(false)).inline.is_some());
+        assert!(job().run(&AtomicBool::new(true)).inline.is_none());
+    }
+
+    /// With the message's paint work spent, no SVG part is asked for, and
+    /// none come is read: a drawing of no size, which costs no work to
+    /// paint, is kept only while some is left. A raster part is still
+    /// asked for.
+    #[test]
+    fn with_no_paint_work_left_no_svg_is_asked_for_or_read() {
+        let empty = b"<svg xmlns='http://www.w3.org/2000/svg' width='0' height='0'/>";
+        let job = |work| Decode {
+            body: empty.to_vec(),
+            content_type: "image/svg+xml".to_string(),
+            term: Budget::new(TERM).unwrap(),
+            scale: 1.0,
+            work,
+            bounds: (PICTURE_PAINT_WORK, PICTURE_PAINT_TOTAL),
+        };
+        assert!(job(1).run(&AtomicBool::new(false)).inline.is_some());
+        assert!(job(0).run(&AtomicBool::new(false)).inline.is_none());
+        let html = "<img src=cid:a><img src=cid:b><img src=cid:c>";
+        let message = email(vec![
+            part("b-a", "image/svg+xml", Some("a"), None),
+            part("b-b", "image/png", Some("b"), None),
+            part("b-c", "image/svg+xml", Some("c"), None),
+        ]);
+        let mut pictures = Pictures::of(&message, html).unwrap();
+        pictures.paint_left = 0;
+        assert_eq!(pictures.next_ask().unwrap().blob_id, "b-b");
+        assert!(pictures.next_ask().is_none());
+        let mut pictures = Pictures::of(&message, html).unwrap();
+        assert_eq!(pictures.next_ask().unwrap().blob_id, "b-a");
+    }
+
+    /// A message's SVG parts are read to `MESSAGE_SVG_READ` bytes: of five
+    /// parts of 1 MiB, four are asked for and the fifth is not, past the
+    /// little their bodies left; a body come is charged its own length,
+    /// not the size the message gave it.
+    #[test]
+    fn a_messages_svg_parts_are_read_to_its_bytes() {
+        let mib = 1u64 << 20;
+        let cids = ["a", "b", "c", "d", "e"];
+        let html: String = cids
+            .iter()
+            .map(|cid| format!("<img src=cid:{cid}>"))
+            .collect();
+        let parts: Vec<BodyPart> = cids
+            .iter()
+            .map(|cid| part(&format!("b-{cid}"), "image/svg+xml", Some(cid), Some(mib)))
+            .collect();
+        let mut pictures = Pictures::of(&email(parts), &html).unwrap();
+        // No drawing: read and refused at once.
+        let body = vec![b' '; mib as usize - 1024];
+        let mut asked = Vec::new();
+        while let Some(wanted) = pictures.next_ask() {
+            let blob = wanted.blob_id.clone();
+            assert_eq!(answer(&mut pictures, &blob, Some(&body)), Some(false));
+            asked.push(blob);
+        }
+        assert_eq!(asked, ["b-a", "b-b", "b-c", "b-d"]);
+        assert_eq!(pictures.read_left, MESSAGE_SVG_READ - 4 * (mib - 1024));
+        // A part of no size given is asked for while bytes are left, and
+        // fetched for no more than them; a body past them is not read; a
+        // part of just what is left is asked for; and with none left,
+        // none is.
+        let mut pictures = asking_as(&[("b1", "a"), ("b2", "b"), ("b3", "c")], "image/svg+xml");
+        pictures.read_left = 10;
+        pictures.next_ask();
+        assert_eq!(pictures.limit(), 10);
+        assert_eq!(answer(&mut pictures, "b1", Some(&svg(""))), Some(false));
+        assert_eq!(pictures.read_left, 10);
+        assert_eq!(pictures.paint_left, MESSAGE_PAINT_WORK);
+        pictures.asked[1].size = Some(10);
+        assert_eq!(pictures.next_ask().unwrap().blob_id, "b2");
+        pictures.read_left = 0;
+        assert!(pictures.next_ask().is_none());
+    }
+
+    /// An SVG part larger than td-svg reads is not fetched; a raster part
+    /// that large is.
+    #[test]
+    fn an_svg_part_past_what_td_svg_reads_is_not_fetched() {
+        let most = td_picture::MAX_SVG_BODY as u64;
+        assert!(most < MAX_BODY);
+        let html = "<img src=cid:a><img src=cid:b><img src=cid:c>";
+        let message = email(vec![
+            part("b-a", "image/svg+xml", Some("a"), Some(most + 1)),
+            part("b-b", "image/svg+xml", Some("b"), Some(most)),
+            part("b-c", "image/png", Some("c"), Some(most + 1)),
+        ]);
+        let pictures = Pictures::of(&message, html).unwrap();
+        let asked: Vec<&str> = pictures.asked.iter().map(|p| p.blob_id.as_str()).collect();
+        assert_eq!(asked, ["b-b", "b-c"]);
+    }
+
+    /// An SVG part with a ratio and no size of its own comes as td-svg
+    /// paints it, 300 CSS px wide, but is laid by its ratio alone.
+    #[test]
+    fn an_svg_part_with_a_ratio_alone_is_laid_by_it() {
+        let wide = b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 4 1'>\
+                     <rect width='4' height='1' fill='blue'/></svg>";
+        let pictures = come_as("a", wide, "image/svg+xml");
+        let come = pictures.come().unwrap();
+        let inline = come.named("cid:a").unwrap();
+        assert_eq!((inline.picture().width, inline.picture().height), (300, 75));
+        let intrinsic = inline.intrinsic();
+        assert_eq!((intrinsic.width, intrinsic.height), (None, None));
+        let side = 1 << 24;
+        assert_eq!(intrinsic.ratio, Some((side, side / 4)));
+    }
+
+    /// A part declared a raster whose body is markup is no picture: SVG
+    /// is never sniffed, so it is not painted, and spends none of the
+    /// message's paint work.
+    #[test]
+    fn a_part_declared_png_whose_body_is_svg_is_not_painted() {
+        let mut pictures = asking(&[("b1", "a")]);
+        pictures.next_ask();
+        assert_eq!(answer(&mut pictures, "b1", Some(&svg(""))), Some(false));
+        assert_eq!(pictures.paint_left, MESSAGE_PAINT_WORK);
+        assert_eq!(pictures.count(), 0);
+    }
+
+    /// An SVG past what its attempts may spend is refused within them:
+    /// each of its four attempts held to the first bound, and all
+    /// together to the second, the rest of the message's work left for
+    /// the next; with none left, the next is not asked for.
+    #[test]
+    fn an_expensive_svg_is_held_to_its_paint_work() {
+        let costly: String = "<rect width='64' height='64' fill='blue'/>".repeat(400);
+        let costly = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64'>{costly}</svg>"
+        );
+        let left = 1 << 20;
+        for (bounds, most) in [((20_000, left), 4 * 20_000), ((left, 40_000), 40_000)] {
+            let mut pictures = asking_as(&[("b1", "a"), ("b2", "b")], "image/svg+xml");
+            pictures.paint_left = left;
+            pictures.paint_bounds = bounds;
+            pictures.next_ask();
+            assert_eq!(
+                answer(&mut pictures, "b1", Some(costly.as_bytes())),
+                Some(false)
+            );
+            let spent = left - pictures.paint_left;
+            assert!(spent > 0 && spent <= most, "{bounds:?}: {spent}");
+            pictures.paint_left = 0;
+            assert!(pictures.next_ask().is_none());
+        }
+    }
+
+    /// The pictures a message's SVG parts are painted in name no other
+    /// document: an `<image>`, a `<use>` and a fill naming one elsewhere
+    /// draw what the SVG draws without them, so nothing they name is
+    /// fetched or half-read (td-picture's
+    /// `an_svg_picture_names_no_other_document` holds each reference
+    /// td-svg would read).
+    #[test]
+    fn an_svg_parts_references_elsewhere_draw_nothing() {
+        let named = svg(
+            "<image href='http://e.example/a.png' width='24' height='12'/>\
+             <image xlink:href='http://e.example/b.png' width='24' height='12'/>\
+             <use href='http://e.example/c.svg#r'/>\
+             <rect width='24' height='12' fill='url(http://e.example/d.svg#g)'/>",
+        );
+        let painted = |body: &[u8]| {
+            let pictures = come_as("a", body, "image/svg+xml");
+            let come = pictures.come().unwrap();
+            come.named("cid:a").unwrap().picture().bgra.to_vec()
+        };
+        let alone = painted(&svg(""));
+        assert_eq!(painted(&named), alone);
+        // Blue where its own rect is, nothing elsewhere.
+        assert_eq!(alone.get(..4), Some(&[255, 0, 0, 255][..]));
+        assert_eq!(alone.get(4 * 20..4 * 21), Some(&[0, 0, 0, 0][..]));
+    }
+
+    /// What reading a message's SVG parts costs the page thread before
+    /// any of them is painted, each read with one unit of paint work, as
+    /// many parts as `MAX_PICTURES` and `MESSAGE_SVG_READ` let a message
+    /// have read: bodies near td-svg's `MAX_INPUT`, the bytes the bound,
+    /// and small bodies whose reading reaches td-svg's `MAX_WORK`, the
+    /// parts the bound. Each message's time, and how its first part's
+    /// reading ended. Release build.
+    #[test]
+    #[ignore = "host measurement: run alone, release build"]
+    fn measure_svg_reading() {
+        let fit = |unit: &str, bytes: usize| unit.repeat(bytes / unit.len());
+        let large = td_picture::MAX_SVG_BODY - 200;
+        let small = (MESSAGE_SVG_READ as usize / MAX_PICTURES) - 200;
+        let path = format!("<path d='M0 0{}'/>", fit(" L1 1", large - 20));
+        let uses = format!(
+            "<defs><g id='a'>{}</g></defs>{}",
+            "<rect width='1' height='1'/>".repeat(64),
+            fit("<use href='#a'/>", large - 2000)
+        );
+        let universal = |rules: usize| {
+            let sheet = format!("<style>{}</style>", "*{fill:red}".repeat(rules));
+            let rects = fit("<rect width='1' height='1'/>", small - sheet.len());
+            format!("{sheet}{rects}")
+        };
+        let declarations = {
+            let sheet = format!(
+                "<style>{}</style>",
+                "*{fill:red;stroke:blue;opacity:.5;stroke-width:2}".repeat(500)
+            );
+            let rects = fit("<rect width='1' height='1'/>", small - sheet.len());
+            format!("{sheet}{rects}")
+        };
+        let classes = {
+            let sheet = format!(
+                "<style>{}</style>",
+                ".a.b.c.d.e.f.g.h{fill:red}".repeat(500)
+            );
+            let rects = fit(
+                "<rect class='a b c d e f g h' width='1' height='1'/>",
+                small - sheet.len(),
+            );
+            format!("{sheet}{rects}")
+        };
+        let pseudo = {
+            let sheet = format!(
+                "<style>{}</style>",
+                "rect:first-child:last-child:not(.x){fill:red}".repeat(500)
+            );
+            let rects = fit("<rect width='1' height='1'/>", small - sheet.len());
+            format!("{sheet}{rects}")
+        };
+        let descendants = {
+            let sheet = format!("<style>{}</style>", "g g g g rect{fill:red}".repeat(1000));
+            let nested = format!("{}{}", "<g>".repeat(60), "</g>".repeat(60));
+            let groups = fit(
+                &nested.replacen("</g>", "<rect/></g>", 1),
+                small - sheet.len(),
+            );
+            format!("{sheet}{groups}")
+        };
+        // td-html reads each unknown character reference as text.
+        let references =
+            |unit: &str, bytes: usize| format!("<desc>{}</desc>", fit(unit, bytes - 20));
+        let half_references = {
+            let sheet = format!("<style>{}</style>", "*{fill:red}".repeat(500));
+            let rects = fit("<rect width='1' height='1'/>", small / 2 - sheet.len());
+            let text = references("&CounterClockwiseContourIntegra ", small / 2);
+            format!("{text}{sheet}{rects}")
+        };
+        let fan_out = {
+            let mut defs = format!(
+                "<g id='g0'>{}</g>",
+                "<rect width='1' height='1'/>".repeat(16)
+            );
+            for n in 1..40 {
+                let before = n - 1;
+                defs.push_str(&format!(
+                    "<g id='g{n}'><use href='#g{before}'/><use href='#g{before}'/></g>"
+                ));
+            }
+            format!("<defs>{defs}</defs><use href='#g39'/>")
+        };
+        for (name, inner) in [
+            ("rects", fit("<rect width='1' height='1'/>", large)),
+            (
+                "styled rects",
+                fit(
+                    "<rect class='a b' style='fill:red;stroke:blue' width='1' height='1'/>",
+                    large,
+                ),
+            ),
+            (
+                "a sheet",
+                format!(
+                    "<style>{}</style>",
+                    fit(
+                        "g rect.a > rect, svg g.b rect:first-child{fill:red}",
+                        large - 20
+                    )
+                ),
+            ),
+            ("one path", path),
+            ("uses", uses),
+            ("500 universal rules", universal(500)),
+            ("4000 universal rules", universal(4000)),
+            ("declarations", declarations),
+            ("classes", classes),
+            ("pseudo-classes", pseudo),
+            ("descendants", descendants),
+            ("use fan-out", fan_out),
+            (
+                "unknown references, small",
+                references("&CounterClockwiseContourIntegra ", small),
+            ),
+            (
+                "unknown references, large",
+                references("&notanentity;", large),
+            ),
+            ("half references, half a sheet", half_references),
+        ] {
+            let body = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'>{inner}</svg>"
+            );
+            assert!(body.len() <= td_picture::MAX_SVG_BODY, "{name}");
+            let parts = (MESSAGE_SVG_READ as usize / body.len()).min(MAX_PICTURES);
+            let ended = {
+                let mut work = 1;
+                let paint = td_picture::Paint {
+                    scale: 1.0,
+                    least: td_picture::LEAST_SHARE,
+                    object: None,
+                    each: PICTURE_PAINT_WORK,
+                    work: &mut work,
+                    cancel: &AtomicBool::new(false),
+                    total: PICTURE_PAINT_TOTAL,
+                };
+                let term = Budget::new(TERM).unwrap();
+                match td_picture::paint_inline(body.as_bytes(), &term, LIMITS, paint) {
+                    Ok(_) => "painted".to_string(),
+                    Err(e) => format!("{e:?}"),
+                }
+            };
+            let started = std::time::Instant::now();
+            for _ in 0..parts {
+                let job = Decode {
+                    body: body.clone().into_bytes(),
+                    content_type: "image/svg+xml".to_string(),
+                    term: Budget::new(TERM).unwrap(),
+                    scale: 1.0,
+                    work: 1,
+                    bounds: (PICTURE_PAINT_WORK, PICTURE_PAINT_TOTAL),
+                };
+                job.run(&AtomicBool::new(false));
+            }
+            println!(
+                "{name}: {parts} x {} KiB, {:.0?} ({ended})",
+                body.len() >> 10,
+                started.elapsed()
+            );
+        }
+    }
+
+    /// The host measurement behind README "Memory"'s page-thread time for
+    /// a message's SVG parts: pictures costlier than their work, painted
+    /// one after another as the view asks, until `MESSAGE_PAINT_WORK` is
+    /// spent; each one's time and work, and the whole. Release build.
+    #[test]
+    #[ignore = "host measurement: run alone, release build"]
+    fn measure_message_paint() {
+        for (name, shape) in [
+            (
+                "translucent fills",
+                "<rect width='1600' height='1200' fill='blue' opacity='0.5'/>",
+            ),
+            (
+                "strokes",
+                "<circle cx='800' cy='600' r='560' fill='none' stroke='blue' \
+                 stroke-width='40' stroke-dasharray='7 3'/>",
+            ),
+            (
+                "gradients",
+                "<rect width='1600' height='1200' fill='url(#g)'/>",
+            ),
+        ] {
+            let costly = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='1600' height='1200'>\
+                 <defs><linearGradient id='g'><stop stop-color='red'/>\
+                 <stop offset='1' stop-color='blue' stop-opacity='0.5'/></linearGradient></defs>\
+                 {}</svg>",
+                shape.repeat(200)
+            );
+            let blobs: Vec<String> = (0..MAX_PICTURES).map(|n| format!("b{n}")).collect();
+            let parts: Vec<(&str, &str)> = blobs.iter().map(|b| (b.as_str(), b.as_str())).collect();
+            let mut pictures = asking_as(&parts, "image/svg+xml");
+            let started = std::time::Instant::now();
+            let mut painted = 0;
+            for blob in &blobs {
+                if pictures.paint_left == 0 {
+                    break;
+                }
+                pictures.next_ask();
+                painted += 1;
+                answer(&mut pictures, blob, Some(costly.as_bytes()));
+            }
+            println!(
+                "{name}: {painted} pictures, {:.1} Mi of {} Mi, {:.0?}",
+                (MESSAGE_PAINT_WORK - pictures.paint_left) as f64 / f64::from(1u32 << 20),
+                MESSAGE_PAINT_WORK >> 20,
+                started.elapsed()
+            );
+        }
     }
 }

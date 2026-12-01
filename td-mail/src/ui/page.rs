@@ -1379,6 +1379,30 @@ mod tests {
         assert_eq!(paged.shown_link(), Some(2));
     }
 
+    /// An SVG part come for an `img`'s `cid:` URL is laid at its natural
+    /// size, as a raster is: 3000 CSS px tall here.
+    #[test]
+    fn an_svg_cid_picture_is_laid() {
+        use crate::ui::pictures::tests::come_as;
+        let one = Scale::default();
+        let html = format!("{}<img src='cid:a%40x'>", "<p>above</p>".repeat(40));
+        let make = |pictures| {
+            Paged::make("m", "Subject: Hi", &html, BODY, one, None, BUDGET, pictures).expect("made")
+        };
+        let bare = make(None);
+        let tall = b"<svg xmlns='http://www.w3.org/2000/svg' width='40' height='3000'>\
+                     <rect width='40' height='3000' fill='blue'/></svg>";
+        let shown = come_as("a@x", tall, "image/svg+xml");
+        let laid = make(Some(&shown));
+        assert_eq!(laid.pictures, 1);
+        assert!(
+            laid.most() >= bare.most() + 2900,
+            "{} {}",
+            laid.most(),
+            bare.most()
+        );
+    }
+
     /// Pages whose pictures do not fit beside them are laid without them
     /// at the rung they were made at, not stepped down the ladder: at the
     /// least budget a styled page is laid whole in, a picture come leaves

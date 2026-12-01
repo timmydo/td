@@ -1842,31 +1842,6 @@ fn is_data(src: &str) -> bool {
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
 }
 
-/// What a picture's body is, sniffed as browsers sniff an image (MIME
-/// Sniffing, "Sniffing in an image context"): by its signature, whatever
-/// its type says, unless that type is XML's. SVG is never sniffed, only
-/// declared: `image/svg+xml` is an SVG whatever its bytes, and markup
-/// under any other type is no picture.
-fn format(content_type: Option<&str>, body: &[u8]) -> Option<Format> {
-    let essence = content_type
-        .and_then(|kind| kind.split(';').next())
-        .map(|kind| kind.trim_matches(|c: char| c.is_ascii_whitespace()))
-        .unwrap_or("");
-    if essence.eq_ignore_ascii_case("image/svg+xml") {
-        return Some(Format::Svg);
-    }
-    let xml = essence.len() >= 4
-        && essence
-            .get(essence.len() - 4..)
-            .is_some_and(|tail| tail.eq_ignore_ascii_case("+xml"))
-        || essence.eq_ignore_ascii_case("text/xml")
-        || essence.eq_ignore_ascii_case("application/xml");
-    if xml {
-        return None;
-    }
-    Format::sniff(body)
-}
-
 /// `body` decoded under `term` into what picture `at` comes to, laid at
 /// `density` pixels to a CSS px; an SVG painted at its natural size at
 /// `scale`, within what is left of its page's paint work, stopped as its
@@ -1881,7 +1856,7 @@ fn decoded(
     told: &Inbox,
     keep: bool,
 ) -> Outcome {
-    let Some(format) = format(content_type, body) else {
+    let Some(format) = td_picture::declared_format(content_type, body) else {
         return Outcome::Refused(Why::Failed);
     };
     let decoded = if format == Format::Svg {
@@ -1895,7 +1870,7 @@ fn decoded(
         );
         drop(lent);
         painted.map(|painted| {
-            let inline = inline_of(painted, told.witness());
+            let inline = painted.into_inline(told.witness());
             match keep.then(|| kept(body, &told.bodies)).flatten() {
                 Some(source) => inline.with_source(source),
                 None => inline,
@@ -1916,16 +1891,6 @@ fn decoded(
         Err(why) if why.resources() => Outcome::Refused(Why::Room),
         Err(picture::Error::Size(..)) => Outcome::Refused(Why::Size),
         Err(_) => Outcome::Refused(Why::Failed),
-    }
-}
-
-/// A painted picture as it is laid: by its natural size, or by its ratio
-/// alone.
-fn inline_of(painted: td_picture::Painted, witness: Option<Witness>) -> Inline {
-    if painted.ratio_only {
-        Inline::ratio(painted.picture, painted.natural, witness)
-    } else {
-        Inline::painted(painted.picture, painted.natural, witness)
     }
 }
 
@@ -2116,7 +2081,7 @@ pub(crate) fn repaint(job: Repaint) {
                 .and_then(|src| td_page::gather::data(src, &term))
             {
                 Some(Ok(Some((essence, bytes))))
-                    if format(Some(essence), &bytes) == Some(Format::Svg) =>
+                    if td_picture::declared_format(Some(essence), &bytes) == Some(Format::Svg) =>
                 {
                     read = bytes;
                     read.as_slice()
@@ -2147,7 +2112,8 @@ pub(crate) fn repaint(job: Repaint) {
         Err(why) => why.resources(),
     };
     let inline = painted.ok().and_then(|painted| {
-        let inline = inline_of(painted, inbox.witness())
+        let inline = painted
+            .into_inline(inbox.witness())
             .with_density(density)
             .with_box(laid);
         let inline = match &source {
@@ -3277,7 +3243,7 @@ pub(crate) mod tests {
             line.split_whitespace().nth(1).unwrap().parse().unwrap()
         };
         let body = std::fs::read(dir.join(&only)).unwrap();
-        let format = format(None, &body).unwrap();
+        let format = td_picture::declared_format(None, &body).unwrap();
         let plan = picture::plan(format, &body).unwrap();
         let work = picture::work(&plan, body.len());
         let term = Budget::new(1 << 30).unwrap();
@@ -3298,33 +3264,6 @@ pub(crate) mod tests {
                 peak as f64 / work as f64,
             ),
             Err(why) => println!("{only}\trefused {why}"),
-        }
-    }
-
-    /// A raster is sniffed whatever its type but XML's; an SVG is only
-    /// what is declared one, whatever its bytes, and markup declared
-    /// anything else, XML or a raster's type or none, is no picture.
-    #[test]
-    fn a_picture_is_sniffed_whatever_its_type_but_xml_and_svg_is_declared() {
-        let png = b"\x89PNG\r\n\x1a\nrest";
-        let svg = b"<svg xmlns='http://www.w3.org/2000/svg'/>";
-        assert_eq!(format(Some("image/jpeg"), png), Some(Format::Png));
-        assert_eq!(format(Some("text/plain"), png), Some(Format::Png));
-        assert_eq!(format(None, png), Some(Format::Png));
-        assert_eq!(format(Some("Text/XML; charset=utf-8"), png), None);
-        assert_eq!(format(Some(" image/svg+xml "), png), Some(Format::Svg));
-        assert_eq!(
-            format(Some("Image/SVG+XML; charset=utf-8"), svg),
-            Some(Format::Svg)
-        );
-        for kind in [
-            None,
-            Some("text/xml"),
-            Some("application/xml"),
-            Some("image/png"),
-            Some("text/plain"),
-        ] {
-            assert_eq!(format(kind, svg), None, "{kind:?}");
         }
     }
 

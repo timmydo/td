@@ -4,7 +4,7 @@ use crate::jmap::types::{Email, Mailbox};
 use crate::rules;
 use crate::ui::input::Key;
 use crate::ui::page::{Held, Paged};
-use crate::ui::pictures::{self, Answered, Pictures};
+use crate::ui::pictures::{Answered, Pictures};
 use crate::ui::views::{
     strip_newlines, text_scroll, wrap_text, Body, Row, Scene, Scroll, View, ViewAction,
 };
@@ -177,6 +177,9 @@ pub struct EmailView {
     /// The pictures the message's HTML names among its own parts, asked
     /// for once a message, and those come.
     pictures: Option<Pictures>,
+    /// The scale the page was last laid out at: an SVG picture is painted
+    /// at it.
+    scale: Scale,
     browser: Option<String>,
     urls: Vec<String>,
     url_picking: bool,
@@ -232,6 +235,7 @@ impl EmailView {
             html_at: None,
             page: Held::default(),
             pictures: None,
+            scale: Scale::default(),
             browser,
             urls: Vec::new(),
             url_picking: false,
@@ -554,17 +558,18 @@ impl EmailView {
         let Some(part) = pictures.next_ask() else {
             return;
         };
-        let ask = (|| {
-            Some(BackendCommand::FetchPicture {
-                email_id,
-                blob_id: td_alloc::string(&part.blob_id).ok()?,
-                content_type: td_alloc::string(&part.content_type).ok()?,
-                limit: pictures::MAX_BODY,
-            })
-        })();
-        if let Some(ask) = ask {
-            let _ = self.cmd_tx.send(ask);
-        }
+        let (Ok(blob_id), Ok(content_type)) = (
+            td_alloc::string(&part.blob_id),
+            td_alloc::string(&part.content_type),
+        ) else {
+            return;
+        };
+        let _ = self.cmd_tx.send(BackendCommand::FetchPicture {
+            email_id,
+            blob_id,
+            content_type,
+            limit: pictures.limit(),
+        });
     }
 
     fn download_attachment(&mut self, index: usize) {
@@ -1286,6 +1291,34 @@ impl View for EmailView {
         }
     }
 
+    // Taken for the pictures' own message, though the view has moved on:
+    // dropped, the rest of its pictures would never be asked for when the
+    // view comes back to it.
+    fn on_picture(
+        &mut self,
+        email_id: &str,
+        blob_id: &str,
+        answer: &mut Option<Result<Vec<u8>, String>>,
+    ) -> bool {
+        let scale = self.scale.value() as f64;
+        let Some(pictures) = self
+            .pictures
+            .as_mut()
+            .filter(|pictures| pictures.of_email(email_id) && pictures.awaits(blob_id))
+        else {
+            return false;
+        };
+        let Some(result) = answer.take() else {
+            return false;
+        };
+        // A body decodes on the page thread; the next is asked for once
+        // it has (`poll_work`), so one is held at a time.
+        if pictures.answered(blob_id, result.ok(), scale) == Answered::Next {
+            self.ask_next_picture();
+        }
+        false
+    }
+
     fn poll_work(&mut self) -> bool {
         let page = self.page.poll();
         let decoded = self.pictures.as_mut().and_then(Pictures::poll);
@@ -1325,6 +1358,7 @@ impl View for EmailView {
     }
 
     fn lay_out_page(&mut self, rect: Option<Rect>, scale: Scale, faces: Option<&Faces>) {
+        self.scale = scale;
         let html = if self.page_as_text {
             None
         } else {
@@ -1382,27 +1416,6 @@ impl View for EmailView {
                     }
                 }
                 true
-            }
-            // Taken for the pictures' own message, though the view has
-            // moved on: dropped, the rest of its pictures would never be
-            // asked for when the view comes back to it.
-            BackendResponse::PictureFetched {
-                email_id,
-                blob_id,
-                result,
-            } => {
-                let body = result.as_ref().ok().map(Vec::as_slice);
-                let answered = self
-                    .pictures
-                    .as_mut()
-                    .filter(|pictures| pictures.of_email(email_id))
-                    .map(|pictures| pictures.answered(blob_id, body));
-                // A body decodes on the page thread; the next is asked for
-                // once it has (`poll_work`), so one is held at a time.
-                if answered == Some(Answered::Next) {
-                    self.ask_next_picture();
-                }
-                false
             }
             BackendResponse::EmailForReply { id, result } if *id == self.email_id => {
                 let reply_all = self.pending_reply_all.take();
@@ -1699,7 +1712,17 @@ mod tests {
     }
 
     fn asked(blob: &str) -> Vec<(String, String, u64)> {
-        vec![("e1".to_string(), blob.to_string(), pictures::MAX_BODY)]
+        vec![(
+            "e1".to_string(),
+            blob.to_string(),
+            crate::ui::pictures::MAX_BODY,
+        )]
+    }
+
+    /// `asked`, for an SVG part: fetched for no more than td-svg reads.
+    fn asked_svg(blob: &str) -> Vec<(String, String, u64)> {
+        let limit = td_picture::MAX_SVG_BODY as u64;
+        vec![("e1".to_string(), blob.to_string(), limit)]
     }
 
     /// A message whose HTML names its own image parts by `cid:` asks the
@@ -1723,11 +1746,7 @@ mod tests {
         assert!(!came(&mut view, "e2", "blob-2", &png));
         assert!(asked_pictures(&cmd_rx).is_empty());
         // The next part is asked for only once the body has decoded.
-        assert!(!view.on_response(&BackendResponse::PictureFetched {
-            email_id: "e1".to_string(),
-            blob_id: "blob-2".to_string(),
-            result: Ok(b"not a picture".to_vec()),
-        }));
+        assert!(!view.on_picture("e1", "blob-2", &mut Some(Ok(b"not a picture".to_vec()))));
         assert!(asked_pictures(&cmd_rx).is_empty());
         view.wait_work();
         assert!(!view.poll_work());
@@ -1808,11 +1827,7 @@ mod tests {
         view.handle_key(Key::Char('h'), 10);
         view.handle_key(Key::Char('h'), 10);
         assert!(asked_pictures(&cmd_rx).is_empty());
-        view.on_response(&BackendResponse::PictureFetched {
-            email_id: "e1".to_string(),
-            blob_id: "blob-2".to_string(),
-            result: Err("offline".to_string()),
-        });
+        view.on_picture("e1", "blob-2", &mut Some(Err("offline".to_string())));
         assert_eq!(asked_pictures(&cmd_rx), asked("blob-4"));
     }
 
@@ -1861,14 +1876,108 @@ mod tests {
         view.page().and_then(Held::get).is_some()
     }
 
+    /// A message's SVG parts, its HTML naming them by `cid:`, are asked
+    /// for as any picture and shown, and nothing an SVG names elsewhere,
+    /// an `<image>`, a `<use>` or a fill's `url()`, is asked for: the
+    /// view's only requests are its parts' own.
+    #[test]
+    fn an_svg_part_fetches_nothing_it_names() {
+        use crate::ui::pictures::tests::svg;
+        let (mut view, cmd_rx, mut email) = cid_view(false);
+        // Of no size given, each is fetched for no more than td-svg reads.
+        for part in email.attachments.iter_mut().flatten() {
+            part.r#type = Some("image/svg+xml".to_string());
+            part.size = None;
+        }
+        view.on_response(&BackendResponse::EmailBody {
+            id: "e1".to_string(),
+            result: Box::new(Ok(email)),
+        });
+        assert_eq!(asked_pictures(&cmd_rx), asked_svg("blob-2"));
+        let named = svg(
+            "<image href='http://e.example/a.png' width='24' height='12'/>\
+             <image xlink:href='https://e.example/b.png' width='24' height='12'/>\
+             <use href='http://e.example/c.svg#r'/>\
+             <rect width='24' height='12' fill='url(http://e.example/d.svg#g)'/>",
+        );
+        assert!(picture_came(&mut view, "e1", "blob-2", &named));
+        assert_eq!(asked_pictures(&cmd_rx), asked_svg("blob-4"));
+        assert!(picture_came(&mut view, "e1", "blob-4", &named));
+        assert_eq!(view.pictures.as_ref().map(Pictures::count), Some(2));
+        let after: Vec<BackendCommand> = cmd_rx.try_iter().collect();
+        assert!(after.is_empty(), "{}", after.len());
+    }
+
+    /// A picture's answer from an account goes to the first view bound
+    /// to that account that awaits it, below the top as well (a reply
+    /// above its message): not to one bound to another account awaiting
+    /// the same part, nor to one of the same message awaiting another
+    /// part, nor to the top that awaits none. Each view asked once, so a
+    /// second such answer is no view's.
+    #[test]
+    fn a_picture_answer_goes_to_the_view_of_its_account_awaiting_it() {
+        let shown = |view: &mut EmailView| {
+            let (_, _, email) = cid_view(false);
+            view.on_response(&BackendResponse::EmailBody {
+                id: "e1".to_string(),
+                result: Box::new(Ok(email)),
+            });
+        };
+        let (mut moved_on, moved_on_rx, _) = cid_view(false);
+        shown(&mut moved_on);
+        assert_eq!(asked_pictures(&moved_on_rx), asked("blob-2"));
+        assert!(!moved_on.on_picture("e1", "blob-2", &mut Some(Err("offline".to_string()))));
+        assert_eq!(asked_pictures(&moved_on_rx), asked("blob-4"));
+        let (mut other, other_rx, _) = cid_view(false);
+        shown(&mut other);
+        assert_eq!(asked_pictures(&other_rx), asked("blob-2"));
+        let (mut awaiting, awaiting_rx, _) = cid_view(false);
+        shown(&mut awaiting);
+        assert_eq!(asked_pictures(&awaiting_rx), asked("blob-2"));
+        let (top, top_rx, _) = cid_view(false);
+        let mut stack = crate::ui::views::ViewStack::new(Box::new(moved_on), Some(1));
+        stack.push_for(Some(0), Box::new(other));
+        stack.push_for(Some(1), Box::new(awaiting));
+        stack.push_for(Some(1), Box::new(top));
+        for answered in [true, false] {
+            stack.picture_fetched(1, "e1", "blob-2", Err("offline".to_string()));
+            let next = if answered {
+                asked("blob-4")
+            } else {
+                Vec::new()
+            };
+            assert_eq!(asked_pictures(&awaiting_rx), next);
+            assert!(asked_pictures(&other_rx).is_empty());
+            assert!(asked_pictures(&moved_on_rx).is_empty());
+            assert!(asked_pictures(&top_rx).is_empty());
+        }
+    }
+
+    /// An SVG part is painted at the scale the view's page was last laid
+    /// out at, the window's.
+    #[test]
+    fn an_svg_part_is_painted_at_the_views_scale() {
+        use crate::ui::pictures::tests::svg;
+        let (mut view, cmd_rx, mut email) = cid_view(false);
+        for part in email.attachments.iter_mut().flatten() {
+            part.r#type = Some("image/svg+xml".to_string());
+        }
+        view.on_response(&BackendResponse::EmailBody {
+            id: "e1".to_string(),
+            result: Box::new(Ok(email)),
+        });
+        view.lay_out_page(Some(RECT), Scale::new(2).unwrap(), None);
+        assert_eq!(asked_pictures(&cmd_rx), asked_svg("blob-2"));
+        assert!(picture_came(&mut view, "e1", "blob-2", &svg("")));
+        let come = view.pictures.as_ref().and_then(Pictures::come).unwrap();
+        let logo = come.named("cid:logo@e.example").unwrap();
+        assert_eq!((logo.picture().width, logo.picture().height), (48, 24));
+    }
+
     /// A part's body come for message `email`, its decoding waited for:
     /// whether the view redraws.
     fn picture_came(view: &mut EmailView, email: &str, blob: &str, body: &[u8]) -> bool {
-        let answered = view.on_response(&BackendResponse::PictureFetched {
-            email_id: email.to_string(),
-            blob_id: blob.to_string(),
-            result: Ok(body.to_vec()),
-        });
+        let answered = view.on_picture(email, blob, &mut Some(Ok(body.to_vec())));
         if let Some(pictures) = view.pictures.as_ref() {
             pictures.wait_decoded();
         }

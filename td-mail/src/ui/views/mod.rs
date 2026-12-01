@@ -226,6 +226,18 @@ pub trait View {
     /// Handle a response from the backend thread.
     /// Returns true if the view consumed the response and should re-render.
     fn on_response(&mut self, response: &BackendResponse) -> bool;
+    /// A picture part's answer come for message `email_id`, taken from
+    /// `answer` by the view awaiting it, its body moved, not copied, to
+    /// the page thread (`ui::pictures`): whether it changed what the view
+    /// shows.
+    fn on_picture(
+        &mut self,
+        _email_id: &str,
+        _blob_id: &str,
+        _answer: &mut Option<Result<Vec<u8>, String>>,
+    ) -> bool {
+        false
+    }
     /// Takes what the page thread has answered the view: whether it
     /// changed what the view shows (`ui::worker`).
     fn poll_work(&mut self) -> bool {
@@ -341,6 +353,32 @@ impl ViewStack {
             }
         }
         needs_render
+    }
+
+    /// A picture part's answer from the account at `account`, given to
+    /// the first view bound to it that awaits it: each view asks once, so
+    /// each awaiting view has an answer of its own coming.
+    pub fn picture_fetched(
+        &mut self,
+        account: usize,
+        email_id: &str,
+        blob_id: &str,
+        result: Result<Vec<u8>, String>,
+    ) -> bool {
+        let top = self.slots.len().saturating_sub(1);
+        let mut answer = Some(result);
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if answer.is_none() {
+                break;
+            }
+            if slot.account.is_some_and(|bound| bound != account) {
+                continue;
+            }
+            if slot.view.on_picture(email_id, blob_id, &mut answer) && idx == top {
+                return true;
+            }
+        }
+        false
     }
 
     /// Takes the page thread's answers for every view: whether the top

@@ -14,6 +14,32 @@ use std::sync::atomic::AtomicBool;
 
 use td_ui::picture::{Picture, MAX_PICTURE_AXIS, MAX_PICTURE_PIXELS};
 
+/// What a picture's body is, sniffed as browsers sniff an image (MIME
+/// Sniffing, "Sniffing in an image context"): by its signature, whatever
+/// its type says, unless that type is XML's. SVG is never sniffed, only
+/// declared: `image/svg+xml` is an SVG whatever its bytes, and markup
+/// under any other type is no picture. Each reader of a typed body,
+/// td-web's fetched pictures and td-mail's message parts, takes this.
+pub fn declared_format(content_type: Option<&str>, body: &[u8]) -> Option<Format> {
+    let essence = content_type
+        .and_then(|kind| kind.split(';').next())
+        .map(|kind| kind.trim_matches(|c: char| c.is_ascii_whitespace()))
+        .unwrap_or("");
+    if essence.eq_ignore_ascii_case("image/svg+xml") {
+        return Some(Format::Svg);
+    }
+    let xml = essence.len() >= 4
+        && essence
+            .get(essence.len() - 4..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case("+xml"))
+        || essence.eq_ignore_ascii_case("text/xml")
+        || essence.eq_ignore_ascii_case("application/xml");
+    if xml {
+        return None;
+    }
+    Format::sniff(body)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Format {
     Png,
@@ -533,6 +559,11 @@ pub struct Paint<'a> {
     pub total: u64,
 }
 
+/// The largest SVG body td-svg reads (`td_svg::MAX_INPUT`): a larger one
+/// is refused unread, so a caller that knows a body's size before it
+/// fetches it need not fetch it.
+pub const MAX_SVG_BODY: usize = td_svg::MAX_INPUT;
+
 /// The least share of its asked scale an SVG picture is painted at: one
 /// refused for its work or room is painted again at half the scale, and
 /// past three halvings is refused.
@@ -569,6 +600,19 @@ pub struct Painted {
     /// An attempt at a higher scale was refused for its room: painted
     /// again once room is let go, it may come out higher.
     pub short_of_room: bool,
+}
+
+impl Painted {
+    /// As a layout lays it, told `witness` as it drops: by its natural
+    /// size (`Inline::painted`), or by its ratio alone (`Inline::ratio`).
+    /// Its pixels move into it, charged where they were painted.
+    pub fn into_inline(self, witness: Option<td_page::inline::Witness>) -> td_page::inline::Inline {
+        if self.ratio_only {
+            td_page::inline::Inline::ratio(self.picture, self.natural, witness)
+        } else {
+            td_page::inline::Inline::painted(self.picture, self.natural, witness)
+        }
+    }
 }
 
 /// An SVG image's natural size in CSS px (CSS Images 3 §4.3, the default
@@ -1646,6 +1690,38 @@ mod tests {
         let (out, _, _, left) = painted_within(&body, 1.0, (6400, 6400), 64 << 20);
         assert_eq!(size(&out.unwrap()), (80, 80));
         assert_eq!(left, 0);
+    }
+
+    /// A raster is sniffed whatever its type but XML's; an SVG is only
+    /// what is declared one, whatever its bytes, and markup declared
+    /// anything else, XML or a raster's type or none, is no picture.
+    #[test]
+    fn a_picture_is_sniffed_whatever_its_type_but_xml_and_svg_is_declared() {
+        let png = b"\x89PNG\r\n\x1a\nrest";
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg'/>";
+        assert_eq!(declared_format(Some("image/jpeg"), png), Some(Format::Png));
+        assert_eq!(declared_format(Some("text/plain"), png), Some(Format::Png));
+        assert_eq!(declared_format(None, png), Some(Format::Png));
+        assert_eq!(declared_format(Some("Text/XML; charset=utf-8"), png), None);
+        assert_eq!(declared_format(Some("application/xml"), png), None);
+        assert_eq!(declared_format(Some("application/xhtml+xml"), png), None);
+        assert_eq!(
+            declared_format(Some(" image/svg+xml "), png),
+            Some(Format::Svg)
+        );
+        assert_eq!(
+            declared_format(Some("Image/SVG+XML; charset=utf-8"), svg),
+            Some(Format::Svg)
+        );
+        for kind in [
+            None,
+            Some("text/xml"),
+            Some("application/xml"),
+            Some("image/png"),
+            Some("text/plain"),
+        ] {
+            assert_eq!(declared_format(kind, svg), None, "{kind:?}");
+        }
     }
 
     /// A picture painted for a box makes its last attempt at the last
