@@ -20,7 +20,7 @@ use super::access::{Access, Maintain, TxAccess};
 use super::lookup::rw_rw;
 use super::merge::{read_counter, Merge};
 use super::value::V;
-use super::{stop, Call, Ctx, ExecError, Executor, Fail, FkCheck, HeadIs};
+use super::{stop, Args, Call, Ctx, ExecError, Executor, Fail, FkCheck, HeadIs};
 use crate::catalog::{
     head_pending, head_with_program, pass_key, Build, CatalogError, Prepared, Record, Violation,
     ViolationKind, HEAD_KEY, HEAD_LEN, PASS_DONE, PASS_RUNNING,
@@ -132,7 +132,7 @@ fn bad() -> Fail {
 /// caller.
 fn maintenance() -> Ctx<'static> {
     Ctx {
-        args: &[],
+        args: &Args::EMPTY,
         uploads: &[],
         caller: "",
         call: 0,
@@ -541,7 +541,7 @@ impl Program for ProgramStep<'_, '_> {
         };
         let call = Call {
             statement,
-            args: &[],
+            args: Args::EMPTY,
             uploads: &[],
         };
         exec.run_calls(tx, self.caller, &[call], None)?;

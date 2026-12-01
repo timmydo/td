@@ -273,7 +273,7 @@ impl Executor<'_> {
                     })?
                 }
                 Instr::ArrayLen(p) => match cx.args.get(usize::from(p)) {
-                    Some(super::Arg::Array(x)) => st.put(V::Uint(x.len() as u64))?,
+                    Some(super::ArgRef::Array(x)) => st.put(V::Uint(x.len() as u64))?,
                     _ => return Err(bad()),
                 },
                 Instr::JumpUnlessTrue(to) => {
@@ -345,12 +345,12 @@ impl Executor<'_> {
     }
 
     fn in_array(&self, cx: &Ctx<'_>, operand: V, param: u16) -> Result<bool, Fail> {
-        let Some(super::Arg::Array(xs)) = cx.args.get(usize::from(param)) else {
+        let Some(super::ArgRef::Array(xs)) = cx.args.get(usize::from(param)) else {
             return Err(bad());
         };
         let m = self.mem(cx);
         let want = m.value(operand)?;
-        Ok(xs.iter().any(|x| same(x, &want)))
+        Ok(xs.iter().any(|x| same(&x, &want)))
     }
 
     /// A column of the row in register `reg`.

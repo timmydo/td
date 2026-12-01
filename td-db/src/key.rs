@@ -125,7 +125,9 @@ impl Writer<'_> {
     }
 
     fn column(&mut self, column: Column, value: Value<'_>) -> Result<(), Error> {
-        value.check(column)?;
+        value
+            .fits(column.ty, column.nullable)
+            .map_err(Error::Invalid)?;
         self.flip = if column.descending { 0xFF } else { 0 };
         if column.nullable {
             if value.is_null() {

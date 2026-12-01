@@ -4,7 +4,7 @@
 //! an `exists` or a cursor then writes. They are read back as
 //! [`Value`]s, compared, added and encoded into result and let rows.
 
-use super::{Arg, Fail};
+use super::{ArgRef, Args, Fail};
 use std::cmp::Ordering;
 use td_db::types::{Type, Value, BLOB_ID};
 use td_db_client::schema::BinOp;
@@ -51,7 +51,7 @@ pub(crate) struct Mem<'m> {
     pub literals: &'m [u8],
     pub pool: &'m [u8],
     pub caller: &'m str,
-    pub args: &'m [Arg<'m>],
+    pub args: &'m Args<'m>,
 }
 
 impl<'m> Mem<'m> {
@@ -66,15 +66,7 @@ impl<'m> Mem<'m> {
             Src::Literal => span(self.literals),
             Src::Pool => span(self.pool),
             Src::Caller => span(self.caller.as_bytes()),
-            Src::Arg { param, elem } => {
-                let v = arg_value(self.args, param, elem)?;
-                match v {
-                    Value::Bytes(b) => span(b),
-                    Value::Text(t) => span(t.as_bytes()),
-                    Value::Blob(b) => span(b.as_slice()),
-                    _ => Err(Fail::Invalid("a parameter is not bytes")),
-                }
-            }
+            Src::Arg { param, elem } => span(arg_bytes(self.args, param, elem)?),
         }
     }
 
@@ -98,15 +90,34 @@ impl<'m> Mem<'m> {
 }
 
 /// A parameter's value: a scalar, or an array's element.
-pub(crate) fn arg_value<'a>(args: &[Arg<'a>], param: u16, elem: u16) -> Result<Value<'a>, Fail> {
+pub(crate) fn arg_value<'a>(args: &Args<'a>, param: u16, elem: u16) -> Result<Value<'a>, Fail> {
     match (args.get(usize::from(param)), elem) {
-        (Some(Arg::Value(v)), u16::MAX) => Ok(*v),
-        (Some(Arg::Array(a)), e) if e != u16::MAX => a
+        (Some(ArgRef::Value(v)), u16::MAX) => Ok(v),
+        (Some(ArgRef::Array(a)), e) if e != u16::MAX => a
             .get(usize::from(e))
-            .copied()
             .ok_or(Fail::Invalid("an array element past its length")),
         _ => Err(Fail::Invalid("a parameter of another shape")),
     }
+}
+
+/// A bytes, text or blob parameter's bytes, or an array's element's,
+/// read in place without checking text again.
+fn arg_bytes<'a>(args: &Args<'a>, param: u16, elem: u16) -> Result<&'a [u8], Fail> {
+    let p = usize::from(param);
+    let b = if elem == u16::MAX {
+        args.raw(p)
+    } else {
+        match args.get(p) {
+            Some(ArgRef::Array(a)) => match a.element_type() {
+                Type::Bytes(_) | Type::Blob | Type::VarBytes(_) | Type::Text(_) => {
+                    a.raw(usize::from(elem))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    b.ok_or(Fail::Invalid("a parameter is not bytes"))
 }
 
 /// A `V` for a [`Value`] whose bytes lie at `loc`'s source.
@@ -348,7 +359,7 @@ mod tests {
             literals: &[],
             pool: &[],
             caller: "",
-            args: &[],
+            args: &Args::EMPTY,
         };
         let at = |a, l| Loc {
             src: Src::Arena,
@@ -384,7 +395,7 @@ mod tests {
             literals: &[],
             pool: &[],
             caller: "",
-            args: &[],
+            args: &Args::EMPTY,
         };
         assert_eq!(mm.value(t).unwrap(), Value::Text("hello"));
     }

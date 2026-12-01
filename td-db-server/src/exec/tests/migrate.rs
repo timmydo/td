@@ -370,7 +370,7 @@ fn instant_differences_apply_and_read_as_the_reference_says() {
     });
 }
 
-const IDS_V1: &str = "store s version 1; role r; role q;
+pub(super) const IDS_V1: &str = "store s version 1; role r; role q;
 table t { id u32, v u64, primary key (id), }
 query a(id u32) for r { select v from t where id = $id }
 query b(id u32) for q { select v from t where id = $id }
@@ -684,17 +684,17 @@ fn an_old_digest_is_answered_schema_changed_within_a_group() {
         let n2 = Prepared::next(&c1, &s1, &s2, &budget()).unwrap();
         let a = act(&n2, &s2);
         let ra = a.request();
-        let one = [Arg::Value(Value::Uint(1)), Arg::Value(Value::Uint(1))];
-        let two = [Arg::Value(Value::Uint(2)), Arg::Value(Value::Uint(2))];
         let c = s1.statement("c").unwrap();
+        let one = wire_args(&s1, c, &[u(1), u(1)]);
+        let two = wire_args(&s1, c, &[u(2), u(2)]);
         let before = [Call {
             statement: c,
-            args: &one,
+            args: decoded(&s1, c, &one),
             uploads: &[],
         }];
         let after = [Call {
             statement: c,
-            args: &two,
+            args: decoded(&s1, c, &two),
             uploads: &[],
         }];
         let old_snap = e.snapshot().unwrap();
@@ -719,10 +719,10 @@ fn an_old_digest_is_answered_schema_changed_within_a_group() {
         // A snapshot from before the activation holds the old schema
         // and serves its executor; a new one does not.
         let q = s1.statement("a").unwrap();
-        let arg = [Arg::Value(Value::Uint(1))];
+        let arg = wire_args(&s1, q, &[u(1)]);
         let call = Call {
             statement: q,
-            args: &arg,
+            args: decoded(&s1, q, &arg),
             uploads: &[],
         };
         let d = ex.query(&old_snap, "r", &call, None, &mut |_| Ok(()));
@@ -1023,10 +1023,10 @@ fn a_failed_head_read_is_the_stores_error() {
         let snap = e.snapshot().unwrap();
         db.clock().advance_ms(3_600_000);
         let q = s1.statement("a").unwrap();
-        let arg = [Arg::Value(Value::Uint(1))];
+        let arg = wire_args(&s1, q, &[u(1)]);
         let call = Call {
             statement: q,
-            args: &arg,
+            args: decoded(&s1, q, &arg),
             uploads: &[],
         };
         let r = ex.query(&snap, "r", &call, None, &mut |_| Ok(()));

@@ -10,6 +10,7 @@ mod build;
 mod migrate;
 mod model;
 mod trigram;
+mod wire;
 
 use super::resume::TAG;
 use super::*;
@@ -157,7 +158,7 @@ fn bootstrap(e: &mut Eng<'_>, s: &Schema<'_>) -> Catalog {
 }
 
 /// Values of arrays, which the arguments borrow.
-fn arrays(m: &[MArg]) -> Vec<Vec<Value<'_>>> {
+pub(super) fn arrays(m: &[MArg]) -> Vec<Vec<Value<'_>>> {
     m.iter()
         .map(|a| match a {
             MArg::A(xs) => xs.iter().map(O::value).collect(),
@@ -166,7 +167,7 @@ fn arrays(m: &[MArg]) -> Vec<Vec<Value<'_>>> {
         .collect()
 }
 
-fn args<'a>(m: &'a [MArg], arrays: &'a [Vec<Value<'a>>]) -> Vec<Arg<'a>> {
+pub(super) fn args<'a>(m: &'a [MArg], arrays: &'a [Vec<Value<'a>>]) -> Vec<Arg<'a>> {
     m.iter()
         .zip(arrays)
         .map(|(a, arr)| match a {
@@ -174,6 +175,29 @@ fn args<'a>(m: &'a [MArg], arrays: &'a [Vec<Value<'a>>]) -> Vec<Arg<'a>> {
             MArg::A(_) => Arg::Array(arr),
         })
         .collect()
+}
+
+/// Statement `st`'s parameters.
+pub(super) fn params<'a>(s: &'a Schema<'_>, st: u16) -> &'a [td_db_client::schema::Param] {
+    let range = s.statements()[usize::from(st)].params.range();
+    &s.params()[range]
+}
+
+/// A call's arguments as the wire carries them.
+pub(super) fn wire_args(s: &Schema<'_>, st: u16, m: &[MArg]) -> Vec<u8> {
+    let arr = arrays(m);
+    let a = args(m, &arr);
+    let mut buf = vec![0u8; td_db_client::wire::BUF];
+    let n = td_db_client::wire::encode_args(&mut buf, params(s, st), &a).unwrap();
+    // Only the bytes: callers keep many, and a frame's capacity each
+    // would hold the binary past its data ceiling.
+    buf[..n].to_vec()
+}
+
+/// Those bytes decoded by the statement's parameters, as the executor
+/// takes them.
+pub(super) fn decoded<'a>(s: &'a Schema<'_>, st: u16, bytes: &'a [u8]) -> Args<'a> {
+    Args::parse(params(s, st), bytes).unwrap()
 }
 
 fn b(x: &[u8]) -> MArg {
@@ -223,18 +247,17 @@ fn command_with(
     calls: &[(u16, &[MArg], &[Upload<'_>])],
     hook: Option<&mut dyn Maintain>,
 ) -> (Outcome, Vec<u8>) {
-    let arrs: Vec<Vec<Vec<Value<'_>>>> = calls.iter().map(|(_, m, _)| arrays(m)).collect();
-    let argv: Vec<Vec<Arg<'_>>> = calls
+    let s = ex.s;
+    let bytes: Vec<Vec<u8>> = calls
         .iter()
-        .zip(&arrs)
-        .map(|((_, m, _), a)| args(m, a))
+        .map(|(st, m, _)| wire_args(s, *st, m))
         .collect();
     let cs: Vec<Call<'_>> = calls
         .iter()
-        .zip(&argv)
-        .map(|((st, _, up), a)| Call {
+        .zip(&bytes)
+        .map(|((st, _, up), b)| Call {
             statement: *st,
-            args: a,
+            args: decoded(s, *st, b),
             uploads: up,
         })
         .collect();
@@ -262,11 +285,11 @@ fn query(
     cont: Option<&[u8]>,
 ) -> Result<Page, ExecError> {
     let snap = e.snapshot().unwrap();
-    let arr = arrays(m);
-    let a = args(m, &arr);
+    let s = ex.s;
+    let bytes = wire_args(s, st, m);
     let call = Call {
         statement: st,
-        args: &a,
+        args: decoded(s, st, &bytes),
         uploads: &[],
     };
     let mut rows = vec![];
@@ -1589,11 +1612,11 @@ fn a_group_applied_again_decides_the_same() {
         // The receive, then a transaction too large for the cache: the
         // group is discarded and the receive run again from scratch.
         let a = receive(1, 1, body, 50, &[10]);
-        let arr = arrays(&a);
-        let argv = args(&a, &arr);
+        let st = w.st("receive");
+        let bytes = wire_args(w.s, st, &a);
         let calls = [Call {
-            statement: w.st("receive"),
-            args: &argv,
+            statement: st,
+            args: decoded(w.s, st, &bytes),
             uploads: &up,
         }];
         let prog = ex.command("relay", &calls);
@@ -2083,8 +2106,8 @@ fn continuations_not_of_the_query_are_refused() {
         // tagged as the executor would.
         let cont = token[..token.len() - TAG].to_vec();
         let tagged = |ex: &Executor<'_>, st: u16, a: &[MArg], c: &[u8]| {
-            let arr = arrays(a);
-            let args = args(a, &arr);
+            let bytes = wire_args(ex.s, st, a);
+            let args = decoded(ex.s, st, &bytes);
             let mut t = c.to_vec();
             t.extend_from_slice(&ex.tag(st, r, &args, c).unwrap());
             t

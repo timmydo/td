@@ -61,11 +61,12 @@ pub const QUERY_READS: u64 = 4_096;
 pub const PLACES: usize = 8;
 /// [`Lookup::place`] of a lookup that is one full unique key.
 pub const NO_PLACE: u8 = u8::MAX;
-/// A command's result is its transaction's receipt result.
-pub const RESULT_MAX: u64 = 16 << 10;
+/// A command's result is its transaction's receipt result, the wire's
+/// `Committed` result.
+pub const RESULT_MAX: u64 = td_db_client::wire::RESULT_MAX as u64;
 /// A query streams its rows in frames: each row fits one frame's body,
-/// the 256 KiB after the length less the type, flags and zero bytes.
-pub const FRAME_BODY: u64 = (256 << 10) - 4;
+/// the 256 KiB after the length less the kind, flags and zero bytes.
+pub const FRAME_BODY: u64 = td_db_client::wire::BODY_MAX as u64;
 /// A statement's working memory, at its peak: let rows, probe keys,
 /// register row images, key buffers and the expression stack. It is
 /// the execution arena (DESIGN.md §10), which the executor allocates.

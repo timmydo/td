@@ -23,17 +23,21 @@ operation bounded in time, memory and I/O. Its first intended consumer is
 td-mta; section 21 maps what td-mta uses.
 
 All five depend only on sibling crates. Three are `no_std` libraries
-(`td-std/DESIGN.md`): `td-db-types`, over `core` alone, on nothing;
-`td-db-client` on `td-alloc` and `td-db-types`; and `td-db-plan` on
-those and `td-db-client`. They take what they need of the system from
-their caller: their storage as a `td_alloc::Budget` (section 10,
-"Memory"); for the client, the schema's SHA-256 (section 13,
-"Validation") and the connected socket, which its caller dials and
-checks with `td-fs` (section 16, "Roles"). The other two are std:
+(`td-std/DESIGN.md`): `td-db-types`, over `core` alone, on nothing,
+holding the types and the borrowed `Value` both sides use;
+`td-db-client` on `td-alloc` and `td-db-types`, holding the schema
+parser, the wire codec and the client; and `td-db-plan` on those and
+`td-db-client`. They take what they need of the system from their
+caller: their storage as a `td_alloc::Budget` (section 10, "Memory");
+for the client, the schema's SHA-256 (section 13, "Validation") and
+the connection, behind its `Transport` trait (section 16, "Protocol"),
+which its caller dials and checks with `td-fs` (section 16, "Roles").
+The other two are std:
 `td-db` on `td-alloc` (all growth), `td-primitives` (SHA-256) and
 `td-db-types`; `td-db-server` on `td-db` and those, `td-db-client`
 and `td-db-plan`. Its executor runs td-db-plan's plans on `td-db`'s
-snapshots and transactions, and tags a query's continuation with
+snapshots and transactions, over arguments as the wire codec decoded
+them, and tags a query's continuation with
 `td-primitives`' SHA-256 and HMAC under a key the server process draws
 from its random source when it starts; its catalog (section 15) hashes
 the schema source with the same SHA-256; the process adds `td-fs`.
@@ -1241,26 +1245,23 @@ next call.
 
 ### Outcomes
 
-The server's answer is `Committed(commit_seq, results)` or
-`Aborted(call, code)`, where code is a declared abort code or one of
-`Constraint`, `Budget`, `Space`, `Deadline`, `Expired`, `Abandoned`,
-`Mismatch`, `EpochChanged`, `SchemaChanged`. Both are definite. The
-client library reports:
-
 The engine's own answer per request is `Committed(commit_seq)`;
 `Aborted` with `EpochChanged`, `Expired`, `Mismatch`, `Abandoned`, or
 a program's `Constraint`, `Budget` or `Deadline` and its call, or its
 `SchemaChanged` (section 15);
 `Rejected` with an engine refusal, nothing applied (`Invalid`, `Space`,
-`Busy`; the server reports `Space` as that code and `Busy` as
-retryable); and, for `Resolve`, `Absent` or `Forgotten`.
+`Busy`); and, for `Resolve`, `Absent` or `Forgotten`.
 
-| Outcome | Meaning |
-| --- | --- |
-| `Committed` | Durable; the answer was read |
-| `Aborted` | Definitely not applied |
-| `NotSent` | The request was not fully written to the socket |
-| `Unknown` | Sent, and the connection failed before an answer |
+The server answers a `Txn` `Committed(commit_seq, results)`;
+`Aborted(reason, call, code)`, the reason one of `Constraint` (with
+its declared code, or 0), `Budget`, `Deadline`, `Space`, `Invalid`,
+`Expired`, `Abandoned`, `Mismatch` or `EpochChanged`; `SchemaChanged`,
+a frame of its own; or a refusal such as `Busy`. Section 16,
+"Protocol", gives the frames and the one table of what the client
+makes of each answer: `Committed`, `Aborted`, `Refused`, `NotSent`
+(not wholly written) or `Unknown` (sent, and its fate not known), each
+classified committed, not applied, retry or resolve, by whether the
+send repeats an operation an earlier send left unknown.
 
 `Resolve` turns `Unknown` into `Committed` or `Aborted`, into `Absent`
 (never applied, and now fenced), or into `Forgotten`: no proof either
@@ -2464,57 +2465,228 @@ a group share a role and are not distinguished.
 
 ### Protocol
 
-`td-db-client` owns the frame codec, the typed value encoding, the
-schema source parser a client needs to resolve statement names to
-declaration indexes, and a blocking `Client` with the outcome
-classification of section 12, over a socket its caller connects. The
-digest `Hello` presents, the SHA-256 of the schema source bytes
+`td-db-client` owns the frame codec (`wire`), the typed value
+encoding, the schema source parser a client needs to resolve statement
+names to declaration indexes, and a blocking `Client` with the outcome
+classification of section 12, over a connection its caller supplies.
+The digest `Hello` presents, the SHA-256 of the schema source bytes
 (section 13), is the caller's to compute with td-primitives and hand
 the client. The server decodes with the same module and compiles a
 schema with the same parser and validator, planning from its validated
 tree with `td-db-plan` (section 13), so the two sides cannot drift.
 
 Strict request and response over the stream, one request outstanding
-per connection. A frame is `length:u32 LE` (of what follows, at most
-256 KiB), `type:u8`, `flags:u8`, `zero:u16`, body. Values are encoded
-by the declared parameter and result types, with no self-description.
+per connection. A frame is `length:u32 LE` (of what follows, 4 to
+256 KiB), `kind:u8`, `flags:u8`, `zero:u16`, body, so a body is at
+most 262,140 bytes. Fields are little endian. Kinds:
+
+| Requests | Answers | Any request's answers |
+| --- | --- | --- |
+| 0x01 `Hello` | 0x40 `Ready` | 0x60 `Busy` |
+| 0x02 `Begin` | 0x41 `Snapshot` | 0x61 `Deadline` |
+| 0x03 `End` | 0x42 `Ended` | 0x62 `Denied` |
+| 0x04 `Query` | 0x43 `Rows` | 0x63 `TooLarge` |
+| 0x05 `Txn` | 0x44 `Done` | 0x64 `Corrupt` |
+| 0x06 `Resolve` | 0x45 `Committed` | 0x65 `Fatal` |
+| 0x07 `BlobBegin` | 0x46 `Aborted` | 0x66 `SchemaChanged` |
+| 0x08 `BlobData` | 0x47 `Absent` | 0x67 `Barrier` |
+| 0x09 `BlobEnd` | 0x48 `Forgotten` | |
+| 0x0A `BlobRead` | 0x49 `Uploading` | |
+| 0x0B `Wait` | 0x4A `Ticket` | |
+| 0x0C `Now` | 0x4B `Bytes` | |
+| 0x20 to 0x28: admin | 0x4C `Woken` | |
+| | 0x4D `Time` | |
+| | 0x50 `Status`, 0x51 `Stream` | |
+
+The admin requests are `Stats`, `Checkpoint`, `Verify`, `Backup`,
+`Follow`, `Prepare`, `Activate`, `SetBarrier` and `Grow`, in that
+order from 0x20. Their bodies, and those of `Status` and `Stream`, are
+framed here and opaque: their contents belong to the steps that build
+them (the `Stats` report, the `Verify`, `Backup` and `Follow` streams
+of section 17, `Prepare`'s source, which exceeds a frame, and
+`Changes`).
+
+A flag bit is defined only where named: `Query` bit 0, a continuation
+follows; `Done` bit 0, partial; `Committed` bit 0, the result is
+withheld; `Corrupt` bit 0, a blob is named. Bodies:
+
+| Frame | Body |
+| --- | --- |
+| `Hello` | `protocol:u16` (1) `digest[32]` `name` |
+| `Begin` | `max_age_ms:u32`, 1 to 300,000 |
+| `Query` | `statement:u16` arguments [continuation] |
+| `Txn` | `op_id[16] epoch[16] expires_ms:u64 deadline_ms:u32 n:u8` then `n` calls of `statement:u16` arguments |
+| `Resolve` | `op_id[16] epoch[16] expires_ms:u64` |
+| `BlobBegin` | `length:u64 sha256[32] timeout_ms:u32` |
+| `BlobData` | 1 to 65,536 bytes |
+| `BlobRead` | `handle[32] offset:u64 length:u32` |
+| `Wait` | `n:u8` then `n` of `channel:u8 since:u64`, `timeout_ms:u32` |
+| `Ready` | `store_id[16] store_epoch[16] schema_version:u64 commit_seq:u64` limits |
+| `Snapshot` | `commit_seq:u64 now_ms:u64` |
+| `Rows` | one or more rows |
+| `Done` | `rows:u32 work:u64` [continuation] |
+| `Committed` | `commit_seq:u64` result |
+| `Aborted` | `reason:u8 call:u8 code:u16` |
+| `Ticket` | `id[32]` |
+| `Bytes` | the bytes read |
+| `Woken` | `n:u8` then `n` of `counter:u64` |
+| `Time` | `now_ms:u64` |
+| `Busy`, `Denied`, `Fatal` | message |
+| `Corrupt` | [`id[32] chunk:u64`] message |
+
+`End`, `BlobEnd`, `Now`, `Ended`, `Absent`, `Forgotten`, `Uploading`,
+`Deadline`, `TooLarge`, `SchemaChanged` and `Barrier` have none. A
+`name` and a message are `len:u8` and that many bytes of UTF-8; a
+`Hello` name, the client's own for `Stats`, at most 64. `Ready`'s
+limits are `blob_max:u64` (at most 1 GiB), `snapshot_age_max_ms:u32`,
+`statement_deadline_ms:u32`, `txn_deadline_max_ms:u32` and
+`idle_ms:u32`. A `Txn` carries 1 to 64 calls and a deadline of 1 to
+10,000 ms from its receipt; a `Wait` 1 to 64 channels by declaration
+index, ascending, and at most 30,000 ms; an upload at most 1 GiB and
+3,600,000 ms; a read 1 to 262,140 bytes. A continuation is 1 to 9,052
+bytes, a `Committed` result at most 16 KiB and empty when withheld,
+`Done`'s rows at most 65,536. An abort's reasons are 0 `Constraint`
+(its code the declared abort code, or 0), 1 `Budget`, 2 `Deadline`,
+3 `Space`, 4 `Invalid`, 5 `Expired`, 6 `Abandoned`, 7 `Mismatch`,
+8 `EpochChanged`; only the first three name a call, only the first a
+code. `SchemaChanged` is its own frame, not a reason.
 
 | Request | Answer |
 | --- | --- |
-| `Hello(protocol, schema_digest, name)` | `Ready(store_id, store_epoch, schema_version, commit_seq, limits)`, `SchemaChanged`, `Barrier` |
-| `Begin(max_age_ms)` / `End` | `Snapshot(commit_seq, now_ms)` |
-| `Query(statement, params[, continuation])` | `Rows`* then `Done(partial, continuation, work)` |
-| `Txn(op_id, epoch, expires_ms, deadline_ms, calls)` | `Committed`, `Aborted` |
-| `Resolve(op_id, epoch, expires_ms)` | `Committed`, `Aborted`, `Absent`, `Forgotten` |
-| `BlobBegin`, `BlobData`*, `BlobEnd` | `Ticket` |
-| `BlobRead(handle, offset, length)` | `Bytes` |
-| `Wait(channels, since, timeout_ms)` | `Woken(counters)` |
-| `Now` | `Time(now_ms)` |
-| admin: `Stats`, `Checkpoint`, `Verify`, `Backup`, `Follow`, `Prepare`, `Activate`, `SetBarrier`, `Grow` | streams or status |
+| `Hello` | `Ready`, `SchemaChanged`, `Barrier` |
+| `Begin` / `End` | `Snapshot` / `Ended` |
+| `Query` | `Rows`* then `Done`, or `Aborted` |
+| `Txn` | `Committed`, `Aborted`, `SchemaChanged` |
+| `Resolve` | `Committed`, `Aborted`, `Absent`, `Forgotten` |
+| `BlobBegin` | `Uploading` |
+| `BlobData`*, `BlobEnd` | `Ticket`, `Aborted` |
+| `BlobRead` | `Bytes`, `Aborted` |
+| `Wait` | `Woken` |
+| `Now` | `Time` |
+| admin | `Stream`* then `Status` |
+
+`BlobData` frames take no answer. A server refusing an upload part way
+reads its remaining data to `BlobEnd`, which the declared length
+bounds, and answers that. A `Query` aborts `Constraint`, `Budget` or
+`Invalid` (a continuation that is not this call's), call 0; rows
+already sent were an incomplete page. `BlobEnd` aborts `Invalid` on a
+length or digest other than declared; `BlobRead` on a handle or range
+the snapshot does not hold. `Resolve` aborts `Abandoned` or `Mismatch`.
+A `Hello` of another protocol is `Denied`.
+
+Values are encoded by the declared parameter and result types, with no
+self-description; the executor reads both forms in place. One value
+of a type, not null, is the row encoding of section 13: `bool` one
+byte, 0 or 1; `u8` to `u64` at their width; `i64` and `time` eight
+bytes; `bytes(N)` its N bytes; `blob` its 32-byte id; `bytes(..N)` and
+`text(N)` a `u16` length at most N and the bytes, text UTF-8 without
+NUL. A row is a null bitmap, bit `i % 8` of byte `i / 8` for item `i`,
+the bits past the last zero, then each non-null item; a `count` is a
+bare `u32`. A call's arguments are the same over its parameters, an
+array never null: its element count (`u16`, 1 to its bound), then its
+elements, fixed-width ones packed and variable ones as one `u32` end
+offset each (from the first element's byte, ascending) and then their
+bytes. Every value of a call's arguments is checked once, when they
+are decoded, and never again: the executor reads an array's element
+`i` in time independent of the array's length, from its count, end
+offsets and data, checking only that element's text as it reads it.
+`td_db_types::Value` is the one borrowed value of both sides, and
+the executor's arguments are `wire::Args`, a call's encoding checked
+against its statement's parameters when decoded, read in place: the
+server decodes a frame into what the executor runs and allocates
+nothing per request. An executor refuses arguments decoded by another
+statement's parameters. A `Txn`'s calls are a command a role may call,
+a `Query`'s a query; a frame naming another is malformed.
+
+A `Committed` answer to a `Txn` carries each call's return in order:
+nothing, one row of its `return` items, or a let's rows after their
+`u32` count; the client checks it whole against the commands it
+called. `Done`'s `work` is the visits the page spent.
+
+Decoding is strict and total: a frame short of a field or with bytes
+after its last, a length out of range, an unknown kind, a nonzero
+`zero`, an undefined flag, a field or count out of its range, a value
+not of its declared type (null where none is admitted, a `bool` past
+1, a null bit past the last value), text or bytes past their bound,
+and text that is not UTF-8 are each a typed error, never a panic or an
+allocation. Every frame has one encoding: one a decoder accepts
+encodes back to its own bytes. A malformed frame closes the
+connection; so does, at the client, an answer the request does not
+take.
+
+The client reaches the connection through a trait its caller
+implements over the stream it dialed and checked:
+
+```text
+trait Transport {
+    fn write_all(&mut self, bytes: &[u8]) -> Result<(), TransportError>;
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), TransportError>;
+}
+enum TransportError { Closed, TimedOut, Failed(i32) }
+```
+
+`write_all` answers `Ok` only once every byte is handed to the
+connection, so its failure means the frame was not wholly sent and the
+server never acts on it. The client holds one frame buffer of
+262,148 bytes from the caller's `Budget`, taken when it is made, and
+allocates nothing after. A page's rows reach the caller's sink a frame
+at a time, each frame checked whole first; a page past 65,536 rows,
+`Done` miscounting them, a `count` of more than one row, `Bytes` past
+the length asked or `Woken` of another count is a protocol error. A
+query's continuation is the caller's `Continuation`, 9,052 bytes,
+carried back verbatim: it may outlive its connection. A refusal's
+message is the client's until its next call. After a transport
+failure or a protocol error the connection's state is unknown and the
+client refuses every later call; the caller connects again.
+
+A transaction's answer is an outcome, and the client classifies it.
+A *resend* repeats an operation an earlier send left to resolve; its
+answer is definite about that request only (section 12):
+
+| Outcome | First send | Resend |
+| --- | --- | --- |
+| `Committed` | committed | committed |
+| `Aborted` `Abandoned` | not applied | not applied |
+| other `Aborted` | not applied | resolve |
+| `Busy` | retry | resolve |
+| `Denied`, `TooLarge`, `SchemaChanged` | not applied | resolve |
+| any other refusal | resolve | resolve |
+| not sent: does not encode | not applied | resolve |
+| not sent: transport failed | retry | resolve |
+| unknown | resolve | resolve |
+
+*Unknown* is a send whose answer was lost, malformed or not a `Txn`'s,
+or `Deadline`, `Corrupt` or `Fatal`: the program may have committed.
+*Retry* sends the same request again, on a new connection if this one
+failed: this send applied nothing and there was no earlier one. A
+resend is never retried, since an earlier send may have committed;
+only `Resolve` says. *Resolve* sends `Resolve` with the operation's id,
+epoch and expiry, on a new connection if needed; a `Resolve` lost or
+refused is sent again, and a fence it committed answers the next
+`Abandoned`. An all-zero `op_id` has no receipt: its unknown outcome
+is reconciled from the application's state.
 
 `Ready`'s schema version is the catalog head's (section 15). A
-`Query` outside `Begin` runs on its own snapshot. `Done`'s `work` is
-the visits it spent. Its continuation, a token opaque to the client
-(section 13, "Execution"), is a `count`'s running count (`u32`), then
-a position a place: a mode byte (restart at a row, resume past a key,
-none, restart at a probe's end, resume below a probe, an `exists`
-decided false or true), the lookup (`u32`), the rows it yielded
-before (`u16`), the key's length (`u16`) and the key, none for a
-verdict; at most eight; then a 16-byte tag; so at most 9,052 bytes.
-One whose tag does not hold for this call and schema under the
-server's key is refused, so none outlives an activation. The server
-draws its key from td-primitives' random source when it starts and
-shares it across connections, so a token outlives its connection but
-dies with the server process: after a restart a client starts its
-query again. A page that returns the continuation
-it was given fails `Budget` instead. Any request may be
-answered `Busy`, `Deadline`, `Denied`, `TooLarge`, `Corrupt` or
-`Fatal`, and a `Query` or `Txn` `SchemaChanged` once an activation
-committed after its connection's `Hello`: the executor finds the
-catalog's head another version's where it runs, on the snapshot or in
-the writer (section 15), and runs nothing. Statement deadline: default
-5 s, ceiling 30 s; transaction deadline at most 10 s including
-queueing. A malformed frame closes the connection.
+`Query` outside `Begin` runs on its own snapshot. A continuation, a
+token opaque to the client (section 13, "Execution"), is a `count`'s
+running count (`u32`), then a position a place: a mode byte (restart
+at a row, resume past a key, none, restart at a probe's end, resume
+below a probe, an `exists` decided false or true), the lookup (`u32`),
+the rows it yielded before (`u16`), the key's length (`u16`) and the
+key, none for a verdict; at most eight; then a 16-byte tag; so at most
+9,052 bytes. One whose tag does not hold for this call and schema
+under the server's key is refused, so none outlives an activation.
+The server draws its key from td-primitives' random source when it
+starts and shares it across connections, so a token outlives its
+connection but dies with the server process: after a restart a client
+starts its query again. A page that returns the continuation it was
+given fails `Budget` instead. Any request may be answered `Busy`,
+`Deadline`, `Denied`, `TooLarge`, `Corrupt` or `Fatal`, and a `Query`
+or `Txn` `SchemaChanged` once an activation committed after its
+connection's `Hello`: the executor finds the catalog's head another
+version's where it runs, on the snapshot or in the writer (section
+15), and runs nothing. Statement deadline: default 5 s, ceiling 30 s;
+transaction deadline at most 10 s including queueing.
 
 ### Wake hints, clock, observation
 
@@ -2686,7 +2858,9 @@ requires.
 | Receipt expiry | at most 24 h ahead; kept 1 h past it |
 | Receipts per maintenance step | 1,024 |
 | Operation lifetime | 24 h |
-| Frame | 256 KiB; blob data 64 KiB |
+| Frame | 256 KiB, a body 262,140 bytes; blob data 64 KiB |
+| Rows a query page sends | 65,536 |
+| Wire names / messages | 64 / 255 bytes |
 | Connections | default 128, ceiling 1,024 |
 | Snapshot age | default 30 s, ceiling 300 s |
 | Reader slots | default 128, 1 – 1,024 |
@@ -3107,6 +3281,30 @@ answer.
   row deleting another's unique entry, a cancel trusting the
   record's `first_tree`, and a pass row's key read by prefix each
   fail these.
+- **Wire**: every frame kind and every value type round-trips at its
+  edges (empty and full text, the integer bounds, arrays of one
+  element and of their bound, a body at 262,140 bytes and one over);
+  each decoding rule refuses a case of its own, by error; seeded
+  random bytes and single-byte mutations of valid frames never panic,
+  and every frame a decoder accepts encodes back to its own bytes.
+  The client against a scripted server: an answer its request does
+  not take, a page past 65,536 rows or miscounted, a result not of the
+  commands called each close it; every row of the classification
+  table on a first send and a resend, including a write that fails
+  part way (not sent) and a read that fails (unknown); a request that
+  does not encode sends nothing; once made, it reserves nothing.
+  The client against a test dispatcher over the executor and the
+  engine, on an in-memory connection: `Hello` with another digest is
+  `SchemaChanged`; queries paged to their end give the reference's
+  rows, a continuation outlives its connection, and one altered in a
+  byte or carried to other arguments aborts `Invalid`; transactions
+  commit and abort as the reference does; an answer lost after its
+  `Txn` resolves `Committed` and its resend is answered from the
+  receipt; a request lost unread resolves `Absent` and its resend
+  `Abandoned`; after an activation commits, the old connection's
+  query and transaction and a new `Hello` with the old digest are
+  `SchemaChanged`; and the steady state reserves nothing on the
+  client.
 - **Server**: role sockets admit only their group; a role cannot call
   an ungranted statement; slot quotas, deadlines and idle limits hold.
 

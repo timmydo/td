@@ -2,10 +2,9 @@
 //! types and their worst-case widths are td-db-types', shared with the
 //! schema compiler.
 
-use crate::error::Error;
 use std::cmp::Ordering;
 
-pub use td_db_types::{Type, BLOB_ID, BYTES_MAX, TABLE_COLUMNS};
+pub use td_db_types::{Type, Value, BLOB_ID, BYTES_MAX, TABLE_COLUMNS};
 
 /// A column: its type, whether it admits null, and, in a key, whether
 /// it sorts descending.
@@ -42,74 +41,18 @@ impl Column {
     }
 }
 
-/// A value borrowed from a parameter, a key or a row. `Uint` carries
-/// every unsigned type and `Bytes` both `bytes(N)` and `bytes(..N)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Value<'a> {
-    Null,
-    Bool(bool),
-    Uint(u64),
-    Int(i64),
-    Time(i64),
-    Bytes(&'a [u8]),
-    Text(&'a str),
-    Blob(&'a [u8; BLOB_ID]),
-}
-
-impl Value<'_> {
-    pub fn is_null(&self) -> bool {
-        matches!(self, Value::Null)
-    }
-
-    /// Refuse a value the column cannot hold. There is no conversion.
-    pub fn check(&self, column: Column) -> Result<(), Error> {
-        let fits = |v: u64, max: u64| {
-            if v <= max {
-                Ok(())
-            } else {
-                Err(Error::Invalid("integer out of range"))
-            }
-        };
-        match (column.ty, *self) {
-            (_, Value::Null) if column.nullable => Ok(()),
-            (_, Value::Null) => Err(Error::Invalid("null in a non-nullable column")),
-            (Type::Bool, Value::Bool(_))
-            | (Type::U64, Value::Uint(_))
-            | (Type::I64, Value::Int(_))
-            | (Type::Time, Value::Time(_))
-            | (Type::Blob, Value::Blob(_)) => Ok(()),
-            (Type::U8, Value::Uint(v)) => fits(v, u64::from(u8::MAX)),
-            (Type::U16, Value::Uint(v)) => fits(v, u64::from(u16::MAX)),
-            (Type::U32, Value::Uint(v)) => fits(v, u64::from(u32::MAX)),
-            (Type::Bytes(n), Value::Bytes(b)) if b.len() == usize::from(n) => Ok(()),
-            (Type::VarBytes(max), Value::Bytes(b)) if b.len() <= usize::from(max) => Ok(()),
-            (Type::Bytes(_) | Type::VarBytes(_), Value::Bytes(_)) => {
-                Err(Error::Invalid("bytes length"))
-            }
-            (Type::Text(max), Value::Text(s)) => {
-                if s.len() > usize::from(max) {
-                    Err(Error::Invalid("text length"))
-                } else if s.as_bytes().contains(&0) {
-                    Err(Error::Invalid("NUL in text"))
-                } else {
-                    Ok(())
-                }
-            }
-            _ => Err(Error::Invalid("value type")),
-        }
-    }
-
-    fn rank(&self) -> u8 {
-        match self {
-            Value::Null => 0,
-            Value::Bool(_) => 1,
-            Value::Uint(_) => 2,
-            Value::Int(_) => 3,
-            Value::Time(_) => 4,
-            Value::Bytes(_) => 5,
-            Value::Text(_) => 6,
-            Value::Blob(_) => 7,
-        }
+/// The rank of a value's kind, by which values of different types,
+/// which no column holds together, order.
+fn rank(v: &Value<'_>) -> u8 {
+    match v {
+        Value::Null => 0,
+        Value::Bool(_) => 1,
+        Value::Uint(_) => 2,
+        Value::Int(_) => 3,
+        Value::Time(_) => 4,
+        Value::Bytes(_) => 5,
+        Value::Text(_) => 6,
+        Value::Blob(_) => 7,
     }
 }
 
@@ -124,7 +67,7 @@ pub fn compare(a: &Value<'_>, b: &Value<'_>) -> Ordering {
         (Value::Bytes(x), Value::Bytes(y)) => x.cmp(y),
         (Value::Text(x), Value::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
         (Value::Blob(x), Value::Blob(y)) => x.cmp(y),
-        _ => a.rank().cmp(&b.rank()),
+        _ => rank(a).cmp(&rank(b)),
     }
 }
 
@@ -294,37 +237,6 @@ pub(crate) mod gen {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn check_refuses_what_a_column_cannot_hold() {
-        let c = Column::new;
-        assert!(Value::Uint(255).check(c(Type::U8)).is_ok());
-        assert!(Value::Uint(256).check(c(Type::U8)).is_err());
-        assert!(Value::Uint(65_535).check(c(Type::U16)).is_ok());
-        assert!(Value::Uint(65_536).check(c(Type::U16)).is_err());
-        assert!(Value::Uint(u64::from(u32::MAX)).check(c(Type::U32)).is_ok());
-        assert!(Value::Uint(u64::from(u32::MAX) + 1)
-            .check(c(Type::U32))
-            .is_err());
-        assert!(Value::Uint(u64::MAX).check(c(Type::U64)).is_ok());
-        assert!(Value::Int(-1).check(c(Type::U64)).is_err());
-        assert!(Value::Int(-1).check(c(Type::Time)).is_err());
-        assert!(Value::Time(-1).check(c(Type::Time)).is_ok());
-        assert!(Value::Null.check(c(Type::Bool)).is_err());
-        assert!(Value::Null.check(c(Type::Bool).or_null()).is_ok());
-        assert!(Value::Bytes(&[1, 2]).check(c(Type::Bytes(2))).is_ok());
-        assert!(Value::Bytes(&[1]).check(c(Type::Bytes(2))).is_err());
-        assert!(Value::Bytes(&[1, 2]).check(c(Type::VarBytes(2))).is_ok());
-        assert!(Value::Bytes(&[1, 2, 3])
-            .check(c(Type::VarBytes(2)))
-            .is_err());
-        assert!(Value::Text("ab").check(c(Type::Text(2))).is_ok());
-        assert!(Value::Text("é").check(c(Type::Text(1))).is_err());
-        assert!(Value::Text("a\0").check(c(Type::Text(8))).is_err());
-        assert!(Value::Text("a").check(c(Type::VarBytes(8))).is_err());
-        assert!(Value::Blob(&[0; 32]).check(c(Type::Blob)).is_ok());
-        assert!(Value::Bytes(&[0; 32]).check(c(Type::Blob)).is_err());
-    }
 
     #[test]
     fn compare_orders_null_first_and_prefixes_first() {

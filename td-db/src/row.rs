@@ -112,7 +112,9 @@ impl<'a> RowSchema<'a> {
             }
             since = field.since;
             if let Some(default) = field.default {
-                default.check(field.column)?;
+                default
+                    .fits(field.column.ty, field.column.nullable)
+                    .map_err(Error::Invalid)?;
             }
         }
         Ok(Self { format, fields })
@@ -141,7 +143,9 @@ impl<'a> RowSchema<'a> {
         }
         let mut var_len = 0usize;
         for (field, value) in self.fields.iter().zip(values) {
-            value.check(field.column)?;
+            value
+                .fits(field.column.ty, field.column.nullable)
+                .map_err(Error::Invalid)?;
             if field.column.ty.fixed_width().is_none() {
                 var_len = var_len.saturating_add(var_bytes(*value).len());
             }

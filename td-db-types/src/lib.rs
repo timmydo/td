@@ -1,10 +1,12 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 //! td-db's column types and the worst-case widths their encodings take
-//! (`td-db/DESIGN.md` §9, §13), and the tallest tree (§8): the one
+//! (`td-db/DESIGN.md` §9, §13), the tallest tree (§8), and the borrowed
+//! [`Value`] of a column, a parameter or a result item: the one
 //! definition the engine's codec and B+tree, td-db-client's schema
-//! compiler and td-db-plan's bounds all use. The codec itself, which
-//! writes and reads those bytes, stays in td-db.
+//! compiler and wire codec, td-db-plan's bounds and td-db-server's
+//! executor all use. The key and row codecs, which write and read
+//! those bytes in a store, stay in td-db.
 
 /// The largest `bytes(N)`.
 pub const BYTES_MAX: u16 = 1024;
@@ -90,6 +92,64 @@ impl Type {
     }
 }
 
+/// A value borrowed from a parameter, a key, a row or a frame. `Uint`
+/// carries every unsigned type and `Bytes` both `bytes(N)` and
+/// `bytes(..N)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Value<'a> {
+    Null,
+    Bool(bool),
+    Uint(u64),
+    Int(i64),
+    Time(i64),
+    Bytes(&'a [u8]),
+    Text(&'a str),
+    Blob(&'a [u8; BLOB_ID]),
+}
+
+impl Value<'_> {
+    pub fn is_null(&self) -> bool {
+        matches!(self, Value::Null)
+    }
+
+    /// Refuse a value a column of `ty` cannot hold, and null unless
+    /// `nullable`. There is no conversion.
+    pub fn fits(&self, ty: Type, nullable: bool) -> Result<(), &'static str> {
+        let fits = |v: u64, max: u64| {
+            if v <= max {
+                Ok(())
+            } else {
+                Err("integer out of range")
+            }
+        };
+        match (ty, *self) {
+            (_, Value::Null) if nullable => Ok(()),
+            (_, Value::Null) => Err("null in a non-nullable column"),
+            (Type::Bool, Value::Bool(_))
+            | (Type::U64, Value::Uint(_))
+            | (Type::I64, Value::Int(_))
+            | (Type::Time, Value::Time(_))
+            | (Type::Blob, Value::Blob(_)) => Ok(()),
+            (Type::U8, Value::Uint(v)) => fits(v, u64::from(u8::MAX)),
+            (Type::U16, Value::Uint(v)) => fits(v, u64::from(u16::MAX)),
+            (Type::U32, Value::Uint(v)) => fits(v, u64::from(u32::MAX)),
+            (Type::Bytes(n), Value::Bytes(b)) if b.len() == usize::from(n) => Ok(()),
+            (Type::VarBytes(max), Value::Bytes(b)) if b.len() <= usize::from(max) => Ok(()),
+            (Type::Bytes(_) | Type::VarBytes(_), Value::Bytes(_)) => Err("bytes length"),
+            (Type::Text(max), Value::Text(s)) => {
+                if s.len() > usize::from(max) {
+                    Err("text length")
+                } else if s.as_bytes().contains(&0) {
+                    Err("NUL in text")
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Err("value type"),
+        }
+    }
+}
+
 /// The longest key over columns of these types and nullability.
 pub fn key_max_len(columns: impl IntoIterator<Item = (Type, bool)>) -> usize {
     columns.into_iter().fold(0usize, |sum, (ty, nullable)| {
@@ -122,6 +182,34 @@ mod tests {
         assert!(Type::Text(0).validate().is_err());
         assert!(Type::VarBytes(0).validate().is_err());
         assert!(Type::Text(u16::MAX).validate().is_ok());
+    }
+
+    #[test]
+    fn fits_refuses_what_a_column_cannot_hold() {
+        let no = |v: Value<'_>, ty| v.fits(ty, false).is_err();
+        let ok = |v: Value<'_>, ty| v.fits(ty, false).is_ok();
+        assert!(ok(Value::Uint(255), Type::U8));
+        assert!(no(Value::Uint(256), Type::U8));
+        assert!(ok(Value::Uint(65_535), Type::U16));
+        assert!(no(Value::Uint(65_536), Type::U16));
+        assert!(ok(Value::Uint(u64::from(u32::MAX)), Type::U32));
+        assert!(no(Value::Uint(u64::from(u32::MAX) + 1), Type::U32));
+        assert!(ok(Value::Uint(u64::MAX), Type::U64));
+        assert!(no(Value::Int(-1), Type::U64));
+        assert!(no(Value::Int(-1), Type::Time));
+        assert!(ok(Value::Time(-1), Type::Time));
+        assert!(no(Value::Null, Type::Bool));
+        assert!(Value::Null.fits(Type::Bool, true).is_ok());
+        assert!(ok(Value::Bytes(&[1, 2]), Type::Bytes(2)));
+        assert!(no(Value::Bytes(&[1]), Type::Bytes(2)));
+        assert!(ok(Value::Bytes(&[1, 2]), Type::VarBytes(2)));
+        assert!(no(Value::Bytes(&[1, 2, 3]), Type::VarBytes(2)));
+        assert!(ok(Value::Text("ab"), Type::Text(2)));
+        assert!(no(Value::Text("é"), Type::Text(1)));
+        assert!(no(Value::Text("a\0"), Type::Text(8)));
+        assert!(no(Value::Text("a"), Type::VarBytes(8)));
+        assert!(ok(Value::Blob(&[0; 32]), Type::Blob));
+        assert!(no(Value::Bytes(&[0; 32]), Type::Blob));
     }
 
     #[test]

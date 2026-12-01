@@ -8,7 +8,7 @@
 //! executor's tag closes it: a client returns it or is refused, and
 //! its shape is still checked against the query.
 
-use super::{Arg, Ctx, ExecError, Executor, Fail};
+use super::{ArgRef, Args, Ctx, ExecError, Executor, Fail};
 use td_db::key::{self, KEY_MAX};
 use td_db::types::Value;
 use td_db_client::schema::{IndexKind, Run, LOOKUP_DEPTH};
@@ -38,7 +38,7 @@ const FORGED: ExecError = ExecError::Invalid("a continuation this server did not
 
 /// SHA-256 of the arguments, each value tagged by kind and a variable
 /// one by its length, so distinct arguments never encode alike.
-fn args_digest(args: &[Arg<'_>]) -> [u8; 32] {
+fn args_digest(args: &Args<'_>) -> [u8; 32] {
     let mut h = Sha256::new();
     let value = |h: &mut Sha256, v: &Value<'_>| match *v {
         Value::Null => h.update(&[0]),
@@ -71,17 +71,17 @@ fn args_digest(args: &[Arg<'_>]) -> [u8; 32] {
         }
     };
     h.update(&(args.len() as u64).to_le_bytes());
-    for a in args {
+    for a in args.iter() {
         match a {
-            Arg::Value(v) => {
+            ArgRef::Value(v) => {
                 h.update(&[0]);
-                value(&mut h, v);
+                value(&mut h, &v);
             }
-            Arg::Array(vs) => {
+            ArgRef::Array(vs) => {
                 h.update(&[1]);
                 h.update(&(vs.len() as u64).to_le_bytes());
                 for v in vs.iter() {
-                    value(&mut h, v);
+                    value(&mut h, &v);
                 }
             }
         }
@@ -397,7 +397,7 @@ impl Executor<'_> {
         &self,
         statement: u16,
         caller: &str,
-        args: &[Arg<'_>],
+        args: &Args<'_>,
         payload: &[u8],
     ) -> Result<[u8; TAG], ExecError> {
         let role = u16::try_from(caller.len())
@@ -429,7 +429,7 @@ impl Executor<'_> {
         &self,
         statement: u16,
         caller: &str,
-        args: &[Arg<'_>],
+        args: &Args<'_>,
         c: &'c [u8],
     ) -> Result<&'c [u8], ExecError> {
         let n = c.len().checked_sub(TAG).ok_or(FORGED)?;

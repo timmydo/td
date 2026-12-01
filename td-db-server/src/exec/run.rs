@@ -375,7 +375,7 @@ impl Executor<'_> {
     ) -> Result<(), Fail> {
         let (param, let_slot, n) = match over {
             Over::Array(p) => match cx.args.get(usize::from(p)) {
-                Some(super::Arg::Array(x)) => (p, 0, x.len() as u64),
+                Some(super::ArgRef::Array(x)) => (p, 0, x.len() as u64),
                 _ => return Err(bad()),
             },
             Over::Let(l) => {

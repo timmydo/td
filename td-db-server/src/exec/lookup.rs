@@ -351,7 +351,7 @@ impl Executor<'_> {
                 KeyValue::One(_) => 1,
                 KeyValue::List(r) => u64::from(r.len),
                 KeyValue::Array(p) => match cx.args.get(usize::from(p)) {
-                    Some(super::Arg::Array(x)) => x.len() as u64,
+                    Some(super::ArgRef::Array(x)) => x.len() as u64,
                     _ => return Err(bad()),
                 },
             });
@@ -421,7 +421,7 @@ impl Executor<'_> {
                 }
                 KeyValue::Array(p) => {
                     let len = match cx.args.get(usize::from(p)) {
-                        Some(super::Arg::Array(x)) => x.len().max(1),
+                        Some(super::ArgRef::Array(x)) => x.len().max(1),
                         _ => return Err(bad()),
                     };
                     let d = c % len;

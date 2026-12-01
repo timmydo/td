@@ -54,7 +54,7 @@ use td_db::key::KEY_MAX;
 use td_db::row::{Field, ROW_MAX};
 use td_db::txn::{Program, Stop, Tx};
 use td_db::types::{Column, Type};
-use td_db_client::schema::{IndexKind, Run, Schema, Ty, TABLE_COLUMNS};
+use td_db_client::schema::{IndexKind, Run, Schema, TABLE_COLUMNS};
 use td_db_plan::{
     Body, Plan, Plans, FRAME_BODY, PLACES, QUERY_READS, REGISTERS, TRIGRAM_PART, WORK_MAX,
 };
@@ -63,6 +63,7 @@ use value::V;
 pub use crate::catalog::Catalog;
 pub use merge::{Merge, TrigramState, MERGE_ROWS, MERGE_SLICE, OVERFLOW_LIST};
 pub use td_db::types::Value;
+pub use td_db_client::wire::{Arg, ArgRef, Args, Array};
 pub use vacuum::{Vacuum, VACUUM_MIN, VACUUM_SLICE};
 
 /// The `Busy` reason of an insert into a trigram index whose pending
@@ -103,13 +104,8 @@ pub const KIND_TRIGRAM: u8 = 3;
 /// then its tag.
 pub const CONTINUATION_MAX: usize =
     resume::HEAD + PLACES * (resume::LEVEL_HEAD + KEY_MAX) + resume::TAG;
-
-/// An argument: a scalar, or an array parameter's elements.
-#[derive(Clone, Copy, Debug)]
-pub enum Arg<'a> {
-    Value(Value<'a>),
-    Array(&'a [Value<'a>]),
-}
+// The wire's bound, which a client holds a token in, is this one.
+const _: () = assert!(CONTINUATION_MAX == td_db_client::wire::CONTINUATION_MAX);
 
 /// A blob a call stores: the upload's claim (DESIGN.md §11), and the
 /// trigram set its connection extracted for a trigram index, sorted and
@@ -125,7 +121,9 @@ pub struct Upload<'a> {
 pub struct Call<'a> {
     /// The statement's declaration index.
     pub statement: u16,
-    pub args: &'a [Arg<'a>],
+    /// Its arguments as the wire carried them, decoded by its
+    /// parameters ([`Args::parse`]).
+    pub args: Args<'a>,
     pub uploads: &'a [Upload<'a>],
 }
 
@@ -406,7 +404,7 @@ pub(crate) struct State {
 
 /// What one call runs with.
 pub(crate) struct Ctx<'c> {
-    pub args: &'c [Arg<'c>],
+    pub args: &'c Args<'c>,
     pub uploads: &'c [Upload<'c>],
     pub caller: &'c str,
     pub call: u8,
@@ -563,10 +561,10 @@ impl<'s> Executor<'s> {
         let resume = if given.is_empty() {
             given
         } else {
-            self.verified(call.statement, caller, call.args, given)?
+            self.verified(call.statement, caller, &call.args, given)?
         };
         let cx = Ctx {
-            args: call.args,
+            args: &call.args,
             uploads: call.uploads,
             caller,
             call: 0,
@@ -604,7 +602,7 @@ impl<'s> Executor<'s> {
         }
         if r.is_ok() && self.st.partial {
             let payload = self.st.cont.get(..self.st.cont_len).ok_or(ALLOC)?;
-            let tag = self.tag(call.statement, caller, call.args, payload)?;
+            let tag = self.tag(call.statement, caller, &call.args, payload)?;
             let end = self.st.cont_len + resume::TAG;
             self.st
                 .cont
@@ -758,36 +756,21 @@ impl<'s> Executor<'s> {
         }
     }
 
-    /// Refuse arguments that do not match the statement's parameters.
+    /// Refuse arguments not decoded by the statement's parameters. Their
+    /// values were checked against those types and bounds as they were
+    /// decoded ([`Args::parse`]).
     fn check_args(&self, call: &Call<'_>) -> Result<(), ExecError> {
         let st = self
             .s
             .statements()
             .get(usize::from(call.statement))
             .ok_or(ExecError::Invalid("no such statement"))?;
-        if call.args.len() != st.params.len as usize {
-            return Err(ExecError::Invalid("an argument per parameter"));
-        }
         let params = self.s.params().get(st.params.range()).unwrap_or_default();
-        for (param, arg) in params.iter().zip(call.args) {
-            let ok = match (param.ty, arg) {
-                (Ty::Scalar { ty, nullable }, Arg::Value(v)) => v
-                    .check(Column {
-                        ty,
-                        nullable,
-                        descending: false,
-                    })
-                    .is_ok(),
-                (Ty::Array { ty, len }, Arg::Array(a)) => {
-                    !a.is_empty()
-                        && a.len() <= usize::from(len)
-                        && a.iter().all(|v| v.check(Column::new(ty)).is_ok())
-                }
-                _ => false,
-            };
-            if !ok {
-                return Err(ExecError::Invalid("an argument of another type"));
-            }
+        let decoded = call.args.params();
+        if decoded.len() != params.len() || decoded.iter().zip(params).any(|(a, b)| a.ty != b.ty) {
+            return Err(ExecError::Invalid(
+                "arguments of another statement's parameters",
+            ));
         }
         Ok(())
     }
@@ -1136,7 +1119,7 @@ impl Executor<'_> {
                 return Err(Stop::Error(Error::Invalid("a query is not a command")));
             };
             let cx = Ctx {
-                args: call.args,
+                args: &call.args,
                 uploads: call.uploads,
                 caller,
                 call: n,
