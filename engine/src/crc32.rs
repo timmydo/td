@@ -1,16 +1,14 @@
 //! CRC-32/ISO-HDLC (the zlib/PNG/GPT/xz polynomial, reflected 0xEDB88320) —
-//! pure `std`, the one copy shared by every td format that needs it.
+//! `core` alone, the one copy shared by every td format that needs it.
 //!
 //! Two unrelated on-disk formats in this tree want the same checksum: the xz
 //! decoder verifies stream/index/block CRCs with it, and the GPT writer
 //! computes its header and partition-array CRCs with it. A second private copy
 //! is exactly what the engine crate exists to prevent.
 //!
-//! The table is built once behind a `OnceLock` rather than per call: the xz
-//! decoder checksums whole decompressed blocks, so the table is on that hot
-//! loop's path and a fresh 1 KiB of it per call was pure waste.
-
-use std::sync::OnceLock;
+//! The table, on the xz decoder's per-block hot path, is a static built by
+//! a `const fn`: it needs no `std` lock, so a `no_std` crate can mount this
+//! file.
 
 /// Incremental CRC-32, used when an XZ block is decoded directly into its
 /// consumer instead of retained as one byte slice.
@@ -30,11 +28,10 @@ impl Crc32 {
     }
 
     pub fn update(&mut self, input: &[u8]) {
-        let table = table();
         for b in input {
             // Masked to a byte, so the lookup is always in range.
             let idx = ((self.state ^ u32::from(*b)) & 0xff) as usize;
-            self.state = (self.state >> 8) ^ table.get(idx).copied().unwrap_or(0);
+            self.state = (self.state >> 8) ^ TABLE.get(idx).copied().unwrap_or(0);
         }
     }
 
@@ -51,23 +48,28 @@ pub fn crc32(input: &[u8]) -> u32 {
     crc.finalize()
 }
 
-fn table() -> &'static [u32; 256] {
-    static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut table = [0u32; 256];
-        for (i, slot) in table.iter_mut().enumerate() {
-            let mut crc = u32::try_from(i).unwrap_or(0);
-            for _ in 0..8 {
-                if crc & 1 == 0 {
-                    crc >>= 1;
-                } else {
-                    crc = (crc >> 1) ^ 0xedb8_8320;
-                }
-            }
-            *slot = crc;
+static TABLE: [u32; 256] = table();
+
+const fn table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut rest: &mut [u32] = &mut table;
+    let mut crc_of: u32 = 0;
+    while let Some((slot, tail)) = rest.split_first_mut() {
+        let mut crc = crc_of;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 == 0 {
+                crc >> 1
+            } else {
+                (crc >> 1) ^ 0xedb8_8320
+            };
+            bit += 1;
         }
-        table
-    })
+        *slot = crc;
+        rest = tail;
+        crc_of += 1;
+    }
+    table
 }
 
 /// Adler-32 (RFC 1950 §9), summed in runs short enough that neither sum
