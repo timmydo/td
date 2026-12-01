@@ -21,3 +21,4 @@ indexing_slicing = "deny"
 
 [dependencies]
 td-alloc = { path = "../td-alloc" }
+td-std = { path = "../td-std" }

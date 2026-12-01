@@ -29,6 +29,16 @@ A crate over `core` alone, or `core` and td-std, also builds where std
 does not exist, such as a boot stage; one that depends on td-alloc does
 not until td-alloc is converted.
 
+A crate that uses a std-linked dependency, td-alloc, can still call
+std's inherent float methods, such as `f64::floor` and `f32::round`,
+which `core` does not yet stabilize: once the dependency is loaded the
+compiler resolves them without the crate naming `std`. They compute and
+reach nothing, so the conditions' confinement holds; std's only other
+such methods are on `io::Error`, which a `no_std` crate reaches only
+through `core::io` or `alloc::io`, both unstable as of Rust 1.99. Each
+such call needs a `core` or own replacement before its crate builds
+without std. td-jpeg's sample and quantizer rounding are such calls.
+
 The rule is "where possible". A binary, or a crate whose job is I/O,
 threads, time or the filesystem, stays on std. A new library crate
 starts `no_std`. An existing std library converts as its own increment,

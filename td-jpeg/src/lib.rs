@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 //! Baseline and progressive JPEG decoder: 8-bit, one or three components with sampling
 //! factors 1 or 2, Huffman DC and AC tables, restart intervals, one
@@ -18,7 +19,8 @@
 //! constants are applied with the same rounding. Nothing here reads a
 //! file, the environment or a clock.
 
-use std::fmt;
+use core::fmt;
+use td_std::prelude::*;
 
 mod progressive;
 
@@ -163,7 +165,7 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 /// The reduction the inverse DCT applies: output samples per block axis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1260,7 +1262,7 @@ impl fmt::Display for EncodeError {
     }
 }
 
-impl std::error::Error for EncodeError {}
+impl core::error::Error for EncodeError {}
 
 /// T.81 Annex K.1, natural order.
 const LUMA_QUANT: [u16; 64] = [
@@ -1551,7 +1553,7 @@ impl Encoder {
 
     /// The bytes made so far, handed over; the stream continues after them.
     pub fn take(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.bytes)
+        core::mem::take(&mut self.bytes)
     }
 
     /// Feeds whole rows of interleaved RGB: their length must be a multiple
@@ -1603,7 +1605,7 @@ impl Encoder {
             self.put(u32::MAX >> (32 - pad), pad);
         }
         self.bytes.extend_from_slice(&[0xff, 0xd9]);
-        Ok(std::mem::take(&mut self.bytes))
+        Ok(core::mem::take(&mut self.bytes))
     }
 
     fn put(&mut self, bits: u32, len: u32) {
@@ -1693,7 +1695,7 @@ impl Encoder {
         });
         // Taken out of `self` for the walk, since coding borrows the
         // encoder mutably, and put back to be reused.
-        let coefficients = std::mem::take(&mut self.coefficients);
+        let coefficients = core::mem::take(&mut self.coefficients);
         let mut coded = Ok(());
         for (block_index, block) in coefficients.as_chunks::<64>().0.iter().enumerate() {
             coded = self.code_block(block_index % 3, block);

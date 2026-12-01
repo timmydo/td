@@ -1,12 +1,13 @@
 # td-jpeg
 
-A bounded baseline and progressive JPEG decoder, std only, held to an independent
-oracle's hashes rather than a tolerance, and the baseline encoder that
-shares its basis and zigzag order. td-photo decodes its camera's
-embedded previews with it (`td-photo/DESIGN.md`, "Embedded previews")
-and exports through the encoder; td-agent shows the pictures a
-conversation holds with the decoder. Nothing here reads a file, the
-environment or a clock, or starts a thread.
+A bounded baseline and progressive JPEG decoder, `no_std`
+(`td-std/DESIGN.md`), held to an independent oracle's hashes rather than
+a tolerance, and the baseline encoder that shares its basis and zigzag
+order. td-photo decodes its camera's embedded previews with it
+(`td-photo/DESIGN.md`, "Embedded previews") and exports through the
+encoder; td-agent shows the pictures a conversation holds with the
+decoder. Nothing here reads a file, the environment or a clock, or
+starts a thread.
 
 ## Public surface
 
@@ -204,10 +205,15 @@ truncation of the grey fixtures and sampled cuts of the colour fixtures,
 deterministic mutations, progression errors and scan/segment limits.
 The fixture generator and provenance live under `tests/fixtures/progressive`.
 
-`tests/confinement.rs` pins the two pure decoder source files that opens nothing and
-names no thread, a manifest depending only on td-alloc, the bounds above, and
-the fixture (its length and markers) and the hashes its README records,
-and the oracle's contract stated in `src/lib.rs`.
+`tests/confinement.rs` pins the two decoder source files: the no_std
+header; no `extern crate`, `include` or `path` (a file mounted from
+outside `src/`), `rustfmt` opt-out or file opening anywhere in them; and
+no `std` identifier in their production text, which ends at the one
+inline tests module closing lib.rs; a manifest depending only on
+td-alloc and td-std, with no library path or build script and three
+locked packages; the bounds above, and the fixture (its length and
+markers) and the hashes its README records, and the oracle's contract
+stated in `src/lib.rs`.
 
 Allocation helpers use the sibling `td-alloc` implementation under its
 reservation and error contract (`td-alloc/DESIGN.md`).
