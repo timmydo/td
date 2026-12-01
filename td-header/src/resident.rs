@@ -1,5 +1,5 @@
 //! Checked passive views of resident bytes; admission and identity are external.
-use std::ops::Range;
+use core::ops::Range;
 
 /// Map an absolute half-open extent into one caller-supplied resident window.
 /// No octet is inspected or copied. A view grants no source/publication authority;

@@ -19,8 +19,8 @@ pub enum Error<E> {
     /// A source-position increment overflows.
     InvalidState,
 }
-impl<E: std::fmt::Display> std::fmt::Display for Error<E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<E: core::fmt::Display> core::fmt::Display for Error<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Read(error) => write!(f, "projection read: {error}"),
             Self::IncompletePair => f.write_str("incomplete projected quoted pair"),
@@ -28,7 +28,7 @@ impl<E: std::fmt::Display> std::fmt::Display for Error<E> {
         }
     }
 }
-impl<E: std::error::Error> std::error::Error for Error<E> {}
+impl<E: core::error::Error> core::error::Error for Error<E> {}
 fn unquoted<E>(
     at: usize,
     quoted: bool,
@@ -108,8 +108,8 @@ pub enum CharacterError<E> {
     Verify(E),
     InvalidUtf8,
 }
-impl<E: std::fmt::Display> std::fmt::Display for CharacterError<E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<E: core::fmt::Display> core::fmt::Display for CharacterError<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Projection(error) => error.fmt(f),
             Self::Verify(error) => write!(f, "projection verification: {error}"),
@@ -117,7 +117,7 @@ impl<E: std::fmt::Display> std::fmt::Display for CharacterError<E> {
         }
     }
 }
-impl<E: std::error::Error> std::error::Error for CharacterError<E> {}
+impl<E: core::error::Error> core::error::Error for CharacterError<E> {}
 /// Assemble at most four logical octets without retaining source or admission.
 /// `read` admits each source access as for `atom`. After assembly, `verify`
 /// admits the separate local UTF-8 inspection of one to four buffered bytes.
@@ -155,7 +155,7 @@ pub fn character<C: ?Sized, E>(
         next = octet.next;
     }
     verify(context, width).map_err(CharacterError::Verify)?;
-    let value = std::str::from_utf8(bytes.get(..width).ok_or(CharacterError::InvalidUtf8)?)
+    let value = core::str::from_utf8(bytes.get(..width).ok_or(CharacterError::InvalidUtf8)?)
         .map_err(|_| CharacterError::InvalidUtf8)?
         .chars()
         .next()

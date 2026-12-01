@@ -23,15 +23,15 @@ pub enum Error<E> {
     Work(E),
     InvalidState,
 }
-impl<E: std::fmt::Display> std::fmt::Display for Error<E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<E: core::fmt::Display> core::fmt::Display for Error<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Work(error) => write!(f, "MIME attribute work: {error}"),
             Self::InvalidState => f.write_str("invalid MIME attribute state"),
         }
     }
 }
-impl<E: std::error::Error> std::error::Error for Error<E> {}
+impl<E: core::error::Error> core::error::Error for Error<E> {}
 #[derive(Clone, Copy)]
 enum Suffix {
     Base,
@@ -71,7 +71,7 @@ pub struct Checkpoint<'a, E: Copy> {
     suffix: Suffix,
     index: u64,
     result: Option<Name>,
-    marker: std::marker::PhantomData<E>,
+    marker: core::marker::PhantomData<E>,
 }
 
 impl<'a, E: Copy> Cursor<'a, E> {
@@ -89,7 +89,7 @@ impl<'a, E: Copy> Cursor<'a, E> {
             suffix: self.suffix,
             index: self.index,
             result: self.result,
-            marker: std::marker::PhantomData,
+            marker: core::marker::PhantomData,
         })
     }
 

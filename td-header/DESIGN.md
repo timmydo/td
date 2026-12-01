@@ -1,11 +1,12 @@
 # Bounded header and MIME lexical primitives
 
-This std-only crate owns resident lexical syntax and passive source-view
-helpers, not protocol or admission policy. It has no dependencies, clock,
-crypto, I/O or source ownership. Lexical cursors receive from their
-enclosing grammar a complete immutable field-value or parameter-name/value
-slice, one selected URI wire spelling slice or one logical delimiter line,
-any required exact start offset, and permission for the lexical token at
+This `no_std` crate, over `core` alone (td-std/DESIGN.md), owns resident
+lexical syntax and passive source-view helpers, not protocol or
+admission policy. It has no dependencies, clock, crypto, I/O or source
+ownership. Lexical cursors receive from their enclosing grammar a
+complete immutable field-value or parameter-name/value slice, one
+selected URI wire spelling slice or one logical delimiter line, any
+required exact start offset, and permission for the lexical token at
 that location. The MIME line matcher owns no body traversal, transfer
 decoding, active-boundary precedence or source authorization.
 
@@ -248,7 +249,7 @@ callers decide whether empty references are valid in their field.
 The caller funds each bounded feed and EOF decision before providing an
 owned octet or calling finish. A feed performs one fixed state transition;
 IPv6-literal closure additionally prepays 64 records before inspecting at
-most 45 retained bytes with std's IPv6 parser. This is a feed validator, not
+most 45 retained bytes with core's IPv6 parser. This is a feed validator, not
 one of the resident 32-record poll cursors. IPvFuture spelling is checked
 incrementally. With mail's fixed error the validator fits 128 bytes and
 allocates nothing. It owns no source slice, work handle, output collection,

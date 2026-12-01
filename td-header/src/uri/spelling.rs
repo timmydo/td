@@ -29,8 +29,8 @@ impl<E> From<cfws::Error<E>> for Error<E> {
         }
     }
 }
-impl<E: std::fmt::Display> std::fmt::Display for Error<E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<E: core::fmt::Display> core::fmt::Display for Error<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Malformed => f.write_str("malformed leading URI CFWS"),
             Self::NestingLimit => f.write_str("leading URI comment nesting limit"),
@@ -39,7 +39,7 @@ impl<E: std::fmt::Display> std::fmt::Display for Error<E> {
         }
     }
 }
-impl<E: std::error::Error> std::error::Error for Error<E> {}
+impl<E: core::error::Error> core::error::Error for Error<E> {}
 #[derive(Clone, Copy)]
 enum Phase {
     Leading,
@@ -292,7 +292,7 @@ mod tests {
     }
     #[test]
     fn explicit_surrounding_cfws_preference_preserves_other_parentheses() {
-        assert!(std::mem::size_of::<Cursor<'_, u8>>() <= 160);
+        assert!(core::mem::size_of::<Cursor<'_, u8>>() <= 160);
         for (source, wanted) in [
             ("", ""),
             (" (only)\t", ""),

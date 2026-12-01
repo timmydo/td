@@ -36,8 +36,8 @@ pub enum Error<E> {
     Work(E),
     InvalidState,
 }
-impl<E: std::fmt::Display> std::fmt::Display for Error<E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<E: core::fmt::Display> core::fmt::Display for Error<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Malformed => f.write_str("malformed delimited header token"),
             Self::Work(error) => write!(f, "delimited header token work: {error}"),
@@ -45,7 +45,7 @@ impl<E: std::fmt::Display> std::fmt::Display for Error<E> {
         }
     }
 }
-impl<E: std::error::Error> std::error::Error for Error<E> {}
+impl<E: core::error::Error> core::error::Error for Error<E> {}
 #[derive(Clone, Copy)]
 enum Phase {
     Opening,
@@ -80,7 +80,7 @@ pub struct Checkpoint<'a, E: Copy> {
     position: usize,
     phase: Phase,
     escaped: bool,
-    marker: std::marker::PhantomData<E>,
+    marker: core::marker::PhantomData<E>,
 }
 
 impl<'a, E: Copy> Cursor<'a, E> {
@@ -96,7 +96,7 @@ impl<'a, E: Copy> Cursor<'a, E> {
             position: self.position,
             phase: self.phase,
             escaped: self.escaped,
-            marker: std::marker::PhantomData,
+            marker: core::marker::PhantomData,
         })
     }
 
@@ -183,7 +183,7 @@ impl<'a, E: Copy> Cursor<'a, E> {
             .source
             .get(self.position..end)
             .ok_or(Error::InvalidState)?;
-        if available != width || std::str::from_utf8(bytes).is_err() {
+        if available != width || core::str::from_utf8(bytes).is_err() {
             return Err(Error::Malformed);
         }
         Ok(width)

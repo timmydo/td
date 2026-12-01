@@ -8,8 +8,8 @@ pub enum Error<E> {
     InvalidState,
 }
 
-impl<E: std::fmt::Display> std::fmt::Display for Error<E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<E: core::fmt::Display> core::fmt::Display for Error<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Malformed => f.write_str("malformed URI fold"),
             Self::Work(error) => write!(f, "URI unfolding work: {error}"),
@@ -17,7 +17,7 @@ impl<E: std::fmt::Display> std::fmt::Display for Error<E> {
         }
     }
 }
-impl<E: std::error::Error> std::error::Error for Error<E> {}
+impl<E: core::error::Error> core::error::Error for Error<E> {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Status {
@@ -162,7 +162,7 @@ mod tests {
     }
     fn run(input: &[u8]) -> Result<(Vec<u8>, Budget), Error<u8>> {
         let mut cursor = Cursor::new(input);
-        assert!(std::mem::size_of_val(&cursor) <= 64);
+        assert!(core::mem::size_of_val(&cursor) <= 64);
         let mut work = Budget::default();
         let mut output = Vec::new();
         for _ in 0..=input.len() {

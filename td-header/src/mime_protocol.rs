@@ -107,6 +107,6 @@ mod tests {
         token.feed(b' ');
         token.feed(b'x');
         assert!(!token.is_valid());
-        assert!(std::mem::size_of::<Validator>() <= 4);
+        assert!(core::mem::size_of::<Validator>() <= 4);
     }
 }

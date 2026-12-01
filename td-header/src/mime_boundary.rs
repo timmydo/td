@@ -148,7 +148,7 @@ mod tests {
         assert!(Line::new(b"").is_none());
         assert!(Line::new(&[b'a'; 71]).is_none());
         const {
-            assert!(std::mem::size_of::<Line<'_>>() <= 24);
+            assert!(core::mem::size_of::<Line<'_>>() <= 24);
         }
         let mut line = Line::new(b"a-").unwrap();
         for byte in b"--a--" {
@@ -178,7 +178,7 @@ mod tests {
     #[test]
     fn detached_progress_matches_borrowed_lines_and_rejects_wrong_lengths() {
         const {
-            assert!(std::mem::size_of::<State>() <= 8);
+            assert!(core::mem::size_of::<State>() <= 8);
         }
         for length in 1..=MAX_BOUNDARY_BYTES {
             let boundary = vec![b'a'; length];

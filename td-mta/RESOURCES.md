@@ -783,7 +783,7 @@ complete worker composition remain the enclosing owner's responsibility.
 The URLs cursor fits 256 bytes in the body parser reservation, including
 CFWS and URI states plus 45 bytes for an IPv6 literal. Two charged passes
 validate then replay individual ASCII URL bytes without retaining a list.
-The bounded std IPv6 parser adds 64 prepaid records per literal per pass;
+The bounded core IPv6 parser adds 64 prepaid records per literal per pass;
 IPvFuture and arbitrarily long names/paths retain fixed state. Allocation
 intervals cover long URLs, IPv6 and IPvFuture, whitespace, malformed input
 and refusal. Complete JMAP response storage and worker composition remain

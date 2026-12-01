@@ -9,8 +9,8 @@ pub enum Error<E> {
     Work(E),
     InvalidState,
 }
-impl<E: std::fmt::Display> std::fmt::Display for Error<E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<E: core::fmt::Display> core::fmt::Display for Error<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Malformed => f.write_str("malformed URI spelling"),
             Self::Work(error) => write!(f, "URI work: {error}"),
@@ -18,7 +18,7 @@ impl<E: std::fmt::Display> std::fmt::Display for Error<E> {
         }
     }
 }
-impl<E: std::error::Error> std::error::Error for Error<E> {}
+impl<E: core::error::Error> core::error::Error for Error<E> {}
 fn unreserved(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
 }
@@ -293,15 +293,15 @@ impl<E: Copy> Validator<E> {
         if b == b']' {
             match self.literal {
                 Literal::V6 => {
-                    // Bound the std parser's input and prepay its small local parse.
+                    // Bound the core parser's input and prepay its small local parse.
                     work.charge(Charge {
                         records: 64,
                         ..Charge::default()
                     })
                     .map_err(Error::Work)?;
                     let bytes = self.ipv6.get(..self.length).ok_or(Error::InvalidState)?;
-                    let text = std::str::from_utf8(bytes).map_err(|_| Error::InvalidState)?;
-                    text.parse::<std::net::Ipv6Addr>()
+                    let text = core::str::from_utf8(bytes).map_err(|_| Error::InvalidState)?;
+                    text.parse::<core::net::Ipv6Addr>()
                         .map_err(|_| Error::Malformed)?;
                 }
                 Literal::FutureBody { any: true } => {}
@@ -565,7 +565,7 @@ mod tests {
         assert_eq!(finished.finish(), Err(Error::InvalidState));
         assert_eq!(finished.check_work(&mut fresh), Err(Error::InvalidState));
         assert_eq!(fresh.calls, 0);
-        assert!(std::mem::size_of::<Validator<u8>>() <= 128);
+        assert!(core::mem::size_of::<Validator<u8>>() <= 128);
     }
     #[test]
     fn literal_uri_spelling_with_required_scheme() {
@@ -599,7 +599,7 @@ mod tests {
                 }
             );
         }
-        assert!(std::mem::size_of::<Validator<u8>>() <= 128);
+        assert!(core::mem::size_of::<Validator<u8>>() <= 128);
     }
     #[test]
     fn malformed_prefix_tail_and_authority_are_not_complete() {

@@ -33,7 +33,7 @@ The target dependency graph is:
 td-mta (library and packaging executable)
   -> td-alloc (fallible storage with shared request budgets)
   -> td-civil (std-only civil time and timestamp parsing)
-  -> td-header (std-only bounded header lexical cursors)
+  -> td-header (no_std bounded header lexical cursors over core)
   -> td-html (std-only bounded HTML text extraction)
   -> td-json (bounded JSON framing and td-alloc owned parser backing)
   -> td-mime (std-only MIME/header/charset/Unicode implementation)

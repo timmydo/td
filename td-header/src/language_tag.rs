@@ -66,7 +66,7 @@ mod tests {
             assert!(source.iter().copied().all(|b| tag.feed(b)));
             assert!(tag.is_complete());
             assert!(!tag.is_empty());
-            assert!(std::mem::size_of_val(&tag) <= 3);
+            assert!(core::mem::size_of_val(&tag) <= 3);
         }
         for source in [
             b"".as_slice(),

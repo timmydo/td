@@ -1,4 +1,5 @@
 //! Fixed-state RFC header lexical cursors with caller-owned admission.
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 pub mod cfws;
 pub mod delimited;

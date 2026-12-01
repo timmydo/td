@@ -24,8 +24,8 @@ pub enum Error<E> {
     Work(E),
     InvalidState,
 }
-impl<E: std::fmt::Display> std::fmt::Display for Error<E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<E: core::fmt::Display> core::fmt::Display for Error<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Malformed => f.write_str("malformed MIME parameter value"),
             Self::Work(e) => write!(f, "MIME value work: {e}"),
@@ -33,7 +33,7 @@ impl<E: std::fmt::Display> std::fmt::Display for Error<E> {
         }
     }
 }
-impl<E: std::error::Error> std::error::Error for Error<E> {}
+impl<E: core::error::Error> core::error::Error for Error<E> {}
 #[derive(Clone, Copy)]
 enum Phase {
     Validate,
@@ -72,7 +72,7 @@ pub struct Checkpoint<'a, E: Copy> {
     role: Role,
     language: language_tag::Tag,
     delimited: Option<delimited::Checkpoint<'a, E>>,
-    marker: std::marker::PhantomData<E>,
+    marker: core::marker::PhantomData<E>,
 }
 
 fn attribute(b: u8) -> bool {
@@ -111,7 +111,7 @@ impl<'a, E: Copy> Cursor<'a, E> {
                     delimited::Error::Work(e) => Error::Work(e),
                     delimited::Error::InvalidState => Error::InvalidState,
                 })?,
-            marker: std::marker::PhantomData,
+            marker: core::marker::PhantomData,
         })
     }
 
@@ -341,7 +341,7 @@ mod tests {
         let mut cursor = Cursor::new(source, quoted, mode);
         let mut work = Counter::default();
         let mut result = [Vec::new(), Vec::new(), Vec::new()];
-        assert!(std::mem::size_of_val(&cursor) <= 160);
+        assert!(core::mem::size_of_val(&cursor) <= 160);
         for _ in 0..10000 {
             let before = (work.visits, work.records);
             let status = cursor.poll(&mut work)?;

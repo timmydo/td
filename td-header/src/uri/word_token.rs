@@ -82,7 +82,7 @@ impl Token {
         Status::More
     }
 }
-const _: () = assert!(std::mem::size_of::<Token>() <= 4);
+const _: () = assert!(core::mem::size_of::<Token>() <= 4);
 #[cfg(test)]
 mod tests {
     use super::*;
