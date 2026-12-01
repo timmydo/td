@@ -51,7 +51,7 @@ const STEPS: &[Step] = &[
     Step {
         name: NATIVE_SERVER,
         argv: &[],
-        proves: "the KVM server provisions a NoCloud seed, obtains an isolated DHCP lease and DNS answer, provisions Azure and EC2 against private metadata peers and verifies provisioned and metadata keys over guest-to-guest SSH, retains Btrfs state after power loss, keeps a healthy candidate across reboot and rolls a failed candidate back",
+        proves: "OVMF cold-boots the published server disk on KVM and a peer logs in with the baked key; the KVM server provisions a NoCloud seed, obtains an isolated DHCP lease and DNS answer, provisions Azure and EC2 against private metadata peers and verifies provisioned and metadata keys over guest-to-guest SSH, retains Btrfs state after power loss, keeps a healthy candidate across reboot and rolls a failed candidate back",
     },
     Step {
         name: "warm",

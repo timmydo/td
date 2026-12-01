@@ -143,6 +143,9 @@ noto-serif-bold-source yd4a274z3ns5ymjdbjwmlsz953wzhnfl-noto-serif-bold-source
 noto-serif-italic-source cdhzpkx8hvwk1wpc8xmxh7p1lwrcww3p-noto-serif-italic-source
 noto-serif-regular-source 5m066pkbyqqi94nkdd7mcnp0wxsmgwsa-noto-serif-regular-source
 openssh-x86-64-source dcdcvzqqiabk98y8ffbd35yz9drzj304-openssh-x86-64-source
+ovmf-code-source 9dhkgqdlwqsim0k6ls7yqyzvr7qca3vr-ovmf-code-source
+ovmf-notice-source jvvhf1gkpy8il4bjz67k7y4r959l84fa-ovmf-notice-source
+ovmf-vars-source v1fh4v7w86kw02qib0q81rp6k2p2q7w7-ovmf-vars-source
 postgresql-x86-64-source zznrcwjb1y143v0rwb7ym92qvggiiv00-postgresql-x86-64-source
 ripgrep-seed-source vg4gdaxl18mqlbhybnn2pq7lpwm3wm2q-ripgrep-seed-source
 ripgrep-source 5lqzfa2vx99vmcy2cd3g88wf06pgs3kl-ripgrep-source

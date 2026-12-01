@@ -1183,6 +1183,30 @@ const PINS: &[PinDef] = &[
         version: "10.6p2",
     },
     PinDef {
+        key: "ovmf-code-source",
+        aliases: &[],
+        url: "https://raw.githubusercontent.com/qemu/qemu/v10.2.1/pc-bios/edk2-x86_64-code.fd.bz2",
+        sha256: "f4d7c29fccb5e1d4d851eaddc41a5c4feec7de96ca7ad9bbf96f4d09838ef973",
+        file: "qemu-10.2.1-edk2-x86_64-code.fd.bz2",
+        version: "10.2.1",
+    },
+    PinDef {
+        key: "ovmf-vars-source",
+        aliases: &[],
+        url: "https://raw.githubusercontent.com/qemu/qemu/v10.2.1/pc-bios/edk2-i386-vars.fd.bz2",
+        sha256: "83470f393b9a200838b2292a65ca5708a109005d65a6422f3fa23cb21c8179b9",
+        file: "qemu-10.2.1-edk2-i386-vars.fd.bz2",
+        version: "10.2.1",
+    },
+    PinDef {
+        key: "ovmf-notice-source",
+        aliases: &[],
+        url: "https://raw.githubusercontent.com/qemu/qemu/v10.2.1/pc-bios/edk2-licenses.txt",
+        sha256: "1ddeaed2e7d2e9ecb960bdfc1b8ee45387aff70d056d985d145949af3951657c",
+        file: "qemu-10.2.1-edk2-licenses.txt",
+        version: "10.2.1",
+    },
+    PinDef {
         key: "postgresql-x86-64-source",
         aliases: &[],
         // PostgreSQL 17.12, of the major td's mail server qualifies. The recipe
@@ -1525,7 +1549,7 @@ mod tests {
 
     #[test]
     fn catalog_carries_all_legacy_source_locks() {
-        assert_eq!(all().len(), 144);
+        assert_eq!(all().len(), 147);
     }
 
     /// A roster keyed by NAME can name nothing, and this workstream has twice

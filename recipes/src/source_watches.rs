@@ -70,7 +70,15 @@ const NOTO_SERIF: Watch = Watch::Index {
     pattern: "refs/tags/NotoSerif-v{}",
 };
 
+const OVMF: Watch = Watch::Index {
+    index: "https://github.com/qemu/qemu.git/info/refs?service=git-upload-pack",
+    pattern: "refs/tags/v{}",
+};
+
 const WATCHES: &[(&str, Watch)] = &[
+    ("ovmf-code-source", OVMF),
+    ("ovmf-vars-source", OVMF),
+    ("ovmf-notice-source", OVMF),
     (
         "ca-certificates-source",
         Watch::Index {

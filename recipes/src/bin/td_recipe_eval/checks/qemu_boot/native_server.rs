@@ -35,6 +35,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
     let scratch = TempDir::new_in(runner.scratch_dir(), "native-server")
         .map_err(|e| error("create server fixture", e))?;
     let identity = root_owned_identity(runner)?;
+    published(runner, vmm, scratch.path(), &inputs, &identity)?;
     let selector = provision_selector(&inputs.selector, scratch.path(), &identity)?;
     let parent = scratch.to_str().ok_or("non-UTF-8 server scratch path")?;
     let volume = PathBuf::from(line(format_args!("{parent}/server.btrfs"))?);
@@ -59,9 +60,11 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
     ))?;
     let machine = Machine {
         vmm,
-        kernel: &inputs.kernel,
-        btrfs: &inputs.btrfs,
-        selector: &selector,
+        source: Source::Linux {
+            kernel: &inputs.kernel,
+            selector: &selector,
+            btrfs: &inputs.btrfs,
+        },
         volume: &volume,
         seed: None,
         metadata: None,
@@ -123,6 +126,75 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
             "independent server volumes reported the same host key",
         ));
     }
+    Ok(())
+}
+
+fn published(
+    runner: &RecipeCheckRunner,
+    vmm: &Path,
+    parent: &Path,
+    inputs: &ImageInputs,
+    identity: &super::RunVolume,
+) -> Result<(), String> {
+    use super::server_image::{compose, Format, DEFAULT_DISK_GIB};
+    use crate::checks::provisioned_account::ProvisionedAccount;
+    let scratch = TempDir::new_in(parent, "published")
+        .map_err(|e| error("create published image fixture", e))?;
+    let root = scratch.path();
+    let firmware = peer::output(runner, "ovmf-test-firmware")?;
+    let expand = |source, destination, length| {
+        let bytes = td_engine::bzip2::decompress_file(&peer::child(&firmware, source)?)?;
+        if bytes.len() != length {
+            return Err(error("unexpected OVMF image length", source));
+        }
+        let path = peer::child(root, destination)?;
+        std::fs::write(&path, bytes).map_err(|e| error("write private OVMF image", e))?;
+        Ok(path)
+    };
+    let code = expand("code.fd.bz2", "code.fd", 3_653_632)?;
+    let vars = expand("vars.fd.bz2", "vars.fd", 540_672)?;
+    let peer = peer::Peer::prepare(runner, root, "grace", None)?;
+    let account =
+        ProvisionedAccount::new(super::server::STEM, "grace", peer.public_key.trim_end())?;
+    let disk = peer::child(root, "server.img")?;
+    let id = compose(
+        inputs,
+        identity,
+        &account,
+        DEFAULT_DISK_GIB << 30,
+        Format::Raw,
+        root,
+        &disk,
+    )?;
+    let selected = line(format_args!("{} {id}", protocol::SELECTED_CURRENT_MARKER))?;
+    let partition = line(format_args!("TD-BOOT-VOLUME {} /dev/vda2", identity.uuid))?;
+    let machine = Machine {
+        vmm,
+        source: Source::Ovmf {
+            code: &code,
+            vars: &vars,
+        },
+        volume: &disk,
+        seed: None,
+        metadata: None,
+        peer: Some(&peer),
+    };
+    machine.boot(
+        "",
+        &[
+            "efi: EFI v2.7 by EDK II",
+            &partition,
+            &selected,
+            KEXEC,
+            "TD-PRIMARY-PROFILE-READY grace",
+            TD_FIRSTBOOT_NEW_MARKER,
+            SYSTEM_ROOT_RO_MARKER,
+            SYSTEM_STATE_WRITABLE_MARKER,
+            SYSTEM_BOOT_SUCCESS_MARKER,
+            SERVER_HEALTH_STEADY_MARKER,
+        ],
+        End::Cut,
+    )?;
     Ok(())
 }
 
@@ -192,7 +264,12 @@ impl Machine<'_> {
             ),
         ] {
             let dir = TempDir::new_in(root, cloud).map_err(|e| error("create peer fixture", e))?;
-            let peer = peer::Peer::prepare(runner, dir.path(), Some((cloud, &provisioned)))?;
+            let peer = peer::Peer::prepare(
+                runner,
+                dir.path(),
+                CLOUD_ACCOUNT,
+                Some((cloud, &provisioned)),
+            )?;
             let readback = line(format_args!(
                 "{}  /run/td-metadata-authorized-keys",
                 crate::sha256::hex_digest(peer.public_key.as_bytes())
@@ -234,7 +311,7 @@ impl Machine<'_> {
         let parent = scratch.to_str().ok_or("non-UTF-8 NoCloud scratch path")?;
         let volume = PathBuf::from(line(format_args!("{parent}/seeded.btrfs"))?);
         let seed = PathBuf::from(line(format_args!("{parent}/seed.iso"))?);
-        let peer = peer::Peer::prepare(runner, scratch.path(), None)?;
+        let peer = peer::Peer::prepare(runner, scratch.path(), "tester", None)?;
         let key = peer.public_key.trim_end();
         super::server::write_server_seed(&seed, key)?;
         let digest = crate::sha256::sha256_file(&seed).map_err(|e| error("hash seed", e))?;
@@ -418,11 +495,22 @@ enum End {
     Reboot,
 }
 
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Linux {
+        kernel: &'a Path,
+        selector: &'a Path,
+        btrfs: &'a Path,
+    },
+    Ovmf {
+        code: &'a Path,
+        vars: &'a Path,
+    },
+}
+
 struct Machine<'a> {
     vmm: &'a Path,
-    kernel: &'a Path,
-    btrfs: &'a Path,
-    selector: &'a Path,
+    source: Source<'a>,
     volume: &'a Path,
     seed: Option<&'a Path>,
     metadata: Option<&'a [&'a str]>,
@@ -434,10 +522,17 @@ impl Machine<'_> {
         let (mut serial, guest) =
             UnixStream::pair().map_err(|e| error("create serial channel", e))?;
         let mut command = Command::new(self.vmm);
+        match self.source {
+            Source::Linux {
+                kernel, selector, ..
+            } => {
+                command.arg(kernel).arg(selector).arg(kernel_append(token));
+            }
+            Source::Ovmf { code, vars } => {
+                command.arg("--ovmf").arg(code).arg(vars);
+            }
+        }
         command
-            .arg(self.kernel)
-            .arg(self.selector)
-            .arg(kernel_append(token))
             .args(["--memory-mib", SYSTEM_GUEST_MEMORY_MIB, "--disk-rw"])
             .arg(self.volume)
             .stdin(Stdio::null())
@@ -470,7 +565,11 @@ impl Machine<'_> {
         drop(command);
         let start = Instant::now();
         let timeout = super::boot_timeout();
-        let key = observe(&mut serial, markers, end, start, timeout, self.metadata)
+        let checks = match self.source {
+            Source::Ovmf { .. } => Checks::Published,
+            Source::Linux { .. } => Checks::Fixture(self.metadata),
+        };
+        let key = observe(&mut serial, markers, end, start, timeout, checks)
             .map_err(|e| error(token, e))?;
         match (end, self.peer.zip(link)) {
             (End::Cut, Some((peer, link))) => {
@@ -505,7 +604,9 @@ impl Machine<'_> {
             (End::Cut, None) => child.stop().map_err(|e| error("cut power", e))?,
             (End::Reboot, _) => child.wait_reset(start, timeout)?,
         }
-        check_persistent_volume(self.btrfs, self.volume)?;
+        if let Source::Linux { btrfs, .. } = self.source {
+            check_persistent_volume(btrfs, self.volume)?;
+        }
         key.ok_or_else(|| message("boot reported no host key"))
     }
 }
@@ -550,6 +651,11 @@ impl Drop for Guest {
     }
 }
 
+enum Checks<'a> {
+    Published,
+    Fixture(Option<&'a [&'a str]>),
+}
+
 // Only complete serial lines count. Retain at most one marker-sized prefix
 // and discard the rest of an oversized line through its newline.
 fn observe(
@@ -558,10 +664,13 @@ fn observe(
     end: End,
     start: Instant,
     timeout: Duration,
-    seeded: Option<&[&str]>,
+    checks: Checks<'_>,
 ) -> Result<Option<Fingerprint>, String> {
     let mut records = Records {
-        seeded,
+        seeded: match checks {
+            Checks::Published => None,
+            Checks::Fixture(metadata) => metadata,
+        },
         ..Records::default()
     };
     let mut expected = markers.iter().copied();
@@ -620,8 +729,18 @@ fn observe(
         if let Some(missing) = records.expected_metadata().get(records.metadata) {
             return Err(error("server did not report metadata record", missing));
         }
-        if let Some(marker) = super::server::missing_runtime_marker(&records.evidence) {
-            return Err(error("healthy server did not report", marker));
+        match checks {
+            Checks::Published if !(records.evidence.initramfs_freed && records.evidence.sshd) => {
+                return Err(message(
+                    "published server did not free its initramfs and start sshd",
+                ));
+            }
+            Checks::Fixture(_) => {
+                if let Some(marker) = super::server::missing_runtime_marker(&records.evidence) {
+                    return Err(error("healthy server did not report", marker));
+                }
+            }
+            Checks::Published => {}
         }
     }
     Ok(records.key)
@@ -784,7 +903,7 @@ mod tests {
                 End::Reboot,
                 Instant::now(),
                 Duration::from_secs(1),
-                None,
+                Checks::Fixture(None),
             );
             assert_eq!(result.unwrap_err(), "server kernel panicked");
         }
@@ -806,7 +925,7 @@ mod tests {
                 End::Reboot,
                 Instant::now(),
                 Duration::from_secs(1),
-                None,
+                Checks::Fixture(None),
             );
             assert_eq!(result.is_ok(), ok);
         }
@@ -837,7 +956,7 @@ mod tests {
             End::Cut,
             Instant::now(),
             Duration::from_secs(1),
-            None
+            Checks::Fixture(None)
         )
         .is_err());
         let (mut reader, mut writer) = UnixStream::pair()?;
@@ -848,7 +967,7 @@ mod tests {
             End::Cut,
             Instant::now(),
             Duration::from_secs(1),
-            None
+            Checks::Fixture(None)
         )
         .is_ok());
         assert!(observe(
@@ -857,7 +976,7 @@ mod tests {
             End::Cut,
             Instant::now(),
             Duration::ZERO,
-            None
+            Checks::Fixture(None)
         )
         .is_err());
         Ok(())

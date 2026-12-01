@@ -32,6 +32,27 @@ shutdown exit, including a triple fault, is an error.
 The ABI follows the [Linux x86 boot protocol](https://docs.kernel.org/arch/x86/boot.html)
 and the [Linux KVM API](https://docs.kernel.org/virt/kvm/api.html).
 
+## UEFI disk boot
+
+With a sandbox KVM grant and the code, variables template and disk available
+in the sandbox, a published server image boots as follows:
+
+```sh
+td-vmm --ovmf code.fd vars.fd --memory-mib 2048 --disk-rw server.img --net isolated
+```
+
+The bootstrap vCPU starts at its architectural reset vector. Slot 1 maps
+a private, read-only ROM ending at 4 GiB, with the variables template
+below the code. The pair must fill 2 or 4 MiB. The guest's variable
+services use volatile storage. Each invocation starts fresh. The KVM
+identity-map and TSS pages sit below the ROM. Firmware sees one bootstrap
+processor with APIC ID zero, low-memory sizing in CMOS, a read-only
+fw_cfg PIO interface and a PIIX power-management timer. Its ISA bridge
+occupies PCI slot 1, ahead of the primary disk, seed disk and NIC.
+Firmware discovers the virtio disk, reads its EFI system partition and
+launches the default EFI executable. The disk supplies the kernel,
+selector and command line.
+
 ## Raw block device
 
 Append `--disk-ro IMAGE` to present one raw disk as `/dev/vda`.
@@ -55,7 +76,7 @@ sentinel. Its device interface is specified by
 
 ## Isolated guest network
 
-`--net isolated` attaches a legacy virtio-net PCI function in slot 3.
+`--net isolated` attaches a legacy virtio-net PCI function in slot 3 for direct boot or slot 4 for firmware boot.
 Without the option the machine has no NIC. Its receive and transmit queues
 use the same checked split-ring implementation and IRQ 11 as the disks.
 Only the MAC feature is offered. Each transmitted Ethernet frame can produce
@@ -126,7 +147,7 @@ copy each failed boot
 must report the exact remaining attempt count, healthwatch’s reboot decision
 and completed shutdown, then reset the machine. After exhaustion the selector
 must boot the expected previous deployment, which must reach steady health
-with the original host key. Each boot is followed by an offline Btrfs check. A separate
+with the original host key. Each direct boot is followed by an offline Btrfs check. A separate
 first boot attaches a read-only NoCloud seed to a private copy of the fresh
 disk. It checks the applied hostname, skipped RSA key, exact installed
 Ed25519 key file digest, steady health and unchanged seed bytes. A separate
@@ -140,8 +161,11 @@ the Type 1 system manufacturer and, for Azure, the Type 3 chassis asset
 tag through its normal DMI scan. The diskless peer owns the metadata
 addresses on its own loopback and answers HTTP across the link. Both
 providers boot the same provisioned disk, reach steady health and admit
-the baked and current metadata keys over SSH. The published disk and live
-ISO cold-boot and SSH checks run under OVMF in `qemu-boot-server`.
+the baked and current metadata keys over SSH. The native oracle also cold-boots the raw disk composed by
+`server-image` from the pinned guest firmware. It requires the expected
+deployment and kexec handoff, fresh identity, steady health and SSH login
+with the baked account and key from its peer. The NVMe disk and optical
+live ISO cold boots remain in `qemu-boot-server`.
 
 With `--control SOCKET`, the initialized machine binds a mode-0600 Unix
 datagram socket in a private directory. The four bytes `stop` request a

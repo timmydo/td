@@ -197,7 +197,7 @@ fn set_irq(vm: &File, irq: [u32; 2]) -> io::Result<()> {
     Ok(())
 }
 
-fn set_cpu(kvm: &File, cpu: &File, entry: usize) -> io::Result<()> {
+fn set_cpu(kvm: &File, cpu: &File, boot: &Boot) -> io::Result<()> {
     #[repr(C)]
     struct CpuId {
         count: u32,
@@ -218,7 +218,24 @@ fn set_cpu(kvm: &File, cpu: &File, entry: usize) -> io::Result<()> {
     if supported.count > capacity {
         return Err(invalid("unsupported CPUID count"));
     }
+    // KVM's supported CPUID can carry the host processor's initial APIC ID.
+    // OVMF compares it to the sole guest LAPIC's ID across its PEI/DXE handoff.
+    if matches!(boot, Boot::Ovmf(_)) {
+        for [leaf, _, _, _, ebx, _, edx, _, _, _] in
+            supported.entries.iter_mut().take(supported.count as usize)
+        {
+            match *leaf {
+                1 => *ebx = (*ebx & 0xffff) | (1 << 16),
+                0xb | 0x1f => *edx = 0,
+                _ => {}
+            }
+        }
+    }
     ioctl(cpu, KVM_SET_CPUID2, (&raw const supported) as usize)?;
+    let Boot::Linux(entry) = boot else {
+        // A newly created bootstrap vCPU is already at the x86 reset vector.
+        return Ok(());
+    };
     let mut s = Sregs::default();
     ioctl(cpu, KVM_GET_SREGS, (&raw mut s) as usize)?;
     s.cs = Segment::flat(16, 11);
@@ -251,16 +268,21 @@ fn set_cpu(kvm: &File, cpu: &File, entry: usize) -> io::Result<()> {
         0,
         0,
         0,
-        entry as u64,
+        *entry as u64,
         2,
     ];
     ioctl(cpu, KVM_SET_REGS, input::<KVM_SET_REGS, _>(&regs))?;
     Ok(())
 }
 
+pub(super) enum Boot {
+    Linux(usize),
+    Ovmf(Ram),
+}
+
 pub(super) fn execute(
     ram: Ram,
-    entry: usize,
+    boot: Boot,
     bus: crate::virtio::Bus,
     control: Option<&std::path::Path>,
 ) -> io::Result<()> {
@@ -281,8 +303,8 @@ pub(super) fn execute(
         return Err(invalid("unexpected KVM run mapping size"));
     }
     let vm = fresh(ioctl(&kvm, KVM_CREATE_VM, 0)?)?;
-    ioctl(&vm, KVM_SET_TSS_ADDR, 0xfffbd000)?;
-    let identity = 0xfffbc000u64;
+    ioctl(&vm, KVM_SET_TSS_ADDR, 0xff7fd000)?;
+    let identity = 0xff7fc000u64;
     ioctl(
         &vm,
         KVM_SET_IDENTITY_MAP_ADDR,
@@ -294,11 +316,25 @@ pub(super) fn execute(
         KVM_SET_USER_MEMORY_REGION,
         input::<KVM_SET_USER_MEMORY_REGION, _>(&region),
     )?;
+    if let Boot::Ovmf(rom) = &boot {
+        // Second slot, KVM_MEM_READONLY, ending immediately below 4 GiB.
+        let region = [
+            (2u64 << 32) | 1,
+            (1u64 << 32) - rom.0.len as u64,
+            rom.0.len as u64,
+            rom.0.address.as_ptr() as u64,
+        ];
+        ioctl(
+            &vm,
+            KVM_SET_USER_MEMORY_REGION,
+            input::<KVM_SET_USER_MEMORY_REGION, _>(&region),
+        )?;
+    }
     ioctl(&vm, KVM_CREATE_IRQCHIP, 0)?;
     let pit = [0u32; 16];
     ioctl(&vm, KVM_CREATE_PIT2, input::<KVM_CREATE_PIT2, _>(&pit))?;
     let cpu = fresh(ioctl(&vm, KVM_CREATE_VCPU, 0)?)?;
-    set_cpu(&kvm, &cpu, entry)?;
+    set_cpu(&kvm, &cpu, &boot)?;
     let mut run = Mapping::map(len, &cpu)?;
     if let Some(path) = control {
         crate::listen_control(path)?;
@@ -309,6 +345,7 @@ pub(super) fn execute(
         consumed: std::sync::Condvar::new(),
         stopped: std::sync::atomic::AtomicBool::new(false),
     };
+    let firmware = matches!(boot, Boot::Ovmf(_)).then(|| crate::firmware::Platform::new(ram.0.len));
     let mem = &ram.1;
     std::thread::scope(|scope| {
         if let Some(socket) = receiver {
@@ -319,7 +356,7 @@ pub(super) fn execute(
                 }
             })?;
         }
-        let result = run_cpu(&cpu, &vm, &mut run, mem, &shared);
+        let result = run_cpu(&cpu, &vm, &mut run, mem, &shared, firmware);
         let _guard = shared.lock()?;
         shared
             .stopped
@@ -387,6 +424,7 @@ fn run_cpu(
     run: &mut Mapping,
     mem: &File,
     shared: &SharedBus,
+    mut firmware: Option<crate::firmware::Platform>,
 ) -> io::Result<()> {
     let mut uart = Uart::default();
     let mut console = io::stdout().lock();
@@ -431,6 +469,9 @@ fn run_cpu(
                             shared.consumed.notify_one();
                         }
                     }
+                    if let Some(platform) = &mut firmware {
+                        platform.port(port, word, direction == 0);
+                    }
                     if let [value] = word {
                         match port {
                             0x3f8..=0x3ff => {
@@ -444,7 +485,12 @@ fn run_cpu(
                             }
                             0x70 if direction == 1 => clock_select = *value & 0x7f,
                             0x71 if direction == 0 => {
-                                *value = clock_register(clock_select, td_civil::now_unix());
+                                *value = firmware
+                                    .as_ref()
+                                    .and_then(|p| p.memory_cmos(clock_select))
+                                    .unwrap_or_else(|| {
+                                        clock_register(clock_select, td_civil::now_unix())
+                                    });
                             }
                             0x64 if direction == 1 && *value == 0xfe => return console.flush(),
                             _ => {}

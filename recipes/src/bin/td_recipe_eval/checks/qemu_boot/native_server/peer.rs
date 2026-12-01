@@ -81,7 +81,7 @@ impl Service {
             End::Reboot,
             self.start,
             timeout,
-            None,
+            super::Checks::Fixture(None),
         )?;
         Ok(())
     }
@@ -140,6 +140,7 @@ impl Peer {
     pub(super) fn prepare(
         runner: &RecipeCheckRunner,
         root: &Path,
+        account: &str,
         cloud: Option<(&'static str, &Path)>,
     ) -> Result<Self, String> {
         let (kernel, base) = super::super::build_kernel(runner)?;
@@ -164,15 +165,7 @@ impl Peer {
             dir("sys"),
             dir("proc"),
             file("peer-init", 0o755, INIT),
-            file(
-                "root/account",
-                0o644,
-                if cloud.is_some() {
-                    super::CLOUD_ACCOUNT.as_bytes()
-                } else {
-                    b"tester"
-                },
-            ),
+            file("root/account", 0o644, account.as_bytes()),
             file("bin/td-ssh", 0o755, &ssh),
             file("bin/td-ssh-keygen", 0o755, &keygen),
             file("bin/td-netd", 0o755, &netd),
@@ -261,7 +254,7 @@ impl Peer {
             End::Cut,
             start,
             super::super::boot_timeout(),
-            None,
+            super::Checks::Fixture(None),
         )?;
         Ok(Service {
             guest,
@@ -288,7 +281,7 @@ impl Peer {
             End::Reboot,
             start,
             timeout,
-            None,
+            super::Checks::Fixture(None),
         )?;
         child.wait_reset(start, timeout)
     }

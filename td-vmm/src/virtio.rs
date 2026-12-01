@@ -26,6 +26,7 @@ struct Queue {
 }
 pub(super) struct Bus {
     address: u32,
+    firmware: bool,
     incoming: [u8; network::MAX_PACKET],
     pending: usize,
     slots: [Option<Device>; 3],
@@ -49,6 +50,7 @@ impl Bus {
         };
         Ok(Self {
             address: 0,
+            firmware: false,
             incoming: [0; network::MAX_PACKET],
             pending: 0,
             slots: [
@@ -57,6 +59,10 @@ impl Bus {
                 nic.map(|n| Device::new(Backend::Network(n), 0xc081)),
             ],
         })
+    }
+
+    pub(super) fn enable_firmware_chipset(&mut self) {
+        self.firmware = true;
     }
 
     pub(super) fn receiver(&self) -> io::Result<Option<std::os::unix::net::UnixDatagram>> {
@@ -144,8 +150,15 @@ impl Bus {
                     store(&mut config, 8, &0x06000000u32.to_le_bytes())?;
                     read_config(&config, offset, word);
                 }
-                slot @ (0x80000800 | 0x80001000 | 0x80001800) => {
-                    let index = ((slot >> 11) & 0x1f) as usize - 1;
+                function @ (0x80000800 | 0x80000b00) if self.firmware && read => {
+                    let config = crate::firmware::bridge_config(function == 0x80000b00);
+                    read_config(&config, offset, word);
+                }
+                slot @ (0x80000800 | 0x80001000 | 0x80001800 | 0x80002000) => {
+                    let first = if self.firmware { 2 } else { 1 };
+                    let Some(index) = (((slot >> 11) & 0x1f) as usize).checked_sub(first) else {
+                        return Ok(());
+                    };
                     if let Some(Some(device)) = self.slots.get_mut(index) {
                         device.config(offset, word, read)?;
                     }

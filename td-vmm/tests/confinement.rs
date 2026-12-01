@@ -50,7 +50,7 @@ fn only_the_kvm_module_owns_raw_resources() {
                 ("GET_API_VERSION", "0xae00", "&kvm", "0"),
                 ("GET_VCPU_MMAP_SIZE", "0xae04", "&kvm", "0"),
                 ("CREATE_VM", "0xae01", "&kvm", "0"),
-                ("SET_TSS_ADDR", "0xae47", "&vm", "0xfffbd000"),
+                ("SET_TSS_ADDR", "0xae47", "&vm", "0xff7fd000"),
                 (
                     "SET_IDENTITY_MAP_ADDR",
                     "0x4008ae48",
@@ -80,11 +80,20 @@ fn only_the_kvm_module_owns_raw_resources() {
                 ),
             ];
             let compact = compact.replace(",)", ")");
-            assert_eq!(compact.matches("ioctl(").count(), 1 + requests.len());
+            assert_eq!(compact.matches("ioctl(").count(), 2 + requests.len());
             assert_eq!(compact.matches("constKVM_").count(), requests.len());
             for (name, value, fd, argument) in requests {
                 assert!(compact.contains(&format!("constKVM_{name}:usize={value};")));
-                assert!(compact.contains(&format!("ioctl({fd},KVM_{name},{argument})")));
+                let call = format!("ioctl({fd},KVM_{name},{argument})");
+                assert_eq!(
+                    compact.matches(&call).count(),
+                    if name == "SET_USER_MEMORY_REGION" {
+                        2
+                    } else {
+                        1
+                    },
+                    "{call}"
+                );
             }
             assert_eq!(compact.matches("syscall(").count(), 6);
             assert_eq!(compact.matches("fresh(").count(), 4);
@@ -95,6 +104,8 @@ fn only_the_kvm_module_owns_raw_resources() {
                 "syscall(9,[0,len,3,1,file.as_raw_fd()asusize,0])",
                 "fresh(syscall(319,[name.as_ptr()asusize,1,0,0,0,0])?)",
                 "syscall(11,[self.address.as_ptr()asusize,self.len,0,0,0,0])",
+                "letidentity=0xff7fc000u64;",
+                "letregion=[(2u64<<32)|1,(1u64<<32)-rom.0.lenasu64,rom.0.lenasu64,rom.0.address.as_ptr()asu64,];",
                 "Mapping::map(len,&file)",
                 "Mapping::map(len,&cpu)",
                 "fresh(ioctl(&kvm,KVM_CREATE_VM,0)?)",
@@ -115,6 +126,7 @@ fn only_the_kvm_module_owns_raw_resources() {
         [
             "block.rs",
             "boot.rs",
+            "firmware.rs",
             "kvm.rs",
             "main.rs",
             "network.rs",

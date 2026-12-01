@@ -636,6 +636,7 @@ recipes/src/recipes/noto-fonts.rs	unchecked-growth-or-clone	4
 recipes/src/recipes/openssh-x86-64.rs	allocating-conversion	2
 recipes/src/recipes/openssh-x86-64.rs	allocation-macro	6
 recipes/src/recipes/openssh-x86-64.rs	unchecked-growth-or-clone	12
+recipes/src/recipes/ovmf-test-firmware.rs	allocation-macro	1
 recipes/src/recipes/postgresql-x86-64-test.rs	allocating-conversion	2
 recipes/src/recipes/postgresql-x86-64-test.rs	allocation-macro	13
 recipes/src/recipes/postgresql-x86-64-test.rs	heap-owner	1

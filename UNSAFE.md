@@ -4375,7 +4375,11 @@ The ioctl requests are GET_API_VERSION, GET_VCPU_MMAP_SIZE,
 GET_SUPPORTED_CPUID, CREATE_VM, SET_TSS_ADDR, SET_IDENTITY_MAP_ADDR,
 SET_USER_MEMORY_REGION, CREATE_IRQCHIP, CREATE_PIT2, CREATE_VCPU,
 SET_CPUID2, GET_SREGS, SET_SREGS, SET_REGS, RUN and IRQ_LINE in the KVM
-namespace. The monitor drives COM1 IRQ 4 and the shared virtio disk and network interrupt on IRQ 11.
+namespace. Guest RAM occupies slot zero. Firmware boot adds an owned
+memfd in slot one with KVM_MEM_READONLY, ending at 4 GiB. Its mapping
+outlives the VM. The VMX identity map is at 0xff7fc000 and the three
+TSS pages start at 0xff7fd000, below either supported ROM.
+The monitor drives COM1 IRQ 4 and the shared virtio disk and network interrupt on IRQ 11.
 The mapping and descriptor lifetimes and the guest interface are specified
 in `td-vmm/DESIGN.md`.
 

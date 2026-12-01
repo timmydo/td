@@ -4,6 +4,7 @@ compile_error!("td-vmm requires x86-64 Linux");
 
 mod block;
 mod boot;
+mod firmware;
 mod kvm;
 mod network;
 mod serial;
@@ -43,12 +44,12 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm KERNEL INITRAMFS 'kernel command line' [--disk-ro RAW | --disk-rw RAW] [--seed-ro RAW] [--net isolated|pair-server|pair-client] [--cloud azure|ec2] [--control SOCKET] [--memory-mib 256..2048]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW] [--seed-ro RAW] [--net isolated|pair-server|pair-client] [--cloud azure|ec2] [--control SOCKET] [--memory-mib 256..2048]",
         )
     };
-    let kernel = args.next().ok_or_else(usage)?;
-    let initrd = args.next().ok_or_else(usage)?;
-    let append = args.next().ok_or_else(usage)?;
+    let first = args.next().ok_or_else(usage)?;
+    let second = args.next().ok_or_else(usage)?;
+    let third = args.next().ok_or_else(usage)?;
     let mut disk = None;
     let mut seed = None;
     let mut nic = None;
@@ -92,18 +93,31 @@ fn run() -> io::Result<()> {
     if cloud.is_some() {
         nic.as_mut().ok_or_else(usage)?.cloud_route()?;
     }
-    let bus = virtio::Bus::new(disk, seed.as_deref().map(Path::new), nic)?;
+    let ovmf = first == "--ovmf";
+    if ovmf && (cloud.is_some() || disk.is_none()) {
+        return Err(invalid(
+            "OVMF requires a boot disk and does not accept --cloud",
+        ));
+    }
+    let mut bus = virtio::Bus::new(disk, seed.as_deref().map(Path::new), nic)?;
+    if ovmf {
+        bus.enable_firmware_chipset();
+    }
     let mut memory = kvm::Ram::new(memory_mib.unwrap_or(256) << 20)?;
-    let entry = boot::load(
-        memory.bytes(),
-        File::open(kernel)?,
-        File::open(initrd)?,
-        append.as_bytes(),
-    )?;
+    let boot = if ovmf {
+        kvm::Boot::Ovmf(firmware::load(Path::new(&second), Path::new(&third))?)
+    } else {
+        kvm::Boot::Linux(boot::load(
+            memory.bytes(),
+            File::open(first)?,
+            File::open(second)?,
+            third.as_bytes(),
+        )?)
+    };
     if let Some(cloud) = cloud {
         boot::cloud_identity(memory.bytes(), cloud)?;
     }
-    kvm::execute(memory, entry, bus, control.as_deref().map(Path::new))
+    kvm::execute(memory, boot, bus, control.as_deref().map(Path::new))
 }
 
 fn main() -> ExitCode {
