@@ -4,12 +4,12 @@ use super::log::Log;
 use super::wake::Wake;
 use super::writer::EXEC_BYTES;
 use super::{
-    conn, encode, hub_parts, writer, Conn, End, EngineObs, FixedPath, Gen, Handoff, Hub, Queue,
-    Quota, SDb, SEngine, Slot, SLOT_BYTES, TICK,
+    conn, encode, hub_parts, writer, Audit, Conn, End, EngineObs, FixedPath, Gen, Handoff, Hub,
+    Queue, Quota, SDb, SEngine, Slot, SLOT_BYTES, TICK,
 };
 use crate::catalog::{Catalog, CatalogError, Pending};
 use crate::config::{Config, ADMIN, ADMIN_SLOTS, CONNECTIONS_MAX, ROLES_MAX};
-use crate::exec::Executor;
+use crate::exec::{Executor, AUDIT_EXTRA};
 use crate::file::{self, FileError};
 use std::io::{self, Write as _};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -23,6 +23,7 @@ use td_db::cache::Cache;
 use td_db::db::{Db, DbConfig, MAX_READERS};
 use td_db::engine::Engine;
 use td_db::io::{FileStorage, SystemClock};
+use td_db::superblock::FLAG_BARRIER;
 use td_db::types::Type;
 use td_db_client::schema::{Body, Schema, Ty, SOURCE_MAX};
 use td_db_client::wire::Answer;
@@ -133,15 +134,21 @@ impl std::fmt::Display for Fail {
 const MEMORY: Fail = Fail::Msg("the server's memory");
 
 /// The bytes the server's budget admits (DESIGN.md §10): every slot's
-/// buffers, the admin's sources and the writer's, two schemas, and the
-/// pool's executors, the writer's and a builder's.
+/// buffers, the admin's sources and the writer's, two schemas, the
+/// pool's executors, the writer's and a builder's, and a backup's or
+/// verify's.
 pub(crate) fn budget_limit(cfg: &Config) -> usize {
     cfg.slots()
         .saturating_mul(SLOT_BYTES)
         .saturating_add(3 * SOURCE_MAX)
         .saturating_add(2 * SCHEMA_BYTES)
         .saturating_add((cfg.executors as usize + 2).saturating_mul(EXEC_BYTES))
+        .saturating_add(AUDIT_BYTES)
 }
+
+/// What a backup or a verify may take: an executor, its blob batch,
+/// and a store's reachability bitmap and pages (DESIGN.md §17).
+pub(crate) const AUDIT_BYTES: usize = EXEC_BYTES + AUDIT_EXTRA + (8 << 20);
 
 /// Whether schema role `r` holds a command with a `blob` parameter, so
 /// may upload.
@@ -391,7 +398,7 @@ pub fn serve(opts: &Options<'_>) -> Result<Exit, Fail> {
         key,
         store_id: sb.store_id,
         epoch: sb.store_epoch,
-        barrier: sb.flags & 1 != 0,
+        barrier: AtomicBool::new(sb.flags & FLAG_BARRIER != 0),
         state: AtomicU8::new(super::RUN),
         ending: AtomicBool::new(false),
         queue: Queue::new(cfg.slots()).map_err(|_| MEMORY)?,
@@ -586,12 +593,28 @@ fn generation<'d>(
         }
     }
     let wexec = new_exec()?;
+    let ab = budget.child(AUDIT_BYTES).map_err(|_| MEMORY)?;
+    let audit_exec = match (plans.as_ref(), catalog.as_ref()) {
+        (Some(p), Some(cat)) => {
+            let b = ab.child(EXEC_BYTES).map_err(|_| MEMORY)?;
+            Some(
+                Executor::new(&s, p, cat, &hub.key, &b)
+                    .map_err(|e| Fail::Exec("an executor", e))?,
+            )
+        }
+        _ => None,
+    };
+    let audit = Mutex::new(Audit {
+        exec: audit_exec,
+        budget: ab.child(AUDIT_BYTES - EXEC_BYTES).map_err(|_| MEMORY)?,
+    });
     let gen = Gen {
         s: &s,
         cat: catalog.as_ref(),
         roles,
         blobs,
         pool: pool.as_slice(),
+        audit: &audit,
     };
     // The writer's: a migration's source, schema, plans and builder.
     let wb = budget

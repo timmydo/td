@@ -6,6 +6,7 @@
 //! enforced; determinism when the writer applies a group again;
 //! nothing allocated per statement; a seeded random workload.
 
+mod audit;
 mod build;
 mod migrate;
 mod model;

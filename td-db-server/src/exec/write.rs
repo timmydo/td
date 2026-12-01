@@ -1039,7 +1039,12 @@ impl Executor<'_> {
 
     /// The trigram index's scope for the row image in [`ROW_REGISTER`],
     /// encoded at `out`'s start.
-    fn scope(&self, cx: &Ctx<'_>, ix: &IndexMeta, out: &mut [u8]) -> Result<usize, Fail> {
+    pub(super) fn scope(
+        &self,
+        cx: &Ctx<'_>,
+        ix: &IndexMeta,
+        out: &mut [u8],
+    ) -> Result<usize, Fail> {
         let cells = self.st.regs.get(ROW).ok_or_else(bad)?.cells;
         let mut vals = [V::Null; KEY_COLUMNS];
         for (v, &off) in vals.iter_mut().zip(self.meta.offs(ix.parts)) {

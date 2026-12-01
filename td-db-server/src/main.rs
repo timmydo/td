@@ -5,11 +5,20 @@
 //! td-db-server create --store FILE [--size N] [--log N] [--schema FILE]
 //! td-db-server serve --store FILE --run DIR --config FILE
 //! td-db-server grow --store FILE --to N
+//! td-db-server verify --store FILE
+//! td-db-server restore --in FILE --store NEW [--size N]
+//! td-db-server verify-backup --in FILE
 //! td-db-server stats --run DIR
 //! td-db-server stop --run DIR
 //! td-db-server prepare --run DIR --schema FILE
 //! td-db-server begin|activate|cancel --run DIR
+//! td-db-server verify --run DIR
+//! td-db-server backup --run DIR --out FILE
+//! td-db-server barrier --run DIR --clear|--set
 //! ```
+//!
+//! `verify` with `--store` checks a store no process serves, with
+//! `--run` the serving one through its admin socket (DESIGN.md §17).
 //!
 //! Sizes are bytes, or with a `K`, `M` or `G` suffix. Exit status: 0
 //! done (for `serve`, an orderly stop), 1 a failure of the store or
@@ -32,8 +41,13 @@ use td_db_server::server::{self, Exit, FixedPath, Options};
 const USAGE: &str = "usage: td-db-server create --store FILE [--size N] [--log N] [--schema FILE]
        td-db-server serve --store FILE --run DIR --config FILE
        td-db-server grow --store FILE --to N
-       td-db-server stats|stop|begin|activate|cancel --run DIR
+       td-db-server verify --store FILE
+       td-db-server restore --in FILE --store NEW [--size N]
+       td-db-server verify-backup --in FILE
+       td-db-server stats|stop|begin|activate|cancel|verify --run DIR
        td-db-server prepare --run DIR --schema FILE
+       td-db-server backup --run DIR --out FILE
+       td-db-server barrier --run DIR --clear|--set
 ";
 
 fn fail(code: u8, args: std::fmt::Arguments<'_>) -> ExitCode {
@@ -70,6 +84,10 @@ struct Flags {
     size: Option<String>,
     log: Option<String>,
     to: Option<String>,
+    input: Option<String>,
+    out: Option<String>,
+    /// `--clear` or `--set`: the barrier's.
+    barrier: Option<bool>,
 }
 
 impl Flags {
@@ -84,6 +102,18 @@ impl Flags {
 fn flags(mut it: impl Iterator<Item = std::ffi::OsString>) -> Option<Flags> {
     let mut f = Flags::default();
     while let Some(k) = it.next() {
+        let flag = match k.to_str()? {
+            "--clear" => Some(false),
+            "--set" => Some(true),
+            _ => None,
+        };
+        if let Some(set) = flag {
+            if f.barrier.is_some() {
+                return None;
+            }
+            f.barrier = Some(set);
+            continue;
+        }
         let v = it.next()?.into_string().ok()?;
         let slot = match k.to_str()? {
             "--store" => &mut f.store,
@@ -93,6 +123,8 @@ fn flags(mut it: impl Iterator<Item = std::ffi::OsString>) -> Option<Flags> {
             "--size" => &mut f.size,
             "--log" => &mut f.log,
             "--to" => &mut f.to,
+            "--in" => &mut f.input,
+            "--out" => &mut f.out,
             _ => return None,
         };
         if slot.is_some() {
@@ -115,7 +147,13 @@ fn main() -> ExitCode {
         Some("create") => create(&f),
         Some("serve") => serve(&f),
         Some("grow") => grow(&f),
-        Some(c @ ("stats" | "stop" | "prepare" | "begin" | "activate" | "cancel")) => admin(c, &f),
+        Some("verify") if f.store.is_some() => verify(&f),
+        Some("restore") => restore(&f),
+        Some("verify-backup") => verify_backup(&f),
+        Some(
+            c @ ("stats" | "stop" | "prepare" | "begin" | "activate" | "cancel" | "verify"
+            | "backup" | "barrier"),
+        ) => admin(c, &f),
         _ => usage(),
     }
 }
@@ -155,6 +193,64 @@ fn grow(f: &Flags) -> ExitCode {
     match file::grow(Path::new(store), to) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => fail(1, format_args!("{store}: {e}")),
+    }
+}
+
+/// A report line to standard output; false once it cannot be written.
+fn print(a: std::fmt::Arguments<'_>) -> bool {
+    writeln!(std::io::stdout(), "{a}").is_ok()
+}
+
+fn verify(f: &Flags) -> ExitCode {
+    let Some(store) = f.store() else {
+        return usage();
+    };
+    match file::verify(Path::new(store), &mut print) {
+        Ok(v) if v.findings == 0 => ExitCode::SUCCESS,
+        Ok(v) => fail(1, format_args!("{store}: {} things wrong", v.findings)),
+        Err(e) => fail(1, format_args!("{store}: {e}")),
+    }
+}
+
+fn restore(f: &Flags) -> ExitCode {
+    let (Some(input), Some(store)) = (f.input.as_deref(), f.store()) else {
+        return usage();
+    };
+    let Some(sz) = f.size.as_deref().map_or(Some(None), |s| size(s).map(Some)) else {
+        return usage();
+    };
+    match file::restore(Path::new(input), Path::new(store), sz, &mut print) {
+        Ok((s, _)) => {
+            print(format_args!(
+                "restored commit {} of store {}: {} blocks; the barrier is set",
+                s.header.commit_seq,
+                td_db_server::audit::Hex(&s.header.store_id),
+                s.blocks
+            ));
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(1, format_args!("{store}: {e}")),
+    }
+}
+
+fn verify_backup(f: &Flags) -> ExitCode {
+    let Some(input) = f.input.as_deref() else {
+        return usage();
+    };
+    match file::verify_backup(Path::new(input)) {
+        Ok(s) => {
+            print(format_args!(
+                "backup of store {} at commit {}: {} frames, {} runs, {} blocks, chain {}",
+                td_db_server::audit::Hex(&s.header.store_id),
+                s.header.commit_seq,
+                s.frames,
+                s.runs,
+                s.blocks,
+                td_db_server::audit::Hex(&s.chain)
+            ));
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(1, format_args!("{input}: {e}")),
     }
 }
 
@@ -217,6 +313,25 @@ fn admin(cmd: &str, f: &Flags) -> ExitCode {
     }
     let r = match cmd {
         "stats" => adm::call(&mut s, Admin::Stats, &[], &mut buf, &mut out),
+        "verify" => adm::call(&mut s, Admin::Verify, &[], &mut buf, &mut out),
+        "barrier" => {
+            let Some(set) = f.barrier else {
+                return usage();
+            };
+            adm::call(
+                &mut s,
+                Admin::SetBarrier,
+                &[u8::from(set)],
+                &mut buf,
+                &mut out,
+            )
+        }
+        "backup" => {
+            let Some(o) = f.out.as_deref() else {
+                return usage();
+            };
+            return backup(&mut s, Path::new(o), &mut buf);
+        }
         "stop" => adm::call(&mut s, Admin::Checkpoint, &[adm::STOP], &mut buf, &mut out),
         "begin" | "activate" | "cancel" => {
             if let Some(b) = op_id.first_mut() {
@@ -248,7 +363,10 @@ fn admin(cmd: &str, f: &Flags) -> ExitCode {
                 let mut line = [0u8; 512];
                 let k = describe(cmd, fields, &mut line);
                 out(line.get(..k).unwrap_or_default());
-                ExitCode::SUCCESS
+                match adm::u64_at(fields, 0) {
+                    Some(n) if cmd == "verify" && n > 0 => ExitCode::from(1),
+                    _ => ExitCode::SUCCESS,
+                }
             }
             Err(m) => fail(1, format_args!("refused: {m}")),
         },
@@ -257,6 +375,61 @@ fn admin(cmd: &str, f: &Flags) -> ExitCode {
             fail(1, format_args!("{kind:?}: {m}"))
         }
         Err(e) => fail(1, format_args!("{e}")),
+    }
+}
+
+/// `Backup` into a new file at `out`, removed unless the stream ends in
+/// an ok `Status`.
+fn backup(s: &mut UnixStream, out: &Path, buf: &mut [u8]) -> ExitCode {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(out);
+    let mut file = match file {
+        Ok(f) => f,
+        Err(e) => return fail(1, format_args!("{}: {e}", out.display())),
+    };
+    let mut failed: Option<std::io::Error> = None;
+    let mut sink = |b: &[u8]| {
+        if failed.is_none() {
+            if let Err(e) = file.write_all(b) {
+                failed = Some(e);
+            }
+        }
+    };
+    let r = adm::call(s, Admin::Backup, &[], buf, &mut sink);
+    // Anything but an ok `Status` and a synced file removes it.
+    let refused = |args: std::fmt::Arguments<'_>| {
+        let _ = std::fs::remove_file(out);
+        fail(1, args)
+    };
+    match (r, failed) {
+        (_, Some(e)) => refused(format_args!("{}: {e}", out.display())),
+        (Ok(Reply::Status(n)), None) => match adm::status(buf.get(..n).unwrap_or_default()) {
+            // The file's bytes, then its entry in the directory.
+            Ok(fields) => match (file.sync_all(), file::sync_parent(out)) {
+                (Err(e), _) => refused(format_args!("{}: {e}", out.display())),
+                (Ok(()), Err(e)) => refused(format_args!("{}: {e}", out.display())),
+                (Ok(()), Ok(())) => {
+                    let _ = writeln!(
+                        std::io::stdout(),
+                        "backup of commit {}: {} frames, {} blocks",
+                        adm::u64_at(fields, 0).unwrap_or(0),
+                        adm::u64_at(fields, 8).unwrap_or(0),
+                        adm::u64_at(fields, 16).unwrap_or(0)
+                    );
+                    ExitCode::SUCCESS
+                }
+            },
+            Err(m) => refused(format_args!("refused: {m}")),
+        },
+        (Ok(Reply::Other(kind, n)), None) => {
+            let m = std::str::from_utf8(buf.get(..n).unwrap_or_default()).unwrap_or("");
+            refused(format_args!("{kind:?}: {m}"))
+        }
+        (Err(e), None) => refused(format_args!("{e}")),
     }
 }
 
@@ -311,6 +484,23 @@ fn describe(cmd: &str, fields: &[u8], out: &mut [u8]) -> usize {
     let mut w = W(out, 0);
     let _ = match cmd {
         "stats" => Ok(()),
+        "verify" => {
+            let state = fields.get(16..48).unwrap_or_default();
+            let receipts = fields.get(48..80).unwrap_or_default();
+            writeln!(
+                w,
+                "verify: commit {} findings {} state {} receipts {}",
+                adm::u64_at(fields, 8).unwrap_or(0),
+                adm::u64_at(fields, 0).unwrap_or(0),
+                td_db_server::audit::Hex(state),
+                td_db_server::audit::Hex(receipts)
+            )
+        }
+        "barrier" => writeln!(
+            w,
+            "barrier set or cleared at commit {}",
+            adm::u64_at(fields, 0).unwrap_or(0)
+        ),
         "stop" => writeln!(
             w,
             "stopping at commit {}",

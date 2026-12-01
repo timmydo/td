@@ -2,6 +2,7 @@
 //! superblock pairs and the free set (DESIGN.md §3, §6, §7).
 
 use crate::checksum::H128;
+use crate::db::Pins;
 use crate::error::Error;
 use crate::freeset::{FreeSet, MAX_BLOCKS};
 use crate::io::Storage;
@@ -207,7 +208,8 @@ impl<S: Storage> Store<S> {
     /// Make `next` durable as the following checkpoint: write the free
     /// set's changed pages, sync, then write and sync the next pair;
     /// then free the released runs it no longer needs, given the oldest
-    /// pinned snapshot (`u64::MAX` for none). Every tree page `next`
+    /// pinned snapshot and the oldest checkpoint a hold keeps
+    /// ([`Pins::NONE`] for none), and return the blocks freed. Every tree page `next`
     /// reaches must already be written. A `next` with unknown flags, or
     /// a commit sequence or log position behind the durable one, is
     /// refused before anything is written.
@@ -215,8 +217,8 @@ impl<S: Storage> Store<S> {
         &mut self,
         free: &mut FreeSet,
         next: &Checkpoint,
-        oldest_pin: u64,
-    ) -> Result<(), Error> {
+        pins: Pins,
+    ) -> Result<u64, Error> {
         self.check(next)?;
         self.guarded(|store| {
             let sequence = store.superblock.sequence + 1;
@@ -238,8 +240,9 @@ impl<S: Storage> Store<S> {
             };
             superblock::write_pair(&store.storage, &sb)?;
             store.superblock = sb;
-            free.reclaim(sb.commit_seq, sb.sequence, oldest_pin);
-            Ok(())
+            // A hold keeps its checkpoint's free-set pages: their
+            // replacements release them after a later checkpoint.
+            Ok(free.reclaim(sb.commit_seq, sb.sequence.min(pins.checkpoint), pins.commit))
         })
     }
 
@@ -251,7 +254,7 @@ impl<S: Storage> Store<S> {
         free: &mut FreeSet,
         size: u64,
         next: &Checkpoint,
-        oldest_pin: u64,
+        pins: Pins,
     ) -> Result<(), Error> {
         self.check(next)?;
         let blocks = blocks_of(size, "store size")?;
@@ -267,7 +270,7 @@ impl<S: Storage> Store<S> {
             }
             free.grow(blocks)
         })?;
-        self.checkpoint(free, next, oldest_pin)
+        self.checkpoint(free, next, pins).map(drop)
     }
 }
 
@@ -336,7 +339,7 @@ mod tests {
         for i in 1..=5u64 {
             next.commit_seq = i * 10;
             free.alloc_low().unwrap();
-            store.checkpoint(&mut free, &next, u64::MAX).unwrap();
+            store.checkpoint(&mut free, &next, Pins::NONE).unwrap();
         }
         let last = *store.superblock();
         assert_eq!((last.sequence, last.commit_seq), (5, 50));
@@ -357,7 +360,7 @@ mod tests {
                 next.commit_seq = 99;
                 free.alloc_low().unwrap();
                 s.power_off_after(cut).unwrap();
-                completed = store.checkpoint(&mut free, &next, u64::MAX).is_ok();
+                completed = store.checkpoint(&mut free, &next, Pins::NONE).is_ok();
                 assert_eq!(store.failed(), !completed);
                 assert_eq!(s.stats().unwrap().unsynced_rewrites, 0);
                 s.crash_with(|_| fate).unwrap();
@@ -386,10 +389,10 @@ mod tests {
         for i in 1..=1000 {
             next.commit_seq = i;
             let b = free.alloc_low().unwrap();
-            store.checkpoint(&mut free, &next, u64::MAX).unwrap();
+            store.checkpoint(&mut free, &next, Pins::NONE).unwrap();
             free.release(b, 1, i, 0).unwrap();
         }
-        store.checkpoint(&mut free, &next, u64::MAX).unwrap();
+        store.checkpoint(&mut free, &next, Pins::NONE).unwrap();
         assert_eq!(free.available(), available);
         assert_eq!(free.pending_releases(), 0);
         // Reused blocks still recover through a crash at every cut of
@@ -401,7 +404,7 @@ mod tests {
             next.commit_seq = base + 1;
             free.alloc_low().unwrap();
             s.power_off_after(cut).unwrap();
-            let _ = store.checkpoint(&mut free, &next, u64::MAX);
+            let _ = store.checkpoint(&mut free, &next, Pins::NONE);
             s.crash_random().unwrap();
             let (store, _, _) = Store::open(&s).unwrap();
             let seq = store.superblock().commit_seq;
@@ -416,7 +419,7 @@ mod tests {
         let mut next = Checkpoint::of(store.superblock());
         next.commit_seq = 5;
         next.log_lsn = 4096;
-        store.checkpoint(&mut free, &next, u64::MAX).unwrap();
+        store.checkpoint(&mut free, &next, Pins::NONE).unwrap();
         let writes = s.stats().unwrap().writes;
         for bad in [
             Checkpoint { flags: 4, ..next },
@@ -427,7 +430,7 @@ mod tests {
             Checkpoint { log_lsn: 0, ..next },
         ] {
             assert_eq!(
-                store.checkpoint(&mut free, &bad, u64::MAX),
+                store.checkpoint(&mut free, &bad, Pins::NONE),
                 Err(Error::Invalid("checkpoint"))
             );
         }
@@ -444,12 +447,12 @@ mod tests {
         free.alloc_low().unwrap();
         s.fail_next_sync().unwrap();
         assert!(
-            matches!(store.checkpoint(&mut free, &next, u64::MAX), Err(Error::Io(e)) if e.os == Some(5))
+            matches!(store.checkpoint(&mut free, &next, Pins::NONE), Err(Error::Io(e)) if e.os == Some(5))
         );
         assert!(store.failed());
         let writes = s.stats().unwrap().writes;
         assert_eq!(
-            store.checkpoint(&mut free, &next, u64::MAX),
+            store.checkpoint(&mut free, &next, Pins::NONE),
             Err(Error::Failed)
         );
         assert_eq!(s.stats().unwrap().writes, writes);
@@ -460,7 +463,7 @@ mod tests {
         let s = sim();
         let (mut store, mut free) = Store::create(&s, &options()).unwrap();
         let next = Checkpoint::of(store.superblock());
-        store.checkpoint(&mut free, &next, u64::MAX).unwrap();
+        store.checkpoint(&mut free, &next, Pins::NONE).unwrap();
         // Checkpoint 1 lives in pair B: blocks 1 and 3.
         s.rot(3 * BLOCK64 + 100, 1).unwrap();
         let (_, _, repaired) = Store::open(&s).unwrap();
@@ -479,7 +482,7 @@ mod tests {
         let (mut store, mut free) = Store::create(&s, &options()).unwrap();
         let mut next = Checkpoint::of(store.superblock());
         next.commit_seq = 3;
-        store.checkpoint(&mut free, &next, u64::MAX).unwrap();
+        store.checkpoint(&mut free, &next, Pins::NONE).unwrap();
         for bad in [
             Checkpoint { flags: 4, ..next },
             Checkpoint {
@@ -488,7 +491,7 @@ mod tests {
             },
         ] {
             assert_eq!(
-                store.grow(&mut free, SIZE * 2, &bad, u64::MAX),
+                store.grow(&mut free, SIZE * 2, &bad, Pins::NONE),
                 Err(Error::Invalid("checkpoint"))
             );
             assert_eq!(s.size().unwrap(), SIZE);
@@ -501,7 +504,7 @@ mod tests {
         let s = sim();
         let (mut store, mut free) = Store::create(&s, &options()).unwrap();
         let next = Checkpoint::of(store.superblock());
-        store.grow(&mut free, SIZE * 2, &next, u64::MAX).unwrap();
+        store.grow(&mut free, SIZE * 2, &next, Pins::NONE).unwrap();
         assert_eq!(store.superblock().block_count, 1024);
         let b = free.alloc_low().unwrap();
         assert!(b < 1024);
@@ -515,13 +518,13 @@ mod tests {
         let (mut store, mut free) = Store::create(&s, &options()).unwrap();
         let next = Checkpoint::of(store.superblock());
         s.power_off_after(1).unwrap();
-        assert!(store.grow(&mut free, SIZE * 2, &next, u64::MAX).is_err());
+        assert!(store.grow(&mut free, SIZE * 2, &next, Pins::NONE).is_err());
         s.crash_with(|_| Fate::Keep).unwrap();
         let (mut store, mut free, _) = Store::open(&s).unwrap();
         assert_eq!(store.superblock().block_count, 512);
-        store.grow(&mut free, SIZE * 2, &next, u64::MAX).unwrap();
+        store.grow(&mut free, SIZE * 2, &next, Pins::NONE).unwrap();
         assert_eq!(store.superblock().block_count, 1024);
-        assert!(store.grow(&mut free, SIZE, &next, u64::MAX).is_err());
+        assert!(store.grow(&mut free, SIZE, &next, Pins::NONE).is_err());
     }
 
     #[test]

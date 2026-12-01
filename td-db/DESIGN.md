@@ -491,13 +491,34 @@ checks counted on.
 Triggers: ring 25% used (counting log kept for the archive) while
 commits or archive progress since the last checkpoint can free at least
 a sixteenth of it; archive progress that frees anything the archive
-keeps from reuse; half the cache dirty; the release queue half full;
-free blocks under a quarter of the grid while releases wait; 1 GiB of
-blob bytes linked; 60 s since the last one with commits pending; admin
-request. A checkpoint may carry no new commit, to record a newer
-archived LSN. The engine reports the triggers it can see
-(`needs_checkpoint`) and checkpoints when told; it never starts one
-itself, and never inside a writer group.
+keeps from reuse; half the cache dirty; releases a checkpoint could
+reclaim now filling half the release queue; free blocks under a quarter
+of the grid while any such release waits; 1 GiB of blob bytes linked;
+60 s since the last one with commits pending; admin request. A release
+a snapshot or a hold (section 17) pins counts for neither release
+trigger: a checkpoint would reclaim none of it, and counting it made
+every commit under a backup's hold a checkpoint. A checkpoint may carry
+no new commit, to record a newer archived LSN. The engine reports the
+triggers it can see (`needs_checkpoint`) and checkpoints when told; it
+never starts one itself, and never inside a writer group. The server's
+writer, when a checkpoint it ran reclaimed nothing, runs the
+maintenance step that was due as well, so that what pins releases
+never leaves it checkpointing in place of maintaining.
+
+**Space pressure under a hold.** While a hold pins releases, the
+writer revokes every hold, rather than refusing writes, once free
+blocks fall under twice the space reserve, the release queue is three
+quarters full, or an op was refused for space or queue room while
+releases waited (`Busy("space awaits a checkpoint")`, `Busy("release
+queue full")`). `needs_checkpoint` does this and then reports a
+checkpoint due, which reclaims what the holds kept; their backup or
+verify ends refused, `revoked: space` with the blocks then free. The
+writer never waits on a reader. The cost falls on a nearly full store:
+with free blocks already under twice the reserve, about 4% of a large
+store's grid, the first commit under a hold revokes it, so such a store
+cannot be backed up or verified online while anything commits. The
+refusal names the free blocks; the remedy is to grow the store (an
+offline verify, which takes no hold, still runs).
 
 1. At a group boundary the writer records commit `C`, its root, the
    log position and chain checksum, and a copy of the live bitmap. The
@@ -2577,6 +2598,7 @@ upload-timeout-ms 300000   # 1 to 3,600,000
 uploads-per-connection 2   # 1 to 16
 write-timeout-ms 10000
 admin-idle-ms 600000
+backup-max-ms 3600000      # 1 to 86,400,000: a backup's hold
 role NAME group GID [reserve N] [quota N] [idle-ms N] [uploads N]
      [executors N] [executor-reserve N]                  # one line
 ```
@@ -2592,7 +2614,9 @@ Memory is one budget drawn at start (section 10): every slot's three
 frame buffers (request, answer, rows) and 1,024 blob handles, the
 admin slots' 1 MiB sources, and per generation two schemas (the active
 one and a prepared migration's), the executor pool, the writer's
-executor and a builder's. Nothing is allocated per request: a page's
+executor and a builder's, and the one backup or verify that runs at
+a time (an executor and 11 MiB more, section 17). Nothing is allocated
+per request: a page's
 rows go out a frame at a time from the slot's buffer, and a `Txn`'s
 canonical bytes are built in it.
 
@@ -2655,6 +2679,9 @@ the server, its command line and tests):
 | `Checkpoint` | `[stop:u8]` | `Status` `commit_seq:u64` |
 | `Prepare` | `last:u8` source bytes | `Status`, see below |
 | `Activate` | `op:u8 op_id[16]` | `Status` `commit_seq:u64 version:u64` |
+| `Verify` | empty | `Stream` (text lines), `Status` `findings:u64 commit_seq:u64 state[32] receipts[32]` |
+| `Backup` | empty | `Stream` (the backup stream), `Status` `commit_seq:u64 frames:u64 blocks:u64` |
+| `SetBarrier` | `set:u8`, 0 or 1 | `Status` `commit_seq:u64` |
 
 A `Status` body is `0` and its fields, or `1`, `len:u8` and a message.
 `Prepare`'s source exceeds a frame, so it comes in frames, each with
@@ -2679,11 +2706,15 @@ if it cannot it logs why, `Stats` says `migration failed`, writes are
 `Busy`, and the admin's cancel ends it. A `Prepare` is refused whose
 schema, plans and catalog with its source do not fit the 32 MiB a
 generation gives them, or whose executor does not fit its 8 MiB, both
-charged to the server's budget (section 10). `Verify`, `Backup` and
-`Follow` are answered `Denied` until section 17's steps build them;
-`SetBarrier` too, and `Grow`, which runs offline (section 3). The
-command line's `prepare`, `begin`, `activate`, `cancel`, `stats` and
-`stop` send these.
+charged to the server's budget (section 10). `Verify` and `Backup`
+have the writer checkpoint and hold that checkpoint (section 17), then
+the connection's thread streams from the hold while the writer goes on;
+one runs at a time, a second refused while it does. `SetBarrier`
+checkpoints with the barrier bit set or cleared, then serves
+accordingly. `Follow` is answered `Denied` until section 17's step
+builds it, and `Grow`, which runs offline (section 3). The command
+line's `prepare`, `begin`, `activate`, `cancel`, `stats`, `stop`,
+`verify --run`, `backup` and `barrier` send these.
 
 ### Protocol
 
@@ -2936,9 +2967,10 @@ statement, work counters; and log, cache, checkpoint, scrub and clock
 state. As built it is `name value` text lines: the schema version,
 commit sequence, log use and capacity, clock gap, checkpoints, groups
 and maintenance steps run, the migration's state, snapshots held,
-cache frames and dirty ones, uptime, each role's connections, and per
-occupied slot its role, requests and snapshot age; the per-tree and
-blob counts come with section 17's verify.
+cache frames and dirty ones, uptime, the holds in force, a revoked one
+not counted (`holds`, section 17) and the barrier, each role's
+connections, and per occupied slot its role, requests and snapshot age;
+the per-tree and blob counts are `verify`'s report (section 17).
 
 ## 17. Backup, shipping and export
 
@@ -2950,7 +2982,86 @@ carries counts and the chain value. The writer keeps running; blocks
 released after `C` are held until the stream ends or `backup_max`
 (default one hour) passes. `restore` writes a new file of at least the
 source size and a **new store epoch**, sets the barrier flag, and runs
-`verify`.
+`verify`. As built:
+
+*The hold.* On the writer's thread, between groups, `Engine::hold`
+checkpoints and takes a reader slot whose age limit is `backup-max-ms`,
+not the store's snapshot limit, and which also records `C`'s checkpoint
+sequence. A checkpoint's reclaim takes the oldest pins over every slot:
+the oldest commit, which keeps every tree page and blob extent released
+after `C` (they are released at a later commit), and the oldest held
+checkpoint, which keeps the free set's own pages `C` wrote (they are
+released at the next checkpoint's sequence, and would otherwise be
+reused two checkpoints on whatever snapshot is open). So every block
+`C`'s bitmap marks keeps its bytes while the hold is valid: copy on
+write never rewrites them, and the cache writes only blocks allocated
+after `C`. Held blocks stay busy in the free set, so they count in space
+use. A hold's cost is what the writer releases while it lasts: every
+block a commit replaces after `C`, kept until the hold ends, at most
+`backup-max-ms`, and a release queue entry for each run of them, of the
+queue's 65,536. Neither may starve the writer: releases a hold pins do
+not trigger checkpoints (section 6), and under space pressure, free
+blocks under twice the reserve or the queue three quarters full, or a
+write refused for either, the writer revokes the hold and the next
+checkpoint reclaims what it kept; the backup or verify then ends
+refused, `revoked: space` with the blocks free (section 6 says what
+this costs a nearly full store). Past `backup-max-ms` the next checkpoint
+revokes the hold, as it revokes an old snapshot, and reclaims what it
+kept; the writer never waits on a reader.
+
+*The stream* (`td_db::backup`), all integers little endian:
+
+```text
+frame      kind:u8 zero[3] len:u32 index:u64 body[len] link[16]
+           link = H128(previous link || kind .. end of body); the
+           first frame's previous link is 16 zero bytes; a frame is
+           at most 1 MiB, head and link included
+1 header   "TDDBBAK1" format:u32 (1) block:u32 (8192) store_id[16]
+           store_epoch[16] sequence:u64 commit_seq:u64
+2 super    C's superblock, 4,096 bytes encoded as copy 0
+3 run      start:u64 blocks:u32 zero:u32, then the blocks, 1 to 127
+4 trailer  frames:u64 runs:u64 blocks:u64 chain[16]
+```
+
+The frames are numbered from 0 in order: one header, one superblock,
+then a run frame for each stretch of at most 127 grid blocks `C`'s
+bitmap marks, ascending and disjoint, then the trailer, whose counts
+are the frames before it, the run frames and their blocks, and whose
+chain is the link of the frame before it. Nothing follows. The
+superblocks and the log ring are not sent: the superblock frame carries
+`C`, and a restored store's log starts empty at `C`'s position. The
+link is unkeyed, like every checksum here (section 4): it finds a
+damaged, dropped, repeated, reordered or truncated frame, not a forger.
+The producer reads `C`'s bitmap a page at a time and each block from
+the store file straight into the slot's scratch, at most a wire frame
+(262,140 bytes) at a time, hashing as it goes; the connection sends a
+piece only after it has seen the hold still valid after reading it, so
+a piece read after the hold's revocation is never sent. The admin's
+`Backup` answer is those pieces as `Stream` bodies, whose concatenation
+is the stream, then `Status`. A generation's end or a stop fails the
+stream; a reader that stops reading loses the connection at the write
+limit, which drops the hold. Memory: two blocks beside the slot's
+buffers. `td-db-server backup --run DIR --out FILE` writes it to a new
+0600 file, removed unless the stream ends in an ok `Status`;
+`verify-backup --in FILE` reads it whole and checks every frame, the
+order, the runs ascending, disjoint and within the grid, the superblock
+against the header (store id, epoch, sequence, commit), and the
+trailer: its length, its counts and chain, and its blocks equal to the
+superblock's `blocks_used` less the prefix, so a stream that lost a run
+and had its counts redone is refused too.
+
+*Restore*, `td-db-server restore --in FILE --store NEW [--size N]`:
+the file is made as `create` makes one (section 3: new, 0600, locked,
+no-copy-on-write on btrfs while empty), extended with zeros to the
+source's size, each block written at its address as the stream is read
+and checked, then synced; only a whole stream gets `C`'s superblock,
+under a new random store epoch with the barrier bit set, written to
+both copies of its pair and synced with the directory. A refused stream
+leaves no superblock, and the file is removed. A `--size` under the
+source's is refused at the superblock frame, before any block is
+written. The store is then opened (recovery finds an empty ring and
+checkpoints; the file is the restore's own), grown to `--size` when
+larger, and verified; any finding removes it too.
 
 **Log archive**: an ordered series of files holding each durable log
 entry byte for byte, with the blobs those entries link, from which
@@ -2993,8 +3104,12 @@ is not byte-identical; equality is by state digest.
 digest; for each table in name order, its name and its live columns'
 names and types, then its rows in primary key order as typed values of
 the live columns (an older row format reads its defaults, and a dropped
-column still stored is not live, so neither counts); then each blob a
-live column references, by id, length and number of live references. It
+column still stored is not live, so neither counts); then each blob of
+the blobs tree, by id, length and stored reference count. `verify` holds
+each count to the live columns naming the blob, and finds a blob none
+names, so on a verified store these are exactly the referenced blobs
+and their live references. A row that does not decode as its table
+declares fails the digest rather than being left out of it. It
 excludes what a correct copy may hold differently: physical roots, page
 addresses and counts in the directory, index trees (derived from rows;
 `verify` checks them against the rows), trigram document numbers, blob
@@ -3007,6 +3122,33 @@ reproduce it once loaded; import into a later version is checked by
 over the receipts and expiry trees in key order, horizon included, must
 agree among primary, follower and restored backup, which keep receipts.
 Physical structure is `verify`'s, per store.
+
+The canonical encoding, as built (`td_db::digest`, the tables' part in
+the server's executor): integers big endian. The state digest is
+SHA-256 over `"td-db state 1\n"`, `version:u64`, the schema digest
+`[32]`; then for each table in bytewise name order `01`, its name as
+`len:u16` and bytes, `columns:u16`, and per column in declaration order
+its name likewise, `type:u8 bound:u16 nullable:u8` (types 1 `bool`, 2
+`u8`, 3 `u16`, 4 `u32`, 5 `u64`, 6 `i64`, 7 `time`, 8 `bytes(N)`, 9
+`bytes(..N)`, 10 `text(N)`, 11 `blob`; the bound is `N`, else 0); then
+each row in primary key order as `01` and each column's value, the
+rows ended by `00`; the tables ended by `00`. A value is `00` for null,
+else `01` then: a `bool` one byte; an unsigned integer at its type's
+width; `i64` and `time` eight bytes, two's complement; `bytes(N)` and a
+blob id as they are; `bytes(..N)` and `text` as `len:u32` and the
+bytes. Then each blob of the blobs tree in id order as `01`,
+`id[32] length:u64 refs:u64`, ended by `00`; `verify` holds `refs` to
+the rows naming it, so a verified store's are the live references. A
+store without a schema digests as version 0, a zero digest, no tables
+and no blobs. Every stored column is live in this format: no migration
+drops a column online (section 15). The receipt digest is SHA-256 over
+`"td-db receipts 1\n"` and, for the receipts tree then the expiry tree,
+`tree:u32` and each row in key order as `01 klen:u16 key vlen:u32
+value`, ended by `00`; the horizon is the receipts tree's row under the
+zero key. Both are computed from a snapshot a bounded cursor step at a
+time, with a key and a row buffer and the hash state: a big store is
+digested in time linear in its rows, its memory fixed. Online they run
+on the verify's hold, which the writer does not wait on.
 
 **Logical export**: a canonical stream from one snapshot: header
 (format, store id, epoch, commit sequence, `now_ms`, schema version and
@@ -3025,10 +3167,104 @@ every earlier operation resolve as `Forgotten` (section 12).
 reachability, index entries against rows, foreign keys, blob chunks and
 reference counts), backup stream, archive segment chain, export.
 
+The store's, as built, runs on a hold of a checkpoint (above):
+`verify --run DIR` as the admin's `Verify` on the serving store's
+hold, the writer going on; and `restore` on what it wrote, after the
+recovery its open makes. `td-db-server verify --store FILE`, on a store
+no process serves, writes nothing first. It opens the file read-only
+and takes on that descriptor the exclusive lock every open takes
+(flock(2) needs no write access on a local file system, and a
+server's lock excludes it), so a store on read-only media verifies too
+unless its log needs replay. Where flock is emulated with byte-range
+locks, as on NFS, the lock needs write access and this verify fails at
+it.
+It selects the durable superblock without repairing anything, then,
+before reading anything through the schema:
+
+- the superblock copies (`verify::superblock_copies`): each copy of
+  the current pair that is not the checkpoint, and each of the other
+  pair that is neither the checkpoint before it nor, where no
+  checkpoint has used that pair yet, blank, is a finding: redundancy
+  lost, which a script must see. A crash between a checkpoint's two
+  copy writes leaves this too (the twin still the checkpoint two
+  before, the pairs alternating), an
+  ordinary state the next open repairs; verify reports it, and an
+  open, then verify again, is the remedy;
+- the physical pass (below) over the durable checkpoint;
+- the log past it (`verify::log`), judged by recovery's own pass one
+  (`engine::scan_log`) reading only: entries that verify and chain,
+  each payload validated, and the probe for a damaged entry before the
+  tail. A log an open would refuse, an unreadable copy beside an empty
+  one, an entry out of sequence, a valid entry after a damaged one, is
+  a finding; a torn last entry, which recovery drops, is said and is
+  not. Only recovery's check that the extents an entry links are free
+  needs the free set loaded and is left to the open.
+
+Any finding ends it there. Clean, with nothing to replay, the schema
+pass and the digests run on a read-only view of that checkpoint
+(`Db::view`), and the file is left byte for byte as it was. Clean with
+entries to replay, it says so and that the schema pass needs recovery,
+closes the read-only descriptor, opens the store as every open does,
+which needs write access, recovers and checkpoints, and verifies the
+recovered checkpoint whole. It reports each finding as a text line,
+then the sums, `commit`, `state`, `receipts` and `findings`; a finding
+fails it. Two passes:
+
+- Physical (`td_db::verify`), over the store file, trusting nothing:
+  every page reached from the superblock verifies against the pointer
+  naming it, decodes, checks whole, is of its tree, kind and level, and
+  lies in the grid; keys ascend across each tree and lie within their
+  parents' separators; each directory entry's rows, pages and bytes are
+  its tree's; every block is reached at most once; each blob manifest
+  decodes with all its parts, its extents cover its length within the
+  grid, each chunk's bytes hash to its manifest's H128, and it has a
+  reference; each receipt has its parts and its expiry entry and each
+  expiry entry its receipt with that expiry; the free set's pages
+  verify, and the bitmap marks exactly the blocks reached (superblocks
+  and log, tree pages, blob extents, the free set's own pages) and
+  counts the superblock's `blocks_used`. Memory from the caller's
+  budget: a reachability bitmap of a bit a block (2.6 MiB at the
+  largest store), a block a tree level, the directory's entries and a
+  few blocks. A damaged page is a finding and its subtree is skipped.
+  Before every page, blob chunk, receipt lookup and bitmap page it
+  reads it asks whether to go on, so a stop, or online the hold's end,
+  ends it within one page, or one 64 KiB blob chunk. The receipt
+  cross-check looks each receipt's expiry entry, and each expiry
+  entry's receipt, up root to leaf: a lookup a pair, each
+  interruptible, kept over a merge of the two trees because their keys
+  order differently (role and operation against expiry).
+- Schema (the server's executor): each table's rows decode through
+  the active schema, older formats reading their defaults; each row's
+  entry in each of its indexes (a partial index's when its filter
+  holds) is present with the value the row gives, a trigram row mapped
+  both ways between its key and its document number; each index tree
+  holds no more entries than its rows give, which finds an entry no row
+  gives without decoding it; each check holds; each foreign key names a
+  parent; each blob a row names exists; each blob's reference count is
+  the rows naming it, counted a batch of 65,536 ids at a time over the
+  tables with blob columns; the catalog's trees exist with their kinds,
+  and the ledger's rows decode, ascend, and end in the catalog's
+  version and digest. Memory: the executor's and the batch. Posting
+  lists are not checked against the documents, nor a pending
+  migration's builds against its new schema. A pending migration's
+  rows cannot hold a reference the active schema's tables do not
+  count: a blob reference is gained only with an upload in the writing
+  transaction, which a migration's program and builds never have.
+
+Findings past 1,000 a pass are counted, not listed. The hold is checked
+valid before each read and when verify ends; one that passed
+`backup-max-ms`, or was revoked for space, fails it, since what it read
+may be another state's, and a server stopping ends it with `the server
+is stopping`.
+
 The **barrier** flag makes `Hello` answer `Barrier` to every role but
 admin. Restore, recovery to a point in time and import set it; only
 the operator clears it, after whatever reconciliation the application
-requires.
+requires. As built it is superblock flag bit 0, read at open; the
+admin's `SetBarrier` (`td-db-server barrier --run DIR --clear`, or
+`--set`) checkpoints with the bit changed and then serves accordingly,
+so a cleared barrier stays cleared across a restart. Connections bound
+before it was set keep their binding.
 
 ## 18. Limits
 
@@ -3111,7 +3347,9 @@ requires.
 | Build step | 256 rows, each its table's insert bound; past its reads, again smaller |
 | Deferred verdicts | 1,024 rows, 64 KiB of keys a transaction; past them, at the write |
 | Pending migrations | 1; its program's commands 2,048, run once each |
-| Backup pin | default 1 h |
+| Backup pin | default 1 h, 1 ms to 24 h (`backup-max-ms`); one backup or verify at a time |
+| Backup stream | frames of at most 1 MiB; runs of 1 to 127 blocks |
+| Verify | a bit a block, a block a level; 1,000 findings listed a pass; blob ids counted 65,536 a pass |
 
 Every loop in the engine is bounded by one of these or by the file
 size; a bound reached is a typed outcome, never a wait without a
@@ -3580,6 +3818,59 @@ answer.
   modes. The btrfs flag is checked against the kernel on the test's own
   filesystem: set on a new file, required at open, refused on a file
   with bytes; and the raw module is pinned at the source.
+- **Backup and verify** (section 17): over simulated stores
+  (`td-db/src/tests/backup.rs`), verify finds a healthy store clean,
+  every block reached once and counted, and finds each damage alone: a
+  byte of a leaf (the page, and its tree's counts), a free block marked
+  used with its page and index resealed, a byte of a blob's second
+  chunk; a hold keeps its checkpoint's image byte for byte while the
+  writer rewrites every row over six checkpoints and drops a blob, and
+  past its limit is revoked and its blocks reused; a backup produced a
+  piece at a time while the writer commits and checkpoints restores to
+  the held state, rows and receipt digest, barrier set and new epoch,
+  verify clean; and the stream is refused for a flipped byte in a block,
+  a head and a link, a dropped, swapped or repeated frame, a truncated
+  or missing trailer and bytes after it, a refused restore leaving no
+  superblock; a stream edited and rechained whole is refused too, for a
+  trailer with bytes past its fields, every run gone or one run gone
+  with the counts redone; a `--size` under the source's is refused
+  before anything is written. Under a hold, a store over three quarters
+  full with one commit pinned has no checkpoint due once one ran; two
+  thousand small commits checkpoint for the cache, not each, maintain
+  each turn, meet no `Busy`, and space pressure revokes the hold, for
+  space, after which its blocks are reclaimed; a stop 40 reads into
+  the blobs walk ends verify within a chunk; the log is judged as an
+  open judges it without a write: empty, two entries to replay, a torn
+  last entry, a damaged first entry before a valid one, an unreadable
+  copy beside an empty one, and empty again once an open replayed it;
+  every lost superblock copy, of either pair, is a finding; and what a
+  pin keeps is seen in the queue and in each bulk generation alike. In
+  the executor
+  (`src/exec/tests/audit.rs`), td-mta's
+  store with blobs, trigram documents and rows of two formats after a
+  migration audits clean, and its backup, taken while the writer goes
+  on, restores to the same state digest, audit and receipt digest; the
+  state digest is unmoved by a checkpoint, by a row rewritten in a newer
+  format with its values, and by another insertion order's pages, and
+  moved by a value, a row, and a blob's references; and audit finds a
+  missing index entry, an extra one, an orphan and a reference count,
+  and a row that does not decode fails the state digest. In process:
+  the offline verify of a stopped store, and of one with a byte flipped
+  in a table's leaf, reports and leaves the file byte for byte as it
+  was; one flipped in the directory's root is a physical finding with
+  no schema pass after it, and a lost copy of the current superblock a
+  finding; a backup reader stalled while writes fill the store has its hold
+  revoked for space, every write committing, the stream ending
+  `revoked: space`; a backup taken by the command line while a client writes
+  holds exactly the rows committed at its checkpoint, restored to a
+  larger file and served behind the barrier until the admin clears it,
+  durably; the online verify of a quiet store and the offline verify of
+  its restored backup agree on commit, state and receipts; the restored
+  file passes the no-copy-on-write check; a flipped byte, a dropped
+  frame, reordered frames and a truncated trailer are refused by
+  `verify-backup` and by `restore`, which leaves no file; and a reader
+  stalled past a short `backup-max-ms` ends refused, `Stats` then
+  showing no hold.
 
 The gate runs fixed seeds and a bounded number of fresh ones; the
 `td-db-sim` binary runs a given seed or soaks, and prints a failing

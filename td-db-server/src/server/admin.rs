@@ -11,12 +11,19 @@
 //! Activate    op:u8 op_id[16]            Status ok commit_seq:u64
 //!             0 activate, 1 begin,       version:u64
 //!             2 cancel
+//! Verify      empty                      Stream* (text), Status ok
+//!                                        findings:u64 commit_seq:u64
+//!                                        state[32] receipts[32]
+//! Backup      empty                      Stream* (the backup), Status
+//!                                        ok commit_seq:u64 frames:u64
+//!                                        blocks:u64
+//! SetBarrier  set:u8, 0 or 1             Status ok commit_seq:u64
 //! ```
 //!
 //! A `Status` body is `code:u8`: 0 ok and its fields, 1 refused and a
-//! message (`len:u8` and UTF-8). `Verify`, `Backup`, `Follow`,
-//! `SetBarrier` and `Grow` are answered `Denied`: section 17's steps
-//! build the first four, and a store grows offline.
+//! message (`len:u8` and UTF-8). `Follow` and `Grow` are answered
+//! `Denied`: section 17's later step builds the first, and a store
+//! grows offline.
 
 use std::io::{Read, Write};
 use td_db_client::schema::migrate::Changes;
@@ -54,7 +61,9 @@ pub const PREPARE_CHUNK: usize = BODY_MAX - 1;
 /// Send admin request `admin` with `body` over `s` and read its answer
 /// into `buf`, a frame's size: each `Stream` frame's body to
 /// `stream`, then the `Status` body or another answer's message moved
-/// to the front of `buf`.
+/// to the front of `buf`. A connection the server refused carries one
+/// `Busy` and is closed, so that sending to it can fail: its answer is
+/// then the `Busy`, not the write's error.
 pub fn call<S: Read + Write>(
     s: &mut S,
     admin: Admin,
@@ -65,8 +74,21 @@ pub fn call<S: Read + Write>(
     let n = Request::Admin { admin, body }
         .encode(buf)
         .map_err(|_| CallError::Wire)?;
-    s.write_all(buf.get(..n).ok_or(CallError::Wire)?)
-        .map_err(CallError::Io)?;
+    if let Err(e) = s.write_all(buf.get(..n).ok_or(CallError::Wire)?) {
+        return match answer(s, buf, stream) {
+            Ok(r @ Reply::Other(Kind::Busy, _)) => Ok(r),
+            _ => Err(CallError::Io(e)),
+        };
+    }
+    answer(s, buf, stream)
+}
+
+/// Read an admin request's answer into `buf`, as `call` says.
+fn answer<S: Read>(
+    s: &mut S,
+    buf: &mut [u8],
+    stream: &mut dyn FnMut(&[u8]),
+) -> Result<Reply, CallError> {
     loop {
         s.read_exact(buf.get_mut(..HEAD).ok_or(CallError::Wire)?)
             .map_err(CallError::Io)?;
@@ -218,4 +240,48 @@ pub fn u64_at(fields: &[u8], at: usize) -> Option<u64> {
 pub fn u32_at(fields: &[u8], at: usize) -> Option<u32> {
     let b = fields.get(at..at.checked_add(4)?)?;
     Some(u32::from_le_bytes(<[u8; 4]>::try_from(b).ok()?))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// A stream the server closed: sends fail, reads yield what it wrote.
+    struct Closed<'a>(&'a [u8]);
+
+    impl Read for Closed<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl Write for Closed<'_> {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_refused_connection_answers_busy_though_the_send_fails() {
+        let mut frame = [0u8; 64];
+        let n = crate::server::encode(&mut frame, &Answer::Busy("connections"));
+        let mut buf = vec![0u8; td_db_client::wire::BUF];
+        let r = call(
+            &mut Closed(frame.get(..n).unwrap()),
+            Admin::Stats,
+            &[],
+            &mut buf,
+            &mut |_| {},
+        );
+        assert!(matches!(r, Ok(Reply::Other(Kind::Busy, 11))), "{r:?}");
+        assert_eq!(buf.get(..11).unwrap(), b"connections");
+        // Nothing written back: the send's error.
+        let r = call(&mut Closed(&[]), Admin::Stats, &[], &mut buf, &mut |_| {});
+        assert!(matches!(r, Err(CallError::Io(_))), "{r:?}");
+    }
 }

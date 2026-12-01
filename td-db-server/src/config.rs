@@ -94,6 +94,9 @@ pub struct Config {
     /// How long an answer may wait for its peer to read it.
     pub write_timeout_ms: u32,
     pub admin_idle_ms: u32,
+    /// The longest a backup, or an online verify, holds its checkpoint
+    /// (DESIGN.md §17).
+    pub backup_max_ms: u32,
 }
 
 /// A refused configuration: the line and why.
@@ -124,6 +127,7 @@ impl Default for Config {
             uploads_per_connection: UPLOADS_PER_CONNECTION,
             write_timeout_ms: 10_000,
             admin_idle_ms: 600_000,
+            backup_max_ms: 3_600_000,
         }
     }
 }
@@ -196,6 +200,7 @@ impl Config {
                 "executors" => 128,
                 "upload-timeout-ms" => 256,
                 "uploads-per-connection" => 512,
+                "backup-max-ms" => 1024,
                 "role" => 0,
                 _ => return Err(err("unknown key")),
             };
@@ -243,6 +248,10 @@ impl Config {
                 "admin-idle-ms" => {
                     c.admin_idle_ms =
                         small(v, 1, 86_400_000, "admin-idle-ms: 1 to 86400000").map_err(err)?
+                }
+                "backup-max-ms" => {
+                    c.backup_max_ms =
+                        small(v, 1, 86_400_000, "backup-max-ms: 1 to 86400000").map_err(err)?
                 }
                 _ => c.role_line(v, &mut words).map_err(err)?,
             }

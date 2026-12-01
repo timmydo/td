@@ -15,12 +15,14 @@
 pub mod admin;
 pub mod answer;
 mod conn;
+mod hold;
 mod log;
 mod serve;
 mod wake;
 mod writer;
 
 pub use serve::{serve, Exit, Fail, Options, Where};
+pub(crate) use writer::EXEC_BYTES;
 #[cfg(test)]
 pub(crate) use writer::FAIL_BUILDER;
 
@@ -370,7 +372,9 @@ pub(crate) struct Hub<'d> {
     pub key: [u8; 32],
     pub store_id: [u8; 16],
     pub epoch: [u8; 16],
-    pub barrier: bool,
+    /// The store's barrier (DESIGN.md §17): `Hello` of every role but
+    /// the admin's is answered `Barrier` while it is set.
+    pub barrier: AtomicBool,
     state: AtomicU8,
     ending: AtomicBool,
     pub queue: Queue,
@@ -529,6 +533,16 @@ pub(crate) struct St<'d> {
     pub last: Instant,
     /// How long one answer frame's write may take.
     pub write_limit: Duration,
+    /// A backup's or verify's hold on its checkpoint, the writer's
+    /// answer to stream from (DESIGN.md §17).
+    pub hold: Option<Hold<'d>>,
+}
+
+/// A checkpoint held for a backup or a verify.
+pub(crate) struct Hold<'d> {
+    pub snap: SSnap<'d>,
+    pub sb: td_db::superblock::Superblock,
+    pub backup: bool,
 }
 
 impl Conn<'_> {
@@ -564,6 +578,7 @@ impl Conn<'_> {
                 )?,
                 last: Instant::now(),
                 write_limit: Duration::ZERO,
+                hold: None,
             },
         })
     }
@@ -607,6 +622,16 @@ pub(crate) struct Gen<'s> {
     pub blobs: [bool; ROLES_MAX],
     /// The executors the connections' queries share.
     pub pool: &'s [Mutex<Executor<'s>>],
+    /// What a backup or an online verify runs with, one at a time.
+    pub audit: &'s Mutex<Audit<'s>>,
+}
+
+/// The memory of the one backup or verify that runs at a time: an
+/// executor of the schema, if the store has one, and a budget for the
+/// rest (DESIGN.md §17).
+pub(crate) struct Audit<'s> {
+    pub exec: Option<Executor<'s>>,
+    pub budget: Budget,
 }
 
 impl Gen<'_> {

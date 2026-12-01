@@ -203,21 +203,58 @@ impl Fixture {
 
     /// `td-db-server stop`, and the server's exit.
     fn stop(&self, mut child: Server) -> ExitStatus {
-        let s = Command::new(bin())
-            .arg("stop")
-            .arg("--run")
-            .arg(&self.run)
-            .stdout(Stdio::null())
-            .status()
-            .unwrap();
-        assert!(s.success(), "stop: {}", self.log_text());
+        let o = cli(&[
+            std::ffi::OsStr::new("stop"),
+            std::ffi::OsStr::new("--run"),
+            self.run.as_os_str(),
+        ]);
+        assert!(o.status.success(), "stop: {}", self.log_text());
         wait(&mut child, Duration::from_secs(20))
     }
 
+    /// An admin connection the server admitted. A slot is freed when its
+    /// connection's thread sees the close, so one this test, or `start`'s
+    /// probe, closed a moment ago may still hold one of the two: a
+    /// `Busy` is the server's answer then, and the connection is made
+    /// again.
     fn admin(&self) -> UnixStream {
+        let until = Instant::now() + Duration::from_secs(20);
+        let mut buf = vec![0u8; BUF];
+        loop {
+            let mut s = self.admin_once();
+            match adm::call(&mut s, Admin::Stats, &[], &mut buf, &mut |_| {}) {
+                Ok(Reply::Status(_)) => return s,
+                Ok(Reply::Other(Kind::Busy, _)) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                r => panic!("no admin slot: {r:?}"),
+            }
+        }
+    }
+
+    /// An admin connection, admitted or not.
+    fn admin_once(&self) -> UnixStream {
         let s = UnixStream::connect(self.socket("admin")).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
         s
+    }
+}
+
+/// Run the binary with `args`, made again while the admin socket
+/// answers `Busy` (`Fixture::admin` says why): its output, its standard
+/// error passed on.
+fn cli(args: &[&std::ffi::OsStr]) -> std::process::Output {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let o = Command::new(bin()).args(args).output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        if o.status.code() == Some(1) && err.contains("Busy: connections") && Instant::now() < until
+        {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        eprint!("{err}");
+        return o;
     }
 }
 
@@ -588,7 +625,7 @@ fn a_role_past_its_quota_is_busy_and_idle_connections_close() {
             Ok(Reply::Status(_))
         ));
     }
-    let mut a3 = f.admin();
+    let mut a3 = f.admin_once();
     let mut frame = vec![];
     a3.read_to_end(&mut frame).unwrap();
     assert_eq!(wire::split(&frame).unwrap().0.kind, Kind::Busy);
@@ -1161,4 +1198,549 @@ fn a_role_whose_peer_reads_nothing_holds_no_other_roles_executor() {
     }
     drop(app);
     assert!(f.stop(child).success());
+}
+
+// Section 17: verify, backup, restore and the barrier.
+
+/// Run the binary with `args`: its status and standard output.
+fn run(args: &[&std::ffi::OsStr]) -> (ExitStatus, String) {
+    let o = cli(args);
+    (o.status, String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+fn os(s: &str) -> &std::ffi::OsStr {
+    std::ffi::OsStr::new(s)
+}
+
+/// The value after `key ` on its line of a report.
+fn field<'a>(report: &'a str, key: &str) -> &'a str {
+    report
+        .lines()
+        .find_map(|l| l.strip_prefix(key).and_then(|r| r.strip_prefix(' ')))
+        .unwrap_or_else(|| panic!("no {key} in {report}"))
+}
+
+/// A writer recording each committed id and its commit sequence.
+fn recording_writer(
+    f: &Fixture,
+    stop: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<Vec<(u32, u64)>> {
+    let path = f.socket("app");
+    std::thread::spawn(move || {
+        let b = budget();
+        let s = Schema::parse(V1.as_bytes(), &b).unwrap();
+        let stream = UnixStream::connect(path).unwrap();
+        let mut c = Client::new(Sock(stream), &s, &b).unwrap();
+        let e = c.hello(&digest(V1.as_bytes()), "w").unwrap().store_epoch;
+        let mut done = vec![];
+        let mut id = 10_000;
+        while !stop.load(Ordering::Relaxed) {
+            done.push((id, put(&mut c, e, id, 1).unwrap()));
+            id += 1;
+        }
+        done
+    })
+}
+
+/// A served store's online verify: its report.
+fn verify_online(f: &Fixture) -> String {
+    let (s, out) = run(&[os("verify"), os("--run"), f.run.as_os_str()]);
+    assert!(s.success(), "{out}{}", f.log_text());
+    out
+}
+
+#[test]
+fn a_backup_while_clients_write_restores_to_its_checkpoint() {
+    let f = Fixture::new(Some(V1), &config(""));
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(V1.as_bytes(), &b).unwrap();
+    let dg = digest(V1.as_bytes());
+    let mut app = connect(&f, "app", &s, &b);
+    let e = app.hello(&dg, "app").unwrap().store_epoch;
+    for id in 1..=300 {
+        put(&mut app, e, id, id).unwrap();
+    }
+    let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let id = upload_big(&mut app, &data);
+    let pb = s.statement("putb").unwrap();
+    let args = [Arg::Value(Value::Uint(1000)), Arg::Value(Value::Blob(&id))];
+    let h = head(&mut app, e, op_id(4));
+    assert!(matches!(
+        app.txn(
+            &h,
+            &[CallIn {
+                statement: pb,
+                args: &args
+            }]
+        ),
+        Outcome::Committed { .. }
+    ));
+    drop(app);
+    let report = verify_online(&f);
+    assert_eq!(field(&report, "findings"), "0", "{report}");
+
+    // A backup while a client writes: what it holds is the checkpoint's.
+    let stop = Arc::new(AtomicBool::new(false));
+    let w = recording_writer(&f, stop.clone());
+    std::thread::sleep(Duration::from_millis(200));
+    let out = f.store.with_file_name("backup");
+    let (st, said) = run(&[
+        os("backup"),
+        os("--run"),
+        f.run.as_os_str(),
+        os("--out"),
+        out.as_os_str(),
+    ]);
+    assert!(st.success(), "{said}{}", f.log_text());
+    std::thread::sleep(Duration::from_millis(200));
+    stop.store(true, Ordering::Relaxed);
+    let written = w.join().unwrap();
+    let at: u64 = said
+        .split_whitespace()
+        .nth(3)
+        .and_then(|x| x.trim_end_matches(':').parse().ok())
+        .unwrap_or_else(|| panic!("{said}"));
+    assert!(written.iter().any(|&(_, c)| c > at), "no write after it");
+    assert!(written.iter().any(|&(_, c)| c <= at), "no write before it");
+    let (st, said) = run(&[os("verify-backup"), os("--in"), out.as_os_str()]);
+    assert!(st.success(), "{said}");
+    assert!(said.contains(&format!("at commit {at}")), "{said}");
+
+    // The source, quiet now, verified at its commit; then backed up
+    // again with nothing between, restored and verified: one state.
+    let report = verify_online(&f);
+    let quiet = f.store.with_file_name("quiet");
+    let (st, _) = run(&[
+        os("backup"),
+        os("--run"),
+        f.run.as_os_str(),
+        os("--out"),
+        quiet.as_os_str(),
+    ]);
+    assert!(st.success());
+    assert!(f.stop(child).success());
+    let restored = f.store.with_file_name("restored");
+    let (st, said) = run(&[
+        os("restore"),
+        os("--in"),
+        quiet.as_os_str(),
+        os("--store"),
+        restored.as_os_str(),
+    ]);
+    assert!(st.success(), "{said}");
+    let (st, offline) = run(&[os("verify"), os("--store"), restored.as_os_str()]);
+    assert!(st.success(), "{offline}");
+    assert_eq!(field(&offline, "state"), field(&report, "state"));
+    assert_eq!(field(&offline, "receipts"), field(&report, "receipts"));
+    assert_eq!(field(&offline, "commit"), field(&report, "commit"));
+    // The restored file passes the no-copy-on-write check every open
+    // makes.
+    let file = std::fs::File::open(&restored).unwrap();
+    assert!(td_db_server::file::check_open(&file).is_ok());
+    drop(file);
+
+    // The first backup restored, served: the barrier answers each role
+    // until the admin clears it, and the rows are the checkpoint's.
+    let second = f.store.with_file_name("second");
+    let (st, said) = run(&[
+        os("restore"),
+        os("--in"),
+        out.as_os_str(),
+        os("--store"),
+        second.as_os_str(),
+        os("--size"),
+        os("80M"),
+    ]);
+    assert!(st.success(), "{said}");
+    assert_eq!(std::fs::metadata(&second).unwrap().len(), 80 << 20);
+    std::fs::remove_file(&f.store).unwrap();
+    std::fs::rename(&second, &f.store).unwrap();
+    let child = f.start();
+    let mut c = connect(&f, "app", &s, &b);
+    assert_eq!(
+        c.hello(&dg, "c").err(),
+        Some(Error::Refused(Refusal::Barrier))
+    );
+    let (st, said) = run(&[os("barrier"), os("--run"), f.run.as_os_str(), os("--clear")]);
+    assert!(st.success(), "{said}");
+    let mut c = connect(&f, "app", &s, &b);
+    c.hello(&dg, "c").unwrap();
+    let rows = all(&mut c);
+    let mut want: Vec<(u64, u64)> = (1..=300).map(|i| (i, i)).collect();
+    want.push((1000, 0));
+    want.extend(
+        written
+            .iter()
+            .filter(|&&(_, c)| c <= at)
+            .map(|&(id, _)| (u64::from(id), 1)),
+    );
+    want.sort_unstable();
+    assert_eq!(rows, want);
+    drop(c);
+    // Cleared durably: a restart serves the roles.
+    assert!(f.stop(child).success());
+    let child = f.start();
+    let mut c = connect(&f, "app", &s, &b);
+    c.hello(&dg, "c").unwrap();
+    drop(c);
+    assert!(f.stop(child).success());
+}
+
+/// The frames of a backup file.
+fn frames_of(s: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < s.len() {
+        let len = u32::from_le_bytes(s[at + 4..at + 8].try_into().unwrap()) as usize;
+        let end = (at + 32 + len).min(s.len());
+        out.push(&s[at..end]);
+        at = end;
+    }
+    out
+}
+
+#[test]
+fn a_tampered_backup_is_refused_by_verify_and_restore() {
+    let f = Fixture::new(Some(V1), &config(""));
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(V1.as_bytes(), &b).unwrap();
+    let mut app = connect(&f, "app", &s, &b);
+    let e = app
+        .hello(&digest(V1.as_bytes()), "app")
+        .unwrap()
+        .store_epoch;
+    for id in 1..=50 {
+        put(&mut app, e, id, id).unwrap();
+    }
+    drop(app);
+    let out = f.store.with_file_name("backup");
+    let (st, _) = run(&[
+        os("backup"),
+        os("--run"),
+        f.run.as_os_str(),
+        os("--out"),
+        out.as_os_str(),
+    ]);
+    assert!(st.success());
+    assert!(f.stop(child).success());
+    let good = std::fs::read(&out).unwrap();
+    let fs = frames_of(&good);
+    assert!(fs.len() >= 4);
+    let mut flipped = good.clone();
+    let mid = good.len() / 2;
+    flipped[mid] ^= 0x10;
+    let mut dropped = fs.clone();
+    dropped.remove(2);
+    let mut swapped = fs.clone();
+    swapped.swap(2, 3);
+    let cases = [
+        ("a flipped byte", flipped),
+        ("a dropped frame", dropped.concat()),
+        ("reordered frames", swapped.concat()),
+        ("a truncated trailer", good[..good.len() - 5].to_vec()),
+    ];
+    let bad = f.store.with_file_name("bad");
+    let target = f.store.with_file_name("target");
+    for (what, bytes) in cases {
+        std::fs::write(&bad, &bytes).unwrap();
+        let (st, _) = run(&[os("verify-backup"), os("--in"), bad.as_os_str()]);
+        assert_eq!(st.code(), Some(1), "{what}");
+        let (st, _) = run(&[
+            os("restore"),
+            os("--in"),
+            bad.as_os_str(),
+            os("--store"),
+            target.as_os_str(),
+        ]);
+        assert_eq!(st.code(), Some(1), "{what}");
+        assert!(!target.exists(), "{what}");
+    }
+    std::fs::write(&bad, &good).unwrap();
+    let (st, said) = run(&[os("verify-backup"), os("--in"), bad.as_os_str()]);
+    assert!(st.success(), "{said}");
+}
+
+/// The address of the root page of the store's tree with `rows` rows,
+/// read from its durable checkpoint through a read-only view.
+fn root_of_rows(store: &Path, rows: u64) -> u64 {
+    use td_db::cache::{Cache, DEFAULT_FRAMES};
+    use td_db::db::{Db, DbConfig};
+    use td_db::io::{FileStorage, SystemClock};
+    let storage = FileStorage::new(std::fs::File::open(store).unwrap()).unwrap();
+    let sb = td_db::superblock::select_read_only(&storage)
+        .unwrap()
+        .superblock;
+    let db = Db::new(
+        Cache::new(&storage, DEFAULT_FRAMES).unwrap(),
+        SystemClock::new(),
+        &DbConfig::default(),
+    )
+    .unwrap();
+    let snap = db.view(&sb).unwrap();
+    (td_db::engine::FIRST_USER_TREE..td_db::engine::FIRST_USER_TREE + 64)
+        .find_map(|t| {
+            let i = snap.tree_info(t).ok()??;
+            (i.rows == rows && i.root.height == 1).then_some(i.root.ptr.address)
+        })
+        .unwrap()
+}
+
+#[test]
+fn an_offline_verify_writes_nothing() {
+    let f = Fixture::new(Some(V1), &config(""));
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(V1.as_bytes(), &b).unwrap();
+    let mut app = connect(&f, "app", &s, &b);
+    let e = app
+        .hello(&digest(V1.as_bytes()), "app")
+        .unwrap()
+        .store_epoch;
+    for id in 1..=40 {
+        put(&mut app, e, id, id).unwrap();
+    }
+    drop(app);
+    // A stop checkpoints: the log holds nothing past it.
+    assert!(f.stop(child).success());
+    let before = std::fs::read(&f.store).unwrap();
+    let (st, out) = run(&[os("verify"), os("--store"), f.store.as_os_str()]);
+    assert!(st.success(), "{out}");
+    assert_eq!(field(&out, "findings"), "0", "{out}");
+    assert!(std::fs::read(&f.store).unwrap() == before, "a verify wrote");
+    // A byte flipped in a live page: a typed finding, and still nothing
+    // written, though an open would recover and checkpoint.
+    let leaf = root_of_rows(&f.store, 40);
+    let mut flipped = before.clone();
+    flipped[leaf as usize * 8192 + 300] ^= 0x40;
+    std::fs::write(&f.store, &flipped).unwrap();
+    let (st, out) = run(&[os("verify"), os("--store"), f.store.as_os_str()]);
+    assert_eq!(st.code(), Some(1), "{out}");
+    assert!(out.contains(&format!(" block {leaf}: ")), "{out}");
+    assert!(
+        std::fs::read(&f.store).unwrap() == flipped,
+        "a verify wrote"
+    );
+    // The directory's root, which the schema's half reads first: the
+    // physical pass runs first and finds it, and the schema's does not
+    // run.
+    let sb = {
+        let storage = td_db::io::FileStorage::new(std::fs::File::open(&f.store).unwrap()).unwrap();
+        td_db::superblock::select_read_only(&storage)
+            .unwrap()
+            .superblock
+    };
+    let dir = sb.directory_root.address;
+    let mut flipped = before.clone();
+    flipped[dir as usize * 8192 + 300] ^= 0x40;
+    std::fs::write(&f.store, &flipped).unwrap();
+    let (st, out) = run(&[os("verify"), os("--store"), f.store.as_os_str()]);
+    assert_eq!(st.code(), Some(1), "{out}");
+    let page = format!("page tree {} block {dir}: ", td_db::engine::DIRECTORY);
+    assert!(out.contains(&page), "{out}");
+    assert!(!out.contains("schema:"), "{out}");
+    // A lost copy of the current superblock: a finding, not a notice.
+    let twin = td_db::superblock::pair_slots(sb.sequence)[1] as usize;
+    let mut lost = before.clone();
+    lost[twin * 8192 + 100] ^= 0x01;
+    std::fs::write(&f.store, &lost).unwrap();
+    let (st, out) = run(&[os("verify"), os("--store"), f.store.as_os_str()]);
+    assert_eq!(st.code(), Some(1), "{out}");
+    assert!(
+        out.contains(&format!("superblock copy block {twin}: ")),
+        "{out}"
+    );
+    assert!(std::fs::read(&f.store).unwrap() == lost, "a verify wrote");
+}
+
+#[test]
+fn a_stalled_backup_reader_fails_past_backup_max_and_releases_its_hold() {
+    let g = gid();
+    let f = Fixture::new(
+        Some(V1),
+        &format!(
+            "connections 4\nbackup-max-ms 300\nwrite-timeout-ms 30000\n\
+             role app group {g}\nrole ro group {g}\n"
+        ),
+    );
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(V1.as_bytes(), &b).unwrap();
+    let dg = digest(V1.as_bytes());
+    let mut app = connect(&f, "app", &s, &b);
+    let e = app.hello(&dg, "app").unwrap().store_epoch;
+    // More than the socket buffers hold.
+    for n in 0..8u32 {
+        let data: Vec<u8> = (0..1_000_000u32).map(|i| (i ^ n) as u8).collect();
+        let id = upload_big(&mut app, &data);
+        let pb = s.statement("putb").unwrap();
+        let args = [
+            Arg::Value(Value::Uint(n.into())),
+            Arg::Value(Value::Blob(&id)),
+        ];
+        let h = head(&mut app, e, op_id(5));
+        assert!(matches!(
+            app.txn(
+                &h,
+                &[CallIn {
+                    statement: pb,
+                    args: &args
+                }]
+            ),
+            Outcome::Committed { .. }
+        ));
+    }
+    let mut a = f.admin();
+    let mut frame = vec![0u8; BUF];
+    let n = wire::Request::Admin {
+        admin: Admin::Backup,
+        body: &[],
+    }
+    .encode(&mut frame)
+    .unwrap();
+    a.write_all(&frame[..n]).unwrap();
+    // Read one frame's head, then stall past backup-max-ms while the
+    // writer commits and checkpoints.
+    let mut h = [0u8; HEAD];
+    a.read_exact(&mut h).unwrap();
+    assert_eq!(wire::Head::parse(&h).unwrap().kind, Kind::Stream);
+    let mut other = f.admin();
+    let mut buf = vec![0u8; BUF];
+    for id in 100..120 {
+        put(&mut app, e, id, id).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let r = adm::call(&mut other, Admin::Checkpoint, &[], &mut buf, &mut |_| {});
+        assert!(matches!(r, Ok(Reply::Status(_))));
+    }
+    // Read on: the stream ends refused, and nothing is held.
+    let mut rest = vec![];
+    let until = Instant::now() + Duration::from_secs(20);
+    let refusal = b"the backup passed backup-max-ms";
+    let mut chunk = vec![0u8; 1 << 16];
+    while Instant::now() < until && !rest.windows(refusal.len()).any(|w| w == refusal) {
+        match a.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => rest.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+    assert!(
+        rest.windows(refusal.len()).any(|w| w == refusal),
+        "{} bytes, no refusal",
+        rest.len()
+    );
+    let mut text = String::new();
+    let r = adm::call(&mut other, Admin::Stats, &[], &mut buf, &mut |b| {
+        text.push_str(&String::from_utf8_lossy(b))
+    });
+    assert!(matches!(r, Ok(Reply::Status(_))));
+    assert_eq!(field(&text, "holds"), "0", "{text}");
+    drop((a, other, app));
+    assert!(f.stop(child).success());
+}
+
+#[test]
+fn space_pressure_revokes_a_stalled_backup_rather_than_refusing_writes() {
+    let f = Fixture::new(
+        Some(V1),
+        &config("backup-max-ms 600000\nwrite-timeout-ms 60000\n"),
+    );
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(V1.as_bytes(), &b).unwrap();
+    let dg = digest(V1.as_bytes());
+    let mut app = connect(&f, "app", &s, &b);
+    let e = app.hello(&dg, "app").unwrap().store_epoch;
+    let pb = s.statement("putb").unwrap();
+    let putb = |app: &mut Client<'_, Sock>, n: u32| -> Result<(), String> {
+        let data: Vec<u8> = (0..1_000_000u32).map(|i| (i ^ n) as u8).collect();
+        let id = upload_big(app, &data);
+        let args = [
+            Arg::Value(Value::Uint(n.into())),
+            Arg::Value(Value::Blob(&id)),
+        ];
+        let h = head(app, e, op_id(6));
+        match app.txn(
+            &h,
+            &[CallIn {
+                statement: pb,
+                args: &args,
+            }],
+        ) {
+            Outcome::Committed { .. } => Ok(()),
+            o => Err(format!("{o:?}")),
+        }
+    };
+    // More than the socket buffers hold.
+    for n in 0..4 {
+        putb(&mut app, n).unwrap();
+    }
+    let mut a = f.admin();
+    let mut frame = vec![0u8; BUF];
+    let n = wire::Request::Admin {
+        admin: Admin::Backup,
+        body: &[],
+    }
+    .encode(&mut frame)
+    .unwrap();
+    a.write_all(&frame[..n]).unwrap();
+    let mut h = [0u8; HEAD];
+    a.read_exact(&mut h).unwrap();
+    assert_eq!(wire::Head::parse(&h).unwrap().kind, Kind::Stream);
+    // The reader stalls; writes fill the store under its hold. Each one
+    // commits: the writer revokes the hold before it would refuse one.
+    let mut other = f.admin();
+    let mut buf = vec![0u8; BUF];
+    let mut holds = || {
+        let mut text = String::new();
+        let r = adm::call(&mut other, Admin::Stats, &[], &mut buf, &mut |b| {
+            text.push_str(&String::from_utf8_lossy(b))
+        });
+        assert!(matches!(r, Ok(Reply::Status(_))));
+        field(&text, "holds").to_string()
+    };
+    assert_eq!(holds(), "1");
+    let mut n = 4;
+    while holds() == "1" {
+        if let Err(o) = putb(&mut app, n) {
+            panic!("write {n} under the hold: {o}");
+        }
+        n += 1;
+        assert!(n < 64, "never revoked");
+    }
+    // The stream ends refused, for space.
+    let refusal = b"the backup was revoked: space";
+    let mut rest = vec![];
+    let mut chunk = vec![0u8; 1 << 16];
+    let until = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < until && !rest.windows(refusal.len()).any(|w| w == refusal) {
+        match a.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(k) => rest.extend_from_slice(&chunk[..k]),
+        }
+    }
+    assert!(
+        rest.windows(refusal.len()).any(|w| w == refusal),
+        "{} bytes, no refusal",
+        rest.len()
+    );
+    // What it kept is reclaimed: writes go on.
+    for k in n..n + 3 {
+        let mut c = connect(&f, "app", &s, &b);
+        c.hello(&dg, "c").unwrap();
+        assert!(put(&mut c, e, 1000 + k, k).is_ok());
+    }
+    drop((a, app));
+    assert!(f.stop(child).success());
+}
+
+/// An upload of any size, a frame's worth of data at a time.
+fn upload_big(c: &mut Client<'_, Sock>, data: &[u8]) -> [u8; 32] {
+    c.blob_begin(data.len() as u64, &digest(data), 60_000)
+        .unwrap();
+    for part in data.chunks(64 << 10) {
+        c.blob_data(part).unwrap();
+    }
+    c.blob_end().unwrap()
 }

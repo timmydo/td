@@ -48,6 +48,15 @@ enum BlobChange {
     GivenBack,
 }
 
+/// What a reclaim now would do: see [`FreeSet::reclaimable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reclaimable {
+    /// Releases it would free, queued runs and bulk generations.
+    pub ready: usize,
+    /// Whether any release would stay.
+    pub pinned: bool,
+}
+
 /// The free set's position at the start of a writer group, to which
 /// [`FreeSet::rollback`] returns it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -333,6 +342,43 @@ impl FreeSet {
     /// Release runs the queue can still take.
     pub fn release_room(&self) -> usize {
         self.release_cap.saturating_sub(self.releases.len())
+    }
+
+    /// The release queue's capacity, in runs.
+    pub fn release_cap(&self) -> usize {
+        self.release_cap
+    }
+
+    /// What `reclaim` with these arguments would do (DESIGN.md §6,
+    /// §17): the releases it would free, queued runs and bulk
+    /// generations counted as [`pending_releases`](Self::pending_releases)
+    /// counts them, and whether any would stay, pinned by a snapshot or
+    /// a hold. The latter compares like with like: the queue's ready
+    /// runs with its runs, each bulk generation with itself.
+    pub fn reclaimable(
+        &self,
+        durable_commit: u64,
+        durable_checkpoint: u64,
+        oldest_pin: u64,
+    ) -> Reclaimable {
+        let ready = |r: &&Release| {
+            r.after_commit <= durable_commit
+                && r.after_checkpoint <= durable_checkpoint
+                && r.after_commit <= oldest_pin
+        };
+        let bulk_ready = |after: u64| after <= durable_commit && after <= oldest_pin;
+        let runs = self.releases.iter().filter(ready).count();
+        let closed = self.closed_count > 0 && bulk_ready(self.closed_after);
+        // The open generation closes, and may go too, once the closed
+        // one has.
+        let open = self.bulk_count > 0
+            && (self.closed_count == 0 || closed)
+            && bulk_ready(self.bulk_after);
+        let bulk_kept = (self.closed_count > 0 && !closed) || (self.bulk_count > 0 && !open);
+        Reclaimable {
+            ready: runs + usize::from(closed) + usize::from(open),
+            pinned: runs < self.releases.len() || bulk_kept,
+        }
     }
 
     /// Shrink the release queue, to test what fills it.
@@ -648,11 +694,17 @@ impl FreeSet {
 
     /// Free every queued run whose conditions now hold. `oldest_pin` is
     /// the oldest pinned snapshot's commit sequence, `u64::MAX` if none.
-    /// Waits while a group is marked.
-    pub fn reclaim(&mut self, durable_commit: u64, durable_checkpoint: u64, oldest_pin: u64) {
+    /// Waits while a group is marked. Returns the blocks it freed.
+    pub fn reclaim(
+        &mut self,
+        durable_commit: u64,
+        durable_checkpoint: u64,
+        oldest_pin: u64,
+    ) -> u64 {
         if self.marked.is_some() {
-            return;
+            return 0;
         }
+        let before = self.busy_count;
         let ready = |r: &Release| {
             r.after_commit <= durable_commit
                 && r.after_checkpoint <= durable_checkpoint
@@ -681,6 +733,7 @@ impl FreeSet {
                 self.free_closed();
             }
         }
+        before.saturating_sub(self.busy_count)
     }
 
     fn free_closed(&mut self) {
@@ -1009,6 +1062,57 @@ mod tests {
         assert!(!f.is_busy(a));
         assert_eq!(f.pending_releases(), 0);
         assert!(f.release(a, 1, 0, 0).is_err());
+    }
+
+    #[test]
+    fn what_a_pin_keeps_is_seen_in_the_queue_and_the_bulk_alike() {
+        let mut f = FreeSet::new(100, 10).unwrap();
+        let b: Vec<u64> = (0..6).map(|_| f.alloc_low().unwrap()).collect();
+        // Bulk blocks alone, kept by a snapshot of commit 2.
+        f.release_bulk(b[0], 3).unwrap();
+        let r = f.reclaimable(10, 10, 2);
+        assert_eq!(
+            r,
+            Reclaimable {
+                ready: 0,
+                pinned: true
+            }
+        );
+        let none = f.reclaimable(10, 10, u64::MAX);
+        assert_eq!(
+            none,
+            Reclaimable {
+                ready: 1,
+                pinned: false
+            }
+        );
+        // Two bulk generations a pin at 4 lets go, beside two queued
+        // runs it keeps.
+        f.reclaim(0, 0, u64::MAX);
+        f.release_bulk(b[1], 4).unwrap();
+        f.release(b[2], 1, 5, 0).unwrap();
+        f.release(b[3], 1, 5, 0).unwrap();
+        assert_eq!(f.pending_releases(), 4);
+        assert_eq!(
+            f.reclaimable(10, 10, 4),
+            Reclaimable {
+                ready: 2,
+                pinned: true
+            }
+        );
+        // A checkpoint the hold keeps: the queue's runs wait for it.
+        f.release(b[4], 1, 0, 7).unwrap();
+        assert!(f.reclaimable(10, 6, u64::MAX).pinned);
+        let all = f.reclaimable(10, 7, u64::MAX);
+        assert_eq!(
+            all,
+            Reclaimable {
+                ready: 5,
+                pinned: false
+            }
+        );
+        let freed = f.reclaim(10, 7, u64::MAX);
+        assert_eq!((freed, f.pending_releases()), (5, 0));
     }
 
     #[test]

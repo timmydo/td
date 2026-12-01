@@ -16,6 +16,14 @@ clippy-all-targets = true
 # host's identity map shows root's directories as the overflow UID, and
 # the default trusted root's `/` and `/tmp` are mode 1777.
 trusted-test-root = "private"
+# glibc gives each test thread an arena that keeps its high-water mark,
+# so the lib binary's data grows with threads times the stores, caches
+# and executors a thread held: 0.98-1.0 GiB of run-capped's 1 GiB at 16
+# threads (half of it retained arenas), 0.75 at eight, 0.52 at four.
+# The longest test bounds the wall time at any of them. Both legs: the
+# host preflight and the in-sandbox gate.
+test-args = "--test-threads=4"
+gate-test-args = "-- --test-threads=4"
 
 [dependencies]
 td-alloc = { path = "../td-alloc" }

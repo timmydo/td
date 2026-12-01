@@ -557,7 +557,7 @@ impl Program for ProgramStep<'_, '_> {
 impl Executor<'_> {
     /// Copy table `t`'s row, `key` and `value`, into the row register,
     /// decoded.
-    fn load_row(&mut self, t: u32, key: &[u8], value: &[u8]) -> Result<(), Fail> {
+    pub(super) fn load_row(&mut self, t: u32, key: &[u8], value: &[u8]) -> Result<(), Fail> {
         self.bind(ROW, t, PRIMARY_PATH)?;
         let r = *self.st.regs.get(ROW).ok_or_else(bad)?;
         if key.len() > r.buf.key.cap || value.len() > r.buf.row.cap {

@@ -21,13 +21,15 @@
 //! `SnapshotExpired`, never as `Corrupt` and never as data.
 
 use crate::blob::{self, BlobReader, Uploads, BLOBS, DEFAULT_BLOB_MAX};
-use crate::btree::{self, Budget, Cursor, Direction, Start, Step};
+use crate::btree::{self, Budget, Cursor, Direction, Root, Start, Step};
 use crate::cache::Cache;
 use crate::engine::{dir_key, fatal, Published, TreeInfo, DIRECTORY};
 use crate::error::Error;
 use crate::freeset::FreeSet;
 use crate::io::{Clock, Storage};
+use crate::layout::{Header, Kind, BLOCK, BLOCK64};
 use crate::receipt::{self, Head, RECEIPTS};
+use crate::superblock::Superblock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
@@ -78,6 +80,29 @@ struct Slot {
     word: AtomicU64,
     pin: AtomicU64,
     start_ns: AtomicU64,
+    /// Its holder's age limit: the store's, or a hold's longer one.
+    max_ns: AtomicU64,
+    /// A hold's checkpoint sequence, whose free-set pages it keeps
+    /// from reuse; `NO_PIN` for an ordinary snapshot.
+    checkpoint: AtomicU64,
+    /// Set before the writer revokes a hold for space (DESIGN.md §17).
+    space: AtomicBool,
+}
+
+/// What the checkpoint reclaims against (DESIGN.md §6, §17): the oldest
+/// commit sequence a snapshot pins and the oldest checkpoint sequence a
+/// hold keeps, `u64::MAX` each for none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pins {
+    pub commit: u64,
+    pub checkpoint: u64,
+}
+
+impl Pins {
+    pub const NONE: Pins = Pins {
+        commit: u64::MAX,
+        checkpoint: u64::MAX,
+    };
 }
 
 struct Shared {
@@ -125,6 +150,9 @@ impl<S: Storage, C: Clock> Db<S, C> {
                     word: AtomicU64::new(FREE),
                     pin: AtomicU64::new(NO_PIN),
                     start_ns: AtomicU64::new(0),
+                    max_ns: AtomicU64::new(0),
+                    checkpoint: AtomicU64::new(NO_PIN),
+                    space: AtomicBool::new(false),
                 },
             )?;
         }
@@ -224,6 +252,39 @@ impl<S: Storage, C: Clock> Db<S, C> {
     /// Pin the published state in a free slot. `Busy("readers")` when
     /// every slot is held; `Invalid` while no recovered store is open.
     pub fn snapshot(&self) -> Result<Snapshot<'_, S, C>, Error> {
+        self.pin(self.snapshot_max_ns, NO_PIN)
+    }
+
+    /// Blocks an allocation could take now.
+    pub fn available(&self) -> Result<u64, Error> {
+        Ok(self.free_set()?.available())
+    }
+
+    /// Holds in force: snapshots with their own age limit, not revoked
+    /// (a revoked one keeps nothing, though its owner has yet to drop it).
+    pub fn holds(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|s| {
+                s.word.load(Ordering::SeqCst) & STATE == ACTIVE
+                    && s.checkpoint.load(Ordering::SeqCst) != NO_PIN
+            })
+            .count()
+    }
+
+    /// A hold (DESIGN.md §17): a snapshot of the published state whose
+    /// age limit is `max_ns`, not the store's, that also keeps the
+    /// free-set pages of checkpoint `checkpoint` from reuse. Taken on
+    /// the writer's thread right after that checkpoint, so it pins
+    /// exactly the checkpointed state.
+    pub(crate) fn hold(&self, max_ns: u64, checkpoint: u64) -> Result<Snapshot<'_, S, C>, Error> {
+        if checkpoint == NO_PIN {
+            return Err(Error::Invalid("hold checkpoint"));
+        }
+        self.pin(max_ns, checkpoint)
+    }
+
+    fn pin(&self, max_ns: u64, checkpoint: u64) -> Result<Snapshot<'_, S, C>, Error> {
         if self.failed() {
             return Err(Error::Failed);
         }
@@ -248,6 +309,7 @@ impl<S: Storage, C: Clock> Db<S, C> {
             word,
             state: Published::default(),
             start_ns: 0,
+            max_ns,
         };
         let shared = self.lock()?;
         if !shared.open {
@@ -259,9 +321,51 @@ impl<S: Storage, C: Clock> Db<S, C> {
         snap.start_ns = self.clock.monotonic_ns();
         let s = self.slot(slot)?;
         s.start_ns.store(snap.start_ns, Ordering::SeqCst);
+        s.max_ns.store(max_ns, Ordering::SeqCst);
+        s.checkpoint.store(checkpoint, Ordering::SeqCst);
+        s.space.store(false, Ordering::SeqCst);
         s.pin.store(snap.state.commit_seq, Ordering::SeqCst);
         drop(shared);
         Ok(snap)
+    }
+
+    /// A read-only view of the checkpoint `sb` (DESIGN.md §17's offline
+    /// verify): its state published and held, with no age limit, and
+    /// nothing written, so no recovery runs. Refused while an engine is
+    /// attached; one that attaches later revokes it.
+    pub fn view(&self, sb: &Superblock) -> Result<Snapshot<'_, S, C>, Error> {
+        if self.attached.load(Ordering::SeqCst) {
+            return Err(Error::Invalid("store already open"));
+        }
+        let directory = if sb.directory_root.is_null() {
+            Root::EMPTY
+        } else {
+            let mut block = [0u8; BLOCK];
+            let offset = sb
+                .directory_root
+                .address
+                .checked_mul(BLOCK64)
+                .ok_or(Error::corrupt("block address", sb.directory_root.address))?;
+            self.cache.storage().read_at(&mut block, offset)?;
+            let h = Header::decode(&block)
+                .filter(|h| matches!(h.kind, Kind::Leaf | Kind::Internal))
+                .ok_or(Error::corrupt("directory root", sb.directory_root.address))?;
+            Root {
+                ptr: sb.directory_root,
+                height: h.level.saturating_add(1),
+            }
+        };
+        let trees = crate::engine::count_rows(&self.cache, directory)?;
+        let mut shared = self.lock()?;
+        shared.published = Published {
+            commit_seq: sb.commit_seq,
+            directory,
+            now_ms: sb.now_ms,
+            trees,
+        };
+        shared.open = true;
+        drop(shared);
+        self.pin(u64::MAX, sb.sequence)
     }
 
     /// Claim the store for one engine: refused while another holds it or
@@ -314,13 +418,24 @@ impl<S: Storage, C: Clock> Db<S, C> {
         self.cache.stop();
     }
 
-    /// The oldest pinned commit sequence, `u64::MAX` for none, for the
-    /// checkpoint to reclaim against. Slots past the age limit are
-    /// revoked first, and their pins ignored.
-    pub(crate) fn oldest_pin(&self) -> Result<u64, Error> {
+    /// The oldest pinned commit sequence, and the oldest checkpoint a
+    /// hold keeps, `u64::MAX` each for none, for the checkpoint to
+    /// reclaim against. Slots past their age limit are revoked first,
+    /// and their pins ignored.
+    pub(crate) fn oldest_pin(&self) -> Result<Pins, Error> {
+        self.pins(true)
+    }
+
+    /// The pins `oldest_pin` would find, revoking nothing: a slot past
+    /// its age limit is not counted, as the checkpoint would revoke it.
+    pub(crate) fn pins_now(&self) -> Result<Pins, Error> {
+        self.pins(false)
+    }
+
+    fn pins(&self, revoke: bool) -> Result<Pins, Error> {
         let shared = self.lock()?;
         let now = self.clock.monotonic_ns();
-        let mut oldest = NO_PIN;
+        let mut oldest = Pins::NONE;
         for slot in &self.slots {
             let w = slot.word.load(Ordering::SeqCst);
             if w & STATE != ACTIVE {
@@ -333,7 +448,10 @@ impl<S: Storage, C: Clock> Db<S, C> {
                 continue;
             }
             let start = slot.start_ns.load(Ordering::SeqCst);
-            if now.saturating_sub(start) > self.snapshot_max_ns {
+            if now.saturating_sub(start) > slot.max_ns.load(Ordering::SeqCst) {
+                if !revoke {
+                    continue;
+                }
                 // Revoked, or released meanwhile: either way not a pin.
                 let _ = slot.word.compare_exchange(
                     w,
@@ -343,10 +461,44 @@ impl<S: Storage, C: Clock> Db<S, C> {
                 );
                 continue;
             }
-            oldest = oldest.min(pin);
+            oldest.commit = oldest.commit.min(pin);
+            oldest.checkpoint = oldest
+                .checkpoint
+                .min(slot.checkpoint.load(Ordering::SeqCst));
         }
         drop(shared);
         Ok(oldest)
+    }
+
+    /// Revoke every hold (DESIGN.md §17): space is short and what they
+    /// keep is what the writer needs. Each one's owner finds it revoked
+    /// for space. Returns how many were revoked.
+    pub(crate) fn revoke_holds(&self) -> Result<usize, Error> {
+        let shared = self.lock()?;
+        let mut revoked = 0;
+        for slot in &self.slots {
+            let w = slot.word.load(Ordering::SeqCst);
+            if w & STATE != ACTIVE || slot.checkpoint.load(Ordering::SeqCst) == NO_PIN {
+                continue;
+            }
+            // Before the revocation, so that its owner, finding the slot
+            // revoked, finds why.
+            slot.space.store(true, Ordering::SeqCst);
+            if slot
+                .word
+                .compare_exchange(
+                    w,
+                    (w & !STATE) | REVOKED,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_ok()
+            {
+                revoked += 1;
+            }
+        }
+        drop(shared);
+        Ok(revoked)
     }
 
     fn detach(&self) {
@@ -384,6 +536,8 @@ pub struct Snapshot<'d, S: Storage, C: Clock> {
     word: u64,
     state: Published,
     start_ns: u64,
+    /// Its age limit.
+    max_ns: u64,
 }
 
 impl<'d, S: Storage, C: Clock> Snapshot<'d, S, C> {
@@ -403,6 +557,17 @@ impl<'d, S: Storage, C: Clock> Snapshot<'d, S, C> {
         self.db.clock.monotonic_ns().saturating_sub(self.start_ns)
     }
 
+    /// Revoked because the writer needed the space it kept (DESIGN.md
+    /// §17), not for its age.
+    pub fn revoked_for_space(&self) -> bool {
+        !self.valid()
+            && self
+                .db
+                .slots
+                .get(self.slot)
+                .is_some_and(|s| s.space.load(Ordering::SeqCst))
+    }
+
     /// Not revoked and within the age limit.
     pub fn valid(&self) -> bool {
         let held = self
@@ -410,7 +575,7 @@ impl<'d, S: Storage, C: Clock> Snapshot<'d, S, C> {
             .slots
             .get(self.slot)
             .is_some_and(|s| s.word.load(Ordering::SeqCst) == self.word);
-        held && self.age_ns() <= self.db.snapshot_max_ns
+        held && self.age_ns() <= self.max_ns
     }
 
     /// Run a read: refused before it starts when the snapshot is not
@@ -550,6 +715,7 @@ impl<S: Storage, C: Clock> Drop for Snapshot<'_, S, C> {
         if let Some(slot) = self.db.slots.get(self.slot) {
             // The pin first, so that a new owner's pin is never undone.
             slot.pin.store(NO_PIN, Ordering::SeqCst);
+            slot.checkpoint.store(NO_PIN, Ordering::SeqCst);
             slot.word.store(next_free(self.word), Ordering::SeqCst);
         }
     }
@@ -628,13 +794,13 @@ mod tests {
         mid.word.store(ACTIVE, Ordering::SeqCst);
         clock.advance_ms(DEFAULT_SNAPSHOT_MAX_MS + 1);
         // The pinned one is revoked; the claimed one is left alone.
-        assert_eq!(d.oldest_pin().unwrap(), NO_PIN);
+        assert_eq!(d.oldest_pin().unwrap(), Pins::NONE);
         assert_eq!(mid.word.load(Ordering::SeqCst), ACTIVE);
         assert!(!pinned.valid());
         assert_eq!(d.snapshot().err(), Some(Error::Busy("readers")));
         mid.word.store(FREE, Ordering::SeqCst);
         let fresh = d.snapshot().unwrap();
-        assert_eq!(d.oldest_pin().unwrap(), 4);
+        assert_eq!(d.oldest_pin().unwrap().commit, 4);
         assert!(fresh.valid());
     }
 
@@ -681,15 +847,15 @@ mod tests {
         let b = d.snapshot().unwrap();
         assert_eq!((a.commit_seq(), b.commit_seq()), (5, 7));
         assert_eq!(d.snapshot().err(), Some(Error::Busy("readers")));
-        assert_eq!(d.oldest_pin().unwrap(), 5);
+        assert_eq!(d.oldest_pin().unwrap().commit, 5);
         drop(a);
-        assert_eq!(d.oldest_pin().unwrap(), 7);
+        assert_eq!(d.oldest_pin().unwrap().commit, 7);
         let c = d.snapshot().unwrap();
         assert_eq!(c.commit_seq(), 7);
         // Past the age limit: invalid at once, revoked by the scan.
         clock.advance_ms(DEFAULT_SNAPSHOT_MAX_MS + 1);
         assert!(!b.valid());
-        assert_eq!(d.oldest_pin().unwrap(), NO_PIN);
+        assert_eq!(d.oldest_pin().unwrap(), Pins::NONE);
         assert_eq!(d.snapshots(), 2, "revoked slots stay held");
         let e = Error::corrupt("block checksum", 9);
         assert_eq!(b.settle::<()>(Err(e)), Err(Error::SnapshotExpired));

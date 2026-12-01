@@ -5,6 +5,11 @@
 //! [`io::Clock`], so the whole engine runs deterministically over
 //! [`sim::SimStorage`] in tests and simulation.
 
+pub mod backup;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#[path = "tests/backup.rs"]
+mod backup_tests;
 mod bits;
 pub mod blob;
 pub mod btree;
@@ -12,6 +17,7 @@ mod bytes;
 pub mod cache;
 pub mod checksum;
 pub mod db;
+pub mod digest;
 pub mod engine;
 pub mod error;
 pub mod freeset;
@@ -28,3 +34,4 @@ pub mod store;
 pub mod superblock;
 pub mod txn;
 pub mod types;
+pub mod verify;

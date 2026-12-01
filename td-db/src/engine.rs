@@ -606,6 +606,11 @@ pub struct Engine<'d, S: Storage + Copy, C: Clock> {
     link_hashes: Vec<u8>,
     /// Blob bytes linked since the last checkpoint.
     linked_bytes: u64,
+    /// An op was refused for space or release room while releases
+    /// waited: the next `needs_checkpoint` revokes any hold.
+    pressed: bool,
+    /// Blocks the last checkpoint reclaimed.
+    reclaimed: u64,
     /// Of `linked_bytes`, what the open group linked: taken back when
     /// it is discarded.
     group_linked: u64,
@@ -749,6 +754,8 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 0,
             )?,
             linked_bytes: 0,
+            pressed: false,
+            reclaimed: 0,
             group_ns: 0,
             group_linked: 0,
             dir_seal_pins: (cache.frames() / 4).max(1),
@@ -870,15 +877,41 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     }
 
     /// Whether a checkpoint is due (DESIGN.md §6): the ring a quarter
-    /// used, half the cache dirty, the release queue half full, free
-    /// blocks short while releases wait, or 60 s with commits pending.
-    pub fn needs_checkpoint(&self) -> bool {
+    /// used, half the cache dirty, the releases a checkpoint could
+    /// reclaim now half the queue, or any of them while free blocks are
+    /// short, or 60 s with commits pending. Releases a snapshot or a
+    /// hold pins count for none of these, so that a hold never makes
+    /// one due again at once. Under space pressure while releases wait
+    /// that a hold pins, the holds are revoked (DESIGN.md §17), and a
+    /// checkpoint is then due to reclaim what they kept.
+    pub fn needs_checkpoint(&mut self) -> bool {
         // A poisoned lock surfaces at the checkpoint.
-        let Ok(free) = self.db.free_set() else {
+        // The pins first: the free set is not held while the slots are.
+        let (Ok(pins), Ok(free)) = (self.db.pins_now(), self.db.free_set()) else {
             return true;
         };
-        let pending = free.pending_releases() as u64;
+        // Queued runs, against the queue's cap.
+        let queued = free.release_cap().saturating_sub(free.release_room());
+        let next = self.store.superblock().sequence.saturating_add(1);
+        let now = free.reclaimable(
+            self.published.commit_seq,
+            next.min(pins.checkpoint),
+            pins.commit,
+        );
+        let reclaimable = now.ready as u64;
         let grid = free.blocks().saturating_sub(free.grid_first());
+        let available = free.available();
+        // The reserve a write must leave would soon be met, or pinned
+        // releases near the queue's cap.
+        let pressure = self.pressed
+            || available < self.reserve.saturating_mul(2)
+            || queued.saturating_mul(4) >= free.release_cap().saturating_mul(3);
+        let held = pins.checkpoint != u64::MAX && now.pinned;
+        drop(free);
+        self.pressed = false;
+        if pressure && held && self.db.revoke_holds().unwrap_or(0) > 0 {
+            return true;
+        }
         let since = self
             .db
             .clock()
@@ -887,10 +920,16 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         let behind = self.published.commit_seq > self.store.superblock().commit_seq;
         self.log_used().saturating_mul(4) >= self.ring.bytes()
             || self.cache.dirty().saturating_mul(2) >= self.cache.frames()
-            || pending.saturating_mul(2) >= RELEASE_RUNS as u64
-            || (pending > 0 && free.available().saturating_mul(4) < grid)
+            || reclaimable.saturating_mul(2) >= RELEASE_RUNS as u64
+            || (reclaimable > 0 && available.saturating_mul(4) < grid)
             || (behind && since >= CHECKPOINT_INTERVAL_NS)
             || self.linked_bytes >= CHECKPOINT_BLOB_BYTES
+    }
+
+    /// Blocks the last checkpoint reclaimed: none means that another at
+    /// once would reclaim none either, while what pins them stays.
+    pub fn reclaimed(&self) -> u64 {
+        self.reclaimed
     }
 
     // ---- reads ----
@@ -2056,6 +2095,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             .saturating_add(owed.saturating_mul(OP_RELEASES))
             .saturating_add(releases);
         if free.available() < need_blocks {
+            self.pressed = self.txn_pending > 0;
             return Err(if self.txn_pending > 0 {
                 Error::Busy(BUSY_SPACE_WAIT)
             } else {
@@ -2063,6 +2103,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             });
         }
         if (free.release_room() as u64) < need_releases {
+            self.pressed = true;
             return Err(Error::Busy(BUSY_RELEASES));
         }
         let allocs = owed.saturating_mul(OP_BLOCKS).saturating_add(blocks);
@@ -2754,33 +2795,60 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     /// write every dirty page, then the free set and the next
     /// superblock pair, each behind a sync. An I/O failure is fatal.
     pub fn checkpoint(&mut self) -> Result<(), Error> {
+        let flags = self.store.superblock().flags;
+        self.checkpoint_flags(flags)
+    }
+
+    /// A checkpoint whose superblock carries `flags` (DESIGN.md §3):
+    /// how the barrier is set or cleared durably.
+    pub fn checkpoint_flags(&mut self, flags: u64) -> Result<(), Error> {
         self.live()?;
-        match self.checkpoint_inner() {
+        match self.checkpoint_inner(flags) {
             Ok(()) => Ok(()),
             Err(e) if fatal(&e) => Err(self.fail(e)),
             Err(e) => Err(e),
         }
     }
 
-    fn checkpoint_inner(&mut self) -> Result<(), Error> {
-        self.cache.flush_dirty()?;
+    /// Checkpoint, then hold the checkpointed state for up to `max_ms`
+    /// (DESIGN.md §17): a snapshot of it with that age limit, which
+    /// also keeps the checkpoint's free-set pages from reuse, so every
+    /// block the checkpoint's bitmap marks keeps its bytes while the
+    /// hold is valid. Returns the hold and the checkpoint's superblock.
+    /// The writer goes on; past `max_ms` the next checkpoint revokes
+    /// the hold and reclaims what it kept.
+    pub fn hold(&mut self, max_ms: u64) -> Result<(Snapshot<'d, S, C>, Superblock), Error> {
+        self.checkpoint()?;
         let sb = *self.store.superblock();
+        // On the writer's thread between groups: the published state is
+        // the checkpoint's.
+        let snap = self
+            .db
+            .hold(max_ms.saturating_mul(1_000_000), sb.sequence)?;
+        if snap.commit_seq() != sb.commit_seq {
+            return Err(Error::Invalid("a hold of another state"));
+        }
+        Ok((snap, sb))
+    }
+
+    fn checkpoint_inner(&mut self, flags: u64) -> Result<(), Error> {
+        self.cache.flush_dirty()?;
         let next = Checkpoint {
             commit_seq: self.published.commit_seq,
             log_lsn: self.next_lsn,
             log_chain: self.chain,
             now_ms: self.published.now_ms,
             directory_root: self.published.directory.ptr,
-            ..Checkpoint::of(&sb)
+            flags,
         };
         // Taken now, on the writer thread between groups: a snapshot
         // that begins later pins the published sequence, which is this
         // checkpoint's, and every release it reclaims came at or before
         // it, so nothing such a snapshot reaches is reclaimed.
-        let oldest_pin = self.db.oldest_pin()?;
+        let pins = self.db.oldest_pin()?;
         let db = self.db;
         let store = &mut self.store;
-        db.synced(|| store.checkpoint(&mut *db.free_set()?, &next, oldest_pin))?;
+        self.reclaimed = db.synced(|| store.checkpoint(&mut *db.free_set()?, &next, pins))?;
         self.last_checkpoint_ns = self.db.clock().monotonic_ns();
         self.linked_bytes = 0;
         Ok(())
@@ -2875,104 +2943,33 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         })
     }
 
-    /// Read the entry at `lsn` into the group buffer if a copy of it
-    /// claims that position, fits `room` and verifies (DESIGN.md §7).
-    /// Copy B is read first, so that when A verifies the buffer holds
-    /// it; B is read again only when it alone verifies. Two verified
-    /// copies that differ are damage. A read error in one copy counts
-    /// only when the other does not verify, and in the `probe` only when
-    /// the other copy cannot be read either: idle log space with one bad
-    /// sector must not leave the store unopenable (DESIGN.md §7 step 4).
+    /// The entry at `lsn` read into the group buffer, as [`read_entry`]
+    /// reads it.
     fn read_entry(&mut self, lsn: u64, room: u64, probe: bool) -> Result<Found, Error> {
-        let b = self.read_copy(Mirror::B, lsn, room);
-        let a = self.read_copy(Mirror::A, lsn, room);
-        match (a, b) {
-            (Ok(Found::Valid(ha)), Ok(Found::Valid(hb))) if ha.checksum != hb.checksum => {
-                Err(Error::corrupt("log copies disagree", 0))
-            }
-            (Ok(Found::Valid(h)), _) => Ok(Found::Valid(h)),
-            (_, Ok(Found::Valid(hb))) => match self.read_copy(Mirror::B, lsn, room)? {
-                Found::Valid(h) if h == hb => Ok(Found::Valid(h)),
-                _ => Err(Error::LogChanged),
-            },
-            (Err(_), Ok(_)) | (Ok(_), Err(_)) if probe => Ok(Found::Nothing),
-            (Err(e), _) | (_, Err(e)) => Err(e),
-            (Ok(Found::Claimed), _) | (_, Ok(Found::Claimed)) => Ok(Found::Claimed),
-            (Ok(Found::Nothing), Ok(Found::Nothing)) => Ok(Found::Nothing),
-        }
-    }
-
-    /// Read one copy's entry at `lsn` into the group buffer.
-    fn read_copy(&mut self, copy: Mirror, lsn: u64, room: u64) -> Result<Found, Error> {
-        let epoch = self.store.superblock().store_epoch;
         let storage = *self.store.storage();
-        let ring = self.ring;
-        let buf = self.group.bytes_mut();
-        let head = buf
-            .get_mut(..SECTOR64 as usize)
-            .ok_or(Error::Invalid("group buffer"))?;
-        ring.read(&storage, copy, lsn, head)?;
-        let Some(h) = EntryHeader::parse(head) else {
-            return Ok(Found::Nothing);
-        };
-        if h.lsn != lsn || h.store_epoch != epoch {
-            return Ok(Found::Nothing);
-        }
-        if h.size64() > room {
-            return Ok(Found::Claimed);
-        }
-        let size = h.size();
-        let rest = buf
-            .get_mut(SECTOR64 as usize..size)
-            .ok_or(Error::Invalid("group buffer"))?;
-        if !rest.is_empty() {
-            ring.read(&storage, copy, lsn + SECTOR64, rest)?;
-        }
-        Ok(match crate::log::verify(buf) {
-            Some(v) if v == h => Found::Valid(h),
-            _ => Found::Claimed,
-        })
+        let epoch = self.store.superblock().store_epoch;
+        read_entry(
+            &storage,
+            self.ring,
+            epoch,
+            lsn,
+            room,
+            probe,
+            self.group.bytes_mut(),
+        )
     }
 
-    /// Pass one (DESIGN.md §7): the LSN where the valid log ends.
+    /// Pass one (DESIGN.md §7), [`scan_log`] in the group buffer: the
+    /// LSN where the valid log ends, every extent the log links
+    /// reserved in the checkpoint's free set on the way.
     fn scan_log(&mut self, sb: &Superblock, report: &mut RecoveryReport) -> Result<u64, Error> {
-        let ring = self.ring.bytes();
-        let (mut lsn, mut chain, mut seq, mut now) =
-            (sb.log_lsn, sb.log_chain, sb.commit_seq, sb.now_ms);
-        loop {
-            let room = ring.saturating_sub(lsn - sb.log_lsn);
-            // A full ring ends the log: the next position is the oldest
-            // live entry's.
-            if room < SECTOR64 {
-                break;
-            }
-            let found = self.read_entry(lsn, room, false)?;
-            let h = match found {
-                Found::Valid(h) if h.prev == chain && h.first_seq == seq + 1 && h.now_ms >= now => {
-                    h
-                }
-                // An entry that verifies at its own position in this
-                // store's epoch was written in this lap after its
-                // predecessor was synced, so it chains unless damaged.
-                Found::Valid(_) => return Err(Error::corrupt("log entry out of sequence", 0)),
-                Found::Claimed => {
-                    report.torn_tail = true;
-                    break;
-                }
-                Found::Nothing => break,
-            };
-            // A durable, checksummed entry that does not decode is damage
-            // no crash explains.
-            let payload = self
-                .group
-                .bytes()
-                .get(HEADER..HEADER + h.payload_len())
-                .ok_or(Error::Invalid("group buffer"))?;
-            crate::log::validate(payload, h.count)?;
+        let storage = *self.store.storage();
+        let db = self.db;
+        let mut buf = self.group.take();
+        let r = scan_log(&storage, self.ring, sb, &mut buf, &mut |payload, count| {
             // Before replay allocates anything: every extent the log
             // links, free in the checkpoint (DESIGN.md §7 step 3).
-            let db = self.db;
-            let mut txns = Txns::new(payload, h.count);
+            let mut txns = Txns::new(payload, count);
             while let Some(t) = txns.next_txn()? {
                 let mut ops = t.ops();
                 while let Some(op) = ops.next_op()? {
@@ -2986,27 +2983,12 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                     }
                 }
             }
-            lsn += h.size64();
-            chain = h.checksum;
-            seq = h.last_seq();
-            now = h.now_ms;
-        }
-        // Probe: a valid entry after the failure means the failure is a
-        // damaged durable entry, not a torn tail. The next entry starts
-        // at most one largest entry on, and before the ring comes round
-        // to the entries already read.
-        let mut p = lsn + SECTOR64;
-        let last = lsn
-            .saturating_add(PROBE)
-            .min((sb.log_lsn + ring).saturating_sub(SECTOR64));
-        while p <= last {
-            let room = ring.saturating_sub(p - sb.log_lsn);
-            if let Found::Valid(_) = self.read_entry(p, room, true)? {
-                return Err(Error::corrupt("log entry damaged before the tail", 0));
-            }
-            p += SECTOR64;
-        }
-        Ok(lsn)
+            Ok(())
+        });
+        self.group.restore(buf);
+        let scanned = r?;
+        report.torn_tail |= scanned.torn;
+        Ok(scanned.end)
     }
 
     /// Pass two for one entry held in the group buffer: apply its ops
@@ -3466,8 +3448,166 @@ enum Found {
     Nothing,
 }
 
+/// What pass one found (DESIGN.md §7): where the valid log ends, the
+/// entries before it, and whether a torn entry ended it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Scanned {
+    pub end: u64,
+    pub entries: u64,
+    pub torn: bool,
+}
+
+/// Read the entry at `lsn` into `buf`, at least a largest entry
+/// ([`crate::log::MAX_ENTRY`] bytes), if a copy of it claims that position
+/// in epoch `epoch`, fits `room` and verifies (DESIGN.md §7). Copy B is
+/// read first, so that when A verifies the buffer holds it; B is read
+/// again only when it alone verifies. Two verified copies that differ
+/// are damage. A read error in one copy counts only when the other does
+/// not verify, and in the `probe` only when the other copy cannot be
+/// read either: idle log space with one bad sector must not leave the
+/// store unopenable (DESIGN.md §7 step 4).
+fn read_entry(
+    storage: &dyn Storage,
+    ring: Ring,
+    epoch: [u8; 16],
+    lsn: u64,
+    room: u64,
+    probe: bool,
+    buf: &mut [u8],
+) -> Result<Found, Error> {
+    let b = read_copy(storage, ring, epoch, Mirror::B, lsn, room, buf);
+    let a = read_copy(storage, ring, epoch, Mirror::A, lsn, room, buf);
+    match (a, b) {
+        (Ok(Found::Valid(ha)), Ok(Found::Valid(hb))) if ha.checksum != hb.checksum => {
+            Err(Error::corrupt("log copies disagree", 0))
+        }
+        (Ok(Found::Valid(h)), _) => Ok(Found::Valid(h)),
+        (_, Ok(Found::Valid(hb))) => {
+            match read_copy(storage, ring, epoch, Mirror::B, lsn, room, buf)? {
+                Found::Valid(h) if h == hb => Ok(Found::Valid(h)),
+                _ => Err(Error::LogChanged),
+            }
+        }
+        (Err(_), Ok(_)) | (Ok(_), Err(_)) if probe => Ok(Found::Nothing),
+        (Err(e), _) | (_, Err(e)) => Err(e),
+        (Ok(Found::Claimed), _) | (_, Ok(Found::Claimed)) => Ok(Found::Claimed),
+        (Ok(Found::Nothing), Ok(Found::Nothing)) => Ok(Found::Nothing),
+    }
+}
+
+/// Read one copy's entry at `lsn` into `buf`.
+fn read_copy(
+    storage: &dyn Storage,
+    ring: Ring,
+    epoch: [u8; 16],
+    copy: Mirror,
+    lsn: u64,
+    room: u64,
+    buf: &mut [u8],
+) -> Result<Found, Error> {
+    let head = buf
+        .get_mut(..SECTOR64 as usize)
+        .ok_or(Error::Invalid("group buffer"))?;
+    ring.read(storage, copy, lsn, head)?;
+    let Some(h) = EntryHeader::parse(head) else {
+        return Ok(Found::Nothing);
+    };
+    if h.lsn != lsn || h.store_epoch != epoch {
+        return Ok(Found::Nothing);
+    }
+    if h.size64() > room {
+        return Ok(Found::Claimed);
+    }
+    let size = h.size();
+    let rest = buf
+        .get_mut(SECTOR64 as usize..size)
+        .ok_or(Error::Invalid("group buffer"))?;
+    if !rest.is_empty() {
+        ring.read(storage, copy, lsn + SECTOR64, rest)?;
+    }
+    Ok(match buf.get(..size).and_then(crate::log::verify) {
+        Some(v) if v == h => Found::Valid(h),
+        _ => Found::Claimed,
+    })
+}
+
+/// What [`scan_log`] calls with each entry's payload and op count.
+pub(crate) type EntryFn<'f> = dyn FnMut(&[u8], u32) -> Result<(), Error> + 'f;
+
+/// Pass one (DESIGN.md §7), reading only: from `sb`'s checkpoint, each
+/// entry that verifies and chains, its payload validated and handed to
+/// `each` with its op count, to where the valid log ends; then the
+/// probe, which finds a damaged durable entry before that end. Recovery
+/// runs it, and so does an offline verify, which so judges the log as
+/// an open would without writing. `buf` holds an entry.
+pub(crate) fn scan_log(
+    storage: &dyn Storage,
+    ring: Ring,
+    sb: &Superblock,
+    buf: &mut [u8],
+    each: &mut EntryFn<'_>,
+) -> Result<Scanned, Error> {
+    let bytes = ring.bytes();
+    let epoch = sb.store_epoch;
+    let (mut lsn, mut chain, mut seq, mut now) =
+        (sb.log_lsn, sb.log_chain, sb.commit_seq, sb.now_ms);
+    let (mut entries, mut torn) = (0u64, false);
+    loop {
+        let room = bytes.saturating_sub(lsn - sb.log_lsn);
+        // A full ring ends the log: the next position is the oldest
+        // live entry's.
+        if room < SECTOR64 {
+            break;
+        }
+        let h = match read_entry(storage, ring, epoch, lsn, room, false, buf)? {
+            Found::Valid(h) if h.prev == chain && h.first_seq == seq + 1 && h.now_ms >= now => h,
+            // An entry that verifies at its own position in this
+            // store's epoch was written in this lap after its
+            // predecessor was synced, so it chains unless damaged.
+            Found::Valid(_) => return Err(Error::corrupt("log entry out of sequence", 0)),
+            Found::Claimed => {
+                torn = true;
+                break;
+            }
+            Found::Nothing => break,
+        };
+        // A durable, checksummed entry that does not decode is damage
+        // no crash explains.
+        let payload = buf
+            .get(HEADER..HEADER + h.payload_len())
+            .ok_or(Error::Invalid("group buffer"))?;
+        crate::log::validate(payload, h.count)?;
+        each(payload, h.count)?;
+        entries += 1;
+        lsn += h.size64();
+        chain = h.checksum;
+        seq = h.last_seq();
+        now = h.now_ms;
+    }
+    // Probe: a valid entry after the failure means the failure is a
+    // damaged durable entry, not a torn tail. The next entry starts at
+    // most one largest entry on, and before the ring comes round to the
+    // entries already read.
+    let mut p = lsn + SECTOR64;
+    let last = lsn
+        .saturating_add(PROBE)
+        .min((sb.log_lsn + bytes).saturating_sub(SECTOR64));
+    while p <= last {
+        let room = bytes.saturating_sub(p - sb.log_lsn);
+        if let Found::Valid(_) = read_entry(storage, ring, epoch, p, room, true, buf)? {
+            return Err(Error::corrupt("log entry damaged before the tail", 0));
+        }
+        p += SECTOR64;
+    }
+    Ok(Scanned {
+        end: lsn,
+        entries,
+        torn,
+    })
+}
+
 /// Rows of a sealed tree, by a full scan; for the directory at open.
-fn count_rows<S: Storage>(cache: &Cache<S>, root: Root) -> Result<u32, Error> {
+pub(crate) fn count_rows<S: Storage>(cache: &Cache<S>, root: Root) -> Result<u32, Error> {
     let mut cursor = Cursor::new(root, Direction::Forward, Start::Edge)?;
     let mut rows = 0u64;
     loop {
@@ -5905,18 +6045,21 @@ mod tests {
         }
         assert_eq!(e.snapshot().err(), Some(Error::Busy("readers")));
         assert_eq!(db.snapshot().err(), Some(Error::Busy("readers")));
-        assert_eq!(db.oldest_pin().unwrap(), 1);
+        assert_eq!(db.oldest_pin().unwrap().commit, 1);
         e.checkpoint().unwrap();
         for (snap, want) in &held {
             assert_eq!(&try_dump_at(snap).unwrap(), want);
         }
         held.remove(0);
-        assert_eq!(db.oldest_pin().unwrap(), 2);
+        assert_eq!(db.oldest_pin().unwrap().commit, 2);
         let fresh = e.snapshot().unwrap();
         assert_eq!(try_dump_at(&fresh).unwrap(), model);
         drop(fresh);
         held.clear();
-        assert_eq!((db.snapshots(), db.oldest_pin().unwrap()), (0, u64::MAX));
+        assert_eq!(
+            (db.snapshots(), db.oldest_pin().unwrap().commit),
+            (0, u64::MAX)
+        );
         // A failed store gives no snapshot.
         s.fail_next_sync().unwrap();
         assert!(run(
@@ -5996,7 +6139,7 @@ mod tests {
         // The checkpoint revokes it and ignores its pin.
         e.checkpoint().unwrap();
         e.checkpoint().unwrap();
-        assert_eq!(db.oldest_pin().unwrap(), u64::MAX);
+        assert_eq!(db.oldest_pin().unwrap().commit, u64::MAX);
         assert!(pages.iter().all(|&a| !e.free_set().unwrap().is_busy(a)));
         assert_eq!(db.snapshots(), 1, "the revoked slot is held until dropped");
         // Reuse its blocks: allocation takes the lowest free ones.

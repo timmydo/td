@@ -70,7 +70,7 @@ pub(crate) fn run<'d>(
             Next::Keep => {}
             Next::Close => close(hub, i, &mut lock(slot).conn.st),
             Next::Queue => {
-                if writer(hub, i, slot) == Next::Close {
+                if writer(hub, gen, i, slot) == Next::Close {
                     close(hub, i, &mut lock(slot).conn.st);
                 }
             }
@@ -98,6 +98,7 @@ fn close(hub: &Hub<'_>, i: usize, st: &mut St<'_>) {
         return;
     }
     st.snap = None;
+    st.hold = None;
     st.upload = None;
     st.refused = None;
     for t in st.tickets.iter_mut() {
@@ -261,7 +262,7 @@ fn lease<'p, 's>(hub: &'p Hub<'_>, gen: &'p Gen<'s>, role: usize) -> Option<Leas
 /// Write all of `b` by `deadline`: the socket's timeout is what is left
 /// before each write, so a peer reading a little at a time cannot
 /// stretch it (`SO_SNDTIMEO` bounds one wait, not the frame).
-fn write_by(s: &mut UnixStream, mut b: &[u8], deadline: Instant) -> bool {
+pub(super) fn write_by(s: &mut UnixStream, mut b: &[u8], deadline: Instant) -> bool {
     while !b.is_empty() {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() || s.set_write_timeout(Some(left)).is_err() {
@@ -314,7 +315,7 @@ fn serve<'d>(hub: &Hub<'d>, gen: &Gen<'_>, i: usize, slot: &Mutex<Slot<'_, 'd>>)
 
 /// The writer's request in the slot's buffer: queue it, wait for its
 /// answer with the slot unlocked, and send it.
-fn writer(hub: &Hub<'_>, i: usize, slot: &Mutex<Slot<'_, '_>>) -> Next {
+fn writer(hub: &Hub<'_>, gen: &Gen<'_>, i: usize, slot: &Mutex<Slot<'_, '_>>) -> Next {
     let (Some(mail), Ok(idx)) = (hub.mail.get(i), u16::try_from(i)) else {
         return Next::Close;
     };
@@ -342,7 +343,10 @@ fn writer(hub: &Hub<'_>, i: usize, slot: &Mutex<Slot<'_, '_>>) -> Next {
     let mut g = lock(slot);
     g.conn.have = 0;
     if !posted {
-        // The writer is gone without answering: nothing will.
+        // The writer is gone without answering: nothing will. A hold it
+        // left before it went is dropped with the request, not kept
+        // pinning its checkpoint for as long as the connection stays.
+        g.conn.st.hold = None;
         let a = if stopping() {
             Answer::Busy("the server is stopping")
         } else {
@@ -351,6 +355,14 @@ fn writer(hub: &Hub<'_>, i: usize, slot: &Mutex<Slot<'_, '_>>) -> Next {
         return send(&mut g.conn.st, &a);
     }
     sync_held(hub, &mut g.conn.st);
+    if g.conn.st.hold.is_some() {
+        // A backup or verify: its stream, from the writer's hold.
+        return if super::hold::serve(hub, gen, &mut g.conn.st) {
+            Next::Keep
+        } else {
+            Next::Close
+        };
+    }
     write_out(&mut g.conn.st)
 }
 
@@ -672,7 +684,7 @@ fn hello(
         Err(_) => return send(st, &Answer::SchemaChanged),
     }
     drop(snap);
-    if hub.barrier {
+    if hub.barrier.load(Ordering::SeqCst) {
         return send(st, &Answer::Barrier);
     }
     st.bound = Some(*digest);
@@ -907,10 +919,17 @@ fn admin_request(hub: &Hub<'_>, gen: &Gen<'_>, st: &mut St<'_>, a: Admin, body: 
             let n = w.len();
             send(st, &Answer::Status(b.get(..n).unwrap_or_default()))
         }
-        Admin::Verify | Admin::Backup | Admin::Follow => {
-            send(st, &Answer::Denied("not built yet: section 17's steps"))
+        Admin::Verify | Admin::Backup => {
+            if super::hold::audit_free(gen).is_none() {
+                return refuse(st, "a backup or verify is running");
+            }
+            Next::Queue
         }
-        Admin::SetBarrier => send(st, &Answer::Denied("not built yet")),
+        Admin::SetBarrier => match body {
+            [0 | 1] => Next::Queue,
+            _ => refuse(st, "a barrier body is set:u8, 0 or 1"),
+        },
+        Admin::Follow => send(st, &Answer::Denied("not built yet: section 17's steps")),
         Admin::Grow => send(st, &Answer::Denied("offline: td-db-server grow")),
     }
 }
@@ -942,7 +961,7 @@ fn stats(hub: &Hub<'_>, gen: &Gen<'_>, st: &mut St<'_>) -> Next {
         "version {}\ncommit_seq {}\nlog_used {}\nlog_capacity {}\n\
          clock_gap_ms {}\ncheckpoints {}\ngroups {}\nmaintenance {}\n\
          migration {}\nsnapshots {}\ncache_frames {}\ncache_dirty {}\n\
-         uptime_ms {}\nmemory_bytes {}\n",
+         uptime_ms {}\nmemory_bytes {}\nholds {}\nbarrier {}\n",
         gen.version(),
         e.commit_seq.load(r),
         e.log_used.load(r),
@@ -957,6 +976,8 @@ fn stats(hub: &Hub<'_>, gen: &Gen<'_>, st: &mut St<'_>) -> Next {
         cache.dirty(),
         hub.ms(),
         e.memory.load(r),
+        hub.db.holds(),
+        u8::from(hub.barrier.load(Ordering::SeqCst)),
     );
     let now = hub.ms();
     for (k, role) in hub.cfg.roles().iter().enumerate() {

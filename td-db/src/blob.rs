@@ -759,7 +759,7 @@ pub struct Upload<'d, S: Storage, C: Clock> {
 
 /// The device offset of byte `at` of a blob in `runs`, and the bytes
 /// left in its run.
-fn locate(runs: &[Run], at: u64) -> Option<(u64, u64)> {
+pub(crate) fn locate(runs: &[Run], at: u64) -> Option<(u64, u64)> {
     let mut base = 0u64;
     for r in runs {
         let len = u64::from(r.blocks).checked_mul(BLOCK64)?;

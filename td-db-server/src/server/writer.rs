@@ -12,7 +12,7 @@
 use super::admin::{self as adm, Body};
 use super::answer;
 use super::serve::SCHEMA_BYTES;
-use super::{encode, lock, End, Gen, Hub, SEngine, Slot, TICK};
+use super::{encode, lock, End, Gen, Hold, Hub, SEngine, Slot, TICK};
 use crate::catalog::{Activation, Begin, Cancel, Pending, Prepared, ADMIN_ROLE};
 use crate::exec::{
     Builder, Call, Executor, Maintain, Upload, Work, BUILD_SLICE, MERGE_SLICE, VACUUM_SLICE,
@@ -26,6 +26,7 @@ use td_db::blob::MAX_UPLOADS;
 use td_db::engine::{Abort, Outcome, Request, ResolveRequest, TxnRequest};
 use td_db::error::Error;
 use td_db::io::Clock;
+use td_db::superblock::FLAG_BARRIER;
 use td_db::txn::{Program, Stop, Tx};
 use td_db_client::schema::{IndexKind, Schema};
 use td_db_client::wire::{
@@ -521,6 +522,49 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                 }
             }
             Some(Admin::Activate) => step = self.activate(&mut g, body, pend),
+            Some(a @ (Admin::Verify | Admin::Backup)) => {
+                // Checkpoint and hold it; the connection streams from
+                // the hold while this goes on (DESIGN.md §17).
+                match self.engine.hold(u64::from(self.hub.cfg.backup_max_ms)) {
+                    Ok((snap, sb)) => {
+                        self.hub.engine.checkpoints.fetch_add(1, Ordering::Relaxed);
+                        g.conn.st.out_len = 0;
+                        g.conn.st.hold = Some(Hold {
+                            snap,
+                            sb,
+                            backup: a == Admin::Backup,
+                        });
+                    }
+                    Err(e) => {
+                        reply(&mut g, &answer::store_error(&e));
+                        if self.engine.failed() {
+                            step = Some(Step::End(End::Failed));
+                        }
+                    }
+                }
+            }
+            Some(Admin::SetBarrier) => {
+                let set = body.first() == Some(&1);
+                let flags = self.engine.superblock().flags & !FLAG_BARRIER;
+                let flags = if set { flags | FLAG_BARRIER } else { flags };
+                match self.engine.checkpoint_flags(flags) {
+                    Ok(()) => {
+                        self.hub.engine.checkpoints.fetch_add(1, Ordering::Relaxed);
+                        self.hub.barrier.store(set, Ordering::SeqCst);
+                        let mut b = [0u8; 16];
+                        let mut w = Body::ok(&mut b);
+                        w.u64(self.engine.commit_seq());
+                        let n = w.len();
+                        status(&mut g, b.get(..n).unwrap_or_default());
+                    }
+                    Err(e) => {
+                        reply(&mut g, &answer::store_error(&e));
+                        if self.engine.failed() {
+                            step = Some(Step::End(End::Failed));
+                        }
+                    }
+                }
+            }
             _ => reply(&mut g, &Answer::Fatal("not the writer's")),
         }
         drop(g);
@@ -977,12 +1021,17 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
         }
     }
 
-    /// One maintenance step when one is due.
+    /// A checkpoint when one is due, and one maintenance step when one
+    /// is due and the checkpoint, if any, reclaimed nothing: what pins
+    /// the releases, a hold most often, would leave the next checkpoint
+    /// reclaiming nothing either, and the step must not wait on it.
     fn maintain(&mut self, pend: Option<&mut Pend<'_>>, idle: bool) -> Result<(), Error> {
         if self.engine.needs_checkpoint() {
             self.engine.checkpoint()?;
             self.hub.engine.checkpoints.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
+            if self.engine.reclaimed() > 0 {
+                return Ok(());
+            }
         }
         if !self.due && !(idle && self.receipts_at.elapsed() >= RECEIPTS_EVERY) {
             return Ok(());

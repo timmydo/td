@@ -473,7 +473,7 @@ impl LedgerRow {
         v
     }
 
-    fn decode(version: u64, v: &[u8]) -> Option<Self> {
+    pub(crate) fn decode(version: u64, v: &[u8]) -> Option<Self> {
         if v.len() != LEDGER_LEN {
             return None;
         }

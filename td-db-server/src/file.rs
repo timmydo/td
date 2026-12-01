@@ -1,22 +1,28 @@
 //! The store file (DESIGN.md §3): creating it no-copy-on-write on
-//! btrfs, opening it locked and checked, and growing it offline. The
-//! raw flag calls are `nocow_sys`'s; this module is their only caller,
-//! and the engine receives the opened `File`.
+//! btrfs, opening it locked and checked, growing it offline, and the
+//! offline halves of section 17: verifying a store no process serves
+//! and restoring a backup into a new one. The raw flag calls are
+//! `nocow_sys`'s; this module is their only caller, and the engine
+//! receives the opened `File`.
 
-use crate::catalog::{Activation, Prepared, ADMIN_ROLE};
+use crate::audit::{self, Verified, VerifyError};
+use crate::catalog::{Activation, Catalog, CatalogError, Prepared, ADMIN_ROLE};
+use crate::exec::{Executor, AUDIT_EXTRA};
 use crate::nocow_sys::{self, BTRFS_SUPER_MAGIC, FS_NOCOW_FL};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use td_alloc::Budget;
+use td_alloc::{Budget, BudgetVec};
+use td_db::backup::{self, StreamError, Summary};
 use td_db::cache::{Cache, DEFAULT_FRAMES, MIN_FRAMES};
 use td_db::db::{Db, DbConfig};
 use td_db::engine::{Engine, Outcome, Request, TxnRequest};
 use td_db::error::Error;
-use td_db::io::{Clock, FileStorage, SystemClock};
+use td_db::io::{Clock, FileStorage, Storage, SystemClock};
 use td_db::layout::{BLOCK64, MAX_LOG, MIN_LOG};
 use td_db::store::{Checkpoint, CreateOptions, Store};
+use td_db::{superblock, verify};
 use td_db_client::schema::Schema;
 use td_db_plan::Plans;
 
@@ -36,6 +42,12 @@ pub enum FileError {
     Store(Error),
     /// The first schema does not parse, plan or activate.
     Schema(&'static str),
+    /// A backup stream refused.
+    Stream(StreamError),
+    /// A verify that did not finish.
+    Verify(VerifyError),
+    /// A verify that found this many things wrong.
+    Findings(u64),
 }
 
 impl std::fmt::Display for FileError {
@@ -48,6 +60,9 @@ impl std::fmt::Display for FileError {
             FileError::Locked => f.write_str("another process holds the store"),
             FileError::Store(e) => write!(f, "store: {e}"),
             FileError::Schema(m) => write!(f, "schema: {m}"),
+            FileError::Stream(e) => write!(f, "{e}"),
+            FileError::Verify(e) => write!(f, "verify: {e}"),
+            FileError::Findings(n) => write!(f, "verify found {n} things wrong"),
         }
     }
 }
@@ -151,14 +166,15 @@ pub fn create(path: &Path, new: &NewStore<'_>) -> Result<(), FileError> {
     r
 }
 
-fn sync_parent(path: &Path) -> Result<(), FileError> {
+/// Sync the directory that holds `path`, so that its entry is durable.
+pub fn sync_parent(path: &Path) -> Result<(), FileError> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
     File::open(parent)
         .and_then(|d| d.sync_all())
-        .map_err(|e| FileError::Io("sync the store's directory", e))
+        .map_err(|e| FileError::Io("sync the directory", e))
 }
 
 fn random16() -> Result<[u8; 16], FileError> {
@@ -245,6 +261,194 @@ pub fn grow(path: &Path, size: u64) -> Result<(), FileError> {
     }
     let (mut store, mut free, _) = Store::open(&storage)?;
     let next = Checkpoint::of(store.superblock());
-    store.grow(&mut free, size, &next, u64::MAX)?;
+    store.grow(&mut free, size, &next, td_db::db::Pins::NONE)?;
     Ok(())
+}
+
+/// Memory for one verify's schema, executor and checks.
+const VERIFY_BUDGET: usize = SCHEMA_BUDGET + crate::server::EXEC_BYTES + AUDIT_EXTRA + (8 << 20);
+
+/// Run `f` with an executor of the schema `snap`'s catalog holds, or
+/// none if it holds none.
+fn with_executor<S: Storage, C: Clock, R>(
+    snap: &td_db::db::Snapshot<'_, S, C>,
+    budget: &Budget,
+    f: impl FnOnce(Option<&mut Executor<'_>>) -> R,
+) -> Result<R, FileError> {
+    let mut source = BudgetVec::new(budget).map_err(|_| FileError::Schema("memory"))?;
+    let mut cat = match Catalog::read(snap, &mut source, budget) {
+        Ok(c) => c,
+        Err(CatalogError::Absent) => return Ok(f(None)),
+        Err(_) => return Err(FileError::Schema("the stored catalog does not read")),
+    };
+    let s = Schema::parse(source.as_slice(), budget)
+        .map_err(|_| FileError::Schema("the stored schema does not validate"))?;
+    let p = Plans::new(&s, budget).map_err(|_| FileError::Schema("does not plan"))?;
+    cat.bind(&s, budget)
+        .map_err(|_| FileError::Schema("the catalog does not bind"))?;
+    let mut ex = Executor::new(&s, &p, &cat, &[0; 32], budget)
+        .map_err(|_| FileError::Schema("no executor"))?;
+    Ok(f(Some(&mut ex)))
+}
+
+/// Verify the store in `storage` (DESIGN.md §17): recover it, as every
+/// open does, checkpoint and hold that checkpoint, then run every check
+/// on it, each finding and the sums to `line`.
+fn verify_storage(
+    storage: &FileStorage,
+    line: &mut dyn FnMut(std::fmt::Arguments<'_>) -> bool,
+) -> Result<Verified, FileError> {
+    let db = Db::new(
+        Cache::new(storage, DEFAULT_FRAMES)?,
+        SystemClock::new(),
+        &DbConfig::default(),
+    )?;
+    let (mut engine, _) = Engine::open_retrying(&db)?;
+    let (snap, sb) = engine.hold(u64::MAX / 2_000_000)?;
+    let budget = Budget::new(VERIFY_BUDGET).map_err(|_| FileError::Schema("memory"))?;
+    let r = with_executor(&snap, &budget, |ex| {
+        audit::run(storage, &snap, &sb, ex, &budget, &|| true, line)
+    })?;
+    r.map_err(FileError::Verify)
+}
+
+/// Verify the store at `path`, served by no process (DESIGN.md §17),
+/// writing nothing first. Through one read-only descriptor, which also
+/// takes the lock every open takes, so that no server runs meanwhile:
+/// the superblock copies, the durable checkpoint's physical pass, and
+/// the log past it judged as an open would judge it. Any finding ends
+/// it there. Clean, with nothing in the log to replay, the schema's
+/// checks and the digests run on a read-only view of that checkpoint,
+/// and the file is left as it was, on read-only media too. With entries
+/// to replay they need the recovered state: the read-only descriptor is
+/// closed, the store opened as every open opens it, which needs write
+/// access and recovers and checkpoints, and the recovered checkpoint is
+/// verified whole.
+pub fn verify(
+    path: &Path,
+    line: &mut dyn FnMut(std::fmt::Arguments<'_>) -> bool,
+) -> Result<Verified, FileError> {
+    // flock(2) takes the exclusive lock on a read-only descriptor too,
+    // and a server's lock excludes it as it excludes a writable one.
+    let ro = File::open(path).map_err(|e| FileError::Io("open", e))?;
+    lock(&ro)?;
+    check_open(&ro)?;
+    let reader = FileStorage::new(ro).map_err(Error::Io)?;
+    let sb = superblock::select_read_only(&reader)?.superblock;
+    let budget = Budget::new(VERIFY_BUDGET).map_err(|_| FileError::Schema("memory"))?;
+    let mut findings = 0u64;
+    verify::superblock_copies(&reader, &sb, &mut |f| {
+        findings += 1;
+        line(format_args!("{f}"));
+    });
+    let p = audit::physical(&reader, &sb, &budget, &|| true, line).map_err(FileError::Verify)?;
+    findings += p.findings;
+    let replay = match verify::log(&reader, &sb, &budget)? {
+        verify::Log::Damaged(f) => {
+            findings += 1;
+            line(format_args!("{f}"));
+            0
+        }
+        verify::Log::Ends { entries, torn } => {
+            if torn {
+                line(format_args!(
+                    "log: a torn entry ends it, which an open drops"
+                ));
+            }
+            entries
+        }
+    };
+    if findings > 0 {
+        line(format_args!("findings {findings}"));
+        return Err(FileError::Findings(findings));
+    }
+    if replay > 0 {
+        line(format_args!(
+            "log: {replay} entries past the checkpoint: the schema's checks need \
+             recovery, which writes the store"
+        ));
+        drop(reader);
+        let storage = FileStorage::new(open(path)?).map_err(Error::Io)?;
+        return verify_storage(&storage, line);
+    }
+    let db = Db::new(
+        Cache::new(&reader, DEFAULT_FRAMES)?,
+        SystemClock::new(),
+        &DbConfig::default(),
+    )?;
+    let snap = db.view(&sb)?;
+    let r = with_executor(&snap, &budget, |ex| {
+        audit::schema(&snap, &sb, ex, &budget, &|| true, line, 0)
+    })?;
+    r.map_err(FileError::Verify)
+}
+
+/// Check the backup at `input` whole (DESIGN.md §17): its summary.
+pub fn verify_backup(input: &Path) -> Result<Summary, FileError> {
+    let file = File::open(input).map_err(|e| FileError::Io("open the backup", e))?;
+    backup::read(file, &mut |_| Ok(())).map_err(FileError::Stream)
+}
+
+/// Restore the backup at `input` into a new store at `path`, which must
+/// not exist (DESIGN.md §17): made as `create` makes one, no-copy-on-
+/// write on btrfs, of the source's size; the stream's blocks written
+/// and checked as they come; the checkpoint's superblock under a new
+/// store epoch with the barrier set; then recovered, grown to `size` if
+/// larger, and verified, each finding to `line`. A `size` under the
+/// source's is refused at the stream's superblock, before any block is
+/// written. Any failure, or any finding, removes the file.
+pub fn restore(
+    input: &Path,
+    path: &Path,
+    size: Option<u64>,
+    line: &mut dyn FnMut(std::fmt::Arguments<'_>) -> bool,
+) -> Result<(Summary, Verified), FileError> {
+    let source = File::open(input).map_err(|e| FileError::Io("open the backup", e))?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| FileError::Io("create", e))?;
+    let r = lock(&file)
+        .and_then(|()| prepare_new(&file))
+        .and_then(|()| restore_into(file, source, path, size, line));
+    if r.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    r
+}
+
+fn restore_into(
+    file: File,
+    source: File,
+    path: &Path,
+    size: Option<u64>,
+    line: &mut dyn FnMut(std::fmt::Arguments<'_>) -> bool,
+) -> Result<(Summary, Verified), FileError> {
+    let storage = FileStorage::new(file).map_err(Error::Io)?;
+    let (summary, _) =
+        backup::restore(&storage, source, random16()?, size).map_err(FileError::Stream)?;
+    sync_parent(path)?;
+    let have = storage.size().map_err(Error::Io)?;
+    if let Some(n) = size.filter(|&n| n > have) {
+        {
+            let db = Db::new(
+                Cache::new(&storage, DEFAULT_FRAMES)?,
+                SystemClock::new(),
+                &DbConfig::default(),
+            )?;
+            let (mut engine, _) = Engine::open_retrying(&db)?;
+            engine.checkpoint()?;
+        }
+        let (mut store, mut free, _) = Store::open(&storage)?;
+        let next = Checkpoint::of(store.superblock());
+        store.grow(&mut free, n, &next, td_db::db::Pins::NONE)?;
+    }
+    let v = verify_storage(&storage, line)?;
+    if v.findings > 0 {
+        return Err(FileError::Findings(v.findings));
+    }
+    Ok((summary, v))
 }

@@ -153,6 +153,17 @@ pub struct Selected {
 /// A newest checkpoint present in only one copy is complete: its pages
 /// were synced before either copy was written (DESIGN.md §6).
 pub fn select(storage: &dyn Storage) -> Result<Selected, Error> {
+    choose(storage, true)
+}
+
+/// [`select`] writing nothing: `repaired` says that the newest copy's
+/// twin would be rewritten, which an open does (DESIGN.md §17's
+/// offline verify).
+pub fn select_read_only(storage: &dyn Storage) -> Result<Selected, Error> {
+    choose(storage, false)
+}
+
+fn choose(storage: &dyn Storage, repair: bool) -> Result<Selected, Error> {
     let mut copies: [Option<Superblock>; 4] = [None; 4];
     let mut buf = [0u8; LEN];
     let mut marked = false;
@@ -191,12 +202,14 @@ pub fn select(storage: &dyn Storage) -> Result<Selected, Error> {
     let mut repaired = false;
     for (slot, twin) in slots.into_iter().zip(twins) {
         if twin != Some(sb) {
-            sb.encode(slot, &mut buf);
-            storage.write_at(&buf, u64::from(slot) * BLOCK64)?;
+            if repair {
+                sb.encode(slot, &mut buf);
+                storage.write_at(&buf, u64::from(slot) * BLOCK64)?;
+            }
             repaired = true;
         }
     }
-    if repaired {
+    if repaired && repair {
         storage.sync()?;
     }
     Ok(Selected {

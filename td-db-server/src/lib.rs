@@ -8,6 +8,7 @@
 //! writer, and the serving process (section 16): the store file
 //! (section 3), its configuration, and the threads that serve it.
 
+pub mod audit;
 pub mod catalog;
 pub mod config;
 pub mod exec;

@@ -16,6 +16,7 @@
 //! (DESIGN.md §12).
 
 mod access;
+mod audit;
 mod build;
 mod eval;
 mod lookup;
@@ -41,6 +42,9 @@ mod tests;
 use crate::catalog::{self, head_is, HEAD_KEY};
 pub use access::Maintain;
 use access::{SnapAccess, TxAccess};
+pub use audit::{
+    empty_state, Audited, Problem, Shown, ALIVE_ROWS, AUDIT_EXTRA, BLOB_BATCH, STOPPED, UNDECODABLE,
+};
 pub use build::{BuildStep, Builder, ProgramStep, Work, BUILD_SLICE, BUSY_MIGRATION};
 use std::cell::RefCell;
 use std::hash::BuildHasher;

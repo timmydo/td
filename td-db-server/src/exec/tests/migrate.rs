@@ -184,7 +184,7 @@ fn a_first_version_reopens_to_its_catalog_and_plans() {
 /// td-mta's store at version 2: three columns on `accounts` (a number
 /// and a text defaulted, one nullable), a new table with its index and foreign
 /// key, a role, and statements reading and writing them.
-fn mta_v2() -> String {
+pub(super) fn mta_v2() -> String {
     let src = format!("{MTA}{MTA_SEED}")
         .replace(
             "store mail version 1;",
