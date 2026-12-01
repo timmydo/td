@@ -2054,9 +2054,9 @@ td-jpeg/src/lib.rs	allocation-macro	1
 td-jpeg/src/lib.rs	unchecked-growth-or-clone	26
 td-jpeg/src/progressive.rs	unchecked-growth-or-clone	2
 td-json/src/lib.rs	allocating-constructor	2
-td-json/src/lib.rs	allocating-conversion	23
+td-json/src/lib.rs	allocating-conversion	20
 td-json/src/lib.rs	allocation-macro	7
-td-json/src/lib.rs	unchecked-growth-or-clone	29
+td-json/src/lib.rs	unchecked-growth-or-clone	27
 td-kexec/src/main.rs	allocating-conversion	4
 td-kexec/src/main.rs	allocation-macro	16
 td-kv/src/lib.rs	allocating-conversion	10
@@ -2195,9 +2195,9 @@ td-mail/src/jmap/client.rs	allocating-conversion	87
 td-mail/src/jmap/client.rs	allocation-macro	94
 td-mail/src/jmap/client.rs	unchecked-growth-or-clone	39
 td-mail/src/jmap/types.rs	allocating-constructor	5
-td-mail/src/jmap/types.rs	allocating-conversion	11
+td-mail/src/jmap/types.rs	allocating-conversion	12
 td-mail/src/jmap/types.rs	allocation-macro	4
-td-mail/src/jmap/types.rs	unchecked-growth-or-clone	31
+td-mail/src/jmap/types.rs	unchecked-growth-or-clone	33
 td-mail/src/keybindings.rs	allocating-conversion	3
 td-mail/src/log.rs	allocating-conversion	2
 td-mail/src/log.rs	allocation-macro	10

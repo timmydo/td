@@ -3,7 +3,7 @@
 //! Unlike the arena parser it does not reject duplicate keys; like that parser
 //! it applies no I-JSON scalar policy. Retained-response producers own those rules.
 #![cfg_attr(clippy, deny(warnings))]
-use std::fmt;
+use core::fmt;
 
 /// Scanner frame capacity, independent of the arena parser's 128-frame limit.
 pub const MAX_DEPTH: usize = 160;
@@ -28,7 +28,7 @@ impl fmt::Display for Error {
         })
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
@@ -576,7 +576,7 @@ impl Scanner {
                 let used = used + 1;
                 if used == length {
                     character = Some(
-                        std::str::from_utf8(bytes.get(..usize::from(length)).ok_or(Error::State)?)
+                        core::str::from_utf8(bytes.get(..usize::from(length)).ok_or(Error::State)?)
                             .map_err(|_| Error::Syntax)?
                             .chars()
                             .next()

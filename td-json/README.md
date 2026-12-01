@@ -1,9 +1,10 @@
 # td-json
 
-Shared std-only JSON support for td applications. The owned `Json` value,
-parser, writer and `json!` macro allocate for their values. They preserve
-number lexemes and object insertion order; parsing rejects duplicate keys
-and limits nesting to `MAX_DEPTH`.
+Shared `no_std` JSON support for td applications (`td-std/DESIGN.md`):
+heap types come from td-std and parser backing from td-alloc. The owned
+`Json` value, parser, writer and `json!` macro allocate for their
+values. They preserve number lexemes and object insertion order; parsing
+rejects duplicate keys and limits nesting to `MAX_DEPTH`.
 
 ## Incremental strings
 
@@ -110,8 +111,10 @@ extremes and escaping bounds.
 The mail portable build pins this crate's manifest and lock in
 `builder/src/crypto_policy.rs` and refuses an automatic `build.rs`.
 Manifest or lock changes require a matching reviewed policy amendment;
-ordinary source changes do not change those pins. The crate remains std-only
-and shared by other td consumers. Unsafe code is forbidden crate-wide; the
+ordinary source changes do not change those pins. The crate is shared by
+other td consumers; the recipes that compile it by direct rustc (td-boot,
+td-install, td-luks and td-install-qemu-test) build td-std's rlib before
+it. Unsafe code is forbidden crate-wide; the
 incremental string module denies warnings during Clippy runs.
 
 ## Borrowed token arena

@@ -184,7 +184,7 @@ fn the_manifest_names_the_calendar_the_json_writer_and_the_toolkit() {
         .collect();
     assert_eq!(
         names,
-        ["td-alloc", "td-civil", "td-dua", "td-json", "td-ui"]
+        ["td-alloc", "td-civil", "td-dua", "td-json", "td-std", "td-ui"]
     );
     assert!(!lock.contains("source ="), "no registry or git source");
 }

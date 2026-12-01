@@ -2,7 +2,7 @@
 //! Strings (including keys) decode in place. Object iteration is sorted by
 //! decoded key; array order is preserved. A failure invalidates both backings.
 use crate::MAX_DEPTH;
-use std::fmt;
+use core::fmt;
 
 /// Caller ceilings checked before byte inspection, container entry or token use.
 /// Every value (including a container) and every object key consumes one token.
@@ -50,7 +50,7 @@ impl Token {
         kind: Kind::Null,
     };
 }
-const _: () = assert!(std::mem::size_of::<Token>() == 16);
+const _: () = assert!(core::mem::size_of::<Token>() == 16);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ErrorKind {
@@ -69,7 +69,7 @@ impl fmt::Display for Error {
         write!(f, "JSON arena {:?} at byte {}", self.kind, self.offset)
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 /// The immutable borrows keep token offsets bound to their decoded backing.
 pub struct Document<'a> {
@@ -244,14 +244,14 @@ impl<'a> Value<'a> {
         for _ in 0..object.left {
             let token = self.tokens.get(index as usize).copied()?;
             match raw_span(self.bytes, token)?.cmp(name.as_bytes()) {
-                std::cmp::Ordering::Equal => {
+                core::cmp::Ordering::Equal => {
                     return Some(Self {
                         index: index.checked_add(1)?,
                         ..self
                     })
                 }
-                std::cmp::Ordering::Greater => return None,
-                std::cmp::Ordering::Less => index = token.next,
+                core::cmp::Ordering::Greater => return None,
+                core::cmp::Ordering::Less => index = token.next,
             }
         }
         None
@@ -325,7 +325,7 @@ fn span(bytes: &[u8], token: Token) -> Option<&str> {
 fn checked_utf8(bytes: &[u8]) -> Option<&str> {
     #[cfg(test)]
     tests::UTF8_BYTES.with(|count| count.set(count.get().saturating_add(bytes.len() as u64)));
-    std::str::from_utf8(bytes).ok()
+    core::str::from_utf8(bytes).ok()
 }
 fn raw_span(bytes: &[u8], token: Token) -> Option<&[u8]> {
     if !matches!(token.kind, Kind::String | Kind::Key | Kind::Number) {
@@ -438,7 +438,10 @@ mod sealed {
 }
 /// Stable caller-provided backing. Sealed to slices and budgeted buffers so a
 /// storage implementation cannot substitute a different arena between turns.
-pub trait Storage<T>: sealed::Storage + std::ops::Deref<Target = [T]> + std::ops::DerefMut {}
+pub trait Storage<T>:
+    sealed::Storage + core::ops::Deref<Target = [T]> + core::ops::DerefMut
+{
+}
 impl<T> Storage<T> for &mut [T] {}
 impl<T> Storage<T> for td_alloc::Buffer<T> {}
 
@@ -480,8 +483,8 @@ impl<B, T> fmt::Display for Refusal<B, T> {
         self.error.fmt(out)
     }
 }
-impl<B, T> std::error::Error for Refusal<B, T> {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl<B, T> core::error::Error for Refusal<B, T> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         Some(&self.error)
     }
 }
@@ -542,8 +545,8 @@ pub struct Parser<B: Storage<u8>, T: Storage<Token>> {
     mode: Mode,
     failed: Option<Error>,
 }
-const _: () = assert!(std::mem::size_of::<Cursor<'_>>() <= 4096);
-const _: () = assert!(std::mem::size_of::<OwnedCursor>() <= 4096);
+const _: () = assert!(core::mem::size_of::<Cursor<'_>>() <= 4096);
+const _: () = assert!(core::mem::size_of::<OwnedCursor>() <= 4096);
 impl<B: Storage<u8>, T: Storage<Token>> Parser<B, T> {
     /// Parse only the occupied prefix of a preallocated byte arena. Constructor
     /// refusal returns the same boxes/slices; no allocation or wiping occurs.
@@ -706,7 +709,7 @@ impl<B: Storage<u8>, T: Storage<Token>> Parser<B, T> {
                     .get(..self.input_len)
                     .and_then(|bytes| bytes.get(self.position..self.position + width))
                     .ok_or(self.error(ErrorKind::Syntax))?;
-                std::str::from_utf8(bytes).map_err(|_| self.error(ErrorKind::Syntax))?;
+                core::str::from_utf8(bytes).map_err(|_| self.error(ErrorKind::Syntax))?;
                 self.position += width;
                 Ok(())
             }

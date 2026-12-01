@@ -12,10 +12,22 @@ use crate::types::{Recipe, Step};
 
 pub use crate::td_boot_protocol::{EFI_BOOT_FILE, EFI_INITRD_PATH};
 /// Shared allocation library source for direct-rustc JSON consumers.
+/// td-alloc's sources and td-std's one file, the heap facade td-json takes
+/// (td-std/DESIGN.md), for the recipes that build them by direct rustc.
 pub fn allocation_sources() -> Vec<Step> {
-    let mut steps = vec![Step::MkDir {
-        path: "{src}/td-alloc/src".into(),
-    }];
+    let mut steps = vec![
+        Step::MkDir {
+            path: "{src}/td-alloc/src".into(),
+        },
+        Step::MkDir {
+            path: "{src}/td-std/src".into(),
+        },
+        Step::WriteFile {
+            path: "{src}/td-std/src/lib.rs".into(),
+            content: include_str!("../../td-std/src/lib.rs").into(),
+            exec: false,
+        },
+    ];
     for (name, content) in [
         ("owned.rs", include_str!("../../td-alloc/src/owned.rs")),
         ("lib.rs", include_str!("../../td-alloc/src/lib.rs")),

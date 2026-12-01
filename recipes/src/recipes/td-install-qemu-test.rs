@@ -75,10 +75,21 @@ pub fn recipe() -> Recipe {
                         &[][..],
                     ),
                     (
+                        "td_std",
+                        "{src}/td-std/src/lib.rs",
+                        "{root}/libtd_std.rlib",
+                        &[][..],
+                    ),
+                    (
                         "td_json",
                         "{src}/td-json/src/lib.rs",
                         "{root}/libtd_json.rlib",
-                        &["--extern", "td_alloc={root}/libtd_alloc.rlib"],
+                        &[
+                            "--extern",
+                            "td_alloc={root}/libtd_alloc.rlib",
+                            "--extern",
+                            "td_std={root}/libtd_std.rlib",
+                        ][..],
                     ),
                 ] {
                     let mut args = vec![

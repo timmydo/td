@@ -19,6 +19,7 @@ name = "td-json"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
+ "td-std",
 ]
 
 [[package]]
@@ -29,3 +30,7 @@ dependencies = [
  "td-fs",
  "td-json",
 ]
+
+[[package]]
+name = "td-std"
+version = "0.1.0"

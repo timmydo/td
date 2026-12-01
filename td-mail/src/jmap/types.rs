@@ -700,9 +700,9 @@ impl ToJson for Email {
             .set("preview", &self.preview)
             .set("textBody", &self.text_body)
             .set("htmlBody", &self.html_body)
-            .set("bodyValues", &self.body_values)
-            .set("keywords", &self.keywords)
-            .set("mailboxIds", &self.mailbox_ids)
+            .set("bodyValues", sorted_object(&self.body_values))
+            .set("keywords", sorted_object(&self.keywords))
+            .set("mailboxIds", sorted_object(&self.mailbox_ids))
             .set("messageId", &self.message_id)
             .set("references", &self.references)
             .set("attachments", &self.attachments);
@@ -857,6 +857,17 @@ impl BodyValue {
             is_truncated: def_bool(obj, "isTruncated")?,
         })
     }
+}
+
+/// A map as a JSON object with its keys sorted: a `HashMap`'s own order is
+/// not reproducible, and a cache entry must re-serialise to the same bytes.
+pub(crate) fn sorted_object<V: ToJson>(map: &HashMap<String, V>) -> Json {
+    let mut pairs: Vec<(String, Json)> = map
+        .iter()
+        .map(|(key, value)| (key.clone(), value.to_json()))
+        .collect();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    Json::Obj(pairs)
 }
 
 impl ToJson for BodyValue {
@@ -1386,5 +1397,17 @@ mod tests {
         ] {
             assert!(EmailQueryResponse::from_json(&value).is_err());
         }
+    }
+
+    #[test]
+    fn a_hash_map_serialises_with_its_keys_sorted() {
+        let mut map = HashMap::new();
+        for key in ["m", "b", "z", "a", "q"] {
+            map.insert(key.to_string(), true);
+        }
+        assert_eq!(
+            sorted_object(&map).to_string(),
+            r#"{"a":true,"b":true,"m":true,"q":true,"z":true}"#
+        );
     }
 }

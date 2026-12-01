@@ -150,7 +150,7 @@ pub struct SpamModel {
 impl ToJson for SpamModel {
     fn to_json(&self) -> Json {
         ObjectBuilder::new()
-            .set("tokens", &self.tokens)
+            .set("tokens", crate::jmap::types::sorted_object(&self.tokens))
             .set("spam_messages", self.spam_messages)
             .set("ham_messages", self.ham_messages)
             .build()

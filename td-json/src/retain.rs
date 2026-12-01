@@ -5,15 +5,15 @@ pub enum Error {
     Capacity,
     InvalidState,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::Capacity => "retained fragment capacity",
             Self::InvalidState => "invalid retained fragment state",
         })
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 /// Owns one fixed backing identity and checked prefix length without allocation.
 /// The producer reports only bytes it actually wrote through tail. A refusal is
 /// sticky; replacing a source or retrying with another backing renews no authority.
@@ -78,7 +78,7 @@ impl<'w> Window<'w> {
         self.backing.get(..self.used).ok_or(Error::InvalidState)
     }
 }
-const _: () = assert!(std::mem::size_of::<Window<'_>>() <= 4 * std::mem::size_of::<usize>());
+const _: () = assert!(core::mem::size_of::<Window<'_>>() <= 4 * core::mem::size_of::<usize>());
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {

@@ -579,12 +579,15 @@ pub fn recipe() -> Recipe {
             &["--extern", "td_fido={root}/libtd_fido.rlib"],
         ),
         ("td_alloc", "{src}/td-alloc/src/owned.rs", &[]),
+        ("td_std", "{src}/td-std/src/lib.rs", &[]),
         (
             "td_json",
             "{src}/td-json/src/lib.rs",
             &[
                 "--extern",
                 "td_alloc={root}/libtd_alloc.rlib",
+                "--extern",
+                "td_std={root}/libtd_std.rlib",
                 "-L",
                 "dependency={root}",
             ],
@@ -701,6 +704,7 @@ mod tests {
                 "td-fido",
                 "td-json",
                 "td-alloc",
+                "td-std",
                 "td-luks",
                 "td-encoding",
                 "td-protector",

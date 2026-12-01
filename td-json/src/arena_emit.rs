@@ -11,15 +11,15 @@ pub enum Error {
     Invalid,
     Limit,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         out.write_str(match self {
             Self::Invalid => "JSON emission state invalid",
             Self::Limit => "JSON emission byte or depth ceiling",
         })
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 /// One immutable arena and bounded writer. Moving this owner preserves every
 /// source position. Each poll performs at most 256 transitions, each copying
@@ -31,8 +31,8 @@ pub struct OwnedEmitter {
     document: arena::OwnedDocument,
     emitter: Emitter,
 }
-impl std::fmt::Debug for OwnedEmitter {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for OwnedEmitter {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         out.write_str("OwnedEmitter(<redacted>)")
     }
 }
@@ -49,18 +49,18 @@ impl Refusal {
         self.document
     }
 }
-impl std::fmt::Debug for Refusal {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for Refusal {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         out.debug_tuple("Refusal").field(&self.error).finish()
     }
 }
-impl std::fmt::Display for Refusal {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Refusal {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         self.error.fmt(out)
     }
 }
-impl std::error::Error for Refusal {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for Refusal {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         Some(&self.error)
     }
 }
@@ -139,9 +139,9 @@ impl OwnedEmitter {
         self.document
     }
 }
-const _: () = assert!(std::mem::size_of::<OwnedEmitter>() <= 8192);
+const _: () = assert!(core::mem::size_of::<OwnedEmitter>() <= 8192);
 
-const _: () = assert!(std::mem::size_of::<BorrowedEmitter<'_>>() <= 8192);
+const _: () = assert!(core::mem::size_of::<BorrowedEmitter<'_>>() <= 8192);
 
 /// Bounded emission while the immutable source remains with its enclosing
 /// request owner. Uses the same engine and limits as OwnedEmitter, without
@@ -151,8 +151,8 @@ pub struct BorrowedEmitter<'a> {
     document: arena::Document<'a>,
     emitter: Emitter,
 }
-impl std::fmt::Debug for BorrowedEmitter<'_> {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for BorrowedEmitter<'_> {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         out.write_str("BorrowedEmitter(<redacted>)")
     }
 }
@@ -522,7 +522,7 @@ impl string::Source for TextSource<'_, '_> {
         } else {
             self.bytes
                 .get(*self.offset..end)
-                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .and_then(|bytes| core::str::from_utf8(bytes).ok())
                 .and_then(|text| text.chars().next())
                 .ok_or(Error::Invalid)?
         };
@@ -530,7 +530,7 @@ impl string::Source for TextSource<'_, '_> {
         Ok(string::Scalar::Value(scalar))
     }
 }
-const _: () = assert!(std::mem::size_of::<Emitter>() <= 8192);
+const _: () = assert!(core::mem::size_of::<Emitter>() <= 8192);
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]

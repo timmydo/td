@@ -432,12 +432,12 @@ mod tests {
                 );
             }
             if stem == "td-boot" {
-                // Its td-fido, td-fat, td-tpm, td-alloc, td-json, td-luks and
-                // td-protector rlibs, then the binary, under each of two
-                // roots.
+                // Its td-fido, td-fat, td-tpm, td-alloc, td-std, td-json,
+                // td-luks and td-protector rlibs, then the binary, under each
+                // of two roots.
                 assert_eq!(
                     remap_sources.len(),
-                    16,
+                    18,
                     "td-boot must build its libraries and binary at two roots"
                 );
                 let mut roots = remap_sources.clone();
@@ -447,7 +447,7 @@ mod tests {
                 for root in &roots {
                     assert_eq!(
                         remap_sources.iter().filter(|seen| *seen == root).count(),
-                        8,
+                        9,
                         "td-boot must build its libraries and binary under each root"
                     );
                 }
@@ -1008,6 +1008,7 @@ mod named_dirs_tests {
                 file("td-install-qemu-test", "src/protocol.rs"),
                 file("td-install", "src/timezones.rs"),
                 file("td-profiler", "src/contract.rs"),
+                "td-std".to_string(),
                 file("td-update", "src/upstream.rs"),
             ],
             "the shared modules' production embeds, by file"

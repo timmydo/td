@@ -7,15 +7,15 @@ pub enum Error<E> {
     Source(E),
     InvalidState(Role),
 }
-impl<E: std::fmt::Display> std::fmt::Display for Error<E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<E: core::fmt::Display> core::fmt::Display for Error<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Source(error) => write!(f, "JSON string array source: {error}"),
             Self::InvalidState(_) => f.write_str("invalid JSON string array state"),
         }
     }
 }
-impl<E: std::error::Error + 'static> std::error::Error for Error<E> {}
+impl<E: core::error::Error + 'static> core::error::Error for Error<E> {}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Event {
     Yield,

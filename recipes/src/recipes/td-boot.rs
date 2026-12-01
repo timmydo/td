@@ -635,8 +635,10 @@ pub fn recipe() -> Recipe {
         steps.push(library(root, "td_fido", "td-fido", &[]));
         steps.push(library(root, "td_fat", "td-fat", &[]));
         steps.push(library(root, "td_tpm", "td-tpm", &["td_fido"]));
-        steps.push(library(root, "td_alloc", "td-alloc", &[]));
-        steps.push(library(root, "td_json", "td-json", &["td_alloc"]));
+        for (name, krate) in [("td_alloc", "td-alloc"), ("td_std", "td-std")] {
+            steps.push(library(root, name, krate, &[]));
+        }
+        steps.push(library(root, "td_json", "td-json", &["td_alloc", "td_std"]));
         steps.push(library(root, "td_luks", "td-luks", &["td_fido", "td_json"]));
         steps.push(library(
             root,
@@ -688,6 +690,7 @@ mod tests {
                 "td-fido",
                 "td-json",
                 "td-alloc",
+                "td-std",
                 "td-luks",
                 "td-encoding",
                 "td-protector",

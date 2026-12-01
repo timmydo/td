@@ -29,6 +29,7 @@
 //! `json!`) is bounded by the program's own source, and the recursive writer
 //! and `PartialEq` inherit that bound.
 
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 #![deny(
     clippy::unwrap_used,
@@ -47,10 +48,11 @@ pub mod scan;
 pub mod string;
 pub mod string_array;
 
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
-use std::fmt;
-use std::ops::Index;
+use core::fmt;
+use core::ops::Index;
+use td_std::borrow::Cow;
+use td_std::collections::{BTreeMap, BTreeSet};
+use td_std::prelude::*;
 
 /// Deepest array/object nesting the parser accepts.
 pub const MAX_DEPTH: usize = 128;
@@ -208,7 +210,7 @@ impl Json {
                 let key = key.into();
                 let value = value.into();
                 match o.iter_mut().find(|(k, _)| *k == key) {
-                    Some(slot) => Some(std::mem::replace(&mut slot.1, value)),
+                    Some(slot) => Some(core::mem::replace(&mut slot.1, value)),
                     None => {
                         o.push((key, value));
                         None
@@ -283,7 +285,7 @@ impl ObjectBuilder {
     /// Set `key`, returning the value it replaced.
     pub fn insert(&mut self, key: String, value: Json) -> Option<Json> {
         match self.pairs.iter_mut().find(|(k, _)| *k == key) {
-            Some(slot) => Some(std::mem::replace(&mut slot.1, value)),
+            Some(slot) => Some(core::mem::replace(&mut slot.1, value)),
             None => {
                 self.pairs.push((key, value));
                 None
@@ -495,28 +497,6 @@ impl<K: Into<String>, V: Into<Json>> From<BTreeMap<K, V>> for Json {
     }
 }
 
-/// Hash order is not reproducible, so map entries are emitted key-sorted —
-/// the same order a `BTreeMap` (and hence `serde_json`) would give.
-impl<K: AsRef<str>, V: ToJson> ToJson for HashMap<K, V> {
-    fn to_json(&self) -> Json {
-        let mut pairs: Vec<(String, Json)> = self
-            .iter()
-            .map(|(k, v)| (k.as_ref().to_string(), v.to_json()))
-            .collect();
-        pairs.sort_by(|a, b| a.0.cmp(&b.0));
-        Json::Obj(pairs)
-    }
-}
-
-impl<K: Into<String>, V: Into<Json>> From<HashMap<K, V>> for Json {
-    fn from(m: HashMap<K, V>) -> Json {
-        let mut pairs: Vec<(String, Json)> =
-            m.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
-        pairs.sort_by(|a, b| a.0.cmp(&b.0));
-        Json::Obj(pairs)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Writing
 // ---------------------------------------------------------------------------
@@ -657,7 +637,7 @@ fn write_escaped<W: fmt::Write>(s: &str, out: &mut W) -> fmt::Result {
         let mut encoded = [0; 6];
         let used = string::encode(c, &mut encoded).ok_or(fmt::Error)?;
         let escaped =
-            std::str::from_utf8(encoded.get(..used).ok_or(fmt::Error)?).map_err(|_| fmt::Error)?;
+            core::str::from_utf8(encoded.get(..used).ok_or(fmt::Error)?).map_err(|_| fmt::Error)?;
         out.write_str(escaped)?;
         run = idx.saturating_add(c.len_utf8());
     }
@@ -684,7 +664,7 @@ impl fmt::Display for ParseError {
     }
 }
 
-impl std::error::Error for ParseError {}
+impl core::error::Error for ParseError {}
 
 /// Parse one JSON document. Leading and trailing whitespace is fine; trailing
 /// content is not.
@@ -704,7 +684,7 @@ pub fn parse(input: &str) -> Result<Json, ParseError> {
 
 /// `parse` over bytes, which must be UTF-8.
 pub fn parse_slice(bytes: &[u8]) -> Result<Json, ParseError> {
-    match std::str::from_utf8(bytes) {
+    match core::str::from_utf8(bytes) {
         Ok(s) => parse(s),
         Err(e) => Err(ParseError {
             offset: e.valid_up_to(),
@@ -713,7 +693,7 @@ pub fn parse_slice(bytes: &[u8]) -> Result<Json, ParseError> {
     }
 }
 
-impl std::str::FromStr for Json {
+impl core::str::FromStr for Json {
     type Err = ParseError;
     fn from_str(s: &str) -> Result<Json, ParseError> {
         parse(s)
@@ -826,7 +806,7 @@ impl Parser<'_> {
         let lex = self
             .b
             .get(start..self.i)
-            .and_then(|s| std::str::from_utf8(s).ok())
+            .and_then(|s| core::str::from_utf8(s).ok())
             .ok_or_else(|| self.err("malformed number"))?;
         // The lexeme is kept verbatim and re-emitted verbatim, so a malformed
         // one must not slip through and become invalid output later.
@@ -964,7 +944,7 @@ impl Parser<'_> {
         let mut o: Vec<(String, Json)> = Vec::new();
         // Past a few keys, a set: a scan of the Vec at each key would be
         // quadratic, seconds for one hostile line.
-        let mut keys: Option<std::collections::HashSet<String>> = None;
+        let mut keys: Option<BTreeSet<String>> = None;
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.bump();
@@ -1088,11 +1068,19 @@ macro_rules! json {
     };
 }
 
+/// What the exported macros expand to in their caller's crate, which may be
+/// no_std: td-std's `vec!` and `Vec`, reached through `$crate`.
+#[doc(hidden)]
+pub mod __private {
+    pub use td_std::vec;
+    pub use td_std::vec::Vec;
+}
+
 #[macro_export]
 #[doc(hidden)]
 macro_rules! __json_vec {
     ($($content:tt)*) => {
-        ::std::vec![$($content)*]
+        $crate::__private::vec![$($content)*]
     };
 }
 
@@ -1247,7 +1235,7 @@ macro_rules! __json_internal {
     };
 
     ([]) => {
-        $crate::Json::Arr(::std::vec::Vec::new())
+        $crate::Json::Arr($crate::__private::Vec::new())
     };
 
     ([ $($tt:tt)+ ]) => {
@@ -1255,7 +1243,7 @@ macro_rules! __json_internal {
     };
 
     ({}) => {
-        $crate::Json::Obj(::std::vec::Vec::new())
+        $crate::Json::Obj($crate::__private::Vec::new())
     };
 
     ({ $($tt:tt)+ }) => {
@@ -1283,6 +1271,21 @@ macro_rules! __json_internal {
 )]
 mod tests {
     use super::*;
+
+    /// The exported macros expand in their caller's crate, which may be
+    /// no_std, so nothing before this module, macros included, names std.
+    #[test]
+    fn production_and_its_macros_name_no_std() {
+        let source = include_str!("lib.rs");
+        let production = source.split("\n#[cfg(test)]\n").next().unwrap();
+        for (at, _) in production.match_indices("std::") {
+            let before = production[..at].chars().next_back();
+            assert!(
+                before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_'),
+                "production names std at byte {at}"
+            );
+        }
+    }
 
     fn p(s: &str) -> Json {
         parse(s).unwrap()
@@ -1809,12 +1812,6 @@ mod tests {
         bt.insert("a".into(), json!(2));
         assert_eq!(Json::from(bt.clone()).to_string(), r#"{"a":2,"b":1}"#);
         assert_eq!(Json::from(&bt).to_string(), r#"{"a":2,"b":1}"#);
-
-        let mut hm: HashMap<String, u32> = HashMap::new();
-        hm.insert("b".into(), 1);
-        hm.insert("a".into(), 2);
-        assert_eq!(Json::from(hm.clone()).to_string(), r#"{"a":2,"b":1}"#);
-        assert_eq!(Json::from(&hm).to_string(), r#"{"a":2,"b":1}"#);
     }
 
     #[test]
