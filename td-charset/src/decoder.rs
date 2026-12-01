@@ -29,12 +29,12 @@ impl Decoded {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Finished;
-impl std::fmt::Display for Finished {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Finished {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("decoder already finished")
     }
 }
-impl std::error::Error for Finished {}
+impl core::error::Error for Finished {}
 
 /// Fixed-state scalar decoder. Feed bytes with push, drain each returned batch,
 /// then finish exactly at end of stream. Chunk boundaries have no significance.
@@ -110,7 +110,7 @@ impl Decoder {
         match self.encoding {
             Encoding::Utf8 => {
                 let bytes = self.pending.get(..self.len)?;
-                match std::str::from_utf8(bytes) {
+                match core::str::from_utf8(bytes) {
                     Ok(s) => s.chars().next().map(|ch| (ch.len_utf8(), Some(ch))),
                     Err(e) if e.valid_up_to() != 0 => Some((1, Some(char::from(a)))),
                     Err(e) => e.error_len().map(|n| (n, None)),

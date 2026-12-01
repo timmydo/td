@@ -1,8 +1,9 @@
 # Shared legacy character decoding
 
-`td-charset` is a std-only, safe Rust library for decoding untrusted text.
-It depends on no application, locale, system iconv, runtime codec or external
-crate. Its algorithms follow the [WHATWG Encoding Standard](https://encoding.spec.whatwg.org/).
+`td-charset` is a `no_std` (`td-std/DESIGN.md`), safe Rust library for
+decoding untrusted text. It depends on no application, locale, system
+iconv, runtime codec or external crate. Its algorithms follow the
+[WHATWG Encoding Standard](https://encoding.spec.whatwg.org/).
 The exact mapping and label data, license, hashes and offline regeneration
 contract live in [data/README.md](data/README.md).
 
@@ -49,14 +50,15 @@ EUC-KR includes the Windows extensions in the WHATWG index.
 
 `decode` is a convenience whole-input wrapper with a caller-chosen maximum
 UTF-8 output length. It grows through td-alloc's fallible reservation
-(`td-alloc/DESIGN.md`), its one dependency, and returns OutputLimit for
-length, arithmetic or allocation refusal, publishing no partial string.
-The limit bounds string length, not allocator capacity or RSS; callers with
-strict resident-memory budgets use the allocation-free streaming API.
-CPU work is linear in supplied bytes, with fixed table bounds. Label lookup
-uses a fixed roster and linear whitespace trimming; callers bound metadata.
-No API normalizes Unicode, removes controls, sanitizes HTML or strips BOMs
-implicitly. Decoding is not a security/content validation boundary.
+(`td-alloc/DESIGN.md`), the dependency it has beside td-std, and returns
+OutputLimit for length, arithmetic or allocation refusal, publishing no
+partial string. The limit bounds string length, not allocator capacity or
+RSS; callers with strict resident-memory budgets use the allocation-free
+streaming API. CPU work is linear in supplied bytes, with fixed table
+bounds. Label lookup uses a fixed roster and linear whitespace trimming;
+callers bound metadata. No API normalizes Unicode, removes controls,
+sanitizes HTML or strips BOMs implicitly. Decoding is not a
+security/content validation boundary.
 
 ## Charset sniffing
 
@@ -103,13 +105,13 @@ copies it to `files/share/licenses/td-charset/LICENSE-WHATWG`. A build
 from the checkout, such as `./install-apps`, distributes nothing and
 has the file in the tree.
 
-Adoption must stage this crate and td-alloc in the consumer's recipe, as
-the one td-alloc instance the consumer already shares, so that one
-reservation scope covers both, and respect that consumer's deadlines,
-work budgets and charset policy. In particular
-`td-mime`'s strict ASCII/Latin-1 semantics and admitted labels cannot be
-replaced by WHATWG aliases without an explicit policy change.
-The existing `td-encoding` crate continues to own hex/base64 byte encodings.
+Adoption must stage this crate, td-std and td-alloc in the consumer's
+recipe, td-alloc as the one instance the consumer already shares, so that
+one reservation scope covers both, and respect that consumer's deadlines,
+work budgets and charset policy. In particular `td-mime`'s strict
+ASCII/Latin-1 semantics and admitted labels cannot be replaced by WHATWG
+aliases without an explicit policy change. The existing `td-encoding` crate
+continues to own hex/base64 byte encodings.
 
 The standalone gate runs tests and all-target Clippy. Tests cover published
 language vectors, all single-byte and two-byte mapping entries, every

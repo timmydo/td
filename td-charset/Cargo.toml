@@ -13,6 +13,7 @@ clippy-all-targets = true
 
 [dependencies]
 td-alloc = { path = "../td-alloc" }
+td-std = { path = "../td-std" }
 
 [lints.clippy]
 unwrap_used = "deny"

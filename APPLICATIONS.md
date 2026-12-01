@@ -3674,7 +3674,7 @@ granted Downloads (td-web/DESIGN.md §5, "Saving") read its own mount table and
 create, write, sync, empty and unlink a file (`openat`, `read`, `write`, `fsync`,
 `ftruncate`, `statx`, `unlink`), calls td-ui's shared-memory buffers and theme file
 already reach, and rename and link nothing, so `renameat2` and `linkat` stay off.
-td-charset, which decodes its pages' legacy encodings, is std-only and does no I/O:
+td-charset, which decodes its pages' legacy encodings, is no_std and does no I/O:
 its decoders call nothing, and td-web's decoded strings come from the allocator its threads already
 use, so it adds no number.
 

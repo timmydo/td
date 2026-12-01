@@ -1,5 +1,6 @@
 //! WHATWG labels, allocation-free incremental decoding and bounded charset sniffing.
 //! See DESIGN.md for the supported subset and policy boundaries.
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 #![deny(
     clippy::unwrap_used,
@@ -7,6 +8,8 @@
     clippy::panic,
     clippy::indexing_slicing
 )]
+
+use td_std::prelude::*;
 
 mod decoder;
 mod labels;
@@ -47,12 +50,12 @@ pub struct Text {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OutputLimit;
-impl std::fmt::Display for OutputLimit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for OutputLimit {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("decoded UTF-8 output limit or allocation failure")
     }
 }
-impl std::error::Error for OutputLimit {}
+impl core::error::Error for OutputLimit {}
 
 /// Decode with replacement and a caller-supplied UTF-8 byte ceiling. This raw
 /// decoder preserves BOMs. To strip a detected BOM use sniff::Selection::body.
