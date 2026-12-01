@@ -21,12 +21,13 @@ tens of connections to a few hundred, tens of writes per second, every
 operation bounded in time, memory and I/O. Its first intended consumer is
 td-mta; section 21 maps what td-mta uses.
 
-All four are pure `std` plus sibling crates: `td-db-types` on nothing;
-`td-db` on `td-alloc` (all growth), `td-primitives` (SHA-256) and
-`td-db-types`; `td-db-client` on `td-alloc`, `td-primitives`,
-`td-db-types` and `td-fs` (socket dialing and checks); `td-db-server`
-on all of those and `td-db-client`. A consumer such as td-mta depends on
-`td-db-client` alone and never links the engine. Tests use
+All four depend only on sibling crates: `td-db-types`, `no_std` over
+`core` alone (`td-std/DESIGN.md`), on nothing; `td-db` on `td-alloc`
+(all growth), `td-primitives` (SHA-256) and `td-db-types`;
+`td-db-client` on `td-alloc`, `td-primitives`, `td-db-types` and `td-fs`
+(socket dialing and checks); `td-db-server` on all of those and
+`td-db-client`. The other three are std. A consumer such as td-mta
+depends on `td-db-client` alone and never links the engine. Tests use
 `td_fs::TempDir`. `td-db`, `td-db-client` and `td-db-types` are
 `#![forbid(unsafe_code)]`. `td-db-server` `deny`s it and carries exactly
 one recorded surface, the btrfs no-copy-on-write file flag (section 3,

@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 //! td-db's column types and the worst-case widths their encodings take
 //! (`td-db/DESIGN.md` §9, §13): the one definition the engine's codec
