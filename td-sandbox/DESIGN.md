@@ -259,6 +259,36 @@ until explicitly removed there, independently of application removal.
 A running session keeps the generation it holds after removal; its next
 launch requires the runtime to be installed again.
 
+## Temporary files
+
+A sandbox has no scratch tree (td-authd/DESIGN.md, "Workload account
+ledger"): its jail's `/tmp` and `/var/tmp` are fresh tmpfs mounts of
+256 MiB each, in memory and gone when the session ends. That is too
+small and the wrong medium for builds and test suites, td's own among
+them: fixtures that write disk images or git repositories fill it, and
+td-builder refuses memory-backed build scratch.
+
+So the in-jail relay gives the command `TMPDIR=~/.tmp`, on the account's
+disk-backed home, in place of the `TMPDIR=/tmp` td-jail starts the entry
+with (APPLICATIONS.md §C). The directory is created mode 0700 when absent
+and set to 0700 when it has another mode. One that is not a directory
+the home's owner owns, a link or a file, is not used; that check is
+hygiene, not a boundary, since everything in the home is the account's
+already, and a grant view placed at `~/.tmp` passes it, its files
+then holding the temporary ones. When `~/.tmp` is not used or cannot be
+created, the command keeps the jail's `TMPDIR=/tmp`, so a damaged one
+never costs the sandbox a shell. The path is kept short on purpose:
+fixtures put Unix sockets below `TMPDIR`, and a socket path longer than
+107 bytes cannot be bound.
+
+`~/.tmp` persists like the rest of the home and is shared by the
+sandbox's concurrent sessions, where the jail's `/tmp` was fresh per
+session, so a fixed name under it can meet another session's or a
+crashed run's. Nothing empties it: remove its contents from a shell of
+the sandbox when no other session runs. Programs that ignore `TMPDIR`
+and name `/tmp` still get the tmpfs. The first launch creates it, so a
+launched sandbox's home always holds files ("Who keeps what").
+
 ## Authority
 
 A sandbox's processes run as its account inside and outside the jail.
@@ -456,8 +486,10 @@ record's removal, each request line and answer as root's intake parses
 them, home-relative grant paths, a held sandbox never created over and
 its adoption, the import's drops, adoptions, bounds, report and
 convergence after an interruption, `init-default`'s order, its refusal
-of a linked `~/sandbox` and its completion of a seed cut short, and a
-source pin that td-sandbox starts no program outside the jail.
+of a linked `~/sandbox` and its completion of a seed cut short, the
+command's `TMPDIR` replacing the jail's with `~/.tmp` and kept when a
+link or file stands there, and a source pin that td-sandbox starts no
+program outside the jail.
 td-authd's tests cover the intake's verbs, `status`, a creation that
 never goes over a held sandbox, the deletion's order, mark and home
 emptying, root's reading of a home by its listing and mark, the refusal

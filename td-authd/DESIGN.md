@@ -896,7 +896,8 @@ A workspace's account also gets a scratch tree, the persistent `/tmp`,
 need between calls, each call one jail, for temporary files and
 background jobs. It lies outside the home, since td-jail refuses a
 spec whose directories nest. A sandbox's shell is one launch, served by
-its jail's own temporary trees, so a sandbox has none
+its jail's own temporary trees and a `TMPDIR` in its home
+(td-sandbox/DESIGN.md, "Temporary files"), so a sandbox has none
 (`Kind::scratch`). The tree is `/var/lib/td/workload-scratch/UID`
 (`SCRATCH`), below a root-owned mode-0755 `workload-scratch` created
 when absent: a directory of root's and the account's group at mode
