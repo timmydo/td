@@ -16,6 +16,7 @@
 //! (DESIGN.md §12).
 
 mod access;
+mod build;
 mod eval;
 mod lookup;
 mod merge;
@@ -37,8 +38,10 @@ mod write;
 )]
 mod tests;
 
-use crate::catalog::{head_is, HEAD_KEY};
+use crate::catalog::{self, head_is, HEAD_KEY};
+pub use access::Maintain;
 use access::{SnapAccess, TxAccess};
+pub use build::{BuildStep, Builder, ProgramStep, Work, BUILD_SLICE, BUSY_MIGRATION};
 use std::cell::RefCell;
 use std::hash::BuildHasher;
 use td_alloc::{Budget, BudgetVec};
@@ -65,6 +68,11 @@ pub use vacuum::{Vacuum, VACUUM_MIN, VACUUM_SLICE};
 /// The `Busy` reason of an insert into a trigram index whose pending
 /// rows are at their cap (DESIGN.md §14): retry once a merge ran.
 pub const BUSY_TRIGRAM: &str = "trigram index pending full";
+/// A pending migration's program writing a table the active schema
+/// holds to an index, check or foreign key the new one drops or
+/// changes (DESIGN.md §15).
+pub(crate) const FROZEN: &str = "a migration command writes a table whose index, check or \
+                                 foreign key the new schema drops or changes";
 /// A posting block's numbers in the executor's scratch, room left for
 /// a merge's new ones before it splits.
 pub(crate) const SLOT: usize = postings::BLOCK + MERGE_ROWS;
@@ -241,8 +249,11 @@ pub(crate) struct LoopSlot {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct TableMeta {
     pub tree: u32,
-    /// The row format new rows are written in (DESIGN.md §15).
+    /// The row format rows are read in (DESIGN.md §15).
     pub format: u16,
+    /// The format new rows are written in: `format`, or a pending
+    /// migration's program's the active schema's (DESIGN.md §15).
+    pub write_format: u16,
     pub first: u32,
     pub ncols: usize,
     /// In [`Meta::keys`] and [`Meta::pos`].
@@ -413,6 +424,11 @@ pub struct Executor<'s> {
     pub(crate) meta: Meta<'s>,
     pub(crate) st: State,
     pub(crate) scr: Scr,
+    /// A pending migration's executor: the version and digest of the
+    /// active catalog the head must name, its own its pending digest.
+    pub(crate) base: Option<(u64, [u8; 32])>,
+    /// Table trees a pending migration's program does not write.
+    pub(crate) frozen: BudgetVec<u32>,
 }
 
 /// Bytes of the widest text column's trigram set among the schema's
@@ -518,6 +534,8 @@ impl<'s> Executor<'s> {
             meta,
             st,
             scr,
+            base: None,
+            frozen: BudgetVec::new(b).map_err(|_| ALLOC)?,
         })
     }
 
@@ -623,12 +641,11 @@ impl<'s> Executor<'s> {
         if snap.tree_info(CATALOG).map_err(ExecError::Store)?.is_none() {
             return Err(ExecError::SchemaChanged);
         }
-        let (version, digest) = (self.c.version(), self.c.digest());
         match snap
-            .get(CATALOG, HEAD_KEY, |v| head_is(v, version, digest))
+            .get(CATALOG, HEAD_KEY, |v| self.head(v, None))
             .map_err(ExecError::Store)?
         {
-            Some(true) => Ok(()),
+            Some(HeadIs::Current) => Ok(()),
             _ => Err(ExecError::SchemaChanged),
         }
     }
@@ -636,13 +653,45 @@ impl<'s> Executor<'s> {
     /// The same in the writer, first in every program the executor
     /// makes: an activation earlier in the group, or since the
     /// connection bound, aborts it `SchemaChanged`. One visit of the
-    /// transaction's (DESIGN.md §18).
-    pub(crate) fn current_in(&self, tx: &mut Tx<'_>) -> Result<(), Stop> {
-        let (version, digest) = (self.c.version(), self.c.digest());
-        if tx.get(CATALOG, HEAD_KEY, |v| head_is(v, version, digest))? != Some(true) {
-            return Err(Stop::Abort(Abort::SchemaChanged));
+    /// transaction's (DESIGN.md §18). A command's names the migration
+    /// it maintains, `pending`: its digest, zeros for none, and the
+    /// head's next tree its Begin left; another pending, begun or
+    /// ended since, is `Busy` ([`BUSY_MIGRATION`]).
+    pub(crate) fn current_in(
+        &self,
+        tx: &mut Tx<'_>,
+        pending: Option<([u8; 32], Option<u32>)>,
+    ) -> Result<(), Stop> {
+        match tx.get(CATALOG, HEAD_KEY, |v| self.head(v, pending))? {
+            Some(HeadIs::Current) => Ok(()),
+            Some(HeadIs::Busy) => Err(Stop::Error(Error::Busy(BUSY_MIGRATION))),
+            _ => Err(Stop::Abort(Abort::SchemaChanged)),
         }
-        Ok(())
+    }
+
+    /// What the stored head `v` says of this executor: its schema's
+    /// version, or a pending migration's executor's base and its own
+    /// digest pending; and the pending digest a command expects.
+    fn head(&self, v: &[u8], expect: Option<([u8; 32], Option<u32>)>) -> HeadIs {
+        let (pending, _) = catalog::head_pending(v).unwrap_or(([0xFF; 32], 0));
+        let next_tree = catalog::head_next_tree(v);
+        // A pending migration's executor is its own preparation's: one
+        // of the same source begun again after a cancel took other
+        // trees.
+        let current = match &self.base {
+            None => head_is(v, self.c.version(), self.c.digest()),
+            Some((version, digest)) => {
+                head_is(v, *version, digest)
+                    && pending == *self.c.digest()
+                    && next_tree == Some(self.c.next_tree())
+            }
+        };
+        match expect {
+            _ if !current => HeadIs::Changed,
+            Some((e, _)) if e != pending => HeadIs::Busy,
+            Some((_, Some(n))) if next_tree != Some(n) => HeadIs::Busy,
+            _ => HeadIs::Current,
+        }
     }
 
     /// Where the last query resumes; empty unless it was partial.
@@ -657,6 +706,25 @@ impl<'s> Executor<'s> {
             exec: RefCell::new(self),
             caller,
             calls,
+            hook: RefCell::new(None),
+        }
+    }
+
+    /// The same while a migration is pending: each row write goes
+    /// through `hook`, its [`Builder`], which keeps the builds. A
+    /// command without one while a migration is pending, or with one of
+    /// a migration no longer pending, is `Busy` ([`BUSY_MIGRATION`]).
+    pub fn command_building<'x>(
+        &'x mut self,
+        caller: &'x str,
+        calls: &'x [Call<'x>],
+        hook: &'x mut dyn Maintain,
+    ) -> Command<'x, 's> {
+        Command {
+            exec: RefCell::new(self),
+            caller,
+            calls,
+            hook: RefCell::new(Some(hook)),
         }
     }
 
@@ -863,6 +931,7 @@ impl<'s> Meta<'s> {
                 TableMeta {
                     tree: *c.tables().get(ti).ok_or(BAD)?,
                     format: *c.formats().get(ti).ok_or(BAD)?,
+                    write_format: *c.formats().get(ti).ok_or(BAD)?,
                     first: t.columns.start,
                     ncols: t.columns.len as usize,
                     key: (key_start, t.primary.len as usize),
@@ -971,16 +1040,61 @@ pub struct Command<'x, 's> {
     exec: RefCell<&'x mut Executor<'s>>,
     caller: &'x str,
     calls: &'x [Call<'x>],
+    hook: RefCell<Option<&'x mut dyn Maintain>>,
 }
 
 impl Program for Command<'_, '_> {
     fn run(&self, tx: &mut Tx<'_>) -> Result<(), Stop> {
-        let mut exec = self
-            .exec
-            .try_borrow_mut()
-            .map_err(|_| Stop::Error(Error::Invalid("the executor is running")))?;
-        exec.run_calls(tx, self.caller, self.calls)
+        let running = || Stop::Error(Error::Invalid("the executor is running"));
+        let mut exec = self.exec.try_borrow_mut().map_err(|_| running())?;
+        let mut hook = self.hook.try_borrow_mut().map_err(|_| running())?;
+        let expect = match hook.as_ref() {
+            Some(h) => {
+                let (d, n) = h.pending();
+                (*d, Some(n))
+            }
+            None => ([0; 32], None),
+        };
+        exec.current_in(tx, Some(expect))?;
+        // A migration's commands are its program's, run by its builder
+        // only (DESIGN.md §15).
+        let program = self.calls.iter().any(|c| {
+            exec.s
+                .statements()
+                .get(usize::from(c.statement))
+                .is_some_and(|st| st.migration)
+        });
+        if program {
+            return Err(Stop::Error(Error::Invalid(
+                "a migration command runs only as its migration's program",
+            )));
+        }
+        if let Some(h) = reborrow(&mut hook) {
+            h.begin();
+        }
+        exec.run_calls(tx, self.caller, self.calls, reborrow(&mut hook))?;
+        match reborrow(&mut hook) {
+            Some(h) => h.end(tx),
+            None => Ok(()),
+        }
     }
+}
+
+/// The hook for one use, its object's lifetime the borrow's.
+fn reborrow<'a>(h: &'a mut Option<&mut dyn Maintain>) -> Option<&'a mut dyn Maintain> {
+    match h {
+        Some(h) => Some(&mut **h),
+        None => None,
+    }
+}
+
+/// What a stored head says of an executor (`Executor::head`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeadIs {
+    Current,
+    /// Its schema's, another migration pending than the command keeps.
+    Busy,
+    Changed,
 }
 
 fn stop(f: Fail) -> Stop {
@@ -993,14 +1107,17 @@ fn stop(f: Fail) -> Stop {
 }
 
 impl Executor<'_> {
-    fn run_calls(&mut self, tx: &mut Tx<'_>, caller: &str, calls: &[Call<'_>]) -> Result<(), Stop> {
+    /// The calls, once the head is checked: each row write through
+    /// `hook` while a migration is pending.
+    pub(crate) fn run_calls(
+        &mut self,
+        tx: &mut Tx<'_>,
+        caller: &str,
+        calls: &[Call<'_>],
+        mut hook: Option<&mut dyn Maintain>,
+    ) -> Result<(), Stop> {
         // Nothing outlives a run: the queue starts empty every time.
-        self.st.fk_n = 0;
-        self.st.fk_used = 0;
-        self.st.fk_set.fill(u32::MAX);
-        // Slots, not outcomes, depend on the seed: the same per group.
-        self.st.fk_seed = (self.st.fk_key ^ tx.now_ms()).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        self.current_in(tx)?;
+        self.fk_reset(tx.now_ms());
         for (i, call) in calls.iter().enumerate() {
             let n = u8::try_from(i).map_err(|_| Stop::Error(Error::Invalid("over 64 calls")))?;
             tx.set_call(n);
@@ -1027,7 +1144,11 @@ impl Executor<'_> {
                 query: false,
                 resume: &[],
             };
-            let mut a = TxAccess { tx, visits: 0 };
+            let mut a = TxAccess {
+                tx,
+                visits: 0,
+                hook: reborrow(&mut hook),
+            };
             self.begin(&plan);
             self.block(&mut a, &cx, run).map_err(stop)?;
             self.spend(&cx, a.visits).map_err(stop)?;
@@ -1037,7 +1158,21 @@ impl Executor<'_> {
             }
         }
         // Foreign keys once, against the transaction's last state.
-        let mut a = TxAccess { tx, visits: 0 };
+        let mut a = TxAccess {
+            tx,
+            visits: 0,
+            hook: None,
+        };
         self.fk_checks(&mut a).map_err(stop)
+    }
+
+    /// Empty the foreign key queue; its slots' seed from the group's
+    /// clock.
+    pub(crate) fn fk_reset(&mut self, now_ms: u64) {
+        self.st.fk_n = 0;
+        self.st.fk_used = 0;
+        self.st.fk_set.fill(u32::MAX);
+        // Slots, not outcomes, depend on the seed: the same per group.
+        self.st.fk_seed = (self.st.fk_key ^ now_ms).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     }
 }

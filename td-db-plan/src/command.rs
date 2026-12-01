@@ -128,12 +128,18 @@ impl Planner<'_, '_> {
 
     /// Hold bounds to section 18's limits, refusing at `at`.
     fn check(&self, b: &Bounds, at: u32) -> Result<(), Error> {
-        let over = if self.command() && b.visits > COMMAND_VISITS_MAX {
+        let over = if self.migration() && b.visits > VISITS_MAX - MIGRATION_VISITS {
+            "a migration command over 65,534 row visits"
+        } else if self.command() && b.visits > COMMAND_VISITS_MAX {
             "a command's statement over 65,535 row visits"
         } else if b.visits > VISITS_MAX {
             "over 65,536 row visits"
         } else if b.row_writes > ROW_WRITES_MAX {
             "over 4,096 row writes"
+        } else if self.migration() && b.tree_ops > TREE_OPS_MAX - MIGRATION_OPS {
+            "a migration command over 32,767 tree operations"
+        } else if self.migration() && b.log_bytes > LOG_MAX - MIGRATION_LOG {
+            "a migration command over 4 MiB of log less 256 bytes"
         } else if b.tree_ops > TREE_OPS_MAX {
             "over 32,768 tree operations"
         } else if b.log_bytes > LOG_MAX {
@@ -158,6 +164,13 @@ impl Planner<'_, '_> {
         self.statement
             .and_then(|i| self.s.statements().get(usize::from(i)))
             .is_some_and(|st| matches!(st.body, SchemaBody::Command(_)))
+    }
+
+    /// A migration's program command (DESIGN.md §15).
+    fn migration(&self) -> bool {
+        self.statement
+            .and_then(|i| self.s.statements().get(usize::from(i)))
+            .is_some_and(|st| st.migration)
     }
 
     /// A block of steps: their bounds summed, each sum held to the

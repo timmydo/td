@@ -46,6 +46,13 @@ pub const COMMAND_VISITS_MAX: u64 = VISITS_MAX - 1;
 pub const ROW_WRITES_MAX: u64 = 4_096;
 pub const TREE_OPS_MAX: u64 = 32_768;
 pub const LOG_MAX: u64 = 4 << 20;
+/// What a migration command's transaction keeps of the engine's bounds
+/// beside its statement (DESIGN.md §15): the catalog head and the
+/// pending record read, two visits, and the head put back with the
+/// program's count, one tree operation and at most 256 bytes of log.
+pub const MIGRATION_VISITS: u64 = 2;
+pub const MIGRATION_OPS: u64 = 1;
+pub const MIGRATION_LOG: u64 = 256;
 pub const BLOB_CHANGES_MAX: u64 = 64;
 /// Storage reads a query may take before it is cut.
 pub const QUERY_READS: u64 = 4_096;

@@ -418,6 +418,9 @@ impl Executor<'_> {
         klen: usize,
         row: Option<usize>,
     ) -> Result<(), Fail> {
+        if self.frozen.contains(&tree) {
+            return Err(Fail::Invalid(super::FROZEN));
+        }
         let key = self.scr.kbuf.get(..klen).ok_or_else(bad)?;
         let value = match row {
             Some(n) => Some(self.scr.rbuf.get(..n).ok_or_else(bad)?),
@@ -436,7 +439,7 @@ impl Executor<'_> {
 
     /// An entry put or deleted, its key in `scr.ekey` and value in
     /// `scr.evalue`.
-    fn put_entry<A: Access>(
+    pub(super) fn put_entry<A: Access>(
         &mut self,
         a: &mut A,
         tree: u32,
@@ -508,7 +511,7 @@ impl Executor<'_> {
     /// Encode the entry of the row in `reg` into `scr.ekey` and
     /// `scr.evalue` (DESIGN.md §9): the lengths, and whether it is a
     /// unique entry to probe.
-    fn entry_of(
+    pub(super) fn entry_of(
         &mut self,
         cx: &Ctx<'_>,
         ix: &IndexMeta,
@@ -554,7 +557,12 @@ impl Executor<'_> {
     }
 
     /// Encode the primary key of the row in `reg` into `scr.kbuf`.
-    fn encode_pk(&mut self, cx: &Ctx<'_>, table: u32, reg: usize) -> Result<usize, Fail> {
+    pub(super) fn encode_pk(
+        &mut self,
+        cx: &Ctx<'_>,
+        table: u32,
+        reg: usize,
+    ) -> Result<usize, Fail> {
         let tm = self.meta.table(table)?;
         let cells = self.st.regs.get(reg).ok_or_else(bad)?.cells;
         let mut vals = [V::Null; KEY_COLUMNS];
@@ -576,14 +584,27 @@ impl Executor<'_> {
         let tm = self.meta.table(table)?;
         let cells = self.st.regs.get(reg).ok_or_else(bad)?.cells;
         let (m, scr, meta) = self.mem_scr(cx);
-        let fields = meta.fields_of(&tm);
+        let all = meta.fields_of(&tm);
         let offs = meta.field_offs(&tm);
-        let schema = RowSchema::new(tm.format, fields).map_err(|_| bad())?;
+        // A pending migration's program writes the active schema's
+        // format: the fields after it must hold their defaults, which
+        // that format's rows read (DESIGN.md §15).
+        let stored = all
+            .iter()
+            .take_while(|f| f.since <= tm.write_format)
+            .count();
+        let fields = all.get(..stored).ok_or_else(bad)?;
+        let schema = RowSchema::new(tm.write_format, fields).map_err(|_| bad())?;
         let mut vals = [Value::Null; TABLE_COLUMNS];
-        for (v, &off) in vals.iter_mut().zip(offs) {
+        for (i, (v, &off)) in vals.iter_mut().zip(offs).enumerate() {
             *v = m.value(*cells.get(usize::from(off)).ok_or_else(bad)?)?;
+            if i >= stored && all.get(i).and_then(|f| f.default) != Some(*v) {
+                return Err(Fail::Invalid(
+                    "a migration command sets a column the active schema's rows lack",
+                ));
+            }
         }
-        let vals = vals.get(..fields.len()).ok_or_else(bad)?;
+        let vals = vals.get(..stored).ok_or_else(bad)?;
         schema
             .encode(vals, &mut scr.rbuf)
             .map_err(|_| Fail::Invalid("a value its column cannot hold"))
@@ -682,12 +703,24 @@ impl Executor<'_> {
 
     /// Queue a parent check for each foreign key of the table whose
     /// columns are in `changed` and not null in the row in `reg`.
-    fn parent_checks(
+    pub(super) fn parent_checks(
         &mut self,
         cx: &Ctx<'_>,
         table: u32,
         reg: usize,
         changed: u64,
+    ) -> Result<(), Fail> {
+        self.parent_checks_of(cx, table, reg, changed, &|_| true)
+    }
+
+    /// The same for the foreign keys `pick` takes.
+    pub(super) fn parent_checks_of(
+        &mut self,
+        cx: &Ctx<'_>,
+        table: u32,
+        reg: usize,
+        changed: u64,
+        pick: &dyn Fn(u32) -> bool,
     ) -> Result<(), Fail> {
         let t = *self.s.tables().get(table as usize).ok_or_else(bad)?;
         let tm = self.meta.table(table)?;
@@ -697,7 +730,7 @@ impl Executor<'_> {
         let mut pk_len = None;
         for f in t.foreign.ids() {
             let fp = *self.p.foreign_keys().get(f as usize).ok_or_else(bad)?;
-            if fp.columns & changed == 0 {
+            if fp.columns & changed == 0 || !pick(f) {
                 continue;
             }
             let fk = *self.s.foreign_keys().get(f as usize).ok_or_else(bad)?;
@@ -775,7 +808,7 @@ impl Executor<'_> {
     }
 
     /// Queue the child check of a deleted parent row in `parent`.
-    fn child_check(
+    pub(super) fn child_check(
         &mut self,
         cx: &Ctx<'_>,
         fp: &ForeignPlan,
@@ -886,12 +919,20 @@ impl Executor<'_> {
     /// still references it; a child check when the parent is missing and
     /// a row is under the child path's prefix.
     pub(crate) fn fk_checks<A: Access>(&mut self, a: &mut A) -> Result<(), Fail> {
-        for i in 0..self.st.fk_n {
-            let c = *self.st.fk.get(i).ok_or_else(bad)?;
-            let fail = Fail::Stop(Stop::Abort(Abort::Constraint {
+        match self.fk_failed(a)? {
+            Some(c) => Err(Fail::Stop(Stop::Abort(Abort::Constraint {
                 call: c.call,
                 code: 0,
-            }));
+            }))),
+            None => Ok(()),
+        }
+    }
+
+    /// The first queued check that fails, if any.
+    pub(super) fn fk_failed<A: Access>(&mut self, a: &mut A) -> Result<Option<FkCheck>, Fail> {
+        for i in 0..self.st.fk_n {
+            let c = *self.st.fk.get(i).ok_or_else(bad)?;
+            let fail = Ok(Some(c));
             let key = self
                 .st
                 .fk_bytes
@@ -907,7 +948,7 @@ impl Executor<'_> {
                 .ok_or_else(bad)?;
             if c.child_tree == u32::MAX {
                 if self.still_references(a, &c)? {
-                    return Err(fail);
+                    return fail;
                 }
                 continue;
             }
@@ -923,10 +964,10 @@ impl Executor<'_> {
             let found = a.next(&mut cur, &mut self.scr.ekey, &mut self.scr.rbuf);
             a.close(cur);
             if found?.is_some() {
-                return Err(fail);
+                return fail;
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Whether the child row a parent check names still exists with the
@@ -1015,7 +1056,7 @@ impl Executor<'_> {
 
     /// Index the row image's document: a new number, mapped both ways,
     /// and its trigram set in pending parts.
-    fn trigram_put<A: Access>(
+    pub(super) fn trigram_put<A: Access>(
         &mut self,
         a: &mut A,
         cx: &Ctx<'_>,
@@ -1202,7 +1243,7 @@ impl Executor<'_> {
     /// count; if it had none, a merge took it, and its lists' numbers
     /// are counted stale, for a merge or vacuum to drop (DESIGN.md
     /// §14).
-    fn trigram_delete<A: Access>(
+    pub(super) fn trigram_delete<A: Access>(
         &mut self,
         a: &mut A,
         cx: &Ctx<'_>,

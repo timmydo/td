@@ -2,25 +2,30 @@
 //! validated schema differs from the store's active one, and whether
 //! each difference is instant.
 //!
-//! [`classify`] matches the new schema's tables, columns and indexes to
-//! the old ones by name and writes the match into the caller's slices;
-//! it allocates nothing. Instant: new tables (with any indexes, checks
-//! and foreign keys, since they are empty), new nullable or defaulted
-//! columns after a table's existing ones, removed indexes, checks and
-//! foreign keys, and any change of statements, roles, channels, aborts
-//! and grants. Not online in this format ([`Refusal::Offline`]):
-//! removing a table or a column, changing a column's type, nullability
-//! or order, a primary key, a trigram index's scope or column, or the
-//! default rows of an older format read. Differences that need a build
-//! or a validation of existing rows ([`Refusal::Build`]): a new index,
-//! `check` or foreign key on an existing table. Those come with the
-//! maintenance builds, which are not built yet.
+//! [`classify`] matches the new schema's tables, columns, indexes,
+//! checks and foreign keys to the old ones and writes the match into
+//! the caller's slices; it allocates nothing. Instant: new tables (with
+//! any indexes, checks and foreign keys, since they are empty), new
+//! nullable or defaulted columns after a table's existing ones, removed
+//! indexes, checks and foreign keys, and any change of statements,
+//! roles, channels, aborts and grants. Built by maintenance between
+//! Prepare and Activate, counted in [`Changes`]: a new plain, unique or
+//! trigram index on an existing table, a changed plain or unique index
+//! (the old one removed, the new one built), a new `check` or foreign
+//! key on an existing table, validated over its rows. Not online in
+//! this format ([`Refusal::Offline`]): removing a table or a column,
+//! changing a column's type, nullability or order, a primary key, a
+//! trigram index's scope or column, or the default rows of an older
+//! format read. A build this format cannot do ([`Refusal::Build`]): a
+//! trigram index on an existing table's blob column. A migration's
+//! program ([`Refusal::Program`]) is its own: the old source's
+//! migration commands are not declared again.
 //!
 //! The store's catalog keeps which row format added each column; it
 //! gives that here as `since`, a format per old column, 0 for those
 //! every row stores.
 
-use super::{line_column, Expr, ExprKind, IndexKind, Name, Run, Schema, Table};
+use super::{line_column, Expr, ExprKind, IndexKind, Name, Run, Schema, Table, Type};
 
 /// A table, index or column the old schema lacks.
 pub const NEW: u32 = u32::MAX;
@@ -33,9 +38,11 @@ pub enum Refusal {
     /// Not online in this format: an export and import rewrites the
     /// store instead, or a new column copied by program.
     Offline,
-    /// Needs a build or validation of existing rows by maintenance
-    /// transactions, which are not built yet.
+    /// A build of existing rows this format cannot do.
     Build,
+    /// A migration command of the old source declared again: each
+    /// version's program is its own.
+    Program,
 }
 
 /// A refused difference, at its place in the new source (the table
@@ -57,23 +64,32 @@ impl core::fmt::Display for Refused {
 
 impl core::error::Error for Refused {}
 
-/// The caller's slices the match is written into: per new table, index
-/// and column, the old one it continues, or [`NEW`].
+/// The caller's slices the match is written into: per new table, index,
+/// column, check and foreign key, the old one it continues, or [`NEW`].
 pub struct Map<'m> {
     pub tables: &'m mut [u32],
     pub indexes: &'m mut [u32],
     pub columns: &'m mut [u32],
+    pub checks: &'m mut [u32],
+    pub foreign: &'m mut [u32],
 }
 
-/// The instant differences found, counted.
+/// The differences found, counted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Changes {
     pub tables_added: u32,
     pub columns_added: u32,
-    /// Indexes of new tables; an existing table gains none here.
+    /// Indexes of new tables, created empty.
     pub indexes_added: u32,
+    /// Indexes of existing tables, new or changed: built by maintenance.
+    pub indexes_built: u32,
+    /// Removed or changed: their trees dropped at activation.
     pub indexes_removed: u32,
+    /// Checks new on existing tables: validated by maintenance.
+    pub checks_validated: u32,
     pub checks_removed: u32,
+    /// Foreign keys new on existing tables: validated by maintenance.
+    pub foreign_keys_validated: u32,
     pub foreign_keys_removed: u32,
     pub statements_added: u32,
     pub statements_removed: u32,
@@ -81,6 +97,8 @@ pub struct Changes {
     pub roles_removed: u32,
     pub channels_added: u32,
     pub channels_removed: u32,
+    /// The new source's migration commands: its program.
+    pub program: u32,
 }
 
 impl Changes {
@@ -88,6 +106,11 @@ impl Changes {
     /// grants, an abort or a default changed are instant and uncounted.
     pub fn any(&self) -> bool {
         *self != Self::default()
+    }
+
+    /// Whether existing rows need a build or a validation.
+    pub fn builds(&self) -> bool {
+        self.indexes_built > 0 || self.checks_validated > 0 || self.foreign_keys_validated > 0
     }
 }
 
@@ -311,11 +334,15 @@ pub fn classify(
         tables,
         indexes,
         columns,
+        checks,
+        foreign,
     } = map;
     let bad = cx.refuse(Refusal::Lineage, 0, BAD);
     if tables.len() != new.tables().len()
         || indexes.len() != new.indexes().len()
         || columns.len() != new.columns().len()
+        || checks.len() != new.checks().len()
+        || foreign.len() != new.foreign_keys().len()
         || since.len() != old.columns().len()
     {
         return Err(cx.refuse(Refusal::Lineage, 0, "a map of another schema's size"));
@@ -329,6 +356,8 @@ pub fn classify(
     tables.fill(NEW);
     indexes.fill(NEW);
     columns.fill(NEW);
+    checks.fill(NEW);
+    foreign.fill(NEW);
     let mut ch = Changes::default();
     for (ti, t) in new.tables().iter().enumerate() {
         let Some(oi) = cx.old_table(u32::try_from(ti).map_err(|_| bad)?) else {
@@ -338,7 +367,29 @@ pub fn classify(
         };
         *tables.get_mut(ti).ok_or(bad)? = oi;
         let o = *old.tables().get(oi as usize).ok_or(bad)?;
-        table(&cx, since, &o, t, columns, indexes, &mut ch)?;
+        let out = Out {
+            columns: &mut *columns,
+            indexes: &mut *indexes,
+            checks: &mut *checks,
+            foreign: &mut *foreign,
+        };
+        table(&cx, since, &o, t, out, &mut ch)?;
+    }
+    // The program: the new source's migration commands, none the old
+    // declares.
+    for st in new.statements().iter().filter(|s| s.migration) {
+        let again = old
+            .statements()
+            .iter()
+            .any(|o| o.migration && cx.same_name(o.name, st.name));
+        if again {
+            return Err(cx.refuse(
+                Refusal::Program,
+                st.at,
+                "a migration command is its version's own: remove the last version's",
+            ));
+        }
+        ch.program = ch.program.saturating_add(1);
     }
     for o in old.tables() {
         let n = cx.old_text(o.name);
@@ -353,6 +404,14 @@ pub fn classify(
     Ok(ch)
 }
 
+/// The match's slices [`table`] writes.
+struct Out<'m> {
+    columns: &'m mut [u32],
+    indexes: &'m mut [u32],
+    checks: &'m mut [u32],
+    foreign: &'m mut [u32],
+}
+
 /// Old table `o` continued as new table `t`: its columns, primary key,
 /// indexes, checks and foreign keys.
 fn table(
@@ -360,10 +419,15 @@ fn table(
     since: &[u16],
     o: &Table,
     t: &Table,
-    columns: &mut [u32],
-    indexes: &mut [u32],
+    out: Out<'_>,
     ch: &mut Changes,
 ) -> Result<(), Refused> {
+    let Out {
+        columns,
+        indexes,
+        checks,
+        foreign,
+    } = out;
     let bad = cx.refuse(Refusal::Lineage, t.at, BAD);
     let (old, new) = (cx.old, cx.new);
     // Columns: every old one kept, in order, ahead of the new ones.
@@ -442,11 +506,23 @@ fn table(
                 .is_some_and(|x| cx.old_text(x.name) == name)
         });
         let Some(oi) = found else {
-            return Err(cx.refuse(
-                Refusal::Build,
-                ix.at,
-                "a new index on an existing table is built by maintenance, not built yet",
-            ));
+            // Built over the table's rows by maintenance; a trigram
+            // index's set is a text's, since a blob's comes with its
+            // upload, which a build cannot read.
+            let blob = new
+                .columns()
+                .get(ix.indexed.column as usize)
+                .is_some_and(|c| c.ty == Type::Blob);
+            if ix.kind == IndexKind::Trigram && blob {
+                return Err(cx.refuse(
+                    Refusal::Build,
+                    ix.at,
+                    "a trigram index built on an existing table indexes text, \
+                     not a blob, whose trigrams come with its upload",
+                ));
+            }
+            ch.indexes_built = ch.indexes_built.saturating_add(1);
+            continue;
         };
         let ox = old.indexes().get(oi as usize).ok_or(bad)?;
         let same = ox.kind == ix.kind
@@ -454,21 +530,17 @@ fn table(
             && cx.same_opt(ox.filter, ix.filter)
             && (ix.kind != IndexKind::Trigram || cx.same_name(ox.indexed.name, ix.indexed.name));
         if !same {
-            return Err(
-                if ix.kind == IndexKind::Trigram || ox.kind == IndexKind::Trigram {
-                    cx.refuse(
-                        Refusal::Offline,
-                        ix.at,
-                        "changing a trigram index's scope or column is not online",
-                    )
-                } else {
-                    cx.refuse(
-                        Refusal::Build,
-                        ix.at,
-                        "a changed index is built anew by maintenance, not built yet",
-                    )
-                },
-            );
+            if ix.kind == IndexKind::Trigram || ox.kind == IndexKind::Trigram {
+                return Err(cx.refuse(
+                    Refusal::Offline,
+                    ix.at,
+                    "changing a trigram index's scope or column is not online",
+                ));
+            }
+            // Built anew beside the old, which serves the active schema
+            // until the activation drops it.
+            ch.indexes_built = ch.indexes_built.saturating_add(1);
+            continue;
         }
         *indexes.get_mut(i as usize).ok_or(bad)? = oi;
     }
@@ -481,20 +553,18 @@ fn table(
     ch.indexes_removed = ch
         .indexes_removed
         .saturating_add(u32::try_from(removed).unwrap_or(u32::MAX));
-    // Checks: each new one an old one's; the old ones not kept go.
+    // Checks: each new one an old one's, or validated over the rows;
+    // the old ones not kept go.
     for k in t.checks.ids() {
         let check = new.checks().get(k as usize).ok_or(bad)?;
-        let kept = o.checks.ids().any(|ok| {
+        let kept = o.checks.ids().find(|&ok| {
             old.checks()
                 .get(ok as usize)
                 .is_some_and(|x| cx.same_expr(x.expr, check.expr))
         });
-        if !kept {
-            return Err(cx.refuse(
-                Refusal::Build,
-                check.at,
-                "a new check on an existing table is validated by maintenance, not built yet",
-            ));
+        match kept {
+            Some(ok) => *checks.get_mut(k as usize).ok_or(bad)? = ok,
+            None => ch.checks_validated = ch.checks_validated.saturating_add(1),
         }
     }
     let gone = o
@@ -514,15 +584,14 @@ fn table(
     ch.checks_removed = ch
         .checks_removed
         .saturating_add(u32::try_from(gone).unwrap_or(u32::MAX));
-    // Foreign keys: each new one an old one's.
+    // Foreign keys: each new one an old one's, or validated over the
+    // rows.
     for f in t.foreign.ids() {
-        if !o.foreign.ids().any(|of| cx.same_fk(of, f)) {
-            let at = new.foreign_keys().get(f as usize).map_or(t.at, |x| x.at);
-            return Err(cx.refuse(
-                Refusal::Build,
-                at,
-                "a new foreign key on an existing table is validated by maintenance, not built yet",
-            ));
+        match o.foreign.ids().find(|&of| cx.same_fk(of, f)) {
+            Some(of) => *foreign.get_mut(f as usize).ok_or(bad)? = of,
+            None => {
+                ch.foreign_keys_validated = ch.foreign_keys_validated.saturating_add(1);
+            }
         }
     }
     let gone = o

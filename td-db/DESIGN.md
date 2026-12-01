@@ -1149,9 +1149,14 @@ the receipt.
 A program must be deterministic given what it reads through `Tx` and its
 parameters. Its only clock is `Tx::now_ms`, the group's clock, fixed for
 the group and kept when it is applied again; no counter or other state
-may outlive a run. `Tx::commit_seq` is the sequence it commits at if it
-commits, one past the last commit before it, the same when applied
-again; an activation's ledger row records it. Re-applying a discarded
+may outlive a run: a pending migration's hook (section 15) reads its
+passes' cursors afresh each run, and a build step its cursor and the
+counters it limits rows by. Between client groups the writer runs
+maintenance, merges and vacuums, and a pending migration's work in the
+order `Builder::work` names. `Tx::commit_seq` is the sequence it
+commits at if it commits, one past the last commit before it, the same
+when applied again; an activation's ledger row records it.
+Re-applying a discarded
 group (below) runs each member's program again from scratch against the
 same state, without the deadline and storage-read bounds, which it
 passed once. The engine keeps a digest of each member's record and
@@ -1577,8 +1582,8 @@ type     = "bool" | "u8" | "u16" | "u32" | "u64" | "i64" | "time"
          | "blob" | "bytes" "(" [ ".." ] int ")" | "text" "(" int ")" ;
 query    = "query" name params "for" names
            "{" "select" select [ ";" ] "}" ;
-command  = "command" name params "for" names [ "notify" names ]
-           "{" { step } [ "return" items ";" ] "}" ;
+command  = "command" name params "for" ( names | "migration" )
+           [ "notify" names ] "{" { step } [ "return" items ";" ] "}" ;
 params   = "(" [ name ptype { "," name ptype } [ "," ] ] ")" ;
 ptype    = type [ "?" ] | "[" type ";" int "]" ;
 step     = "require" ( "one" | "none" ) name [ using ] [ "where" expr ]
@@ -1618,6 +1623,10 @@ term     = literal | param | name [ "." name ] | "(" exprs ")"
 exprs    = expr { "," expr } ;
 literal  = int | "-" int | string | bytes | "true" | "false" | "null" ;
 ```
+
+A command `for migration` is its migration's program (section 15): it
+takes no parameters, no role may be named `migration`, and only the
+admin runs it.
 
 A block holds at least one step. A parenthesized list of 2 to 16
 values is a row, which appears only as both sides of a comparison.
@@ -1789,8 +1798,11 @@ It multiplies through `for` (an array's length or a let's rows) and
 joins (each lookup's rows times the next one's visits), and refuses,
 located at the construct whose sum crosses one, a statement over a
 section 18 limit: 65,536 visits (a command's 65,535, the catalog
-head's get beside them), 4,096 row writes, 32,768 tree operations, 4
-MiB of log, 64 blob changes, 256 KiB of working memory, a let over
+head's get beside them; a migration command's 65,534, the pending
+record's get too), 4,096 row writes, 32,768 tree operations (a
+migration command's 32,767, the head's put beside them), 4 MiB of log
+(a migration command's less 256 bytes), 64 blob changes, 256 KiB of
+working memory, a let over
 1,024 rows, a query's row over a frame, a command's result over
 16 KiB, a query walking more than 8 lookups that are not a full unique
 key (each a place in its continuation), or one walking none that makes
@@ -1907,7 +1919,9 @@ clock `Tx::now_ms` and `caller()` the role it was called as, reading
 nothing else, so a re-applied group decides the same. A query first
 reads its snapshot's catalog head and a command's program the
 writer's: another version or digest than the executor's is
-`SchemaChanged`, nothing run. Grants are the
+`SchemaChanged`, nothing run; a command whose hook is not the pending
+migration's builder, none while none is pending, is `Busy` (section
+15). Grants are the
 server's to check before either runs.
 
 - Arguments are checked against their parameters' types and bounds
@@ -1944,7 +1958,15 @@ server's to check before either runs.
   over the transaction's own deletes, which planning adds to the
   bounds, the calls together, the end's foreign key checks and the
   catalog head's get (section 15); its per transaction `Budget` holds
-  those. A statement's buffers come
+  those. While a migration is pending it also counts the hook's
+  maintenance of each row a pass covers (section 15): the old row's
+  get, the pass cursor's get once a table, the record's once, the new
+  indexes' entries, probes, checks and parent checks, at most the new
+  schema's insert and delete bounds of the row's table, and at the
+  end each deferred row's get and its judging again. That work is the
+  transaction's, not the statement's: a command its statement filled
+  to an engine bound may abort `Budget` until the migration ends. A
+  statement's buffers come
   from the arena up to its plan's working memory and no further. A
   query meeting a constraint, arithmetic that overflows, fails
   `Constraint`.
@@ -2054,7 +2076,9 @@ progress and under the key `00` a vacuum pass's cursor.
   (`TrigramState::needs_merge`; `trigram_state` is three gets on a snapshot:
   the counter, a merge's progress, a vacuum's cursor), the writer runs merge
   steps between client groups, each the program
-  `Executor::trigram_merge(index, slice)`. A slice is the oldest pending
+  `Executor::trigram_merge(index, slice)`; a pending migration's new
+  index merges by `Builder::merge`, before any build step (section 15).
+  A slice is the oldest pending
   rows, at most 64, of the first scope in pending's key order. Numbers grow
   and slices go oldest first, so a slice's numbers exceed every number its
   scope's postings hold, and a list takes them at its end. A step reads each
@@ -2163,12 +2187,17 @@ A store's catalog records its active schema; its schema ledger, every
 version it ever applied. Only the admin role migrates.
 
 ```text
-catalog (1)  key part:u8 [chunk:u32be]
+catalog (1)  key part:u8 [chunk:u32be | tree:u32be]
   (0)        head: format:u16 version:u64 digest[32] source_len:u32
              map_len:u32 next_role:u16 next_statement:u32
-             next_tree:u32
+             next_tree:u32 pending[32] program:u16
   (1, n)     the source, 3,968 bytes a chunk but the last
   (2, n)     the map, chunked the same
+  (3)        a pending migration's record: version:u64 digest[32]
+             source_len:u32 first_tree:u32 program:u16 built:u8
+             failed:u8 item:u32 tree:u32 key_len:u16 key
+  (4, n)     its source, chunked the same
+  (5, tree)  a table pass's progress: 0 and the last key read, or 1
 ledger (2)   key version:u64be
              source_sha256[32] program_sha256[32] store_epoch[16]
              commit_seq:u64 now_ms:u64 next_role:u16
@@ -2184,7 +2213,9 @@ every row stores); an index's first tree (`u32`) and the trees it owns
 id (`u32`). The digest is the SHA-256 of the source, the one `Hello`
 presents (section 13). A ledger row's commit sequence and time are
 its activation's own; a migration without a program records zeros
-for the program's digest. The head's format is 1: a server refuses to
+for the program's digest. The head's `pending` is a begun migration's
+source digest, zeros for none, and `program` the commands of its
+program committed. The head's format is 1: a server refuses to
 open a store whose catalog format it does not know, and a source that
 does not hash to the head's digest. Reading refuses a map whose values
 no activation writes: a tree outside 16 to the head's `next_tree` or
@@ -2213,17 +2244,33 @@ client may hold (section 12).
   schema, and writes the first ledger row.
 - **Prepare**, online: the new source is parsed, validated and
   planned beside the active one, then td-db-client's
-  `schema::migrate::classify` matches its tables, their columns and
-  their indexes to the old ones by name and classifies each
-  difference, refusing at the first that is not instant, by kind,
-  message and place. The new source names the same store and declares
-  the next version. Instant: new tables, with any indexes, checks and
+  `schema::migrate::classify` matches its tables, their columns,
+  indexes, checks and foreign keys to the old ones and classifies each
+  difference, refusing at the first it cannot apply, by kind, message
+  and place. The new source names the same store and declares the
+  next version. Instant: new tables, with any indexes, checks and
   foreign keys, since they are empty; new nullable or defaulted columns
   after all of an existing table's; removed indexes, whose trees the
   activation drops, checks and foreign keys; a foreign key's cascade
   bound; the default of a column every row stores; and any change of
   statements, roles, channels, aborts and grants. A table that gains
-  columns takes its next row format, which adds them.
+  columns takes its next row format, which adds them. Built (below),
+  counted in `Changes`: a new plain, unique or trigram index on an
+  existing table; a changed plain or unique index, the old one removed
+  and the new one built beside it; a new check or foreign key on an
+  existing table. A migration with builds or a program is begun before
+  it activates; one without activates at once.
+- **Begin**: one admin transaction, its request tagged like an
+  activation's, makes the migration pending. It reads the head, which
+  must be the base's with nothing pending (else `SchemaChanged`, or
+  `Invalid` for another pending), creates every tree the migration
+  adds, new tables' and indexes', stores the new source under (4) and
+  the record under (3), and puts the head with `next_tree` past the new
+  trees and `pending` the new digest. From its commit until an
+  activation or a cancel, every write is maintained (below); a server
+  restarted reads the record and source with `Pending::read` and
+  prepares them again with `Prepared::resume`, which refuses any other
+  migration.
 - **Activate**: one transaction swaps the catalog's head, source and
   map and appends the ledger row, its store epoch the transaction's
   own. It is a `txn::Program` sent under
@@ -2232,7 +2279,17 @@ client may hold (section 12).
   program's digests and the old source's; its result is the new
   version. It first reads the head: one that is no longer the version
   and digest the migration was prepared from, which it records, aborts
-  `SchemaChanged`, nothing applied. From
+  `SchemaChanged`, nothing applied; so does one whose `next_tree`
+  moved since: a migration begun and cancelled in between took the
+  ids an unbegun one's new trees would have, and one begun again
+  after a cancel has trees and a record (its `first_tree`) other than
+  a preparation from before it. A begun migration activates only
+  when the head has it pending, its program has run whole, every pass
+  is done (`built`) and no violation failed it; otherwise `Invalid`,
+  nothing applied. It then deletes the record, the pending source and
+  the passes' rows, and the ledger row takes the program's digest. A
+  migration without builds or program is refused while another is
+  pending. From
   its commit every connection bound to the old digest is answered
   `SchemaChanged` and must reconnect with the new one: an executor
   checks the head before every query and in every transaction's
@@ -2252,18 +2309,113 @@ client may hold (section 12).
   changing a column's type or nullability or moving it, a new column
   before an old one, changing a primary key, a trigram index's scope
   or column, or the default of a column a migration added, which rows
-  of older formats read. Add the new column and copy by program
-  instead. A row format holds every column ever added, in order, so a
-  dropped column would stay stored with no statement reading it; only
-  an export and import rewrites rows without it.
-- **Built by maintenance**: a new index, `check` or foreign key on an
-  existing table, and a changed plain or unique index, are to be built
-  or validated by maintenance transactions in bounded slices while the
-  writer maintains them for concurrent writes. That is not built:
-  Prepare refuses them with a message that says so.
-- **Program**: a migration's one-shot commands, run as ordinary
-  bounded transactions and written resumably, are not built; the
-  ledger has their digest's place.
+  of older formats read. Add the new column and copy into it with the
+  new version's commands once it is active; a program cannot (below).
+  A row format holds every column ever added, in order, so a dropped
+  column would stay stored with no statement reading it; only an
+  export and import rewrites rows without it. Not built in this
+  format (`Refusal::Build`): a trigram index on an existing table's
+  blob column, whose trigram sets come with uploads a build cannot
+  read.
+- **Builds**: a begun migration is served by a `Builder`, an executor
+  over the new schema and the prepared catalog that checks the head
+  holds the base's version and digest, its own pending and the
+  `next_tree` its Begin left, so one of a preparation a cancel made
+  stale builds nothing and maintains nothing (`Busy`). A *pass*
+  reads each existing table with a new index, check or child foreign
+  key in primary key order, in build steps, each the program
+  `Builder::build_step(slice)`: from the pass's cursor, the last key
+  it read (the (5, tree) row; none before its first step), it reads up
+  to `slice` rows (1 to 256), and for each puts its entries in the
+  table's new indexes, a unique one probed first, evaluates its new
+  checks and queues the parent checks of its new foreign keys, run at
+  the step's end; then it puts the cursor, or `1` once the table's
+  rows end. The step after the last pass's end marks the record
+  `built`. A step stops before a row whose worst case, the table's
+  planned insert bound, the visits, tree operations and log left no
+  longer hold beside its tail (two puts and their log), and takes no
+  row a pending trigram index's cap (1,024) would refuse. A step
+  aborted `Budget` on its transaction's 256 storage reads applied
+  nothing; the writer runs it again with a smaller slice, down to one
+  row, as it does a merge step.
+- **Maintenance**: while a migration is pending an active schema's
+  command must run through its builder, `command_building`, which
+  hooks each row write (`Maintain`); one without, or with a builder
+  of another migration, is `Busy("a migration is pending")`, nothing
+  applied, checked with the head get every command makes. The hook
+  keeps a row's builds only if a pass covers it: its key at or below
+  the pass's cursor, or every key once the pass is done. It reads the
+  old row, writes the new, takes the old one's entries out of the new
+  indexes and puts the new one's in, as a step does. A row above the
+  cursor is left to the pass, which reads it later as it stands then;
+  a row at or below it was read and is kept by every write after. So
+  each row's builds are made once, from its last state, none missed
+  and none twice. A deleted row of a parent table a new foreign key
+  names queues a child check against the child's path, which a pass
+  has built up to its cursor and checks itself beyond. A new foreign
+  key's `cascade` does not cascade the active schema's deletes; it is
+  checked. Pending indexes are only written: the active schema's plans
+  name none of them, and a build reads only its own. Once the record
+  says the migration failed the hook keeps nothing more, reading the
+  record once a transaction: its pending trees can then only be
+  dropped, and a pending trigram index's rows reach no cap that would
+  refuse the active schema's writes.
+- **Violations**: a row a build does not hold for, a duplicate unique
+  key, a check false, a foreign key whose parent is missing, met by a
+  step or by the hook in a committed state, fails the migration: the
+  first is recorded in the record, typed (`Violation`: the kind, the
+  new schema's index, check or foreign key, and the row by its table's
+  tree and primary key, or a parent's), and sticks even if later
+  writes remove it. It never aborts the writing transaction. The hook
+  judges the state a transaction leaves, not each write's: a write
+  whose row holds a unique key another row's entry holds, or makes a
+  check false, defers its verdict, its entry not put, and at the end
+  the row is read again (none if deleted) and its unique keys probed,
+  its entry put if free, and its checks evaluated; so two rows that
+  swap a key, or a row false between two writes, fail nothing. A row
+  deletes only its own unique entry, never one another row holds.
+  Past 1,024 deferred rows or 64 KiB of their keys a transaction, a
+  write's verdict is its own, which may fail a migration the end
+  would not have; foreign keys are judged at the end as always. A
+  failed migration does no more builds or maintenance and cannot
+  activate; it is cancelled.
+- **Program**: the new source's migration commands,
+  `command name() for migration { ... }`, without parameters or roles
+  and admin only, each its version's own (a command of the old
+  source's program declared again is refused, `Refusal::Program`; a
+  first version declares none). Once every pass is done each runs, in
+  declaration order, as the program `Builder::program_step(caller)`:
+  an ordinary transaction planned and executed like a command, against
+  the new schema's tables, its new indexes complete. It reads the head
+  and the record, two visits the planner keeps for it with the head's
+  put back, counted one more command; so a restart resumes at the
+  next, and none runs twice. It writes an existing table in the format
+  the active schema reads, and refuses (`Invalid`, nothing applied) a
+  column added since set to other than its default, uploads, and any
+  write to a table the active schema holds to more than the new one
+  does: one that loses or changes an index, loses a check, or is the
+  child or parent of a foreign key the new schema drops or changes.
+  Run under the new schema, such a write would go unchecked by the
+  active one's rule, and a cancel keeps it. Its
+  SHA-256, over each command's declaration as spelled from `command`
+  to its closing brace, each after its length as a `u32` big endian,
+  is the ledger's program digest.
+- **Scheduling**: `Builder::work` names what the writer runs next
+  between client groups: nothing more once failed; then a merge of a
+  pending trigram index whose rows need one
+  (`TrigramState::needs_merge`); then build steps until `built`; then
+  the program's commands; then the activation. A vacuum of a pending
+  index waits for its activation.
+- **Cancel**: one admin transaction ends a pending migration, failed
+  or not: it drops every tree it created (from the record's
+  `first_tree` to the head's `next_tree`, at most the 4,093 trees),
+  deletes its source, record and passes' rows, and clears `pending`.
+  A head no longer the active schema it was given aborts it
+  `SchemaChanged`; it refuses (`Invalid`, nothing dropped) a record
+  whose `first_tree` is below the first user tree, at or below a tree
+  the active schema names, or past `next_tree`, and a pass row of
+  other than a 5-byte key.
+  The tree ids stay taken; what its program committed stays.
 
 Each table's rows are written in its row format, 0 at first. A row of
 an older format lacks the fields added after it and reads their
@@ -2513,6 +2665,7 @@ requires.
 | Schema source | 1 MiB; names 64 B; literals 65,535 B |
 | Schema tree | 65,536 nodes a kind; nesting, height, chain operands 64 |
 | Row visits per statement | 65,536; a command's 65,535 |
+| A migration command's visits | 65,534 |
 | A statement's working memory (section 13) | 256 KiB, the execution arena |
 | Probes a lookup makes | 1,024 |
 | Foreign key checks queued per transaction | 16,384 in 512 KiB |
@@ -2546,6 +2699,9 @@ requires.
 | Trigram merge | 64 rows a slice; 256 lists or parts a step |
 | Trigram vacuum | stale 960 and a quarter of postings; 256 blocks a step |
 | Trigram search | 64 counts ranked; 4 lists intersected; galloping past 16 times |
+| Build step | 256 rows, each its table's insert bound; past its reads, again smaller |
+| Deferred verdicts | 1,024 rows, 64 KiB of keys a transaction; past them, at the write |
+| Pending migrations | 1; its program's commands 2,048, run once each |
 | Backup pin | default 1 h |
 
 Every loop in the engine is bounded by one of these or by the file
@@ -2899,6 +3055,58 @@ answer.
   constructor stepped from an empty budget refuses `Alloc` leaving it as
   it was, and the activation runs under
   `td_alloc::with_reservation_limit(0)`.
+- **Builds and programs**: classification counts each build (a new
+  plain, unique and trigram index, a changed index, a new check and
+  foreign key) leaving it unmatched, refuses a trigram build over a
+  blob, and counts a program, refusing one of the last version's
+  commands, a parameter or a role named `migration`. Every kind built
+  at once over a populated table, the active schema writing random
+  rows through the hook between steps, the row at the cursor among
+  them, ends as the reference's fresh build of the final rows (the
+  trigram index adopted from the numbers the build gave), and the new
+  schema's queries and searches, before and after merging, answer as
+  its reference; the active schema's queries answer as theirs all
+  along, read no tree at or past the migration's first, and a command
+  without the hook is `Busy`. td-mta's mailboxes gain an index and a
+  check while mailboxes are added. A duplicate unique key before
+  Prepare and one written below the cursor, a check false, a missing
+  parent and a parent deleted under a covered child each fail the
+  migration naming the row, the writing transaction committed; the
+  failed migration's activation is refused, its cancel drops its trees
+  and the store serves on at its version. An activation before the
+  builds, a second Begin, a hook of a cancelled migration and a Begin
+  from a stale base are refused; prepared again, the migration takes
+  new tree ids and activates. A preparation a cancel made stale, its
+  version and digest still the store's, never activates nor builds
+  nor maintains: an instant one prepared before another was begun and
+  cancelled, and one begun again after a cancel. A failed migration's
+  hook keeps nothing, so client writes commit past the pending
+  trigram cap. A program writes no table whose check, or foreign key
+  as child or parent, the new schema drops, and writes one it keeps
+  whole. Two rows swapping a unique key in one transaction, a row
+  false for a check between two writes, and a key taken then left
+  fail nothing, the index ending as the reference's; a duplicate the
+  transaction leaves fails it. A cancel refuses a record whose
+  `first_tree` reaches below the first user tree, into the active
+  schema's trees or past `next_tree`, and a pass row of another key's
+  shape, dropping nothing. A store cut at each write and sync of
+  the steps, the program and the activation and crashed (kept,
+  dropped, garbage) reopens pending and resumes, or at the new
+  version; either way the store is the reference's, the program ran
+  once and the ledger holds its digest. The program's refusals change
+  nothing. A step stops where the next row's worst case passes its
+  visits, operations or log, reads nothing one row short, and takes
+  more than 100 rows at the engine's bounds. Steps, the hook, merges
+  and the program run under `td_alloc::with_reservation_limit(0)`.
+  Verified red: a write at the cursor left to the pass, rows above it
+  maintained too, the unique probe off, an activation not waiting for
+  `built`, a program command not counted, an activation not holding
+  `next_tree` or the record's `first_tree`, the hook of a failed
+  migration maintaining, a lost check or foreign key (as child or as
+  parent) not freezing its table, verdicts judged at each write, a
+  row deleting another's unique entry, a cancel trusting the
+  record's `first_tree`, and a pass row's key read by prefix each
+  fail these.
 - **Server**: role sockets admit only their group; a role cannot call
   an ungranted statement; slot quotas, deadlines and idle limits hold.
 

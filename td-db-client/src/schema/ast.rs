@@ -191,6 +191,12 @@ pub struct Statement {
     /// `notify` channels, by declaration index.
     pub notify: u64,
     pub body: Body,
+    /// `for migration`: a command of a migration's program (DESIGN.md
+    /// §15), parameterless, which no role may call.
+    pub migration: bool,
+    /// The end of its declaration in the source: past its closing
+    /// brace.
+    pub end: u32,
 }
 
 /// `order by key [desc]`.

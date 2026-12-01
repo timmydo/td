@@ -23,10 +23,12 @@
 use crate::exec::value::{Loc, Src, V};
 use crate::exec::{KIND_INDEX, KIND_TABLE, KIND_TRIGRAM, TRIGRAM_TREES};
 use td_alloc::{Budget, BudgetVec};
+use td_db::btree::{Direction, Start};
 use td_db::db::Snapshot;
 use td_db::engine::{Abort, CATALOG, FIRST_USER_TREE, SCHEMA_LEDGER};
 use td_db::error::Error;
 use td_db::io::{Clock, Storage};
+use td_db::key::KEY_MAX;
 use td_db::txn::{Program, Stop, Tx, Write};
 use td_db::types::{Type, Value};
 use td_db_client::schema::migrate::{self, Changes, Map, Refused, NEW};
@@ -64,8 +66,34 @@ const MAP: u8 = 2;
 /// 50  2   next role id
 /// 52  4   next statement id
 /// 56  4   next tree id
+/// 60  32  pending         a pending migration's source SHA-256, or 0
+/// 92  2   program         its program's commands committed
 /// ```
-pub const HEAD_LEN: usize = 60;
+pub const HEAD_LEN: usize = 94;
+/// A pending migration's record, its source's chunks, and each table
+/// pass's progress (DESIGN.md §15).
+const PENDING: [u8; 1] = [3];
+const PENDING_SOURCE: u8 = 4;
+pub(crate) const PASS: u8 = 5;
+/// The pending record, little endian:
+///
+/// ```text
+/// 0   8   version
+/// 8   32  digest          SHA-256 of the pending source
+/// 40  4   source length
+/// 44  4   first tree      the trees from it to the head's next are its
+/// 48  2   program         its program's commands
+/// 50  1   built           1 once every pass is done
+/// 51  1   failed          0, or the violation's kind
+/// 52  4   item            the index, check or foreign key, new schema's
+/// 56  4   tree            the tree of the row it names
+/// 60  2   key length
+/// 62      the row's key
+/// ```
+const PENDING_HEAD: usize = 62;
+// The head put back with a program's count fits what the planner
+// leaves a migration command (DESIGN.md §15).
+const _: () = assert!(td_db_plan::PUT_LOG + 1 + HEAD_LEN as u64 <= td_db_plan::MIGRATION_LOG);
 /// A ledger row's value, little endian, keyed by version (`u64` big
 /// endian):
 ///
@@ -153,6 +181,8 @@ struct Head {
     next_role: u16,
     next_statement: u32,
     next_tree: u32,
+    pending: [u8; 32],
+    program: u16,
 }
 
 impl Head {
@@ -167,7 +197,16 @@ impl Head {
         let _ = put(&mut v, 50, &self.next_role.to_le_bytes());
         let _ = put(&mut v, 52, &self.next_statement.to_le_bytes());
         let _ = put(&mut v, 56, &self.next_tree.to_le_bytes());
+        let _ = put(&mut v, 60, &self.pending);
+        let _ = put(&mut v, 92, &self.program.to_le_bytes());
         v
+    }
+
+    /// The stored head in `tx`, which must be there.
+    fn get(tx: &mut Tx<'_>) -> Result<Self, Stop> {
+        tx.get(CATALOG, &HEAD, Head::decode)?
+            .ok_or(Error::Invalid("no catalog head"))?
+            .map_err(|_| Error::Invalid("a catalog head that does not decode").into())
     }
 
     fn decode(v: &[u8]) -> Result<Self, CatalogError> {
@@ -187,6 +226,8 @@ impl Head {
             next_role: le16(v, 50).ok_or(bad)?,
             next_statement: le32(v, 52).ok_or(bad)?,
             next_tree: le32(v, 56).ok_or(bad)?,
+            pending: v.get(60..92).and_then(|d| d.try_into().ok()).ok_or(bad)?,
+            program: le16(v, 92).ok_or(bad)?,
         })
     }
 }
@@ -198,6 +239,199 @@ pub(crate) fn head_is(v: &[u8], version: u64, digest: &[u8; 32]) -> bool {
         && le64(v, 2) == Some(version)
         && v.get(10..42) == Some(digest.as_slice())
 }
+
+/// A stored head's pending migration: its source's digest, zeros for
+/// none, and the commands of its program committed.
+pub(crate) fn head_pending(v: &[u8]) -> Option<([u8; 32], u16)> {
+    Some((v.get(60..92)?.try_into().ok()?, le16(v, 92)?))
+}
+
+/// A stored head's next tree id.
+pub(crate) fn head_next_tree(v: &[u8]) -> Option<u32> {
+    le32(v, 56)
+}
+
+/// The head `v` with its program's count set to `n`, into `out`.
+pub(crate) fn head_with_program(v: &[u8], n: u16, out: &mut [u8]) -> Option<usize> {
+    let o = out.get_mut(..HEAD_LEN)?;
+    o.copy_from_slice(v.get(..HEAD_LEN)?);
+    put(o, 92, &n.to_le_bytes())?;
+    Some(HEAD_LEN)
+}
+
+/// What fails a migration (DESIGN.md §15): an existing row a build or a
+/// validation does not hold for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViolationKind {
+    /// A unique index built over a row whose key another row holds.
+    Unique,
+    /// A `check` false for the row.
+    Check,
+    /// A foreign key the row does not hold: a child's parent missing,
+    /// or a parent deleted under a child.
+    ForeignKey,
+}
+
+/// A violation, the first a migration met: its kind, the new schema's
+/// index, check or foreign key by declaration index, and the row it
+/// names by its table's tree and primary key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Violation {
+    pub kind: ViolationKind,
+    pub item: u32,
+    pub tree: u32,
+    key: [u8; KEY_MAX],
+    len: u16,
+}
+
+impl core::fmt::Debug for Violation {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Violation")
+            .field("kind", &self.kind)
+            .field("item", &self.item)
+            .field("tree", &self.tree)
+            .field("key", &self.key())
+            .finish()
+    }
+}
+
+impl Violation {
+    pub(crate) fn new(kind: ViolationKind, item: u32, tree: u32, key: &[u8]) -> Option<Self> {
+        let mut k = [0u8; KEY_MAX];
+        k.get_mut(..key.len())?.copy_from_slice(key);
+        Some(Self {
+            kind,
+            item,
+            tree,
+            key: k,
+            len: u16::try_from(key.len()).ok()?,
+        })
+    }
+
+    /// The row's encoded primary key.
+    pub fn key(&self) -> &[u8] {
+        self.key.get(..usize::from(self.len)).unwrap_or_default()
+    }
+}
+
+/// A pending migration's record (DESIGN.md §15).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Record {
+    pub version: u64,
+    pub digest: [u8; 32],
+    pub source_len: u32,
+    pub first_tree: u32,
+    pub program: u16,
+    pub built: bool,
+    pub failed: Option<Violation>,
+}
+
+impl Record {
+    pub(crate) fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let key = self.failed.as_ref().map_or(&[][..], Violation::key);
+        let n = PENDING_HEAD.checked_add(key.len())?;
+        let o = out.get_mut(..n)?;
+        o.fill(0);
+        put(o, 0, &self.version.to_le_bytes())?;
+        put(o, 8, &self.digest)?;
+        put(o, 40, &self.source_len.to_le_bytes())?;
+        put(o, 44, &self.first_tree.to_le_bytes())?;
+        put(o, 48, &self.program.to_le_bytes())?;
+        put(o, 50, &[u8::from(self.built)])?;
+        if let Some(f) = &self.failed {
+            let kind = match f.kind {
+                ViolationKind::Unique => 1u8,
+                ViolationKind::Check => 2,
+                ViolationKind::ForeignKey => 3,
+            };
+            put(o, 51, &[kind])?;
+            put(o, 52, &f.item.to_le_bytes())?;
+            put(o, 56, &f.tree.to_le_bytes())?;
+            put(o, 60, &f.len.to_le_bytes())?;
+            put(o, PENDING_HEAD, key)?;
+        }
+        Some(n)
+    }
+
+    pub(crate) fn decode(v: &[u8]) -> Option<Self> {
+        let len = usize::from(le16(v, 60)?);
+        if v.len() != PENDING_HEAD.checked_add(len)? {
+            return None;
+        }
+        let built = match *v.get(50)? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let kind = match *v.get(51)? {
+            0 => None,
+            1 => Some(ViolationKind::Unique),
+            2 => Some(ViolationKind::Check),
+            3 => Some(ViolationKind::ForeignKey),
+            _ => return None,
+        };
+        let failed = match kind {
+            None if len == 0 => None,
+            None => return None,
+            Some(k) => Some(Violation::new(
+                k,
+                le32(v, 52)?,
+                le32(v, 56)?,
+                v.get(PENDING_HEAD..)?,
+            )?),
+        };
+        Some(Self {
+            version: le64(v, 0)?,
+            digest: v.get(8..40)?.try_into().ok()?,
+            source_len: le32(v, 40)?,
+            first_tree: le32(v, 44)?,
+            program: le16(v, 48)?,
+            built,
+            failed,
+        })
+    }
+
+    /// The record `snap` holds, if any.
+    pub(crate) fn read<S: Storage, C: Clock>(
+        snap: &Snapshot<'_, S, C>,
+    ) -> Result<Option<Self>, CatalogError> {
+        match snap.get(CATALOG, &PENDING, Record::decode)? {
+            None => Ok(None),
+            Some(None) => Err(CatalogError::Corrupt("a pending migration's record")),
+            Some(r) => Ok(r),
+        }
+    }
+
+    /// The record in `tx`, which must be there.
+    pub(crate) fn get(tx: &mut Tx<'_>) -> Result<Self, Stop> {
+        tx.get(CATALOG, &PENDING, Record::decode)?
+            .flatten()
+            .ok_or_else(|| Error::Invalid("no pending migration's record").into())
+    }
+
+    pub(crate) fn store(&self, tx: &mut Tx<'_>) -> Result<(), Stop> {
+        let mut buf = [0u8; PENDING_HEAD + KEY_MAX];
+        let n = self
+            .encode(&mut buf)
+            .ok_or(Error::Invalid("a pending record past its bounds"))?;
+        tx.put(
+            Write::Entry,
+            CATALOG,
+            &PENDING,
+            buf.get(..n).unwrap_or_default(),
+        )
+    }
+}
+
+/// A table pass's key in [`CATALOG`]: by its table's tree.
+pub(crate) fn pass_key(tree: u32) -> [u8; 5] {
+    chunk_key(PASS, tree)
+}
+
+/// A pass's state, as its row stores it: absent before its first step,
+/// then `0` and the last primary key it read, then `1` once done.
+pub(crate) const PASS_RUNNING: u8 = 0;
+pub(crate) const PASS_DONE: u8 = 1;
 
 /// The head's key in [`CATALOG`].
 pub(crate) const HEAD_KEY: &[u8] = &HEAD;
@@ -285,6 +519,8 @@ pub struct Catalog {
     next_role: u16,
     next_statement: u32,
     next_tree: u32,
+    /// As read: a pending migration's digest, zeros for none.
+    pending: [u8; 32],
     tables: BudgetVec<u32>,
     formats: BudgetVec<u16>,
     since: BudgetVec<u16>,
@@ -344,6 +580,7 @@ impl Catalog {
             next_role: head.next_role,
             next_statement: head.next_statement,
             next_tree: head.next_tree,
+            pending: head.pending,
             tables: filled(budget, t, 0)?,
             formats: filled(budget, t, 0)?,
             since: filled(budget, c, 0)?,
@@ -515,6 +752,8 @@ impl Catalog {
             next_role: self.next_role,
             next_statement: self.next_statement,
             next_tree: self.next_tree,
+            pending: [0; 32],
+            program: 0,
         }
     }
 
@@ -640,6 +879,12 @@ impl Catalog {
         self.next_tree
     }
 
+    /// The digest of the migration pending when it was read, if any:
+    /// its source and record are then read with [`Pending::read`].
+    pub fn pending(&self) -> Option<&[u8; 32]> {
+        (self.pending != [0; 32]).then_some(&self.pending)
+    }
+
     /// Every tree with its `tree_new` kind: each table's, then each
     /// index's.
     pub fn trees(&self) -> impl Iterator<Item = (u32, u8)> + '_ {
@@ -758,7 +1003,9 @@ fn default_value(
 }
 
 /// A catalog made and not yet the store's, and what activating it
-/// does: the map's bytes, and the trees removed indexes leave.
+/// does: the map's bytes, the trees removed indexes leave, and for a
+/// migration with builds or a program what [`Begin`] records and the
+/// writer maintains until it activates (DESIGN.md §15).
 pub struct Prepared {
     /// The catalog it was prepared from, none for a first version.
     base: Option<Base>,
@@ -766,6 +1013,57 @@ pub struct Prepared {
     changes: Changes,
     map: BudgetVec<u8>,
     drops: BudgetVec<u32>,
+    build: Option<Build>,
+}
+
+/// What a migration builds and runs between [`Begin`] and its
+/// activation, by the new schema's declaration indexes.
+pub struct Build {
+    /// Per index: one of an existing table, new or changed, built over
+    /// its rows.
+    pub(crate) index: BudgetVec<bool>,
+    /// Per check: new on an existing table, validated over its rows.
+    pub(crate) check: BudgetVec<bool>,
+    /// Per foreign key: new, from or to an existing table; validated
+    /// over its child's rows when the child existed, and held against
+    /// the deletes of its parent's.
+    pub(crate) fk: BudgetVec<bool>,
+    /// Per table: an existing one whose rows build steps pass.
+    pub(crate) pass: BudgetVec<bool>,
+    /// Per table: an existing one that loses or changes an index the
+    /// active schema still reads, which the program does not write.
+    pub(crate) frozen: BudgetVec<bool>,
+    /// Per table: the row format the active schema writes, which the
+    /// program writes in too.
+    pub(crate) old_format: BudgetVec<u16>,
+    /// The program: its commands' statement indexes, in order.
+    pub(crate) program: BudgetVec<u16>,
+    program_digest: [u8; 32],
+    /// The first tree the migration creates; the rest follow it.
+    pub(crate) first_tree: u32,
+}
+
+impl Build {
+    /// The program's commands.
+    pub fn program_len(&self) -> u16 {
+        u16::try_from(self.program.len()).unwrap_or(u16::MAX)
+    }
+
+    /// The program's SHA-256 (DESIGN.md §15), zeros for none: over each
+    /// command's declaration as the source spells it, from `command` to
+    /// its closing brace, each after its length as a big-endian `u32`.
+    pub fn program_digest(&self) -> &[u8; 32] {
+        &self.program_digest
+    }
+
+    /// The tables whose rows build steps pass, in declaration order.
+    pub fn pass_tables(&self) -> impl Iterator<Item = u32> + '_ {
+        self.pass
+            .iter()
+            .enumerate()
+            .filter(|(_, &p)| p)
+            .filter_map(|(t, _)| u32::try_from(t).ok())
+    }
 }
 
 /// The SHA-256 of a schema's source.
@@ -773,14 +1071,49 @@ pub fn digest(source: &[u8]) -> [u8; 32] {
     Sha256::digest(source)
 }
 
+/// The SHA-256 of `s`'s program, zeros for none.
+fn program_digest(s: &Schema<'_>) -> [u8; 32] {
+    let mut h = Sha256::new();
+    let mut any = false;
+    for st in s.statements().iter().filter(|st| st.migration) {
+        let text = s
+            .source()
+            .get(st.at as usize..st.end as usize)
+            .unwrap_or_default();
+        h.update(&u32::try_from(text.len()).unwrap_or(u32::MAX).to_be_bytes());
+        h.update(text);
+        any = true;
+    }
+    if any {
+        h.finalize()
+    } else {
+        [0; 32]
+    }
+}
+
+/// The per-item maps classify writes, by the new schema's indexes.
+struct Maps {
+    tables: BudgetVec<u32>,
+    indexes: BudgetVec<u32>,
+    columns: BudgetVec<u32>,
+    checks: BudgetVec<u32>,
+    foreign: BudgetVec<u32>,
+}
+
 impl Prepared {
     /// A new store's catalog for `s`, its first version: every table's
     /// tree, then every index's, from the first user tree; role and
-    /// statement ids from 1 in declaration order.
+    /// statement ids from 1 in declaration order. A first version runs
+    /// no program.
     pub fn first(s: &Schema<'_>, budget: &Budget) -> Result<Self, CatalogError> {
         if s.version() == 0 {
             return Err(CatalogError::Mismatch(
                 "a store's first version is 1 or more",
+            ));
+        }
+        if s.statements().iter().any(|st| st.migration) {
+            return Err(CatalogError::Mismatch(
+                "a store's first version declares no migration command",
             ));
         }
         let head = Head {
@@ -791,6 +1124,8 @@ impl Prepared {
             next_role: FIRST_ID,
             next_statement: u32::from(FIRST_ID),
             next_tree: FIRST_USER_TREE,
+            pending: [0; 32],
+            program: 0,
         };
         let counts = [
             s.tables().len(),
@@ -833,6 +1168,7 @@ impl Prepared {
             s,
             changes,
             BudgetVec::new(budget).map_err(|_| ALLOC)?,
+            None,
             budget,
         )
     }
@@ -843,26 +1179,70 @@ impl Prepared {
     /// a role or statement keeps its id by name; what is new takes the
     /// next tree or id, and a removed one's is never taken again. A
     /// table gaining columns takes the next row format, which adds them.
+    /// A migration with builds or a program is then begun with
+    /// [`Begin`]; one without activates at once.
     pub fn next(
         old: &Catalog,
         old_s: &Schema<'_>,
         new: &Schema<'_>,
         budget: &Budget,
     ) -> Result<Self, CatalogError> {
+        Self::next_from(old, old_s, new, old.next_tree, budget)
+    }
+
+    /// The migration the store has pending, prepared again as a server
+    /// does after a restart: `new` parsed from the source [`Pending::read`]
+    /// gave, classified against `old` with the trees `pending` began
+    /// from. Refused unless it is the migration the store began.
+    pub fn resume(
+        old: &Catalog,
+        old_s: &Schema<'_>,
+        new: &Schema<'_>,
+        pending: &Pending,
+        budget: &Budget,
+    ) -> Result<Self, CatalogError> {
+        let p = Self::next_from(old, old_s, new, pending.first_tree, budget)?;
+        let ok = p.catalog.digest == pending.digest
+            && p.catalog.version == pending.version
+            && p.catalog.next_tree == old.next_tree
+            && p.build
+                .as_ref()
+                .is_some_and(|b| b.program_len() == pending.program);
+        if !ok {
+            return Err(CatalogError::Mismatch(
+                "the pending migration is another schema's",
+            ));
+        }
+        Ok(p)
+    }
+
+    fn next_from(
+        old: &Catalog,
+        old_s: &Schema<'_>,
+        new: &Schema<'_>,
+        first_tree: u32,
+        budget: &Budget,
+    ) -> Result<Self, CatalogError> {
         if !old.bound_to(old_s) {
             return Err(CatalogError::Mismatch("the catalog is another schema's"));
         }
-        let mut tmap = filled(budget, new.tables().len(), NEW)?;
-        let mut imap = filled(budget, new.indexes().len(), NEW)?;
-        let mut cmap = filled(budget, new.columns().len(), NEW)?;
+        let mut m = Maps {
+            tables: filled(budget, new.tables().len(), NEW)?,
+            indexes: filled(budget, new.indexes().len(), NEW)?,
+            columns: filled(budget, new.columns().len(), NEW)?,
+            checks: filled(budget, new.checks().len(), NEW)?,
+            foreign: filled(budget, new.foreign_keys().len(), NEW)?,
+        };
         let changes = migrate::classify(
             old_s,
             &old.since,
             new,
             Map {
-                tables: &mut tmap,
-                indexes: &mut imap,
-                columns: &mut cmap,
+                tables: &mut m.tables,
+                indexes: &mut m.indexes,
+                columns: &mut m.columns,
+                checks: &mut m.checks,
+                foreign: &mut m.foreign,
             },
         )
         .map_err(CatalogError::Refused)?;
@@ -873,7 +1253,9 @@ impl Prepared {
             map_len: 0,
             next_role: old.next_role,
             next_statement: old.next_statement,
-            next_tree: old.next_tree,
+            next_tree: first_tree,
+            pending: [0; 32],
+            program: 0,
         };
         let counts = [
             new.tables().len(),
@@ -885,7 +1267,7 @@ impl Prepared {
         let mut c = Catalog::empty(&head, counts, budget)?;
         let bad = CatalogError::Mismatch("a map classify did not produce");
         for (ti, t) in new.tables().iter().enumerate() {
-            let o = *tmap.get(ti).ok_or(bad)?;
+            let o = *m.tables.get(ti).ok_or(bad)?;
             let (tree, format) = if o == NEW {
                 let tree = c.next_tree;
                 c.next_tree = c.next_tree.checked_add(1).ok_or(TREES)?;
@@ -896,7 +1278,7 @@ impl Prepared {
                 let grows = t
                     .columns
                     .ids()
-                    .any(|col| cmap.get(col as usize) == Some(&NEW));
+                    .any(|col| m.columns.get(col as usize) == Some(&NEW));
                 let format = if grows {
                     format
                         .checked_add(1)
@@ -909,7 +1291,7 @@ impl Prepared {
             *c.tables.get_mut(ti).ok_or(bad)? = tree;
             *c.formats.get_mut(ti).ok_or(bad)? = format;
             for col in t.columns.ids() {
-                let oc = *cmap.get(col as usize).ok_or(bad)?;
+                let oc = *m.columns.get(col as usize).ok_or(bad)?;
                 let since = if oc != NEW {
                     *old.since.get(oc as usize).ok_or(bad)?
                 } else if o == NEW {
@@ -921,7 +1303,7 @@ impl Prepared {
             }
         }
         for (ii, ix) in new.indexes().iter().enumerate() {
-            let o = *imap.get(ii).ok_or(bad)?;
+            let o = *m.indexes.get(ii).ok_or(bad)?;
             let n = owns(ix.kind);
             let tree = if o == NEW {
                 let tree = c.next_tree;
@@ -947,9 +1329,9 @@ impl Prepared {
             };
             *c.statements.get_mut(i).ok_or(bad)? = id;
         }
-        // The trees of indexes the new source lacks.
+        // The trees of indexes the new source lacks or changes.
         let mut kept = filled(budget, old.indexes.len(), false)?;
-        for &o in imap.iter().filter(|&&o| o != NEW) {
+        for &o in m.indexes.iter().filter(|&&o| o != NEW) {
             *kept.get_mut(o as usize).ok_or(bad)? = true;
         }
         let gone: usize = old
@@ -967,15 +1349,22 @@ impl Prepared {
                 }
             }
         }
-        drop((tmap, imap, cmap, kept));
+        let build = if changes.builds() || changes.program > 0 {
+            Some(plan_build(
+                old, old_s, new, &m, &kept, &c, first_tree, budget,
+            )?)
+        } else {
+            None
+        };
+        drop((m, kept));
         let base = Base {
             version: old.version,
             digest: old.digest,
             source_len: old.source_len as usize,
             map_len: old.map_len(),
-            next_tree: old.next_tree,
+            next_tree: first_tree,
         };
-        Self::finish(Some(base), c, new, changes, drops, budget)
+        Self::finish(Some(base), c, new, changes, drops, build, budget)
     }
 
     fn finish(
@@ -984,6 +1373,7 @@ impl Prepared {
         s: &Schema<'_>,
         changes: Changes,
         drops: BudgetVec<u32>,
+        build: Option<Build>,
         budget: &Budget,
     ) -> Result<Self, CatalogError> {
         let trees = c
@@ -1003,6 +1393,7 @@ impl Prepared {
             changes,
             map,
             drops,
+            build,
         })
     }
 
@@ -1017,10 +1408,115 @@ impl Prepared {
         self.catalog
     }
 
-    /// The instant differences it makes.
+    /// The differences it makes.
     pub fn changes(&self) -> Changes {
         self.changes
     }
+
+    /// What it builds and runs: present when it must be begun with
+    /// [`Begin`] before it activates.
+    pub fn build(&self) -> Option<&Build> {
+        self.build.as_ref()
+    }
+
+    /// The version and digest of the catalog it was prepared from,
+    /// none for a first version.
+    pub fn base(&self) -> Option<(u64, &[u8; 32])> {
+        self.base.as_ref().map(|b| (b.version, &b.digest))
+    }
+}
+
+/// What a migration builds and runs, from classify's maps: `kept`
+/// marks the old indexes the new schema continues, `c` is the new
+/// catalog and `first_tree` the first tree it creates.
+#[allow(clippy::too_many_arguments)]
+fn plan_build(
+    old: &Catalog,
+    old_s: &Schema<'_>,
+    new: &Schema<'_>,
+    m: &Maps,
+    kept: &[bool],
+    c: &Catalog,
+    first_tree: u32,
+    budget: &Budget,
+) -> Result<Build, CatalogError> {
+    let bad = CatalogError::Mismatch("a map classify did not produce");
+    let nt = new.tables().len();
+    let mut b = Build {
+        index: filled(budget, new.indexes().len(), false)?,
+        check: filled(budget, new.checks().len(), false)?,
+        fk: filled(budget, new.foreign_keys().len(), false)?,
+        pass: filled(budget, nt, false)?,
+        frozen: filled(budget, nt, false)?,
+        old_format: filled(budget, nt, 0)?,
+        program: BudgetVec::new(budget).map_err(|_| ALLOC)?,
+        program_digest: program_digest(new),
+        first_tree,
+    };
+    let existing = |t: u32| m.tables.get(t as usize).is_some_and(|&o| o != NEW);
+    for (ti, t) in new.tables().iter().enumerate() {
+        let o = *m.tables.get(ti).ok_or(bad)?;
+        let here = o != NEW;
+        *b.old_format.get_mut(ti).ok_or(bad)? = if here {
+            *old.formats.get(o as usize).ok_or(bad)?
+        } else {
+            *c.formats.get(ti).ok_or(bad)?
+        };
+        if here {
+            // The program writes under the new schema: a table the
+            // active schema holds to more than it, an index the new
+            // one drops or changes, a check, or a foreign key it drops
+            // or changes as child or parent, the program leaves alone,
+            // so a cancel leaves the active schema's rules held.
+            let ot = old_s.tables().get(o as usize).ok_or(bad)?;
+            let lost_index = ot
+                .indexes
+                .ids()
+                .any(|oi| !kept.get(oi as usize).copied().unwrap_or(false));
+            let lost_check = ot.checks.ids().any(|ok| !m.checks.contains(&ok));
+            let lost_fk = old_s.tables().iter().enumerate().any(|(oc, child)| {
+                child.foreign.ids().any(|of| {
+                    let gone = !m.foreign.contains(&of);
+                    let parent = old_s.foreign_keys().get(of as usize).map(|fk| fk.table);
+                    gone && (oc == o as usize || parent == Some(o))
+                })
+            });
+            *b.frozen.get_mut(ti).ok_or(bad)? = lost_index || lost_check || lost_fk;
+        }
+        let mut pass = false;
+        for i in t.indexes.ids() {
+            if here && m.indexes.get(i as usize) == Some(&NEW) {
+                *b.index.get_mut(i as usize).ok_or(bad)? = true;
+                pass = true;
+            }
+        }
+        for k in t.checks.ids() {
+            if here && m.checks.get(k as usize) == Some(&NEW) {
+                *b.check.get_mut(k as usize).ok_or(bad)? = true;
+                pass = true;
+            }
+        }
+        for f in t.foreign.ids() {
+            if m.foreign.get(f as usize) != Some(&NEW) {
+                continue;
+            }
+            let parent = new.foreign_keys().get(f as usize).ok_or(bad)?.table;
+            if here || existing(parent) {
+                *b.fk.get_mut(f as usize).ok_or(bad)? = true;
+                pass |= here;
+            }
+        }
+        *b.pass.get_mut(ti).ok_or(bad)? = pass;
+    }
+    let n = new.statements().iter().filter(|st| st.migration).count();
+    b.program = td_alloc::BudgetVec::with_capacity(budget, n).map_err(|_| ALLOC)?;
+    for (i, st) in new.statements().iter().enumerate() {
+        if st.migration {
+            let i = u16::try_from(i).map_err(|_| bad)?;
+            b.program.try_push(i).map_err(|_| ALLOC)?;
+        }
+    }
+    Ok(b)
 }
 
 const TREES: CatalogError = CatalogError::Ids("tree ids past u32");
@@ -1062,42 +1558,256 @@ fn take_statement(next: &mut u32) -> Result<u32, CatalogError> {
     Ok(id)
 }
 
+/// A pending migration as the store records it (DESIGN.md §15).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pending {
+    pub version: u64,
+    pub digest: [u8; 32],
+    /// Its program's commands, and those committed.
+    pub program: u16,
+    pub program_done: u16,
+    /// The first tree it created.
+    pub first_tree: u32,
+    /// The first violation it met, which failed it.
+    pub failed: Option<Violation>,
+}
+
+impl Pending {
+    /// The migration `snap` has pending, its source copied into
+    /// `source`; `None` if none is.
+    pub fn read<S: Storage, C: Clock>(
+        snap: &Snapshot<'_, S, C>,
+        source: &mut BudgetVec<u8>,
+    ) -> Result<Option<Self>, CatalogError> {
+        if snap.tree_info(CATALOG)?.is_none() {
+            return Err(CatalogError::Absent);
+        }
+        let head = snap
+            .get(CATALOG, &HEAD, Head::decode)?
+            .ok_or(CatalogError::Corrupt("no catalog head"))??;
+        if head.pending == [0; 32] {
+            return Ok(None);
+        }
+        let bad = CatalogError::Corrupt("a pending migration's record");
+        let rec = snap
+            .get(CATALOG, &PENDING, Record::decode)?
+            .flatten()
+            .ok_or(bad)?;
+        if rec.digest != head.pending || rec.source_len as usize > td_db_client::schema::SOURCE_MAX
+        {
+            return Err(bad);
+        }
+        source.clear();
+        read_chunks(snap, PENDING_SOURCE, rec.source_len as usize, &mut |b| {
+            source.try_extend_from_slice(b).map_err(|_| ALLOC)
+        })?;
+        if digest(source) != rec.digest {
+            return Err(CatalogError::Corrupt("the pending source's digest"));
+        }
+        Ok(Some(Self {
+            version: rec.version,
+            digest: rec.digest,
+            program: rec.program,
+            program_done: head.program,
+            first_tree: rec.first_tree,
+            failed: rec.failed,
+        }))
+    }
+}
+
+/// [`Activation::request`]'s and [`Begin::request`]'s length.
+pub const REQUEST_LEN: usize = 1 + 8 + 32 + 32 + 32;
+
+/// A migration's request bytes, which its digest covers: a tag, the new
+/// version, its source's digest, the program's and the base source's
+/// (zeros for a first version).
+fn request(tag: u8, next: &Prepared) -> [u8; REQUEST_LEN] {
+    let mut r = [0u8; REQUEST_LEN];
+    let n = &next.catalog;
+    let _ = put(&mut r, 0, &[tag]);
+    let _ = put(&mut r, 1, &n.version.to_be_bytes());
+    let _ = put(&mut r, 9, &n.digest);
+    if let Some(b) = &next.build {
+        let _ = put(&mut r, 41, &b.program_digest);
+    }
+    if let Some(b) = next.base {
+        let _ = put(&mut r, 73, &b.digest);
+    }
+    r
+}
+
+/// Begin (DESIGN.md §15): the transaction that makes a prepared
+/// migration with builds or a program pending. It checks the head is
+/// still the one it was prepared from with nothing pending, creates
+/// every tree the migration adds (new tables' and new indexes'), stores
+/// the new source and the pending record, and marks the head pending
+/// with the new source's digest, its tree ids taken. From its commit
+/// the writer maintains the builds for every write, build steps and the
+/// program run, and only an activation or a [`Cancel`] ends it. Run it
+/// as the admin's, like an [`Activation`].
+pub struct Begin<'a> {
+    pub next: &'a Prepared,
+    /// The new source, whose digest the prepared catalog holds.
+    pub source: &'a [u8],
+}
+
+impl Begin<'_> {
+    pub fn request(&self) -> [u8; REQUEST_LEN] {
+        request(0xB6, self.next)
+    }
+}
+
+impl Program for Begin<'_> {
+    fn run(&self, tx: &mut Tx<'_>) -> Result<(), Stop> {
+        let next = &self.next.catalog;
+        let (Some(b), Some(build)) = (self.next.base, &self.next.build) else {
+            return Err(Error::Invalid("a migration with nothing to build or run").into());
+        };
+        if digest(self.source) != next.digest {
+            return Err(Error::Invalid("the source is not the prepared one's").into());
+        }
+        let head = Head::get(tx)?;
+        if head.pending != [0; 32] {
+            return Err(Error::Invalid("another migration is pending").into());
+        }
+        if head.version != b.version || head.digest != b.digest || head.next_tree != b.next_tree {
+            return Err(Stop::Abort(Abort::SchemaChanged));
+        }
+        for (t, kind) in next.trees() {
+            if t >= build.first_tree {
+                tx.tree_new(t, kind)?;
+            }
+        }
+        write_chunks(tx, PENDING_SOURCE, self.source, 0)?;
+        let rec = Record {
+            version: next.version,
+            digest: next.digest,
+            source_len: next.source_len,
+            first_tree: build.first_tree,
+            program: build.program_len(),
+            built: false,
+            failed: None,
+        };
+        rec.store(tx)?;
+        let h = Head {
+            next_tree: next.next_tree,
+            pending: next.digest,
+            program: 0,
+            ..head
+        };
+        tx.put(Write::Entry, CATALOG, &HEAD, &h.encode())?;
+        tx.result(&next.version.to_le_bytes())
+    }
+}
+
+/// Cancel (DESIGN.md §15): the transaction that ends a pending
+/// migration without activating it, failed or abandoned. It drops every
+/// tree the migration created, deletes its source, record and passes'
+/// progress, and clears the head's pending digest; the tree ids stay
+/// taken. What its program committed to existing tables stays. Run it
+/// as the admin's, like an [`Activation`]. The trees it drops are the
+/// record's, which must lie past every tree of `active`, the store's
+/// catalog, and from the first user tree: a damaged record is refused,
+/// `Invalid`, nothing dropped.
+pub struct Cancel<'a> {
+    /// The digest of the pending migration's source.
+    pub digest: [u8; 32],
+    pub active: &'a Catalog,
+}
+
+impl Cancel<'_> {
+    pub fn request(&self) -> [u8; 33] {
+        let mut r = [0u8; 33];
+        let _ = put(&mut r, 0, &[0xCA]);
+        let _ = put(&mut r, 1, &self.digest);
+        r
+    }
+}
+
+impl Program for Cancel<'_> {
+    fn run(&self, tx: &mut Tx<'_>) -> Result<(), Stop> {
+        let head = Head::get(tx)?;
+        if head.version != self.active.version || head.digest != self.active.digest {
+            return Err(Stop::Abort(Abort::SchemaChanged));
+        }
+        if head.pending == [0; 32] || head.pending != self.digest {
+            return Err(Error::Invalid("no such migration is pending").into());
+        }
+        let rec = Record::get(tx)?;
+        if rec.digest != self.digest {
+            return Err(Error::Invalid("a pending record of another migration").into());
+        }
+        let highest = self.active.trees().map(|(t, _)| t).max().unwrap_or(0);
+        if rec.first_tree < FIRST_USER_TREE
+            || rec.first_tree <= highest
+            || rec.first_tree > head.next_tree
+        {
+            return Err(Error::Invalid("a pending record's trees are the active schema's").into());
+        }
+        for t in rec.first_tree..head.next_tree {
+            tx.tree_drop(t)?;
+        }
+        write_chunks(tx, PENDING_SOURCE, &[], rec.source_len as usize)?;
+        delete_passes(tx)?;
+        tx.delete(Write::Entry, CATALOG, &PENDING)?;
+        let h = Head {
+            pending: [0; 32],
+            program: 0,
+            ..head
+        };
+        tx.put(Write::Entry, CATALOG, &HEAD, &h.encode())?;
+        tx.result(&head.version.to_le_bytes())
+    }
+}
+
+/// Delete every pass's row.
+fn delete_passes(tx: &mut Tx<'_>) -> Result<(), Stop> {
+    let mut c = tx.cursor(
+        CATALOG,
+        Direction::Forward,
+        Start::Included(&[PASS]),
+        Start::Excluded(&[PASS + 1]),
+    )?;
+    let r = (|| loop {
+        let mut k = [0u8; 5];
+        let got = tx.next(&mut c, |key, _| {
+            (key.len() == k.len()).then(|| k.copy_from_slice(key))
+        })?;
+        match got {
+            None => return Ok(()),
+            Some(Some(())) => tx.delete(Write::Entry, CATALOG, &k)?,
+            Some(None) => return Err(Error::Invalid("a pass row's key").into()),
+        }
+    })();
+    tx.close(c);
+    r
+}
+
 /// Activate (DESIGN.md §15): the one transaction that makes a prepared
 /// catalog the store's. It checks the head is still the one the
 /// migration was prepared from (a store with none, for a first
-/// version), drops removed indexes' trees, creates the new trees,
-/// writes the source, the map and the head, appends the ledger row,
-/// its epoch the transaction's own, and answers the new version. Run
-/// it as a [`TxnRequest`](td_db::engine::TxnRequest) under
-/// [`ADMIN_ROLE`] with an operation id, its request
-/// [`Activation::request`], so that an uncertain activation is
-/// resolved by `Resolve`.
+/// version), and for a begun migration that it is pending, its program
+/// has run, no violation failed it and every pass is done; it refuses
+/// otherwise, `Invalid`, nothing applied. It drops removed and changed
+/// indexes' trees, creates the new trees (a begun migration created
+/// them), writes the source, the map and the head, deletes what Begin
+/// recorded, appends the ledger row with the program's digest, its
+/// epoch the transaction's own, and answers the new version. Run it as
+/// a [`TxnRequest`](td_db::engine::TxnRequest) under [`ADMIN_ROLE`]
+/// with an operation id, its request [`Activation::request`], so that
+/// an uncertain activation is resolved by `Resolve`.
 pub struct Activation<'a> {
     pub next: &'a Prepared,
     /// The new source, whose digest the prepared catalog holds.
     pub source: &'a [u8],
-    /// The migration program's SHA-256; zeros for none.
-    pub program: [u8; 32],
 }
-
-/// [`Activation::request`]'s length.
-pub const REQUEST_LEN: usize = 1 + 8 + 32 + 32 + 32;
 
 impl Activation<'_> {
     /// The request's canonical bytes, which its digest covers: the new
     /// version, its source's digest, the program's and the base
     /// source's (zeros for a first version).
     pub fn request(&self) -> [u8; REQUEST_LEN] {
-        let mut r = [0u8; REQUEST_LEN];
-        let n = &self.next.catalog;
-        let _ = put(&mut r, 0, &[0xAC]);
-        let _ = put(&mut r, 1, &n.version.to_be_bytes());
-        let _ = put(&mut r, 9, &n.digest);
-        let _ = put(&mut r, 41, &self.program);
-        if let Some(b) = self.next.base {
-            let _ = put(&mut r, 73, &b.digest);
-        }
-        r
+        request(0xAC, self.next)
     }
 }
 
@@ -1109,11 +1819,34 @@ impl Program for Activation<'_> {
         }
         let (old_len, old_map, first_new) = match self.next.base {
             Some(b) => {
-                let current = tx.get(CATALOG, &HEAD, |v| head_is(v, b.version, &b.digest))?;
-                if current != Some(true) {
+                let head = Head::get(tx)?;
+                if head.version != b.version || head.digest != b.digest {
                     return Err(Stop::Abort(Abort::SchemaChanged));
                 }
-                (b.source_len, b.map_len, b.next_tree)
+                match &self.next.build {
+                    Some(build) => {
+                        if head.pending != next.digest {
+                            return Err(Error::Invalid("the migration is not begun").into());
+                        }
+                        // Begun from this preparation: its trees, no
+                        // other's of the same source after a cancel.
+                        if head.next_tree != next.next_tree {
+                            return Err(Stop::Abort(Abort::SchemaChanged));
+                        }
+                        ready(tx, self.next, build, head.program)?;
+                        // Begin created the new trees.
+                        (b.source_len, b.map_len, u32::MAX)
+                    }
+                    None if head.pending != [0; 32] => {
+                        return Err(Error::Invalid("another migration is pending").into());
+                    }
+                    // Trees taken since it was prepared, by a cancelled
+                    // migration: its new trees' ids would be theirs.
+                    None if head.next_tree != b.next_tree => {
+                        return Err(Stop::Abort(Abort::SchemaChanged));
+                    }
+                    None => (b.source_len, b.map_len, b.next_tree),
+                }
             }
             None => {
                 tx.tree_new(CATALOG, KIND_CATALOG)?;
@@ -1136,10 +1869,15 @@ impl Program for Activation<'_> {
             ..next.head()
         };
         tx.put(Write::Entry, CATALOG, &HEAD, &head.encode())?;
+        let program = self
+            .next
+            .build
+            .as_ref()
+            .map_or([0; 32], |b| b.program_digest);
         let row = LedgerRow {
             version: next.version,
             source: next.digest,
-            program: self.program,
+            program,
             store_epoch: tx.store_epoch(),
             commit_seq: tx.commit_seq(),
             now_ms: tx.now_ms(),
@@ -1153,6 +1891,35 @@ impl Program for Activation<'_> {
         tx.put(Write::Entry, SCHEMA_LEDGER, &key, &row.encode())?;
         tx.result(&next.version.to_le_bytes())
     }
+}
+
+/// Refuse a begun migration that is not ready to activate: its program
+/// not run whole, a violation recorded, a pass not done. Then delete
+/// what Begin recorded.
+fn ready(tx: &mut Tx<'_>, next: &Prepared, build: &Build, program: u16) -> Result<(), Stop> {
+    if program != build.program_len() {
+        return Err(Error::Invalid("the migration's program has not run").into());
+    }
+    let rec = Record::get(tx)?;
+    if rec.first_tree != build.first_tree {
+        return Err(Stop::Abort(Abort::SchemaChanged));
+    }
+    if rec.failed.is_some() {
+        return Err(Error::Invalid("the migration failed: cancel it").into());
+    }
+    if !rec.built {
+        return Err(Error::Invalid("a build is pending").into());
+    }
+    for t in build.pass_tables() {
+        let tree = *next
+            .catalog
+            .tables
+            .get(t as usize)
+            .ok_or(Error::Invalid("a pass of no table"))?;
+        tx.delete(Write::Entry, CATALOG, &pass_key(tree))?;
+    }
+    write_chunks(tx, PENDING_SOURCE, &[], rec.source_len as usize)?;
+    tx.delete(Write::Entry, CATALOG, &PENDING)
 }
 
 /// Put `bytes` as `kind`'s chunks, deleting those of an `old` length

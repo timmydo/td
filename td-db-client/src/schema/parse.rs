@@ -31,6 +31,8 @@ pub(crate) struct Parser<'s, 'a> {
     max_height: u8,
     /// Tokens consumed and nodes built: the parse's work.
     pub(crate) work: u64,
+    /// The end of the last token consumed.
+    end: u32,
 }
 
 /// Append to an arena within the capacity it was given at setup: a full
@@ -68,6 +70,9 @@ fn flush<T: Copy>(
     Ok(Run { start, len })
 }
 
+/// The word a migration's program commands name in place of roles.
+pub(crate) const MIGRATION: &str = "migration";
+
 fn count(run_start: usize, now: usize) -> usize {
     now.saturating_sub(run_start)
 }
@@ -89,6 +94,7 @@ impl<'s, 'a> Parser<'s, 'a> {
             depth: 0,
             max_height: 0,
             work: 1,
+            end: 0,
         })
     }
 
@@ -96,6 +102,7 @@ impl<'s, 'a> Parser<'s, 'a> {
         let t = self.tok;
         self.tok = self.lex.next()?;
         self.work += 1;
+        self.end = t.at.saturating_add(t.len);
         Ok(t)
     }
 
@@ -206,6 +213,12 @@ impl<'s, 'a> Parser<'s, 'a> {
             if self.eat("role")? {
                 if self.a.roles.len() >= ROLES {
                     return Err(Error::new(ErrorKind::Limit, at, "at most 16 roles"));
+                }
+                if self.is(MIGRATION) {
+                    return Err(self.err(
+                        ErrorKind::Name,
+                        "`migration` marks a migration's commands, not a role",
+                    ));
                 }
                 let name = self.ident("expected a role name")?;
                 put(&mut self.a.roles, name, at)?;
@@ -575,7 +588,21 @@ impl<'s, 'a> Parser<'s, 'a> {
             len: count(params, self.a.params.len()) as u32,
         };
         self.expect("for", "expected `for` and the roles that may call it")?;
-        let role_names = self.name_list("expected a role name")?;
+        // `for migration`: a command of a migration's program
+        // (DESIGN.md §15), which no role calls.
+        let migration = command && self.eat(MIGRATION)?;
+        if migration && params.len > 0 {
+            return Err(Error::new(
+                ErrorKind::Syntax,
+                at,
+                "a migration command takes no parameters",
+            ));
+        }
+        let role_names = if migration {
+            Run::default()
+        } else {
+            self.name_list("expected a role name")?
+        };
         let notify_names = if command && self.eat("notify")? {
             self.name_list("expected a channel name")?
         } else {
@@ -600,6 +627,8 @@ impl<'s, 'a> Parser<'s, 'a> {
             roles: 0,
             notify: 0,
             body,
+            migration,
+            end: self.end,
         };
         put(&mut self.a.statements, s, at)?;
         Ok(())

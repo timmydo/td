@@ -220,10 +220,33 @@ impl<'s, 'd, S: Storage, C: Clock> Access for SnapAccess<'s, 'd, S, C> {
     }
 }
 
-/// A command's reads and writes.
+/// A command's reads and writes; a row write goes through `hook` when
+/// a migration is pending (DESIGN.md §15).
 pub(crate) struct TxAccess<'a, 't> {
     pub tx: &'a mut Tx<'t>,
     pub visits: u64,
+    pub hook: Option<&'a mut dyn Maintain>,
+}
+
+/// What maintains a pending migration's builds through an active
+/// schema's command: each row write, and the transaction's end.
+pub trait Maintain {
+    /// The pending migration's source digest and the next tree id its
+    /// Begin left, which the head must hold.
+    fn pending(&self) -> (&[u8; 32], u32);
+    /// A transaction begins: nothing carries over.
+    fn begin(&mut self);
+    /// Put (`Some`) or delete `key`'s row in table tree `tree`, and keep
+    /// the builds of the row.
+    fn row(
+        &mut self,
+        tx: &mut Tx<'_>,
+        tree: u32,
+        key: &[u8],
+        value: Option<&[u8]>,
+    ) -> Result<(), Stop>;
+    /// The transaction's statements are done: record what failed it.
+    fn end(&mut self, tx: &mut Tx<'_>) -> Result<(), Stop>;
 }
 
 impl Access for TxAccess<'_, '_> {
@@ -281,9 +304,10 @@ impl Access for TxAccess<'_, '_> {
     }
 
     fn write(&mut self, w: Write, tree: u32, key: &[u8], value: Option<&[u8]>) -> Result<(), Fail> {
-        match value {
-            Some(v) => self.tx.put(w, tree, key, v),
-            None => self.tx.delete(w, tree, key),
+        match (&mut self.hook, w, value) {
+            (Some(h), Write::Row, _) => h.row(self.tx, tree, key, value),
+            (_, _, Some(v)) => self.tx.put(w, tree, key, v),
+            (_, _, None) => self.tx.delete(w, tree, key),
         }
         .map_err(Fail::Stop)
     }

@@ -6,6 +6,7 @@
 //! enforced; determinism when the writer applies a group again;
 //! nothing allocated per statement; a seeded random workload.
 
+mod build;
 mod migrate;
 mod model;
 mod trigram;
@@ -133,7 +134,6 @@ fn bootstrap(e: &mut Eng<'_>, s: &Schema<'_>) -> Catalog {
     let act = Activation {
         next: &first,
         source: s.source(),
-        program: [0; 32],
     };
     let request = act.request();
     let r = TxnRequest {
@@ -212,6 +212,17 @@ fn command(
     role: &str,
     calls: &[(u16, &[MArg], &[Upload<'_>])],
 ) -> (Outcome, Vec<u8>) {
+    command_with(e, ex, role, calls, None)
+}
+
+/// The same, its row writes through a pending migration's `hook`.
+fn command_with(
+    e: &mut Eng<'_>,
+    ex: &mut Executor<'_>,
+    role: &str,
+    calls: &[(u16, &[MArg], &[Upload<'_>])],
+    hook: Option<&mut dyn Maintain>,
+) -> (Outcome, Vec<u8>) {
     let arrs: Vec<Vec<Vec<Value<'_>>>> = calls.iter().map(|(_, m, _)| arrays(m)).collect();
     let argv: Vec<Vec<Arg<'_>>> = calls
         .iter()
@@ -227,7 +238,10 @@ fn command(
             uploads: up,
         })
         .collect();
-    let prog = ex.command(role, &cs);
+    let prog = match hook {
+        Some(h) => ex.command_building(role, &cs, h),
+        None => ex.command(role, &cs),
+    };
     let r = req(e, &prog);
     let o = e.run_group(&[Request::Txn(r)]).unwrap();
     let out = o.results()[0];
@@ -339,13 +353,26 @@ impl<'s> World<'s> {
         calls: &[(&str, Vec<MArg>)],
         uploads: &[Upload<'_>],
     ) -> Result<Vec<u8>, MAbort> {
+        self.both_with(e, ex, role, calls, uploads, None)
+    }
+
+    /// The same, its row writes through a pending migration's `hook`.
+    fn both_with(
+        &mut self,
+        e: &mut Eng<'_>,
+        ex: &mut Executor<'_>,
+        role: &str,
+        calls: &[(&str, Vec<MArg>)],
+        uploads: &[Upload<'_>],
+        hook: Option<&mut dyn Maintain>,
+    ) -> Result<Vec<u8>, MAbort> {
         let numbered: Vec<(u16, Vec<MArg>)> =
             calls.iter().map(|(n, a)| (self.st(n), a.clone())).collect();
         let ec: Vec<(u16, &[MArg], &[Upload<'_>])> = numbered
             .iter()
             .map(|(s, a)| (*s, a.as_slice(), uploads))
             .collect();
-        let (got, res) = command(e, ex, role, &ec);
+        let (got, res) = command_with(e, ex, role, &ec, hook);
         let want = self.m.transaction(&numbered, role);
         match (&want, got) {
             (Ok(bytes), Outcome::Committed(_)) => assert_eq!(&res, bytes, "{calls:?}"),

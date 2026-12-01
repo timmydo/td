@@ -1525,6 +1525,33 @@ impl<'a> Model<'a> {
         m
     }
 
+    /// Trigram index `ii` as a build left it: each row's document
+    /// pending under the number the store gave it, `nums` by primary
+    /// key, and `next` the counter's next.
+    pub fn adopt(&mut self, ii: usize, nums: &BTreeMap<Vec<u8>, u32>, next: u32) {
+        let t = (0..self.s.tables().len())
+            .find(|&t| self.s.tables()[t].indexes.ids().any(|i| i as usize == ii))
+            .unwrap() as u32;
+        let ix = self.s.indexes()[ii];
+        let mut docs = BTreeMap::new();
+        for (pk, row) in &self.st.tables[t as usize] {
+            let v = &row[self.off(t, ix.indexed.column)];
+            if *v == O::Null {
+                continue;
+            }
+            let doc = Doc {
+                num: nums[pk],
+                scope: self.scope(t, ii as u32, row),
+                set: self.doc_set(v),
+                merged: false,
+            };
+            docs.insert(pk.clone(), doc);
+        }
+        assert_eq!(docs.len(), nums.len(), "a document per row");
+        self.st.docs[ii] = docs;
+        self.st.counters[ii] = next;
+    }
+
     // The store as the executor must have written it.
 
     /// Every tree's rows, by the catalog's tree ids.

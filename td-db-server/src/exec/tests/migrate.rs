@@ -15,19 +15,19 @@ use td_db::sim::Fate;
 use td_db_client::schema::migrate::{self, Map, Refusal};
 
 /// A store that outlives its engines.
-struct Disk {
-    s: SimStorage,
-    clock: SimClock,
+pub(super) struct Disk {
+    pub(super) s: SimStorage,
+    pub(super) clock: SimClock,
 }
 
-fn disk() -> Disk {
+pub(super) fn disk() -> Disk {
     Disk {
         s: SimStorage::new(0, 36 << 20, 1).unwrap(),
         clock: SimClock::new(NOW),
     }
 }
 
-fn db(d: &Disk) -> SDb<'_> {
+pub(super) fn db(d: &Disk) -> SDb<'_> {
     Db::new(
         Cache::new(&d.s, FRAMES).unwrap(),
         &d.clock,
@@ -36,7 +36,7 @@ fn db(d: &Disk) -> SDb<'_> {
     .unwrap()
 }
 
-fn create<'a>(db: &'a SDb<'a>) -> Eng<'a> {
+pub(super) fn create<'a>(db: &'a SDb<'a>) -> Eng<'a> {
     let opts = CreateOptions {
         size: 32 << 20,
         log_bytes: 8 << 20,
@@ -48,7 +48,7 @@ fn create<'a>(db: &'a SDb<'a>) -> Eng<'a> {
 }
 
 /// Run `act` as the admin's transaction `op_id`.
-fn activate(e: &mut Eng<'_>, act: &Activation<'_>, op_id: [u8; 16]) -> Outcome {
+pub(super) fn activate(e: &mut Eng<'_>, act: &Activation<'_>, op_id: [u8; 16]) -> Outcome {
     let request = act.request();
     let r = TxnRequest {
         role: ADMIN_ROLE,
@@ -60,16 +60,15 @@ fn activate(e: &mut Eng<'_>, act: &Activation<'_>, op_id: [u8; 16]) -> Outcome {
     e.run_group(&[Request::Txn(r)]).unwrap().results()[0]
 }
 
-fn act<'a>(next: &'a Prepared, s: &'a Schema<'a>) -> Activation<'a> {
+pub(super) fn act<'a>(next: &'a Prepared, s: &'a Schema<'a>) -> Activation<'a> {
     Activation {
         next,
         source: s.source(),
-        program: [0; 32],
     }
 }
 
 /// The store's catalog read back and bound to `s`.
-fn stored(e: &Eng<'_>, s: &Schema<'_>) -> Catalog {
+pub(super) fn stored(e: &Eng<'_>, s: &Schema<'_>) -> Catalog {
     let b = budget();
     let snap = e.snapshot().unwrap();
     let mut src = BudgetVec::new(&b).unwrap();
@@ -102,7 +101,7 @@ fn same(a: &Catalog, b: &Catalog) {
     assert_eq!(a.trees().collect::<Vec<_>>(), b.trees().collect::<Vec<_>>());
 }
 
-fn ledger(e: &Eng<'_>, version: u64) -> Option<LedgerRow> {
+pub(super) fn ledger(e: &Eng<'_>, version: u64) -> Option<LedgerRow> {
     LedgerRow::read(&e.snapshot().unwrap(), version).unwrap()
 }
 
@@ -219,10 +218,16 @@ query labels_of(account bytes(16)) for frontend {
 }
 
 /// The new schema's tables, indexes and columns, each to the old's.
-fn maps(c1: &Catalog, s1: &Schema<'_>, s2: &Schema<'_>) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+pub(super) fn maps(
+    c1: &Catalog,
+    s1: &Schema<'_>,
+    s2: &Schema<'_>,
+) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
     let mut t = vec![0; s2.tables().len()];
     let mut i = vec![0; s2.indexes().len()];
     let mut c = vec![0; s2.columns().len()];
+    let mut k = vec![0; s2.checks().len()];
+    let mut f = vec![0; s2.foreign_keys().len()];
     migrate::classify(
         s1,
         c1.since(),
@@ -231,6 +236,8 @@ fn maps(c1: &Catalog, s1: &Schema<'_>, s2: &Schema<'_>) -> (Vec<u32>, Vec<u32>, 
             tables: &mut t,
             indexes: &mut i,
             columns: &mut c,
+            checks: &mut k,
+            foreign: &mut f,
         },
     )
     .unwrap();
@@ -455,14 +462,10 @@ fn refused_differences_name_themselves_and_change_nothing() {
             "changing a primary key is not online",
         ),
         (
-            "table t { id u32, v u64, primary key (id), index by_v (v), }",
+            "table t { id u32, v u64, b blob?, primary key (id), trigram index tb (v; b), }",
             Refusal::Build,
-            "a new index on an existing table is built by maintenance, not built yet",
-        ),
-        (
-            "table t { id u32, v u64, primary key (id), check (v > 0), }",
-            Refusal::Build,
-            "a new check on an existing table is validated by maintenance, not built yet",
+            "a trigram index built on an existing table indexes text, \
+             not a blob, whose trigrams come with its upload",
         ),
     ];
     with_store(|_, e| {
@@ -577,10 +580,10 @@ fn an_uncertain_activation_is_resolved() {
         assert_eq!(activate(e, &a, [6; 16]), Outcome::Committed(seq));
         assert_eq!(e.commit_seq(), before);
         // Another activation under its op_id is another operation.
-        let other = Activation {
-            program: [1; 32],
-            ..act(&n2, &s2)
-        };
+        let v2x = format!("{v2}query x(id u32) for r {{ select v from t where id = $id }}\n");
+        let s2x = schema(&v2x);
+        let n2x = Prepared::next(&c1, &s1, &s2x, &budget()).unwrap();
+        let other = act(&n2x, &s2x);
         assert_ne!(other.request(), req_bytes);
         assert_eq!(
             activate(e, &other, [6; 16]),

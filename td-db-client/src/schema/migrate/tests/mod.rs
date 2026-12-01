@@ -55,6 +55,8 @@ struct Out {
     tables: Vec<u32>,
     indexes: Vec<u32>,
     columns: Vec<u32>,
+    checks: Vec<u32>,
+    foreign: Vec<u32>,
     r: Result<Changes, Refused>,
 }
 
@@ -62,6 +64,8 @@ fn run(old: &Schema<'_>, since: &[u16], new: &Schema<'_>) -> Out {
     let mut tables = vec![0; new.tables().len()];
     let mut indexes = vec![0; new.indexes().len()];
     let mut columns = vec![0; new.columns().len()];
+    let mut checks = vec![0; new.checks().len()];
+    let mut foreign = vec![0; new.foreign_keys().len()];
     let r = classify(
         old,
         since,
@@ -70,12 +74,16 @@ fn run(old: &Schema<'_>, since: &[u16], new: &Schema<'_>) -> Out {
             tables: &mut tables,
             indexes: &mut indexes,
             columns: &mut columns,
+            checks: &mut checks,
+            foreign: &mut foreign,
         },
     );
     Out {
         tables,
         indexes,
         columns,
+        checks,
+        foreign,
         r,
     }
 }
@@ -111,6 +119,7 @@ fn the_same_schema_at_the_next_version_changes_nothing() {
     assert_eq!(out.tables, [0, 1]);
     assert_eq!(out.indexes, [0, 1, 2]);
     assert_eq!(out.columns, (0..6).collect::<Vec<u32>>());
+    assert_eq!((out.checks, out.foreign), (vec![0], vec![0]));
 }
 
 #[test]
@@ -146,14 +155,18 @@ role z;";
             roles_removed: 0,
             channels_added: 1,
             channels_removed: 0,
+            ..Changes::default()
         }
     );
+    assert!(!c.builds());
     // n is new; t was 0, u 1.
     assert_eq!(out.tables, [NEW, 0, 1]);
     // n's two indexes are new; words was 1, by_t 2.
     assert_eq!(out.indexes, [NEW, NEW, 1, 2]);
     // n's columns, then t's old four and its two new ones, then u's.
     assert_eq!(out.columns, [NEW, NEW, NEW, 0, 1, 2, 3, NEW, NEW, 4, 5]);
+    // n's check and foreign key are new; u's foreign key was 0.
+    assert_eq!((out.checks, out.foreign), (vec![NEW], vec![NEW, 0]));
     // A foreign key and a role go too.
     let u = "table u { id bytes(16), t bytes(16), primary key (id, t), unique index by_t (t), }";
     let src =
@@ -295,44 +308,16 @@ fn each_refused_difference_names_itself() {
             "trigram index",
         ),
         (
-            "a new index on an existing table",
+            "a trigram index built over a blob column",
             &v2(
-                &T1.replace("index by_v (v),", "index by_v (v), index by_w (w),"),
+                &T1.replace("w u32 default 7,", "w u32 default 7, b blob?,")
+                    .replace("(v; s), }", "(v; s), trigram index bw (v; b), }"),
                 STATEMENTS,
             ),
             Build,
-            "a new index on an existing table is built by maintenance, not built yet",
-            "index by_w",
-        ),
-        (
-            "an index changed",
-            &v2(
-                &T1.replace("index by_v (v)", "unique index by_v (v)"),
-                STATEMENTS,
-            ),
-            Build,
-            "a changed index is built anew by maintenance, not built yet",
-            "unique index by_v",
-        ),
-        (
-            "a new check on an existing table",
-            &v2(&T1.replace("check (v < 100)", "check (v < 99)"), STATEMENTS),
-            Build,
-            "a new check on an existing table is validated by maintenance, not built yet",
-            "check (v < 99)",
-        ),
-        (
-            "a new foreign key on an existing table",
-            &v2(
-                &T1.replace(
-                    "primary key (id),",
-                    "primary key (id), foreign key (id) references t,",
-                ),
-                STATEMENTS,
-            ),
-            Build,
-            "a new foreign key on an existing table is validated by maintenance, not built yet",
-            "foreign key (id) references t",
+            "a trigram index built on an existing table indexes text, \
+             not a blob, whose trigrams come with its upload",
+            "trigram index bw",
         ),
     ];
     for (what, src, kind, message, near) in cases {
@@ -347,6 +332,89 @@ fn each_refused_difference_names_itself() {
     }
 }
 
+/// Each difference a build or a validation answers is counted, its
+/// item left unmatched: a new plain, unique and trigram index on an
+/// existing table, a changed index (the old counted removed), a new
+/// check and a new foreign key.
+#[test]
+fn builds_are_counted_and_left_unmatched() {
+    let t = T1
+        .replace(
+            "index by_v (v),",
+            "unique index by_v (v), index by_w (w), trigram index ws (w; s),",
+        )
+        .replace(
+            "check (v < 100),",
+            "check (v < 100), check (w < 9), foreign key (id) references t,",
+        );
+    let (c, out) = changes(&v2(&t, STATEMENTS));
+    assert_eq!(
+        c,
+        Changes {
+            indexes_built: 3,
+            indexes_removed: 1,
+            checks_validated: 1,
+            foreign_keys_validated: 1,
+            ..Changes::default()
+        }
+    );
+    assert!(c.builds());
+    // by_v changed, by_w and ws new; words and by_t kept.
+    assert_eq!(out.indexes, [NEW, NEW, NEW, 1, 2]);
+    assert_eq!(out.checks, [0, NEW]);
+    assert_eq!(out.foreign, [NEW, 0]);
+}
+
+const PROGRAM: &str =
+    "command fill() for migration { update t set v = 1 where id = x'00000000000000000000000000000000'; }";
+
+/// A migration command parses with no role and no parameter, and is
+/// counted as the program; one of the old source declared again is
+/// refused; a role cannot be named `migration` nor such a command take
+/// parameters.
+#[test]
+fn a_program_is_its_versions_own() {
+    let src = v2(T1, &format!("{STATEMENTS}{PROGRAM}"));
+    let new = ok(&src);
+    let fill = new.statement("fill").unwrap();
+    let st = new.statements()[usize::from(fill)];
+    assert!(st.migration && st.roles == 0);
+    assert_eq!(
+        &src.as_bytes()[st.at as usize..st.end as usize],
+        PROGRAM.as_bytes()
+    );
+    let (c, _) = changes(&src);
+    assert_eq!(c.program, 1);
+    let v3 = src.replace("version 2", "version 3");
+    let e = refused(&src, None, &v3);
+    assert_eq!(
+        (e.kind, e.message),
+        (
+            Refusal::Program,
+            "a migration command is its version's own: remove the last version's"
+        )
+    );
+    assert_eq!(e.offset as usize, v3.find("command fill").unwrap());
+    let bad = |s: &str| {
+        Schema::parse(s.as_bytes(), &budget())
+            .err()
+            .map(|e| e.message)
+    };
+    assert_eq!(
+        bad("store s version 1; role migration;"),
+        Some("`migration` marks a migration's commands, not a role")
+    );
+    assert_eq!(
+        bad("store s version 1; table t { id u8, primary key (id), }
+             command f(x u8) for migration { delete from t where id = $x; }"),
+        Some("a migration command takes no parameters")
+    );
+    // Not a query's.
+    assert!(bad("store s version 1; table t { id u8, primary key (id), }
+             query f() for migration { select id from t where id = 1 }")
+    .is_some());
+}
+
 #[test]
 fn a_map_of_another_size_is_refused() {
     let old = ok(V1);
@@ -355,6 +423,8 @@ fn a_map_of_another_size_is_refused() {
     let mut t = vec![0; 1];
     let mut i = vec![0; new.indexes().len()];
     let mut c = vec![0; new.columns().len()];
+    let mut k = vec![0; new.checks().len()];
+    let mut f = vec![0; new.foreign_keys().len()];
     let r = classify(
         &old,
         &zero(&old),
@@ -363,6 +433,8 @@ fn a_map_of_another_size_is_refused() {
             tables: &mut t,
             indexes: &mut i,
             columns: &mut c,
+            checks: &mut k,
+            foreign: &mut f,
         },
     );
     assert_eq!(r.unwrap_err().kind, Refusal::Lineage);
@@ -388,6 +460,8 @@ fn td_mtas_store_gains_a_column_and_a_statement() {
     let mut t = vec![0; new.tables().len()];
     let mut i = vec![0; new.indexes().len()];
     let mut c = vec![0; new.columns().len()];
+    let mut k = vec![0; new.checks().len()];
+    let mut f = vec![0; new.foreign_keys().len()];
     let r = td_alloc::with_reservation_limit(0, || {
         classify(
             &old,
@@ -397,6 +471,8 @@ fn td_mtas_store_gains_a_column_and_a_statement() {
                 tables: &mut t,
                 indexes: &mut i,
                 columns: &mut c,
+                checks: &mut k,
+                foreign: &mut f,
             },
         )
     })
