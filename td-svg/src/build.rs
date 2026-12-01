@@ -197,7 +197,8 @@ struct At {
 impl At {
     fn diagonal(&self) -> f32 {
         let (w, h) = self.viewport;
-        number::clamp(((f64::from(w).powi(2) + f64::from(h).powi(2)) / 2.0).sqrt()) as f32
+        let (w, h) = (f64::from(w), f64::from(h));
+        number::clamp(((w * w + h * h) / 2.0).sqrt()) as f32
     }
 }
 
@@ -1138,7 +1139,7 @@ impl<'d, 's> Builder<'d, 's> {
                 return Ok(geometry);
             }
         }
-        let outer = std::mem::replace(&mut self.relative, 0);
+        let outer = core::mem::replace(&mut self.relative, 0);
         let geometry = self.read_geometry(element, node, at)?;
         let axes = self.relative;
         self.relative = outer | axes;
@@ -1445,7 +1446,7 @@ impl<'d, 's> Builder<'d, 's> {
             }
         }
         work.charge(VISIT)?;
-        let outer = std::mem::replace(&mut self.relative, 0);
+        let outer = core::mem::replace(&mut self.relative, 0);
         let server = self.read_gradient(node, at)?;
         let axes = self.relative;
         self.relative = outer | axes;
@@ -1599,7 +1600,10 @@ impl<'d, 's> Builder<'d, 's> {
                 };
                 last = last.max(offset);
                 let mut color = style.resolve(style.stop_color);
-                color.alpha = (f32::from(color.alpha) * style.stop_opacity).round() as u8;
+                // round(), which core lacks yet: the f64 sum is exact where
+                // it can reach a half, and the cast saturates as round()'s.
+                let alpha = f32::from(color.alpha) * style.stop_opacity;
+                color.alpha = (f64::from(alpha) + 0.5) as u8;
                 room(self.out.stops.try_push(Stop {
                     offset: last,
                     color,
@@ -1685,7 +1689,7 @@ impl<'d, 's> Builder<'d, 's> {
             }
         }
         work.charge(VISIT)?;
-        let outer = std::mem::replace(&mut self.relative, 0);
+        let outer = core::mem::replace(&mut self.relative, 0);
         let index = self.read_clip(node, at)?;
         let axes = self.relative;
         self.relative = outer | axes;
@@ -1806,8 +1810,8 @@ fn cover(bounds: Rect, stroke: Option<&Stroke>) -> Rect {
         return bounds;
     };
     let reach = match (stroke.join, stroke.cap) {
-        (crate::Join::Miter, _) => stroke.miter_limit.max(std::f32::consts::SQRT_2),
-        (_, crate::Cap::Square) => std::f32::consts::SQRT_2,
+        (crate::Join::Miter, _) => stroke.miter_limit.max(core::f32::consts::SQRT_2),
+        (_, crate::Cap::Square) => core::f32::consts::SQRT_2,
         _ => 1.0,
     };
     let half = stroke.width / 2.0 * reach;

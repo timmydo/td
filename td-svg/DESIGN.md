@@ -3,10 +3,11 @@
 ## 1. Boundary
 
 td-svg reads one SVG document into a `Drawing`: geometry in user units,
-paints, clips and layers, ready to rasterize. It is a library with path
-dependencies on td-alloc, td-css and td-html only, and no external
-dependency. It does not rasterize, decode raster images, lay out text, run
-scripts, animate, or fetch anything. Rasterizing is td-ui's
+paints, clips and layers, ready to rasterize. It is a `no_std` library
+(`td-std/DESIGN.md`) with path dependencies on td-alloc, td-css and
+td-html only, and no external dependency. It does not rasterize, decode
+raster images, lay out text, run scripts, animate, or fetch anything.
+Rasterizing is td-ui's
 (`coverage::Rasterizer::fill`, td-ui/DESIGN.md, "Reader and coverage"),
 and td-page's painter maps a drawing's ops onto it (td-page/DESIGN.md
 §5). A test pins its dependency list and lock, so it can never reach

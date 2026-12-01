@@ -290,7 +290,7 @@ fn arc(
     let (vx, vy) = ((-x1 - cx1) / rx, (-y1 - cy1) / ry);
     let start = angle(1.0, 0.0, ux, uy);
     let mut delta = angle(ux, uy, vx, vy);
-    let tau = std::f64::consts::TAU;
+    let tau = core::f64::consts::TAU;
     if !sweep && delta > 0.0 {
         delta -= tau;
     } else if sweep && delta < 0.0 {
@@ -299,9 +299,17 @@ fn arc(
     if !(start.is_finite() && delta.is_finite()) {
         return sink.add(Segment::Line(point(to.0, to.1)));
     }
-    let pieces = (delta.abs() / std::f64::consts::FRAC_PI_2)
-        .ceil()
-        .clamp(1.0, 4.0);
+    // ceil() clamped to [1, 4], which core lacks yet; quarter is finite.
+    let quarter = delta.abs() / core::f64::consts::FRAC_PI_2;
+    let pieces = if quarter <= 1.0 {
+        1.0
+    } else if quarter <= 2.0 {
+        2.0
+    } else if quarter <= 3.0 {
+        3.0
+    } else {
+        4.0
+    };
     let step = delta / pieces;
     let k = 4.0 / 3.0 * (step / 4.0).tan();
     let on = |theta: f64| {

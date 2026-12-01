@@ -690,6 +690,19 @@ fn a_linear_gradient_is_resolved() {
     assert_eq!(stops[2].color, GREEN);
 }
 
+/// A stop's alpha rounds as f32::round does: 0.49999997 of alpha 1 is
+/// the f32 just below a half, which an f32 `+ 0.5` would round up.
+#[test]
+fn a_stops_opacity_rounds_half_up_exactly() {
+    let (drawing, shape) = one("<linearGradient id='g'>\
+         <stop offset='0' stop-color='#00000001' stop-opacity='0.49999997'/>\
+         <stop offset='1' stop-color='#00000001' stop-opacity='0.5'/></linearGradient>\
+         <rect width='1' height='1' fill='url(#g)'/>");
+    let (_, stops) = gradient_of(&drawing, &shape);
+    let alphas: Vec<u8> = stops.iter().map(|s| s.color.alpha).collect();
+    assert_eq!(alphas, [0, 1]);
+}
+
 /// An `href` chain lends attributes and stops a gradient lacks; user
 /// space percentages are of the viewport; a radial gradient's focus is
 /// its center unless given.

@@ -2,6 +2,9 @@
 //! nothing and resolves no URL: a reference is `#id` within the document
 //! or nothing.
 
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+
 mod attribute;
 mod build;
 mod index;
@@ -18,7 +21,7 @@ pub use model::{
 };
 pub use td_css::conditions::Environment;
 
-use std::cell::Cell;
+use core::cell::Cell;
 use td_alloc::{Budget, BudgetVec};
 
 /// The largest magnitude of any f32 a drawing holds; every one is finite
@@ -94,8 +97,8 @@ pub enum Limit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Markup(td_html::html5::ParseError);
 
-impl std::fmt::Display for Markup {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Markup {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{}", self.0)
     }
 }
@@ -110,8 +113,8 @@ pub enum Error {
     NotSvg,
 }
 
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Limit(limit) => write!(f, "the SVG passes a bound: {limit:?}"),
             Self::Memory => f.write_str("there is not the memory to read this SVG"),
@@ -121,7 +124,7 @@ impl std::fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 /// What the caller decides.
 #[derive(Clone, Copy, Debug, PartialEq)]
