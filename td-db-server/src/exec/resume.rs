@@ -9,10 +9,10 @@
 //! its shape is still checked against the query.
 
 use super::{Arg, Ctx, ExecError, Executor, Fail};
-use crate::plan::{Instr, Lookup, Path, NO_PLACE, PLACES};
 use td_db::key::{self, KEY_MAX};
 use td_db::types::Value;
 use td_db_client::schema::{IndexKind, Run, LOOKUP_DEPTH};
+use td_db_plan::{Instr, Lookup, Path, NO_PLACE, PLACES};
 use td_primitives::sha::{Digest, Sha256};
 use td_primitives::{ct, hmac};
 

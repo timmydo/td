@@ -20,8 +20,7 @@ use crate::key::KEY_MAX;
 use crate::layout::{Block, Header, Kind, Pointer, BLOCK};
 use crate::page::{self, Body, Built, Cell, Key, Node, Seq, Shape, INLINE_MAX, MERGE_MAX};
 
-/// The tallest tree.
-pub const MAX_HEIGHT: usize = 8;
+pub use td_db_types::MAX_HEIGHT;
 /// The most blocks, and pinned frames, one `put` or `delete` takes: two
 /// per level and a new root.
 pub const OP_BLOCKS: u64 = 2 * MAX_HEIGHT as u64 + 1;

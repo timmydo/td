@@ -12,14 +12,14 @@ use super::resume::{inclusive, Resume, AT, AT_END, NONE, PAST, PAST_PREFIX};
 use super::search::{Tri, PENDING_KEY};
 use super::value::{from_value, Loc, Mem, Src, V};
 use super::{budget, Buf, Ctx, Executor, Fail, IndexMeta, Layout, Reg};
-use crate::plan::{
-    BoundKind, KeyBound, KeyValue, Lookup, Path, NO_PLACE, PLACES, PRIMARY_PATH, TRIGRAM_PART,
-};
 use td_db::btree::{Direction, Start};
 use td_db::key::{self, KEY_COLUMNS, KEY_MAX};
 use td_db::row::RowSchema;
 use td_db::types::{Column, Type, Value};
 use td_db_client::schema::IndexKind;
+use td_db_plan::{
+    BoundKind, KeyBound, KeyValue, Lookup, Path, NO_PLACE, PLACES, PRIMARY_PATH, TRIGRAM_PART,
+};
 
 fn bad() -> Fail {
     Fail::Invalid("a lookup the planner did not plan")

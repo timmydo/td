@@ -1,10 +1,15 @@
-//! The planner (DESIGN.md §13, "Boundedness rules" and "Plans"): it
-//! reads a validated [`Schema`], holds every statement to rules 1 to 7,
-//! derives its worst-case bounds, and compiles it into a small fixed
-//! program over cursors that the executor runs as it stands.
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+//! td-db-plan: the planner (`td-db/DESIGN.md` §13, "Boundedness rules"
+//! and "Plans"). It reads a validated [`Schema`], holds every statement
+//! to rules 1 to 7, derives its worst-case bounds, and compiles it into
+//! a small fixed program over cursors that td-db-server's executor runs
+//! as it stands. It is `no_std` (`td-std/DESIGN.md`): pure computation
+//! over the tree, with its storage from the caller.
 //!
 //! [`Plans::allocate`] sizes every arena from counts the validated
-//! tree gives; [`Plans::plan`] then fills them and allocates nothing.
+//! tree gives and takes them from the caller's [`Budget`];
+//! [`Plans::plan`] then fills them and allocates nothing.
 //! Plans refer to the schema's own nodes by index (tables, columns,
 //! indexes, foreign keys, sources, selects, items, assignments, steps)
 //! and add what planning decides: lookups with their key ranges and
@@ -17,7 +22,8 @@ mod expr;
 mod path;
 mod table;
 
-use std::fmt;
+use core::fmt;
+use td_alloc::{Budget, BudgetVec};
 use td_db_client::schema::{self, BinOp, ExprKind, Run, Schema, Type, LOOKUP_DEPTH};
 use td_db_types::KEY_MAX;
 
@@ -127,7 +133,7 @@ pub enum ErrorKind {
     Let,
     /// Past a planner limit: stack, plan size.
     Limit,
-    /// Setup could not allocate the arenas.
+    /// Setup could not take the arenas from the budget or allocator.
     Alloc,
     /// The tree was not one validation produced.
     Tree,
@@ -174,7 +180,7 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 /// Worst-case work of one execution: of a statement, a step or a
 /// lookup. Arithmetic saturates; a saturated bound is over every limit.
@@ -685,34 +691,42 @@ struct Conj {
 /// [`Conj::reg`] of a conjunct on no source of its select.
 const GUARD: u8 = u8::MAX;
 
-/// Every plan of a schema, in arenas sized once from it.
+/// Every plan of a schema, in arenas sized once from it and charged to
+/// the budget they were allocated from until they drop.
 #[derive(Debug)]
 pub struct Plans {
-    plans: Vec<Plan>,
-    programs: Vec<Program>,
-    instrs: Vec<Instr>,
-    conds: Vec<u32>,
-    keys: Vec<KeyPart>,
-    literals: Vec<u8>,
-    lookups: Vec<Lookup>,
-    selects: Vec<SelectPlan>,
-    items: Vec<u32>,
-    assigns: Vec<u32>,
-    nodes: Vec<Node>,
-    writes: Vec<WritePlan>,
-    lets: Vec<LetPlan>,
-    tables: Vec<TablePlan>,
-    indexes: Vec<IndexPlan>,
-    foreign: Vec<ForeignPlan>,
-    refs: Vec<u32>,
-    /// Scratch: conjuncts being planned, and each step's let or loop
-    /// slot.
-    conj: Vec<Conj>,
-    slots: Vec<u16>,
-    /// Scratch: the deletes a command makes in each tree, a table's at
-    /// its index and an index's after the tables', for its second
-    /// pass (DESIGN.md §12: a cursor passes them).
-    deletes: Vec<u64>,
+    plans: BudgetVec<Plan>,
+    programs: BudgetVec<Program>,
+    instrs: BudgetVec<Instr>,
+    conds: BudgetVec<u32>,
+    keys: BudgetVec<KeyPart>,
+    literals: BudgetVec<u8>,
+    lookups: BudgetVec<Lookup>,
+    selects: BudgetVec<SelectPlan>,
+    items: BudgetVec<u32>,
+    assigns: BudgetVec<u32>,
+    nodes: BudgetVec<Node>,
+    writes: BudgetVec<WritePlan>,
+    lets: BudgetVec<LetPlan>,
+    tables: BudgetVec<TablePlan>,
+    indexes: BudgetVec<IndexPlan>,
+    foreign: BudgetVec<ForeignPlan>,
+    refs: BudgetVec<u32>,
+    /// What planning needs only while it runs; [`Plans::new`] returns
+    /// it to the budget once the plans are made.
+    scratch: Option<Scratch>,
+}
+
+/// The planner's scratch, from the plans' budget.
+#[derive(Debug)]
+struct Scratch {
+    /// Conjuncts being planned, and each step's let or loop slot.
+    conj: BudgetVec<Conj>,
+    slots: BudgetVec<u16>,
+    /// The deletes a command makes in each tree, a table's at its index
+    /// and an index's after the tables', for its second pass
+    /// (DESIGN.md §12: a cursor passes them).
+    deletes: BudgetVec<u64>,
 }
 
 /// What a schema's plan arenas are sized by beside its node counts.
@@ -750,26 +764,22 @@ impl Counts {
     }
 }
 
-fn arena<T>(n: usize) -> Result<Vec<T>, Error> {
-    td_alloc::with_capacity(n).map_err(|_| Error::refused_allocation())
+fn arena<T>(budget: &Budget, n: usize) -> Result<BudgetVec<T>, Error> {
+    td_alloc::BudgetVec::with_capacity(budget, n).map_err(|_| Error::refused_allocation())
 }
 
-fn filled<T: Copy>(n: usize, value: T) -> Result<Vec<T>, Error> {
-    td_alloc::filled(n, value).map_err(|_| Error::refused_allocation())
+fn filled<T: Copy>(budget: &Budget, n: usize, value: T) -> Result<BudgetVec<T>, Error> {
+    td_alloc::BudgetVec::filled(budget, n, value).map_err(|_| Error::refused_allocation())
 }
 
 /// Push within the capacity setup gave; never grows.
-fn put<T>(v: &mut Vec<T>, value: T) -> Result<u32, Error> {
+fn put<T>(v: &mut BudgetVec<T>, value: T) -> Result<u32, Error> {
+    let full = Error::new(ErrorKind::Limit, None, 0, "a plan arena is full");
     if v.len() >= v.capacity() {
-        return Err(Error::new(
-            ErrorKind::Limit,
-            None,
-            0,
-            "a plan arena is full",
-        ));
+        return Err(full);
     }
     let id = u32::try_from(v.len()).map_err(|_| Error::refused_allocation())?;
-    td_alloc::push(v, value).map_err(|_| Error::refused_allocation())?;
+    v.push_within_capacity(value).map_err(|_| full)?;
     Ok(id)
 }
 
@@ -798,8 +808,9 @@ impl Plans {
     /// select, one program slot per item and assignment, one node per
     /// step; programs, conditions and key parts at most one per
     /// expression, instructions at most three; the literal pool the
-    /// literals' source bytes.
-    pub fn allocate(s: &Schema<'_>) -> Result<Self, Error> {
+    /// literals' source bytes. The arenas, [`Plans::size`] bytes, are
+    /// taken from `budget`.
+    pub fn allocate(s: &Schema<'_>, budget: &Budget) -> Result<Self, Error> {
         // Refuse a schema whose plans would pass the limit before
         // reserving any of them.
         if Self::size(s) > PLAN_BYTES {
@@ -817,34 +828,38 @@ impl Plans {
             writes,
             lets,
         } = Counts::of(s);
+        let b = budget;
         Ok(Self {
-            plans: arena(s.statements().len())?,
-            programs: arena(exprs)?,
-            instrs: arena(exprs.saturating_mul(3))?,
-            conds: arena(exprs)?,
-            keys: arena(exprs)?,
-            literals: arena(literal_bytes)?,
-            lookups: filled(s.sources().len(), Lookup::default())?,
-            selects: filled(s.selects().len(), SelectPlan::default())?,
-            items: filled(s.items().len(), NONE)?,
-            assigns: filled(s.assigns().len(), NONE)?,
-            nodes: filled(s.steps().len(), Node::default())?,
-            writes: arena(writes)?,
-            lets: arena(lets)?,
-            tables: filled(s.tables().len(), TablePlan::default())?,
-            indexes: filled(s.indexes().len(), IndexPlan::default())?,
-            foreign: filled(s.foreign_keys().len(), ForeignPlan::default())?,
-            refs: arena(s.foreign_keys().len())?,
-            conj: arena(exprs)?,
-            slots: filled(s.steps().len(), 0)?,
-            deletes: filled(s.tables().len() + s.indexes().len(), 0)?,
+            plans: arena(b, s.statements().len())?,
+            programs: arena(b, exprs)?,
+            instrs: arena(b, exprs.saturating_mul(3))?,
+            conds: arena(b, exprs)?,
+            keys: arena(b, exprs)?,
+            literals: arena(b, literal_bytes)?,
+            lookups: filled(b, s.sources().len(), Lookup::default())?,
+            selects: filled(b, s.selects().len(), SelectPlan::default())?,
+            items: filled(b, s.items().len(), NONE)?,
+            assigns: filled(b, s.assigns().len(), NONE)?,
+            nodes: filled(b, s.steps().len(), Node::default())?,
+            writes: arena(b, writes)?,
+            lets: arena(b, lets)?,
+            tables: filled(b, s.tables().len(), TablePlan::default())?,
+            indexes: filled(b, s.indexes().len(), IndexPlan::default())?,
+            foreign: filled(b, s.foreign_keys().len(), ForeignPlan::default())?,
+            refs: arena(b, s.foreign_keys().len())?,
+            scratch: Some(Scratch {
+                conj: arena(b, exprs)?,
+                slots: filled(b, s.steps().len(), 0)?,
+                deletes: filled(b, s.tables().len() + s.indexes().len(), 0)?,
+            }),
         })
     }
 
-    /// The bytes [`Plans::allocate`] reserves for `s`, from its counts.
+    /// The bytes [`Plans::allocate`] reserves for `s`, from its counts:
+    /// what planning holds at its peak, the scratch included.
     pub fn size(s: &Schema<'_>) -> usize {
         fn size<T>(n: usize) -> usize {
-            n.saturating_mul(std::mem::size_of::<T>())
+            n.saturating_mul(core::mem::size_of::<T>())
         }
         let Counts {
             exprs,
@@ -878,10 +893,10 @@ impl Plans {
         .fold(0usize, |a, &x| a.saturating_add(x))
     }
 
-    /// Bytes the arenas hold.
+    /// Bytes the arenas hold, and the scratch while it is held.
     pub fn bytes(&self) -> usize {
-        fn b<T>(v: &Vec<T>) -> usize {
-            v.capacity().saturating_mul(std::mem::size_of::<T>())
+        fn b<T>(v: &BudgetVec<T>) -> usize {
+            v.capacity().saturating_mul(core::mem::size_of::<T>())
         }
         [
             b(&self.plans),
@@ -901,31 +916,42 @@ impl Plans {
             b(&self.indexes),
             b(&self.foreign),
             b(&self.refs),
-            b(&self.conj),
-            b(&self.slots),
-            b(&self.deletes),
+            self.scratch.as_ref().map_or(0, |x| b(&x.conj)),
+            self.scratch.as_ref().map_or(0, |x| b(&x.slots)),
+            self.scratch.as_ref().map_or(0, |x| b(&x.deletes)),
         ]
         .iter()
         .fold(0usize, |a, &x| a.saturating_add(x))
     }
 
     /// Plan every statement of `s`, the schema the arenas were sized
-    /// from; allocates nothing. Stops at the first refusal.
+    /// from; allocates nothing. Stops at the first refusal. Plans from
+    /// [`Plans::new`] have released their scratch and refuse it.
     pub fn plan(&mut self, s: &Schema<'_>) -> Result<(), Error> {
-        self.clear();
-        let mut planner = Planner::new(s, self);
-        let r = planner.all();
+        let Some(mut x) = self.scratch.take() else {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                None,
+                0,
+                "the planner's scratch is released",
+            ));
+        };
+        self.clear(&mut x);
+        let r = Planner::new(s, self, &mut x).all();
+        self.scratch = Some(x);
         r.map_err(|e| e.locate(s.source()))
     }
 
-    /// [`Plans::allocate`] then [`Plans::plan`].
-    pub fn new(s: &Schema<'_>) -> Result<Self, Error> {
-        let mut p = Self::allocate(s).map_err(|e| e.locate(s.source()))?;
+    /// [`Plans::allocate`] then [`Plans::plan`], then the scratch
+    /// returned to the budget: the plans keep only their arenas.
+    pub fn new(s: &Schema<'_>, budget: &Budget) -> Result<Self, Error> {
+        let mut p = Self::allocate(s, budget).map_err(|e| e.locate(s.source()))?;
         p.plan(s)?;
+        p.scratch = None;
         Ok(p)
     }
 
-    fn clear(&mut self) {
+    fn clear(&mut self, x: &mut Scratch) {
         self.plans.clear();
         self.programs.clear();
         self.instrs.clear();
@@ -935,17 +961,17 @@ impl Plans {
         self.writes.clear();
         self.lets.clear();
         self.refs.clear();
-        self.conj.clear();
+        x.conj.clear();
         reset(&mut self.lookups);
         reset(&mut self.selects);
         reset(&mut self.nodes);
         reset(&mut self.tables);
         reset(&mut self.indexes);
         reset(&mut self.foreign);
-        reset(&mut self.slots);
-        reset(&mut self.deletes);
-        for x in self.items.iter_mut().chain(self.assigns.iter_mut()) {
-            *x = NONE;
+        reset(&mut x.slots);
+        reset(&mut x.deletes);
+        for i in self.items.iter_mut().chain(self.assigns.iter_mut()) {
+            *i = NONE;
         }
     }
 
@@ -1020,6 +1046,7 @@ impl Plans {
 struct Planner<'a, 's> {
     s: &'a Schema<'s>,
     p: &'a mut Plans,
+    x: &'a mut Scratch,
     /// Sources bound to lookup registers, a register per position.
     regs: [u32; LOOKUP_DEPTH + 1],
     nregs: usize,
@@ -1048,10 +1075,11 @@ struct Planner<'a, 's> {
 }
 
 impl<'a, 's> Planner<'a, 's> {
-    fn new(s: &'a Schema<'s>, p: &'a mut Plans) -> Self {
+    fn new(s: &'a Schema<'s>, p: &'a mut Plans, x: &'a mut Scratch) -> Self {
         Self {
             s,
             p,
+            x,
             regs: [NONE; LOOKUP_DEPTH + 1],
             nregs: 0,
             row_source: NONE,
@@ -1161,7 +1189,7 @@ impl<'a, 's> Planner<'a, 's> {
     /// pass of a command, none in the first.
     fn own_deletes(&self, slot: usize) -> u64 {
         if self.second {
-            self.p.deletes.get(slot).copied().unwrap_or(0)
+            self.x.deletes.get(slot).copied().unwrap_or(0)
         } else {
             0
         }
@@ -1172,7 +1200,7 @@ impl<'a, 's> Planner<'a, 's> {
     fn note_deletes(&mut self, slot: usize, n: u64) {
         if !self.second {
             let n = n.saturating_mul(self.mult);
-            if let Some(d) = self.p.deletes.get_mut(slot) {
+            if let Some(d) = self.x.deletes.get_mut(slot) {
                 *d = d.saturating_add(n);
             }
         }

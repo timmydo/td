@@ -21,7 +21,15 @@ version = "0.1.0"
 dependencies = [
  "td-alloc",
  "td-db-types",
- "td-primitives",
+]
+
+[[package]]
+name = "td-db-plan"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-db-client",
+ "td-db-types",
 ]
 
 [[package]]
@@ -31,6 +39,7 @@ dependencies = [
  "td-alloc",
  "td-db",
  "td-db-client",
+ "td-db-plan",
  "td-db-types",
  "td-primitives",
 ]

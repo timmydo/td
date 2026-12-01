@@ -3,7 +3,7 @@ name = "td-db-types"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "td-db's column types and their worst-case encoded widths, shared by the engine and the schema compiler"
+description = "td-db's column types, their worst-case encoded widths and the tallest tree, shared by the engine, the schema compiler and the planner"
 
 # Own workspace root, so cargo behaves the same from the main checkout as
 # from a worktree nested under it.

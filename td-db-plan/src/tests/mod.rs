@@ -8,18 +8,23 @@ use super::*;
 use td_db_client::schema::{ErrorKind as SchemaError, Schema};
 
 /// The fixtures td-db-client's schema tests hold, read where they are.
-const EXAMPLE: &str = include_str!("../../../../td-db-client/src/schema/tests/example.tdb");
-const MTA: &str = include_str!("../../../../td-db-client/src/schema/tests/mta.tdb");
+const EXAMPLE: &str = include_str!("../../../td-db-client/src/schema/tests/example.tdb");
+const MTA: &str = include_str!("../../../td-db-client/src/schema/tests/mta.tdb");
+
+/// Room for any schema's arenas or plans.
+fn budget() -> Budget {
+    Budget::new(64 << 20).unwrap()
+}
 
 fn schema(src: &str) -> Schema<'_> {
-    match Schema::parse(src.as_bytes()) {
+    match Schema::parse(src.as_bytes(), &budget()) {
         Ok(s) => s,
         Err(e) => panic!("schema refused at {e} ({:?})", e.kind),
     }
 }
 
 fn plans(s: &Schema<'_>) -> Plans {
-    match Plans::new(s) {
+    match Plans::new(s, &budget()) {
         Ok(p) => p,
         Err(e) => panic!(
             "plan refused at {e} ({:?}): {:?}",
@@ -37,7 +42,7 @@ fn near<'a>(s: &Schema<'a>, offset: u32) -> &'a str {
 
 fn refused(src: &str) -> Error {
     let s = schema(src);
-    match Plans::new(&s) {
+    match Plans::new(&s, &budget()) {
         Ok(p) => {
             let mut text = String::new();
             for i in 0..s.statements().len() {
@@ -605,6 +610,7 @@ fn limits_validation_already_holds_refuse_before_planning() {
     // validator's to refuse; planning never sees them.
     let e = Schema::parse(
         with("query q(x bytes(16)) for r { select c from t where a = $x limit 4097 }").as_bytes(),
+        &budget(),
     )
     .err()
     .unwrap();
@@ -615,7 +621,9 @@ fn limits_validation_already_holds_refuse_before_planning() {
     let deep = "query q(x bytes(16)) for r { select a.v from u as a join u as b on b.id = a.id
         join u as c on c.id = a.id join u as d on d.id = a.id join u as e on e.id = a.id
         where a.id = $x and exists(select id from u as f where f.id = $x) }";
-    let e = Schema::parse(with(deep).as_bytes()).err().unwrap();
+    let e = Schema::parse(with(deep).as_bytes(), &budget())
+        .err()
+        .unwrap();
     assert_eq!(
         (e.kind, e.message),
         (SchemaError::Limit, "lookups nest at most 4 deep")
@@ -922,7 +930,8 @@ fn programs_run_as_compiled() {
 fn planning_allocates_only_at_setup() {
     for src in [EXAMPLE, MTA] {
         let s = schema(src);
-        let mut p = Plans::allocate(&s).unwrap();
+        let b = budget();
+        let mut p = Plans::allocate(&s, &b).unwrap();
         let r = td_alloc::with_reservation_limit(0, || p.plan(&s));
         assert!(r.is_ok(), "{r:?}");
         // Planning again reuses the arenas.
@@ -930,7 +939,7 @@ fn planning_allocates_only_at_setup() {
         assert!(r.is_ok());
         let mut admitted = 0;
         loop {
-            match td_alloc::with_reservation_limit(admitted, || Plans::new(&s)) {
+            match td_alloc::with_reservation_limit(admitted, || Plans::new(&s, &b)) {
                 Ok(_) => break,
                 Err(e) => {
                     assert_eq!(e.kind, ErrorKind::Alloc);
@@ -942,6 +951,47 @@ fn planning_allocates_only_at_setup() {
         }
         assert!(admitted > 0);
     }
+}
+
+/// The scratch's bytes for `s`, counted apart from the planner.
+fn scratch_bytes(s: &Schema<'_>) -> usize {
+    std::mem::size_of::<Conj>() * Counts::of(s).exprs
+        + std::mem::size_of::<u16>() * s.steps().len()
+        + std::mem::size_of::<u64>() * (s.tables().len() + s.indexes().len())
+}
+
+#[test]
+fn the_plans_are_charged_to_the_callers_budget() {
+    let s = schema(MTA);
+    let size = Plans::size(&s);
+    let kept = size - scratch_bytes(&s);
+    let b = budget();
+    let before = b.used();
+    let p = Plans::new(&s, &b).unwrap();
+    assert_eq!(b.used() - before, kept, "the arenas, the scratch returned");
+    assert_eq!(p.bytes(), kept);
+    drop(p);
+    assert_eq!(b.used(), before, "dropping the plans returns their charge");
+    // Planning holds the scratch too: a budget of exactly the size
+    // suffices, and one a byte short refuses as an allocation does,
+    // with nothing left charged.
+    let meta = Budget::metadata_bytes();
+    let short = Budget::new(meta + size - 1).unwrap();
+    let e = Plans::new(&s, &short).err().unwrap();
+    assert_eq!(
+        (e.kind, e.offset, e.line, e.column),
+        (ErrorKind::Alloc, 0, 1, 1)
+    );
+    assert_eq!(short.used(), meta);
+    let exact = Budget::new(meta + size).unwrap();
+    let mut p = Plans::new(&s, &exact).unwrap();
+    assert_eq!(exact.used(), meta + kept);
+    // Without its scratch it does not plan again.
+    let e = p.plan(&s).err().unwrap();
+    assert_eq!(
+        (e.kind, e.message),
+        (ErrorKind::Limit, "the planner's scratch is released")
+    );
 }
 
 /// xorshift64*, as the schema fuzz uses.
@@ -1013,8 +1063,9 @@ fn mutate(rng: &mut Rng, base: &str) -> String {
 /// Plan a source if it validates: no panic, and a refusal located in
 /// the source with a message.
 fn probe(input: &[u8]) -> Option<bool> {
-    let s = Schema::parse(input).ok()?;
-    match Plans::new(&s) {
+    let b = budget();
+    let s = Schema::parse(input, &b).ok()?;
+    match Plans::new(&s, &b) {
         Ok(p) => {
             for i in 0..s.statements().len() {
                 let mut text = String::new();
@@ -1048,7 +1099,7 @@ fn seeded_mutations_of_valid_schemas_never_panic() {
             Some(false) => refused += 1,
             None => {}
         }
-        validated += usize::from(Schema::parse(input).is_ok());
+        validated += usize::from(Schema::parse(input, &budget()).is_ok());
     }
     assert!(
         planned > 0 && refused > 0,
@@ -1056,9 +1107,10 @@ fn seeded_mutations_of_valid_schemas_never_panic() {
     );
     // Under reservation limits, planning refuses with a located Alloc.
     let s = schema(MTA);
+    let b = budget();
     let mut refused_alloc = 0;
     for admitted in 0..40 {
-        let r = td_alloc::with_reservation_limit(admitted, || Plans::new(&s).err());
+        let r = td_alloc::with_reservation_limit(admitted, || Plans::new(&s, &b).err());
         if let Some(e) = r {
             assert_eq!(e.kind, ErrorKind::Alloc);
             refused_alloc += 1;
@@ -1267,7 +1319,10 @@ fn plans_past_4_mib_are_refused_before_reserving() {
     // Sized from counts, the reservation is what the arenas hold.
     for src in [EXAMPLE, MTA] {
         let s = schema(src);
-        assert_eq!(Plans::size(&s), Plans::allocate(&s).unwrap().bytes());
+        assert_eq!(
+            Plans::size(&s),
+            Plans::allocate(&s, &budget()).unwrap().bytes()
+        );
     }
     let per = std::mem::size_of::<Program>()
         + 3 * std::mem::size_of::<Instr>()
@@ -1290,7 +1345,8 @@ fn plans_past_4_mib_are_refused_before_reserving() {
         }
     }
     let s = schema(&src);
-    let e = td_alloc::with_reservation_limit(0, || Plans::allocate(&s).err()).unwrap();
+    let b = budget();
+    let e = td_alloc::with_reservation_limit(0, || Plans::allocate(&s, &b).err()).unwrap();
     assert_eq!(
         (e.kind, e.message),
         (ErrorKind::Limit, "a schema's plans take at most 4 MiB")

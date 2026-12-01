@@ -6,8 +6,8 @@
 use super::access::Access;
 use super::value::{encode_row, V};
 use super::{constraint, Buf, Ctx, ExecError, Executor, Fail, LetSlot};
-use crate::plan::{Mode, NodeKind, Over, SelectPlan};
 use td_db_client::schema::{Run, ITEMS};
+use td_db_plan::{Mode, NodeKind, Over, SelectPlan};
 
 fn bad() -> Fail {
     Fail::Invalid("a node the planner did not plan")

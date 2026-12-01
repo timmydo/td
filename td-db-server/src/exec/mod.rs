@@ -1,5 +1,5 @@
 //! The executor (DESIGN.md §12, §13 "Execution"): it runs the plans of
-//! [`crate::plan`] exactly as compiled, a query on a [`Snapshot`] and a
+//! [`td_db_plan`] exactly as compiled, a query on a [`Snapshot`] and a
 //! command as a [`Program`] the writer runs over its [`Tx`].
 //!
 //! [`Executor::new`] allocates everything a connection needs once: the
@@ -37,9 +37,6 @@ mod write;
 )]
 mod tests;
 
-use crate::plan::{
-    Body, Plan, Plans, FRAME_BODY, PLACES, QUERY_READS, REGISTERS, TRIGRAM_PART, WORK_MAX,
-};
 use access::{SnapAccess, TxAccess};
 use std::cell::RefCell;
 use std::hash::BuildHasher;
@@ -53,6 +50,9 @@ use td_db::row::{Field, ROW_MAX};
 use td_db::txn::{Program, Stop, Tx};
 use td_db::types::{Column, Type};
 use td_db_client::schema::{ExprKind, IndexKind, Run, Schema, Ty, TABLE_COLUMNS};
+use td_db_plan::{
+    Body, Plan, Plans, FRAME_BODY, PLACES, QUERY_READS, REGISTERS, TRIGRAM_PART, WORK_MAX,
+};
 use value::{Loc, Src, V};
 
 pub use merge::{Merge, TrigramState, MERGE_ROWS, MERGE_SLICE, OVERFLOW_LIST};
@@ -68,7 +68,7 @@ pub(crate) const SLOT: usize = postings::BLOCK + MERGE_ROWS;
 /// Slots: a search's four lists, its overflow list and its candidates.
 const SLOTS: usize = 6;
 /// Levels of `on delete cascade` below a deleted row.
-const CASCADE_LEVELS: usize = crate::plan::CASCADE_DEPTH as usize;
+const CASCADE_LEVELS: usize = td_db_plan::CASCADE_DEPTH as usize;
 /// The executor's registers past the planner's: a write's new row
 /// beside its lookup's, and one a cascade level.
 pub(crate) const TEMP: usize = REGISTERS;
@@ -447,7 +447,7 @@ pub(crate) struct State {
     pub rows: u64,
     /// Bounds a test lowers to see the executor's `Budget`.
     #[cfg(test)]
-    pub squeeze: Option<crate::plan::Bounds>,
+    pub squeeze: Option<td_db_plan::Bounds>,
     /// A query's storage reads, a test's to lower.
     #[cfg(test)]
     pub reads: Option<u64>,
@@ -754,7 +754,7 @@ impl<'s> Executor<'s> {
     }
 
     /// The statement's bounds, or a test's lower ones.
-    fn bounds(&self, cx: &Ctx<'_>) -> crate::plan::Bounds {
+    fn bounds(&self, cx: &Ctx<'_>) -> td_db_plan::Bounds {
         #[cfg(test)]
         if let Some(b) = self.st.squeeze {
             return b;

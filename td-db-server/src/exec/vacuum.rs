@@ -20,12 +20,12 @@ use super::access::{Access, TxAccess};
 use super::merge::{cat, read_counter, Spend, COUNTER, LIST_KEY, OPS, PAYLOAD, VISITS};
 use super::postings::{self, BLOCK};
 use super::{Executor, Fail, IndexMeta, SLOT};
-use crate::plan::{DELETE_LOG, PUT_LOG};
 use std::cell::RefCell;
 use td_db::btree::{Direction, Start};
 use td_db::error::Error;
 use td_db::key::KEY_MAX;
 use td_db::txn::{Program, Stop, Tx, Write};
+use td_db_plan::{DELETE_LOG, PUT_LOG};
 
 /// Blocks one step takes from its cursor at most.
 pub const VACUUM_SLICE: u32 = 256;

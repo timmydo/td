@@ -10,8 +10,13 @@ const EXAMPLE: &str = include_str!("example.tdb");
 
 const MTA: &str = include_str!("mta.tdb");
 
+/// Room for any schema's arenas.
+fn budget() -> Budget {
+    Budget::new(64 << 20).unwrap()
+}
+
 fn ok(src: &str) -> Schema<'_> {
-    match Schema::parse(src.as_bytes()) {
+    match Schema::parse(src.as_bytes(), &budget()) {
         Ok(s) => s,
         Err(e) => panic!("refused at {e} ({:?}): {:?}", e.kind, near(src, e.offset)),
     }
@@ -24,7 +29,7 @@ fn near(src: &str, offset: u32) -> &str {
 }
 
 fn refused(src: &str) -> Error {
-    match Schema::parse(src.as_bytes()) {
+    match Schema::parse(src.as_bytes(), &budget()) {
         Ok(_) => panic!("accepted: {src}"),
         Err(e) => e,
     }
@@ -47,12 +52,6 @@ fn the_design_example_validates() {
     let s = ok(EXAMPLE);
     assert_eq!(s.store(), "mail");
     assert_eq!(s.version(), 47);
-    assert_eq!(s.digest(), digest(EXAMPLE.as_bytes()));
-    assert_eq!(
-        s.digest(),
-        <Sha256 as Digest>::digest(EXAMPLE.as_bytes()),
-        "the digest is SHA-256 of the source bytes"
-    );
     assert_eq!(s.statement("changes_page"), Some(0));
     assert_eq!(s.statement("rename"), Some(1));
     assert_eq!(s.statement("nothing"), None);
@@ -524,11 +523,17 @@ fn errors_carry_line_and_column() {
     );
     let e = refused("store s version 1; é");
     assert_eq!((e.kind, e.line, e.column), (ErrorKind::Syntax, 1, 20));
-    let e = Schema::parse(b"store s version 1; \xff").err().unwrap();
+    let e = Schema::parse(b"store s version 1; \xff", &budget())
+        .err()
+        .unwrap();
     assert_eq!((e.message, e.offset), ("not UTF-8", 19));
-    let e = Schema::parse(b"store s version 1;\x01").err().unwrap();
+    let e = Schema::parse(b"store s version 1;\x01", &budget())
+        .err()
+        .unwrap();
     assert_eq!((e.message, e.offset), ("a control character", 18));
-    let e = Schema::parse(b"store s version 1;\r\n").err().unwrap();
+    let e = Schema::parse(b"store s version 1;\r\n", &budget())
+        .err()
+        .unwrap();
     assert_eq!(
         (e.message, e.offset, e.column),
         ("a control character", 18, 19)
@@ -1094,7 +1099,12 @@ fn mutate(rng: &mut Rng, base: &[u8]) -> Vec<u8> {
 
 /// Parse, asserting no panic, a well-formed refusal and linear work.
 fn probe(input: &[u8]) -> bool {
-    let (r, work) = Schema::parse_counting(input);
+    probe_in(input, &budget())
+}
+
+/// [`probe`] with the arenas from `budget`.
+fn probe_in(input: &[u8], budget: &Budget) -> bool {
+    let (r, work) = Schema::parse_counting(input, budget);
     assert!(
         work <= 512 * (input.len() as u64 + 1),
         "work {work} for {} bytes",
@@ -1155,9 +1165,10 @@ fn seeded_mutations_never_panic_and_work_is_linear() {
     for _ in 0..200 {
         let input = mutate(&mut rng, MTA.as_bytes());
         let admitted = rng.below(40);
+        let b = budget();
         let alloc = td_alloc::with_reservation_limit(admitted, || {
-            probe(&input);
-            Schema::parse(&input).err().map(|e| e.kind)
+            probe_in(&input, &b);
+            Schema::parse(&input, &b).err().map(|e| e.kind)
         });
         refused_alloc += usize::from(alloc == Some(ErrorKind::Alloc));
     }
@@ -1179,7 +1190,7 @@ fn work_stays_linear_at_the_statement_limit() {
     let src = with(&repeat(STATEMENTS, |i| {
         format!("query q{i}(p bytes(16)) for r {{ select id from t where id = $p }}\n")
     }));
-    let (r, work) = Schema::parse_counting(src.as_bytes());
+    let (r, work) = Schema::parse_counting(src.as_bytes(), &budget());
     assert!(r.is_ok());
     assert!(work <= 512 * src.len() as u64, "{work} for {}", src.len());
 }
@@ -1188,12 +1199,16 @@ fn work_stays_linear_at_the_statement_limit() {
 fn parsing_allocates_only_at_setup() {
     for src in [EXAMPLE, MTA] {
         let tokens = prepare(src.as_bytes()).unwrap();
-        let mut a = Arenas::new(tokens).unwrap();
-        let (r, _) = td_alloc::with_reservation_limit(0, || parse_into(src.as_bytes(), &mut a));
+        let b = budget();
+        let mut a = Arenas::new(tokens, &b).unwrap();
+        let mut pending = Pending::new(tokens, &b).unwrap();
+        let (r, _) = td_alloc::with_reservation_limit(0, || {
+            parse_into(src.as_bytes(), &mut a, &mut pending)
+        });
         assert!(r.is_ok());
         let mut admitted = 0;
         loop {
-            match td_alloc::with_reservation_limit(admitted, || Schema::parse(src.as_bytes())) {
+            match td_alloc::with_reservation_limit(admitted, || Schema::parse(src.as_bytes(), &b)) {
                 Ok(_) => break,
                 Err(e) => {
                     assert_eq!(e.kind, ErrorKind::Alloc);
@@ -1204,6 +1219,76 @@ fn parsing_allocates_only_at_setup() {
             assert!(admitted < 64);
         }
         assert!(admitted > 0);
-        assert!(Schema::parse(src.as_bytes()).is_ok());
+        assert!(Schema::parse(src.as_bytes(), &b).is_ok());
     }
+}
+
+/// The bytes the arenas and the parser's scratch take for `tokens`,
+/// counted from their caps apart from the code that reserves them, so
+/// an arena taken off the budget leaves the charge short.
+fn arena_bytes(tokens: usize) -> (usize, usize) {
+    use std::mem::size_of;
+    let n = tokens.min(NODES);
+    let kept = n.min(ROLES) * size_of::<Name>()
+        + n.min(CHANNELS) * size_of::<Name>()
+        + n.min(ABORTS) * size_of::<Abort>()
+        + n.min(TABLES) * size_of::<Table>()
+        + n.min(TABLES * COLUMNS) * size_of::<Column>()
+        + n.min(TABLES * INDEXES) * size_of::<Index>()
+        + n.min(STATEMENTS) * size_of::<Statement>()
+        + n * (size_of::<KeyPart>()
+            + size_of::<ForeignKey>()
+            + size_of::<Check>()
+            + size_of::<Param>()
+            + size_of::<Name>()
+            + size_of::<Step>()
+            + size_of::<Select>()
+            + size_of::<Source>()
+            + size_of::<Item>()
+            + size_of::<Assign>()
+            + size_of::<Expr>()
+            + size_of::<u32>());
+    let scratch = n * (size_of::<u32>() + size_of::<Item>() + size_of::<Source>());
+    (kept, scratch)
+}
+
+#[test]
+fn the_arenas_are_charged_to_the_callers_budget() {
+    let tokens = prepare(MTA.as_bytes()).unwrap();
+    let (kept, scratch) = arena_bytes(tokens);
+    let b = budget();
+    let before = b.used();
+    let s = Schema::parse(MTA.as_bytes(), &b).unwrap();
+    assert_eq!(b.used() - before, kept, "the arenas, the scratch returned");
+    drop(s);
+    assert_eq!(b.used(), before, "dropping the schema returns its charge");
+    // The parse holds the arenas and the scratch at once: a budget of
+    // exactly that suffices, and one a byte short refuses as an
+    // allocation does, with nothing left charged.
+    let meta = Budget::metadata_bytes();
+    let short = Budget::new(meta + kept + scratch - 1).unwrap();
+    let e = Schema::parse(MTA.as_bytes(), &short).err().unwrap();
+    assert_eq!(
+        (e.kind, e.offset, e.line, e.column),
+        (ErrorKind::Alloc, 0, 1, 1)
+    );
+    assert_eq!(short.used(), meta);
+    let exact = Budget::new(meta + kept + scratch).unwrap();
+    let s = Schema::parse(MTA.as_bytes(), &exact).unwrap();
+    assert_eq!(exact.used(), meta + kept);
+    drop(s);
+    assert_eq!(exact.used(), meta);
+    // A source refused before setup takes nothing from it.
+    let e = Schema::parse(b"store", &short).err().unwrap();
+    assert_eq!(e.kind, ErrorKind::Syntax);
+    // At the cap, every arena full, the same count holds.
+    let b = budget();
+    let before = b.used();
+    let a = Arenas::new(usize::MAX, &b).unwrap();
+    let p = Pending::new(usize::MAX, &b).unwrap();
+    assert_eq!(
+        b.used() - before,
+        arena_bytes(usize::MAX).0 + arena_bytes(usize::MAX).1
+    );
+    drop((a, p));
 }

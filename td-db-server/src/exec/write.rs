@@ -11,10 +11,6 @@ use super::BUSY_TRIGRAM;
 use super::{
     constraint, Buf, Ctx, Executor, Fail, FkCheck, IndexMeta, Reg, CASCADE, FK_CHECKS, TEMP,
 };
-use crate::plan::{
-    ForeignPlan, OnConflict, WriteKind, WritePlan, DELETE_LOG, NONE, PRIMARY_PATH, PUT_LOG,
-    ROW_REGISTER, TRIGRAM_PENDING_CAP,
-};
 use td_db::blob::BlobChange;
 use td_db::btree::{Direction, Start};
 use td_db::engine::Abort;
@@ -24,6 +20,10 @@ use td_db::row::RowSchema;
 use td_db::txn::{Stop, Write};
 use td_db::types::Value;
 use td_db_client::schema::{IndexKind, Run, TABLE_COLUMNS};
+use td_db_plan::{
+    ForeignPlan, OnConflict, WriteKind, WritePlan, DELETE_LOG, NONE, PRIMARY_PATH, PUT_LOG,
+    ROW_REGISTER, TRIGRAM_PENDING_CAP,
+};
 
 fn bad() -> Fail {
     Fail::Invalid("a write the planner did not plan")

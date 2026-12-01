@@ -2,12 +2,13 @@
 //! bounded tree, and static validation.
 //!
 //! [`Schema::parse`] takes the source as bytes, refuses it past
-//! [`SOURCE_MAX`], counts its tokens, allocates every arena at once from
-//! that count, then parses and validates without allocating. The result
-//! names every statement by declaration index and carries the source's
-//! SHA-256, the digest a client presents in `Hello`. Planning (access
-//! paths, boundedness rules 1 to 7, derived bounds) reads the validated
-//! tree; nothing here plans.
+//! [`SOURCE_MAX`], counts its tokens, takes every arena at once from
+//! that count out of the caller's [`Budget`], then parses and validates
+//! without allocating. The result names every statement by declaration
+//! index. The digest a client presents in `Hello`, the SHA-256 of the
+//! source bytes, is its caller's to compute. Planning (access paths,
+//! boundedness rules 1 to 7, derived bounds) reads the validated tree;
+//! nothing here plans.
 
 mod ast;
 mod check;
@@ -16,8 +17,8 @@ mod parse;
 
 pub use ast::*;
 
-use std::fmt;
-use td_primitives::sha::{Digest, Sha256};
+use core::fmt;
+use td_alloc::{Budget, BudgetVec};
 
 /// The longest schema source.
 pub const SOURCE_MAX: usize = 1 << 20;
@@ -78,7 +79,7 @@ pub enum ErrorKind {
     Type,
     /// A key, index or row over its encoded bound, or a key rule.
     Key,
-    /// Setup could not allocate the arenas.
+    /// Setup could not take the arenas from the budget or allocator.
     Alloc,
 }
 
@@ -143,68 +144,81 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
-/// Every node the tree holds, each arena allocated once at setup with
-/// room for one entry per token (a node consumes at least one), capped
-/// at its limit.
+/// Every node the tree holds, each arena taken once at setup from the
+/// caller's budget with room for one entry per token (a node consumes
+/// at least one), capped at its limit.
 pub(crate) struct Arenas {
-    roles: Vec<Name>,
-    channels: Vec<Name>,
-    aborts: Vec<Abort>,
-    tables: Vec<Table>,
-    columns: Vec<Column>,
-    parts: Vec<KeyPart>,
-    indexes: Vec<Index>,
-    foreign: Vec<ForeignKey>,
-    checks: Vec<Check>,
-    statements: Vec<Statement>,
-    params: Vec<Param>,
-    names: Vec<Name>,
-    steps: Vec<Step>,
-    selects: Vec<Select>,
-    sources: Vec<Source>,
-    items: Vec<Item>,
-    assigns: Vec<Assign>,
-    exprs: Vec<Expr>,
-    lists: Vec<u32>,
-    /// Lists, items and sources nest (a subselect inside a list), so
-    /// each is gathered on a stack and moved to its arena whole.
-    pending_exprs: Vec<u32>,
-    pending_items: Vec<Item>,
-    pending_sources: Vec<Source>,
+    roles: BudgetVec<Name>,
+    channels: BudgetVec<Name>,
+    aborts: BudgetVec<Abort>,
+    tables: BudgetVec<Table>,
+    columns: BudgetVec<Column>,
+    parts: BudgetVec<KeyPart>,
+    indexes: BudgetVec<Index>,
+    foreign: BudgetVec<ForeignKey>,
+    checks: BudgetVec<Check>,
+    statements: BudgetVec<Statement>,
+    params: BudgetVec<Param>,
+    names: BudgetVec<Name>,
+    steps: BudgetVec<Step>,
+    selects: BudgetVec<Select>,
+    sources: BudgetVec<Source>,
+    items: BudgetVec<Item>,
+    assigns: BudgetVec<Assign>,
+    exprs: BudgetVec<Expr>,
+    lists: BudgetVec<u32>,
 }
 
-fn arena<T>(n: usize) -> Result<Vec<T>, Error> {
-    td_alloc::with_capacity(n).map_err(|_| Error::refused_allocation())
+/// The parser's scratch, from the same budget: lists, items and sources
+/// nest (a subselect inside a list), so each is gathered on a stack and
+/// moved to its arena whole. It lives only for the parse.
+pub(crate) struct Pending {
+    exprs: BudgetVec<u32>,
+    items: BudgetVec<Item>,
+    sources: BudgetVec<Source>,
+}
+
+impl Pending {
+    pub(crate) fn new(tokens: usize, budget: &Budget) -> Result<Self, Error> {
+        let n = tokens.min(NODES);
+        Ok(Self {
+            exprs: arena(budget, n)?,
+            items: arena(budget, n)?,
+            sources: arena(budget, n)?,
+        })
+    }
+}
+
+fn arena<T>(budget: &Budget, n: usize) -> Result<BudgetVec<T>, Error> {
+    td_alloc::BudgetVec::with_capacity(budget, n).map_err(|_| Error::refused_allocation())
 }
 
 impl Arenas {
-    pub(crate) fn new(tokens: usize) -> Result<Self, Error> {
+    pub(crate) fn new(tokens: usize, budget: &Budget) -> Result<Self, Error> {
         let n = tokens.min(NODES);
+        let b = budget;
         Ok(Self {
-            roles: arena(n.min(ROLES))?,
-            channels: arena(n.min(CHANNELS))?,
-            aborts: arena(n.min(ABORTS))?,
-            tables: arena(n.min(TABLES))?,
-            columns: arena(n.min(TABLES * COLUMNS))?,
-            parts: arena(n)?,
-            indexes: arena(n.min(TABLES * INDEXES))?,
-            foreign: arena(n)?,
-            checks: arena(n)?,
-            statements: arena(n.min(STATEMENTS))?,
-            params: arena(n)?,
-            names: arena(n)?,
-            steps: arena(n)?,
-            selects: arena(n)?,
-            sources: arena(n)?,
-            items: arena(n)?,
-            assigns: arena(n)?,
-            exprs: arena(n)?,
-            lists: arena(n)?,
-            pending_exprs: arena(n)?,
-            pending_items: arena(n)?,
-            pending_sources: arena(n)?,
+            roles: arena(b, n.min(ROLES))?,
+            channels: arena(b, n.min(CHANNELS))?,
+            aborts: arena(b, n.min(ABORTS))?,
+            tables: arena(b, n.min(TABLES))?,
+            columns: arena(b, n.min(TABLES * COLUMNS))?,
+            parts: arena(b, n)?,
+            indexes: arena(b, n.min(TABLES * INDEXES))?,
+            foreign: arena(b, n)?,
+            checks: arena(b, n)?,
+            statements: arena(b, n.min(STATEMENTS))?,
+            params: arena(b, n)?,
+            names: arena(b, n)?,
+            steps: arena(b, n)?,
+            selects: arena(b, n)?,
+            sources: arena(b, n)?,
+            items: arena(b, n)?,
+            assigns: arena(b, n)?,
+            exprs: arena(b, n)?,
+            lists: arena(b, n)?,
         })
     }
 }
@@ -221,7 +235,7 @@ pub(crate) fn prepare(src: &[u8]) -> Result<usize, Error> {
             "a schema is at most 1 MiB",
         ));
     }
-    if let Err(e) = std::str::from_utf8(src) {
+    if let Err(e) = core::str::from_utf8(src) {
         let at = u32::try_from(e.valid_up_to()).unwrap_or(u32::MAX);
         return Err(Error::new(ErrorKind::Syntax, at, "not UTF-8"));
     }
@@ -242,13 +256,17 @@ pub(crate) fn prepare(src: &[u8]) -> Result<usize, Error> {
     }
 }
 
-/// Parse and validate into arenas already allocated; allocates nothing.
-/// Returns the header and the work done, which on failure is the work
-/// done up to it.
-pub(crate) fn parse_into(src: &[u8], a: &mut Arenas) -> (Result<parse::Header, Error>, u64) {
+/// Parse and validate into arenas and scratch already allocated;
+/// allocates nothing. Returns the header and the work done, which on
+/// failure is the work done up to it.
+pub(crate) fn parse_into(
+    src: &[u8],
+    a: &mut Arenas,
+    pending: &mut Pending,
+) -> (Result<parse::Header, Error>, u64) {
     let mut work = 0;
     let header = {
-        let mut p = match parse::Parser::new(src, a) {
+        let mut p = match parse::Parser::new(src, a, pending) {
             Ok(p) => p,
             Err(e) => return (Err(e), work),
         };
@@ -265,16 +283,10 @@ pub(crate) fn parse_into(src: &[u8], a: &mut Arenas) -> (Result<parse::Header, E
     (r.map(|()| header), work)
 }
 
-/// SHA-256 of the source bytes: the digest a client presents in `Hello`
-/// and the schema ledger records (DESIGN.md §15).
-pub fn digest(source: &[u8]) -> [u8; 32] {
-    Sha256::digest(source)
-}
-
-/// A parsed and validated schema, borrowing its source.
+/// A parsed and validated schema, borrowing its source; its arenas
+/// stay charged to the budget it was parsed with until it drops.
 pub struct Schema<'s> {
     src: &'s [u8],
-    digest: [u8; 32],
     store: Name,
     version: u64,
     work: u64,
@@ -289,28 +301,34 @@ fn find(src: &[u8], names: impl Iterator<Item = Name>, name: &str) -> Option<usi
 }
 
 impl<'s> Schema<'s> {
-    pub fn parse(source: &'s [u8]) -> Result<Self, Error> {
-        Self::parse_counting(source).0
+    /// Parse and validate `source`, taking the arenas and the parser's
+    /// scratch from `budget`: an entry per token for each kind, capped
+    /// at its limit. The scratch is returned when the parse ends; the
+    /// arenas stay with the schema. A budget or allocator refusal is
+    /// [`ErrorKind::Alloc`].
+    pub fn parse(source: &'s [u8], budget: &Budget) -> Result<Self, Error> {
+        Self::parse_counting(source, budget).0
     }
 
     /// [`Schema::parse`], and the work done whether or not it succeeded.
-    fn parse_counting(source: &'s [u8]) -> (Result<Self, Error>, u64) {
+    fn parse_counting(source: &'s [u8], budget: &Budget) -> (Result<Self, Error>, u64) {
         let tokens = match prepare(source) {
             Ok(n) => n,
             Err(e) => return (Err(e.locate(source)), 0),
         };
         let work = tokens as u64;
-        let mut a = match Arenas::new(tokens) {
-            Ok(a) => a,
+        let made = Arenas::new(tokens, budget).and_then(|a| Ok((a, Pending::new(tokens, budget)?)));
+        let (mut a, mut pending) = match made {
+            Ok(made) => made,
             Err(e) => return (Err(e.locate(source)), work),
         };
-        let (header, more) = parse_into(source, &mut a);
+        let (header, more) = parse_into(source, &mut a, &mut pending);
+        drop(pending);
         let work = work + more;
         match header {
             Ok(h) => (
                 Ok(Self {
                     src: source,
-                    digest: digest(source),
                     store: h.store,
                     version: h.version,
                     work,
@@ -326,15 +344,11 @@ impl<'s> Schema<'s> {
         self.src
     }
 
-    pub fn digest(&self) -> [u8; 32] {
-        self.digest
-    }
-
     /// The text a name spans.
     pub fn text(&self, name: Name) -> &'s str {
         self.src
             .get(name.range())
-            .and_then(|b| std::str::from_utf8(b).ok())
+            .and_then(|b| core::str::from_utf8(b).ok())
             .unwrap_or_default()
     }
 

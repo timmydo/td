@@ -4,8 +4,8 @@
 
 use super::path::Clauses;
 use super::*;
-use td_db::btree::MAX_HEIGHT;
 use td_db_client::schema::{Body as SchemaBody, Conflict, Order, Over as SchemaOver, StepKind, Ty};
+use td_db_types::MAX_HEIGHT;
 
 impl Planner<'_, '_> {
     pub(super) fn statement_plan(&mut self, i: u16) -> Result<Plan, Error> {
@@ -86,7 +86,7 @@ impl Planner<'_, '_> {
     /// learns the deletes it makes in each tree, and the second adds
     /// what passing them costs every cursor over that tree.
     fn command_passes(&mut self, run: Run, at: u32) -> Result<Bounds, Error> {
-        reset(&mut self.p.deletes);
+        reset(&mut self.x.deletes);
         let marks = [
             self.p.programs.len(),
             self.p.instrs.len(),
@@ -97,7 +97,7 @@ impl Planner<'_, '_> {
             self.p.lets.len(),
         ];
         let first = self.block(run)?;
-        if self.p.deletes.iter().all(|&d| d == 0) {
+        if self.x.deletes.iter().all(|&d| d == 0) {
             return Ok(first);
         }
         let [programs, instrs, conds, keys, literals, writes, lets] = marks;
@@ -271,7 +271,7 @@ impl Planner<'_, '_> {
             .ok_or(self.bad(0))?;
         let slot = self.next_slot(self.nlets, step.at)?;
         self.nlets += 1;
-        set(&mut self.p.slots, id, slot)?;
+        set(&mut self.x.slots, id, slot)?;
         // The let's rows are filled while its select or write runs, so
         // they are held over that step's own peak too.
         let before = self.peak;
@@ -352,7 +352,7 @@ impl Planner<'_, '_> {
             .ok_or(self.bad(0))?;
         let slot = self.next_slot(self.nloops, step.at)?;
         self.nloops += 1;
-        set(&mut self.p.slots, id, slot)?;
+        set(&mut self.x.slots, id, slot)?;
         let (over, iterations) = match over {
             SchemaOver::Param(p) => {
                 let param = self
@@ -367,7 +367,7 @@ impl Planner<'_, '_> {
             }
             SchemaOver::Let(l) => {
                 let let_slot = self
-                    .p
+                    .x
                     .slots
                     .get(l as usize)
                     .copied()
@@ -421,7 +421,7 @@ impl Planner<'_, '_> {
                 _ => return Err(self.bad(at)),
             };
             let slot = self
-                .p
+                .x
                 .slots
                 .get(step as usize)
                 .copied()

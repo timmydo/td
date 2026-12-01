@@ -14,7 +14,6 @@ use super::access::{Access, TxAccess};
 use super::postings::{self, BLOCK};
 use super::vacuum::{VACUUM_KEY, VACUUM_MIN};
 use super::{ExecError, Executor, Fail, IndexMeta, SLOT};
-use crate::plan::{DELETE_LOG, LOG_MAX, PUT_LOG, TREE_OPS_MAX, TRIGRAM_MERGE_ABOVE, VISITS_MAX};
 use std::cell::RefCell;
 use td_db::btree::{Direction, Start};
 use td_db::db::Snapshot;
@@ -23,6 +22,7 @@ use td_db::io::{Clock, Storage};
 use td_db::key::{self, KEY_MAX};
 use td_db::txn::{Program, Stop, Tx, Write};
 use td_db_client::schema::IndexKind;
+use td_db_plan::{DELETE_LOG, LOG_MAX, PUT_LOG, TREE_OPS_MAX, TRIGRAM_MERGE_ABOVE, VISITS_MAX};
 
 /// Rows one slice takes: one bit each in a list's row set.
 pub const MERGE_ROWS: usize = 64;

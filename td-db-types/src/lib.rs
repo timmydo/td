@@ -1,8 +1,9 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 //! td-db's column types and the worst-case widths their encodings take
-//! (`td-db/DESIGN.md` §9, §13): the one definition the engine's codec
-//! and td-db-client's schema compiler both use. The codec itself, which
+//! (`td-db/DESIGN.md` §9, §13), and the tallest tree (§8): the one
+//! definition the engine's codec and B+tree, td-db-client's schema
+//! compiler and td-db-plan's bounds all use. The codec itself, which
 //! writes and reads those bytes, stays in td-db.
 
 /// The largest `bytes(N)`.
@@ -19,6 +20,8 @@ pub const BLOB_ID: usize = 32;
 /// row schema holds only the non-key ones and is held to this alone;
 /// the schema compiler enforces the sum.
 pub const TABLE_COLUMNS: usize = 64;
+/// The tallest tree: a get reads at most this many pages.
+pub const MAX_HEIGHT: usize = 8;
 
 /// A column type. Bounds are in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

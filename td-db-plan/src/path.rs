@@ -74,7 +74,7 @@ impl Planner<'_, '_> {
     }
 
     fn conj(&self, i: usize) -> Result<Conj, Error> {
-        self.p.conj.get(i).copied().ok_or(self.bad(0))
+        self.x.conj.get(i).copied().ok_or(self.bad(0))
     }
 
     /// Push the top-level `and` conjuncts of `id`.
@@ -90,7 +90,7 @@ impl Planner<'_, '_> {
             return self.flatten(right);
         }
         put(
-            &mut self.p.conj,
+            &mut self.x.conj,
             Conj {
                 expr: id,
                 reg: GUARD,
@@ -168,9 +168,9 @@ impl Planner<'_, '_> {
         at: u32,
     ) -> Result<Chain, Error> {
         let base = self.push_regs(sources, at)?;
-        let mark = self.p.conj.len();
+        let mark = self.x.conj.len();
         let r = self.chain_at(sources, clauses, mode, base, mark);
-        self.p.conj.truncate(mark);
+        self.x.conj.truncate(mark);
         if r.is_err() {
             self.pop_regs(base);
         }
@@ -193,7 +193,7 @@ impl Planner<'_, '_> {
                 self.flatten(on)?;
             }
         }
-        let end = self.p.conj.len();
+        let end = self.x.conj.len();
         for i in mark..end {
             let c = self.conj(i)?;
             let d = self.deps(c.expr)?;
@@ -208,7 +208,7 @@ impl Planner<'_, '_> {
                     "`contains` searches the first source of a query, not a join's",
                 ));
             }
-            if let Some(slot) = self.p.conj.get_mut(i) {
+            if let Some(slot) = self.x.conj.get_mut(i) {
                 slot.reg = reg;
             }
         }
@@ -679,11 +679,11 @@ impl Planner<'_, '_> {
                 return Err(self.err(ErrorKind::Contains, at, "`contains` needs `scan M`"));
             }
             for &(i, _) in fixes.iter().take(nfix) {
-                if let Some(c) = self.p.conj.get_mut(i) {
+                if let Some(c) = self.x.conj.get_mut(i) {
                     c.used = true;
                 }
             }
-            if let Some(c) = self.p.conj.get_mut(ci) {
+            if let Some(c) = self.x.conj.get_mut(ci) {
                 c.used = true;
             }
             term = Some((ix, right));
@@ -714,7 +714,7 @@ impl Planner<'_, '_> {
                         at,
                         "a partial index is a path only when the `where` holds its predicate",
                     ))?;
-                    if let Some(c) = self.p.conj.get_mut(i) {
+                    if let Some(c) = self.x.conj.get_mut(i) {
                         c.used = true;
                         l.partial = c.expr;
                     }
@@ -743,7 +743,7 @@ impl Planner<'_, '_> {
                     }
                 }
                 let Some((i, f, k)) = hit else { break };
-                if let Some(c) = self.p.conj.get_mut(i) {
+                if let Some(c) = self.x.conj.get_mut(i) {
                     c.used = true;
                 }
                 if k > 0 {
@@ -796,7 +796,7 @@ impl Planner<'_, '_> {
                         continue;
                     }
                     *slot = Some(found);
-                    if let Some(c) = self.p.conj.get_mut(i) {
+                    if let Some(c) = self.x.conj.get_mut(i) {
                         c.used = true;
                     }
                 }
@@ -984,7 +984,7 @@ impl Planner<'_, '_> {
         let ranged = lo_bound.expr != NONE || hi_bound.expr != NONE;
         // Bounds are on encoded keys: a descending column swaps them.
         if range_col.desc {
-            std::mem::swap(&mut lo_bound, &mut hi_bound);
+            core::mem::swap(&mut lo_bound, &mut hi_bound);
         }
         // A comparison never matches null: keep nulls out of a range on
         // a nullable column, which sort first ascending, last

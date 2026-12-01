@@ -5,7 +5,7 @@
 //! allocates nothing.
 
 use super::*;
-use std::fmt::Write;
+use core::fmt::Write;
 use td_db_client::schema::{Expr, IndexKind, StepKind};
 
 struct Explain<'a, 's> {

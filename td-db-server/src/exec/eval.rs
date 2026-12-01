@@ -5,9 +5,9 @@
 use super::access::Access;
 use super::value::{self, arg_value, compare, holds, Loc, Mem, Src, V};
 use super::{constraint, Ctx, Executor, Fail};
-use crate::plan::{Instr, STACK_MAX};
 use td_db::types::{Type, Value};
 use td_db_client::schema::BinOp;
+use td_db_plan::{Instr, STACK_MAX};
 
 const STACK: usize = STACK_MAX as usize;
 

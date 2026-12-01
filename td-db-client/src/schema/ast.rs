@@ -3,7 +3,7 @@
 //! byte span. Validation resolves every name and types every expression
 //! in place, so planning reads this tree and never the source text.
 
-use std::ops::Range;
+use core::ops::Range;
 
 pub use td_db_types::{Type, BLOB_ID, BYTES_MAX, KEY_COLUMNS, KEY_MAX, ROW_MAX, TABLE_COLUMNS};
 

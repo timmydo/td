@@ -177,7 +177,7 @@ pub(super) fn is_search(ex: &Executor<'_>, st: u16) -> bool {
     let src = ex.p.selects()[sel as usize].sources.start;
     matches!(
         ex.p.lookups()[src as usize].path,
-        crate::plan::Path::Trigram { .. }
+        td_db_plan::Path::Trigram { .. }
     )
 }
 
@@ -752,12 +752,12 @@ fn a_step_and_a_search_are_held_to_their_bounds() {
             let a = [u(1), t(term)];
             let (d, _, _) = query(e, ex, "r", st, &a, None).unwrap();
             assert!(d.work <= plan.visits);
-            ex.st.squeeze = Some(crate::plan::Bounds {
+            ex.st.squeeze = Some(td_db_plan::Bounds {
                 visits: d.work,
                 ..plan
             });
             query(e, ex, "r", st, &a, None).unwrap();
-            ex.st.squeeze = Some(crate::plan::Bounds {
+            ex.st.squeeze = Some(td_db_plan::Bounds {
                 visits: d.work - 1,
                 ..plan
             });

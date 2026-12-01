@@ -467,7 +467,7 @@ impl Planner<'_, '_> {
     }
 
     fn slot(&self, step: u32) -> Result<u16, Error> {
-        self.p.slots.get(step as usize).copied().ok_or(self.bad(0))
+        self.x.slots.get(step as usize).copied().ok_or(self.bad(0))
     }
 
     fn literal(&mut self, e: &Expr, span: schema::Name, bytes: bool) -> Result<Instr, Error> {
@@ -477,7 +477,12 @@ impl Planner<'_, '_> {
         if room > self.p.literals.capacity() {
             return Err(self.bad(e.at));
         }
-        td_alloc::resize(&mut self.p.literals, room, 0).map_err(|_| Error::refused_allocation())?;
+        while self.p.literals.len() < room {
+            self.p
+                .literals
+                .push_within_capacity(0)
+                .map_err(|_| self.bad(e.at))?;
+        }
         let bad = self.bad(e.at);
         let out = self.p.literals.get_mut(at..).ok_or(bad)?;
         let n = if bytes {

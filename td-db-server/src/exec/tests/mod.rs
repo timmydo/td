@@ -39,15 +39,20 @@ fn key() -> [u8; 32] {
     k
 }
 
+/// Room for any schema's arenas or plans.
+fn budget() -> td_alloc::Budget {
+    td_alloc::Budget::new(64 << 20).unwrap()
+}
+
 fn schema(src: &str) -> Schema<'_> {
-    match Schema::parse(src.as_bytes()) {
+    match Schema::parse(src.as_bytes(), &budget()) {
         Ok(s) => s,
         Err(e) => panic!("schema refused at {e} ({:?})", e.kind),
     }
 }
 
 fn plans(s: &Schema<'_>) -> Plans {
-    match Plans::new(s) {
+    match Plans::new(s, &budget()) {
         Ok(p) => p,
         Err(e) => panic!("plan refused at {e} ({:?})", e.kind),
     }
@@ -1423,7 +1428,7 @@ fn the_derived_bounds_and_the_engines_hold() {
         let plan = ex.p.statement(w.st("put_c")).unwrap().bounds;
         assert!(visits <= plan.visits && spent.row_writes <= plan.row_writes);
         assert!(spent.tree_ops <= plan.tree_ops && spent.log_bytes <= plan.log_bytes);
-        let at = crate::plan::Bounds {
+        let at = td_db_plan::Bounds {
             visits,
             row_writes: spent.row_writes,
             tree_ops: spent.tree_ops,
@@ -1435,23 +1440,23 @@ fn the_derived_bounds_and_the_engines_hold() {
         ex.st.squeeze = Some(at);
         assert!(matches!(run(e, ex, &c), Outcome::Committed(_)));
         for under in [
-            crate::plan::Bounds {
+            td_db_plan::Bounds {
                 visits: visits - 1,
                 ..at
             },
-            crate::plan::Bounds {
+            td_db_plan::Bounds {
                 row_writes: spent.row_writes - 1,
                 ..at
             },
-            crate::plan::Bounds {
+            td_db_plan::Bounds {
                 tree_ops: spent.tree_ops - 1,
                 ..at
             },
-            crate::plan::Bounds {
+            td_db_plan::Bounds {
                 log_bytes: spent.log_bytes - 1,
                 ..at
             },
-            crate::plan::Bounds {
+            td_db_plan::Bounds {
                 fk_checks: spent.fk_checks - 1,
                 ..at
             },
@@ -1469,7 +1474,7 @@ fn the_derived_bounds_and_the_engines_hold() {
         let peak = ex.st.peak as u64;
         assert!(peak <= plan.work_bytes);
         for (work, ok) in [(peak, true), (peak - 1, false)] {
-            ex.st.squeeze = Some(crate::plan::Bounds {
+            ex.st.squeeze = Some(td_db_plan::Bounds {
                 work_bytes: work,
                 ..plan
             });
@@ -1481,7 +1486,7 @@ fn the_derived_bounds_and_the_engines_hold() {
         ex.st.squeeze = None;
         let st = w.st("cs");
         let (d, _, _) = query(e, ex, r, st, &[u(1), u(0)], None).unwrap();
-        ex.st.squeeze = Some(crate::plan::Bounds {
+        ex.st.squeeze = Some(td_db_plan::Bounds {
             visits: d.work - 1,
             ..plan
         });
@@ -1489,7 +1494,7 @@ fn the_derived_bounds_and_the_engines_hold() {
             query(e, ex, r, st, &[u(1), u(0)], None).unwrap_err(),
             ExecError::Budget("a bound the plan derived")
         );
-        ex.st.squeeze = Some(crate::plan::Bounds {
+        ex.st.squeeze = Some(td_db_plan::Bounds {
             visits: d.work,
             ..plan
         });

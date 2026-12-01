@@ -27,12 +27,12 @@ use super::postings::{self, GALLOP_RATIO};
 use super::resume::inclusive;
 use super::value::{Loc, V};
 use super::{Buf, Ctx, Executor, Fail, SLOT};
-use crate::plan::{KeyValue, TRIGRAM_RANK_MAX};
 use std::cmp::Ordering;
 use td_db::btree::{Direction, Start};
 use td_db::key::{self, KEY_COLUMNS, KEY_MAX};
 use td_db::types::Type;
 use td_db_client::schema::Ty;
+use td_db_plan::{KeyValue, TRIGRAM_RANK_MAX};
 
 /// A pending part's key: a scope of at most 128 bytes, the number and
 /// the part.

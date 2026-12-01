@@ -2,12 +2,13 @@
 
 This file is the normative specification for the crates `td-db` (the
 embeddable engine), `td-db-client` (the wire codec and the blocking
-client a service links), `td-db-server` (the process that owns a
-store's file and serves it over Unix sockets) and `td-db-types` (the
-column types and their worst-case widths the others share). Where
-code and this document disagree, one of them is a bug. A change to a
-format, limit, protocol message or invariant stated here amends this
-file in the same landing.
+client a service links), `td-db-plan` (the statement planner),
+`td-db-server` (the process that owns a store's file and serves it over
+Unix sockets) and `td-db-types` (the column types, their worst-case
+widths and the tallest tree, which the others share). Where code and
+this document disagree, one of them is a bug. A change to a format,
+limit, protocol message or invariant stated here amends this file in
+the same landing.
 
 Status: this is a target contract. A passage binds code from the landing
 that implements it; until both crates exist nothing here is a claim about
@@ -21,19 +22,23 @@ tens of connections to a few hundred, tens of writes per second, every
 operation bounded in time, memory and I/O. Its first intended consumer is
 td-mta; section 21 maps what td-mta uses.
 
-All four depend only on sibling crates: `td-db-types`, `no_std` over
-`core` alone (`td-std/DESIGN.md`), on nothing; `td-db` on `td-alloc`
-(all growth), `td-primitives` (SHA-256) and `td-db-types`;
-`td-db-client` on `td-alloc`, `td-primitives`, `td-db-types` and `td-fs`
-(socket dialing and checks); `td-db-server` on all of those and
-`td-db-client`. The other three are std. `td-db-server`'s planner and
-executor need `td-alloc`, `td-db-types`, `td-db-client` and `td-db`,
-whose snapshots and transactions the executor runs on, and
-`td-primitives`, whose SHA-256 and HMAC tag a query's continuation
-under a key the server process draws from its random source when it
-starts; the process adds `td-fs`. A consumer such as td-mta depends on
-`td-db-client` alone and never links the engine. Tests use
-`td_fs::TempDir`. `td-db`, `td-db-client` and `td-db-types` are
+All five depend only on sibling crates. Three are `no_std` libraries
+(`td-std/DESIGN.md`): `td-db-types`, over `core` alone, on nothing;
+`td-db-client` on `td-alloc` and `td-db-types`; and `td-db-plan` on
+those and `td-db-client`. They take what they need of the system from
+their caller: their storage as a `td_alloc::Budget` (section 10,
+"Memory"); for the client, the schema's SHA-256 (section 13,
+"Validation") and the connected socket, which its caller dials and
+checks with `td-fs` (section 16, "Roles"). The other two are std:
+`td-db` on `td-alloc` (all growth), `td-primitives` (SHA-256) and
+`td-db-types`; `td-db-server` on `td-db` and those, `td-db-client`
+and `td-db-plan`. Its executor runs td-db-plan's plans on `td-db`'s
+snapshots and transactions, and tags a query's continuation with
+`td-primitives`' SHA-256 and HMAC under a key the server process draws
+from its random source when it starts; the process adds `td-fs`. A
+consumer such as td-mta depends on `td-db-client`, and `td-primitives`
+for the digest, and never links the engine. Tests use `td_fs::TempDir`.
+`td-db`, `td-db-client`, `td-db-plan` and `td-db-types` are
 `#![forbid(unsafe_code)]`. `td-db-server` `deny`s it and carries exactly
 one recorded surface, the btrfs no-copy-on-write file flag (section 3,
 `UNSAFE.md` §30); section 20 states what evidence would justify
@@ -940,11 +945,14 @@ and a copy per node visit, and unwritten pages need a home anyway);
 ### Memory
 
 Everything is allocated at open through td-alloc under one `Budget`
-whose limit is computed from the configuration; a child budget per
-subsystem. After open no request path reserves: per-connection arenas,
-the writer's overlay, the group buffer, the release queue, reader slots
-and plan storage are fixed. An exhausted arena is a typed error
-(`Busy`, `Budget`, `TooLarge`), never growth.
+whose limit is computed from the configuration and the schema limits
+(section 13); a child budget per subsystem. After open no request path
+reserves: per-connection arenas, the writer's overlay, the group
+buffer, the release queue, reader slots and plan storage are fixed. The
+schema's child holds room for two schemas and their plans, so a
+migration (section 15) builds the new beside the active one. An
+exhausted arena is a typed error (`Busy`, `Budget`, `TooLarge`), never
+growth.
 
 | Region | Size |
 | --- | --- |
@@ -954,13 +962,20 @@ and plan storage are fixed. An exhausted arena is a typed error
 | Free set | 6 bitmaps of `block_count` / 8 B, 512 KiB group log |
 | Reader slots | 24 B each |
 | Writer overlay and group buffer | 16 MiB + 8 MiB |
-| Plans and catalog | 4 MiB |
+| Schema trees | 2 × 20.5 MiB, and 4.5 MiB while one parses |
+| Plans and catalog | 2 × 4 MiB |
 | Release queue, blob reservations | 2 MiB |
 | Answered results, maintenance | 1 MiB + 32 KiB |
 
-With defaults (8,192 frames, 128 slots) that is about 230 MiB. The
+With defaults (8,192 frames, 128 slots) that is about 280 MiB. The
 execution arena holds a statement's working memory, which planning
-bounds (section 13).
+bounds (section 13). The schema module and the planner take their
+arenas from the schema's child budget and return their scratch when
+they finish. A validated tree keeps an entry per source token of each
+node kind, about 450 bytes a token (1.2 MiB for td-mta's schema), at
+most 20.5 MiB at the 65,536-entry cap; its parse holds 72 bytes a token
+more, at most 4.5 MiB, until it ends. Plans keep at most 4 MiB, their
+scratch included while they are made.
 
 ## 11. Blobs
 
@@ -1595,10 +1610,10 @@ than its chain.
 
 ### Validation
 
-`td-db-client`'s schema module parses and validates; a client runs it
-to resolve statement names to declaration indexes and compute its
-digest, and the server runs the same code before planning (section
-16). It checks, with no access to a store:
+`td-db-client`'s schema module parses and validates, taking its arenas
+from the caller's `Budget`; a client runs it to resolve statement names
+to declaration indexes, and the server runs the same code before
+planning (section 16). It checks, with no access to a store:
 
 - Names: tables, statements (queries and commands, one namespace
   whose declaration order is the index), roles, channels and aborts
@@ -1684,7 +1699,8 @@ stores. Any byte changed, whitespace or a comment included, is
 therefore a new schema and needs a new version number; it activates at
 once when Prepare finds no other difference. Line ends are line feeds
 alone, so a checkout's line-end conversion cannot change the digest
-unseen: it is refused.
+unseen: it is refused. The schema module hashes nothing: each side
+computes the digest with td-primitives over the bytes it parses.
 
 Validation writes into the tree what it resolved: each reference's
 column, parameter, let or loop variable and each expression's type;
@@ -1807,14 +1823,15 @@ count.
 
 ### Plans
 
-A plan is a small fixed program over cursors, in arenas sized once from
-the validated tree's counts and filled without allocating: one lookup a
-source, one select plan a select, one program slot an item and an
-assignment, one node a step, at most one program, condition or key part
-an expression, and three instructions; a schema's plans take at most
-4 MiB (section 10), computed from the counts before any is reserved. Plans
-refer to the schema's own nodes by index, so the catalog stores them
-beside the source they came from.
+`td-db-plan` compiles each statement into a plan: a small fixed program
+over cursors, in arenas sized once from the validated tree's counts,
+taken from the caller's `Budget` and filled without allocating: one
+lookup a source, one select plan a select, one program slot an item and
+an assignment, one node a step, at most one program, condition or key
+part an expression, and three instructions; a schema's plans take at
+most 4 MiB (section 10), computed from the counts before any is
+reserved. Plans refer to the schema's own nodes by index, so the catalog
+stores them beside the source they came from.
 
 - A **lookup** names its table, its path, its row's register (one a
   lookup along a nesting chain, and one more for the row image a
@@ -2186,12 +2203,13 @@ a group share a role and are not distinguished.
 
 `td-db-client` owns the frame codec, the typed value encoding, the
 schema source parser a client needs to resolve statement names to
-declaration indexes and to compute the digest it presents, and a
-blocking `Client` with the outcome classification of section 12. The
-server decodes with the same module and compiles a schema with the same
-parser and validator, planning from its validated tree with
-td-db-server's `plan` module (section 13), so the two sides cannot
-drift.
+declaration indexes, and a blocking `Client` with the outcome
+classification of section 12, over a socket its caller connects. The
+digest `Hello` presents, the SHA-256 of the schema source bytes
+(section 13), is the caller's to compute with td-primitives and hand
+the client. The server decodes with the same module and compiles a
+schema with the same parser and validator, planning from its validated
+tree with `td-db-plan` (section 13), so the two sides cannot drift.
 
 Strict request and response over the stream, one request outstanding
 per connection. A frame is `length:u32 LE` (of what follows, at most

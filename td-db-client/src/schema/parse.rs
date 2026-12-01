@@ -7,10 +7,11 @@
 use super::ast::*;
 use super::lex::{Lexer, Tok, Token, RESERVED};
 use super::{
-    Arenas, Error, ErrorKind, ABORTS, ARRAY_MAX, CASCADE_MAX, CHAIN_MAX, CHANNELS, COLUMNS,
-    HEIGHT_MAX, INDEXES, INDEX_COLUMNS, ITEMS, LIMIT_MAX, NODES, PARAMS, PRIMARY_COLUMNS, ROLES,
-    ROW_VALUES, SCAN_MAX, STATEMENTS, TABLES,
+    Arenas, Error, ErrorKind, Pending, ABORTS, ARRAY_MAX, CASCADE_MAX, CHAIN_MAX, CHANNELS,
+    COLUMNS, HEIGHT_MAX, INDEXES, INDEX_COLUMNS, ITEMS, LIMIT_MAX, NODES, PARAMS, PRIMARY_COLUMNS,
+    ROLES, ROW_VALUES, SCAN_MAX, STATEMENTS, TABLES,
 };
+use td_alloc::BudgetVec;
 
 /// What `store NAME version N;` declares.
 #[derive(Clone, Copy, Debug)]
@@ -24,6 +25,7 @@ pub(crate) struct Parser<'s, 'a> {
     lex: Lexer<'s>,
     tok: Token,
     a: &'a mut Arenas,
+    pending: &'a mut Pending,
     depth: u32,
     /// The tallest node built since the innermost enclosing select began.
     max_height: u8,
@@ -33,24 +35,25 @@ pub(crate) struct Parser<'s, 'a> {
 
 /// Append to an arena within the capacity it was given at setup: a full
 /// arena is a limit, never growth.
-pub(crate) fn put<T>(v: &mut Vec<T>, value: T, at: u32) -> Result<u32, Error> {
-    if v.len() >= NODES || v.len() >= v.capacity() {
-        return Err(Error::new(
-            ErrorKind::Limit,
-            at,
-            "a schema has at most 65,536 nodes of each kind",
-        ));
+pub(crate) fn put<T>(v: &mut BudgetVec<T>, value: T, at: u32) -> Result<u32, Error> {
+    let full = Error::new(
+        ErrorKind::Limit,
+        at,
+        "a schema has at most 65,536 nodes of each kind",
+    );
+    if v.len() >= NODES {
+        return Err(full);
     }
     let id = u32::try_from(v.len()).map_err(|_| Error::new(ErrorKind::Limit, at, "too large"))?;
-    td_alloc::push(v, value).map_err(|_| Error::refused_allocation())?;
+    v.push_within_capacity(value).map_err(|_| full)?;
     Ok(id)
 }
 
 /// Move `pending[from..]` to the end of `arena` as one run.
 fn flush<T: Copy>(
-    pending: &mut Vec<T>,
+    pending: &mut BudgetVec<T>,
     from: usize,
-    arena: &mut Vec<T>,
+    arena: &mut BudgetVec<T>,
     at: u32,
 ) -> Result<Run, Error> {
     let start =
@@ -70,7 +73,11 @@ fn count(run_start: usize, now: usize) -> usize {
 }
 
 impl<'s, 'a> Parser<'s, 'a> {
-    pub(crate) fn new(src: &'s [u8], a: &'a mut Arenas) -> Result<Self, Error> {
+    pub(crate) fn new(
+        src: &'s [u8],
+        a: &'a mut Arenas,
+        pending: &'a mut Pending,
+    ) -> Result<Self, Error> {
         let mut lex = Lexer::new(src);
         let tok = lex.next()?;
         Ok(Self {
@@ -78,6 +85,7 @@ impl<'s, 'a> Parser<'s, 'a> {
             lex,
             tok,
             a,
+            pending,
             depth: 0,
             max_height: 0,
             work: 1,
@@ -921,10 +929,10 @@ impl<'s, 'a> Parser<'s, 'a> {
     /// `expr [as name], ..` through the pending stack, since an item's
     /// subselect puts items of its own.
     fn items(&mut self) -> Result<Run, Error> {
-        let from = self.a.pending_items.len();
+        let from = self.pending.items.len();
         let at = self.tok.at;
         loop {
-            if count(from, self.a.pending_items.len()) >= ITEMS {
+            if count(from, self.pending.items.len()) >= ITEMS {
                 return Err(self.err(ErrorKind::Limit, "at most 64 items"));
             }
             let expr = self.expr()?;
@@ -933,12 +941,12 @@ impl<'s, 'a> Parser<'s, 'a> {
             } else {
                 None
             };
-            put(&mut self.a.pending_items, Item { expr, name }, at)?;
+            put(&mut self.pending.items, Item { expr, name }, at)?;
             if !self.eat_tok(Tok::Comma)? {
                 break;
             }
         }
-        flush(&mut self.a.pending_items, from, &mut self.a.items, at)
+        flush(&mut self.pending.items, from, &mut self.a.items, at)
     }
 
     /// The rest of a select, after `select`.
@@ -956,7 +964,7 @@ impl<'s, 'a> Parser<'s, 'a> {
             items = self.items()?;
         }
         self.expect("from", "expected `from`")?;
-        let from = self.a.pending_sources.len();
+        let from = self.pending.sources.len();
         loop {
             let s = self.tok.at;
             let table_name = self.ident("expected a table name")?;
@@ -967,7 +975,7 @@ impl<'s, 'a> Parser<'s, 'a> {
             };
             let path = self.using()?;
             let mut source = source(table_name, alias, path, u32::MAX);
-            if count_sources(from, self.a.pending_sources.len()) > 0 {
+            if count_sources(from, self.pending.sources.len()) > 0 {
                 // A join's own bounds precede its `on`, so bounds after
                 // the last `on` are the select's.
                 source.limit = self.limit()?;
@@ -975,12 +983,12 @@ impl<'s, 'a> Parser<'s, 'a> {
                 self.expect("on", "expected `on`")?;
                 source.on = Some(self.expr()?);
             }
-            put(&mut self.a.pending_sources, source, s)?;
+            put(&mut self.pending.sources, source, s)?;
             if !self.eat("join")? {
                 break;
             }
         }
-        let sources = flush(&mut self.a.pending_sources, from, &mut self.a.sources, at)?;
+        let sources = flush(&mut self.pending.sources, from, &mut self.a.sources, at)?;
         let bounds = self.bounds()?;
         let select = Select {
             at,
@@ -1186,19 +1194,19 @@ impl<'s, 'a> Parser<'s, 'a> {
     /// Expressions separated by commas up to `close`, consumed, through
     /// the pending stack; returns the run and the tallest member.
     fn expr_list(&mut self, close: Tok) -> Result<(Run, u8), Error> {
-        let from = self.a.pending_exprs.len();
+        let from = self.pending.exprs.len();
         let at = self.tok.at;
         let mut tallest = 0;
         loop {
             let e = self.expr()?;
             tallest = tallest.max(self.height(e));
-            put(&mut self.a.pending_exprs, e, at)?;
+            put(&mut self.pending.exprs, e, at)?;
             if !self.eat_tok(Tok::Comma)? {
                 break;
             }
         }
         self.expect_tok(close, "expected `,` or `)`")?;
-        let run = flush(&mut self.a.pending_exprs, from, &mut self.a.lists, at)?;
+        let run = flush(&mut self.pending.exprs, from, &mut self.a.lists, at)?;
         Ok((run, tallest))
     }
 
@@ -1285,37 +1293,37 @@ impl<'s, 'a> Parser<'s, 'a> {
             return Err(self.err(ErrorKind::Syntax, "expected `,` or `)`"));
         }
         self.bump()?;
-        let from = self.a.pending_exprs.len();
-        put(&mut self.a.pending_exprs, first, at)?;
+        let from = self.pending.exprs.len();
+        put(&mut self.pending.exprs, first, at)?;
         let mut tallest = self.height(first);
         loop {
-            if count(from, self.a.pending_exprs.len()) >= ROW_VALUES {
+            if count(from, self.pending.exprs.len()) >= ROW_VALUES {
                 return Err(self.err(ErrorKind::Limit, "a row has at most 16 values"));
             }
             let e = self.expr()?;
             tallest = tallest.max(self.height(e));
-            put(&mut self.a.pending_exprs, e, at)?;
+            put(&mut self.pending.exprs, e, at)?;
             if !self.eat_tok(Tok::Comma)? {
                 break;
             }
         }
         self.expect_tok(Tok::RParen, "expected `,` or `)`")?;
-        let run = flush(&mut self.a.pending_exprs, from, &mut self.a.lists, at)?;
+        let run = flush(&mut self.pending.exprs, from, &mut self.a.lists, at)?;
         self.node(ExprKind::Row(run), at, tallest.saturating_add(1))
     }
 
     fn case(&mut self, at: u32) -> Result<u32, Error> {
-        let from = self.a.pending_exprs.len();
+        let from = self.pending.exprs.len();
         let mut tallest = 0;
         while self.eat("when")? {
             let cond = self.expr()?;
             self.expect("then", "expected `then`")?;
             let value = self.expr()?;
             tallest = tallest.max(self.height(cond)).max(self.height(value));
-            put(&mut self.a.pending_exprs, cond, at)?;
-            put(&mut self.a.pending_exprs, value, at)?;
+            put(&mut self.pending.exprs, cond, at)?;
+            put(&mut self.pending.exprs, value, at)?;
         }
-        if count(from, self.a.pending_exprs.len()) == 0 {
+        if count(from, self.pending.exprs.len()) == 0 {
             return Err(self.err(ErrorKind::Syntax, "expected `when`"));
         }
         let otherwise = if self.eat("else")? {
@@ -1326,7 +1334,7 @@ impl<'s, 'a> Parser<'s, 'a> {
             None
         };
         self.expect("end", "expected `end`")?;
-        let arms = flush(&mut self.a.pending_exprs, from, &mut self.a.lists, at)?;
+        let arms = flush(&mut self.pending.exprs, from, &mut self.a.lists, at)?;
         self.node(
             ExprKind::Case { arms, otherwise },
             at,

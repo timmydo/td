@@ -194,9 +194,16 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.statements()
     }
 
-    fn unique_names(&mut self, names: &[Name], message: &'static str) -> Result<(), Error> {
-        for (i, &a) in names.iter().enumerate() {
-            for &b in names.get(..i).unwrap_or_default() {
+    /// Refuse a name the arena `names` selects twice.
+    fn unique_names(
+        &mut self,
+        names: fn(&Arenas) -> &[Name],
+        message: &'static str,
+    ) -> Result<(), Error> {
+        for i in 0..names(self.a).len() {
+            let a = names(self.a).get(i).copied().ok_or(bad(0))?;
+            for j in 0..i {
+                let b = names(self.a).get(j).copied().ok_or(bad(0))?;
                 if self.eq(a, b) {
                     return Err(name_err(a.at, message));
                 }
@@ -206,14 +213,8 @@ impl<'s, 'a> Checker<'s, 'a> {
     }
 
     fn declarations(&mut self) -> Result<(), Error> {
-        let roles = std::mem::take(&mut self.a.roles);
-        let r = self.unique_names(&roles, "a role declared twice");
-        self.a.roles = roles;
-        r?;
-        let channels = std::mem::take(&mut self.a.channels);
-        let r = self.unique_names(&channels, "a channel declared twice");
-        self.a.channels = channels;
-        r?;
+        self.unique_names(|a| &a.roles, "a role declared twice")?;
+        self.unique_names(|a| &a.channels, "a channel declared twice")?;
         for i in 0..self.a.aborts.len() {
             let a = self.a.aborts.get(i).copied().ok_or(bad(0))?;
             for j in 0..i {
@@ -1339,7 +1340,7 @@ impl<'s, 'a> Checker<'s, 'a> {
     fn expr(&mut self, id: u32, want: Option<Type>) -> Result<Ty, Error> {
         self.work += 1;
         // Only this expression, not those inside it, may be `null`.
-        let null_ok = std::mem::replace(&mut self.null_ok, false);
+        let null_ok = core::mem::replace(&mut self.null_ok, false);
         let e = self.expr_node(id)?;
         if e.height > HEIGHT_MAX {
             return Err(bad(e.at));
