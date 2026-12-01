@@ -1205,7 +1205,9 @@ The shell conformance crate selects `trusted-test-root = "shell"`.
 Its private root exposes the host entries in `/etc` except the login
 profile, so the shell under test can read its disposable user profile
 without executing the installed system greeter. Host process tests
-use util-linux `prlimit` and `flock`, `timeout`, `yes`, and an external `kill`.
+use `flock`, `timeout`, `yes` and an external `kill`, all of which td
+ships; the shell under test sets resource limits with its own `ulimit`,
+since td ships no util-linux `prlimit`.
 
 A standalone `td-*` roster crate may declare `trusted-test-root = true` in its
 `[package.metadata.td-gate]`. Both derived cargo-test command lists force

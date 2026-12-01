@@ -60,6 +60,24 @@ use td_sh::{
     Expectations, ASH_DASH_CHAIN,
 };
 
+/// `program` under `limits` (`ulimit` arguments such as `-n 12`), set as
+/// util-linux `prlimit` would: td ships none, so the shell under test sets
+/// them with its own builtin while it is alone, then execs `program`, which
+/// inherits them. A limit that cannot be set fails the command without
+/// running `program`, as `prlimit` does, so no test passes unlimited.
+fn limited(limits: &[&str], program: &str) -> std::process::Command {
+    let mut script = String::new();
+    for limit in limits {
+        script.push_str("ulimit ");
+        script.push_str(limit);
+        script.push_str(" && ");
+    }
+    script.push_str(r#"exec "$@""#);
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_td-sh"));
+    command.args(["-c", &script, "limited", program]);
+    command
+}
+
 fn spec_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("spec")
 }
@@ -4211,13 +4229,10 @@ fn a_broken_pipe_ends_a_diagnostic_writer() -> Result<(), Box<dyn std::error::Er
 /// leaves nothing to assert, so the test says so rather than passing quietly.
 #[test]
 fn an_unstarted_stage_is_not_negatable() -> Result<(), Box<dyn std::error::Error>> {
-    let shell = PathBuf::from(env!("CARGO_BIN_EXE_td-sh"));
     let ten = ": | : | : | : | : | : | : | : | : | :";
     let mut exercised = false;
     for program in [ten.to_string(), format!("! {ten}")] {
-        let out = std::process::Command::new("prlimit")
-            .args(["--nproc=40", "--"])
-            .arg(&shell)
+        let out = limited(&["-u 40"], env!("CARGO_BIN_EXE_td-sh"))
             .arg("-c")
             .arg(&program)
             .output()?;
@@ -4267,8 +4282,8 @@ fn a_pipeline_streams_rather_than_buffering_its_producer() -> Result<(), Box<dyn
         // EPIPE and that has to end the stage, or the loop spins forever.
         ("while :; do echo x; done | head -n 1", "x\n"),
     ] {
-        let out = std::process::Command::new("prlimit")
-            .args(["--as=268435456", "--", "timeout", "20"])
+        let out = limited(&["-v 262144"], "timeout")
+            .arg("20")
             .arg(&shell)
             .arg("-c")
             .arg(program)
@@ -5217,11 +5232,8 @@ fn exec_reads_large_here_documents_to_the_end() -> Result<(), Box<dyn std::error
 #[test]
 fn numbered_redirections_respect_the_descriptor_limit() -> Result<(), Box<dyn std::error::Error>> {
     let sh = env!("CARGO_BIN_EXE_td-sh");
-    let out = std::process::Command::new("prlimit")
+    let out = limited(&["-n 12"], sh)
         .args([
-            "--nofile=12",
-            "--",
-            sh,
             "-ec",
             r#"exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- 10>&- 11>&-; /bin/sh -c 'echo ok'"#,
         ])
@@ -5233,26 +5245,20 @@ fn numbered_redirections_respect_the_descriptor_limit() -> Result<(), Box<dyn st
         String::from_utf8_lossy(&out.stderr)
     );
     for (setup, limit, command) in [
-        (
-            ":",
-            "--nofile=6",
-            r#"exec 3>&1 4>&1; /bin/sh -c 'echo ok >&4'"#,
-        ),
+        (":", "6", r#"exec 3>&1 4>&1; /bin/sh -c 'echo ok >&4'"#),
         (
             "exec 3>/dev/null 4>&3 5>&3 6>&3 7>&3",
-            "--nofile=10",
+            "10",
             r#"exec 9>&3; /bin/sh -c 'echo ok >&9'"#,
         ),
-        (
-            "exec 9>/dev/null",
-            "--nofile=8",
-            r#"/bin/sh -c 'echo ok >&9'"#,
-        ),
+        ("exec 9>/dev/null", "8", r#"/bin/sh -c 'echo ok >&9'"#),
     ] {
         let inherited = std::process::Command::new("/bin/sh")
             .args([
                 "-c",
-                &format!(r#"{setup}; exec prlimit "$1" -- "$2" -c "$3""#),
+                &format!(
+                    r#"{setup}; exec "$2" -c 'ulimit -n "$1" && exec "$0" -c "$2"' "$2" "$1" "$3""#
+                ),
                 "limit",
                 limit,
                 sh,
