@@ -46,6 +46,8 @@ pub(crate) fn paint_inline(
         scale,
         least,
         object: at,
+        color: td_picture::BLACK,
+        inline: false,
         each,
         work,
         reading,

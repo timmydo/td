@@ -5,7 +5,7 @@
 //! text page is made here too.
 
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString, BudgetVec};
-use td_html::document::{parse_with_budget, Document, Namespace, NodeId};
+use td_html::document::{parse_with_budget, Document, Namespace, NodeId, NodeKind};
 use td_html::html5::{ParseError, ParseLimits, MAX_TREE_BYTES};
 
 /// A node with no rank: outside the tree, as a template's contents are.
@@ -539,6 +539,218 @@ impl Tree {
     pub fn next(&self, id: NodeId, skip: bool) -> Option<NodeId> {
         next(&self.document, id, skip)
     }
+
+    /// Whether `id` is an inline drawing: an SVG `svg` whose ancestors
+    /// are all HTML elements up to the document, not one inside another
+    /// drawing, a `foreignObject` or a template's contents.
+    pub fn drawing(&self, id: NodeId) -> bool {
+        let document = &*self.document;
+        let svg = document
+            .node(id)
+            .and_then(|node| node.element())
+            .is_some_and(|e| e.namespace == Namespace::Svg && e.name.as_str() == "svg");
+        if !svg {
+            return false;
+        }
+        let mut at = document.node(id).and_then(|node| node.parent());
+        while let Some(here) = at {
+            let Some(node) = document.node(here) else {
+                return false;
+            };
+            match node.kind() {
+                NodeKind::Document => return true,
+                NodeKind::Element(e) if e.namespace == Namespace::Html => {}
+                _ => return false,
+            }
+            at = node.parent();
+        }
+        false
+    }
+
+    /// Drawing `id` appended to `out` as markup td-svg reads back as the
+    /// same tree: its SVG elements with their names as stored, each
+    /// attribute with its prefix, values and text escaped, comments and
+    /// what is not SVG (`foreignObject`'s contents, an integration
+    /// point's HTML) left out. Each node visited counts a byte against
+    /// `most` beside the bytes written, so a subtree that writes little
+    /// is bounded too. Refused, `out` is cut back to what it held.
+    pub fn svg_markup(
+        &self,
+        id: NodeId,
+        out: &mut BudgetString,
+        most: usize,
+    ) -> Result<(), MarkupRefused> {
+        if !self.drawing(id) {
+            return Err(MarkupRefused::NotDrawing);
+        }
+        let start = out.len();
+        let written = write_drawing(&self.document, id, out, most);
+        if written.is_err() {
+            out.truncate(start);
+        }
+        written
+    }
+}
+
+/// Why `Tree::svg_markup` wrote no drawing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkupRefused {
+    /// Not a drawing (`Tree::drawing`).
+    NotDrawing,
+    /// Past the bytes, and nodes visited, the caller gave.
+    Past,
+    /// The caller's budget had not the room.
+    Memory,
+}
+
+impl From<BudgetError> for MarkupRefused {
+    fn from(_: BudgetError) -> Self {
+        Self::Memory
+    }
+}
+
+/// The writer `Tree::svg_markup` appends to `out` with, from `start`.
+struct Writer<'o> {
+    out: &'o mut BudgetString,
+    start: usize,
+    visited: usize,
+    most: usize,
+}
+
+impl Writer<'_> {
+    fn room(&self, more: usize) -> Result<(), MarkupRefused> {
+        let spent = self
+            .out
+            .len()
+            .saturating_sub(self.start)
+            .saturating_add(self.visited)
+            .saturating_add(more);
+        if spent > self.most {
+            return Err(MarkupRefused::Past);
+        }
+        Ok(())
+    }
+
+    fn visit(&mut self) -> Result<(), MarkupRefused> {
+        self.room(1)?;
+        self.visited += 1;
+        Ok(())
+    }
+
+    fn put(&mut self, text: &str) -> Result<(), MarkupRefused> {
+        self.room(text.len())?;
+        self.out.try_push_str(text)?;
+        Ok(())
+    }
+
+    /// `text` with `&`, `<` and a carriage return escaped, and `"` in a
+    /// value: what td-html would read otherwise, a carriage return as a
+    /// line feed. A `>` reads as itself in both.
+    fn escaped(&mut self, text: &str, value: bool) -> Result<(), MarkupRefused> {
+        let mut from = 0;
+        for (at, c) in text.char_indices() {
+            let entity = match c {
+                '&' => "&amp;",
+                '<' => "&lt;",
+                '\r' => "&#13;",
+                '\u{22}' if value => "&quot;",
+                _ => continue,
+            };
+            self.put(text.get(from..at).unwrap_or(""))?;
+            self.put(entity)?;
+            from = at + c.len_utf8();
+        }
+        self.put(text.get(from..).unwrap_or(""))
+    }
+
+    fn open(
+        &mut self,
+        element: &td_html::document::Element,
+        empty: bool,
+    ) -> Result<(), MarkupRefused> {
+        self.put("<")?;
+        self.put(element.name.as_str())?;
+        for attribute in element.attributes.iter() {
+            self.put(" ")?;
+            if let Some(prefix) = attribute.prefix {
+                self.put(prefix.as_str())?;
+                self.put(":")?;
+            }
+            self.put(attribute.name.as_str())?;
+            self.put("=\"")?;
+            self.escaped(attribute.value.as_str(), true)?;
+            self.put("\"")?;
+        }
+        self.put(if empty { "/>" } else { ">" })
+    }
+
+    fn close(&mut self, element: &td_html::document::Element) -> Result<(), MarkupRefused> {
+        self.put("</")?;
+        self.put(element.name.as_str())?;
+        self.put(">")
+    }
+}
+
+fn write_drawing(
+    document: &Document,
+    root: NodeId,
+    out: &mut BudgetString,
+    most: usize,
+) -> Result<(), MarkupRefused> {
+    let mut writer = Writer {
+        start: out.len(),
+        out,
+        visited: 0,
+        most,
+    };
+    // Each node is entered once, its children walked, and left once:
+    // no recursion, however deep the drawing.
+    let mut at = Some(root);
+    while let Some(id) = at {
+        writer.visit()?;
+        let node = document.node(id).ok_or(MarkupRefused::NotDrawing)?;
+        // Only an SVG element's children are walked, but for a
+        // `foreignObject`'s, of which td-svg draws nothing.
+        let child = match node.kind() {
+            NodeKind::Element(e) if e.namespace == Namespace::Svg => {
+                let child = node
+                    .first_child()
+                    .filter(|_| e.name.as_str() != "foreignObject");
+                writer.open(e, child.is_none())?;
+                child
+            }
+            NodeKind::Text(text) => {
+                writer.escaped(text.as_str(), false)?;
+                None
+            }
+            _ => None,
+        };
+        if let Some(child) = child {
+            at = Some(child);
+            continue;
+        }
+        // Left: its own siblings next, else each parent closed as its
+        // last child is left, up to the drawing's own close.
+        let mut here = id;
+        at = None;
+        while here != root {
+            let Some(node) = document.node(here) else {
+                return Err(MarkupRefused::NotDrawing);
+            };
+            if let Some(sibling) = node.next_sibling() {
+                at = Some(sibling);
+                break;
+            }
+            let Some(parent) = node.parent() else {
+                return Err(MarkupRefused::NotDrawing);
+            };
+            if let Some(NodeKind::Element(e)) = document.node(parent).map(|n| n.kind()) {
+                writer.close(e)?;
+            }
+            here = parent;
+        }
+    }
+    Ok(())
 }
 
 /// `id`'s text, each run of white space one space, none at either end,
@@ -817,5 +1029,215 @@ mod tests {
             Some(Refusal::Parse("MAX_DEPTH"))
         );
         assert_eq!(page.used(), before);
+    }
+
+    /// The element of `tree` whose `id` attribute is `name`.
+    fn by_id(tree: &Tree, name: &str) -> NodeId {
+        tree.document()
+            .nodes()
+            .find(|(_, node)| node.element().and_then(|e| e.attribute("id")) == Some(name))
+            .unwrap()
+            .0
+    }
+
+    /// What td-svg reads of drawing `root` in `document`, in tree order:
+    /// each SVG element, its name, namespace and attributes with their
+    /// prefixes and namespaces, each text, and each close; a
+    /// `foreignObject`'s contents, HTML and comments left out.
+    fn read_as(document: &Document, root: NodeId) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![(root, false)];
+        while let Some((id, closing)) = stack.pop() {
+            let node = document.node(id).unwrap();
+            if closing {
+                out.push(format!("/{}", node.element().unwrap().name.as_str()));
+                continue;
+            }
+            match node.kind() {
+                NodeKind::Element(e) if e.namespace == Namespace::Svg => {
+                    let attributes: Vec<String> = e
+                        .attributes
+                        .iter()
+                        .map(|a| {
+                            format!(
+                                "{:?}:{:?}:{}={}",
+                                a.prefix,
+                                a.namespace,
+                                a.name.as_str(),
+                                a.value.as_str()
+                            )
+                        })
+                        .collect();
+                    out.push(format!(
+                        "{:?} {} {attributes:?}",
+                        e.namespace,
+                        e.name.as_str()
+                    ));
+                    stack.push((id, true));
+                    if e.name.as_str() != "foreignObject" {
+                        let children: Vec<NodeId> =
+                            document.children(id).map(|(child, _)| child).collect();
+                        stack.extend(children.into_iter().rev().map(|child| (child, false)));
+                    }
+                }
+                NodeKind::Text(text) => out.push(format!("text {}", text.as_str())),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// A drawing written out reads back, through td-html as td-svg reads
+    /// it, as the same tree: the names td-html case-fixes (`viewBox`,
+    /// `clipPath`, `linearGradient`), prefixed attributes (`xlink:href`,
+    /// `xml:space`, `xmlns:xlink`), values and text holding what markup
+    /// would read otherwise, a carriage return among them; comments,
+    /// `foreignObject`'s contents and an integration point's HTML (a
+    /// `title`'s or `desc`'s `<b>`) left out.
+    #[test]
+    fn a_drawing_written_out_reads_back_the_same() {
+        let tree = tree(
+            "<p>a<svg id=s viewBox='0 0 4 4' xmlns:xlink=http://www.w3.org/1999/xlink \
+             xml:space=preserve><defs><clipPath id=c><rect width=1 height=1 /></clipPath>\
+             <linearGradient id=g gradientUnits=userSpaceOnUse /></defs>\
+             <style>a&amp;b&lt;c &gt; d&amp;lt;</style><use xlink:href=#c />\
+             <path d='M0 0' data-t='x\"y&amp;z&lt;&amp;gt;&#13;w' /><!-- note -->\
+             <foreignObject>loose<p>html</p><svg><rect id=inner /></svg></foreignObject>\
+             <title><b>t</b>u</title><desc>v<b id=bold>w</b></desc>\
+             <text>one &amp; two&#13;three</text></svg>b",
+        );
+        let page = Budget::new(1 << 20).unwrap();
+        let mut out = BudgetString::new(&page).unwrap();
+        let svg = by_id(&tree, "s");
+        tree.svg_markup(svg, &mut out, 4096).unwrap();
+        assert!(!out.as_str().contains("note"), "{}", out.as_str());
+        for left in ["html", "loose", "inner", "<b", "bold"] {
+            assert!(!out.as_str().contains(left), "{}", out.as_str());
+        }
+        let read = parse_with_budget(out.as_str(), ParseLimits::default(), &page).unwrap();
+        let root = read
+            .nodes()
+            .find(|(_, node)| {
+                node.element()
+                    .is_some_and(|e| e.namespace == Namespace::Svg && e.name.as_str() == "svg")
+            })
+            .unwrap()
+            .0;
+        let was = read_as(tree.document(), svg);
+        assert!(was.iter().any(|line| line.contains("clipPath")), "{was:?}");
+        assert!(was.iter().any(|line| line.contains("viewBox")), "{was:?}");
+        assert!(
+            was.iter()
+                .any(|line| line.contains("Some(XLink):XLink:href")),
+            "{was:?}"
+        );
+        assert!(
+            was.iter().any(|line| line.contains("Some(Xml):Xml:space")),
+            "{was:?}"
+        );
+        assert!(
+            was.iter().any(|line| line == "text a&b<c > d&lt;"),
+            "{was:?}"
+        );
+        assert!(
+            was.iter().any(|line| line.contains("y&z<&gt;\\rw")),
+            "{was:?}"
+        );
+        assert!(
+            was.iter().any(|line| line == "text one & two\rthree"),
+            "{was:?}"
+        );
+        assert_eq!(read_as(&read, root), was, "{}", out.as_str());
+    }
+
+    /// What the bound and refusal tests' `out` holds before each call.
+    const BEFORE: &str = "held;";
+
+    /// A drawing is appended within `most` bytes, each node visited one
+    /// of them, what `out` held before not counted: one of comments
+    /// alone, which writes little, is refused short of its nodes;
+    /// refused, `out` is as it was. An element whose children are all
+    /// skipped is written open and closed, not self-closed.
+    #[test]
+    fn a_drawings_markup_is_bounded_by_bytes_and_nodes() {
+        let comments = tree(&format!("<svg id=s>{}</svg>", "<!--x-->".repeat(100)));
+        let page = Budget::new(1 << 20).unwrap();
+        let mut out = BudgetString::copy(&page, BEFORE).unwrap();
+        let svg = by_id(&comments, "s");
+        // `<svg id="s">` and `</svg>`, and the svg and its 100 comments.
+        const EMPTY: &str = "<svg id=\"s\"></svg>";
+        let needed = EMPTY.len() + 101;
+        comments.svg_markup(svg, &mut out, needed).unwrap();
+        assert_eq!(out.as_str(), format!("{BEFORE}{EMPTY}"));
+        out.truncate(BEFORE.len());
+        assert_eq!(
+            comments.svg_markup(svg, &mut out, needed - 1),
+            Err(MarkupRefused::Past)
+        );
+        assert_eq!(out.as_str(), BEFORE);
+        let tree = tree("<svg id=s><rect width=1 height=1 /></svg>");
+        let svg = by_id(&tree, "s");
+        let written = "<svg id=\"s\"><rect width=\"1\" height=\"1\"/></svg>";
+        tree.svg_markup(svg, &mut out, written.len() + 2).unwrap();
+        assert_eq!(out.as_str(), format!("{BEFORE}{written}"));
+        out.truncate(BEFORE.len());
+        assert_eq!(
+            tree.svg_markup(svg, &mut out, written.len() + 1),
+            Err(MarkupRefused::Past)
+        );
+        assert_eq!(out.as_str(), BEFORE);
+    }
+
+    /// Refused room at each reservation in turn, a drawing's markup is
+    /// `Memory`, `out` as it was; with all it asks, it is written.
+    #[test]
+    fn a_drawings_markup_refused_room_leaves_out_as_it_was() {
+        let tree = tree(
+            "<svg id=s viewBox='0 0 4 4'><g><rect width=1 height=1 /><text>a&amp;b</text>\
+             </g><path d='M0 0 L4 4' /></svg>",
+        );
+        let svg = by_id(&tree, "s");
+        let page = Budget::new(1 << 20).unwrap();
+        let mut whole = BudgetString::new(&page).unwrap();
+        tree.svg_markup(svg, &mut whole, 4096).unwrap();
+        let mut out = BudgetString::copy(&page, BEFORE).unwrap();
+        let mut refused = 0;
+        for limit in 0.. {
+            match td_alloc::with_reservation_limit(limit, || tree.svg_markup(svg, &mut out, 4096)) {
+                Ok(()) => break,
+                Err(refusal) => {
+                    assert_eq!(refusal, MarkupRefused::Memory, "{limit}");
+                    assert_eq!(out.as_str(), BEFORE, "{limit}");
+                    refused += 1;
+                }
+            }
+        }
+        assert!(refused > 0);
+        assert_eq!(out.as_str(), format!("{BEFORE}{}", whole.as_str()));
+    }
+
+    /// A drawing is an SVG `svg` with only HTML elements above it: not
+    /// one inside another, nor inside a `foreignObject`, however deep in
+    /// its HTML, nor in a template's contents; nor any other element.
+    #[test]
+    fn a_drawing_is_an_outermost_svg() {
+        let tree = tree(
+            "<svg id=a><svg id=b /><foreignObject><div><svg id=c /></div></foreignObject>\
+             </svg><template><svg id=d /></template><p><span><svg id=e /></span>\
+             <math><mi id=m>x</mi></math><i id=i>i</i>",
+        );
+        let drawings: Vec<bool> = ["a", "b", "c", "d", "e", "m", "i"]
+            .iter()
+            .map(|id| tree.drawing(by_id(&tree, id)))
+            .collect();
+        assert_eq!(drawings, [true, false, false, false, true, false, false]);
+        let page = Budget::new(1 << 20).unwrap();
+        let mut out = BudgetString::copy(&page, BEFORE).unwrap();
+        let nested = by_id(&tree, "b");
+        assert_eq!(
+            tree.svg_markup(nested, &mut out, 4096),
+            Err(MarkupRefused::NotDrawing)
+        );
+        assert_eq!(out.as_str(), BEFORE);
     }
 }

@@ -35,7 +35,8 @@ A page made, laid out and painted, and the places over it:
   parsing and choosing only;
 - `paint`: a layout painted into a td-ui raster, bounded;
 - `vector`: a td-svg drawing painted into a picture at a device size,
-  bounded (§5);
+  bounded (§5); `tree`'s `Tree::svg_markup` appends an inline drawing's
+  markup for td-svg to read (§6);
 - `text`, `search`, `view`: places, text, find, selection, links and
   scrolling over a layout.
 
@@ -468,3 +469,64 @@ each clip shape, and four icons byte for byte.
   other picture of such a size, a first painting made for no box, one
   painted for another box or a decoded one, is copied and fitted
   exactly. A navigated SVG document is not shown.
+
+## 6. An inline drawing written out
+
+`Tree::drawing(node)` is whether a node is an inline drawing: an SVG
+`svg` element whose ancestors are HTML elements up to the document. One
+inside another `svg`, inside a `foreignObject`'s HTML however deep, or
+in a template's contents is not; it is part of the drawing that holds
+it, or of none.
+
+```text
+Tree::svg_markup(node, out: &mut BudgetString, most: usize)
+    -> Result<(), MarkupRefused>
+```
+
+appends a drawing to the caller's `out` (td-alloc/DESIGN.md's growable
+caller storage) as markup td-svg reads back as the same tree, td-svg's
+reader being td-html's:
+
+- each SVG element by its name as stored, which td-html's foreign
+  content case-fixes again on reading (`viewBox`, `clipPath`), and each
+  attribute with its prefix (`xlink:href`, `xml:space`,
+  `xmlns:xlink`), which it adjusts again into the same namespace;
+- each value in double quotes with `&`, `<`, a carriage return and `"`
+  escaped, and each text with `&`, `<` and a carriage return, so an
+  entity's text reads as itself and a carriage return is not made a
+  line feed;
+- an element with no child, or a `foreignObject`, self-closed, as
+  foreign content acknowledges; one whose children are all left out
+  is written open and closed;
+- no comment, nothing of a `foreignObject` but itself, and none of an
+  integration point's HTML (a `title`'s or `desc`'s `<b>`), all of
+  which td-svg draws nothing of.
+
+The walk is iterative, entering and leaving each node once by its
+links, so a drawing as deep as td-html's tree is written without
+recursion. Each node visited counts one byte against `most` beside the
+bytes appended, so a drawing that writes little for its nodes, of
+comments alone, is bounded by its nodes too; what `out` held before
+counts for nothing. Past `most` it is `MarkupRefused::Past`; a node
+that is not a drawing is `MarkupRefused::NotDrawing`; `out`'s budget
+refusing room is `MarkupRefused::Memory`. On any refusal `out` is cut
+back to what it held, its earlier contents left alone. Nothing in the
+drawing is fetched or resolved here: its references are td-svg's,
+which reads the closed document it is given.
+
+What td-svg reads of the written drawing differs from what it would
+read of the subtree itself only by what is left out:
+
+- an `id` on a dropped node, which td-svg's id index (`build::ids`)
+  would have taken: a `foreignObject`'s `div`, or HTML in a `title`
+  holding one; a reference to it resolves to nothing, or to another
+  element of that `id`;
+- a `<style>` in an `svg` nested inside a `foreignObject`, or inside
+  HTML in a `title` or `desc`, whose sheet no longer applies;
+- a `<style>`'s text parted by a comment, which td-svg takes as two
+  sheets and the written drawing as one: the one is the browser's
+  reading;
+- two texts a left-out node parted, which read back as one.
+
+None of these reaches past the drawing: what a page writes changes
+only its own drawing.

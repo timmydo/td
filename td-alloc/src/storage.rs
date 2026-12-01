@@ -476,6 +476,15 @@ impl BudgetString {
     pub fn clear(&mut self) {
         self.values.clear();
     }
+    /// Shortens it to at most `len` bytes, cut further back to the char
+    /// boundary at or below; its capacity and charge are kept.
+    pub fn truncate(&mut self, len: usize) {
+        let mut len = len.min(self.values.len());
+        while !self.values.is_char_boundary(len) {
+            len -= 1;
+        }
+        self.values.truncate(len);
+    }
     pub fn budget(&self) -> &Budget {
         self.charge.budget()
     }

@@ -381,6 +381,25 @@ fn string_growth_and_copy_preserve_utf8_and_refused_owners() {
 }
 
 #[test]
+fn string_truncation_keeps_utf8_and_its_charge() {
+    let root = Budget::new(4096).unwrap();
+    let mut text = BudgetString::copy(&root, "aé🌎b").unwrap();
+    let held = root.used();
+    let capacity = text.capacity();
+    text.truncate(64);
+    assert_eq!(text.as_str(), "aé🌎b");
+    // Inside the globe's four bytes: back to its start.
+    text.truncate(5);
+    assert_eq!(text.as_str(), "aé");
+    text.truncate(2);
+    assert_eq!(text.as_str(), "a");
+    text.truncate(0);
+    assert_eq!(text.as_str(), "");
+    assert_eq!(root.used(), held);
+    assert_eq!(text.capacity(), capacity);
+}
+
+#[test]
 fn reserved_push_returns_unstored_values_without_allocation_or_early_drop() {
     #[derive(Debug)]
     struct Item<'a>(&'a std::cell::Cell<usize>);

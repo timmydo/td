@@ -40,21 +40,25 @@ an `Inline::painted` of its natural size, or an `Inline::ratio` of its
 ratio alone; its pixels move into it, charged where they were
 painted.
 
-`paint_inline(body, term, limits, Paint { scale, least, object, each, work, reading, cancel, total })`:
+`paint_inline(body, term, limits, Paint { scale, least, object, color, inline, each, work, reading, cancel, total })`:
 1. refuses a body past `Limits::body`, and one that is not UTF-8 (a
    leading byte-order mark is dropped); td-svg refuses one past
    `MAX_SVG_BODY` (its `MAX_INPUT`, 1 MiB) unread, and a caller that
    knows a part's size, as td-mail does, need not fetch it;
 2. reads it with td-svg as an image (`Options::image`, td-svg/DESIGN.md
-   §3) into `object`, the box in CSS px a layout laid it in (none, or
-   one not finite or negative, for its natural size): the box is its
-   viewport, a root with no viewBox stretched to it as engines draw an
-   SVG image, its media queries of it; a side past td-svg's bound is
-   held to it, so the box painted is the one read; its drawing charged
-   to `term`; within `reading` of td-svg's work, at most its `MAX_WORK`
-   (`Options::max_work`), `reading` charged what the reading spent,
-   read or refused (`td_svg::parse_spent`): all it was given only for
-   `Limit::Work`;
+   §3), unless `inline`, into `object`, the box in CSS px a layout laid
+   it in (none, or one not finite or negative, for its natural size):
+   the box is its viewport, a root with no viewBox stretched to it as
+   engines draw an SVG image, or, `inline`, at its own size in the
+   box's corner as an `<svg>` in a page is, its media queries of it;
+   `color`, red, green, blue and alpha, is the root's `color`
+   (`Options::color`), which `currentColor` is: `BLACK` for a picture,
+   which every caller passes today with `inline` false; a side past
+   td-svg's bound is held to it, so the box painted is the one read;
+   its drawing charged to `term`; within `reading` of td-svg's work,
+   at most its `MAX_WORK` (`Options::max_work`), `reading` charged what
+   the reading spent, read or refused (`td_svg::parse_spent`): all it
+   was given only for `Limit::Work`;
 3. takes its natural size in CSS px by CSS Images 3 §4.3's default
    sizing with nothing specified: its absolute width and height; one of
    them and its viewBox's ratio; a ratio alone, the largest box of it
@@ -70,7 +74,11 @@ painted.
    up passes the bounds), the box stretched onto them per axis so every
    pixel of it is painted; a box's side within a millionth of a whole
    pixel is that pixel, so a box laid in whole device pixels is painted
-   in exactly them; its pixels, scratch and layers charged to `term`;
+   in exactly them; the drawing is fitted to the box in device pixels
+   as an image, and for `inline` to the box in CSS px before that box
+   is stretched onto the pixels, so a root with no viewBox is a user
+   unit to a CSS px at any scale, an attempt's halved ones included;
+   its pixels, scratch and layers charged to `term`;
 5. lets the drawing go and returns the pixels, the natural size, which
    a caller lays it at whatever its pixels, whether that is its ratio
    alone, the scale it was painted at, device pixels to a CSS px of the

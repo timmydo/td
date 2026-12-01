@@ -557,6 +557,14 @@ pub struct Paint<'a> {
     /// whose sides its missing or percentage ones are (td-svg's
     /// `Options::object`); none for its natural size.
     pub object: Option<(f64, f64)>,
+    /// The `color` property's value it is painted with, red, green, blue
+    /// and alpha, which its `currentColor` is (`td_svg::Options::color`):
+    /// `BLACK` for a picture, its box's color for an inline drawing.
+    pub color: [u8; 4],
+    /// Drawn inline, an `<svg>` in a page, not as an image: a root with
+    /// no viewBox is at its own size in its box's corner, not fitted to
+    /// it (`td_svg::Options::image` false).
+    pub inline: bool,
     pub each: u64,
     pub work: &'a mut u64,
     /// td-svg's work left to read it with, in `td_svg::Options::max_work`'s
@@ -573,6 +581,9 @@ pub struct Paint<'a> {
 /// is refused unread, so a caller that knows a body's size before it
 /// fetches it need not fetch it.
 pub const MAX_SVG_BODY: usize = td_svg::MAX_INPUT;
+
+/// Opaque black, a picture's `color` (`Paint::color`).
+pub const BLACK: [u8; 4] = [0, 0, 0, 255];
 
 /// The most td-svg work one SVG's reading is lent (`td_svg::MAX_WORK`),
 /// however much `Paint::reading` has.
@@ -711,7 +722,8 @@ fn empty(
 }
 
 /// An SVG picture (td-web/DESIGN.md §10, "SVG pictures"): `body` read by
-/// td-svg as an image into `paint.object`, its drawing and scratch
+/// td-svg as an image, or as an inline drawing for `paint.inline`
+/// (`Paint::inline`), into `paint.object`, its drawing and scratch
 /// charged to `term`, and painted by td-page's painter at that box, else
 /// its natural size (`natural`), times `paint.scale`, into pixels kept
 /// under `term`; the drawing let go
@@ -739,6 +751,8 @@ pub fn paint_inline(
         scale: asked,
         least,
         object,
+        color: [red, green, blue, alpha],
+        inline,
         each,
         work,
         reading,
@@ -755,7 +769,13 @@ pub fn paint_inline(
     // With none, td-svg refuses it at its first charge, unread.
     let lent = (*reading).min(MAX_SVG_WORK);
     let options = td_svg::Options {
-        image: true,
+        color: td_svg::Rgba {
+            red,
+            green,
+            blue,
+            alpha,
+        },
+        image: !inline,
         object: object.map(|(w, h)| (w as f32, h as f32)),
         max_work: lent,
         ..td_svg::Options::default()
@@ -813,11 +833,16 @@ pub fn paint_inline(
         }
         let outcome = if cleared(held) {
             let (pixels, onto) = device(at, held, snap);
+            // Fitted in the box's device pixels as an image, so a root
+            // with no viewBox fills it; inline, in its CSS px, so such a
+            // root is a user unit to a CSS px at any scale. The fitted box
+            // is stretched onto the pixels either way.
+            let fitted = if inline { at } else { onto };
             let mut left = given;
             let painted = td_page::vector::paint_onto(
                 &drawing,
                 pixels,
-                (onto.0 as f32, onto.1 as f32),
+                (fitted.0 as f32, fitted.1 as f32),
                 term,
                 &mut left,
                 cancel,
@@ -1168,6 +1193,8 @@ mod tests {
             scale,
             least: LEAST_SHARE,
             object: None,
+            color: BLACK,
+            inline: false,
             each,
             work: &mut work,
             reading: &mut { u64::MAX },
@@ -1196,6 +1223,8 @@ mod tests {
             scale,
             least: LEAST_SHARE,
             object: None,
+            color: BLACK,
+            inline: false,
             each: work,
             work: &mut left,
             reading: &mut { u64::MAX },
@@ -1263,6 +1292,8 @@ mod tests {
                 scale: 2.0,
                 least: LEAST_SHARE,
                 object: None,
+                color: BLACK,
+                inline: false,
                 each: 1 << 20,
                 work: &mut work,
                 reading: &mut { u64::MAX },
@@ -1360,6 +1391,8 @@ mod tests {
             scale,
             least: LEAST_SHARE,
             object,
+            color: BLACK,
+            inline: false,
             each: work,
             work: &mut work,
             reading: &mut { u64::MAX },
@@ -1595,6 +1628,8 @@ mod tests {
                 scale,
                 least,
                 object: None,
+                color: BLACK,
+                inline: false,
                 each,
                 work: &mut work,
                 reading: &mut { u64::MAX },
@@ -1778,6 +1813,8 @@ mod tests {
                 scale: 1.0,
                 least,
                 object: Some((101.0, 51.0)),
+                color: BLACK,
+                inline: false,
                 each: work,
                 work: &mut left,
                 reading: &mut { u64::MAX },
@@ -1792,6 +1829,8 @@ mod tests {
                 scale: 1.0,
                 least,
                 object: Some((101.0, 51.0)),
+                color: BLACK,
+                inline: false,
                 each: work,
                 work: &mut left,
                 reading: &mut { u64::MAX },
@@ -1848,6 +1887,8 @@ mod tests {
                 scale: 1.0,
                 least: LEAST_SHARE,
                 object: None,
+                color: BLACK,
+                inline: false,
                 each: 1 << 20,
                 work: &mut work,
                 reading: &mut { u64::MAX },
@@ -1882,6 +1923,8 @@ mod tests {
                 scale: 1.0,
                 least: LEAST_SHARE,
                 object: None,
+                color: BLACK,
+                inline: false,
                 each: u64::MAX,
                 work: &mut { u64::MAX },
                 reading: &mut reading,
@@ -1922,6 +1965,8 @@ mod tests {
             scale: 1.0,
             least: LEAST_SHARE,
             object: None,
+            color: BLACK,
+            inline: false,
             each: u64::MAX,
             work: &mut { u64::MAX },
             reading: &mut reading,
@@ -1954,6 +1999,8 @@ mod tests {
                 scale: 1.0,
                 least: LEAST_SHARE,
                 object: None,
+                color: BLACK,
+                inline: false,
                 each: u64::MAX,
                 work: &mut { u64::MAX },
                 reading: &mut reading,
@@ -2026,5 +2073,92 @@ mod tests {
             draw("<rect width='16' height='16' clip-path='url(c.svg#c)'/>"),
             draw("<rect width='16' height='16'/>")
         );
+    }
+
+    /// `body` painted at scale 1 for `object`, if any, with `color`,
+    /// inline or not.
+    fn drawn(body: &str, color: [u8; 4], inline: bool, object: Option<(f64, f64)>) -> Painted {
+        drawn_at(body, (color, inline), object, 1.0, 1 << 22)
+    }
+
+    /// `body` painted at `scale` for `object`, each attempt spending at
+    /// most `each`.
+    fn drawn_at(
+        body: &str,
+        (color, inline): ([u8; 4], bool),
+        object: Option<(f64, f64)>,
+        scale: f64,
+        each: u64,
+    ) -> Painted {
+        let term = td_alloc::Budget::new(64 << 20).unwrap();
+        let cancel = AtomicBool::new(false);
+        let paint = Paint {
+            scale,
+            least: LEAST_SHARE,
+            object,
+            color,
+            inline,
+            each,
+            work: &mut { 1 << 22 },
+            reading: &mut { u64::MAX },
+            cancel: &cancel,
+            total: u64::MAX,
+        };
+        paint_inline(body.as_bytes(), &term, LIMITS, paint).unwrap()
+    }
+
+    /// `currentColor` is the color it is painted with, each channel and
+    /// its alpha: black for a picture, a box's own for a drawing.
+    #[test]
+    fn current_color_is_the_color_painted_with() {
+        let body = svg(
+            "width='4' height='4'",
+            "<rect width='4' height='4' fill='currentColor'/>",
+        );
+        let black = drawn(&body, BLACK, false, None);
+        assert_eq!(black.picture.bgra[..4], [0, 0, 0, 255]);
+        // Premultiplied BGRA: each channel times 128/255, rounded.
+        let own = drawn(&body, [200, 100, 50, 128], true, None);
+        assert_eq!(own.picture.bgra[..4], [25, 50, 100, 128]);
+    }
+
+    /// A root with no viewBox, painted for a larger box: as a picture it
+    /// is fitted to the box, as one of its width and height; inline it
+    /// is at its own size in CSS px in the box's corner, the rest left
+    /// clear, at whatever scale it is painted: asked, or one a refused
+    /// attempt halved it to.
+    #[test]
+    fn an_inline_root_with_no_view_box_keeps_its_own_size() {
+        let body = svg(
+            "width='4' height='4'",
+            "<rect width='4' height='4' fill='blue'/>",
+        );
+        let fitted = drawn(&body, BLACK, false, Some((8.0, 8.0)));
+        let cornered = drawn(&body, BLACK, true, Some((8.0, 8.0)));
+        assert_eq!((size(&fitted), size(&cornered)), ((8, 8), (8, 8)));
+        assert_eq!(fitted.natural, cornered.natural);
+        assert_eq!(alpha(&fitted.picture, 1, 1), 255);
+        assert_eq!(alpha(&fitted.picture, 6, 6), 255);
+        assert_eq!(alpha(&cornered.picture, 1, 1), 255);
+        assert_eq!(alpha(&cornered.picture, 3, 3), 255);
+        assert_eq!(alpha(&cornered.picture, 4, 4), 0);
+        assert_eq!(alpha(&cornered.picture, 6, 6), 0);
+        // Twice the scale: its own box, 4 CSS px, is all 8 pixels.
+        let double = drawn_at(&body, (BLACK, true), Some((4.0, 4.0)), 2.0, 1 << 22);
+        assert_eq!((size(&double), double.scale), ((8, 8), 2.0));
+        assert_eq!(alpha(&double.picture, 7, 7), 255);
+        // Half: of an 8-px box's 4 pixels, its 4 CSS px are 2.
+        let half = drawn_at(&body, (BLACK, true), Some((8.0, 8.0)), 0.5, 1 << 22);
+        assert_eq!((size(&half), half.scale), ((4, 4), 0.5));
+        assert_eq!(alpha(&half.picture, 1, 1), 255);
+        assert_eq!(alpha(&half.picture, 2, 2), 0);
+        assert_eq!(alpha(&half.picture, 3, 3), 0);
+        // Asked at 1, refused for its work (166 units; 80 at half) and
+        // halved: as at half.
+        let halved = drawn_at(&body, (BLACK, true), Some((8.0, 8.0)), 1.0, 100);
+        assert_eq!((size(&halved), halved.scale), ((4, 4), 0.5));
+        assert_eq!(alpha(&halved.picture, 1, 1), 255);
+        assert_eq!(alpha(&halved.picture, 2, 2), 0);
+        assert_eq!(halved.picture.bgra, half.picture.bgra);
     }
 }

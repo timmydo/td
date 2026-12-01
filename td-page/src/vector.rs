@@ -122,10 +122,12 @@ pub fn paint(
     paint_onto(drawing, (width, height), onto, term, work, cancel)
 }
 
-/// `paint`, its viewBox fitted to a box `onto` device pixels, which may
-/// be fractional, and that box stretched onto the `width` by `height`
-/// pixels, each axis by its own factor: a box of a fractional size
-/// painted whole, its edges on the picture's.
+/// `paint`, its viewBox fitted to a box `onto`, which may be fractional,
+/// and that box stretched onto the `width` by `height` pixels, each axis
+/// by its own factor: a box of a fractional size painted whole, its edges
+/// on the picture's. `onto` is in device pixels for a picture, and in
+/// CSS px for an inline drawing, whose root with no viewBox is not
+/// fitted (td-picture's `Paint::inline`).
 pub fn paint_onto(
     drawing: &Drawing,
     (width, height): (usize, usize),

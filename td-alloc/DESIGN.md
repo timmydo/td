@@ -273,7 +273,9 @@ It never allocates; an enclosing budgeted owner accounts for its storage.
 Its one private unchecked UTF-8 conversion is recorded in UNSAFE.md §28.
 
 BudgetString's `push_str_within_capacity` appends without reserving or growing,
-refusing before mutation when the bytes do not fit. BudgetString has fallible copy/clone and scalar append; immutable str
+refusing before mutation when the bytes do not fit. Its `truncate` cuts back
+to the char boundary at or below the length, never panicking, unlike
+`String::truncate`, and keeps its capacity and charge. BudgetString has fallible copy/clone and scalar append; immutable str
 borrowing exposes no unchecked mutation. ASCII lowercasing preserves size
 and UTF-8. Ordering, hashing and Borrow<str> expose existing values without
 allocating; user-defined comparison/hash implementations remain caller code.
