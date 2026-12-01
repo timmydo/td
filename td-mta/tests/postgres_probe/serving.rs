@@ -153,14 +153,14 @@ pub(super) fn exercise(
     );
     let (local_trace, incoming) = received.split_once("\r\nReceived: ").unwrap();
     assert!(
-        local_trace.starts_with(concat!(
+        local_trace == concat!(
             "Return-Path: <sender@example.test>\r\n",
             "Authentication-Results: localhost;\r\n",
             "\tspf=fail smtp.mailfrom=example.test;\r\n",
             "\tdkim=pass (256-bit key) header.d=football.example.com header.s=brisbane header.a=ed25519-sha256;\r\n",
             "\tdkim=pass (1024-bit key) header.d=football.example.com header.s=test header.a=rsa-sha256;\r\n",
-            "\tdmarc=pass (policy=reject aspf=s adkim=s aligned=dkim policy-domain=football.example.com) header.from=football.example.com\r\n\t(",
-        )),
+            "\tdmarc=pass (policy=reject aspf=s adkim=s aligned=dkim policy-domain=football.example.com) header.from=football.example.com",
+        ),
         "{local_trace}"
     );
     // Fields naming another server stay; those claiming this one do not.

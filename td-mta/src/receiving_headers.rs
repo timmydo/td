@@ -480,10 +480,10 @@ pub(crate) fn trace_allowance(hostname: &str) -> Result<usize, ports::Error> {
         .and_then(|n| n.checked_add(52 + 32 + 128 + 2))
         .ok_or(ports::Error::Capacity)
 }
-/// The direct-MX trace adds one fixed-length Authentication-Results field.
+/// Reserve space for the longest direct-MX Authentication-Results field.
 pub(crate) fn auth_trace_allowance(hostname: &str) -> Result<usize, ports::Error> {
     trace_allowance(hostname)?
-        .checked_add(crate::sender_authentication::field_bytes(hostname)?)
+        .checked_add(crate::sender_authentication::max_field_bytes(hostname)?)
         .ok_or(ports::Error::Capacity)
 }
 
@@ -658,12 +658,11 @@ mod authentication_tests {
         let none = results(Outcome::None, unsigned(), dmarc::Report::unavailable(), "");
         let trace = render(HOST, "", None, Some(&none)).unwrap();
         assert!(trace.starts_with(
-            "Return-Path: <>\r\nAuthentication-Results: mx.example.test;\r\n\tspf=none smtp.helo=sender.test;\r\n\tdkim=none;\r\n\tdmarc=temperror\r\n\t("
+            "Return-Path: <>\r\nAuthentication-Results: mx.example.test;\r\n\tspf=none smtp.helo=sender.test;\r\n\tdkim=none;\r\n\tdmarc=temperror\r\nReceived: from sender.test ([IPv6:"
         ), "{trace}");
-        assert!(trace.contains(")\r\nReceived: from sender.test ([IPv6:"));
         assert_eq!(
             auth_trace_allowance(HOST).unwrap() - trace_allowance(HOST).unwrap(),
-            3297 + HOST.len()
+            3292 + HOST.len()
         );
         for gateway in [None, Some("gateway")] {
             let plain = render(HOST, "", gateway, None).unwrap();
@@ -676,7 +675,7 @@ mod authentication_tests {
     }
 
     #[test]
-    fn every_verdict_renders_the_same_field_length() {
+    fn compact_verdicts_fit_the_maximum_field_length() {
         let reference = render(
             HOST,
             "",
@@ -748,7 +747,11 @@ mod authentication_tests {
             .unwrap();
             assert!(trace.split("\r\n").all(|line| line.len() <= 998));
             let field = field(&trace);
-            assert_eq!(field.len(), self::field(&reference).len());
+            assert!(field.len() > self::field(&reference).len());
+            assert!(
+                field.len() + "Authentication-Results: ".len() + 2
+                    <= crate::sender_authentication::max_field_bytes(HOST).unwrap()
+            );
             assert!(field.starts_with(&format!(
                 "mx.example.test;\r\n\tspf={} smtp.mailfrom={longest};",
                 spf.as_str()
@@ -763,8 +766,8 @@ mod authentication_tests {
                 dkim::MAX_SIGNATURES
             );
             assert!(field.contains(";\r\n\tdkim=temperror (verification incomplete);"));
-            assert!(field.contains(&format!(
-                " (policy=quarantine aspf=s adkim=s aligned=dkim policy-domain={longest}) header.from={longest}\r\n\t("
+            assert!(field.ends_with(&format!(
+                " (policy=quarantine aspf=s adkim=s aligned=dkim policy-domain={longest}) header.from={longest}"
             )));
         }
     }
@@ -793,7 +796,7 @@ mod authentication_tests {
         assert_eq!(withdrawn.dmarc, dmarc::Report::unavailable());
         let trace = render(HOST, "a@sender.test", None, Some(&withdrawn)).unwrap();
         assert!(field(&trace).starts_with(
-            "mx.example.test;\r\n\tspf=pass smtp.mailfrom=sender.test;\r\n\tdkim=temperror (verification incomplete);\r\n\tdmarc=temperror\r\n"
+            "mx.example.test;\r\n\tspf=pass smtp.mailfrom=sender.test;\r\n\tdkim=temperror (verification incomplete);\r\n\tdmarc=temperror"
         ));
     }
 
@@ -838,7 +841,7 @@ mod authentication_tests {
         assert!(!spf.spf_helo);
         let trace = render(HOST, "a@sender.test", None, Some(&spf)).unwrap();
         assert!(field(&trace).contains(
-            ";\r\n\tdmarc=pass (policy=reject aspf=r adkim=r aligned=spf policy-domain=sender.test) header.from=sender.test\r\n"
+            ";\r\n\tdmarc=pass (policy=reject aspf=r adkim=r aligned=spf policy-domain=sender.test) header.from=sender.test"
         ), "{trace}");
     }
 

@@ -662,7 +662,7 @@ inspection queries return them. Email/get returns them as
 capability, refuses the property as `invalidArguments` when it does not,
 returns `null` for a locally generated failure notice, and fails the
 request after a forged row name or signature-ordinal gap. Header tests
-cover every SPF, DKIM and DMARC result at one fixed field length, the
+cover every SPF, DKIM and DMARC result within the trace size bound, the
 effective null sender, names the field cannot state, authserv-id
 parsing through comments and quoted strings, and maximum trace size. A schema-46 upgrade test checks
 that existing Emails gain no rows, PUBLIC has no access, the CHECK and

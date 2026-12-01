@@ -18,19 +18,16 @@ const DMARC_BYTES: usize =
         + NAME_BYTES
         + " header.from=".len()
         + NAME_BYTES;
-// The smallest padding comment, then the field's CRLF.
-const FIXED_BYTES: usize = HEAD.len()
+const MAX_BYTES: usize = HEAD.len()
     + SPF_BYTES
     + dkim::MAX_SIGNATURES * DKIM_ROW_BYTES
     + DKIM_INCOMPLETE.len()
     + DMARC_BYTES
-    + 5
     + 2;
 
-/// One field length for every outcome, so a verdict never changes header
-/// admission or the quota charge of the stored message.
-pub(crate) fn field_bytes(authserv_id: &str) -> Result<usize, Error> {
-    FIXED_BYTES
+/// Worst-case reservation before the receiver knows the verdict.
+pub(crate) fn max_field_bytes(authserv_id: &str) -> Result<usize, Error> {
+    MAX_BYTES
         .checked_add(authserv_id.len())
         .ok_or(Error::Capacity)
 }
@@ -168,28 +165,9 @@ impl Results {
         })
     }
 
-    /// RFC 8601 Authentication-Results naming this receiver, padded with
-    /// folded comments to `field_bytes`.
+    /// Write the RFC 8601 field into the preallocated trace.
     pub(crate) fn write_field(&self, output: &mut String, authserv_id: &str) -> Result<(), Error> {
-        let start = output.len();
-        let length = field_bytes(authserv_id)?;
         write_methods(self, output, authserv_id).map_err(|_| Error::Capacity)?;
-        // Folded comments keep every physical line below 998 bytes.
-        let used = output.len().checked_sub(start).ok_or(Error::Invalid)?;
-        let mut remaining = length
-            .checked_sub(2)
-            .and_then(|n| n.checked_sub(used))
-            .ok_or(Error::Capacity)?;
-        while remaining > 0 {
-            let fold = if remaining > 996 {
-                remaining.checked_sub(5).ok_or(Error::Invalid)?.min(996)
-            } else {
-                remaining
-            };
-            let spaces = fold.checked_sub(5).ok_or(Error::Invalid)?;
-            write!(output, "\r\n\t({empty:spaces$})", empty = "").map_err(|_| Error::Capacity)?;
-            remaining = remaining.checked_sub(fold).ok_or(Error::Invalid)?;
-        }
         output.write_str("\r\n").map_err(|_| Error::Capacity)
     }
 }

@@ -4785,11 +4785,10 @@ Authentication-Results: mx.example.net;
 	spf=pass smtp.mailfrom=example.org;
 	dkim=pass (2048-bit key) header.d=example.org header.s=s1 header.a=rsa-sha256;
 	dmarc=pass (policy=reject aspf=r adkim=r aligned=dkim policy-domain=example.org) header.from=example.org
-	(...)
 ```
 
-Folded padding comments give every verdict the same stored length, so a
-result cannot change header admission or the quota charge. Receiving
+SMTP reserves space for the longest possible trace. Stored message size and
+mailbox quota include only the bytes written. Receiving
 removes every supplied `Authentication-Results` field whose authserv-id
 equals the receiver's hostname, ignoring ASCII case, or cannot be read
 (RFC 8601 section 5); fields naming other servers stay below the local
