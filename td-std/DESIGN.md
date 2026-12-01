@@ -38,7 +38,8 @@ such methods are on `io::Error`, which a `no_std` crate reaches only
 through `core::io` or `alloc::io`, both unstable as of Rust 1.99. Each
 such call needs a `core` or own replacement before its crate builds
 without std. td-jpeg's sample and quantizer rounding are such calls, as
-are td-svg's square roots and trigonometry.
+are td-svg's square roots and trigonometry and td-layout's `f64` floor,
+ceil, round and fract.
 
 The rule is "where possible". A binary, or a crate whose job is I/O,
 threads, time or the filesystem, stays on std. A new library crate

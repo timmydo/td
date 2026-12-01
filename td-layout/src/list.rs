@@ -113,7 +113,7 @@ impl MarkerKind {
                     *letters.get_mut(at)? = base + u8::try_from(rest % 26).ok()?;
                     rest /= 26;
                 }
-                push(out, std::str::from_utf8(letters.get(at..)?).ok()?)?;
+                push(out, core::str::from_utf8(letters.get(at..)?).ok()?)?;
             }
             _ => {
                 // decimal; decimal-leading-zero pads to two symbols, the
@@ -136,7 +136,7 @@ impl MarkerKind {
                 if self == Self::DecimalLeadingZero && len < 2 {
                     push(out, "0")?;
                 }
-                push(out, std::str::from_utf8(digits.get(at..)?).ok()?)?;
+                push(out, core::str::from_utf8(digits.get(at..)?).ok()?)?;
             }
         }
         push(out, ". ")
@@ -273,7 +273,7 @@ impl Numbering {
             let added = self.items.capacity().max(4);
             charge(
                 added
-                    .checked_mul(2 * std::mem::size_of::<ListItem>())
+                    .checked_mul(2 * core::mem::size_of::<ListItem>())
                     .and_then(|n| n.checked_add(32))
                     .ok_or(Error::Limit("MAX_PAGE_BYTES"))?,
             )?;

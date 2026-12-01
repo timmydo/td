@@ -6,7 +6,7 @@ use crate::inline::{
 };
 use crate::list::MarkerFragment;
 use crate::{BoxId, BoxKind, Error, StyledDocument};
-use std::sync::atomic::AtomicBool;
+use core::sync::atomic::AtomicBool;
 use td_alloc::BudgetVec;
 
 /// Bytes of a source line laid at a time: a count past the cap stops

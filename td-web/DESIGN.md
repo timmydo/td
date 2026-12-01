@@ -2705,7 +2705,7 @@ ms. td-html's hostile shapes step
 down to text: one-letter paragraphs in 62 quotes by `MAX_NODES` in 212
 to 235 ms, list items in 62 by `MAX_WORK` in 269 to 282 ms.
 
-No new syscall: td-css, td-dom and td-layout are std-only computation
+No new syscall: td-css, td-dom and td-layout are `no_std` computation
 in td-web's process, so its allowlist (§3) is derived as before and
 does not change. Nothing in a sheet fetches: td-css follows no URL; a
 `url()` reaches td-web only from `@import` and `<link>`, above; td-css

@@ -6,9 +6,9 @@ use crate::{
     cancelled, keyword, BoxId, Error, Limits, StyleId, StyledDocument, CANCEL_INTERVAL,
     MAX_COORDINATE,
 };
-use std::mem::size_of;
-use std::ops::{ControlFlow, Range};
-use std::sync::atomic::AtomicBool;
+use core::mem::size_of;
+use core::ops::{ControlFlow, Range};
+use core::sync::atomic::AtomicBool;
 use td_alloc::{Budget, BudgetVec};
 use td_css::values::Length;
 use td_css::{ComputedStyle, ComputedValue, Property};
@@ -104,7 +104,7 @@ impl<T, M: Copy> Fragments<T, M> {
         Ok(())
     }
 }
-impl<T, M> std::ops::Deref for Fragments<T, M> {
+impl<T, M> core::ops::Deref for Fragments<T, M> {
     type Target = [T];
     fn deref(&self) -> &[T] {
         match &self.0 {
@@ -113,7 +113,7 @@ impl<T, M> std::ops::Deref for Fragments<T, M> {
         }
     }
 }
-impl<T, M> std::ops::DerefMut for Fragments<T, M> {
+impl<T, M> core::ops::DerefMut for Fragments<T, M> {
     fn deref_mut(&mut self) -> &mut [T] {
         match &mut self.0 {
             FragmentStorage::One(value, _) => value.as_mut_slice(),
@@ -121,8 +121,8 @@ impl<T, M> std::ops::DerefMut for Fragments<T, M> {
         }
     }
 }
-impl<T: std::fmt::Debug, M: std::fmt::Debug> std::fmt::Debug for Fragments<T, M> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<T: core::fmt::Debug, M: core::fmt::Debug> core::fmt::Debug for Fragments<T, M> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Fragments")
             .field("items", &&**self)
             .field("tag", self.0.tag())
@@ -143,14 +143,14 @@ impl<T: PartialEq, M: PartialEq> PartialEq for Fragments<T, M> {
 }
 impl<'a, T, M> IntoIterator for &'a Fragments<T, M> {
     type Item = &'a T;
-    type IntoIter = std::slice::Iter<'a, T>;
+    type IntoIter = core::slice::Iter<'a, T>;
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
 }
 impl<'a, T, M> IntoIterator for &'a mut Fragments<T, M> {
     type Item = &'a mut T;
-    type IntoIter = std::slice::IterMut<'a, T>;
+    type IntoIter = core::slice::IterMut<'a, T>;
     fn into_iter(self) -> Self::IntoIter {
         self.iter_mut()
     }

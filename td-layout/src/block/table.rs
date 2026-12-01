@@ -2002,7 +2002,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
             height: 0.0,
         };
         let (lines, markers, boxes) = (self.lines.len(), self.markers.len(), self.boxes.len());
-        let first_line = std::mem::replace(&mut self.first_line, true);
+        let first_line = core::mem::replace(&mut self.first_line, true);
         let first_index = self.first_index.take();
         // The cell's own overflow, moved with it.
         let outer = (self.left, self.top, self.right, self.bottom);
@@ -2045,7 +2045,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         let own = (self.left, self.top, self.right, self.bottom);
         (self.left, self.top, self.right, self.bottom) = outer;
         // An enclosing cell whose first line this was has it.
-        let taken = std::mem::replace(&mut self.first_index, first_index);
+        let taken = core::mem::replace(&mut self.first_index, first_index);
         if first_line && taken.is_some() {
             self.first_index = taken;
         }
@@ -2242,7 +2242,7 @@ fn right_size<T>(
     if capacity <= 64 || capacity / 4 <= len {
         return Ok(());
     }
-    let size = std::mem::size_of::<T>();
+    let size = core::mem::size_of::<T>();
     let charge = len
         .checked_mul(size)
         .and_then(|n| n.checked_mul(2))

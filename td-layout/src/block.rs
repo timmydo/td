@@ -8,9 +8,9 @@ use crate::{
     float_side, inline_block, inline_picture, keyword, BoxId, BoxKind, BoxNode, Error, StyleId,
     StyledDocument, TableRole, MAX_PAGE_BYTES,
 };
+use core::ops::Range;
+use core::sync::atomic::AtomicBool;
 use float::{units, Clear, Floats, Item, Kind, View};
-use std::ops::Range;
-use std::sync::atomic::AtomicBool;
 use td_alloc::{Budget, BudgetVec};
 use td_css::values::Length;
 use td_css::{ComputedStyle, ComputedValue, Property};
@@ -114,8 +114,8 @@ impl<F: Fn(NodeId, StyleId) -> Option<IntrinsicSize>> IntrinsicSizes for F {
         self(node, style)
     }
 }
-impl std::fmt::Debug for dyn IntrinsicSizes + Sync + '_ {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for dyn IntrinsicSizes + Sync + '_ {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("IntrinsicSizes")
     }
 }
@@ -221,7 +221,7 @@ pub fn layout_with_budget(
     if capacity != 0 {
         counters.charge(
             capacity
-                .checked_mul(std::mem::size_of::<BoxGeometry>())
+                .checked_mul(core::mem::size_of::<BoxGeometry>())
                 .and_then(|n| n.checked_mul(2))
                 .and_then(|n| n.checked_add(32))
                 .ok_or(Error::Limit("MAX_PAGE_BYTES"))?,
@@ -237,7 +237,7 @@ pub fn layout_with_budget(
     if marker_capacity != 0 {
         counters.charge(
             marker_capacity
-                .checked_mul(std::mem::size_of::<MarkerFragment>())
+                .checked_mul(core::mem::size_of::<MarkerFragment>())
                 .and_then(|n| n.checked_mul(2))
                 .and_then(|n| n.checked_add(32))
                 .ok_or(Error::Limit("MAX_PAGE_BYTES"))?,
@@ -1141,8 +1141,8 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         let decor = dims.decoration();
         let x = place.container.x;
         let (lines, markers, boxes) = (self.lines.len(), self.markers.len(), self.boxes.len());
-        let first_line = std::mem::replace(&mut self.first_line, false);
-        let waiting = std::mem::replace(&mut self.waiting, BudgetVec::new(self.memory)?);
+        let first_line = core::mem::replace(&mut self.first_line, false);
+        let waiting = core::mem::replace(&mut self.waiting, BudgetVec::new(self.memory)?);
         let last_baseline = self.last_baseline.take();
         let outer = (self.left, self.top, self.right, self.bottom);
         (self.left, self.top, self.right, self.bottom) = (
@@ -1172,7 +1172,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         (self.left, self.top, self.right, self.bottom) = outer;
         self.waiting = waiting;
         self.first_line = first_line;
-        let last = std::mem::replace(&mut self.last_baseline, last_baseline);
+        let last = core::mem::replace(&mut self.last_baseline, last_baseline);
         let (laid, mut first_row) = laid?;
         if flex {
             // An inline-flex's or inline-grid's is its first baseline, as
@@ -1565,15 +1565,15 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         let wants = self
             .styled
             .lays_apart()
-            .then(|| std::mem::replace(&mut self.flex_wants, 0));
+            .then(|| core::mem::replace(&mut self.flex_wants, 0));
         // A flex item measured for its column lays its content as at an
         // auto height (§5, "Flex", "Laying again").
-        let basis = if wants.is_some() && std::mem::take(&mut self.flex_measure) {
+        let basis = if wants.is_some() && core::mem::take(&mut self.flex_measure) {
             None
         } else {
             dims.height
         };
-        let natural_wanted = wants.is_some() && std::mem::take(&mut self.flex_natural);
+        let natural_wanted = wants.is_some() && core::mem::take(&mut self.flex_natural);
         let mut content = None;
         let mut natural = if b.kind == BoxKind::Image {
             content = dims.auto_height;
@@ -1881,7 +1881,7 @@ fn permute<T>(items: &mut [T], to: &mut [u32]) -> Result<(), Error> {
         let mut at = start;
         loop {
             let slot = to.get_mut(at).ok_or(Error::Invalid)?;
-            let next = std::mem::replace(slot, DONE);
+            let next = core::mem::replace(slot, DONE);
             if next == DONE || next as usize == start {
                 break;
             }

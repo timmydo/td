@@ -553,10 +553,10 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         let lay = Lay::of(style);
         let (base, lines, retain) = (self.flex.len(), self.flex_lines.len(), self.retain);
         let marks = self.flex_marks.len();
-        let natural = std::mem::take(&mut self.flex_natural);
+        let natural = core::mem::take(&mut self.flex_natural);
         let last_baseline = self.last_baseline;
-        let wanted = std::mem::replace(&mut self.flex_wanted, false);
-        let watch = std::mem::replace(&mut self.flex_watch, wanted.then_some(base));
+        let wanted = core::mem::replace(&mut self.flex_wanted, false);
+        let watch = core::mem::replace(&mut self.flex_watch, wanted.then_some(base));
         let lead = self.flex_lead.take();
         let laid = if lay.column {
             self.flex_column(id, b, dims, place, base, depth)
@@ -1600,7 +1600,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
             self.flex_watch = None;
         }
         let watch = (watched || (!column && item.shares_baseline())).then(|| {
-            let first_line = std::mem::replace(&mut self.first_line, true);
+            let first_line = core::mem::replace(&mut self.first_line, true);
             (first_line, self.first_index.take())
         });
         let outer = (self.left, self.top, self.right, self.bottom);
@@ -1620,7 +1620,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         let mut taken = None;
         if let Some((first_line, first_index)) = watch {
             // An enclosing cell whose first line this was has it.
-            taken = std::mem::replace(&mut self.first_index, first_index);
+            taken = core::mem::replace(&mut self.first_index, first_index);
             if first_line && taken.is_some() {
                 self.first_index = taken;
             }
@@ -2086,7 +2086,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
             let laid = self.flex.get_mut(base).ok_or(Error::Invalid)?;
             (laid.target, laid.x) = (target, y);
             self.settle(base)?;
-            if std::mem::replace(&mut leading, false) {
+            if core::mem::replace(&mut leading, false) {
                 let item = self.flex.get(base).ok_or(Error::Invalid)?;
                 baseline = self.item_baseline(item, self.flex_lead, place.definite)?;
             }

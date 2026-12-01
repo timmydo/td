@@ -405,14 +405,14 @@ fn named_holds(blocks: &[Block], residues: &[i32], points: &[i32], v: i32) -> bo
 }
 
 /// `n` against `base` followed by `suffix`, as byte slices.
-pub(super) fn name_order(n: &str, (base, suffix): (&str, &str)) -> std::cmp::Ordering {
+pub(super) fn name_order(n: &str, (base, suffix): (&str, &str)) -> core::cmp::Ordering {
     let (n, base, suffix) = (n.as_bytes(), base.as_bytes(), suffix.as_bytes());
     let at = n.len().min(base.len());
     let (head, rest) = n.split_at_checked(at).unwrap_or((n, &[]));
     let stem = base.get(..at).unwrap_or(base);
     head.cmp(stem).then_with(|| {
         if base.len() > at {
-            std::cmp::Ordering::Less
+            core::cmp::Ordering::Less
         } else {
             rest.cmp(suffix)
         }
@@ -834,7 +834,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         // grid is built while another's items are, and an error ends the
         // layout.
         let empty = (Names::new(self.memory)?, Names::new(self.memory)?);
-        let mut names = std::mem::replace(&mut self.grid_names, empty);
+        let mut names = core::mem::replace(&mut self.grid_names, empty);
         names.0.reset();
         names.1.reset();
         while let Some(FlexItem { source, .. }) = self.next_flex_item(&mut next, "auto")? {
@@ -1460,7 +1460,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         };
         if column_flow {
             for item in self.grid.get_mut(start..end).ok_or(Error::Invalid)? {
-                std::mem::swap(&mut item.rows, &mut item.cols);
+                core::mem::swap(&mut item.rows, &mut item.cols);
                 item.fixed = (item.fixed.1, item.fixed.0);
             }
         }
@@ -1498,7 +1498,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         }
         if column_flow {
             for item in self.grid.get_mut(start..end).ok_or(Error::Invalid)? {
-                std::mem::swap(&mut item.rows, &mut item.cols);
+                core::mem::swap(&mut item.rows, &mut item.cols);
                 item.fixed = (item.fixed.1, item.fixed.0);
             }
         }
@@ -2581,8 +2581,8 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         // or a flex item sharing its line's baseline: that item's first
         // line is watched for and kept whatever the window, and no other
         // takes the first line.
-        let wanted = std::mem::replace(&mut self.flex_wanted, false);
-        let inherited = std::mem::replace(&mut self.first_line, false);
+        let wanted = core::mem::replace(&mut self.flex_wanted, false);
+        let inherited = core::mem::replace(&mut self.first_line, false);
         let watch = self.flex_watch.take();
         let lead = self.flex_lead.take();
         let laid = self.lay_grid(id, b, dims, &place, wanted || inherited, depth);
@@ -3229,13 +3229,13 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         let watch = watched.then(|| {
             self.flex_watch = None;
             (
-                std::mem::replace(&mut self.first_line, true),
+                core::mem::replace(&mut self.first_line, true),
                 self.first_index.take(),
             )
         });
         let laid = self.lay_in_area(&mut item, id, &area, depth);
         if let Some((first_line, first_index)) = watch {
-            self.flex_lead = std::mem::replace(&mut self.first_index, first_index);
+            self.flex_lead = core::mem::replace(&mut self.first_index, first_index);
             self.first_line = first_line;
         }
         let own = if item.stretch && !item.at_height && item.geometry().is_some() {

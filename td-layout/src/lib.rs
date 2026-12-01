@@ -1,11 +1,12 @@
 //! Bounded, source-preserving normal flow. See DESIGN.md for the subset.
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 pub mod block;
 pub mod inline;
 pub mod list;
 pub mod text;
-use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, Ordering};
+use core::mem::size_of;
+use core::sync::atomic::{AtomicBool, Ordering};
 use td_alloc::{Budget, BudgetShared, BudgetVec};
 use td_css::selectors::Element;
 pub use td_css::sharing::StyleId;
@@ -69,12 +70,12 @@ pub enum Error {
     /// The caller's cancel flag was set; nothing built is kept.
     Cancelled,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "layout refused: {self:?}")
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 impl From<td_alloc::BudgetError> for Error {
     fn from(value: td_alloc::BudgetError) -> Self {
         Self::Memory(value)
