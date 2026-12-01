@@ -75,25 +75,6 @@ fn git_stdin(dir: &Path, args: &[&str], input: &[u8]) -> Res<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Undecoded stdout — a commit message is not necessarily UTF-8.
-fn git_bytes(dir: &Path, args: &[&str]) -> Res<Vec<u8>> {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(dir).args(args);
-    for (k, v) in CLEAN_ENV {
-        cmd.env(k, v);
-    }
-    let out = cmd.output()?;
-    if !out.status.success() {
-        return Err(format!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr)
-        )
-        .into());
-    }
-    Ok(out.stdout)
-}
-
 /// A complete review record, for a commit whose READY cell has to read `ok` —
 /// the only cell `!merge` replaces.
 const RECORD: &str = "Reviewed-by: subagent/gpt-6.2-astra\nReview-effort: high\nChecks: green";
@@ -1053,11 +1034,11 @@ fn landed_message_is_byte_identical_to_the_branch_messages() -> Res<()> {
     Ok(())
 }
 
-/// `git commit` transcodes a message it cannot read as UTF-8, so the only way a
-/// non-UTF-8 message reaches the store is a hand-built object — which is what an
-/// importer produces. Decoding it lossily would land U+FFFD.
+/// A hand-built object, as an importer produces, can carry message bytes that
+/// are not UTF-8 and declare no encoding. Neither landing mode converts or
+/// decodes them: both refuse, naming the commit, and main does not move.
 #[test]
-fn a_non_utf8_commit_message_lands_without_replacement_chars() -> Res<()> {
+fn a_non_utf8_commit_message_is_refused_by_every_landing() -> Res<()> {
     let s = scenario("latin1")?;
     git(&s.work, &["checkout", "-q", "-b", "work-0002-latin1"])?;
     fs::write(s.work.join("c.txt"), "gamma\n")?;
@@ -1089,24 +1070,21 @@ fn a_non_utf8_commit_message_lands_without_replacement_chars() -> Res<()> {
     git(&s.work, &["checkout", "-q", "main"])?;
     git(&s.work, &["branch", "-D", "work-0002-latin1"])?;
 
-    let (ok, output) = review(
-        &s.work,
-        &["--land", "origin/work-0002-latin1", "--squash", "--yes"],
-    )?;
-    assert!(ok, "{output}");
-
-    let landed = git_bytes(&s.work, &["log", "-1", "--format=%B", "main"])?;
-    assert!(
-        !landed.windows(3).any(|w| w == [0xef, 0xbf, 0xbd]),
-        "the message was decoded lossily: {}",
-        String::from_utf8_lossy(&landed)
-    );
-    // git transcodes the latin-1 bytes it is handed; what must not happen is
-    // handing it U+FFFD, which is valid UTF-8 and would be stored as-is.
-    assert_eq!(
-        String::from_utf8_lossy(&landed).trim_end(),
-        "feature: caf\u{e9} handling\n\nlatin-1 body \u{e9}\u{e8}"
-    );
+    let before = git(&s.work, &["rev-parse", "main"])?.trim().to_string();
+    let short = &oid.trim()[..7];
+    for mode in [&["--squash"][..], &[]] {
+        let mut args = vec!["--land", "origin/work-0002-latin1", "--yes"];
+        args.extend_from_slice(mode);
+        let (ok, output) = review(&s.work, &args)?;
+        assert!(!ok, "{args:?} landed a non-UTF-8 message:\n{output}");
+        assert!(
+            output
+                .lines()
+                .any(|l| l.contains("not UTF-8") && l.contains(short)),
+            "{args:?}: {output}"
+        );
+        assert_eq!(git(&s.work, &["rev-parse", "main"])?.trim(), before);
+    }
     Ok(())
 }
 
@@ -1351,11 +1329,11 @@ fn the_preview_keeps_its_line_breaks() -> Res<()> {
     Ok(())
 }
 
-/// The pane and the commit must read the message from the same query: only the
-/// landing's is pinned to UTF-8, so ambient `i18n.logOutputEncoding` would
-/// otherwise show a message the commit does not carry.
+/// A message that declares a legacy encoding is not converted (git would need
+/// iconv's gconv modules, which td has none of): the preview still opens, and
+/// says the landing will refuse that commit.
 #[test]
-fn the_preview_shows_the_message_the_commit_will_carry() -> Res<()> {
+fn the_preview_says_a_legacy_encoded_message_will_be_refused() -> Res<()> {
     let s = scenario("preview-encoding")?;
     let raw: &[u8] = b"feature: caf\xe9 handling\n\nlatin-1 body\n";
     let msg = s.work.join("msg.raw");
@@ -1379,15 +1357,59 @@ fn the_preview_shows_the_message_the_commit_will_carry() -> Res<()> {
     git(&s.work, &["push", "-q", "origin", "work-0004-latin1"])?;
     git(&s.work, &["checkout", "-q", "main"])?;
     git(&s.work, &["branch", "-D", "work-0004-latin1"])?;
-    // Ambient config that would hand the preview raw latin-1 bytes.
-    git(&s.work, &["config", "i18n.logOutputEncoding", "ISO-8859-1"])?;
+    let short = git(
+        &s.work,
+        &["rev-parse", "--short", "origin/work-0004-latin1"],
+    )?;
 
     let (ok, output) = review(&s.work, &["--preview", "origin/work-0004-latin1"])?;
     assert!(ok, "{output}");
     assert!(
-        output.contains("caf\u{e9} handling"),
-        "the preview mangled the message:\n{output}"
+        output
+            .lines()
+            .any(|l| l.contains("A landing refuses") && l.contains(short.trim())),
+        "the preview did not flag the commit:\n{output}"
     );
+    // A non-ASCII UTF-8 message under ambient legacy encodings is neither
+    // refused nor relabelled: the check reads raw objects, and the landing
+    // pins the encoding of the commits it makes (td's git would label UTF-8
+    // bytes ISO-8859-1; a host with gconv modules would convert them).
+    git(&s.work, &["checkout", "-q", "-b", "work-0005-utf8"])?;
+    fs::write(s.work.join("f.txt"), "zeta\n")?;
+    git(&s.work, &["add", "f.txt"])?;
+    git(
+        &s.work,
+        &["commit", "-q", "-m", "feature: caf\u{e9} handling"],
+    )?;
+    git(&s.work, &["push", "-q", "origin", "work-0005-utf8"])?;
+    git(&s.work, &["checkout", "-q", "main"])?;
+    git(&s.work, &["branch", "-D", "work-0005-utf8"])?;
+    // A second, from the same base, so its replay picks onto a moved main.
+    git(&s.work, &["checkout", "-q", "-b", "work-0006-utf8"])?;
+    fs::write(s.work.join("g.txt"), "eta\n")?;
+    git(&s.work, &["add", "g.txt"])?;
+    git(&s.work, &["commit", "-q", "-m", "feature: na\u{ef}ve"])?;
+    git(&s.work, &["push", "-q", "origin", "work-0006-utf8"])?;
+    git(&s.work, &["checkout", "-q", "main"])?;
+    git(&s.work, &["branch", "-D", "work-0006-utf8"])?;
+    git(&s.work, &["config", "i18n.logOutputEncoding", "ISO-8859-1"])?;
+    git(&s.work, &["config", "i18n.commitEncoding", "ISO-8859-1"])?;
+    let (ok, output) = review(&s.work, &["--preview", "origin/work-0005-utf8"])?;
+    assert!(ok, "{output}");
+    assert!(!output.contains("A landing refuses"), "{output}");
+    for args in [
+        &["--land", "origin/work-0005-utf8", "--squash", "--yes"][..],
+        &["--land", "origin/work-0006-utf8", "--yes"],
+    ] {
+        let (ok, output) = review(&s.work, args)?;
+        assert!(ok, "{args:?}: {output}");
+        let landed = git(&s.work, &["cat-file", "commit", "main"])?;
+        let headers = landed.split("\n\n").next().unwrap_or_default();
+        assert!(
+            !headers.lines().any(|l| l.starts_with("encoding ")),
+            "{args:?} landed a relabelled commit:\n{landed}"
+        );
+    }
     Ok(())
 }
 
@@ -3618,15 +3640,26 @@ fn cleanup_distinguishes_stale_tracking_refs_from_delete_targets() -> Res<()> {
     )?;
     git(&s.backup, &["update-ref", "-d", "refs/heads/gone"])?;
     git(&s.work, &["commit", "--allow-empty", "-m", "new tip"])?;
-    // A push by URL moves the real branch without updating backup's tracking ref.
+    // Move the real branch without updating backup's tracking ref, as another
+    // clone's push would. Not a push by URL: git updates the tracking ref when
+    // the URL is a configured remote's (git 2.56 does, by path).
     git(
         &s.work,
         &[
             "push",
             &s.backup.to_string_lossy(),
-            "HEAD:refs/heads/moved-rolling",
+            "HEAD:refs/stage/moved-rolling",
         ],
     )?;
+    git(
+        &s.backup,
+        &[
+            "update-ref",
+            "refs/heads/moved-rolling",
+            "refs/stage/moved-rolling",
+        ],
+    )?;
+    git(&s.backup, &["update-ref", "-d", "refs/stage/moved-rolling"])?;
     let (ok, out) = review(&s.work, &["--cleanup", "--yes"])?;
     assert!(!ok, "{out}");
     assert!(

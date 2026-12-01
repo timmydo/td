@@ -490,10 +490,11 @@ impl Git {
     /// The squash message exactly as git stored it. Returned as bytes: it is
     /// written to SQUASH_MSG and committed verbatim, so it must not be decoded.
     pub fn message_bytes(&self, range: &str) -> io::Result<Vec<u8>> {
-        // Pin the output encoding: git re-encodes a message that declares a
-        // legacy `encoding` header into `i18n.logOutputEncoding`, and the
-        // committed result must be the UTF-8 `git commit` will record, not
-        // whatever the ambient config asks for.
+        // Pin the output encoding: git re-encodes every message into
+        // `i18n.logOutputEncoding`, and the committed result must be the
+        // UTF-8 the branch carries, not whatever the ambient config asks
+        // for. A message declaring a legacy encoding never gets here: the
+        // landing refuses it first (`non_utf8_messages`).
         let run = self.run_raw(&[
             "-c",
             "i18n.logOutputEncoding=UTF-8",
@@ -509,6 +510,41 @@ impl Git {
         Err(io::Error::other(
             String::from_utf8_lossy(&run.stderr).trim().to_string(),
         ))
+    }
+
+    /// The abbreviated ids of the commits in `range` whose message a landing
+    /// refuses: one that declares an `encoding` other than UTF-8, or whose
+    /// bytes are not UTF-8. git converts a declared legacy encoding through
+    /// iconv, which td's glibc cannot do, so such a message would land as
+    /// whatever bytes git gave up with; there is no conversion here either.
+    /// Each commit's raw object is read, not a formatted log: a message is
+    /// free bytes, and no delimiter or C string can bound it.
+    pub fn non_utf8_messages(&self, range: &str) -> io::Result<Vec<String>> {
+        let oom = |_| io::Error::from(io::ErrorKind::OutOfMemory);
+        let failed = |stderr: &[u8]| -> io::Result<io::Error> {
+            let why = td_alloc::string(String::from_utf8_lossy(stderr).trim()).map_err(oom)?;
+            Ok(io::Error::other(why))
+        };
+        let list = self.run_raw(&["rev-list", "--reverse", range, "--"])?;
+        if !list.ok {
+            return Err(failed(&list.stderr)?);
+        }
+        let mut refused = Vec::new();
+        for oid in list.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            let oid = std::str::from_utf8(oid)
+                .ok()
+                .filter(|oid| oid.len() >= 40 && oid.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or_else(|| io::Error::other("rev-list named a commit that is not an id"))?;
+            let object = self.run_raw(&["cat-file", "commit", oid])?;
+            if !object.ok {
+                return Err(failed(&object.stderr)?);
+            }
+            if !utf8_message(&object.stdout) {
+                let short = oid.get(..12).unwrap_or(oid);
+                td_alloc::push(&mut refused, td_alloc::string(short).map_err(oom)?).map_err(oom)?;
+            }
+        }
+        Ok(refused)
     }
 
     /// Every commit in `range`, with its message and the paths it touches, for
@@ -1375,9 +1411,71 @@ fn parse_ahead_behind(field: &str) -> Option<(u32, u32)> {
     Some((ahead, behind))
 }
 
+/// Whether a raw commit object carries a message td lands: UTF-8 bytes,
+/// under no `encoding` header or one naming UTF-8. The headers end at the
+/// first empty line; a signature's continuation lines start with a space,
+/// so none of them is read as a header.
+fn utf8_message(object: &[u8]) -> bool {
+    let (headers, message) = match object.windows(2).position(|w| w == b"\n\n") {
+        Some(at) => (object.get(..at), object.get(at + 2..)),
+        None => (Some(object), Some(&b""[..])),
+    };
+    let (Some(headers), Some(message)) = (headers, message) else {
+        return false;
+    };
+    let declared_utf8 = headers.split(|b| *b == b'\n').all(|line| {
+        let mut parts = line.splitn(2, |b| *b == b' ');
+        if parts.next() != Some(b"encoding") {
+            return true;
+        }
+        let value = parts.next().unwrap_or_default();
+        value.eq_ignore_ascii_case(b"utf-8") || value.eq_ignore_ascii_case(b"utf8")
+    });
+    declared_utf8 && std::str::from_utf8(message).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_is_landed_only_as_utf8_under_no_other_declared_encoding() {
+        let head = "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\
+                    author A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n";
+        let object = |extra: &str, message: &[u8]| {
+            let mut o = format!("{head}{extra}\n").into_bytes();
+            o.extend_from_slice(message);
+            o
+        };
+        for (extra, message, lands) in [
+            ("", &b"plain\n"[..], true),
+            ("", "caf\u{e9}\n".as_bytes(), true),
+            ("encoding UTF-8\n", "caf\u{e9}\n".as_bytes(), true),
+            ("encoding utf8\n", b"x\n", true),
+            ("encoding ISO-8859-1\n", b"plain ascii\n", false),
+            ("encoding\n", b"x\n", false),
+            ("", b"caf\xe9\n", false),
+            // Bytes a formatted log would take for delimiters or a C
+            // string's end do not hide what follows them.
+            ("", b"x\n\x1ecaf\xe9\x1f\x1ftail\n", false),
+            ("", b"x\n\0caf\xe9\n", false),
+            ("", "body \u{1e} more\n".as_bytes(), true),
+            // A signature's continuation line is not a header.
+            (
+                "gpgsig -----BEGIN\n encoding ISO-8859-1\n -----END\n",
+                b"x\n",
+                true,
+            ),
+        ] {
+            assert_eq!(
+                utf8_message(&object(extra, message)),
+                lands,
+                "{extra:?} {message:?}"
+            );
+        }
+        assert!(!utf8_message(b"tree x\nencoding latin1"));
+        assert!(utf8_message(b"tree x\n"));
+    }
 
     fn names(branches: &[Branch]) -> Vec<&str> {
         branches.iter().map(|b| b.refname.as_str()).collect()

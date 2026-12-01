@@ -63,8 +63,9 @@ pub struct Preview {
     pub message: String,
     pub stat: String,
     pub diff: String,
-    /// Set when `diff` is NOT the tree the landing would stage — the pane must
-    /// say so rather than let it read as the landing.
+    /// Set when `diff` is NOT the tree the landing would stage, or when a
+    /// landing will refuse a commit's message — the pane must say so rather
+    /// than let the review read as landable.
     pub note: Option<String>,
 }
 
@@ -198,6 +199,21 @@ pub fn preview(git: &Git, base: &str, branch: &str) -> io::Result<Preview> {
             None => warning.to_string(),
         });
     }
+    let refused = git.non_utf8_messages(&range)?;
+    if !refused.is_empty() {
+        let oom = |_| io::Error::from(io::ErrorKind::OutOfMemory);
+        let mut text = match note.take() {
+            Some(mut note) => {
+                td_alloc::push_str(&mut note, "\n").map_err(oom)?;
+                note
+            }
+            None => String::new(),
+        };
+        td_alloc::push_str(&mut text, "A landing refuses: ").map_err(oom)?;
+        td_alloc::push_str(&mut text, &non_utf8_refusal(branch, &refused)?).map_err(oom)?;
+        td_alloc::push_str(&mut text, ".").map_err(oom)?;
+        note = Some(text);
+    }
     Ok(Preview {
         branch_oid,
         base_oid,
@@ -296,6 +312,31 @@ pub fn land(
         Mode::Squash => squash(git, base, branch, pinned),
         Mode::Rebase => rebase(git, base, branch, pinned),
     }
+}
+
+/// What a landing's own commits declare: UTF-8, whatever the ambient
+/// `i18n.commitEncoding` says, since td's git cannot convert to another
+/// and would label UTF-8 bytes with it.
+const COMMIT_ENCODING: &str = "i18n.commitEncoding=UTF-8";
+
+/// Why a landing of `branch` refuses its commits `ids` (`Git::non_utf8_messages`).
+fn non_utf8_refusal(branch: &str, ids: &[String]) -> io::Result<String> {
+    let oom = |_| io::Error::from(io::ErrorKind::OutOfMemory);
+    let mut text = td_alloc::string(branch).map_err(oom)?;
+    td_alloc::push_str(&mut text, "'s commit(s) ").map_err(oom)?;
+    for (n, id) in ids.iter().enumerate() {
+        if n > 0 {
+            td_alloc::push_str(&mut text, ", ").map_err(oom)?;
+        }
+        td_alloc::push_str(&mut text, id).map_err(oom)?;
+    }
+    td_alloc::push_str(
+        &mut text,
+        " carry a message that is not UTF-8 or declares another encoding, which \
+         td's git cannot convert — reword them as UTF-8",
+    )
+    .map_err(oom)?;
+    Ok(text)
 }
 
 /// What a landing acts on, pinned to object ids and checked against the commits
@@ -400,6 +441,10 @@ fn pin(
             log,
             outcome: Outcome::Nothing,
         }));
+    }
+    let refused = git.non_utf8_messages(&range)?;
+    if !refused.is_empty() {
+        return Ok(Err(blocked(log, non_utf8_refusal(branch, &refused)?)));
     }
     let noun = match mode {
         Mode::Squash => "squash",
@@ -566,7 +611,14 @@ fn squash(git: &Git, base: &str, branch: &str, pinned: Pinned) -> io::Result<Lan
 
     log.push(step_line("git commit (message prefilled from the branch)"));
     let path = squash_msg.to_string_lossy().into_owned();
-    let commit = git.run(&["commit", "--cleanup=whitespace", "-F", &path])?;
+    let commit = git.run(&[
+        "-c",
+        COMMIT_ENCODING,
+        "commit",
+        "--cleanup=whitespace",
+        "-F",
+        &path,
+    ])?;
     log_output(&mut log, &commit);
     if !commit.ok {
         return Ok(staged_failure(log, commit.failure()));
@@ -760,7 +812,13 @@ fn rebase(git: &Git, base: &str, branch: &str, pinned: Pinned) -> io::Result<Lan
     // it and the whole landing aborts. It only covers commits that were empty
     // to begin with: one that BECOMES empty against this base still stops,
     // which is the case that must not be quietly dropped.
-    let mut argv: Vec<&str> = vec!["cherry-pick", "--ff", "--allow-empty"];
+    let mut argv: Vec<&str> = vec![
+        "-c",
+        COMMIT_ENCODING,
+        "cherry-pick",
+        "--ff",
+        "--allow-empty",
+    ];
     argv.extend(picks.iter().map(String::as_str));
     log.push(step_line(format!(
         "git cherry-pick --ff --allow-empty ({} commit(s))",
