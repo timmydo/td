@@ -1,7 +1,9 @@
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 //! Bounded WebP decoding into straight-alpha RGBA.
 
-use std::fmt;
+use core::fmt;
+use td_std::prelude::*;
 mod lossless;
 mod vp8;
 mod vp8_tables;
@@ -47,7 +49,7 @@ impl fmt::Display for Error {
         })
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 fn dimensions(width: usize, height: usize) -> Result<Header, Error> {
     if width == 0

@@ -1,6 +1,7 @@
 //! VP8 key-frame decoding, as specified by RFC 6386.
 use super::vp8_tables::{AC_Q, BMODE_PROBS, COEFF_PROBS, DC_Q, UPDATE_PROBS};
 use crate::{Error, Header, Rgba8};
+use td_std::prelude::*;
 
 fn at<T: Copy>(s: &[T], i: usize) -> Result<T, Error> {
     s.get(i).copied().ok_or(Error::Bitstream)

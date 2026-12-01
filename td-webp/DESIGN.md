@@ -1,9 +1,9 @@
 # td-webp
 
 Normative contract for the shared WebP decoder. The crate is standalone,
-`std` only, and forbids unsafe code. It takes borrowed bytes and returns
-owned pixels or a typed error; it opens no files, creates no threads and
-reads no ambient state.
+`no_std` (`td-std/DESIGN.md`) and forbids unsafe code. It takes borrowed
+bytes and returns owned pixels or a typed error; it opens no files,
+creates no threads and reads no ambient state.
 
 ## API and coverage
 

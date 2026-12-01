@@ -1,5 +1,6 @@
 //! VP8L, from the WebP lossless bitstream specification.
 use crate::{Error, MAX_PREFIX_GROUPS, MAX_WORK};
+use td_std::prelude::*;
 
 struct Bits<'a> {
     bytes: &'a [u8],

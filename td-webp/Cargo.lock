@@ -7,8 +7,13 @@ name = "td-alloc"
 version = "0.1.0"
 
 [[package]]
+name = "td-std"
+version = "0.1.0"
+
+[[package]]
 name = "td-webp"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
+ "td-std",
 ]
