@@ -87,10 +87,10 @@ fn test_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     if let Some(mode) = trusted {
-        let value = if mode == "shell" {
-            "env.TD_TEST_TRUSTED_ROOT.value=\"shell\""
-        } else {
-            "env.TD_TEST_TRUSTED_ROOT.value=\"1\""
+        let value = match mode {
+            "shell" => "env.TD_TEST_TRUSTED_ROOT.value=\"shell\"",
+            "private" => "env.TD_TEST_TRUSTED_ROOT.value=\"private\"",
+            _ => "env.TD_TEST_TRUSTED_ROOT.value=\"1\"",
         };
         cmd.args(["--config", value])
             .args(["--config", "env.TD_TEST_TRUSTED_ROOT.force=true"]);

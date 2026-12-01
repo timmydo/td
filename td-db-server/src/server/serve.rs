@@ -1,0 +1,664 @@
+//! Opening the store, binding the sockets, and the generations.
+
+use super::log::Log;
+use super::wake::Wake;
+use super::writer::EXEC_BYTES;
+use super::{
+    conn, encode, hub_parts, writer, Conn, End, EngineObs, FixedPath, Gen, Handoff, Hub, Queue,
+    Quota, SDb, SEngine, Slot, SLOT_BYTES, TICK,
+};
+use crate::catalog::{Catalog, CatalogError, Pending};
+use crate::config::{Config, ADMIN, ADMIN_SLOTS, CONNECTIONS_MAX, ROLES_MAX};
+use crate::exec::Executor;
+use crate::file::{self, FileError};
+use std::io::{self, Write as _};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use td_alloc::{Budget, BudgetVec};
+use td_db::cache::Cache;
+use td_db::db::{Db, DbConfig, MAX_READERS};
+use td_db::engine::Engine;
+use td_db::io::{FileStorage, SystemClock};
+use td_db::types::Type;
+use td_db_client::schema::{Body, Schema, Ty, SOURCE_MAX};
+use td_db_client::wire::Answer;
+use td_db_plan::Plans;
+
+/// Reader slots: two a connection slot, its held snapshot and a `Hello`'s
+/// or a query's beside it, and these: the writer's two, the checkpoint
+/// thread's and a spare, so `Begin` and `Hello` are never refused
+/// readers (DESIGN.md §18).
+const READERS_PER_SLOT: usize = 2;
+const EXTRA_READERS: usize = 4;
+const _: () = assert!(
+    (CONNECTIONS_MAX + ADMIN_SLOTS) as usize * READERS_PER_SLOT + EXTRA_READERS <= MAX_READERS
+);
+/// Stacks: the writer holds a group's calls on its own.
+const WRITER_STACK: usize = 8 << 20;
+const CONN_STACK: usize = 1 << 20;
+const SMALL_STACK: usize = 256 << 10;
+/// What one schema, its source, tree and plans, takes; two are held
+/// while a migration is prepared (DESIGN.md §10).
+pub(crate) const SCHEMA_BYTES: usize = 32 << 20;
+
+/// The schema `Hello` on a store without one is measured against: no
+/// digest a client presents is its.
+const EMPTY_SCHEMA: &[u8] = b"store none version 1;\n";
+
+/// How the server ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    /// An orderly stop: the store checkpointed.
+    Stopped,
+    /// The store failed (DESIGN.md §7).
+    Failed,
+}
+
+/// What `serve` needs.
+pub struct Options<'a> {
+    pub store: &'a Path,
+    pub run: &'a Path,
+    pub config: Config,
+}
+
+/// Why the server could not start or go on.
+#[derive(Debug)]
+pub enum Fail {
+    Msg(&'static str),
+    Io(&'static str, io::Error),
+    Store(&'static str, td_db::error::Error),
+    File(FileError),
+    Catalog(&'static str, CatalogError),
+    Schema(td_db_client::schema::Error),
+    Plan(td_db_plan::Error),
+    Exec(&'static str, crate::exec::ExecError),
+    /// At the run directory or a socket's: what, where, and the error;
+    /// [`Fail::path`] names it.
+    Path(&'static str, Where, Option<io::Error>),
+}
+
+/// A path under the run directory, by the role the configuration
+/// names at an index, the admin's past them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Where {
+    Run,
+    Dir(usize),
+    Socket(usize),
+}
+
+impl Fail {
+    /// The path a failure is at, under `run` as `config` names its
+    /// roles; `None` for the store's own.
+    pub fn path(&self, run: &Path, config: &Config) -> Option<FixedPath> {
+        use std::os::unix::ffi::OsStrExt;
+        let Fail::Path(_, at, _) = self else {
+            return None;
+        };
+        let name = |i: usize| config.roles().get(i).map_or(ADMIN, |r| r.name()).as_bytes();
+        let run = run.as_os_str().as_bytes();
+        match *at {
+            Where::Run => FixedPath::of(&[run]),
+            Where::Dir(i) => FixedPath::of(&[run, name(i)]),
+            Where::Socket(i) => FixedPath::of(&[run, name(i), b"socket"]),
+        }
+    }
+}
+
+impl std::fmt::Display for Fail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Fail::Msg(m) => f.write_str(m),
+            Fail::Io(w, e) => write!(f, "{w}: {e}"),
+            Fail::Store(w, e) => write!(f, "{w}: {e}"),
+            Fail::File(e) => write!(f, "{e}"),
+            Fail::Catalog(w, e) => write!(f, "{w}: {e:?}"),
+            Fail::Schema(e) => write!(f, "the stored schema: {e}"),
+            Fail::Plan(e) => write!(f, "planning the stored schema: {e}"),
+            Fail::Exec(w, e) => write!(f, "{w}: {e:?}"),
+            Fail::Path(w, _, e) => {
+                f.write_str(w)?;
+                match e {
+                    Some(e) => write!(f, ": {e}"),
+                    None => Ok(()),
+                }
+            }
+        }
+    }
+}
+
+const MEMORY: Fail = Fail::Msg("the server's memory");
+
+/// The bytes the server's budget admits (DESIGN.md §10): every slot's
+/// buffers, the admin's sources and the writer's, two schemas, and the
+/// pool's executors, the writer's and a builder's.
+pub(crate) fn budget_limit(cfg: &Config) -> usize {
+    cfg.slots()
+        .saturating_mul(SLOT_BYTES)
+        .saturating_add(3 * SOURCE_MAX)
+        .saturating_add(2 * SCHEMA_BYTES)
+        .saturating_add((cfg.executors as usize + 2).saturating_mul(EXEC_BYTES))
+}
+
+/// Whether schema role `r` holds a command with a `blob` parameter, so
+/// may upload.
+fn takes_blob(s: &Schema<'_>, r: u8) -> bool {
+    let blob = |t: &Ty| {
+        matches!(
+            t,
+            Ty::Scalar { ty: Type::Blob, .. } | Ty::Array { ty: Type::Blob, .. }
+        )
+    };
+    s.statements().iter().any(|st| {
+        u32::from(st.roles) & (1u32 << u32::from(r)) != 0
+            && !matches!(st.body, Body::Query(_))
+            && s.params()
+                .get(st.params.range())
+                .unwrap_or_default()
+                .iter()
+                .any(|p| blob(&p.ty))
+    })
+}
+
+/// The run directory must be ours and written by nobody else: its
+/// sockets' directories are made and replaced in it.
+fn check_run(run: &Path, uid: u32) -> Result<(), Fail> {
+    let md = std::fs::symlink_metadata(run)
+        .map_err(|e| Fail::Path("the run directory", Where::Run, Some(e)))?;
+    if !md.is_dir() || md.uid() != uid || md.mode() & 0o022 != 0 {
+        return Err(Fail::Path(
+            "not a directory of the server's that only it writes",
+            Where::Run,
+            None,
+        ));
+    }
+    Ok(())
+}
+
+/// Remove the sockets of roles the configuration no longer names, so
+/// that none is left for a client to find stale.
+fn remove_stale(run: &Path, cfg: &Config, uid: u32) {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::FileTypeExt;
+    let Ok(dir) = std::fs::read_dir(run) else {
+        return;
+    };
+    for e in dir.flatten() {
+        let name = e.file_name();
+        let Some(n) = name.to_str() else { continue };
+        if n == ADMIN || cfg.role(n).is_some() {
+            continue;
+        }
+        let Some(sock) = FixedPath::of(&[run.as_os_str().as_bytes(), n.as_bytes(), b"socket"])
+        else {
+            continue;
+        };
+        let ours = std::fs::symlink_metadata(sock.as_path())
+            .is_ok_and(|m| m.file_type().is_socket() && m.uid() == uid);
+        if ours && std::fs::remove_file(sock.as_path()).is_ok() {
+            if let Some(d) = FixedPath::of(&[run.as_os_str().as_bytes(), n.as_bytes()]) {
+                let _ = std::fs::remove_dir(d.as_path());
+            }
+        }
+    }
+}
+
+fn own_uid() -> Result<u32, Fail> {
+    Ok(std::fs::metadata("/proc/self")
+        .map_err(|e| Fail::Io("/proc/self", e))?
+        .uid())
+}
+
+/// Bind `run/name/socket`: the directory made or taken over as ours,
+/// mode 0750 and group `gid` (0700 for the admin, `None`), the socket
+/// 0660 and that group (0600). A stale socket of ours is replaced.
+fn bind(
+    run: &Path,
+    role: usize,
+    name: &str,
+    gid: Option<u32>,
+) -> Result<(UnixListener, td_fs::SocketPath), Fail> {
+    use std::os::unix::ffi::OsStrExt;
+    let uid = own_uid()?;
+    let run = run.as_os_str().as_bytes();
+    let at = FixedPath::of(&[run, name.as_bytes()]).ok_or(Fail::Msg("a run path too long"))?;
+    let dir = at.as_path();
+    let fail = |w: &'static str| move |e: io::Error| Fail::Path(w, Where::Dir(role), Some(e));
+    match std::fs::create_dir(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(fail("the socket directory")(e)),
+    }
+    let md = std::fs::symlink_metadata(dir).map_err(fail("the socket directory"))?;
+    if !md.is_dir() || md.uid() != uid {
+        return Err(Fail::Path(
+            "not a directory of the server's",
+            Where::Dir(role),
+            None,
+        ));
+    }
+    let (dmode, smode) = match gid {
+        Some(_) => (0o750, 0o660),
+        None => (0o700, 0o600),
+    };
+    if let Some(g) = gid {
+        std::os::unix::fs::chown(dir, None, Some(g))
+            .map_err(fail("the socket directory's group"))?;
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(dmode))
+        .map_err(fail("the socket directory's mode"))?;
+    let at = FixedPath::of(&[run, name.as_bytes(), b"socket"])
+        .ok_or(Fail::Msg("a run path too long"))?;
+    let fail = |w: &'static str| move |e: io::Error| Fail::Path(w, Where::Socket(role), Some(e));
+    let sock = td_fs::SocketPath::new(at.as_path()).map_err(fail("the socket path"))?;
+    if let Ok(old) = std::fs::symlink_metadata(sock.as_path()) {
+        use std::os::unix::fs::FileTypeExt;
+        if !old.file_type().is_socket() || old.uid() != uid {
+            return Err(Fail::Path(
+                "not a socket of the server's",
+                Where::Socket(role),
+                None,
+            ));
+        }
+        std::fs::remove_file(sock.as_path()).map_err(fail("a stale socket"))?;
+    }
+    let l = UnixListener::bind(sock.as_path()).map_err(fail("bind"))?;
+    let set = || -> Result<(), Fail> {
+        if let Some(g) = gid {
+            std::os::unix::fs::chown(sock.as_path(), None, Some(g))
+                .map_err(fail("the socket's group"))?;
+        }
+        std::fs::set_permissions(sock.as_path(), std::fs::Permissions::from_mode(smode))
+            .map_err(fail("the socket's mode"))
+    };
+    if let Err(e) = set() {
+        let _ = std::fs::remove_file(sock.as_path());
+        return Err(e);
+    }
+    Ok((l, sock))
+}
+
+/// Wake an acceptor blocked in `accept` with a connection of its own,
+/// from a thread of its own: a full backlog blocks the connect, but
+/// then `accept` has connections to return and wakes without it, and the
+/// blocked connect fails once the listener closes. A stop never waits
+/// on it.
+fn wake_acceptor(sock: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(p) = FixedPath::of(&[sock.as_os_str().as_bytes()]) else {
+        return;
+    };
+    let spawned = std::thread::Builder::new()
+        .name("td-db-wake".into())
+        .stack_size(SMALL_STACK)
+        .spawn(move || {
+            let _ = UnixStream::connect(p.as_path());
+        });
+    if spawned.is_err() {
+        let _ = UnixStream::connect(sock);
+    }
+}
+
+/// Answer one `Busy` frame and close: a stream past its role's quota.
+fn busy(mut stream: UnixStream) {
+    let mut buf = [0u8; 64];
+    let n = encode(&mut buf, &Answer::Busy("connections"));
+    let _ = stream.set_write_timeout(Some(TICK));
+    let _ = stream.write_all(buf.get(..n).unwrap_or_default());
+}
+
+fn acceptor(hub: &Hub<'_>, listener: &UnixListener, role: usize) {
+    let admin = role == hub.admin_role();
+    for s in listener.incoming() {
+        if !hub.running() {
+            return;
+        }
+        let stream = match s {
+            Ok(s) => s,
+            Err(e) => {
+                hub.log.line(format_args!("accept: {e}"));
+                std::thread::sleep(TICK);
+                continue;
+            }
+        };
+        let write = Duration::from_millis(u64::from(hub.cfg.write_timeout_ms));
+        let timeouts = stream
+            .set_read_timeout(Some(TICK))
+            .and_then(|()| stream.set_write_timeout(Some(write)))
+            .is_ok();
+        if !timeouts {
+            continue;
+        }
+        if !hub.admit(role) {
+            busy(stream);
+            continue;
+        }
+        if let Err(stream) = hub.handoff(admin).hand(stream, role) {
+            hub.release(role);
+            busy(stream);
+        }
+    }
+}
+
+/// The checkpoint thread (DESIGN.md §6, §16): early write-out, so that
+/// a quarter of the cache dirty is written before the writer's
+/// checkpoint must; the checkpoint itself runs on the writer's thread
+/// between groups. Scrub and archive come with their steps.
+fn checkpointer(hub: &Hub<'_>) {
+    let cache = hub.db.cache();
+    while !hub.ending() && hub.running() {
+        std::thread::sleep(TICK);
+        if cache.dirty().saturating_mul(4) >= cache.frames() {
+            if let Err(e) = cache.flush_dirty() {
+                hub.log.line(format_args!("early write-out: {e}"));
+                if hub.db.failed() {
+                    hub.fail();
+                }
+                return;
+            }
+        }
+    }
+}
+
+/// Serve the store `opts.store` until an orderly stop or a failure.
+/// An error is one before the first request is served.
+pub fn serve(opts: &Options<'_>) -> Result<Exit, Fail> {
+    let cfg = opts.config;
+    let file = file::open(opts.store).map_err(Fail::File)?;
+    let storage =
+        FileStorage::new(file).map_err(|e| Fail::Store("the store", td_db::error::Error::Io(e)))?;
+    let cache =
+        Cache::new(&storage, cfg.cache_frames as usize).map_err(|e| Fail::Store("the cache", e))?;
+    let dbc = DbConfig {
+        readers: (cfg.slots() * READERS_PER_SLOT + EXTRA_READERS).min(MAX_READERS),
+        snapshot_max_ms: u64::from(cfg.snapshot_max_ms),
+        blob_max: cfg.blob_max,
+    };
+    let db = Db::new(cache, SystemClock::new(), &dbc).map_err(|e| Fail::Store("open", e))?;
+    let (mut engine, report) =
+        Engine::open_retrying(&db).map_err(|e| Fail::Store("recovery", e))?;
+    let mut key = [0u8; 32];
+    td_primitives::random::fill(&mut key).map_err(|_| Fail::Msg("no random source"))?;
+    let sb = *engine.superblock();
+    let budget = Budget::new(budget_limit(&cfg)).map_err(|_| MEMORY)?;
+    let (mut conns, mail, obs) = hub_parts(&cfg, &budget).map_err(|e| Fail::Io("memory", e))?;
+    let hub = Hub {
+        db: &db,
+        cfg,
+        key,
+        store_id: sb.store_id,
+        epoch: sb.store_epoch,
+        barrier: sb.flags & 1 != 0,
+        state: AtomicU8::new(super::RUN),
+        ending: AtomicBool::new(false),
+        queue: Queue::new(cfg.slots()).map_err(|_| MEMORY)?,
+        mail,
+        wake: Wake::new().ok_or(Fail::Msg("no random source"))?,
+        roles_in: Handoff::new(cfg.slots()).map_err(|_| MEMORY)?,
+        admin_in: Handoff::new(ADMIN_SLOTS as usize).map_err(|_| MEMORY)?,
+        quota: Mutex::new(Quota {
+            active: [0; ROLES_MAX + 1],
+        }),
+        obs,
+        engine: EngineObs::default(),
+        log: Log::new(),
+        start: Instant::now(),
+        uploads: std::array::from_fn(|_| AtomicU32::new(0)),
+        execs: Mutex::new([0; ROLES_MAX]),
+        writer_done: AtomicBool::new(false),
+    };
+    hub.log.line(format_args!(
+        "recovered to commit {}: {} entries replayed{}",
+        report.commit_seq,
+        report.entries_replayed,
+        if report.torn_tail {
+            ", a torn tail"
+        } else {
+            ""
+        }
+    ));
+    let uid = own_uid()?;
+    check_run(opts.run, uid)?;
+    remove_stale(opts.run, &cfg, uid);
+    let mut listeners: [Option<(UnixListener, td_fs::SocketPath, usize)>; ROLES_MAX + 1] =
+        std::array::from_fn(|_| None);
+    let unbind = |ls: &[Option<(UnixListener, td_fs::SocketPath, usize)>]| {
+        for (_, p, _) in ls.iter().flatten() {
+            let _ = std::fs::remove_file(p.as_path());
+        }
+    };
+    let admin = hub.admin_role();
+    let names = cfg
+        .roles()
+        .iter()
+        .map(|r| (r.name(), Some(r.gid)))
+        .chain([(ADMIN, None)]);
+    for (i, (name, gid)) in names.enumerate() {
+        match bind(opts.run, i, name, gid) {
+            Ok((l, p)) => {
+                if let Some(x) = listeners.get_mut(i) {
+                    *x = Some((l, p, i.min(admin)));
+                }
+            }
+            Err(e) => {
+                // None of this server's sockets outlives its start.
+                unbind(&listeners);
+                return Err(e);
+            }
+        }
+    }
+    let exit = std::thread::scope(|outer| {
+        for (l, _, role) in listeners.iter().flatten() {
+            let hub = &hub;
+            let spawned = std::thread::Builder::new()
+                .name("td-db-accept".into())
+                .stack_size(SMALL_STACK)
+                .spawn_scoped(outer, move || acceptor(hub, l, *role));
+            if spawned.is_err() {
+                hub.fail();
+            }
+        }
+        hub.log.line(format_args!(
+            "ready: {} role sockets and the admin's",
+            cfg.roles().len()
+        ));
+        let exit = if hub.failed() {
+            Exit::Failed
+        } else {
+            generations(&hub, &mut engine, &mut conns, &budget)
+        };
+        match exit {
+            Exit::Failed => hub.fail(),
+            Exit::Stopped => hub.request_stop(),
+        }
+        for (_, p, _) in listeners.iter().flatten() {
+            wake_acceptor(p.as_path());
+        }
+        exit
+    });
+    unbind(&listeners);
+    drop(listeners);
+    drop(conns);
+    drop(engine);
+    hub.log.line(format_args!(
+        "{}",
+        match exit {
+            Exit::Stopped => "stopped",
+            Exit::Failed => "failed",
+        }
+    ));
+    Ok(exit)
+}
+
+fn generations<'d>(
+    hub: &Hub<'d>,
+    engine: &mut SEngine<'d>,
+    conns: &mut [Conn<'d>],
+    budget: &Budget,
+) -> Exit {
+    loop {
+        match generation(hub, engine, conns, budget) {
+            Ok(End::Swap) => {}
+            Ok(End::Stop) => return Exit::Stopped,
+            Ok(End::Failed) => return Exit::Failed,
+            Err(e) => {
+                hub.log.line(format_args!("{e}"));
+                return Exit::Failed;
+            }
+        }
+    }
+}
+
+/// The catalog `db` holds, its source into `source`; `None` without.
+fn active(
+    db: &SDb<'_>,
+    source: &mut BudgetVec<u8>,
+    budget: &Budget,
+) -> Result<Option<Catalog>, Fail> {
+    let snap = db.snapshot().map_err(|e| Fail::Store("a snapshot", e))?;
+    match Catalog::read(&snap, source, budget) {
+        Ok(c) => Ok(Some(c)),
+        Err(CatalogError::Absent) => Ok(None),
+        Err(e) => Err(Fail::Catalog("the catalog", e)),
+    }
+}
+
+/// One generation: read the active schema, start the writer, the
+/// checkpoint thread and the connection threads over it, and wait for
+/// the writer to end it.
+fn generation<'d>(
+    hub: &Hub<'d>,
+    engine: &mut SEngine<'d>,
+    conns: &mut [Conn<'d>],
+    budget: &Budget,
+) -> Result<End, Fail> {
+    let gb = budget.child(SCHEMA_BYTES).map_err(|_| MEMORY)?;
+    let mut source = BudgetVec::new(&gb).map_err(|_| MEMORY)?;
+    let catalog = active(hub.db, &mut source, &gb)?;
+    let text: &[u8] = if catalog.is_some() {
+        source.as_slice()
+    } else {
+        EMPTY_SCHEMA
+    };
+    let s = Schema::parse(text, &gb).map_err(Fail::Schema)?;
+    let plans = match catalog {
+        Some(_) => Some(Plans::new(&s, &gb).map_err(Fail::Plan)?),
+        None => None,
+    };
+    let mut catalog = catalog;
+    if let Some(c) = catalog.as_mut() {
+        c.bind(&s, &gb)
+            .map_err(|e| Fail::Catalog("binding the catalog", e))?;
+    }
+    let mut roles = [None; ROLES_MAX];
+    let mut blobs = [false; ROLES_MAX];
+    for ((slot, b), r) in roles.iter_mut().zip(blobs.iter_mut()).zip(hub.cfg.roles()) {
+        *slot = s.role(r.name());
+        *b = slot.is_some_and(|x| takes_blob(&s, x));
+    }
+    // The pool's executors and the writer's, each within its own share.
+    let eb = budget
+        .child((hub.cfg.executors as usize + 1).saturating_mul(EXEC_BYTES))
+        .map_err(|_| MEMORY)?;
+    let new_exec = || -> Result<Option<Executor<'_>>, Fail> {
+        match (plans.as_ref(), catalog.as_ref()) {
+            (Some(p), Some(cat)) => {
+                let b = eb.child(EXEC_BYTES).map_err(|_| MEMORY)?;
+                Executor::new(&s, p, cat, &hub.key, &b)
+                    .map(Some)
+                    .map_err(|e| Fail::Exec("an executor", e))
+            }
+            _ => Ok(None),
+        }
+    };
+    let n = if catalog.is_some() {
+        hub.cfg.executors as usize
+    } else {
+        0
+    };
+    let mut pool = td_alloc::with_capacity(n).map_err(|_| MEMORY)?;
+    for _ in 0..n {
+        if let Some(e) = new_exec()? {
+            td_alloc::push(&mut pool, Mutex::new(e)).map_err(|_| MEMORY)?;
+        }
+    }
+    let wexec = new_exec()?;
+    let gen = Gen {
+        s: &s,
+        cat: catalog.as_ref(),
+        roles,
+        blobs,
+        pool: pool.as_slice(),
+    };
+    // The writer's: a migration's source, schema, plans and builder.
+    let wb = budget
+        .child(SOURCE_MAX + SCHEMA_BYTES + EXEC_BYTES)
+        .map_err(|_| MEMORY)?;
+    let mut wsrc = td_alloc::BudgetVec::with_capacity(&wb, SOURCE_MAX).map_err(|_| MEMORY)?;
+    let pending = match gen.cat {
+        Some(_) => {
+            let snap = hub
+                .db
+                .snapshot()
+                .map_err(|e| Fail::Store("a snapshot", e))?;
+            Pending::read(&snap, &mut wsrc)
+                .map_err(|e| Fail::Catalog("the pending migration", e))?
+        }
+        None => None,
+    };
+    let mut slots = td_alloc::with_capacity(conns.len()).map_err(|_| MEMORY)?;
+    for c in conns.iter_mut() {
+        td_alloc::push(&mut slots, Mutex::new(Slot { conn: c })).map_err(|_| MEMORY)?;
+    }
+    hub.engine
+        .memory
+        .store(budget.used() as u64, Ordering::Relaxed);
+    hub.begin_generation();
+    let end = std::thread::scope(|sc| {
+        let slots = slots.as_slice();
+        let gen = &gen;
+        let w = writer::Writer::new(hub, engine, gen, slots, wexec, &wb);
+        let writer = std::thread::Builder::new()
+            .name("td-db-writer".into())
+            .stack_size(WRITER_STACK)
+            .spawn_scoped(sc, move || w.run(wsrc, pending));
+        let writer = match writer {
+            Ok(w) => w,
+            Err(e) => {
+                hub.log.line(format_args!("the writer's thread: {e}"));
+                hub.fail();
+                hub.end_generation();
+                hub.writer_done.store(true, Ordering::SeqCst);
+                return End::Failed;
+            }
+        };
+        let mut ok = std::thread::Builder::new()
+            .name("td-db-checkpoint".into())
+            .stack_size(SMALL_STACK)
+            .spawn_scoped(sc, move || checkpointer(hub))
+            .is_ok();
+        for (i, slot) in slots.iter().enumerate() {
+            let admin = i >= hub.cfg.connections as usize;
+            ok &= std::thread::Builder::new()
+                .name("td-db-conn".into())
+                .stack_size(CONN_STACK)
+                .spawn_scoped(sc, move || conn::run(hub, gen, i, slot, admin))
+                .is_ok();
+        }
+        if !ok {
+            hub.log.line(format_args!("a thread did not start"));
+            hub.fail();
+        }
+        let end = std::thread::ScopedJoinHandle::join(writer).unwrap_or(End::Failed);
+        hub.end_generation();
+        hub.writer_done.store(true, Ordering::SeqCst);
+        end
+    });
+    if end == End::Failed {
+        hub.fail();
+    }
+    Ok(end)
+}

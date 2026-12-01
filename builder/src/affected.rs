@@ -5454,6 +5454,7 @@ fn parse_gate_crate(name: &str, manifest: &str) -> Result<GateCrate, String> {
             "trusted-test-root" => {
                 out.trusted_test_root = match value.split('#').next().map(str::trim) {
                     Some("\"shell\"") => Some("shell"),
+                    Some("\"private\"") => Some("private"),
                     _ => gate_bool(name, "trusted-test-root", value.trim())?.then_some("1"),
                 };
             }
@@ -6839,10 +6840,10 @@ fn crate_cargo_command(krate: &GateCrate, action: &str) -> Result<String, String
 fn crate_test_command(krate: &GateCrate) -> Result<String, String> {
     let mut cmd = crate_cargo_command(krate, "test")?;
     if let Some(mode) = krate.trusted_test_root {
-        cmd.push_str(if mode == "shell" {
-            " --config 'env.TD_TEST_TRUSTED_ROOT.value=\"shell\"' --config 'env.TD_TEST_TRUSTED_ROOT.force=true'"
-        } else {
-            " --config 'env.TD_TEST_TRUSTED_ROOT.value=\"1\"' --config 'env.TD_TEST_TRUSTED_ROOT.force=true'"
+        cmd.push_str(match mode {
+            "shell" => " --config 'env.TD_TEST_TRUSTED_ROOT.value=\"shell\"' --config 'env.TD_TEST_TRUSTED_ROOT.force=true'",
+            "private" => " --config 'env.TD_TEST_TRUSTED_ROOT.value=\"private\"' --config 'env.TD_TEST_TRUSTED_ROOT.force=true'",
+            _ => " --config 'env.TD_TEST_TRUSTED_ROOT.value=\"1\"' --config 'env.TD_TEST_TRUSTED_ROOT.force=true'",
         });
     }
     Ok(cmd)
@@ -12687,6 +12688,7 @@ mod tests {
             ("td-yes", "true"),
             ("td-no", "false"),
             ("td-profile", "\"shell\""),
+            ("td-strict", "\"private\""),
         ] {
             let dir = root.join(name);
             std::fs::create_dir(&dir).unwrap();
@@ -12705,8 +12707,12 @@ mod tests {
                     command.contains("TD_TEST_TRUSTED_ROOT"),
                     command.starts_with("cargo test ")
                         && (command.contains("td-yes/Cargo.toml")
-                            || command.contains("td-profile/Cargo.toml")),
+                            || command.contains("td-profile/Cargo.toml")
+                            || command.contains("td-strict/Cargo.toml")),
                 );
+                if command.starts_with("cargo test ") && command.contains("td-strict/Cargo.toml") {
+                    assert!(command.contains("TD_TEST_TRUSTED_ROOT.value=\"private\""));
+                }
                 if command.starts_with("cargo test ") && command.contains("td-profile/Cargo.toml") {
                     assert!(command.contains("TD_TEST_TRUSTED_ROOT.value=\"shell\""));
                 }

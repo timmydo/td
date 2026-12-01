@@ -3,7 +3,7 @@ name = "td-db-server"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "td-db's server side: the statement executor, and later the process that serves a store"
+description = "td-db's server side: the statement executor and the process that serves a store"
 
 # Own workspace root, so cargo behaves the same from the main checkout as
 # from a worktree nested under it.
@@ -11,6 +11,11 @@ description = "td-db's server side: the statement executor, and later the proces
 
 [package.metadata.td-gate]
 clippy-all-targets = true
+# The process tests check their sockets as td-fs does: every ancestor
+# root's or the test user's and written by no group or other. The check
+# host's identity map shows root's directories as the overflow UID, and
+# the default trusted root's `/` and `/tmp` are mode 1777.
+trusted-test-root = "private"
 
 [dependencies]
 td-alloc = { path = "../td-alloc" }
@@ -18,6 +23,7 @@ td-db = { path = "../td-db" }
 td-db-client = { path = "../td-db-client" }
 td-db-plan = { path = "../td-db-plan" }
 td-db-types = { path = "../td-db-types" }
+td-fs = { path = "../td-fs" }
 td-primitives = { path = "../td-primitives" }
 
 [lints.rust]

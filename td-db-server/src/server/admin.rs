@@ -1,0 +1,221 @@
+//! The bodies of the admin requests this server answers (DESIGN.md
+//! §16, "Admin requests"), which the wire frames opaquely: shared by
+//! the server, its command line and tests.
+//!
+//! ```text
+//! Stats       empty                      Stream* (text), Status
+//! Checkpoint  [stop:u8]                  Status ok commit_seq:u64
+//! Prepare     last:u8 source-bytes       Status ok received:u32, or,
+//!                                        the last: ok begun:u8
+//!                                        version:u64 changes:u32*16
+//! Activate    op:u8 op_id[16]            Status ok commit_seq:u64
+//!             0 activate, 1 begin,       version:u64
+//!             2 cancel
+//! ```
+//!
+//! A `Status` body is `code:u8`: 0 ok and its fields, 1 refused and a
+//! message (`len:u8` and UTF-8). `Verify`, `Backup`, `Follow`,
+//! `SetBarrier` and `Grow` are answered `Denied`: section 17's steps
+//! build the first four, and a store grows offline.
+
+use std::io::{Read, Write};
+use td_db_client::schema::migrate::Changes;
+use td_db_client::wire::{Admin, Answer, Head, Kind, Request, BODY_MAX, HEAD};
+
+/// What an admin request was answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reply {
+    /// `Status`: its body's length, at the front of the buffer.
+    Status(usize),
+    /// Another answer: its kind, and a message's length at the front.
+    Other(Kind, usize),
+}
+
+/// Why an admin call failed.
+#[derive(Debug)]
+pub enum CallError {
+    Io(std::io::Error),
+    /// A frame that does not encode or decode.
+    Wire,
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CallError::Io(e) => write!(f, "{e}"),
+            CallError::Wire => f.write_str("a malformed frame"),
+        }
+    }
+}
+
+/// The most of a `Prepare` source one frame carries.
+pub const PREPARE_CHUNK: usize = BODY_MAX - 1;
+
+/// Send admin request `admin` with `body` over `s` and read its answer
+/// into `buf`, a frame's size: each `Stream` frame's body to
+/// `stream`, then the `Status` body or another answer's message moved
+/// to the front of `buf`.
+pub fn call<S: Read + Write>(
+    s: &mut S,
+    admin: Admin,
+    body: &[u8],
+    buf: &mut [u8],
+    stream: &mut dyn FnMut(&[u8]),
+) -> Result<Reply, CallError> {
+    let n = Request::Admin { admin, body }
+        .encode(buf)
+        .map_err(|_| CallError::Wire)?;
+    s.write_all(buf.get(..n).ok_or(CallError::Wire)?)
+        .map_err(CallError::Io)?;
+    loop {
+        s.read_exact(buf.get_mut(..HEAD).ok_or(CallError::Wire)?)
+            .map_err(CallError::Io)?;
+        let head =
+            Head::parse(buf.get(..HEAD).ok_or(CallError::Wire)?).map_err(|_| CallError::Wire)?;
+        let end = HEAD + head.body;
+        s.read_exact(buf.get_mut(HEAD..end).ok_or(CallError::Wire)?)
+            .map_err(CallError::Io)?;
+        let body = buf.get(HEAD..end).ok_or(CallError::Wire)?;
+        let (keep, reply) = match Answer::decode(head, body).map_err(|_| CallError::Wire)? {
+            Answer::Stream(b) => {
+                stream(b);
+                continue;
+            }
+            Answer::Status(b) => (b.len(), Reply::Status(b.len())),
+            // A message is `len:u8` and its bytes.
+            Answer::Busy(m) | Answer::Denied(m) | Answer::Fatal(m) => {
+                (m.len(), Reply::Other(head.kind, m.len()))
+            }
+            _ => return Ok(Reply::Other(head.kind, 0)),
+        };
+        let from = match reply {
+            Reply::Status(_) => HEAD,
+            Reply::Other(..) => HEAD + 1,
+        };
+        if buf.get(from..from + keep).is_none() {
+            return Err(CallError::Wire);
+        }
+        buf.copy_within(from..from + keep, 0);
+        return Ok(reply);
+    }
+}
+
+pub const OK: u8 = 0;
+pub const REFUSED: u8 = 1;
+
+/// `Activate`'s operations.
+pub const ACTIVATE: u8 = 0;
+pub const BEGIN: u8 = 1;
+pub const CANCEL: u8 = 2;
+
+/// `Checkpoint`'s body asking the server to stop once it is durable.
+pub const STOP: u8 = 1;
+
+/// The changes a prepared migration makes, in their declared order.
+pub fn changes_words(c: &Changes) -> [u32; 16] {
+    [
+        c.tables_added,
+        c.columns_added,
+        c.indexes_added,
+        c.indexes_built,
+        c.indexes_removed,
+        c.checks_validated,
+        c.checks_removed,
+        c.foreign_keys_validated,
+        c.foreign_keys_removed,
+        c.statements_added,
+        c.statements_removed,
+        c.roles_added,
+        c.roles_removed,
+        c.channels_added,
+        c.channels_removed,
+        c.program,
+    ]
+}
+
+/// Write a refusal's body into `out`; its length.
+pub fn refused(out: &mut [u8], message: &str) -> usize {
+    let m = message.as_bytes();
+    let n = m.len().min(255).min(out.len().saturating_sub(2));
+    if let Some(b) = out.get_mut(0) {
+        *b = REFUSED;
+    }
+    if let Some(b) = out.get_mut(1) {
+        *b = n as u8;
+    }
+    if let (Some(d), Some(s)) = (out.get_mut(2..2 + n), m.get(..n)) {
+        d.copy_from_slice(s);
+    }
+    2 + n
+}
+
+/// A writer of an ok `Status` body.
+pub struct Body<'b> {
+    out: &'b mut [u8],
+    at: usize,
+}
+
+impl<'b> Body<'b> {
+    pub fn ok(out: &'b mut [u8]) -> Self {
+        if let Some(b) = out.get_mut(0) {
+            *b = OK;
+        }
+        Self { out, at: 1 }
+    }
+
+    pub fn bytes(&mut self, b: &[u8]) -> &mut Self {
+        let end = self.at.saturating_add(b.len());
+        if let Some(d) = self.out.get_mut(self.at..end) {
+            d.copy_from_slice(b);
+            self.at = end;
+        }
+        self
+    }
+
+    pub fn u8(&mut self, v: u8) -> &mut Self {
+        self.bytes(&[v])
+    }
+
+    pub fn u32(&mut self, v: u32) -> &mut Self {
+        self.bytes(&v.to_le_bytes())
+    }
+
+    pub fn u64(&mut self, v: u64) -> &mut Self {
+        self.bytes(&v.to_le_bytes())
+    }
+
+    pub fn len(&self) -> usize {
+        self.at
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.at <= 1
+    }
+}
+
+/// A `Status` body read: ok and its fields, or the refusal's message.
+pub fn status(body: &[u8]) -> Result<&[u8], &str> {
+    match body.split_first() {
+        Some((&OK, rest)) => Ok(rest),
+        Some((&REFUSED, rest)) => {
+            let n = rest.first().map_or(0, |n| usize::from(*n));
+            Err(rest
+                .get(1..1 + n)
+                .and_then(|m| std::str::from_utf8(m).ok())
+                .unwrap_or("refused"))
+        }
+        _ => Err("a status of another shape"),
+    }
+}
+
+/// The `u64` at `at` of a status's fields.
+pub fn u64_at(fields: &[u8], at: usize) -> Option<u64> {
+    let b = fields.get(at..at.checked_add(8)?)?;
+    Some(u64::from_le_bytes(<[u8; 8]>::try_from(b).ok()?))
+}
+
+/// The `u32` at `at` of a status's fields.
+pub fn u32_at(fields: &[u8], at: usize) -> Option<u32> {
+    let b = fields.get(at..at.checked_add(4)?)?;
+    Some(u32::from_le_bytes(<[u8; 4]>::try_from(b).ok()?))
+}

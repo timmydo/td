@@ -1,24 +1,20 @@
 //! The wire end to end (DESIGN.md §16, §19): td-db-client's `Client`
-//! over an in-memory connection to a test dispatcher that decodes each
+//! over an in-memory connection to a thin dispatcher that decodes each
 //! request with the shared codec, runs it through the executor and the
-//! engine, and encodes the answer. Production dispatch, sockets and
-//! threads are the serving process's; this is the least that shows the
-//! two sides agree: `Hello`, queries paged to their end as the reference
+//! engine, and answers it by the serving process's own mapping,
+//! `server::answer`. Sockets and threads are the serving process's,
+//! tested over its sockets in `tests/process.rs`; this shows the two
+//! sides agree in one process, where losses are staged exactly: `Hello`, queries paged to their end as the reference
 //! says, continuations altered and refused, transactions committed and
 //! aborted, a connection lost after its `Txn` resolved to the truth,
 //! grants, and `SchemaChanged` after an activation.
 //!
-//! Its answers are the ones §16 lets each request take, the mapping the
-//! serving process keeps: a query's `Constraint`, `Budget` and `Invalid`
-//! abort, call 0, and its `SchemaChanged` is that frame; a store error
-//! under a query or a resolve, or a group that failed whole, is `Busy`,
-//! `Corrupt` or else `Fatal`; only a transaction the engine rejected
-//! unrun aborts `Space` or `Invalid`.
+//! Its answers are `server::answer`'s, which states the mapping.
 
 use super::migrate::{act, activate, stored, IDS_V1};
 use super::*;
-use td_db::engine::{Abort as EAbort, ResolveRequest};
-use td_db::error::Error as DbError;
+use crate::server::answer;
+use td_db::engine::ResolveRequest;
 use td_db_client::client::{
     Class, Client, Continuation, Error as CError, Outcome as COutcome, Refusal, Resolved,
     Transport, TransportError,
@@ -89,13 +85,8 @@ impl<'a, 'd, 's> Server<'a, 'd, 's> {
     }
 
     fn grants(&self, statement: u16) -> bool {
-        let Some(r) = self.role_index() else {
-            return false;
-        };
-        self.s
-            .statements()
-            .get(usize::from(statement))
-            .is_some_and(|st| st.roles & (1 << r) != 0)
+        self.role_index()
+            .is_some_and(|r| answer::grants(self.s, r, statement))
     }
 
     fn answer(&mut self, a: Answer<'_>) {
@@ -230,55 +221,8 @@ impl<'a, 'd, 's> Server<'a, 'd, 's> {
                     continuation: &cont,
                 })
             }
-            Err(ExecError::SchemaChanged) => self.answer(Answer::SchemaChanged),
-            Err(ExecError::Constraint(code)) => self.aborted(AbortReason::Constraint(code), 0),
-            Err(ExecError::Budget(_)) => self.aborted(AbortReason::Budget, 0),
-            Err(ExecError::Invalid(_)) => self.aborted(AbortReason::Invalid, 0),
-            Err(ExecError::Store(e)) => self.store_error(e),
+            Err(e) => self.answer(answer::query_error(&e)),
         }
-    }
-
-    fn aborted(&mut self, reason: AbortReason, call: u8) {
-        self.answer(Answer::Aborted { reason, call })
-    }
-
-    /// A store error answering a request that may not abort for it: a
-    /// query, a resolve, or a group that failed whole. Only the answers
-    /// any request may take: `Busy`, `Corrupt`, else `Fatal`.
-    fn store_error(&mut self, e: DbError) {
-        match e {
-            DbError::Busy(m) => self.answer(Answer::Busy(m)),
-            DbError::Corrupt(_) | DbError::BlobCorrupt(_) => self.answer(Answer::Corrupt {
-                blob: None,
-                message: "",
-            }),
-            _ => self.answer(Answer::Fatal("store")),
-        }
-    }
-
-    /// The engine refused a transaction unrun: nothing applied, so its
-    /// `Space` and `Invalid` are definite aborts.
-    fn rejected(&mut self, e: DbError) {
-        match e {
-            DbError::Space => self.aborted(AbortReason::Space, 0),
-            DbError::Invalid(_) => self.aborted(AbortReason::Invalid, 0),
-            e => self.store_error(e),
-        }
-    }
-
-    /// The canonical request bytes the receipt's digest covers: each
-    /// call's persistent statement id and its arguments as sent.
-    fn canonical(&self, calls: &wire::Calls<'_>) -> (Vec<u8>, Vec<u32>) {
-        let mut bytes = vec![];
-        let mut ids = vec![];
-        for c in calls.iter() {
-            let id = self.cat.statements()[usize::from(c.statement)];
-            ids.push(id);
-            bytes.extend(id.to_be_bytes());
-            bytes.extend((c.args.bytes().len() as u32).to_be_bytes());
-            bytes.extend(c.args.bytes());
-        }
-        (bytes, ids)
     }
 
     fn txn(&mut self, head: &TxnHead, calls: &wire::Calls<'_>) {
@@ -298,7 +242,10 @@ impl<'a, 'd, 's> Server<'a, 'd, 's> {
             };
         }
         assert_eq!(calls.iter().count(), calls.len());
-        let (request, ids) = self.canonical(calls);
+        let mut request = vec![0u8; BUF + 4096];
+        let mut ids = [0u32; wire::CALLS_MAX];
+        let (len, n) = answer::canonical(self.cat, calls, &mut request, &mut ids).unwrap();
+        let (request, ids) = (&request[..len], &ids[..n]);
         let role_id = self.role_id();
         let version = self.cat.version();
         let prog = self.ex.command(self.role, &cs[..calls.len()]);
@@ -308,41 +255,17 @@ impl<'a, 'd, 's> Server<'a, 'd, 's> {
             epoch: head.epoch,
             expires_ms: head.expires_ms,
             schema_version: version,
-            statements: &ids,
-            request: &request,
+            statements: ids,
+            request,
             deadline_ns: u64::MAX,
             program: &prog,
         };
-        let o = self.e.run_group(&[Request::Txn(r)]);
-        let o = match o {
+        let o = match self.e.run_group(&[Request::Txn(r)]) {
             Ok(g) => g.results()[0],
-            Err(e) => return self.store_error(e),
+            Err(e) => return self.answer(answer::store_error(&e)),
         };
-        let a = |reason| Answer::Aborted { reason, call: 0 };
-        match o {
-            Outcome::Committed(seq) => {
-                let result = self.e.answer_result(0).unwrap_or_default().to_vec();
-                self.answer(Answer::Committed {
-                    commit_seq: seq,
-                    withheld: false,
-                    result: &result,
-                })
-            }
-            Outcome::Aborted(EAbort::Constraint { call, code }) => {
-                self.aborted(AbortReason::Constraint(code), call)
-            }
-            Outcome::Aborted(EAbort::Budget { call }) => self.aborted(AbortReason::Budget, call),
-            Outcome::Aborted(EAbort::Deadline { call }) => {
-                self.aborted(AbortReason::Deadline, call)
-            }
-            Outcome::Aborted(EAbort::SchemaChanged) => self.answer(Answer::SchemaChanged),
-            Outcome::Aborted(EAbort::Expired) => self.answer(a(AbortReason::Expired)),
-            Outcome::Aborted(EAbort::Abandoned) => self.answer(a(AbortReason::Abandoned)),
-            Outcome::Aborted(EAbort::Mismatch) => self.answer(a(AbortReason::Mismatch)),
-            Outcome::Aborted(EAbort::EpochChanged) => self.answer(a(AbortReason::EpochChanged)),
-            Outcome::Rejected(e) => self.rejected(e),
-            Outcome::Absent | Outcome::Forgotten => self.answer(Answer::Fatal("not a txn's")),
-        }
+        let result = self.e.answer_result(0).map(<[u8]>::to_vec);
+        self.answer(answer::txn(&o, result.as_deref()))
     }
 
     fn resolve(&mut self, r: &Resolve) {
@@ -350,14 +273,7 @@ impl<'a, 'd, 's> Server<'a, 'd, 's> {
         let cat = self.cat;
         let role = self.role_index().unwrap();
         // The role holds every statement a receipt lists, by id.
-        let holds = |ids: &[u32]| {
-            ids.iter().all(|id| {
-                cat.statements()
-                    .iter()
-                    .position(|x| x == id)
-                    .is_some_and(|i| s.statements()[i].roles & (1 << role) != 0)
-            })
-        };
+        let holds = |ids: &[u32]| answer::holds(s, cat, role, ids);
         let req = ResolveRequest {
             role: self.role_id(),
             op_id: r.op_id,
@@ -367,24 +283,10 @@ impl<'a, 'd, 's> Server<'a, 'd, 's> {
         };
         let o = match self.e.run_group(&[Request::Resolve(req)]) {
             Ok(g) => g.results()[0],
-            Err(e) => return self.store_error(e),
+            Err(e) => return self.answer(answer::store_error(&e)),
         };
-        match o {
-            Outcome::Committed(seq) => {
-                let result = self.e.answer_result(0).map(<[u8]>::to_vec);
-                self.answer(Answer::Committed {
-                    commit_seq: seq,
-                    withheld: result.is_none(),
-                    result: result.as_deref().unwrap_or_default(),
-                })
-            }
-            Outcome::Aborted(EAbort::Abandoned) => self.aborted(AbortReason::Abandoned, 0),
-            Outcome::Aborted(EAbort::Mismatch) => self.aborted(AbortReason::Mismatch, 0),
-            Outcome::Absent => self.answer(Answer::Absent),
-            Outcome::Forgotten => self.answer(Answer::Forgotten),
-            Outcome::Rejected(e) => self.store_error(e),
-            Outcome::Aborted(_) => self.answer(Answer::Fatal("not a resolve's")),
-        }
+        let result = self.e.answer_result(0).map(<[u8]>::to_vec);
+        self.answer(answer::resolve(&o, result.as_deref()))
     }
 }
 

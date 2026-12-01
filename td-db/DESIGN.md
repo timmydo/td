@@ -165,12 +165,27 @@ snapshotted while it serves. These four value-pinned calls are
 receives an opened `File` and never makes them. A later `ENOSPC` is an
 I/O failure (section 7).
 
+`td-db-server create --store FILE [--size N] [--log N] [--schema
+FILE]` makes the file with mode 0600 (`create_new`, never over an
+existing one), locks it, runs the sequence above, writes the store and
+its first checkpoint and syncs the directory. Given a schema source it
+activates that source as the store's first version in the same run,
+one activation from no catalog (section 15); without one the store
+holds no catalog, every role's `Hello` is answered `SchemaChanged`,
+and the admin prepares and activates a first version online (section
+16). Bootstrapping at create keeps a freshly created store servable
+without an admin step; the online path is the same `Prepare` and
+`Activate` every later version takes.
+
 The file never grows on a request path and never shrinks. `grow --to`
 appends zeros, `sync_all`s, and publishes the new block count in the next
-superblock. Shrinking is export and import. Sizes: 4 MiB to 128 GiB,
-default 8 GiB; log area 1 MiB to 4 GiB, an even number of blocks and at
-most a quarter of the file, default 256 MiB; the ring's capacity is half
-the area. The small minimums serve tests and tiny stores.
+superblock. It runs only on a store no process serves: `td-db-server
+grow --store FILE --to N` takes the lock, recovers and checkpoints the
+store, then grows it; the admin socket's `Grow` is answered `Denied`.
+Shrinking is export and import. Sizes: 4 MiB to 128 GiB, default 8 GiB;
+log area 1 MiB to 4 GiB, an even number of blocks and at most a quarter
+of the file, default 256 MiB; the ring's capacity is half the area.
+The small minimums serve tests and tiny stores.
 
 All I/O is `FileExt::read_exact_at` and one `write_at` per write on
 whole sectors or blocks, `sync_data` for durability. A write that
@@ -969,7 +984,7 @@ growth.
 | --- | --- |
 | Page frames | `cache_frames` × 8,280 B |
 | Connection slot | 768 KiB: request, response and execution arenas of 256 KiB |
-| Thread stacks | 256 KiB per connection thread |
+| Thread stacks | 1 MiB per connection thread |
 | Free set | 6 bitmaps of `block_count` / 8 B, 512 KiB group log |
 | Reader slots | 24 B each |
 | Writer overlay and group buffer | 16 MiB + 8 MiB |
@@ -988,6 +1003,33 @@ node kind, about 450 bytes a token (1.2 MiB for td-mta's schema), at
 most 20.5 MiB at the 65,536-entry cap; its parse holds 72 bytes a token
 more, at most 4.5 MiB, until it ends. Plans keep at most 4 MiB, their
 scratch included while they are made.
+
+As built (section 16) a slot holds three 260 KiB frame buffers and 1,024
+blob handles, 812 KiB. Executors are not per slot but a pool:
+`executors` of them (default the connections, at most 16) that the
+connections' queries share, each role within its share and a query
+finding none answered `Busy` (section 16), and the writer's own, which
+runs every group's commands and the trigram steps. One is about 2.2 MiB
+for a small schema (its arena, row and key scratch, foreign key queue
+and continuation state, which section 13 sizes) and is held to 8 MiB: a
+`Prepare` whose schema's executor does not fit is refused, so that no
+activation leaves a server that cannot start its pool. The budget's
+ceiling is
+
+```text
+(connections + 2) × 812 KiB      every slot's buffers, the admin's two
++ 3 × 1 MiB                      the admin's sources and the writer's
++ 2 × 32 MiB                     the active schema and a prepared one
++ (executors + 2) × 8 MiB        the pool, the writer's and a builder's
+```
+
+314 MiB with the defaults (128 connections, 16 executors). Measured
+with the defaults and a small schema the budget holds 148 MB, 115 MB
+with one executor (2.2 MB each); the process is a few MB resident at
+start, a buffer's pages touched as it is used. A connection thread's
+stack is 1 MiB of address space, of which it touches what it uses,
+and the writer's 8 MiB, holding a group's 64 calls of 64. The slots'
+buffers are most of it and the first place to look for memory.
 
 ## 11. Blobs
 
@@ -2428,22 +2470,147 @@ row but a write to it, which writes the table's format.
 ### Process
 
 `td-db-server serve --store FILE --run DIR --config FILE`, one store per
-process, supervised by td-svc. Threads, all created at start:
+process, supervised by td-svc. Threads:
 
 - one **writer**;
-- one **checkpoint** thread (checkpoints, early write-out, scrub,
-  archive);
-- one **acceptor** per role socket;
-- `connections` **connection** threads (default 128, ceiling 1,024),
-  each owning a slot's arenas and reader slot.
+- one **checkpoint** thread (early write-out; scrub and archive come
+  with section 17's steps);
+- one **acceptor** per role socket and one for the admin's;
+- `connections` **connection** threads (default 128, ceiling 508),
+  each owning a slot's buffers and two reader slots (a held snapshot
+  and a `Hello`'s or query's beside it), and two more for the admin's
+  slots; four reader slots more serve the writer and the checkpoint
+  thread, so `Begin` and `Hello` never find the readers full.
+
+As built the checkpoint itself runs on the writer between groups
+(section 6), so no checkpoint races a group; the checkpoint thread
+writes a quarter-dirty cache out early, which is safe beside the writer.
+The acceptors and every slot's buffers live as long as the process. The
+writer, the checkpoint thread and the connection threads live for one
+**generation**: the span one active schema serves. An activation ends
+it: the writer closes its queue and answers what is queued
+(`SchemaChanged` for a `Txn`, `Busy` otherwise), each connection thread
+returns between requests, and the next generation reads the new catalog,
+builds its executor pool and starts them again over the same slots,
+whose streams, snapshots, uploads, tickets and partly read frames carry
+over. The activation's answer is posted only once the generation is
+marked ending, so a request read after it, its admin's or a client's it
+told, is the next generation's. A connection bound by `Hello` to the old
+digest is answered `SchemaChanged` for every `Query`, `Txn` and
+`Resolve` after; one reconnects with the new digest. A swap waits for
+each connection thread to finish the request it is serving: at most the
+statement deadline, one frame of a page written while its executor is
+held (1 s), and two write timeouts (its last rows and `Done`, or its
+refusal), 26 s with the defaults, then a tick, every frame's write
+bounded by the clock and not by the socket's per-wait timeout, which a
+peer reading a little at a time would stretch; a `Wait` ends at the
+swap. A committed cancel of a begun migration ends the generation too:
+its `Begin` took tree ids the generation's catalog does not know, and a
+migration prepared next must start from the store's.
 
 std has no readiness API, so each connection is a blocking thread with
-`set_read_timeout` and `set_write_timeout`. An acceptor hands a stream
-to a free slot within its role's quota or closes it after one `Busy`
-frame. Each role has a reserved slot count so that one role's pool
-cannot exhaust another's, and the admin role always has two. A
-connection idle inside a snapshot past 10 s, or outside one past its
-role's idle limit, is closed.
+`set_read_timeout` (a 100 ms tick, so a thread sees the end of a
+generation or a stop) and `set_write_timeout` (the configuration's). A
+connection reads a frame into its slot's buffer and answers queries,
+snapshots, uploads, reads, `Wait`, `Now` and `Stats` itself; it queues a
+`Txn`, a `Resolve` or one of the writer's admin requests on the writer's
+queue, a ring of slot numbers that never holds more than the slots, and
+waits unlocked for the writer to post the answer into its buffer; should
+the writer return without posting it, the wait ends within a tick of
+that and answers `Busy`. The writer takes up to 64 queued slots at once,
+client requests or one admin request alone, and runs the client ones as
+one engine call on its own executor; while a migration is begun each
+group is one request, whose program runs through the builder's hook
+(section 15). Between groups it runs one maintenance step, in this
+order: a checkpoint when due; the pending migration's next work (a
+pending trigram merge, a build step, a program command); receipts past
+their horizon and those of roles the catalog no longer names (section
+12); each active trigram index's merge before its vacuum (section 14). A
+step aborted `Budget` runs again with half its slice, and a committed
+one doubles it back toward its ceiling. One that still aborts at a slice
+of one, or fails otherwise, backs its kind (the migration's work, or the
+trigram steps) off for a second, so that the other kinds still run. Dead
+roles' receipts are swept until none is left, then not looked for again
+in the generation.
+
+An acceptor hands a stream to a free slot within its role's quota or
+closes it after one `Busy` frame. A role holds at most its quota, and
+past its reserve only while the slots no role reserves are not all
+taken, so that one role's pool cannot exhaust another's; the admin
+role always has two slots of its own. A connection idle inside a
+snapshot past 10 s, or outside one past its role's idle limit, both
+counted from its last answer or byte read, is closed; so is one whose
+frame does not decode.
+
+Queries share a pool of `executors` (section 10), and `Hello` needs
+none. A role holds at most its `executors` of them at once and always
+has its `executor-reserve`: by default each role reserves one when the
+pool has one for each role (none otherwise) and may take any the other
+roles' reserves leave, so one role cannot take another's. A query past
+its role's share, or finding none free, is answered `Busy`. An executor
+is held only while the query runs: a page's frame written meanwhile must
+go within 1 s or the connection closes, and the last rows and `Done`,
+its continuation copied out, are encoded with it and written after it is
+back in the pool, so a peer that reads nothing holds no executor longer
+than that. Uploads share the store's 16 (section 11): a role holding no
+command with a `blob` parameter is refused `BlobBegin` (`Denied`); a
+connection holds at most `uploads-per-connection` uploads and unlinked
+tickets, and a role's connections together at most its `uploads`, past
+either `Busy`; an upload's deadline is the client's, at most
+`upload-timeout-ms`. A share returns when a commit links the ticket, its
+deadline passes, a new `BlobBegin` drops the upload, or the connection
+closes. The shares guarantee a role its uploads only while the roles'
+`uploads` sum to at most 16, which the defaults give four roles.
+
+The configuration is a text file of `key value` lines, `#` starting a
+comment; every key at most once, an unknown key or a value out of
+range refused with its line number, parsed without allocating:
+
+```text
+connections 128            # 1 to 508 role slots
+executors 16               # 1 to the connections; default min(it, 16)
+cache-frames 8192          # 1,024 to 4,194,304
+snapshot-max-ms 30000      # 1 to 300,000
+statement-deadline-ms 5000 # 1 to 30,000
+blob-max 67108864          # 1 to 1 GiB
+upload-timeout-ms 300000   # 1 to 3,600,000
+uploads-per-connection 2   # 1 to 16
+write-timeout-ms 10000
+admin-idle-ms 600000
+role NAME group GID [reserve N] [quota N] [idle-ms N] [uploads N]
+     [executors N] [executor-reserve N]                  # one line
+```
+
+A role is named as the schema declares it, `admin` excepted; its group
+is numeric; its quota defaults to every slot, its idle limit to 60 s and
+its uploads to 4 (0 to 16), and its executor share as above, the
+reserves at most the pool. At most 16 roles, and their reserves at most
+the slots. A role the configuration names and the active schema does not
+declare is answered `Denied` at `Hello`.
+
+Memory is one budget drawn at start (section 10): every slot's three
+frame buffers (request, answer, rows) and 1,024 blob handles, the
+admin slots' 1 MiB sources, and per generation two schemas (the active
+one and a prepared migration's), the executor pool, the writer's
+executor and a builder's. Nothing is allocated per request: a page's
+rows go out a frame at a time from the slot's buffer, and a `Txn`'s
+canonical bytes are built in it.
+
+Supervision: the exit status is 0 after an orderly stop, 1 when the
+store fails (section 7) or cannot be opened, 2 on a usage or
+configuration error. SIGTERM keeps its default action: catching it
+needs a signal syscall surface, and recovery makes a stop by signal as
+safe as a crash. The orderly stop is the admin's `Checkpoint` with
+body `[1]` (`td-db-server stop --run DIR`): the writer checkpoints,
+answers, and the server closes its sockets and exits 0. Each acceptor,
+blocked in `accept`, is woken by a connection of its own made from a
+thread that the stop does not wait for: a full backlog blocks that
+connect, but then `accept` has connections to return anyway, and the
+blocked connect fails when the listener closes. Readiness is
+`td-db-server stats --run DIR`, which exits 0 once the admin socket
+answers, after every socket is bound. The log is lines on stderr, cut
+at 255 bytes and at most 32 a second, the rest counted; nothing is
+logged per request.
 
 Rejected: an event loop (needs `epoll` or `io_uring`, a syscall
 surface); a small worker pool with queued requests (a blob transfer or
@@ -2462,6 +2629,61 @@ to the server's UID. Peer credentials (`UnixStream::peer_cred`) are
 unstable in the pinned toolchain and are not used; if stabilized they
 may be added as a second check, not a replacement. Processes that share
 a group share a role and are not distinguished.
+
+As built the server creates `DIR/<role>` (or takes over one of its
+own), sets its group and mode, binds the socket, then sets the
+socket's group and mode with std's `chown` and permissions, replacing
+a stale socket of its own and refusing a path it does not own. The
+admin's is `DIR/admin/socket`, 0600 in a 0700 directory. `DIR` itself
+must be a directory of the server's UID that neither group nor others
+may write, checked before anything is bound. Sockets are removed at an
+orderly stop and replaced at the next start after a crash; at start
+the sockets of roles the configuration no longer names are removed,
+and a bind that fails removes the sockets bound before it. Errors
+about these name the path.
+
+### Admin requests
+
+The admin socket takes the admin requests and `Hello`, `Now` and
+`Wait`; a role socket answers an admin request `Denied`. The bodies
+this server gives the opaque admin frames (`server::admin`, shared by
+the server, its command line and tests):
+
+| Request | Body | Answer |
+| --- | --- | --- |
+| `Stats` | empty | `Stream` (text lines), `Status` |
+| `Checkpoint` | `[stop:u8]` | `Status` `commit_seq:u64` |
+| `Prepare` | `last:u8` source bytes | `Status`, see below |
+| `Activate` | `op:u8 op_id[16]` | `Status` `commit_seq:u64 version:u64` |
+
+A `Status` body is `0` and its fields, or `1`, `len:u8` and a message.
+`Prepare`'s source exceeds a frame, so it comes in frames, each with
+`last` 0 answered `0 received:u32`; the last, with `last` 1, has the
+writer parse, plan and classify the whole source against the active
+catalog (`Prepared::next`, or `Prepared::first` on a store without one)
+and answer `0 begun:u8 version:u64` then the sixteen `Changes` counts as
+`u32`, `begun` 1 when it must be begun before it activates. The writer
+takes admin requests one at a time. A later `Prepare` replaces a
+prepared migration not yet begun and is refused while the store has one
+pending; a source refused, or abandoned before its last frame by any
+other request, is dropped, and a `Prepare` frame the writer's queue does
+not take (`Busy` at a swap) is sent again from its first. `Activate`'s
+`op` is 1 to begin it, 0 to activate it (refused, naming why, until its
+builds and program are done), 2 to cancel it; each runs as the admin's
+transaction with the given operation id. A `Begin` that commits and
+whose builder cannot then be made is cancelled at once and answered so,
+rather than left pending with every write `Busy`. Cancel and the pending
+state are the store's record's, not this process's: a server that starts
+on a store with a migration pending resumes it (`Prepared::resume`), and
+if it cannot it logs why, `Stats` says `migration failed`, writes are
+`Busy`, and the admin's cancel ends it. A `Prepare` is refused whose
+schema, plans and catalog with its source do not fit the 32 MiB a
+generation gives them, or whose executor does not fit its 8 MiB, both
+charged to the server's budget (section 10). `Verify`, `Backup` and
+`Follow` are answered `Denied` until section 17's steps build them;
+`SetBarrier` too, and `Grow`, which runs offline (section 3). The
+command line's `prepare`, `begin`, `activate`, `cancel`, `stats` and
+`stop` send these.
 
 ### Protocol
 
@@ -2686,15 +2908,19 @@ or `Txn` `SchemaChanged` once an activation committed after its
 connection's `Hello`: the executor finds the catalog's head another
 version's where it runs, on the snapshot or in the writer (section
 15), and runs nothing. Statement deadline: default 5 s, ceiling 30 s;
-transaction deadline at most 10 s including queueing.
+transaction deadline at most 10 s including queueing. Both count from
+the request's last byte read: a query's is judged at each row it
+yields, past it the page ends `Deadline` (one yielding none ends at
+its plan's bounds); a transaction's is the engine's, so one still
+queued past it aborts `Deadline` unrun.
 
 ### Wake hints, clock, observation
 
 A command's `notify` increments its channel's in-memory counter when
 the transaction commits. `Wait` blocks for at most 30 s until a named
-counter exceeds `since`. Counters start at a random value per server
-start, so a restart reads as a wake. They are hints: a waiter must
-also poll on its own period.
+counter differs from `since`. Counters start at a random value per
+server start, so a restart reads as a wake. They are hints: a waiter
+must also poll on its own period.
 
 The store clock is the server's: `now_ms` is the wall clock read by the
 writer once per group, forced to be at least the previous group's and
@@ -2707,7 +2933,12 @@ stationary until it catches up, and `Stats` reports the gap.
 `Stats` returns, per tree: rows, pages, bytes; per blob store: count,
 bytes, reserved; per slot: role, state, snapshot age, current
 statement, work counters; and log, cache, checkpoint, scrub and clock
-state.
+state. As built it is `name value` text lines: the schema version,
+commit sequence, log use and capacity, clock gap, checkpoints, groups
+and maintenance steps run, the migration's state, snapshots held,
+cache frames and dirty ones, uptime, each role's connections, and per
+occupied slot its role, requests and snapshot age; the per-tree and
+blob counts come with section 17's verify.
 
 ## 17. Backup, shipping and export
 
@@ -2812,7 +3043,7 @@ requires.
 | Inline key + value | 4,000 bytes |
 | Row value | 64 KiB |
 | Blob | default 64 MiB, ceiling 1 GiB; 64 KiB chunks; 64 extents |
-| Blob uploads in progress | 16, 2 GiB reserved in total; deadline at most 1 h |
+| Blob uploads in progress | 16, 2 GiB reserved in total; deadline at most 1 h; as served, 2 a connection and 4 a role by default, the deadline at most `upload-timeout-ms` (300 s) |
 | Blob changes per transaction | 64 |
 | Tables / trees | 256 / 4,096, of which a client's 4,093 |
 | Distinct trees created or dropped per transaction | 8,192 |
@@ -2861,9 +3092,13 @@ requires.
 | Frame | 256 KiB, a body 262,140 bytes; blob data 64 KiB |
 | Rows a query page sends | 65,536 |
 | Wire names / messages | 64 / 255 bytes |
-| Connections | default 128, ceiling 1,024 |
+| Connections | default 128, ceiling 508; the admin's 2 beside them |
+| Executors | a pool of default min(connections, 16), and the writer's; 8 MiB each at most; a role's share by default all but the others' reserves, its reserve one when the pool has one a role |
+| Roles a configuration names | 16 |
+| A slot's buffers | 3 frames and 1,024 blob handles; an admin slot's source 1 MiB |
+| Idle | 10 s inside a snapshot; a role's default 60 s, the admin's 600 s |
 | Snapshot age | default 30 s, ceiling 300 s |
-| Reader slots | default 128, 1 – 1,024 |
+| Reader slots | 1 – 1,024; as served, two a connection slot and four more |
 | Space reserve | max(2%, min(1,024 blocks, 1/16), min(68 blocks, 1/4)) of the grid |
 | Statement / transaction deadline | default 5 s, ceiling 30 s / 10 s |
 | Cache frames | 1,024 minimum, default 8,192 |
@@ -3305,8 +3540,46 @@ answer.
   query and transaction and a new `Hello` with the old digest are
   `SchemaChanged`; and the steady state reserves nothing on the
   client.
-- **Server**: role sockets admit only their group; a role cannot call
-  an ungranted statement; slot quotas, deadlines and idle limits hold.
+  That dispatcher answers through the serving process's own mapping
+  (`server::answer`).
+- **Server**: role sockets admit only their group; a role cannot call an
+  ungranted statement; slot quotas, deadlines and idle limits hold. As
+  built (`td-db-server/tests/process.rs`) the binary is created, served
+  and stopped in a temporary directory and reached by the client over
+  its sockets: each role socket and directory carries its group and
+  modes, and `check_server_socket` accepts it, the admin's
+  `check_private_socket`; `Hello`, paged queries, transactions, a
+  connection lost after its `Txn` resolved `Committed`, `Wait` woken by
+  a notifying commit, a blob uploaded, linked, and read only inside a
+  snapshot that returned it; a role refused an ungranted command, a role
+  the schema does not declare refused, another digest `SchemaChanged`; a
+  role past its quota and a third admin given one `Busy` and closed; an
+  idle connection closed; a migration prepared over two frames, begun,
+  built while a client writes, refused until done, activated, the writer
+  then `SchemaChanged` and every row it wrote found through the new
+  index; a store created without a schema taking its first online; an
+  orderly stop and restart, a second server refused the lock, and a
+  `SIGKILL` to the recorded pid recovering every acknowledged write;
+  both admin slots' checkpoints queued together, each answered, under a
+  writing client, and the stop after; a request longer than the idle
+  limit leaving its connection open; uploads refused a role with no blob
+  command, and held to a connection's and a role's share, returned by a
+  linking commit or a close, the upload deadline held to the
+  configuration's, and a snapshot's blob read refused past its age; a
+  run directory others may write refused by its path, a failed bind
+  leaving no socket, a dropped role's socket removed; and the command
+  line's refusals. The run directories live under a short private parent
+  (`XDG_RUNTIME_DIR` or `HOME`), so socket paths fit and have no
+  world-writable ancestor wherever the checkout is. In process
+  (`src/tests/server.rs`), a builder made to fail after its `Begin`
+  commits: the begin is cancelled and writes go on; an abandoned and a
+  refused `Prepare` leave nothing behind; and a restart that cannot
+  resume its pending migration reports it failed and lets the admin
+  cancel it from the store's record. Two UIDs need a second account, so
+  role separation by group is checked as the sockets' owners, groups and
+  modes. The btrfs flag is checked against the kernel on the test's own
+  filesystem: set on a new file, required at open, refused on a file
+  with bytes; and the raw module is pinned at the source.
 
 The gate runs fixed seeds and a bounded number of fresh ones; the
 `td-db-sim` binary runs a given seed or soaks, and prints a failing
@@ -3338,7 +3611,13 @@ server; the search under 20 ms (PostgreSQL's GIN path measures 154 to
 168 ms); recovery of a full default ring under 10 s.
 
 The btrfs flag of section 3 is admitted on correctness grounds, not
-measurement. A proposal to add any other `unsafe` or syscall surface
+measurement. As built it is `td-db-server/src/nocow_sys.rs`: one
+private syscall instruction under the crate's one scoped allowance,
+reached by three wrappers (`fstatfs`, `ioctl` pinned to
+`FS_IOC_GETFLAGS`, and `add_nocow`, whose one `FS_IOC_SETFLAGS` sets
+the flags it read itself with `FS_NOCOW_FL` added) on a borrowed
+`File`, with `file.rs` the only caller
+(`UNSAFE.md` §30). A proposal to add any other `unsafe` or syscall surface
 (explicit SIMD through `std::arch`, hardware CRC, `O_DIRECT`,
 `fallocate`, `io_uring`, `peer_cred` by syscall) must show all of:
 

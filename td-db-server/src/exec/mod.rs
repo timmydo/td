@@ -648,6 +648,26 @@ impl<'s> Executor<'s> {
         }
     }
 
+    /// `current` of an executor of `cat` with no migration's base, for
+    /// a caller holding none: a connection's `Hello`.
+    pub(crate) fn catalog_current<S: Storage, C: Clock>(
+        snap: &Snapshot<'_, S, C>,
+        cat: &catalog::Catalog,
+    ) -> Result<(), ExecError> {
+        if snap.tree_info(CATALOG).map_err(ExecError::Store)?.is_none() {
+            return Err(ExecError::SchemaChanged);
+        }
+        match snap
+            .get(CATALOG, HEAD_KEY, |v| {
+                head_is(v, cat.version(), cat.digest())
+            })
+            .map_err(ExecError::Store)?
+        {
+            Some(true) => Ok(()),
+            _ => Err(ExecError::SchemaChanged),
+        }
+    }
+
     /// The same in the writer, first in every program the executor
     /// makes: an activation earlier in the group, or since the
     /// connection bound, aborts it `SchemaChanged`. One visit of the

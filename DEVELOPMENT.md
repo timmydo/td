@@ -1223,10 +1223,13 @@ ships; the shell under test sets resource limits with its own `ulimit`,
 since td ships no util-linux `prlimit`.
 
 A standalone `td-*` roster crate may declare `trusted-test-root = true` in its
-`[package.metadata.td-gate]`. Both derived cargo-test command lists force
-`TD_TEST_TRUSTED_ROOT=1` for that invocation; Clippy, other crates and ordinary
-`cargo run` are unchanged. To exercise the same fixture directly, use
-`TD_TEST_TRUSTED_ROOT=1 cargo test --manifest-path CRATE/Cargo.toml`.
+`[package.metadata.td-gate]`, or `trusted-test-root = "private"` for the
+mode-0755 root and mode-0700 `/tmp` described below. Both derived cargo-test
+command lists force `TD_TEST_TRUSTED_ROOT=1` (or `private`) for that
+invocation; Clippy, other crates and ordinary `cargo run` are unchanged.
+To exercise the same fixture directly, use
+`TD_TEST_TRUSTED_ROOT=1 cargo test --manifest-path CRATE/Cargo.toml`, or
+`TD_TEST_TRUSTED_ROOT=private` for a crate declaring that mode.
 The root workspace's builder/recipes/engine command is not a roster-crate
 invocation and does not acquire this setting from member metadata.
 
