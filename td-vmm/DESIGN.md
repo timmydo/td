@@ -32,7 +32,7 @@ shutdown exit, including a triple fault, is an error.
 The ABI follows the [Linux x86 boot protocol](https://docs.kernel.org/arch/x86/boot.html)
 and the [Linux KVM API](https://docs.kernel.org/virt/kvm/api.html).
 
-## UEFI disk boot
+## UEFI boot
 
 With a sandbox KVM grant and the code, variables template and disk available
 in the sandbox, a published server image boots as follows:
@@ -52,6 +52,15 @@ occupies PCI slot 1, ahead of the primary disk, seed disk and NIC.
 Firmware discovers the virtio disk, reads its EFI system partition and
 launches the default EFI executable. The disk supplies the kernel,
 selector and command line.
+
+With `--cdrom-ro server.iso` in place of the disk, firmware reads the
+El Torito catalog. The primary slot holds a legacy virtio-scsi controller
+with one immutable CD-ROM at target 0, LUN 0. OVMF and Linux use the
+32-byte CDB and 96-byte sense layout. Requests execute synchronously on
+the split request queue. The drive serves 2048-byte logical blocks from
+a shared-locked regular file opened read-only. Out-of-range reads and
+writes return SCSI sense data. There is no media exchange. This mode
+takes no seed disk. Linux exposes the medium as `/dev/sr0`.
 
 ## Raw block device
 
@@ -164,8 +173,11 @@ providers boot the same provisioned disk, reach steady health and admit
 the baked and current metadata keys over SSH. The native oracle also cold-boots the raw disk composed by
 `server-image` from the pinned guest firmware. It requires the expected
 deployment and kexec handoff, fresh identity, steady health and SSH login
-with the baked account and key from its peer. The NVMe disk and optical
-live ISO cold boots remain in `qemu-boot-server`.
+with the baked account and key from its peer. A separate cold boot of the
+published server ISO on the optical drive checks the live selector's
+deployment ID and the UUID of the volume on `/dev/ram0`, the ISO account's
+SSH login and unchanged ISO bytes. `qemu-boot-server` retains NVMe,
+NoCloud on AHCI and host OpenSSH interoperability.
 
 With `--control SOCKET`, the initialized machine binds a mode-0600 Unix
 datagram socket in a private directory. The four bytes `stop` request a

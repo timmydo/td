@@ -861,15 +861,15 @@ reach the jail.
   back; one that stays so fails the boot. `TD-SSHD-OK` cannot reach the child that reads
   an account's own keys, since its key is in the first file and the search stops there,
   or the signer's jail, since `exec` has no handshake and only a rekey asks it for
-  anything. On the published disk and live medium boots, `qemu-boot-server`
+  anything. On the published NVMe disk boot, `qemu-boot-server`
   uses the host's SSH client to check these by name: a key the account writes to its own `~/.ssh/authorized_keys`, then a login by
   it; a session through `cat` under `RekeyLimit=1M`, 2 MiB by digest, with the client's
   log saying a rekey happened; `ssh -tt`, whose program finds `/dev/pts/`; and the payload
   written to a file through a command's stdin and read back through another's stdout, by
   digest. The account's key needs the
   ordinary form of the policy, so a boot whose login directory is invalid fails that
-  login by name. No other boot leg runs these. These boot legs are the first time the
-  root paths run for real: `--single-user` exercises no `chroot`, credential switch or
+  login by name. No other boot leg runs these. This boot exercises the
+  privileged server paths: `--single-user` exercises no `chroot`, credential switch or
   uid change, and neither do the tests above.
 
 ## 10. Migration

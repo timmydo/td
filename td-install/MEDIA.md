@@ -251,7 +251,9 @@ firmware pair as the existing firmware oracles.
 This runner is how a person tries a `./build-iso` medium by hand, and the
 one that boots the live profile as optical media; `qemu-boot-live` is the
 automated end-to-end oracle, which boots it as USB storage
-([INSTALLER.md](INSTALLER.md)).
+([INSTALLER.md](INSTALLER.md)). For the published server live ISO,
+`native-boot-server` boots the optical path on KVM, follows the verified
+deployment onto its RAM volume and checks the provisioned SSH login.
 
 ## Repeatable firmware oracle
 

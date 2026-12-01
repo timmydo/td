@@ -647,8 +647,10 @@ and boots two small x86 guests on KVM. Each reports execution on its serial
 port. The case kills one supervisor, verifies the guest retains both locks
 and stops the two instances independently. The `native-boot-server`
 step boots a freshly composed published server disk from its EFI system
-partition using pinned OVMF and virtio storage. A second KVM guest checks
-the baked SSH account and key against the server's console fingerprint.
+partition and the published live ISO from a read-only virtio-scsi CD-ROM
+using pinned OVMF. The live selector must find `/dev/sr0` and boot the
+composed deployment on its fresh RAM volume. For each image a second KVM
+guest checks the baked SSH account and key against the console fingerprint.
 The step also boots the server selector directly and checks a
 synced write across two cold boots of a private Btrfs disk. A first boot
 with a read-only NoCloud disk verifies the hostname and the exact installed

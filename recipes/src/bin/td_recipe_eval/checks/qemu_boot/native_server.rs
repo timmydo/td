@@ -153,6 +153,8 @@ fn published(
     };
     let code = expand("code.fd.bz2", "code.fd", 3_653_632)?;
     let vars = expand("vars.fd.bz2", "vars.fd", 540_672)?;
+    let disk_dir = TempDir::new_in(root, "disk").map_err(|e| error("create disk fixture", e))?;
+    let root = disk_dir.path();
     let peer = peer::Peer::prepare(runner, root, "grace", None)?;
     let account =
         ProvisionedAccount::new(super::server::STEM, "grace", peer.public_key.trim_end())?;
@@ -173,6 +175,7 @@ fn published(
         source: Source::Ovmf {
             code: &code,
             vars: &vars,
+            optical: false,
         },
         volume: &disk,
         seed: None,
@@ -195,6 +198,49 @@ fn published(
         ],
         End::Cut,
     )?;
+    let iso_dir = TempDir::new_in(scratch.path(), "optical")
+        .map_err(|e| error("create optical fixture", e))?;
+    let root = iso_dir.path();
+    let peer = peer::Peer::prepare(runner, root, "hedy", None)?;
+    let account = ProvisionedAccount::new(super::server::STEM, "hedy", peer.public_key.trim_end())?;
+    let iso = peer::child(root, "server.iso")?;
+    let id = super::server_image::compose_iso(inputs, &account, root, &iso)?;
+    let deployment = line(format_args!(
+        "{}{id} volume ",
+        super::encrypted_boot::LIVE_DEPLOYMENT_PREFIX
+    ))?;
+    let digest = crate::sha256::sha256_file(&iso).map_err(|e| error("hash optical medium", e))?;
+    let live = Machine {
+        source: Source::Ovmf {
+            code: &code,
+            vars: &vars,
+            optical: true,
+        },
+        volume: &iso,
+        peer: Some(&peer),
+        ..machine
+    };
+    live.boot(
+        "",
+        &[
+            "efi: EFI v2.7 by EDK II",
+            "td-boot: install medium /dev/sr0",
+            &deployment,
+            KEXEC,
+            "td-boot: live provision for hedy (1 key(s))",
+            RAM_VOLUME,
+            "TD-PRIMARY-PROFILE-READY hedy",
+            TD_FIRSTBOOT_NEW_MARKER,
+            SYSTEM_ROOT_RO_MARKER,
+            SYSTEM_STATE_WRITABLE_MARKER,
+            SYSTEM_BOOT_SUCCESS_MARKER,
+            SERVER_HEALTH_STEADY_MARKER,
+        ],
+        End::Cut,
+    )?;
+    if crate::sha256::sha256_file(&iso).map_err(|e| error("rehash optical medium", e))? != digest {
+        return Err(message("published optical medium changed"));
+    }
     Ok(())
 }
 
@@ -486,6 +532,7 @@ fn line(args: std::fmt::Arguments<'_>) -> Result<String, String> {
     td_engine::allocation::format(args).map_err(|_| String::new())
 }
 
+const RAM_VOLUME: &str = "TD-BOOT-VOLUME";
 const KEXEC: &str = "kexec_core: Starting new kernel";
 type Fingerprint = [u8; super::SHA256_FINGERPRINT_LEN];
 
@@ -505,6 +552,7 @@ enum Source<'a> {
     Ovmf {
         code: &'a Path,
         vars: &'a Path,
+        optical: bool,
     },
 }
 
@@ -522,18 +570,28 @@ impl Machine<'_> {
         let (mut serial, guest) =
             UnixStream::pair().map_err(|e| error("create serial channel", e))?;
         let mut command = Command::new(self.vmm);
-        match self.source {
+        let medium = match self.source {
             Source::Linux {
                 kernel, selector, ..
             } => {
                 command.arg(kernel).arg(selector).arg(kernel_append(token));
+                "--disk-rw"
             }
-            Source::Ovmf { code, vars } => {
+            Source::Ovmf {
+                code,
+                vars,
+                optical,
+            } => {
                 command.arg("--ovmf").arg(code).arg(vars);
+                if optical {
+                    "--cdrom-ro"
+                } else {
+                    "--disk-rw"
+                }
             }
-        }
+        };
         command
-            .args(["--memory-mib", SYSTEM_GUEST_MEMORY_MIB, "--disk-rw"])
+            .args(["--memory-mib", SYSTEM_GUEST_MEMORY_MIB, medium])
             .arg(self.volume)
             .stdin(Stdio::null())
             .stdout(Stdio::from(OwnedFd::from(guest)));
@@ -748,6 +806,7 @@ fn observe(
 
 #[derive(Default)]
 struct Records<'a> {
+    live_uuid: Option<[u8; 36]>,
     seeded: Option<&'a [&'a str]>,
     metadata: usize,
     key: Option<Fingerprint>,
@@ -818,7 +877,43 @@ impl Records<'_> {
             }
             self.metadata += 1;
         }
-        if let Some(marker) = expected.filter(|s| super::reports_marker(text, s)) {
+        if text.starts_with(super::encrypted_boot::LIVE_DEPLOYMENT_PREFIX) {
+            let fields = expected
+                .and_then(|prefix| text.strip_prefix(prefix))
+                .and_then(|tail| tail.trim_end().split_once(" ram-disk-kib "));
+            let (uuid, size) = fields.ok_or("unexpected live deployment record")?;
+            let digits = size.bytes().take_while(u8::is_ascii_digit).count();
+            let (size, tail) = size.split_at(digits);
+            if !(tail.is_empty() || super::is_kernel_record(tail.as_bytes()))
+                || !size.parse::<u64>().is_ok_and(|kib| kib > 0)
+                || !td_recipe::td_install_qemu_protocol::is_v4_volume_uuid(uuid)
+            {
+                return Err(message("invalid live RAM volume record"));
+            }
+            self.live_uuid = Some(
+                uuid.as_bytes()
+                    .try_into()
+                    .map_err(|_| message("invalid live UUID"))?,
+            );
+            println!("native-boot-server: {text}");
+            return Ok(true);
+        }
+        if let Some(uuid) = &self.live_uuid {
+            if let Some(volume) = text.strip_prefix("TD-BOOT-VOLUME ") {
+                let uuid = std::str::from_utf8(uuid).map_err(|_| message("invalid live UUID"))?;
+                if !volume
+                    .strip_prefix(uuid)
+                    .is_some_and(|path| super::reports_marker(path, " /dev/ram0"))
+                {
+                    return Err(message("unexpected live boot volume"));
+                }
+                println!("native-boot-server: {text}");
+                return Ok(expected == Some(RAM_VOLUME));
+            }
+        }
+        if let Some(marker) =
+            expected.filter(|s| *s != RAM_VOLUME && super::reports_marker(text, s))
+        {
             println!("native-boot-server: {marker}");
             return Ok(true);
         }
@@ -843,6 +938,37 @@ impl Records<'_> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn live_handoff_requires_composed_deployment_and_matching_ram_volume() {
+        let mut records = Records::default();
+        let uuid = "05f9e92f-89d5-4a77-81c2-7ae9ddff71d2";
+        let expected = "td-boot: live deployment abc volume ";
+        let live = format!("{expected}{uuid} ram-disk-kib 1005122\r\n");
+        assert!(records
+            .accept(
+                live.as_bytes(),
+                Some("td-boot: live deployment other volume ")
+            )
+            .is_err());
+        let malformed = live.replace("1005122", "1005122junk");
+        assert!(records
+            .accept(malformed.as_bytes(), Some(expected))
+            .is_err());
+        let interleaved = live.replace("1005122", "1005122Btrfs: mounted");
+        assert!(records
+            .accept(interleaved.as_bytes(), Some(expected))
+            .unwrap());
+        for wrong in [
+            format!("{RAM_VOLUME} {uuid} /dev/sr0\n"),
+            format!("{RAM_VOLUME} 15f9e92f-89d5-4a77-81c2-7ae9ddff71d2 /dev/ram0\n"),
+        ] {
+            assert!(records.accept(wrong.as_bytes(), Some(RAM_VOLUME)).is_err());
+        }
+        let bound = format!("{RAM_VOLUME} {uuid} /dev/ram0\n");
+        assert!(records.accept(bound.as_bytes(), Some(RAM_VOLUME)).unwrap());
+        assert!(!records.accept(bound.as_bytes(), Some("later")).unwrap());
+    }
 
     #[test]
     fn acknowledged_boot_must_skip_attempt_consumption_and_report_unseeded_metadata_in_order() {

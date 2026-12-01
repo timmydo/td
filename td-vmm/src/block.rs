@@ -19,28 +19,32 @@ pub(super) struct Block {
     writable: bool,
     id: &'static [u8; 20],
 }
+pub(super) fn open_image(path: &Path, writable: bool, sector_size: u64) -> io::Result<(File, u64)> {
+    let disk = OpenOptions::new()
+        .read(true)
+        .write(writable)
+        .custom_flags(0o400000 | 0o4000)
+        .open(path)?;
+    if writable {
+        disk.try_lock()
+    } else {
+        disk.try_lock_shared()
+    }
+    .map_err(io::Error::from)?;
+    let meta = disk.metadata()?;
+    if !meta.is_file() || meta.len() == 0 || !meta.len().is_multiple_of(sector_size) {
+        return Err(invalid(
+            "raw disk must be a nonempty sector-aligned regular file",
+        ));
+    }
+    Ok((disk, meta.len()))
+}
 impl Block {
     pub(super) fn open(path: &Path, writable: bool) -> io::Result<Self> {
-        let disk = OpenOptions::new()
-            .read(true)
-            .write(writable)
-            .custom_flags(0o400000 | 0o4000)
-            .open(path)?;
-        if writable {
-            disk.try_lock()
-        } else {
-            disk.try_lock_shared()
-        }
-        .map_err(io::Error::from)?;
-        let meta = disk.metadata()?;
-        if !meta.is_file() || meta.len() == 0 || !meta.len().is_multiple_of(512) {
-            return Err(invalid(
-                "raw disk must be a nonempty sector-aligned regular file",
-            ));
-        }
+        let (disk, size) = open_image(path, writable, 512)?;
         Ok(Self {
             disk,
-            size: meta.len(),
+            size,
             writable,
             id: b"td-vmm-disk000000000",
         })

@@ -4,8 +4,13 @@ use std::{fs::File, io, os::unix::fs::FileExt, path::Path};
 const QUEUE: u16 = 128;
 const BAR_SIZE: u16 = 64;
 const IRQ: u8 = 11;
+pub(super) enum Medium {
+    Disk(Block),
+    Optical(crate::optical::Drive),
+}
 enum Backend {
     Disk(Block),
+    Optical(crate::optical::Drive),
     Network(network::Nic),
 }
 struct Device {
@@ -13,7 +18,7 @@ struct Device {
     command: u16,
     bar: u32,
     queue_select: u16,
-    queues: [Queue; 2],
+    queues: [Queue; 3],
     negotiated: u32,
     status: u8,
     irq: bool,
@@ -34,12 +39,12 @@ pub(super) struct Bus {
 
 impl Bus {
     pub(super) fn new(
-        primary: Option<Block>,
+        primary: Option<Medium>,
         seed: Option<&Path>,
         nic: Option<network::Nic>,
     ) -> io::Result<Self> {
         let secondary = if let Some(path) = seed {
-            if primary.is_none() {
+            if !matches!(primary, Some(Medium::Disk(_))) {
                 return Err(invalid("--seed-ro needs a primary disk"));
             }
             let mut disk = Block::open(path, false)?;
@@ -54,7 +59,15 @@ impl Bus {
             incoming: [0; network::MAX_PACKET],
             pending: 0,
             slots: [
-                primary.map(|b| Device::new(Backend::Disk(b), 0xc001)),
+                primary.map(|medium| {
+                    Device::new(
+                        match medium {
+                            Medium::Disk(b) => Backend::Disk(b),
+                            Medium::Optical(d) => Backend::Optical(d),
+                        },
+                        0xc001,
+                    )
+                }),
                 secondary.map(|b| Device::new(Backend::Disk(b), 0xc041)),
                 nic.map(|n| Device::new(Backend::Network(n), 0xc081)),
             ],
@@ -110,7 +123,7 @@ impl Bus {
                 .incoming
                 .get(..len)
                 .ok_or_else(|| invalid("incoming frame size"))?;
-            let [rx, _] = &mut device.queues;
+            let [rx, _, _] = &mut device.queues;
             device.irq |= rx.drain(mem, 1, |chain| network::receive(mem, chain, packet))?;
         }
         Ok(())
@@ -199,7 +212,7 @@ impl Device {
             command: 0,
             bar,
             queue_select: 0,
-            queues: [Queue::default(); 2],
+            queues: [Queue::default(); 3],
             negotiated: 0,
             status: 0,
             irq: false,
@@ -217,6 +230,7 @@ impl Device {
         let mut config = [0; 256];
         let (device, class, subsystem): (u32, u32, u32) = match self.backend {
             Backend::Disk(_) => (0x10011af4, 0x01000000, 0x00021af4),
+            Backend::Optical(_) => (0x10041af4, 0x01000000, 0x00081af4),
             Backend::Network(_) => (0x10001af4, 0x02000000, 0x00011af4),
         };
         store(&mut config, 0, &device.to_le_bytes())?;
@@ -238,6 +252,7 @@ impl Device {
     ) -> io::Result<()> {
         let (features, count) = match &self.backend {
             Backend::Disk(disk) => (disk.features(), 1),
+            Backend::Optical(_) => (0, 3),
             Backend::Network(_) => (1 << 5, 2), // VIRTIO_NET_F_MAC
         };
         let queues = self
@@ -255,6 +270,19 @@ impl Device {
             store(&mut regs, 14, &self.queue_select.to_le_bytes())?;
             store(&mut regs, 18, &[self.status, u8::from(self.irq)])?;
             match &self.backend {
+                Backend::Optical(_) => {
+                    for (offset, value) in [
+                        (20, 1u32),
+                        (24, u32::from(QUEUE) - 2),
+                        (28, crate::optical::MAX_SECTORS),
+                        (32, 1),
+                        (36, 16),
+                        (40, 96),
+                        (44, 32),
+                    ] {
+                        store(&mut regs, offset, &value.to_le_bytes())?;
+                    }
+                }
                 Backend::Disk(disk) => store(&mut regs, 20, &disk.sectors().to_le_bytes())?,
                 Backend::Network(nic) => store(&mut regs, 20, nic.mac())?,
             }
@@ -284,7 +312,7 @@ impl Device {
                     if self.status == 0 {
                         self.negotiated = 0;
                         self.irq = false;
-                        self.queues = [Queue::default(); 2];
+                        self.queues = [Queue::default(); 3];
                         self.queue_select = 0;
                     }
                 }
@@ -295,8 +323,16 @@ impl Device {
     }
 
     fn notify(&mut self, index: u32, mem: &File) -> io::Result<()> {
-        let [rx, tx] = &mut self.queues;
+        let [rx, tx, request] = &mut self.queues;
         match (&self.backend, index) {
+            (Backend::Optical(_), 0) => {
+                self.irq |= rx.drain(mem, QUEUE, |chain| {
+                    crate::optical::Drive::control(mem, chain)
+                })?;
+            }
+            (Backend::Optical(drive), 2) => {
+                self.irq |= request.drain(mem, QUEUE, |chain| drive.request(mem, chain))?;
+            }
             (Backend::Disk(disk), 0) => {
                 self.irq |= rx.drain(mem, QUEUE, |c| disk.request(mem, c, self.negotiated))?
             }
@@ -477,7 +513,11 @@ mod tests {
         fs::write(&image, [0; 512])?;
         fs::write(&seed, [1; 1024])?;
         let mem = File::create_new(dir.path().join("ram"))?;
-        let mut bus = Bus::new(Some(Block::open(&image, true)?), Some(&seed), None)?;
+        let mut bus = Bus::new(
+            Some(Medium::Disk(Block::open(&image, true)?)),
+            Some(&seed),
+            None,
+        )?;
         assert!(Block::open(&seed, true).is_err());
         assert!(Bus::new(None, Some(&seed), None).is_err());
 

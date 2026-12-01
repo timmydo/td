@@ -30,14 +30,16 @@ ssh() {
 }
 who=$(ssh /root/metadata)
 [ "$who" = "$account" ]
+identity=/root/metadata
 if [ -f /root/provisioned ]; then
-    rc=0
-    ssh /root/provisioned root > /run/refusal 2>&1 || rc=$?
-    [ "$rc" = 255 ]
-    [ "$(/bin/td-util cat /run/refusal)" = "root@192.0.2.2: Permission denied (publickey)." ]
-    who=$(ssh /root/provisioned)
+    identity=/root/provisioned
+    who=$(ssh "$identity")
     [ "$who" = "$account" ]
 fi
+rc=0
+ssh "$identity" root > /run/refusal 2>&1 || rc=$?
+[ "$rc" = 255 ]
+[ "$(/bin/td-util cat /run/refusal)" = "root@192.0.2.2: Permission denied (publickey)." ]
 echo TD-PEER-LOGIN-OK
 read host kind blob < /run/known
 [ "$host" = 192.0.2.2 ]

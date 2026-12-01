@@ -7,6 +7,7 @@ mod boot;
 mod firmware;
 mod kvm;
 mod network;
+mod optical;
 mod serial;
 mod virtio;
 
@@ -44,13 +45,13 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW] [--seed-ro RAW] [--net isolated|pair-server|pair-client] [--cloud azure|ec2] [--control SOCKET] [--memory-mib 256..2048]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO] [--seed-ro RAW] [--net isolated|pair-server|pair-client] [--cloud azure|ec2] [--control SOCKET] [--memory-mib 256..2048]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
     let second = args.next().ok_or_else(usage)?;
     let third = args.next().ok_or_else(usage)?;
-    let mut disk = None;
+    let mut medium = None;
     let mut seed = None;
     let mut nic = None;
     let mut cloud = None;
@@ -58,8 +59,15 @@ fn run() -> io::Result<()> {
     let mut memory_mib = None;
     while let Some(flag) = args.next() {
         let path = args.next().ok_or_else(usage)?;
-        if (flag == "--disk-rw" || flag == "--disk-ro") && disk.is_none() {
-            disk = Some(block::Block::open(path.as_ref(), flag == "--disk-rw")?);
+        if (flag == "--disk-rw" || flag == "--disk-ro") && medium.is_none() {
+            medium = Some(virtio::Medium::Disk(block::Block::open(
+                path.as_ref(),
+                flag == "--disk-rw",
+            )?));
+        } else if flag == "--cdrom-ro" && first == "--ovmf" && medium.is_none() {
+            medium = Some(virtio::Medium::Optical(optical::Drive::open(
+                path.as_ref(),
+            )?));
         } else if flag == "--net" && nic.is_none() {
             nic = Some(match path.to_str() {
                 Some("isolated") => network::Nic::isolated(),
@@ -94,12 +102,12 @@ fn run() -> io::Result<()> {
         nic.as_mut().ok_or_else(usage)?.cloud_route()?;
     }
     let ovmf = first == "--ovmf";
-    if ovmf && (cloud.is_some() || disk.is_none()) {
+    if ovmf && (cloud.is_some() || medium.is_none()) {
         return Err(invalid(
-            "OVMF requires a boot disk and does not accept --cloud",
+            "OVMF requires a boot medium and does not accept --cloud",
         ));
     }
-    let mut bus = virtio::Bus::new(disk, seed.as_deref().map(Path::new), nic)?;
+    let mut bus = virtio::Bus::new(medium, seed.as_deref().map(Path::new), nic)?;
     if ovmf {
         bus.enable_firmware_chipset();
     }

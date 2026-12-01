@@ -1865,11 +1865,10 @@ server as a live medium instead: build-iso's medium of the server
 deployment, carrying the account as a provision, which the live seed stages.
 It boots from optical or USB media with its volume in RAM, so a live
 server's host key and every write are lost at power-off. The volume is half
-of RAM: td-boot refuses a machine with less than 1 GiB, and the oracle boots
-it with 4 GiB. `qemu-boot-server` ends by composing an image and a live
-medium, each for another account and a fresh key, cold-booting each under
-UEFI firmware with no command line from the host, and holding both to the
-steady state and the same logins.
+of RAM: td-boot refuses a machine with less than 1 GiB, and the native server oracle boots it with 2 GiB.
+`native-boot-server` composes a disk and a live medium with distinct
+accounts and keys. Both cold-boot under pinned OVMF with no host command
+line, reach steady health and accept the baked key from a td-ssh peer.
 
 ### Cloud images
 

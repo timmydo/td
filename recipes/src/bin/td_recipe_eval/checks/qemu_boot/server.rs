@@ -1,4 +1,4 @@
-//! Cold-boot both published server images under UEFI and verify provisioned SSH access.
+//! Cold-boot the published disk on NVMe and verify OpenSSH interoperability.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,26 +27,13 @@ pub(crate) const STEM: &str = "server-x86-64";
 const HEALTH_REBOOT_MARKER: &str = td_recipe::shared::SERVER_HEALTH_REBOOT_MARKER;
 const HEALTH_STEADY_MARKER: &str = td_recipe::shared::SERVER_HEALTH_STEADY_MARKER;
 
-/// Each published form's own account, so its boot shows the name it
-/// carries was taken rather than an earlier volume's.
 const IMAGE_ACCOUNT: &str = "grace";
-const ISO_ACCOUNT: &str = "hedy";
 /// The hostname the disk image's seed names, not the image's default.
 const SEED_HOSTNAME: &str = "td-seeded";
 const METADATA_NONE_MARKER: &str = "TD-METADATA-NONE";
 const CLOUD_METADATA_NONE_MARKER: &str = "TD-CLOUD-METADATA-NONE";
 /// A boot with no seed and no cloud.
 pub(super) const UNSEEDED: &[&str] = &[METADATA_NONE_MARKER, CLOUD_METADATA_NONE_MARKER];
-/// A live boot's volume is half of RAM, as `qemu-boot-live` gives it.
-const LIVE_MEMORY_MIB: &str = "4096";
-
-/// The two forms `server-image` publishes.
-#[derive(Clone, Copy, PartialEq)]
-enum Published {
-    Disk,
-    Iso,
-}
-
 /// No display: nothing on a server draws. The direct-boot PC machine keeps
 /// its built-in i8042 keyboard controller, which only q35 can leave out.
 const HEADLESS: Devices = Devices {
@@ -58,43 +45,18 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
     let qemu = find_qemu()?;
     let firmware = efi::firmware(&qemu)?;
     let inputs = ImageInputs::build(runner)?;
-    image_boot(runner, &qemu, &firmware, &inputs, Published::Disk)?;
-    image_boot(runner, &qemu, &firmware, &inputs, Published::Iso)?;
-
-    println!("PASS: published server disk and live ISO cold-boot under UEFI to steady health and verified SSH logins");
+    image_boot(runner, &qemu, &firmware, &inputs)?;
+    println!("PASS: published NVMe server disk cold-boots under UEFI and accepts verified OpenSSH logins");
     Ok(())
 }
 
-/// Compose a published form for a provisioned account of its own and
-/// cold-boot it under firmware, with no command line from the host. A disk's
-/// ESP kernel and selector find the volume by the identity the image bound;
-/// a live medium's selector verifies the medium and its seed stages the
-/// provision into the RAM volume. Either way the account logs in over
-/// SSH.
 fn image_boot(
     runner: &RecipeCheckRunner,
     qemu: &str,
     (code, vars_template): &(PathBuf, PathBuf),
     inputs: &ImageInputs,
-    form: Published,
 ) -> Result<(), String> {
-    let (account, name, label, attachment, mem) = match form {
-        Published::Disk => (
-            IMAGE_ACCOUNT,
-            "server.img",
-            "image firmware boot",
-            // EC2 Nitro exposes EBS root volumes over NVMe.
-            FirmwareAttachment::Nvme,
-            SYSTEM_GUEST_MEMORY_MIB,
-        ),
-        Published::Iso => (
-            ISO_ACCOUNT,
-            "server.iso",
-            "live medium firmware boot",
-            FirmwareAttachment::Optical,
-            LIVE_MEMORY_MIB,
-        ),
-    };
+    let label = "NVMe image firmware boot";
     let dir = runner.scratch_dir().join("server-image");
     match fs::remove_dir_all(&dir) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -104,41 +66,27 @@ fn image_boot(
     }
     fs::create_dir(&dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
     let client = dir.join("ssh-client");
-    let login = HostLogin::prepare(&client, STEM, account)?;
+    let login = HostLogin::prepare(&client, STEM, IMAGE_ACCOUNT)?;
     let identity = server_image::root_owned_identity(runner)?;
-    let disk = dir.join(name);
-    let id = match form {
-        Published::Disk => server_image::compose(
-            inputs,
-            &identity,
-            login.account(),
-            server_image::DEFAULT_DISK_GIB * 1024 * 1024 * 1024,
-            Format::Raw,
-            &dir,
-            &disk,
-        )?,
-        Published::Iso => server_image::compose_iso(inputs, login.account(), &dir, &disk)?,
-    };
+    let disk = dir.join("server.img");
+    let id = server_image::compose(
+        inputs,
+        &identity,
+        login.account(),
+        server_image::DEFAULT_DISK_GIB * 1024 * 1024 * 1024,
+        Format::Raw,
+        &dir,
+        &disk,
+    )?;
     // As `cloud-localds` writes one: the hostname in meta-data, keys in
     // user-data under a user whose name the baked account overrides, and
     // a key of a type the server does not admit, which is skipped.
-    let seed = match form {
-        Published::Disk => {
-            let path = dir.join("seed.iso");
-            write_server_seed(&path, &login.seed_key()?)?;
-            Some(path)
-        }
-        Published::Iso => None,
-    };
+    let seed = dir.join("seed.iso");
+    write_server_seed(&seed, &login.seed_key()?)?;
     let vars = dir.join("vars.fd");
     efi::copy_input(vars_template, &vars)?;
     println!(
-        "   [qemu-boot-server] firmware cold-boots the composed {} {} (deployment {id})",
-        if form == Published::Iso {
-            "live medium"
-        } else {
-            "image"
-        },
+        "   [qemu-boot-server] firmware cold-boots the composed NVMe image {} (deployment {id})",
         disk.display()
     );
     let result = boot_source(
@@ -146,15 +94,13 @@ fn image_boot(
         BootSource::Firmware {
             code,
             vars: &vars,
-            attachment,
+            attachment: FirmwareAttachment::Nvme,
             installation_target: None,
         },
         BootPlan {
-            // The live medium is read-only optical media and its boot writes
-            // to RAM; the disk image takes its own boot's writes.
-            disk: Some(BootDisk::new(&disk, form == Published::Iso)),
-            seed: seed.as_deref(),
-            mem,
+            disk: Some(BootDisk::new(&disk, false)),
+            seed: Some(&seed),
+            mem: SYSTEM_GUEST_MEMORY_MIB,
             target_marker: HEALTH_STEADY_MARKER,
             kill_on_marker: true,
             extra_append: "",
@@ -181,44 +127,24 @@ fn image_boot(
         "   [qemu-boot-server] {label} elapsed: {:.2}s",
         result.elapsed.as_secs_f64()
     );
-    match form {
-        Published::Disk => {
-            // The volume partition of the NVMe namespace, not a virtio disk.
-            let on_nvme = result.console.lines().any(|line| {
-                line.starts_with("TD-BOOT-VOLUME ") && line.trim_end().ends_with(" /dev/nvme0n1p2")
-            });
-            if !on_nvme {
-                return Err(format!(
-                    "the {label} did not find its volume on the NVMe disk. Last serial \
+    // The volume partition of the NVMe namespace, not a virtio disk.
+    let on_nvme = result.console.lines().any(|line| {
+        line.starts_with("TD-BOOT-VOLUME ") && line.trim_end().ends_with(" /dev/nvme0n1p2")
+    });
+    if !on_nvme {
+        return Err(format!(
+            "the {label} did not find its volume on the NVMe disk. Last serial \
                      output:\n{}",
-                    tail(&result.console, 80)
-                ));
-            }
-            validate_primary_selection(&result, label)?;
-            require_selected_deployment(
-                &result,
-                td_boot_protocol::SELECTED_CURRENT_MARKER,
-                &id,
-                label,
-            )?;
-        }
-        // A live selector selects no slot: it boots the medium's deployment
-        // onto a volume it formats in RAM, which the boot then finds.
-        Published::Iso => {
-            let on_ram = result.console.lines().any(|line| {
-                line.starts_with("TD-BOOT-VOLUME ") && line.trim_end().ends_with(" /dev/ram0")
-            });
-            let named = format!("{}{id} ", super::encrypted_boot::LIVE_DEPLOYMENT_PREFIX);
-            let booted = result.console.lines().any(|line| line.starts_with(&named));
-            if !on_ram || !booted {
-                return Err(format!(
-                    "the {label} did not boot deployment {id} from its RAM volume. Last \
-                     serial output:\n{}",
-                    tail(&result.console, 80)
-                ));
-            }
-        }
+            tail(&result.console, 80)
+        ));
     }
+    validate_primary_selection(&result, label)?;
+    require_selected_deployment(
+        &result,
+        td_boot_protocol::SELECTED_CURRENT_MARKER,
+        &id,
+        label,
+    )?;
     let evidence = &result.evidence;
     let rebooted = result
         .console
@@ -245,10 +171,7 @@ fn image_boot(
     }
     no_attempt_state(&result, label)?;
     no_desktop(&result, label)?;
-    match form {
-        Published::Disk => validate_seeded(&result, label)?,
-        Published::Iso => validate_metadata(&result, label, UNSEEDED)?,
-    }
+    validate_seeded(&result, label)?;
     login.verdict(evidence.host_key.as_deref())?;
     fs::remove_dir_all(&dir).map_err(|error| format!("remove {}: {error}", dir.display()))
 }
@@ -297,24 +220,6 @@ fn validate_seeded(result: &BootResult, label: &str) -> Result<(), String> {
     if !super::reports_markers(&metadata, &expected) {
         return Err(format!(
             "the {label} should have reported {expected:?} for its NoCloud seed, but \
-             reported {metadata:?}. Last serial output:\n{}",
-            tail(&result.console, 80)
-        ));
-    }
-    Ok(())
-}
-
-/// What the two metadata units reported, in order: `expected`.
-fn validate_metadata(result: &BootResult, label: &str, expected: &[&str]) -> Result<(), String> {
-    let metadata: Vec<&str> = result
-        .console
-        .lines()
-        .map(str::trim_end)
-        .filter(|line| line.starts_with("TD-METADATA-") || line.starts_with("TD-CLOUD-METADATA-"))
-        .collect();
-    if !super::reports_markers(&metadata, expected) {
-        return Err(format!(
-            "the {label} should have reported {expected:?} from its metadata units, but \
              reported {metadata:?}. Last serial output:\n{}",
             tail(&result.console, 80)
         ));
