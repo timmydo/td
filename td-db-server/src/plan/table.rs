@@ -122,11 +122,14 @@ impl Planner<'_, '_> {
                     // mapping both ways, a key of the scope and number
                     // one way and the primary key the other, and the
                     // pending parts.
-                    let counter = PUT_LOG + 4;
-                    let mapping = PUT_LOG + 2 * (u64::from(ix.key_max) + 4 + u64::from(t.key_max));
+                    let counter = PUT_LOG + TRIGRAM_COUNTER;
+                    let mapping =
+                        PUT_LOG + 2 * (u64::from(ix.key_max) + 4 + u64::from(t.key_max)) + 4;
                     let parts = TRIGRAM_PARTS.saturating_mul(TRIGRAM_PART_LOG);
                     let unmap = 2 * DELETE_LOG + u64::from(ix.key_max) + 4 + u64::from(t.key_max);
-                    let unparts = TRIGRAM_PARTS.saturating_mul(DELETE_LOG + 160);
+                    let unparts = TRIGRAM_PARTS
+                        .saturating_mul(DELETE_LOG + 160)
+                        .saturating_add(counter);
                     (
                         Bounds {
                             // The counter's get.

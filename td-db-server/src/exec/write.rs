@@ -4,18 +4,21 @@
 //! `on conflict`.
 
 use super::access::Access;
-use super::lookup::{encode_key, sort_u32, trigram, OVERFLOW};
+use super::lookup::{encode_key, sort_u32, trigram};
+use super::merge::{read_counter, Counter, OVERFLOW_PART};
 use super::value::V;
+use super::BUSY_TRIGRAM;
 use super::{
     constraint, Buf, Ctx, Executor, Fail, FkCheck, IndexMeta, Reg, CASCADE, FK_CHECKS, TEMP,
 };
 use crate::plan::{
     ForeignPlan, OnConflict, WriteKind, WritePlan, DELETE_LOG, NONE, PRIMARY_PATH, PUT_LOG,
-    ROW_REGISTER,
+    ROW_REGISTER, TRIGRAM_PENDING_CAP,
 };
 use td_db::blob::BlobChange;
 use td_db::btree::{Direction, Start};
 use td_db::engine::Abort;
+use td_db::error::Error;
 use td_db::key::{self, KEY_COLUMNS, KEY_MAX};
 use td_db::row::RowSchema;
 use td_db::txn::{Stop, Write};
@@ -1079,27 +1082,26 @@ impl Executor<'_> {
         };
         let back = ix.tree.saturating_add(1);
         let pending = ix.tree.saturating_add(2);
-        // The counter: the next number, never reused.
-        let num = {
-            let got = a.get(back, &[], &mut self.scr.evalue)?;
-            match got {
-                Some(4) => {
-                    let b = self.scr.evalue.get(..4).ok_or_else(bad)?;
-                    u32::from_be_bytes(<[u8; 4]>::try_from(b).map_err(|_| bad())?)
-                }
-                Some(_) => return Err(Fail::Invalid("a trigram counter of another shape")),
-                None => 0,
-            }
+        // The counter: the next number, never reused, and the rows
+        // pending, at most the cap (DESIGN.md §14).
+        let c = read_counter(a, back, &mut self.scr.evalue)?;
+        if c.pending >= TRIGRAM_PENDING_CAP {
+            return Err(Fail::Stop(Stop::Error(Error::Busy(BUSY_TRIGRAM))));
+        }
+        let num = c.next;
+        let next = Counter {
+            next: num
+                .checked_add(1)
+                .ok_or(Fail::Invalid("trigram numbers spent"))?,
+            pending: c.pending + 1,
+            ..c
         };
-        let next = num
-            .checked_add(1)
-            .ok_or(Fail::Invalid("trigram numbers spent"))?;
-        self.scr
-            .evalue
-            .get_mut(..4)
-            .ok_or_else(bad)?
-            .copy_from_slice(&next.to_be_bytes());
-        self.put_entry(a, back, 0, Some(4))?;
+        // The lists a merge puts the row in, kept with its number so a
+        // delete after the merge counts them stale.
+        let lists = if overflow { 1 } else { n };
+        let lists = u32::try_from(lists).map_err(|_| bad())?;
+        let n8 = next.encode(&mut self.scr.evalue)?;
+        self.put_entry(a, back, 0, Some(n8))?;
         // Scope and number to primary key, and back.
         let mut skey = [0u8; KEY_MAX];
         let slen = self.scope(cx, ix, &mut skey)?;
@@ -1129,12 +1131,12 @@ impl Executor<'_> {
             .get_mut(..klen)
             .ok_or_else(bad)?
             .copy_from_slice(pk);
-        self.scr
-            .evalue
-            .get_mut(..4)
+        let v = self.scr.evalue.get_mut(..8).ok_or_else(bad)?;
+        v.get_mut(..4).ok_or_else(bad)?.copy_from_slice(&nb);
+        v.get_mut(4..)
             .ok_or_else(bad)?
-            .copy_from_slice(&nb);
-        self.put_entry(a, back, klen, Some(4))?;
+            .copy_from_slice(&lists.to_be_bytes());
+        self.put_entry(a, back, klen, Some(8))?;
         // Pending parts, or the overflow marker; an empty set is one
         // empty part, so a term without trigrams still finds the row.
         self.scr
@@ -1148,7 +1150,7 @@ impl Executor<'_> {
             .ok_or_else(bad)?
             .copy_from_slice(&nb);
         if overflow {
-            *self.scr.ekey.get_mut(mk).ok_or_else(bad)? = OVERFLOW;
+            *self.scr.ekey.get_mut(mk).ok_or_else(bad)? = OVERFLOW_PART;
             return self.put_part(a, pending, mk + 1, 0);
         }
         let parts = n.div_ceil(PART_TRIGRAMS).max(1);
@@ -1195,8 +1197,11 @@ impl Executor<'_> {
         Ok(())
     }
 
-    /// Unindex the row image's document: its number's mappings and
-    /// pending parts. Postings are dropped by a merge (DESIGN.md §14).
+    /// Unindex the row image's document: its number's mappings, its
+    /// pending parts and, if it had any, its place in the pending
+    /// count; if it had none, a merge took it, and its lists' numbers
+    /// are counted stale, for a merge or vacuum to drop (DESIGN.md
+    /// §14).
     fn trigram_delete<A: Access>(
         &mut self,
         a: &mut A,
@@ -1206,11 +1211,16 @@ impl Executor<'_> {
         let back = ix.tree.saturating_add(1);
         let pending = ix.tree.saturating_add(2);
         let klen = self.encode_pk(cx, ix.table, ROW)?;
-        let num = {
+        let (num, lists) = {
             let key = self.scr.kbuf.get(..klen).ok_or_else(bad)?;
             match a.get(back, key, &mut self.scr.evalue)? {
-                Some(4) => <[u8; 4]>::try_from(self.scr.evalue.get(..4).ok_or_else(bad)?)
-                    .map_err(|_| bad())?,
+                Some(8) => {
+                    let v = self.scr.evalue.get(..8).ok_or_else(bad)?;
+                    let (n, l) = v.split_at(4);
+                    let n = <[u8; 4]>::try_from(n).map_err(|_| bad())?;
+                    let l = <[u8; 4]>::try_from(l).map_err(|_| bad())?;
+                    (n, u32::from_be_bytes(l))
+                }
                 Some(_) => return Err(Fail::Invalid("a trigram number of another shape")),
                 None => return Ok(()),
             }
@@ -1244,14 +1254,38 @@ impl Executor<'_> {
             };
             a.open(pending, Direction::Forward, Start::Included(lo), hi)?
         };
+        let mut found = false;
         let r = (|| loop {
             let got = a.next(&mut cur, &mut self.scr.ekey, &mut self.scr.part)?;
             let Some((kl, _)) = got else {
                 return Ok(());
             };
+            found = true;
             self.put_entry(a, pending, kl, None)?;
         })();
         a.close(cur);
-        r
+        r?;
+        // Still pending: one row fewer. Merged: its lists' numbers go
+        // stale, for a rewrite to drop.
+        let c = read_counter(a, back, &mut self.scr.evalue)?;
+        let less = if found {
+            Counter {
+                pending: c
+                    .pending
+                    .checked_sub(1)
+                    .ok_or(Fail::Invalid("a trigram counter short of its rows"))?,
+                ..c
+            }
+        } else {
+            Counter {
+                stale: c.stale.saturating_add(lists),
+                ..c
+            }
+        };
+        if less != c {
+            let n = less.encode(&mut self.scr.evalue)?;
+            self.put_entry(a, back, 0, Some(n))?;
+        }
+        Ok(())
     }
 }

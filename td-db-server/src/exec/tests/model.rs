@@ -2,8 +2,11 @@
 //! interpreted from their syntax tree over in-memory tables, by full
 //! scans in path order, with no plan, register, cursor or arena. It
 //! keeps the store's trees too as the executor must have written them,
-//! from its rows alone.
+//! from its rows alone; a trigram index's postings as sets: which
+//! documents are pending, which merged, which numbers ever entered a
+//! merge (DESIGN.md §14).
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use td_db::key;
 use td_db::row::{Field, RowSchema};
@@ -56,12 +59,19 @@ pub enum MArg {
     A(Vec<O>),
 }
 
-/// A trigram document: its number and set, `None` for `overflow`.
+/// A trigram document: its number, scope and set, `None` for
+/// `overflow`, and whether a merge moved it into postings.
 #[derive(Clone, Debug)]
 pub struct Doc {
     pub num: u32,
+    pub scope: Vec<u8>,
     pub set: Option<Vec<u32>>,
+    pub merged: bool,
 }
+
+/// A number that entered a merge's slice: its scope and set, which
+/// its postings may keep after its row is gone.
+pub type Ever = BTreeMap<u32, (Vec<u8>, Option<Vec<u32>>)>;
 
 #[derive(Clone, Debug, Default)]
 pub struct State {
@@ -70,6 +80,10 @@ pub struct State {
     /// Per index (trigram ones used), primary key bytes to document.
     pub docs: Vec<BTreeMap<Vec<u8>, Doc>>,
     pub counters: Vec<u32>,
+    /// Per trigram index: every number a slice took, and the slice a
+    /// merge has under way.
+    pub ever: Vec<Ever>,
+    pub slice: Vec<Option<Vec<u32>>>,
 }
 
 /// How a transaction aborted: a call's constraint, or a foreign key
@@ -100,6 +114,9 @@ struct Env<'e> {
     lets: BTreeMap<u32, Let>,
     /// A `for`'s element or row, and its ordinal.
     loops: BTreeMap<u32, Place>,
+    /// In a search's candidate mode, whether the row `contains` last
+    /// judged truly holds the term.
+    matched: Option<bool>,
 }
 
 pub struct Model<'a> {
@@ -108,6 +125,10 @@ pub struct Model<'a> {
     pub now: i64,
     /// A blob id's trigram set as its upload gives it.
     pub blob_sets: BTreeMap<[u8; 32], Option<Vec<u32>>>,
+    /// Candidate mode: `contains` admits every indexed row of its
+    /// scope and records whether it truly matches; a query's own
+    /// `limit` is lifted.
+    any: Cell<bool>,
 }
 
 pub fn trigrams(b: &[u8]) -> Option<Vec<u32>> {
@@ -184,9 +205,12 @@ impl<'a> Model<'a> {
                 tables: vec![BTreeMap::new(); s.tables().len()],
                 docs: vec![BTreeMap::new(); s.indexes().len()],
                 counters: vec![0; s.indexes().len()],
+                ever: vec![BTreeMap::new(); s.indexes().len()],
+                slice: vec![None; s.indexes().len()],
             },
             now,
             blob_sets: BTreeMap::new(),
+            any: Cell::new(false),
         }
     }
 
@@ -523,11 +547,24 @@ impl<'a> Model<'a> {
                 let Some(doc) = self.st.docs[ix as usize].get(&self.pk(t, row)) else {
                     return Ok(O::Bool(false));
                 };
-                let want = trigrams(term.bytes()).unwrap();
-                Ok(O::Bool(match &doc.set {
-                    None => true,
-                    Some(set) => want.iter().all(|x| set.binary_search(x).is_ok()),
-                }))
+                // A text holds the term as bytes; a blob's bytes are its
+                // upload's, known here by the set its connection gave.
+                let truth = match (&doc.set, &row[self.off(t, column)]) {
+                    (None, _) => true,
+                    (Some(_), O::Text(text)) => {
+                        let (h, n) = (text.as_bytes(), term.bytes());
+                        n.is_empty() || h.windows(n.len()).any(|w| w == n)
+                    }
+                    (Some(set), _) => {
+                        let want = trigrams(term.bytes()).unwrap();
+                        want.iter().all(|x| set.binary_search(x).is_ok())
+                    }
+                };
+                if self.any.get() {
+                    env.matched = Some(truth);
+                    return Ok(O::Bool(true));
+                }
+                Ok(O::Bool(truth))
             }
             _ => {
                 let (le, re) = (
@@ -724,7 +761,8 @@ impl<'a> Model<'a> {
         let source = sp.sources.start + level as u32;
         let src = self.s.sources()[source as usize];
         let (limit, reverse) = if level == 0 {
-            (sp.bounds.limit, sp.bounds.order == Order::KeyDesc)
+            let limit = if self.any.get() { 0 } else { sp.bounds.limit };
+            (limit, sp.bounds.order == Order::KeyDesc)
         } else {
             (src.limit, false)
         };
@@ -796,6 +834,9 @@ impl<'a> Model<'a> {
                         match err {
                             Some(e) => Err(e),
                             None => {
+                                if self.any.get() {
+                                    items.push(O::Bool(env.matched.unwrap_or(false)));
+                                }
                                 out.push(items);
                                 Ok(false)
                             }
@@ -832,6 +873,71 @@ impl<'a> Model<'a> {
             return vec![(*n as u32).to_le_bytes().to_vec()];
         }
         rows.iter().map(|r| encode_row(&types, r)).collect()
+    }
+
+    /// A `contains` query's candidates as a search may give them: every
+    /// row its scope and other conditions admit, in document number
+    /// order, no `limit`, each with whether it truly holds the term (a
+    /// text the bytes, a blob its set, an overflow row always).
+    pub fn search(&self, stmt: u16, args: &[MArg], caller: &str) -> Vec<(Vec<u8>, bool)> {
+        let st = self.s.statements()[stmt as usize];
+        let Body::Query(sel) = st.body else { panic!() };
+        let mut env = Env {
+            args,
+            caller,
+            ..Env::default()
+        };
+        self.any.set(true);
+        let r = self.select(&mut env, sel, false);
+        self.any.set(false);
+        let (types, rows) = r.expect("a query aborts");
+        rows.into_iter()
+            .map(|mut r| {
+                let Some(O::Bool(m)) = r.pop() else { panic!() };
+                (encode_row(&types, &r), m)
+            })
+            .collect()
+    }
+
+    /// A merge starts a slice of index `ii`: the oldest pending rows,
+    /// at most 64, of the first scope in key order.
+    pub fn merge_start(&mut self, ii: usize) {
+        let mut pending: Vec<(Vec<u8>, u32, Option<Vec<u32>>)> = self.st.docs[ii]
+            .values()
+            .filter(|d| !d.merged)
+            .map(|d| (d.scope.clone(), d.num, d.set.clone()))
+            .collect();
+        pending.sort();
+        let Some(first) = pending.first().map(|p| p.0.clone()) else {
+            return;
+        };
+        let slice: Vec<u32> = pending
+            .into_iter()
+            .filter(|p| p.0 == first)
+            .take(64)
+            .map(|(scope, num, set)| {
+                self.st.ever[ii].insert(num, (scope, set));
+                num
+            })
+            .collect();
+        self.st.slice[ii] = Some(slice);
+    }
+
+    /// The slice under way is merged: its rows still live leave pending.
+    pub fn merge_end(&mut self, ii: usize) {
+        let Some(slice) = self.st.slice[ii].take() else {
+            return;
+        };
+        for d in self.st.docs[ii].values_mut() {
+            if slice.contains(&d.num) {
+                d.merged = true;
+            }
+        }
+    }
+
+    /// Index `ii`'s rows pending.
+    pub fn pending(&self, ii: usize) -> u32 {
+        self.st.docs[ii].values().filter(|d| !d.merged).count() as u32
     }
 
     // Commands.
@@ -1186,6 +1292,12 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
+    /// A trigram index's scope key of `row`.
+    fn scope(&self, t: u32, i: u32, row: &[O]) -> Vec<u8> {
+        let (parts, _) = self.index_cols(i);
+        self.encode(t, &parts, row)
+    }
+
     fn doc_set(&self, v: &O) -> Option<Vec<u32>> {
         match v {
             O::Text(s) => trigrams(s.as_bytes()),
@@ -1208,7 +1320,16 @@ impl<'a> Model<'a> {
             let num = self.st.counters[i as usize];
             self.st.counters[i as usize] += 1;
             let set = self.doc_set(v);
-            self.st.docs[i as usize].insert(pk.clone(), Doc { num, set });
+            let scope = self.scope(t, i, row);
+            self.st.docs[i as usize].insert(
+                pk.clone(),
+                Doc {
+                    num,
+                    scope,
+                    set,
+                    merged: false,
+                },
+            );
         }
     }
 
@@ -1244,7 +1365,16 @@ impl<'a> Model<'a> {
                 let num = self.st.counters[i as usize];
                 self.st.counters[i as usize] += 1;
                 let set = self.doc_set(&v);
-                self.st.docs[i as usize].insert(pk.clone(), Doc { num, set });
+                let scope = self.scope(t, i, &new);
+                self.st.docs[i as usize].insert(
+                    pk.clone(),
+                    Doc {
+                        num,
+                        scope,
+                        set,
+                        merged: false,
+                    },
+                );
             }
         }
         let _ = old;
@@ -1380,14 +1510,23 @@ impl<'a> Model<'a> {
                 let mut back = BTreeMap::new();
                 let mut pending = BTreeMap::new();
                 if self.st.counters[ii] > 0 {
-                    back.insert(vec![], self.st.counters[ii].to_be_bytes().to_vec());
+                    let mut c = self.st.counters[ii].to_be_bytes().to_vec();
+                    c.extend(self.pending(ii).to_be_bytes());
+                    back.insert(vec![], c);
                 }
                 for (pk, doc) in &self.st.docs[ii] {
                     let row = &self.st.tables[t as usize][pk];
                     let mut k = self.encode(t, &parts, row);
                     k.extend(doc.num.to_be_bytes());
                     map.insert(k.clone(), pk.clone());
-                    back.insert(pk.clone(), doc.num.to_be_bytes().to_vec());
+                    // The number and the lists a merge puts it in.
+                    let lists = doc.set.as_ref().map_or(1, |s| s.len() as u32);
+                    let mut v = doc.num.to_be_bytes().to_vec();
+                    v.extend(lists.to_be_bytes());
+                    back.insert(pk.clone(), v);
+                    if doc.merged {
+                        continue;
+                    }
                     match &doc.set {
                         None => {
                             let mut p = k.clone();
@@ -1410,9 +1549,8 @@ impl<'a> Model<'a> {
                 }
                 out.insert(base, map);
                 out.insert(base + 1, back);
+                // Postings and counts are held to their sets apart.
                 out.insert(base + 2, pending);
-                out.insert(base + 3, BTreeMap::new());
-                out.insert(base + 4, BTreeMap::new());
                 continue;
             }
             let mut entries = BTreeMap::new();

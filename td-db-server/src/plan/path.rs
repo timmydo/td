@@ -834,14 +834,28 @@ impl Planner<'_, '_> {
                     "a `contains` query needs `limit N`",
                 ));
             }
-            // The scan charges the pending parts and posting blocks
-            // read; each candidate then maps its number (a get) and
-            // reads its row (another), before a residual judges it, so
-            // with residuals every candidate the scan finds costs both.
+            // First a count's get per distinct term trigram and the
+            // overflow list's. Then the scan charges each posting
+            // block, pending part and map entry read, a cursor's end
+            // included, and each candidate, whose number's get is its
+            // visit: a unit is a visit. A candidate found mapped then
+            // reads its row, another, before a residual judges it, so
+            // with residuals every candidate the scan finds costs it.
+            let term_max = match term {
+                Some((_, e)) => match self.expr(e)?.ty {
+                    Ty::Scalar {
+                        ty: Type::Text(n) | Type::VarBytes(n),
+                        ..
+                    } => u64::from(n),
+                    _ => 0,
+                },
+                None => 0,
+            };
+            let rank = term_max.saturating_sub(2).min(TRIGRAM_RANK_MAX) + TRIGRAM_RANK_EXTRA;
             let scan = u64::from(own.scan);
             let rows = u64::from(own.limit).min(scan);
             let candidates = if residual { scan } else { rows };
-            (rows, scan.saturating_add(candidates.saturating_mul(2)))
+            (rows, rank.saturating_add(scan).saturating_add(candidates))
         } else if unique {
             // A get, or an index entry's and then its row's.
             (1, factor)

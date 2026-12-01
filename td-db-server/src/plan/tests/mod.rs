@@ -222,12 +222,14 @@ fn the_mta_store_plans_with_its_paths_and_bounds() {
     assert_eq!(sp.bounds.result_rows, 256);
     assert_eq!(sp.bounds.result_bytes, 256 * 41);
 
-    // The trigram path: scope fixed, `scan` its pending parts, and a
-    // candidate's number mapped and its row two visits more.
+    // The trigram path: scope fixed; a count for 64 of a text(256)
+    // term's 254 trigrams and the overflow list's; `scan` its blocks,
+    // parts and candidates, each a visit, a candidate's number mapped
+    // among them; and the row of each of the 100 it yields.
     let l = first_lookup(&s, &p, "search_text");
     assert!(matches!(l.path, Path::Trigram { .. }));
     assert_eq!(fixed(&s, &p, &l), ["account"]);
-    assert_eq!((l.rows, l.visits), (100, 4096 + 2 * 100));
+    assert_eq!((l.rows, l.visits), (100, 65 + 4096 + 100));
     assert_eq!(l.residual.len, 0);
 
     // `in $ids` probes: 64 of them, the limit bounding their rows

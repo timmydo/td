@@ -65,14 +65,30 @@ pub const CASCADE_DEPTH: u8 = 4;
 pub const PLAN_BYTES: usize = 4 << 20;
 
 /// A trigram index's tree operations for one row (DESIGN.md §14): a
-/// row put takes the index's number counter, maps the number both ways
-/// and writes at most 69 pending parts; a delete unmaps and deletes the
-/// parts. A delete reads the number (a get) and the parts (a cursor
-/// with its end).
+/// row put takes the index's counter, maps the number both ways and
+/// writes at most 69 pending parts; a delete unmaps, deletes the parts
+/// and, if it found any, counts one pending row fewer. A delete reads
+/// the number (a get), the parts (a cursor with its end) and the
+/// counter (a get).
 pub const TRIGRAM_PARTS: u64 = 69;
 pub const TRIGRAM_PUT_OPS: u64 = 3 + TRIGRAM_PARTS;
-pub const TRIGRAM_DELETE_OPS: u64 = 2 + TRIGRAM_PARTS;
-pub const TRIGRAM_DELETE_VISITS: u64 = 2 + TRIGRAM_PARTS;
+pub const TRIGRAM_DELETE_OPS: u64 = 3 + TRIGRAM_PARTS;
+pub const TRIGRAM_DELETE_VISITS: u64 = 3 + TRIGRAM_PARTS;
+/// The counter's value: the next number, the rows pending, the
+/// numbers postings hold and those counted stale, each a big-endian
+/// `u32`.
+pub const TRIGRAM_COUNTER: u64 = 16;
+/// Pending rows of a trigram index: above the first a merge is due;
+/// at the second an insert aborts `Busy` (DESIGN.md §14).
+pub const TRIGRAM_MERGE_ABOVE: u32 = 256;
+pub const TRIGRAM_PENDING_CAP: u32 = 1_024;
+/// Gets a search makes before its scan: a count for each distinct
+/// trigram of its term, and the overflow list's.
+pub const TRIGRAM_RANK_EXTRA: u64 = 1;
+/// A search ranks at most this many of its term's distinct trigrams,
+/// spread over them, so a long term's counts stay within a query's
+/// storage reads.
+pub const TRIGRAM_RANK_MAX: u64 = 64;
 /// A trigram, packed: three bytes in a `u32`.
 pub const TRIGRAM_BYTES: u64 = 4;
 /// A search's scope, at most 128 bytes encoded, and a document number.

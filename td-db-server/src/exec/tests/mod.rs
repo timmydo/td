@@ -7,11 +7,12 @@
 //! nothing allocated per statement; a seeded random workload.
 
 mod model;
+mod trigram;
 
 use super::resume::TAG;
 use super::*;
 use model::{Abort as MAbort, MArg, Model, O};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use td_db::btree::{Budget, Direction, Start};
 use td_db::cache::Cache;
 use td_db::db::{Db, DbConfig};
@@ -266,7 +267,24 @@ fn dump(e: &Eng<'_>, tree: u32) -> BTreeMap<Vec<u8>, Vec<u8>> {
 
 /// The store's every tree as the reference's rows say it must be.
 fn check_state(e: &Eng<'_>, m: &Model<'_>, cat: &Catalog) {
-    for (tree, want) in m.trees(cat.tables(), cat.indexes()) {
+    let all = m.trees(cat.tables(), cat.indexes());
+    // A trigram index's counter is held to its postings, and a slice
+    // under way its pending parts to looser rules.
+    let mut loose = BTreeSet::new();
+    for ii in trigram::trigram_indexes(m.s) {
+        let base = cat.indexes()[ii];
+        trigram::check_back(e, m, base, ii, &all);
+        loose.insert(base + 1);
+        if m.st.slice[ii].is_some() {
+            trigram::check_slice_pending(e, m, base, ii, &all);
+            loose.insert(base + 2);
+        }
+        trigram::check_postings(e, m, base, ii);
+    }
+    for (tree, want) in all {
+        if loose.contains(&tree) {
+            continue;
+        }
         let got = dump(e, tree);
         if got != want {
             let extra: Vec<_> = got
@@ -343,6 +361,10 @@ impl<'s> World<'s> {
         let (d, rows, _) = query(e, ex, role, self.st(name), &a, None).unwrap();
         assert!(!d.partial, "{name}");
         assert_eq!(d.rows, rows.len() as u64);
+        if trigram::is_search(ex, self.st(name)) {
+            trigram::check_search(&self.m, self.st(name), &a, role, &rows);
+            return rows;
+        }
         let want = self.m.query(self.st(name), &a, role);
         assert_eq!(rows, want, "{name} {a:?}");
         rows
@@ -1905,7 +1927,7 @@ fn a_trigram_scope_wider_than_its_tables_key() {
         for o in 0..3 {
             let a = [owner(o), t("hello")];
             let (rows, _) = pages(e, ex, st, &a);
-            assert_eq!(rows, w.m.query(st, &a, r));
+            trigram::check_search(&w.m, st, &a, r, &rows);
         }
     });
 }
@@ -1918,15 +1940,17 @@ fn contains_with_a_residual_stays_within_its_bounds() {
             let a = vec![u(1), u(id), t("hello world")];
             w.both(e, ex, r, &[("put_doc", a)], &[]).unwrap();
         }
-        // Every candidate costs its number's get and its row's before
-        // the residual refuses it, and refused ones count toward no
-        // limit: the scan's 7 and 2 a candidate it can find.
+        // Every candidate is a unit of the scan, its number's get its
+        // visit, and costs its row's before the residual refuses it;
+        // refused ones count toward no limit: 64 of a text(200) term's
+        // 198 counts and the overflow list's, the scan's 7, and a row for
+        // each of the 7 candidates it can find.
         let st = w.st("refused");
         let Some(Body::Query(sel)) = ex.p.statement(st).map(|x| x.body) else {
             panic!()
         };
         let src = ex.p.selects()[sel as usize].sources.start;
-        assert_eq!(ex.p.lookups()[src as usize].visits, 7 + 2 * 7);
+        assert_eq!(ex.p.lookups()[src as usize].visits, 65 + 7 + 7);
         let a = [u(1), t("hello")];
         let (rows, n) = pages(e, ex, st, &a);
         assert!(rows.is_empty() && n > 2);

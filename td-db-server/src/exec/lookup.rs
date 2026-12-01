@@ -1,14 +1,15 @@
 //! Lookups (DESIGN.md §13, rules 1 to 6): a register's buffers, the
 //! fixed prefix's probes encoded, sorted and deduplicated, each probe's
 //! range on encoded keys, a get for a full unique key or a cursor, an
-//! index entry's row, the residual filters, `limit` and `scan`; and
-//! `contains` over a trigram index's pending parts.
+//! index entry's row, the residual filters, `limit` and `scan`. A
+//! `contains` walk is [`super::search`]'s.
 //!
 //! Visits are counted as the engine counts them (DESIGN.md §12): a get,
 //! a row a cursor yields, its end; an index entry and its row are two.
 
 use super::access::Access;
 use super::resume::{inclusive, Resume, AT, AT_END, NONE, PAST, PAST_PREFIX};
+use super::search::{Tri, PENDING_KEY};
 use super::value::{from_value, Loc, Mem, Src, V};
 use super::{budget, Buf, Ctx, Executor, Fail, IndexMeta, Layout, Reg};
 use crate::plan::{
@@ -41,15 +42,15 @@ pub(crate) struct Walk<C> {
     /// In a query, its place, whose position a continuation keeps.
     pub place: Option<usize>,
     /// The continuation's position for this walk, when it applies.
-    resume: Option<Resume>,
+    pub resume: Option<Resume>,
     /// Rows read whole.
     reads: u64,
     /// The probe its cursor is on.
     probe: usize,
     tree: u32,
-    table_tree: u32,
+    pub table_tree: u32,
     index: Option<IndexMeta>,
-    cur: Option<C>,
+    pub cur: Option<C>,
     probes: Buf,
     stride: usize,
     nprobes: usize,
@@ -60,22 +61,7 @@ pub(crate) struct Walk<C> {
     /// Visits the `scan` bound counts.
     pub scanned: u64,
     /// A trigram search's own state.
-    tri: Option<Tri>,
-}
-
-#[derive(Clone, Copy)]
-struct Tri {
-    /// The term's sorted distinct trigrams, big endian, in the arena.
-    term: Buf,
-    nterm: usize,
-    /// The scope's encoded key and room for a number after it.
-    sbuf: Buf,
-    scope: usize,
-    index: u32,
-    /// A part row read ahead of its number's group, in `reg.ekey` and
-    /// `reg.evalue`.
-    held: Option<(usize, usize)>,
-    ended: bool,
+    pub tri: Option<Tri>,
 }
 
 /// Split the arena into a read-only and a writable buffer.
@@ -647,7 +633,7 @@ impl Executor<'_> {
 
     /// Spend one visit of the walk, within its `scan`: past it a query
     /// is partial and a command aborts `Budget`.
-    fn visit<C>(&mut self, cx: &Ctx<'_>, w: &mut Walk<C>) -> Result<bool, Fail> {
+    pub(crate) fn visit<C>(&mut self, cx: &Ctx<'_>, w: &mut Walk<C>) -> Result<bool, Fail> {
         if w.l.scan > 0 && w.scanned >= u64::from(w.l.scan) {
             if cx.query {
                 self.cut_here(cx, w)?;
@@ -847,7 +833,7 @@ impl Executor<'_> {
     /// first `len` bytes of the register's walked key buffer. The given
     /// continuation's positions under the walk hold only under the row
     /// its own position named, read first.
-    fn note_read<C>(
+    pub(crate) fn note_read<C>(
         &mut self,
         cx: &Ctx<'_>,
         w: &mut Walk<C>,
@@ -1012,7 +998,7 @@ impl Executor<'_> {
         }
         w.next = w.nprobes;
         if let Some(t) = w.tri.as_mut() {
-            t.ended = true;
+            t.end();
         }
     }
 
@@ -1197,7 +1183,7 @@ impl Executor<'_> {
     }
 
     /// The walk's residual filters on its row.
-    fn residuals<A: Access>(
+    pub(crate) fn residuals<A: Access>(
         &mut self,
         a: &mut A,
         cx: &Ctx<'_>,
@@ -1210,343 +1196,6 @@ impl Executor<'_> {
             }
         }
         Ok(true)
-    }
-
-    // Trigram search (DESIGN.md §14) over the pending parts.
-
-    fn trigram_open<A: Access>(
-        &mut self,
-        cx: &Ctx<'_>,
-        w: &mut Walk<A::Cur>,
-        index: u32,
-        term: u32,
-        a: &mut A,
-    ) -> Result<(), Fail> {
-        let ix = self.meta.index(index)?;
-        // The scope, fixed by equality.
-        let mut vals = [V::Null; KEY_COLUMNS];
-        let mut n = 0usize;
-        let mut null = false;
-        for k in w.l.fixed.ids() {
-            let part = *self.p.keys().get(k as usize).ok_or_else(bad)?;
-            let KeyValue::One(p) = part.value else {
-                return Err(bad());
-            };
-            let v = self.eval(a, cx, p)?;
-            null |= v == V::Null;
-            *vals.get_mut(n).ok_or_else(bad)? = v;
-            n += 1;
-        }
-        let t = self.eval(a, cx, term)?;
-        let term_bytes = match t {
-            V::Text(l) | V::Bytes(l) => l,
-            _ => {
-                // A null term matches nothing.
-                w.nprobes = 0;
-                w.tri = Some(Tri {
-                    term: Buf::default(),
-                    nterm: 0,
-                    sbuf: Buf::default(),
-                    scope: 0,
-                    index,
-                    held: None,
-                    ended: true,
-                });
-                return Ok(());
-            }
-        };
-        let bound = match self
-            .s
-            .exprs()
-            .get(
-                self.p
-                    .programs()
-                    .get(term as usize)
-                    .map_or(u32::MAX, |p| p.expr) as usize,
-            )
-            .map(|e| e.ty)
-        {
-            Some(td_db_client::schema::Ty::Scalar {
-                ty: Type::Text(n) | Type::VarBytes(n),
-                ..
-            }) => usize::from(n),
-            _ => 0,
-        };
-        let buf = self.carve(bound.checked_mul(4).ok_or_else(bad)?)?;
-        let len = self.term_trigrams(cx, term_bytes, buf)?;
-        let scope = if null {
-            None
-        } else {
-            let (m, scr, meta) = self.mem_scr(cx);
-            let cols = meta.cols(ix.parts);
-            let n = encode_key(&m, cols, vals.get(..n).ok_or_else(bad)?, &mut scr.kbuf)?;
-            Some(n)
-        };
-        let Some(slen) = scope else {
-            w.tri = Some(Tri {
-                term: buf,
-                nterm: 0,
-                sbuf: Buf::default(),
-                scope: 0,
-                index,
-                held: None,
-                ended: true,
-            });
-            return Ok(());
-        };
-        // The pending tree's range: the scope, or from the number a
-        // continuation names, in a buffer of its own, as a scope may
-        // be wider than the table's key.
-        let sbuf = self.carve(SCOPE_MAX + 4)?;
-        if slen + 4 > sbuf.cap {
-            return Err(Fail::Invalid("a trigram scope past its bound"));
-        }
-        let src = self.scr.kbuf.get(..slen).ok_or_else(bad)?;
-        self.st
-            .arena
-            .get_mut(sbuf.at..sbuf.at + slen)
-            .ok_or_else(bad)?
-            .copy_from_slice(src);
-        let mut lo_len = slen;
-        if let Some(rp) = w.resume {
-            let num = cx
-                .resume
-                .get(rp.off..rp.off + rp.len)
-                .and_then(|k| <[u8; 4]>::try_from(k).ok())
-                .ok_or(Fail::Invalid("a continuation of another query"))?;
-            // At its number again, or past it.
-            let next = u32::from_be_bytes(num).checked_add(u32::from(!inclusive(rp.mode)));
-            match next {
-                Some(n) => {
-                    self.st
-                        .arena
-                        .get_mut(sbuf.at + slen..sbuf.at + slen + 4)
-                        .ok_or_else(bad)?
-                        .copy_from_slice(&n.to_be_bytes());
-                    lo_len += 4;
-                }
-                None => {
-                    w.tri = Some(Tri {
-                        term: buf,
-                        nterm: len,
-                        sbuf,
-                        scope: slen,
-                        index,
-                        held: None,
-                        ended: true,
-                    });
-                    return Ok(());
-                }
-            }
-        }
-        let hi_len = {
-            let s = self.st.arena.get(sbuf.at..sbuf.at + slen).ok_or_else(bad)?;
-            let d = self.scr.ekey.get_mut(..slen).ok_or_else(bad)?;
-            d.copy_from_slice(s);
-            key::prefix_end(d)
-        };
-        let lo = self
-            .st
-            .arena
-            .get(sbuf.at..sbuf.at + lo_len)
-            .ok_or_else(bad)?;
-        let hi = match hi_len {
-            Some(n) => Start::Excluded(self.scr.ekey.get(..n).ok_or_else(bad)?),
-            None => Start::Edge,
-        };
-        let cur = a.open(
-            ix.tree.saturating_add(2),
-            Direction::Forward,
-            Start::Included(lo),
-            hi,
-        )?;
-        w.cur = Some(cur);
-        w.tri = Some(Tri {
-            term: buf,
-            nterm: len,
-            sbuf,
-            scope: slen,
-            index,
-            held: None,
-            ended: false,
-        });
-        Ok(())
-    }
-
-    /// The term's trigrams, sorted and distinct, into `buf`; the count.
-    fn term_trigrams(&mut self, cx: &Ctx<'_>, term: Loc, buf: Buf) -> Result<usize, Fail> {
-        let bytes_len = term.len as usize;
-        let n = bytes_len.saturating_sub(2);
-        for i in 0..n {
-            let t = {
-                let m = self.mem(cx);
-                let b = m.bytes(term)?;
-                let w = b.get(i..i + 3).ok_or_else(bad)?;
-                trigram(w)
-            };
-            self.st
-                .arena
-                .get_mut(buf.at + 4 * i..buf.at + 4 * i + 4)
-                .ok_or_else(bad)?
-                .copy_from_slice(&t.to_be_bytes());
-        }
-        let slice = self
-            .st
-            .arena
-            .get_mut(buf.at..buf.at + 4 * n)
-            .ok_or_else(bad)?;
-        Ok(sort_u32(slice, n))
-    }
-
-    fn trigram_step<A: Access>(
-        &mut self,
-        a: &mut A,
-        cx: &Ctx<'_>,
-        w: &mut Walk<A::Cur>,
-    ) -> Result<bool, Fail> {
-        let mut t = w.tri.ok_or_else(bad)?;
-        let ix = self.meta.index(t.index)?;
-        let r = *self.st.regs.get(w.reg).ok_or_else(bad)?;
-        loop {
-            if t.ended || (w.l.limit > 0 && w.rows >= u64::from(w.l.limit)) {
-                t.ended = true;
-                w.tri = Some(t);
-                self.end(a, w);
-                return Ok(false);
-            }
-            // One number's parts: every trigram of the term must be in
-            // them, or the document is an overflow.
-            let mut matched = 0usize;
-            let mut failed = false;
-            let mut overflow = false;
-            let mut number: Option<[u8; 4]> = None;
-            loop {
-                let row = match t.held.take() {
-                    Some(h) => Some(h),
-                    None => {
-                        if !self.visit(cx, w)? {
-                            t.ended = true;
-                            w.tri = Some(t);
-                            self.end(a, w);
-                            return Ok(false);
-                        }
-                        let (k, v) = rw_rw(&mut self.st.arena, r.buf.ekey, r.buf.evalue)?;
-                        let cur = w.cur.as_mut().ok_or_else(bad)?;
-                        a.next(cur, k, v)?
-                    }
-                };
-                let Some((kl, vl)) = row else {
-                    t.ended = true;
-                    break;
-                };
-                let k = self
-                    .st
-                    .arena
-                    .get(r.buf.ekey.at..r.buf.ekey.at + kl)
-                    .ok_or_else(bad)?;
-                let num = <[u8; 4]>::try_from(k.get(t.scope..t.scope + 4).ok_or_else(bad)?)
-                    .map_err(|_| bad())?;
-                match number {
-                    None => number = Some(num),
-                    // The next number's first part waits in the buffers.
-                    Some(n) if n != num => {
-                        t.held = Some((kl, vl));
-                        break;
-                    }
-                    Some(_) => {}
-                }
-                if k.get(t.scope + 4).copied() == Some(OVERFLOW) {
-                    overflow = true;
-                    continue;
-                }
-                if failed {
-                    continue;
-                }
-                let v = self
-                    .st
-                    .arena
-                    .get(r.buf.evalue.at..r.buf.evalue.at + vl)
-                    .ok_or_else(bad)?;
-                let term = self
-                    .st
-                    .arena
-                    .get(t.term.at..t.term.at + 4 * t.nterm)
-                    .ok_or_else(bad)?;
-                // Both sorted: a document trigram past the term's next
-                // means the document lacks it.
-                for chunk in v.as_chunks::<4>().0 {
-                    let Some(want) = term.get(4 * matched..4 * matched + 4) else {
-                        break;
-                    };
-                    match chunk.as_slice().cmp(want) {
-                        std::cmp::Ordering::Less => {}
-                        std::cmp::Ordering::Equal => matched += 1,
-                        std::cmp::Ordering::Greater => {
-                            failed = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            let Some(num) = number else {
-                continue;
-            };
-            if !(overflow || (!failed && matched == t.nterm)) {
-                if let Some(j) = w.place {
-                    w.tri = Some(t);
-                    self.note_read(cx, w, j, 4, Some(num))?;
-                }
-                continue;
-            }
-            // A candidate: the number's primary key, then its row.
-            let mlen = t.scope + 4;
-            let found = {
-                let scope = self
-                    .st
-                    .arena
-                    .get(t.sbuf.at..t.sbuf.at + t.scope)
-                    .ok_or_else(bad)?;
-                let mk = self.scr.ekey.get_mut(..mlen).ok_or_else(bad)?;
-                let (x, y) = mk.split_at_mut(t.scope);
-                x.copy_from_slice(scope);
-                y.copy_from_slice(&num);
-                let mk = self.scr.ekey.get(..mlen).ok_or_else(bad)?;
-                let out = self
-                    .st
-                    .arena
-                    .get_mut(r.buf.key.at..r.buf.key.at + r.buf.key.cap)
-                    .ok_or_else(bad)?;
-                a.get(ix.tree, mk, out)?
-            };
-            let Some(klen) = found else {
-                return Err(Fail::Invalid("a trigram document without its number"));
-            };
-            let got = {
-                let (k, row) = ro_rw(&mut self.st.arena, (r.buf.key.at, klen), r.buf.row)?;
-                a.get(w.table_tree, k, row)?
-            };
-            let vl = got.ok_or(Fail::Invalid("a trigram document without its row"))?;
-            if let Some(reg) = self.st.regs.get_mut(w.reg) {
-                reg.buf.key.len = klen;
-                reg.buf.row.len = vl;
-            }
-            // Read whole once its row is: a cut before resumes at it.
-            if let Some(j) = w.place {
-                w.tri = Some(t);
-                self.note_read(cx, w, j, 4, Some(num))?;
-            }
-            self.load(w.reg)?;
-            if !self.residuals(a, cx, w)? {
-                continue;
-            }
-            if cx.query && self.st.partial {
-                w.tri = Some(t);
-                return Ok(false);
-            }
-            w.rows += 1;
-            w.tri = Some(t);
-            return Ok(true);
-        }
     }
 }
 
@@ -1582,15 +1231,6 @@ fn concat(out: &mut [u8], a: &[u8], b: &[u8]) -> Result<usize, Fail> {
     y.copy_from_slice(b);
     Ok(n)
 }
-
-/// A pending part's key: a scope of at most 128 bytes, the number
-/// and the part (DESIGN.md §14).
-const PENDING_KEY: usize = 160;
-/// A trigram index's scope, encoded, at most.
-const SCOPE_MAX: usize = 128;
-
-/// The pending part an overflow row holds instead of its trigrams.
-pub(crate) const OVERFLOW: u8 = 0xFF;
 
 /// Three bytes, packed.
 pub(crate) fn trigram(w: &[u8]) -> u32 {

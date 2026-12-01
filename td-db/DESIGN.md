@@ -1786,7 +1786,9 @@ to refuse an N+1th, each child's delete counted the same way. A cascade
 that comes back to its own table, or nests past 4 deep, is refused. An
 update cannot `set` a column of the index it reads by, whose cursor
 would meet the moved rows again. A trigram index's row put is 72 tree
-operations and a get, its delete 71 and 71 visits (section 14). Log
+operations and a get, its delete 72 and 72 visits; a `contains`
+search's visits its term's counts, its `scan` and its candidates'
+rows (section 14). Log
 bytes are a put's 11 and a delete's 7 beside key and value; a blob
 link's record is the engine's to admit against log room at run time.
 
@@ -1857,7 +1859,9 @@ td-db-server's `exec` module runs plans. An `Executor` is made once a
 connection from the schema, its plans and a `Catalog` mapping each
 table and index to its tree (a trigram index takes five consecutive
 ids), and reserves then all it uses: the 256 KiB arena, registers,
-let and loop slots, the continuation and the foreign key queue; it
+let and loop slots, the continuation, the foreign key queue, and,
+with a trigram index, six slots of 1,024 numbers for the posting
+blocks a search or merge holds; it
 takes the server's continuation key, one for every connection. A
 query runs on a `Snapshot`, handing each result row to the caller's
 sink; a command is a `txn::Program` the writer runs over `Tx`, its
@@ -1977,45 +1981,131 @@ it, and the caller verifies.
 
 Each indexed row gets a `u32` document number, never reused within an
 index. Trees, consecutive from the catalog's: (scope, number) to
-primary key; primary key to number, and under the empty key the next
-number; **pending**, keyed by
+primary key; primary key to number and the lists a merge puts the row
+in, and under the empty key the **counter**: the next number, the rows
+pending, the numbers posting blocks hold and how many of those are
+counted stale, four big-endian `u32`s; **pending**, keyed by
 (scope, number, part `u8`), holding the row's sorted distinct trigrams
 as packed `u32`s, at most 960 per part (3,840 bytes, so key and value
 fit inline) and so at most 69 parts; **postings**, keyed by (scope,
-trigram, first number), holding blocks of up to 960 ascending `u32`
-numbers, inline for the same reason; **counts**, by (scope, trigram).
+list, first number), a list being a trigram or the overflow list
+2^24 past them all, holding blocks of up to 960 ascending `u32`
+numbers, inline for the same reason; **counts**, by (scope, list),
+the numbers the list's blocks hold, under the empty key a merge's
+progress and under the key `00` a vacuum pass's cursor.
 
-- Insert: the connection thread extracts the trigram set (from the
-  parameter or the uploaded blob) before queueing; the writer stores
-  its pending parts. A row with more than 65,536 distinct trigrams is
-  stored as `overflow`, one empty part 255, and is always a
-  candidate; an empty set is one empty part 0. The threshold is a
-  count, and every set below it encodes in bounded parts. A row
-  written is at most 72 tree operations, the counter, the number
-  mapped both ways and 69 pending parts, a row deleted 71, which
-  planning counts (section 13).
-- Merge: when pending exceeds 256 rows, the writer runs maintenance
-  transactions between client groups, each moving a bounded slice of
-  pending rows into postings in trigram order, so each posting page is
-  rewritten once per slice rather than once per row. Pending is capped
-  at 1,024 rows; at the cap an insert aborts with `Busy`.
-- Delete removes the number mapping; stale postings are dropped when a
-  merge next rewrites their block, and a candidate whose number no
-  longer maps is skipped.
-- Query: the term's trigrams are ranked by count; the four rarest
-  posting lists are intersected block by block (branch-free merge over
-  sorted `u32` arrays, galloping when lengths differ by more than 16×);
-  pending and overflow rows in scope are tested directly. Work is
-  charged per posting block and per pending part against `scan M`; at
-  the bound the result is `partial` with a continuation number.
-
-Merge, postings and counts are not built yet: nothing leaves pending,
-the cap is not enforced, and a query tests pending rows in scope in
-number order, a part a unit of `scan M`, its continuation the number.
-Each candidate then costs two gets, its number's and its row's,
-before a residual judges it, so planning counts two a candidate the
-scan can find: as many as the scan reads when residuals may refuse
-them, else at most the `limit`.
+- Insert: the connection thread extracts the trigram set (from the parameter
+  or the uploaded blob) before queueing; the writer stores its pending
+  parts. A row with more than 65,536 distinct trigrams is stored as
+  `overflow`, one empty part 255, and is always a candidate; an empty set is
+  one empty part 0. The threshold is a count, and every set below it encodes
+  in bounded parts. A row written is at most 72 tree operations, the
+  counter, the number mapped both ways and 69 pending parts, and a get, the
+  counter's; a row deleted 72 and 72 visits, which planning counts (section
+  13).
+- Cap: an insert that finds 1,024 rows pending aborts `Busy("trigram index
+  pending full")`, retryable, nothing applied. A delete of a pending row
+  frees a place; merges drain the rest.
+- Merge: while more than 256 rows pend or a slice is under way
+  (`TrigramState::needs_merge`; `trigram_state` is three gets on a snapshot:
+  the counter, a merge's progress, a vacuum's cursor), the writer runs merge
+  steps between client groups, each the program
+  `Executor::trigram_merge(index, slice)`. A slice is the oldest pending
+  rows, at most 64, of the first scope in pending's key order. Numbers grow
+  and slices go oldest first, so a slice's numbers exceed every number its
+  scope's postings hold, and a list takes them at its end. A step reads each
+  slice row's parts from the one its progress names, keeps the smallest
+  `slice` lists (1 to 256) at or past its progress with a 64-bit set of the
+  rows holding each, and reads a row's next part until one starts past the
+  batch's last list or leaves lists of its own out: a row whose part ended
+  inside the batch may still hold lower lists in the next. A part before a
+  row's last holds 960 lists, more than a batch, so a row reads at most
+  three parts and its cursor's end, four visits; a fourth part is an error.
+  It rewrites each list's last block once: its numbers still mapped (a get
+  each; a deleted row's are dropped), then the new ones, split in two past
+  960, the old key deleted if its first number changed, and the count put. A
+  list's worst case is 962 visits, 4 tree operations and 8,264 log bytes, so
+  a step stops at `slice` lists or at the first whose worst case the
+  engine's bounds no longer hold (65,536 visits less 258 for reading the
+  slice, four a row and its progress and counter; 32,768 operations; 4 MiB
+  less 64 KiB), and the next step goes on. Once every list is done, steps
+  delete the slice's pending parts, a part a unit, and take each row whose
+  last part goes off the counter's pending. The progress (scope, the slice's
+  bound, next list, rows finished, and each row's number and the part its
+  next list starts in) is a row, so a step decides from the group's state
+  alone (section 12). A step that aborts `Budget` on its 256 storage reads
+  is run again smaller, the pages it read then cached. An overflow row
+  merges into the overflow list, so it leaves pending like any other. Each
+  rewrite adds its new numbers to the counter's total and takes off what it
+  drops, from the stale count too.
+- Counts: a list's count is the numbers its blocks hold, a deleted row's
+  included until a rewrite drops them, so it ranks a list by what reading it
+  costs.
+- Delete removes the number mapping both ways and the row's pending parts,
+  taking it off pending if it had parts; if it had none a merge took it, and
+  the lists it was put in, kept beside its number, are added to the stale
+  count. Its posting numbers stay until a merge or vacuum rewrites their
+  block, and a candidate whose number no longer maps is skipped. A row
+  deleted in a slice under way is dropped by its lists' later rewrites and
+  has no parts left to finish; the lists already rewritten keep it
+  uncounted, so the stale count is at most the numbers whose row is gone,
+  and exact when no row was deleted mid-slice. Drops take off saturating.
+- Vacuum: a merge rewrites only a list's last block, so under deletes full
+  blocks would keep dead numbers for ever. When at least 960 numbers, and
+  more than a quarter of the total, are counted stale, or a pass is under
+  way (`TrigramState::needs_vacuum`), and no merge is needed, which goes
+  first, the writer runs vacuum steps between client groups, each the
+  program `Executor::trigram_vacuum(index, slice)`. A pass walks the
+  postings tree from its start to its end from a cursor kept as a row, a
+  block a unit, at most `slice` (1 to 256) a step. It drops each number no
+  longer mapped (a get each); a block left empty is deleted; one left under
+  480 numbers takes the blocks after it in its list while both are under
+  480, one block keyed by its first. A step reads its blocks with one cursor
+  and writes each only once the cursor has passed it, so none of its writes
+  lies ahead of the cursor and each block read is exactly one of the
+  engine's visits (section 12); a fresh cursor would pass the blocks the
+  step deleted, visits it could not count. A block left under half full at a
+  step's end is read again by the next, free of its slice, with its
+  successor. The list's count and the counter's total and stale follow what
+  it drops, and a list left empty loses its count. A block read is at most
+  962 visits (its read, 960 gets, the count's), 4 tree operations (its
+  delete, the count, the held block before it rewritten) and about 8 KiB of
+  log, so a step stops at `slice` blocks or at the first the engine's bounds
+  no longer hold, some 67 blocks. A pass ends at the tree's end; it is due
+  again only by the stale count. After a whole pass with no write between,
+  no block holds a deleted row's number and no two blocks of a list side by
+  side are both under half full.
+- Query: a count is read for each distinct trigram of the term, at most 64
+  spread evenly over its sorted set (a subset's rarest still give every row
+  holding the term, so a long term stays within a query's storage reads),
+  and the overflow list's; the four lists of least (count, list) are
+  intersected, none if one is empty. The intersection runs a window at a
+  time: each list holds a block with a number at or past the window's start,
+  the start leaps to the largest first such number until all agree, and the
+  window ends at the smallest last number held; the lists' numbers in it are
+  intersected smallest first, by a branch-free merge or, past 16 times the
+  length, galloping. A list more than 16 times the rarest's count is brought
+  to the start by a reverse cursor from it (two reads at most) instead of
+  block by block. The overflow list is read beside it, and the scope's
+  pending rows are tested in number order: a candidate if its parts hold all
+  the term's trigrams, or it is an overflow row. The three are merged in
+  ascending number, a number given twice once; a source reads on only while
+  it has not looked past the smallest candidate another has ready, so no
+  source holds a candidate back. A term of fewer than 3 bytes has no
+  trigram: every mapped number of the scope is a candidate, by the number
+  tree.
+- Work: each block, part or mapping read and each candidate is a unit of
+  `scan M`; a candidate's number get is its unit's visit, then its row's
+  get. Before each unit the position becomes the number below which no
+  source has a candidate left, and a candidate's number once its row is
+  read; a cut resumes past it, every number at or below it judged. Planning
+  counts a query's visits as its term's counts (its bound less 2, at most
+  64, and the overflow list's), its `scan`, and a row a candidate the scan
+  can find: the scan when residuals may refuse them, else at most the
+  `limit`. A page is sure to move only if its `scan` holds a window's blocks
+  (three a list, 12), the overflow list's (3), a pending row's parts and the
+  next row's first (70) and a candidate; a smaller scan can stall where
+  those meet, the `Budget` of a page that would repeat itself (section 13).
 
 This is GIN with its pending list. A row-per-posting B+tree was
 rejected because one message insert would dirty thousands of leaf pages
@@ -2316,6 +2406,9 @@ requires.
 | Release queue | 65,536 runs |
 | Trigrams indexed per row | 65,536; 960 per pending part or posting block; scope 128 bytes |
 | Trigram pending rows | merge above 256, refuse at 1,024 |
+| Trigram merge | 64 rows a slice; 256 lists or parts a step |
+| Trigram vacuum | stale 960 and a quarter of postings; 256 blocks a step |
+| Trigram search | 64 counts ranked; 4 lists intersected; galloping past 16 times |
 | Backup pin | default 1 h |
 
 Every loop in the engine is bounded by one of these or by the file
@@ -2580,13 +2673,42 @@ answer.
   never finish; two foreign keys of a row to one parent, and two
   tables' rows of equal keys, stay distinct checks; an upload of
   65,536 trigrams commits; a query that overflows fails `Constraint`;
+  trigram postings are held to the model's sets (each document
+  pending or merged, every number a slice took): blocks ascending, at
+  most 960, keyed by their first, apart; each count its blocks'
+  numbers; each merged live row in each of its lists; no block a step
+  rewrote holds a deleted row's number; while a slice is under way its
+  rows' parts go first to last and pending stays between; a search's
+  rows, every page's, are candidates the model admits in ascending
+  number, and its true matches (a text's bytes, a blob's set, an
+  overflow row) all up to the last; merges of every step size to
+  pending zero between inserts, deletes and updates; 1,023 pending
+  commit, the 1,024th insert is `Busy` and commits after a merge;
+  256 pending need no merge and 257 do; lists of three blocks sought
+  through by a rare term; searches paged at a scan of 40 over
+  postings, pending, overflow and deleted rows, mid-slice too; a step
+  stops short of the engine's visits; a search at its measured visits
+  answers and one under fails; rows of two and three parts, a run
+  ending inside a batch older rows overflow, merged whole at slices
+  1, 2, 7 and 256; a 6,000-byte term of some 5,000 distinct trigrams
+  answers within its reads; the counter's total is the postings'
+  numbers and its stale at most those of deleted rows, exactly them
+  after deleting four rows in five; vacuuming then until none is due
+  leaves no deleted number and no two neighbours under half full,
+  fewer blocks, and searches the model's; a vacuum step takes at most
+  its slice of lists and stops short of the engine's visits; chains
+  of 50 blocks of two lists of 48,000 rows, all but one in 200
+  deleted, join at a whole slice of 256 with no step past its
+  visits; four
+  seeds of a random workload with merges and vacuums between writes,
+  ended by a whole pass;
   a call at its measured spending passes and one under any bound
   aborts `Budget`, a statement one byte
   under its measured arena cannot run, a `contains` with a residual
   stays within its bounds, and calls each within their own cross the
   engine's 65,536 visits; a group re-applied after a discard decides
-  the same; queries and commands run under
-  `td_alloc::with_reservation_limit(0)`.
+  the same; queries, commands, searches, merge and vacuum steps run
+  under `td_alloc::with_reservation_limit(0)`.
 - **Concurrency**: readers on four threads hold snapshots and a
   part-read cursor across two checkpoints each while the writer
   commits and checkpoints, each checked against the model at its

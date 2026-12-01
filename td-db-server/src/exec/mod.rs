@@ -18,8 +18,12 @@
 mod access;
 mod eval;
 mod lookup;
+mod merge;
+mod postings;
 mod resume;
 mod run;
+mod search;
+mod vacuum;
 mod value;
 mod write;
 
@@ -51,8 +55,18 @@ use td_db::types::{Column, Type};
 use td_db_client::schema::{ExprKind, IndexKind, Run, Schema, Ty, TABLE_COLUMNS};
 use value::{Loc, Src, V};
 
+pub use merge::{Merge, TrigramState, MERGE_ROWS, MERGE_SLICE, OVERFLOW_LIST};
 pub use td_db::types::Value;
+pub use vacuum::{Vacuum, VACUUM_MIN, VACUUM_SLICE};
 
+/// The `Busy` reason of an insert into a trigram index whose pending
+/// rows are at their cap (DESIGN.md §14): retry once a merge ran.
+pub const BUSY_TRIGRAM: &str = "trigram index pending full";
+/// A posting block's numbers in the executor's scratch, room left for
+/// a merge's new ones before it splits.
+pub(crate) const SLOT: usize = postings::BLOCK + MERGE_ROWS;
+/// Slots: a search's four lists, its overflow list and its candidates.
+const SLOTS: usize = 6;
 /// Levels of `on delete cascade` below a deleted row.
 const CASCADE_LEVELS: usize = crate::plan::CASCADE_DEPTH as usize;
 /// The executor's registers past the planner's: a write's new row
@@ -374,6 +388,10 @@ pub(crate) struct Scr {
     /// A text column's trigram set, sorted: sized by the widest text a
     /// trigram index of the schema reads.
     pub tset: Vec<u8>,
+    /// Posting blocks' numbers, [`SLOT`] a block: a search's lists and
+    /// candidates, or a merge's old, kept and rewritten block; none for
+    /// a schema without a trigram index.
+    pub blocks: Vec<u32>,
 }
 
 /// A connection's per-statement state.
@@ -552,6 +570,10 @@ impl<'s> Executor<'s> {
             part: filled(TRIGRAM_PART as usize, 0)?,
             out: filled(FRAME_BODY as usize, 0)?,
             tset: filled(text_trigram_bytes(s), 0)?,
+            blocks: {
+                let any = s.indexes().iter().any(|ix| ix.kind == IndexKind::Trigram);
+                filled(if any { SLOT * SLOTS } else { 0 }, 0)?
+            },
         };
         Ok(Self {
             s,
