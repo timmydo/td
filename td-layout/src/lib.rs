@@ -13,7 +13,7 @@ pub use td_css::sharing::StyleId;
 use td_css::sharing::{PoolLimits, StylePool};
 use td_css::{ComputedStyle, ComputedValue, Property, StyleSet};
 use td_dom::{HtmlTree, StateProvider};
-use td_html::document::{Document, NodeId};
+use td_html::document::{Document, Namespace, NodeId};
 
 /// Default input admission: a page's markup.
 pub const MAX_PAGE_INPUT: usize = 2 * 1024 * 1024;
@@ -556,9 +556,11 @@ impl<'d> StyledDocument<'d> {
                 let kind = if node.text().is_some() {
                     BoxKind::Text
                 } else {
-                    match node.element().map(|e| e.name.as_str()) {
-                        Some("img") => BoxKind::Image,
-                        Some("br") => BoxKind::Break,
+                    match node.element().map(|e| (e.name.as_str(), e.namespace)) {
+                        // An inline drawing, the only SVG element td-dom
+                        // projects: replaced, its subtree its picture's.
+                        Some(("img", _) | ("svg", Namespace::Svg)) => BoxKind::Image,
+                        Some(("br", _)) => BoxKind::Break,
                         _ if keyword(computed, Property::Display) == "inline" => BoxKind::Inline,
                         _ => BoxKind::Block,
                     }

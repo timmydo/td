@@ -322,13 +322,14 @@ pub struct Laid {
     /// Each inline picture laid, fitted to its box, by node index.
     fits: BudgetVec<Fit>,
     /// The pictures whose copy was refused, for room or for `FIT_WORK`,
-    /// by node index: each node's index and its box's size in device
-    /// pixels. Each keeps its placeholder.
+    /// by node index: each node's index, its box's size in device pixels
+    /// and in CSS px. Each keeps its placeholder.
     short: BudgetVec<Short>,
 }
 
-/// A picture whose copy was refused: its node's index and its box.
-type Short = (usize, usize, usize);
+/// A picture whose copy was refused: its node's index, its box in device
+/// pixels, and in CSS px (`Laid::laid_size`).
+type Short = (usize, usize, usize, (f32, f32));
 
 /// `painted`, in tree order with `parents` worked out over it, ordered
 /// by how many floats, inline-blocks and flex and grid items each box
@@ -378,11 +379,13 @@ fn floats_last(
 }
 
 /// An inline picture fitted to the box a layout lays it in: its node's
-/// index, its size in device pixels, and what is drawn there.
+/// index, its size in device pixels and in CSS px (`Laid::laid_size`), and
+/// what is drawn there.
 pub struct Fit {
     node: usize,
     width: usize,
     height: usize,
+    size: (f32, f32),
     copy: Drawn,
 }
 
@@ -501,6 +504,7 @@ fn fit(
         if width == 0 || height == 0 {
             continue;
         }
+        let size = (w as f32, h as f32);
         // A picture painted for this very box, in its pixels over a whole
         // factor rounded up, the copy's or its halvings short of work or
         // room, twice, four or eight times it, holds the box stretched
@@ -549,7 +553,7 @@ fn fit(
                     return Err(Error::Cancelled);
                 }
                 let Some(copy) = made else {
-                    short.try_push((index, width, height))?;
+                    short.try_push((index, width, height, size))?;
                     continue;
                 };
                 Drawn::Copy(copy, factor)
@@ -559,6 +563,7 @@ fn fit(
             node: index,
             width,
             height,
+            size,
             copy,
         })?;
     }
@@ -930,13 +935,27 @@ impl Laid {
             .ok()?;
         self.short
             .get(at)
-            .map(|&(_, width, height)| (width, height))
+            .map(|&(_, width, height, _)| (width, height))
     }
 
     /// The size in device pixels of the box the picture of `node` is laid
     /// in, drawn or, its copy refused, its placeholder.
     pub fn laid_box(&self, node: NodeId) -> Option<(usize, usize)> {
         self.fit_box(node).or_else(|| self.short_box(node))
+    }
+
+    /// The size in CSS px of the box `laid_box` gives in device pixels,
+    /// as `replaced` gives it: the viewport an inline drawing laid there
+    /// reads.
+    pub fn laid_size(&self, node: NodeId) -> Option<(f32, f32)> {
+        if let Some(fit) = self.fit_of(node) {
+            return Some(fit.size);
+        }
+        let at = self
+            .short
+            .binary_search_by_key(&node.index(), |&(node, ..)| node)
+            .ok()?;
+        self.short.get(at).map(|&(.., size)| size)
     }
 
     /// How many pictures it draws from copies of their own.
@@ -1023,6 +1042,27 @@ impl Laid {
 
     pub fn lines(&self) -> &[Line] {
         &self.layout.lines
+    }
+
+    /// Each replaced box it lays, by node, its width and height in CSS
+    /// px: those in lines, their fragments' border boxes, then those laid
+    /// as blocks, their content boxes; an inline-block's placeholder is
+    /// none.
+    pub fn replaced(&self) -> impl Iterator<Item = (NodeId, f64, f64)> + '_ {
+        let inline = self
+            .layout
+            .lines
+            .iter()
+            .flat_map(|line| line.replaced.iter())
+            .filter(|r| !r.atomic)
+            .map(|r| (r.node, r.width, r.height));
+        let blocks = self
+            .layout
+            .boxes
+            .iter()
+            .filter(|g| g.replaced)
+            .map(|g| (g.node, g.content.width, g.content.height));
+        inline.chain(blocks)
     }
 
     pub fn line_spans(&self) -> &[Span] {
@@ -1118,7 +1158,7 @@ pub(crate) mod tests {
     impl Laid {
         /// The bytes `bytes` counts for its refused pictures.
         pub(crate) fn short_bytes(&self) -> usize {
-            self.short.capacity() * core::mem::size_of::<(usize, usize, usize)>()
+            self.short.capacity() * core::mem::size_of::<Short>()
         }
     }
 

@@ -648,6 +648,85 @@ fn inheritance_and_current_color() {
     assert_eq!(fill_color(&shapes(&drawing)[0]), Some(GREEN));
 }
 
+/// Inline, the root's `color` is the page's, `Options::color`, which
+/// the page's cascade resolved: neither its `color` attribute, its
+/// `style` nor its own sheet's rule re-resolve it, and a definition drawn
+/// by reference agrees. An image's root's own `color` is its own.
+#[test]
+fn an_inline_roots_color_is_the_pages() {
+    let markup = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 2 1' color='red' \
+                  style='color:green'><style>svg{color:red !important}</style>\
+                  <linearGradient id='g'><stop stop-color='currentColor'/>\
+                  <stop offset='1' stop-color='currentColor'/></linearGradient>\
+                  <rect width='1' height='1' fill='currentColor'/>\
+                  <rect x='1' width='1' height='1' fill='url(#g)'/></svg>";
+    let colors = |image: bool| {
+        let options = Options {
+            color: BLUE,
+            image,
+            ..Options::default()
+        };
+        let drawing = parse(markup, &budget(), options).unwrap();
+        let shapes = shapes(&drawing);
+        let (_, stops) = gradient_of(&drawing, &shapes[1]);
+        (fill_color(&shapes[0]), stops[0].color)
+    };
+    assert_eq!(colors(false), (Some(BLUE), BLUE));
+    assert_eq!(colors(true), (Some(RED), RED));
+}
+
+/// Inline into a box, the box is the root's viewport: a `100%` rect is
+/// the box's 20 user units, not the root's own 10, which an image's
+/// keeps, and a root of width 0 still draws.
+#[test]
+fn an_inline_roots_viewport_is_its_box() {
+    let bounds = |size: &str, image: bool| {
+        let markup = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' {size}>\
+             <rect width='100%' height='100%'/></svg>"
+        );
+        let options = Options {
+            image,
+            object: Some((20.0, 20.0)),
+            ..Options::default()
+        };
+        let drawing = parse(&markup, &budget(), options).unwrap();
+        shapes(&drawing)
+            .first()
+            .map(|shape| (shape.bounds.width, shape.bounds.height))
+    };
+    assert_eq!(bounds("width='10' height='10'", false), Some((20.0, 20.0)));
+    assert_eq!(bounds("width='10' height='10'", true), Some((10.0, 10.0)));
+    assert_eq!(bounds("width='0' height='10'", false), Some((20.0, 20.0)));
+}
+
+/// Inline, the page decided the root's `display` and `visibility`: laid
+/// and painted, it is drawn though its own `style` or sheet hides it. An
+/// image's root hidden by its own is drawn empty.
+#[test]
+fn an_inline_roots_display_and_visibility_are_the_pages() {
+    for hide in [
+        "style='display:none'",
+        "style='visibility:hidden'",
+        "display='none'",
+        "class='h'",
+    ] {
+        let markup = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1 1' {hide}>\
+             <style>.h{{display:none}}</style><rect width='1' height='1'/></svg>"
+        );
+        let drawn = |image: bool| {
+            let options = Options {
+                image,
+                ..Options::default()
+            };
+            let drawing = parse(&markup, &budget(), options).unwrap();
+            shapes(&drawing).iter().filter(|s| s.fill.is_some()).count()
+        };
+        assert_eq!((drawn(false), drawn(true)), (1, 0), "{hide}");
+    }
+}
+
 // Gradients.
 
 fn gradient_of(drawing: &Drawing, shape: &Shape) -> (Gradient, Vec<Stop>) {
@@ -3645,4 +3724,31 @@ fn every_percentage_follows_its_own_axis() {
         };
         assert_eq!(changes, Some(axis), "{defs}");
     }
+}
+
+/// What a reading read of its box beyond fitting: inline, a root with
+/// no viewBox, whose viewport the box is, and a `<style media>` read
+/// against the box; neither with no box, nor a viewBox's root with no
+/// media, nor an image's root, whose box `fit` alone stretches onto.
+#[test]
+fn a_reading_says_whether_it_read_its_box() {
+    let read = |root: &str, body: &str, image: bool, object: Option<(f32, f32)>| {
+        let markup = format!("<svg xmlns='http://www.w3.org/2000/svg' {root}>{body}</svg>");
+        let options = Options {
+            image,
+            object,
+            ..Options::default()
+        };
+        parse(&markup, &budget(), options).unwrap().read_box()
+    };
+    let boxed = Some((20.0, 0.0));
+    let rect = "<rect width='1' height='1'/>";
+    let media =
+        "<style media='(max-width: 20px)'>rect{fill:red}</style><rect width='1' height='1'/>";
+    assert!(!read("viewBox='0 0 2 1'", rect, false, boxed));
+    assert!(read("width='10' height='5'", rect, false, boxed));
+    assert!(read("viewBox='0 0 2 1'", media, false, boxed));
+    assert!(read("viewBox='0 0 2 1'", media, true, boxed));
+    assert!(!read("width='10' height='5'", rect, true, boxed));
+    assert!(!read("width='10' height='5'", media, false, None));
 }

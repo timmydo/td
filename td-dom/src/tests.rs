@@ -40,6 +40,50 @@ fn document_navigation_filters_non_elements_and_detached_foreign_content() {
         }
     }
 }
+/// An inline drawing, an SVG `svg` whose parent is projected, is a leaf
+/// subject among its HTML siblings: nothing it holds is, a nested `svg`,
+/// a `foreignObject`'s HTML and one of those's own `svg` included; it is
+/// `:empty` only when it holds no element and no text, and its text is
+/// only text. An attribute selector matches its names as written, an HTML
+/// element's folded.
+#[test]
+fn an_inline_drawing_is_a_leaf_subject() {
+    let doc = td_html::document::parse(
+        "<div id=p><svg id=s width=4 viewBox='0 0 4 4'><g id=g><rect id=r /></g>\
+         <foreignObject><p id=f><svg id=fs></svg></p></foreignObject><svg id=n></svg></svg>\
+         <p id=q></p><svg id=e><!--c--></svg><svg id=t>x</svg><svg id=h><g /></svg></div>",
+    )
+    .unwrap();
+    let tree = HtmlTree::new(&doc).unwrap();
+    let p = subject(&tree, "p");
+    let s = subject(&tree, "s");
+    let q = subject(&tree, "q");
+    assert_eq!(s.tag_name(), "svg");
+    assert_eq!(p.first_child().unwrap().node_id(), s.node_id());
+    assert_eq!(s.parent().unwrap().node_id(), p.node_id());
+    assert_eq!(s.next_sibling().unwrap().node_id(), q.node_id());
+    assert_eq!(q.previous_sibling().unwrap().node_id(), s.node_id());
+    assert!(s.first_child().is_none());
+    let subjects = ["p", "s", "q", "e", "t", "h"].map(|id| subject(&tree, id).node_id());
+    let named = tree.elements().filter(|e| e.attribute("id").is_some());
+    assert!(named.map(|e| e.node_id()).eq(subjects));
+    // `:empty`: holding elements or text, not; comments alone, so.
+    // Which of p, s, q, e, t and h each selector matches.
+    let matched = |selector: &str| {
+        let list = td_css::selectors::SelectorList::parse(selector).unwrap();
+        ["p", "s", "q", "e", "t", "h"].map(|id| {
+            let e = subject(&tree, id);
+            list.matching_specificity(&e).unwrap().is_some()
+        })
+    };
+    let (no, yes) = (false, true);
+    assert_eq!(matched(":empty"), [no, no, yes, yes, no, no]);
+    let texts = ["s", "e", "t", "h"].map(|id| subject(&tree, id).has_text());
+    assert_eq!(texts, [no, no, yes, no]);
+    assert_eq!(matched("[viewBox]"), [no, yes, no, no, no, no]);
+    assert_eq!(matched("[viewbox]"), [no; 6]);
+    assert_eq!(matched("[ID=q]"), [no, no, yes, no, no, no]);
+}
 #[test]
 fn repaired_parent_order_is_not_arena_order() {
     let doc = td_html::document::parse("<b id=b><div id=d>x</b>y").unwrap();

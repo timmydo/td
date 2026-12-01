@@ -1234,6 +1234,19 @@ fn paint_picture(
             return;
         }
     }
+    // An inline drawing not painted, or refused, is nothing, as a
+    // browser draws a broken one; its frame only shows its link chosen.
+    // A replaced box is an `img` or a drawing (td-layout), so an SVG
+    // element's is a drawing's: no walk up its ancestors each redraw.
+    let drawing = laid
+        .tree()
+        .document()
+        .node(r.node)
+        .and_then(|node| node.element())
+        .is_some_and(|e| e.namespace == Namespace::Svg);
+    if !selected && drawing {
+        return;
+    }
     let frame_colour = if selected { SELECTED } else { BORDER };
     for side in [
         Rect {
@@ -1784,6 +1797,49 @@ mod tests {
         );
         assert!(!fills(&hidden).iter().any(|(_, c)| *c == 0x102030));
         assert_eq!(glyphs(&hidden).replace(' ', ""), "abef");
+    }
+
+    /// An inline drawing with no picture, not painted or refused, draws
+    /// no frame, as a browser draws nothing for a broken one, while an
+    /// `img` not come beside it is framed; in a link chosen, the link's
+    /// frame shows it.
+    #[test]
+    fn a_drawing_with_no_picture_draws_no_frame_but_its_chosen_links() {
+        let framed =
+            |out: &[Draw], colour: u32| fills(out).iter().filter(|(_, c)| *c == colour).count();
+        let markup = "<body style=margin:0><p style=margin:0><img width=10 height=10>\
+                      <a href=x><svg width=10 height=10><rect width=10 height=10 /></svg></a>";
+        let (out, _) = draws(markup, Marks::default());
+        assert_eq!((framed(&out, BORDER), framed(&out, SELECTED)), (4, 0));
+        let link = laid(markup)
+            .tree()
+            .document()
+            .nodes()
+            .find(|(_, node)| node.element().is_some_and(|e| e.name.as_str() == "a"))
+            .unwrap()
+            .0;
+        let chosen = Marks {
+            link: Some(link),
+            ..Marks::default()
+        };
+        let (out, _) = draws(markup, chosen);
+        assert_eq!((framed(&out, BORDER), framed(&out, SELECTED)), (4, 4));
+    }
+
+    /// Whether a replaced box is a drawing is read off its node, not
+    /// found walking its ancestors each redraw: painting a drawing deep
+    /// in its page, its frame left out, walks none.
+    #[test]
+    fn a_drawings_frame_is_left_out_walking_no_ancestors() {
+        let markup = format!(
+            "<body style=margin:0>{}<svg width=10 height=10></svg>",
+            "<span>".repeat(200)
+        );
+        let before = crate::tree::tests::ANCESTORS.with(|n| n.get());
+        let (out, _) = draws(&markup, Marks::default());
+        assert_eq!(fills(&out).iter().filter(|(_, c)| *c == BORDER).count(), 0);
+        let walked = crate::tree::tests::ANCESTORS.with(|n| n.get()) - before;
+        assert_eq!(walked, 0);
     }
 
     /// A fragment and a replaced box looked at are work, though wholly

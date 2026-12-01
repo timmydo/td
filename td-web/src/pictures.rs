@@ -1,6 +1,8 @@
 //! A page's inline pictures (DESIGN.md §10, "Subresources" and "Slots"):
-//! each `img` with a `src`, a `srcset` or a `picture`'s `source`, in tree
-//! order, at most `MAX_PICTURES`, its candidate chosen for the page's
+//! each `img` with a `src`, a `srcset` or a `picture`'s `source`, and
+//! each inline drawing, painted from the page's tree with no fetch
+//! ("Inline drawings"), in tree order, at most `MAX_PICTURES`, an
+//! `img`'s candidate chosen for the page's
 //! environment, and again for a relayout at another width, height or
 //! scale, fetched once the page is shown within the window's
 //! subresource slots, each on a thread of its own that hands its body
@@ -170,7 +172,9 @@ pub enum Outcome {
 /// no answer waits for another's to be taken.
 enum Place {
     Empty,
-    Ready(Outcome),
+    /// An answer, and for a drawing the box in CSS px it was read and
+    /// painted for (`td_picture::Painted::object`), its look's viewport.
+    Ready(Outcome, Option<(f32, f32)>),
     Taken,
 }
 
@@ -200,6 +204,9 @@ pub struct Inbox {
     /// How many paintings again have begun, in tests.
     #[cfg(test)]
     repaints: std::sync::atomic::AtomicUsize,
+    /// How many batches of drawings have been painted, in tests.
+    #[cfg(test)]
+    batches: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     told: Option<Told>,
     #[cfg(test)]
@@ -222,6 +229,8 @@ impl Inbox {
             repainted: Mutex::new(None),
             #[cfg(test)]
             repaints: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            batches: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             told: None,
             #[cfg(test)]
@@ -255,6 +264,11 @@ impl Inbox {
     /// `outcome` for picture `at`, given back when the page has gone or
     /// the picture was answered already, for the caller to let go.
     fn put(&self, at: usize, outcome: Outcome) -> Option<Outcome> {
+        self.put_read(at, outcome, None)
+    }
+
+    /// `put`, a drawing's answer with the box it was `read` for.
+    fn put_read(&self, at: usize, outcome: Outcome, read: Option<(f32, f32)>) -> Option<Outcome> {
         #[cfg(test)]
         tests::PUTS.with(|puts| puts.set(puts.get() + 1));
         let mut places = self.places.lock().unwrap_or_else(PoisonError::into_inner);
@@ -263,7 +277,7 @@ impl Inbox {
         }
         match places.get_mut(at) {
             Some(place @ Place::Empty) => {
-                *place = Place::Ready(outcome);
+                *place = Place::Ready(outcome, read);
                 None
             }
             _ => Some(outcome),
@@ -276,7 +290,7 @@ impl Inbox {
     fn rearm(&self, at: usize) -> bool {
         let mut places = self.places.lock().unwrap_or_else(PoisonError::into_inner);
         match places.get_mut(at) {
-            Some(Place::Ready(Outcome::Shown(_))) | None => false,
+            Some(Place::Ready(Outcome::Shown(_), _)) | None => false,
             Some(place) => {
                 *place = Place::Empty;
                 true
@@ -317,6 +331,8 @@ struct Repainted {
     came: u32,
     /// The box, in device pixels, it was painted for.
     laid: (usize, usize),
+    /// An inline drawing's color and scale it was painted at.
+    look: Option<Look>,
     /// None: refused, for work or room, or a body that no longer reads.
     inline: Option<BudgetShared<Inline>>,
     /// Painted lower than asked for its room (`Painted::short_of_room`),
@@ -326,23 +342,44 @@ struct Repainted {
     work: bool,
 }
 
+/// What an inline drawing is painted for beside its box in device pixels:
+/// its box's color, its `currentColor`; the window's scale; and the
+/// exact CSS size of its box (`Laid::laid_size`), its viewport and what its media
+/// queries read, none for one painted at its natural size. Its device
+/// pixels round that size, so a painting for them alone may read
+/// another.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Look {
+    color: [u8; 4],
+    scale: u8,
+    viewport: Option<(f32, f32)>,
+}
+
+/// What a painting again is for: a box in device pixels, and an inline
+/// drawing's look.
+type For = ((usize, usize), Option<Look>);
+
 /// Each entry's painting again at its laid box, of the picture it shows.
 #[derive(Default)]
 struct Again {
-    /// The box last painted for, or refused: not asked again.
-    done: Option<(usize, usize)>,
+    /// The box, and an inline drawing's look, last painted for, or
+    /// refused: not asked again.
+    done: Option<For>,
     /// `done` is for want of work: asked again once the page's repaint
     /// work is given again.
     for_work: bool,
-    /// The box a painting short of room was asked again for, once its
-    /// old pixels and their copy were let go: not asked a third time.
-    reasked: Option<(usize, usize)>,
+    /// The box and look a painting short of room was asked again for,
+    /// once its old pixels and their copy were let go: not asked a third
+    /// time.
+    reasked: Option<For>,
     /// Refused for its room while those come waited to be laid, or were
     /// laid while it was out: asked again once a relayout laying them all
     /// has let their old pixels and copies go.
     after_settle: bool,
     /// Painted again, numbered as it came: shown from the next settle.
     arrived: Option<(BudgetShared<Inline>, u32)>,
+    /// The look an inline drawing `arrived` was painted for.
+    look: Option<Look>,
 }
 
 /// Moves the answers ready in `places` into `entries`, those shown
@@ -359,10 +396,10 @@ fn take_into(
 ) -> bool {
     let mut any = false;
     for (at, (place, entry)) in places.iter_mut().zip(entries.iter_mut()).enumerate() {
-        if !matches!(place, Place::Ready(_)) {
+        if !matches!(place, Place::Ready(..)) {
             continue;
         }
-        let Place::Ready(outcome) = std::mem::replace(place, Place::Taken) else {
+        let Place::Ready(outcome, read) = std::mem::replace(place, Place::Taken) else {
             continue;
         };
         any = true;
@@ -401,6 +438,11 @@ fn take_into(
         entry.state = match outcome {
             Outcome::Shown(inline) => {
                 *came = came.saturating_add(1);
+                // A drawing's look is of the box it was read at, which
+                // its ratio may have given a zero side of the one asked.
+                if let (Some(read), Some(look)) = (read, entry.look.as_mut()) {
+                    look.viewport = Some(read);
+                }
                 State::Shown {
                     inline,
                     came: *came,
@@ -554,7 +596,19 @@ enum State {
 
 struct Entry {
     node: NodeId,
+    /// An inline drawing (`Tree::drawing`), not an `img`.
+    drawing: bool,
     state: State,
+    /// An inline drawing's: the look the picture it shows, or the one
+    /// asked, was painted for.
+    look: Option<Look>,
+}
+
+impl Entry {
+    /// An inline drawing still to be asked for.
+    fn drawing_wanted(&self) -> bool {
+        self.drawing && matches!(self.state, State::Wanted)
+    }
 }
 
 /// The window's pictures of the page it shows.
@@ -590,6 +644,8 @@ pub struct Pictures {
     past: usize,
     /// The `data:` picture last handed to the render thread.
     data_at: Option<usize>,
+    /// The last drawing of the batch last handed to it.
+    drawings_at: Option<usize>,
     /// Each entry's painting again at its laid box.
     agains: BudgetVec<Again>,
     /// The picture whose painting again is out.
@@ -635,6 +691,8 @@ fn repaint_least(pixels: (usize, usize), target: (usize, usize)) -> f64 {
 struct Next {
     at: usize,
     laid: (usize, usize),
+    /// An inline drawing's look in the layout.
+    look: Option<Look>,
     factor: usize,
     target: (usize, usize),
     least: f64,
@@ -670,6 +728,9 @@ pub struct Asker<'a> {
     pub slots: &'a Slots,
     /// The page's tree, which a `data:` picture is decoded from.
     pub tree: &'a BudgetShared<Tree>,
+    /// The layout shown, if any: an inline drawing waits for it, its
+    /// color its box's.
+    pub laid: Option<&'a Laid>,
     /// What the page's links and pictures are joined against.
     pub base: &'a Url,
     /// The most slots pictures take at once: `PICTURE_SLOTS`.
@@ -711,7 +772,9 @@ impl Pictures {
         for &node in nodes {
             entries.try_push(Entry {
                 node,
+                drawing: tree.drawing(node),
                 state: State::Wanted,
+                look: None,
             })?;
         }
         let mut walk = tree.source_walk();
@@ -722,15 +785,20 @@ impl Pictures {
             td_alloc::BudgetVec::with_capacity(&term, if any { nodes.len() } else { 0 })?;
         if any {
             let mut walk = tree.source_walk();
-            for &node in nodes {
-                choices.try_push(Choice::new(sources::select(
-                    tree,
-                    &mut walk,
-                    node,
-                    environment,
-                    &term,
-                    source_type,
-                )))?;
+            for entry in entries.iter() {
+                // A drawing in a `picture` takes none of its sources.
+                let chosen = match entry.drawing {
+                    true => None,
+                    false => sources::select(
+                        tree,
+                        &mut walk,
+                        entry.node,
+                        environment,
+                        &term,
+                        source_type,
+                    ),
+                };
+                choices.try_push(Choice::new(chosen))?;
             }
         }
         let bodies = term.child(REPAINT_BODIES.saturating_add(Budget::metadata_bytes()))?;
@@ -759,6 +827,7 @@ impl Pictures {
             laid_at: None,
             past: tree.past(),
             data_at: None,
+            drawings_at: None,
             agains,
             repaint_at: None,
             sized: None,
@@ -807,6 +876,9 @@ impl Pictures {
         let pairs = self.entries.iter_mut().zip(self.choices.iter_mut());
         for (at, (entry, choice)) in pairs.enumerate() {
             let img = entry.node;
+            if entry.drawing {
+                continue;
+            }
             // Refused memory to answer a `media` or `sizes`: this choice
             // stays as it is, all of them chosen again by the next
             // relayout that comes. The walk starts again, so a later
@@ -884,15 +956,33 @@ impl Pictures {
     }
 
     /// Asks for the pictures wanted, and the replacements chosen, in tree
-    /// order, while slots last.
+    /// order, while slots last; the inline drawings wanted, wherever they
+    /// stand, in one batch apart.
     pub fn ask(&mut self, asker: &Asker<'_>) {
+        // An inline drawing: painted on the render thread from the tree,
+        // taking no slot, once a layout gives its box and color, with
+        // every other drawing wanted, so they come together. Neither a
+        // slot nor the `data:` lane an image waits on holds them back.
+        let gone = self.inbox.gone.load(Ordering::SeqCst);
+        if let Some(laid) = asker.laid.filter(|_| !gone && !self.drawings_out()) {
+            let first = self.entries.iter().position(Entry::drawing_wanted);
+            if let Some(first) = first {
+                self.drawings(asker, laid, first);
+            }
+        }
         while let Some(entry) = self.entries.get(self.next) {
             let at = self.next;
             let node = entry.node;
+            let drawing = entry.drawing;
             let wanted = matches!(entry.state, State::Wanted);
             let shown = matches!(entry.state, State::Shown { .. });
             if shown {
                 self.lower(asker.tree, at, node);
+            }
+            // Asked for above.
+            if wanted && drawing {
+                self.next += 1;
+                continue;
             }
             let replacement = self.choices.get(at).and_then(Choice::wanted);
             let (chosen, replacing) = if wanted {
@@ -976,9 +1066,11 @@ impl Pictures {
 
     /// Whether any is still to be asked for, or a replacement.
     pub fn wanted(&self) -> bool {
-        self.entries
-            .get(self.next..)
-            .is_some_and(|rest| rest.iter().any(|e| matches!(e.state, State::Wanted)))
+        self.entries.iter().any(Entry::drawing_wanted)
+            || self
+                .entries
+                .get(self.next..)
+                .is_some_and(|rest| rest.iter().any(|e| matches!(e.state, State::Wanted)))
             || self.choices.get(self.next..).is_some_and(|rest| {
                 rest.iter()
                     .any(|choice| choice.wanted().is_some() || choice.lower)
@@ -1038,6 +1130,126 @@ impl Pictures {
             }
             Err(_) => false,
         }
+    }
+
+    /// Whether a batch of drawings is on the lane or being painted: its
+    /// last is not yet answered and taken.
+    fn drawings_out(&self) -> bool {
+        self.drawings_at.is_some_and(|at| self.asked_at(at))
+    }
+
+    /// The drawings wanted from `from` on handed to the render thread as
+    /// one batch, painted one after another, taking no slot, each in its
+    /// box's color in `laid`; one with no box refused `Skipped`. Their
+    /// states are set where they stand, `next` left for the images. Left
+    /// wanted when the lane is full, to be handed again.
+    fn drawings(&mut self, asker: &Asker<'_>, laid: &Laid, from: usize) {
+        let wanted = Entry::drawing_wanted;
+        let Some((job, last)) = self.batch(asker.tree, laid, from) else {
+            return;
+        };
+        match asker.renderer.post(Lane::Drawings(job)) {
+            Ok(()) => {
+                for at in from..=last {
+                    let batched = self.entries.get_mut(at).filter(|entry| wanted(entry));
+                    if let Some(entry) = batched {
+                        entry.state = State::Asked;
+                    }
+                }
+                self.drawings_at = Some(last);
+            }
+            Err(Lane::Drawings(job)) => {
+                for drawn in job.each {
+                    drawn.owed.disarm();
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// The batch of the drawings wanted from `from` on, of `tree` laid in
+    /// `laid`, and the last of them; none when none is, or when the batch,
+    /// or its index of their boxes, is short of room, `from` then refused
+    /// for it.
+    fn batch(
+        &mut self,
+        tree: &BudgetShared<Tree>,
+        laid: &Laid,
+        from: usize,
+    ) -> Option<(Drawings, usize)> {
+        let wanted = Entry::drawing_wanted;
+        let count = self
+            .entries
+            .get(from..)
+            .map_or(0, |rest| rest.iter().filter(|entry| wanted(entry)).count());
+        let job = (|| {
+            Ok::<_, BudgetError>(Drawings {
+                tree: tree.try_clone()?,
+                each: td_alloc::BudgetVec::with_capacity(&self.term, count)?,
+                scale: f64::from(laid.want.scale.max(1)),
+                term: self.term.try_clone()?,
+            })
+        })();
+        let Ok(mut job) = job else {
+            if let Some(entry) = self.entries.get_mut(from) {
+                entry.state = State::Refused(Why::Room);
+            }
+            return None;
+        };
+        // Each painted first at the box its layout gives it, so its own
+        // media queries and its viewport are that box's; its index short
+        // of room refuses the batch as the batch's own would.
+        let Ok(boxes) = laid_boxes(laid, &self.entries, &self.term) else {
+            if let Some(entry) = self.entries.get_mut(from) {
+                entry.state = State::Refused(Why::Room);
+            }
+            return None;
+        };
+        let mut last = None;
+        for at in from..self.entries.len() {
+            let Some(entry) = self.entries.get_mut(at).filter(|entry| wanted(entry)) else {
+                continue;
+            };
+            // A box with no area is one too: td-picture paints it as a
+            // clear pixel and gives its intrinsic size, no more. One with
+            // one zero side, a width alone before its ratio came, it
+            // paints at the box that ratio gives, and answers with it.
+            let object = boxes.get(at).copied().flatten();
+            let viewport = object.map(|(width, height)| (width as f32, height as f32));
+            let Some(color) = color_of(laid, entry.node) else {
+                entry.state = State::Refused(Why::Skipped);
+                continue;
+            };
+            let Ok(inbox) = self.inbox.try_clone() else {
+                entry.state = State::Refused(Why::Room);
+                continue;
+            };
+            if !self.inbox.rearm(at) {
+                entry.state = State::Refused(Why::Failed);
+                continue;
+            }
+            entry.look = Some(Look {
+                color,
+                scale: laid.want.scale,
+                viewport,
+            });
+            let drawn = Drawn {
+                owed: Owed {
+                    at,
+                    inbox,
+                    armed: true,
+                },
+                node: entry.node,
+                color,
+                object,
+            };
+            if let Err(drawn) = job.each.push_within_capacity(drawn) {
+                drawn.owed.disarm();
+                continue;
+            }
+            last = Some(at);
+        }
+        Some((job, last?))
     }
 
     fn mark(&mut self, at: usize, state: State) {
@@ -1205,13 +1417,22 @@ impl Pictures {
             let Some((inline, came)) = again.arrived.take() else {
                 continue;
             };
-            let left = laid
-                .and_then(|laid| laid.laid_box(entry.node))
-                .is_some_and(|laid| inline.painted_for() != Some(laid));
+            // A drawing's painting is for the box and look the layout
+            // gives it, and none once it has neither, hidden meanwhile.
+            let left = laid.is_some_and(|laid| match entry.drawing {
+                true => {
+                    laid.laid_box(entry.node) != inline.painted_for()
+                        || look_of(laid, entry.node) != again.look
+                }
+                false => laid
+                    .laid_box(entry.node)
+                    .is_some_and(|laid| inline.painted_for() != Some(laid)),
+            });
             if left {
                 // Its box is asked for again, should the page come back
                 // to it.
-                if again.done == inline.painted_for() {
+                let painted = inline.painted_for().map(|laid| (laid, again.look));
+                if again.done == painted {
                     again.done = None;
                 }
                 gone(inline, &mut all, &mut let_go);
@@ -1223,6 +1444,7 @@ impl Pictures {
                     came: was,
                 } => {
                     *was = came;
+                    entry.look = again.look;
                     let old = std::mem::replace(shown, inline);
                     gone(old, &mut all, &mut let_go);
                 }
@@ -1326,7 +1548,7 @@ impl Pictures {
             // Its work or reading spent, or no room to ask: not asked for
             // this box again, unless its work and reading are given again.
             if let Some(again) = self.agains.get_mut(next.at) {
-                again.done = Some(next.laid);
+                again.done = Some((next.laid, next.look));
                 again.for_work = !worked;
             }
             return;
@@ -1360,8 +1582,12 @@ impl Pictures {
         else {
             return None;
         };
+        let entry = self.entries.get(next.at)?;
         let source = match inline.source() {
             Some(body) => Source::Body(body.try_clone().ok()?),
+            None if entry.drawing => {
+                Source::Drawing(tree.try_clone().ok()?, entry.node, next.look?.color)
+            }
             None => {
                 let chosen = self.chosen(next.at)?;
                 Source::Data(tree.try_clone().ok()?, chosen)
@@ -1371,17 +1597,25 @@ impl Pictures {
         let inbox = self.inbox.try_clone().ok()?;
         let scale = f64::from(laid.want.scale.max(1));
         let (width, height) = next.laid;
+        // A drawing reads the very CSS size its look holds, not one its
+        // device pixels round to.
+        let object = match next.look.and_then(|look| look.viewport) {
+            Some((width, height)) if entry.drawing => (f64::from(width), f64::from(height)),
+            _ => (width as f64 / scale, height as f64 / scale),
+        };
         Some(Repaint {
             owed: Reowed {
                 inbox,
                 at: next.at,
                 came: *came,
                 laid: next.laid,
+                look: next.look,
                 armed: true,
             },
             source,
-            object: (width as f64 / scale, height as f64 / scale),
+            object,
             scale: scale / next.factor as f64,
+            pixels: next.target,
             least: next.least,
             density: inline.density(),
             term,
@@ -1412,6 +1646,7 @@ impl Pictures {
             }
             let data = inline.source().is_none();
             if data
+                && !entry.drawing
                 && !self
                     .chosen(at)
                     .is_some_and(|chosen| self.is_data_candidate(laid, chosen))
@@ -1425,15 +1660,28 @@ impl Pictures {
             let Some(box_) = laid.laid_box(entry.node) else {
                 continue;
             };
-            if again.done == Some(box_) {
+            // A drawing is painted again for its box's color, the scale
+            // and its exact CSS size as well as its device pixels: one
+            // across a breakpoint or a change of scale may change any,
+            // and pixels within one of its box's are near only for the
+            // viewport it was read at.
+            let look = match entry.drawing {
+                true => match look_of(laid, entry.node) {
+                    Some(look) => Some(look),
+                    None => continue,
+                },
+                false => None,
+            };
+            if again.done == Some((box_, look)) {
                 continue;
             }
+            let relooked = entry.look != look;
             let factor = td_page::page::copy_factor(box_.0, box_.1, &self.term);
             let target = (box_.0.div_ceil(factor), box_.1.div_ceil(factor));
             let picture = inline.picture();
             let near =
                 target.0.abs_diff(picture.width) <= 1 && target.1.abs_diff(picture.height) <= 1;
-            if near && !refused {
+            if near && !refused && !relooked {
                 continue;
             }
             let least = if refused {
@@ -1444,6 +1692,7 @@ impl Pictures {
             return Some(Next {
                 at,
                 laid: box_,
+                look,
                 factor,
                 target,
                 least,
@@ -1475,6 +1724,7 @@ impl Pictures {
             at,
             came,
             laid,
+            look,
             inline,
             short,
             work,
@@ -1489,6 +1739,7 @@ impl Pictures {
             |entry| matches!(entry.state, State::Shown { came: now, .. } if now == came),
         );
         let again = self.agains.get_mut(at).filter(|_| shown);
+        let laid = (laid, look);
         match (again, inline) {
             (Some(again), Some(inline)) => {
                 let reask = short && again.reasked != Some(laid);
@@ -1499,6 +1750,7 @@ impl Pictures {
                 }
                 self.came = self.came.saturating_add(1);
                 again.arrived = Some((inline, self.came));
+                again.look = look;
                 self.batch_from.get_or_insert(now);
             }
             (Some(again), None) => {
@@ -1534,6 +1786,19 @@ impl Pictures {
     /// Laid at a new width, height or scale, one refused for want of work
     /// is to be asked again once `repaint` gives the work again.
     pub fn looked(&mut self, laid: &Laid) {
+        // A drawing skipped for want of a box, as a media rule hid it, is
+        // wanted again once this layout gives it one; stopped, if Escape
+        // stopped the pictures meanwhile, its inbox closed to it.
+        let gone = self.inbox.gone.load(Ordering::SeqCst);
+        for entry in self.entries.iter_mut() {
+            let skipped = matches!(entry.state, State::Refused(Why::Skipped));
+            if entry.drawing && skipped && color_of(laid, entry.node).is_some() {
+                entry.state = match gone {
+                    true => State::Refused(Why::Stopped),
+                    false => State::Wanted,
+                };
+            }
+        }
         // Laying all come, it let their old pixels and copies go: those
         // refused for room meanwhile are asked again.
         if self.came == self.settled {
@@ -1648,7 +1913,7 @@ impl Pictures {
     /// What the status row says of them. A picture settled is shown
     /// unless the layout shown did not draw it (`drawn` false): its box's
     /// copy was refused. One with no box, `display: none`, counts as
-    /// shown.
+    /// shown, a drawing refused for having none too.
     pub fn count(&self, drawn: impl Fn(NodeId) -> bool) -> Count {
         let mut count = Count {
             of: self.entries.len().saturating_add(self.past),
@@ -1665,6 +1930,9 @@ impl Pictures {
                     }
                 }
                 State::Shown { .. } | State::Wanted | State::Asked => count.out = true,
+                // A drawing with no box, as a sprite sheet is, shows
+                // nothing to miss: shown, as a picture with none is.
+                State::Refused(Why::Skipped) if entry.drawing => count.shown += 1,
                 State::Refused(why) => {
                     count.not += 1;
                     count.stopped |= *why == Why::Stopped;
@@ -1708,6 +1976,12 @@ impl Pictures {
     #[cfg(test)]
     pub fn repaints(&self) -> usize {
         self.inbox.repaints.load(Ordering::SeqCst)
+    }
+
+    /// How many batches of drawings have been painted.
+    #[cfg(test)]
+    pub fn batches(&self) -> usize {
+        self.inbox.batches.load(Ordering::SeqCst)
     }
 
     /// The job `repaint` would post for `laid`: its object, scale and
@@ -1860,9 +2134,15 @@ impl Owed {
     /// `outcome` put, and owed no more: each picture asked is put once,
     /// so its place can be emptied and asked again once it is taken. One
     /// given back, the page gone or the picture answered, is let go here.
-    fn answer(mut self, outcome: Outcome) {
+    fn answer(self, outcome: Outcome) {
+        self.answer_read(outcome, None);
+    }
+
+    /// `answer`, a drawing's with the box in CSS px it was `read` for.
+    fn answer_read(mut self, outcome: Outcome, read: Option<(f64, f64)>) {
         self.armed = false;
-        drop(self.inbox.put(self.at, outcome));
+        let read = read.map(|(width, height)| (width as f32, height as f32));
+        drop(self.inbox.put_read(self.at, outcome, read));
     }
 }
 
@@ -1942,6 +2222,92 @@ pub struct Data {
     term: Budget,
 }
 
+/// A page's inline drawings for the render thread to paint, one after
+/// another, from its tree: those wanted as the batch was made, so they
+/// come together and one settle lays them.
+pub struct Drawings {
+    tree: BudgetShared<Tree>,
+    each: BudgetVec<Drawn>,
+    scale: f64,
+    term: Budget,
+}
+
+/// One drawing of a batch: its answer owed, its node, its box's color
+/// and the box, in CSS px, it is painted for, if its layout gave one a
+/// size.
+struct Drawn {
+    owed: Owed,
+    node: NodeId,
+    color: [u8; 4],
+    object: Option<(f64, f64)>,
+}
+
+/// The box in CSS px `laid` lays each of the drawings of
+/// `entries` still to be asked in, by place in `entries`, found in one
+/// pass over what it replaced; refused past `term`'s room.
+fn laid_boxes(
+    laid: &Laid,
+    entries: &[Entry],
+    term: &Budget,
+) -> Result<BudgetVec<Option<(f64, f64)>>, BudgetError> {
+    let mut nodes = td_alloc::BudgetVec::with_capacity(term, entries.len())?;
+    for (at, entry) in entries.iter().enumerate() {
+        if entry.drawing_wanted() {
+            // Within the capacity of one per entry.
+            if nodes
+                .push_within_capacity((entry.node.index(), at))
+                .is_err()
+            {
+                return Err(BudgetError::Limit);
+            }
+        }
+    }
+    nodes.sort_unstable();
+    let mut boxes = BudgetVec::filled(term, entries.len(), None)?;
+    for (node, width, height) in laid.replaced() {
+        let Ok(found) = nodes.binary_search_by_key(&node.index(), |&(node, _)| node) else {
+            continue;
+        };
+        let slot = nodes.get(found).and_then(|&(_, at)| boxes.get_mut(at));
+        if let Some(slot) = slot {
+            slot.get_or_insert((width, height));
+        }
+    }
+    Ok(boxes)
+}
+
+/// The color of `node`'s box in `laid`, red, green, blue and alpha: what
+/// an inline drawing's `currentColor` is; none with no box.
+fn color_of(laid: &Laid, node: NodeId) -> Option<[u8; 4]> {
+    let styled = laid.styled();
+    let style = styled.node_of(styled.box_of(node)?)?.style;
+    let color = styled.style(style)?.color();
+    Some([color.red, color.green, color.blue, color.alpha])
+}
+
+/// What drawing `node` is painted for in `laid` beside its box: its
+/// box's color, the layout's scale and its box's CSS size; none
+/// with no box.
+fn look_of(laid: &Laid, node: NodeId) -> Option<Look> {
+    Some(Look {
+        color: color_of(laid, node)?,
+        scale: laid.want.scale,
+        viewport: laid.laid_size(node),
+    })
+}
+
+/// Drawing `node` of `tree` written out for td-svg in `term`, within what
+/// td-svg reads (`td_picture::MAX_SVG_BODY`).
+fn drawing_markup(
+    tree: &Tree,
+    node: NodeId,
+    term: &Budget,
+) -> Result<BudgetString, td_page::tree::MarkupRefused> {
+    let mut markup = BudgetString::new(term)?;
+    tree.svg_markup(node, &mut markup, td_picture::MAX_SVG_BODY)?;
+    Ok(markup)
+}
+
 /// Whether `src` is a `data:` URL, as `gather` reads one, before it is
 /// joined: a long one is past td-url's `MAX_URL`.
 fn is_data(src: &str) -> bool {
@@ -1968,37 +2334,70 @@ fn decoded(
         return Outcome::Refused(Why::Failed);
     };
     let decoded = if format == Format::Svg {
-        // One td-svg refuses unread costs nothing to read: not charged.
-        if !readable(body) || !spend_read(&told.read, body.len()) {
+        let Some((painted, _)) = painted_svg(body, (scale, None), term, told, None) else {
             return Outcome::Refused(Why::Failed);
-        }
-        let mut work = Spending::of(&told.paint);
-        let mut reading = Spending::of(&told.svg_work);
-        let painted = picture::paint_inline(
-            body,
-            term,
-            (scale, None, td_picture::LEAST_SHARE),
-            (
-                PICTURE_PAINT_WORK,
-                PICTURE_PAINT_TOTAL,
-                &mut work.left,
-                &mut reading.left,
-            ),
-            &told.gone,
-        );
-        drop(reading);
-        drop(work);
-        painted.map(|painted| {
-            let inline = painted.into_inline(told.witness());
-            match keep.then(|| kept(body, &told.bodies)).flatten() {
+        };
+        painted.map(
+            |inline| match keep.then(|| kept(body, &told.bodies)).flatten() {
                 Some(source) => inline.with_source(source),
                 None => inline,
-            }
-        })
+            },
+        )
     } else {
         picture::decode_inline(format, body, term)
             .map(|(picture, natural)| Inline::new(picture, natural, told.witness()))
     };
+    come(decoded, density, term)
+}
+
+/// An SVG `body` painted under `term` at its natural size at `scale`, an
+/// inline drawing in color `drawn` if it is one, charged to its page's
+/// `PAGE_SVG_READ`, `PAGE_SVG_WORK` and paint work as every SVG is, and
+/// the box in CSS px it was read for, if any; none, uncharged, for one
+/// td-svg refuses unread or past what is left to read.
+#[allow(clippy::type_complexity)]
+fn painted_svg(
+    body: &[u8],
+    (scale, object): (f64, Option<(f64, f64)>),
+    term: &Budget,
+    told: &Inbox,
+    drawn: Option<[u8; 4]>,
+) -> Option<(Result<Inline, picture::Error>, Option<(f64, f64)>)> {
+    // One td-svg refuses unread costs nothing to read: not charged.
+    if !readable(body) || !spend_read(&told.read, body.len()) {
+        return None;
+    }
+    let mut work = Spending::of(&told.paint);
+    let mut reading = Spending::of(&told.svg_work);
+    // A drawing read again at the box its ratio gives reads its bytes
+    // again, from what is left of the page's.
+    let mut bytes = Spending::of(&told.read);
+    let painted = picture::paint_inline_into(
+        body,
+        term,
+        (scale, object, td_picture::LEAST_SHARE),
+        (
+            PICTURE_PAINT_WORK,
+            PICTURE_PAINT_TOTAL,
+            &mut work.left,
+            &mut reading.left,
+        ),
+        &told.gone,
+        drawn,
+        (Some(&mut bytes.left), None),
+    );
+    drop(bytes);
+    drop(reading);
+    drop(work);
+    let read = painted.as_ref().ok().and_then(|painted| painted.object);
+    Some((
+        painted.map(|painted| painted.into_inline(told.witness())),
+        read,
+    ))
+}
+
+/// What a picture decoded, or refused, comes to, laid at `density`.
+fn come(decoded: Result<Inline, picture::Error>, density: f64, term: &Budget) -> Outcome {
     match decoded {
         Ok(inline) => {
             let inline = inline.with_density(density);
@@ -2138,11 +2537,70 @@ pub(crate) fn decode_data(job: Data) {
     drop(tree);
     owed.answer(outcome);
 }
-/// Where a picture painted again reads its body: the one it kept, or its
-/// page's tree for a `data:` one.
+/// On the render thread: a batch of inline drawings, each written out
+/// from its page's tree into the pictures term, painted in its box's
+/// color and answered before the next; those left once the page has
+/// gone are let go unpainted.
+pub(crate) fn decode_drawings(job: Drawings) {
+    let Drawings {
+        tree,
+        each,
+        scale,
+        term,
+    } = job;
+    #[cfg(test)]
+    if let Some(first) = each.as_slice().first() {
+        first.owed.inbox.batches.fetch_add(1, Ordering::SeqCst);
+    }
+    for Drawn {
+        owed,
+        node,
+        color,
+        object,
+    } in each
+    {
+        if owed.gone() {
+            continue;
+        }
+        let (outcome, read) = drawn(&tree, node, (color, object), scale, &term, &owed.inbox);
+        owed.answer_read(outcome, read);
+    }
+    drop(tree);
+}
+
+/// Drawing `node` of `tree` written out into `term` and painted in
+/// `color` at `scale`, for `object`, its box in CSS px, if any, charged
+/// as an SVG picture is, and the box it was read for; one written past
+/// what td-svg reads is refused uncharged.
+fn drawn(
+    tree: &Tree,
+    node: NodeId,
+    (color, object): ([u8; 4], Option<(f64, f64)>),
+    scale: f64,
+    term: &Budget,
+    told: &Inbox,
+) -> (Outcome, Option<(f64, f64)>) {
+    let at = (scale, object);
+    match drawing_markup(tree, node, term) {
+        Ok(markup) => match painted_svg(markup.as_bytes(), at, term, told, Some(color)) {
+            Some((painted, read)) => {
+                drop(markup);
+                (come(painted, 1.0, term), read)
+            }
+            None => (Outcome::Refused(Why::Failed), None),
+        },
+        Err(td_page::tree::MarkupRefused::Memory) => (Outcome::Refused(Why::Room), None),
+        Err(_) => (Outcome::Refused(Why::Failed), None),
+    }
+}
+
+/// Where a picture painted again reads its body: the one it kept, its
+/// page's tree for a `data:` one, or for an inline drawing, written out
+/// and painted in its box's color.
 enum Source {
     Body(BudgetShared<BudgetVec<u8>>),
     Data(BudgetShared<Tree>, Chosen),
+    Drawing(BudgetShared<Tree>, NodeId, [u8; 4]),
 }
 
 /// A picture to paint again at its laid box, on the render thread.
@@ -2153,6 +2611,10 @@ pub struct Repaint {
     /// CSS px there: the window's scale over the copy's factor.
     object: (f64, f64),
     scale: f64,
+    /// The pixels it is painted in at `scale`, its laid box's device
+    /// pixels over that factor, rounded up (`td_picture::Paint::pixels`):
+    /// what the layout draws with no copy, whatever `object` rounds to.
+    pixels: (usize, usize),
     /// No lower than the pixels it has (`td_picture::Paint::least`).
     least: f64,
     density: f64,
@@ -2166,6 +2628,7 @@ struct Reowed {
     at: usize,
     came: u32,
     laid: (usize, usize),
+    look: Option<Look>,
     armed: bool,
 }
 
@@ -2180,6 +2643,7 @@ impl Reowed {
             at: self.at,
             came: self.came,
             laid: self.laid,
+            look: self.look,
             inline,
             short,
             work,
@@ -2195,6 +2659,7 @@ impl Drop for Reowed {
                 at: self.at,
                 came: self.came,
                 laid: self.laid,
+                look: self.look,
                 inline: None,
                 short: false,
                 work: false,
@@ -2214,6 +2679,7 @@ pub(crate) fn repaint(job: Repaint) {
         source,
         object,
         scale,
+        pixels,
         least,
         density,
         term,
@@ -2222,8 +2688,17 @@ pub(crate) fn repaint(job: Repaint) {
         return;
     }
     let read;
+    let written;
     let body: &[u8] = match &source {
         Source::Body(body) => body.as_slice(),
+        Source::Drawing(tree, node, _) => match drawing_markup(tree, *node, &term) {
+            Ok(markup) => {
+                written = markup;
+                written.as_bytes()
+            }
+            Err(td_page::tree::MarkupRefused::Memory) => return owed.answer(None, (true, false)),
+            Err(_) => return owed.answer(None, (false, false)),
+        },
         Source::Data(tree, chosen) => {
             match tree
                 .candidate(*chosen)
@@ -2250,7 +2725,11 @@ pub(crate) fn repaint(job: Repaint) {
     }
     let mut work = Spending::of(&inbox.repaint);
     let mut reading = Spending::of(&inbox.svg_rework);
-    let painted = picture::paint_inline(
+    let drawn = match &source {
+        Source::Drawing(_, _, color) => Some(*color),
+        Source::Body(_) | Source::Data(..) => None,
+    };
+    let painted = picture::paint_inline_into(
         body,
         &term,
         (scale, Some(object), least),
@@ -2261,6 +2740,8 @@ pub(crate) fn repaint(job: Repaint) {
             &mut reading.left,
         ),
         &inbox.gone,
+        drawn,
+        (None, Some(pixels)),
     );
     // Refused for the page's work, not td-svg's own bound: asked again
     // once it is given again.
@@ -2283,7 +2764,7 @@ pub(crate) fn repaint(job: Repaint) {
             .with_box(laid);
         let inline = match &source {
             Source::Body(body) => inline.with_source(body.try_clone().ok()?),
-            Source::Data(..) => inline,
+            Source::Data(..) | Source::Drawing(..) => inline,
         };
         BudgetShared::new(&term, inline).ok()
     });
@@ -2336,7 +2817,7 @@ pub(crate) mod tests {
         let places = pictures.inbox.places.lock().unwrap();
         places
             .iter()
-            .filter(|place| matches!(place, Place::Ready(_)))
+            .filter(|place| matches!(place, Place::Ready(..)))
             .count()
     }
 
@@ -2487,11 +2968,13 @@ pub(crate) mod tests {
                 at: 0,
                 came: 1,
                 laid,
+                look: None,
                 armed: true,
             },
             source: Source::Body(BudgetShared::new(term, body).unwrap()),
             object: (laid.0 as f64, laid.1 as f64),
             scale: 1.0,
+            pixels: laid,
             least: 1.0,
             density: 2.0,
             term: term.try_clone().unwrap(),
@@ -2771,6 +3254,7 @@ pub(crate) mod tests {
                 at: 0,
                 came,
                 laid: (96, 48),
+                look: None,
                 inline: inline.then(|| shown(pictures)),
                 short,
                 work,
@@ -2789,7 +3273,7 @@ pub(crate) mod tests {
         put(&pictures, 5, (true, false, false));
         assert!(pictures.repainted(10, |_| gone += 1));
         assert_eq!((gone, pictures.came), (1, 6));
-        assert_eq!(pictures.agains[0].done, Some((96, 48)));
+        assert_eq!(pictures.agains[0].done, Some(((96, 48), None)));
         assert!(pictures.agains[0].arrived.is_some());
         assert_eq!(pictures.batch_from, Some(10));
         assert!(!pictures.repainted(10, |_| gone += 1));
@@ -2806,18 +3290,18 @@ pub(crate) mod tests {
         put(&pictures, 6, (true, true, false));
         assert!(pictures.repainted(20, |_| gone += 1));
         assert_eq!(pictures.agains[0].done, None);
-        assert_eq!(pictures.agains[0].reasked, Some((96, 48)));
+        assert_eq!(pictures.agains[0].reasked, Some(((96, 48), None)));
         pictures.settle(None, |_| gone += 1);
         put(&pictures, 7, (true, true, false));
         assert!(pictures.repainted(30, |_| gone += 1));
-        assert_eq!(pictures.agains[0].done, Some((96, 48)));
+        assert_eq!(pictures.agains[0].done, Some(((96, 48), None)));
         pictures.settle(None, |_| gone += 1);
         // Refused for its work, done until its work is given again; for
         // anything else, done.
         pictures.agains[0].done = None;
         put(&pictures, 8, (false, false, true));
         assert!(pictures.repainted(40, |_| gone += 1));
-        assert_eq!(pictures.agains[0].done, Some((96, 48)));
+        assert_eq!(pictures.agains[0].done, Some(((96, 48), None)));
         assert!(pictures.agains[0].for_work);
         put(&pictures, 8, (false, false, false));
         assert!(pictures.repainted(40, |_| gone += 1));
@@ -2885,13 +3369,304 @@ pub(crate) mod tests {
         repaint(repaint_job(&pictures.inbox, &pictures.term, (96, 48)));
         pictures.repaint_at = Some(0);
         assert!(pictures.repainted(10, |_| {}));
-        assert_eq!(pictures.agains[0].done, Some((96, 48)));
+        assert_eq!(pictures.agains[0].done, Some(((96, 48), None)));
         let mut gone = 0;
         pictures.settle(Some(&laid), |_| gone += 1);
         assert_eq!(gone, 1);
         assert!(pictures.agains[0].arrived.is_none());
         assert_eq!(pictures.shown_pixels(0), Some((24, 12)));
         assert_eq!(pictures.agains[0].done, None);
+    }
+
+    /// A drawing painted again for its box in another color, for another
+    /// scale, or for another CSS size its device pixels round alike, than
+    /// the layout shown gives it is let go at the settle, the picture
+    /// shown kept; one for that look takes its place.
+    #[test]
+    fn a_drawing_painted_again_for_another_look_is_let_go() {
+        const BLUE: [u8; 4] = [0, 0, 255, 255];
+        const RED: [u8; 4] = [255, 0, 0, 255];
+        let url = Url::parse("https://color.example/").unwrap();
+        let page = Budget::new(256 << 20).unwrap();
+        let made = td_page::pipeline::markup_page(
+            crate::made::markup(
+                &page,
+                "<body style=margin:0><p style='margin:0;color:#0000ff'>\
+                 <svg width=4 height=4><rect width=4 height=4 fill=currentColor /></svg>",
+            ),
+            crate::made::WANT,
+            &mut crate::made::measure(crate::made::WANT),
+            &AtomicBool::new(false),
+            &page,
+        )
+        .unwrap();
+        let node = made.tree.pictures()[0];
+        let env = Environment::default();
+        let shown_blue = || {
+            let mut pictures = Pictures::new(&made.tree, &url, &page, 16 << 20, 0, &env)
+                .unwrap()
+                .unwrap();
+            let (Outcome::Shown(first), _) = drawn(
+                &made.tree,
+                node,
+                (BLUE, None),
+                1.0,
+                &pictures.term,
+                &pictures.inbox,
+            ) else {
+                panic!("refused");
+            };
+            pictures.entries[0].state = State::Shown {
+                inline: first,
+                came: 1,
+            };
+            pictures.entries[0].look = Some(Look {
+                color: BLUE,
+                scale: 1,
+                viewport: Some((4.0, 4.0)),
+            });
+            pictures.came = 1;
+            pictures.settled = 1;
+            pictures
+        };
+        let want = td_page::page::Want {
+            pictures: 1,
+            ..crate::made::WANT
+        };
+        let set = shown_blue().set(&made.tree, &env, &page).unwrap();
+        let laid = td_page::pipeline::again(
+            td_page::pipeline::Again {
+                pictures: Some(set),
+                ..crate::document::tests::again_of(&made, want)
+            },
+            &mut crate::made::measure(want),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .laid
+        .unwrap();
+        assert_eq!(laid.laid_box(node), Some((4, 4)));
+        assert_eq!(color_of(&laid, node), Some(BLUE));
+        assert_eq!(laid.laid_size(node), Some((4.0, 4.0)));
+        // Painted in red, for scale 2, or for 4.25 CSS px, its box's
+        // pixels the same: let go. In blue for scale 1 at 4, the
+        // layout's look: taken.
+        for (color, scale, viewport, came) in [
+            (RED, 1, (4.0, 4.0), 1),
+            (BLUE, 2, (4.0, 4.0), 1),
+            (BLUE, 1, (4.25, 4.0), 1),
+            (BLUE, 1, (4.0, 4.0), 2),
+        ] {
+            let viewport = Some(viewport);
+            let mut pictures = shown_blue();
+            repaint(Repaint {
+                owed: Reowed {
+                    inbox: pictures.inbox.try_clone().unwrap(),
+                    at: 0,
+                    came: 1,
+                    laid: (4, 4),
+                    look: Some(Look {
+                        color,
+                        scale,
+                        viewport,
+                    }),
+                    armed: true,
+                },
+                source: Source::Drawing(made.tree.try_clone().unwrap(), node, color),
+                object: (4.0, 4.0),
+                scale: 1.0,
+                pixels: (4, 4),
+                least: td_picture::LEAST_SHARE,
+                density: 1.0,
+                term: pictures.term.try_clone().unwrap(),
+            });
+            pictures.repaint_at = Some(0);
+            assert!(pictures.repainted(10, |_| {}));
+            let mut gone = 0;
+            pictures.settle(Some(&laid), |_| gone += 1);
+            assert_eq!(gone, 1);
+            let State::Shown { came: now, .. } = &pictures.entries[0].state else {
+                panic!("not shown");
+            };
+            let blue = Look {
+                color: BLUE,
+                scale: 1,
+                viewport: Some((4.0, 4.0)),
+            };
+            assert_eq!((pictures.entries[0].look, *now), (Some(blue), came));
+        }
+    }
+
+    /// `markup`'s one drawing laid, and its pictures made with a term of
+    /// 16 MiB, each anew; `page` holds the tree.
+    fn drawing_page(markup: &str, page: &Budget) -> td_page::pipeline::Page {
+        td_page::pipeline::markup_page(
+            crate::made::markup(page, markup),
+            crate::made::WANT,
+            &mut crate::made::measure(crate::made::WANT),
+            &AtomicBool::new(false),
+            page,
+        )
+        .unwrap()
+    }
+
+    /// The first drawing of `made` painted on this thread as its batch
+    /// would be, from `pictures`: its answer and the box it was read for.
+    fn batched(
+        pictures: &mut Pictures,
+        made: &td_page::pipeline::Page,
+    ) -> (Outcome, Option<(f32, f32)>) {
+        let laid = made.laid.as_ref().unwrap();
+        let (job, last) = pictures.batch(&made.tree, laid, 0).unwrap();
+        assert_eq!(last, 0);
+        decode_drawings(job);
+        let mut places = pictures.inbox.places.lock().unwrap();
+        match std::mem::replace(&mut places[0], Place::Taken) {
+            Place::Ready(outcome, read) => (outcome, read),
+            _ => panic!("not answered"),
+        }
+    }
+
+    /// A drawing laid with a width alone whose reading read its box, by a
+    /// `<style media>`, is read again at the box its ratio gives only
+    /// with its bytes left to read again: with exactly one reading's
+    /// left, it is measured, a clear pixel and its ratio, for the box it
+    /// was asked, and painted again once laid; with two, painted there.
+    #[test]
+    fn a_drawing_read_again_at_its_ratios_box_reads_its_bytes_again() {
+        let url = Url::parse("https://bytes.example/").unwrap();
+        let page = Budget::new(256 << 20).unwrap();
+        let made = drawing_page(
+            "<body style=margin:0><svg viewBox='0 0 10 10' style=width:150px>\
+             <style media='(max-width: 20px)'>rect { fill: #ff0000 }</style>\
+             <rect width=10 height=10 fill=#0000ff /></svg>",
+            &page,
+        );
+        let node = made.tree.pictures()[0];
+        let env = Environment::default();
+        let fresh = || {
+            Pictures::new(&made.tree, &url, &page, 16 << 20, 0, &env)
+                .unwrap()
+                .unwrap()
+        };
+        let length = drawing_markup(&made.tree, node, &fresh().term)
+            .unwrap()
+            .len() as u64;
+        for (left, pixels, read) in [
+            (length, (1, 1), (150.0, 0.0)),
+            (2 * length, (150, 150), (150.0, 150.0)),
+        ] {
+            let mut pictures = fresh();
+            pictures.inbox.read.store(left, Ordering::SeqCst);
+            let (Outcome::Shown(inline), got) = batched(&mut pictures, &made) else {
+                panic!("refused at {left}");
+            };
+            let picture = inline.picture();
+            assert_eq!((picture.width, picture.height), pixels, "{left}");
+            assert_eq!(got, Some(read), "{left}");
+            assert!(inline.intrinsic().ratio.is_some(), "{left}");
+            assert_eq!(pictures.inbox.read.load(Ordering::SeqCst), 0, "{left}");
+        }
+    }
+
+    /// A drawing laid with a width alone, its ratio's box past what is
+    /// left of the page's paint work at every halving, still comes with
+    /// its ratio, a clear pixel for the box it was asked, so its layout
+    /// lays it at its own box, 2000 by 10 under its `max-height`, painted
+    /// again for that.
+    #[test]
+    fn a_drawing_its_ratios_box_refused_comes_with_its_ratio() {
+        let url = Url::parse("https://ratio.example/").unwrap();
+        let page = Budget::new(256 << 20).unwrap();
+        let made = drawing_page(
+            "<body style=margin:0><svg viewBox='0 0 10 10' style='width:2000px;max-height:10px'>\
+             <rect width=10 height=10 fill=#0000ff /></svg>",
+            &page,
+        );
+        let laid = made.laid.as_ref().unwrap();
+        let node = made.tree.pictures()[0];
+        assert_eq!(
+            laid.replaced()
+                .find(|&(n, ..)| n == node)
+                .map(|(_, w, h)| (w, h)),
+            Some((2000.0, 0.0))
+        );
+        let env = Environment::default();
+        let mut pictures = Pictures::new(&made.tree, &url, &page, 16 << 20, 0, &env)
+            .unwrap()
+            .unwrap();
+        pictures.inbox.paint.store(1000, Ordering::SeqCst);
+        let (Outcome::Shown(inline), read) = batched(&mut pictures, &made) else {
+            panic!("refused");
+        };
+        let picture = inline.picture();
+        assert_eq!((picture.width, picture.height), (1, 1));
+        assert_eq!(read, Some((2000.0, 0.0)));
+        assert_eq!(
+            inline
+                .intrinsic()
+                .ratio
+                .and_then(td_layout::block::ratio_of),
+            Some(1.0)
+        );
+    }
+
+    /// A batch of drawings short of room for the index of their boxes is
+    /// refused for its room, as one short of room for itself is, at each
+    /// step of the pictures' room: never handed on with drawings left
+    /// with no box, to be painted at their natural sizes.
+    #[test]
+    fn a_drawing_batch_short_of_room_for_its_boxes_is_refused() {
+        let url = Url::parse("https://boxes.example/").unwrap();
+        let page = Budget::new(256 << 20).unwrap();
+        let made = td_page::pipeline::markup_page(
+            crate::made::markup(
+                &page,
+                "<body style=margin:0><svg width=4 height=4></svg>\
+                 <svg width=5 height=5></svg><svg width=6 height=6></svg>",
+            ),
+            crate::made::WANT,
+            &mut crate::made::measure(crate::made::WANT),
+            &AtomicBool::new(false),
+            &page,
+        )
+        .unwrap();
+        let laid = made.laid.as_ref().unwrap();
+        let env = Environment::default();
+        let base = (0..)
+            .map(|shift| 1usize << shift)
+            .find(|&term| Pictures::new(&made.tree, &url, &page, term, 0, &env).is_ok())
+            .unwrap()
+            / 2;
+        let (mut refused, mut handed) = (0, 0);
+        for term in base..base + (64 << 10) {
+            let Ok(Some(mut pictures)) = Pictures::new(&made.tree, &url, &page, term, 0, &env)
+            else {
+                continue;
+            };
+            match pictures.batch(&made.tree, laid, 0) {
+                Some((job, last)) => {
+                    assert_eq!(last, 2);
+                    assert!(
+                        job.each.iter().all(|drawn| drawn.object.is_some()),
+                        "{term}"
+                    );
+                    handed += 1;
+                    for drawn in job.each {
+                        drawn.owed.disarm();
+                    }
+                    if handed > 8 {
+                        break;
+                    }
+                }
+                None => {
+                    let state = &pictures.entries[0].state;
+                    assert!(matches!(state, State::Refused(Why::Room)), "{term}");
+                    refused += 1;
+                }
+            }
+        }
+        assert!(refused > 0 && handed > 0, "{refused} {handed}");
     }
 
     /// Refused for its room beside those come, a picture waits for the
@@ -2965,6 +3740,7 @@ pub(crate) mod tests {
             at: 0,
             came: 1,
             laid: (96, 48),
+            look: None,
             inline: None,
             short: true,
             work: false,
@@ -3568,6 +4344,7 @@ pub(crate) mod tests {
                         u64::MAX
                     }),
                     &AtomicBool::new(false),
+                    None,
                 ) {
                     Ok(_) => "painted".to_string(),
                     Err(e) => format!("{e:?}"),
@@ -3622,6 +4399,7 @@ pub(crate) mod tests {
                     (scale, None, td_picture::LEAST_SHARE),
                     (u64::MAX, u64::MAX, &mut work, &mut { u64::MAX }),
                     &AtomicBool::new(false),
+                    None,
                 );
                 let took = started.elapsed();
                 let cost = (u64::MAX - work) as f64 / f64::from(1u32 << 20);
@@ -3850,11 +4628,11 @@ pub(crate) mod tests {
         let places = inbox.places.lock().unwrap();
         assert!(matches!(
             places[0],
-            Place::Ready(Outcome::Refused(Why::Room))
+            Place::Ready(Outcome::Refused(Why::Room), None)
         ));
         assert!(matches!(
             places[1],
-            Place::Ready(Outcome::Refused(Why::Failed))
+            Place::Ready(Outcome::Refused(Why::Failed), None)
         ));
         drop(places);
         // Emptied to be asked again, it holds what the new ask puts.
@@ -3863,7 +4641,7 @@ pub(crate) mod tests {
         let places = inbox.places.lock().unwrap();
         assert!(matches!(
             places[0],
-            Place::Ready(Outcome::Refused(Why::Skipped))
+            Place::Ready(Outcome::Refused(Why::Skipped), None)
         ));
     }
 
@@ -4029,5 +4807,215 @@ pub(crate) mod tests {
         let chosen = some.chosen(1).unwrap();
         assert_eq!(laid.tree().candidate(chosen), Some("/c.png"));
         assert_eq!(chosen.density, 2.0);
+    }
+
+    /// A page's tree of `markup` in `term`, and its first picture.
+    fn drawn_tree(markup: &str, term: &Budget) -> (BudgetShared<Tree>, NodeId) {
+        let tree = Tree::parse(markup, td_page::tree::Source::Markup, term).unwrap();
+        let node = tree.pictures()[0];
+        (BudgetShared::new(term, tree).unwrap(), node)
+    }
+
+    /// A job painting drawing `node` of `tree` in `color` at scale 1, for
+    /// `inbox`'s picture 0.
+    fn drawing_job(
+        inbox: &BudgetShared<Inbox>,
+        (tree, node): (&BudgetShared<Tree>, NodeId),
+        color: [u8; 4],
+        term: &Budget,
+    ) -> Drawings {
+        let mut each = BudgetVec::new(term).unwrap();
+        each.try_push(Drawn {
+            owed: Owed {
+                at: 0,
+                inbox: inbox.try_clone().unwrap(),
+                armed: true,
+            },
+            node,
+            color,
+            object: None,
+        })
+        .map_err(drop)
+        .unwrap();
+        Drawings {
+            tree: tree.try_clone().unwrap(),
+            each,
+            scale: 1.0,
+            term: term.try_clone().unwrap(),
+        }
+    }
+
+    /// What picture `at` of `inbox` was answered.
+    fn answered(inbox: &Inbox, at: usize) -> Outcome {
+        let mut places = inbox.places.lock().unwrap();
+        match std::mem::replace(&mut places[at], Place::Taken) {
+            Place::Ready(outcome, _) => outcome,
+            _ => panic!("not answered"),
+        }
+    }
+
+    /// What `inbox` has left to read, of td-svg's work, and to paint.
+    fn first_left(inbox: &Inbox) -> (u64, u64, u64) {
+        (
+            inbox.read.load(Ordering::SeqCst),
+            inbox.svg_work.load(Ordering::SeqCst),
+            inbox.paint.load(Ordering::SeqCst),
+        )
+    }
+
+    const DRAWING: &str = "<p><svg width=4 height=4 viewBox='0 0 4 4'>\
+                           <rect width=4 height=4 fill=currentColor /></svg>";
+
+    /// An inline drawing is written out and painted in its box's color,
+    /// charged as an SVG picture is: `PAGE_SVG_READ` its markup's length,
+    /// `PAGE_SVG_WORK` and the paint work what painting that markup
+    /// directly spends of each.
+    #[test]
+    fn a_drawing_is_charged_its_markups_length_and_td_svgs_work() {
+        let term = Budget::new(64 << 20).unwrap();
+        let (tree, node) = drawn_tree(DRAWING, &term);
+        let inbox = BudgetShared::new(&term, empty_inbox()).unwrap();
+        let markup = drawing_markup(&tree, node, &term).unwrap();
+        decode_drawings(drawing_job(
+            &inbox,
+            (&tree, node),
+            [200, 100, 50, 255],
+            &term,
+        ));
+        let Outcome::Shown(inline) = answered(&inbox, 0) else {
+            panic!("refused");
+        };
+        assert_eq!(inline.picture().bgra[..4], [50, 100, 200, 255]);
+        assert_eq!((inline.picture().width, inline.picture().height), (4, 4));
+        let (mut paint, mut reading) = (PAGE_PAINT_WORK, PAGE_SVG_WORK);
+        picture::paint_inline(
+            markup.as_bytes(),
+            &term,
+            (1.0, None, td_picture::LEAST_SHARE),
+            (
+                PICTURE_PAINT_WORK,
+                PICTURE_PAINT_TOTAL,
+                &mut paint,
+                &mut reading,
+            ),
+            &AtomicBool::new(false),
+            Some([200, 100, 50, 255]),
+        )
+        .unwrap();
+        assert!(reading < PAGE_SVG_WORK && paint < PAGE_PAINT_WORK);
+        let left = first_left(&inbox);
+        assert_eq!(left, (PAGE_SVG_READ - markup.len() as u64, reading, paint));
+        // Painting again reads from its own, as any SVG's does.
+        assert_eq!(inbox.reread.load(Ordering::SeqCst), PAGE_SVG_READ);
+        assert_eq!(inbox.svg_rework.load(Ordering::SeqCst), PAGE_SVG_WORK);
+    }
+
+    /// An inline drawing painted again at its box is written out again
+    /// and painted in its color, charged to painting again's reading
+    /// (`reread`, `svg_rework`), keeping no body; the first paintings'
+    /// is where it was.
+    #[test]
+    fn a_drawing_painted_again_charges_its_reading_again() {
+        let term = Budget::new(64 << 20).unwrap();
+        let (tree, node) = drawn_tree(DRAWING, &term);
+        let inbox = BudgetShared::new(&term, empty_inbox()).unwrap();
+        let markup = drawing_markup(&tree, node, &term).unwrap();
+        let job = Repaint {
+            source: Source::Drawing(tree.try_clone().unwrap(), node, [10, 20, 30, 255]),
+            ..repaint_job(&inbox, &term, (8, 8))
+        };
+        repaint(job);
+        let inline = taken(&inbox).unwrap().inline.unwrap();
+        assert_eq!((inline.picture().width, inline.picture().height), (8, 8));
+        assert!(inline
+            .picture()
+            .bgra
+            .chunks(4)
+            .all(|p| p == [30, 20, 10, 255]));
+        assert!(inline.source().is_none());
+        assert_eq!(
+            inbox.reread.load(Ordering::SeqCst),
+            PAGE_SVG_READ - markup.len() as u64
+        );
+        assert!(inbox.svg_rework.load(Ordering::SeqCst) < PAGE_SVG_WORK);
+        assert_eq!(
+            first_left(&inbox),
+            (PAGE_SVG_READ, PAGE_SVG_WORK, PAGE_PAINT_WORK)
+        );
+        // Inline: one with no viewBox is at its own size in its box's
+        // corner, not stretched to it as a picture is.
+        let (tree, node) = drawn_tree(
+            "<p><svg width=4 height=4><rect width=4 height=4 /></svg>",
+            &term,
+        );
+        let inbox = BudgetShared::new(&term, empty_inbox()).unwrap();
+        let job = Repaint {
+            source: Source::Drawing(tree.try_clone().unwrap(), node, td_picture::BLACK),
+            ..repaint_job(&inbox, &term, (8, 8))
+        };
+        repaint(job);
+        let inline = taken(&inbox).unwrap().inline.unwrap();
+        let alpha = |x: usize, y: usize| inline.picture().bgra[(y * 8 + x) * 4 + 3];
+        assert_eq!((alpha(3, 3), alpha(4, 4), alpha(7, 7)), (255, 0, 0));
+    }
+
+    /// With the page's reading short of its markup, or its td-svg work
+    /// spent, an inline drawing is refused as an SVG picture is, while a
+    /// raster beside it is decoded.
+    #[test]
+    fn a_drawing_past_the_pages_reading_is_refused() {
+        let term = Budget::new(64 << 20).unwrap();
+        let (tree, node) = drawn_tree(DRAWING, &term);
+        let length = drawing_markup(&tree, node, &term).unwrap().len() as u64;
+        let inbox = BudgetShared::new(&term, empty_inbox()).unwrap();
+        inbox.read.store(length - 1, Ordering::SeqCst);
+        decode_drawings(drawing_job(&inbox, (&tree, node), td_picture::BLACK, &term));
+        assert!(matches!(answered(&inbox, 0), Outcome::Refused(Why::Failed)));
+        assert_eq!(
+            first_left(&inbox),
+            (length - 1, PAGE_SVG_WORK, PAGE_PAINT_WORK)
+        );
+        let inbox = BudgetShared::new(&term, empty_inbox()).unwrap();
+        inbox.svg_work.store(0, Ordering::SeqCst);
+        decode_drawings(drawing_job(&inbox, (&tree, node), td_picture::BLACK, &term));
+        assert!(matches!(answered(&inbox, 0), Outcome::Refused(Why::Failed)));
+        assert_eq!(
+            first_left(&inbox),
+            (PAGE_SVG_READ - length, 0, PAGE_PAINT_WORK)
+        );
+        assert!(matches!(
+            decoded(
+                &png(4, 4),
+                Some("image/png"),
+                (1.0, 1.0),
+                &term,
+                &inbox,
+                false
+            ),
+            Outcome::Shown(_)
+        ));
+    }
+
+    /// A drawing whose markup is past what td-svg reads is not written
+    /// past it, and is refused charged nothing: no reading, no td-svg
+    /// work, no paint work, and its markup let go.
+    #[test]
+    fn a_drawing_past_what_td_svg_reads_is_refused_uncharged() {
+        let term = Budget::new(64 << 20).unwrap();
+        let text = "x".repeat(td_picture::MAX_SVG_BODY);
+        let (tree, node) = drawn_tree(&format!("<p><svg><text>{text}</text></svg>"), &term);
+        let inbox = BudgetShared::new(&term, empty_inbox()).unwrap();
+        assert!(matches!(
+            drawing_markup(&tree, node, &term),
+            Err(td_page::tree::MarkupRefused::Past)
+        ));
+        let before = term.used();
+        decode_drawings(drawing_job(&inbox, (&tree, node), td_picture::BLACK, &term));
+        assert!(matches!(answered(&inbox, 0), Outcome::Refused(Why::Failed)));
+        assert_eq!(
+            first_left(&inbox),
+            (PAGE_SVG_READ, PAGE_SVG_WORK, PAGE_PAINT_WORK)
+        );
+        assert_eq!(term.used(), before);
     }
 }

@@ -315,6 +315,12 @@ pub(crate) struct Builder<'d, 's> {
     tokens: u32,
     last_chain: Option<(Chain, Option<ClipUse>, Span)>,
     last_dashes: Option<Span>,
+    /// The root of an inline drawing, whose `color`, `display` and
+    /// `visibility` are the page's, never its own declarations'
+    /// (DESIGN.md §2).
+    inline_root: Option<NodeId>,
+    /// Not an image's: inline.
+    inline: bool,
     out: Drawing,
 }
 
@@ -419,6 +425,8 @@ impl<'d, 's> Builder<'d, 's> {
             tokens: 0,
             last_chain: None,
             last_dashes: None,
+            inline_root: None,
+            inline: !options.image,
             out: Drawing {
                 viewport: Viewport {
                     width: None,
@@ -438,6 +446,7 @@ impl<'d, 's> Builder<'d, 's> {
                 image: false,
                 own: options.object(),
                 boxed: options.object.is_some(),
+                of_box: false,
             },
         })
     }
@@ -628,7 +637,14 @@ impl<'d, 's> Builder<'d, 's> {
         let node = self.node(id, element)?;
         let entries = node.declared.slice(&self.pool);
         self.work.charge(entries.len().saturating_add(VISIT))?;
-        let style = style::cascade(parent, &self.initial, entries);
+        let mut style = style::cascade(parent, &self.initial, entries);
+        // Inline, the page's cascade decided the root's `color`, and its
+        // `display` and `visibility` too: laid and painted, it is shown.
+        if self.inline_root == Some(id) {
+            style.color = self.initial.color;
+            style.display = self.initial.display;
+            style.visible = self.initial.visible;
+        }
         Ok((node, style))
     }
 
@@ -661,6 +677,9 @@ impl<'d, 's> Builder<'d, 's> {
     pub(crate) fn build(mut self, root: NodeId) -> Result<Drawing, Error> {
         let element = svg_element(self.document, root).ok_or(Error::NotSvg)?;
         let initial = self.initial;
+        if self.inline {
+            self.inline_root = Some(root);
+        }
         self.enter(0)?;
         let (node, style) = self.style(root, element, &initial)?;
         let dimension = |given: Given| match given {
@@ -694,10 +713,17 @@ impl<'d, 's> Builder<'d, 's> {
             }
             _ => object,
         };
-        self.out.own = (
-            side(self.given(&node, WIDTH), object.0),
-            side(self.given(&node, HEIGHT), object.1),
-        );
+        // Inline, the box the root is laid in is its viewport, as a
+        // browser's; its `width` and `height` were only layout's hints.
+        self.out.own = match self.inline && boxed {
+            true => object,
+            false => (
+                side(self.given(&node, WIDTH), object.0),
+                side(self.given(&node, HEIGHT), object.1),
+            ),
+        };
+        // Inline, a root with no viewBox has the box as its viewport.
+        self.out.of_box |= self.inline && boxed && !matches!(view_box, ViewBox::Rect(_));
         let viewport = match view_box {
             ViewBox::Rect(v) => (v.width, v.height),
             _ => self.out.own,

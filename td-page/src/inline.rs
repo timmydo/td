@@ -106,6 +106,47 @@ enum Natural {
 /// The larger side of a ratio as an `Inline` keeps it.
 const RATIO_SIDE: f64 = (1u32 << 24) as f64;
 
+/// What a painted drawing's `Inline` keeps of its natural size in CSS
+/// px: each side in 1/64 CSS px, rounded and saturated (not a number is
+/// 0); or, `ratio_only`, its ratio, the larger side `RATIO_SIDE`, each at
+/// least 1 so a thin one keeps a ratio, none (0, 0) unless both are
+/// positive and finite.
+fn kept(natural: (f64, f64), ratio_only: bool) -> (u32, u32) {
+    let (width, height) = natural;
+    if !ratio_only {
+        // `as` saturates, and takes NaN to 0.
+        let sixty_fourths = |n: f64| (n * 64.0).round() as u32;
+        return (sixty_fourths(width), sixty_fourths(height));
+    }
+    let most = width.max(height);
+    if width > 0.0 && height > 0.0 && most.is_finite() {
+        let side = |n: f64| ((n / most * RATIO_SIDE).round() as u32).max(1);
+        (side(width), side(height))
+    } else {
+        (0, 0)
+    }
+}
+
+/// The box a drawing of natural size `natural`, its ratio alone when
+/// `ratio_only`, laid inline in `object` with one side zero and the
+/// other positive, is laid in once it comes, as `Inline` keeps its ratio
+/// and a layout lays a box sized on one side by it (td-layout's
+/// `by_ratio`): the box, its zero side given by that ratio. None for a
+/// box with no zero side, or none positive, or a drawing with no ratio.
+/// A zero side the page set, `height: 0`, is taken for one it left auto.
+pub fn by_ratio(natural: (f64, f64), ratio_only: bool, object: (f64, f64)) -> Option<(f64, f64)> {
+    let ratio = td_layout::block::ratio_of(kept(natural, ratio_only))?;
+    match object {
+        (width, height) if width > 0.0 && height == 0.0 => {
+            Some((width, td_layout::block::by_ratio(width, ratio, true)))
+        }
+        (width, height) if width == 0.0 && height > 0.0 => {
+            Some((td_layout::block::by_ratio(height, ratio, false), height))
+        }
+        _ => None,
+    }
+}
+
 impl Inline {
     /// `picture`, of intrinsic size `natural`; told `inline` as it drops,
     /// and its fitted copies `fit`.
@@ -202,10 +243,8 @@ impl Inline {
         natural: (f64, f64),
         witness: Option<Witness>,
     ) -> Self {
-        // `as` saturates, and takes NaN to 0.
-        let sixty_fourths = |n: f64| (n * 64.0).round() as u32;
         Self {
-            natural: (sixty_fourths(natural.0), sixty_fourths(natural.1)),
+            natural: kept(natural, false),
             kind: Natural::Painted,
             ..Self::new(picture, (0, 0), witness)
         }
@@ -218,17 +257,8 @@ impl Inline {
     /// one part in `RATIO_SIDE`; one not positive and finite is no ratio,
     /// laid as a picture of no natural size is.
     pub fn ratio(picture: Resident<Fitted>, ratio: (f64, f64), witness: Option<Witness>) -> Self {
-        let (width, height) = ratio;
-        let most = width.max(height);
-        let natural = if width > 0.0 && height > 0.0 && most.is_finite() {
-            // `as` saturates; each at least 1, so a thin one keeps a ratio.
-            let side = |n: f64| ((n / most * RATIO_SIDE).round() as u32).max(1);
-            (side(width), side(height))
-        } else {
-            (0, 0)
-        };
         Self {
-            natural,
+            natural: kept(ratio, true),
             kind: Natural::Ratio,
             ..Self::new(picture, (0, 0), witness)
         }

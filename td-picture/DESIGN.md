@@ -50,10 +50,13 @@ painted.
    it in (none, or one not finite or negative, for its natural size):
    the box is its viewport, a root with no viewBox stretched to it as
    engines draw an SVG image, or, `inline`, at its own size in the
-   box's corner as an `<svg>` in a page is, its media queries of it;
+   box's corner as an `<svg>` in a page is, the box its viewport and
+   not the root's own `width` and `height`, which only fed the layout,
+   its media queries of it;
    `color`, red, green, blue and alpha, is the root's `color`
    (`Options::color`), which `currentColor` is: `BLACK` for a picture,
-   which every caller passes today with `inline` false; a side past
+   with `inline` false, and its box's color for td-web's inline
+   drawings, with `inline` true; a side past
    td-svg's bound is held to it, so the box painted is the one read;
    its drawing charged to `term`; within `reading` of td-svg's work,
    at most its `MAX_WORK` (`Options::max_work`), `reading` charged what
@@ -66,7 +69,26 @@ painted.
    `ratio_only`, so a caller lays it by the ratio, filling its width,
    not at that box; else each missing one 300 or 150. A zero side, of
    it or of the box, is kept: such a picture is one clear pixel,
-   nothing painted and no work spent, laid at its natural size;
+   nothing painted and no work spent, laid at its natural size; but
+   `inline` into a box, only the box's own zero side is, a root's
+   `width="0"` laid by CSS at a box of some size being painted there.
+   `inline` into a box with one zero side and the other positive, as a
+   page lays a drawing given a width alone before its ratio comes, it
+   is painted at the box that side's ratio gives
+   (`td_page::inline::by_ratio`: the ratio as `Inline` keeps it and
+   td-layout's `by_ratio` derives the side, so the box is the one its
+   layout lays it in once it comes, to the bit). Read once if its
+   reading read no box but through `fit` (`td_svg::Drawing::read_box`:
+   a viewBox's root with no `<style media>`), the drawing read is
+   painted at that box. One that did, its viewport or media the box's,
+   is read again at it, its body's bytes taken again from
+   `Paint::bytes` and its work from what the first left of one
+   `MAX_SVG_WORK` its readings share. With no ratio it is a clear pixel
+   for the box asked; with no bytes or work to read it again, or its
+   painting at that box refused at every attempt, it is measured: a
+   clear pixel, its natural size and ratio, for the box asked, so a
+   layout lays it at its own box and it is painted again for that. The
+   box it was read for is `Painted::object`;
 4. paints it with td-page's painter (`td_page::vector::paint_onto`) into
    the box, else a box of its natural size, times `scale` (one not
    positive and finite is 1), scaled down as one to td-ui's axis and
@@ -78,6 +100,11 @@ painted.
    as an image, and for `inline` to the box in CSS px before that box
    is stretched onto the pixels, so a root with no viewBox is a user
    unit to a CSS px at any scale, an attempt's halved ones included;
+   given `Paint::pixels`, the device pixels of the box a caller draws
+   it in at `scale` (td-web's painting again), each attempt is painted
+   in those over its halving, rounded up, the box stretched onto them,
+   which the caller draws with no copy, not in what the box's CSS size
+   rounds to: 20.25 CSS px laid from 0 is 20 pixels, not 21;
    its pixels, scratch and layers charged to `term`;
 5. lets the drawing go and returns the pixels, the natural size, which
    a caller lays it at whatever its pixels, whether that is its ratio

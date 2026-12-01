@@ -26,19 +26,34 @@ original element. IDs remain local to their document. The document and
 state provider must outlive the index; the API exposes no mutation.
 
 The projection excludes foreign elements and their entire subtrees,
-including HTML descendants of foreign integration points. Detached template
+including HTML descendants of foreign integration points, but for an
+inline drawing: an SVG-namespace `svg` whose parent is projected is a
+subject, linked among its HTML siblings as an element is, and a leaf, its
+own subtree excluded as any foreign subtree is (a nested `svg`, a
+`foreignObject`'s HTML and that HTML's own `svg` among it). Its tag name
+is `svg`, so type, class and attribute selectors, `color` and display
+reach it, and its parent and siblings count it as browsers do: a parent
+holding only it is not `:empty`, and `svg + p` matches. It is itself
+`:empty` only when it holds no element and no nonempty text, its children
+looked at until both are seen, each a step of the index's work bound,
+which the walk, not entering them, leaves; `has_text` is its nonempty
+text alone, and `Element::empty` says what `:empty` matches. Detached template
 content fragments and detached formatting nodes are not reached. The HTML
 template element itself remains a subject, with its ordinary empty child
 list. All structural selectors, including `:empty`, describe this HTML
-projection: an element with only a foreign child is empty in that model.
-This is an explicit limitation until the styling boundary can address
-foreign namespaces. It does not remove those nodes from the document API.
+projection: an element with only a foreign child other than a drawing is
+empty in that model. This is an explicit limitation until the styling
+boundary can address foreign namespaces. It does not remove those nodes
+from the document API.
 
 `ElementRef` implements `td_css::selectors::Element`. Parent, previous/next
 sibling and first-child queries are element-only, excluding text and
 comments. `has_text` observes nonempty direct text children, including
 whitespace; comments do not count. HTML names and unnamespaced attributes
-come from the parser. An `a` or `area` with an href attribute is a link,
+come from the parser. `attribute` finds an HTML element's attribute by
+its name ASCII case-insensitively, td-html's names for one being
+lowercase, and a drawing's by its name exactly, as SVG's case keeps it
+(`viewBox`). An `a` or `area` with an href attribute is a link,
 even if the value is empty. No URL is fetched or validated here.
 
 The default state provider returns false for hover, focus and checked.

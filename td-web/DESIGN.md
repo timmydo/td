@@ -1430,9 +1430,10 @@ an import's against the URL its sheet answered from, after redirects.
 Inline pictures (increment 9) are each `img` whose `src`, ASCII white
 space trimmed, is not blank, or with a `srcset` not blank and within
 `MAX_SRCSET_BYTES` (64 KiB, a longer one counted absent), or whose
-parent `<picture>` has such a `srcset` on a `<source>` before it, in
-tree order, at most `MAX_PICTURES` (128) a page, those past it keeping
-their placeholders. Each is one candidate (td-page's `sources`),
+parent `<picture>` has such a `srcset` on a `<source>` before it, and
+each inline drawing (below, "Inline drawings"), in tree order, at most
+`MAX_PICTURES` (128) a page, those past it keeping their placeholders
+(a drawing's being none). Each is one candidate (td-page's `sources`),
 chosen as the page's pictures are made, for the environment the page
 is laid for, and again for another (below, "Choosing again"). HTML's
 "parse a srcset attribute" reads the
@@ -1872,10 +1873,11 @@ failed, or whose copy the layout shown refused (`the page's picture is
 not shown` when it names one); one with no box counts as shown. A page
 let go, overtaken, reloaded or stepped down to rung 3 lets its pictures
 go on the render thread, their fetches told first, as its layouts go
-(above, "Handover"). An unlinked picture opens its candidate chosen,
-else its `src`, on a click as its placeholder did, and the status row
-shows that address (below, "Links"), a `<source>`'s candidate among
-them. CSS background images are not fetched.
+(above, "Handover"). An unlinked picture, an HTML `img`, opens its
+candidate chosen, else its `src`, on a click as its placeholder did,
+and the status row shows that address (below, "Links"), a `<source>`'s
+candidate among them; an inline drawing in no link opens nothing,
+whatever `src` it is written with. CSS background images are not fetched.
 
 **SVG pictures.** An SVG picture is read and painted by td-picture
 (td-picture/DESIGN.md, "SVG pictures are painted"), on the render
@@ -2164,6 +2166,128 @@ read from the body it kept or its page's `data:` URL, never fetched. A
 navigated SVG is named and offered for saving as another type is, not
 shown.
 
+**Inline drawings.** An `<svg>` written in the page, the outermost SVG
+`svg` element with only HTML elements above it (td-page's
+`Tree::drawing`), is a picture of the page in tree order with the
+`img`s. td-dom projects it as a leaf and td-layout lays it as a
+replaced box, sized as an `img` is: its CSS size, then its `width` and
+`height` attributes, then the picture's natural size, which lays a
+drawing with neither at 0 by 0 until it is painted. None of its subtree
+is laid as text. It is never fetched and takes no slot: once a layout
+gives its box, it is posted to the render thread with its box's
+computed `color`, together with every other drawing then wanted, as one
+batch (`Lane::Drawings`), one batch out at a time: the render thread
+paints them one after another, answering each as it is painted, so they
+come together and one settle lays them, where a drawing a poll, at the
+window's 50 ms poll while pictures come, would take a page's 128 icons
+6.4 s and a relayout each settle. The batch is posted apart from the
+images' fetches, wherever its drawings stand: an image waiting on a
+slot, or on the `data:` lane, holds back none, and the images are still
+asked in tree order. With no box, `display: none` as a sprite sheet is,
+or a media rule hiding it, it is refused `Why::Skipped`, spending
+nothing, and the status row counts it as shown; a layout shown that
+gives it a box, as a resize past that rule does, wants it again. Painted
+again (below), a drawing is for its look, its box's color, the
+window's scale and the exact CSS size of its box
+(`Laid::laid_size`), its viewport and what its media queries read, as
+well as its device pixels: a fixed-size icon whose inherited color a
+breakpoint changes is painted again in it, and so is one whose box has
+the same pixels at another scale or another CSS size its pixels round
+alike; each from the page's repaint work. Its pixels within one of its
+box's are near enough only for the viewport it was read at, and a
+painting again reads that very size, not the one its device pixels
+round to: a 20.25 px box recolored is read at 20.25, not 20. It is
+painted in its laid box's device pixels over its copy's factor
+(`td_picture::Paint::pixels`), which the layout draws with no copy,
+not in the 21 that 20.25 rounds up to at scale 1, which would want a
+copy, one refused leaving it blank, not asked again. A painting for a look the layout shown no longer gives it is let
+go as one for another box is, and so is one for a drawing the layout
+no longer lays, hidden while it was out: the pixels shown stay. A first
+painting out as the look changes is laid, for its size, then painted
+again. A painting again refused, for want of the page's repaint work as
+any picture's is, leaves the drawing in its old look until that work
+is given again at the next width, height or scale, as such a refused
+picture keeps its old pixels; it is not asked again meanwhile. A
+drawing is first painted at the scale of the layout that gives it its
+box, and for that box, in CSS px: its viewport and what its own media
+queries are of, so one laid by CSS needs no painting again. That box is
+a block-level drawing's content box but an inline one's border box, its
+line's replaced fragment (td-layout/DESIGN.md §4), which hit testing,
+selection and its line's overflow are of too: a padded or bordered
+inline `<svg>` reads its percentages and its own media queries at its
+border box, and is drawn over its padding. A box with no area,
+`width: 0`, is painted as such, a clear pixel and its intrinsic size,
+none of the page's paint work spent on it; laid at a size, it is
+painted again for its box. One given a width alone, `svg { width: 1em }`
+with a viewBox as icon sheets set, is laid with no height until its
+ratio comes: td-picture paints it at the box that ratio gives, as its
+layout will derive it to the bit, and its answer carries that box
+(`td_picture::Painted::object`), which its look takes as its viewport;
+laid there, it is not painted again, and none of the repaint work is
+spent (`width_only_drawings_paint_with_no_repaint_work`). It is read
+once, but read again at that box when its viewport or own media were
+the box's (`td_svg::Drawing::read_box`), its bytes then charged again
+to `PAGE_SVG_READ` and both readings within one `MAX_SVG_WORK`. Short
+of those bytes or that work, or its painting at that box refused for
+the page's paint work, it comes measured, a clear pixel with its
+natural size and ratio, for the box asked: laid at its own box, its
+max-height's or another, it is painted again for that. One with a
+height alone is given its width alike, and one with no ratio is a clear
+pixel. A `height: 0` the page set with a width is not told from
+an auto one there and is painted at its ratio's box too: no more than
+any first painting costs, within the same budgets, and nothing is shown
+of it, its box laid with no height. A min or max that the layout then
+holds the box to makes another box, painted again for it. One the
+layout lays in no box is painted at its natural size and laid by it. A batch short of room for itself, or for its index
+of its drawings' boxes, is refused for its room at its first drawing,
+never posted with drawings that lost their boxes. One a layout shows after Escape stopped the page's
+pictures is stopped, never asked of the closed inbox. There `Tree::svg_markup` writes its subtree out
+(td-page/DESIGN.md §6) into a string charged to the pictures term,
+within td-svg's `MAX_INPUT`, a drawing past it refused uncharged; the
+markup is painted as an SVG picture is, its reading charged to
+`PAGE_SVG_READ` and `PAGE_SVG_WORK` and its painting to
+`PAGE_PAINT_WORK`, but inline (`td_picture::Paint::inline`, its
+viewBox fitted to its box by `preserveAspectRatio`, with none at its own
+size in the corner, a user unit to a CSS px) and in that `color`, which
+its `currentColor` is. It keeps no body: painted again at its box, it is
+written out again from the tree (`Source::Drawing`), charged to
+painting again's reading as any SVG's is. A drawing refused, by those
+budgets, td-svg or the term, is blank: no placeholder frame, as a
+browser draws a broken one. It is a closed document as a picture is:
+what it names in another document is fetched by nothing. What the page's
+own CSS sets inside it (`fill`, `stroke`, a class's rules), a `<use>`
+of another drawing's `<symbol>`, links in it and finding its text are
+not done. To come: an inline drawing read and drawn in its content box,
+as a block-level one is, its padding and border beside it, once
+td-layout records an inline replaced box's padding and border without
+growing its fragment, which its hit testing, selection, `alt` text and
+line overflow keep as the border box. Also to come, from the review
+that closed this work:
+
+- a measured drawing (a clear pixel with its natural size and ratio)
+  is fitted to its laid box like any picture, so a huge box can spend
+  the pictures term on transparent pixels and leave its real repaint
+  no room, and the placeholder counts as detail to `repaint_least`: a
+  measured-only mark through layout, its box recorded unfitted and
+  its first real repaint allowed down to `LEAST_SHARE`;
+- `Drawing::read_box()` is false for an image whose viewport was
+  synthesized from the box it was read at, so its reuse guarantee
+  holds only for boxed inline readings, the one td-picture relies on:
+  mark box-derived image viewports, or narrow the guarantee;
+- a ratio paint cancelled at its first op comes back as a measured
+  `Ok`, not `Cancelled` (td-web lets it go, its inbox closed, but
+  td-picture's contract is broken): propagate the cancellation first;
+- a reading again debits the markup's bytes even when the work left
+  under the shared `MAX_SVG_WORK` cannot pay td-svg's first charge:
+  check that before debiting.
+
+`measure_drawing_batches` (ignored; run alone, release),
+polling the window at its own pace (`wait_ms`) by the real clock, shows
+a page of 128 inline 24 by 24 icons in `currentColor` whole in 0.10 s
+with one relayout, and 32 the same, the least of three runs alike;
+posting one drawing a poll took 6.71 s and 23 relayouts for 128, 1.90 s
+and 7 for 32.
+
 ### Places, find, selection and links
 
 **Places.** A place in a page is a DOM position: a text node and a
@@ -2198,7 +2322,10 @@ and its paragraph's lines before and after it (`Laid::outer`,
 the lines' places as a layout is taken, twelve bytes a line); a line
 laying nothing (a `<br>`'s) lies where its box starts, so one last in
 a float or an inline-block is within the line holding it, as the
-box's other lines are. A fragment target is the least place at or after its element among the
+box's other lines are. A fragment names an HTML element, or an inline
+drawing by its root's `id`, but nothing inside a drawing or any other
+subtree that is not HTML (`Tree::target`): a `foreignObject`'s HTML has
+no box. A fragment target is the least place at or after its element among the
 lines from the outermost one its place's line lies in until one
 starts past it, so an empty target between two floats or
 inline-blocks of a line is the line's next piece. A **paragraph**, the
@@ -2557,7 +2684,8 @@ order, then every glyph.
    not opaque, so it covers no fill, and a later fill covering it
    leaves it undrawn), framed in `SELECTED` when its link is marked;
    else a frame in `BORDER` (`SELECTED` when its link is marked)
-   holding its `alt` text, clipped to it.
+   holding its `alt` text, clipped to it, but for an inline drawing,
+   which has none and draws nothing but its link's `SELECTED` frame.
 4. The glyphs: each fragment's in its colour, face and size, marked
    ones in the theme's pairs, `PAPER` on `SELECTED` and `INK` on
    `INACTIVE_SELECTION`, which no page colour moves, so a mark is as
@@ -3063,7 +3191,13 @@ order; each is its own design amendment when it starts:
   the cascade.
 - **Pictures.** A lower candidate tried for a fetched body past
   `MAX_PICTURE_BODY`, once td-fetch-client refuses a limit by type;
-  AVIF sources once its coverage is whole; navigated SVG.
+  AVIF sources once its coverage is whole; navigated SVG. For inline
+  drawings: the page's CSS reaching inside one (`fill`, `stroke`, class
+  rules), which needs SVG properties in td-css and per-element
+  overrides in td-svg; a `<use>` of another drawing's `<symbol>`, as
+  sprite sheets are used, its referenced elements written out with the
+  drawing, bounded; links in a drawing; finding and selecting its
+  text.
 - **Downloads past `MAX_DOCUMENT`.** The fetch service already streams
   a reply in frames to a `stream` request, `public` ones included, so a
   larger save needs no protocol: td-fetch-client's `get_stream` taking
@@ -3106,7 +3240,14 @@ order; each is its own design amendment when it starts:
   handler option (§7), its pages made and its pictures decoded on a
   thread of td-mail's own. To come: remote content only when asked
   for; an SVG painted again at the box it is laid in, as td-web paints
-  one, rather than fitted soft from its natural size's pixels.
+  one, rather than fitted soft from its natural size's pixels; and a
+  message's inline `<svg>` painted, as td-web paints one (§10, "Inline
+  drawings"), which td-mail lays as a blank box today, by a job over
+  the laid tree on its page thread within its own picture bounds; and
+  the parts to ask for found from the `img`s td-page lists rather than
+  any `cid:` URL in the HTML's text, so one an inline drawing's
+  `<image>`, a `url()` or a link names is not asked for, nor takes one
+  of the 16 places.
 - **Primary selection**: the page's selection offered as the primary
   selection, and a middle click pasting it into the address row, once
   td-ui's widget window binds it and delivers the middle button.

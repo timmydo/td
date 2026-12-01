@@ -53,19 +53,46 @@ td-html type: td-html's refusals are wrapped in `Markup`.
 `Options` has five fields:
 - `color`: the `color` property's value at the root, which
   `currentColor` resolves to. It is black for an `<img>` picture, and
-  will be the element's own color for inline SVG later.
+  the element's own computed `color` for an inline `<svg>`
+  (td-web/DESIGN.md §10, "Inline drawings"). Read as an image, the
+  root's own `color` attribute, `style` and sheet rules cascade over it
+  as over any inherited value. Inline (`image` false) the root's `color`
+  is this and nothing of the root's re-resolves it, its referenced
+  definitions' styles inheriting it alike: the page's cascade resolved
+  it, so `svg { color: blue }` on the page beats `<svg color="red">`
+  as a browser's does. td-page's cascade reads no presentation
+  attribute, so the root's `color` attribute is not applied where no
+  page rule sets `color` either, which a browser would apply, nor is a
+  rule of the drawing's own `<style>`, which a browser applies to the
+  page. So too the root's `display` and `visibility`: inline, the page
+  laid it and paints it only when visible, so the root is drawn whatever
+  its own `style`, `display` attribute or sheet says, where a page's
+  `svg { display: block !important }` beats its `style="display:none"`.
+  Its `opacity`, which td-page does not paint, is still its own.
 - `environment`: the td-css `Environment` that `<style media>` is
   evaluated against (§5).
 - `max_work`: the work bound (§7), `MAX_WORK` by default.
 - `image`: the document is read as an image, an `<img>`'s or a CSS
-  image's, not inline; it changes only `fit` (§3). False by default.
+  image's, not inline; it changes only `fit` (§3), whether the root's
+  `color`, `display` and `visibility` are its own (`color` above), and
+  whether its `width` and `height` size its viewport in a box
+  (`object` below). False by default.
 - `object`: the box the image is drawn into, in CSS px (CSS Images 3's
   concrete object size): its viewport, which a root with no viewBox is
   stretched to and its media queries are evaluated against (§3): td-web
   gives a picture's laid box as it paints it again there
-  (td-web/DESIGN.md §10, "SVG pictures"). None draws it at its natural
+  (td-web/DESIGN.md §10, "SVG pictures"). Inline, the box is the root's
+  viewport whatever its `width` and `height`, which a browser takes
+  only as the page's layout hints: a `100%` child is of the box. (A
+  browser evaluates an inline `<svg>`'s `<style media>` against the
+  window; td-svg against this box, as for an image.) None draws it at its natural
   size; a side not finite or negative is the default object size's, 300
   by 150, and one past the values' invariant is clamped to it.
+  `Drawing::read_box` says whether a reading read its box beyond what
+  `fit` does at any box: inline, a root with no viewBox, the box its
+  viewport; or a `<style media>` evaluated against the box. A caller
+  may draw one that did not at another box as read (td-picture's
+  width-alone drawings).
 
 Everything reading holds is charged to `memory`. On return only the
 `Drawing` remains charged, and dropping it returns its charge. A budget
@@ -379,8 +406,9 @@ by td-css's syntax, when two conditions hold:
 
 `media` is evaluated by td-css (`media_matches_with_budget`) against
 `Options::environment`. That defaults to a light screen whose size is
+the `object` box when given, the box the drawing is laid in, and else
 the root's intrinsic size: its width and height, else its viewBox's,
-else 300 by 150, clamped to td-css's `MAX_ABSOLUTE_VALUE`. A media list
+else 300 by 150; either clamped to td-css's `MAX_ABSOLUTE_VALUE`. A media list
 td-css refuses for one of its bounds matches nothing; one it had not the
 memory for refuses the document for memory.
 

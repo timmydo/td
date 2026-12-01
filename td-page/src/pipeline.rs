@@ -1817,6 +1817,7 @@ pub(crate) mod tests {
         assert!(laid.refused(block) && laid.refused(inline));
         assert_eq!(laid.laid_box(block), Some((30, 9)));
         assert_eq!(laid.laid_box(inline), Some((31, 9)));
+        assert_eq!(laid.laid_size(inline), Some((31.0, 9.0)));
         assert_eq!(laid.fit_box(block), None);
         let none = laid_with(None, 2);
         assert!(laid.short_bytes() >= 2 * 24);

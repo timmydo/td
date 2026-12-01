@@ -10,6 +10,7 @@ pub(crate) struct Node {
     pub first: Option<usize>,
     pub text: bool,
     pub states: Vec<crate::selectors::State>,
+    pub html: bool,
 }
 
 impl Node {
@@ -28,6 +29,7 @@ impl Node {
             first: None,
             text,
             states: Vec::new(),
+            html: true,
         }
     }
 }
@@ -102,7 +104,10 @@ impl Element for Handle<'_> {
         self.nodes[self.index]
             .attrs
             .iter()
-            .find(|(key, _)| *key == name)
+            .find(|(key, _)| match self.nodes[self.index].html {
+                true => key.eq_ignore_ascii_case(name),
+                false => *key == name,
+            })
             .map(|(_, value)| value.as_str())
     }
     fn parent(&self) -> Option<Self> {

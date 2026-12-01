@@ -28,7 +28,9 @@ can borrow the document or retain a BudgetShared<Document> through shared().
 The shared form has no self-referential borrow and can move to a worker.
 It computes parents before children through td-dom's HTML projection and
 owns a style pool and flat box/source records. Detached
-template contents and foreign subtrees have the same exclusion as td-dom.
+template contents and foreign subtrees have the same exclusion as td-dom:
+the inline drawing td-dom projects, an outermost SVG `svg`, is a leaf
+whose subtree has no box (§5).
 The caller supplies HTML_UA_CSS explicitly. Inline style attributes join
 the normal cascade unless the caller leaves them out
 (`Limits::style_attributes`, §6, "Caller-set limits"). The root's
@@ -464,7 +466,10 @@ retains geometry and style so the eventual painter can suppress it.
 Floats are placed beside the lines they shorten, and `clear` moves a
 block below them (below, "Floats").
 
-HTML img is a replaced element even when no image bytes are available.
+HTML img is a replaced element even when no image bytes are available,
+and so is an inline drawing, the outermost SVG `svg` td-dom projects: its
+subtree is its picture's, painted by the caller (td-web/DESIGN.md §10,
+"Inline drawings"), so none of it, its text neither, is laid.
 Its content size comes from its CSS width and height, then its width
 and height attributes, then the intrinsic size the caller supplies, then
 the 300 by 150 CSS px placeholder. An attribute counts when it parses as

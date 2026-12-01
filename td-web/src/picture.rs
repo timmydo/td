@@ -34,25 +34,45 @@ pub(crate) fn decode_with_budget(
 /// box in CSS px, and its attempts going no lower than `least` of the
 /// scale (`td_picture::Paint`), read within `reading` of td-svg's work.
 /// Each attempt spends at most `each` from `work` and all of them
-/// `total`, stopped by `cancel`.
+/// `total`, stopped by `cancel`. `drawn` is an inline drawing's color,
+/// red, green, blue and alpha (`Paint::inline`); none for a picture.
+#[cfg(test)]
 pub(crate) fn paint_inline(
+    body: &[u8],
+    term: &td_alloc::Budget,
+    at: (f64, Option<(f64, f64)>, f64),
+    spending: (u64, u64, &mut u64, &mut u64),
+    cancel: &std::sync::atomic::AtomicBool,
+    drawn: Option<[u8; 4]>,
+) -> Result<td_picture::Painted, Error> {
+    paint_inline_into(body, term, at, spending, cancel, drawn, (None, None))
+}
+
+/// `paint_inline`, reading it again within `bytes` and painting in
+/// `pixels` (`td_picture::Paint::{bytes, pixels}`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_inline_into(
     body: &[u8],
     term: &td_alloc::Budget,
     (scale, at, least): (f64, Option<(f64, f64)>, f64),
     (each, total, work, reading): (u64, u64, &mut u64, &mut u64),
     cancel: &std::sync::atomic::AtomicBool,
+    drawn: Option<[u8; 4]>,
+    (bytes, pixels): (Option<&mut u64>, Option<(usize, usize)>),
 ) -> Result<td_picture::Painted, Error> {
     let paint = td_picture::Paint {
         scale,
         least,
         object: at,
-        color: td_picture::BLACK,
-        inline: false,
+        color: drawn.unwrap_or(td_picture::BLACK),
+        inline: drawn.is_some(),
         each,
         work,
         reading,
         cancel,
         total,
+        bytes,
+        pixels,
     };
     td_picture::paint_inline(body, term, LIMITS, paint)
 }

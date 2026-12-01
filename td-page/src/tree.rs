@@ -40,8 +40,9 @@ pub struct Tree {
     /// with an `href`, in tree order.
     sheets: BudgetVec<NodeId>,
     /// `img` elements with a `src` not blank, a `srcset` or a
-    /// `picture`'s `source` with one, in tree order: the first
-    /// `MAX_PICTURES` of them, and how many more there are.
+    /// `picture`'s `source` with one, and inline drawings
+    /// (`Tree::drawing`), in tree order: the first `MAX_PICTURES` of
+    /// them, and how many more there are.
     pictures: BudgetVec<NodeId>,
     past: usize,
     base: Option<NodeId>,
@@ -322,6 +323,10 @@ impl Tree {
         let mut at = Some(document.root());
         let mut order = 0u32;
         let mut walk = SourceWalk::new(&document);
+        // The last node of the foreign subtree the walk is in, if it is:
+        // an element outside one that is not HTML starts one, and is an
+        // inline drawing when it is an SVG `svg`.
+        let mut foreign: Option<NodeId> = None;
         while let Some(id) = at {
             if let Some(slot) = rank.get_mut(id.index()) {
                 *slot = order;
@@ -333,7 +338,13 @@ impl Tree {
                 .and_then(|parent| link.get(parent.index()).copied())
                 .flatten();
             let mut own = inherited;
-            if let Some(element) = html_element(&document, id) {
+            // Nothing inside a foreign subtree is the page's: an `img`,
+            // sheet, `base` or `title` in a `foreignObject`, `title` or
+            // `desc` is a drawing's content, never fetched nor applied.
+            let element = node
+                .and_then(|node| node.element())
+                .filter(|_| foreign.is_none());
+            if let Some(element) = element.filter(|e| e.namespace == Namespace::Html) {
                 let name = element.name.as_str();
                 let href = element.attribute("href");
                 match name {
@@ -347,14 +358,18 @@ impl Tree {
                         sheets.try_push(id)?
                     }
                     "img" if picture(&mut walk, id, element) => {
-                        if pictures.len() < crate::inline::MAX_PICTURES {
-                            pictures.try_push(id)?;
-                        } else {
-                            past = past.saturating_add(1);
-                        }
+                        listed(&mut pictures, &mut past, id)?;
                     }
                     _ => {}
                 }
+            } else if let Some(element) = element {
+                if element.namespace == Namespace::Svg && element.name.as_str() == "svg" {
+                    listed(&mut pictures, &mut past, id)?;
+                }
+                foreign = Some(last_within(&document, id));
+            }
+            if foreign == Some(id) {
+                foreign = None;
             }
             if let Some(slot) = link.get_mut(id.index()) {
                 *slot = own;
@@ -399,11 +414,7 @@ impl Tree {
     /// The last node of `id`'s subtree in tree order, `id` itself for a
     /// leaf: an inline-block's places end past its places (text.rs).
     pub fn last_within(&self, id: NodeId) -> NodeId {
-        let mut last = id;
-        while let Some(child) = self.document.node(last).and_then(|n| n.last_child()) {
-            last = child;
-        }
-        last
+        last_within(&self.document, id)
     }
 
     /// The link `id` lies in, itself included.
@@ -438,14 +449,14 @@ impl Tree {
     }
 
     /// The `img` elements that name a picture to fetch (a `src`, a
-    /// `srcset`, or a `source` of its `picture` with one), in tree order,
-    /// at most `MAX_PICTURES`.
+    /// `srcset`, or a `source` of its `picture` with one), and the inline
+    /// drawings (`drawing`), in tree order, at most `MAX_PICTURES`.
     pub fn pictures(&self) -> &[NodeId] {
         self.pictures.as_slice()
     }
 
-    /// How many `img` elements that name a picture are past
-    /// `MAX_PICTURES`.
+    /// How many `img` elements that name a picture, and inline drawings,
+    /// are past `MAX_PICTURES`.
     pub fn past(&self) -> usize {
         self.past
     }
@@ -510,7 +521,9 @@ impl Tree {
     }
 
     /// The element a URL's fragment names: the first whose `id` it is,
-    /// else the first `a` whose `name` it is.
+    /// else the first `a` whose `name` it is. An inline drawing is one
+    /// by its root's `id`; nothing inside it is, a `foreignObject`'s HTML
+    /// having no box, nor in any subtree that is not HTML.
     pub fn target(&self, fragment: &str) -> Option<NodeId> {
         if fragment.is_empty() {
             return None;
@@ -518,18 +531,22 @@ impl Tree {
         let mut named = None;
         let mut at = Some(self.document.root());
         while let Some(id) = at {
-            if let Some(element) = html_element(&self.document, id) {
-                if element.attribute("id") == Some(fragment) {
+            let element = self.document.node(id).and_then(|node| node.element());
+            let foreign = element.is_some_and(|e| e.namespace != Namespace::Html);
+            if let Some(element) = element {
+                let drawing = element.namespace == Namespace::Svg && element.name.as_str() == "svg";
+                if (!foreign || drawing) && element.attribute("id") == Some(fragment) {
                     return Some(id);
                 }
                 if named.is_none()
+                    && !foreign
                     && element.name.as_str() == "a"
                     && element.attribute("name") == Some(fragment)
                 {
                     named = Some(id);
                 }
             }
-            at = next(&self.document, id, false);
+            at = next(&self.document, id, foreign);
         }
         named
     }
@@ -554,6 +571,8 @@ impl Tree {
         }
         let mut at = document.node(id).and_then(|node| node.parent());
         while let Some(here) = at {
+            #[cfg(test)]
+            tests::ANCESTORS.with(|n| n.set(n.get() + 1));
             let Some(node) = document.node(here) else {
                 return false;
             };
@@ -753,6 +772,30 @@ fn write_drawing(
     Ok(())
 }
 
+/// `id` listed in `pictures`, or counted `past` them beyond
+/// `MAX_PICTURES`.
+fn listed(
+    pictures: &mut BudgetVec<NodeId>,
+    past: &mut usize,
+    id: NodeId,
+) -> Result<(), BudgetError> {
+    if pictures.len() < crate::inline::MAX_PICTURES {
+        pictures.try_push(id)?;
+    } else {
+        *past = past.saturating_add(1);
+    }
+    Ok(())
+}
+
+/// The last node of `id`'s subtree in tree order, `id` itself for a leaf.
+fn last_within(document: &Document, id: NodeId) -> NodeId {
+    let mut last = id;
+    while let Some(child) = document.node(last).and_then(|n| n.last_child()) {
+        last = child;
+    }
+    last
+}
+
 /// `id`'s text, each run of white space one space, none at either end,
 /// at most `MAX_TITLE` characters.
 fn collapsed(document: &Document, id: NodeId, out: &mut BudgetString) -> Result<(), BudgetError> {
@@ -875,8 +918,13 @@ pub fn is_text(document: &Document, id: NodeId) -> bool {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// The ancestors `Tree::drawing` has walked on this thread.
+        pub(crate) static ANCESTORS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
 
     fn tree(markup: &str) -> Tree {
         let page = Budget::new(64 << 20).unwrap();
@@ -1216,6 +1264,48 @@ mod tests {
         assert_eq!(out.as_str(), format!("{BEFORE}{}", whole.as_str()));
     }
 
+    /// The pictures are the `img`s naming one and the inline drawings,
+    /// in tree order, those past `MAX_PICTURES` counted: an `svg` inside
+    /// a drawing, a `foreignObject`'s HTML or a template's contents is
+    /// none, and each listed is a drawing by `Tree::drawing`.
+    #[test]
+    fn inline_drawings_are_pictures_in_tree_order() {
+        let tree = tree(
+            "<p><img id=a src=a.png><svg id=b><svg id=n /><foreignObject><div>\
+             <svg id=f /></div></foreignObject></svg><template><svg id=t /></template>\
+             <span><svg id=c><g><svg id=m /></g></svg></span><img id=d src=d.png>\
+             <math><mi>x</mi></math><svg id=e />",
+        );
+        let ids: Vec<&str> = tree
+            .pictures()
+            .iter()
+            .map(|&id| {
+                tree.document()
+                    .node(id)
+                    .and_then(|n| n.element())
+                    .and_then(|e| e.attribute("id"))
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(ids, ["a", "b", "c", "d", "e"]);
+        assert_eq!(tree.past(), 0);
+        for &id in tree.pictures() {
+            let svg = tree
+                .document()
+                .node(id)
+                .and_then(|n| n.element())
+                .is_some_and(|e| e.name.as_str() == "svg");
+            assert_eq!(tree.drawing(id), svg);
+        }
+        let most = crate::inline::MAX_PICTURES;
+        let many = self::tree(&format!(
+            "<p>{}<img src=x.png>",
+            "<svg width=1 height=1></svg>".repeat(most)
+        ));
+        assert_eq!((many.pictures().len(), many.past()), (most, 1));
+        assert!(many.pictures().iter().all(|&id| many.drawing(id)));
+    }
+
     /// A drawing is an SVG `svg` with only HTML elements above it: not
     /// one inside another, nor inside a `foreignObject`, however deep in
     /// its HTML, nor in a template's contents; nor any other element.
@@ -1239,5 +1329,50 @@ mod tests {
             Err(MarkupRefused::NotDrawing)
         );
         assert_eq!(out.as_str(), BEFORE);
+    }
+
+    /// A fragment names an inline drawing by its root's `id`, but
+    /// nothing inside it: not a shape, nor a `foreignObject`'s HTML,
+    /// which has no box; nor anything in MathML.
+    #[test]
+    fn a_fragment_names_a_drawing_but_nothing_in_it() {
+        let tree = tree(
+            "<p id=p><svg id=chart><g id=g /><foreignObject><div id=inner>\
+             <a name=n>x</a></div></foreignObject></svg>\
+             <math><mi id=mi>x</mi></math><a name=n id=a>y</a>",
+        );
+        assert_eq!(tree.target("chart"), Some(by_id(&tree, "chart")));
+        assert_eq!(tree.target("p"), Some(by_id(&tree, "p")));
+        for none in ["g", "inner", "mi"] {
+            assert_eq!(tree.target(none), None, "{none}");
+        }
+        assert_eq!(tree.target("n"), Some(by_id(&tree, "a")));
+    }
+
+    /// The HTML in a drawing's `foreignObject`, `title` or `desc` is the
+    /// drawing's, not the page's: none of its `img`s is a picture, its
+    /// sheets, `base` and `title` are not the page's, and its links are
+    /// none; the same outside the drawing are.
+    #[test]
+    fn a_drawings_html_is_none_of_the_pages() {
+        let tree = tree(
+            "<svg><foreignObject><img id=f src=f.png><link rel=stylesheet href=f.css>\
+             <style>p{}</style><base href=https://evil.example/><title>inner</title>\
+             <a id=fa href=x>x</a></foreignObject><title><img id=t src=t.png></title>\
+             <desc><link rel=stylesheet href=d.css></desc></svg>\
+             <img id=o src=o.png><link id=s rel=stylesheet href=o.css><a id=oa href=y>y</a>",
+        );
+        let ids: Vec<&str> = tree
+            .pictures()
+            .iter()
+            .filter_map(|&id| tree.document().node(id)?.element()?.attribute("id"))
+            .collect();
+        assert_eq!(tree.pictures().len(), 2);
+        assert_eq!(ids, ["o"]);
+        assert_eq!(tree.sheets(), [by_id(&tree, "s")]);
+        assert_eq!((tree.base(), tree.title()), (None, ""));
+        assert_eq!(tree.link(by_id(&tree, "fa")), None);
+        let outer = by_id(&tree, "oa");
+        assert_eq!(tree.link(outer), Some(outer));
     }
 }

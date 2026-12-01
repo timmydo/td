@@ -553,6 +553,8 @@ pub struct Drawing {
     /// Drawn into a box (`Options::object`): that viewBox is fitted with
     /// `preserveAspectRatio="none"`.
     pub(crate) boxed: bool,
+    /// What it reads of that box beyond `fit` (`read_box`).
+    pub(crate) of_box: bool,
 }
 
 /// The size an image of no width or height is drawn at, CSS's default
@@ -562,6 +564,15 @@ pub const DEFAULT_OBJECT_SIZE: (f32, f32) = (300.0, 150.0);
 impl Drawing {
     pub fn viewport(&self) -> Viewport {
         self.viewport
+    }
+
+    /// Whether reading it read its box (`Options::object`) beyond what
+    /// `fit` does at any box: an inline root with no viewBox, the box its
+    /// viewport and what its percentages are of, or a `<style media>`
+    /// evaluated against the box. One that did not draws at another box,
+    /// through `fit`, as it would read at that box.
+    pub fn read_box(&self) -> bool {
+        self.of_box
     }
 
     /// Absolute width and height if given; the ratio from them when both

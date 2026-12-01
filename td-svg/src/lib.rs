@@ -132,7 +132,8 @@ pub struct Options {
     /// is: black for a picture, the box's color inline.
     pub color: Rgba,
     /// What a `<style media>` is evaluated against; none for a light
-    /// screen the drawing's intrinsic size (DESIGN.md §5).
+    /// screen the size of `object` when given, else the drawing's
+    /// intrinsic size (DESIGN.md §5).
     pub environment: Option<Environment>,
     /// The work reading may take before `Limit::Work`.
     pub max_work: u64,
@@ -302,6 +303,9 @@ fn read(markup: &str, memory: &Budget, options: Options, work: &Work) -> Result<
             }
         }
     };
+    // Its media evaluated against the box it is read into.
+    let boxed = options.environment.is_none() && options.object.is_some();
+    let mut media_of_box = false;
     let mut sheets = BudgetVec::new(memory).map_err(|_| Error::Memory)?;
     for (id, node) in document.nodes() {
         let Some(element) = node.element() else {
@@ -311,6 +315,7 @@ fn read(markup: &str, memory: &Budget, options: Options, work: &Work) -> Result<
             continue;
         };
         if let Some(media) = media {
+            media_of_box |= boxed;
             // A media list td-css refuses for its own bounds matches
             // nothing; one it had not the memory for is refused.
             match td_css::conditions::media_matches_with_budget(media, &environment, memory) {
@@ -341,6 +346,7 @@ fn read(markup: &str, memory: &Budget, options: Options, work: &Work) -> Result<
         .build(root)?;
     Ok(Drawing {
         image: options.image,
+        of_box: drawing.of_box || media_of_box,
         ..drawing
     })
 }

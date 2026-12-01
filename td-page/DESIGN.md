@@ -514,6 +514,27 @@ back to what it held, its earlier contents left alone. Nothing in the
 drawing is fetched or resolved here: its references are td-svg's,
 which reads the closed document it is given.
 
+`Tree::over` lists each drawing among `Tree::pictures`, in tree order
+with the `img`s, under `MAX_PICTURES`, those past it counted in
+`Tree::past`; one inside another, a `foreignObject` or a template's
+contents is none. Nothing inside a drawing, or any subtree that is not
+HTML, is the page's: an `img`, a `style` or sheet `link`, a `base`, a
+`title` or a link in a `foreignObject`, `title` or `desc` is not
+listed, applied or fetched, nor a fragment's target (`Tree::target`),
+which a drawing is by its root's `id`. td-dom projects a drawing as a leaf and
+td-layout lays it as a replaced box (td-layout/DESIGN.md §5), so its
+text is not laid; td-web paints it from this markup (td-web/DESIGN.md
+§10, "Inline drawings"). `paint` draws a drawing with no picture, not
+yet painted or refused, as nothing: no placeholder frame, as a browser
+draws a broken inline `<svg>`, but its link's `SELECTED` frame when that
+link is marked. It knows a replaced box for a drawing by its node's SVG
+namespace, td-layout replacing only an HTML `img` and a drawing, not by
+`Tree::drawing`'s walk up its ancestors, which no redraw takes. A
+replaced box's picture is given (`Laid::replaced`, `Laid::laid_size`),
+fitted and drawn in the box its layout records: a block-level one's
+content box, an inline one's border box, its line's replaced fragment
+(td-layout/DESIGN.md §4).
+
 What td-svg reads of the written drawing differs from what it would
 read of the subtree itself only by what is left out:
 

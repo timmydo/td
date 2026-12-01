@@ -575,6 +575,17 @@ pub struct Paint<'a> {
     pub cancel: &'a AtomicBool,
     /// The most all its attempts spend together.
     pub total: u64,
+    /// The body bytes left to read it again, its length each reading
+    /// after the first, which the caller charged: an inline drawing laid
+    /// with one zero side whose reading read its box is read again at
+    /// the box its ratio gives (`paint_inline`); none, never.
+    pub bytes: Option<&'a mut u64>,
+    /// The device pixels at `scale` of the box the caller draws it in, a
+    /// layout's box over its copy's factor: each attempt at `scale` over
+    /// a power of two is painted in those over that power, rounded up,
+    /// which a layout draws with no copy, whatever `object`'s CSS size
+    /// would round to. None, or with no `object`, as that size rounds.
+    pub pixels: Option<(usize, usize)>,
 }
 
 /// The largest SVG body td-svg reads (`td_svg::MAX_INPUT`): a larger one
@@ -625,6 +636,10 @@ pub struct Painted {
     /// An attempt at a higher scale was refused for its room: painted
     /// again once room is let go, it may come out higher.
     pub short_of_room: bool,
+    /// The box in CSS px it was read and painted for, if one: the one
+    /// asked, or, inline with one zero side, that box with the side its
+    /// ratio gives (`td_page::inline::by_ratio`).
+    pub object: Option<(f64, f64)>,
 }
 
 impl Painted {
@@ -758,6 +773,8 @@ pub fn paint_inline(
         reading,
         cancel,
         total,
+        bytes,
+        pixels,
     } = paint;
     // A box not finite, or negative, is none: painted at its natural
     // size. One past td-svg's bound is held to it here, so the box
@@ -766,37 +783,90 @@ pub fn paint_inline(
     let object = object
         .filter(|(w, h)| w.is_finite() && h.is_finite() && *w >= 0.0 && *h >= 0.0)
         .map(|(w, h)| (w.min(most), h.min(most)));
-    // With none, td-svg refuses it at its first charge, unread.
-    let lent = (*reading).min(MAX_SVG_WORK);
-    let options = td_svg::Options {
-        color: td_svg::Rgba {
-            red,
-            green,
-            blue,
-            alpha,
-        },
-        image: !inline,
-        object: object.map(|(w, h)| (w as f32, h as f32)),
-        max_work: lent,
-        ..td_svg::Options::default()
-    };
-    let (read, spent) = td_svg::parse_spent(markup, term, options);
-    *reading = reading.saturating_sub(spent.min(lent));
-    let drawing = read.map_err(Error::Svg)?;
-    let (natural, ratio_only) = natural(drawing.intrinsic());
+    let asked_object = object;
     let asked = if asked.is_finite() && asked > 0.0 {
         asked
     } else {
         1.0
     };
+    // All its readings are lent one `MAX_SVG_WORK` together.
+    let mut lend = MAX_SVG_WORK;
+    let mut read = |object: Option<(f64, f64)>| {
+        // With none, td-svg refuses it at its first charge, unread.
+        let lent = (*reading).min(lend);
+        let options = td_svg::Options {
+            color: td_svg::Rgba {
+                red,
+                green,
+                blue,
+                alpha,
+            },
+            image: !inline,
+            object: object.map(|(w, h)| (w as f32, h as f32)),
+            max_work: lent,
+            ..td_svg::Options::default()
+        };
+        let (read, spent) = td_svg::parse_spent(markup, term, options);
+        let spent = spent.min(lent);
+        *reading = reading.saturating_sub(spent);
+        lend = lend.saturating_sub(spent);
+        read.map_err(Error::Svg)
+    };
+    let drawing = read(object)?;
+    let (natural, ratio_only) = self::natural(drawing.intrinsic());
+    // Inline in a box with one zero side, a width alone before its ratio
+    // came: painted at the box its ratio gives, which a layout lays it in
+    // once that comes, so it is not painted again then. Its intrinsic
+    // size is given whatever comes of that painting, so the layout can
+    // lay it at its own box, painted again for it.
+    let resized = object
+        .filter(|_| inline)
+        .and_then(|object| td_page::inline::by_ratio(natural, ratio_only, object))
+        .map(|(w, h)| (w.min(most), h.min(most)));
+    let measured = |natural: (f64, f64), ratio_only: bool| -> Result<Painted, Error> {
+        Ok(Painted {
+            picture: empty(term)?,
+            natural,
+            ratio_only,
+            scale: asked,
+            short_of_room: false,
+            object: asked_object,
+        })
+    };
+    let (drawing, natural, ratio_only, object) = match resized {
+        None => (drawing, natural, ratio_only, object),
+        // Read at no box but through `fit`: drawn at that one as read.
+        Some(resized) if !drawing.read_box() => (drawing, natural, ratio_only, Some(resized)),
+        // Its viewport or media are of the box: read again at that one,
+        // its bytes and work charged again, within what is left.
+        Some(resized) => {
+            let length = u64::try_from(markup.len()).unwrap_or(u64::MAX);
+            let Some(bytes) = bytes.filter(|bytes| **bytes >= length) else {
+                return measured(natural, ratio_only);
+            };
+            *bytes -= length;
+            drop(drawing);
+            match read(Some(resized)) {
+                Ok(again) => {
+                    let (natural, ratio_only) = self::natural(again.intrinsic());
+                    (again, natural, ratio_only, Some(resized))
+                }
+                Err(_) => return measured(natural, ratio_only),
+            }
+        }
+    };
     let at = object.unwrap_or(natural);
-    if !(natural.0 > 0.0 && natural.1 > 0.0 && at.0 > 0.0 && at.1 > 0.0) {
+    // Inline into a box, the box alone decides: its root's own size
+    // only fed the layout (td-svg/DESIGN.md §2).
+    let sized = (inline && object.is_some()) || (natural.0 > 0.0 && natural.1 > 0.0);
+    if !(sized && at.0 > 0.0 && at.1 > 0.0) {
         return Ok(Painted {
             picture: empty(term)?,
             natural,
             ratio_only,
             scale: asked,
             short_of_room: false,
+            object,
         });
     }
     let least = asked
@@ -806,8 +876,20 @@ pub fn paint_inline(
             least.clamp(LEAST_SHARE, 1.0)
         };
     let snap = object.is_some();
+    // The caller's pixels for the box it asked, not one its ratio gave.
+    let target = pixels.filter(|&(w, h)| snap && resized.is_none() && fits(w, h));
+    // Its pixels at `scale`, the target's over `halving`, and the box's
+    // size there, stretched onto them.
+    let place = |scale: f64, halving: usize| {
+        let (pixels, onto) = device(at, scale, snap);
+        match target {
+            Some((w, h)) => ((w.div_ceil(halving), h.div_ceil(halving)), onto),
+            None => (pixels, onto),
+        }
+    };
     // Each attempt's scale, halved from the one asked to its least.
     let mut scale = asked;
+    let mut halving = 1usize;
     // What this picture may yet spend, of `total`.
     let mut mine = total;
     let mut short_of_room = false;
@@ -821,7 +903,7 @@ pub fn paint_inline(
         // next attempt, or its least, begins.
         let clear = given / td_page::vector::PIXEL_WORK;
         let cleared = |scale: f64| {
-            let ((w, h), _) = device(at, scale, snap);
+            let ((w, h), _) = place(scale, halving);
             (w as u64).saturating_mul(h as u64) <= clear
         };
         let lowest = if last { least } else { scale / 2.0 };
@@ -832,7 +914,7 @@ pub fn paint_inline(
             held *= 15.0 / 16.0;
         }
         let outcome = if cleared(held) {
-            let (pixels, onto) = device(at, held, snap);
+            let (pixels, onto) = place(held, halving);
             // Fitted in the box's device pixels as an image, so a root
             // with no viewBox fills it; inline, in its CSS px, so such a
             // root is a user unit to a CSS px at any scale. The fitted box
@@ -856,6 +938,7 @@ pub fn paint_inline(
                 ratio_only,
                 scale: onto.0 / at.0,
                 short_of_room,
+                object,
             })
         } else {
             Err(td_page::vector::Error::Work)
@@ -865,9 +948,23 @@ pub fn paint_inline(
             Err(td_page::vector::Error::Memory) if !last => {
                 short_of_room = true;
                 scale /= 2.0;
+                halving = halving.saturating_mul(2);
             }
             Err(td_page::vector::Error::Work) if !last => {
                 scale /= 2.0;
+                halving = halving.saturating_mul(2);
+            }
+            // The box its ratio gave refused: its intrinsic size given,
+            // for its layout's own box.
+            Err(_) if resized.is_some() => {
+                return Ok(Painted {
+                    picture: empty(term)?,
+                    natural,
+                    ratio_only,
+                    scale: asked,
+                    short_of_room,
+                    object: asked_object,
+                });
             }
             Err(refused) => return Err(Error::Paint(refused)),
         }
@@ -1200,6 +1297,8 @@ mod tests {
             reading: &mut { u64::MAX },
             cancel: &cancel,
             total,
+            bytes: None,
+            pixels: None,
         };
         let out = paint_inline(body.as_bytes(), &term, LIMITS, paint);
         let after = match &out {
@@ -1230,6 +1329,8 @@ mod tests {
             reading: &mut { u64::MAX },
             cancel: &stop,
             total: u64::MAX,
+            bytes: None,
+            pixels: None,
         };
         let out = paint_inline(body.as_bytes(), &term, LIMITS, paint);
         let after = term.used();
@@ -1299,6 +1400,8 @@ mod tests {
                 reading: &mut { u64::MAX },
                 cancel: &cancel,
                 total: u64::MAX,
+                bytes: None,
+                pixels: None,
             },
         )
         .unwrap();
@@ -1398,6 +1501,8 @@ mod tests {
             reading: &mut { u64::MAX },
             cancel: &AtomicBool::new(false),
             total: u64::MAX,
+            bytes: None,
+            pixels: None,
         };
         paint_inline(body.as_bytes(), &term, LIMITS, paint).unwrap()
     }
@@ -1635,6 +1740,8 @@ mod tests {
                 reading: &mut { u64::MAX },
                 cancel: &AtomicBool::new(false),
                 total: u64::MAX,
+                bytes: None,
+                pixels: None,
             };
             paint_inline(costly.as_bytes(), &term, LIMITS, paint).map(|painted| painted.scale)
         };
@@ -1820,6 +1927,8 @@ mod tests {
                 reading: &mut { u64::MAX },
                 cancel: &AtomicBool::new(false),
                 total: u64::MAX,
+                bytes: None,
+                pixels: None,
             };
             let painted = paint_inline(body.as_bytes(), &term, LIMITS, paint).unwrap();
             assert_eq!(size(&painted), pixels, "{least}");
@@ -1836,6 +1945,8 @@ mod tests {
                 reading: &mut { u64::MAX },
                 cancel: &AtomicBool::new(false),
                 total: u64::MAX,
+                bytes: None,
+                pixels: None,
             };
             assert!(
                 paint_inline(body.as_bytes(), &term, LIMITS, paint).is_err(),
@@ -1894,6 +2005,8 @@ mod tests {
                 reading: &mut { u64::MAX },
                 cancel: &cancel,
                 total: u64::MAX,
+                bytes: None,
+                pixels: None,
             };
             paint_inline(body, &term, limits, paint).err().unwrap()
         };
@@ -1930,6 +2043,8 @@ mod tests {
                 reading: &mut reading,
                 cancel: &AtomicBool::new(false),
                 total: u64::MAX,
+                bytes: None,
+                pixels: None,
             };
             let painted = paint_inline(body.as_bytes(), &term, LIMITS, paint);
             (painted.map(drop), reading)
@@ -1972,6 +2087,8 @@ mod tests {
             reading: &mut reading,
             cancel: &AtomicBool::new(false),
             total: u64::MAX,
+            bytes: None,
+            pixels: None,
         };
         assert!(matches!(
             paint_inline(stepped.as_bytes(), &term, LIMITS, paint),
@@ -2006,6 +2123,8 @@ mod tests {
                 reading: &mut reading,
                 cancel: &AtomicBool::new(false),
                 total: u64::MAX,
+                bytes: None,
+                pixels: None,
             };
             let error = paint_inline(body.as_bytes(), &term, LIMITS, paint).err();
             (error, td_svg::MAX_WORK - reading)
@@ -2103,6 +2222,8 @@ mod tests {
             reading: &mut { u64::MAX },
             cancel: &cancel,
             total: u64::MAX,
+            bytes: None,
+            pixels: None,
         };
         paint_inline(body.as_bytes(), &term, LIMITS, paint).unwrap()
     }
@@ -2160,5 +2281,119 @@ mod tests {
         assert_eq!(alpha(&halved.picture, 1, 1), 255);
         assert_eq!(alpha(&halved.picture, 2, 2), 0);
         assert_eq!(halved.picture.bgra, half.picture.bgra);
+    }
+
+    /// Inline into a box, the box is the root's viewport: a `100%` rect
+    /// fills a 20 px box though the root says 10, and a root saying 0 is
+    /// painted, its size only layout's. As a picture a 0 is nothing.
+    #[test]
+    fn an_inline_roots_viewport_is_its_box() {
+        let full = "<rect width='100%' height='100%' fill='blue'/>";
+        let ten = drawn(
+            &svg("width='10' height='10'", full),
+            BLACK,
+            true,
+            Some((20.0, 20.0)),
+        );
+        assert_eq!(size(&ten), (20, 20));
+        assert_eq!(alpha(&ten.picture, 15, 15), 255);
+        assert_eq!(ten.natural, (10.0, 10.0));
+        let zero = svg("width='0' height='10'", full);
+        let inline = drawn(&zero, BLACK, true, Some((20.0, 20.0)));
+        assert_eq!(size(&inline), (20, 20));
+        assert_eq!(alpha(&inline.picture, 15, 15), 255);
+        let picture = drawn(&zero, BLACK, false, Some((20.0, 20.0)));
+        assert_eq!((size(&picture), alpha(&picture.picture, 0, 0)), ((1, 1), 0));
+    }
+
+    /// Read again at the box its ratio gives, a drawing's two readings
+    /// share one `MAX_SVG_WORK` and read its bytes again from `bytes`:
+    /// one whose first reading took over half that work is measured, a
+    /// clear pixel and its ratio for the box asked, no more spent than
+    /// that work; with its bytes left but one short, measured too.
+    #[test]
+    fn a_drawing_read_again_shares_one_reading_and_reads_its_bytes_again() {
+        let rules = "rect{fill:blue}".repeat(180);
+        let rects = "<rect width='1' height='1'/>".repeat(3000);
+        let heavy = svg(
+            "viewBox='0 0 10 10'",
+            &format!("<style media='(min-width: 1px)'>{rules}</style>{rects}"),
+        );
+        let options = td_svg::Options {
+            object: Some((40.0, 40.0)),
+            max_work: MAX_SVG_WORK,
+            ..td_svg::Options::default()
+        };
+        let term = td_alloc::Budget::new(64 << 20).unwrap();
+        let (one, spent) = td_svg::parse_spent(&heavy, &term, options);
+        assert!(
+            one.is_ok() && spent > MAX_SVG_WORK / 2 && spent < MAX_SVG_WORK,
+            "{spent} {:?}",
+            one.as_ref().err()
+        );
+        let light = svg(
+            "viewBox='0 0 10 5'",
+            "<style media='(min-width: 1px)'>rect{fill:blue}</style>\
+             <rect width='100%' height='100%'/>",
+        );
+        let paint = |body: &str, bytes: u64| {
+            let mut reading = u64::MAX;
+            let mut bytes = bytes;
+            let cancel = AtomicBool::new(false);
+            let paint = Paint {
+                scale: 1.0,
+                least: LEAST_SHARE,
+                object: Some((40.0, 0.0)),
+                color: BLACK,
+                inline: true,
+                each: 1 << 22,
+                work: &mut { 1 << 22 },
+                reading: &mut reading,
+                cancel: &cancel,
+                total: 1 << 22,
+                bytes: Some(&mut bytes),
+                pixels: None,
+            };
+            let painted = paint_inline(body.as_bytes(), &term, LIMITS, paint).unwrap();
+            (size(&painted), painted.object, u64::MAX - reading, bytes)
+        };
+        let (pixels, object, spent, _) = paint(&heavy, u64::MAX);
+        assert_eq!((pixels, object), ((1, 1), Some((40.0, 0.0))));
+        assert!(spent <= MAX_SVG_WORK, "{spent}");
+        let length = light.len() as u64;
+        assert_eq!(paint(&light, length).0, (40, 20));
+        assert_eq!(paint(&light, length).3, 0);
+        let (pixels, object, ..) = paint(&light, length - 1);
+        assert_eq!((pixels, object), ((1, 1), Some((40.0, 0.0))));
+    }
+
+    /// Inline in a box with one zero side, a width alone before its ratio
+    /// came, a drawing is read and painted at the box its ratio gives,
+    /// and says so; in one with no area, or with no ratio, it is a clear
+    /// pixel, read for the box asked. As an image it is the box asked.
+    #[test]
+    fn an_inline_box_with_one_zero_side_is_given_it_by_its_ratio() {
+        let full = "<rect width='100%' height='100%' fill='blue'/>";
+        let wide = svg("viewBox='0 0 10 5'", full);
+        let by_width = drawn(&wide, BLACK, true, Some((40.0, 0.0)));
+        assert_eq!(size(&by_width), (40, 20));
+        assert_eq!(alpha(&by_width.picture, 35, 15), 255);
+        assert_eq!(by_width.object, Some((40.0, 20.0)));
+        let by_height = drawn(&wide, BLACK, true, Some((0.0, 10.0)));
+        assert_eq!(
+            (size(&by_height), by_height.object),
+            ((20, 10), Some((20.0, 10.0)))
+        );
+        let none = drawn(&wide, BLACK, true, Some((0.0, 0.0)));
+        assert_eq!((size(&none), none.object), ((1, 1), Some((0.0, 0.0))));
+        let flat = drawn(
+            &svg("width='10' height='0'", full),
+            BLACK,
+            true,
+            Some((40.0, 0.0)),
+        );
+        assert_eq!((size(&flat), flat.object), ((1, 1), Some((40.0, 0.0))));
+        let image = drawn(&wide, BLACK, false, Some((40.0, 0.0)));
+        assert_eq!((size(&image), image.object), ((1, 1), Some((40.0, 0.0))));
     }
 }

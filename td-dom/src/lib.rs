@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 use td_alloc::{Budget, BudgetError, BudgetVec};
 use td_css::selectors::{Element, State};
-use td_html::document::{Document, Namespace, NodeId, NodeKind};
+use td_html::document::{AttributeNamespace, Document, Namespace, NodeId, NodeKind};
 pub const MAX_INDEX_NODES: usize = td_html::html5::MAX_NODES;
 pub const MAX_INDEX_WORK: usize = MAX_INDEX_NODES * 2;
 /// Maximum index payload, excluding allocator metadata and the borrowed tree.
@@ -48,6 +48,8 @@ struct Links {
     last: Option<NodeId>,
     eligible: bool,
     text: bool,
+    /// A drawing, a leaf, holds an element: not `:empty`.
+    holds: bool,
 }
 struct Work {
     left: usize,
@@ -65,9 +67,11 @@ fn check_size(nodes: usize) -> Result<(), Error> {
         Ok(())
     }
 }
-/// An HTML projection. Foreign subtrees and template fragments are excluded;
-/// structural selectors, including :empty, observe this projection.
-/// Navigation is indexed once so comments/text never make CSS callbacks scan.
+/// An HTML projection. Foreign subtrees and template fragments are excluded,
+/// but for an inline drawing: an SVG `svg` whose parent is projected is a
+/// leaf of it, its own subtree excluded. Structural selectors, including
+/// :empty, observe this projection. Navigation is indexed once so
+/// comments/text never make CSS callbacks scan.
 pub struct HtmlTree<'d> {
     document: &'d Document,
     links: BudgetVec<Links>,
@@ -108,11 +112,14 @@ impl<'d> HtmlTree<'d> {
             work.step()?;
             let n = document.node(id).ok_or(Error::InvalidTree)?;
             let mut descend = true;
+            let parent = n
+                .parent()
+                .filter(|p| tree.links.get(p.index()).is_some_and(|l| l.eligible));
+            // The walk enters only the root and projected elements'
+            // children, so an element reached has a projected parent but
+            // for the root.
             match n.kind() {
-                NodeKind::Element(e) if e.namespace == Namespace::Html => {
-                    let parent = n
-                        .parent()
-                        .filter(|p| tree.links.get(p.index()).is_some_and(|l| l.eligible));
+                NodeKind::Element(e) if e.namespace == Namespace::Html || drawing(e) => {
                     let previous =
                         parent.and_then(|p| tree.links.get(p.index()).and_then(|l| l.last));
                     let link = tree.links.get_mut(id.index()).ok_or(Error::InvalidTree)?;
@@ -138,6 +145,15 @@ impl<'d> HtmlTree<'d> {
                     tree.order
                         .push_within_capacity(id)
                         .map_err(|_| Error::InvalidTree)?;
+                    // A drawing is a leaf: what it holds counts only
+                    // against `:empty`.
+                    if e.namespace != Namespace::Html {
+                        descend = false;
+                        let (text, element) = holds(document, n, &mut work)?;
+                        let link = tree.links.get_mut(id.index()).ok_or(Error::InvalidTree)?;
+                        link.text = text;
+                        link.holds = element;
+                    }
                 }
                 NodeKind::Element(_) => descend = false,
                 NodeKind::Text(s) if !s.is_empty() => {
@@ -224,7 +240,15 @@ impl<'t, 'd> Element for ElementRef<'t, 'd> {
         &self.element.name
     }
     fn attribute(&self, name: &str) -> Option<&str> {
-        self.element.attribute(name)
+        if self.element.namespace != Namespace::Html {
+            return self.element.attribute(name);
+        }
+        // An HTML element's names are lowercase as td-html reads them.
+        self.element
+            .attributes
+            .iter()
+            .find(|a| a.namespace == AttributeNamespace::None && a.name.eq_ignore_ascii_case(name))
+            .map(|a| a.value.as_str())
     }
     #[inline]
     fn attribute_count(&self) -> usize {
@@ -257,12 +281,48 @@ impl<'t, 'd> Element for ElementRef<'t, 'd> {
     fn has_text(&self) -> bool {
         self.tree.links.get(self.id.index()).is_some_and(|l| l.text)
     }
+    fn empty(&self) -> bool {
+        self.first_child().is_none()
+            && !self
+                .tree
+                .links
+                .get(self.id.index())
+                .is_some_and(|l| l.text || l.holds)
+    }
     fn is_link(&self) -> bool {
         link_element(self.element) && self.element.attribute("href").is_some()
     }
     fn state(&self, state: State) -> bool {
         self.tree.state.state(self.id, state)
     }
+}
+/// Whether `e`, reached by the walk, is an inline drawing.
+fn drawing(e: &td_html::document::Element) -> bool {
+    e.namespace == Namespace::Svg && e.name.as_str() == "svg"
+}
+/// Whether `n` has a nonempty text child, and an element child, each
+/// child looked at a step of `work`.
+fn holds(
+    document: &Document,
+    n: &td_html::document::Node,
+    work: &mut Work,
+) -> Result<(bool, bool), Error> {
+    let (mut text, mut element) = (false, false);
+    let mut child = n.first_child();
+    while let Some(id) = child {
+        if text && element {
+            break;
+        }
+        work.step()?;
+        let node = document.node(id).ok_or(Error::InvalidTree)?;
+        match node.kind() {
+            NodeKind::Element(_) => element = true,
+            NodeKind::Text(s) if !s.is_empty() => text = true,
+            _ => {}
+        }
+        child = node.next_sibling();
+    }
+    Ok((text, element))
 }
 /// Only these look for `href`.
 #[inline]

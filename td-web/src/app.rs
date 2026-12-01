@@ -332,7 +332,8 @@ fn measure_of<'m>(
 }
 
 /// The image `item` is, when it is in no link: one a click opens. An
-/// inline-block's placeholder is none.
+/// inline-block's placeholder is none, and so is an inline drawing: only
+/// an HTML `img` has an address to open.
 fn unlinked_image(laid: &Laid, item: Option<text::Item>) -> Option<NodeId> {
     let item = item?;
     let text::Piece::Replaced(i) = item.piece else {
@@ -345,7 +346,19 @@ fn unlinked_image(laid: &Laid, item: Option<text::Item>) -> Option<NodeId> {
         .get(i)
         .filter(|r| !r.atomic)?;
     let node = replaced.node;
-    laid.tree().link(node).is_none().then_some(node)
+    let img = html_img(laid.tree().document(), node).is_some();
+    (img && laid.tree().link(node).is_none()).then_some(node)
+}
+
+/// `node` as an HTML `img`.
+fn html_img(
+    document: &td_html::document::Document,
+    node: NodeId,
+) -> Option<&td_html::document::Element> {
+    document
+        .node(node)?
+        .element()
+        .filter(|e| e.namespace == td_html::document::Namespace::Html && e.name.as_str() == "img")
 }
 
 /// The start of the scalar under window point (x, y), by its extent:
@@ -1158,6 +1171,7 @@ impl App {
                 renderer: &self.renderer,
                 slots: &self.slots,
                 tree: &page.tree,
+                laid: page.laid.as_deref(),
                 base,
                 wait: self.picture_wait,
                 most: self.picture_slots,
@@ -1840,13 +1854,7 @@ impl App {
         let chosen = pictures.and_then(|pictures| pictures.chosen_for(image));
         chosen
             .and_then(|chosen| laid.tree().candidate(chosen))
-            .or_else(|| {
-                laid.tree()
-                    .document()
-                    .node(image)?
-                    .element()?
-                    .attribute("src")
-            })
+            .or_else(|| html_img(laid.tree().document(), image)?.attribute("src"))
     }
 
     /// Opens an image's address, its chosen candidate or its `src`, as a
@@ -4724,6 +4732,26 @@ mod tests {
         assert_eq!(app.current.view.y, shown_at(&app, "named"));
         typed(&mut app, "example.org/f#nothing");
         assert_eq!(app.current.view.y, 0, "a fragment naming nothing");
+    }
+
+    /// A fragment scrolls to an inline drawing its `id` names, below the
+    /// fold, as to any element; one naming HTML in its `foreignObject`,
+    /// which has no box, names nothing, so the page shows its top.
+    #[test]
+    fn a_url_fragment_scrolls_to_a_drawing_not_into_it() {
+        let page = format!(
+            "{}<p>chart <svg id=chart width=10 height=10><foreignObject>\
+             <p id=inner>in</p></foreignObject></svg></p>{}",
+            numbered(50),
+            numbered(50)
+        );
+        let table = Arc::new(site().page("https://example.org/f", "text/html", &page));
+        let mut app = app_over(table);
+        typed(&mut app, "example.org/f#chart");
+        assert!(app.current.view.y > 0);
+        assert_eq!(line_text(&app, top_line(&app)).trim_end(), "chart");
+        typed(&mut app, "example.org/f#inner");
+        assert_eq!(app.current.view.y, 0);
     }
 
     #[test]
@@ -9706,6 +9734,729 @@ mod tests {
         slots_free(&app);
     }
 
+    /// The window's pixel at the top left of the box the node of index
+    /// `node` is laid in, on a line.
+    fn box_corner(app: &App, node: usize) -> (i64, i64) {
+        let frame = app.current.view.frame(&app.pane());
+        let r = laid(app)
+            .lines()
+            .iter()
+            .flat_map(|line| line.replaced.iter())
+            .find(|r| r.node.index() == node)
+            .unwrap();
+        let scale = frame.scale as f64;
+        (
+            frame.x + (r.x * scale) as i64,
+            frame.y + (r.y * scale) as i64,
+        )
+    }
+
+    /// An inline `<svg>` is painted on the render thread from the page's
+    /// tree in its box's `color`, which its `currentColor` is, laid at its
+    /// size: no fetch is made for it nor for what it names in another
+    /// document, an `<image>`, a `<use>` or a paint's `url()`.
+    #[test]
+    fn an_inline_drawing_is_painted_in_its_boxs_color_fetching_nothing() {
+        let table = Arc::new(Table::default().page(
+            "https://example.org/s",
+            "text/html",
+            "<body style=margin:0><p style='margin:0;color:#0000ff'>\
+             <svg width=24 height=12 viewBox='0 0 24 12'>\
+             <rect width=24 height=12 fill=currentColor />\
+             <image href=https://example.org/i.png width=24 height=12 />\
+             <use href=https://example.org/u.svg#a />\
+             <rect width=24 height=12 fill='url(https://example.org/g.svg#g)' /></svg>",
+        ));
+        let mut app = app_at(table.clone(), 1);
+        typed(&mut app, "example.org/s");
+        pictured(&mut app);
+        let nodes = picture_nodes(&app);
+        assert_eq!(fits(&app), vec![(nodes[0], 24, 12)]);
+        let pixels = window_pixels(&mut app);
+        assert_eq!(
+            pixel(&app, &pixels, picture_point(&app, nodes[0])),
+            [255, 0, 0, 255]
+        );
+        assert_eq!(table.urls(), ["https://example.org/s"]);
+        assert_eq!(notes(&mut app), "");
+        slots_free(&app);
+    }
+
+    /// A drawing after more slow images than there are slots is painted
+    /// while they are out: neither the slots nor the image waiting on one
+    /// holds it back. The first wave's fetches start on threads of their
+    /// own, in no order, so it is compared as a set; past it each image
+    /// is asked as a slot frees, in tree order, every one with one slot.
+    #[test]
+    fn a_drawing_is_painted_while_images_wait_on_slots() {
+        let slow = [
+            "https://example.org/a.png",
+            "https://example.org/b.png",
+            "https://example.org/c.png",
+        ];
+        let images = |gate: &Gate| {
+            started(gate)
+                .into_iter()
+                .filter(|url| url.ends_with(".png"))
+                .collect::<Vec<_>>()
+        };
+        for slots in [1, pictures::PICTURE_SLOTS] {
+            let mut table = Table::default().page(
+                "https://example.org/s",
+                "text/html",
+                "<body style=margin:0><img src=a.png><img src=b.png><img src=c.png>\
+                 <svg width=4 height=4><rect width=4 height=4 /></svg>",
+            );
+            for url in slow {
+                table = table.picture(url, &png(2, 2, [255, 0, 0]));
+            }
+            let (gate, release) = gate(table, &slow);
+            let mut app = app_over(gate.clone());
+            app.picture_slots = slots;
+            typed(&mut app, "example.org/s");
+            until(&mut app, "the drawing was not painted", |app| {
+                shown(app).shown_pixels(3).is_some()
+            });
+            until(&mut app, "the first wave was not asked", |_| {
+                images(&gate).len() == slots
+            });
+            let mut first = images(&gate);
+            first.sort_unstable();
+            assert_eq!(first, slow[..slots], "{slots} slots");
+            for _ in slow {
+                release.send(()).unwrap();
+            }
+            pictured(&mut app);
+            let all = images(&gate);
+            assert_eq!(all.len(), slow.len());
+            assert_eq!(all[slots..], slow[slots..], "{slots} slots");
+            slots_free(&app);
+        }
+    }
+
+    /// A drawing the page's rule shows, over its root's own `display:
+    /// none`, is laid and drawn: td-svg does not hide the root again.
+    #[test]
+    fn a_drawing_the_page_shows_is_drawn_over_its_roots_display() {
+        let table = Arc::new(Table::default().page(
+            "https://example.org/s",
+            "text/html",
+            "<style>svg { display: inline !important }</style>\
+             <body style=margin:0><p style='margin:0;color:#0000ff'>\
+             <svg width=4 height=4 style=display:none><rect width=4 height=4 \
+             fill=currentColor /></svg>",
+        ));
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/s");
+        pictured(&mut app);
+        let nodes = picture_nodes(&app);
+        assert_eq!(shown(&app).shown_pixels(0), Some((4, 4)));
+        let pixels = window_pixels(&mut app);
+        assert_eq!(
+            pixel(&app, &pixels, picture_point(&app, nodes[0])),
+            [255, 0, 0, 255]
+        );
+    }
+
+    /// A drawing's `currentColor` is its box's color as the page's rules
+    /// give it, though its root's `color` attribute says otherwise.
+    #[test]
+    fn a_drawings_color_is_the_pages_over_its_roots_attribute() {
+        let table = Arc::new(Table::default().page(
+            "https://example.org/s",
+            "text/html",
+            "<style>svg{color:#0000ff}</style><body style=margin:0>\
+             <svg width=4 height=4 color=red><rect width=4 height=4 fill=currentColor />\
+             </svg>",
+        ));
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/s");
+        pictured(&mut app);
+        let nodes = picture_nodes(&app);
+        let pixels = window_pixels(&mut app);
+        assert_eq!(
+            pixel(&app, &pixels, picture_point(&app, nodes[0])),
+            [255, 0, 0, 255]
+        );
+    }
+
+    /// The HTML a drawing holds in its `foreignObject`, `title` or `desc`
+    /// is never fetched: an `img` and a sheet there are not asked, the
+    /// `img` beside the drawing is, at the page's own base.
+    #[test]
+    fn a_drawings_html_fetches_nothing() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/s",
+                    "text/html",
+                    "<body style=margin:0><svg width=4 height=4><foreignObject>\
+                     <img src=https://example.org/f.png><link rel=stylesheet href=f.css>\
+                     <base href=https://evil.example/></foreignObject>\
+                     <title><img src=t.png></title><desc><link rel=stylesheet href=d.css>\
+                     </desc></svg><img src=o.png>",
+                )
+                .picture("https://example.org/o.png", &png(2, 2, [255, 0, 0])),
+        );
+        let mut app = app_at(table.clone(), 1);
+        typed(&mut app, "example.org/s");
+        pictured(&mut app);
+        assert_eq!(
+            table.urls(),
+            ["https://example.org/s", "https://example.org/o.png"]
+        );
+        slots_free(&app);
+    }
+
+    /// An inline drawing with no box, `display: none` as a sprite sheet
+    /// is, is refused unpainted, spending none of its page's reading or
+    /// paint work, and the status row counts it as shown: it has
+    /// nothing to miss.
+    #[test]
+    fn a_drawing_with_no_box_is_skipped_spending_nothing() {
+        let table = Arc::new(Table::default().page(
+            "https://example.org/s",
+            "text/html",
+            "<body style=margin:0><svg style=display:none width=4 height=4>\
+             <rect width=4 height=4 /></svg>",
+        ));
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/s");
+        pictured(&mut app);
+        assert_eq!(refused(&app, 0), Some(pictures::Why::Skipped));
+        assert_eq!(notes(&mut app), "");
+        assert_eq!(shown(&app).paint_left().0, pictures::PAGE_PAINT_WORK);
+        assert_eq!(
+            shown(&app).reading_left(),
+            (pictures::PAGE_SVG_READ, pictures::PAGE_SVG_WORK)
+        );
+        slots_free(&app);
+    }
+
+    /// An inline drawing laid larger by CSS is painted at its box from
+    /// the page's tree, in its box's color, first time: its 40 by 20 CSS
+    /// px at scale 2 drawn from 80 by 40 pixels, its halves meeting
+    /// sharp, with no painting again.
+    #[test]
+    fn a_drawing_laid_larger_is_painted_at_its_box_in_its_color() {
+        let table = Arc::new(Table::default().page(
+            "https://example.org/d",
+            "text/html",
+            "<body style=margin:0><p style='margin:0;color:#00ff00'>\
+             <svg width=10 height=5 viewBox='0 0 10 5' style=width:40px;height:20px>\
+             <rect width=5 height=5 fill=currentColor />\
+             <rect x=5 width=5 height=5 fill=blue /></svg>",
+        ));
+        let mut app = app_at(table, 2);
+        typed(&mut app, "example.org/d");
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).shown_pixels(0), Some((80, 40)));
+        assert_eq!(shown(&app).repaints(), 0);
+        let (fitted, factor) = drawn(&app);
+        assert_eq!(factor, 1);
+        assert_eq!(at(fitted, 39, 20), [0, 255, 0, 255]);
+        assert_eq!(at(fitted, 40, 20), [255, 0, 0, 255]);
+        slots_free(&app);
+    }
+
+    /// A drawing a media rule hides is skipped, and painted once a resize
+    /// shows it, in its box's color, from the page's reading.
+    #[test]
+    fn a_drawing_hidden_by_a_media_rule_is_painted_once_a_resize_shows_it() {
+        let table = Arc::new(Table::default().page(
+            "https://example.org/s",
+            "text/html",
+            "<style>@media (min-width: 700px) { svg { display: none } }</style>\
+             <body style=margin:0><p style='margin:0;color:#0000ff'>\
+             <svg width=4 height=4><rect width=4 height=4 fill=currentColor /></svg>",
+        ));
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/s");
+        pictured_ticking(&mut app);
+        assert_eq!(refused(&app, 0), Some(pictures::Why::Skipped));
+        app.input(Input::Resize(surface(500)), &mut Board::default());
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).shown_pixels(0), Some((4, 4)));
+        assert!(shown(&app).reading_left().0 < pictures::PAGE_SVG_READ);
+        let nodes = picture_nodes(&app);
+        let pixels = window_pixels(&mut app);
+        assert_eq!(
+            pixel(&app, &pixels, picture_point(&app, nodes[0])),
+            [255, 0, 0, 255]
+        );
+        slots_free(&app);
+    }
+
+    /// A drawing whose first painting is out as a resize crosses a
+    /// breakpoint of its color is laid at its painting's size and then
+    /// painted again in the new color, from the page's repaint work.
+    #[test]
+    fn a_drawing_first_painted_in_an_old_color_is_painted_again() {
+        let table = Arc::new(Table::default().page(
+            "https://example.org/s",
+            "text/html",
+            "<style>@media (min-width: 700px) { svg { display: none } }\
+             p { color: #0000ff } @media (max-width: 450px) { p { color: #ff0000 } }\
+             </style><body style=margin:0><p style=margin:0>\
+             <svg width=4 height=4><rect width=4 height=4 fill=currentColor /></svg>",
+        ));
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/s");
+        pictured_ticking(&mut app);
+        assert_eq!(refused(&app, 0), Some(pictures::Why::Skipped));
+        // Shown at 500 in blue: its painting asked, then 400 lays it red.
+        app.input(Input::Resize(surface(500)), &mut Board::default());
+        until(&mut app, "the drawing was not asked", |app| {
+            refused(app, 0).is_none()
+        });
+        app.input(Input::Resize(surface(400)), &mut Board::default());
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).shown_pixels(0), Some((4, 4)));
+        assert_eq!(shown(&app).repaints(), 1);
+        assert!(shown(&app).paint_left().1 < pictures::PAGE_REPAINT_WORK);
+        let nodes = picture_nodes(&app);
+        let pixels = window_pixels(&mut app);
+        let point = picture_point(&app, nodes[0]);
+        assert_eq!(pixel(&app, &pixels, point), [0, 0, 255, 255]);
+        slots_free(&app);
+    }
+
+    /// A drawing with no viewBox laid 20 CSS px at scale 1, then 10 at
+    /// scale 2, has a box of 20 device pixels both times, but another
+    /// viewport: it is painted again, at the new scale, its 15 user
+    /// units of red now past its box's 10 CSS px; and painted first at
+    /// the layout's scale, a drawing a media rule showed needs no other.
+    #[test]
+    fn a_drawing_of_the_same_device_size_at_another_scale_is_painted_again() {
+        let table = Arc::new(Table::default().page(
+            "https://example.org/s",
+            "text/html",
+            "<style>svg { width: 20px; height: 20px }\
+             @media (max-width: 500px) { svg { width: 10px; height: 10px } }</style>\
+             <body style=margin:0><p style=margin:0><svg>\
+             <rect width=15 height=15 fill=#ff0000 /></svg>",
+        ));
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/s");
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).shown_pixels(0), Some((20, 20)));
+        let nodes = picture_nodes(&app);
+        let pixels = window_pixels(&mut app);
+        let (x, y) = box_corner(&app, nodes[0]);
+        assert_ne!(pixel(&app, &pixels, (x + 17, y + 17)), [0, 0, 255, 255]);
+        let before = shown(&app).repaints();
+        let scaled = Surface::new(800, 600, Scale::new(2).unwrap()).unwrap();
+        app.input(Input::Resize(scaled), &mut Board::default());
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).repaints(), before + 1);
+        assert_eq!(shown(&app).shown_pixels(0), Some((20, 20)));
+        let pixels = window_pixels(&mut app);
+        let (x, y) = box_corner(&app, nodes[0]);
+        assert_eq!(pixel(&app, &pixels, (x + 17, y + 17)), [0, 0, 255, 255]);
+        slots_free(&app);
+    }
+
+    /// A drawing a media rule hides until the window's scale changes is
+    /// painted first at the layout's scale, needing no painting again.
+    #[test]
+    fn a_drawing_shown_at_a_new_scale_is_painted_first_at_it() {
+        let table = Arc::new(Table::default().page(
+            "https://example.org/s",
+            "text/html",
+            "<style>@media (min-width: 600px) { svg { display: none } }</style>\
+             <body style=margin:0><p style=margin:0><svg width=4 height=4>\
+             <rect width=4 height=4 fill=#ff0000 /></svg>",
+        ));
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/s");
+        pictured_ticking(&mut app);
+        assert_eq!(refused(&app, 0), Some(pictures::Why::Skipped));
+        let scaled = Surface::new(800, 600, Scale::new(2).unwrap()).unwrap();
+        app.input(Input::Resize(scaled), &mut Board::default());
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).shown_pixels(0), Some((8, 8)));
+        assert_eq!(shown(&app).repaints(), 0);
+        slots_free(&app);
+    }
+
+    /// A drawing is first painted at the box its layout gives it: its
+    /// own media queries are of that box, so a rule for 20 px or less
+    /// does not apply to it laid at 150, and no painting again is needed.
+    #[test]
+    fn a_drawing_is_first_painted_at_its_laid_box() {
+        let table = Arc::new(Table::default().page(
+            "https://example.org/s",
+            "text/html",
+            "<body style=margin:0><svg viewBox='0 0 10 10' style=width:150px;height:150px>\
+             <style media='(max-width: 20px)'>rect { fill: #ff0000 }</style>\
+             <rect width=10 height=10 fill=#0000ff /></svg>",
+        ));
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/s");
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).shown_pixels(0), Some((150, 150)));
+        assert_eq!(shown(&app).repaints(), 0);
+        let nodes = picture_nodes(&app);
+        let pixels = window_pixels(&mut app);
+        let point = picture_point(&app, nodes[0]);
+        assert_eq!(pixel(&app, &pixels, point), [255, 0, 0, 255]);
+        slots_free(&app);
+    }
+
+    /// A drawing given only a CSS width is laid with no height until its
+    /// ratio comes: painted first at the box that ratio gives, 150 by
+    /// 150, which the layout then lays it in, so it is not painted again
+    /// and none of the page's repaint work is spent. Its media are of
+    /// that box: a rule for 20 px or less does not apply.
+    #[test]
+    fn a_drawing_given_its_height_by_its_ratio_is_painted_for_that_box() {
+        let table = Arc::new(Table::default().page(
+            "https://example.org/s",
+            "text/html",
+            "<body style=margin:0><svg viewBox='0 0 10 10' style=width:150px>\
+             <style media='(max-width: 20px)'>rect { fill: #ff0000 }</style>\
+             <rect width=10 height=10 fill=#0000ff /></svg>",
+        ));
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/s");
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).shown_pixels(0), Some((150, 150)));
+        assert_eq!(shown(&app).repaints(), 0);
+        assert_eq!(shown(&app).paint_left().1, pictures::PAGE_REPAINT_WORK);
+        let nodes = picture_nodes(&app);
+        let pixels = window_pixels(&mut app);
+        let point = picture_point(&app, nodes[0]);
+        assert_eq!(pixel(&app, &pixels, point), [255, 0, 0, 255]);
+        slots_free(&app);
+    }
+
+    /// Width-only icons, a viewBox's ratio giving their height, are
+    /// whole with no repaint work at all: each painted first at the box
+    /// its ratio gives, as its layout derives it, to the bit, at widths
+    /// and ratios no binary fraction holds. Given the work, none is
+    /// spent; given none, they are whole all the same.
+    #[test]
+    fn width_only_drawings_paint_with_no_repaint_work() {
+        let icon = |width: &str, view: &str| {
+            format!(
+                "<svg viewBox='{view}' style='width:{width}'>\
+                 <rect width=100% height=100% fill=#0000ff /></svg>"
+            )
+        };
+        let table = Arc::new(Table::default().page(
+            "https://example.org/w",
+            "text/html",
+            &format!(
+                "<body style=margin:0;font-size:13.3333px><p style=margin:0>{}{}{}",
+                icon("1em", "0 0 24 24"),
+                icon("10.5px", "0 0 7 3"),
+                icon("2.7em", "0 0 3 7"),
+            ),
+        ));
+        for work in [pictures::PAGE_REPAINT_WORK, 0] {
+            let mut app = app_at(table.clone(), 1);
+            typed(&mut app, "example.org/w");
+            app.current.pictures.as_mut().unwrap().give_repaint(work);
+            pictured_ticking(&mut app);
+            assert_eq!(shown(&app).repaints(), 0);
+            assert_eq!(shown(&app).paint_left().1, work);
+            let nodes = picture_nodes(&app);
+            let pixels = window_pixels(&mut app);
+            for node in nodes {
+                let point = picture_point(&app, node);
+                assert_eq!(pixel(&app, &pixels, point), [255, 0, 0, 255], "{node}");
+            }
+            slots_free(&app);
+        }
+    }
+
+    /// A drawing laid at 20.25 CSS px and painted again for its color
+    /// reads 20.25, as it was first painted at, not the 20 its device
+    /// pixels round to: a rule for 20 px or less does not come to apply.
+    #[test]
+    fn a_drawing_recolored_reads_its_exact_css_size() {
+        let table = Arc::new(Table::default().page(
+            "https://example.org/s",
+            "text/html",
+            "<style>p { color: #0000ff } @media (max-width: 600px) { p { color: #ff0000 } }\
+             </style><body style=margin:0><p style=margin:0>\
+             <svg style='width:20.25px;height:20.25px'>\
+             <style media='(max-width: 20px)'>rect { fill: #00ff00 }</style>\
+             <rect width=100% height=100% fill=currentColor /></svg>",
+        ));
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/s");
+        pictured_ticking(&mut app);
+        let nodes = picture_nodes(&app);
+        let pixels = window_pixels(&mut app);
+        let point = picture_point(&app, nodes[0]);
+        assert_eq!(pixel(&app, &pixels, point), [255, 0, 0, 255]);
+        app.input(Input::Resize(surface(500)), &mut Board::default());
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).repaints(), 1);
+        let pixels = window_pixels(&mut app);
+        let point = picture_point(&app, nodes[0]);
+        assert_eq!(pixel(&app, &pixels, point), [0, 0, 255, 255]);
+        slots_free(&app);
+    }
+
+    /// A drawing laid in a box with no area is painted as such: a clear
+    /// pixel and its intrinsic size, none of the page's paint work spent
+    /// on it at its natural size, so three such, 2000 px on a side, leave
+    /// the drawing after them its work.
+    #[test]
+    fn a_drawing_laid_with_no_area_spends_no_paint_work() {
+        let zero = format!(
+            "<svg width=2000 height=2000 style='width:0;height:0'>{}</svg>",
+            "<rect width=2000 height=2000 fill=#ff0000 />".repeat(40)
+        );
+        let sibling = "<svg width=4 height=4><rect width=4 height=4 fill=#0000ff /></svg>";
+        let painted = |body: &str| {
+            let table = Arc::new(Table::default().page(
+                "https://example.org/z",
+                "text/html",
+                &format!("<body style=margin:0>{body}"),
+            ));
+            let mut app = app_at(table, 1);
+            typed(&mut app, "example.org/z");
+            pictured_ticking(&mut app);
+            app
+        };
+        let alone = painted(sibling);
+        let mut app = painted(&format!("{zero}{zero}{zero}{sibling}"));
+        for at in 0..3 {
+            assert_eq!(shown(&app).shown_pixels(at), Some((1, 1)));
+        }
+        assert_eq!(shown(&app).paint_left().0, shown(&alone).paint_left().0);
+        let nodes = picture_nodes(&app);
+        let pixels = window_pixels(&mut app);
+        let point = picture_point(&app, nodes[3]);
+        assert_eq!(pixel(&app, &pixels, point), [255, 0, 0, 255]);
+        slots_free(&app);
+        slots_free(&alone);
+    }
+
+    /// A drawing laid at 20.25 CSS px from 0, 20 device pixels, is first
+    /// painted 21 across, its CSS size rounded up; with no work for a
+    /// copy, it is painted again in its box's 20, which its layout draws
+    /// with no copy, not in the 21 its CSS size rounds to, which would
+    /// want a copy refused again and leave it blank.
+    #[test]
+    fn a_drawing_painted_again_at_a_fractional_size_takes_its_boxs_pixels() {
+        let table = Arc::new(Table::default().page(
+            "https://example.org/f",
+            "text/html",
+            "<body style=margin:0><svg style='width:20.25px;height:20.25px'>\
+             <rect width=100% height=100% fill=#0000ff /></svg>",
+        ));
+        let mut app = app_at(table, 1);
+        app.fit_work = 0;
+        typed(&mut app, "example.org/f");
+        pictured_ticking(&mut app);
+        let nodes = picture_nodes(&app);
+        assert_eq!(
+            laid(&app).fit_box(laid(&app).tree().pictures()[0]),
+            Some((20, 20))
+        );
+        assert_eq!(shown(&app).shown_pixels(0), Some((20, 20)));
+        let pixels = window_pixels(&mut app);
+        let point = picture_point(&app, nodes[0]);
+        assert_eq!(pixel(&app, &pixels, point), [255, 0, 0, 255]);
+        slots_free(&app);
+    }
+
+    /// A drawing laid larger than its root's own `width` and `height`,
+    /// with no viewBox, is painted for its box: a `100%` rect fills it.
+    #[test]
+    fn a_drawings_viewport_is_its_laid_box() {
+        let table = Arc::new(Table::default().page(
+            "https://example.org/s",
+            "text/html",
+            "<body style=margin:0><svg width=10 height=10 style=width:20px;height:20px>\
+             <rect width=100% height=100% fill=#0000ff /></svg>",
+        ));
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/s");
+        pictured_ticking(&mut app);
+        let nodes = picture_nodes(&app);
+        let pixels = window_pixels(&mut app);
+        let (x, y) = box_corner(&app, nodes[0]);
+        assert_eq!(pixel(&app, &pixels, (x + 15, y + 15)), [255, 0, 0, 255]);
+        slots_free(&app);
+    }
+
+    /// A drawing a resize hides while its painting again at a larger box
+    /// is out keeps the pixels it shows: the painting, for a box and a
+    /// look the layout no longer gives it, is let go, not laid hidden.
+    #[test]
+    fn a_drawing_hidden_while_painted_again_keeps_its_pixels() {
+        let table = Arc::new(Table::default().page(
+            "https://example.org/s",
+            "text/html",
+            "<style>@media (max-width: 700px) { svg { width: 40px; height: 40px } }\
+             @media (max-width: 600px) { svg { display: none } }</style>\
+             <body style=margin:0><svg width=10 height=10 viewBox='0 0 10 10'>\
+             <rect width=10 height=10 fill=#ff0000 /></svg>",
+        ));
+        let mut app = app_at(table, 1);
+        app.clock.fixed = Some(1_000);
+        typed(&mut app, "example.org/s");
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).shown_pixels(0), Some((10, 10)));
+        // Laid at 40 by 650, painted again: hidden at 500 while it is out.
+        app.input(Input::Resize(surface(650)), &mut Board::default());
+        relaid(&mut app);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !shown(&app).repainting() {
+            assert!(std::time::Instant::now() < deadline, "not painted again");
+            tick(&mut app, LOADING_WAIT_MS);
+            app.poll(0);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(shown(&app).shown_pixels(0), Some((10, 10)));
+        app.input(Input::Resize(surface(500)), &mut Board::default());
+        relaid(&mut app);
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).repaints(), 1);
+        assert_eq!(shown(&app).shown_pixels(0), Some((10, 10)));
+        slots_free(&app);
+    }
+
+    /// A drawing a media rule hides, skipped when Escape stops the
+    /// pictures, is stopped once a resize shows it: never asked of the
+    /// closed inbox, so the window is not left polling for it.
+    #[test]
+    fn a_drawing_a_resize_shows_after_escape_is_stopped() {
+        let h = "https://example.org/h.png";
+        let table = Table::default()
+            .page(
+                "https://example.org/e",
+                "text/html",
+                "<style>@media (min-width: 700px) { svg { display: none } }</style>\
+                 <img src=/h.png alt=h><svg width=4 height=4><rect width=4 height=4 /></svg>",
+            )
+            .picture(h, &png(6, 6, [3, 3, 3]));
+        let (gate, release) = gate(table, &[h]);
+        let mut app = app_over(gate.clone());
+        typed(&mut app, "example.org/e");
+        asked(&mut app, &gate, h);
+        until(&mut app, "the drawing was not skipped", |app| {
+            refused(app, 1) == Some(pictures::Why::Skipped)
+        });
+        key(&mut app, "Escape");
+        resize(&mut app, 500);
+        until(&mut app, "the pictures stayed busy", |app| {
+            !shown(app).busy()
+        });
+        assert_eq!(refused(&app, 1), Some(pictures::Why::Stopped));
+        assert_eq!(shown(&app).batches(), 0);
+        release.send(()).unwrap();
+        slots_free(&app);
+    }
+
+    /// A drawing of a fixed size whose color a breakpoint changes is
+    /// painted again in its new color, from the page's repaint work.
+    #[test]
+    fn a_drawing_recolored_across_a_breakpoint_is_painted_again() {
+        let table = Arc::new(Table::default().page(
+            "https://example.org/s",
+            "text/html",
+            "<style>p { color: #0000ff } @media (max-width: 600px) { p { color: #ff0000 } }\
+             </style><body style=margin:0><p style=margin:0>\
+             <svg width=4 height=4><rect width=4 height=4 fill=currentColor /></svg>",
+        ));
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/s");
+        pictured_ticking(&mut app);
+        let nodes = picture_nodes(&app);
+        let pixels = window_pixels(&mut app);
+        let point = picture_point(&app, nodes[0]);
+        assert_eq!(pixel(&app, &pixels, point), [255, 0, 0, 255]);
+        app.input(Input::Resize(surface(500)), &mut Board::default());
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).repaints(), 1);
+        assert!(shown(&app).paint_left().1 < pictures::PAGE_REPAINT_WORK);
+        let pixels = window_pixels(&mut app);
+        let point = picture_point(&app, nodes[0]);
+        assert_eq!(pixel(&app, &pixels, point), [0, 0, 255, 255]);
+        slots_free(&app);
+    }
+
+    /// A drawing recolored across a breakpoint once the page's repaint
+    /// work is spent keeps its old color, as any picture refused its
+    /// painting again keeps its pixels: asked once, refused for its work,
+    /// and not asked again until the work is given again; nothing loops.
+    #[test]
+    fn a_drawing_recolored_past_the_repaint_work_keeps_its_color() {
+        let table = Arc::new(Table::default().page(
+            "https://example.org/s",
+            "text/html",
+            "<style>p { color: #0000ff } @media (max-width: 600px) { p { color: #ff0000 } }\
+             </style><body style=margin:0><p style=margin:0>\
+             <svg width=4 height=4><rect width=4 height=4 fill=currentColor /></svg>",
+        ));
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/s");
+        pictured_ticking(&mut app);
+        app.current.pictures.as_mut().unwrap().give_repaint(0);
+        app.input(Input::Resize(surface(500)), &mut Board::default());
+        pictured_ticking(&mut app);
+        for _ in 0..20 {
+            tick(&mut app, pictures::REPAINT_SETTLE);
+            app.poll(0);
+        }
+        assert!(!shown(&app).busy());
+        assert_eq!(shown(&app).repaints(), 0);
+        let nodes = picture_nodes(&app);
+        let pixels = window_pixels(&mut app);
+        let point = picture_point(&app, nodes[0]);
+        assert_eq!(pixel(&app, &pixels, point), [255, 0, 0, 255]);
+        slots_free(&app);
+    }
+
+    /// An inline drawing refused, here written past what td-svg reads, is
+    /// blank and unframed, its box kept, as a browser draws a broken one;
+    /// a raster beside it is shown, and none of the page's reading is
+    /// spent on it.
+    #[test]
+    fn a_refused_drawing_is_blank_and_unframed_beside_a_raster() {
+        let text = "x".repeat(td_picture::MAX_SVG_BODY);
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/s",
+                    "text/html",
+                    &format!(
+                        "<body style=margin:0><p style=margin:0><img src=/r.png alt=r>\
+                         <svg width=24 height=12><text>{text}</text></svg>"
+                    ),
+                )
+                .picture("https://example.org/r.png", &png(4, 4, [9, 9, 9])),
+        );
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/s");
+        pictured(&mut app);
+        let nodes = picture_nodes(&app);
+        assert_eq!(refused(&app, 1), Some(pictures::Why::Failed));
+        assert_eq!(fits(&app), vec![(nodes[0], 4, 4)]);
+        let pixels = window_pixels(&mut app);
+        assert_eq!(
+            pixel(&app, &pixels, picture_point(&app, nodes[0])),
+            [9, 9, 9, 255]
+        );
+        // Its box, 24 by 12, drawn as the paper around it.
+        let paper = pixel(&app, &pixels, (700, 500));
+        let (x, y) = box_corner(&app, nodes[1]);
+        for (dx, dy) in [(0, 0), (23, 11), (12, 6)] {
+            assert_eq!(pixel(&app, &pixels, (x + dx, y + dy)), paper, "{dx},{dy}");
+        }
+        assert_eq!(
+            shown(&app).reading_left(),
+            (pictures::PAGE_SVG_READ, pictures::PAGE_SVG_WORK)
+        );
+        slots_free(&app);
+    }
+
     /// Many resizes, each laid before the layout settles, paint a picture
     /// filling its width again once, at the width they end at.
     #[test]
@@ -10323,6 +11074,100 @@ mod tests {
             "{icons} icons: {:.2?}, {} paintings again, {} relayouts",
             started.elapsed(),
             shown(&app).repaints(),
+            SETS.with(std::cell::Cell::get),
+        );
+    }
+
+    /// A page's inline drawings are painted as one batch on the render
+    /// thread, each answered as it is painted, so they come together: the
+    /// window, polled at its own pace and its clock moving as fast, lays
+    /// them all within two relayouts after its first however many there
+    /// are, where one drawing a poll would take a relayout a settle.
+    #[test]
+    fn a_pages_drawings_come_in_one_batch_and_few_relayouts() {
+        const DRAWINGS: usize = 16;
+        let mut html = String::from("<body style=margin:0;color:#ff0000>");
+        for _ in 0..DRAWINGS {
+            html.push_str(
+                "<svg width=8 height=8><rect width=8 height=8 fill=currentColor /></svg>",
+            );
+        }
+        let table = Arc::new(Table::default().page("https://example.org/i", "text/html", &html));
+        let mut app = app_at(table, 1);
+        app.clock.fixed = Some(1_000);
+        SETS.with(|sets| sets.set(0));
+        typed(&mut app, "example.org/i");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while app.current.pictures.is_none()
+            || fits(&app).len() < DRAWINGS
+            || app.current.relayout.is_some()
+            || app.current.again
+            || shown(&app).busy()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the drawings did not come"
+            );
+            tick(&mut app, LOADING_WAIT_MS);
+            app.poll(0);
+            std::thread::sleep(std::time::Duration::from_millis(LOADING_WAIT_MS));
+        }
+        assert_eq!(shown(&app).batches(), 1);
+        // One, or two should a loaded host part the batch across polls;
+        // one drawing a poll takes four.
+        let relayouts = SETS.with(std::cell::Cell::get);
+        assert!(relayouts <= 2, "{relayouts}");
+        let pixels = window_pixels(&mut app);
+        for node in picture_nodes(&app) {
+            assert_eq!(
+                pixel(&app, &pixels, picture_point(&app, node)),
+                [0, 0, 255, 255]
+            );
+        }
+    }
+
+    /// The host measurement behind DESIGN.md §10's "Inline drawings": a
+    /// page of `TD_WEB_DRAWINGS` (128) inline 24 by 24 icons in
+    /// `currentColor`, by the real clock, the window polled at its own
+    /// pace (`wait_ms`), from the page shown to every icon painted and
+    /// laid: the wall time and the relayouts. Release build.
+    #[test]
+    #[ignore = "host measurement: run alone, release build"]
+    fn measure_drawing_batches() {
+        let icons: usize = std::env::var("TD_WEB_DRAWINGS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(128);
+        let mut html = String::from("<body style=margin:0;color:#1f6feb>");
+        for _ in 0..icons {
+            html.push_str(
+                "<svg width=24 height=24 viewBox='0 0 16 16' fill=currentColor>\
+                 <path d='M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0zm0 3a5 5 0 1 0 0 10A5 5 \
+                 0 0 0 8 3z'/></svg>",
+            );
+        }
+        let table = Arc::new(Table::default().page("https://example.org/i", "text/html", &html));
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/i");
+        SETS.with(|sets| sets.set(0));
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_secs(120);
+        let done = |app: &App| {
+            app.current.pictures.is_some()
+                && (0..icons).all(|at| shown(app).shown_pixels(at) == Some((24, 24)))
+                && app.current.relayout.is_none()
+                && !app.current.again
+                && !shown(app).busy()
+        };
+        while !done(&app) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(app.wait_ms(0)));
+            app.poll(0);
+        }
+        assert_eq!(fits(&app).len(), icons);
+        println!(
+            "{icons} drawings: {:.2?}, {} relayouts",
+            started.elapsed(),
             SETS.with(std::cell::Cell::get),
         );
     }
@@ -11241,6 +12086,36 @@ mod tests {
         key(&mut app, "M-Left");
         settle(&mut app);
         pictured(&mut app);
+        let linked = picture_point(&app, nodes[1]);
+        app.mouse(PointerPhase::Press, linked, false);
+        app.mouse(PointerPhase::Release, linked, false);
+        settle(&mut app);
+        assert_eq!(app.title(), "B - td-web");
+    }
+
+    /// An inline drawing in no link is no image a click opens, whatever
+    /// `src` it is written with: the pointer over it names nothing and a
+    /// click goes nowhere. One in a link follows the link.
+    #[test]
+    fn a_click_on_an_unlinked_drawing_opens_nothing() {
+        let table = site().page(
+            "https://example.org/d",
+            "text/html",
+            "<title>D</title><svg src=/next width=20 height=20>\
+             <rect width=20 height=20 /></svg> <a href=/b><svg width=20 height=20>\
+             <rect width=20 height=20 /></svg></a>",
+        );
+        let mut app = app(table);
+        typed(&mut app, "example.org/d");
+        pictured(&mut app);
+        let nodes = picture_nodes(&app);
+        let unlinked = picture_point(&app, nodes[0]);
+        app.motion(Some(unlinked));
+        assert_eq!(app.hover_image, None);
+        app.mouse(PointerPhase::Press, unlinked, false);
+        app.mouse(PointerPhase::Release, unlinked, false);
+        settle(&mut app);
+        assert_eq!(app.title(), "D - td-web");
         let linked = picture_point(&app, nodes[1]);
         app.mouse(PointerPhase::Press, linked, false);
         app.mouse(PointerPhase::Release, linked, false);

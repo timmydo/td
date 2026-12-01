@@ -730,6 +730,8 @@ pub enum Lane {
     },
     /// A `data:` picture of a page, decoded with no request.
     Picture(crate::pictures::Data),
+    /// A page's inline drawings, each written out and painted.
+    Drawings(crate::pictures::Drawings),
     /// An SVG picture of a page painted again at its laid box.
     Repaint(crate::pictures::Repaint),
 }
@@ -774,6 +776,7 @@ fn lane(item: Lane, _: &Budget) {
         Lane::Drop(Dropped::Inline(inline)) => drop(inline),
         Lane::Drop(Dropped::Inlines(inlines)) => drop(inlines),
         Lane::Picture(data) => crate::pictures::decode_data(data),
+        Lane::Drawings(job) => crate::pictures::decode_drawings(job),
         Lane::Repaint(job) => crate::pictures::repaint(job),
         Lane::Again {
             again,

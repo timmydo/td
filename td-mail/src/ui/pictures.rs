@@ -185,6 +185,8 @@ impl Decode {
                 reading,
                 cancel,
                 total: self.bounds.1,
+                bytes: None,
+                pixels: None,
             };
             td_picture::paint_inline(&self.body, &self.term, LIMITS, paint)
                 .ok()?
@@ -1471,6 +1473,8 @@ pub(crate) mod tests {
                     reading: &mut { u64::MAX },
                     cancel: &AtomicBool::new(false),
                     total: PICTURE_PAINT_TOTAL,
+                    bytes: None,
+                    pixels: None,
                 };
                 let term = Budget::new(TERM).unwrap();
                 match td_picture::paint_inline(body.as_bytes(), &term, LIMITS, paint) {

@@ -101,7 +101,13 @@ including through negation or logical functions.
 `Element: Copy` is a cheap handle into the caller's stable tree. It
 exposes `tag_name`, `attribute`, `parent`, `previous_sibling`,
 `next_sibling`, `first_child`, `has_text`, and `is_link`. Attributes are
-queried by ASCII-lowercase name, including `id` and `class`.
+queried by name as a selector wrote it, `id` and `class` in lowercase:
+the caller matches an HTML element's ASCII case-insensitively and
+another's exactly (Selectors 4 §6.1; HTML, "Case-sensitivity of
+selectors"), so `[viewBox]` matches an SVG element's and `[viewbox]`
+does not. `empty`, by default no element child and no `has_text`, is
+what `:empty` matches, for an element whose children the caller leaves
+out of the tree.
 `attribute_count`, zero by default, tells td-css how many attributes an
 `attribute` lookup may compare, and `link_attribute_count`, also zero
 by default, how many an `is_link` call may; each such lookup, the

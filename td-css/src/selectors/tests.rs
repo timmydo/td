@@ -1,17 +1,17 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 use super::*;
-use crate::test_tree::{tree, Handle};
+use crate::test_tree::{tree, Handle, Node};
 
 fn matching(input: &str) -> Vec<usize> {
-    let nodes = tree();
+    matching_in(&tree(), input)
+}
+
+fn matching_in(nodes: &[Node], input: &str) -> Vec<usize> {
     let selector = SelectorList::parse(input).unwrap();
     (0..nodes.len())
         .filter(|&index| {
             selector
-                .matching_specificity(&Handle {
-                    nodes: &nodes,
-                    index,
-                })
+                .matching_specificity(&Handle { nodes, index })
                 .unwrap()
                 .is_some()
         })
@@ -39,6 +39,24 @@ fn type_id_class_attribute_and_combinator_examples() {
     assert!(matching("[class~='hot first']").is_empty());
     assert_eq!(matching("* > #target"), [6]);
     assert_eq!(matching("div, aside"), [2, 7]);
+}
+
+/// An attribute selector's name is folded to match an HTML element's,
+/// matched as written against another's: `[viewBox]` matches an SVG
+/// element's `viewBox`, not `[viewbox]`, nor `[LANG]` its `lang`.
+#[test]
+fn attribute_names_fold_only_for_html_elements() {
+    let mut nodes = tree();
+    for (at, name) in [(5, "lang"), (8, "viewBox")] {
+        nodes[at].html = false;
+        nodes[at].attrs[0].0 = name;
+    }
+    let matching = |input: &str| matching_in(&nodes, input);
+    assert_eq!(matching("[viewBox]"), [8]);
+    assert!(matching("[viewbox]").is_empty());
+    assert!(matching("[VIEWBOX]").is_empty());
+    assert_eq!(matching("[LANG]"), [3]);
+    assert_eq!(matching("[lang]"), [3, 5]);
 }
 
 #[test]

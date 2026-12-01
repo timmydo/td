@@ -2143,8 +2143,7 @@ fn replaced(
     // through it is never NaN, and bound() makes it finite.
     let ratio = natural
         .ratio
-        .filter(|(w, h)| *w > 0 && *h > 0)
-        .map(|(w, h)| f64::from(w) / f64::from(h))
+        .and_then(ratio_of)
         .or_else(|| attr_width.zip(attr_height).map(|(w, h)| w / h))
         .filter(|r| r.is_finite() && *r > 0.0);
     match (css_width, css_height) {
@@ -2152,7 +2151,7 @@ fn replaced(
         (Some(css), None) => {
             let w = bounds.width(css);
             let h = match ratio {
-                Some(r) => w / r,
+                Some(r) => by_ratio(w, r, true),
                 None => attr_height.or(height).unwrap_or(150.0),
             };
             (w, bound(bounds.height(h)))
@@ -2160,7 +2159,7 @@ fn replaced(
         (None, Some(css)) => {
             let h = bounds.height(css);
             let w = match ratio {
-                Some(r) => h * r,
+                Some(r) => by_ratio(h, r, false),
                 None => attr_width.or(width).unwrap_or(300.0),
             };
             (bound(bounds.width(w)), h)
@@ -2196,6 +2195,18 @@ fn replaced(
 }
 fn bound(v: f64) -> f64 {
     v.clamp(0.0, MAX_VIEWPORT)
+}
+/// An `IntrinsicSize` ratio as a layout reads it, width over height;
+/// none unless both are positive.
+pub fn ratio_of((width, height): (u32, u32)) -> Option<f64> {
+    (width > 0 && height > 0).then(|| f64::from(width) / f64::from(height))
+}
+/// The other side of a replaced box sized on one side alone through
+/// `ratio` (`ratio_of`), as a layout derives it before any min or max:
+/// the height of one `side` wide, or, not `width`, the width of one
+/// `side` tall.
+pub fn by_ratio(side: f64, ratio: f64, width: bool) -> f64 {
+    bound(if width { side / ratio } else { side * ratio })
 }
 /// CSS 2.2 §10.4's table for auto width and height with a ratio, before
 /// the caller clamps both sides to their min and max, which stands for
@@ -2508,6 +2519,31 @@ mod tests {
             image_size("<div><img></div>", css, Some(&height)),
             (20.0, 10.0)
         );
+    }
+    /// An inline drawing is a replaced box, sized as an `img` is, by its
+    /// attributes, then CSS; nothing it holds is laid, its text neither.
+    #[test]
+    fn an_inline_drawing_is_a_replaced_box_and_lays_nothing_it_holds() {
+        let html = "<p>a<svg width=24 height=12>t<text>u</text><desc>d</desc></svg>b";
+        assert_eq!(image_size(html, "", None), (24.0, 12.0));
+        assert_eq!(
+            image_size(html, "svg{width:48px;height:20px}", None),
+            (48.0, 20.0)
+        );
+        let doc = td_html::document::parse(html).unwrap();
+        let styled = StyledDocument::new(&doc, &sheets(""), html.len(), Limits::default()).unwrap();
+        let texts: Vec<_> = styled
+            .boxes()
+            .iter()
+            .filter_map(|b| doc.node(b.node).and_then(|n| n.text()))
+            .collect();
+        assert_eq!(texts, ["a", "b"]);
+        let images = styled
+            .boxes()
+            .iter()
+            .filter(|b| b.kind == crate::BoxKind::Image)
+            .count();
+        assert_eq!(images, 1);
     }
     #[test]
     fn intrinsic_sizes_follow_css_2_2_replaced_sizing() {

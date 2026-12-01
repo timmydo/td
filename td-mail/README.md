@@ -60,8 +60,12 @@ its `style` elements and `style` attributes, and the pictures it names
 among the message's own parts: an `img` whose `src` is a `cid:` URL
 naming a part's Content-ID shows that part, fetched from your account's
 own server when the HTML is first shown, one at a time. Only the HTML
-the page lays (to td-mail's input limit) is read for those URLs. At
-most 16 are asked for, each an image part of a type td-picture reads
+the page lays (to td-mail's input limit) is read for those URLs, and it
+is read as text: any `cid:` URL in it is asked for, not only an `img`'s,
+so a part that an inline `<svg>`'s `<image>`, a `url()`, a link or the
+text names is fetched from that server too and takes a place, though
+nothing shows it. At most 16 are asked for, each an image part of a
+type td-picture reads
 (PNG, JPEG, GIF, WebP, AVIF or SVG) of at most 2 MiB, an SVG of at
 most the 1 MiB td-svg reads. The message's
 pictures share one 24 MiB term, which each decoding's reckoned peak
@@ -101,6 +105,13 @@ within it and draws no `image`, so an `<image>`, a
 `<use>` or a `url()` naming anything elsewhere, a sheet's `@import` and
 a font are neither fetched nor drawn, and opening a message still
 reaches no server but your account's.
+
+An `<svg>` written in the HTML itself, an inline drawing, is laid as a
+replaced box at its `width` and `height` attributes or its style, and
+none of its text is laid; td-mail does not yet paint it, so the box is
+blank, with no frame, and one with no size takes no space. Each takes
+one of td-page's 128 picture places (td-page/DESIGN.md §6), not one of
+td-mail's 16, and is never fetched.
 
 Above the page, under a rule td-mail draws, is td-mail's own text of
 the headers and attachments, a document of its own: the message's

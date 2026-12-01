@@ -21,9 +21,12 @@ pub enum State {
 }
 
 /// A cheap handle into a stable HTML tree. Siblings and children are elements
-/// only. Attribute names supplied by the matcher are ASCII lowercase.
+/// only.
 pub trait Element: Copy {
     fn tag_name(&self) -> &str;
+    /// The attribute named `name`, as a selector wrote it: an HTML
+    /// element's matched ASCII case-insensitively, another's exactly
+    /// (Selectors 4 §6.1, HTML "Case-sensitivity of selectors").
     fn attribute(&self, name: &str) -> Option<&str>;
     /// How many attributes one `attribute` lookup may compare; every lookup
     /// is charged for them, a step per `ATTRIBUTES_PER_STEP`.
@@ -41,6 +44,11 @@ pub trait Element: Copy {
     fn first_child(&self) -> Option<Self>;
     /// Any nonempty text child (including whitespace); comments do not count.
     fn has_text(&self) -> bool;
+    /// Whether `:empty` matches: no element child and no text, by default
+    /// those `first_child` and `has_text` see.
+    fn empty(&self) -> bool {
+        self.first_child().is_none() && !self.has_text()
+    }
     /// Host-language link semantics, independent of browsing history.
     fn is_link(&self) -> bool;
     /// Stable for one operation; the caller owns host-language state semantics.
@@ -127,6 +135,7 @@ enum Logical {
 
 #[derive(Debug)]
 struct Attribute {
+    /// As written: `Element::attribute` folds it for an HTML element.
     name: Text,
     operator: Operator,
     value: Text,
@@ -489,7 +498,7 @@ fn parse_attribute(values: &[Component], memory: &Budget) -> Result<Attribute, E
         .take()
         .and_then(Component::ident)
         .ok_or(Error::InvalidSelector)?;
-    let name = syntax::lower_text(memory, name)?;
+    let name = syntax::text(memory, name)?;
     cursor.space();
     if cursor.end() {
         return Ok(Attribute {
@@ -964,7 +973,7 @@ fn matches_simple<E: Element>(
         }
         Simple::Empty => {
             budget.step()?;
-            element.first_child().is_none() && !element.has_text()
+            element.empty()
         }
         Simple::Link => {
             budget.charge(element.link_attribute_count() / ATTRIBUTES_PER_STEP)?;
