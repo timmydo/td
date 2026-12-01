@@ -2214,11 +2214,12 @@ installer's EFI file path with a tiny diagnostic initramfs; it does not
 format Btrfs, run installation inside a guest, or boot a system
 deployment. The full deployment oracle described below remains required.
 
-`td-recipe-eval qemu-install` adds a native guest installation fixture,
+`td-recipe-eval native-install` and `qemu-install` share a guest installation fixture,
 [td-install-qemu-test](../td-install-qemu-test/DESIGN.md). Its source-built
 PID 1 runs td-install format, which publishes the deployment through
-a loop over its own claim, on an exclusively created QEMU virtio or AHCI
-target. The same private ISO is exercised as optical and
+a loop over its own claim, on an exclusively created target. The optical
+512-byte virtio installation and its cold boots run under td-vmm with
+pinned OVMF. QEMU exercises the other media and controller combinations. The same private ISO is exercised as optical and
 USB media. After installation, the host detaches media and cold-boots only
 the destination, requiring verified selector kexec, a read from the
 installed EROFS payload, persistent Btrfs state across two boots, and

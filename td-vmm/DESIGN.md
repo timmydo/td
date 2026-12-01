@@ -70,6 +70,16 @@ and takes an exclusive file lock. Use a disposable copy for installation
 and recovery tests. Read-only sessions use a shared lock and open the
 image read-only. Images have a nonzero size in whole 512-byte sectors.
 
+With OVMF, `--install-target IMAGE` presents an existing, exclusively
+locked writable raw disk. Its virtio serial is
+`td-install-test`, the serial the unattended installation fixture accepts.
+With an optical boot medium it appears as `/dev/vda` and OVMF boots the CD.
+For a detached boot, this target alone occupies PCI device 2. With a
+raw primary disk it occupies device 3 and appears as `/dev/vdb`. Both
+detached configurations name the target's actual PCI device in the
+read-only fw_cfg `bootorder` file. The seed and
+installer target share one slot.
+
 With a primary disk attached, `--seed-ro IMAGE` adds a second raw disk on
 `/dev/vdb`. It has a read-only descriptor, shared lock and read-only
 virtio feature. Each disk has a separate PCI slot, I/O BAR, device ID and

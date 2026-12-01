@@ -1218,30 +1218,44 @@ pub fn qemu_boot_server_cli(args: &[String]) -> Result<(), String> {
     crate::checks::qemu_boot::server::run(&runner)
 }
 
-/// Direct kernel boot of a headless deployment using the specified td-vmm.
-pub fn native_boot_server_cli(args: &[String]) -> Result<(), String> {
+/// Boot a native integration fixture with the specified td-vmm.
+pub fn native_boot_cli(command: &str, args: &[String]) -> Result<(), String> {
     let [vmm] = args else {
-        return Err("usage: native-boot-server TD-VMM".into());
+        return Err(
+            td_engine::allocation::format(format_args!("usage: {command} TD-VMM"))
+                .unwrap_or_default(),
+        );
     };
-    let targets = &[
-        crate::checks::qemu_boot::server::STEM,
-        "td-cloud-fixture",
-        "ovmf-test-firmware",
-        "td-net",
-        "td-btrfs",
-        "td-jail-seccomp-probe",
-    ];
+    let (targets, run): (&[&str], fn(&RecipeCheckRunner, &Path) -> Result<(), String>) =
+        match command {
+            "native-boot-server" => (
+                &[
+                    crate::checks::qemu_boot::server::STEM,
+                    "td-cloud-fixture",
+                    "ovmf-test-firmware",
+                    "td-net",
+                    "td-btrfs",
+                    "td-jail-seccomp-probe",
+                ],
+                crate::checks::qemu_boot::native_server::run,
+            ),
+            "native-install" => (
+                &["td-install-qemu-test", "ovmf-test-firmware"],
+                crate::checks::qemu_boot::install::run_native,
+            ),
+            _ => return Err("unknown native integration fixture".into()),
+        };
     ensure_targets_provenance(targets)?;
     let root = env::current_dir().map_err(|e| {
         td_engine::allocation::format(format_args!("current dir: {e}")).unwrap_or_default()
     })?;
-    let name = scratch_name("qemu-boot", &["native-server"]);
+    let name = scratch_name("qemu-boot", &[command]);
     let runner = RecipeCheckRunner::new(root, &name)?
         .with_streamed_progress()
         .with_allowed_builds(oracle_reach(targets)?);
     crate::warm::preflight(&runner, targets)?;
     let _lock = lock_ladder_for_run(&runner)?;
-    crate::checks::qemu_boot::native_server::run(&runner, Path::new(vmm))
+    run(&runner, Path::new(vmm))
 }
 
 /// One offline graphical session, with the full system boot evidence contract.
@@ -10248,7 +10262,7 @@ chmod 755 '{}'
             "qemu_boot_erofs_cli",
             "qemu_boot_system_cli",
             "qemu_boot_server_cli",
-            "native_boot_server_cli",
+            "native_boot_cli",
             "qemu_boot_session_cli",
             "qemu_boot_net_cli",
             "qemu_boot_kexec_cli",
@@ -11704,7 +11718,7 @@ chmod 755 '{}'
             "qemu_boot_net_cli",
             "qemu_boot_session_cli",
             "qemu_boot_server_cli",
-            "native_boot_server_cli",
+            "native_boot_cli",
             "qemu_boot_system_cli",
             "qemu_boot_uefi_cli",
             "qemu_deploy_rollback_cli",

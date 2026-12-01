@@ -665,7 +665,13 @@ and EC2’s token. SSH checks both the baked and metadata keys. On a fresh disk
 it installs a signed release fixture and copies the stopped disk. A healthy
 candidate stays current across a cold boot with its attempt counter cleared.
 On the other copy, three guest-requested reboots lead to unattended rollback
-to a healthy previous deployment with the same machine identity. All three
+to a healthy previous deployment with the same machine identity.
+The `native-install` step boots the optical installer fixture on td-vmm,
+installs to a private virtio disk, checks duplicate-UUID refusal and
+boots the installed deployment twice with the optical media detached.
+The second boot must find the same state after the disk moves to
+`/dev/vdb`. Run this case with
+`td-recipe-eval native-install /absolute/path/to/td-vmm`. These native
 steps run before desktop image warming, including on a memo hit. To
 run just the native server oracle from a checkout, invoke
 `td-recipe-eval native-boot-server /absolute/path/to/td-vmm`.

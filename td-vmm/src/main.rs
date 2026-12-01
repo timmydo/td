@@ -45,14 +45,14 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO] [--seed-ro RAW] [--net isolated|pair-server|pair-client] [--cloud azure|ec2] [--control SOCKET] [--memory-mib 256..2048]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO] [--seed-ro RAW | --install-target RAW] [--net isolated|pair-server|pair-client] [--cloud azure|ec2] [--control SOCKET] [--memory-mib 256..2048]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
     let second = args.next().ok_or_else(usage)?;
     let third = args.next().ok_or_else(usage)?;
     let mut medium = None;
-    let mut seed = None;
+    let mut companion = None;
     let mut nic = None;
     let mut cloud = None;
     let mut control = None;
@@ -83,8 +83,10 @@ fn run() -> io::Result<()> {
                 Some("ec2") => boot::Cloud::Ec2,
                 _ => return Err(usage()),
             });
-        } else if flag == "--seed-ro" && seed.is_none() {
-            seed = Some(path);
+        } else if flag == "--seed-ro" && companion.is_none() {
+            companion = Some(virtio::Companion::Seed(path));
+        } else if flag == "--install-target" && first == "--ovmf" && companion.is_none() {
+            companion = Some(virtio::Companion::InstallTarget(path));
         } else if flag == "--control" && control.is_none() {
             control = Some(path);
         } else if flag == "--memory-mib" && memory_mib.is_none() {
@@ -102,12 +104,14 @@ fn run() -> io::Result<()> {
         nic.as_mut().ok_or_else(usage)?.cloud_route()?;
     }
     let ovmf = first == "--ovmf";
-    if ovmf && (cloud.is_some() || medium.is_none()) {
+    let has_medium =
+        medium.is_some() || matches!(companion, Some(virtio::Companion::InstallTarget(_)));
+    if ovmf && (cloud.is_some() || !has_medium) {
         return Err(invalid(
             "OVMF requires a boot medium and does not accept --cloud",
         ));
     }
-    let mut bus = virtio::Bus::new(medium, seed.as_deref().map(Path::new), nic)?;
+    let mut bus = virtio::Bus::new(medium, companion, nic)?;
     if ovmf {
         bus.enable_firmware_chipset();
     }

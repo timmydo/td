@@ -129,18 +129,10 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
     Ok(())
 }
 
-fn published(
+pub(super) fn firmware(
     runner: &RecipeCheckRunner,
-    vmm: &Path,
-    parent: &Path,
-    inputs: &ImageInputs,
-    identity: &super::RunVolume,
-) -> Result<(), String> {
-    use super::server_image::{compose, Format, DEFAULT_DISK_GIB};
-    use crate::checks::provisioned_account::ProvisionedAccount;
-    let scratch = TempDir::new_in(parent, "published")
-        .map_err(|e| error("create published image fixture", e))?;
-    let root = scratch.path();
+    root: &Path,
+) -> Result<(PathBuf, PathBuf), String> {
     let firmware = peer::output(runner, "ovmf-test-firmware")?;
     let expand = |source, destination, length| {
         let bytes = td_engine::bzip2::decompress_file(&peer::child(&firmware, source)?)?;
@@ -153,6 +145,22 @@ fn published(
     };
     let code = expand("code.fd.bz2", "code.fd", 3_653_632)?;
     let vars = expand("vars.fd.bz2", "vars.fd", 540_672)?;
+    Ok((code, vars))
+}
+
+fn published(
+    runner: &RecipeCheckRunner,
+    vmm: &Path,
+    parent: &Path,
+    inputs: &ImageInputs,
+    identity: &super::RunVolume,
+) -> Result<(), String> {
+    use super::server_image::{compose, Format, DEFAULT_DISK_GIB};
+    use crate::checks::provisioned_account::ProvisionedAccount;
+    let scratch = TempDir::new_in(parent, "published")
+        .map_err(|e| error("create published image fixture", e))?;
+    let root = scratch.path();
+    let (code, vars) = firmware(runner, root)?;
     let disk_dir = TempDir::new_in(root, "disk").map_err(|e| error("create disk fixture", e))?;
     let root = disk_dir.path();
     let peer = peer::Peer::published(runner, root, "grace")?;
@@ -669,7 +677,7 @@ impl Machine<'_> {
     }
 }
 
-struct Guest(Child);
+pub(super) struct Guest(pub(super) Child);
 
 impl Guest {
     fn wait_reset(&mut self, start: Instant, timeout: Duration) -> Result<(), String> {
@@ -690,7 +698,7 @@ impl Guest {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    fn stop(&mut self) -> io::Result<()> {
+    pub(super) fn stop(&mut self) -> io::Result<()> {
         use std::os::unix::process::ExitStatusExt;
         self.0.kill()?;
         if self.0.wait()?.signal() != Some(9) {

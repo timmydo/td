@@ -50,6 +50,12 @@ impl Block {
         })
     }
 
+    pub(super) fn install_target(path: &Path) -> io::Result<Self> {
+        let mut disk = Self::open(path, true)?;
+        disk.id = b"td-install-test\0\0\0\0\0";
+        Ok(disk)
+    }
+
     pub(super) fn features(&self) -> u32 {
         FLUSH | if self.writable { 0 } else { READ_ONLY }
     }
@@ -168,6 +174,21 @@ mod tests {
     fn descriptor(addr: u64, len: u32, flags: u16) -> Descriptor {
         Descriptor { addr, len, flags }
     }
+    #[test]
+    fn installer_id_is_scoped_to_the_exclusively_locked_target() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("td-vmm-install-id")?;
+        let image = dir.path().join("target");
+        fs::write(&image, [0; 512])?;
+        let mem = File::create_new(dir.path().join("ram"))?;
+        let target = Block::install_target(&image)?;
+        assert!(Block::open(&image, false).is_err());
+        assert_eq!(target.features(), FLUSH);
+        let id = [descriptor(0, 20, 2)];
+        assert_eq!(target.transfer(&mem, 8, 0, &id, 0)?, (0, 21));
+        assert_eq!(read_at::<20>(&mem, 0)?, *b"td-install-test\0\0\0\0\0");
+        Ok(())
+    }
+
     #[test]
     fn transfers_respect_disk_access_and_report_completed_bytes() -> io::Result<()> {
         let dir = td_fs::TempDir::new("td-vmm-block")?;

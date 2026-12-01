@@ -340,12 +340,13 @@ pub(super) fn execute(
         crate::listen_control(path)?;
     }
     let receiver = bus.receiver()?;
+    let firmware = matches!(boot, Boot::Ovmf(_))
+        .then(|| crate::firmware::Platform::new(ram.0.len, bus.disk_order));
     let shared = SharedBus {
         bus: std::sync::Mutex::new(bus),
         consumed: std::sync::Condvar::new(),
         stopped: std::sync::atomic::AtomicBool::new(false),
     };
-    let firmware = matches!(boot, Boot::Ovmf(_)).then(|| crate::firmware::Platform::new(ram.0.len));
     let mem = &ram.1;
     std::thread::scope(|scope| {
         if let Some(socket) = receiver {

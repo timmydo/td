@@ -1,4 +1,4 @@
-//! Native guest installation into an exclusively created, disposable QEMU disk.
+//! Native guest installation into an exclusively created, disposable disk.
 use super::serial_shell::ShellStep;
 use super::*;
 use td_engine::cpio::{Entry, Kind};
@@ -240,6 +240,17 @@ pub(super) fn initramfs(
         kind: Kind::File(phase.as_bytes()),
     });
     for (name, mode, bytes) in common.iter().chain(extra) {
+        if phase == "selector\n" && name == "bin/td-init" {
+            td_engine::allocation::push(
+                &mut entries,
+                Entry {
+                    name: "bin/boot-menu",
+                    mode: *mode,
+                    kind: Kind::File(bytes),
+                },
+            )
+            .map_err(|_| String::new())?;
+        }
         entries.push(Entry {
             name,
             mode: *mode,
@@ -323,26 +334,65 @@ impl LiveInstaller {
     }
 }
 
+enum FixtureMachine<'a> {
+    Qemu(String),
+    Native(&'a Path),
+}
+
+impl FixtureMachine<'_> {
+    fn boot(
+        &self,
+        source: BootSource<'_>,
+        plan: BootPlan<'_>,
+        root: &Path,
+        timeout: Duration,
+    ) -> Result<BootResult, String> {
+        match self {
+            Self::Qemu(qemu) => boot_source(qemu, source, plan, root, timeout),
+            Self::Native(vmm) => native::boot(vmm, source, plan, timeout),
+        }
+    }
+}
+
+mod native;
+
 pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
-    let qemu = find_qemu()?;
+    run_fixture(runner, FixtureMachine::Qemu(find_qemu()?))
+}
+
+pub(crate) fn run_native(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
+    run_fixture(runner, FixtureMachine::Native(vmm))
+}
+
+fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Result<(), String> {
+    use super::release_delivery::fixture_temp::TempDir;
+    let scratch = TempDir::new_in(runner.scratch_dir(), "install").map_err(|e| {
+        td_engine::allocation::format(format_args!("create install fixture: {e}"))
+            .unwrap_or_default()
+    })?;
+    let (code, vars_template) = match &machine {
+        FixtureMachine::Qemu(qemu) => efi::firmware(qemu)?,
+        FixtureMachine::Native(_) => super::native_server::firmware(runner, scratch.path())?,
+    };
+    let native = matches!(machine, FixtureMachine::Native(_));
     let timeout = installation_timeout(env::var("TD_QEMU_BOOT_TIMEOUT_SECS").ok().as_deref(), 180);
-    let (code, vars_template) = efi::firmware(&qemu)?;
+    let label = if native {
+        "native-install"
+    } else {
+        "qemu-install"
+    };
     let LiveInstaller {
         kernel,
         base,
         common,
         extra,
     } = LiveInstaller::load(runner)?;
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let scratch = Scratch {
-        dir: create_scratch_dir(runner.scratch_dir(), &SEQ)?,
-    };
     let installed = initramfs(&base, &common, "installed\n", &[])?;
-    let deployment = scratch.dir.join("source");
+    let deployment = scratch.path().join("source");
     fs::create_dir(&deployment).map_err(|e| format!("create deployment: {e}"))?;
     write(&deployment.join("bzImage"), &read(&kernel)?)?;
     write(&deployment.join("initramfs.cpio"), &installed)?;
-    let root = scratch.dir.join("root");
+    let root = scratch.path().join("root");
     fs::create_dir(&root).map_err(|e| format!("create fixture root: {e}"))?;
     write(&root.join("installed.txt"), b"td installation fixture\n")?;
     let status = runner
@@ -368,14 +418,14 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
     // No volume identity, as the stock template carries none: the guest's
     // `prepare-selector` appends it, and the installed boots read it.
     let selector = initramfs(&base, &common, "selector\n", &[])?;
-    write(&scratch.dir.join("selector.cpio"), &selector)?;
+    write(&scratch.path().join("selector.cpio"), &selector)?;
     let payloads: Vec<_> = protocol::MEDIA_FILES
         .iter()
-        .map(|(iso_name, name)| (*iso_name, scratch.dir.join(name)))
+        .map(|(iso_name, name)| (*iso_name, scratch.path().join(name)))
         .collect();
-    let live = scratch.dir.join("installer.cpio");
+    let live = scratch.path().join("installer.cpio");
     write(&live, &initramfs(&base, &common, "install\n", &extra)?)?;
-    let iso = scratch.dir.join("installer.iso");
+    let iso = scratch.path().join("installer.iso");
     media::write_image_with_payloads(&iso, &kernel, &live, &payloads)?;
     let mut volume_ids = std::collections::BTreeSet::new();
     for (bus, sector_size) in [
@@ -389,59 +439,77 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
             ("optical", FirmwareAttachment::Optical, "/dev/sr0"),
             ("usb", FirmwareAttachment::Usb, "/dev/sda"),
         ] {
+            let native_case = matches!(
+                (bus, sector_size, attachment),
+                (
+                    DiskBus::Virtio,
+                    SectorSize::Bytes512,
+                    FirmwareAttachment::Optical
+                )
+            );
+            if native_case != native {
+                continue;
+            }
             let source_device = if matches!(bus, DiskBus::Ahci) && name == "usb" {
                 "/dev/sdb"
             } else {
                 source_device
             };
             let name = format!("{name}-{}-{}", bus.label(), sector_size.bytes());
-            let mut target = TargetDisk::create(&scratch.dir, &format!("{name}.img"))?;
+            let mut target = TargetDisk::create(scratch.path(), &format!("{name}.img"))?;
             target.sector_size = sector_size;
             target.bus = bus;
-            let vars = scratch.dir.join(format!("{name}-install-vars.fd"));
-            efi::copy_input(&vars_template, &vars)?;
-            println!("   [qemu-install] installing through {name} media");
-            let result = boot_source(
-                &qemu,
-                BootSource::Firmware {
-                    code: &code,
-                    vars: &vars,
-                    attachment,
-                    installation_target: Some(&target),
-                },
-                plan(&iso, true, protocol::INSTALL_MARKER),
-                &scratch.dir,
-                timeout,
-            )?;
-            let uuid = record_volume_identity(&result, &target, &mut volume_ids)?;
-            require_installation(&result, &uuid, source_device, &target)?;
-            require_live_reports(
-                &result,
-                &target,
-                source_device,
-                &iso,
-                true,
-                InventoryBefore::Fresh,
-                Some(&id),
-            )?;
-            require(
-                &result,
-                &format!("{} {}", protocol::SECTOR_BYTES_MARKER, sector_size.bytes()),
-                "target sector geometry",
-            )?;
-            let mut duplicate = TargetDisk::create(&scratch.dir, &format!("{name}-duplicate.img"))?;
+            let mut install = |case: &str, target: &TargetDisk| -> Result<String, String> {
+                let vars = scratch.path().join(format!("{case}-install-vars.fd"));
+                efi::copy_input(&vars_template, &vars)?;
+                println!("   [{label}] installing through {case} media");
+                let result = machine.boot(
+                    BootSource::Firmware {
+                        code: &code,
+                        vars: &vars,
+                        attachment,
+                        installation_target: Some(target),
+                    },
+                    plan(&iso, true, protocol::INSTALL_MARKER),
+                    scratch.path(),
+                    timeout,
+                )?;
+                let uuid = record_volume_identity(&result, target, &mut volume_ids)?;
+                require_installation(&result, &uuid, source_device, target)?;
+                require_live_reports(
+                    &result,
+                    target,
+                    source_device,
+                    &iso,
+                    true,
+                    InventoryBefore::Fresh,
+                    Some(&id),
+                )?;
+                require(
+                    &result,
+                    &format!("{} {}", protocol::SECTOR_BYTES_MARKER, sector_size.bytes()),
+                    "target sector geometry",
+                )?;
+                Ok(uuid)
+            };
+            let uuid = install(&name, &target)?;
+            if native {
+                let fresh = TargetDisk::create(scratch.path(), "second-install.img")?;
+                install("second-optical-virtio-512", &fresh)?;
+            }
+            let mut duplicate =
+                TargetDisk::create(scratch.path(), &format!("{name}-duplicate.img"))?;
             duplicate.sector_size = sector_size;
             duplicate.bus = bus;
             duplicate.copy_volume_identity(&target)?;
-            let vars = scratch.dir.join(format!("{name}-duplicate-vars.fd"));
+            let vars = scratch.path().join(format!("{name}-duplicate-vars.fd"));
             efi::copy_input(&vars_template, &vars)?;
             let refused = concat!(
                 "TD-INSTALL-REFUSED: volume resolution failed: ",
                 "td-boot: ambiguous td volume identity"
             );
-            println!("   [qemu-install] refusing duplicate volume identity before selection");
-            let result = boot_source(
-                &qemu,
+            println!("   [{label}] refusing duplicate volume identity before selection");
+            let result = machine.boot(
                 BootSource::Firmware {
                     code: &code,
                     vars: &vars,
@@ -449,7 +517,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
                     installation_target: Some(&duplicate),
                 },
                 target_plan(&target, protocol::REFUSAL_COMPLETE_MARKER),
-                &scratch.dir,
+                scratch.path(),
                 timeout,
             )?;
             require(
@@ -466,19 +534,19 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
                 (2, protocol::SECOND_BOOT_MARKER),
             ] {
                 let decoy = if count == 2 {
-                    let mut disk = TargetDisk::create(&scratch.dir, &format!("{name}-decoy.img"))?;
+                    let mut disk =
+                        TargetDisk::create(scratch.path(), &format!("{name}-decoy.img"))?;
                     disk.sector_size = sector_size;
                     disk.bus = bus;
                     Some(disk)
                 } else {
                     None
                 };
-                let vars = scratch.dir.join(format!("{name}-boot-{count}-vars.fd"));
+                let vars = scratch.path().join(format!("{name}-boot-{count}-vars.fd"));
                 efi::copy_input(&vars_template, &vars)?;
-                println!("   [qemu-install] cold installed boot {count}, {name} media detached");
+                println!("   [{label}] cold installed boot {count}, {name} media detached");
                 let expected = format!("{marker} {id}");
-                let result = boot_source(
-                    &qemu,
+                let result = machine.boot(
                     BootSource::Firmware {
                         code: &code,
                         vars: &vars,
@@ -490,7 +558,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
                         installation_target: decoy.as_ref(),
                     },
                     target_plan(&target, &expected),
-                    &scratch.dir,
+                    scratch.path(),
                     timeout,
                 )?;
                 let expected_device = format!("/dev/{}", partition_name(bus.name(count == 2), 2));
@@ -498,12 +566,19 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
             }
         }
     }
-    let interrupted_live = scratch.dir.join("interrupted.cpio");
+    let FixtureMachine::Qemu(qemu) = machine else {
+        if volume_ids.len() != 2 {
+            return Err("native-install requires two independent volume identities".into());
+        }
+        println!("PASS: native optical installations with distinct volume identities, duplicate identity refusal and two persistent installed boots across disk reordering");
+        return Ok(());
+    };
+    let interrupted_live = scratch.path().join("interrupted.cpio");
     write(
         &interrupted_live,
         &initramfs(&base, &common, "interrupt\n", &extra)?,
     )?;
-    let interrupted_iso = scratch.dir.join("interrupted.iso");
+    let interrupted_iso = scratch.path().join("interrupted.iso");
     media::write_image_with_payloads(&interrupted_iso, &kernel, &interrupted_live, &payloads)?;
     let kernel_bytes = fs::metadata(&kernel)
         .map_err(|error| error.to_string())?
@@ -512,10 +587,10 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
         ("optical", FirmwareAttachment::Optical, "/dev/sr0"),
         ("usb", FirmwareAttachment::Usb, "/dev/sda"),
     ] {
-        let target = TargetDisk::create(&scratch.dir, &format!("interrupted-{name}.img"))?;
+        let target = TargetDisk::create(scratch.path(), &format!("interrupted-{name}.img"))?;
         let boot = |phase: &str, source: &Path, attachment, live: bool, marker: &str| {
             let vars = scratch
-                .dir
+                .path()
                 .join(format!("interrupted-{name}-{phase}-vars.fd"));
             efi::copy_input(&vars_template, &vars)?;
             boot_source(
@@ -527,7 +602,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
                     installation_target: if live { Some(&target) } else { None },
                 },
                 plan(source, live, marker),
-                &scratch.dir,
+                scratch.path(),
                 timeout,
             )
         };
@@ -607,11 +682,11 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
             ("usb", FirmwareAttachment::Usb, "/dev/sda"),
         ] {
             let mut target =
-                TargetDisk::with_capacity(&scratch.dir, &format!("{case}-{name}.img"), bytes)?;
+                TargetDisk::with_capacity(scratch.path(), &format!("{case}-{name}.img"), bytes)?;
             target.seed_preservation_canaries()?;
             let before = target.fingerprint()?;
             target.read_only = read_only;
-            let vars = scratch.dir.join(format!("{case}-{name}-vars.fd"));
+            let vars = scratch.path().join(format!("{case}-{name}-vars.fd"));
             efi::copy_input(&vars_template, &vars)?;
             println!("   [qemu-install] refusing {case} target through {name} media");
             let refused = boot_source(
@@ -623,7 +698,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
                     installation_target: Some(&target),
                 },
                 refusal_plan(&iso),
-                &scratch.dir,
+                scratch.path(),
                 timeout,
             )?;
             if target.fingerprint()? != before {
@@ -644,21 +719,21 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
             )?;
         }
     }
-    let limited_live = scratch.dir.join("limited-scratch.cpio");
+    let limited_live = scratch.path().join("limited-scratch.cpio");
     write(
         &limited_live,
         &initramfs(&base, &common, "install-scratch\n", &extra)?,
     )?;
-    let limited_iso = scratch.dir.join("limited-scratch.iso");
+    let limited_iso = scratch.path().join("limited-scratch.iso");
     media::write_image_with_payloads(&limited_iso, &kernel, &limited_live, &payloads)?;
     for (name, attachment, source_device) in [
         ("optical", FirmwareAttachment::Optical, "/dev/sr0"),
         ("usb", FirmwareAttachment::Usb, "/dev/sda"),
     ] {
-        let target = TargetDisk::create(&scratch.dir, &format!("scratch-{name}.img"))?;
+        let target = TargetDisk::create(scratch.path(), &format!("scratch-{name}.img"))?;
         target.seed_preservation_canaries()?;
         let before = target.fingerprint()?;
-        let vars = scratch.dir.join(format!("scratch-{name}-vars.fd"));
+        let vars = scratch.path().join(format!("scratch-{name}-vars.fd"));
         efi::copy_input(&vars_template, &vars)?;
         println!(
             "   [qemu-install] refusing exhausted scratch through {name} media before disk writes"
@@ -672,7 +747,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
                 installation_target: Some(&target),
             },
             refusal_plan(&limited_iso),
-            &scratch.dir,
+            scratch.path(),
             timeout,
         )?;
         if target.fingerprint()? != before {
@@ -692,12 +767,12 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
             Some(&id),
         )?;
     }
-    let protected_live = scratch.dir.join("protected-media.cpio");
+    let protected_live = scratch.path().join("protected-media.cpio");
     write(
         &protected_live,
         &initramfs(&base, &common, "protect-media\n", &extra)?,
     )?;
-    let protected_iso = scratch.dir.join("protected-media.iso");
+    let protected_iso = scratch.path().join("protected-media.iso");
     media::write_image_with_payloads(&protected_iso, &kernel, &protected_live, &payloads)?;
     // Model flashing an ISO onto a larger thumbdrive, with usable geometry.
     let medium = OpenOptions::new()
@@ -710,14 +785,14 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
         .and_then(|()| medium.sync_all())
         .map_err(|error| format!("pad private writable USB image: {error}"))?;
     drop(medium);
-    let target = TargetDisk::create(&scratch.dir, "protected-media-target.img")?;
+    let target = TargetDisk::create(scratch.path(), "protected-media-target.img")?;
     target.seed_preservation_canaries()?;
     let source_before = image_fingerprint(&protected_iso)?;
     if !candidate_geometry(source_before.0, 512) {
         return Err("writable USB fixture must fit the ordinary destination geometry".into());
     }
     let target_before = target.fingerprint()?;
-    let vars = scratch.dir.join("protected-media-vars.fd");
+    let vars = scratch.path().join("protected-media-vars.fd");
     efi::copy_input(&vars_template, &vars)?;
     println!(
         "   [qemu-install] refusing raw formatting of mounted writable USB installation media"
@@ -731,7 +806,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
             installation_target: Some(&target),
         },
         plan(&protected_iso, false, protocol::MEDIA_RELEASED_MARKER),
-        &scratch.dir,
+        scratch.path(),
         timeout,
     )?;
     if image_fingerprint(&protected_iso)? != source_before || target.fingerprint()? != target_before
@@ -763,10 +838,10 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
             ("optical", FirmwareAttachment::Optical, "/dev/sr0"),
             ("usb", FirmwareAttachment::Usb, "/dev/sda"),
         ] {
-            let target = TargetDisk::create(&scratch.dir, &format!("{case}-{name}.img"))?;
+            let target = TargetDisk::create(scratch.path(), &format!("{case}-{name}.img"))?;
             target.seed_preservation_canaries()?;
             let before = target.fingerprint()?;
-            let vars = scratch.dir.join(format!("{case}-{name}-vars.fd"));
+            let vars = scratch.path().join(format!("{case}-{name}-vars.fd"));
             efi::copy_input(&vars_template, &vars)?;
             println!("   [qemu-install] refusing {case} {name} media before disk writes");
             let refused = boot_source(
@@ -778,7 +853,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
                     installation_target: Some(&target),
                 },
                 refusal_plan(image),
-                &scratch.dir,
+                scratch.path(),
                 timeout,
             )?;
             // boot_source has reaped QEMU; compare all bytes, including sparse gaps.
@@ -824,7 +899,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
         Ok(())
     };
     // Retain the authentic manifest and replace only one payload.
-    let corrupt_root = scratch.dir.join("corrupt-root.erofs");
+    let corrupt_root = scratch.path().join("corrupt-root.erofs");
     write(&corrupt_root, b"tampered installation payload\n")?;
     let mut corrupt_payloads = payloads.clone();
     let root_payload = corrupt_payloads
@@ -832,7 +907,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
         .find(|(name, _)| *name == "ROOT.EROFS")
         .ok_or("installation media has no root payload")?;
     root_payload.1 = corrupt_root;
-    let corrupt_iso = scratch.dir.join("corrupt-root.iso");
+    let corrupt_iso = scratch.path().join("corrupt-root.iso");
     media::write_image_with_payloads(&corrupt_iso, &kernel, &live, &corrupt_payloads)?;
     refuse("corrupt-root", &corrupt_iso, "root.erofs hash mismatch:")?;
     println!(

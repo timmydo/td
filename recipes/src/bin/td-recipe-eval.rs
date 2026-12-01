@@ -489,8 +489,8 @@ fn main() {
                 die_runner(&e);
             }
         }
-        Some("native-boot-server") => {
-            if let Err(e) = check_runner::native_boot_server_cli(args.get(2..).unwrap_or(&[])) {
+        Some(command @ ("native-boot-server" | "native-install")) => {
+            if let Err(e) = check_runner::native_boot_cli(command, args.get(2..).unwrap_or(&[])) {
                 die_runner(&e);
             }
         }

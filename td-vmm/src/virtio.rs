@@ -8,6 +8,10 @@ pub(super) enum Medium {
     Disk(Block),
     Optical(crate::optical::Drive),
 }
+pub(super) enum Companion {
+    Seed(std::ffi::OsString),
+    InstallTarget(std::ffi::OsString),
+}
 enum Backend {
     Disk(Block),
     Optical(crate::optical::Drive),
@@ -32,6 +36,7 @@ struct Queue {
 pub(super) struct Bus {
     address: u32,
     firmware: bool,
+    pub(super) disk_order: Option<crate::firmware::DiskOrder>,
     incoming: [u8; network::MAX_PACKET],
     pending: usize,
     slots: [Option<Device>; 3],
@@ -39,23 +44,39 @@ pub(super) struct Bus {
 
 impl Bus {
     pub(super) fn new(
-        primary: Option<Medium>,
-        seed: Option<&Path>,
+        mut primary: Option<Medium>,
+        companion: Option<Companion>,
         nic: Option<network::Nic>,
     ) -> io::Result<Self> {
-        let secondary = if let Some(path) = seed {
-            if !matches!(primary, Some(Medium::Disk(_))) {
-                return Err(invalid("--seed-ro needs a primary disk"));
+        let mut disk_order = None;
+        let secondary = match companion {
+            Some(Companion::Seed(path)) if matches!(primary, Some(Medium::Disk(_))) => {
+                let mut disk = Block::open(Path::new(&path), false)?;
+                disk.set_seed_id();
+                Some(disk)
             }
-            let mut disk = Block::open(path, false)?;
-            disk.set_seed_id();
-            Some(disk)
-        } else {
-            None
+            Some(Companion::Seed(_)) => return Err(invalid("--seed-ro needs a primary disk")),
+            Some(Companion::InstallTarget(path)) => {
+                let target = Block::install_target(Path::new(&path))?;
+                match primary {
+                    None => {
+                        disk_order = Some(crate::firmware::PRIMARY_DISK);
+                        primary = Some(Medium::Disk(target));
+                        None
+                    }
+                    Some(Medium::Disk(_)) => {
+                        disk_order = Some(crate::firmware::SECONDARY_DISK);
+                        Some(target)
+                    }
+                    Some(Medium::Optical(_)) => Some(target),
+                }
+            }
+            None => None,
         };
         Ok(Self {
             address: 0,
             firmware: false,
+            disk_order,
             incoming: [0; network::MAX_PACKET],
             pending: 0,
             slots: [
@@ -515,11 +536,16 @@ mod tests {
         let mem = File::create_new(dir.path().join("ram"))?;
         let mut bus = Bus::new(
             Some(Medium::Disk(Block::open(&image, true)?)),
-            Some(&seed),
+            Some(Companion::Seed(seed.clone().into_os_string())),
             None,
         )?;
         assert!(Block::open(&seed, true).is_err());
-        assert!(Bus::new(None, Some(&seed), None).is_err());
+        assert!(Bus::new(
+            None,
+            Some(Companion::Seed(seed.clone().into_os_string())),
+            None
+        )
+        .is_err());
 
         for (slot, base, features) in [(1, 0xc000, 1 << 9), (2, 0xc040, (1 << 9) | (1 << 5))] {
             let address = 0x80000004u32 | slot << 11;

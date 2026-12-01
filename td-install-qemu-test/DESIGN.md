@@ -1,6 +1,6 @@
-# Native QEMU installation fixture
+# Guest installation fixture
 
-This crate is a diagnostic PID-1 program for `td-recipe-eval qemu-install`
+This crate is a diagnostic PID-1 program for `td-recipe-eval native-install`, `qemu-install`
 and the live installation phases of `qemu-install-system`,
 `qemu-install-encrypted` and `qemu-boot-encrypted`.
 It is built from source through the ordinary Rust recipe graph and is never packed
@@ -18,8 +18,13 @@ refuses outside PID 1 and admits exactly one whole virtio, SCSI-named AHCI
 or NVMe namespace target with that serial; it accepts no command-line
 destination. This is test identification, not a real installer
 authorization mechanism. Firmware variables are private copies, networking is disabled,
-and the host boot runner owns deadlines and QEMU teardown. Each boot defaults
-to 180 seconds; a positive TD_QEMU_BOOT_TIMEOUT_SECS overrides that limit.
+and the host boot runner owns deadlines and guest teardown. The optical
+installation on a 512-byte virtio disk runs on td-vmm with pinned OVMF.
+Two independent installations from that ISO must produce distinct UUIDs.
+The host boots the first installed disk with a duplicate volume identity, alone
+and after a blank disk. The other controller and media cases run under
+QEMU. Each fixture boot defaults to 180 seconds. A positive
+TD_QEMU_BOOT_TIMEOUT_SECS overrides that limit.
 Target discovery also retries a matched node that has not yet appeared in
 /dev or whose read-only open returns ENXIO, within its thirty-second
 deadline. Other metadata/open errors and non-block nodes refuse.
@@ -259,8 +264,9 @@ identity must refuse before deployment selection. This is an identity
 collision fixture, not a second mountable filesystem. First normal boot
 uses the destination alone; the second attaches a fresh blank disk on the
 same bus first, moving the destination from /dev/vda2 to /dev/vdb2 for
-virtio or /dev/sda2 to /dev/sdb2 for AHCI. Firmware still
-boots the destination by explicit boot index. Both phases must report the
+virtio or /dev/sda2 to /dev/sdb2 for AHCI. QEMU gives the destination
+an explicit boot index. On td-vmm, a firmware boot-order entry names
+the installed disk at its current PCI address on both detached boots. Both phases must report the
 expected device and preserve the same UUID across those cold boots.
 
 The fixed selector verifies and kexecs the installed tiny deployment. Its
@@ -323,8 +329,7 @@ not by itself demonstrate a UUID discovery defect. AHCI targets are
 restricted to 512-byte logical sectors before constructing QEMU arguments;
 QEMU ide-hd does not support the virtio 4Kn case.
 The same ISO bytes serve all target buses.
-The complete small oracle has fifty-nine boots, all with fresh private firmware
-variables. Interruption and refusal cases retain virtio/512-byte geometry;
+Every fixture boot uses fresh private firmware variables. Interruption and refusal cases retain virtio/512-byte geometry;
 the full-system diagnostic installs through both media attachments onto
 virtio and AHCI at 512-byte geometry, then boots each installation twice
 with media detached and a same-bus preceding decoy on the second boot.
