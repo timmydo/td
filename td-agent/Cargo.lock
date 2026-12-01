@@ -136,3 +136,6 @@ dependencies = [
 [[package]]
 name = "td-url"
 version = "0.1.0"
+dependencies = [
+ "td-std",
+]

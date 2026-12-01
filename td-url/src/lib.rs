@@ -1,11 +1,15 @@
-//! URLs as td fetches them, std alone: the strict form td-agent's
+//! URLs as td fetches them, no_std over td-std's heap types
+//! (td-std/DESIGN.md): the strict form td-agent's
 //! `web_fetch` judges a destination by (`Url`, `Destination`), and the
 //! browser's references on top of it (`resolve`, `address`), which take
 //! what a document or a person wrote and either reduce it to that strict
 //! form or say why not. A reference is never read one way here and
 //! another by the fetch service: everything this crate hands back parses
 //! again through `Url::parse`.
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
+
+use td_std::prelude::*;
 
 /// The longest URL taken.
 pub const MAX_URL: usize = 2048;
@@ -25,7 +29,7 @@ impl Destination {
         let wrong = || format!("{text:?} is not a host with an optional port");
         let (host, port) = if let Some(rest) = text.strip_prefix('[') {
             let (inner, after) = rest.split_once(']').ok_or_else(wrong)?;
-            let v6 = inner.parse::<std::net::Ipv6Addr>().map_err(|_| wrong())?;
+            let v6 = inner.parse::<core::net::Ipv6Addr>().map_err(|_| wrong())?;
             let port = match after {
                 "" => None,
                 after => Some(after.strip_prefix(':').ok_or_else(wrong)?),
@@ -67,7 +71,7 @@ impl Destination {
 /// address. The egress relay's `parse_host` (net/src/egress.rs) holds
 /// the same rule.
 pub fn dns_or_v4(host: &str) -> Option<String> {
-    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+    if host.parse::<core::net::Ipv4Addr>().is_ok() {
         return Some(host.to_string());
     }
     let name = host.strip_suffix('.').unwrap_or(host);
