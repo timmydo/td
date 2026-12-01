@@ -724,7 +724,7 @@ Checks: affected-checks --committed-only (green)
         assert!(p.iter().any(|s| s.contains("malformed Reviewed-by")));
         assert!(p
             .iter()
-            .any(|s| s == "no frontier subagent review (GPT Astra or Claude Fable)"));
+            .any(|s| s == "no frontier review (GPT Astra or Claude Fable)"));
     }
 
     /// git matches its own trailer tokens case-insensitively, and an agent that

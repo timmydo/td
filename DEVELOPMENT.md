@@ -1470,14 +1470,18 @@ and records results.
 
 # Code review
 
-Each commit gets one independent review at high effort. Choose the newest
-available release of the model for the harness performing the work.
+Each commit gets one independent review at high effort by a frontier
+model: the newest available release of GPT Astra or Claude Fable. Any
+harness may carry it, whichever is performing the work; an agent short
+of one model's credit may use the other's harness. The usual routes:
 
-| Harness | Reviewer |
-| --- | --- |
-| Codex | Fresh GPT Astra subagent |
-| Claude Code | Fresh Claude Fable subagent |
-| td-agent | Fable via `td-agent review --commit COMMIT_ID --model fable-latest --effort high` |
+| Route | Reviewer | Recorded as |
+| --- | --- | --- |
+| Codex subagent | Fresh GPT Astra subagent | `subagent/gpt-6.2-astra` |
+| Claude Code subagent | Fresh Claude Fable subagent | `subagent/claude-fable-5-2` |
+| Codex CLI | `codex exec` with GPT Astra, read-only | `codex/gpt-6.2-astra` |
+| Claude CLI | `claude -p` with Claude Fable | `claude/claude-fable-5-2` |
+| td-agent | `td-agent review --commit COMMIT_ID --model fable-latest --effort high`, or a concrete GPT Astra id | `td-agent/anthropic/claude-fable-5.2`, `td-agent/openai/gpt-6.2-astra` |
 
 Give the reviewer the repository and full commit ID in a fresh context.
 Ask it to inspect the complete commit, relevant instructions and surrounding
@@ -1501,11 +1505,18 @@ Review-effort: high
 Checks: <checks actually run>
 ```
 
-Claude Code records its concrete Fable ID, such as
-`subagent/claude-fable-5-2`. td-agent records the resolved provider ID,
-such as `td-agent/anthropic/claude-fable-5.2`. Both `ready` and
-`td-review` apply this rule to every commit awaiting landing, including
-commits on branches opened under the previous policy.
+The first part names the route the table gives, the second the concrete
+model as that route spells it: the Codex and Claude CLIs name the bare
+model, `gpt-6.2-astra` or `claude-fable-5-2`, whichever CLI carried it;
+td-agent records the resolved provider ID, such as
+`anthropic/claude-fable-5.2` or `openai/gpt-6.2-astra`. A subagent
+record keeps its older spellings: an optional `openai/` or `anthropic/`
+prefix, and `fable-` for `claude-fable-`. A harness outside the table,
+an alias such as `fable-latest`, a CLI or td-agent record in another
+route's spelling, or a model other than Astra or Fable is refused by
+name. Both `ready` and `td-review`
+apply this rule to every commit awaiting landing, including commits on
+branches opened under the previous policy.
 
 Keep disposable reports in the owning worktree's
 `.td-build-cache/agent-scratch/` and remove them after recording the

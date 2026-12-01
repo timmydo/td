@@ -40,36 +40,51 @@ fn version(text: &str) -> bool {
     text.split('.').all(version_part)
 }
 
-fn frontier_reviewer(tool: &str, model: &str) -> bool {
-    if tool == "td-agent" {
-        return model
-            .strip_prefix("anthropic/claude-fable-")
-            .is_some_and(version);
-    }
-    if tool != "subagent" {
-        return false;
-    }
-    if model
-        .strip_prefix("openai/")
-        .unwrap_or(model)
+fn astra(model: &str) -> bool {
+    model
         .strip_prefix("gpt-")
         .and_then(|m| m.strip_suffix("-astra"))
         .is_some_and(version)
-    {
-        return true;
-    }
-    let base = model.strip_prefix("anthropic/").unwrap_or(model);
-    let Some(release) = base
-        .strip_prefix("claude-fable-")
-        .or_else(|| base.strip_prefix("fable-"))
-    else {
-        return false;
-    };
-    // Claude Code spells a release like 5.2 as 5-2.
+}
+
+/// Claude Code spells a release like 5.2 as 5-2.
+fn fable_release(release: &str) -> bool {
     version(release)
         || release
             .split_once('-')
             .is_some_and(|(major, minor)| version_part(major) && version_part(minor))
+}
+
+/// Any frontier model through a known harness counts; each harness spells
+/// the identity its own way, and a typo of either part is named.
+fn frontier_reviewer(tool: &str, model: &str) -> bool {
+    match tool {
+        // The provider's concrete id.
+        "td-agent" => {
+            model
+                .strip_prefix("anthropic/claude-fable-")
+                .is_some_and(version)
+                || model.strip_prefix("openai/").is_some_and(astra)
+        }
+        // The CLIs' bare model ids, Fable's release dashed.
+        "codex" | "claude" => {
+            astra(model)
+                || model
+                    .strip_prefix("claude-fable-")
+                    .and_then(|release| release.split_once('-'))
+                    .is_some_and(|(major, minor)| version_part(major) && version_part(minor))
+        }
+        "subagent" => {
+            if astra(model.strip_prefix("openai/").unwrap_or(model)) {
+                return true;
+            }
+            let base = model.strip_prefix("anthropic/").unwrap_or(model);
+            base.strip_prefix("claude-fable-")
+                .or_else(|| base.strip_prefix("fable-"))
+                .is_some_and(fable_release)
+        }
+        _ => false,
+    }
 }
 
 pub fn parse(message: &str) -> Record {
@@ -121,7 +136,7 @@ pub fn problems(message: &str, paths: &[String]) -> Vec<String> {
             out.push(format!("docs-only waiver touches {path}"));
         }
     } else if !record.frontier {
-        out.push("no frontier subagent review (GPT Astra or Claude Fable)".into());
+        out.push("no frontier review (GPT Astra or Claude Fable)".into());
     } else if !record.high_effort {
         out.push("missing Review-effort: high".into());
     }

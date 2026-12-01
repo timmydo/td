@@ -226,8 +226,8 @@ boundaries are:
 
 # Code review
 
-- Each commit gets one independent frontier-model subagent review at high
-  effort. Follow `DEVELOPMENT.md` for model selection, the review record
+- Each commit gets one independent frontier-model review at high effort.
+  Follow `DEVELOPMENT.md` for model selection, the review record
   and confirmation after fixes. Ask the user if passes stop converging.
 - The acting agent reconciles every finding and records its own summary,
   the concrete reviewer identity, and checks in the commit message.

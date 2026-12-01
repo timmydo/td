@@ -29,24 +29,87 @@ Reviewed-by: td-agent/anthropic/claude-fable-5.2
 Review-effort: high
 Checks: green
 
-case astra-via-api not-ready paths=src/a.rs
+case astra-via-api ready paths=src/a.rs
 subject
 
 Reviewed-by: td-agent/openai/gpt-6.2-astra
 Review-effort: high
 Checks: green
 
-case astra-via-cli not-ready paths=src/a.rs
+case astra-via-cli ready paths=src/a.rs
 subject
 
 Reviewed-by: codex/gpt-6.2-astra
 Review-effort: high
 Checks: green
 
-case fable-via-cli not-ready paths=src/a.rs
+case fable-via-cli ready paths=src/a.rs
 subject
 
 Reviewed-by: claude/claude-fable-5-2
+Review-effort: high
+Checks: green
+
+case api-astra-short not-ready paths=src/a.rs
+subject
+
+Reviewed-by: td-agent/gpt-6.2-astra
+Review-effort: high
+Checks: green
+
+case api-alias not-ready paths=src/a.rs
+subject
+
+Reviewed-by: td-agent/openai/gpt-astra-latest
+Review-effort: high
+Checks: green
+
+case cli-not-frontier not-ready paths=src/a.rs
+subject
+
+Reviewed-by: codex/gpt-6.2-sol
+Review-effort: high
+Checks: green
+
+case fable-via-codex ready paths=src/a.rs
+subject
+
+Reviewed-by: codex/claude-fable-5-2
+Review-effort: high
+Checks: green
+
+case astra-via-claude ready paths=src/a.rs
+subject
+
+Reviewed-by: claude/gpt-6.2-astra
+Review-effort: high
+Checks: green
+
+case cli-fable-short not-ready paths=src/a.rs
+subject
+
+Reviewed-by: claude/fable-5-2
+Review-effort: high
+Checks: green
+
+case cli-provider-fable not-ready paths=src/a.rs
+subject
+
+Reviewed-by: claude/anthropic/claude-fable-5.2
+Review-effort: high
+Checks: green
+
+case cli-provider-astra not-ready paths=src/a.rs
+subject
+
+Reviewed-by: codex/openai/gpt-6.2-astra
+Review-effort: high
+Checks: green
+
+case cli-fable-dotted not-ready paths=src/a.rs
+subject
+
+Reviewed-by: claude/claude-fable-5.2
 Review-effort: high
 Checks: green
 
