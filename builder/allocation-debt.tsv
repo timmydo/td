@@ -498,8 +498,8 @@ recipes/src/bin/td_recipe_eval/checks/qemu_boot/feed.rs	allocating-conversion	3
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/feed.rs	allocation-macro	7
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/guest_screens.rs	allocating-conversion	6
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/guest_screens.rs	allocation-macro	24
-recipes/src/bin/td_recipe_eval/checks/qemu_boot/host_login.rs	allocating-conversion	30
-recipes/src/bin/td_recipe_eval/checks/qemu_boot/host_login.rs	allocation-macro	34
+recipes/src/bin/td_recipe_eval/checks/qemu_boot/host_login.rs	allocating-conversion	27
+recipes/src/bin/td_recipe_eval/checks/qemu_boot/host_login.rs	allocation-macro	30
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/host_login.rs	unchecked-growth-or-clone	2
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/install.rs	allocating-constructor	3
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/install.rs	allocating-conversion	88

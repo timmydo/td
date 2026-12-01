@@ -176,7 +176,10 @@ deployment and kexec handoff, fresh identity, steady health and SSH login
 with the baked account and key from its peer. A separate cold boot of the
 published server ISO on the optical drive checks the live selector's
 deployment ID and the UUID of the volume on `/dev/ram0`, the ISO account's
-SSH login and unchanged ISO bytes. `qemu-boot-server` retains NVMe,
+SSH login and unchanged ISO bytes. On both published images the peer checks
+the account's service observation rights, adds a previously refused key,
+requests a PTY and compares a 2 MiB file after a rekeyed upload and
+download. `qemu-boot-server` retains NVMe,
 NoCloud on AHCI and host OpenSSH interoperability.
 
 With `--control SOCKET`, the initialized machine binds a mode-0600 Unix

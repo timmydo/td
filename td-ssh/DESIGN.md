@@ -872,14 +872,15 @@ reach the jail.
   back; one that stays so fails the boot. `TD-SSHD-OK` cannot reach the child that reads
   an account's own keys, since its key is in the first file and the search stops there,
   or the signer's jail, since `exec` has no handshake and only a rekey asks it for
-  anything. On the published NVMe disk boot, `qemu-boot-server`
-  uses the host's SSH client to check these by name: a key the account writes to its own `~/.ssh/authorized_keys`, then a login by
-  it; a session through `cat` under `RekeyLimit=1M`, 2 MiB by digest, with the client's
-  log saying a rekey happened; `ssh -tt`, whose program finds `/dev/pts/`; and the payload
-  written to a file through a command's stdin and read back through another's stdout, by
-  digest. The account's key needs the
-  ordinary form of the policy, so a boot whose login directory is invalid fails that
-  login by name. No other boot leg runs these. This boot exercises the
+  anything. On both published server images, the `native-boot-server` peer
+  offers an unrelated key, requires a refusal, then logs in with the
+  provisioned key to append the refused key to the account's own
+  `~/.ssh/authorized_keys`. A new login with that key must return the
+  account's name. The peer also requests a PTY, uploads 2 MiB with
+  `RekeyLimit=1M`, checks the client's completed rekey count, and compares
+  the downloaded file byte for byte. On the published NVMe disk,
+  `qemu-boot-server` uses the host SSH client to exercise PTY allocation,
+  rekey and file transfer with an independent implementation. These boots exercise the
   privileged server paths: `--single-user` exercises no `chroot`, credential switch or
   uid change, and neither do the tests above.
 

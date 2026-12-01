@@ -651,6 +651,8 @@ partition and the published live ISO from a read-only virtio-scsi CD-ROM
 using pinned OVMF. The live selector must find `/dev/sr0` and boot the
 composed deployment on its fresh RAM volume. For each image a second KVM
 guest checks the baked SSH account and key against the console fingerprint.
+It exercises service status and log access, refusal of service control,
+an account-owned SSH key, a PTY and a 2 MiB transfer across a rekey.
 The step also boots the server selector directly and checks a
 synced write across two cold boots of a private Btrfs disk. A first boot
 with a read-only NoCloud disk verifies the hostname and the exact installed

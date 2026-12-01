@@ -25,8 +25,11 @@ export PATH=/bin HOME=/root USER=root
 /bin/td-netd up eth0
 /bin/td-ssh-keygen -q -t ed25519 -N '' -f /run/stranger
 account=$(/bin/td-util cat /root/account)
+client() {
+    /bin/td-ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/run/known "$@"
+}
 ssh() {
-    /bin/td-ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/run/known -i "$1" "${2:-$account}@192.0.2.2" id -un
+    client -i "$1" "${2:-$account}@192.0.2.2" id -un
 }
 who=$(ssh /root/metadata)
 [ "$who" = "$account" ]
@@ -52,6 +55,32 @@ ssh /run/stranger > /run/refusal 2>&1 || rc=$?
 [ "$rc" = 255 ]
 [ "$(/bin/td-util cat /run/refusal)" = "$account@192.0.2.2: Permission denied (publickey)." ]
 echo TD-PEER-STRANGER-REFUSED
+if [ -f /root/session-payload ]; then
+    session() { client -i "$identity" -l "$account" "$@"; }
+    status=$(session 192.0.2.2 '/bin/td-svc status sshd && /bin/cat /var/log/svc/sshd.log >/dev/null')
+    case "$status" in "sshd "*" pid="*" failures="*) ;; *) exit 1 ;; esac
+    rc=0
+    session 192.0.2.2 '/bin/td-svc stop sshd' > /run/stop-out 2> /run/stop-err || rc=$?
+    [ "$rc" = 1 ]
+    case "$(/bin/td-util cat /run/stop-err)" in *"/run/td-svc/control: Permission denied"*) ;; *) exit 1 ;; esac
+    echo TD-PEER-SERVICE-OBSERVED
+    session 192.0.2.2 'umask 077 && /bin/mkdir -p .ssh && /bin/cat >> .ssh/authorized_keys' < /run/stranger.pub
+    who=$(ssh /run/stranger)
+    [ "$who" = "$account" ]
+    echo TD-PEER-ACCOUNT-KEY-OK
+    pty=$(session -tt 192.0.2.2 '/bin/td-util readlink /proc/self/fd/0' </dev/null)
+    case "$pty" in /dev/pts/[0-9]*) ;; *) exit 1 ;; esac
+    echo TD-PEER-PTY-OK
+    session -v -o RekeyLimit=1M 192.0.2.2 '/bin/cat > copied-payload' < /root/session-payload 2> /run/rekey
+    rekeyed=no
+    while read -r level action count unit; do
+        if [ "$level" = debug1: ] && [ "$action" = rekeyed ] && [ "$unit" = times ] && [ "$count" -gt 0 ]; then rekeyed=yes; fi
+    done < /run/rekey
+    [ "$rekeyed" = yes ]
+    session 192.0.2.2 '/bin/cat copied-payload && /bin/rm copied-payload' > /run/received
+    /bin/td-util cmp /root/session-payload /run/received
+    echo TD-PEER-REKEY-COPY-OK
+fi
 /bin/td-init reboot -f
 "#;
 
@@ -94,6 +123,7 @@ pub(super) struct Peer {
     pub(super) cloud: Option<&'static str>,
     kernel: PathBuf,
     initrd: PathBuf,
+    sessions: bool,
 }
 
 pub(super) fn child(parent: &Path, leaf: &str) -> Result<PathBuf, String> {
@@ -213,7 +243,28 @@ impl Peer {
             public_key,
             kernel,
             initrd,
+            sessions: false,
         })
+    }
+
+    pub(super) fn published(
+        runner: &RecipeCheckRunner,
+        root: &Path,
+        account: &str,
+    ) -> Result<Self, String> {
+        let mut peer = Self::prepare(runner, root, account, None)?;
+        let payload = super::super::host_login::payload()?;
+        let archive = td_engine::cpio::build(&[file("root/session-payload", 0o400, &payload)])?;
+        let len = fs::metadata(&peer.initrd)
+            .map_err(|e| error("stat peer archive", e))?
+            .len();
+        super::super::append_initramfs(
+            &peer.initrd,
+            usize::try_from(len).map_err(|e| error("peer archive size", e))?,
+            &archive,
+        )?;
+        peer.sessions = true;
+        Ok(peer)
     }
 
     fn spawn(
@@ -277,9 +328,20 @@ impl Peer {
         let expected = line(format_args!("TD-PEER-HOSTKEY {key}"))?;
         let start = Instant::now();
         let timeout = super::super::boot_timeout();
+        let basic = ["TD-PEER-LOGIN-OK", &expected, "TD-PEER-STRANGER-REFUSED"];
+        let [login, key, refusal] = basic;
+        let published = [
+            login,
+            key,
+            refusal,
+            "TD-PEER-SERVICE-OBSERVED",
+            "TD-PEER-ACCOUNT-KEY-OK",
+            "TD-PEER-PTY-OK",
+            "TD-PEER-REKEY-COPY-OK",
+        ];
         observe(
             &mut serial,
-            &["TD-PEER-LOGIN-OK", &expected, "TD-PEER-STRANGER-REFUSED"],
+            if self.sessions { &published } else { &basic },
             End::Reboot,
             start,
             timeout,

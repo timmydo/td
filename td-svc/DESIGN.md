@@ -1384,8 +1384,8 @@ one administrator, so that is the point. The group cannot write a log
 or a directory, cannot connect to the control socket, and gains no
 other file: a log outside `/var/log/svc` is not shared.
 
-`qemu-boot-server`'s logins include one as the provisioned account
-that runs `td-svc status sshd`, reads `/var/log/svc/sshd.log` and
+On both published server images, the `native-boot-server` SSH peer logs
+in as the provisioned account. It runs `td-svc status sshd`, reads `/var/log/svc/sshd.log` and
 asks `td-svc stop sshd`: the status line and the read must succeed and
 the stop must be refused at the control socket's permission. The
 health probe that reads the primary's supplementary groups back

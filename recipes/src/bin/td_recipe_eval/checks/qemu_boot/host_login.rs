@@ -5,9 +5,8 @@
 //! provisioned account and refused as root, one the server was never
 //! given must be refused, and one only instance metadata offers, from a
 //! NoCloud seed or a mock EC2 IMDS, must be admitted as that account on
-//! the boot that metadata reaches alone. Then the daemon's stages no other
-//! leg reaches as root: the reader of the account's own keys, the signer's
-//! jail at a rekey, a PTY and a file copied each way.
+//! the boot that metadata reaches alone. The host client also exercises the
+//! signer's jail at a rekey, requests a PTY and copies a file each way.
 
 use std::cell::{Cell, RefCell};
 use std::fs::{self, File};
@@ -24,8 +23,6 @@ const ATTEMPT_LIMIT: Duration = Duration::from_secs(60);
 const PROVISIONED_KEY: &str = "provisioned";
 const METADATA_KEY: &str = "metadata";
 const STRANGER_KEY: &str = "stranger";
-/// Only ever in the account's own `~/.ssh/authorized_keys`.
-const ACCOUNT_KEY: &str = "account";
 /// The bytes the rekeyed session and the copy carry, as a file beside the keys.
 const PAYLOAD: &str = "payload";
 const PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
@@ -37,31 +34,18 @@ const COPY_UP: &str = "/bin/cat > copied-payload";
 const COPY_DOWN: &str = "/bin/cat copied-payload && /bin/rm copied-payload";
 const PTY_DEVICES: &str = "/dev/pts/";
 
-/// What the observe login runs: status through the status socket, a
-/// service log, and a stop the account may not ask for.
-const OBSERVE: &str = "/bin/td-svc status sshd && /bin/cat /var/log/svc/sshd.log >/dev/null \
-                       && echo log-readable; /bin/td-svc stop sshd; echo stop=$?";
-
 /// One login, in the order they run.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Attempt {
     /// The provisioned key as the provisioned account: the remote `id -un`
     /// prints its name.
     Provisioned,
-    /// The same login observing: `OBSERVE` reads sshd's status and log and
-    /// is refused a stop (td-svc/DESIGN.md §8, "Observation").
-    Observe,
     /// The seed's key as that account: admitted only on a seeded boot.
     Metadata,
     /// A key the server was never given, as that account: refused.
     Stranger,
     /// The provisioned key as root: refused, root having no SSH login.
     Root,
-    /// The provisioned login writes `ACCOUNT_KEY` to the account's own file.
-    WriteAccountKey,
-    /// That key: admitted only by the child that reads the file as the account,
-    /// the root-owned files the monitor reads first not holding it.
-    AccountKey,
     /// A session through `cat` under a limit that forces rekeys, each needing a
     /// signature from the jailed signer, which exec's handshake cannot show.
     RekeyedSession,
@@ -75,12 +59,9 @@ enum Attempt {
 
 const ATTEMPTS: &[Attempt] = &[
     Attempt::Provisioned,
-    Attempt::Observe,
     Attempt::Metadata,
     Attempt::Stranger,
     Attempt::Root,
-    Attempt::WriteAccountKey,
-    Attempt::AccountKey,
     Attempt::RekeyedSession,
     Attempt::Pty,
     Attempt::CopyUp,
@@ -91,16 +72,13 @@ impl Attempt {
     fn key(self) -> &'static str {
         match self {
             Attempt::Provisioned
-            | Attempt::Observe
             | Attempt::Root
-            | Attempt::WriteAccountKey
             | Attempt::RekeyedSession
             | Attempt::Pty
             | Attempt::CopyUp
             | Attempt::CopyDown => PROVISIONED_KEY,
             Attempt::Metadata => METADATA_KEY,
             Attempt::Stranger => STRANGER_KEY,
-            Attempt::AccountKey => ACCOUNT_KEY,
         }
     }
 
@@ -108,9 +86,6 @@ impl Attempt {
     fn admitted(self, seeded: bool) -> bool {
         match self {
             Attempt::Provisioned
-            | Attempt::Observe
-            | Attempt::WriteAccountKey
-            | Attempt::AccountKey
             | Attempt::RekeyedSession
             | Attempt::Pty
             | Attempt::CopyUp
@@ -124,12 +99,9 @@ impl Attempt {
     fn label(self) -> &'static str {
         match self {
             Attempt::Provisioned => "provisioned-login",
-            Attempt::Observe => "observe-login",
             Attempt::Metadata => "metadata-login",
             Attempt::Stranger => "stranger-login",
             Attempt::Root => "root-login",
-            Attempt::WriteAccountKey => "write-account-key",
-            Attempt::AccountKey => "account-key-login",
             Attempt::RekeyedSession => "rekeyed-session",
             Attempt::Pty => "pty-session",
             Attempt::CopyUp => "copy-up",
@@ -148,25 +120,20 @@ impl Attempt {
     fn is_stage(self) -> bool {
         matches!(
             self,
-            Attempt::WriteAccountKey
-                | Attempt::AccountKey
-                | Attempt::RekeyedSession
-                | Attempt::Pty
-                | Attempt::CopyUp
-                | Attempt::CopyDown
+            Attempt::RekeyedSession | Attempt::Pty | Attempt::CopyUp | Attempt::CopyDown
         )
     }
 }
 
 /// Bytes that are not their own neighbours, so a dropped or repeated block shows.
-fn payload() -> Vec<u8> {
+pub(super) fn payload() -> Result<Vec<u8>, String> {
+    let mut bytes = td_engine::allocation::filled(PAYLOAD_BYTES, 0).map_err(|_| String::new())?;
     let mut state = 0xcbf2_9ce4_8422_2325u64;
-    (0..PAYLOAD_BYTES)
-        .map(|_| {
-            state = state.wrapping_mul(0x0000_0100_0000_01b3) ^ (state >> 29);
-            state.to_le_bytes().first().copied().unwrap_or(0)
-        })
-        .collect()
+    for byte in &mut bytes {
+        state = state.wrapping_mul(0x0000_0100_0000_01b3) ^ (state >> 29);
+        *byte = state as u8;
+    }
+    Ok(bytes)
 }
 
 fn digest(bytes: &[u8]) -> Vec<u8> {
@@ -227,7 +194,7 @@ impl HostLogin {
             ));
         }
         fs::create_dir(home).map_err(|error| format!("create {}: {error}", home.display()))?;
-        for key in [PROVISIONED_KEY, METADATA_KEY, STRANGER_KEY, ACCOUNT_KEY] {
+        for key in [PROVISIONED_KEY, METADATA_KEY, STRANGER_KEY] {
             let status = Command::new(&keygen)
                 .env_clear()
                 .env("HOME", home)
@@ -246,7 +213,7 @@ impl HostLogin {
             }
         }
         let payload_path = home.join(PAYLOAD);
-        fs::write(&payload_path, payload())
+        fs::write(&payload_path, payload()?)
             .map_err(|error| format!("write {}: {error}", payload_path.display()))?;
         let public = home.join(format!("{PROVISIONED_KEY}.pub"));
         let public = fs::read_to_string(&public)
@@ -326,19 +293,6 @@ impl HostLogin {
         }
     }
 
-    /// The line the account's own file ends up holding, written by the account.
-    fn write_account_key(&self) -> Result<String, String> {
-        let path = self.home.join(format!("{ACCOUNT_KEY}.pub"));
-        let line = fs::read_to_string(&path)
-            .map_err(|error| format!("read {}: {error}", path.display()))?;
-        Ok(format!(
-            "/bin/mkdir -p .ssh && /bin/td-util chmod 0700 .ssh && \
-             /bin/td-util printf '%s\\n' '{}' > .ssh/authorized_keys && \
-             /bin/td-util chmod 0600 .ssh/authorized_keys && echo written",
-            line.trim_end()
-        ))
-    }
-
     fn attempt(&self, attempt: Attempt) -> Result<Child, String> {
         let output = |stream: &str| {
             let path = self.home.join(format!("{}.{stream}", attempt.label()));
@@ -358,13 +312,7 @@ impl HostLogin {
         if attempt == Attempt::RekeyedSession {
             command.args(["-o", REKEY_LIMIT]);
         }
-        let write_key = match attempt {
-            Attempt::WriteAccountKey => self.write_account_key()?,
-            _ => String::new(),
-        };
         let remote: &[&str] = match attempt {
-            Attempt::Observe => &[OBSERVE],
-            Attempt::WriteAccountKey => &[write_key.as_str()],
             Attempt::RekeyedSession => &["/bin/cat"],
             Attempt::Pty => &["/bin/td-util", "readlink", "/proc/self/fd/0"],
             Attempt::CopyUp => &[COPY_UP],
@@ -399,11 +347,15 @@ impl HostLogin {
         };
         if attempt.is_stage() {
             let carried = self.home.join(format!("{}.stdout", attempt.label()));
-            let same = fs::read(&carried).is_ok_and(|bytes| digest(&bytes) == digest(&payload()));
             let carries = matches!(attempt, Attempt::RekeyedSession | Attempt::CopyDown);
+            let same = if carries {
+                let expected = digest(&payload()?);
+                fs::read(&carried).is_ok_and(|bytes| digest(&bytes) == expected)
+            } else {
+                false
+            };
             return judge_stage(
                 attempt,
-                self.account.name(),
                 code,
                 // A payload is no text to quote back.
                 &if carries {
@@ -426,9 +378,8 @@ impl HostLogin {
     }
 }
 
-/// Admitted means exit 0 and the account's name alone on stdout, or for the
-/// observe login sshd's status line, the log read and the stop refused for
-/// want of the control socket; refused means ssh's own exit 255 with nothing
+/// Admitted means exit 0 and the account's name alone on stdout.
+/// Refused means ssh's own exit 255 with nothing
 /// on stdout and sshd's "Permission denied", which a connection or host-key
 /// failure does not print.
 fn judge(
@@ -439,15 +390,7 @@ fn judge(
     stdout: &str,
     stderr: &str,
 ) -> Result<(), String> {
-    let passed = if attempt == Attempt::Observe {
-        let lines: Vec<&str> = stdout.lines().collect();
-        code == Some(0)
-            && matches!(lines.as_slice(), [status, "log-readable", "stop=1"]
-                if status.starts_with("sshd ")
-                    && status.contains(" pid=")
-                    && status.contains(" failures="))
-            && stderr.contains("/run/td-svc/control: Permission denied")
-    } else if admitted {
+    let passed = if admitted {
         code == Some(0) && stdout == format!("{account}\n")
     } else {
         code == Some(255) && stdout.is_empty() && stderr.contains("Permission denied")
@@ -461,9 +404,7 @@ fn judge(
          {stderr:?}",
         attempt.key(),
         attempt.user(account),
-        if attempt == Attempt::Observe {
-            "admitted, shown sshd's status and log, and refused a stop"
-        } else if admitted {
+        if admitted {
             "admitted and printed the account's name"
         } else {
             "refused"
@@ -475,21 +416,12 @@ fn judge(
 /// digest, for the two stages that carry it.
 fn judge_stage(
     attempt: Attempt,
-    account: &str,
     code: Option<i32>,
     stdout: &str,
     stderr: &str,
     same: bool,
 ) -> Result<(), String> {
     let (stage, passed) = match attempt {
-        Attempt::WriteAccountKey => (
-            "writing a key to the account's ~/.ssh/authorized_keys",
-            stdout == "written\n",
-        ),
-        Attempt::AccountKey => (
-            "a login by the key only the account's own file holds, read as the account",
-            stdout == format!("{account}\n"),
-        ),
         Attempt::RekeyedSession => (
             "a session across a rekey, by digest, the jailed signer signing it",
             same && rekeys_said(stderr) > 0,
@@ -674,32 +606,6 @@ mod tests {
                 assert!(judge(attempt, "ada", false, code, stdout, stderr).is_err());
             }
         }
-        let refused = "td-svc: /run/td-svc/control: Permission denied (os error 13); \
-                       is td-svc running?\n";
-        let observed = "sshd running pid=412 failures=0\nlog-readable\nstop=1\n";
-        assert!(judge(Attempt::Observe, "ada", true, Some(0), observed, refused).is_ok());
-        for (stdout, stderr) in [
-            // The status socket was not reached, or the log not read.
-            ("stop=1\n", refused),
-            ("sshd running pid=412 failures=0\nstop=1\n", refused),
-            // The stop went through, or failed for another reason.
-            (
-                "sshd running pid=412 failures=0\nlog-readable\nstop=0\n",
-                "",
-            ),
-            (
-                observed,
-                "td-svc: /run/td-svc/control: No such file or directory",
-            ),
-            (
-                "ada running pid=1 failures=0\nlog-readable\nstop=1\n",
-                refused,
-            ),
-        ] {
-            assert!(judge(Attempt::Observe, "ada", true, Some(0), stdout, stderr).is_err());
-        }
-        assert_eq!(Attempt::Observe.key(), PROVISIONED_KEY);
-        assert_eq!(Attempt::Observe.user("ada"), "ada");
         assert_eq!(Attempt::Root.user("ada"), "root");
         assert_eq!(Attempt::Root.key(), PROVISIONED_KEY);
         assert_eq!(Attempt::Stranger.key(), STRANGER_KEY);
@@ -719,20 +625,8 @@ mod tests {
     #[test]
     fn the_daemons_stages_are_judged_by_what_they_carried() {
         let judged = |attempt, code, stdout: &str, stderr: &str, same| {
-            judge_stage(attempt, "ada", code, stdout, stderr, same)
+            judge_stage(attempt, code, stdout, stderr, same)
         };
-        assert!(judged(Attempt::WriteAccountKey, Some(0), "written\n", "", false).is_ok());
-        assert!(judged(Attempt::WriteAccountKey, Some(0), "", "", false).is_err());
-        assert!(judged(Attempt::AccountKey, Some(0), "ada\n", "", false).is_ok());
-        let refused = judged(
-            Attempt::AccountKey,
-            Some(255),
-            "",
-            "Permission denied",
-            false,
-        );
-        assert!(refused.unwrap_err().contains("read as the account"));
-
         let stock = "debug1: SSH2_MSG_NEWKEYS sent\ndebug1: SSH2_MSG_NEWKEYS sent\n";
         let td = "debug1: rekeyed 2 times\n";
         for said in [stock, td] {
@@ -768,15 +662,11 @@ mod tests {
             assert!(attempt.admitted(false), "{attempt:?}");
             assert_eq!(attempt.user("ada"), "ada");
         }
-        assert_eq!(Attempt::AccountKey.key(), ACCOUNT_KEY);
-        assert!(!ATTEMPTS
-            .iter()
-            .any(|attempt| attempt.key() == ACCOUNT_KEY && *attempt != Attempt::AccountKey));
     }
 
     #[test]
     fn the_payload_is_long_enough_to_force_a_rekey_and_shows_a_moved_block() {
-        let bytes = payload();
+        let bytes = payload().unwrap();
         assert_eq!(bytes.len(), PAYLOAD_BYTES);
         assert!(PAYLOAD_BYTES > 1 << 20, "{REKEY_LIMIT}");
         assert_ne!(bytes.get(..4096), bytes.get(4096..8192));

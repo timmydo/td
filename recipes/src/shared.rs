@@ -1106,8 +1106,9 @@ pub const GIT_RUNTIME_MARKER: &str = "TD-GIT-RUN-OK";
 /// and session of an exec, public-key authentication by a key in the first root-owned
 /// file, and remote exec. Not the rest of the daemon: the child that reads an account's
 /// own keys (this key's file comes first, and the search stops there), the signer's
-/// jail (no rekey), PTY or a file copied. `qemu-boot-server`'s host logins run those, each failing
-/// by name, and no other boot leg does.
+/// jail (no rekey), PTY or a file copied. The native server's diskless SSH peer
+/// exercises all four. The NVMe server boot checks rekey, PTY and file transfer
+/// with the host SSH client.
 pub const SSHD_MARKER: &str = "TD-SSHD-OK";
 
 /// Printed by the root-owned health target, only under the QEMU autotest token, after it

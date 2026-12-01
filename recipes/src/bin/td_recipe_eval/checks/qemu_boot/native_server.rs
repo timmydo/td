@@ -155,7 +155,7 @@ fn published(
     let vars = expand("vars.fd.bz2", "vars.fd", 540_672)?;
     let disk_dir = TempDir::new_in(root, "disk").map_err(|e| error("create disk fixture", e))?;
     let root = disk_dir.path();
-    let peer = peer::Peer::prepare(runner, root, "grace", None)?;
+    let peer = peer::Peer::published(runner, root, "grace")?;
     let account =
         ProvisionedAccount::new(super::server::STEM, "grace", peer.public_key.trim_end())?;
     let disk = peer::child(root, "server.img")?;
@@ -201,7 +201,7 @@ fn published(
     let iso_dir = TempDir::new_in(scratch.path(), "optical")
         .map_err(|e| error("create optical fixture", e))?;
     let root = iso_dir.path();
-    let peer = peer::Peer::prepare(runner, root, "hedy", None)?;
+    let peer = peer::Peer::published(runner, root, "hedy")?;
     let account = ProvisionedAccount::new(super::server::STEM, "hedy", peer.public_key.trim_end())?;
     let iso = peer::child(root, "server.iso")?;
     let id = super::server_image::compose_iso(inputs, &account, root, &iso)?;
@@ -757,10 +757,14 @@ fn observe(
         // A panic also resets this machine. Detect it even across reads or in an unfinished line.
         let total = overlap + count;
         let received = chunk.get(..total).ok_or("invalid serial read size")?;
-        if super::contains(received, super::KERNEL_PANIC) {
-            return Err(message("server kernel panicked"));
-        }
-        for &byte in received.get(overlap..).ok_or("invalid serial overlap")? {
+        let panic_at = received
+            .windows(super::KERNEL_PANIC.len())
+            .position(|window| window == super::KERNEL_PANIC);
+        for &byte in received
+            .iter()
+            .take(panic_at.unwrap_or(total))
+            .skip(overlap)
+        {
             if byte == b'\n' {
                 if let Some(slot) = line.get_mut(length) {
                     *slot = b'\n';
@@ -776,6 +780,12 @@ fn observe(
             } else {
                 length = line.len() + 1;
             }
+        }
+        if panic_at.is_some() {
+            return Err(error(
+                "guest kernel panicked while waiting for",
+                next.unwrap_or("guest reset"),
+            ));
         }
         overlap = total.min(super::KERNEL_PANIC.len() - 1);
         chunk.copy_within(total - overlap..total, 0);
@@ -1031,8 +1041,31 @@ mod tests {
                 Duration::from_secs(1),
                 Checks::Fixture(None),
             );
-            assert_eq!(result.unwrap_err(), "server kernel panicked");
+            assert_eq!(
+                result.unwrap_err(),
+                "guest kernel panicked while waiting for: guest reset"
+            );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn peer_panic_identifies_the_first_unfinished_session_check() -> io::Result<()> {
+        let (mut reader, mut writer) = UnixStream::pair()?;
+        writer.write_all(b"TD-PEER-PTY-OK\nKernel panic - not syncing\nTD-PEER-REKEY-COPY-OK\n")?;
+        drop(writer);
+        let result = observe(
+            &mut reader,
+            &["TD-PEER-PTY-OK", "TD-PEER-REKEY-COPY-OK"],
+            End::Reboot,
+            Instant::now(),
+            Duration::from_secs(1),
+            Checks::Fixture(None),
+        );
+        assert_eq!(
+            result.unwrap_err(),
+            "guest kernel panicked while waiting for: TD-PEER-REKEY-COPY-OK"
+        );
         Ok(())
     }
 
