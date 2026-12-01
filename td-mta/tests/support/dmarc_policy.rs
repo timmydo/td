@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 #[derive(Default)]
 struct Zone {
     names: Vec<String>,
+    exists: Option<Result<bool, DnsError>>,
     rr: BTreeMap<String, Result<Vec<Vec<u8>>, DnsError>>,
 }
 impl Zone {
@@ -17,6 +18,10 @@ impl Zone {
     }
 }
 impl Dns for Zone {
+    fn exists(&mut self, _: &str) -> Result<bool, DnsError> {
+        self.exists.take().unwrap()
+    }
+
     fn lookup(&mut self, name: &str, kind: Query) -> Result<Option<Vec<Record>>, DnsError> {
         assert_eq!(kind, Query::Txt);
         assert!(
@@ -37,8 +42,8 @@ fn signature(domain: &str, outcome: dkim::Outcome) -> dkim::SignatureResult {
         domain: Some(domain.into()),
         outcome,
         selector: None,
-        algorithm: None,
-        key_bits: None,
+        algorithm: Some(td_crypto::DkimAlgorithm::Rsa),
+        key_bits: Some(2048),
     }
 }
 
@@ -426,6 +431,7 @@ fn inherited_policy_discovery_skips_an_unusable_intermediary() {
 fn report_records_the_governing_policy_and_the_aligned_identifier() {
     let requested = |disposition, strict_spf, strict_dkim| {
         Some(Requested {
+            effective: Some(disposition),
             disposition,
             strict_spf,
             strict_dkim,
@@ -505,4 +511,126 @@ fn report_records_the_governing_policy_and_the_aligned_identifier() {
     let report = unsigned(&mut Zone::default(), "example.test");
     assert_eq!(report.outcome, Outcome::None);
     assert_eq!((report.policy, report.aligned), (None, None));
+}
+
+#[test]
+fn policy_test_mode_lowers_the_selected_disposition() {
+    for (record, author, published, expected) in [
+        (
+            "v=DMARC1; p=reject; t=y",
+            "example.test",
+            Disposition::Reject,
+            Disposition::Quarantine,
+        ),
+        (
+            "v=DMARC1; p=quarantine; t=y",
+            "example.test",
+            Disposition::Quarantine,
+            Disposition::None,
+        ),
+        (
+            "v=DMARC1; p=reject; sp=quarantine; t=Y",
+            "mail.example.test",
+            Disposition::Quarantine,
+            Disposition::None,
+        ),
+        (
+            "v=DMARC1; p=quarantine; t=n",
+            "example.test",
+            Disposition::Quarantine,
+            Disposition::Quarantine,
+        ),
+    ] {
+        let mut zone = Zone::default();
+        zone.publish("example.test", &[record]);
+        let report = unsigned(&mut zone, author);
+        assert_eq!(report.outcome, Outcome::Fail);
+        let policy = report.policy.unwrap();
+        assert_eq!(policy.effective, Some(expected));
+        assert_eq!(report.junk(), expected != Disposition::None);
+        assert_eq!(policy.disposition, published);
+    }
+}
+
+#[test]
+fn nonexistent_subdomains_use_np_and_dns_errors_preserve_custody() {
+    for (exists, disposition) in [
+        (Ok(false), Some(Disposition::None)),
+        (Ok(true), Some(Disposition::Reject)),
+        (Err(DnsError::Temporary), None),
+    ] {
+        let mut zone = Zone {
+            exists: Some(exists),
+            ..Zone::default()
+        };
+        zone.publish("example.test", &["v=DMARC1; p=reject; np=none"]);
+        let report = unsigned(&mut zone, "child.example.test");
+        assert_eq!(report.policy.map(|p| p.disposition), disposition);
+        assert_eq!(report.junk(), exists == Ok(true));
+        assert_eq!(
+            report.outcome,
+            if exists.is_err() {
+                Outcome::Temperror
+            } else {
+                Outcome::Fail
+            }
+        );
+        assert!(zone.exists.is_none());
+    }
+}
+
+#[test]
+fn dmarc_alignment_requires_eligible_rsa_or_an_independent_spf_pass() {
+    for (domain, bits, spf, expected) in [
+        ("example.test", 1024, spf::Outcome::Fail, None),
+        ("sub.example.test", 1024, spf::Outcome::Fail, None),
+        (
+            "example.test",
+            1024,
+            spf::Outcome::Pass,
+            Some(Identifier::Spf),
+        ),
+        (
+            "example.test",
+            2048,
+            spf::Outcome::Fail,
+            Some(Identifier::Dkim),
+        ),
+    ] {
+        let mut zone = Zone::default();
+        zone.publish("example.test", &["v=DMARC1; p=quarantine"]);
+        let mut sig = signature(domain, dkim::Outcome::Pass);
+        sig.key_bits = Some(bits);
+        let dkim = dkim::Report {
+            signatures: vec![sig],
+            incomplete: false,
+        };
+        let report = check("example.test", Some("example.test"), spf, &dkim, &mut zone);
+        assert_eq!(report.aligned, expected);
+        assert_eq!(report.junk(), expected.is_none());
+    }
+}
+
+#[test]
+fn only_a_definitive_failure_can_file_to_junk() {
+    for (outcome, files) in [
+        (Outcome::Fail, true),
+        (Outcome::Pass, false),
+        (Outcome::None, false),
+        (Outcome::Temperror, false),
+        (Outcome::Permerror, false),
+    ] {
+        let mut report = Report {
+            outcome,
+            ..Report::unavailable()
+        };
+        assert!(!report.junk());
+        report.policy = Some(Requested {
+            disposition: Disposition::Reject,
+            effective: Some(Disposition::Reject),
+            strict_spf: false,
+            strict_dkim: false,
+        });
+        assert_eq!(report.junk(), files);
+    }
 }

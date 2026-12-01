@@ -163,6 +163,14 @@ pub(super) fn exercise(
         ),
         "{local_trace}"
     );
+    assert_eq!(
+        sql(
+            fixture,
+            "SELECT b.role FROM td_mta.memberships m
+        JOIN td_mta.mailboxes b ON b.account=m.account AND b.id=m.mailbox_id"
+        ),
+        "inbox"
+    );
     // Fields naming another server stay; those claiming this one do not.
     assert!(incoming.contains("\r\nAuthentication-Results: mx.example.test; auth=pass\r\n"));
     assert!(incoming.contains("\r\nReceived-SPF: pass (sender supplied)\r\n"));

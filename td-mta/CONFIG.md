@@ -490,9 +490,8 @@ literal local-part character: it matches only when that exact alias exists.
 No implicit tag stripping, catch-all, forwarding or nonlocal delivery occurs.
 `resolve` returns no route for unsupported, malformed or unconfigured spellings;
 this is not an SMTP syntax verdict. The protocol layer owns its reply codes.
-Lookup returns only AccountId. Inbox provisioning, durable delivery, envelope
-preservation and pinning this configuration for a transaction remain later
-milestones; v1 delivery still files once in the account's Inbox.
+Lookup returns only AccountId. Delivery files once per account. Direct MX
+chooses Junk or Inbox using its local DMARC observation (DESIGN.md §4.1).
 
 ### Storage and construction
 

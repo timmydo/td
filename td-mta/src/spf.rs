@@ -61,6 +61,8 @@ pub(crate) enum DnsError {
 /// None means NXDOMAIN or NOERROR with ANCOUNT zero (RFC 7208 §4.6.4).
 /// A positive answer may yield an empty RRset after filtering by owner and type.
 pub(crate) trait Dns {
+    /// Test existence of the owner itself, including aliases and empty nonterminals.
+    fn exists(&mut self, name: &str) -> Result<bool, DnsError>;
     fn lookup(&mut self, name: &str, kind: Query) -> Result<Option<Vec<Record>>, DnsError>;
 }
 

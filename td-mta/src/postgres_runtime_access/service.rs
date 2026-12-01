@@ -97,7 +97,7 @@ fn receive(table: &str) -> Option<&'static str> {
         "emails" => "SELECT (account,id,thread_id,changed), INSERT",
         "threads" => "SELECT, INSERT, UPDATE (changed)",
         "thread_anchors" => "SELECT, INSERT",
-        "mailboxes" => "SELECT (account,id,role,changed), UPDATE (changed)",
+        "mailboxes" => "SELECT (account,id,name,parent_id,role,changed), INSERT, UPDATE (changed)",
         "attempt_final_reservations" => "SELECT (account)",
         _ => return None,
     })

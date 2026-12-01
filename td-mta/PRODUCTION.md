@@ -558,6 +558,14 @@ confirms COMMIT and 451 on an uncertain result. A sender retry may produce
 a duplicate if the first delivery committed. Use the consistent pre-upgrade
 backup for rollback across this schema change.
 
+## Direct-MX Junk filing
+
+Supervised deployments reconcile `service_grants` for the receiving login
+during activation. The receiver reads mailbox names and parents and can
+insert the Junk role on first delivery. Existing mailbox updates still
+require only the changed column. The single runtime login already holds
+these privileges.
+
 ## Sender authentication results (schema 46)
 
 Schema 46 adds `td_mta.email_authentication` and

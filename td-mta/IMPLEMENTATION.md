@@ -2927,8 +2927,9 @@ to the smart host.
 
 Direct MX observes DMARC with RFC 9989 DNS policy discovery and identifier
 alignment. The local trace and inspection query cover accepted mail,
-including mail claiming a hosted domain. Enforcement and aggregate or
-failure report generation require separate design.
+including mail claiming a hosted domain. Direct MX files policy failures as
+described in DESIGN.md §4.1. Aggregate and failure report generation require
+separate design.
 
 **F03 — Catch-all.** Add an explicit per-domain fallback only after exact aliases,
 with predictable quota/admission behavior and tests for rejected domains. No

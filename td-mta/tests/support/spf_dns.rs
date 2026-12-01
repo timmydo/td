@@ -241,6 +241,39 @@ fn tcp_fallback_returns_txt_and_configured_servers_distinguish_missing_and_error
 }
 
 #[test]
+fn existence_queries_address_the_owner_even_when_its_alias_target_is_missing() {
+    let server = udp();
+    let endpoint = server.local_addr().unwrap();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for (flags, records) in [
+                (0x8183, vec![]),
+                (0x8180, vec![]),
+                (
+                    0x8180,
+                    vec![raw_rr(&[0xc0, 12], 5, b"\x07missing\x07example\x00")],
+                ),
+            ] {
+                let mut bytes = [0; MAX_QUERY_BYTES];
+                let (n, peer) = server.recv_from(&mut bytes).unwrap();
+                let query = &bytes[..n];
+                let (_, name_bytes) = Name::read(query, 12).unwrap();
+                let at = 12 + name_bytes;
+                assert_eq!(&query[at..at + 2], &5u16.to_be_bytes());
+                server
+                    .send_to(&answer(query, flags, &records), peer)
+                    .unwrap();
+            }
+        });
+        with_resolver(&[endpoint], |dns| {
+            assert_eq!(dns.exists("missing.example"), Ok(false));
+            assert_eq!(dns.exists("empty.example"), Ok(true));
+            assert_eq!(dns.exists("alias.example"), Ok(true));
+        });
+    });
+}
+
+#[test]
 fn bounded_lookups_reject_invalid_names_and_expired_or_exhausted_budgets() {
     let server = udp();
     server

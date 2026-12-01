@@ -26,7 +26,7 @@ impl Outcome {
     }
 }
 
-/// The disposition a policy requests; td records it and never applies it.
+/// The effective disposition requested for the author domain.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Disposition {
     None,
@@ -48,6 +48,8 @@ impl Disposition {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Requested {
     pub disposition: Disposition,
+    /// Live filing policy after test mode. Historical observations omit it.
+    pub(crate) effective: Option<Disposition>,
     pub strict_spf: bool,
     pub strict_dkim: bool,
 }
@@ -79,6 +81,14 @@ pub struct Report {
 }
 
 impl Report {
+    pub(crate) fn junk(&self) -> bool {
+        self.outcome == Outcome::Fail
+            && matches!(
+                self.policy.and_then(|p| p.effective),
+                Some(Disposition::Quarantine | Disposition::Reject)
+            )
+    }
+
     pub fn unavailable() -> Self {
         Self {
             outcome: Outcome::Temperror,
@@ -194,6 +204,14 @@ fn is_at_or_below(domain: &str, suffix: &str) -> bool {
             .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
 }
 
+fn eligible_dkim(sig: &dkim::SignatureResult) -> bool {
+    matches!(
+        (sig.algorithm, sig.key_bits),
+        (Some(td_crypto::DkimAlgorithm::Rsa), Some(2048..))
+            | (Some(td_crypto::DkimAlgorithm::Ed25519), Some(256))
+    )
+}
+
 pub(crate) fn evaluate(
     author: &str,
     spf_domain: Option<&str>,
@@ -227,10 +245,13 @@ pub(crate) fn evaluate(
             }
         };
         report.policy_domain = Some(td_alloc::string(name).map_err(|_| Outcome::Temperror)?);
-        report.policy = Some(policy.requested(!name.eq_ignore_ascii_case(author)));
+        report.policy = Some(policy.requested(!name.eq_ignore_ascii_case(author), || {
+            discovery.exists(author)
+        })?);
 
         let exact_dkim = dkim.signatures.iter().any(|sig| {
             sig.outcome == dkim::Outcome::Pass
+                && eligible_dkim(sig)
                 && sig
                     .domain
                     .as_deref()
@@ -250,7 +271,9 @@ pub(crate) fn evaluate(
             Outcome::Fail
         };
         for sig in &dkim.signatures {
-            if !matches!(sig.outcome, dkim::Outcome::Pass | dkim::Outcome::Temperror) {
+            if !(sig.outcome == dkim::Outcome::Temperror
+                || sig.outcome == dkim::Outcome::Pass && eligible_dkim(sig))
+            {
                 continue;
             }
             let Some(domain) = sig.domain.as_deref() else {

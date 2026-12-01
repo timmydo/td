@@ -643,7 +643,7 @@ replica source marker for admission.
 
 | Login | Additional database authority |
 | --- | --- |
-| `td_mta_receive` | Publish SMTP mail to the Inbox, maintain thread and change history, charge quotas and write application logs. Existing blob bodies, device verifiers and the outbound queue are inaccessible. |
+| `td_mta_receive` | Publish SMTP mail to Inbox or Junk, maintain thread and change history, charge quotas and write application logs. Existing blob bodies, device verifiers and the outbound queue are inaccessible. |
 | `td_mta_frontend` | Authenticate devices, read and mutate mailbox data through JMAP, create uploads and submissions and cancel submissions. Device credential administration and route ownership remain separate. |
 | `td_mta_relay`, `td_mta_migadu` | Deliver submissions, track attempts, produce failure notices and reclaim retired submissions and uploads. Both workers operate on the same queue tables and can read the shared body store, including stored incoming mail and drafts. The configured route and ownership fences distinguish their application operations. |
 | `td_mta_acme` | Read and update certificate issuance state and publish certificates. Mail storage and the service configuration views are inaccessible. |
@@ -4752,7 +4752,7 @@ within the message ceiling. The worker prepares bytes, IDs and envelope provenan
 
 Publication takes the configuration share lock before the account write lock,
 rechecks epoch and selected profile generation, and requires its receiving
-role. It resolves exactly one Inbox, selects the thread using the shared draft
+role. It verifies the Inbox, chooses the destination mailbox and selects the thread using the shared draft
 anchor lookup, and publishes body chunks, SMTP provenance and ordered envelope
 recipients, direct-MX sender authentication rows, one unread/unstarred Email, membership, anchor, history, shared
 quota effects in one synchronous transaction. Each delivery advances account
@@ -4775,8 +4775,18 @@ its authserv-id, and as rows in `td_mta.email_authentication` and
 `td_mta.email_dkim_signatures` (schema 46). Each fanout account copy has its
 own rows; all copies share the same immutable body. Gateway, imported, JMAP
 and failure-notice Emails have none, nor do Emails received before schema
-46. Delivery never reads the rows: every result follows ordinary recipient,
-quota and publication policy, including `dmarc=fail` under `p=reject`.
+46. During publication a validated direct-MX DMARC failure under an effective
+quarantine or reject policy files the Email in the mailbox with role `junk`.
+Every other result follows ordinary Inbox delivery. The receiver uses its
+own result for the current transaction. SMTP success and quota checks apply
+to both destinations.
+
+Under each account write lock, the first such delivery creates a subscribed
+root Junk mailbox if the role is absent and records its creation in the
+same change sequence as the Email. A conflicting root name is preserved:
+the receiver chooses the first available name Junk (2), Junk (3), and so
+on. An existing Junk role works under any name or parent. An account at
+its mailbox-count limit with no Junk role receives the message in Inbox.
 
 The field sits between the receiver's Return-Path and Received fields:
 
@@ -4810,8 +4820,11 @@ signature within its work and time limits; the field then adds
 `dkim=temperror (verification incomplete)`. `dmarc_result` is the DMARC
 outcome, `dmarc_author` the visible From domain and `dmarc_policy_domain`
 the domain that published the governing policy. `dmarc_policy` is the
-requested disposition (`sp` for a subdomain author when present, else
-`p`; `np` is not evaluated), with the alignment modes in
+published disposition for the author. Subdomains inherit `sp` or `p`;
+a distinct `np` applies when an author-domain lookup returns NXDOMAIN.
+An inconclusive existence lookup yields a temporary result. Test mode
+(`t=y`) lowers reject to quarantine and quarantine to none for filing.
+The stored disposition retains its published value. The alignment modes are in
 `dmarc_strict_spf` and `dmarc_strict_dkim`. `dmarc_aligned` names the
 identifier, `spf` or `dkim`, whose alignment produced `pass`.
 
@@ -4904,9 +4917,9 @@ GROUP BY 1 ORDER BY 1;
 ### Inspecting direct-MX DKIM observations
 
 This query counts RSA signatures by outcome, key size and signing domain in
-the same recent copies. Future enforcement will require at least 2,048-bit
-RSA keys (DESIGN.md section 4.1); the `rsa_bits` column shows which signers
-that would affect.
+the same recent copies. DMARC alignment requires RSA keys of at least
+2,048 bits (DESIGN.md section 4.1). The `rsa_bits` column also shows
+smaller keys that passed DKIM verification.
 
 ```sql
 WITH recent AS (

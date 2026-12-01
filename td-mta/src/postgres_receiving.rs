@@ -21,6 +21,7 @@ use td_crypto::{Crypto, Digest, Entropy, Provider, SystemEntropy};
 mod authentication;
 pub(crate) mod fanout;
 mod input;
+mod junk;
 pub use fanout::{
     prepare_fanout, publish_fanout, ready_many, Fanout, FanoutOutcome, Notice, Target,
 };
@@ -247,17 +248,31 @@ fn begin(client: &postgres_probe::Client, binding: &Binding) -> Result<(), Error
     client.batch("BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL synchronous_commit=on; SET LOCAL idle_in_transaction_session_timeout=10000").map_err(|_|Error::Database)
 }
 fn inbox(client: &Client, account: crate::ids::AccountId, state: u64) -> Result<MailboxId, Error> {
-    let rows = client.query("SELECT id,changed FROM td_mta.mailboxes WHERE account=$1 AND role='inbox' ORDER BY id LIMIT 2", &[&account.as_bytes().as_slice()]).map_err(|_| Error::Database)?;
-    if rows.len() != 1 {
+    role_mailbox(client, account, state, "inbox")?.ok_or(Error::MissingMailbox)
+}
+
+fn role_mailbox(
+    client: &Client,
+    account: crate::ids::AccountId,
+    state: u64,
+    role: &str,
+) -> Result<Option<MailboxId>, Error> {
+    let rows = client.query(
+        "SELECT id,changed FROM td_mta.mailboxes WHERE account=$1 AND role=$2 ORDER BY id LIMIT 2",
+        &[&account.as_bytes().as_slice(), &role],
+    ).map_err(|_| Error::Database)?;
+    if rows.len() > 1 {
         return Err(Error::MissingMailbox);
     }
-    let row = rows.first().ok_or(Error::Integrity)?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
     let id: &[u8] = row.try_get(0).map_err(|_| Error::Integrity)?;
     let id = MailboxId::from_bytes(id.try_into().map_err(|_| Error::Integrity)?);
     if sequence(row.try_get(1).map_err(|_| Error::Integrity)?)? > state {
         return Err(Error::Integrity);
     }
-    Ok(id)
+    Ok(Some(id))
 }
 
 /// Fresh startup observation only; neither ingress nor publication authority.
@@ -380,7 +395,16 @@ fn write_delivery(
         .map_err(|_| Error::Database)?
         .try_get(0)
         .map_err(|_| Error::Integrity)?;
-    let mailbox_id = inbox(client, account_id, old)?;
+    let inbox = inbox(client, account_id, old)?;
+    let (mailbox_id, mailbox_created) = if delivery
+        .authentication
+        .as_ref()
+        .is_some_and(|a| a.dmarc.junk())
+    {
+        junk::destination(client, account_id, old, next, inbox)?
+    } else {
+        (inbox, false)
+    };
     let mailbox = mailbox_id.as_bytes().as_slice();
     let email = delivery.email.as_bytes().as_slice();
     let used:bool=client.query_one("SELECT EXISTS(SELECT 1 FROM td_mta.emails WHERE account=$1 AND id=$2) OR EXISTS(SELECT 1 FROM td_mta.changes WHERE account=$1 AND kind=3 AND object=$2)", &[&account,&email]).map_err(|_|Error::Database)?.try_get(0).map_err(|_|Error::Integrity)?;
@@ -475,20 +499,22 @@ fn write_delivery(
     {
         return Err(Error::Integrity);
     }
-    if client
-        .execute(
-            "UPDATE td_mta.mailboxes SET changed=$3 WHERE account=$1 AND id=$2",
-            &[&account, &mailbox, &changed],
-        )
-        .map_err(|_| Error::Database)?
-        != 1
+    if !mailbox_created
+        && client
+            .execute(
+                "UPDATE td_mta.mailboxes SET changed=$3 WHERE account=$1 AND id=$2",
+                &[&account, &mailbox, &changed],
+            )
+            .map_err(|_| Error::Database)?
+            != 1
     {
         return Err(Error::Integrity);
     }
+    let mailbox_action = if mailbox_created { 1i64 } else { 2 };
     let thread_action = if new_thread { 1i64 } else { 2 };
     if client
         .execute(
-            "INSERT INTO td_mta.changes VALUES($1,$2,0,3,1,$3),($1,$2,1,2,$6,$4),($1,$2,2,1,2,$5)",
+            "INSERT INTO td_mta.changes VALUES($1,$2,0,3,1,$3),($1,$2,1,2,$6,$4),($1,$2,2,1,$7,$5)",
             &[
                 &account,
                 &changed,
@@ -496,6 +522,7 @@ fn write_delivery(
                 &thread,
                 &mailbox,
                 &thread_action,
+                &mailbox_action,
             ],
         )
         .map_err(|_| Error::Database)?

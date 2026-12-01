@@ -248,6 +248,7 @@ fn sender_authentication_is_opt_in_and_names_every_recorded_value() {
                 author: Some("mail.example.com".into()),
                 policy_domain: Some("example.com".into()),
                 policy: Some(dmarc::Requested {
+                    effective: Some(dmarc::Disposition::Quarantine),
                     disposition: dmarc::Disposition::Quarantine,
                     strict_spf: false,
                     strict_dkim: true,

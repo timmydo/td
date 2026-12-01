@@ -10,25 +10,38 @@ pub(super) struct Policy {
     pub strict_spf: bool,
     pub strict_dkim: bool,
     psd: Option<bool>,
+    testing: bool,
     p: Option<Disposition>,
     sp: Option<Disposition>,
+    np: Option<Disposition>,
 }
 
 impl Policy {
-    /// `sp` governs a subdomain author and `p` the policy domain itself. A
-    /// record admitted for its reporting URI without a usable `p` monitors.
-    /// `np` would need an author-existence query, which td does not make.
-    pub fn requested(self, subdomain: bool) -> Requested {
-        let chosen = if subdomain {
-            self.sp.or(self.p)
-        } else {
-            self.p
-        };
-        Requested {
-            disposition: chosen.unwrap_or(Disposition::None),
+    /// Only a differing np disposition needs an extra author existence query.
+    pub fn requested(
+        self,
+        subdomain: bool,
+        exists: impl FnOnce() -> Checked<bool>,
+    ) -> Checked<Requested> {
+        let mut chosen = self.p.unwrap_or(Disposition::None);
+        if subdomain {
+            chosen = self.sp.unwrap_or(chosen);
+            if let Some(np) = self.np.filter(|np| *np != chosen) {
+                if !exists()? {
+                    chosen = np;
+                }
+            }
+        }
+        Ok(Requested {
+            disposition: chosen,
+            effective: Some(match (chosen, self.testing) {
+                (Disposition::Reject, true) => Disposition::Quarantine,
+                (Disposition::Quarantine, true) => Disposition::None,
+                (policy, _) => policy,
+            }),
             strict_spf: self.strict_spf,
             strict_dkim: self.strict_dkim,
-        }
+        })
     }
 }
 
@@ -114,6 +127,7 @@ fn parse(record: &[u8], current: &dyn Fn() -> bool) -> Checked<Policy> {
     // The version tag is checked separately. Other names follow the inherited
     // tag-list uniqueness rule even when the value has no meaning here.
     let mut names = Vec::new();
+    let mut testing = None;
     let (mut p, mut sp, mut np) = (None, None, None);
     let (mut aspf, mut adkim, mut psd, mut rua) = (None, None, None, None);
     for field in record.split(|&b| b == b';').skip(1) {
@@ -136,6 +150,8 @@ fn parse(record: &[u8], current: &dyn Fn() -> bool) -> Checked<Policy> {
             &mut adkim
         } else if tag.eq_ignore_ascii_case(b"psd") {
             &mut psd
+        } else if tag.eq_ignore_ascii_case(b"t") {
+            &mut testing
         } else if tag.eq_ignore_ascii_case(b"rua") {
             &mut rua
         } else if tag.eq_ignore_ascii_case(b"v") {
@@ -159,6 +175,7 @@ fn parse(record: &[u8], current: &dyn Fn() -> bool) -> Checked<Policy> {
     }
     let strict = |s: &[u8]| s.eq_ignore_ascii_case(b"s");
     let policy = Policy {
+        testing: testing.is_some_and(|v| v.eq_ignore_ascii_case(b"y")),
         strict_spf: aspf.is_some_and(strict),
         strict_dkim: adkim.is_some_and(strict),
         psd: match psd {
@@ -168,6 +185,7 @@ fn parse(record: &[u8], current: &dyn Fn() -> bool) -> Checked<Policy> {
         },
         p: p.and_then(disposition),
         sp: sp.and_then(disposition),
+        np: np.and_then(disposition),
     };
     let valid = |tag: Option<&[u8]>| tag.is_none_or(|value| disposition(value).is_some());
     if policy.p.is_some() && valid(sp) && valid(np) {
@@ -180,6 +198,7 @@ fn parse(record: &[u8], current: &dyn Fn() -> bool) -> Checked<Policy> {
             return Ok(Policy {
                 p: None,
                 sp: None,
+                np: None,
                 ..policy
             });
         }
@@ -238,6 +257,13 @@ impl<'a, 'd, D: Dns> Discovery<'a, 'd, D> {
             current,
             answers: Vec::new(),
         }
+    }
+
+    pub fn exists(&mut self, author: &str) -> Checked<bool> {
+        if !(self.current)() {
+            return Err(Outcome::Temperror);
+        }
+        self.dns.exists(author).map_err(|_| Outcome::Temperror)
     }
 
     pub fn direct(&mut self, domain: &'a str) -> Checked<Option<Policy>> {

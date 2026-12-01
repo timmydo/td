@@ -1008,9 +1008,8 @@ the signing domain and covers the selected header fields. When a signature
 includes an `l=` tag, it covers only that many canonicalized body bytes. Signatures
 using RSA-SHA256 with 1,024 through 4,096-bit keys and Ed25519-SHA256 are
 eligible. The local result records the algorithm and actual key size. A
-valid 1,024-bit RSA signature records `pass`; any future enforcement that
-acts on DKIM must require RSA keys of at least 2,048 bits, and the recorded
-size lets operators see which signers that would affect before it does.
+valid 1,024-bit RSA signature records DKIM `pass`. Direct-MX DMARC
+alignment accepts Ed25519 or RSA keys of at least 2,048 bits.
 Direct MX evaluates DMARC against the original From field and the receiver's
 own SPF and DKIM observations. A passing result requires alignment of an
 authenticated identifier with the author domain under the published policy.
@@ -1029,9 +1028,10 @@ whose authserv-id cannot be read. It writes no `Received-SPF` field: the
 SPF result is in Authentication-Results, and the client address, HELO and
 envelope sender that field would repeat are already in Received and
 Return-Path, so any Received-SPF in a stored message is the peer's
-untrusted claim. The observations are information only. Mail with any result
-can reach Inbox, including mail claiming a hosted domain with a published
-reject policy. JMAP clients that negotiate td's sender-authentication
+untrusted claim. Direct MX files a definitive DMARC failure in Junk when the
+effective policy requests quarantine or rejection. SMTP accepts custody and
+the recipient can recover the message. Other results follow ordinary Inbox
+delivery. JMAP clients that negotiate td's sender-authentication
 capability read the rows as the read-only Email property
 `senderAuthentication`. POSTGRES.md, [Direct-MX sender authentication results](POSTGRES.md#direct-mx-sender-authentication-results),
 gives the field, row and property formats and the inspection queries.
@@ -2056,8 +2056,8 @@ Gateway admission revocation is a separate commit-time fence: SCHEMA.md defines
 which trust/pin/prefix changes temporarily refuse an uncommitted transaction
 and require reconnecting. Recipient routing remains pinned; it cannot extend
 revoked gateway authority.
-Every v1 inbound delivery files once in the account's Inbox, including when
-several accepted aliases match. Aliases select accounts, not folders; alias
+Each account receives one filing in Inbox or, under the direct-MX DMARC
+rule, Junk, including when several accepted aliases match. Aliases select accounts, not folders; alias
 names remain envelope metadata. Provision exactly one Inbox before receipt
 and forbid its deletion or role reassignment while receiving is enabled.
 Final DATA success requires one PostgreSQL transaction covering every distinct

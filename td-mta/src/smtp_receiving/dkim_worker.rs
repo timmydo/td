@@ -41,6 +41,10 @@ impl MessageAuthentication {
 
 struct ObservationDns<'a>(Option<Resolver<'a>>);
 impl Dns for ObservationDns<'_> {
+    fn exists(&mut self, name: &str) -> Result<bool, DnsError> {
+        self.0.as_mut().ok_or(DnsError::Unavailable)?.exists(name)
+    }
+
     fn lookup(&mut self, name: &str, kind: Query) -> Result<Option<Vec<Record>>, DnsError> {
         self.0
             .as_mut()
@@ -187,6 +191,9 @@ mod tests {
 
     struct Policy;
     impl Dns for Policy {
+        fn exists(&mut self, _: &str) -> Result<bool, DnsError> {
+            Err(DnsError::Unavailable)
+        }
         fn lookup(&mut self, name: &str, kind: Query) -> Result<Option<Vec<Record>>, DnsError> {
             assert_eq!(kind, Query::Txt);
             assert_eq!(name, "_dmarc.author.example");

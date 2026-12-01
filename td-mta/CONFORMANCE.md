@@ -705,7 +705,7 @@ Ed25519 observations alongside a sender-supplied lookalike field. Under a
 strict DMARC policy, those signatures authenticate the From domain even
 though SPF fails. The documented query counts only the local pass. A
 separate unsigned message claiming the hosted domain fails DMARC under
-`p=reject` and reaches both local accounts with identical observations.
+`p=reject` and reaches each local account's Junk mailbox with identical observations.
 A silent resolver still permits custody and yields a temporary DMARC result.
 A separate in-process receiver fixture starts a sender whose resolver
 answers each question about its domain after 900 ms, then delivers the

@@ -354,6 +354,7 @@ fn authentication(
     let policy = match (disposition, flag(7)?, flag(8)?) {
         (Some(disposition), Some(strict_spf), Some(strict_dkim)) => Some(dmarc::Requested {
             disposition,
+            effective: None,
             strict_spf,
             strict_dkim,
         }),

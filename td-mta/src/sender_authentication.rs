@@ -367,6 +367,7 @@ mod tests {
                 author: Some("example.test".into()),
                 policy_domain: Some("example.test".into()),
                 policy: Some(dmarc::Requested {
+                    effective: Some(dmarc::Disposition::Reject),
                     disposition: dmarc::Disposition::Reject,
                     strict_spf: false,
                     strict_dkim: false,

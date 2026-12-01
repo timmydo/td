@@ -533,7 +533,8 @@ original From field and the SPF result published for this envelope. It
 uses the same resolver, scratch reservation and deadline. The author scan
 examines up to 1,024 fields and 256 KiB of headers, with at most 16 KiB
 for From. Policy discovery visits at most eight names in each DNS tree
-walk and shares answers between walks in this message. A slot reserves 1
+walk and shares answers between walks in this message. A distinct inherited
+`np` can add one author-domain existence lookup on the same budget. A slot reserves 1
 KiB for the retained DMARC result and its author and policy domains. The
 Authentication-Results field uses at most 3,292 bytes plus the hostname. Publication adds two statements per account copy inside its
 transaction: one `email_authentication` row and one statement for up to

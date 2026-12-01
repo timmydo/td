@@ -8,6 +8,9 @@ impl<F> Dns for Zone<F>
 where
     F: FnMut(&str) -> Result<Option<Vec<Record>>, DnsError>,
 {
+    fn exists(&mut self, _: &str) -> Result<bool, DnsError> {
+        Err(DnsError::Unavailable)
+    }
     fn lookup(&mut self, name: &str, query: Query) -> Result<Option<Vec<Record>>, DnsError> {
         assert_eq!(query, Query::Txt);
         (self.0)(name)

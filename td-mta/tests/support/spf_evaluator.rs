@@ -3,6 +3,9 @@ use super::*;
 
 struct Resolver<F>(F);
 impl<F: FnMut(&str, Query) -> Result<Vec<Record>, DnsError>> Dns for Resolver<F> {
+    fn exists(&mut self, _: &str) -> Result<bool, DnsError> {
+        Err(DnsError::Unavailable)
+    }
     fn lookup(&mut self, name: &str, kind: Query) -> Result<Option<Vec<Record>>, DnsError> {
         let records = (self.0)(name, kind)?;
         Ok((!records.is_empty()).then_some(records))

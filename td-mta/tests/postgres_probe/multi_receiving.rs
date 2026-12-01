@@ -95,7 +95,7 @@ pub(super) fn exercise(
     assert_eq!(sql(fixture, "SELECT string_agg(encode(id,'hex')||':'||encode(sequence,'hex'),',' ORDER BY id) FROM td_mta.accounts"), baseline);
     sql(
         fixture,
-        "UPDATE td_mta.mailboxes SET role='inbox' WHERE account=decode(repeat('cc',16),'hex')",
+        "UPDATE td_mta.mailboxes SET role='inbox' WHERE account=decode(repeat('cc',16),'hex') AND (account,id) IN (SELECT account,inbox FROM td_mta.account_bootstraps)",
     );
     let cap = profile.binding_for(b).unwrap().quotas().body_bytes;
     assert_eq!(cap, profile.binding_for(a).unwrap().quotas().body_bytes);
@@ -228,6 +228,15 @@ pub(super) fn smtp(fixture: &Fixture, address: std::net::SocketAddr, many: bool,
             break;
         }
     };
+    if !many {
+        // B already owns a root folder named Junk with no special role.
+        sql(
+            fixture,
+            "INSERT INTO td_mta.mailboxes(account,id,name,role,changed,sort_order,subscribed)
+            SELECT id,decode(repeat('23',16),'hex'),'Junk',NULL,sequence,0,1
+            FROM td_mta.accounts WHERE id=decode(repeat('cc',16),'hex')",
+        );
+    }
     reply(&mut stream, "220");
     let mut commands: Vec<(String, &str)> = [
         ("EHLO sender.example.test\r\n", "250"),
@@ -279,7 +288,42 @@ pub(super) fn smtp(fixture: &Fixture, address: std::net::SocketAddr, many: bool,
         FROM td_mta.emails e JOIN td_mta.blob_chunks c ON c.account = e.account AND c.blob_id = e.blob_id AND c.ordinal = 0
         LEFT JOIN td_mta.email_authentication a ON a.account = e.account AND a.email_id = e.id
         WHERE position(convert_to('Subject: SMTP fanout', 'UTF8') in c.bytes) > 0"), "t");
+    // Every matching Email has exactly one membership, in its own Junk role.
+    assert_eq!(
+        sql(
+            fixture,
+            "SELECT count(*) = count(b.id) AND bool_and(b.role='junk')
+        FROM td_mta.email_authentication a
+        LEFT JOIN td_mta.memberships m ON m.account=a.account AND m.email_id=a.email_id
+        LEFT JOIN td_mta.mailboxes b ON b.account=m.account AND b.id=m.mailbox_id
+        WHERE a.dmarc_result='fail' AND a.dmarc_policy='reject'"
+        ),
+        "t"
+    );
+    assert_eq!(
+        sql(
+            fixture,
+            "SELECT count(*) FROM td_mta.mailboxes WHERE role='junk'"
+        ),
+        if many { "16" } else { "2" }
+    );
+    assert_eq!(
+        sql(
+            fixture,
+            "SELECT count(*) FROM td_mta.changes c JOIN td_mta.mailboxes b
+        ON b.account=c.account AND b.id=c.object WHERE c.kind=1 AND c.action=1 AND b.role='junk'"
+        ),
+        if many { "16" } else { "2" }
+    );
     if !many {
+        assert_eq!(
+            sql(
+                fixture,
+                "SELECT name FROM td_mta.mailboxes
+            WHERE account=decode(repeat('cc',16),'hex') AND role='junk'"
+            ),
+            "Junk (2)"
+        );
         let count = |account: &str, origin: u8| {
             sql(fixture, &format!("SELECT count(*) FROM td_mta.emails WHERE account=decode(repeat('{account}',16),'hex') AND origin={origin}"))
         };
@@ -381,7 +425,7 @@ pub(super) fn smtp(fixture: &Fixture, address: std::net::SocketAddr, many: bool,
         send("RSET\r\n", "250");
         sql(
             fixture,
-            "UPDATE td_mta.mailboxes SET role='inbox' WHERE account=decode(repeat('cc',16),'hex')",
+            "UPDATE td_mta.mailboxes SET role='inbox' WHERE account=decode(repeat('cc',16),'hex') AND (account,id) IN (SELECT account,inbox FROM td_mta.account_bootstraps)",
         );
         assert_eq!(count("cc", 4), plus(&notices, 1));
     }

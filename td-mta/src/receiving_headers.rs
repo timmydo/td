@@ -732,6 +732,7 @@ mod authentication_tests {
                 author: Some(longest.clone()),
                 policy_domain: Some(longest.clone()),
                 policy: Some(dmarc::Requested {
+                    effective: Some(dmarc::Disposition::Quarantine),
                     disposition: dmarc::Disposition::Quarantine,
                     strict_spf: true,
                     strict_dkim: true,
@@ -817,6 +818,7 @@ mod authentication_tests {
             author: Some("sender.test".into()),
             policy_domain: Some("sender.test".into()),
             policy: Some(dmarc::Requested {
+                effective: Some(dmarc::Disposition::Reject),
                 disposition: dmarc::Disposition::Reject,
                 strict_spf: false,
                 strict_dkim: false,

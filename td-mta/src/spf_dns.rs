@@ -59,12 +59,13 @@ impl<'a> Resolver<'a> {
         self
     }
 
-    fn query(
+    fn query<T>(
         &mut self,
         name: &Name,
-        kind: Query,
+        kind: u16,
         remaining: usize,
-    ) -> Result<Option<Answer>, DnsError> {
+        decode_reply: impl Fn(&[u8], WireQuestion<'_>) -> Result<Message<T>, WireError>,
+    ) -> Result<Message<T>, DnsError> {
         let mut budget = Budget {
             clock: self.clock,
             deadline: self.deadline,
@@ -83,7 +84,7 @@ impl<'a> Resolver<'a> {
                     .map_err(|_| DnsError::Unavailable)?;
                 let question = WireQuestion {
                     name,
-                    kind: code(kind),
+                    kind,
                     id: u16::from_be_bytes(id),
                     edns,
                 };
@@ -93,7 +94,7 @@ impl<'a> Resolver<'a> {
                     &mut budget,
                     self.packet,
                     self.current,
-                    |packet| match decode(packet, question, kind, remaining) {
+                    |packet| match decode_reply(packet, question) {
                         Ok(Message::Truncated) => Ok(Packet::Truncated),
                         Ok(reply) => Ok(Packet::Complete(reply)),
                         Err(WireError::Invalid) => Ok(Packet::Invalid),
@@ -101,8 +102,9 @@ impl<'a> Resolver<'a> {
                     },
                 );
                 match response {
-                    Ok(Message::Answer(answer)) => return Ok(answer),
-                    Ok(Message::ResponseCode(3)) => return Ok(None),
+                    Ok(reply @ (Message::Answer(_) | Message::ResponseCode(3))) => {
+                        return Ok(reply)
+                    }
                     Ok(Message::LegacyResolver) if edns => continue,
                     // Retry only remote failures and per-server idle timeouts.
                     // Local resource failures must survive PTR error suppression.
@@ -170,12 +172,25 @@ fn decode(
 }
 
 impl Dns for Resolver<'_> {
+    fn exists(&mut self, name: &str) -> Result<bool, DnsError> {
+        let name = Name::from_labels(name).map_err(|_| DnsError::Permanent)?;
+        // Query CNAME itself so a dangling alias counts as an existing owner.
+        let reply = self.query(&name, 5, 0, |packet, question| {
+            dns_reply::parse(packet, question, |_, _| Ok(()))
+        })?;
+        Ok(matches!(reply, Message::Answer(())))
+    }
+
     fn lookup(&mut self, name: &str, kind: Query) -> Result<Option<Vec<Record>>, DnsError> {
         let mut name = Name::from_labels(name).map_err(|_| DnsError::Permanent)?;
         let mut seen = [const { None }; MAX_ALIASES];
         let mut hops = 0;
         loop {
-            let Some(answer) = self.query(&name, kind, MAX_ALIASES - hops)? else {
+            let Message::Answer(Some(answer)) =
+                self.query(&name, code(kind), MAX_ALIASES - hops, |packet, question| {
+                    decode(packet, question, kind, MAX_ALIASES - hops)
+                })?
+            else {
                 return Ok(None);
             };
             // Each continuation starts at the previous reply's final owner.
