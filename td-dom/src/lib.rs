@@ -1,4 +1,5 @@
 //! HTML-only selector navigation over an immutable td-html document.
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 use td_alloc::{Budget, BudgetError, BudgetVec};
 use td_css::selectors::{Element, State};
@@ -7,7 +8,7 @@ pub const MAX_INDEX_NODES: usize = td_html::html5::MAX_NODES;
 pub const MAX_INDEX_WORK: usize = MAX_INDEX_NODES * 2;
 /// Maximum index payload, excluding allocator metadata and the borrowed tree.
 pub const MAX_INDEX_BYTES: usize =
-    MAX_INDEX_NODES * (std::mem::size_of::<Links>() + std::mem::size_of::<NodeId>());
+    MAX_INDEX_NODES * (core::mem::size_of::<Links>() + core::mem::size_of::<NodeId>());
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Nodes,
@@ -15,12 +16,12 @@ pub enum Error {
     InvalidTree,
     Memory(BudgetError),
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "HTML selector index refused: {self:?}")
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 impl From<BudgetError> for Error {
     fn from(value: BudgetError) -> Self {
         Self::Memory(value)
@@ -189,8 +190,8 @@ impl<'d> HtmlTree<'d> {
         self.order.is_empty()
     }
     pub fn index_bytes(&self) -> usize {
-        self.links.capacity() * std::mem::size_of::<Links>()
-            + self.order.capacity() * std::mem::size_of::<NodeId>()
+        self.links.capacity() * core::mem::size_of::<Links>()
+            + self.order.capacity() * core::mem::size_of::<NodeId>()
     }
     pub fn element(&self, id: NodeId) -> Option<ElementRef<'_, 'd>> {
         if !self.links.get(id.index())?.eligible {

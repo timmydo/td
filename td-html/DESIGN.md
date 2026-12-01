@@ -422,7 +422,7 @@ admission rules.
 
 ### Styling boundary
 
-A separate std-only `td-dom` crate depends on `td-html` and `td-css` and
+A separate `no_std` `td-dom` crate depends on `td-html` and `td-css` and
 owns the adapter described in [td-dom/DESIGN.md](../td-dom/DESIGN.md).
 td-html has no CSS dependency; existing consumers gain
 no CSS closure. The adapter borrows an immutable Document and exposes
