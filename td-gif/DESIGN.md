@@ -1,13 +1,14 @@
 # td-gif
 
-A std-only, safe Rust GIF87a/GIF89a first-image decoder for future
-inline web pictures. The byte-slice API follows td-png's shape:
-`header(bytes) -> Result<Header, Error>` reads logical-screen width and
-height; `decode(bytes) -> Result<Rgba8, Error>` returns owned eight-bit
-straight-alpha RGBA, top-to-bottom rows with no padding. `Rgba8` has public
-`width`, `height` and `data` fields. No files, environment, clocks, network,
-threads, unsafe code or external crates. The caller owns fetching and
-chooses a display size; this crate neither scales nor animates.
+A `no_std` (`td-std/DESIGN.md`), safe Rust GIF87a/GIF89a first-image
+decoder for future inline web pictures. The byte-slice API follows
+td-png's shape: `header(bytes) -> Result<Header, Error>` reads
+logical-screen width and height; `decode(bytes) -> Result<Rgba8, Error>`
+returns owned eight-bit straight-alpha RGBA, top-to-bottom rows with no
+padding. `Rgba8` has public `width`, `height` and `data` fields. No files,
+environment, clocks, network, threads, unsafe code or external crates. The
+caller owns fetching and chooses a display size; this crate neither scales
+nor animates.
 
 The format reference is CompuServe's GIF89a specification, including the
 cover sheet's deferred-clear rule and Appendix F:
@@ -80,8 +81,11 @@ recursive decoding, per-code allocation or unbounded dictionary exists.
 ## Validation
 
 The crate joins the discovered standalone gate with its committed Cargo.lock
-and all-target Clippy. Confinement tests pin the single pure source file,
-no-dependency manifest, panic/unsafe policy and public budgets.
+and all-target Clippy. Confinement tests pin the single source file: its
+no_std header; no `include` or `path` (a file mounted from outside `src/`)
+anywhere in it; no `extern crate`, `rustfmt` opt-out or `std` identifier in
+its production text; a manifest of td-alloc and td-std alone with no library
+path or build script; the panic/unsafe policy and public budgets.
 
 `tests/decode.rs` exercises local/global palettes, offsets, transparency,
 first-frame-only tails, every short interlace pass shape, all LZW code-width

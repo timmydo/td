@@ -1,9 +1,11 @@
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 //! GIF87a/89a first-image decoder, into a logical-screen RGBA canvas.
 //! Pure, bounded byte-slice API: no animation, files, threads or ambient
 //! state. See DESIGN.md for transparency, skipped extensions and limits.
 
-use std::fmt;
+use core::fmt;
+use td_std::prelude::*;
 
 pub const MAX_AXIS: usize = 16384;
 pub const MAX_IMAGE_PIXELS: usize = 16 << 20;
@@ -61,7 +63,7 @@ impl fmt::Display for Error {
         })
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 struct Reader<'a> {
     data: &'a [u8],
