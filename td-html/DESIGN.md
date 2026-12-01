@@ -325,7 +325,11 @@ mutation API escapes parsing. `Document::node` validates an id and returns
 an immutable node. IDs are local to their document, not global identity.
 The document owns all names, attributes and text and does not borrow the
 input. `parse_with_budget(input, limits, &Budget)` shares the caller's
-byte budget; every node array, attribute array, string, parser stack and
+byte budget, and `parse_spent` is it with the work steps spent, parsed or
+refused: a step is charged before the work it pays for, so a refusal's
+steps are those taken, never past `ParseLimits::work`, and a caller
+holding several documents to one work budget charges each what it
+cost; every node array, attribute array, string, parser stack and
 name-pool entry retains admission. `Document::budget` borrows that same
 identity. The convenience entry points create a root capped at
 MAX_TREE_BYTES plus budget metadata. ParseLimits.bytes remains the
@@ -414,7 +418,12 @@ return; exceeding depth is a refusal, never silent flattening.
 
 The tokenizer consumes input monotonically; reconsume/state transitions
 and entity scans cost work too. Tree scans (scope, formatting, ancestors,
-reparented descendants) cost work per visited entry. There is no unbounded
+reparented descendants) cost work per visited entry. A formatting
+element cloned, as each paragraph after an unclosed `<b>` reconstructs
+it, costs a step a byte of its name and attributes and `CLONE_STEPS`
+(16) an attribute, for its strings' allocations and their frees: one
+step an attribute under-counted a clone about tenfold against the
+tokenizer's steps. There is no unbounded
 recursive call chain or recursive destruction. Limits bound hostile input
 independently of how forgiving HTML recovery is. Parse-time and retained
 memory measurements on real pages supplement, rather than replace, these

@@ -2045,6 +2045,19 @@ fn work(markup: &str) -> u64 {
     read(markup).work()
 }
 
+/// td-html's steps parsing `markup`, each a unit of td-svg's work.
+fn steps(markup: &str) -> u64 {
+    let limits = td_html::html5::ParseLimits::default();
+    let (parsed, steps) = td_html::document::parse_spent(markup, limits, &budget());
+    assert!(parsed.is_ok());
+    steps as u64
+}
+
+/// td-svg's own work reading `markup`, less td-html's steps.
+fn own(markup: &str) -> u64 {
+    work(markup) - steps(markup)
+}
+
 #[test]
 fn the_input_is_bounded() {
     let open = "<svg><!--";
@@ -2244,6 +2257,84 @@ fn reading_is_bounded_by_work() {
     assert_eq!(limited(&heavy), Limit::Work);
 }
 
+/// `parse_spent` gives the work reading spent, read or refused: a
+/// drawing's own, what was charged before another refusal, at which
+/// `max_work` that refusal is still met and one less meets
+/// `Limit::Work`, and all of `max_work` for that.
+#[test]
+fn a_refusal_reports_the_work_it_spent() {
+    let at = |markup: &str, max_work: u64| {
+        let options = Options {
+            max_work,
+            ..Options::default()
+        };
+        parse_spent(markup, &budget(), options)
+    };
+    let drawn = svg("<rect width='1' height='1'/>");
+    let (read, spent) = at(&drawn, MAX_WORK);
+    assert_eq!(read.unwrap().work(), spent);
+    // Refused near its start, and refused after drawing.
+    let not_svg = format!("<html><p>{}</p></html>", "x".repeat(4000));
+    let ops = svg(&"<rect width='1' height='1'/>".repeat(MAX_OPS + 1));
+    for (markup, error) in [
+        (not_svg.as_str(), Error::NotSvg),
+        (ops.as_str(), Error::Limit(Limit::Ops)),
+    ] {
+        let (read, spent) = at(markup, MAX_WORK);
+        assert_eq!(read.err(), Some(error));
+        assert!(spent >= markup.len() as u64 && spent < MAX_WORK, "{spent}");
+        assert_eq!(at(markup, spent).0.err(), Some(error));
+        assert_eq!(
+            at(markup, spent - 1).0.err(),
+            Some(Error::Limit(Limit::Work))
+        );
+    }
+    assert!(at(&ops, MAX_WORK).1 > at(&not_svg, MAX_WORK).1 * 10);
+    // Refused by td-html for its depth, and for the work lent it.
+    let deep = svg(&"<g>".repeat(MAX_DEPTH + 16));
+    let (read, spent) = at(&deep, MAX_WORK);
+    assert_eq!(read.err(), Some(Error::Limit(Limit::Depth)));
+    assert_eq!(at(&deep, spent).0.err(), Some(Error::Limit(Limit::Depth)));
+    assert_eq!(
+        at(&deep, spent - 1).0.err(),
+        Some(Error::Limit(Limit::Work))
+    );
+    let (read, spent) = at(&deep, deep.len() as u64 + 10);
+    assert_eq!(read.err(), Some(Error::Limit(Limit::Work)));
+    assert_eq!(spent, deep.len() as u64 + 10);
+    let (read, spent) = at(&ops, 1000);
+    assert_eq!(read.err(), Some(Error::Limit(Limit::Work)));
+    assert_eq!(spent, 1000);
+    // Refused before any is charged.
+    let long = "x".repeat(MAX_INPUT + 1);
+    let (read, spent) = at(&long, MAX_WORK);
+    assert_eq!(read.err(), Some(Error::Limit(Limit::Input)));
+    assert_eq!(spent, 0);
+}
+
+/// td-html's steps are td-svg's work: a document's work is its own and
+/// theirs, so one whose tokens cost far more than its bytes, many short
+/// attributes a tag compared with each other, is bounded by them.
+#[test]
+fn the_parsers_steps_are_work() {
+    let small = svg("<rect width='1' height='1'/>");
+    assert_eq!(work(&small), own(&small) + steps(&small));
+    assert!(steps(&small) >= small.len() as u64);
+    let tag: String = (0..255).map(|n| format!(" a{n}")).collect();
+    let short = svg(&format!("<x{tag}/>").repeat(32));
+    let parsed = steps(&short);
+    assert!(parsed > 20 * short.len() as u64, "{parsed}");
+    assert!(work(&short) > parsed);
+    let options = Options {
+        max_work: parsed,
+        ..Options::default()
+    };
+    assert_eq!(
+        parse(&short, &budget(), options).err(),
+        Some(Error::Limit(Limit::Work))
+    );
+}
+
 /// Drawing a node again reads nothing of its markup again: another use
 /// of a path costs the same however long its data and style.
 #[test]
@@ -2291,7 +2382,7 @@ fn a_shape_that_paints_nothing_reads_no_geometry() {
     let cost = |segments: usize| {
         let data = " L1 1".repeat(segments);
         let markup = svg(&format!("<path fill='none' d='M0 0{data}'/>"));
-        (work(&markup), markup.len() as u64)
+        (own(&markup), markup.len() as u64)
     };
     let (small, small_len) = cost(10);
     let (large, large_len) = cost(20_000);
@@ -2576,10 +2667,11 @@ fn viewports(defs: &str, leaf: &str, n: usize) -> String {
 }
 
 /// A long attribute, of `defs` with `PAD` a run of `pad`, read once over
-/// `n` by `n` viewports: twice its bytes over none, markup and read.
+/// `n` by `n` viewports: twice its bytes over none, markup and read,
+/// besides td-html's steps.
 fn read_once_over(defs: &str, leaf: &str, pad: &str, n: usize) {
     let long = pad.repeat(20_000);
-    let cost = |pad: &str| work(&viewports(&defs.replace("PAD", pad), leaf, n));
+    let cost = |pad: &str| own(&viewports(&defs.replace("PAD", pad), leaf, n));
     let bytes = (defs.matches("PAD").count() * long.len()) as u64;
     assert_eq!(cost(&long) - cost(""), 2 * bytes, "{defs}");
 }
@@ -2724,7 +2816,7 @@ fn each_visit_is_charged() {
     ];
     let per_use = |attributes: &str| {
         let at = |uses: usize| {
-            work(&svg(&format!(
+            own(&svg(&format!(
                 "<defs><rect id='p' width='1' height='1' {attributes}/></defs>{}",
                 "<use href='#p'/>".repeat(uses)
             )))
@@ -3318,8 +3410,8 @@ fn a_cached_geometry_still_marks_its_viewport() {
     assert_eq!(widths, [5.0, 10.0]);
 }
 
-/// The work of small documents, exactly: the charges are the contract,
-/// and a change to any is a change to these.
+/// The work of small documents, exactly, besides td-html's steps: the
+/// charges are the contract, and a change to any is a change to these.
 #[test]
 fn the_work_of_small_documents_is_pinned() {
     let pins: &[(&str, u64)] = &[
@@ -3354,7 +3446,7 @@ fn the_work_of_small_documents_is_pinned() {
             641,
         ),
     ];
-    let measured: Vec<u64> = pins.iter().map(|(body, _)| work(&svg(body))).collect();
+    let measured: Vec<u64> = pins.iter().map(|(body, _)| own(&svg(body))).collect();
     let pinned: Vec<u64> = pins.iter().map(|(_, work)| *work).collect();
     assert_eq!(measured, pinned);
 }

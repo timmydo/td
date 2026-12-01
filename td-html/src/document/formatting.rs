@@ -1,6 +1,6 @@
 use super::builder::Builder;
 use super::*;
-use crate::html5::{BYTE_CHARGE, MAX_ADOPTION_PASSES, MAX_FORMATTING_DUPLICATES};
+use crate::html5::{BYTE_CHARGE, CLONE_STEPS, MAX_ADOPTION_PASSES, MAX_FORMATTING_DUPLICATES};
 impl Builder<'_> {
     pub(super) fn clone_element(&mut self, id: NodeId) -> Result<NodeId, ParseError> {
         let e = self.node(id)?.element().ok_or(ParseError::State)?;
@@ -9,8 +9,12 @@ impl Builder<'_> {
         });
         let count = e.attributes.len();
         self.tok.budget.charge(bytes.saturating_mul(BYTE_CHARGE))?;
+        // Each attribute's strings allocated, and freed later: what they
+        // cost, not a step.
+        self.tok
+            .budget
+            .steps(count.saturating_mul(CLONE_STEPS).saturating_add(bytes))?;
         for _ in 0..count {
-            self.step()?;
             self.tok.budget.attribute()?;
         }
         let e = self.node(id)?.element().ok_or(ParseError::State)?;

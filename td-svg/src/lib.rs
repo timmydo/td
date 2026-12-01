@@ -21,7 +21,6 @@ pub use model::{
 };
 pub use td_css::conditions::Environment;
 
-use core::cell::Cell;
 use td_alloc::{Budget, BudgetVec};
 
 /// The largest magnitude of any f32 a drawing holds; every one is finite
@@ -182,10 +181,10 @@ impl Default for Options {
     }
 }
 
-/// The work counter: each charge is a unit of time bounded by a
-/// constant (DESIGN.md §7).
+/// The work counter: each charge is a unit meant to cost about a step of
+/// td-html's tokenizer (DESIGN.md §7).
 pub(crate) struct Work {
-    used: Cell<u64>,
+    used: core::cell::Cell<u64>,
     limit: u64,
 }
 
@@ -205,6 +204,18 @@ impl Work {
     pub(crate) fn used(&self) -> u64 {
         self.used.get()
     }
+
+    /// What is left, as td-html's step limit.
+    fn left(&self) -> usize {
+        let left = self.limit.saturating_sub(self.used.get());
+        usize::try_from(left).unwrap_or(usize::MAX)
+    }
+
+    /// All of it spent: refused for the work.
+    fn spent(&self) -> Error {
+        self.used.set(self.limit.saturating_add(1));
+        Error::Limit(Limit::Work)
+    }
 }
 
 fn parse_limits() -> td_html::html5::ParseLimits {
@@ -221,26 +232,51 @@ fn parse_limits() -> td_html::html5::ParseLimits {
 /// `markup`, an SVG document, read into a drawing charged to `memory`;
 /// what reading it held besides is returned before this returns.
 pub fn parse(markup: &str, memory: &Budget, options: Options) -> Result<Drawing, Error> {
+    parse_spent(markup, memory, options).0
+}
+
+/// `parse`, and the work it spent, in `Options::max_work`'s units, read
+/// or refused: a drawing's `Drawing::work`, all of `max_work` for
+/// `Limit::Work`, and what was charged before any other refusal. Every
+/// charge comes before the work it pays for (DESIGN.md §7).
+pub fn parse_spent(
+    markup: &str,
+    memory: &Budget,
+    options: Options,
+) -> (Result<Drawing, Error>, u64) {
+    let work = Work {
+        used: core::cell::Cell::new(0),
+        limit: options.max_work,
+    };
+    let read = read(markup, memory, options, &work);
+    (read, work.used().min(options.max_work))
+}
+
+fn read(markup: &str, memory: &Budget, options: Options, work: &Work) -> Result<Drawing, Error> {
     if markup.len() > MAX_INPUT {
         return Err(Error::Limit(Limit::Input));
     }
-    let work = Work {
-        used: Cell::new(0),
-        limit: options.max_work,
-    };
     work.charge(markup.len())?;
-    let document =
-        td_html::document::parse_with_budget(markup, parse_limits(), memory).map_err(|error| {
-            match error {
-                td_html::html5::ParseError::Input => Error::Limit(Limit::Input),
-                td_html::html5::ParseError::Nodes => Error::Limit(Limit::Nodes),
-                td_html::html5::ParseError::Depth => Error::Limit(Limit::Depth),
-                td_html::html5::ParseError::Allocation | td_html::html5::ParseError::Bytes => {
-                    Error::Memory
-                }
-                other => Error::Markup(Markup(other)),
-            }
-        })?;
+    // td-html's steps, each a unit, within what is left: a document whose
+    // tokens cost more than its bytes, such as many short attributes, is
+    // bounded by its work too.
+    let left = work.left();
+    let lent = left.min(td_html::html5::MAX_WORK);
+    let limits = td_html::html5::ParseLimits {
+        work: lent,
+        ..parse_limits()
+    };
+    let (parsed, steps) = td_html::document::parse_spent(markup, limits, memory);
+    work.charge(steps)?;
+    let document = parsed.map_err(|error| match error {
+        td_html::html5::ParseError::Input => Error::Limit(Limit::Input),
+        td_html::html5::ParseError::Nodes => Error::Limit(Limit::Nodes),
+        td_html::html5::ParseError::Depth => Error::Limit(Limit::Depth),
+        td_html::html5::ParseError::Allocation | td_html::html5::ParseError::Bytes => Error::Memory,
+        // Past what td-svg lent, not td-html's own bound.
+        td_html::html5::ParseError::Work if lent == left => work.spent(),
+        other => Error::Markup(Markup(other)),
+    })?;
     // Each of the few scans of the whole document below.
     work.charge(document.len())?;
     let root = build::root(&document).ok_or(Error::NotSvg)?;
@@ -256,7 +292,7 @@ pub fn parse(markup: &str, memory: &Budget, options: Options) -> Result<Drawing,
             // engines size its document's view to it (DESIGN.md §3).
             let (width, height) = match options.object {
                 Some(_) => options.object(),
-                None => build::root_size(root_element, &work)?,
+                None => build::root_size(root_element, work)?,
             };
             let most = td_css::values::MAX_ABSOLUTE_VALUE;
             Environment {
@@ -271,7 +307,7 @@ pub fn parse(markup: &str, memory: &Budget, options: Options) -> Result<Drawing,
         let Some(element) = node.element() else {
             continue;
         };
-        let Some(media) = build::style_media(element, &work)? else {
+        let Some(media) = build::style_media(element, work)? else {
             continue;
         };
         if let Some(media) = media {
@@ -291,19 +327,18 @@ pub fn parse(markup: &str, memory: &Budget, options: Options) -> Result<Drawing,
             sheets.try_push(sheet).map_err(|_| Error::Memory)?;
         }
     }
-    let ids = build::ids(&document, memory, &work)?;
+    let ids = build::ids(&document, memory, work)?;
     let mut pool = BudgetVec::new(memory).map_err(|_| Error::Memory)?;
     let mut dashes = BudgetVec::new(memory).map_err(|_| Error::Memory)?;
     let mut reader = style::Reader {
         memory,
         ids: &ids,
-        work: &work,
+        work,
         dashes: &mut dashes,
     };
     let read = style::read_sheets(&sheets, &mut reader, &mut pool)?;
-    let drawing =
-        build::Builder::new(&document, memory, options, &work, &ids, &read, pool, dashes)?
-            .build(root)?;
+    let drawing = build::Builder::new(&document, memory, options, work, &ids, &read, pool, dashes)?
+        .build(root)?;
     Ok(Drawing {
         image: options.image,
         ..drawing

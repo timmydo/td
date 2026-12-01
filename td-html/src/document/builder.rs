@@ -77,7 +77,17 @@ impl<'a> Builder<'a> {
         b.allocate(NodeKind::Document)?;
         Ok(b)
     }
+    #[cfg(test)]
     pub fn parse(mut self) -> Result<Document, ParseError> {
+        self.run()?;
+        Ok(self.finish())
+    }
+    /// The steps taken, `ParseLimits::work`'s units, refused or not: each
+    /// is taken before the work it pays for.
+    pub fn work(&self) -> usize {
+        self.tok.work()
+    }
+    pub fn run(&mut self) -> Result<(), ParseError> {
         while let Some(token) = self.tok.next_token()? {
             if let Token::Text(s) = token {
                 if self.bulk_text(&s) {
@@ -143,10 +153,13 @@ impl<'a> Builder<'a> {
                 _ => break,
             }
         }
+        Ok(())
+    }
+    pub fn finish(mut self) -> Document {
         self.doc.errors = self.doc.errors.saturating_add(self.tok.errors());
         self.doc.work = self.tok.work();
         self.doc.charged_bytes = self.tok.charged_bytes();
-        Ok(self.doc)
+        self.doc
     }
     fn bulk_text(&self, text: &str) -> bool {
         #[cfg(test)]

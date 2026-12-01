@@ -1897,7 +1897,7 @@ under a percentage width it contributes 300, as Blink's does
 URL's, `;base64` read with spaces before `base64` as Fetch reads it; a
 raw `#` in one ends the URL there, as the URL parser has it, so the
 drawing is cut short: a browser shows such a picture as broken, td-web
-what td-html reads of the rest. The painting is bounded three ways:
+what td-html reads of the rest. The painting is bounded four ways:
 - **Work.** Three terms, in td-page's units (at their slowest
   measured 5 ns; the corpus's median drawing at 4096 pixels spends 36
   Mi): an attempt spends at most `PICTURE_PAINT_WORK` (64 Mi, about a
@@ -1905,9 +1905,9 @@ what td-html reads of the rest. The painting is bounded three ways:
   `PICTURE_PAINT_TOTAL` (128 Mi: an attempt at full size and the
   halvings after it), so no one picture spends its page's work; and a
   page's pictures together at most `PAGE_PAINT_WORK` (192 Mi, about a
-  second). What the page has left is taken whole for one painting and
-  its unspent part given back as the lending drops, on return or as a
-  panic unwinds.
+  second). One painting spends from what the page has left and is
+  charged what it spent as the spending drops, on return or as a panic
+  unwinds: only the render thread spends, one painting at a time.
 - **Memory.** Its drawing, the painter's scratch, layers and masks and
   its pixels are charged to the pictures term, `PICTURES`, and all but
   the pixels returned before it is put in the inbox; a refusal returns
@@ -1916,6 +1916,54 @@ what td-html reads of the rest. The painting is bounded three ways:
 - **Cancel.** The painter is stopped by the page's inbox's flag, set
   as its page is left, reloaded or stopped, so a page gone ends its
   painting within the painter's 64 rows.
+- **Reading.** td-svg bounds each picture's reading by its own work
+  (`MAX_WORK`), not by the paint work, so a page's 128 pictures could
+  each spend it: 128 bodies of 4.7 KiB, a group of 1100 empty comments
+  used 24 by 24 by 24 times, each child stepped over a unit, took about
+  7 s to read, measured on this host. A page's SVG pictures, fetched and
+  `data:` alike, are read within two budgets, its life long.
+  `PAGE_SVG_WORK` (64 Mi) is td-svg's work, td-html's parse steps among
+  it, as td-svg lends td-html what is left: so tokens costlier than
+  their bytes, many short attributes a tag compared with each other, are
+  bounded by it. Each is read within what is left, at most `MAX_WORK`
+  (`td_picture::Paint::reading`, td-svg's `Options::max_work`), and
+  charged what its reading spent, read or refused
+  (`td_svg::parse_spent`): a broken or mis-declared picture costs only
+  what reading it took, and only one refused for the work spends all it
+  was lent. `PAGE_SVG_READ` (4 MiB) is its bodies' bytes, for the costs
+  the work undercounts, such as unknown character references: each is
+  charged its body's length before td-svg reads it. One past what is
+  left of either is not read, shown as `Why::Failed`; a page past them
+  loses the rest of its SVG pictures so, and a raster is charged
+  nothing. A body td-svg refuses unread, past its `MAX_INPUT` less a
+  leading byte-order mark, or not UTF-8, is refused uncharged. A
+  candidate a picture falls to after `Why::Room` is read and charged
+  again, so falling multiplies nothing past the budgets. A replacement
+  for an SVG shown, as a `<source media>` crossing its breakpoint asks,
+  is asked for and read from them too: one they refuse leaves the
+  variant shown as it is. Only the render thread spends the budgets,
+  charging each picture what it spent as it ends, so the window thread
+  never sees one emptied by a reading under way. What they bound is work
+  and bytes, not time: a unit of td-svg's work, td-html's steps among
+  them, is meant to cost about what a step of td-html's tokenizer does,
+  about 5 to 10 ns on this host, and its charges are calibrated to that
+  (td-svg/DESIGN.md §7, td-html/DESIGN.md); the bytes bound the shapes
+  whose units cost more. Their cost is the render thread's time, not the
+  window's. The costliest shapes measured on this host (release build,
+  `pictures` test `measure_svg_reading`, the least of five runs on a
+  host loaded 13 to 14 on 16 cores), with what each unit cost: for the
+  work, 96 bodies of 14 rects used 16 by 16 by 16 times, each element
+  visited 8 units, 0.44 s for the 64 Mi (6.6 ns a unit); `<b>` tags of
+  255 attributes cloned by td-html, a paragraph each, 0.37 s (5.5 ns);
+  five of the stepped bodies 0.23 s; 255 short attributes a tag 0.25 s,
+  in `<body>` tags 0.21 to 0.22 s. For the bytes, four 1 MiB bodies of
+  unknown character references 0.30 s, spending 14.8 Mi of the work (19
+  ns a unit), and of runs of `<` 0.28 s, spending 8 Mi (33 ns a unit). A
+  diagram as a tool exports one spends about 3.7 units of the work a
+  byte, and 2100 distinct SVG files on this host 3.6 (half of it
+  td-html's steps; 4.6 at the 95th percentile, 6.7 at most), so 64 Mi
+  holds 4 MiB of them about four times over, and five 256 KiB diagrams,
+  past 1 MiB, are read.
 
 An attempt refused for its work or room is not the picture's end: it
 is painted again at half the scale, down to an eighth of the window's
@@ -1996,6 +2044,11 @@ at that box, so it is sharp there, as a browser's SVG image is:
   apart from `PAGE_PAINT_WORK` so painting again never leaves a picture
   still to come unpainted, and given again whole for each width, height
   and scale the page is laid at, so many resizes never spend it out.
+  Its body, kept or read again from the tree, is read from a
+  `PAGE_SVG_READ` and a `PAGE_SVG_WORK` of their own, given again with
+  `PAGE_REPAINT_WORK` for the same reasons; one whose kept body they
+  cannot hold is not posted, and is asked again once they are given
+  again.
   Its attempts are the box's halvings alone, never held lower by
   sixteenths as a first painting's are, so it comes in the box's pixels
   over the factor or twice, four or eight times it, each side rounded

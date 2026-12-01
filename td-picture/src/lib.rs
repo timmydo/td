@@ -185,6 +185,11 @@ impl Error {
             _ => false,
         }
     }
+
+    /// Refused for the td-svg work its reading was lent (`Paint::reading`).
+    pub fn reading_work(&self) -> bool {
+        matches!(self, Self::Svg(td_svg::Error::Limit(td_svg::Limit::Work)))
+    }
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -554,6 +559,11 @@ pub struct Paint<'a> {
     pub object: Option<(f64, f64)>,
     pub each: u64,
     pub work: &'a mut u64,
+    /// td-svg's work left to read it with, in `td_svg::Options::max_work`'s
+    /// units: it is read within the least of this and `td_svg::MAX_WORK`,
+    /// and is charged what the reading spent, read or refused
+    /// (`td_svg::parse_spent`); with none left it is refused unread.
+    pub reading: &'a mut u64,
     pub cancel: &'a AtomicBool,
     /// The most all its attempts spend together.
     pub total: u64,
@@ -563,6 +573,10 @@ pub struct Paint<'a> {
 /// is refused unread, so a caller that knows a body's size before it
 /// fetches it need not fetch it.
 pub const MAX_SVG_BODY: usize = td_svg::MAX_INPUT;
+
+/// The most td-svg work one SVG's reading is lent (`td_svg::MAX_WORK`),
+/// however much `Paint::reading` has.
+pub const MAX_SVG_WORK: u64 = td_svg::MAX_WORK;
 
 /// The least share of its asked scale an SVG picture is painted at: one
 /// refused for its work or room is painted again at half the scale, and
@@ -727,6 +741,7 @@ pub fn paint_inline(
         object,
         each,
         work,
+        reading,
         cancel,
         total,
     } = paint;
@@ -737,12 +752,17 @@ pub fn paint_inline(
     let object = object
         .filter(|(w, h)| w.is_finite() && h.is_finite() && *w >= 0.0 && *h >= 0.0)
         .map(|(w, h)| (w.min(most), h.min(most)));
+    // With none, td-svg refuses it at its first charge, unread.
+    let lent = (*reading).min(MAX_SVG_WORK);
     let options = td_svg::Options {
         image: true,
         object: object.map(|(w, h)| (w as f32, h as f32)),
+        max_work: lent,
         ..td_svg::Options::default()
     };
-    let drawing = td_svg::parse(markup, term, options).map_err(Error::Svg)?;
+    let (read, spent) = td_svg::parse_spent(markup, term, options);
+    *reading = reading.saturating_sub(spent.min(lent));
+    let drawing = read.map_err(Error::Svg)?;
     let (natural, ratio_only) = natural(drawing.intrinsic());
     let asked = if asked.is_finite() && asked > 0.0 {
         asked
@@ -1150,6 +1170,7 @@ mod tests {
             object: None,
             each,
             work: &mut work,
+            reading: &mut { u64::MAX },
             cancel: &cancel,
             total,
         };
@@ -1177,6 +1198,7 @@ mod tests {
             object: None,
             each: work,
             work: &mut left,
+            reading: &mut { u64::MAX },
             cancel: &stop,
             total: u64::MAX,
         };
@@ -1243,6 +1265,7 @@ mod tests {
                 object: None,
                 each: 1 << 20,
                 work: &mut work,
+                reading: &mut { u64::MAX },
                 cancel: &cancel,
                 total: u64::MAX,
             },
@@ -1339,6 +1362,7 @@ mod tests {
             object,
             each: work,
             work: &mut work,
+            reading: &mut { u64::MAX },
             cancel: &AtomicBool::new(false),
             total: u64::MAX,
         };
@@ -1573,6 +1597,7 @@ mod tests {
                 object: None,
                 each,
                 work: &mut work,
+                reading: &mut { u64::MAX },
                 cancel: &AtomicBool::new(false),
                 total: u64::MAX,
             };
@@ -1755,6 +1780,7 @@ mod tests {
                 object: Some((101.0, 51.0)),
                 each: work,
                 work: &mut left,
+                reading: &mut { u64::MAX },
                 cancel: &AtomicBool::new(false),
                 total: u64::MAX,
             };
@@ -1768,6 +1794,7 @@ mod tests {
                 object: Some((101.0, 51.0)),
                 each: work,
                 work: &mut left,
+                reading: &mut { u64::MAX },
                 cancel: &AtomicBool::new(false),
                 total: u64::MAX,
             };
@@ -1823,6 +1850,7 @@ mod tests {
                 object: None,
                 each: 1 << 20,
                 work: &mut work,
+                reading: &mut { u64::MAX },
                 cancel: &cancel,
                 total: u64::MAX,
             };
@@ -1837,6 +1865,127 @@ mod tests {
             refusal(b"<html/>", LIMITS),
             Error::Svg(td_svg::Error::NotSvg)
         ));
+    }
+
+    /// An SVG is read within the td-svg work it is given, at most
+    /// td-svg's own `MAX_WORK`, and charged what reading it spent; one
+    /// past it is refused and charged all it was given, as it spent it;
+    /// with none, it is refused unread, nothing charged.
+    #[test]
+    fn an_svg_is_read_within_its_reading_work() {
+        let body = "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'>\
+                    <rect width='4' height='4' fill='blue'/></svg>";
+        let read = |left: u64| {
+            let term = td_alloc::Budget::new(16 << 20).unwrap();
+            let mut reading = left;
+            let paint = Paint {
+                scale: 1.0,
+                least: LEAST_SHARE,
+                object: None,
+                each: u64::MAX,
+                work: &mut { u64::MAX },
+                reading: &mut reading,
+                cancel: &AtomicBool::new(false),
+                total: u64::MAX,
+            };
+            let painted = paint_inline(body.as_bytes(), &term, LIMITS, paint);
+            (painted.map(drop), reading)
+        };
+        let (painted, left) = read(1 << 20);
+        assert!(painted.is_ok());
+        let spent = (1 << 20) - left;
+        assert!(spent >= body.len() as u64 && spent < 4096, "{spent}");
+        // Past what it is given: refused, all of it charged.
+        let (painted, left) = read(spent - 1);
+        assert!(matches!(
+            painted,
+            Err(Error::Svg(td_svg::Error::Limit(td_svg::Limit::Work)))
+        ));
+        assert_eq!(left, 0);
+        // Given more than td-svg's own bound, held to it: one that would
+        // spend more is refused at it, charged no more.
+        let (painted, left) = read(u64::MAX);
+        assert!(painted.is_ok());
+        assert_eq!(left, u64::MAX - spent);
+        let mut stepped = format!("<defs><g id='l0'>{}</g>", "<!>".repeat(1300));
+        for n in 1..=3 {
+            let uses = format!("<use href='#l{}'/>", n - 1).repeat(24);
+            stepped.push_str(&format!("<g id='l{n}'>{uses}</g>"));
+        }
+        let stepped = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'>\
+             {stepped}</defs><use href='#l3'/></svg>"
+        );
+        let term = td_alloc::Budget::new(16 << 20).unwrap();
+        let mut reading = u64::MAX;
+        let paint = Paint {
+            scale: 1.0,
+            least: LEAST_SHARE,
+            object: None,
+            each: u64::MAX,
+            work: &mut { u64::MAX },
+            reading: &mut reading,
+            cancel: &AtomicBool::new(false),
+            total: u64::MAX,
+        };
+        assert!(matches!(
+            paint_inline(stepped.as_bytes(), &term, LIMITS, paint),
+            Err(Error::Svg(td_svg::Error::Limit(td_svg::Limit::Work)))
+        ));
+        assert_eq!(reading, u64::MAX - td_svg::MAX_WORK);
+        let (painted, left) = read(0);
+        assert!(matches!(
+            painted,
+            Err(Error::Svg(td_svg::Error::Limit(td_svg::Limit::Work)))
+        ));
+        assert_eq!(left, 0);
+    }
+
+    /// A body td-svg refuses for anything but its work is charged only
+    /// the work reading it spent, not all it was given: little for one
+    /// refused near its start, and what it read for one refused after
+    /// reading much.
+    #[test]
+    fn a_refused_svg_is_charged_the_work_it_spent() {
+        let refused = |body: &str| {
+            let term = td_alloc::Budget::new(16 << 20).unwrap();
+            let mut reading = td_svg::MAX_WORK;
+            let paint = Paint {
+                scale: 1.0,
+                least: LEAST_SHARE,
+                object: None,
+                each: u64::MAX,
+                work: &mut { u64::MAX },
+                reading: &mut reading,
+                cancel: &AtomicBool::new(false),
+                total: u64::MAX,
+            };
+            let error = paint_inline(body.as_bytes(), &term, LIMITS, paint).err();
+            (error, td_svg::MAX_WORK - reading)
+        };
+        let not_svg = format!("<html><p>{}</p></html>", "x".repeat(4000));
+        let (error, spent) = refused(&not_svg);
+        assert!(matches!(error, Some(Error::Svg(td_svg::Error::NotSvg))));
+        assert!(
+            spent >= not_svg.len() as u64 && spent < 4 * not_svg.len() as u64,
+            "{spent}"
+        );
+        let ops = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'>{}</svg>",
+            "<rect width='1' height='1'/>".repeat(td_svg::MAX_OPS + 1)
+        );
+        let (error, spent) = refused(&ops);
+        assert!(matches!(
+            error,
+            Some(Error::Svg(td_svg::Error::Limit(td_svg::Limit::Ops)))
+        ));
+        let term = td_alloc::Budget::new(16 << 20).unwrap();
+        let read = td_svg::parse_spent(&ops, &term, td_svg::Options::default()).1;
+        assert_eq!(spent, read);
+        assert!(
+            spent > ops.len() as u64 && spent < td_svg::MAX_WORK / 2,
+            "{spent}"
+        );
     }
 
     /// The picture is a closed document: what it names in another, an

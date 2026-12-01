@@ -88,12 +88,16 @@ a part spends at most 64 Mi of td-page's units of work, all its
 attempts 128 Mi, and the message's SVG parts together 192 Mi (td-web's
 bounds); a part past them is painted lower or refused, its place left
 as a picture that does not decode. A message's SVG parts are read to
-4 MiB of their bodies together: a part whose size is past what is left
-is not fetched, and a body come past it is not read; nor is any once
-the 192 Mi are spent. Moving to another message stops the painting
-once that message's body comes and its pictures replace these, not at
-the key that moves. An SVG reads no other document: td-svg resolves no
-reference but `#id` within it and draws no `image`, so an `<image>`, a
+4 MiB of their bodies together and within 16 Mi of td-svg's work: a
+part whose size is past what is left of the bytes is not fetched, a
+body come past it is not read, and one whose reading reaches what is
+left of the work is refused. Each is charged the work its reading
+spent, refused or not, so a broken part costs only what reading it
+took; none is fetched once the work, or the 192 Mi, are spent. Moving
+to another message stops the painting once that message's body comes
+and its pictures replace these, not at the key that moves. An SVG
+reads no other document: td-svg resolves no reference but `#id`
+within it and draws no `image`, so an `<image>`, a
 `<use>` or a `url()` naming anything elsewhere, a sheet's `@import` and
 a font are neither fetched nor drawn, and opening a message still
 reaches no server but your account's.
@@ -904,20 +908,27 @@ still be decoding its body when the next message's comes, so the same
 rule counts two (`compose` test `the_html_limits_fit_the_jail`).
 An SVG part's drawing, the painter's scratch and its pixels are all
 charged to the 24 MiB, so it adds nothing to the rule. A message's SVG
-parts cost the page thread their reading and their painting. Each
-part's reading is bounded by td-svg's own work (`MAX_WORK`), not by the
-paint work, and a message's by the 4 MiB of bodies it reads
-(`ui::pictures` `MESSAGE_SVG_READ`) and its 16 parts. Bytes bound four
-1 MiB parts, which took up to 0.31 s to read on this host (unknown
-character references, which td-html reads at about 75 ms a MiB);
-parts bound sixteen of 256 KiB, each reaching td-svg's work (sheets of
-universal rules), which took up to 0.32 s; and sixteen each half
-unknown references and half such a sheet took up to 0.43 s, the most
-(release build, `ui::pictures` test `measure_svg_reading`). Painting
-them spends at most 192 Mi of work, which pictures costlier than their
-work took 0.29 to 0.40 s to spend (fills, strokes and gradients; test
-`measure_message_paint`). A hostile message holds its pages' jobs back
-by at most about 0.83 s, their sum.
+parts cost the page thread their reading and their painting. Reading
+is not charged to the paint work: a message's is held to 16 Mi of
+td-svg's work, td-html's parse steps among it (`ui::pictures`
+`MESSAGE_SVG_WORK`), and to the 4 MiB of bodies it reads
+(`MESSAGE_SVG_READ`); painting to the 192 Mi of td-page's. These are
+work and bytes, not time: a unit of td-svg's work is meant to cost
+about a step of td-html's tokenizer, about 5 to 10 ns on this host,
+and the bytes hold the shapes whose units cost more. The costliest shapes
+measured on this host (release build, `ui::pictures` tests
+`measure_svg_reading` and `measure_message_paint`, the least of five
+runs on a host loaded 13 to 22 on 16 cores): for the work, styled
+rects and sheets of pseudo-classes, 0.11 to 0.13 s for the 16 Mi (7.7
+ns a unit at most), children stepped over 57 ms, and `<b>` tags of
+255 attributes cloned by td-html 97 ms; for the bytes, four 1 MiB
+parts of unknown character references, 0.30 s, spending 14.8 Mi of
+the work, and of runs of `<` 0.27 s, spending 8 Mi; painting the
+192 Mi, 0.29 to 0.39 s (fills, strokes and gradients). Sixteen
+256 KiB diagrams spend 15.3 Mi, and SVG files about 3.6 units a byte
+(4.6 at the 95th percentile), so a message of 4 MiB of such parts may
+meet the work before its bytes; a 256 KiB diagram and a few logos are
+all shown.
 Each that an `img` of the shown page names lays it out again on the
 page thread, the old layout kept beside the new within the page's
 budget and shown until it comes; refused there, the pages are made

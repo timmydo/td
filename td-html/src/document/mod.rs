@@ -217,7 +217,23 @@ pub fn parse_with_budget(
     limits: ParseLimits,
     memory: &td_alloc::Budget,
 ) -> Result<Document, ParseError> {
-    builder::Builder::new(input, limits, memory)?.parse()
+    parse_spent(input, limits, memory).0
+}
+/// `parse_with_budget`, and the work it spent in `ParseLimits::work`'s
+/// steps, parsed or refused: `Document::work` for a document, and the
+/// steps taken before a refusal, none past `limits.work`.
+pub fn parse_spent(
+    input: &str,
+    limits: ParseLimits,
+    memory: &td_alloc::Budget,
+) -> (Result<Document, ParseError>, usize) {
+    let mut builder = match builder::Builder::new(input, limits, memory) {
+        Ok(builder) => builder,
+        Err(error) => return (Err(error), 0),
+    };
+    let parsed = builder.run();
+    let work = builder.work();
+    (parsed.map(|()| builder.finish()), work)
 }
 #[cfg(test)]
 mod tests;

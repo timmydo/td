@@ -28,7 +28,13 @@ for the `transform` attribute's syntax. It is an explicitly bounded subset
 ```text
 td_svg::parse(markup: &str, memory: &Budget, options: Options)
     -> Result<Drawing, Error>
+td_svg::parse_spent(markup: &str, memory: &Budget, options: Options)
+    -> (Result<Drawing, Error>, u64)
 ```
+
+`parse_spent` is `parse` with the work it spent (§7), read or refused,
+so a caller holding several documents to one budget charges a refusal
+what it cost, not all it lent.
 
 The markup goes through td-html's tree builder under td-svg's limits
 (§7). td-html's foreign-content rules do three things:
@@ -479,9 +485,19 @@ These bound one reference, or how a shape is drawn, and refuse nothing:
 A bound of td-css's while it reads a sheet or a `style` is `Limit::Style`.
 Other td-html bounds are `Error::Markup`.
 
-**Work.** `Limit::Work` bounds the CPU time reading takes. Each unit
-costs a bounded constant:
+**Work.** `Limit::Work` bounds the work reading takes, not its time:
+each unit is meant to cost about a step of td-html's tokenizer, about
+5 to 10 ns measured on the host, and the charges are calibrated to
+that. A
+shape whose units cost more, as td-html's reading of unknown character
+references and runs of `<` does (about 19 and 33 ns a unit measured on
+the host), is held by the bytes its caller lets it read. A unit is:
 - one byte of markup, and one node of the document, for its few scans;
+- one step of td-html's parse (`ParseLimits::work`): td-html is lent
+  what is left, and charged the steps it took, parsed or refused, so
+  tokens costlier than their bytes, such as many short attributes a tag
+  compared with each other, are bounded too; td-html's refusal for the
+  steps lent is `Limit::Work`;
 - one attribute passed, and one byte of an attribute's value read;
 - one byte of a sheet;
 - one declaration or component read, and one value applied;
@@ -509,13 +525,26 @@ constant besides what it steps over and emits. The gradient and clip
 index is open-addressed with every probe charged, so no lookup scans its
 entries. A document's work is thus linear in its size plus its visits,
 children stepped over and ops, and those have their own bounds or meet
-`Limit::Work`. A test pins the count: a document reads at `max_work`
-equal to its `Drawing::work()`, and is refused at one less; others pin,
-for every attribute read, that it costs its bytes once, and pin the
-exact work of small documents, since the charges are the contract.
+`Limit::Work`. Every charge comes before the work it pays for, so at
+any refusal the work spent is what was charged: `parse_spent` gives it,
+`Drawing::work()` for a drawing, all of `max_work` for `Limit::Work`,
+and none for `Limit::Input`, refused before any; td-html's steps are
+charged before their work too (td-html/DESIGN.md), and td-html gives
+those it took on a refusal (`td_html::document::parse_spent`). A test
+pins the count: a document reads at `max_work` equal to its
+`Drawing::work()`, and is refused at one less; another, that a
+document refused otherwise, near its start, after drawing or by
+td-html, is refused so at `max_work` equal to what `parse_spent` gives
+and meets `Limit::Work` at one less; another, that td-html's steps are
+charged; others pin, for every attribute read, that it costs its bytes
+once, and pin the exact work of small documents besides td-html's
+steps, since the charges are the contract. Real files spend about 3.6
+units a byte, half of it td-html's steps (2100 distinct SVG files on
+the host: 4.6 at the 95th percentile, 6.7 at most).
 
-Release timings on the reviewers' adversarial inputs, every one within
-1 MiB; the second table's rows are scaled to td-css's token bounds:
+Release timings measured on the host on the reviewers' adversarial
+inputs, every one within 1 MiB; the second table's rows are scaled to
+td-css's token bounds:
 
 | Input                                                   | Before | After  |
 | ------------------------------------------------------- | ------ | ------ |

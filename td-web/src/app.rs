@@ -9922,6 +9922,139 @@ mod tests {
         slots_free(&app);
     }
 
+    /// A picture whose body the page's reading again cannot hold is not
+    /// posted to be painted again, its body read in vain.
+    #[test]
+    fn a_painting_again_past_its_reading_is_not_posted() {
+        let table =
+            halves("<body style=margin:0><img src=/h.svg alt=h style=width:40px;height:20px>");
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/h");
+        until(&mut app, "the page did not come", |app| {
+            app.current.pictures.is_some()
+        });
+        app.current.pictures.as_mut().unwrap().give_reread(0);
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).shown_pixels(0), Some((10, 5)));
+        assert_eq!(shown(&app).repaints(), 0);
+        slots_free(&app);
+    }
+
+    /// An SVG's replacement the page's reading cannot hold is asked for
+    /// and refused: the variant shown stays shown, not a placeholder.
+    #[test]
+    fn an_svg_replacement_past_the_reading_leaves_the_shown_variant() {
+        let table = Arc::new(sourced("width:40px;height:20px"));
+        let mut app = app_of(table.clone(), 500);
+        typed(&mut app, "example.org/p");
+        pictured_ticking(&mut app);
+        let painted = shown(&app).shown_pixels(0);
+        assert!(painted.is_some());
+        shown(&app).spend_reading();
+        app.input(Input::Resize(surface(700)), &mut Board::default());
+        pictured_ticking(&mut app);
+        assert_eq!(asks(&table, "wide.svg").len(), 1);
+        assert_eq!(
+            first_shown(&app).as_deref(),
+            Some("https://example.org/h.svg")
+        );
+        assert_eq!(shown(&app).shown_pixels(0), painted);
+        slots_free(&app);
+    }
+
+    /// A replacement is asked for whatever the page's td-svg work reads
+    /// while it is asked, as another picture's decode once held all of
+    /// it, and is shown once it comes.
+    #[test]
+    fn an_svg_replacement_asked_while_the_work_is_held_is_shown() {
+        let (gate, release) = gate(
+            sourced("width:40px;height:20px"),
+            &["https://example.org/wide.svg"],
+        );
+        let mut app = app_of(gate.clone(), 500);
+        typed(&mut app, "example.org/p");
+        pictured_ticking(&mut app);
+        let held = shown(&app).set_svg_work(0);
+        app.input(Input::Resize(surface(700)), &mut Board::default());
+        relaid(&mut app);
+        let asked = |gate: &Gate| {
+            gate.started
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|url| url.ends_with("wide.svg"))
+        };
+        for _ in 0..200 {
+            if asked(&gate) {
+                break;
+            }
+            tick(&mut app, pictures::REPAINT_SETTLE);
+            app.poll(0);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(asked(&gate));
+        shown(&app).set_svg_work(held);
+        release.send(()).unwrap();
+        pictured_ticking(&mut app);
+        assert_eq!(
+            first_shown(&app).as_deref(),
+            Some("https://example.org/wide.svg")
+        );
+        slots_free(&app);
+    }
+
+    /// A painting again whose reading runs out of the page's td-svg work
+    /// for painting again is refused for the work: painted once the work
+    /// is given again, though its box is the same.
+    #[test]
+    fn a_painting_again_short_of_its_reading_work_is_asked_again() {
+        let table =
+            halves("<body style=margin:0><img src=/h.svg alt=h style=width:40px;height:20px>");
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/h");
+        until(&mut app, "the page did not come", |app| {
+            app.current.pictures.is_some()
+        });
+        app.current.pictures.as_mut().unwrap().give_rework(10);
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).shown_pixels(0), Some((10, 5)));
+        assert_eq!(shown(&app).repaints(), 1);
+        let pictures = app.current.pictures.as_mut().unwrap();
+        pictures.give_rework(pictures::PAGE_SVG_WORK);
+        let surface = Surface::new(800, 500, Scale::new(1).unwrap()).unwrap();
+        app.input(Input::Resize(surface), &mut Board::default());
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).shown_pixels(0), Some((40, 20)));
+        assert_eq!(shown(&app).repaints(), 2);
+        slots_free(&app);
+    }
+
+    /// A painting again with none of the page's td-svg work for painting
+    /// again is not posted, and is asked again once the work is given
+    /// again, though its box is the same.
+    #[test]
+    fn a_painting_again_with_no_reading_work_waits_for_it() {
+        let table =
+            halves("<body style=margin:0><img src=/h.svg alt=h style=width:40px;height:20px>");
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/h");
+        until(&mut app, "the page did not come", |app| {
+            app.current.pictures.is_some()
+        });
+        app.current.pictures.as_mut().unwrap().give_rework(0);
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).shown_pixels(0), Some((10, 5)));
+        assert_eq!(shown(&app).repaints(), 0);
+        let pictures = app.current.pictures.as_mut().unwrap();
+        pictures.give_rework(pictures::PAGE_SVG_WORK);
+        let surface = Surface::new(800, 500, Scale::new(1).unwrap()).unwrap();
+        app.input(Input::Resize(surface), &mut Board::default());
+        pictured_ticking(&mut app);
+        assert_eq!(shown(&app).shown_pixels(0), Some((40, 20)));
+        assert_eq!(shown(&app).repaints(), 1);
+        slots_free(&app);
+    }
+
     /// While its replacement is out, a picture is not painted again for
     /// a box it is leaving: the replacement is, once it comes.
     #[test]
@@ -9974,6 +10107,8 @@ mod tests {
             assert_eq!(shown(&app).repaints(), 0);
             let before = app.want();
             let pictures = app.current.pictures.as_mut().unwrap();
+            let reading = pictures.reading_left();
+            assert!(reading.0 < pictures::PAGE_SVG_READ);
             pictures.spend_repaint();
             pictures.refill_with(pictures::PAGE_REPAINT_WORK);
             let surface = Surface::new(to.0, to.1, Scale::new(scale).unwrap()).unwrap();
@@ -9988,6 +10123,10 @@ mod tests {
             let box_ = (40 * usize::from(scale), 20 * usize::from(scale));
             assert_eq!(shown(&app).shown_pixels(0), Some(box_), "{to:?}");
             assert_eq!(shown(&app).repaints(), 1);
+            // Painting again was given its reading again; the first
+            // paintings' is where it was.
+            let pictures = app.current.pictures.as_ref().unwrap();
+            assert_eq!(pictures.reading_left(), reading);
             slots_free(&app);
         }
     }

@@ -17,6 +17,10 @@ pub const MAX_FORMATTING_DUPLICATES: usize = 3;
 pub const NODE_CHARGE: usize = 2 * core::mem::size_of::<crate::document::Node>();
 pub const ATTRIBUTE_CHARGE: usize = 2 * core::mem::size_of::<crate::document::Attribute>();
 pub const BYTE_CHARGE: usize = 2;
+/// The work steps an attribute cloned costs besides one a byte of its
+/// name and value: its strings' allocations and their later frees cost
+/// about as much as this many steps of the tokenizer's.
+pub const CLONE_STEPS: usize = 16;
 
 /// Caller ceilings, clamped to the constants above; zero refuses that resource.
 #[derive(Clone, Copy, Debug)]

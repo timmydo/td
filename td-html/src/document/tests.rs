@@ -765,3 +765,80 @@ fn empty_cdata_at_integration_points_keeps_node_admission_unchanged() {
             .any(|(_, node)| matches!(node.kind(), NodeKind::Text(text) if text.is_empty())));
     }
 }
+
+fn repeated(unit: &str, count: usize) -> td_alloc::BudgetString {
+    let memory = td_alloc::Budget::new(16 << 20).unwrap();
+    let mut text = td_alloc::BudgetString::new(&memory).unwrap();
+    for _ in 0..count {
+        text.try_push_str(unit).unwrap();
+    }
+    text
+}
+
+fn spent(input: &str, work: usize) -> (Result<Document, ParseError>, usize) {
+    let limits = ParseLimits {
+        work,
+        ..ParseLimits::default()
+    };
+    let memory = td_alloc::Budget::new(256 << 20).unwrap();
+    parse_spent(input, limits, &memory)
+}
+
+/// `parse_spent` gives the steps taken, parsed or refused: a document's
+/// own work; before a refusal for another bound, which at that many
+/// steps is met again and one fewer is refused for the work; before a
+/// refusal for the work, which that many steps meets again; and none
+/// for input refused before any step.
+#[test]
+fn parse_spent_gives_the_steps_taken() {
+    let page = "<p><b>x</b><i>y</i></p><table><tr><td>z</table>";
+    let (parsed, steps) = spent(page, crate::html5::MAX_WORK);
+    assert_eq!(parsed.unwrap().work(), steps);
+    let deep = repeated("<div>", crate::html5::MAX_DEPTH + 8);
+    let deep = deep.as_str();
+    let (parsed, steps) = spent(deep, crate::html5::MAX_WORK);
+    assert_eq!(parsed.err(), Some(ParseError::Depth));
+    assert!(steps >= deep.len(), "{steps}");
+    assert_eq!(spent(deep, steps).0.err(), Some(ParseError::Depth));
+    assert_eq!(spent(deep, steps - 1).0.err(), Some(ParseError::Work));
+    let (parsed, steps) = spent(deep, 100);
+    assert_eq!(parsed.err(), Some(ParseError::Work));
+    assert!(steps <= 100 && steps > 90, "{steps}");
+    let (again, taken) = spent(deep, steps);
+    assert_eq!((again.err(), taken), (Some(ParseError::Work), steps));
+    let long = repeated("x", crate::html5::MAX_INPUT_BYTES + 1);
+    assert_eq!(spent(long.as_str(), crate::html5::MAX_WORK).1, 0);
+}
+
+/// A formatting element cloned, as each paragraph after an unclosed
+/// `<b>` reconstructs it, costs `CLONE_STEPS` an attribute and a step a
+/// byte of its name and its attributes' names and values.
+#[test]
+fn a_clone_costs_its_attributes_and_their_bytes() {
+    let memory = td_alloc::Budget::new(1 << 20).unwrap();
+    for (input, count, bytes) in [
+        ("<b>x", 0, 1),
+        ("<b a=v>x", 1, 1 + 2),
+        ("<b a0=v a1=vv a22=vvv>x", 3, 1 + 7 + 6),
+    ] {
+        let mut builder = builder::Builder::new(input, ParseLimits::default(), &memory).unwrap();
+        builder.run().unwrap();
+        let b = (0..builder.doc.len())
+            .filter_map(|n| NodeId::new(n).ok())
+            .find(|&id| {
+                builder
+                    .doc
+                    .node(id)
+                    .and_then(Node::element)
+                    .is_some_and(|e| e.name.as_str() == "b")
+            })
+            .unwrap();
+        let before = builder.work();
+        builder.clone_element(b).unwrap();
+        assert_eq!(
+            builder.work() - before,
+            count * crate::html5::CLONE_STEPS + bytes,
+            "{input}"
+        );
+    }
+}

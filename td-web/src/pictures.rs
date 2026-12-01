@@ -75,6 +75,24 @@ pub const REPAINT_BODIES: usize = 4 << 20;
 /// again never leaves a picture to come unpainted, and filled again for
 /// each width, height and scale the page is laid at.
 pub const PAGE_REPAINT_WORK: u64 = 192 << 20;
+/// The most SVG body bytes a page's pictures have td-svg read on the
+/// render thread, fetched or `data:`, all together, its life long: it
+/// bounds the shapes whose units of td-svg's work cost more than a
+/// unit is meant to, such as unknown character references and runs of
+/// `<`, and is enough for a page of several large diagrams. Past it an
+/// SVG is not read. Painting again reads from as much again, given
+/// again with `PAGE_REPAINT_WORK`.
+pub const PAGE_SVG_READ: u64 = 4 << 20;
+/// The most of td-svg's work (`td_svg::Options::max_work`'s units,
+/// td-html's parse steps among them) a page's SVG pictures spend
+/// reading, all together, its life long, each read within what is left
+/// and at most td-svg's own `MAX_WORK`. A unit is meant to cost about a
+/// tokenizer step, about 5 to 10 ns on this host; the costliest measured,
+/// elements visited, 6.6 ns (`measure_svg_reading`). SVG files spend
+/// about 3.6 units a byte, so it holds `PAGE_SVG_READ` of them about
+/// four times over. Painting again reads from as much again, given
+/// again with `PAGE_REPAINT_WORK`.
+pub const PAGE_SVG_WORK: u64 = 64 << 20;
 /// How long, in ms, the page is laid at one width, height and scale
 /// before its SVG pictures are painted again at their boxes: a resize or
 /// zoom in steps paints them once, at the size it ends at.
@@ -112,7 +130,8 @@ pub enum Why {
     /// Its fetch failed or was refused: an answer other than `2xx`, mixed
     /// content, too many redirects, a body past `MAX_PICTURE_BODY`, past
     /// `PICTURE_WAIT`; or what came is no picture td-web decodes, or an
-    /// SVG its work could not paint even at its least scale.
+    /// SVG its work could not paint even at its least scale, or past what
+    /// is left of its page's `PAGE_SVG_READ`.
     Failed,
     /// The pictures term had not the room to decode or keep it.
     Room,
@@ -165,6 +184,14 @@ pub struct Inbox {
     paint: AtomicU64,
     /// What is left of `PAGE_REPAINT_WORK` for painting them again.
     repaint: AtomicU64,
+    /// What is left of `PAGE_SVG_READ` for reading its SVG pictures'
+    /// bodies, and of `PAGE_SVG_WORK` for td-svg's work reading them.
+    read: AtomicU64,
+    svg_work: AtomicU64,
+    /// What is left of as much again for reading them to paint again,
+    /// given again with `repaint`.
+    reread: AtomicU64,
+    svg_rework: AtomicU64,
     /// The bodies its SVG pictures keep, `REPAINT_BODIES` of its term.
     bodies: Budget,
     /// The picture painted again, or refused, waiting to be taken: one at
@@ -187,6 +214,10 @@ impl Inbox {
             gone: AtomicBool::new(false),
             paint: AtomicU64::new(PAGE_PAINT_WORK),
             repaint: AtomicU64::new(PAGE_REPAINT_WORK),
+            read: AtomicU64::new(PAGE_SVG_READ),
+            svg_work: AtomicU64::new(PAGE_SVG_WORK),
+            reread: AtomicU64::new(PAGE_SVG_READ),
+            svg_rework: AtomicU64::new(PAGE_SVG_WORK),
             bodies,
             repainted: Mutex::new(None),
             #[cfg(test)]
@@ -578,6 +609,12 @@ pub struct Pictures {
     /// What `PAGE_REPAINT_WORK` is given as, in tests.
     #[cfg(test)]
     repaint_work: u64,
+    /// What `PAGE_SVG_READ` is given as for painting again, in tests.
+    #[cfg(test)]
+    reread_bytes: u64,
+    /// What `PAGE_SVG_WORK` is given as for painting again, in tests.
+    #[cfg(test)]
+    rework: u64,
 }
 
 /// The least share of its scale a picture of `pixels` is painted again
@@ -731,6 +768,10 @@ impl Pictures {
             repaint_wanted: false,
             #[cfg(test)]
             repaint_work: PAGE_REPAINT_WORK,
+            #[cfg(test)]
+            reread_bytes: PAGE_SVG_READ,
+            #[cfg(test)]
+            rework: PAGE_SVG_WORK,
         }))
     }
 
@@ -1247,6 +1288,16 @@ impl Pictures {
             #[cfg(test)]
             let work = self.repaint_work;
             self.inbox.repaint.store(work, Ordering::SeqCst);
+            #[cfg(not(test))]
+            let bytes = PAGE_SVG_READ;
+            #[cfg(test)]
+            let bytes = self.reread_bytes;
+            self.inbox.reread.store(bytes, Ordering::SeqCst);
+            #[cfg(not(test))]
+            let rework = PAGE_SVG_WORK;
+            #[cfg(test)]
+            let rework = self.rework;
+            self.inbox.svg_rework.store(rework, Ordering::SeqCst);
             for again in self.agains.iter_mut().filter(|again| again.for_work) {
                 again.done = None;
                 again.for_work = false;
@@ -1266,15 +1317,17 @@ impl Pictures {
         // comes to.
         self.repaint_wanted = true;
         let left = self.inbox.repaint.load(Ordering::SeqCst);
-        let job = (left >= next.least_work())
+        let worked = left >= next.least_work()
+            && self.rereadable(&self.inbox.reread, &self.inbox.svg_rework, next.at);
+        let job = worked
             .then(|| self.repaint_job(with.laid, with.tree, &next))
             .flatten();
         let Some(job) = job else {
-            // Its work spent, or no room to ask: not asked for this box
-            // again, unless its work is given again.
+            // Its work or reading spent, or no room to ask: not asked for
+            // this box again, unless its work and reading are given again.
             if let Some(again) = self.agains.get_mut(next.at) {
                 again.done = Some(next.laid);
-                again.for_work = left < next.least_work();
+                again.for_work = !worked;
             }
             return;
         };
@@ -1287,6 +1340,18 @@ impl Pictures {
             Err(Lane::Repaint(job)) => job.owed.disarm(),
             Err(_) => {}
         }
+    }
+
+    /// Whether reading picture `at`'s SVG again, as much as its kept body
+    /// (a `data:` one's is not known), fits what is left in `bytes` and
+    /// `work`.
+    fn rereadable(&self, bytes: &AtomicU64, work: &AtomicU64, at: usize) -> bool {
+        let body = match self.entries.get(at).map(|e| &e.state) {
+            Some(State::Shown { inline, .. }) => inline.source().map_or(0, |body| body.len()),
+            _ => 0,
+        };
+        work.load(Ordering::SeqCst) > 0
+            && u64::try_from(body).is_ok_and(|body| body <= bytes.load(Ordering::SeqCst))
     }
 
     /// The job painting `next` again.
@@ -1669,10 +1734,38 @@ impl Pictures {
         )
     }
 
-    /// The page's repaint work spent, as many paintings again would.
+    /// What the page has left of `PAGE_SVG_READ` and `PAGE_SVG_WORK` for
+    /// its first paintings.
+    #[cfg(test)]
+    pub fn reading_left(&self) -> (u64, u64) {
+        (
+            self.inbox.read.load(Ordering::SeqCst),
+            self.inbox.svg_work.load(Ordering::SeqCst),
+        )
+    }
+
+    /// `PAGE_SVG_READ` given as `bytes` for painting again, now and from
+    /// now on.
+    #[cfg(test)]
+    pub fn give_reread(&mut self, bytes: u64) {
+        self.reread_bytes = bytes;
+        self.inbox.reread.store(bytes, Ordering::SeqCst);
+    }
+
+    /// The page's reading for its first paintings spent.
+    #[cfg(test)]
+    pub fn spend_reading(&self) {
+        self.inbox.read.store(0, Ordering::SeqCst);
+        self.inbox.svg_work.store(0, Ordering::SeqCst);
+    }
+
+    /// The page's repaint work and reading spent, as many paintings again
+    /// would.
     #[cfg(test)]
     pub fn spend_repaint(&self) {
         self.inbox.repaint.store(0, Ordering::SeqCst);
+        self.inbox.reread.store(0, Ordering::SeqCst);
+        self.inbox.svg_rework.store(0, Ordering::SeqCst);
     }
 
     /// `PAGE_REPAINT_WORK` given as `work` from its next giving.
@@ -1686,6 +1779,21 @@ impl Pictures {
     pub fn give_repaint(&mut self, work: u64) {
         self.repaint_work = work;
         self.inbox.repaint.store(work, Ordering::SeqCst);
+    }
+
+    /// `PAGE_SVG_WORK` given as `work` for painting again, now and from
+    /// now on.
+    #[cfg(test)]
+    pub fn give_rework(&mut self, work: u64) {
+        self.rework = work;
+        self.inbox.svg_rework.store(work, Ordering::SeqCst);
+    }
+
+    /// The page's td-svg work for its first paintings set to `work`,
+    /// returning what it had: as a decode under way once held it.
+    #[cfg(test)]
+    pub fn set_svg_work(&self, work: u64) -> u64 {
+        self.inbox.svg_work.swap(work, Ordering::SeqCst)
     }
 }
 
@@ -1860,15 +1968,26 @@ fn decoded(
         return Outcome::Refused(Why::Failed);
     };
     let decoded = if format == Format::Svg {
-        let mut lent = Lent::take(&told.paint);
+        // One td-svg refuses unread costs nothing to read: not charged.
+        if !readable(body) || !spend_read(&told.read, body.len()) {
+            return Outcome::Refused(Why::Failed);
+        }
+        let mut work = Spending::of(&told.paint);
+        let mut reading = Spending::of(&told.svg_work);
         let painted = picture::paint_inline(
             body,
             term,
             (scale, None, td_picture::LEAST_SHARE),
-            (PICTURE_PAINT_WORK, PICTURE_PAINT_TOTAL, &mut lent.left),
+            (
+                PICTURE_PAINT_WORK,
+                PICTURE_PAINT_TOTAL,
+                &mut work.left,
+                &mut reading.left,
+            ),
             &told.gone,
         );
-        drop(lent);
+        drop(reading);
+        drop(work);
         painted.map(|painted| {
             let inline = painted.into_inline(told.witness());
             match keep.then(|| kept(body, &told.bodies)).flatten() {
@@ -1905,26 +2024,56 @@ fn kept(body: &[u8], bodies: &Budget) -> Option<BudgetShared<BudgetVec<u8>>> {
     BudgetShared::new(bodies, kept).ok()
 }
 
-/// What a page has left of its paint work, taken whole for one picture,
-/// so no other painting spends it meanwhile, and what is unspent given
-/// back as it drops: on return, or as a panic unwinds past it.
-struct Lent<'a> {
+/// Whether td-svg would read `body`: UTF-8 within its `MAX_INPUT`, less
+/// a leading byte-order mark, as `td_picture::paint_inline` drops one.
+fn readable(body: &[u8]) -> bool {
+    let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
+    body.len() <= td_picture::MAX_SVG_BODY && core::str::from_utf8(body).is_ok()
+}
+
+/// Whether `bytes` of SVG body are read, charged to what is left in
+/// `from`: not when they are past it.
+fn spend_read(from: &AtomicU64, bytes: usize) -> bool {
+    let Ok(bytes) = u64::try_from(bytes) else {
+        return false;
+    };
+    from.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+        left.checked_sub(bytes)
+    })
+    .is_ok()
+}
+
+/// What a page has left of one of its budgets, spent from by one
+/// painting and charged what it spent as it drops: on return, or as a
+/// panic unwinds past it. Only the render thread spends a page's
+/// budgets, one painting at a time, so none is spent meanwhile; the
+/// window thread sees what is left, never none for a painting under
+/// way, and gives one again only with no painting again under way.
+struct Spending<'a> {
     from: &'a AtomicU64,
+    had: u64,
     left: u64,
 }
 
-impl<'a> Lent<'a> {
-    fn take(from: &'a AtomicU64) -> Self {
+impl<'a> Spending<'a> {
+    fn of(from: &'a AtomicU64) -> Self {
+        let had = from.load(Ordering::SeqCst);
         Self {
-            left: from.swap(0, Ordering::SeqCst),
             from,
+            had,
+            left: had,
         }
     }
 }
 
-impl Drop for Lent<'_> {
+impl Drop for Spending<'_> {
     fn drop(&mut self) {
-        self.from.fetch_add(self.left, Ordering::SeqCst);
+        let spent = self.had.saturating_sub(self.left);
+        let _ = self
+            .from
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                Some(left.saturating_sub(spent))
+            });
     }
 }
 
@@ -2094,19 +2243,35 @@ pub(crate) fn repaint(job: Repaint) {
     let laid = owed.laid;
     #[cfg(test)]
     inbox.repaints.fetch_add(1, Ordering::SeqCst);
-    let mut lent = Lent::take(&inbox.repaint);
+    // Past what is left to read: asked again once it is given again, as
+    // one refused for its work is.
+    if !spend_read(&inbox.reread, body.len()) {
+        return owed.answer(None, (false, true));
+    }
+    let mut work = Spending::of(&inbox.repaint);
+    let mut reading = Spending::of(&inbox.svg_rework);
     let painted = picture::paint_inline(
         body,
         &term,
         (scale, Some(object), least),
-        (PICTURE_PAINT_WORK, PICTURE_PAINT_TOTAL, &mut lent.left),
+        (
+            PICTURE_PAINT_WORK,
+            PICTURE_PAINT_TOTAL,
+            &mut work.left,
+            &mut reading.left,
+        ),
         &inbox.gone,
     );
-    drop(lent);
-    let work = matches!(
-        painted,
-        Err(picture::Error::Paint(td_page::vector::Error::Work))
-    );
+    // Refused for the page's work, not td-svg's own bound: asked again
+    // once it is given again.
+    let short_of_reading = reading.had < td_picture::MAX_SVG_WORK;
+    drop(reading);
+    drop(work);
+    let work = match &painted {
+        Err(picture::Error::Paint(td_page::vector::Error::Work)) => true,
+        Err(why) => why.reading_work() && short_of_reading,
+        Ok(_) => false,
+    };
     let short = match &painted {
         Ok(painted) => painted.short_of_room,
         Err(why) => why.resources(),
@@ -2369,6 +2534,169 @@ pub(crate) mod tests {
         assert_eq!(term.used(), held);
         assert!(inbox.repaint.load(Ordering::SeqCst) <= 1000);
         assert_eq!(inbox.repaints.load(Ordering::SeqCst), 2);
+    }
+
+    /// A page's SVG pictures are read to `PAGE_SVG_READ` bytes, each
+    /// charged its body's own length: one of just what is left is read,
+    /// one past it is not, and a raster is still shown, charged nothing.
+    #[test]
+    fn a_pages_svg_pictures_are_read_to_its_bytes() {
+        let term = Budget::new(64 << 20).unwrap();
+        let inbox = empty_inbox();
+        let svg = |extra: &str| {
+            let body = String::from_utf8(SVG.to_vec()).unwrap();
+            body.replace("</svg>", &format!("{extra}</svg>"))
+                .into_bytes()
+        };
+        let decode =
+            |body: &[u8], kind: &str| decoded(body, Some(kind), (1.0, 1.0), &term, &inbox, false);
+        let first = svg(&" ".repeat(100));
+        let second = svg("");
+        let left = (first.len() + second.len()) as u64;
+        inbox.read.store(left, Ordering::SeqCst);
+        assert!(matches!(decode(&first, "image/svg+xml"), Outcome::Shown(_)));
+        // td-svg's work reading it is charged too.
+        let work = inbox.svg_work.load(Ordering::SeqCst);
+        assert!(PAGE_SVG_WORK - work >= first.len() as u64, "{work}");
+        assert_eq!(inbox.read.load(Ordering::SeqCst), left - first.len() as u64);
+        // Just what is left: read, leaving none.
+        assert!(matches!(
+            decode(&second, "image/svg+xml"),
+            Outcome::Shown(_)
+        ));
+        assert_eq!(inbox.read.load(Ordering::SeqCst), 0);
+        // Past it: not read, a raster still shown. Refused before td-svg
+        // reads it, it spends no paint work nor td-svg's.
+        let work = (
+            inbox.paint.load(Ordering::SeqCst),
+            inbox.svg_work.load(Ordering::SeqCst),
+        );
+        assert!(matches!(
+            decode(&second, "image/svg+xml"),
+            Outcome::Refused(Why::Failed)
+        ));
+        assert_eq!(
+            (
+                inbox.paint.load(Ordering::SeqCst),
+                inbox.svg_work.load(Ordering::SeqCst)
+            ),
+            work
+        );
+        assert!(matches!(decode(&png(4, 4), "image/png"), Outcome::Shown(_)));
+        assert_eq!(inbox.read.load(Ordering::SeqCst), 0);
+        // A painting again reads from its own, refused past it for now,
+        // to be asked again once it is given again.
+        let inbox = BudgetShared::new(&term, empty_inbox()).unwrap();
+        inbox.reread.store(SVG.len() as u64 - 1, Ordering::SeqCst);
+        repaint(repaint_job(&inbox, &term, (96, 48)));
+        let refused = taken(&inbox).unwrap();
+        assert!(refused.inline.is_none() && refused.work);
+        inbox.reread.store(SVG.len() as u64, Ordering::SeqCst);
+        repaint(repaint_job(&inbox, &term, (96, 48)));
+        assert!(taken(&inbox).unwrap().inline.is_some());
+        assert_eq!(inbox.reread.load(Ordering::SeqCst), 0);
+        assert!(inbox.svg_rework.load(Ordering::SeqCst) < PAGE_SVG_WORK);
+        assert_eq!(inbox.read.load(Ordering::SeqCst), PAGE_SVG_READ);
+    }
+
+    /// A body td-svg refuses unread costs nothing to read, so is charged
+    /// nothing: one past its `MAX_INPUT`, a leading byte-order mark aside,
+    /// or one not UTF-8. One of just `MAX_INPUT` after a mark is read.
+    #[test]
+    fn a_body_td_svg_refuses_unread_is_not_charged() {
+        let term = Budget::new(64 << 20).unwrap();
+        let inbox = empty_inbox();
+        let decode = |body: &[u8]| {
+            decoded(
+                body,
+                Some("image/svg+xml"),
+                (1.0, 1.0),
+                &term,
+                &inbox,
+                false,
+            )
+        };
+        let svg = |pad: usize| {
+            let body = String::from_utf8(SVG.to_vec()).unwrap();
+            let pad = " ".repeat(pad - body.len());
+            body.replace("</svg>", &format!("{pad}</svg>")).into_bytes()
+        };
+        let past = svg(td_picture::MAX_SVG_BODY + 1);
+        assert!(matches!(decode(&past), Outcome::Refused(Why::Failed)));
+        let mut broken = SVG.to_vec();
+        broken.insert(10, 0xff);
+        assert!(matches!(decode(&broken), Outcome::Refused(Why::Failed)));
+        let whole = (PAGE_SVG_READ, PAGE_SVG_WORK);
+        let left = || {
+            (
+                inbox.read.load(Ordering::SeqCst),
+                inbox.svg_work.load(Ordering::SeqCst),
+            )
+        };
+        assert_eq!(left(), whole);
+        let mut marked = b"\xef\xbb\xbf".to_vec();
+        marked.extend(svg(td_picture::MAX_SVG_BODY));
+        assert!(matches!(decode(&marked), Outcome::Shown(_)));
+        assert_eq!(left().0, PAGE_SVG_READ - marked.len() as u64);
+    }
+
+    /// A body td-svg refuses is charged the work reading it spent, not
+    /// all it was lent: a page of five broken SVG pictures still shows
+    /// the next, though four lent `MAX_WORK` each would spend the page's.
+    #[test]
+    fn a_page_of_broken_svg_pictures_still_shows_the_next() {
+        let term = Budget::new(64 << 20).unwrap();
+        let inbox = empty_inbox();
+        let decode = |body: &[u8]| {
+            decoded(
+                body,
+                Some("image/svg+xml"),
+                (1.0, 1.0),
+                &term,
+                &inbox,
+                false,
+            )
+        };
+        let broken = format!("<html><p>{}</p></html>", "x".repeat(4000));
+        for _ in 0..5 {
+            assert!(matches!(
+                decode(broken.as_bytes()),
+                Outcome::Refused(Why::Failed)
+            ));
+        }
+        let spent = PAGE_SVG_WORK - inbox.svg_work.load(Ordering::SeqCst);
+        assert!(
+            spent >= 5 * broken.len() as u64 && spent < 5 * 4 * broken.len() as u64,
+            "{spent}"
+        );
+        assert!(matches!(decode(SVG), Outcome::Shown(_)));
+    }
+
+    /// A page of several large diagrams still shows them all: five SVG
+    /// pictures of 256 KiB each, past 1 MiB together, are read.
+    #[test]
+    fn a_page_of_five_256_kib_svg_pictures_reads_them_all() {
+        let term = Budget::new(64 << 20).unwrap();
+        let inbox = empty_inbox();
+        let padded = String::from_utf8(SVG.to_vec())
+            .unwrap()
+            .replace("</svg>", &format!("<!--{}--></svg>", " ".repeat(256 << 10)))
+            .into_bytes();
+        for _ in 0..5 {
+            let shown = decoded(
+                &padded,
+                Some("image/svg+xml"),
+                (1.0, 1.0),
+                &term,
+                &inbox,
+                false,
+            );
+            assert!(matches!(shown, Outcome::Shown(_)));
+        }
+        assert_eq!(
+            inbox.read.load(Ordering::SeqCst),
+            PAGE_SVG_READ - 5 * padded.len() as u64
+        );
     }
 
     /// A page gone, nothing is painted again or put, and its charges
@@ -2967,22 +3295,34 @@ pub(crate) mod tests {
         assert_eq!(after.intrinsic().width, Some(800 * 64));
     }
 
-    /// What a page lends one picture comes back as the lending drops, a
-    /// panic's unwinding among the ways: what was left of it, not none.
+    /// A painting spends from its page's budget without taking it: the
+    /// window thread sees all of it while the painting is under way, and
+    /// what it spent is charged as the spending drops, a panic's
+    /// unwinding among the ways; one given again meanwhile is charged,
+    /// never below none.
     #[test]
-    fn the_lent_work_comes_back_as_a_panic_unwinds() {
+    fn a_painting_spends_its_pages_work_as_it_ends() {
         let page = AtomicU64::new(1000);
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut lent = Lent::take(&page);
-            assert_eq!(page.load(Ordering::SeqCst), 0);
-            lent.left -= 300;
+            let mut spending = Spending::of(&page);
+            assert_eq!(page.load(Ordering::SeqCst), 1000);
+            spending.left -= 300;
             panic!("in the painter");
         }));
         assert!(unwound.is_err());
         assert_eq!(page.load(Ordering::SeqCst), 700);
-        let lent = Lent::take(&page);
-        drop(lent);
+        drop(Spending::of(&page));
         assert_eq!(page.load(Ordering::SeqCst), 700);
+        let mut spending = Spending::of(&page);
+        spending.left -= 100;
+        page.store(PAGE_SVG_WORK, Ordering::SeqCst);
+        drop(spending);
+        assert_eq!(page.load(Ordering::SeqCst), PAGE_SVG_WORK - 100);
+        let mut spending = Spending::of(&page);
+        spending.left = 0;
+        page.store(5, Ordering::SeqCst);
+        drop(spending);
+        assert_eq!(page.load(Ordering::SeqCst), 0);
     }
 
     /// A full-window SVG, 3840 by 2160 pixels at scale two, is painted
@@ -3096,6 +3436,174 @@ pub(crate) mod tests {
         ]
     }
 
+    /// What reading a page's SVG pictures costs the render thread before
+    /// any is painted, each read as one picture of a page is, with one
+    /// unit of paint work, as many as `MAX_PICTURES`, `PAGE_SVG_READ` and
+    /// `PAGE_SVG_WORK` let a page have read: children stepped over, the
+    /// costliest of td-svg's work for the unit; attributes and depth,
+    /// which its work does not count; a diagram as a tool exports one;
+    /// sheets of universal rules over rects; unknown character
+    /// references, which td-html reads as text; half references and half
+    /// a sheet. Each page's time, td-svg's work it spent, and how its
+    /// first picture's reading ended. Release build.
+    #[test]
+    #[ignore = "host measurement: run alone, release build"]
+    fn measure_svg_reading() {
+        let fit = |unit: &str, bytes: usize| unit.repeat(bytes / unit.len());
+        let rects = |bytes: usize| fit("<rect width='1' height='1'/>", bytes);
+        let rules = |count: usize, bytes: usize| {
+            let sheet = format!("<style>{}</style>", "*{fill:red}".repeat(count));
+            format!("{sheet}{}", rects(bytes.saturating_sub(sheet.len())))
+        };
+        let references =
+            |unit: &str, bytes: usize| format!("<desc>{}</desc>", fit(unit, bytes - 20));
+        let half = |bytes: usize| {
+            let text = references("&CounterClockwiseContourIntegra ", bytes / 2);
+            format!("{text}{}", rules(500, bytes / 2))
+        };
+        let most = td_picture::MAX_SVG_BODY - 200;
+        // Each child stepped over is a unit of td-svg's work, its
+        // costliest for its bytes: a group of empty comments used 24 by
+        // 24 by 24 times.
+        let stepped = {
+            let mut defs = format!("<defs><g id='l0'>{}</g>", "<!>".repeat(1100));
+            for n in 1..=3 {
+                let uses = format!("<use href='#l{}'/>", n - 1).repeat(24);
+                defs.push_str(&format!("<g id='l{n}'>{uses}</g>"));
+            }
+            format!("{defs}</defs><use href='#l3'/>")
+        };
+        let attributes = |bytes: usize| {
+            let tag: String = (0..255).map(|n| format!(" a{n}='0'")).collect();
+            fit(&format!("<rect{tag}/>"), bytes)
+        };
+        let deep = |bytes: usize| format!("{}{}", "<g>".repeat(58), fit("</x>", bytes - 200));
+        // 255 valueless attributes a tag of one or two letters, which
+        // td-html compares with each other: its steps, not td-svg's, the
+        // cost; and in `<body>` tags, which td-html merges into the
+        // document's body.
+        let short_tag: String = (0..255usize)
+            .map(|n| match n {
+                0..26 => format!(" {}", char::from(b'a' + n as u8)),
+                _ => format!(
+                    " {}{}",
+                    char::from(b'a' + (n / 26) as u8),
+                    char::from(b'a' + (n % 26) as u8)
+                ),
+            })
+            .collect();
+        let short = |bytes: usize| fit(&format!("<x{short_tag}/>"), bytes);
+        let bodies = |bytes: usize| fit(&format!("<body{short_tag}>"), bytes);
+        // A `<b>` of 255 attributes left open, which each paragraph after
+        // reconstructs: td-html clones its attributes 2000 times.
+        let clones = {
+            let attributes: String = (0..255).map(|n| format!(" a{n}=v")).collect();
+            format!("<p><b{attributes}>x</p>{}", "<p>x</p>".repeat(2000))
+        };
+        // Each element visited is 8 units of td-svg's work, costlier for
+        // its time than a child stepped over: 14 rects used 16 by 16 by
+        // 16 times.
+        let visits = {
+            let mut defs = format!("<defs><g id='l0'>{}</g>", "<rect/>".repeat(14));
+            for n in 1..=3 {
+                let uses = format!("<use href='#l{}'/>", n - 1).repeat(16);
+                defs.push_str(&format!("<g id='l{n}'>{uses}</g>"));
+            }
+            format!("{defs}</defs><use href='#l3'/>")
+        };
+        // A drawing as a diagram tool exports one: groups, styled paths
+        // of curves, and text.
+        let diagram = |bytes: usize| {
+            let unit = "<g transform='translate(10 20)'><path style='fill:#dbe7f5;stroke:#1c71d8;\
+                        stroke-width:1.5' d='M10 10 C20 20 40 5 60 26 S90 40 120 10 L130 60 \
+                        Q140 70 150 60 Z'/><text x='12' y='30' font-size='12'>label</text></g>";
+            fit(unit, bytes)
+        };
+        for (name, inner) in [
+            ("stepped children", stepped),
+            ("element visits", visits),
+            ("formatting clones, 18 KiB", clones),
+            ("runs of <, 1 MiB", fit("<", most)),
+            ("255 short attributes a tag, 32 KiB", short(32 << 10)),
+            ("255 short attributes a tag, 1 MiB", short(most)),
+            ("<body> of 255 short attributes, 32 KiB", bodies(32 << 10)),
+            ("<body> of 255 short attributes, 1 MiB", bodies(most)),
+            ("255 attributes a tag, 1 MiB", attributes(most)),
+            ("255 attributes a tag, 32 KiB", attributes(32 << 10)),
+            ("58 deep and end tags, 1 MiB", deep(most)),
+            ("diagram, 256 KiB", diagram(256 << 10)),
+            ("rules over rects, 16 KiB", rules((16 << 10) / 22, 16 << 10)),
+            ("rules over rects, 24 KiB", rules((24 << 10) / 22, 24 << 10)),
+            ("rules over rects, 32 KiB", rules((32 << 10) / 22, 32 << 10)),
+            ("rules over rects, 48 KiB", rules((48 << 10) / 22, 48 << 10)),
+            ("rules reaching td-svg's work, 64 KiB", rules(500, 64 << 10)),
+            (
+                "unknown references, 8 KiB",
+                references("&CounterClockwiseContourIntegra ", 8 << 10),
+            ),
+            (
+                "unknown references, 32 KiB",
+                references("&CounterClockwiseContourIntegra ", 32 << 10),
+            ),
+            (
+                "unknown references, 1 MiB",
+                references("&notanentity;", most),
+            ),
+            ("half references, 24 KiB", half(24 << 10)),
+            ("half references, 32 KiB", half(32 << 10)),
+            ("half references, 1 MiB", half(most)),
+        ] {
+            let body = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'>{inner}</svg>"
+            );
+            assert!(body.len() <= td_picture::MAX_SVG_BODY, "{name}");
+            let ended = {
+                let term = Budget::new(crate::memory::PICTURES).unwrap();
+                let mut work = 1;
+                match picture::paint_inline(
+                    body.as_bytes(),
+                    &term,
+                    (1.0, None, td_picture::LEAST_SHARE),
+                    (PICTURE_PAINT_WORK, PICTURE_PAINT_TOTAL, &mut work, &mut {
+                        u64::MAX
+                    }),
+                    &AtomicBool::new(false),
+                ) {
+                    Ok(_) => "painted".to_string(),
+                    Err(e) => format!("{e:?}"),
+                }
+            };
+            let inbox = empty_inbox();
+            let term = Budget::new(crate::memory::PICTURES).unwrap();
+            let mut read = 0;
+            let started = std::time::Instant::now();
+            for _ in 0..MAX_PICTURES {
+                if inbox.read.load(Ordering::SeqCst) < body.len() as u64
+                    || inbox.svg_work.load(Ordering::SeqCst) == 0
+                {
+                    break;
+                }
+                inbox.paint.store(1, Ordering::SeqCst);
+                drop(decoded(
+                    body.as_bytes(),
+                    Some("image/svg+xml"),
+                    (1.0, 1.0),
+                    &term,
+                    &inbox,
+                    false,
+                ));
+                read += 1;
+            }
+            let took = started.elapsed();
+            let work = PAGE_SVG_WORK - inbox.svg_work.load(Ordering::SeqCst);
+            println!(
+                "{name}: {read} x {} KiB, {took:.2?}, {:.1} Mi of td-svg's work ({ended})",
+                body.len() >> 10,
+                work as f64 / f64::from(1u32 << 20),
+            );
+        }
+    }
+
     /// The host measurement behind DESIGN.md §10's SVG budget table: each
     /// typical picture's work and time painted once at scales 1 and 2,
     /// unbounded, and how many of it one page shows under td-web's terms,
@@ -3112,7 +3620,7 @@ pub(crate) mod tests {
                     body.as_bytes(),
                     &term,
                     (scale, None, td_picture::LEAST_SHARE),
-                    (u64::MAX, u64::MAX, &mut work),
+                    (u64::MAX, u64::MAX, &mut work, &mut { u64::MAX }),
                     &AtomicBool::new(false),
                 );
                 let took = started.elapsed();

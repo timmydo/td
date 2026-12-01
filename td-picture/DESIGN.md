@@ -40,7 +40,7 @@ an `Inline::painted` of its natural size, or an `Inline::ratio` of its
 ratio alone; its pixels move into it, charged where they were
 painted.
 
-`paint_inline(body, term, limits, Paint { scale, least, object, each, work, cancel, total })`:
+`paint_inline(body, term, limits, Paint { scale, least, object, each, work, reading, cancel, total })`:
 1. refuses a body past `Limits::body`, and one that is not UTF-8 (a
    leading byte-order mark is dropped); td-svg refuses one past
    `MAX_SVG_BODY` (its `MAX_INPUT`, 1 MiB) unread, and a caller that
@@ -51,7 +51,10 @@ painted.
    viewport, a root with no viewBox stretched to it as engines draw an
    SVG image, its media queries of it; a side past td-svg's bound is
    held to it, so the box painted is the one read; its drawing charged
-   to `term`;
+   to `term`; within `reading` of td-svg's work, at most its `MAX_WORK`
+   (`Options::max_work`), `reading` charged what the reading spent,
+   read or refused (`td_svg::parse_spent`): all it was given only for
+   `Limit::Work`;
 3. takes its natural size in CSS px by CSS Images 3 §4.3's default
    sizing with nothing specified: its absolute width and height; one of
    them and its viewBox's ratio; a ratio alone, the largest box of it

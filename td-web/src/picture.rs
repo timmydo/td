@@ -32,13 +32,14 @@ pub(crate) fn decode_with_budget(
 
 /// An SVG picture painted at `scale`: at its natural size, or for `at`, a
 /// box in CSS px, and its attempts going no lower than `least` of the
-/// scale (`td_picture::Paint`). Each attempt spends at most `each` from
-/// `work` and all of them `total`, stopped by `cancel`.
+/// scale (`td_picture::Paint`), read within `reading` of td-svg's work.
+/// Each attempt spends at most `each` from `work` and all of them
+/// `total`, stopped by `cancel`.
 pub(crate) fn paint_inline(
     body: &[u8],
     term: &td_alloc::Budget,
     (scale, at, least): (f64, Option<(f64, f64)>, f64),
-    (each, total, work): (u64, u64, &mut u64),
+    (each, total, work, reading): (u64, u64, &mut u64, &mut u64),
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<td_picture::Painted, Error> {
     let paint = td_picture::Paint {
@@ -47,6 +48,7 @@ pub(crate) fn paint_inline(
         object: at,
         each,
         work,
+        reading,
         cancel,
         total,
     };
