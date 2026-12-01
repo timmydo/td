@@ -239,9 +239,9 @@ impl<'a> Builder<'a> {
                 .budget
                 .steps(name.len().min(text.len()).saturating_add(1))?;
             match name.as_str().cmp(text) {
-                std::cmp::Ordering::Equal => return Ok(name.try_clone()?),
-                std::cmp::Ordering::Less => low = mid + 1,
-                std::cmp::Ordering::Greater => high = mid,
+                core::cmp::Ordering::Equal => return Ok(name.try_clone()?),
+                core::cmp::Ordering::Less => low = mid + 1,
+                core::cmp::Ordering::Greater => high = mid,
             }
         }
         self.tok.budget.steps(self.names.len() - low)?;
@@ -731,7 +731,7 @@ impl<'a> Builder<'a> {
         if self.mode != Mode::TableText {
             return Ok(());
         }
-        let pending = std::mem::replace(
+        let pending = core::mem::replace(
             &mut self.pending_table,
             BudgetString::new(&self.tok.budget.memory)?,
         );

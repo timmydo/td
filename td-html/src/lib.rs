@@ -18,10 +18,12 @@
 //! the decoration a renderer applies, exactly as html2text's `PlainDecorator`
 //! and `RichDecorator` do.
 
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
-use std::rc::Rc;
+use td_std::collections::BTreeMap;
+use td_std::prelude::*;
+use td_std::rc::Rc;
 
 /// Bounded extraction; see `td-html/DESIGN.md` for its text heuristic.
 pub mod extract;
@@ -31,7 +33,7 @@ pub mod html5;
 pub mod reference;
 
 /// An RGB colour carried by [`Tag::Colour`] and [`Tag::BgColour`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Rgb {
     pub r: u8,
     pub g: u8,
@@ -39,7 +41,7 @@ pub struct Rgb {
 }
 
 /// Inline markup attached to a [`Span`].
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Tag {
     Strong,
     Emphasis,
@@ -195,7 +197,7 @@ fn render_budget(html: &[u8], width: usize, decor: Decor, budget: usize) -> Vec<
         decor,
         tags: Vec::new(),
         tag_ids: Vec::new(),
-        interned: HashMap::new(),
+        interned: BTreeMap::new(),
         links: Vec::new(),
         strike: 0,
         pre: 0,
@@ -207,7 +209,7 @@ fn render_budget(html: &[u8], width: usize, decor: Decor, budget: usize) -> Vec<
     rend.children(0, &mut out);
     if decor == Decor::Plain && !rend.links.is_empty() && !out.spent() {
         out.start_block();
-        let links = std::mem::take(&mut rend.links);
+        let links = core::mem::take(&mut rend.links);
         for (i, url) in links.iter().enumerate() {
             push_footnote(&mut out, i + 1, url);
         }
@@ -1525,7 +1527,9 @@ fn parse_colour(value: &str) -> Option<Rgb> {
 fn parse_channel(s: &str) -> Option<u8> {
     if let Some(pct) = s.strip_suffix('%') {
         let v: f32 = pct.trim().parse().ok()?;
-        return Some((v.clamp(0.0, 100.0) * 2.55).round() as u8);
+        // round(), which core lacks yet: in f64 the sum is exact for every
+        // x >= 2^-29, and below that both truncate to 0.
+        return Some((f64::from(v.clamp(0.0, 100.0) * 2.55) + 0.5) as u8);
     }
     let v: f32 = s.parse().ok()?;
     Some(v.clamp(0.0, 255.0) as u8)
@@ -1829,11 +1833,11 @@ fn span_cost(span: &Span) -> usize {
 /// The bytes a rendering has left to build, shared by its table cells;
 /// `None` once a charge did not fit, after which nothing more is built.
 #[derive(Clone)]
-struct Budget(Rc<std::cell::Cell<Option<usize>>>);
+struct Budget(Rc<core::cell::Cell<Option<usize>>>);
 
 impl Budget {
     fn new(bytes: usize) -> Budget {
-        Budget(Rc::new(std::cell::Cell::new(Some(bytes))))
+        Budget(Rc::new(core::cell::Cell::new(Some(bytes))))
     }
 
     fn spend(&self, cost: usize) -> bool {
@@ -2032,10 +2036,10 @@ impl Out {
     fn open(&mut self, width: usize, first: &str, cont: &str, tags: &[Tag]) {
         self.flush_line();
         let outer = Saved {
-            width: std::mem::replace(&mut self.width, width),
-            at_block_end: std::mem::replace(&mut self.at_block_end, false),
-            verbatim: std::mem::replace(&mut self.verbatim, false),
-            seen_content: std::mem::replace(&mut self.seen_content, false),
+            width: core::mem::replace(&mut self.width, width),
+            at_block_end: core::mem::replace(&mut self.at_block_end, false),
+            verbatim: core::mem::replace(&mut self.verbatim, false),
+            seen_content: core::mem::replace(&mut self.seen_content, false),
         };
         let tags = if self.plain { &[] } else { tags };
         let own = tags_cost(tags)
@@ -2187,7 +2191,7 @@ impl Out {
         if self.inline.is_empty() {
             return;
         }
-        let spans = std::mem::take(&mut self.inline);
+        let spans = core::mem::take(&mut self.inline);
         self.inline_col = 0;
         if self.spent() {
             return;
@@ -2339,7 +2343,7 @@ fn wrap(spans: &[Span], width: usize, budget: &Budget, send: &mut dyn FnMut(Vec<
     }
     w.flush_word();
     if !w.cur.is_empty() {
-        let cur = std::mem::take(&mut w.cur);
+        let cur = core::mem::take(&mut w.cur);
         w.line(cur);
     }
 }
@@ -2397,7 +2401,7 @@ impl Wrap<'_, '_> {
             for c in piece.text.chars() {
                 let cw = char_width(c);
                 if cur_w > 0 && cur_w + cw > self.width {
-                    self.line(std::mem::take(&mut cur));
+                    self.line(core::mem::take(&mut cur));
                     if self.stopped {
                         return;
                     }
@@ -2437,17 +2441,17 @@ impl Wrap<'_, '_> {
             return;
         }
         if !self.cur.is_empty() {
-            let cur = std::mem::take(&mut self.cur);
+            let cur = core::mem::take(&mut self.cur);
             self.line(cur);
             self.cur_w = 0;
             self.cur_bytes = 0;
         }
         // The word starts a fresh line; split it if it still does not fit.
         if self.width > 0 && self.word_w > self.width && !holds_link(&self.word) {
-            let word = std::mem::take(&mut self.word);
+            let word = core::mem::take(&mut self.word);
             self.split(word);
         } else {
-            self.cur = std::mem::take(&mut self.word);
+            self.cur = core::mem::take(&mut self.word);
             self.cur_bytes = pieces_bytes(&self.cur);
             self.cur_w = self.word_w;
         }
@@ -2478,7 +2482,7 @@ struct Rend<'a> {
     tag_ids: Vec<usize>,
     /// Each tag stack seen, by the id of the stack below its top and its
     /// top, so equal stacks share one id.
-    interned: HashMap<(usize, Tag), usize>,
+    interned: BTreeMap<(usize, Tag), usize>,
     links: Vec<String>,
     strike: usize,
     pre: usize,
@@ -3798,6 +3802,17 @@ mod tests {
         assert_eq!(lines[0][0].text, "a  b");
         let lines = to_rich(b"<s>ab</s>", 40);
         assert_eq!(lines[0][0].tags, [Tag::Strikeout]);
+    }
+
+    #[test]
+    fn percentage_channels_round_as_f32_round_does() {
+        // 0.19607842% scales to the f32 just below 0.5, which an f32
+        // `+ 0.5` rounds up to 1.
+        assert_eq!(parse_channel("0.19607842%"), Some(0));
+        for pct in [0.0f32, 0.19607842, 0.2, 19.6, 49.8, 50.0, 99.9, 100.0] {
+            let want = (pct.clamp(0.0, 100.0) * 2.55).round() as u8;
+            assert_eq!(parse_channel(&format!("{pct}%")), Some(want), "{pct}");
+        }
     }
 
     #[test]

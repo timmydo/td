@@ -24,12 +24,12 @@ pub struct Diagnostics {
 pub enum Error {
     State,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("invalid HTML extraction state")
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Other,
@@ -171,7 +171,7 @@ impl Extractor {
         if self.name_long {
             return Ok("");
         }
-        std::str::from_utf8(self.name.get(..self.name_len).ok_or(Error::State)?)
+        core::str::from_utf8(self.name.get(..self.name_len).ok_or(Error::State)?)
             .map_err(|_| Error::State)
     }
     fn tag_kind(&self) -> Result<Kind, Error> {
@@ -491,7 +491,7 @@ impl Extractor {
 fn space(value: char) -> bool {
     matches!(value, ' ' | '\t' | '\n' | '\r' | '\u{c}')
 }
-const _: () = assert!(std::mem::size_of::<Extractor>() <= 256);
+const _: () = assert!(core::mem::size_of::<Extractor>() <= 256);
 
 #[cfg(test)]
 #[path = "extract_tests.rs"]

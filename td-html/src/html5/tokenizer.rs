@@ -86,7 +86,7 @@ impl<'a> Tokenizer<'a> {
             errors: 0,
             budget,
             spare_tag: None,
-            spare_attributes: std::array::from_fn(|_| None),
+            spare_attributes: core::array::from_fn(|_| None),
             #[cfg(test)]
             scalar_runs: false,
         })

@@ -5,6 +5,10 @@ plain and rich output share rendering and preserve the existing layout,
 link/image and named-reference conventions. Those whole-document APIs allocate;
 they are not mail-service memory-admission interfaces.
 
+td-html is `no_std` (`td-std/DESIGN.md`): it takes its heap types from
+td-std and its document parser's fallible storage from td-alloc, and
+reaches nothing of the system.
+
 `reference::Reference` is a separate bounded streaming interface for decoding
 one character reference after the caller has consumed its ampersand. The
 resident renderer uses this same decoder; the old resident reference scanner
@@ -110,11 +114,14 @@ output. Native mailbox composition and Mail advertisement remain separate.
 ## Resident rendering cost
 
 The resident renderer's time and memory are linear in its input plus the
-output it builds, which the budget below bounds, apart from two bounded
-factors: each run of text and each piece of a wrapped line reckons the
-tags around it, a stack of at most some two hundred (element nesting is
-kept to 64, and an element adds at most three tags), and a superscript
-looks at most 4096 nodes ahead for its digits.
+output it builds, which the budget below bounds, apart from three
+bounded factors: each run of text and each piece of a wrapped line
+reckons the tags around it, a stack of at most some two hundred (element
+nesting is kept to 64, and an element adds at most three tags), a
+superscript looks at most 4096 nodes ahead for its digits, and each tag
+an element adds is looked up among the tag stacks seen so far in an
+ordered map, whose logarithmic number of comparisons may each read a
+link's or image's target.
 
 A quote, list item, definition or heading renders its content once: each
 of its lines is emitted once, with the prefix of every block enclosing it

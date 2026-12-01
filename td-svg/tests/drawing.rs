@@ -1493,7 +1493,7 @@ fn nothing_it_depends_on_fetches() {
     assert_eq!(names, ["td-alloc", "td-css", "td-html"]);
     assert!(!manifest.contains("dev-dependencies"));
     let lock = include_str!("../Cargo.lock");
-    assert_eq!(lock.matches("[[package]]").count(), 4);
+    assert_eq!(lock.matches("[[package]]").count(), 5);
     for name in [
         "td-fetch-client",
         "td-url",

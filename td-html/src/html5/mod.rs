@@ -14,8 +14,8 @@ pub const MAX_ATTRIBUTE_BYTES: usize = 1024 * 1024;
 pub const MAX_WORK: usize = 64_000_000;
 pub const MAX_ADOPTION_PASSES: usize = 8;
 pub const MAX_FORMATTING_DUPLICATES: usize = 3;
-pub const NODE_CHARGE: usize = 2 * std::mem::size_of::<crate::document::Node>();
-pub const ATTRIBUTE_CHARGE: usize = 2 * std::mem::size_of::<crate::document::Attribute>();
+pub const NODE_CHARGE: usize = 2 * core::mem::size_of::<crate::document::Node>();
+pub const ATTRIBUTE_CHARGE: usize = 2 * core::mem::size_of::<crate::document::Attribute>();
 pub const BYTE_CHARGE: usize = 2;
 
 /// Caller ceilings, clamped to the constants above; zero refuses that resource.
@@ -75,12 +75,12 @@ pub enum ParseError {
     State,
     Allocation,
 }
-impl std::fmt::Display for ParseError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "HTML parse refused: {self:?}")
     }
 }
-impl std::error::Error for ParseError {}
+impl core::error::Error for ParseError {}
 impl From<td_alloc::BudgetError> for ParseError {
     fn from(error: td_alloc::BudgetError) -> Self {
         match error {

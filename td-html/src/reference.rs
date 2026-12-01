@@ -34,12 +34,12 @@ pub struct Progress {
 pub enum Error {
     State,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("invalid character-reference state")
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 #[derive(Clone, Copy, Debug)]
 enum Phase {
     Start,
@@ -119,7 +119,7 @@ impl Reference {
     }
     fn lookup(&self, count: usize) -> Result<Option<(char, bool)>, Error> {
         let end = count.checked_add(1).ok_or(Error::State)?;
-        let name = std::str::from_utf8(self.bytes.get(1..end).ok_or(Error::State)?)
+        let name = core::str::from_utf8(self.bytes.get(1..end).ok_or(Error::State)?)
             .map_err(|_| Error::State)?;
         Ok(match self.names {
             Names::Html => crate::lookup_entity(name),
@@ -247,7 +247,7 @@ impl Reference {
         Ok(self.progress(consumed, None))
     }
 }
-const _: () = assert!(std::mem::size_of::<Reference>() <= 128);
+const _: () = assert!(core::mem::size_of::<Reference>() <= 128);
 const _: () = assert!(crate::ENTITIES.len() <= 512);
 
 #[cfg(test)]

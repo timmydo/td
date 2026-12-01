@@ -1,7 +1,7 @@
 use td_alloc::{BudgetShared, BudgetString, BudgetVec};
 // Immutable arena-indexed HTML documents. Parsing never invokes scripts or I/O.
 use crate::html5::{self, ParseError, ParseLimits, Token, Tokenizer};
-use std::num::NonZeroU32;
+use core::num::NonZeroU32;
 mod builder;
 mod modes;
 mod tables;

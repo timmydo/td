@@ -141,6 +141,7 @@ name = "td-html"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
+ "td-std",
 ]
 
 [[package]]
@@ -191,6 +192,10 @@ dependencies = [
 
 [[package]]
 name = "td-primitives"
+version = "0.1.0"
+
+[[package]]
+name = "td-std"
 version = "0.1.0"
 
 [[package]]

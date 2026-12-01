@@ -20,6 +20,7 @@ pub(crate) const LOCAL_SOURCES: &[&str] = &[
     "td-postgres",
     "td-primitives",
     "td-source-scan",
+    "td-std",
     "td-tls-provider",
 ];
 
@@ -43,13 +44,14 @@ pub(crate) fn manifest_pin(name: &str, text: &str) -> Result<(), String> {
         "td-encoding" => "82b8ed464a00b238bb06e35c4ccf339ee3eccb012c0af370b4195776ee636239",
         "td-fs" => "cabc6f5579b582907e83c200991f733a561363594f703aa3cb0a2e03f6694f42",
         "td-header" => "4e8dd9a6be096e9ffa65cbb26e71a8f3ec8a9c32c9d83211a1c490a43508aac9",
-        "td-html" => "dd14b103b756c1ca3c63dce4af68a72b3bf9ca6ddf732bd384eb7b1564996730",
+        "td-html" => "d892e3371345b68f8a95602c76bc80098b3933648bdf0c17e82619be6ace9063",
         "td-json" => "31684b6cb14691bd585ec01f6711c55d34917ec6e3c26ce67126b7874f7a0cf1",
         "td-nfc" => "39d752d381e239345e4ba213ea2ce2fb4efb723a4ea9f16f1d8aa1f1173359cf",
         "td-mime" => "3f14e32d7ee4f4b11e57845153df490fc4d0480f282477ecebf2349d5347b1d4",
         "td-postgres" => "8a328fc8505ddebeda0abca7654013cf3e40228117d91c2abd919333a0a5d0dd",
         "td-primitives" => "056b2c47072b8e101730f86e33fbe79a00917aaa91a12aa17a7a801070bd4b85",
         "td-source-scan" => "a380afb246633ec088b69078cd005c4d86fbccc442fac738bce8aa2519abd3c1",
+        "td-std" => "b5dab99451b41a525a4eb56a5843c266da1a3cc2621e4f0b5c8d891ff970c23d",
         "td-tls-provider" => "b6c4742d6c92c053f6d1595dbb29ff11a8396775e23e30e0317bb6ee72f10298",
         _ => {
             return Err(format!(
@@ -65,17 +67,18 @@ pub(crate) fn lock_pin(name: &str, text: &str) -> Result<(), String> {
         "td-alloc" => "6e733ef9f5e41869811c445314731457bb3766722c67b72ef251deb67db18e95",
         "td-civil" => "d05684e2af245c0a796e154148ced1bc85ea08d9f31799d65a4fe1a62b7fc66a",
         "td-crypto" => "63993ee6fdf15482e7a8493c2509e078aade1fe064bc65f46245999b368f66f2",
-        "td-mta" => "9dc368df8460e73ed0af4ee29ec509ca99821f30862529a25779e88d3cb6c425",
+        "td-mta" => "2bfc5682016b4d484c64842a3bebf99bae35ad73614b89a82a040b30086e3195",
         "td-encoding" => "61bc283bae646b0842bcff561acdc0846194192e9f41330711d7aedbe3ad1e9c",
         "td-fs" => "d907e7d97198344c058b8403d2a07c08174081bcd8af0f4d9e276c0131766fe2",
         "td-header" => "2862fd9186d5cdef3d645af0b43dee9f77ba51beee5d98219e5aae30db11eabc",
-        "td-html" => "9bddbfcd426c6a5af4dc9f493e343572288563d749a7512cf571ee4c574b2462",
+        "td-html" => "28ad4a0d14809ebee3ab62c69cec66ea1c2bce15bd88f2f56d7897de85c2fbb1",
         "td-json" => "6a5fb6c2c104c61c446b9ae3adb39d9276a95b05ef2be37a661ebd756e1270f7",
         "td-nfc" => "6b447fb42d5b4e2aa2a02da0817647db6f178d445f8dc3861c7c9a011cce4695",
         "td-mime" => "a3d5ea3d17240084cb6ca106dd6fa95841fac5ee2200fbe0a0b92c47de9db183",
         "td-postgres" => "9d053bfc3b0177e193daf6ad7f8b2a58455d40761932edc7163b39ef9c50af22",
         "td-primitives" => "388616b0ea8bc440730c90424f57a66dd8921b6c6b08ab2518d51d6da561fd13",
         "td-source-scan" => "1b14eed16717e72e43ad4e8bbc33976a11fc3039bff763852ca1cb1a23010542",
+        "td-std" => "dcbb42c1e823d334a50812344127347b8cd6e4aef4aee86fc61347a497c984e7",
         "td-tls-provider" => "46e710a0aaab04b17090c56ce3c7dcb46de35c18b4016ef2091f9969328cb389",
         _ => {
             return Err(format!(
@@ -217,6 +220,7 @@ pub(crate) fn active_graph(root: &Path, name: &str, output: &str) -> Result<(), 
             "td-mta",
             "td-nfc",
             "td-postgres",
+            "td-std",
         ]);
     }
     for package in local {
@@ -371,6 +375,7 @@ mod tests {
             "td-postgres",
             "td-primitives",
             "td-source-scan",
+            "td-std",
         ] {
             if !root.join(name).join("Cargo.toml").exists() {
                 continue;
@@ -578,8 +583,9 @@ mod tests {
         let alloc = root.join("td-alloc").canonicalize().unwrap();
         let encoding = root.join("td-encoding").canonicalize().unwrap();
         let postgres = root.join("td-postgres").canonicalize().unwrap();
+        let std_facade = root.join("td-std").canonicalize().unwrap();
         let mailgraph = format!(
-            "{graph}td-alloc v0.1.0 ({})|\ntd-civil v0.1.0 ({})|\ntd-mta v0.1.0 ({})|\ntd-json v0.1.0 ({})|\ntd-header v0.1.0 ({})|\ntd-html v0.1.0 ({})|\ntd-nfc v0.1.0 ({})|\ntd-mime v0.1.0 ({})|\ntd-fs v0.1.0 ({})|\ntd-encoding v0.1.0 ({})|\ntd-postgres v0.1.0 ({})|\n",
+            "{graph}td-alloc v0.1.0 ({})|\ntd-civil v0.1.0 ({})|\ntd-mta v0.1.0 ({})|\ntd-json v0.1.0 ({})|\ntd-header v0.1.0 ({})|\ntd-html v0.1.0 ({})|\ntd-nfc v0.1.0 ({})|\ntd-mime v0.1.0 ({})|\ntd-fs v0.1.0 ({})|\ntd-encoding v0.1.0 ({})|\ntd-postgres v0.1.0 ({})|\ntd-std v0.1.0 ({})|\n",
             alloc.display(),
             civil.display(),
             mail.display(),
@@ -590,7 +596,8 @@ mod tests {
             mime.display(),
             fs.display(),
             encoding.display(),
-            postgres.display()
+            postgres.display(),
+            std_facade.display()
         );
         assert!(active_graph(
             &root,
@@ -614,6 +621,9 @@ mod tests {
                 &format!("td-encoding v0.1.0 ({})|\n", encoding.display()),
                 "",
             ),
+            // td-html's heap facade is part of the pinned closure.
+            mailgraph.replace(&format!("td-std v0.1.0 ({})|\n", std_facade.display()), ""),
+            mailgraph.replace(&std_facade.display().to_string(), "/wrong/std"),
         ] {
             assert!(active_graph(&root, "td-mta", &bad).is_err());
         }

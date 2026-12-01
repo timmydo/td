@@ -34,7 +34,7 @@ td-mta (library and packaging executable)
   -> td-alloc (fallible storage with shared request budgets)
   -> td-civil (std-only civil time and timestamp parsing)
   -> td-header (no_std bounded header lexical cursors over core)
-  -> td-html (std-only bounded HTML text extraction)
+  -> td-html (no_std bounded HTML text extraction over td-std)
   -> td-json (bounded JSON framing and td-alloc owned parser backing)
   -> td-mime (std-only MIME/header/charset/Unicode implementation)
   -> td-nfc (no_std bounded canonical composition over core)
@@ -77,12 +77,14 @@ checkout's root `.cargo/config.toml` is required. Ancestor
 `.cargo/config.toml` files are accepted only when each matches that same
 compiled pin, allowing nested worktrees to use their own runner. Legacy
 `.cargo/config` files remain refused at every level. Automatic build.rs
-files are refused for all thirteen local source packages: td-civil,
-td-crypto, td-fs, td-header, td-html, td-json, td-mime, td-nfc, td-mta,
-td-primitives, td-source-scan and td-tls-provider. Their exact manifests
-and locks are pinned; td-civil, td-fs, td-header, td-html, td-json,
-td-mime, td-nfc, td-primitives and td-source-scan remain std-only roster
-crates. td-source-scan is td-primitives' dev-dependency: it is pinned
+files are refused for all sixteen local source packages
+(`crypto_policy::LOCAL_SOURCES`): td-alloc, td-civil, td-crypto,
+td-encoding, td-fs, td-header, td-html, td-json, td-mime, td-mta, td-nfc,
+td-postgres, td-primitives, td-source-scan, td-std and td-tls-provider.
+Their exact manifests and locks are pinned; td-alloc, td-civil,
+td-encoding, td-fs, td-header, td-html, td-json, td-mime, td-nfc,
+td-postgres, td-primitives, td-source-scan and td-std remain std-only
+roster crates. td-source-scan is td-primitives' dev-dependency: it is pinned
 because the portable builds compile td-primitives' test executables
 (PORTABLE.md), for which Cargo compiles it, and it is in no admitted
 crate's selected graph and linked into no published executable.
