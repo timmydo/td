@@ -36,7 +36,7 @@ struct Queue {
 pub(super) struct Bus {
     address: u32,
     firmware: bool,
-    pub(super) disk_order: Option<crate::firmware::DiskOrder>,
+    pub(super) boot_order: Option<&'static crate::firmware::BootOrder>,
     incoming: [u8; network::MAX_PACKET],
     pending: usize,
     slots: [Option<Device>; 3],
@@ -48,7 +48,7 @@ impl Bus {
         companion: Option<Companion>,
         nic: Option<network::Nic>,
     ) -> io::Result<Self> {
-        let mut disk_order = None;
+        let mut boot_order = None;
         let secondary = match companion {
             Some(Companion::Seed(path)) if matches!(primary, Some(Medium::Disk(_))) => {
                 let mut disk = Block::open(Path::new(&path), false)?;
@@ -60,15 +60,18 @@ impl Bus {
                 let target = Block::install_target(Path::new(&path))?;
                 match primary {
                     None => {
-                        disk_order = Some(crate::firmware::PRIMARY_DISK);
+                        boot_order = Some(crate::firmware::PRIMARY_DISK);
                         primary = Some(Medium::Disk(target));
                         None
                     }
                     Some(Medium::Disk(_)) => {
-                        disk_order = Some(crate::firmware::SECONDARY_DISK);
+                        boot_order = Some(crate::firmware::SECONDARY_DISK);
                         Some(target)
                     }
-                    Some(Medium::Optical(_)) => Some(target),
+                    Some(Medium::Optical(_)) => {
+                        boot_order = Some(crate::firmware::OPTICAL);
+                        Some(target)
+                    }
                 }
             }
             None => None,
@@ -76,7 +79,7 @@ impl Bus {
         Ok(Self {
             address: 0,
             firmware: false,
-            disk_order,
+            boot_order,
             incoming: [0; network::MAX_PACKET],
             pending: 0,
             slots: [

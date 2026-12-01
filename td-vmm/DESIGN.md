@@ -73,7 +73,9 @@ image read-only. Images have a nonzero size in whole 512-byte sectors.
 With OVMF, `--install-target IMAGE` presents an existing, exclusively
 locked writable raw disk. Its virtio serial is
 `td-install-test`, the serial the unattended installation fixture accepts.
-With an optical boot medium it appears as `/dev/vda` and OVMF boots the CD.
+With an optical boot medium the target appears as `/dev/vda`. The
+firmware boot order names the CD-ROM at PCI device 2, SCSI target 0,
+LUN 0, including when the target contains a bootable EFI partition.
 For a detached boot, this target alone occupies PCI device 2. With a
 raw primary disk it occupies device 3 and appears as `/dev/vdb`. Both
 detached configurations name the target's actual PCI device in the

@@ -22,8 +22,9 @@ and the host boot runner owns deadlines and guest teardown. The optical
 installation on a 512-byte virtio disk runs on td-vmm with pinned OVMF.
 Two independent installations from that ISO must produce distinct UUIDs.
 The host boots the first installed disk with a duplicate volume identity, alone
-and after a blank disk. The other controller and media cases run under
-QEMU. Each fixture boot defaults to 180 seconds. A positive
+and after a blank disk. The optical interrupted-publication, refusal
+and reinstallation sequence also runs on td-vmm. QEMU exercises the USB
+recovery sequence and the other controller and media cases. Each fixture boot defaults to 180 seconds. A positive
 TD_QEMU_BOOT_TIMEOUT_SECS overrides that limit.
 Target discovery also retries a matched node that has not yet appeared in
 /dev or whose read-only open returns ENXIO, within its thirty-second
@@ -294,8 +295,8 @@ death and requires both current and previous to be absent, then syncs the
 volume. Only then does it report the written/expected byte counts. Missing,
 empty, complete or indirect payloads cannot stand in for partial
 publication. The report triggers the host VM power cut. Afterward, the host
-verifies that QEMU was killed and checks the counts against its source
-kernel. This is a deliberate publisher kill followed by a VM power cut, not
+verifies that it killed and reaped the VM process and checks the counts
+against its source kernel. This is a deliberate publisher kill followed by a VM power cut, not
 arbitrary timing of unassisted power loss or a media-flush fault model.
 
 A detached firmware boot must bind the expected volume, refuse specifically

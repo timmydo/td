@@ -566,13 +566,9 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
             }
         }
     }
-    let FixtureMachine::Qemu(qemu) = machine else {
-        if volume_ids.len() != 2 {
-            return Err("native-install requires two independent volume identities".into());
-        }
-        println!("PASS: native optical installations with distinct volume identities, duplicate identity refusal and two persistent installed boots across disk reordering");
-        return Ok(());
-    };
+    if native && volume_ids.len() != 2 {
+        return Err("native-install requires two independent volume identities".into());
+    }
     let interrupted_live = scratch.path().join("interrupted.cpio");
     write(
         &interrupted_live,
@@ -583,86 +579,87 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
     let kernel_bytes = fs::metadata(&kernel)
         .map_err(|error| error.to_string())?
         .len();
-    for (name, attachment, source_device) in [
-        ("optical", FirmwareAttachment::Optical, "/dev/sr0"),
-        ("usb", FirmwareAttachment::Usb, "/dev/sda"),
-    ] {
-        let target = TargetDisk::create(scratch.path(), &format!("interrupted-{name}.img"))?;
-        let boot = |phase: &str, source: &Path, attachment, live: bool, marker: &str| {
-            let vars = scratch
-                .path()
-                .join(format!("interrupted-{name}-{phase}-vars.fd"));
-            efi::copy_input(&vars_template, &vars)?;
-            boot_source(
-                &qemu,
-                BootSource::Firmware {
-                    code: &code,
-                    vars: &vars,
-                    attachment,
-                    installation_target: if live { Some(&target) } else { None },
-                },
-                plan(source, live, marker),
-                scratch.path(),
-                timeout,
-            )
-        };
-        println!("   [qemu-install] interrupting mounted publication through {name} media");
-        let interrupted = boot(
-            "copy",
-            &interrupted_iso,
-            attachment,
-            true,
-            protocol::INTERRUPTED_MARKER,
-        )?;
-        let uuid = record_volume_identity(&interrupted, &target, &mut volume_ids)?;
-        validate_interruption(&interrupted, kernel_bytes, &uuid, source_device)?;
-        require_live_reports(
-            &interrupted,
-            &target,
-            source_device,
-            &interrupted_iso,
-            true,
-            InventoryBefore::Fresh,
-            Some(&id),
-        )?;
-        println!("   [qemu-install] refusing an incomplete installation, {name} media detached");
-        let refused = format!(
-            "{} /bin/td-boot failed: exit status: 1",
-            protocol::REFUSED_PREFIX
-        );
-        let broken = boot(
-            "refuse",
-            &target.path,
-            FirmwareAttachment::InstalledFixture,
-            false,
-            protocol::REFUSAL_COMPLETE_MARKER,
-        )?;
-        validate_interrupted_boot(&broken, &refused, &uuid)?;
-        println!(
-            "   [qemu-install] reinstalling after interrupted publication through {name} media"
-        );
-        let repaired = boot("repair", &iso, attachment, true, protocol::INSTALL_MARKER)?;
-        let uuid = record_volume_identity(&repaired, &target, &mut volume_ids)?;
-        require_installation(&repaired, &uuid, source_device, &target)?;
-        require_live_reports(
-            &repaired,
-            &target,
-            source_device,
-            &iso,
-            true,
-            InventoryBefore::Reinstall,
-            Some(&id),
-        )?;
-        let expected = format!("{} {id}", protocol::FIRST_BOOT_MARKER);
-        let installed = boot(
-            "reboot",
-            &target.path,
-            FirmwareAttachment::InstalledFixture,
-            false,
-            &expected,
-        )?;
-        validate_fixture_boot(&installed, &expected, &uuid, "/dev/vda2", &id)?;
-    }
+    let (name, attachment, source_device) = if native {
+        ("optical", FirmwareAttachment::Optical, "/dev/sr0")
+    } else {
+        ("usb", FirmwareAttachment::Usb, "/dev/sda")
+    };
+    let target = TargetDisk::create(scratch.path(), &format!("interrupted-{name}.img"))?;
+    let boot = |phase: &str, source: &Path, attachment, live: bool, marker: &str| {
+        let vars = scratch
+            .path()
+            .join(format!("interrupted-{name}-{phase}-vars.fd"));
+        efi::copy_input(&vars_template, &vars)?;
+        machine.boot(
+            BootSource::Firmware {
+                code: &code,
+                vars: &vars,
+                attachment,
+                installation_target: if live { Some(&target) } else { None },
+            },
+            plan(source, live, marker),
+            scratch.path(),
+            timeout,
+        )
+    };
+    println!("   [{label}] interrupting mounted publication through {name} media");
+    let interrupted = boot(
+        "copy",
+        &interrupted_iso,
+        attachment,
+        true,
+        protocol::INTERRUPTED_MARKER,
+    )?;
+    let uuid = record_volume_identity(&interrupted, &target, &mut volume_ids)?;
+    validate_interruption(&interrupted, kernel_bytes, &uuid, source_device)?;
+    require_live_reports(
+        &interrupted,
+        &target,
+        source_device,
+        &interrupted_iso,
+        true,
+        InventoryBefore::Fresh,
+        Some(&id),
+    )?;
+    println!("   [{label}] refusing an incomplete installation, {name} media detached");
+    let refused = format!(
+        "{} /bin/td-boot failed: exit status: 1",
+        protocol::REFUSED_PREFIX
+    );
+    let broken = boot(
+        "refuse",
+        &target.path,
+        FirmwareAttachment::InstalledFixture,
+        false,
+        protocol::REFUSAL_COMPLETE_MARKER,
+    )?;
+    validate_interrupted_boot(&broken, &refused, &uuid)?;
+    println!("   [{label}] reinstalling after interrupted publication through {name} media");
+    let repaired = boot("repair", &iso, attachment, true, protocol::INSTALL_MARKER)?;
+    let uuid = record_volume_identity(&repaired, &target, &mut volume_ids)?;
+    require_installation(&repaired, &uuid, source_device, &target)?;
+    require_live_reports(
+        &repaired,
+        &target,
+        source_device,
+        &iso,
+        true,
+        InventoryBefore::Reinstall,
+        Some(&id),
+    )?;
+    let expected = format!("{} {id}", protocol::FIRST_BOOT_MARKER);
+    let installed = boot(
+        "reboot",
+        &target.path,
+        FirmwareAttachment::InstalledFixture,
+        false,
+        &expected,
+    )?;
+    validate_fixture_boot(&installed, &expected, &uuid, "/dev/vda2", &id)?;
+    let FixtureMachine::Qemu(qemu) = machine else {
+        println!("PASS: native optical installs generated distinct volume identities, refused duplicate identities and preserved state across disk reordering; the interrupted installation refused to boot and reinstallation restored a verified boot");
+        return Ok(());
+    };
     for (case, bytes, read_only, diagnostic) in [
         (
             "undersized",
@@ -911,7 +908,7 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
     media::write_image_with_payloads(&corrupt_iso, &kernel, &live, &corrupt_payloads)?;
     refuse("corrupt-root", &corrupt_iso, "root.erofs hash mismatch:")?;
     println!(
-        "PASS: native optical/USB virtio/NVMe 512-byte/4Kn and AHCI 512-byte installation and interrupted-publication refusal/reinstallation; guest-generated UUID binding across verified kexec and reordered disks; duplicate identity refusal; mounted writable USB media, undersized/read-only targets, exhausted scratch and corrupt-payload optical/USB refusals preserve every target byte; two persistent installed boots"
+        "PASS: native optical/USB virtio/NVMe 512-byte/4Kn and AHCI 512-byte installation and USB interrupted-publication refusal/reinstallation; guest-generated UUID binding across verified kexec and reordered disks; duplicate identity refusal; mounted writable USB media, undersized/read-only targets, exhausted scratch and corrupt-payload optical/USB refusals preserve every target byte; two persistent installed boots"
     );
     Ok(())
 }
@@ -1713,6 +1710,16 @@ fn validate_target_refusal(
     Ok(())
 }
 
+fn interrupted_lengths(line: &str) -> Option<(u64, u64)> {
+    let mut fields = line
+        .strip_prefix(protocol::INTERRUPTED_MARKER)?
+        .strip_prefix(' ')?
+        .split_ascii_whitespace();
+    let written = fields.next()?.parse().ok()?;
+    let total = fields.next()?.parse().ok()?;
+    fields.next().is_none().then_some((written, total))
+}
+
 fn validate_interruption(
     result: &BootResult,
     kernel_bytes: u64,
@@ -1727,27 +1734,18 @@ fn validate_interruption(
             tail(&result.console, 80)
         )
     };
-    let prefix = format!("{} ", protocol::INTERRUPTED_MARKER);
-    let mut reports = result
-        .console
-        .lines()
-        .filter_map(|line| line.strip_prefix(&prefix));
+
+    let mut reports = result.console.lines().filter(|line| {
+        line.strip_prefix(protocol::INTERRUPTED_MARKER)
+            .is_some_and(|suffix| suffix.starts_with(' '))
+    });
     let report = reports
         .next()
         .ok_or_else(|| diagnostic("guest did not prove partial publication"))?;
     if reports.next().is_some() {
         return Err("duplicate interruption evidence".into());
     }
-    let words: Vec<_> = report.split_ascii_whitespace().collect();
-    let [written, total] = words.as_slice() else {
-        return Err("malformed interruption evidence".into());
-    };
-    let written = written
-        .parse::<u64>()
-        .map_err(|_| "invalid interrupted length")?;
-    let total = total
-        .parse::<u64>()
-        .map_err(|_| "invalid interrupted total")?;
+    let (written, total) = interrupted_lengths(report).ok_or("malformed interruption evidence")?;
     if !result.evidence.target
         || !result.marker_killed
         || result.exited_clean

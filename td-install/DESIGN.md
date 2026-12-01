@@ -2248,7 +2248,8 @@ no current/previous selectors, syncs the partial data, then reports byte
 counts so the host can cut VM power. A detached firmware boot must refuse
 both absent selectors without selecting a deployment. Explicit whole-disk
 reinstallation from the normal ISO must restore a verified boot and
-fresh state. Both media attachments exercise this sequence. The observer
+fresh state. The optical sequence runs on td-vmm and the USB sequence
+runs on QEMU. The observer
 has no production pause hook; this is a controlled publisher interruption
 followed by a VM power cut, not a model of every storage power-loss window.
 The same oracle boots valid media against undersized and read-only private

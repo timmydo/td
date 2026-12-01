@@ -132,7 +132,12 @@ fn capture(
                     .get(line_start..i)
                     .and_then(|b| std::str::from_utf8(b).ok());
                 line_start = i + 1;
-                if line.is_some_and(|line| reports_marker(line, marker)) {
+                let reached = if marker == protocol::INTERRUPTED_MARKER {
+                    line.and_then(interrupted_lengths).is_some()
+                } else {
+                    line.is_some_and(|line| reports_marker(line, marker))
+                };
+                if reached {
                     return Ok(());
                 }
                 if line.is_some_and(|line| reports_marker(line, protocol::REFUSAL_COMPLETE_MARKER))
@@ -150,19 +155,36 @@ mod tests {
 
     #[test]
     fn installer_requires_a_complete_marker_and_refuses_a_panicking_guest() -> std::io::Result<()> {
-        for (input, expected) in [
-            (&b"noise\nDONE-WRONG\nDONE"[..], false),
-            (&b"noise\nDONE\r\n"[..], true),
-            (&b"Kernel panic - not syncing\nDONE\n"[..], false),
+        let interrupted = protocol::INTERRUPTED_MARKER;
+        for (marker, input, expected) in [
+            ("DONE", "noise\nDONE-WRONG\nDONE", false),
+            ("DONE", "noise\nDONE\r\n", true),
+            ("DONE", "Kernel panic - not syncing\nDONE\n", false),
+            (
+                interrupted,
+                "TD-INSTALL-PUBLICATION-INTERRUPTED 4 10\r\n",
+                true,
+            ),
+            (
+                interrupted,
+                "TD-INSTALL-PUBLICATION-INTERRUPTED 4 10",
+                false,
+            ),
+            (interrupted, "TD-INSTALL-PUBLICATION-INTERRUPTED\n", false),
+            (
+                interrupted,
+                "TD-INSTALL-PUBLICATION-INTERRUPTED 4 10 extra\n",
+                false,
+            ),
         ] {
             let (mut reader, mut writer) = UnixStream::pair()?;
-            writer.write_all(input)?;
+            writer.write_all(input.as_bytes())?;
             drop(writer);
             assert_eq!(
                 capture(
                     &mut reader,
                     &mut Vec::new(),
-                    "DONE",
+                    marker,
                     Instant::now(),
                     Duration::from_secs(2)
                 )

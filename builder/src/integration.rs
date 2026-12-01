@@ -57,7 +57,7 @@ const STEPS: &[Step] = &[
     Step {
         name: NATIVE_INSTALL,
         argv: &[],
-        proves: "the optical installer writes a virtio disk, refuses duplicate volume identities and boots the same deployment twice across disk reordering on KVM",
+        proves: "the optical installer writes a virtio disk, refuses duplicate volume identities and boots the same deployment twice across disk reordering on KVM; an interrupted publication refuses to boot until reinstallation",
     },
     Step {
         name: "warm",

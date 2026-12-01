@@ -341,7 +341,7 @@ pub(super) fn execute(
     }
     let receiver = bus.receiver()?;
     let firmware = matches!(boot, Boot::Ovmf(_))
-        .then(|| crate::firmware::Platform::new(ram.0.len, bus.disk_order));
+        .then(|| crate::firmware::Platform::new(ram.0.len, bus.boot_order));
     let shared = SharedBus {
         bus: std::sync::Mutex::new(bus),
         consumed: std::sync::Condvar::new(),

@@ -62,37 +62,44 @@ pub(super) fn bridge_config(pm: bool) -> [u8; 256] {
     config
 }
 
-// fw_cfg file directory: big-endian count, size, selector, reserved,
-// then a 56-byte zero-padded name. Firmware slot 3 is the second disk.
-pub(super) type DiskOrder = &'static [u8; 28];
-pub(super) const PRIMARY_DISK: DiskOrder = b"/pci@i0cf8/scsi@2/disk@0,0\n\0";
-pub(super) const SECONDARY_DISK: DiskOrder = b"/pci@i0cf8/scsi@3/disk@0,0\n\0";
+pub(super) const PRIMARY_DISK: &BootOrder = &BootOrder::new(b"/pci@i0cf8/scsi@2/disk@0,0\n\0");
+pub(super) const SECONDARY_DISK: &BootOrder = &BootOrder::new(b"/pci@i0cf8/scsi@3/disk@0,0\n\0");
+pub(super) const OPTICAL: &BootOrder = &BootOrder::new(b"/pci@i0cf8/scsi@2/channel@0/disk@0,0\n\0");
 const ORDER_ITEM: u16 = 0x20;
-const BOOT_DIRECTORY: [u8; 68] = {
-    let mut bytes = [0; 68];
-    let (count, entry) = bytes.split_at_mut(4);
-    count.copy_from_slice(&1u32.to_be_bytes());
-    let (size, entry) = entry.split_at_mut(4);
-    size.copy_from_slice(&(PRIMARY_DISK.len() as u32).to_be_bytes());
-    let (selector, entry) = entry.split_at_mut(2);
-    selector.copy_from_slice(&ORDER_ITEM.to_be_bytes());
-    let (_, name) = entry.split_at_mut(2);
-    name.split_at_mut(9).0.copy_from_slice(b"bootorder");
-    bytes
-};
+
+pub(super) struct BootOrder {
+    path: &'static [u8],
+    directory: [u8; 68],
+}
+
+impl BootOrder {
+    const fn new(path: &'static [u8]) -> Self {
+        // fw_cfg uses big-endian count, size and selector and a padded file name.
+        let mut directory = [0; 68];
+        let (count, entry) = directory.split_at_mut(4);
+        count.copy_from_slice(&1u32.to_be_bytes());
+        let (size, entry) = entry.split_at_mut(4);
+        size.copy_from_slice(&(path.len() as u32).to_be_bytes());
+        let (selector, entry) = entry.split_at_mut(2);
+        selector.copy_from_slice(&ORDER_ITEM.to_be_bytes());
+        let (_, name) = entry.split_at_mut(2);
+        name.split_at_mut(9).0.copy_from_slice(b"bootorder");
+        Self { path, directory }
+    }
+}
 
 pub(super) struct Platform {
     start: Instant,
-    disk_order: Option<DiskOrder>,
+    boot_order: Option<&'static BootOrder>,
     extended: [u8; 2],
     selector: u16,
     cursor: usize,
 }
 impl Platform {
-    pub(super) fn new(ram_bytes: usize, disk_order: Option<DiskOrder>) -> Self {
+    pub(super) fn new(ram_bytes: usize, boot_order: Option<&'static BootOrder>) -> Self {
         Self {
             start: Instant::now(),
-            disk_order,
+            boot_order,
             extended: ((ram_bytes.saturating_sub(16 << 20) >> 16) as u16).to_le_bytes(),
             selector: 0,
             cursor: 0,
@@ -115,8 +122,8 @@ impl Platform {
                     0 => b"QEMU",       // fw_cfg signature
                     1 => &[1, 0, 0, 0], // read-only PIO interface
                     5 | 0xf => &[1, 0], // boot CPUs and maximum CPUs
-                    0x19 if self.disk_order.is_some() => &BOOT_DIRECTORY,
-                    ORDER_ITEM => self.disk_order.map_or(&[][..], |path| path.as_slice()),
+                    0x19 => self.boot_order.map_or(&[][..], |entry| &entry.directory),
+                    ORDER_ITEM => self.boot_order.map_or(&[][..], |entry| entry.path),
                     _ => &[],
                 };
                 *value = item.get(self.cursor).copied().unwrap_or(0);
@@ -163,8 +170,13 @@ mod tests {
     }
 
     #[test]
-    fn installer_boot_order_identifies_the_attached_target() {
-        for expected in [None, Some(PRIMARY_DISK), Some(SECONDARY_DISK)] {
+    fn installer_boot_order_describes_the_requested_medium() {
+        for expected in [
+            None,
+            Some(PRIMARY_DISK),
+            Some(SECONDARY_DISK),
+            Some(OPTICAL),
+        ] {
             let mut pc = Platform::new(2048 << 20, expected);
             let mut read = |selector: u16, bytes: &mut [u8]| {
                 pc.port(0x510, &mut selector.to_le_bytes(), false);
@@ -174,14 +186,14 @@ mod tests {
             };
             let mut directory = [0; 68];
             read(0x19, &mut directory);
-            let mut order = [0; PRIMARY_DISK.len()];
+            let mut order = vec![0; expected.map_or(1, |entry| entry.path.len())];
             read(0x20, &mut order);
             if let Some(expected) = expected {
                 assert_eq!(&directory[..4], &1u32.to_be_bytes());
                 assert_eq!(&directory[4..8], &(order.len() as u32).to_be_bytes());
                 assert_eq!(&directory[8..12], &[0, 0x20, 0, 0]);
                 assert_eq!(&directory[12..22], b"bootorder\0");
-                assert_eq!(&order, expected);
+                assert_eq!(order, expected.path);
             } else {
                 assert!(directory.iter().chain(&order).all(|byte| *byte == 0));
             }
