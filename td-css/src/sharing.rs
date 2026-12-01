@@ -6,8 +6,8 @@ use crate::values::{
 };
 use crate::variables::CustomProperties;
 use crate::Error;
-use std::hash::{Hash, Hasher};
-use std::mem::size_of;
+use core::hash::{Hash, Hasher};
+use core::mem::size_of;
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetVec};
 
 pub const MAX_STYLES: usize = 16_384;
@@ -115,7 +115,7 @@ impl StylePool {
         let rare = self.share_rare(&mut style.rare)?;
         let mut hash = Fingerprint::new(self.seed);
         // Canonical maps have a stable address while retained by this pool.
-        (std::ptr::from_ref(&*style.custom.entries).addr()).hash(&mut hash);
+        (core::ptr::from_ref(&*style.custom.entries).addr()).hash(&mut hash);
         hash.add(rare);
         let value_work = style.values.values().map(value_work).sum::<usize>();
         self.visit(value_work)?;
@@ -131,7 +131,7 @@ impl StylePool {
                 let Some(old) = self.styles.get(id.0) else {
                     continue;
                 };
-                if !std::ptr::eq(&*old.custom.entries, &*style.custom.entries)
+                if !core::ptr::eq(&*old.custom.entries, &*style.custom.entries)
                     || old.values != style.values
                 {
                     continue;
@@ -263,7 +263,7 @@ impl StylePool {
         Ok(loose)
     }
     fn share_custom(&mut self, custom: &mut CustomProperties) -> Result<(), Error> {
-        let identity = std::ptr::from_ref(&*custom.entries).addr() as u64;
+        let identity = core::ptr::from_ref(&*custom.entries).addr() as u64;
         if self
             .maps
             .get(identity, &mut self.work, self.limits.work)?
@@ -492,7 +492,7 @@ impl<V> Table<V> {
                     .map_err(|_| Error::InvalidContext)?;
             }
             let mask = capacity - 1;
-            let old = std::mem::replace(&mut self.slots, fresh);
+            let old = core::mem::replace(&mut self.slots, fresh);
             // Counted, not refused: a move stopped halfway would lose
             // entries.
             let mut probes = 0usize;
@@ -651,9 +651,9 @@ fn address_key(memory: &Budget) -> u64 {
     static ANCHOR: u8 = 0;
     let local = 0u8;
     let mut key = Fingerprint::new(0x243f_6a88_85a3_08d3);
-    key.add(std::ptr::from_ref(memory) as usize as u64);
-    key.add(std::ptr::from_ref(&local) as usize as u64);
-    key.add(std::ptr::from_ref(&ANCHOR) as usize as u64);
+    key.add(core::ptr::from_ref(memory) as usize as u64);
+    key.add(core::ptr::from_ref(&local) as usize as u64);
+    key.add(core::ptr::from_ref(&ANCHOR) as usize as u64);
     key.finish()
 }
 /// A style's bucket key: each word, with the state and the pool's key,
@@ -729,7 +729,7 @@ fn hash_number(value: f64, zero: Zero, hash: &mut impl Hasher) {
 }
 #[inline(always)]
 fn hash_length(length: &Length, zero: Zero, hash: &mut impl Hasher) {
-    std::mem::discriminant(length).hash(hash);
+    core::mem::discriminant(length).hash(hash);
     match length {
         Length::Px(n) | Length::Percent(n) => hash_number(*n, zero, hash),
         Length::Calc {
@@ -745,7 +745,7 @@ fn hash_length(length: &Length, zero: Zero, hash: &mut impl Hasher) {
     }
 }
 fn hash_breadth(breadth: &Breadth, zero: Zero, hash: &mut impl Hasher) {
-    std::mem::discriminant(breadth).hash(hash);
+    core::mem::discriminant(breadth).hash(hash);
     match breadth {
         Breadth::Length(length) => hash_length(length, zero, hash),
         Breadth::Flex(n) => hash_number(*n, zero, hash),
@@ -775,18 +775,18 @@ fn hash_grid(value: &ComputedValue, zero: Zero, hash: &mut impl Hasher) {
 fn hash_tracks(list: &TrackList, zero: Zero, hash: &mut impl Hasher) {
     list.items().len().hash(hash);
     for item in list.items() {
-        std::mem::discriminant(item).hash(hash);
+        core::mem::discriminant(item).hash(hash);
         match item {
             TrackItem::Names { start, len } => (start, len).hash(hash),
             TrackItem::Repeat { repeat, len } => {
-                std::mem::discriminant(repeat).hash(hash);
+                core::mem::discriminant(repeat).hash(hash);
                 if let Repeat::Count(n) = repeat {
                     n.hash(hash);
                 }
                 len.hash(hash);
             }
             TrackItem::Size(size) => {
-                std::mem::discriminant(size).hash(hash);
+                core::mem::discriminant(size).hash(hash);
                 match size {
                     TrackSize::Breadth(b) => hash_breadth(b, zero, hash),
                     TrackSize::MinMax(a, b) => {
@@ -804,7 +804,7 @@ fn hash_tracks(list: &TrackList, zero: Zero, hash: &mut impl Hasher) {
     }
 }
 fn hash_value(value: &ComputedValue, zero: Zero, hash: &mut impl Hasher) {
-    std::mem::discriminant(value).hash(hash);
+    core::mem::discriminant(value).hash(hash);
     match value {
         ComputedValue::Number(n) => hash_number(*n, zero, hash),
         ComputedValue::Keyword(s) => s.hash(hash),
@@ -815,7 +815,7 @@ fn hash_value(value: &ComputedValue, zero: Zero, hash: &mut impl Hasher) {
         }
         ComputedValue::FontFamily(families) => {
             for family in families.iter() {
-                std::mem::discriminant(family).hash(hash);
+                core::mem::discriminant(family).hash(hash);
                 match family {
                     Family::Generic(s) => s.hash(hash),
                     Family::Named(s) => s.hash(hash),

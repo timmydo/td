@@ -630,7 +630,7 @@ impl Rare {
     /// The marked slots of `set`, in order, with this group's values.
     pub(crate) fn slots(&self, set: u64) -> impl Iterator<Item = (usize, &ComputedValue)> {
         let mut bits = set;
-        std::iter::from_fn(move || {
+        core::iter::from_fn(move || {
             while bits != 0 {
                 let slot = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
@@ -963,7 +963,7 @@ impl Declarations {
     }
 }
 pub(crate) enum DeclarationIter {
-    Single(std::option::IntoIter<ValueDeclaration>),
+    Single(core::option::IntoIter<ValueDeclaration>),
     Many(td_alloc::BudgetIntoIter<ValueDeclaration>),
 }
 impl Iterator for DeclarationIter {
@@ -1052,13 +1052,13 @@ fn parse_named(
             count += 1;
         } else {
             for component in values.iter().filter(|v| !v.whitespace()) {
-                if count == 4 || global(std::slice::from_ref(component)).is_some() {
+                if count == 4 || global(core::slice::from_ref(component)).is_some() {
                     return Ok(Declarations::Single(None));
                 }
                 let Some(property) = sides.first() else {
                     return Ok(Declarations::Single(None));
                 };
-                let Some(value) = parse_value(*property, std::slice::from_ref(component), memory)?
+                let Some(value) = parse_value(*property, core::slice::from_ref(component), memory)?
                 else {
                     return Ok(Declarations::Single(None));
                 };

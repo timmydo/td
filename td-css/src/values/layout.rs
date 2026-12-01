@@ -438,10 +438,10 @@ fn overflow(
     if values.next().is_some() {
         return Ok(None);
     }
-    let Some(a) = keyword(std::slice::from_ref(a), OVERFLOW) else {
+    let Some(a) = keyword(core::slice::from_ref(a), OVERFLOW) else {
         return Ok(None);
     };
-    let Some(b) = keyword(std::slice::from_ref(b), OVERFLOW) else {
+    let Some(b) = keyword(core::slice::from_ref(b), OVERFLOW) else {
         return Ok(None);
     };
     let mut output = td_alloc::BudgetVec::with_capacity(memory, 2)?;
@@ -462,7 +462,7 @@ fn list_style(
     let mut image = false;
     let mut nones = 0usize;
     for c in v.iter().filter(|c| !c.whitespace()) {
-        let one = std::slice::from_ref(c);
+        let one = core::slice::from_ref(c);
         if c.ident().is_some_and(|n| n.eq_ignore_ascii_case("none")) {
             nones += 1;
         } else if let Some(value) = keyword(one, LIST_STYLE_POSITIONS) {
@@ -477,7 +477,7 @@ fn list_style(
             || matches!(c, Component::Function { name, .. }
                 if IMAGE_FUNCTIONS.iter().any(|f| name.eq_ignore_ascii_case(f)))
         {
-            if std::mem::replace(&mut image, true) {
+            if core::mem::replace(&mut image, true) {
                 return Ok(None);
             }
         } else {
@@ -519,7 +519,7 @@ fn flex(
         basis = Some(Specified::Length(0.0, Unit::Auto));
     } else {
         for c in v.iter().filter(|c| !c.whitespace()) {
-            let one = std::slice::from_ref(c);
+            let one = core::slice::from_ref(c);
             if let Component::Token(Token::Number(n)) = c {
                 let Some(n) = number(&n.representation).filter(|n| *n >= 0.0) else {
                     return Ok(None);
@@ -570,7 +570,7 @@ fn flex_flow(
     let mut direction = None;
     let mut wrap = None;
     for c in v.iter().filter(|c| !c.whitespace()) {
-        let one = std::slice::from_ref(c);
+        let one = core::slice::from_ref(c);
         let replaced = if let Some(value) = keyword(one, FLEX_DIRECTIONS) {
             Option::replace(&mut direction, value)
         } else if let Some(value) = keyword(one, FLEX_WRAPS) {
@@ -605,11 +605,11 @@ fn gap(
     if values.next().is_some() {
         return Ok(None);
     }
-    let Some(row) = parse(RowGap, std::slice::from_ref(first), memory)? else {
+    let Some(row) = parse(RowGap, core::slice::from_ref(first), memory)? else {
         return Ok(None);
     };
     let column = match second {
-        Some(c) => match parse(ColumnGap, std::slice::from_ref(c), memory)? {
+        Some(c) => match parse(ColumnGap, core::slice::from_ref(c), memory)? {
             Some(column) => column,
             None => return Ok(None),
         },
@@ -639,7 +639,7 @@ fn alignment(p: Property, v: &[Component]) -> Option<Specified> {
     let mut parts = v.iter().filter(|c| !c.whitespace());
     let first = parts.next()?;
     let Some(second) = parts.next() else {
-        return keyword(std::slice::from_ref(first), words);
+        return keyword(core::slice::from_ref(first), words);
     };
     if parts.next().is_some() {
         return None;
@@ -661,7 +661,7 @@ fn alignment(p: Property, v: &[Component]) -> Option<Specified> {
             )));
         }
     }
-    let second = std::slice::from_ref(second);
+    let second = core::slice::from_ref(second);
     match syntax::keyword(first.ident()?, &["safe", "unsafe", "first", "last"])? {
         "safe" | "unsafe" => keyword(second, positions),
         "first" if baselines => keyword(second, &["baseline"]),
@@ -724,7 +724,7 @@ fn border_spacing(v: &[Component], memory: &Budget) -> Result<Option<Specified>,
             return Ok(None);
         };
         Ok(
-            match parse_length(BorderSpacing, std::slice::from_ref(c))? {
+            match parse_length(BorderSpacing, core::slice::from_ref(c))? {
                 Some(Specified::Length(n, unit)) if !matches!(unit, Unit::Auto) => {
                     Some(Axis::Length(n, unit))
                 }
@@ -763,7 +763,7 @@ fn border(
         if count > 3 {
             return Ok(None);
         }
-        let one = std::slice::from_ref(c);
+        let one = core::slice::from_ref(c);
         if let Some(v) = keyword(one, STYLES) {
             if Option::replace(&mut style, v).is_some() {
                 return Ok(None);
@@ -817,7 +817,7 @@ fn font(
         let Some((_, c)) = tokens.next() else {
             return Ok(None);
         };
-        let one = std::slice::from_ref(c);
+        let one = core::slice::from_ref(c);
         if let Some(size) = parse_length(FontSize, one)? {
             break size;
         }
@@ -848,7 +848,7 @@ fn font(
         let Some((_, c)) = tokens.next() else {
             return Ok(None);
         };
-        let Some(height) = parse(LineHeight, std::slice::from_ref(c), memory)? else {
+        let Some(height) = parse(LineHeight, core::slice::from_ref(c), memory)? else {
             return Ok(None);
         };
         prefix.try_insert(LineHeight, height)?;

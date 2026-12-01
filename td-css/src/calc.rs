@@ -165,7 +165,7 @@ pub(crate) fn parse(value: &Component, allow_percent: bool) -> Result<Option<Lin
     if !name.eq_ignore_ascii_case("calc") {
         return Ok(None);
     }
-    validate(std::slice::from_ref(value), 0, &mut 0)?;
+    validate(core::slice::from_ref(value), 0, &mut 0)?;
     Ok(match expression(values) {
         Some(Expr::Length(v)) if allow_percent || !v.has_percent => Some(v),
         _ => None,
@@ -184,7 +184,7 @@ pub(crate) fn scalar(value: &Component) -> Result<Option<Scalar>, Error> {
     if !name.eq_ignore_ascii_case("calc") {
         return Ok(None);
     }
-    validate(std::slice::from_ref(value), 0, &mut 0)?;
+    validate(core::slice::from_ref(value), 0, &mut 0)?;
     Ok(match expression(values) {
         Some(Expr::Number(n)) => Some(Scalar::Number(n)),
         Some(Expr::Length(v)) if v.has_percent && !v.has_length => Some(Scalar::Percent(v.percent)),

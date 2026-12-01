@@ -58,7 +58,7 @@ impl Text {
         }))
     }
 }
-impl std::ops::Deref for Text {
+impl core::ops::Deref for Text {
     type Target = str;
     fn deref(&self) -> &str {
         self.as_str()
@@ -69,13 +69,13 @@ impl AsRef<str> for Text {
         self.as_str()
     }
 }
-impl std::borrow::Borrow<str> for Text {
+impl core::borrow::Borrow<str> for Text {
     fn borrow(&self) -> &str {
         self.as_str()
     }
 }
-impl std::fmt::Debug for Text {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for Text {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         self.as_str().fmt(f)
     }
 }
@@ -86,17 +86,17 @@ impl PartialEq for Text {
 }
 impl Eq for Text {}
 impl PartialOrd for Text {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 impl Ord for Text {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
         self.bytes().cmp(other.bytes())
     }
 }
-impl std::hash::Hash for Text {
-    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+impl core::hash::Hash for Text {
+    fn hash<H: core::hash::Hasher>(&self, h: &mut H) {
         self.as_str().hash(h);
     }
 }

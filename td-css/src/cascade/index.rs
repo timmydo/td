@@ -81,7 +81,7 @@ impl RuleIndex {
     #[cfg(test)]
     pub(super) fn spare_bytes(&self) -> usize {
         fn spare<T>(values: &BudgetVec<T>) -> usize {
-            (values.capacity() - values.len()) * std::mem::size_of::<T>()
+            (values.capacity() - values.len()) * core::mem::size_of::<T>()
         }
         spare(&self.ids) + spare(&self.classes) + spare(&self.tags) + spare(&self.universal)
     }

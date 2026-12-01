@@ -2,13 +2,13 @@
 
 td-css is td's CSS engine: owned syntax, selector matching and computed
 styles, without layout, painting, fetching or a document tree. It is a
-standalone library using std and td-alloc, with no external dependencies,
-no unsafe code and no
-production panics or unchecked indexing. The standalone
-[td-dom adapter](../td-dom/DESIGN.md) connects its Element boundary to
-td-html documents. td-web consumes it (td-web/DESIGN.md §10): it
-compiles a page's sheets and td-layout cascades them. td-css itself has
-no dependency on td-html, td-web, td-news, td-mail or td-ui.
+standalone `no_std` library (`td-std/DESIGN.md`) over `core` and
+td-alloc, with no external dependencies, no unsafe code and no
+production panics or unchecked indexing. The standalone [td-dom
+adapter](../td-dom/DESIGN.md) connects its Element boundary to td-html
+documents. td-web consumes it (td-web/DESIGN.md §10): it compiles a
+page's sheets and td-layout cascades them. td-css itself has no
+dependency on td-html, td-web, td-news, td-mail or td-ui.
 
 ## 1. Scope and standards
 

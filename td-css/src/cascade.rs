@@ -114,8 +114,8 @@ impl Refused {
         self.list.iter().flatten()
     }
 }
-impl std::fmt::Debug for Refused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for Refused {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_list().entries(self.iter()).finish()
     }
 }
@@ -234,7 +234,7 @@ impl StyleSet {
     /// Capacity a rollback can leave unused in the set's own arrays.
     #[cfg(test)]
     pub(crate) fn spare_bytes(&self) -> usize {
-        (self.rules.capacity() - self.rules.len()) * std::mem::size_of::<Rule>()
+        (self.rules.capacity() - self.rules.len()) * core::mem::size_of::<Rule>()
             + self.index.spare_bytes()
     }
 

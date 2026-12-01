@@ -599,7 +599,7 @@ fn source_size_entry(
     // refusal depends on the text alone, never on the environment.
     let parsed = rest.is_empty() || validate(rest, 0, count)?;
     if size_function(last) {
-        crate::calc::validate(std::slice::from_ref(last), 0, &mut 0)?;
+        crate::calc::validate(core::slice::from_ref(last), 0, &mut 0)?;
     }
     // Only an img with loading=lazy allows auto-sizes, and td implements
     // no lazy loading, so HTML skips a lone `auto`; nor is `auto` a

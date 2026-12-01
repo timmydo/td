@@ -243,9 +243,9 @@ fn position<V>(map: &BudgetMap<Text, V>, key: &str) -> Option<usize> {
     while low < high {
         let middle = low + (high - low) / 2;
         match map.get_index(middle)?.0.as_str().cmp(key) {
-            std::cmp::Ordering::Less => low = middle + 1,
-            std::cmp::Ordering::Greater => high = middle,
-            std::cmp::Ordering::Equal => return Some(middle),
+            core::cmp::Ordering::Less => low = middle + 1,
+            core::cmp::Ordering::Greater => high = middle,
+            core::cmp::Ordering::Equal => return Some(middle),
         }
     }
     None

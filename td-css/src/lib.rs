@@ -30,6 +30,7 @@
 //!            Some(&ComputedValue::Length(Length::Px(40.0))));
 //! # Ok::<(), td_css::Error>(())
 //! ```
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
 pub mod calc;
@@ -63,8 +64,8 @@ pub enum Error {
     Memory(td_alloc::BudgetError),
 }
 
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Limit(name) => write!(f, "CSS limit exceeded: {name}"),
             Self::InvalidSelector => f.write_str("unsupported or invalid CSS selector"),
@@ -74,7 +75,7 @@ impl std::fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 impl From<td_alloc::BudgetError> for Error {
     fn from(error: td_alloc::BudgetError) -> Self {
         Self::Memory(error)

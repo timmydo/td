@@ -245,7 +245,7 @@ fn part(value: &Component) -> Result<Option<Part>, Error> {
             let degrees = match syntax::keyword(unit, &["deg", "grad", "rad", "turn"]) {
                 Some("deg") => n % 360.0,
                 Some("grad") => n % 400.0 * 0.9,
-                Some("rad") => (n % std::f64::consts::TAU).to_degrees(),
+                Some("rad") => (n % core::f64::consts::TAU).to_degrees(),
                 Some("turn") => n % 1.0 * 360.0,
                 _ => return Ok(None),
             };
@@ -373,9 +373,10 @@ fn function(name: &str, values: &[Component]) -> Result<Option<Color>, Error> {
 /// halves toward +∞ (CSS Color 4 §5.1).
 fn byte(n: f64) -> u8 {
     // number() and calc::scalar() admit only finite input, so n is never
-    // NaN (an infinite channel product clamps); at most 255.5 floors to
-    // 255, which the cast keeps.
-    (n.clamp(0.0, 255.0) + 0.5).floor() as u8
+    // NaN (an infinite channel product clamps). The sum lies in
+    // [0.5, 255.5], where the truncating cast equals floor, which core
+    // does not yet stabilize; 255.5 truncates to 255.
+    (n.clamp(0.0, 255.0) + 0.5) as u8
 }
 
 /// CSS Color 4 §7.1. Negative saturation clamps to zero (§7); other
@@ -581,7 +582,7 @@ fn layer(values: &[Component], last: bool) -> Result<Option<Option<Specified>>, 
                     }
                     &mut position_seen
                 } else {
-                    let Some(found) = parse_color(std::slice::from_ref(value))? else {
+                    let Some(found) = parse_color(core::slice::from_ref(value))? else {
                         return Ok(None);
                     };
                     if !last || color.is_some() {
@@ -592,7 +593,7 @@ fn layer(values: &[Component], last: bool) -> Result<Option<Option<Specified>>, 
                 }
             }
         };
-        if std::mem::replace(seen, true) {
+        if core::mem::replace(seen, true) {
             return Ok(None);
         }
     }
@@ -600,7 +601,7 @@ fn layer(values: &[Component], last: bool) -> Result<Option<Option<Specified>>, 
 }
 
 /// CSS Backgrounds 3 §2.9 <bg-size> after a position's slash.
-fn size<'a>(items: &mut std::iter::Peekable<impl Iterator<Item = &'a Component>>) -> bool {
+fn size<'a>(items: &mut core::iter::Peekable<impl Iterator<Item = &'a Component>>) -> bool {
     let size_value = |value: &Component| {
         value
             .ident()

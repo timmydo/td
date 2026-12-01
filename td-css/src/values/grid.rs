@@ -238,7 +238,7 @@ impl Built {
             _ => return Ok(false),
         };
         let automatic = !matches!(repeat, Repeat::Count(_));
-        if automatic && std::mem::replace(&mut self.auto_repeat, true) {
+        if automatic && core::mem::replace(&mut self.auto_repeat, true) {
             return Ok(false);
         }
         let at = self.items.len();
@@ -246,7 +246,7 @@ impl Built {
         let (mut sizes, mut after_names) = (0usize, false);
         for c in body.iter().filter(|c| !c.whitespace()) {
             if let Component::Block { kind: '[', values } = c {
-                if std::mem::replace(&mut after_names, true) || !self.names(values, false)? {
+                if core::mem::replace(&mut after_names, true) || !self.names(values, false)? {
                     return Ok(false);
                 }
                 continue;
@@ -322,13 +322,15 @@ fn fixed(size: &TrackSize<Axis>) -> bool {
 }
 /// A nonnegative length or percentage, calc() included.
 fn length_percentage(c: &Component) -> Result<Option<Axis>, Error> {
-    Ok(match parse_length(GridAutoRows, std::slice::from_ref(c))? {
-        Some(Specified::Length(n, unit)) if !matches!(unit, Unit::Auto) => {
-            Some(Axis::Length(n, unit))
-        }
-        Some(Specified::Calculated(value)) => Some(Axis::Calculated(value)),
-        _ => None,
-    })
+    Ok(
+        match parse_length(GridAutoRows, core::slice::from_ref(c))? {
+            Some(Specified::Length(n, unit)) if !matches!(unit, Unit::Auto) => {
+                Some(Axis::Length(n, unit))
+            }
+            Some(Specified::Calculated(value)) => Some(Axis::Calculated(value)),
+            _ => None,
+        },
+    )
 }
 fn breadth(c: &Component, flex: bool) -> Result<Option<Breadth<Axis>>, Error> {
     if let Some(name) = c.ident() {
@@ -387,7 +389,7 @@ fn track_list(v: &[Component], lists: Lists, memory: &Budget) -> Result<Option<B
     for c in v.iter().filter(|c| !c.whitespace()) {
         if let Component::Block { kind: '[', values } = c {
             if lists == Lists::Auto
-                || std::mem::replace(&mut after_names, true)
+                || core::mem::replace(&mut after_names, true)
                 || !built.names(values, false)?
             {
                 return Ok(None);
