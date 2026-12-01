@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "td-regex"
 version = "0.1.0"
+dependencies = [
+ "td-std",
+]
+
+[[package]]
+name = "td-std"
+version = "0.1.0"

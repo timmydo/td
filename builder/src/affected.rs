@@ -435,6 +435,8 @@ const TARGET_STATIC_RECIPES: &[(&str, &str)] = &[
     ("td-sh/src", "recipes/src/recipes/td-sh.rs"),
     ("td-svc/src", "recipes/src/recipes/td-svc.rs"),
     ("td-txt/src", "recipes/src/recipes/td-txt.rs"),
+    ("td-regex/src", "recipes/src/recipes/td-txt.rs"),
+    ("td-std/src", "recipes/src/recipes/td-txt.rs"),
     ("td-util/src", "recipes/src/recipes/td-util.rs"),
 ];
 

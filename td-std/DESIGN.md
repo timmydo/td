@@ -78,7 +78,9 @@ attributes. td-encoding is one: its `encoding.rs` names heap types as
 which mount it, depend on td-std. The evaluator mounts it too, but its
 workspace takes no crate beyond its own, so it names `alloc` as
 `td_std`; that holds only while the file names nothing of td-std but
-alloc's `string` and `vec`, which td-encoding's tests pin.
+alloc's `string` and `vec`, which td-encoding's tests pin. td-regex is
+another: td-txt mounts its `regex.rs` and depends on td-std, and its
+recipe builds td-std's rlib first.
 
 ## Exports
 

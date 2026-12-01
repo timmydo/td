@@ -38,9 +38,11 @@ use crate::types::{Recipe, Step};
 // The crate root (`main.rs`) declares each sibling module with `mod NAME;`, so a
 // single `rustc td-txt/src/main.rs` pulls them all in — but only if every module
 // file is present where rustc resolves it. Keep MODULES in sync with `main.rs`'s
-// `mod` lines. `regex` is the td-regex crate's one file, which `main.rs` names by
-// `#[path = "../../td-regex/src/lib.rs"]`, so the sources are staged in the
-// checkout's own layout under {src}, as td-login stages td-authd's file.
+// `mod` lines. `regex` is the td-regex crate's code, which `main.rs` names by
+// `#[path = "../../td-regex/src/regex.rs"]`, so the sources are staged in the
+// checkout's own layout under {src}, as td-login stages td-authd's file. That
+// file names its heap types through td-std, whose one file is compiled first
+// as an rlib with the binary's profile and passed by `--extern`.
 //
 // Every source below is written out with a WriteFile, which the ladder
 // `no_bootstrap_step_invokes_host_find_or_xargs` guard scans as a command surface.
@@ -61,8 +63,8 @@ const MODULES: &[(&str, &str)] = &[
         include_str!("../../../td-txt/src/grep.rs"),
     ),
     (
-        "{src}/td-regex/src/lib.rs",
-        include_str!("../../../td-regex/src/lib.rs"),
+        "{src}/td-regex/src/regex.rs",
+        include_str!("../../../td-regex/src/regex.rs"),
     ),
     (
         "{src}/td-txt/src/sed.rs",
@@ -78,7 +80,7 @@ pub fn recipe() -> Recipe {
     let rustc = "{in:rust-toolchain}/bin/rustc";
 
     let mut steps = Vec::new();
-    for directory in ["{src}/td-txt/src", "{src}/td-regex/src"] {
+    for directory in ["{src}/td-txt/src", "{src}/td-regex/src", "{src}/td-std/src"] {
         steps.push(Step::MkDir {
             path: directory.into(),
         });
@@ -91,40 +93,66 @@ pub fn recipe() -> Recipe {
         content: MAIN_RS.into(),
         exec: false,
     });
-    for (path, source) in MODULES {
+    // td-std is no module of main.rs: the rlib below compiles it.
+    let facade = (
+        "{src}/td-std/src/lib.rs",
+        include_str!("../../../td-std/src/lib.rs"),
+    );
+    for (path, source) in MODULES.iter().chain([&facade]) {
         steps.push(Step::WriteFile {
             path: (*path).into(),
             content: (*source).into(),
             exec: false,
         });
     }
-    steps.push(
-        target_rustc(
-            "{src}",
-            rustc,
-            &[
-                "--edition",
-                "2021",
-                "-C",
-                "opt-level=s",
-                "--target",
-                "x86_64-unknown-linux-gnu",
-                "-C",
-                "target-feature=+crt-static",
-                "-C",
-                "relocation-model=static",
-                // Mirror the crate's [profile.release] (cargo never sees this
-                // direct rustc build): abort — not unwind — on panic. The
-                // shared target policy deliberately preserves symbols.
-                "-C",
-                "panic=abort",
-                "-o",
-                "{out}/bin/td-txt",
-                "{src}/td-txt/src/main.rs",
-            ],
-        )
-        .env("SOURCE_DATE_EPOCH", "1"),
-    );
+    // Both under the binary's profile, which mirrors the crate's
+    // [profile.release] (cargo never sees this direct rustc build): abort —
+    // not unwind — on panic. The shared target policy deliberately preserves
+    // symbols.
+    for args in [
+        &[
+            "--edition",
+            "2021",
+            "-C",
+            "opt-level=s",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "-C",
+            "target-feature=+crt-static",
+            "-C",
+            "relocation-model=static",
+            "-C",
+            "panic=abort",
+            "--crate-type",
+            "rlib",
+            "--crate-name",
+            "td_std",
+            "-o",
+            "{root}/libtd_std.rlib",
+            "{src}/td-std/src/lib.rs",
+        ][..],
+        &[
+            "--edition",
+            "2021",
+            "-C",
+            "opt-level=s",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "-C",
+            "target-feature=+crt-static",
+            "-C",
+            "relocation-model=static",
+            "-C",
+            "panic=abort",
+            "--extern",
+            "td_std={root}/libtd_std.rlib",
+            "-o",
+            "{out}/bin/td-txt",
+            "{src}/td-txt/src/main.rs",
+        ],
+    ] {
+        steps.push(target_rustc("{src}", rustc, args).env("SOURCE_DATE_EPOCH", "1"));
+    }
     steps.push(Step::Require {
         paths: vec!["{out}/bin/td-txt".into()],
         exec: true,

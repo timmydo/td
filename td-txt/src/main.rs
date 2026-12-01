@@ -17,8 +17,9 @@
 //! contract.
 
 mod grep;
-// The engine is the td-regex crate's one file, shared with td-mail.
-#[path = "../../td-regex/src/lib.rs"]
+// The engine is the td-regex crate's code, shared with td-mail; it names
+// its heap types through the td-std dependency.
+#[path = "../../td-regex/src/regex.rs"]
 mod regex;
 mod sed;
 mod util;
@@ -183,7 +184,7 @@ mod tests {
         for name in [
             "src/main.rs",
             "src/grep.rs",
-            "../td-regex/src/lib.rs",
+            "../td-regex/src/regex.rs",
             "src/sed.rs",
             "src/util.rs",
         ] {

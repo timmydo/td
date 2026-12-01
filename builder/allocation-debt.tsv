@@ -3469,9 +3469,9 @@ td-pulse/src/tag.rs	unchecked-growth-or-clone	38
 td-pulse/src/wire.rs	allocating-constructor	1
 td-pulse/src/wire.rs	allocating-conversion	2
 td-pulse/src/wire.rs	unchecked-growth-or-clone	3
-td-regex/src/lib.rs	allocation-macro	2
-td-regex/src/lib.rs	heap-owner	3
-td-regex/src/lib.rs	unchecked-growth-or-clone	18
+td-regex/src/regex.rs	allocation-macro	2
+td-regex/src/regex.rs	heap-owner	3
+td-regex/src/regex.rs	unchecked-growth-or-clone	18
 td-remote/src/client.rs	allocating-conversion	1
 td-remote/src/client.rs	allocation-macro	3
 td-remote/src/client.rs	heap-owner	1

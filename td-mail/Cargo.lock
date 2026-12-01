@@ -171,6 +171,9 @@ dependencies = [
 [[package]]
 name = "td-regex"
 version = "0.1.0"
+dependencies = [
+ "td-std",
+]
 
 [[package]]
 name = "td-std"

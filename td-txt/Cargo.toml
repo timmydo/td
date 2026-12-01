@@ -26,10 +26,10 @@ name = "td_txt"
 path = "src/lib.rs"
 
 # td-txt is a TARGET-built program, NOT part of the control-plane engine
-# workspace. It is standalone — its own workspace root — with its own one-self-entry
-# Cargo.lock, so the engine's 3-package lock gate never inspects it. Zero
-# external dependencies (pure std) — a grep/sed is a regex engine plus line I/O,
-# both of which std covers.
+# workspace. It is standalone — its own workspace root — with its own Cargo.lock
+# of itself and td-std, so the engine's 3-package lock gate never inspects it.
+# Zero external dependencies — a grep/sed is a regex engine plus line I/O, both
+# of which std and td's own crates cover.
 #
 # The engine root carries no `exclude` list and never needed one: an `exclude`
 # stops cargo only at THAT manifest.
@@ -39,6 +39,10 @@ path = "src/lib.rs"
 # explicit empty `[workspace]` pins THIS as the root and stops the walk (mirrors
 # td-sh/td-kexec/td-netd).
 [workspace]
+
+# The heap facade of the td-regex file src/main.rs mounts.
+[dependencies]
+td-std = { path = "../td-std" }
 
 [lints.clippy]
 unwrap_used = "deny"       # no panicking .unwrap(); return Result/Option, use ?
