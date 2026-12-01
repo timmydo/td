@@ -34,6 +34,7 @@ const SYS_EXIT_GROUP: usize = 231;
 const SYS_WRITE: usize = 1;
 const SYS_PRCTL: usize = 157;
 const SYS_GETPPID: usize = 110;
+const SYS_SETSID: usize = 112;
 const SYS_SETPRIORITY: usize = 141;
 const SYS_PRLIMIT64: usize = 302;
 
@@ -297,6 +298,13 @@ pub fn getuid() -> u32 {
 /// parent; across a pid-ns boundary the kernel reports 0.)
 pub fn getppid() -> i64 {
     unsafe { syscall5(SYS_GETPPID, 0, 0, 0, 0, 0) as i64 }
+}
+
+/// setsid(2), no arguments: the caller leads a new session with no
+/// controlling terminal. Only in a forked Command child
+/// (`sandbox::new_session`).
+pub fn setsid() -> io::Result<()> {
+    check(unsafe { syscall5(SYS_SETSID, 0, 0, 0, 0, 0) })
 }
 
 /// prctl(PR_SET_PDEATHSIG, sig): ask the kernel to deliver `sig` to THIS process
@@ -974,6 +982,70 @@ mod tests {
                 0,
             )
         }
+    }
+
+    #[test]
+    fn setsid_has_one_caller_and_detaches_the_child() {
+        assert_eq!(super::SYS_SETSID, 112);
+        let sys = shipped_part(include_str!("sys.rs"));
+        assert_eq!(sys.matches("SYS_SETSID").count(), 2);
+        assert!(sys.contains("syscall5(SYS_SETSID, 0, 0, 0, 0, 0)"));
+        // Every shipped mention outside comments, however imported: the
+        // definition and its one use, for each.
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let (mut setsid, mut hook) = (Vec::new(), Vec::new());
+        let mut dirs = vec![src.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let shipped = text.split("#[cfg(test)]\nmod tests").next().unwrap();
+                let name = path.strip_prefix(&src).unwrap().display().to_string();
+                for line in shipped.lines() {
+                    if line.trim_start().starts_with("//") {
+                        continue;
+                    }
+                    for _ in 0..line.matches("setsid").count() {
+                        setsid.push(name.clone());
+                    }
+                    for _ in 0..line.matches("new_session").count() {
+                        hook.push(name.clone());
+                    }
+                }
+            }
+        }
+        setsid.sort();
+        hook.sort();
+        assert_eq!(setsid, ["sandbox.rs", "sys.rs"]);
+        assert_eq!(hook, ["crypto_build.rs", "sandbox.rs"]);
+
+        let mut cmd = std::process::Command::new("cat");
+        cmd.arg("/proc/self/stat")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped());
+        crate::sandbox::new_session(&mut cmd);
+        let child = cmd.spawn().unwrap();
+        let pid = child.id().to_string();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let stat = String::from_utf8(output.stdout).unwrap();
+        let fields: Vec<&str> = stat
+            .rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .collect();
+        // After the command name: state, ppid, pgrp, session, tty_nr.
+        assert_eq!(fields[2], pid, "leads its process group");
+        assert_eq!(fields[3], pid, "leads its session");
+        assert_eq!(fields[4], "0", "has no controlling terminal");
     }
 
     #[test]

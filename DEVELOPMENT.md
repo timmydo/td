@@ -1372,9 +1372,11 @@ and per-role grants over a private Unix socket, the socket writer fence,
 and the binary switch's minor-release checks and GIN rebuild, on
 disposable clusters. The native mail leg also runs the host operator’s
 scheduled logical backup, off-host transfer and isolated restore drill
-against a disposable PostgreSQL cluster. Interactive service-login tests use
-util-linux `setsid` to exercise detached password prompting. The wrapper
-checks this before any test runs and names what is missing; the fixtures
+against a disposable PostgreSQL cluster. The wrapper starts the
+service-login case in its own session, with no controlling terminal, so it
+exercises detached password prompting as the deployed service does; run
+directly from a terminal, that test refuses. The wrapper checks the
+PostgreSQL tools before any test runs and names what is missing; the fixtures
 find the same directory on `PATH` themselves, so no variable names it. The
 fixtures require no existing database service or public endpoint.
 

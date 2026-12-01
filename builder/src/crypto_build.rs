@@ -397,6 +397,12 @@ fn run_inner(root: &Path, action: &str, manifest: &str) -> Result<Option<Release
                     "--nocapture",
                 ]);
             fixture.stdout(Stdio::piped());
+            // Detached, as the deployed service runs: psql then reads its
+            // password prompts from stdin, not a terminal. Only this case:
+            // a terminal's interrupt no longer reaches the test binary.
+            if case.starts_with("service_database::") {
+                crate::sandbox::new_session(&mut fixture);
+            }
             crate::native_tests::run_cases(fixture)?;
         }
     let mut drill = command("test", "builder/Cargo.toml");

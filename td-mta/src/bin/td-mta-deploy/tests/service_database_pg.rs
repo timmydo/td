@@ -106,20 +106,11 @@ fn conninfo_path(path: &Path) -> R<String> {
 #[ignore = "requires PostgreSQL 17 tools as a non-root process"]
 fn real_postgres_provisions_five_scram_roles_and_atomically_replaces_grants() -> R<()> {
     if fs::File::open("/dev/tty").is_ok() {
-        // Keep production psql directly supervised. Interactive test runners
-        // can re-execute just this test with the same detached environment.
-        let case = "service_database::postgres_test::real_postgres_provisions_five_scram_roles_and_atomically_replaces_grants";
-        let report = checked(
-            Command::new("setsid")
-                .arg("--wait")
-                .arg(std::env::current_exe()?)
-                .args(["--exact", case, "--ignored", "--nocapture"])
-                .stdin(std::process::Stdio::null()),
-        )?;
-        assert!(report
-            .lines()
-            .any(|line| line.starts_with("test result: ok. 1 passed;")));
-        return Ok(());
+        // Production refuses a terminal; the integration leg starts each
+        // case in its own session.
+        return Err("run detached: td-builder gate-crates crypto-cargo \
+                    postgres-integration --manifest-path td-mta/Cargo.toml"
+            .into());
     }
     let tools = PgTools::new()?;
     let psql = tools.bin.join("psql");

@@ -269,6 +269,15 @@ or caller-supplied proc tree cannot supply these witnesses. Confinement tests
 pin both callers immediately after their fresh proc mount and the one IPC
 unshare site. No new syscall or raw-syscall allowance is introduced.
 
+The builder's td-mta service-login case runs in a new session through
+`setsid(112)`, which takes no arguments, from one safe wrapper in `sys.rs`:
+it needs no controlling terminal, as the deployed service has none. Its
+only caller is `sandbox::new_session`, a pre-exec hook that first arms the
+forked `Command` child to die with its parent (that child only, not its
+descendants). A test pins each one's definition and single use across the
+builder's shipped source, and proves the child leads its own session
+without a terminal.
+
 The builder's read-only bind restrictions use `mount_setattr(442)` through
 one safe wrapper in `sys.rs`. Its directory descriptor is `AT_FDCWD`, path
 is a NUL-free target just mounted in the private namespace, and flags are

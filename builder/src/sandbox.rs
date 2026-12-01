@@ -1031,6 +1031,18 @@ pub fn die_with_parent(cmd: &mut Command) {
     }
 }
 
+/// Start `cmd`'s child in a new session, without a controlling terminal, as
+/// a supervised service runs: a program that opens `/dev/tty` then gets
+/// ENXIO. A terminal's interrupt no longer reaches the child, so it is armed
+/// to die with this process; its own descendants are not.
+pub fn new_session(cmd: &mut Command) {
+    die_with_parent(cmd);
+    // Post-fork safe: one raw syscall, and its error packs an errno.
+    unsafe {
+        cmd.pre_exec(sys::setsid);
+    }
+}
+
 /// Run `cmd` inside a fresh rootless PID namespace, behind an init, while
 /// preserving the caller-visible child and exit status.
 ///
