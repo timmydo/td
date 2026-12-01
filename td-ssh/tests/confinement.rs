@@ -379,34 +379,32 @@ fn secrets_are_wiped_and_identities_dropped_after_authentication() {
         // Any 64-byte array, typed or a literal.
         let arrays = text.matches(";64]").count();
         // The box, its two views and its zeroed fill, and the signature an
-        // Ed25519 blob carries.
+        // Ed25519 blob carries, and the public SHA-512 exchange hash.
         let allowed = match name {
             "packet.rs" => 4,
-            "kex.rs" => 2,
+            "kex.rs" => 3,
             _ => 0,
         };
         assert_eq!(arrays, allowed, "{name}");
     }
     let kex = squeeze(production(&kex));
     // `K` goes into the exchange hash directly, never a buffer with the rest.
-    let hash = body(&kex, "exchange_hash");
+    let hash = body(&kex, "digest<D:Digest>");
     assert_eq!(hash.matches("encoded").count(), 1, "{hash}");
-    assert!(hash.contains("hash.update(&secret.encoded);"), "{hash}");
+    assert!(hash.contains("hash.update(self.encoded_secret);"), "{hash}");
     for buffer in ["Writer", "Vec", "extend", "push"] {
         assert!(!hash.contains(buffer), "{buffer}: {hash}");
     }
     // Its encodings are written into room for their longest forms.
-    for encoding in ["curve_secret", "hybrid_secret"] {
-        let text = body(&kex, encoding);
-        assert!(text.contains("Writer::with_capacity("), "{encoding}");
-        assert!(!text.contains("Writer::new()"), "{encoding}");
-    }
+    assert!(body(&kex, "curve_secret").contains("Writer::with_capacity(4+1+32)"));
+    assert!(body(&kex, "hybrid_secret<D:Digest>").contains("zeroed_buffer(4+D::OUTPUT_LEN)?"));
     // The derivation's digests are wiped, and the key is filled in its box.
     let derive = body(&kex, "derive");
     for step in [
         "Secret32(first.finalize())",
         "Secret32(second.finalize())",
         "TransportKey::zeroed()",
+        "td_primitives::ct::zero(&mutdigest);",
     ] {
         assert!(derive.contains(step), "{step}");
     }

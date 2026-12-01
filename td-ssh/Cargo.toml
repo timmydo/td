@@ -27,6 +27,7 @@ name = "td-sshd"
 path = "src/bin/td-sshd.rs"
 
 [dependencies]
+td-alloc = { path = "../td-alloc" }
 td-fs = { path = "../td-fs" }
 td-encoding = { path = "../td-encoding" }
 td-primitives = { path = "../td-primitives" }

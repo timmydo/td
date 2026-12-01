@@ -42,16 +42,21 @@ There is exactly one algorithm suite, compiled in:
 
 | Slot | Names |
 |---|---|
-| KEX | `mlkem768x25519-sha256`, then `curve25519-sha256` |
+| KEX | `mlkem768x25519-sha256`, `sntrup761x25519-sha512`, its `@openssh.com` alias, then `curve25519-sha256` |
 | Host and user keys | `ssh-ed25519` |
 | Cipher | `chacha20-poly1305@openssh.com` |
 | MAC | never used; see below |
 | Compression | `none` |
 | Strict KEX | `kex-strict-{c,s}-v00@openssh.com`, **mandatory** |
 
-`mlkem768x25519-sha256` follows draft-ietf-sshm-mlkem-hybrid-kex: the shared
+`mlkem768x25519-sha256` follows RFC 10042: the shared
 secret is SHA-256 of the ML-KEM secret then the X25519 secret, carried as an SSH
 `string`, not an `mpint`. `curve25519-sha256` follows RFC 8731.
+The two sntrup names negotiate the same RFC 9941 exchange. The client sends
+the 1158-byte sntrup public key then its 32-byte X25519 key, the server the
+1039-byte ciphertext then its X25519 key. SHA-512 combines the two secrets
+in KEM-first order and hashes the SSH transcript and key derivation. The
+first exchange hash, 32 or 64 bytes, identifies the session across rekeys.
 
 Strict KEX is required of the peer, in both roles. A peer that does not offer it
 is refused during algorithm negotiation: ChaCha20-Poly1305 without it is
@@ -230,7 +235,7 @@ has no such watcher: no root process remains to see how it ended.
 
 | Worker request | Monitor behaviour |
 |---|---|
-| `HostKeySign{hash}` | Once only. Records `hash` as session ID, returns signature. |
+| `HostKeySign{hash}` | Once only. Signs and records the initial exchange hash as the session ID. SHA-512 requests carry the transcript as described under Signer. |
 | `KeyAcceptable{user, key}` | Evaluates account and key policy (§5); a boolean, identical for unknown users. A false answer counts against `MaxAuthTries`, so it is no unbounded enumeration oracle; reaching it answers `TOO_MANY` and ends the connection. |
 | `Authenticate{user, key, signature}` | Rebuilds the RFC 4252 signed data itself from the recorded session ID, verifies Ed25519, re-evaluates policy; a failure counts against `MaxAuthTries` likewise. |
 | `Authenticated{transport state}` | Accepted only after a successful `Authenticate`; must carry the recorded session ID. |
@@ -322,7 +327,13 @@ reach an account process; the recipe test pins that with a listing of `/proc/sel
 **Signer.** After spawning the session, the monitor `exec`s `td-sshd --signer`,
 handing the host key over a pipe on stdin and the session's socket on stdout, so
 none of the parsed policy or account tables survive into it. It takes the worker's
-jail and then answers `Sign{32-byte hash}` until EOF, at most once per second. This
+jail and then signs rekeys until EOF, at most once per second.
+For SHA-256 both signing stages accept the 32-byte hash. For SHA-512
+they compute the hash themselves from eight bounded frames: the two
+identifications, two KEXINITs, their own host public key, both hybrid
+shares and the encoded shared secret. They check the field shapes, hash
+each in wire order and wipe each received frame when consumed. The worker
+and session cannot submit arbitrary 64-byte messages for signing. This
 serves rekeying, which needs a host-key signature. No root process remains per
 connection after authentication. The oracle is the same class OpenSSH's monitor
 exposes to its post-auth child; reaching it requires compromising the non-dumpable
@@ -725,7 +736,7 @@ ordinary code: asking the CPU what it has takes no syscall, so the jail's allowl
 
 td-ssh takes SHA-256, SHA-512, HMAC, X25519, Ed25519 and `ct` as they stand there,
 shared with TLS and td's other consumers. It added these, for itself: `OpenSshAead`
-(`chacha20-poly1305@openssh.com`), ML-KEM-768 and the Keccak it is built from,
+(`chacha20-poly1305@openssh.com`), ML-KEM-768, sntrup761, the Keccak used in their sampling,
 `hmac_sha1` (hashed `known_hosts` only), Blowfish with `bcrypt_pbkdf`, AES-256-CTR over
 `aes_gcm`'s AES, and `ed25519::is_small_order` (§3). What belongs to td-ssh and not to
 that crate is `openssh-key-v1`, the wire encodings, and the following.

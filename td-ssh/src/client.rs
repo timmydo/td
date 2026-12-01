@@ -325,7 +325,11 @@ impl KexEnvironment for ClientEnv {
         Err(Error::protocol("the client holds no host key"))
     }
 
-    fn sign(&mut self, _hash: &[u8; 32]) -> Result<Vec<u8>> {
+    fn sign(
+        &mut self,
+        _hash: &crate::kex::ExchangeHash,
+        _transcript: &crate::kex::Transcript<'_>,
+    ) -> Result<Vec<u8>> {
         Err(Error::protocol("the client holds no host key"))
     }
 
@@ -996,7 +1000,7 @@ fn auth_request(user: &str, method: &str) -> Writer {
 }
 
 /// RFC 4252 section 7's signed data, which server and client must build alike.
-pub fn signed_auth_data(session_id: &[u8; 32], user: &str, blob: &[u8]) -> Vec<u8> {
+pub fn signed_auth_data(session_id: &[u8], user: &str, blob: &[u8]) -> Vec<u8> {
     let mut data = Writer::new();
     data.string(session_id);
     data.u8(msg::USERAUTH_REQUEST);
@@ -1018,7 +1022,7 @@ struct Login<'a> {
 
 fn authenticate<R: Read, W: Write, E: KexEnvironment>(
     link: &mut AuthLink<'_, R, W, E>,
-    session_id: &[u8; 32],
+    session_id: &[u8],
     login: &Login<'_>,
 ) -> Result<()> {
     let (user, logger) = (login.user, login.logger);
@@ -3729,7 +3733,11 @@ mod tests {
         fn host_key_blob(&mut self) -> Result<Vec<u8>> {
             Ok(kex::ed25519_public_blob(&self.signing.public_key()))
         }
-        fn sign(&mut self, hash: &[u8; 32]) -> Result<Vec<u8>> {
+        fn sign(
+            &mut self,
+            hash: &crate::kex::ExchangeHash,
+            _transcript: &crate::kex::Transcript<'_>,
+        ) -> Result<Vec<u8>> {
             Ok(ed25519_signature_blob(&self.signing.sign(hash).unwrap()))
         }
         fn check_host_key(&mut self, _blob: &[u8]) -> Result<()> {

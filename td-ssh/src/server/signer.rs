@@ -43,12 +43,12 @@ fn run(drop_identity: bool) -> Result<()> {
     drop(key_pipe);
     jail::enter(status, drop_identity).map_err(Error::refused)?;
 
+    let host_blob = key.public().blob();
     let mut last: Option<Instant> = None;
     loop {
         let frame = ipc::read_frame(&mut *session)?;
         let mut reader = Reader::new(&frame);
-        let hash: [u8; 32] = reader.array()?;
-        reader.finish()?;
+        let hash = ipc::read_sign_hash(&mut reader, &mut *session, &host_blob)?;
         if let Some(wait) = last.and_then(|at| MIN_INTERVAL.checked_sub(at.elapsed())) {
             std::thread::sleep(wait);
         }

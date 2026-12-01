@@ -6,13 +6,15 @@
 use crate::error::{peer_text, Error, Result};
 use crate::msg;
 use crate::packet::TransportKey;
-use crate::wire::{Reader, Writer};
+use crate::wire::{zeroed_buffer, Reader, Writer};
 use std::io::Read;
 use td_primitives::curve25519::{ed25519, x25519};
-use td_primitives::mlkem768;
-use td_primitives::sha::{Digest, Sha256};
+use td_primitives::sha::{Digest, Sha256, Sha512};
+use td_primitives::{mlkem768, sntrup761};
 
 pub const KEX_MLKEM: &str = "mlkem768x25519-sha256";
+pub const KEX_SNTRUP: &str = "sntrup761x25519-sha512";
+pub const KEX_SNTRUP_OPENSSH: &str = "sntrup761x25519-sha512@openssh.com";
 pub const KEX_CURVE: &str = "curve25519-sha256";
 pub const HOST_KEY_ALGORITHM: &str = "ssh-ed25519";
 pub const CIPHER: &str = "chacha20-poly1305@openssh.com";
@@ -26,7 +28,69 @@ const STRICT_SERVER: &str = "kex-strict-s-v00@openssh.com";
 const HYBRID_CLIENT_LEN: usize = mlkem768::EK_LEN + 32;
 const HYBRID_SERVER_LEN: usize = mlkem768::CT_LEN + 32;
 
-pub const DEFAULT_KEX: &[&str] = &[KEX_MLKEM, KEX_CURVE];
+pub const DEFAULT_KEX: &[&str] = &[KEX_MLKEM, KEX_SNTRUP, KEX_SNTRUP_OPENSSH, KEX_CURVE];
+
+fn is_sntrup(name: &str) -> bool {
+    matches!(name, KEX_SNTRUP | KEX_SNTRUP_OPENSSH)
+}
+
+/// The first exchange hash also serves as the connection's session ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExchangeHash {
+    Sha256([u8; 32]),
+    Sha512([u8; 64]),
+}
+
+impl ExchangeHash {
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
+        match bytes.len() {
+            32 => bytes.try_into().map(Self::Sha256),
+            64 => bytes.try_into().map(Self::Sha512),
+            _ => return Err(Error::protocol("bad exchange hash length")),
+        }
+        .map_err(|_| Error::protocol("bad exchange hash length"))
+    }
+}
+
+impl std::ops::Deref for ExchangeHash {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Sha256(bytes) => bytes,
+            Self::Sha512(bytes) => bytes,
+        }
+    }
+}
+
+pub struct Transcript<'a> {
+    pub(crate) fields: [&'a [u8]; 7],
+    pub(crate) encoded_secret: &'a [u8],
+}
+
+impl Transcript<'_> {
+    fn digest<D: Digest>(&self) -> D::Output {
+        let mut hash = D::new();
+        for field in self.fields {
+            hash_field(&mut hash, field);
+        }
+        hash.update(self.encoded_secret);
+        hash.finalize()
+    }
+
+    fn hash(&self, algorithm: &str) -> ExchangeHash {
+        if is_sntrup(algorithm) {
+            ExchangeHash::Sha512(self.digest::<Sha512>())
+        } else {
+            ExchangeHash::Sha256(self.digest::<Sha256>())
+        }
+    }
+}
+
+pub(crate) fn hash_field<D: Digest>(hash: &mut D, field: &[u8]) {
+    hash.update(&u32::try_from(field.len()).unwrap_or(u32::MAX).to_be_bytes());
+    hash.update(field);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -41,7 +105,11 @@ pub trait KexEnvironment {
     /// Server: the public host key blob.
     fn host_key_blob(&mut self) -> Result<Vec<u8>>;
     /// Server: an `ssh-ed25519` signature blob over the exchange hash.
-    fn sign(&mut self, hash: &[u8; 32]) -> Result<Vec<u8>>;
+    fn sign(
+        &mut self,
+        hash: &crate::kex::ExchangeHash,
+        _transcript: &crate::kex::Transcript<'_>,
+    ) -> Result<Vec<u8>>;
     /// Client: decides whether this host key may speak for the destination,
     /// before its signature is checked or any secret is derived from it.
     fn check_host_key(&mut self, blob: &[u8]) -> Result<()>;
@@ -140,7 +208,7 @@ pub struct Kex {
     negotiated: Option<&'static str>,
     local_init: Vec<u8>,
     peer_init: Vec<u8>,
-    session_id: Option<[u8; 32]>,
+    session_id: Option<ExchangeHash>,
     skip_next: bool,
     peer_init_seen: bool,
 }
@@ -172,14 +240,14 @@ impl Kex {
         role: Role,
         client_version: &str,
         server_version: &str,
-        session_id: [u8; 32],
+        session_id: ExchangeHash,
     ) -> Self {
         let mut kex = Self::new(role, client_version, server_version, DEFAULT_KEX.to_vec());
         kex.session_id = Some(session_id);
         kex
     }
 
-    pub fn session_id(&self) -> Option<[u8; 32]> {
+    pub fn session_id(&self) -> Option<ExchangeHash> {
         self.session_id
     }
 
@@ -356,8 +424,9 @@ impl Kex {
         reader.finish()?;
         let (server_public, secret) = server_agree(algorithm, client_public, env)?;
         let host_key = env.host_key_blob()?;
-        let hash = self.exchange_hash(&host_key, client_public, &server_public, &secret);
-        let signature = env.sign(&hash)?;
+        let transcript = self.transcript(&host_key, client_public, &server_public, &secret);
+        let hash = transcript.hash(algorithm);
+        let signature = env.sign(&hash, &transcript)?;
         let session_id = *self.session_id.get_or_insert(hash);
         let keys = derive_keys(&secret, &hash, &session_id);
 
@@ -403,7 +472,9 @@ impl Kex {
             Ephemeral::Hybrid { public, .. } => public,
         };
         let secret = client_agree(algorithm, &ephemeral, server_public)?;
-        let hash = self.exchange_hash(host_key, client_public, server_public, &secret);
+        let hash = self
+            .transcript(host_key, client_public, server_public, &secret)
+            .hash(algorithm);
         if ed25519::verify(&public_key, &hash, &signature).is_err() {
             return Err(Error::protocol("host key signature is invalid"));
         }
@@ -441,33 +512,29 @@ impl Kex {
         })
     }
 
-    fn exchange_hash(
-        &self,
-        host_key: &[u8],
-        client_public: &[u8],
-        server_public: &[u8],
-        secret: &SharedSecret,
-    ) -> [u8; 32] {
+    fn transcript<'a>(
+        &'a self,
+        host_key: &'a [u8],
+        client_public: &'a [u8],
+        server_public: &'a [u8],
+        secret: &'a SharedSecret,
+    ) -> Transcript<'a> {
         let (client_init, server_init) = match self.role {
             Role::Client => (&self.local_init, &self.peer_init),
             Role::Server => (&self.peer_init, &self.local_init),
         };
-        let mut hash = Sha256::new();
-        for field in [
-            self.client_version.as_slice(),
-            &self.server_version,
-            client_init,
-            server_init,
-            host_key,
-            client_public,
-            server_public,
-        ] {
-            hash.update(&u32::try_from(field.len()).unwrap_or(u32::MAX).to_be_bytes());
-            hash.update(field);
+        Transcript {
+            fields: [
+                &self.client_version,
+                &self.server_version,
+                client_init,
+                server_init,
+                host_key,
+                client_public,
+                server_public,
+            ],
+            encoded_secret: &secret.encoded,
         }
-        // `K` straight into the hash, where no buffer keeps a copy of it.
-        hash.update(&secret.encoded);
-        hash.finalize()
     }
 }
 
@@ -535,22 +602,37 @@ fn curve_secret(raw: &Secret32) -> SharedSecret {
     }
 }
 
-fn hybrid_secret(kem: &Secret32, curve: &Secret32) -> SharedSecret {
-    let mut hasher = Sha256::new();
+fn hybrid_secret<D: Digest>(kem: &Secret32, curve: &Secret32) -> Result<SharedSecret> {
+    let mut encoded = zeroed_buffer(4 + D::OUTPUT_LEN)?;
+    let (length, bytes) = encoded.split_at_mut(4);
+    length.copy_from_slice(&(D::OUTPUT_LEN as u32).to_be_bytes());
+    let mut hasher = D::new();
     hasher.update(&kem.0);
     hasher.update(&curve.0);
-    let digest = Secret32(hasher.finalize());
-    let mut writer = Writer::with_capacity(4 + 32);
-    writer.string(&digest.0);
-    SharedSecret {
-        encoded: writer.into_vec(),
-    }
+    let mut digest = hasher.finalize();
+    bytes.copy_from_slice(digest.as_ref());
+    td_primitives::ct::zero(digest.as_mut());
+    Ok(SharedSecret { encoded })
 }
 
 fn make_ephemeral(algorithm: &str, env: &mut impl KexEnvironment) -> Result<Ephemeral> {
     let mut secret = Secret32([0u8; 32]);
     env.random(&mut secret.0)?;
     let curve_public = x25519::public_key(&secret.0);
+    if is_sntrup(algorithm) {
+        let mut seed = Secret32([0; 32]);
+        env.random(&mut seed.0)?;
+        let mut public = zeroed_buffer(sntrup761::PUBLIC_LEN + 32)?;
+        let (kem, curve) = public.split_at_mut(sntrup761::PUBLIC_LEN);
+        let mut private = zeroed_buffer(sntrup761::SECRET_LEN)?;
+        sntrup761::keygen(&seed.0, fixed_mut(kem)?, fixed_mut(&mut private)?);
+        curve.copy_from_slice(&curve_public);
+        return Ok(Ephemeral::Hybrid {
+            decapsulation: private,
+            secret: secret.0,
+            public,
+        });
+    }
     if algorithm == KEX_MLKEM {
         let mut d = Secret32([0u8; 32]);
         let mut z = Secret32([0u8; 32]);
@@ -581,6 +663,17 @@ fn server_agree(
     let mut secret = Secret32([0u8; 32]);
     env.random(&mut secret.0)?;
     let curve_public = x25519::public_key(&secret.0);
+    if is_sntrup(algorithm) {
+        let (kem, curve) = split_share::<{ sntrup761::PUBLIC_LEN }>(client_public)?;
+        let shared = curve_shared(&secret.0, curve)?;
+        let mut seed = Secret32([0; 32]);
+        env.random(&mut seed.0)?;
+        let mut reply = zeroed_buffer(sntrup761::CIPHER_LEN + 32)?;
+        let (ciphertext, curve) = reply.split_at_mut(sntrup761::CIPHER_LEN);
+        let kem_secret = Secret32(sntrup761::encaps(kem, &seed.0, fixed_mut(ciphertext)?));
+        curve.copy_from_slice(&curve_public);
+        return Ok((reply, hybrid_secret::<Sha512>(&kem_secret, &shared)?));
+    }
     if algorithm == KEX_MLKEM {
         if client_public.len() != HYBRID_CLIENT_LEN {
             return Err(Error::protocol("bad hybrid client public key length"));
@@ -594,7 +687,7 @@ fn server_agree(
         let shared = curve_shared(&secret.0, curve)?;
         let mut reply = ciphertext;
         reply.extend_from_slice(&curve_public);
-        Ok((reply, hybrid_secret(&kem_secret, &shared)))
+        Ok((reply, hybrid_secret::<Sha256>(&kem_secret, &shared)?))
     } else {
         let shared = curve_shared(&secret.0, client_public)?;
         Ok((curve_public.to_vec(), curve_secret(&shared)))
@@ -613,6 +706,21 @@ fn client_agree(
         Ephemeral::Hybrid {
             decapsulation,
             secret,
+            public,
+        } if is_sntrup(algorithm) => {
+            let (ct, curve) = split_share::<{ sntrup761::CIPHER_LEN }>(server_public)?;
+            let (pk, _) = split_share::<{ sntrup761::PUBLIC_LEN }>(public)?;
+            let sk = decapsulation
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::protocol("bad private key length"))?;
+            let shared = curve_shared(secret, curve)?;
+            let kem = Secret32(sntrup761::decaps(pk, sk, ct));
+            hybrid_secret::<Sha512>(&kem, &shared)
+        }
+        Ephemeral::Hybrid {
+            decapsulation,
+            secret,
             ..
         } if algorithm == KEX_MLKEM => {
             if server_public.len() != HYBRID_SERVER_LEN {
@@ -622,10 +730,28 @@ fn client_agree(
             let kem_secret = mlkem768::decaps(decapsulation, ciphertext)
                 .ok_or_else(|| Error::protocol("bad ML-KEM ciphertext"))?;
             let kem_secret = Secret32(kem_secret);
-            Ok(hybrid_secret(&kem_secret, &curve_shared(secret, curve)?))
+            hybrid_secret::<Sha256>(&kem_secret, &curve_shared(secret, curve)?)
         }
         _ => Err(Error::protocol("key exchange state mismatch")),
     }
+}
+
+fn fixed_mut<const N: usize>(bytes: &mut [u8]) -> Result<&mut [u8; N]> {
+    bytes
+        .try_into()
+        .map_err(|_| Error::protocol("bad key buffer length"))
+}
+
+fn split_share<const N: usize>(share: &[u8]) -> Result<(&[u8; N], &[u8; 32])> {
+    let (kem, curve) = share
+        .split_first_chunk::<N>()
+        .ok_or_else(|| Error::protocol("bad hybrid share length"))?;
+    Ok((
+        kem,
+        curve
+            .try_into()
+            .map_err(|_| Error::protocol("bad hybrid share length"))?,
+    ))
 }
 
 fn curve_shared(secret: &[u8; 32], public: &[u8]) -> Result<Secret32> {
@@ -642,7 +768,11 @@ struct DerivedKeys {
     server_to_client: TransportKey,
 }
 
-fn derive_keys(secret: &SharedSecret, hash: &[u8; 32], session_id: &[u8; 32]) -> DerivedKeys {
+fn derive_keys(
+    secret: &SharedSecret,
+    hash: &ExchangeHash,
+    session_id: &ExchangeHash,
+) -> DerivedKeys {
     DerivedKeys {
         client_to_server: derive(secret, hash, b'C', session_id),
         server_to_client: derive(secret, hash, b'D', session_id),
@@ -652,10 +782,22 @@ fn derive_keys(secret: &SharedSecret, hash: &[u8; 32], session_id: &[u8; 32]) ->
 /// RFC 4253 section 7.2, extended by one block for the AEAD's 64 bytes.
 fn derive(
     secret: &SharedSecret,
-    hash: &[u8; 32],
+    hash: &ExchangeHash,
     letter: u8,
-    session_id: &[u8; 32],
+    session_id: &ExchangeHash,
 ) -> TransportKey {
+    if let ExchangeHash::Sha512(h) = hash {
+        let mut first = Sha512::new();
+        first.update(&secret.encoded);
+        first.update(h);
+        first.update(&[letter]);
+        first.update(session_id);
+        let mut digest = first.finalize();
+        let mut key = TransportKey::zeroed();
+        key.bytes_mut().copy_from_slice(&digest);
+        td_primitives::ct::zero(&mut digest);
+        return key;
+    }
     let mut first = Sha256::new();
     first.update(&secret.encoded);
     first.update(hash);
@@ -753,7 +895,11 @@ mod tests {
         fn host_key_blob(&mut self) -> Result<Vec<u8>> {
             Ok(ed25519_public_blob(&self.signing.public_key()))
         }
-        fn sign(&mut self, hash: &[u8; 32]) -> Result<Vec<u8>> {
+        fn sign(
+            &mut self,
+            hash: &crate::kex::ExchangeHash,
+            _transcript: &crate::kex::Transcript<'_>,
+        ) -> Result<Vec<u8>> {
             Ok(ed25519_signature_blob(&self.signing.sign(hash).unwrap()))
         }
         fn check_host_key(&mut self, _blob: &[u8]) -> Result<()> {
@@ -927,7 +1073,11 @@ mod tests {
         fn host_key_blob(&mut self) -> Result<Vec<u8>> {
             Ok(ed25519_public_blob(&IDENTITY))
         }
-        fn sign(&mut self, _hash: &[u8; 32]) -> Result<Vec<u8>> {
+        fn sign(
+            &mut self,
+            _hash: &crate::kex::ExchangeHash,
+            _transcript: &crate::kex::Transcript<'_>,
+        ) -> Result<Vec<u8>> {
             Ok(ed25519_signature_blob(&UNIVERSAL_SIGNATURE))
         }
         fn check_host_key(&mut self, _blob: &[u8]) -> Result<()> {
@@ -979,7 +1129,7 @@ mod tests {
     }
 
     /// Both directions' keys as each side installed them, and the session ID.
-    type ExchangedKeys = ([u8; 64], [u8; 64], [u8; 64], [u8; 64], [u8; 32]);
+    type ExchangedKeys = ([u8; 64], [u8; 64], [u8; 64], [u8; 64], ExchangeHash);
 
     const V_C: &str = "SSH-2.0-client";
     const V_S: &str = "SSH-2.0-server";
@@ -1020,7 +1170,7 @@ mod tests {
     }
 
     #[test]
-    fn both_algorithms_agree_on_keys_in_each_direction() {
+    fn all_algorithms_agree_on_keys_in_each_direction() {
         for algorithm in DEFAULT_KEX {
             let (client_tx, client_rx, server_tx, server_rx, _) = run(vec![*algorithm]);
             assert_eq!(client_tx, server_rx, "{algorithm}");
@@ -1053,7 +1203,7 @@ mod tests {
         assert!(error.to_string().contains("strict key exchange"));
 
         // A rekey carries no marker, and that is not a refusal.
-        let mut server = Kex::resume(Role::Server, V_C, V_S, [1; 32]);
+        let mut server = Kex::resume(Role::Server, V_C, V_S, ExchangeHash::Sha256([1; 32]));
         server.start(&mut env).unwrap();
         assert!(server.on_message(&init_without_strict, &mut env).is_ok());
     }
@@ -1154,28 +1304,33 @@ mod tests {
 
     #[test]
     fn a_rekey_keeps_the_session_id_and_changes_the_keys() {
-        let (client_tx, _, _, _, session_id) = run(vec![KEX_CURVE]);
-        let mut client = Kex::resume(Role::Client, V_C, V_S, session_id);
-        let mut server = Kex::resume(Role::Server, V_C, V_S, session_id);
-        let mut client_env = TestEnv::new();
-        client_env.counter = 77;
-        let mut server_env = TestEnv::new();
-        let client_init = client.start(&mut client_env).unwrap();
-        // The server learns of the rekey from the client's KEXINIT.
-        let server_out = server.on_message(&client_init, &mut server_env).unwrap();
-        assert_eq!(server_out.send.len(), 1);
-        let ecdh = client
-            .on_message(&server_out.send[0], &mut client_env)
-            .unwrap();
-        let reply = server.on_message(&ecdh.send[0], &mut server_env).unwrap();
-        let tx = client.on_message(&reply.send[0], &mut client_env).unwrap();
-        let rx = client.on_message(&reply.send[1], &mut client_env).unwrap();
-        server.on_message(&tx.send[0], &mut server_env).unwrap();
-        assert_eq!(client.session_id(), Some(session_id));
-        assert_eq!(server.session_id(), Some(session_id));
-        assert_ne!(*tx.tx_key.unwrap().bytes(), client_tx);
-        assert_eq!(reply.tx_key.unwrap(), rx.rx_key.unwrap());
-        assert!(!client.in_progress() && !server.in_progress());
+        for (initial, next) in [(KEX_CURVE, KEX_SNTRUP), (KEX_SNTRUP_OPENSSH, KEX_MLKEM)] {
+            let (client_tx, _, _, _, session_id) = run(vec![initial]);
+            assert_eq!(session_id.len(), if is_sntrup(initial) { 64 } else { 32 });
+            let mut client = Kex::resume(Role::Client, V_C, V_S, session_id);
+            client.algorithms = vec![next];
+            let mut server = Kex::resume(Role::Server, V_C, V_S, session_id);
+            let mut client_env = TestEnv::new();
+            client_env.counter = 77;
+            let mut server_env = TestEnv::new();
+            let client_init = client.start(&mut client_env).unwrap();
+            // The server learns of the rekey from the client's KEXINIT.
+            let server_out = server.on_message(&client_init, &mut server_env).unwrap();
+            assert_eq!(server_out.send.len(), 1);
+            let ecdh = client
+                .on_message(&server_out.send[0], &mut client_env)
+                .unwrap();
+            let reply = server.on_message(&ecdh.send[0], &mut server_env).unwrap();
+            let tx = client.on_message(&reply.send[0], &mut client_env).unwrap();
+            let rx = client.on_message(&reply.send[1], &mut client_env).unwrap();
+            server.on_message(&tx.send[0], &mut server_env).unwrap();
+            assert_eq!(client.session_id(), Some(session_id));
+            assert_eq!(server.session_id(), Some(session_id));
+            assert_ne!(*tx.tx_key.unwrap().bytes(), client_tx);
+            assert_eq!(reply.tx_key.unwrap(), rx.rx_key.unwrap());
+            assert!(!client.in_progress() && !server.in_progress());
+            assert_eq!(client.negotiated(), Some(next));
+        }
     }
 
     #[test]

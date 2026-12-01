@@ -42,6 +42,7 @@ check found.
 | `aes256_ctr` | AES-256-CTR with a 128-bit big-endian counter, on `aes_gcm`'s AES | td-ssh's reading and writing of `aes256-ctr` key files |
 | `bcrypt_pbkdf` | OpenBSD's `bcrypt_pbkdf` over Blowfish, up to 1024 bytes of output | td-ssh's passphrases on key files. It has no cap on rounds, as a key file asks for those: the caller reading the file sets one |
 | `mlkem768` | ML-KEM-768 (FIPS 203): key generation, encapsulation, decapsulation, each deterministic in the random bytes the caller passes | td-ssh's `mlkem768x25519-sha256` exchange |
+| `sntrup761` | Streamlined NTRU Prime (round 3), p=761, q=4591, weight 286. Key generation and encapsulation expand independent caller-supplied 32-byte seeds with SHAKE256. Decapsulation implicitly rejects invalid ciphertexts. | td-ssh’s RFC 9941 key exchange |
 | `aes_gcm` | AES-128-GCM and AES-256-GCM (SP 800-38D), 96-bit nonce, 128-bit tag | TLS records, where a server may offer nothing else |
 | `curve25519` | X25519 (RFC 7748); Ed25519 (RFC 8032), with `ed25519::is_small_order` | TLS key exchange; TLS and certificate signatures; td-subst's signing keys; td-ssh's exchange, host and user keys; DKIM verification with DNS-supplied keys |
 | `ec` | P-256: ECDH, ECDSA signing (RFC 6979 nonces), verification. P-384: ECDH and verification | TLS key exchange and signatures; td-test-https's identities. A TLS 1.2 server holding a P-384 certificate refuses a client that does not list that group, whichever it then negotiates |
@@ -64,7 +65,7 @@ consumers: td-subst's Ed25519 PKCS#8, td-tls-provider's P-256 PKCS#8, which td-n
 td-test-https writes through it, and td-ssh's `openssh-key-v1`.
 
 `random` is the one place the crate reads a file. What td-ssh needs random bytes for
-takes them as arguments, as `mlkem768`'s functions do, because its worker runs in a
+takes them as arguments, as the two KEMs do, because its worker runs in a
 chroot with no device nodes and reads them from a descriptor it already holds.
 
 ## CPU instructions
@@ -99,6 +100,11 @@ An HMAC key's length counts as public, so a
 caller must not key HMAC with a value whose length is secret, such as a TLS 1.2
 finite-field premaster with its zeros stripped; td negotiates no such group.
 
+- sntrup761 multiplies in the polynomial ring with fixed convolution bounds,
+  inverts with 1521 masked divsteps and samples fixed-weight polynomials with
+  a sorting network. Key generation retries only a discarded noninvertible
+  draw. Decapsulation re-encrypts and selects the plaintext or rejection hash
+  by mask. Division by a variable radix decodes public wire bytes only.
 - Which backend runs depends on the CPU and nothing secret, and each of the
   statements below holds on whichever does.
 - With its instructions, AES is `AESENC` and `AESENCLAST`, and GHASH is
@@ -427,6 +433,7 @@ inventory and the vendor's instruction documentation.
 |---|---|---|
 | `tests/wycheproof/` | Wycheproof at the commit `THIRD-PARTY.md` names | `python3 -I wycheproof_import.py DIR`, from `tests/`, over the downloaded JSON |
 | `tests/digest_vectors.txt` | Python's `hashlib` and `hmac` | `python3 -I digest_vectors.py > digest_vectors.txt`, from `tests/` |
+| `tests/sntrup761.txt` | Three deterministic OpenSSH 10.6p2 sntrup761 answers. Rows 0 through 2 use SHAKE256 of ASCII `sntrup761 keygen` followed by 32 copies of the row number as the keypair randombytes stream. Encapsulation starts a fresh stream with `sntrup761 encaps` and the byte row+3. | Run upstream keypair, encapsulate and decapsulate on little-endian words. Each row holds SHA-256 of the public key, concatenated packed f, packed inverse g and rho and ciphertext, then the shared secret and the rejection secret after flipping bit 0 of ciphertext byte 0. |
 | `tests/aead_long.txt` | A naive reference in `aead_long.py`, written for this purpose and sharing no code with the crate: table AES, bit-at-a-time GHASH, big-integer Poly1305. Its rows were also checked against OpenSSL in review. Wycheproof's longest message is 513 bytes, and these reach TLS records and pass 2^16 counter blocks | `python3 -I aead_long.py > aead_long.txt`, from `tests/` |
 | `tests/edge_vectors.txt` | Python big integers in `edge_vectors.py`: P-256, P-384 and P-521 points with a coordinate that fits again after adding p, a P-256 signature over SHA-384, P-521 signatures over SHA-256, SHA-384 and a 66-byte digest, a 2049-bit RSA key for PSS's short encoded message and an 8192-bit key at the top of the range, signatures made here | `python3 -I edge_vectors.py > edge_vectors.txt`, from `tests/` |
 | `tests/ssh/keccak.txt`, `hmac_sha1.txt` | Python's `hashlib` and `hmac` over OpenSSL 3.5.7, at every sponge and block boundary, 260 and 110 rows | `python3 -I ssh_vectors.py keccak > ssh/keccak.txt`, likewise `hmac_sha1`, from `tests/` |

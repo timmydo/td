@@ -3,11 +3,13 @@
 //! are bounded and every message is parsed as hostile.
 
 use crate::error::{Error, Result};
-use crate::packet::{Counters, TransportKey};
-use crate::wire::{Reader, Wiped, Writer};
+use crate::kex::{self, ExchangeHash, Transcript};
+use crate::packet::{Counters, TransportKey, IDENTIFICATION};
+use crate::wire::{zeroed_buffer, Reader, Wiped, Writer};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Instant;
+use td_primitives::sha::{Digest, Sha512};
 
 pub const MAX_FRAME: usize = 64 * 1024;
 
@@ -74,9 +76,82 @@ pub fn read_frame<R: Read>(stream: &mut R) -> Result<Wiped> {
     if length > MAX_FRAME {
         return Err(Error::protocol("frame is too long"));
     }
-    let mut payload = Wiped(vec![0u8; length]);
+    let mut payload = Wiped(zeroed_buffer(length)?);
     stream.read_exact(&mut payload.0)?;
     Ok(payload)
+}
+
+/// The SHA-512 signer hashes the exchange itself. Giving a worker a raw
+/// 64-byte signing operation would also admit messages in other protocols.
+pub fn write_sign_request<W: Write>(
+    stream: &mut W,
+    worker: bool,
+    hash: &ExchangeHash,
+    transcript: &Transcript<'_>,
+) -> Result<()> {
+    let method = match hash {
+        ExchangeHash::Sha256(h) => h.as_slice(),
+        ExchangeHash::Sha512(_) => kex::KEX_SNTRUP.as_bytes(),
+    };
+    let mut header = [0u8; 1 + 4 + 32];
+    let mut out = header.as_mut_slice();
+    if worker {
+        out.write_all(&[WORKER_SIGN])?;
+    }
+    out.write_all(&(method.len() as u32).to_be_bytes())?;
+    out.write_all(method)?;
+    let remaining = out.len();
+    let (header, _) = header.split_at(header.len() - remaining);
+    write_frame(stream, header)?;
+    if matches!(hash, ExchangeHash::Sha512(_)) {
+        for field in transcript.fields {
+            write_frame(stream, field)?;
+        }
+        write_frame(stream, transcript.encoded_secret)?;
+    }
+    Ok(())
+}
+
+pub fn read_sign_hash<R: Read>(
+    header: &mut Reader<'_>,
+    stream: &mut R,
+    host_blob: &[u8],
+) -> Result<ExchangeHash> {
+    let method = header.string()?;
+    header.finish()?;
+    if method != kex::KEX_SNTRUP.as_bytes() {
+        return method
+            .try_into()
+            .map(ExchangeHash::Sha256)
+            .map_err(|_| Error::protocol("invalid signing request"));
+    }
+    let mut hash = Sha512::new();
+    for index in 0..7 {
+        let field = read_frame(stream)?;
+        let valid = match index {
+            0 => {
+                field.len() <= crate::packet::MAX_LINE
+                    && (field.starts_with(b"SSH-2.0-") || field.starts_with(b"SSH-1.99-"))
+            }
+            1 => &*field == IDENTIFICATION.as_bytes(),
+            2 | 3 => field.first() == Some(&crate::msg::KEXINIT),
+            4 => &*field == host_blob,
+            5 => field.len() == td_primitives::sntrup761::PUBLIC_LEN + 32,
+            _ => field.len() == td_primitives::sntrup761::CIPHER_LEN + 32,
+        };
+        if !valid {
+            return Err(Error::protocol("invalid signing transcript"));
+        }
+        kex::hash_field(&mut hash, &field);
+    }
+    let secret = read_frame(stream)?;
+    let mut encoded = Reader::new(&secret);
+    if encoded.string()?.len() != Sha512::OUTPUT_LEN {
+        return Err(Error::protocol("invalid hybrid secret length"));
+    }
+    encoded.finish()?;
+    hash.update(&secret);
+    Ok(ExchangeHash::Sha512(hash.finalize()))
 }
 
 pub const WORKER_SIGN: u8 = 1;
@@ -93,7 +168,7 @@ pub const MONITOR_TOO_MANY: u8 = 14;
 #[derive(Debug, PartialEq, Eq)]
 pub struct TransportState {
     pub client_version: String,
-    pub session_id: [u8; 32],
+    pub session_id: ExchangeHash,
     pub tx_key: TransportKey,
     pub rx_key: TransportKey,
     pub tx: Counters,
@@ -128,7 +203,7 @@ impl TransportState {
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             client_version: reader.str()?.to_string(),
-            session_id: reader.array()?,
+            session_id: ExchangeHash::parse(reader.string()?)?,
             tx_key: TransportKey::from_slice(reader.string()?)?,
             rx_key: TransportKey::from_slice(reader.string()?)?,
             tx: get_counters(reader)?,
@@ -216,6 +291,36 @@ mod tests {
     use std::io::Cursor;
     use std::time::Duration;
 
+    #[test]
+    fn signing_refuses_raw_sha512_and_malformed_transcripts() {
+        let mut header = Writer::new();
+        header.string(&[7; 64]);
+        assert!(read_sign_hash(
+            &mut Reader::new(header.as_slice()),
+            &mut Cursor::new([]),
+            &[]
+        )
+        .is_err());
+        let mut header = Writer::new();
+        header.str(kex::KEX_SNTRUP);
+        let mut frames = Vec::new();
+        write_frame(&mut frames, b"invalid identification").unwrap();
+        assert!(read_sign_hash(
+            &mut Reader::new(header.as_slice()),
+            &mut Cursor::new(frames),
+            &[]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn refused_frame_reservation_stops_before_the_body() {
+        let mut input = Cursor::new([0, 0, 0, 2, 7, 8]);
+        let read = td_alloc::with_reservation_limit(0, || read_frame(&mut input));
+        assert!(matches!(read, Err(Error::Io(e)) if e.kind() == io::ErrorKind::OutOfMemory));
+        assert_eq!(input.position(), 4);
+    }
+
     /// One byte per step would have taken the full frame's worth of timeouts
     /// when the timeout was armed once per frame.
     #[test]
@@ -275,7 +380,7 @@ mod tests {
     fn transport_state_and_grant_round_trip() {
         let state = TransportState {
             client_version: "SSH-2.0-x".into(),
-            session_id: [1; 32],
+            session_id: ExchangeHash::Sha256([1; 32]),
             tx_key: TransportKey::from_slice(&[2; 64]).unwrap(),
             rx_key: TransportKey::from_slice(&[3; 64]).unwrap(),
             tx: Counters {

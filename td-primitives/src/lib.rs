@@ -28,6 +28,7 @@ pub mod rsa;
 pub mod sha;
 #[cfg(target_arch = "x86_64")]
 mod sha_ni;
+pub mod sntrup761;
 #[cfg(test)]
 mod test_corpus;
 

@@ -806,7 +806,11 @@ impl KexEnvironment for ClientEnv {
         Err(td_ssh::error::Error::protocol("the client has no host key"))
     }
 
-    fn sign(&mut self, _hash: &[u8; 32]) -> td_ssh::error::Result<Vec<u8>> {
+    fn sign(
+        &mut self,
+        _hash: &td_ssh::kex::ExchangeHash,
+        _transcript: &td_ssh::kex::Transcript<'_>,
+    ) -> td_ssh::error::Result<Vec<u8>> {
         Err(td_ssh::error::Error::protocol("the client signs no hash"))
     }
 
@@ -819,7 +823,7 @@ impl KexEnvironment for ClientEnv {
 struct RawClient {
     reader: PacketReader<TcpStream>,
     writer: PacketWriter<TcpStream>,
-    session_id: [u8; 32],
+    session_id: td_ssh::kex::ExchangeHash,
     server_version: String,
 }
 

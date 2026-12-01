@@ -306,7 +306,7 @@ pub fn initial_kex<R: Read, W: Write, E: KexEnvironment>(
     writer: &mut PacketWriter<W>,
     kex: &mut Kex,
     env: &mut E,
-) -> Result<[u8; 32]> {
+) -> Result<crate::kex::ExchangeHash> {
     writer.write_packet(&kex.start(env)?)?;
     loop {
         let payload = reader.read_packet()?;
@@ -954,7 +954,11 @@ mod tests {
         fn host_key_blob(&mut self) -> Result<Vec<u8>> {
             Ok(Vec::new())
         }
-        fn sign(&mut self, _hash: &[u8; 32]) -> Result<Vec<u8>> {
+        fn sign(
+            &mut self,
+            _hash: &crate::kex::ExchangeHash,
+            _transcript: &crate::kex::Transcript<'_>,
+        ) -> Result<Vec<u8>> {
             Ok(Vec::new())
         }
         fn check_host_key(&mut self, _blob: &[u8]) -> Result<()> {
@@ -994,11 +998,21 @@ mod tests {
         let mut conn = Conn::new(
             PacketWriter::new(Vec::new()),
             rx_keys,
-            Kex::resume(Role::Client, "SSH-2.0-a", "SSH-2.0-b", [9; 32]),
+            Kex::resume(
+                Role::Client,
+                "SSH-2.0-a",
+                "SSH-2.0-b",
+                crate::kex::ExchangeHash::Sha256([9; 32]),
+            ),
             NoEnv,
             Flow::new(),
         );
-        let mut peer = Kex::resume(Role::Server, "SSH-2.0-a", "SSH-2.0-b", [9; 32]);
+        let mut peer = Kex::resume(
+            Role::Server,
+            "SSH-2.0-a",
+            "SSH-2.0-b",
+            crate::kex::ExchangeHash::Sha256([9; 32]),
+        );
         let init = peer.start(&mut NoEnv).unwrap();
         assert_eq!(conn.on_packet(init).unwrap(), None);
         assert!(conn.kex.peer_committed());
@@ -1239,7 +1253,11 @@ mod tests {
                         .public_key(),
                 ))
             }
-            fn sign(&mut self, hash: &[u8; 32]) -> Result<Vec<u8>> {
+            fn sign(
+                &mut self,
+                hash: &crate::kex::ExchangeHash,
+                _transcript: &crate::kex::Transcript<'_>,
+            ) -> Result<Vec<u8>> {
                 let key =
                     td_primitives::curve25519::ed25519::SigningKey::from_seed(&[42; 32]).unwrap();
                 Ok(crate::kex::ed25519_signature_blob(&key.sign(hash).unwrap()))
@@ -1257,7 +1275,12 @@ mod tests {
         let start = |role: Role| {
             let flow = Flow::new();
             let (rx_keys, keys) = sync_channel(1);
-            let kex = Kex::resume(role, "SSH-2.0-a", "SSH-2.0-b", [9; 32]);
+            let kex = Kex::resume(
+                role,
+                "SSH-2.0-a",
+                "SSH-2.0-b",
+                crate::kex::ExchangeHash::Sha256([9; 32]),
+            );
             let conn = Conn::new(
                 PacketWriter::new(Vec::new()),
                 rx_keys,
@@ -1278,7 +1301,12 @@ mod tests {
 
         // The peer starts one.
         let (mut server, flow, _server_keys) = start(Role::Server);
-        let mut peer = Kex::resume(Role::Client, "SSH-2.0-a", "SSH-2.0-b", [9; 32]);
+        let mut peer = Kex::resume(
+            Role::Client,
+            "SSH-2.0-a",
+            "SSH-2.0-b",
+            crate::kex::ExchangeHash::Sha256([9; 32]),
+        );
         let mut peer_env = env();
         let init = peer.start(&mut peer_env).unwrap();
         server.on_packet(init).unwrap();

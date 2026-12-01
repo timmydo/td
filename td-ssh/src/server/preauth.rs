@@ -34,10 +34,12 @@ impl KexEnvironment for WorkerEnv<'_> {
         Ok(self.host_key.clone())
     }
 
-    fn sign(&mut self, hash: &[u8; 32]) -> Result<Vec<u8>> {
-        let mut request = Writer::message(ipc::WORKER_SIGN);
-        request.string(hash);
-        ipc::write_frame(&mut self.monitor, request.as_slice())?;
+    fn sign(
+        &mut self,
+        hash: &crate::kex::ExchangeHash,
+        transcript: &crate::kex::Transcript<'_>,
+    ) -> Result<Vec<u8>> {
+        ipc::write_sign_request(&mut self.monitor, true, hash, transcript)?;
         let reply = ipc::read_frame(&mut self.monitor)?;
         let mut reader = Reader::new(&reply);
         if reader.u8()? != ipc::MONITOR_SIGNATURE {

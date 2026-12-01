@@ -15,6 +15,7 @@ pub fn recipe() -> Recipe {
     Recipe::rust("td-ssh", "0.1.0")
         .local_source("td-ssh")
         .local_source_trees(&[
+            "td-alloc",
             "td-primitives",
             "td-encoding",
             "td-login",
@@ -43,6 +44,7 @@ mod tests {
             r.local_source_trees,
             Some(
                 [
+                    "td-alloc",
                     "td-primitives",
                     "td-encoding",
                     "td-login",

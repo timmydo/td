@@ -3805,7 +3805,7 @@ td-ssh/src/error.rs	allocating-constructor	1
 td-ssh/src/error.rs	allocating-conversion	1
 td-ssh/src/error.rs	allocation-macro	2
 td-ssh/src/error.rs	unchecked-growth-or-clone	1
-td-ssh/src/kex.rs	allocating-constructor	2
+td-ssh/src/kex.rs	allocating-constructor	1
 td-ssh/src/kex.rs	allocating-conversion	6
 td-ssh/src/kex.rs	allocation-macro	6
 td-ssh/src/kex.rs	unchecked-growth-or-clone	7
@@ -3844,7 +3844,6 @@ td-ssh/src/server/credentials.rs	allocation-macro	12
 td-ssh/src/server/credentials.rs	unchecked-growth-or-clone	1
 td-ssh/src/server/ipc.rs	allocating-constructor	2
 td-ssh/src/server/ipc.rs	allocating-conversion	7
-td-ssh/src/server/ipc.rs	allocation-macro	1
 td-ssh/src/server/ipc.rs	unchecked-growth-or-clone	1
 td-ssh/src/server/jail.rs	allocation-macro	8
 td-ssh/src/server/jail.rs	unchecked-growth-or-clone	8

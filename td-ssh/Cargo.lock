@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "td-alloc"
+version = "0.1.0"
+
+[[package]]
 name = "td-encoding"
 version = "0.1.0"
 
@@ -22,6 +26,7 @@ version = "0.1.0"
 name = "td-ssh"
 version = "0.1.0"
 dependencies = [
+ "td-alloc",
  "td-encoding",
  "td-fs",
  "td-primitives",

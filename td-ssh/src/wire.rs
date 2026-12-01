@@ -2,6 +2,10 @@
 
 use crate::error::{Error, Result};
 
+pub(crate) fn zeroed_buffer(size: usize) -> Result<Vec<u8>> {
+    td_alloc::filled(size, 0).map_err(|_| Error::Io(std::io::ErrorKind::OutOfMemory.into()))
+}
+
 /// Cursor over untrusted bytes. Every read that runs out reports it.
 pub struct Reader<'a> {
     buf: &'a [u8],

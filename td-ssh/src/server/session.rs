@@ -60,10 +60,12 @@ impl KexEnvironment for SessionEnv {
         Ok(self.host_blob.clone())
     }
 
-    fn sign(&mut self, hash: &[u8; 32]) -> Result<Vec<u8>> {
-        let mut request = Writer::new();
-        request.string(hash);
-        ipc::write_frame(&mut self.signer, request.as_slice())?;
+    fn sign(
+        &mut self,
+        hash: &crate::kex::ExchangeHash,
+        transcript: &crate::kex::Transcript<'_>,
+    ) -> Result<Vec<u8>> {
+        ipc::write_sign_request(&mut self.signer, false, hash, transcript)?;
         let reply = ipc::read_frame(&mut self.signer)?;
         Ok(Reader::new(&reply).string()?.to_vec())
     }
@@ -1092,7 +1094,12 @@ mod tests {
         let conn = Conn::new(
             PacketWriter::new(wire.clone()),
             rx_keys,
-            Kex::resume(Role::Server, "SSH-2.0-x", IDENTIFICATION, [0; 32]),
+            Kex::resume(
+                Role::Server,
+                "SSH-2.0-x",
+                IDENTIFICATION,
+                crate::kex::ExchangeHash::Sha256([0; 32]),
+            ),
             SessionEnv {
                 random: RandomSource(File::open("/dev/urandom").unwrap()),
                 signer: UnixStream::pair().unwrap().0,

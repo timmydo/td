@@ -61,7 +61,11 @@ impl KexEnvironment for Env {
         Ok(kex::ed25519_public_blob(&self.0.public_key()))
     }
 
-    fn sign(&mut self, hash: &[u8; 32]) -> td_ssh::error::Result<Vec<u8>> {
+    fn sign(
+        &mut self,
+        hash: &td_ssh::kex::ExchangeHash,
+        _transcript: &td_ssh::kex::Transcript<'_>,
+    ) -> td_ssh::error::Result<Vec<u8>> {
         Ok(kex::ed25519_signature_blob(&self.0.sign(hash).unwrap()))
     }
 

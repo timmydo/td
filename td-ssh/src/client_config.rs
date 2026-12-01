@@ -776,7 +776,14 @@ mod tests {
             options.apply_option(option).unwrap();
         }
         options.validate().unwrap();
-        assert_eq!(options.kex.as_deref(), Some(DEFAULT_KEX));
+        assert_eq!(
+            options.kex.unwrap(),
+            [
+                crate::kex::KEX_MLKEM,
+                crate::kex::KEX_SNTRUP,
+                crate::kex::KEX_CURVE
+            ]
+        );
         assert_eq!(options.send_env, ["GIT_PROTOCOL"]);
     }
 
@@ -985,7 +992,11 @@ mod tests {
         );
         assert_eq!(
             filter_algorithms("-curve*", DEFAULT_KEX),
-            ["mlkem768x25519-sha256"]
+            [
+                crate::kex::KEX_MLKEM,
+                crate::kex::KEX_SNTRUP,
+                crate::kex::KEX_SNTRUP_OPENSSH
+            ]
         );
         assert_eq!(
             filter_algorithms("curve25519-sha256", DEFAULT_KEX),

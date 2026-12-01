@@ -13,7 +13,7 @@ pub const IDENTIFICATION: &str = "SSH-2.0-tdssh_1.0";
 
 /// The largest `packet_length` accepted, which bounds any one allocation.
 pub const MAX_PACKET: usize = 64 * 1024;
-const MAX_LINE: usize = 255;
+pub(crate) const MAX_LINE: usize = 255;
 const MAX_PREAMBLE_LINES: usize = 64;
 const BLOCK: usize = 8;
 const MIN_PADDING: usize = 4;

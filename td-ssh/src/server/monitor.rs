@@ -222,7 +222,7 @@ struct Decisions<'a> {
     peer: SocketAddr,
     host_key: &'a PrivateKey,
     deadline: Instant,
-    session_id: Option<[u8; 32]>,
+    session_id: Option<crate::kex::ExchangeHash>,
     failures: u32,
     queries: u32,
     /// `TOO_MANY` has been answered, and the connection is ending.
@@ -341,8 +341,8 @@ fn serve_worker(
                 if decisions.session_id.is_some() {
                     return Err(Error::protocol("a second signature request"));
                 }
-                let hash: [u8; 32] = reader.array()?;
-                reader.finish()?;
+                let host_blob = decisions.host_key.public().blob();
+                let hash = ipc::read_sign_hash(&mut reader, &mut bounded, &host_blob)?;
                 decisions.session_id = Some(hash);
                 let signature = kex::ed25519_signature_blob(&decisions.host_key.sign(&hash)?);
                 let mut reply = Writer::message(ipc::MONITOR_SIGNATURE);
@@ -555,7 +555,7 @@ mod tests {
         request
     }
 
-    fn signed(fixture: &Fixture, session_id: &[u8; 32]) -> Writer {
+    fn signed(fixture: &Fixture, session_id: &[u8]) -> Writer {
         let blob = kex::ed25519_public_blob(&fixture.client.public().key);
         let signature = fixture
             .client

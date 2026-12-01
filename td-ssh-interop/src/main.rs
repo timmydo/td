@@ -21,7 +21,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MARKER: &str = "TD-SSH-INTEROP-OK";
-const KEX: &[&str] = &["mlkem768x25519-sha256", "curve25519-sha256"];
+const KEX: &[&str] = &[
+    "mlkem768x25519-sha256",
+    "sntrup761x25519-sha512",
+    "sntrup761x25519-sha512@openssh.com",
+    "curve25519-sha256",
+];
 const PASSPHRASE: &str = "correct horse";
 const ASKPASS: &str = "askpass";
 const FALLBACK_USER: &str = "tester";
@@ -916,7 +921,13 @@ fn common_scenarios(label: &str, client: &Client<'_>, report: &mut Report) -> Re
     let output = run_with_input(
         client
             .command()
-            .args(["-v", "-o", UPLOAD_REKEY_LIMIT])
+            .args([
+                "-v",
+                "-o",
+                UPLOAD_REKEY_LIMIT,
+                "-o",
+                "KexAlgorithms=sntrup761x25519-sha512",
+            ])
             .arg(&client.target)
             .arg(format!("{helper} {DIGEST_FLAG}"))
             .stdout(Stdio::piped()),
