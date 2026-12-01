@@ -4325,17 +4325,50 @@ fn shared_preflight_passes(
 /// Anything not such an ELF, or one these headers do not describe, is
 /// hashed whole. None when the file cannot be read.
 fn loaded_digest(path: &Path) -> Option<Vec<u8>> {
-    let bytes = std::fs::read(path).ok()?;
-    if let Some(digest) = elf_loaded_digest(bytes.clone()) {
+    let file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    // Only a regular file's length is its content's: a directory or a
+    // procfs file would hash as empty.
+    if !metadata.is_file() {
+        return None;
+    }
+    let len = metadata.len();
+    // Streamed through one buffer: a debug td-builder is over 100 MiB, and
+    // every test of the crate that keys a preflight shares one data limit.
+    let mut buffer = [0u8; 64 * 1024];
+    if let Some(digest) = elf_loaded_digest(&file, len, &mut buffer) {
         return Some(digest);
     }
     let mut h = crate::sha256::Sha256::new();
     h.update(b"file");
-    h.update(&bytes);
+    hash_file_range(&mut h, &file, &mut buffer, 0, len)?;
     Some(h.finalize().to_vec())
 }
 
-fn elf_loaded_digest(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
+/// Hashes `start..end` of `file`, which must lie within it.
+fn hash_file_range(
+    h: &mut crate::sha256::Sha256,
+    file: &std::fs::File,
+    buffer: &mut [u8],
+    mut start: u64,
+    end: u64,
+) -> Option<()> {
+    use std::os::unix::fs::FileExt;
+    while start < end {
+        let n = usize::try_from(end - start).map_or(buffer.len(), |n| n.min(buffer.len()));
+        if n == 0 {
+            return None;
+        }
+        let chunk = buffer.get_mut(..n)?;
+        file.read_exact_at(chunk, start).ok()?;
+        h.update(chunk);
+        start += n as u64;
+    }
+    Some(())
+}
+
+fn elf_loaded_digest(file: &std::fs::File, len: u64, buffer: &mut [u8]) -> Option<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
     // Little-endian fields of `N` bytes read from a slice, so every offset
     // below is a small constant into a bounds-checked slice.
     fn read<const N: usize>(slice: &[u8], at: usize) -> Option<u64> {
@@ -4344,33 +4377,58 @@ fn elf_loaded_digest(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
         wide.get_mut(..N)?.copy_from_slice(&field);
         Some(u64::from_le_bytes(wide))
     }
+    const HEADER: u64 = 0x40;
+    let mut header = [0u8; HEADER as usize];
+    if len < HEADER {
+        return None;
+    }
+    file.read_exact_at(&mut header, 0).ok()?;
     // ELF, 64-bit, little-endian.
-    if bytes.get(..6) != Some(b"\x7fELF\x02\x01") {
+    if header.get(..6) != Some(b"\x7fELF\x02\x01") {
         return None;
     }
     // The section-table fields (e_shoff, e_shentsize, e_shnum, e_shstrndx)
-    // are not read by the loader, and e_shoff moves with the symbol names.
-    bytes.get_mut(0x28..0x30)?.fill(0);
-    bytes.get_mut(0x3a..0x40)?.fill(0);
-    let phoff = usize::try_from(read::<8>(&bytes, 0x20)?).ok()?;
-    let entsize = usize::try_from(read::<2>(&bytes, 0x36)?).ok()?;
-    let count = usize::try_from(read::<2>(&bytes, 0x38)?).ok()?;
-    if entsize < 56 {
+    // are not read by the loader, and e_shoff moves with the symbol names:
+    // hashed as zeros, from the header copy laid over the file wherever a
+    // hashed range covers it.
+    header.get_mut(0x28..0x30)?.fill(0);
+    header.get_mut(0x3a..)?.fill(0);
+    let phoff = read::<8>(&header, 0x20)?;
+    let entsize = read::<2>(&header, 0x36)?;
+    let count = read::<2>(&header, 0x38)?;
+    if entsize < 56 || phoff < HEADER {
         return None;
     }
-    let table = bytes.get(phoff..phoff.checked_add(entsize.checked_mul(count)?)?)?;
+    let table_end = phoff.checked_add(entsize.checked_mul(count)?)?;
+    if table_end > len {
+        return None;
+    }
     let mut h = crate::sha256::Sha256::new();
     h.update(b"elf-load");
-    h.update(bytes.get(..0x40)?);
-    h.update(table);
-    for entry in table.chunks(entsize) {
+    h.update(&header);
+    hash_file_range(&mut h, file, buffer, phoff, table_end)?;
+    let mut entry = [0u8; 56];
+    for n in 0..count {
+        file.read_exact_at(&mut entry, phoff + n * entsize).ok()?;
         // PT_LOAD: what the loader maps.
-        if read::<4>(entry, 0)? != 1 {
+        if read::<4>(&entry, 0)? != 1 {
             continue;
         }
-        let start = usize::try_from(read::<8>(entry, 8)?).ok()?;
-        let end = start.checked_add(usize::try_from(read::<8>(entry, 32)?).ok()?)?;
-        h.update(bytes.get(start..end)?);
+        let start = read::<8>(&entry, 8)?;
+        let end = start.checked_add(read::<8>(&entry, 32)?)?;
+        if end > len {
+            return None;
+        }
+        if start < HEADER {
+            let (from, to) = (
+                usize::try_from(start).ok()?,
+                usize::try_from(end.min(HEADER)).ok()?,
+            );
+            h.update(header.get(from..to)?);
+        }
+        if end > HEADER {
+            hash_file_range(&mut h, file, buffer, start.max(HEADER), end)?;
+        }
     }
     Some(h.finalize().to_vec())
 }
@@ -12231,24 +12289,34 @@ mod tests {
     /// ELF is hashed whole.
     #[test]
     fn a_builder_digest_reads_what_runs_and_not_its_symbol_names() {
-        let me = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        // One copy of this test binary, a debug build of 100 MiB and more,
+        // each case flipping a byte in it and back: every test of the crate
+        // shares the run-capped process's data limit.
+        let mut me = std::fs::read(std::env::current_exe().unwrap()).unwrap();
         let dir = crate::test_temp::TempDir::new("td-loaded-digest").unwrap();
         let digest = |name: &str, bytes: &[u8]| {
             let path = dir.join(name);
             std::fs::write(&path, bytes).unwrap();
-            loaded_digest(&path).unwrap()
+            let digest = loaded_digest(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            digest
+        };
+        let flipped = |me: &mut Vec<u8>, name: &str, at: usize, mask: u8| {
+            me[at] ^= mask;
+            let changed = digest(name, me);
+            me[at] ^= mask;
+            changed
         };
         let base = digest("base", &me);
-        let mut tail = me.clone();
-        *tail.last_mut().unwrap() ^= 0xff;
-        assert_eq!(digest("tail", &tail), base, "nothing loaded changed");
+        let last = me.len() - 1;
+        assert_eq!(
+            flipped(&mut me, "tail", last, 0xff),
+            base,
+            "nothing loaded changed"
+        );
         // Where the section table starts, which moves with the symbol names.
-        let mut shoff = me.clone();
-        shoff[0x28] ^= 0x08;
-        assert_eq!(digest("shoff", &shoff), base);
-        let mut entry = me.clone();
-        entry[0x18] ^= 0x01;
-        assert_ne!(digest("entry", &entry), base);
+        assert_eq!(flipped(&mut me, "shoff", 0x28, 0x08), base);
+        assert_ne!(flipped(&mut me, "entry", 0x18, 0x01), base);
         // A byte in the middle of the executable segment: code.
         let field = |at: usize, n: usize| {
             let mut wide = [0u8; 8];
@@ -12262,9 +12330,34 @@ mod tests {
             .map(|at| field(at + 8, 8) + field(at + 32, 8) / 2)
             .expect("an executable PT_LOAD");
         assert!(code > 0x1000, "away from the headers");
-        let mut text = me.clone();
-        text[code] ^= 0x01;
-        assert_ne!(digest("code", &text), base);
+        // What the streamed digest covers, recomputed from slices of the one
+        // copy: the header with its section-table fields zeroed, the program
+        // headers, then each PT_LOAD's bytes, the zeroed header where one
+        // covers it. Its segments span many of the stream's buffers.
+        let mut header = me[..0x40].to_vec();
+        header[0x28..0x30].fill(0);
+        header[0x3a..0x40].fill(0);
+        let mut h = crate::sha256::Sha256::new();
+        h.update(b"elf-load");
+        h.update(&header);
+        h.update(&me[phoff..phoff + entsize * count]);
+        for at in (0..count).map(|n| phoff + n * entsize) {
+            if field(at, 4) != 1 {
+                continue;
+            }
+            let start = field(at + 8, 8);
+            let end = start + field(at + 32, 8);
+            if start < 0x40 {
+                h.update(&header[start..end.min(0x40)]);
+            }
+            if end > 0x40 {
+                h.update(&me[start.max(0x40)..end]);
+            }
+        }
+        assert_eq!(h.finalize().to_vec(), base);
+        assert_ne!(flipped(&mut me, "code", code, 0x01), base);
+        // Not a regular file: no digest, rather than an empty one.
+        assert_eq!(loaded_digest(&dir), None);
         // A header these fields cannot follow is hashed whole, not as absent.
         let (mut cut, mut other_cut) = (me[..0x30].to_vec(), me[..0x30].to_vec());
         other_cut[0x2f] ^= 0x01;
