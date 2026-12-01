@@ -13,7 +13,7 @@ use td_recipe::types::Step;
 // Both are boot-harness sources, outside every recipe check's key
 // (recipes/build.rs `HOST_CHECK_SOURCES`): strict base64 for key blobs, and
 // the guest's own primary-name grammar.
-#[path = "../../../../../td-encoding/src/lib.rs"]
+#[path = "../../../../../td-encoding/src/encoding.rs"]
 #[allow(dead_code, reason = "only the base64 pair serves key blobs")]
 pub(crate) mod encoding;
 #[path = "../../../../../td-authd/src/primary_account.rs"]

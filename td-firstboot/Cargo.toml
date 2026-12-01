@@ -20,8 +20,10 @@ path = "src/main.rs"
 # the walk. Same reason td-util/td-sh carry one.
 [workspace]
 
-# The TPM 2.0 client under td-secret's shared sealed-store module.
+# The TPM 2.0 client under td-secret's shared sealed-store module, and the
+# heap facade the mounted td-encoding names (td-std/DESIGN.md).
 [dependencies]
+td-std = { path = "../td-std" }
 td-tpm = { path = "../td-tpm" }
 
 [dev-dependencies]

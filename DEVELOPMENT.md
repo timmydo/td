@@ -1078,7 +1078,8 @@ its exact manifest, lock and active features are pinned in the same
 policy. `td-crypto` depends on rustls with no built-in backend and on
 local `td-tls-provider` and `td-primitives`, which supply all its
 cryptography. All sixteen local manifests and locks are pinned,
-`td-primitives` and `td-std`, td-html's and td-json's heap facade,
+`td-primitives` and `td-std`, td-html's, td-json's and td-encoding's
+heap facade,
 among them, and
 `td-source-scan`, which the portable builds stage only so Cargo can
 compile td-primitives' tests, is one of them. No roster

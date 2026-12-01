@@ -2,7 +2,7 @@ use crate::types::Recipe;
 
 /// td's SSH client, server and key tool (td-ssh/DESIGN.md), built as a TARGET
 /// recipe from the checkout's own trees. The crate's cryptography is
-/// td-primitives and its base64 td-encoding, both by path; its server mounts
+/// td-primitives and its base64 td-encoding (no_std over td-std), by path; its server mounts
 /// td-login's account tables and status reader by relative `#[path]`, so td-login
 /// is staged beside them, with the engine tree for the workload account ledger
 /// reader td-login's tables include. td-fs stages signatures; td-source-scan is
@@ -18,6 +18,7 @@ pub fn recipe() -> Recipe {
             "td-alloc",
             "td-primitives",
             "td-encoding",
+            "td-std",
             "td-login",
             "td-fs",
             "td-source-scan",
@@ -47,6 +48,7 @@ mod tests {
                     "td-alloc",
                     "td-primitives",
                     "td-encoding",
+                    "td-std",
                     "td-login",
                     "td-fs",
                     "td-source-scan",

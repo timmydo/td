@@ -28,7 +28,7 @@ use td_luks::write::{self, Error, TokenChange, DATA_OFFSET, KEYSLOTS_OFFSET};
 #[path = "support/pinned_cryptsetup.rs"]
 mod pinned_cryptsetup;
 
-#[path = "../../td-encoding/src/lib.rs"]
+#[path = "../../td-encoding/src/encoding.rs"]
 #[allow(dead_code, reason = "the tests use hex and base64 alone")]
 mod encoding;
 

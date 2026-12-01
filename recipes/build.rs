@@ -431,7 +431,7 @@ const HOST_CHECK_SOURCES: &[&str] = &[
     "recipes/src/bin/td_recipe_eval/checks/vm_profile.rs",
     "td-fs/src/temp_dir.rs",
     "td-authd/src/primary_account.rs",
-    "td-encoding/src/lib.rs",
+    "td-encoding/src/encoding.rs",
     "td-ui/src/atlas.rs",
     "td-ui/src/coverage.rs",
     "td-ui/src/face.rs",
@@ -808,7 +808,7 @@ fn evaluator_source_fingerprint(
         "td-authd/src/primary_account.rs",
         // Owned keys, cache and state for the signed-delivery boot oracle.
         "td-fs/src/temp_dir.rs",
-        "td-encoding/src/lib.rs",
+        "td-encoding/src/encoding.rs",
         "td-ui/src/coverage.rs",
         "td-ui/src/face.rs",
         "td-ui/src/face_file.rs",

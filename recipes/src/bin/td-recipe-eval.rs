@@ -96,6 +96,12 @@ use std::process::exit;
 
 use td_recipe::catalog;
 
+// checks/provisioned_account.rs mounts td-encoding, which names its heap
+// types as td-std's `string` and `vec`: those are alloc's modules, and this
+// workspace takes no crate beyond its own, so alloc stands in under that
+// name. td-encoding's tests hold it to those two.
+extern crate alloc as td_std;
+
 #[path = "td_recipe_eval/check_runner.rs"]
 mod check_runner;
 #[path = "td_recipe_eval/checks/mod.rs"]

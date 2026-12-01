@@ -15,7 +15,7 @@
 
 // Base64 for salts and digests: td's shared encoding, mounted as
 // td-firstboot mounts it so the boot recipes compile no further rlib.
-#[path = "../../td-encoding/src/lib.rs"]
+#[path = "../../td-encoding/src/encoding.rs"]
 #[allow(dead_code, reason = "td-luks uses base64 alone")]
 mod encoding;
 

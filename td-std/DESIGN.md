@@ -70,6 +70,16 @@ is not. A consumer compiled by `#[path]` into another crate, or by
 direct `rustc` without Cargo, needs td-std passed to that build too;
 td-alloc's mounted helpers are such a case and convert separately.
 
+A mounted file cannot carry `#![no_std]`, which only a crate root
+may, so a library other crates mount keeps its code in a file its
+`lib.rs` declares and they mount, and `lib.rs` holds the crate-level
+attributes. td-encoding is one: its `encoding.rs` names heap types as
+`td_std::string` and `td_std::vec`, and td-luks and td-firstboot,
+which mount it, depend on td-std. The evaluator mounts it too, but its
+workspace takes no crate beyond its own, so it names `alloc` as
+`td_std`; that holds only while the file names nothing of td-std but
+alloc's `string` and `vec`, which td-encoding's tests pin.
+
 ## Exports
 
 - `borrow`, `boxed`, `rc`, `string`, `sync`, `vec`: `alloc`'s modules,

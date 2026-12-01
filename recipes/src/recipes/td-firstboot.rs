@@ -28,7 +28,8 @@ use crate::types::{Recipe, Step};
 // shared `tpm.rs` runs over the sibling crate td-tpm, compiled first as an
 // rlib with the binary's profile and passed by `--extern`, after td-fido,
 // whose P-256, AES and HMAC-SHA256 td-tpm's sessions use; the link finds
-// td-fido by `-L dependency`.
+// td-fido by `-L dependency`. td-std, the heap facade the mounted
+// td-encoding names, is an rlib passed the same way.
 //
 // Every source below is written out with a WriteFile, which the ladder
 // `no_bootstrap_step_invokes_host_find_or_xargs` guard scans as a command
@@ -139,7 +140,10 @@ const MODULES: &[(&str, &str)] = &[
         "metadata",
         include_str!("../../../td-firstboot/src/metadata.rs"),
     ),
-    ("encoding", include_str!("../../../td-encoding/src/lib.rs")),
+    (
+        "encoding",
+        include_str!("../../../td-encoding/src/encoding.rs"),
+    ),
     ("http", include_str!("../../../td-firstboot/src/http.rs")),
     ("cloud", include_str!("../../../td-firstboot/src/cloud.rs")),
     (
@@ -169,6 +173,7 @@ pub fn recipe() -> Recipe {
         "{src}/td-tpm/src",
         "{src}/td-fido/src",
         "{src}/td-alloc/src",
+        "{src}/td-std/src",
     ] {
         steps.push(Step::MkDir {
             path: directory.into(),
@@ -198,7 +203,7 @@ pub fn recipe() -> Recipe {
                 "tpm" => "{src}/td-secret/src/tpm.rs".into(),
                 "crypto" => "{src}/td-secret/src/crypto.rs".into(),
                 "secret_store" => "{src}/td-secret/src/store.rs".into(),
-                "encoding" => "{src}/td-encoding/src/lib.rs".into(),
+                "encoding" => "{src}/td-encoding/src/encoding.rs".into(),
                 "workload_accounts" => "{src}/engine/src/workload_accounts.rs".into(),
                 "workload_grants" => "{src}/engine/src/workload_grants.rs".into(),
                 "flathub_app" => "{src}/engine/src/flathub_app.rs".into(),
@@ -301,6 +306,11 @@ pub fn recipe() -> Recipe {
             "{src}/td-tpm/src/session.rs",
             include_str!("../../../td-tpm/src/session.rs"),
         ),
+        // The heap facade the mounted td-encoding names.
+        (
+            "{src}/td-std/src/lib.rs",
+            include_str!("../../../td-std/src/lib.rs"),
+        ),
     ] {
         steps.push(Step::WriteFile {
             path: path.into(),
@@ -310,6 +320,7 @@ pub fn recipe() -> Recipe {
     }
     for (name, externs, source) in [
         ("td_fido", &[][..], "{src}/td-fido/src/lib.rs"),
+        ("td_std", &[][..], "{src}/td-std/src/lib.rs"),
         (
             "td_tpm",
             &["--extern", "td_fido={root}/libtd_fido.rlib"][..],
@@ -361,6 +372,8 @@ pub fn recipe() -> Recipe {
                 "panic=abort",
                 "--extern",
                 "td_tpm={root}/libtd_tpm.rlib",
+                "--extern",
+                "td_std={root}/libtd_std.rlib",
                 // td-tpm's own dependency, td-fido, is found here.
                 "-L",
                 "dependency={root}",
@@ -546,20 +559,22 @@ mod tests {
         // each binary's named `--extern` and the `-L dependency` that finds
         // td-tpm's td-fido; every other argument is toolchain/link configuration and
         // must match.
-        let extern_at = mine
-            .iter()
-            .position(|arg| arg == "td_tpm={root}/libtd_tpm.rlib")
-            .unwrap_or_else(|| unreachable!("the td-firstboot link names no td-tpm rlib"));
-        let flag_at = extern_at.checked_sub(1).unwrap_or_else(|| {
-            panic!("td-tpm's rlib is the first rustc argument, not an --extern")
-        });
-        assert_eq!(mine.get(flag_at).map(String::as_str), Some("--extern"));
-        assert_eq!(
-            mine.get(extern_at + 1..extern_at + 3),
-            Some(&["-L".to_string(), "dependency={root}".to_string()][..])
-        );
         let mut mine = mine;
-        mine.drain(flag_at..extern_at + 3);
+        for (flag, value) in [
+            ("--extern", "td_tpm={root}/libtd_tpm.rlib"),
+            ("--extern", "td_std={root}/libtd_std.rlib"),
+            ("-L", "dependency={root}"),
+        ] {
+            let at = mine
+                .iter()
+                .position(|arg| arg == value)
+                .unwrap_or_else(|| unreachable!("the td-firstboot link has no {value}"));
+            let flag_at = at
+                .checked_sub(1)
+                .unwrap_or_else(|| panic!("{value} is the first rustc argument, not a {flag}"));
+            assert_eq!(mine.get(flag_at).map(String::as_str), Some(flag));
+            mine.drain(flag_at..=at);
+        }
         let mut proven = proven;
         for library in [
             "td_civil={src}/libtd_civil.rlib",

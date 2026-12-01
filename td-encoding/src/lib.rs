@@ -3,167 +3,18 @@
 //! padding) both ways. Base64's `_into` forms write to a caller's buffer
 //! and allocate nothing, for callers whose growth goes through td-alloc.
 //!
-//! One file and `std` alone, so a crate built by a direct rustc can include
-//! it as a module by `#[path]`, as td-txt does td-regex. Decoders that
-//! must tolerate whitespace, either case, or a streaming MIME body keep
-//! their own rules where those rules are the protocol's.
+//! `no_std` over td-std. The code is `encoding.rs`, which crates built
+//! without Cargo's dependency on this crate mount by `#[path]`; this root
+//! holds only what a mounted module cannot carry. Decoders that must
+//! tolerate whitespace, either case, or a streaming MIME body keep their
+//! own rules where those rules are the protocol's.
 
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
-const HEX: &[u8; 16] = b"0123456789abcdef";
-const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+mod encoding;
 
-/// `bytes` as lowercase hexadecimal, two digits a byte.
-pub fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        out.push(digit(HEX, byte >> 4));
-        out.push(digit(HEX, byte & 0x0f));
-    }
-    out
-}
-
-/// The bytes lowercase hexadecimal `text` spells, or `None` for an odd
-/// length or any character outside `0-9a-f`: uppercase, whitespace and
-/// signs included, so one value has one spelling.
-pub fn from_hex(text: &str) -> Option<Vec<u8>> {
-    let (pairs, odd) = text.as_bytes().as_chunks::<2>();
-    if !odd.is_empty() {
-        return None;
-    }
-    pairs
-        .iter()
-        .map(|[high, low]| Some((nibble(*high)? << 4) | nibble(*low)?))
-        .collect()
-}
-
-fn nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
-}
-
-/// The standard base64 encoding of `bytes`, padded.
-pub fn base64(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3).saturating_mul(4));
-    encode_base64(bytes, |symbol| out.push(char::from(symbol)));
-    out
-}
-
-/// `base64(bytes)` written to the front of `out`, allocating nothing:
-/// the length written, or `None`, writing nothing, when `out` is shorter
-/// than the encoding.
-pub fn base64_into(bytes: &[u8], out: &mut [u8]) -> Option<usize> {
-    let length = bytes.len().div_ceil(3).checked_mul(4)?;
-    let mut slots = out.get_mut(..length)?.iter_mut();
-    encode_base64(bytes, |symbol| {
-        if let Some(slot) = slots.next() {
-            *slot = symbol;
-        }
-    });
-    Some(length)
-}
-
-/// Every symbol of the padded standard base64 of `bytes`, in order.
-fn encode_base64(bytes: &[u8], mut emit: impl FnMut(u8)) {
-    for chunk in bytes.chunks(3) {
-        let a = chunk.first().copied().unwrap_or(0);
-        let b = chunk.get(1).copied().unwrap_or(0);
-        let c = chunk.get(2).copied().unwrap_or(0);
-        let sextets = [
-            a >> 2,
-            ((a & 3) << 4) | (b >> 4),
-            ((b & 15) << 2) | (c >> 6),
-            c & 63,
-        ];
-        // A chunk of n bytes carries n + 1 sextets; padding fills the rest.
-        for (index, sextet) in sextets.into_iter().enumerate() {
-            emit(if index > chunk.len() {
-                b'='
-            } else {
-                symbol(BASE64, sextet)
-            });
-        }
-    }
-}
-
-/// The bytes the standard padded base64 `text` spells, or `None` for any
-/// other spelling: a length not a multiple of four, padding missing,
-/// misplaced or past two, a symbol outside the standard alphabet
-/// (whitespace and the URL-safe `-_` included), or bits the padding drops
-/// that are not zero, so one value has one spelling.
-pub fn from_base64(text: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity((text.len() / 4).saturating_mul(3));
-    decode_base64(text.as_bytes(), |bytes| {
-        out.extend_from_slice(bytes);
-        Some(())
-    })?;
-    Some(out)
-}
-
-/// `from_base64(text)` written to the front of `out`, allocating nothing:
-/// the length written, or `None` for any spelling `from_base64` refuses
-/// or an `out` too short for the bytes. After `None`, what `out` holds is
-/// unspecified.
-pub fn from_base64_into(text: &[u8], out: &mut [u8]) -> Option<usize> {
-    let mut used = 0usize;
-    decode_base64(text, |bytes| {
-        let end = used.checked_add(bytes.len())?;
-        out.get_mut(used..end)?.copy_from_slice(bytes);
-        used = end;
-        Some(())
-    })?;
-    Some(used)
-}
-
-/// Every one to three bytes padded standard base64 `text` spells, in order,
-/// or `None` at the first wrong spelling or the first `None` of `emit`.
-fn decode_base64(text: &[u8], mut emit: impl FnMut(&[u8]) -> Option<()>) -> Option<()> {
-    let (quads, rest) = text.as_chunks::<4>();
-    if !rest.is_empty() {
-        return None;
-    }
-    for (index, quad) in quads.iter().enumerate() {
-        let pad = quad.iter().rev().take_while(|&&byte| byte == b'=').count();
-        if pad > 2 || (pad > 0 && index + 1 != quads.len()) {
-            return None;
-        }
-        let mut value = 0u32;
-        for (at, &byte) in quad.iter().enumerate() {
-            let sextet = if at < 4 - pad { sextet(byte)? } else { 0 };
-            value = (value << 6) | u32::from(sextet);
-        }
-        // Padding stands for bytes not there; the bits it covers are zero.
-        if value & ((1u32 << (8 * pad)) - 1) != 0 {
-            return None;
-        }
-        emit(value.to_be_bytes().get(1..4 - pad)?)?;
-    }
-    Some(())
-}
-
-fn sextet(byte: u8) -> Option<u8> {
-    match byte {
-        b'A'..=b'Z' => Some(byte - b'A'),
-        b'a'..=b'z' => Some(byte - b'a' + 26),
-        b'0'..=b'9' => Some(byte - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
-}
-
-/// The alphabet symbol for a masked value; out of range would be a bug,
-/// answered with `?` rather than a panic.
-fn digit(alphabet: &[u8], value: u8) -> char {
-    char::from(symbol(alphabet, value))
-}
-
-fn symbol(alphabet: &[u8], value: u8) -> u8 {
-    alphabet.get(usize::from(value)).copied().unwrap_or(b'?')
-}
+pub use encoding::{base64, base64_into, from_base64, from_base64_into, from_hex, hex};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
@@ -293,5 +144,35 @@ mod tests {
         assert_eq!(from_base64_into(b"Zm9vYg==", &mut [0; 4]), Some(4));
         assert_eq!(from_base64_into(b"", &mut []), Some(0));
         assert_eq!(base64_into(b"", &mut []), Some(0));
+    }
+
+    /// The evaluator mounts `encoding.rs` beside std, naming alloc as
+    /// `td_std` (recipes/src/bin/td-recipe-eval.rs): it has alloc's
+    /// `string` and `vec` modules and nothing else of td-std, and no
+    /// mounted module may carry a crate-level attribute. The recipes
+    /// stage that one file by name, so it reaches no other.
+    #[test]
+    fn the_mounted_body_needs_only_what_every_mounter_has() {
+        let body = include_str!("encoding.rs");
+        let code = body.lines().map(str::trim_start);
+        for line in code.filter(|line| !line.starts_with("//")) {
+            if line.starts_with("#![") {
+                assert_eq!(line, "#![forbid(unsafe_code)]");
+            }
+            let words = line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+            for word in words {
+                assert!(
+                    !["mod", "path", "include", "include_str", "include_bytes"].contains(&word),
+                    "{line}"
+                );
+            }
+            for (at, _) in line.match_indices("td_std::") {
+                let rest = &line[at + "td_std::".len()..];
+                assert!(
+                    rest.starts_with("string::") || rest.starts_with("vec::"),
+                    "{line}"
+                );
+            }
+        }
     }
 }

@@ -30,7 +30,7 @@ mod credentials;
 #[path = "../../td-secret/src/crypto.rs"]
 mod crypto;
 mod cutover;
-#[path = "../../td-encoding/src/lib.rs"]
+#[path = "../../td-encoding/src/encoding.rs"]
 #[allow(dead_code, reason = "td-firstboot decodes base64 alone")]
 mod encoding;
 #[path = "../../td-fido/src/fido_cbor.rs"]

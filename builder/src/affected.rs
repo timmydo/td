@@ -410,6 +410,7 @@ const TARGET_STATIC_RECIPES: &[(&str, &str)] = &[
     ("td-fido/src", "recipes/src/recipes/td-secret.rs"),
     ("td-fido/src", "recipes/src/recipes/td-firstboot.rs"),
     ("td-encoding/src", "recipes/src/recipes/td-firstboot.rs"),
+    ("td-std/src", "recipes/src/recipes/td-firstboot.rs"),
     ("td-encoding/src", "recipes/src/recipes/td-boot.rs"),
     ("td-encoding/src", "recipes/src/recipes/td-install.rs"),
     ("td-fido/src", "recipes/src/recipes/td-boot.rs"),

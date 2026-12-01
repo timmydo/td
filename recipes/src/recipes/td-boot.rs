@@ -159,7 +159,7 @@ const LUKS_REENCRYPT_PROFILE_RS: &str = include_str!("../../../td-luks/src/reenc
 const LUKS_REENCRYPT_METADATA_RS: &str = include_str!("../../../td-luks/src/reencrypt_metadata.rs");
 const LUKS_REENCRYPT_TRANSITION_RS: &str =
     include_str!("../../../td-luks/src/reencrypt_transition.rs");
-const ENCODING_RS: &str = include_str!("../../../td-encoding/src/lib.rs");
+const ENCODING_RS: &str = include_str!("../../../td-encoding/src/encoding.rs");
 const PROTECTOR_RS: &str = include_str!("../../../td-protector/src/lib.rs");
 const PROTECTOR_LUKS_RS: &str = include_str!("../../../td-protector/src/luks.rs");
 const PROTECTOR_LOCKOUT_RS: &str = include_str!("../../../td-protector/src/lockout.rs");
@@ -424,7 +424,7 @@ pub fn recipe() -> Recipe {
             exec: false,
         },
         Step::WriteFile {
-            path: "{src}/td-encoding/src/lib.rs".into(),
+            path: "{src}/td-encoding/src/encoding.rs".into(),
             content: ENCODING_RS.into(),
             exec: false,
         },
@@ -639,7 +639,12 @@ pub fn recipe() -> Recipe {
             steps.push(library(root, name, krate, &[]));
         }
         steps.push(library(root, "td_json", "td-json", &["td_alloc", "td_std"]));
-        steps.push(library(root, "td_luks", "td-luks", &["td_fido", "td_json"]));
+        steps.push(library(
+            root,
+            "td_luks",
+            "td-luks",
+            &["td_fido", "td_json", "td_std"],
+        ));
         steps.push(library(
             root,
             "td_protector",
@@ -681,6 +686,8 @@ pub fn recipe() -> Recipe {
 #[cfg(test)]
 mod tests {
     // td-boot's own files are `builder/src/affected.rs`'s staging guard's.
+    // td-encoding is not listed: td-luks mounts its encoding.rs alone, which
+    // is staged by name.
     #[test]
     fn every_sibling_crate_source_is_staged() {
         crate::shared::assert_sibling_sources_staged(
@@ -692,7 +699,6 @@ mod tests {
                 "td-alloc",
                 "td-std",
                 "td-luks",
-                "td-encoding",
                 "td-protector",
                 "td-fat",
             ],

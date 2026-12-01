@@ -8,7 +8,7 @@
 use std::io::Cursor;
 use td_json::Json;
 use td_luks::{header, keyslot};
-#[path = "../../td-encoding/src/lib.rs"]
+#[path = "../../td-encoding/src/encoding.rs"]
 #[allow(dead_code, reason = "fixture keyslot decoding uses base64 alone")]
 mod encoding;
 #[path = "../fixtures/replay.rs"]

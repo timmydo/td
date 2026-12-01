@@ -164,8 +164,8 @@ const SOURCES: &[(&str, &str)] = &[
         include_str!("../../../td-luks/src/write.rs"),
     ),
     (
-        "{src}/td-encoding/src/lib.rs",
-        include_str!("../../../td-encoding/src/lib.rs"),
+        "{src}/td-encoding/src/encoding.rs",
+        include_str!("../../../td-encoding/src/encoding.rs"),
     ),
     (
         "{src}/engine/src/sha256.rs",
@@ -249,6 +249,8 @@ pub fn recipe() -> Recipe {
                 "td_fido={root}/libtd_fido.rlib",
                 "--extern",
                 "td_json={root}/libtd_json.rlib",
+                "--extern",
+                "td_std={root}/libtd_std.rlib",
             ][..],
         ),
         (

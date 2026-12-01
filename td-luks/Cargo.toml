@@ -16,9 +16,11 @@ path = "bin/main.rs"
 
 [workspace]
 
+# td-std is the heap facade of the td-encoding file src/lib.rs mounts.
 [dependencies]
 td-fido = { path = "../td-fido" }
 td-json = { path = "../td-json" }
+td-std = { path = "../td-std" }
 
 [dev-dependencies]
 td-fs = { path = "../td-fs" }

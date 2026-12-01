@@ -29,6 +29,7 @@ dependencies = [
  "td-fido",
  "td-fs",
  "td-json",
+ "td-std",
 ]
 
 [[package]]
