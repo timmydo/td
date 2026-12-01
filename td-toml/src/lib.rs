@@ -1,5 +1,6 @@
-//! A TOML 1.0 reader and writer with no dependencies outside `std`, one
-//! crate td's applications depend on by path (AGENTS.md principle 2).
+//! A TOML 1.0 reader and writer, `no_std` over td-std's heap types
+//! (td-std/DESIGN.md), one crate td's applications depend on by path
+//! (AGENTS.md principle 2).
 //!
 //! The parser is a single pass over the input that builds [`Toml`], an
 //! insertion-ordered tree. It is written for configuration files a person
@@ -10,9 +11,11 @@
 //! Coverage is TOML 1.0 minus dates and times, which no td application
 //! reads; a date or time value is refused by name rather than mis-parsed.
 
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
-use std::fmt;
+use core::fmt;
+use td_std::prelude::*;
 
 /// Nesting accepted before the parser gives up. Bounds recursion in
 /// [`parse`], in the tree conversion, and in the writer for hostile input.
@@ -294,7 +297,7 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 /// serde's `missing field \`name\`` text.
 pub fn missing_field_message(field: &str) -> String {
@@ -1237,7 +1240,7 @@ impl Parser<'_> {
         for _ in 0..run {
             self.advance();
         }
-        Ok(Some(std::mem::take(out)))
+        Ok(Some(core::mem::take(out)))
     }
 
     /// One escape sequence, the backslash already consumed.

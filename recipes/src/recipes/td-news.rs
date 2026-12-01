@@ -19,6 +19,7 @@ pub fn recipe() -> Recipe {
             "td-json",
             "td-kv",
             "td-toml",
+            "td-std",
             "td-alloc",
             "td-ui",
             "td-compositor",
@@ -51,6 +52,7 @@ mod tests {
                 "td-json".into(),
                 "td-kv".into(),
                 "td-toml".into(),
+                "td-std".into(),
                 "td-alloc".into(),
                 "td-ui".into(),
                 "td-compositor".into(),
@@ -87,6 +89,7 @@ mod tests {
                 "td-json",
                 "td-kv",
                 "td-news",
+                "td-std",
                 "td-toml",
                 "td-ui",
             ]

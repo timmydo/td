@@ -121,6 +121,9 @@ version = "0.1.0"
 [[package]]
 name = "td-toml"
 version = "0.1.0"
+dependencies = [
+ "td-std",
+]
 
 [[package]]
 name = "td-ui"
