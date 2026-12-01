@@ -12,6 +12,13 @@ td-css = { path = "../td-css" }
 td-dom = { path = "../td-dom" }
 [package.metadata.td-gate]
 clippy-all-targets = true
+# The binary's data grows with how many tests run at once, which libtest
+# takes from the host's cores: their live layouts, and glibc's per-thread
+# arenas keeping each high-water mark. At 32 threads the suite crossed
+# run-capped's 1 GiB. Four keep it under half that.
+# Both legs: the host preflight and the in-sandbox gate.
+test-args = "--test-threads=4"
+gate-test-args = "-- --test-threads=4"
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"

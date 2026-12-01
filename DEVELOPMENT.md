@@ -1125,7 +1125,11 @@ untouched.
 
 `TD_RUN_CAPPED_MIB=<mib>` raises or lowers the ceiling for one run. It cannot
 remove it: `0` is refused. If a crate genuinely needs more, raise its entry
-rather than teaching people to switch the ceiling off.
+rather than teaching people to switch the ceiling off. A suite whose data
+grows with how many tests run at once, which libtest takes from the
+host's cores, pins its threads instead (`test-args` and `gate-test-args`,
+as td-db, td-layout and td-install do): a higher ceiling only moves the
+core count at which it fails.
 
 Doctests do not reach the runner and run uncapped — cargo wires a runner into
 rustdoc only when cross-compiling.

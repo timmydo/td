@@ -36,6 +36,15 @@ td-tpm = { path = "../td-tpm" }
 [dev-dependencies]
 td-fs = { path = "../td-fs" }
 
+[package.metadata.td-gate]
+# Its tests each hold tens of MiB of simulated disk and kernel buffers,
+# so the binary's data grows with how many run at once, which libtest
+# takes from the host's cores: at 32 threads the suite sat at
+# run-capped's 1 GiB (it refused at 768 MiB). Eight keep it under half
+# that. Both legs: the host preflight and the in-sandbox gate.
+test-args = "--test-threads=8"
+gate-test-args = "-- --test-threads=8"
+
 [lints.rust]
 unsafe_code = "deny"
 
