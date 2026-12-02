@@ -85,6 +85,10 @@ td-png and td-compositor's tests mount its `gzip.rs` and depend on
 td-std, and the engine names `alloc` as `td_std` for it as the evaluator
 does for td-encoding, which holds while the file names nothing of td-std
 but `format`, `string` and `vec`, as td-inflate's test pins.
+td-png is a fourth: td-compositor mounts its `encode.rs`, and with it
+td-util's DEFLATE encoder `deflate.rs`, which td-png mounts too, so
+td-png's `no_std` build holds that td-util file to no std, and
+td-compositor and td-util depend on td-std.
 
 ## Exports
 

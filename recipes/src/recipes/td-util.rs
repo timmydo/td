@@ -160,8 +160,8 @@ const CIVIL: &[(&str, &str)] = &[
     ("tzif.rs", include_str!("../../../td-civil/src/tzif.rs")),
 ];
 
-// td-inflate's gzip.rs names its heap types through td-std, whose one file
-// is built as an rlib beside td-civil's.
+// deflate.rs and td-inflate's gzip.rs name their heap types through td-std,
+// whose one file is built as an rlib beside td-civil's.
 const STD: &[(&str, &str)] = &[("lib.rs", include_str!("../../../td-std/src/lib.rs"))];
 
 // Cargo exposes these helpers through td-fs. The bootstrap recipe stages

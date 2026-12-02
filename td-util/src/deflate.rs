@@ -4,6 +4,11 @@
 //! more on skewed data. The output is any inflater's to read and depends only
 //! on the input and the level. td-png mounts this file for its PNG encoder,
 //! where `crate::crc32` and, under test, `crate::gzip` are its own mounts.
+//! Its heap types come from `td_std`, which every mounting crate supplies
+//! (td-std/DESIGN.md), so td-png stays `no_std`.
+
+use td_std::vec;
+use td_std::vec::Vec;
 
 const WINDOW: usize = 32 * 1024;
 const MIN_MATCH: usize = 3;

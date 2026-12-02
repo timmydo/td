@@ -1,12 +1,12 @@
 # td-png
 
-A bounded PNG decoder, std only, held to an independent oracle's hashes
-rather than a tolerance, and an eight-bit RGB encoder held to that
-decoder. It is a crate of its own, beside td-jpeg, so td-agent can show
-the PNG images a conversation holds (a pasted screenshot, a tool's
-output), the compositor can write its screenshots, and any later td
-program can read and write PNG the same way. Nothing here reads a file,
-the environment or a clock.
+A bounded PNG decoder, `no_std` over td-std (`td-std/DESIGN.md`), held
+to an independent oracle's hashes rather than a tolerance, and an
+eight-bit RGB encoder held to that decoder. It is a crate of its own,
+beside td-jpeg, so td-agent can show the PNG images a conversation
+holds (a pasted screenshot, a tool's output), the compositor can write
+its screenshots, and any later td program can read and write PNG the
+same way. Nothing here reads a file, the environment or a clock.
 
 The inflater is td-inflate's (`td-inflate/src/gzip.rs`'s raw
 DEFLATE reader), and the checksums are the engine's (`engine/src/crc32.rs`),
@@ -127,8 +127,9 @@ cannot name; a frame past the decoder's budgets encodes, and the
 decoder refuses it. Paeth's predictor lives here; Adler-32 lives beside
 the engine's CRC and both PNG and zlib use it. `encode.rs` reaches only
 the crate root's `deflate`
-and `crc32`, so a consumer mounts it beside those two and carries no
-decoder, as the compositor does for Print's screenshots
+and `crc32`, so a consumer mounts it beside those two, supplies the
+`td_std` it and `deflate.rs` name their heap types through, and carries
+no decoder, as the compositor does for Print's screenshots
 (td-compositor/DESIGN.md, "Screenshots"); one that runs its tests also
 mounts td-inflate's `gzip.rs` under `cfg(test)`, which `deflate.rs`'s
 own tests read back through.
@@ -173,13 +174,18 @@ Python's zlib when the encoder landed.
 
 `tests/confinement.rs` pins two source files of td-png's own that open
 nothing, the checksum and td-inflate mounts and td-util's encoder and
-nothing else,
-the encoder reaching only `crate::deflate` and `crate::crc32` (and no
-`super::` outside its tests), a manifest depending only on td-alloc and
-td-std (the heap facade the mounted inflater names its types through), the
-bounds above, the fixture inventory, `shapes.png`'s
-length, every hash the decode test holds being the README's, and the
-expansion contract stated in `src/lib.rs`.
+nothing else, a `lib.rs` that opens with the `no_std` attribute ahead of
+`forbid(unsafe_code)`, `lib.rs`, the encoder and td-util's `deflate.rs`
+naming no `std` or `extern` outside their one test module, which is
+last (the build alone would admit an `extern crate std`, which any
+crate may declare where the target has std), and the two mounted files
+naming no `mod`, `path` or `include`, the encoder reaching
+only `crate::deflate` and `crate::crc32` (and no `super::` outside its
+tests), a manifest depending only on td-alloc and td-std (the heap
+facade td-png, its encoder and the mounted encoder and inflater name
+their types through), the bounds above, the fixture inventory,
+`shapes.png`'s length, every hash the decode test holds being the
+README's, and the expansion contract stated in `src/lib.rs`.
 
 Allocation helpers use the sibling `td-alloc` implementation under its
 reservation and error contract (`td-alloc/DESIGN.md`).

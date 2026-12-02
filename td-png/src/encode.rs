@@ -6,7 +6,11 @@
 //!
 //! The DEFLATE encoder and the CRC are the crate root's `deflate` and
 //! `crc32` mounts, so a consumer that mounts only this file beside them
-//! carries no decoder.
+//! carries no decoder. Its heap types come from `td_std`, which that
+//! consumer supplies too.
+
+use td_std::vec;
+use td_std::vec::Vec;
 
 /// The image data per `IDAT` chunk.
 const IDAT_BYTES: usize = 1 << 20;
@@ -26,8 +30,8 @@ pub enum EncodeError {
     Length { expected: usize, actual: usize },
 }
 
-impl std::fmt::Display for EncodeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Axis { width, height } => write!(f, "cannot encode a {width}x{height} PNG"),
             Self::Length { expected, actual } => {
@@ -37,7 +41,7 @@ impl std::fmt::Display for EncodeError {
     }
 }
 
-impl std::error::Error for EncodeError {}
+impl core::error::Error for EncodeError {}
 
 /// `rgb`, rows top to bottom with no padding, three bytes a pixel, as a
 /// complete PNG stream.
@@ -76,7 +80,7 @@ pub fn encode_rgb8(width: usize, height: usize, rgb: &[u8]) -> Result<Vec<u8>, E
             if cost < best_cost {
                 best_cost = cost;
                 best_kind = kind;
-                std::mem::swap(&mut best, &mut candidate);
+                core::mem::swap(&mut best, &mut candidate);
             }
         }
         raw.push(best_kind);

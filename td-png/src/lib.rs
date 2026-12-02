@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 //! PNG decoder: every colour type and bit depth the specification allows,
 //! the five filters, Adam7 interlacing and `tRNS` transparency, into an
@@ -15,7 +16,10 @@
 //!
 //! The inflater is td-inflate's and the CRC is the engine's, mounted rather
 //! than copied. `encode_rgb8` writes eight-bit RGB over td-util's DEFLATE
-//! encoder, mounted the same way (`encode.rs`).
+//! encoder, mounted the same way (`encode.rs`). The crate is `no_std` over
+//! td-std, which this build holds the three mounted files to: the
+//! inflater and the encoder name their heap types through `td_std`, and
+//! the CRC needs only core.
 
 use td_alloc as allocation;
 #[path = "../../engine/src/crc32.rs"]
@@ -53,7 +57,8 @@ use encode::{adler32, paeth};
 pub use encode::{encode_rgb8, EncodeError};
 pub use gzip::RawError as InflateError;
 
-use std::fmt;
+use core::fmt;
+use td_std::vec::Vec;
 
 /// The longest axis a decoded image may have: long enough for a
 /// full-page screenshot, the pixel budget bounding the rest.
@@ -190,7 +195,7 @@ pub enum Error {
 }
 
 fn name(kind: &[u8; 4]) -> &str {
-    std::str::from_utf8(kind).unwrap_or("????")
+    core::str::from_utf8(kind).unwrap_or("????")
 }
 
 impl fmt::Display for Error {
@@ -219,7 +224,7 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 /// One chunk: its type, its data and whether its CRC matched.
 struct Chunk<'a> {
@@ -708,7 +713,7 @@ fn expand(
                     .ok_or(Error::Length)?
                     .copy_from_slice(&pixel);
             }
-            std::mem::swap(&mut row, &mut prior);
+            core::mem::swap(&mut row, &mut prior);
         }
     }
     Ok(out)

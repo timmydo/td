@@ -23,10 +23,8 @@ target-recipe = []
 [dependencies]
 td-backlight = { path = "../td-backlight" }
 td-pulse = { path = "../td-pulse" }
-
-# The heap facade td-inflate's gzip.rs names its types through; the tests
-# alone mount that file.
-[dev-dependencies]
+# The heap facade the mounted td-util DEFLATE encoder, td-png PNG encoder
+# and (in tests) td-inflate inflater name their types through.
 td-std = { path = "../td-std" }
 
 [workspace]

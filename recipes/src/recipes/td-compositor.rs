@@ -263,9 +263,9 @@ const PULSE: &[(&str, &str)] = &[
     ),
 ];
 
-/// td-std, the heap facade td-inflate's gzip.rs names its types through:
-/// compiled to an rlib for the session tests, the one build that mounts
-/// that file.
+/// td-std, the heap facade the mounted DEFLATE and PNG encoders (and,
+/// in the session tests, td-inflate's gzip.rs) name their types through:
+/// compiled to an rlib both builds link, as td-pulse's is.
 const STD: &[(&str, &str)] = &[(
     "td-std/src/lib.rs",
     include_str!("../../../td-std/src/lib.rs"),
@@ -382,7 +382,8 @@ pub fn recipe() -> Recipe {
             ],
         )
         .env("SOURCE_DATE_EPOCH", "1"),
-        // For the session tests alone, so without panic=abort as td-pulse.
+        // Without panic=abort, as td-pulse: the session tests link it with
+        // the test harness's unwinding.
         target_rustc(
             "{src}",
             rustc,
@@ -415,6 +416,8 @@ pub fn recipe() -> Recipe {
                 "td_backlight={src}/libtd_backlight.rlib",
                 "--extern",
                 "td_pulse={src}/libtd_pulse.rlib",
+                "--extern",
+                "td_std={src}/libtd_std.rlib",
                 "--edition",
                 "2021",
                 "--cfg",
@@ -646,10 +649,11 @@ mod tests {
             .any(|pair| pair == ["-o", "{root}/session-tests"]));
     }
 
-    /// gzip.rs, which the session tests alone mount, names td-std: only
-    /// that build links its rlib, and what is staged is td-std's file.
+    /// The mounted encoders, and gzip.rs in the session tests, name
+    /// td-std: both builds link its rlib, and what is staged is td-std's
+    /// file.
     #[test]
-    fn recipe_links_td_std_into_the_session_tests_alone() {
+    fn recipe_links_td_std_into_both_builds() {
         let steps = recipe().steps.unwrap_or_default();
         let facade = ["--extern", "td_std={src}/libtd_std.rlib"];
         let linked: Vec<_> = steps
@@ -660,10 +664,13 @@ mod tests {
             })
             .filter(|argv| argv.windows(2).any(|pair| pair == facade))
             .collect();
-        assert_eq!(linked.len(), 1);
+        assert_eq!(linked.len(), 2, "the binary and the session tests");
         assert!(linked
             .iter()
-            .all(|argv| argv.iter().any(|arg| arg == "td_compositor_session_tests")));
+            .any(|argv| argv.iter().any(|arg| arg == "{out}/bin/td-compositor")));
+        assert!(linked
+            .iter()
+            .any(|argv| argv.iter().any(|arg| arg == "td_compositor_session_tests")));
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../td-std/src/lib.rs");
         let on_disk = std::fs::read_to_string(source).unwrap();
         assert_eq!(STD, [("td-std/src/lib.rs", on_disk.as_str())]);

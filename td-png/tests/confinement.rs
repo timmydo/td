@@ -24,6 +24,18 @@ fn names(dir: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// What the encoder and td-util's DEFLATE encoder, which other crates
+/// mount, may not name outside their tests.
+const MOUNTED_REFUSED: &[&str] = &[
+    "std",
+    "extern",
+    "mod",
+    "path",
+    "include",
+    "include_str",
+    "include_bytes",
+];
+
 fn set(items: &[&str]) -> BTreeSet<String> {
     items.iter().map(|s| s.to_string()).collect()
 }
@@ -33,7 +45,8 @@ fn two_source_files_that_open_nothing_and_mount_checksums_inflate_and_deflate() 
     assert!(!root().join("build.rs").exists(), "no build script");
     assert_eq!(names("src"), set(&["encode.rs", "lib.rs"]));
     let lib = read("src/lib.rs");
-    assert!(lib.starts_with("#![forbid(unsafe_code)]"));
+    // no_std outside tests, so the mounted files name no std either.
+    assert!(lib.starts_with("#![cfg_attr(not(test), no_std)]\n#![forbid(unsafe_code)]\n"));
     // Exactly the checksum and inflater files and td-util's DEFLATE encoder, each by
     // its relative path.
     let mounts: Vec<&str> = lib
@@ -83,6 +96,43 @@ fn two_source_files_that_open_nothing_and_mount_checksums_inflate_and_deflate() 
         assert!(!text.contains(word), "td-png's source names {word}");
     }
     assert!(text.contains("gzip::decompress_raw_prefix_preallocated_checked("));
+    // The no_std build refuses a std path but not an `extern crate std`,
+    // which any crate may declare where the target has std. So the root,
+    // the encoder and the mounted DEFLATE encoder are read for the words
+    // outside their one test module, which must be last; the two mounted
+    // files may not reach another file either.
+    let deflate = std::fs::read_to_string(root().join("../td-util/src/deflate.rs")).unwrap();
+    let files = [
+        ("lib.rs", lib.as_str(), &["std", "extern"][..]),
+        ("encode.rs", encode.as_str(), MOUNTED_REFUSED),
+        ("deflate.rs", &deflate, MOUNTED_REFUSED),
+    ];
+    for (name, source, refused) in files {
+        assert_eq!(source.matches("#[cfg(test)]").count(), 1, "{name}");
+        let (shipped, tests) = source.split_once("#[cfg(test)]").unwrap();
+        // At column zero after it: the module's attributes, its head and
+        // its closing brace, last; nothing else.
+        let outer: Vec<&str> = tests
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with(char::is_whitespace))
+            .skip_while(|line| line.starts_with("#["))
+            .collect();
+        assert_eq!(
+            outer,
+            ["mod tests {", "}"],
+            "{name}: the test module is not last"
+        );
+        assert!(tests.ends_with("}\n"), "{name}");
+        for line in shipped.lines().map(str::trim_start) {
+            if line.starts_with("//") {
+                continue;
+            }
+            let words = line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+            for word in words {
+                assert!(!refused.contains(&word), "{name}: {line}");
+            }
+        }
+    }
     assert_eq!(
         names("tests"),
         set(&["confinement.rs", "decode.rs", "encode.rs", "fixtures"])
@@ -105,7 +155,8 @@ fn the_manifest_has_no_dependencies_and_joins_the_gate() {
     let manifest = read("Cargo.toml");
     assert!(manifest.contains("[workspace]\n"), "own workspace root");
     assert!(manifest.contains("td-alloc = { path = \"../td-alloc\" }"));
-    // The heap facade the mounted gzip.rs names its types through.
+    // The heap facade td-png and the mounted encoder and inflater name their
+    // types through.
     assert!(manifest.contains("td-std = { path = \"../td-std\" }"));
     assert!(manifest.contains("[package.metadata.td-gate]\nclippy-all-targets = true\n"));
     for lint in [
