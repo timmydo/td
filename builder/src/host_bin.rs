@@ -171,6 +171,28 @@ pub(crate) fn prepare_native_vendor(root: &Path) -> Result<PathBuf, String> {
     prepare_vendor(root, extract_native_vendor(root)?)
 }
 
+/// Point Cargo only at the sources reconstructed from td-net's locked archives.
+pub(crate) fn configure_net_vendor(root: &Path, cargo: &mut Command) -> Result<(), String> {
+    let sources = prepare_native_vendor(root)?.canonicalize().map_err(|e| {
+        td_engine::allocation::format(format_args!("resolve native vendor: {e}"))
+            .unwrap_or_default()
+    })?;
+    let path = sources.to_str().ok_or("native vendor path is not UTF-8")?;
+    let directory =
+        td_engine::json::Json::Str(td_engine::allocation::string(path).map_err(|_| String::new())?)
+            .to_json_string();
+    let config =
+        td_engine::allocation::format(format_args!("source.td-vendor.directory={directory}"))
+            .map_err(|_| String::new())?;
+    cargo.args([
+        "--config",
+        "source.crates-io.replace-with=\"td-vendor\"",
+        "--config",
+        &config,
+    ]);
+    Ok(())
+}
+
 pub(crate) fn prepare_mail_vendor(root: &Path) -> Result<PathBuf, String> {
     prepare_vendor(root, extract_vendor(root, "td-mta", "td-mta/Cargo.lock")?)
 }
@@ -301,17 +323,6 @@ pub(crate) fn host_cargo_bin(
     let ambient_path = std::env::var("PATH").unwrap_or_default();
     let new_path = format!("{rustpath}:{ccpath}:{ambient_path}");
 
-    let native_vendor = if penv.native_td {
-        match prepare_native_vendor(root) {
-            Ok(prepared) => Some(prepared),
-            Err(error) => {
-                eprintln!("td-builder check: static {bin}: {error}");
-                return None;
-            }
-        }
-    } else {
-        None
-    };
     let mut command = Command::new(&cargo);
     command
         .args(["build", "--release", "--quiet", "--target", target])
@@ -340,27 +351,12 @@ pub(crate) fn host_cargo_bin(
         .env(&host_linker_var, &cc)
         .env("CARGO_ENCODED_RUSTFLAGS", &encoded_rustflags)
         .stdin(Stdio::null());
-    if let Some(prepared) = &native_vendor {
-        let path = match prepared.canonicalize() {
-            Ok(path) => path,
-            Err(e) => {
-                eprintln!("td-builder check: static {bin}: resolve native vendor: {e}");
-                return None;
-            }
-        };
-        let Some(path) = path.to_str() else {
-            eprintln!("td-builder check: static {bin}: native vendor path is not UTF-8");
+    if penv.native_td {
+        command.args(["--offline", "--frozen"]);
+        if let Err(e) = configure_net_vendor(root, &mut command) {
+            eprintln!("td-builder check: static {bin}: {e}");
             return None;
-        };
-        let directory = td_engine::json::Json::Str(path.to_string()).to_json_string();
-        command.args([
-            "--offline",
-            "--frozen",
-            "--config",
-            "source.crates-io.replace-with=\"td-vendor\"",
-            "--config",
-            &format!("source.td-vendor.directory={directory}"),
-        ]);
+        }
     }
     arm_check_child(&mut command);
     let child = command.spawn();
@@ -569,61 +565,97 @@ mod native_vendor_tests {
         gzip
     }
 
-    fn fixture(tag: &str) -> NativeVendor {
-        let root =
-            std::env::temp_dir().join(format!("td-native-vendor-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let fixture = NativeVendor(root);
-        let vendor = fixture.0.join(".td-build-cache/crate-vendor/td-net/vendor");
+    fn fixture(tag: &str) -> crate::test_temp::TempDir {
+        let root = crate::test_temp::TempDir::new(tag).unwrap();
+        let vendor = root.join(".td-build-cache/crate-vendor/td-net/vendor");
         fs::create_dir_all(&vendor).unwrap();
-        fs::create_dir_all(fixture.0.join("net/src")).unwrap();
+        fs::create_dir_all(root.join("net/src")).unwrap();
         fs::write(vendor.join("tinydep-0.1.0.crate"), archive()).unwrap();
         let checksum = crate::sha256::sha256_file(&vendor.join("tinydep-0.1.0.crate")).unwrap();
-        fs::write(fixture.0.join("net/Cargo.toml"), "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\n[dependencies]\ntinydep = \"=0.1.0\"\n[workspace]\n").unwrap();
+        fs::write(root.join("net/Cargo.toml"), "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\n[dependencies]\ntinydep = \"=0.1.0\"\n[workspace]\n").unwrap();
         fs::write(
-            fixture.0.join("net/src/lib.rs"),
+            root.join("net/src/lib.rs"),
             "pub fn value() -> u8 { tinydep::value() }\n",
         )
         .unwrap();
         let lock = format!("version = 4\n\n[[package]]\nname = \"consumer\"\nversion = \"0.1.0\"\ndependencies = [\"tinydep\"]\n\n[[package]]\nname = \"tinydep\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{checksum}\"\n");
-        fs::write(fixture.0.join("net/Cargo.lock"), lock).unwrap();
-        let lock_digest = crate::sha256::sha256_file(&fixture.0.join("net/Cargo.lock")).unwrap();
+        fs::write(root.join("net/Cargo.lock"), lock).unwrap();
+        let lock_digest = crate::sha256::sha256_file(&root.join("net/Cargo.lock")).unwrap();
         fs::write(vendor.join(".warm-complete"), format!("{lock_digest}\n1\n")).unwrap();
-        fixture
+        root
+    }
+
+    #[test]
+    fn native_net_test_runs_offline_and_refuses_damaged_archives() {
+        let root = fixture("net test's vendor");
+        fs::write(
+            root.join("net/src/lib.rs"),
+            r#"
+            #[test]
+            fn dependency_and_trusted_root() {
+                assert_eq!(tinydep::value(), 7);
+                assert_eq!(env!("TD_TEST_TRUSTED_ROOT"), "1");
+            }
+        "#,
+        )
+        .unwrap();
+
+        let output = crate::affected::net_test_cargo(&root, true)
+            .unwrap()
+            .env("CARGO_HOME", root.join("cargo-home"))
+            .env("CARGO_TARGET_DIR", root.join("target"))
+            .env("TD_TEST_TRUSTED_ROOT", "overridden")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+
+        fs::write(
+            root.join(".td-build-cache/crate-vendor/td-net/vendor/tinydep-0.1.0.crate"),
+            b"corrupt",
+        )
+        .unwrap();
+        assert!(crate::affected::net_test_cargo(&root, true)
+            .unwrap_err()
+            .contains("committed-lock"));
+        assert!(crate::affected::net_test_cargo(&root, false).is_ok());
     }
 
     #[test]
     fn native_mail_vendor_uses_its_own_lock_and_rejects_tampering() {
         let fixture = fixture("crypto");
-        assert!(prepare_mail_vendor(&fixture.0).is_err());
-        fs::rename(fixture.0.join("net"), fixture.0.join("td-mta")).unwrap();
+        assert!(prepare_mail_vendor(&fixture).is_err());
+        fs::rename(fixture.join("net"), fixture.join("td-mta")).unwrap();
         fs::rename(
-            fixture.0.join(".td-build-cache/crate-vendor/td-net"),
-            fixture.0.join(".td-build-cache/crate-vendor/td-mta"),
+            fixture.join(".td-build-cache/crate-vendor/td-net"),
+            fixture.join(".td-build-cache/crate-vendor/td-mta"),
         )
         .unwrap();
-        let prepared = prepare_mail_vendor(&fixture.0).unwrap();
+        let prepared = prepare_mail_vendor(&fixture).unwrap();
         assert!(prepared.join("tinydep-0.1.0/src/lib.rs").is_file());
-        assert!(prepare_native_vendor(&fixture.0).is_err());
+        assert!(prepare_native_vendor(&fixture).is_err());
         fs::write(prepared.join("tinydep-0.1.0/src/lib.rs"), "changed").unwrap();
-        assert!(prepare_mail_vendor(&fixture.0).is_err());
+        assert!(prepare_mail_vendor(&fixture).is_err());
         fs::remove_dir_all(prepared).unwrap();
-        let archive = fixture
-            .0
-            .join(".td-build-cache/crate-vendor/td-mta/vendor/tinydep-0.1.0.crate");
+        let archive =
+            fixture.join(".td-build-cache/crate-vendor/td-mta/vendor/tinydep-0.1.0.crate");
         fs::write(&archive, "corrupt").unwrap();
-        assert!(prepare_mail_vendor(&fixture.0).is_err());
+        assert!(prepare_mail_vendor(&fixture).is_err());
         fs::remove_file(archive).unwrap();
-        assert!(prepare_mail_vendor(&fixture.0).is_err());
+        assert!(prepare_mail_vendor(&fixture).is_err());
     }
 
     #[test]
     fn prepared_archives_resolve_in_cargo_offline_and_cleanup() {
         let fixture = fixture("resolve");
-        let prepared = extract_native_vendor(&fixture.0).unwrap();
+        let prepared = extract_native_vendor(&fixture).unwrap();
         let path = prepared.directory();
         assert!(path.join("tinydep-0.1.0/src/lib.rs").is_file());
-        let cargo_home = fixture.0.join("cargo-home");
+        let cargo_home = fixture.join("cargo-home");
         fs::create_dir(&cargo_home).unwrap();
         let directory = td_engine::json::Json::Str(path.to_str().unwrap().into()).to_json_string();
         let output = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
@@ -637,7 +669,7 @@ mod native_vendor_tests {
                 "--config",
                 &format!("source.td-vendor.directory={directory}"),
             ])
-            .current_dir(fixture.0.join("net"))
+            .current_dir(fixture.join("net"))
             .env("CARGO_HOME", cargo_home)
             .output()
             .unwrap();
@@ -654,7 +686,7 @@ mod native_vendor_tests {
     #[test]
     fn stable_verified_sources_keep_cargo_dependencies_fresh() {
         let fixture = fixture("fresh");
-        let first = prepare_native_vendor(&fixture.0).unwrap();
+        let first = prepare_native_vendor(&fixture).unwrap();
         let build = |sources: &Path| {
             let directory =
                 td_engine::json::Json::Str(sources.to_str().unwrap().into()).to_json_string();
@@ -669,9 +701,9 @@ mod native_vendor_tests {
                     "--config",
                     &format!("source.td-vendor.directory={directory}"),
                 ])
-                .current_dir(fixture.0.join("net"))
-                .env("CARGO_HOME", fixture.0.join("cargo-home"))
-                .env("CARGO_TARGET_DIR", fixture.0.join("target"))
+                .current_dir(fixture.join("net"))
+                .env("CARGO_HOME", fixture.join("cargo-home"))
+                .env("CARGO_TARGET_DIR", fixture.join("target"))
                 .output()
                 .unwrap();
             assert!(
@@ -684,12 +716,12 @@ mod native_vendor_tests {
         assert!(build(&first).contains("Compiling tinydep"));
         let source = first.join("tinydep-0.1.0/src/lib.rs");
         let before = fs::metadata(&source).unwrap().modified().unwrap();
-        let second = prepare_native_vendor(&fixture.0).unwrap();
+        let second = prepare_native_vendor(&fixture).unwrap();
         assert_eq!(first, second);
         assert_eq!(before, fs::metadata(&source).unwrap().modified().unwrap());
         assert!(build(&second).contains("Fresh tinydep"));
         fs::write(
-            fixture.0.join("net/src/lib.rs"),
+            fixture.join("net/src/lib.rs"),
             "pub fn value() -> u8 { tinydep::value() + 1 }\n",
         )
         .unwrap();
@@ -701,33 +733,32 @@ mod native_vendor_tests {
     #[test]
     fn stable_cache_never_authenticates_corrupt_archives_or_sources() {
         let fixture = fixture("corrupt-cache");
-        let sources = prepare_native_vendor(&fixture.0).unwrap();
-        let archive_path = fixture
-            .0
-            .join(".td-build-cache/crate-vendor/td-net/vendor/tinydep-0.1.0.crate");
+        let sources = prepare_native_vendor(&fixture).unwrap();
+        let archive_path =
+            fixture.join(".td-build-cache/crate-vendor/td-net/vendor/tinydep-0.1.0.crate");
         fs::write(&archive_path, b"corrupt").unwrap();
-        assert!(prepare_native_vendor(&fixture.0)
+        assert!(prepare_native_vendor(&fixture)
             .unwrap_err()
             .contains("committed-lock"));
         fs::write(&archive_path, archive()).unwrap();
         fs::write(sources.join("tinydep-0.1.0/src/lib.rs"), "corrupt").unwrap();
-        assert!(prepare_native_vendor(&fixture.0)
+        assert!(prepare_native_vendor(&fixture)
             .unwrap_err()
             .contains("differ from verified"));
         fs::remove_dir_all(&sources).unwrap();
-        assert_eq!(prepare_native_vendor(&fixture.0).unwrap(), sources);
+        assert_eq!(prepare_native_vendor(&fixture).unwrap(), sources);
         fs::write(sources.join("extra"), "corrupt").unwrap();
-        assert!(prepare_native_vendor(&fixture.0).is_err());
+        assert!(prepare_native_vendor(&fixture).is_err());
         fs::remove_dir_all(&sources).unwrap();
-        std::os::unix::fs::symlink(fixture.0.join("net"), &sources).unwrap();
-        assert!(prepare_native_vendor(&fixture.0).is_err());
+        std::os::unix::fs::symlink(fixture.join("net"), &sources).unwrap();
+        assert!(prepare_native_vendor(&fixture).is_err());
     }
 
     #[test]
     fn concurrent_preparations_publish_one_complete_tree() {
         let fixture = fixture("concurrent");
-        let first_root = fixture.0.clone();
-        let second_root = fixture.0.clone();
+        let first_root = fixture.to_path_buf();
+        let second_root = fixture.to_path_buf();
         let first = std::thread::spawn(move || prepare_native_vendor(&first_root));
         let second = std::thread::spawn(move || prepare_native_vendor(&second_root));
         assert_eq!(
@@ -739,19 +770,19 @@ mod native_vendor_tests {
     #[test]
     fn prepared_archives_refuse_missing_extra_and_tampered_inputs() {
         let fixture = fixture("refusals");
-        let vendor = fixture.0.join(".td-build-cache/crate-vendor/td-net/vendor");
+        let vendor = fixture.join(".td-build-cache/crate-vendor/td-net/vendor");
         let archive_path = vendor.join("tinydep-0.1.0.crate");
         fs::write(&archive_path, b"tampered").unwrap();
-        assert!(prepare_native_vendor(&fixture.0)
+        assert!(prepare_native_vendor(&fixture)
             .err()
             .unwrap()
             .contains("committed-lock"));
         fs::remove_file(&archive_path).unwrap();
-        assert!(prepare_native_vendor(&fixture.0).is_err());
+        assert!(prepare_native_vendor(&fixture).is_err());
         fs::write(&archive_path, archive()).unwrap();
         fs::write(vendor.join("extra-0.1.0.crate"), archive()).unwrap();
-        assert!(prepare_native_vendor(&fixture.0).is_err());
-        assert!(fs::read_dir(fixture.0.join(".td-build-cache"))
+        assert!(prepare_native_vendor(&fixture).is_err());
+        assert!(fs::read_dir(fixture.join(".td-build-cache"))
             .unwrap()
             .all(|e| !e
                 .unwrap()

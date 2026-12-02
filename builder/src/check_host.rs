@@ -2272,7 +2272,7 @@ static REQUEST_TMP_SERIAL: AtomicUsize = AtomicUsize::new(0);
 /// scratch) can tell this one is not; under a client's own TMPDIR it is
 /// left unset, the choice standing. A client cannot forge it:
 /// `TD_CHECK_HOST_` keys are the host's own.
-const REQUEST_TMPDIR_ENV: &str = "TD_CHECK_HOST_TMPDIR";
+pub(crate) const REQUEST_TMPDIR_ENV: &str = "TD_CHECK_HOST_TMPDIR";
 
 impl RequestTmp {
     fn new(env: &[(OsString, OsString)], cwd: &Path, records: &Path) -> Result<Self, String> {

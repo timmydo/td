@@ -1204,13 +1204,20 @@ A td system is not a full host for these preparations: its `/bin/cc` is
 td-link, which links Rust and compiles no C, and it ships no `gcc`. Rust
 builds and tests link through it, `gate-crates crypto-cargo` among them
 (no admitted crate compiles C, so its wrapper takes the provisioned `cc`,
-td-link there, as Rust's linker driver only; no td host has run it yet),
+td-link there, as Rust's linker driver only),
 and the td-update, td-vm and td-vm-guest tests that compile Rust helpers
 let rustc use the host's default linker driver. Those fixtures disable
 rustc's bundled LLD selection so the Guix driver keeps its runtime paths.
 Tests that compile C still require a host C toolchain. Nor is a workspace naming a Flathub runtime one, whose `/usr`
 would supply that `gcc`: td-builder refuses to run on a td system that
 has a `/usr` (TRUST.md, "Trust zones").
+
+On td the `net-test` preflight warms the archives for `net/Cargo.lock`
+through the deployed td-feed and runs frozen Cargo against the verified
+directory source. A complete archive cache suffices with an empty Cargo
+home. The feed tests need disk-backed scratch. On td the default backing
+for their private `/tmp` is the worktree’s leased check scratch. An
+explicit `TMPDIR` selects its filesystem as usual.
 
 ## Native compositor fixture builds
 

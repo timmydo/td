@@ -1863,9 +1863,14 @@ const SHELL_SYNTAX: &str = "for f in start build-qcow build-iso build-server-ima
 /// The repository-wide format check, as the preflights spell it: this binary's
 /// `gate-crates fmt --all` (`check_format`).
 fn format_check_cmd() -> Result<String, String> {
+    gate_crates_cmd("fmt --all")
+}
+
+fn gate_crates_cmd(args: &str) -> Result<String, String> {
     let binary = std::env::current_exe().map_err(|e| format!("gate executable: {e}"))?;
     let quoted = shell_quote(&binary).ok_or("gate executable path cannot be shell-quoted")?;
-    Ok(format!("{quoted} gate-crates fmt --all"))
+    td_engine::allocation::format(format_args!("{quoted} gate-crates {args}"))
+        .map_err(|_| String::new())
 }
 
 /// Whether a cargo-test command is the format check.
@@ -1875,10 +1880,55 @@ fn is_format_check(command: &str) -> bool {
 
 /// td-net's tests. td-net is outside the roster, so the format check rides its
 /// preflight too, ahead of them.
-const NET_TESTS: &str = "cargo test --frozen --manifest-path net/Cargo.toml --config 'env.TD_TEST_TRUSTED_ROOT.value=\"1\"' --config 'env.TD_TEST_TRUSTED_ROOT.force=true'";
-
 fn net_test_cmd() -> Result<String, String> {
-    Ok(format!("{} && {NET_TESTS}", format_check_cmd()?))
+    td_engine::allocation::format(format_args!(
+        "{} && {}",
+        format_check_cmd()?,
+        gate_crates_cmd("net-test")?
+    ))
+    .map_err(|_| String::new())
+}
+
+pub(crate) fn net_test_cargo(root: &Path, native_td: bool) -> Result<Command, String> {
+    let mut cargo = Command::new("cargo");
+    cargo.current_dir(root).args([
+        "test",
+        "--frozen",
+        "--manifest-path",
+        "net/Cargo.toml",
+        "--config",
+        "env.TD_TEST_TRUSTED_ROOT.value=\"1\"",
+        "--config",
+        "env.TD_TEST_TRUSTED_ROOT.force=true",
+    ]);
+    if native_td {
+        crate::check_loop::warm_td_crate_closure(root);
+        crate::host_bin::configure_net_vendor(root, &mut cargo)?;
+    }
+    Ok(cargo)
+}
+
+fn run_net_test(root: &Path) -> Result<ExitCode, String> {
+    let native_td = crate::stage0::HostFacts::read().native_td;
+    let mut cargo = net_test_cargo(root, native_td)?;
+    // Feed fixtures require disk. td mounts /tmp on tmpfs, including the
+    // check host's default request TMPDIR. Keep a caller-selected TMPDIR.
+    let temp = std::env::var_os("TMPDIR").filter(|value| !value.is_empty());
+    let _scratch = if native_td
+        && (temp.is_none() || temp == std::env::var_os(crate::check_host::REQUEST_TMPDIR_ENV))
+    {
+        let scratch = crate::host_sandbox_scratch(root)?;
+        cargo.env("TMPDIR", &scratch.tmp);
+        Some(scratch)
+    } else {
+        None
+    };
+    cargo
+        .status()
+        .map(crate::test_root::exit_code)
+        .map_err(|e| {
+            td_engine::allocation::format(format_args!("start cargo test: {e}")).unwrap_or_default()
+        })
 }
 
 fn preflight_cmd(root: &Path, name: &str, changed: &[String]) -> Option<String> {
@@ -1897,7 +1947,9 @@ fn preflight_cmd(root: &Path, name: &str, changed: &[String]) -> Option<String> 
             Err(e) => Some(format!("  cargo-test: UNAVAILABLE — {e}")),
         },
         // Named as the other lines name it; the run spells out this binary.
-        "net-test" => Some(format!("  td-builder gate-crates fmt --all && {NET_TESTS}")),
+        "net-test" => {
+            Some("  td-builder gate-crates fmt --all && td-builder gate-crates net-test".into())
+        }
         "affected-self-test" => Some("  td-builder affected-checks --self-test".to_string()),
         "local-source-roster" => Some("  td-recipe-eval local-source-roster --check".to_string()),
         _ => None,
@@ -2744,7 +2796,7 @@ fn run_self_test_over(root: &Path) -> Vec<String> {
     assert_no_preflight!("net/Cargo.lock", "local-source-roster");
     assert_contains!(
         "net/src/ostree.rs",
-        "td-builder gate-crates fmt --all && cargo test --frozen --manifest-path net/Cargo.toml"
+        "td-builder gate-crates fmt --all && td-builder gate-crates net-test"
     );
     // td-kexec/src is include_str!'d into the target artifact, so a helper-source edit
     // rides the host cargo preflight AND is recorded against recipe-checks,
@@ -3353,6 +3405,10 @@ pub(crate) fn gate_crates_cli(args: &[String]) -> ExitCode {
     };
     let root = resolve_root();
     match args {
+        [op] if op == "net-test" => match run_net_test(&root) {
+            Ok(code) => code,
+            Err(e) => fail(&e),
+        },
         [op] if op == "allocation-inventory" => match crate::allocation_guard::render(&root) {
             Ok(text) => {
                 print!("{text}");
@@ -3570,6 +3626,7 @@ pub(crate) fn gate_crates_cli(args: &[String]) -> ExitCode {
             eprintln!("       td-builder gate-crates cargo-cmds");
             eprintln!("       td-builder gate-crates crypto-cargo postgres-integration --manifest-path td-mta/Cargo.toml");
             eprintln!("       td-builder gate-crates fmt --all [--write]");
+            eprintln!("       td-builder gate-crates net-test");
             eprintln!("       td-builder gate-crates names");
             eprintln!("       td-builder gate-crates crypto-cargo test|clippy|build --manifest-path CRATE/Cargo.toml");
             eprintln!(

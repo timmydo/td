@@ -4,7 +4,7 @@ builder/build.rs	allocation-macro	8
 builder/build.rs	unchecked-growth-or-clone	7
 builder/src/affected.rs	allocating-constructor	1
 builder/src/affected.rs	allocating-conversion	133
-builder/src/affected.rs	allocation-macro	159
+builder/src/affected.rs	allocation-macro	156
 builder/src/affected.rs	heap-owner	2
 builder/src/affected.rs	unchecked-growth-or-clone	126
 builder/src/affected/source_reads.rs	allocating-conversion	13
@@ -91,8 +91,8 @@ builder/src/gate_timing.rs	unchecked-growth-or-clone	10
 builder/src/gates.rs	allocating-conversion	59
 builder/src/gates.rs	allocation-macro	32
 builder/src/gates.rs	unchecked-growth-or-clone	52
-builder/src/host_bin.rs	allocating-conversion	32
-builder/src/host_bin.rs	allocation-macro	30
+builder/src/host_bin.rs	allocating-conversion	31
+builder/src/host_bin.rs	allocation-macro	29
 builder/src/host_run.rs	allocating-conversion	5
 builder/src/host_run.rs	allocation-macro	5
 builder/src/host_run.rs	unchecked-growth-or-clone	2

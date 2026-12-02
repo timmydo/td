@@ -521,11 +521,17 @@ pub(crate) fn warm_mail_client_sources(root: &Path) -> Result<(), String> {
 /// Prepare the target td-net recipe's canonical vendor set before the gates
 /// run. Use the same td-feed operation and recipe lock as the later warm
 /// prelude; an already prepared VM cache needs no registry access.
-/// A cold cache uses the current source-built host applet so every writer takes
-/// the preparation lock. Its Cargo build and warming share one best-effort
-/// budget; this ordinary producer warm does not retain partial-job progress.
-fn warm_td_crate_closure(root: &Path) {
-    warm_td_crate_closure_resolving(root, |deadline| host_net_applet(root, "td-feed", deadline));
+/// On td, the deployed feed bootstraps a cold vendor even when a C compiler
+/// is present: building the host applet there already needs this vendor.
+/// Other hosts build the applet and warm within one best-effort budget.
+pub(crate) fn warm_td_crate_closure(root: &Path) {
+    warm_td_crate_closure_resolving(root, |deadline| {
+        if crate::stage0::HostFacts::read().native_td {
+            Some(PathBuf::from("/bin/td-feed"))
+        } else {
+            host_net_applet(root, "td-feed", deadline)
+        }
+    });
 }
 
 fn warm_td_crate_closure_resolving(
@@ -547,6 +553,7 @@ fn warm_td_crate_closure_resolving(
     let mut command = Command::new(feed);
     command
         .args(["warm", "crate-local", "net", "td-net"])
+        .env_remove("TD_ROOT")
         .stdin(Stdio::null())
         .current_dir(root);
     arm_check_child(&mut command);
