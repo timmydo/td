@@ -84,6 +84,13 @@ installer target share one slot. `--install-target-ro IMAGE` selects the
 same serial, PCI slot and firmware boot order, opens the image read-only
 with a shared lock and exposes the virtio read-only feature. The installer
 uses this attachment to verify refusal on a protected destination.
+`--install-sector-size 512|4096` selects the logical sector size for the
+installer target and any raw disk preceding it. The default is 512.
+Both images must contain whole logical sectors. For 4096-byte sectors
+the device offers VIRTIO_BLK_F_BLK_SIZE and reports 4096 in blk_size.
+Virtio capacity and request offsets still count 512-byte sectors. Reads
+and writes must start and end on a logical sector boundary.
+The optical drive retains its own geometry.
 
 With a primary disk attached, `--seed-ro IMAGE` adds a second raw disk on
 `/dev/vdb`. It has a read-only descriptor, shared lock and read-only

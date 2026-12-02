@@ -440,12 +440,8 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
             ("usb", FirmwareAttachment::Usb, "/dev/sda"),
         ] {
             let native_case = matches!(
-                (bus, sector_size, attachment),
-                (
-                    DiskBus::Virtio,
-                    SectorSize::Bytes512,
-                    FirmwareAttachment::Optical
-                )
+                (bus, attachment),
+                (DiskBus::Virtio, FirmwareAttachment::Optical)
             );
             if native_case != native {
                 continue;
@@ -493,7 +489,7 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
                 Ok(uuid)
             };
             let uuid = install(&name, &target)?;
-            if native {
+            if native && matches!(sector_size, SectorSize::Bytes512) {
                 let fresh = TargetDisk::create(scratch.path(), "second-install.img")?;
                 install("second-optical-virtio-512", &fresh)?;
             }
@@ -566,8 +562,8 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
             }
         }
     }
-    if native && volume_ids.len() != 2 {
-        return Err("native-install requires two independent volume identities".into());
+    if native && volume_ids.len() != 3 {
+        return Err("native-install requires three independent volume identities".into());
     }
     let interrupted_live = scratch.path().join("interrupted.cpio");
     write(
@@ -771,7 +767,7 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
         ));
     }
     let FixtureMachine::Qemu(qemu) = machine else {
-        println!("PASS: native optical installation, UUID binding, persistent reordered boots and recovery after interrupted publication; undersized and read-only targets, exhausted scratch and corrupt payload refusals preserved every destination byte");
+        println!("PASS: native optical installation on 512-byte and 4Kn virtio disks, UUID binding, persistent reordered boots and recovery after interrupted publication; undersized and read-only targets, exhausted scratch and corrupt payload refusals preserved every destination byte");
         return Ok(());
     };
     let protected_live = scratch.path().join("protected-media.cpio");
@@ -841,7 +837,7 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
         None,
     )?;
     println!(
-        "PASS: native optical/USB virtio/NVMe 512-byte/4Kn and AHCI 512-byte installation and USB interrupted-publication refusal/reinstallation; guest-generated UUID binding across verified kexec and reordered disks; duplicate identity refusal; mounted writable USB media, undersized/read-only targets, exhausted scratch and corrupt-payload USB refusals preserve every target byte; two persistent installed boots"
+        "PASS: USB virtio and optical/USB NVMe installations on 512-byte and 4Kn disks, optical/USB AHCI installations on 512-byte disks, and USB recovery after interrupted publication; guest-generated UUID binding across verified kexec and reordered disks; duplicate identity refusal; mounted writable USB media, undersized/read-only targets, exhausted scratch and corrupt-payload USB refusals preserve every target byte; two persistent installed boots"
     );
     Ok(())
 }

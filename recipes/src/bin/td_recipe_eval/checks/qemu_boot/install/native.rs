@@ -29,7 +29,7 @@ pub(super) fn boot(
         .arg(code)
         .arg(vars)
         .args(["--memory-mib", plan.mem]);
-    match (attachment, installation_target) {
+    let sector_size = match (attachment, installation_target) {
         (FirmwareAttachment::Optical, Some(target)) => {
             command
                 .arg("--cdrom-ro")
@@ -40,18 +40,30 @@ pub(super) fn boot(
                     "--install-target"
                 })
                 .arg(&target.path);
+            target.sector_size
         }
         (FirmwareAttachment::InstalledFixture, None) => {
             command.arg("--install-target").arg(disk.path);
+            disk.sector_size
         }
         (FirmwareAttachment::InstalledFixtureReordered, Some(decoy)) => {
+            if disk.sector_size.bytes() != decoy.sector_size.bytes() {
+                return Err(error(
+                    "native-install",
+                    "reordered disks need matching geometry",
+                ));
+            }
             command
                 .arg("--disk-ro")
                 .arg(&decoy.path)
                 .arg("--install-target")
                 .arg(disk.path);
+            disk.sector_size
         }
         _ => return Err(error("native-install", "unsupported disk arrangement")),
+    };
+    if matches!(sector_size, SectorSize::Bytes4096) {
+        command.args(["--install-sector-size", "4096"]);
     }
     let (mut serial, output) = UnixStream::pair().map_err(|e| error("installer serial", e))?;
     let start = Instant::now();

@@ -667,8 +667,9 @@ candidate stays current across a cold boot with its attempt counter cleared.
 On the other copy, three guest-requested reboots lead to unattended rollback
 to a healthy previous deployment with the same machine identity.
 The `native-install` step boots the optical installer fixture on td-vmm,
-installs to a private virtio disk, checks duplicate-UUID refusal and
-boots the installed deployment twice with the optical media detached.
+installs to private virtio disks with 512-byte and 4096-byte sectors,
+checks duplicate-UUID refusal and boots each installed deployment twice
+with the optical media detached.
 The second boot must find the same state after the disk moves to
 `/dev/vdb`. On another disk, the installer interrupts publication while
 the staged kernel is incomplete. After a power cut the detached disk must

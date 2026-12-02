@@ -19,10 +19,11 @@ or NVMe namespace target with that serial; it accepts no command-line
 destination. This is test identification, not a real installer
 authorization mechanism. Firmware variables are private copies, networking is disabled,
 and the host boot runner owns deadlines and guest teardown. The optical
-installation on a 512-byte virtio disk runs on td-vmm with pinned OVMF.
-Two independent installations from that ISO must produce distinct UUIDs.
-The host boots the first installed disk with a duplicate volume identity, alone
-and after a blank disk. The optical interrupted-publication, refusal
+installations on 512-byte and 4Kn virtio disks run on td-vmm with pinned
+OVMF. A second fresh 512-byte installation from the same ISO brings the
+total to three, each with a distinct UUID. At both sector sizes, the host
+boots the installed disk with a duplicate volume identity, alone and after
+a blank disk of matching geometry. The optical interrupted-publication, refusal
 and reinstallation sequence also runs on td-vmm, as do the optical
 undersized-target, read-only-target, scratch-exhaustion and corrupt-payload
 cases. QEMU runs their USB counterparts and the other controller cases.

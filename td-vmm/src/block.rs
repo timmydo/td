@@ -10,6 +10,7 @@ use std::{
     path::Path,
 };
 
+const BLK_SIZE: u32 = 1 << 6;
 const FLUSH: u32 = 1 << 9;
 const READ_ONLY: u32 = 1 << 5;
 
@@ -17,6 +18,7 @@ pub(super) struct Block {
     disk: File,
     size: u64,
     writable: bool,
+    sector_size: u32,
     id: &'static [u8; 20],
 }
 pub(super) fn open_image(path: &Path, writable: bool, sector_size: u64) -> io::Result<(File, u64)> {
@@ -46,6 +48,7 @@ impl Block {
             disk,
             size,
             writable,
+            sector_size: 512,
             id: b"td-vmm-disk000000000",
         })
     }
@@ -56,8 +59,26 @@ impl Block {
         Ok(disk)
     }
 
+    pub(super) fn set_sector_size(&mut self, bytes: u32) -> io::Result<()> {
+        if !matches!(bytes, 512 | 4096) || !self.size.is_multiple_of(u64::from(bytes)) {
+            return Err(invalid(
+                "installer disk needs whole 512-byte or 4096-byte sectors",
+            ));
+        }
+        self.sector_size = bytes;
+        Ok(())
+    }
+
+    pub(super) fn sector_size(&self) -> u32 {
+        self.sector_size
+    }
     pub(super) fn features(&self) -> u32 {
-        FLUSH | if self.writable { 0 } else { READ_ONLY }
+        let geometry = if self.sector_size == 4096 {
+            BLK_SIZE
+        } else {
+            0
+        };
+        FLUSH | geometry | if self.writable { 0 } else { READ_ONLY }
     }
     pub(super) fn sectors(&self) -> u64 {
         self.size / 512
@@ -127,7 +148,8 @@ impl Block {
         };
         if (!read && !self.writable)
             || size >= u64::from(u32::MAX)
-            || !size.is_multiple_of(512)
+            || !offset.is_multiple_of(u64::from(self.sector_size))
+            || !size.is_multiple_of(u64::from(self.sector_size))
             || offset.checked_add(size).is_none_or(|end| end > self.size)
             || buffers.iter().any(|b| (b.flags & 2 != 0) != read)
         {
@@ -201,6 +223,29 @@ mod tests {
             (1, 1)
         );
         assert_eq!(fs::read(&image)?, [0; 512]);
+        Ok(())
+    }
+
+    #[test]
+    fn four_kn_rejects_unaligned_reads_and_writes_before_io() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("td-vmm-4kn-alignment")?;
+        let image = dir.path().join("disk");
+        fs::write(&image, [0xaa; 8192])?;
+        let mut disk = Block::open(&image, true)?;
+        disk.set_sector_size(4096)?;
+        let mem = File::create_new(dir.path().join("ram"))?;
+        mem.set_len(4096)?;
+        for (kind, flags) in [(0, 2), (1, 0)] {
+            for (sector, len) in [(1, 4096), (8, 512)] {
+                let buffers = [descriptor(0, len, flags)];
+                assert_eq!(
+                    disk.transfer(&mem, kind, sector, &buffers, BLK_SIZE)?,
+                    (1, 1)
+                );
+            }
+        }
+        assert_eq!(read_at::<4096>(&mem, 0)?, [0; 4096]);
+        assert_eq!(fs::read(image)?, [0xaa; 8192]);
         Ok(())
     }
 

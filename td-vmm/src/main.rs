@@ -45,7 +45,7 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--net isolated|pair-server|pair-client] [--cloud azure|ec2] [--control SOCKET] [--memory-mib 256..2048]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--net isolated|pair-server|pair-client] [--cloud azure|ec2] [--control SOCKET] [--memory-mib 256..2048]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -53,6 +53,7 @@ fn run() -> io::Result<()> {
     let third = args.next().ok_or_else(usage)?;
     let mut medium = None;
     let mut companion = None;
+    let mut install_sector_size = None;
     let mut nic = None;
     let mut cloud = None;
     let mut control = None;
@@ -92,6 +93,12 @@ fn run() -> io::Result<()> {
             companion = Some(virtio::Companion::InstallTarget(
                 block::Block::install_target(path.as_ref(), flag == "--install-target")?,
             ));
+        } else if flag == "--install-sector-size" && install_sector_size.is_none() {
+            install_sector_size = Some(match path.to_str() {
+                Some("512") => 512,
+                Some("4096") => 4096,
+                _ => return Err(usage()),
+            });
         } else if flag == "--control" && control.is_none() {
             control = Some(path);
         } else if flag == "--memory-mib" && memory_mib.is_none() {
@@ -103,6 +110,17 @@ fn run() -> io::Result<()> {
             memory_mib = Some(mib);
         } else {
             return Err(usage());
+        }
+    }
+    if let Some(bytes) = install_sector_size {
+        let Some(virtio::Companion::InstallTarget(target)) = &mut companion else {
+            return Err(invalid(
+                "--install-sector-size requires an installer target",
+            ));
+        };
+        target.set_sector_size(bytes)?;
+        if let Some(virtio::Medium::Disk(other)) = &mut medium {
+            other.set_sector_size(bytes)?;
         }
     }
     if cloud.is_some() {

@@ -2218,9 +2218,9 @@ deployment. The full deployment oracle described below remains required.
 [td-install-qemu-test](../td-install-qemu-test/DESIGN.md). Its source-built
 PID 1 runs td-install format, which publishes the deployment through
 a loop over its own claim, on an exclusively created target. The optical
-512-byte virtio installation and its cold boots run under td-vmm with
-pinned OVMF. QEMU exercises the other media and controller combinations. The same private ISO is exercised as optical and
-USB media. After installation, the host detaches media and cold-boots only
+virtio installations and cold boots run under td-vmm with pinned OVMF
+at both 512-byte and 4Kn sector sizes. QEMU exercises the other media
+and controller combinations. Both runners use the same ISO format. After installation, the host detaches media and cold-boots only
 the destination, requiring verified selector kexec, a read from the
 installed EROFS payload, persistent Btrfs state across two boots, and
 successful deployment acknowledgement. Before layout, the live fixture
@@ -2266,7 +2266,7 @@ roster and the exact evidence for these cases.
 
 The successful small installation matrix covers both 512-byte and
 4096-byte logical sectors. The guest reports the target geometry read
-from sysfs; the host requires it to match the requested QEMU geometry.
+from sysfs; the host requires it to match the requested disk geometry.
 The installed target and duplicate/reordered companions retain that
 geometry through firmware boots. This tests GPT/FAT32 layout and
 detached verified boots on 4Kn media; it is not a physical-device or

@@ -304,7 +304,10 @@ impl Device {
                         store(&mut regs, offset, &value.to_le_bytes())?;
                     }
                 }
-                Backend::Disk(disk) => store(&mut regs, 20, &disk.sectors().to_le_bytes())?,
+                Backend::Disk(disk) => {
+                    store(&mut regs, 20, &disk.sectors().to_le_bytes())?;
+                    store(&mut regs, 40, &disk.sector_size().to_le_bytes())?;
+                }
                 Backend::Network(nic) => store(&mut regs, 20, nic.mac())?,
             }
             if let Some(b) = regs.get(offset..).and_then(|s| s.get(..word.len())) {
@@ -564,6 +567,54 @@ mod tests {
             assert_eq!(status, [1]);
             assert_eq!(bus.irq(), [11, level]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn four_kn_reports_logical_geometry_and_addresses_in_512_byte_sectors() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("td-vmm-4kn")?;
+        let image = dir.path().join("disk");
+        let backing = File::create_new(&image)?;
+        backing.set_len(4608)?;
+        let mut disk = Block::install_target(&image, false)?;
+        assert!(disk.set_sector_size(4096).is_err());
+        drop(disk);
+        backing.set_len(8192)?;
+        backing.write_all_at(b"last block", 4096)?;
+        let mut disk = Block::install_target(&image, false)?;
+        disk.set_sector_size(4096)?;
+        let mem = File::create_new(dir.path().join("ram"))?;
+        mem.set_len(8192)?;
+        let mut device = Device::new(Backend::Disk(disk), 0xc001);
+        for (offset, expected) in [(0, (1 << 9) | (1 << 6) | (1 << 5)), (20, 16), (40, 4096)] {
+            let mut word = [0; 4];
+            device.register(offset, &mut word, true, &mem)?;
+            assert_eq!(u32::from_le_bytes(word), expected);
+        }
+        let Backend::Disk(disk) = device.backend else {
+            return Err(invalid("expected block device"));
+        };
+        mem.write_all_at(&8u64.to_le_bytes(), 8)?;
+        let chain = [
+            Descriptor {
+                addr: 0,
+                len: 16,
+                flags: 0,
+            },
+            Descriptor {
+                addr: 4096,
+                len: 4096,
+                flags: 2,
+            },
+            Descriptor {
+                addr: 16,
+                len: 1,
+                flags: 2,
+            },
+        ];
+        assert_eq!(disk.request(&mem, &chain, 1 << 6)?, 4097);
+        assert_eq!(read_at::<10>(&mem, 4096)?, *b"last block");
+        assert_eq!(read_at::<1>(&mem, 16)?, [0]);
         Ok(())
     }
 
