@@ -1312,15 +1312,16 @@ and publishes a new archive name with descriptor-bound no-replace rename.
 The tar confinement test pins those call sites. The other build-tool
 applets walk, read, write and spawn through safe standard-library APIs.
 
-Six modules are not td-util's own: `main.rs` reaches td-alloc, the
-engine's CRC, SHA-256, tar extractor and tar writer, and td-inflate's
-decoder by
+Seven modules are not td-util's own: `main.rs` reaches td-alloc, the
+engine's CRC, SHA-256, tar extractor, tar writer and bounded gzip file
+read, and td-inflate's decoder by
 `#[path = "../../td-alloc/src/lib.rs"]`,
 `#[path = "../../engine/src/crc32.rs"]`,
 `#[path = "../../engine/src/sha256.rs"]`,
 `#[path = "../../engine/src/tar_extract.rs"]`,
-`#[path = "../../engine/src/tar_write.rs"]` and
-`#[path = "../../td-inflate/src/gzip.rs"]`. Those six attributes are the
+`#[path = "../../engine/src/tar_write.rs"]`,
+`#[path = "../../engine/src/gzip_file.rs"]` and
+`#[path = "../../td-inflate/src/gzip.rs"]`. Those seven attributes are the
 only decoupling constructs the confinement scan admits, each pinned
 verbatim and removed exactly once before the scan refuses the rest,
 and the engine files themselves are scanned: no `unsafe` and no

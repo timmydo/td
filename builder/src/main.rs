@@ -50,7 +50,7 @@ mod gate_bodies;
 mod gate_inputs;
 mod gate_timing;
 mod gates;
-use td_engine::gzip;
+use td_engine::{gzip, gzip_file};
 mod host_bin;
 mod host_run;
 mod install_apps;
@@ -10251,8 +10251,8 @@ fn main() -> ExitCode {
         }
         // gzip-decompress: expand a gzip member stream with td's std-only reader.
         Some("gzip-decompress") if args.len() == 4 => {
-            let (gzip_file, out_file) = (&args[2], &args[3]);
-            match gzip::decompress_file(Path::new(gzip_file))
+            let (input, out_file) = (&args[2], &args[3]);
+            match gzip_file::decompress_file(Path::new(input))
                 .and_then(|bytes| std::fs::write(out_file, bytes).map_err(|e| e.to_string()))
             {
                 Ok(()) => ExitCode::SUCCESS,

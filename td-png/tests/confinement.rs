@@ -65,8 +65,7 @@ fn two_source_files_that_open_nothing_and_mount_checksums_inflate_and_deflate() 
         !shipped.contains("super::"),
         "encode.rs reaches past the root"
     );
-    // The included gzip.rs has a file entry point (`decompress_file`) that
-    // td-png never calls; td-png's own text names no I/O.
+    // td-png's own text names no I/O.
     let text = lib.replace("#![forbid(unsafe_code)]", "") + &encode;
     for word in [
         "unsafe",
@@ -80,7 +79,6 @@ fn two_source_files_that_open_nothing_and_mount_checksums_inflate_and_deflate() 
         "std::thread",
         "std::time",
         "File::",
-        "decompress_file",
     ] {
         assert!(!text.contains(word), "td-png's source names {word}");
     }

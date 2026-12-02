@@ -1,8 +1,11 @@
 # td-inflate
 
 One std-only, safe Rust inflater for gzip, zlib and raw DEFLATE. The
-library exposes bounded byte decoders and the existing bounded gzip file
-reader. `decompress_bytes_with_limit` decodes gzip, including concatenated
+library exposes bounded byte decoders and opens no file: the engine's
+`gzip_file.rs` reads a whole gzip file, refusing input past
+`MAX_GZIP_INPUT_BYTES`, for builder source extraction, td-net's Debian
+root layer and td-util's `tar -z`, which mounts it.
+`decompress_bytes_with_limit` decodes gzip, including concatenated
 members; `decompress_zlib_with_limit` decodes HTTP deflate (RFC 1950 zlib
 framing, not the nonstandard raw-DEFLATE variant). Both verify framing and
 checksums, refuse trailing data and stop before exceeding the supplied

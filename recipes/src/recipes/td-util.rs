@@ -27,8 +27,8 @@ use crate::types::{Recipe, Step};
 // od, uname, gzip/gunzip/zcat, cpio and gen_init_cpio. They are served by `td-util <applet>` like the
 // eleven above and get no `/bin` name. `find` and `xargs` are the retired
 // findutils words, so the ladder guard's TOOL_PROVIDER_BODIES names the three
-// bodies that serve them. main.rs's two `#[path]` includes reach the engine's
-// CRC and inflater, staged at the checkout's layout below.
+// bodies that serve them. main.rs's `#[path]` includes, ENGINE below, are
+// staged at the checkout's layout.
 //
 // The pager's three terminal ioctls, and flock's lock and descriptor
 // inheritance calls, are covered by UNSAFE.md section 7 and the crate's
@@ -109,9 +109,9 @@ const MODULES: &[(&str, &str)] = &[
     ("xargs", include_str!("../../../td-util/src/xargs.rs")),
 ];
 
-// The engine files main.rs reaches by `#[path = "../../engine/src/NAME.rs"]`:
-// its CRC, inflater and SHA-256, the ones source preparation trusts, and the
-// tar reader and writer. Staged at the
+// The files main.rs reaches by `#[path]` (td-alloc's, td-inflate's and the
+// engine's): its CRC, inflater, gzip file read and SHA-256, the ones source
+// preparation trusts, the tar reader and writer, and td-alloc. Staged at the
 // checkout's own layout so the relative path resolves.
 // Each with its staged path spelled out: builder/src/affected.rs reads this
 // text for the destination of every `#[path]` include it routes here.
@@ -135,6 +135,11 @@ const ENGINE: &[(&str, &str, &str)] = &[
         "gzip",
         "{src}/td-inflate/src/gzip.rs",
         include_str!("../../../td-inflate/src/gzip.rs"),
+    ),
+    (
+        "gzip_file",
+        "{src}/engine/src/gzip_file.rs",
+        include_str!("../../../engine/src/gzip_file.rs"),
     ),
     (
         "tar_write",

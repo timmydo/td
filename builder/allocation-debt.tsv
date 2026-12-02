@@ -254,6 +254,7 @@ engine/src/gpt.rs	allocating-constructor	1
 engine/src/gpt.rs	allocating-conversion	47
 engine/src/gpt.rs	allocation-macro	48
 engine/src/gpt.rs	unchecked-growth-or-clone	10
+engine/src/gzip_file.rs	allocation-macro	2
 engine/src/host_path.rs	allocating-conversion	3
 engine/src/host_path.rs	unchecked-growth-or-clone	1
 engine/src/iso9660.rs	allocating-constructor	2
@@ -1906,9 +1907,8 @@ td-image-transfer/src/main.rs	allocation-macro	1
 td-image-transfer/src/transfer.rs	allocating-conversion	1
 td-image-transfer/src/transfer.rs	allocation-macro	1
 td-image-transfer/src/transfer.rs	unchecked-growth-or-clone	10
-td-inflate/src/gzip.rs	allocating-constructor	1
-td-inflate/src/gzip.rs	allocating-conversion	25
-td-inflate/src/gzip.rs	allocation-macro	20
+td-inflate/src/gzip.rs	allocating-conversion	22
+td-inflate/src/gzip.rs	allocation-macro	14
 td-inflate/src/gzip.rs	heap-owner	1
 td-inflate/src/gzip.rs	unchecked-growth-or-clone	6
 td-init/src/bootmenu.rs	allocating-conversion	4

@@ -153,7 +153,8 @@ fn extract(gzip: bool, archive: Option<&str>, directory: Option<&str>) -> Result
     }
     let mask = process_umask()?;
     if gzip {
-        let bytes = crate::gzip::decompress_file_with_limit(Path::new(archive), MAX_GZIP_BYTES)?;
+        let bytes =
+            crate::gzip_file::decompress_file_with_limit(Path::new(archive), MAX_GZIP_BYTES)?;
         crate::tar_extract::extract_tar_reader_with_options(
             &mut Cursor::new(bytes),
             archive,

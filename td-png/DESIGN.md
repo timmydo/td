@@ -11,8 +11,8 @@ the environment or a clock.
 The inflater is td-inflate's (`td-inflate/src/gzip.rs`'s raw
 DEFLATE reader), and the checksums are the engine's (`engine/src/crc32.rs`),
 mounted by `#[path]` as td-util mounts them rather than copied: the one
-inflater td trusts for source preparation is the one that reads image data. `gzip.rs` carries a
-file entry point td-png never calls; td-png's own source opens nothing.
+inflater td trusts for source preparation is the one that reads image data.
+Neither it nor td-png's own source opens anything.
 The DEFLATE encoder is td-util's (`td-util/src/deflate.rs`, its gzip
 applet's), mounted the same way; its gzip framing is unused here.
 

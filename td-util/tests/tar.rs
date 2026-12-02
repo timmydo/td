@@ -105,7 +105,16 @@ fn refuses_bad_checksums_truncation_and_oversized_entries() {
     fs::write(d.join("input.tar.gz"), bytes).unwrap();
     let result = run(&d, &["tar", "-xzf", "input.tar.gz", "-C", "out"]);
     assert!(!result.status.success(), "{result:?}");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("decompress input.tar.gz: "), "{stderr}");
     assert!(fs::read_dir(d.join("out")).unwrap().next().is_none());
+    // A missing archive, and a directory named as one, fail naming it.
+    for unreadable in ["absent.tar.gz", "out"] {
+        let result = run(&d, &["tar", "-xzf", unreadable, "-C", "out"]);
+        assert!(!result.status.success(), "{result:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(&format!("read {unreadable}: ")), "{stderr}");
+    }
 }
 
 #[test]

@@ -40,9 +40,9 @@
 mod cat;
 mod cmp;
 mod cpio;
-// The engine's CRC and inflater, the ones source preparation trusts, rather
-// than a second copy. Std-only; the confinement tests below pin these two
-// attributes and scan both files.
+// The engine's CRC, inflater and the rest of ENGINE below, the ones source
+// preparation trusts, rather than a second copy. The confinement tests below
+// pin each attribute and scan each file.
 #[path = "../../td-alloc/src/lib.rs"]
 #[allow(dead_code)]
 mod allocation;
@@ -83,6 +83,10 @@ mod gz;
     )
 )]
 mod gzip;
+// The engine's bounded read of a gzip file, for `tar -z`.
+#[path = "../../engine/src/gzip_file.rs"]
+#[allow(dead_code)]
+mod gzip_file;
 mod hwcheck;
 mod less;
 mod od;
@@ -410,6 +414,10 @@ mod confinement {
         (
             "gzip.rs",
             concat!("#[", "path=\"../../td-inflate/src/gzip.rs\"]"),
+        ),
+        (
+            "gzip_file.rs",
+            concat!("#[", "path=\"../../engine/src/gzip_file.rs\"]"),
         ),
         (
             "tar_write.rs",

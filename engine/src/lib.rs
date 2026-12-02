@@ -22,9 +22,11 @@
 //! The `gzip` module mounts td-inflate's one std-only implementation shared
 //! by builder source extraction, `td-net`'s bounded OSTree acquisition
 //! (on the target only through `td-app`) and the `ostree_deploy`
-//! materializer; `xz` is its LZMA2
-//! counterpart, shared by builder source extraction and `td-net`'s Debian
-//! index resolution. td-util and PNG consumers mount td-inflate as source.
+//! materializer. td-inflate opens no file, so `gzip_file` reads one whole
+//! for builder source extraction, td-net's Debian root layer and td-util's
+//! `tar -z`, which mounts it. `xz` is its LZMA2 counterpart, shared by
+//! builder source extraction and `td-net`'s Debian index resolution.
+//! td-util and PNG consumers mount td-inflate as source.
 //!
 //! `elf` (the read-only ELF inspection), `dynamic_application` (the
 //! offline loader-graph validator) and `ostree_deploy` moved here from the
@@ -78,6 +80,7 @@ pub mod flathub_app;
 pub mod gpt;
 #[path = "../../td-inflate/src/gzip.rs"]
 pub mod gzip;
+pub mod gzip_file;
 pub mod host_path;
 pub mod image_chunks;
 pub mod iso9660;
@@ -149,6 +152,74 @@ mod account_name_grammar {
         assert!(admitted_any);
         assert_eq!(admitted(&"a".repeat(64)), (true, true));
         assert_eq!(admitted(&"a".repeat(65)), (false, false));
+    }
+}
+
+/// The bounded gzip file read, which td-util's `tar -z` mounts too.
+#[cfg(test)]
+mod gzip_file_reader {
+    #![allow(clippy::unwrap_used)]
+
+    use crate::gzip::MAX_GZIP_INPUT_BYTES;
+    use crate::gzip_file::{decompress_file, decompress_file_with_limit};
+    use crate::test_temp::TempDir;
+    use std::fs::{self, File};
+
+    /// `data` as one gzip member holding one stored DEFLATE block.
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        let len = u16::try_from(data.len()).unwrap();
+        let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 0x01];
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(data);
+        out.extend_from_slice(&crate::crc32::crc32(data).to_le_bytes());
+        out.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn a_file_decodes_and_its_output_limit_holds() {
+        let dir = TempDir::new("td-engine-gzip-file").unwrap();
+        let path = dir.join("hello.gz");
+        fs::write(&path, gzip(b"hello")).unwrap();
+        assert_eq!(decompress_file(&path).unwrap(), b"hello");
+        assert_eq!(decompress_file_with_limit(&path, 5).unwrap(), b"hello");
+        let refused = decompress_file_with_limit(&path, 4).unwrap_err();
+        assert!(
+            refused.starts_with(&format!("decompress {}: ", path.display())),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn what_cannot_be_read_names_the_path() {
+        let dir = TempDir::new("td-engine-gzip-file").unwrap();
+        for path in [dir.join("absent.gz"), dir.path().to_path_buf()] {
+            let error = decompress_file(&path).unwrap_err();
+            assert!(
+                error.starts_with(&format!("read {}: ", path.display())),
+                "{error}"
+            );
+        }
+    }
+
+    /// Sparse files, so neither costs its length on disk: one byte past
+    /// the input limit is refused, and one at it is read and handed to the
+    /// decoder, which finds no gzip in the zeros.
+    #[test]
+    fn the_input_limit_is_inclusive() {
+        let dir = TempDir::new("td-engine-gzip-file").unwrap();
+        let path = dir.join("big.gz");
+        let file = File::create(&path).unwrap();
+        file.set_len(MAX_GZIP_INPUT_BYTES + 1).unwrap();
+        let error = decompress_file(&path).unwrap_err();
+        assert_eq!(error, format!("read {}: file too large", path.display()));
+        file.set_len(MAX_GZIP_INPUT_BYTES).unwrap();
+        let error = decompress_file(&path).unwrap_err();
+        assert!(
+            error.starts_with(&format!("decompress {}: ", path.display())),
+            "{error}"
+        );
     }
 }
 

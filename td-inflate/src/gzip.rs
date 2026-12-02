@@ -5,9 +5,6 @@
 
 use crate::allocation;
 use crate::crc32::crc32;
-use std::fs::File;
-use std::io::Read;
-use std::path::Path;
 
 /// Allocation-free errors from the hostile-input raw decoder.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -67,47 +64,6 @@ const DIST_EXTRA: [u8; 30] = [
 const CODE_LENGTH_ORDER: [usize; 19] = [
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
 ];
-
-pub fn decompress_file(path: &Path) -> Result<Vec<u8>, String> {
-    decompress_file_with_limit(path, MAX_GZIP_OUTPUT_BYTES)
-}
-
-pub fn decompress_file_with_limit(path: &Path, max_output_bytes: usize) -> Result<Vec<u8>, String> {
-    let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    let len = file
-        .metadata()
-        .map_err(|e| format!("stat {}: {e}", path.display()))?
-        .len();
-    if len > MAX_GZIP_INPUT_BYTES {
-        return Err(format!(
-            "gzip input {} is too large: {len} bytes exceeds {} byte limit",
-            path.display(),
-            MAX_GZIP_INPUT_BYTES
-        ));
-    }
-    let cap =
-        usize::try_from(len).map_err(|_| "gzip input length did not fit usize".to_string())?;
-    let mut input = Vec::with_capacity(cap);
-    let mut limited = file.take(
-        MAX_GZIP_INPUT_BYTES
-            .checked_add(1)
-            .ok_or_else(|| "gzip input limit overflow".to_string())?,
-    );
-    limited
-        .read_to_end(&mut input)
-        .map_err(|e| format!("read {}: {e}", path.display()))?;
-    let read_len =
-        u64::try_from(input.len()).map_err(|_| "gzip input length did not fit u64".to_string())?;
-    if read_len > MAX_GZIP_INPUT_BYTES {
-        return Err(format!(
-            "gzip input {} grew past {} byte limit while reading",
-            path.display(),
-            MAX_GZIP_INPUT_BYTES
-        ));
-    }
-    decompress_bytes_with_limit(&input, max_output_bytes)
-        .map_err(|e| format!("decompress {}: {e}", path.display()))
-}
 
 pub fn decompress_bytes(input: &[u8]) -> Result<Vec<u8>, String> {
     decompress_bytes_with_limit(input, MAX_GZIP_OUTPUT_BYTES)

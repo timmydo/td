@@ -946,7 +946,7 @@ fn resolve_lock(path: &Path) -> Result<(), String> {
         &layer_path,
         &layer_hex,
     )?;
-    let tar = td_engine::gzip::decompress_file(&layer_path)?;
+    let tar = td_engine::gzip_file::decompress_file(&layer_path)?;
     let status = tar_member(&tar, STATUS_PATH)
         .ok_or_else(|| format!("the image layer has no {STATUS_PATH}"))?;
     let installed = parse_status(std::str::from_utf8(status).map_err(|_| "status is not UTF-8")?)?;
