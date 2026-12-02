@@ -2245,7 +2245,7 @@ td-mail/src/ui/views/email_list.rs	unchecked-growth-or-clone	91
 td-mail/src/ui/views/email_view.rs	allocating-conversion	42
 td-mail/src/ui/views/email_view.rs	allocation-macro	44
 td-mail/src/ui/views/email_view.rs	heap-owner	4
-td-mail/src/ui/views/email_view.rs	unchecked-growth-or-clone	53
+td-mail/src/ui/views/email_view.rs	unchecked-growth-or-clone	52
 td-mail/src/ui/views/mailbox_list.rs	allocating-conversion	20
 td-mail/src/ui/views/mailbox_list.rs	allocation-macro	46
 td-mail/src/ui/views/mailbox_list.rs	heap-owner	4

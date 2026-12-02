@@ -185,7 +185,11 @@ viewBox's, else 300 by 150.
 **The intrinsic size.** `intrinsic()` gives width, height and ratio for
 layout. The ratio comes from the width and height when both are
 positive, else from the viewBox. A ratio with no size is a valid answer,
-and layout's default object size then applies.
+and layout's default object size then applies. `attribute_length` reads
+one `width` or `height` attribute as the root's is read for that size,
+in CSS px, font-relative units at the initial font size, none for a
+percentage, a negative or anything else: td-layout lays an inline
+drawing's attributes by it, before the drawing is read.
 
 **Ops.** `ops()` lists ops in paint order. `ops().len()` is at most
 `MAX_OPS`. There are three kinds:

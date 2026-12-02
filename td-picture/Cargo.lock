@@ -80,6 +80,7 @@ dependencies = [
  "td-dom",
  "td-html",
  "td-math",
+ "td-svg",
 ]
 
 [[package]]

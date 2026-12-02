@@ -11,6 +11,7 @@ td-html = { path = "../td-html" }
 td-css = { path = "../td-css" }
 td-dom = { path = "../td-dom" }
 td-math = { path = "../td-math" }
+td-svg = { path = "../td-svg" }
 [package.metadata.td-gate]
 clippy-all-targets = true
 # The binary's data grows with how many tests run at once, which libtest

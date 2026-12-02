@@ -959,6 +959,15 @@ impl Laid {
         self.fit_box(node).or_else(|| self.short_box(node))
     }
 
+    /// The color of `node`'s box, red, green, blue and alpha: what an
+    /// inline drawing's `currentColor` is painted as; none with no box.
+    pub fn color(&self, node: NodeId) -> Option<[u8; 4]> {
+        let styled = self.styled();
+        let style = styled.node_of(styled.box_of(node)?)?.style;
+        let color = styled.style(style)?.color();
+        Some([color.red, color.green, color.blue, color.alpha])
+    }
+
     /// The size in CSS px of the box `laid_box` gives in device pixels,
     /// as `replaced` gives it: the viewport an inline drawing laid there
     /// reads.
@@ -1096,6 +1105,23 @@ impl Laid {
             .filter(|g| g.replaced)
             .map(|g| (g.node, g.content.width, g.content.height));
         inline.chain(blocks)
+    }
+
+    /// The box in CSS px each of `nodes`, `(node index, slot)` pairs,
+    /// is first laid in, into `boxes[slot]`, found in one pass over what
+    /// it replaced: `nodes` is sorted here, and a slot with no box is left
+    /// as it was. Callers supply both, so nothing is allocated.
+    pub fn replaced_boxes(&self, nodes: &mut [(usize, usize)], boxes: &mut [Option<(f64, f64)>]) {
+        nodes.sort_unstable();
+        for (node, width, height) in self.replaced() {
+            let Ok(found) = nodes.binary_search_by_key(&node.index(), |&(node, _)| node) else {
+                continue;
+            };
+            let slot = nodes.get(found).and_then(|&(_, at)| boxes.get_mut(at));
+            if let Some(slot) = slot {
+                slot.get_or_insert((width, height));
+            }
+        }
     }
 
     pub fn line_spans(&self) -> &[Span] {

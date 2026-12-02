@@ -39,6 +39,7 @@ dependencies = [
  "td-dom",
  "td-html",
  "td-math",
+ "td-svg",
 ]
 
 [[package]]
@@ -48,3 +49,13 @@ version = "0.1.0"
 [[package]]
 name = "td-std"
 version = "0.1.0"
+
+[[package]]
+name = "td-svg"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-css",
+ "td-html",
+ "td-math",
+]

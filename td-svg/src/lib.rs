@@ -23,6 +23,15 @@ pub use td_css::conditions::Environment;
 
 use td_alloc::{Budget, BudgetVec};
 
+/// A root `width` or `height` attribute as td-svg reads it for the
+/// drawing's own size (`Drawing::intrinsic`): one length in CSS px, a
+/// font-relative unit at the initial font size (`1em` is 16, `72pt` 96);
+/// none for a percentage, a negative or anything else, as layout then
+/// takes no size from it.
+pub fn attribute_length(text: &str) -> Option<f64> {
+    number::absolute(text).filter(|px| *px >= 0.0)
+}
+
 /// The largest magnitude of any f32 a drawing holds; every one is finite
 /// (DESIGN.md §3).
 pub const MAX_VALUE: f32 = 1.0e9;

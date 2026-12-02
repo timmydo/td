@@ -1,7 +1,8 @@
 //! td-mail's page thread (README.md, "HTML mail" and "Memory"): a
-//! message's pages are made, laid out again for its pictures, and its
-//! pictures decoded here, one job at a time, never on the window's
-//! thread, so hostile HTML or a large picture does not stop the window.
+//! message's pages are made, laid out again for its pictures, its
+//! pictures decoded and its inline drawings painted here, one job at a
+//! time, never on the window's thread, so hostile HTML or a large
+//! picture does not stop the window.
 //! The window asks and goes on painting what it has; it takes the answer
 //! when its loop polls (`Pending::take`). A job's payload waits in its
 //! slot, not in the queue, so a job let go gives its payload up at once;
@@ -20,7 +21,7 @@ use td_alloc::{Budget, BudgetShared};
 use td_page::pipeline::Refusal;
 
 use super::page::{LayJob, MakeJob, Paged, Relaid};
-use super::pictures::{Decode, Decoded};
+use super::pictures::{Decode, Decoded, Draw, Drew};
 
 /// What the jobs' slots are charged to: a slot and its lock each, about
 /// a kilobyte, one alive for each job asked and not yet run or taken.
@@ -31,6 +32,7 @@ pub enum Job {
     Make(Answering<MakeJob, Option<Paged>>),
     Lay(Answering<LayJob, Result<Relaid, Refusal>>),
     Decode(Answering<Decode, Decoded>),
+    Draw(Answering<Draw, Drew>),
     #[cfg(test)]
     Test(Answering<tests::Probe, tests::Answer>),
 }
@@ -142,6 +144,7 @@ fn run(job: Job) {
         Job::Make(job) => job.answer(|job, cancel| job.run(cancel)),
         Job::Lay(job) => job.answer(|job, cancel| job.run(cancel)),
         Job::Decode(job) => job.answer(|job, cancel| job.run(cancel)),
+        Job::Draw(job) => job.answer(|job, cancel| job.run(cancel)),
         #[cfg(test)]
         Job::Test(job) => job.answer(tests::Probe::run),
     }

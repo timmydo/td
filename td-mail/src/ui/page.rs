@@ -33,13 +33,14 @@ use td_page::view::{Pane, View};
 use td_ui::prose::{Faces, Metrics};
 use td_ui::raster::{Draw, Primitive, Rect, Scale, TextFamily, BORDER, PAPER};
 
-/// The pictures come that `tree`'s `img`s name among `names`', by node,
-/// charged to the page's `budget`, and how many: none when none is named
-/// or td-alloc refuses.
+/// The pictures come that `tree`'s `img`s name among `names`', and for
+/// the message's page its inline drawings painted, by node, charged to
+/// the page's `budget`, and how many: none when none is or td-alloc
+/// refuses.
 fn set_of(tree: &Tree, budget: &Budget, pictures: &Come, names: Names) -> Option<(Set, u32)> {
     let mut shown = BudgetVec::new(budget).ok()?;
     for &node in tree.pictures() {
-        let Some(inline) = tree.src(node).and_then(|src| pictures.of(names, src)) else {
+        let Some(inline) = pictures.at(names, tree, node) else {
             continue;
         };
         shown
@@ -224,10 +225,12 @@ pub struct LayJob {
     scale: Scale,
 }
 
-/// What a `LayJob` laid again: the HTML page, the band, or both.
+/// What a `LayJob` laid again: the HTML page, the band, or both, and
+/// how many drawings painted again it was laid with.
 pub struct Relaid {
     page: Option<Page>,
     band: Option<Page>,
+    repainted: usize,
 }
 
 /// `again` laid with the pictures come that it names among `names`'.
@@ -260,7 +263,11 @@ impl LayJob {
             .band
             .map(|again| lay_again(again, &self.pictures, Names::Attached, &mut measure, cancel))
             .transpose()?;
-        Ok(Relaid { page, band })
+        Ok(Relaid {
+            page,
+            band,
+            repainted: self.pictures.repainted(),
+        })
     }
 }
 
@@ -386,6 +393,11 @@ pub struct Paged {
     /// How many of the message's pictures had come when it was made: one
     /// more come, it is made again.
     pictures: usize,
+    /// How many of its drawings had been painted again when its page was
+    /// laid (`Come::repainted`).
+    repainted: usize,
+    /// The attachments it shows below, hashed (`band_hash`).
+    band_of: u64,
     /// The limit the message's HTML was refused by at every rung, or its
     /// text page by, when it was: td-mail's notice is shown in its place.
     pub refused: Option<&'static str>,
@@ -536,6 +548,7 @@ impl Paged {
             }
             Err(Refusal::Cancelled) => return None,
         };
+        let band_of = band_hash(band.iter().map(|(at, name)| (*at, name.as_str())));
         // The band refused, the message is shown without it.
         let band = match Self::band(band, want, &mut measure, pictures, cancel, &budget) {
             Err(Refusal::Cancelled) => return None,
@@ -560,6 +573,8 @@ impl Paged {
             named: false,
             cut,
             pictures: pictures.map_or(0, Come::count),
+            repainted: pictures.map_or(0, Come::repainted),
+            band_of,
             refused,
             measure: RefCell::new(measure),
             scratch: RefCell::new(Scratch::new_empty()),
@@ -586,6 +601,22 @@ impl Paged {
         let markup = BudgetShared::new(budget, markup)?;
         let page = pipeline::markup_page(markup, want, measure, cancel, budget)?;
         with_pictures(page, pictures, Names::Attached, want, measure, cancel).map(Some)
+    }
+
+    /// The message's page, as made: its tree, and its layout, if laid.
+    pub fn page(&self) -> &Page {
+        &self.page
+    }
+
+    /// How many of the message's pictures had come when it was laid
+    /// (`Pictures::count`).
+    pub fn pictures_come(&self) -> usize {
+        self.pictures
+    }
+
+    /// Whether it is the message `key`'s, at any frame.
+    pub fn of_key(&self, key: &str) -> bool {
+        self.key.as_str() == key
     }
 
     /// Whether it is the message `key` laid out for `rect` at `scale`.
@@ -677,6 +708,18 @@ impl Paged {
         } else {
             below
         }
+    }
+
+    /// How far it is scrolled, in device pixels.
+    #[cfg(test)]
+    pub fn y(&self) -> i64 {
+        self.y
+    }
+
+    /// Whether attachments are laid below the page.
+    #[cfg(test)]
+    pub fn has_band(&self) -> bool {
+        self.band.is_some()
     }
 
     fn band_laid(&self) -> Option<&Laid> {
@@ -1009,6 +1052,9 @@ pub struct Held {
     in_frame: Duration,
     /// The page shown last is the message's text, not its HTML.
     text: bool,
+    /// Pages were made, or laid again, and shown since the view last
+    /// took this (`take_shown`), by its own poll or within a frame's wait.
+    shown: bool,
 }
 
 impl Default for Held {
@@ -1020,6 +1066,7 @@ impl Default for Held {
             beside: None,
             in_frame: IN_FRAME,
             text: false,
+            shown: false,
         }
     }
 }
@@ -1062,16 +1109,37 @@ fn frame(key: &str, rect: Rect, scale: Scale) -> Tried {
     (hasher.finish(), rect, scale.value())
 }
 
-/// How many of `tree`'s `img`s name one of the pictures come among
-/// `names`'.
+/// How many of `tree`'s pictures show one of those come among `names`':
+/// an `img` naming one, or for the message's page a drawing painted.
 fn named(tree: &Tree, come: &Come, names: Names) -> usize {
     tree.pictures()
         .iter()
-        .filter(|&&node| {
-            tree.src(node)
-                .is_some_and(|src| come.of(names, src).is_some())
-        })
+        .filter(|&&node| come.at(names, tree, node).is_some())
         .count()
+}
+
+/// Whether the message's shown page is laid again for the pictures
+/// `come`: they show more of its pictures than its layout lays, or paint
+/// again drawings it laid measured only, which name no more.
+fn page_wants(paged: &Paged, come: &Come) -> bool {
+    let tree = &paged.page.tree;
+    let drawn = || {
+        tree.pictures()
+            .iter()
+            .any(|&node| come.drawn(node).is_some())
+    };
+    wants_more(&paged.page, come, Names::Cid) || (come.repainted() > paged.repainted && drawn())
+}
+
+/// The attachments `band` names, hashed: pages made with others are made
+/// again, as a page's names move one from below it into it.
+fn band_hash<'a>(band: impl Iterator<Item = (usize, &'a str)>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for (at, name) in band {
+        at.hash(&mut hasher);
+        name.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// Whether the pictures come name more of `page`'s `img`s among
@@ -1124,9 +1192,17 @@ impl Held {
     /// job asked is cancelled.
     pub fn clear(&mut self) {
         self.asked = None;
+        self.shown = false;
         self.paged = None;
         self.refused = None;
         self.beside = None;
+    }
+
+    /// Whether pages were made, or laid again, and shown since this was
+    /// last asked, once: the view's cue to name the pictures they hold,
+    /// or paint again the drawings they lay, whichever path shows them.
+    pub fn take_shown(&mut self) -> bool {
+        std::mem::take(&mut self.shown)
     }
 
     /// Whether pages are asked of the page thread and not yet come.
@@ -1173,11 +1249,15 @@ impl Held {
     ) {
         self.text = matches!(content, Content::Text(_));
         let count = pictures.map_or(0, Pictures::count);
+        let below = pictures.filter(|_| band);
+        let band_of = band_hash(below.into_iter().flat_map(Pictures::below));
         let same = self.get().filter(|paged| paged.is(key, rect, scale));
-        if same.is_some_and(|paged| paged.pictures == count) {
+        // Pages showing other attachments below are made again whole.
+        let fresh = same.filter(|paged| paged.band_of == band_of);
+        if fresh.is_some_and(|paged| paged.pictures == count) {
             return;
         }
-        let laid = same.is_some();
+        let laid = fresh.is_some();
         let frame = frame(key, rect, scale);
         // Where the frame's pages were read: the shown ones', or those a
         // remake of the same frame still asked carries.
@@ -1194,6 +1274,7 @@ impl Held {
         let mut hasher = DefaultHasher::new();
         key.hash(&mut hasher);
         count.hash(&mut hasher);
+        band_of.hash(&mut hasher);
         let tried = (hasher.finish(), rect, scale.value());
         if self.refused == Some(tried) || self.asked.as_ref().is_some_and(|a| a.tried == tried) {
             return;
@@ -1205,14 +1286,17 @@ impl Held {
             // beyond those it lays (a background's, a link's, or the page
             // stepped down to its text) change nothing it lays.
             let named = come.as_ref().is_some_and(|come| {
-                wants_more(&paged.page, come, Names::Cid)
+                page_wants(paged, come)
                     || paged
                         .band
                         .as_ref()
                         .is_some_and(|band| wants_more(band, come, Names::Attached))
             });
             if !named {
+                // Shown with all come, as laid again would be: the view
+                // may paint again the drawings it lays.
                 paged.pictures = count;
+                self.shown = true;
                 return;
             }
         }
@@ -1233,7 +1317,7 @@ impl Held {
         }
         self.paged = None;
         let job = (|| {
-            let band = match pictures.filter(|_| band) {
+            let band = match below {
                 Some(pictures) => pictures.attachments()?,
                 None => Vec::new(),
             };
@@ -1285,7 +1369,7 @@ impl Held {
         scale: Scale,
     ) -> Option<Pending<LayJob, Result<Relaid, Refusal>>> {
         let paged = self.paged.as_ref()?;
-        let page = if wants_more(&paged.page, &come, Names::Cid) {
+        let page = if page_wants(paged, &come) {
             Some(again_of(&paged.page)?)
         } else {
             None
@@ -1321,6 +1405,7 @@ impl Held {
                 };
                 self.asked = None;
                 self.refused = made.is_none().then_some(tried);
+                self.shown |= made.is_some();
                 self.paged = made;
                 // Made again whole for the same frame, the pages are put
                 // back where they were read: the same HTML, the same links.
@@ -1363,12 +1448,14 @@ impl Held {
                     (Some(paged), Ok(relaid)) => {
                         if let Some(page) = relaid.page {
                             paged.page = page;
+                            paged.repainted = relaid.repainted;
                         }
                         if let Some(band) = relaid.band {
                             paged.band = Some(band);
                         }
                         paged.pictures = come;
                         paged.y = paged.y.clamp(0, paged.most());
+                        self.shown = true;
                     }
                     // Refused beside the shown layout, the pages are made
                     // again whole at the next frame, and for any picture
@@ -1440,6 +1527,13 @@ impl Held {
             Some(Asking::Lay(pending, _)) => pending.wait_ready(),
             None => {}
         }
+    }
+
+    /// Waits `wait` at most for the pages a frame asks, as the window does
+    /// (`IN_FRAME`), rather than the tests' none.
+    #[cfg(test)]
+    pub fn wait_in_frames(&mut self, wait: Duration) {
+        self.in_frame = wait;
     }
 
     /// `poll`, waited for: the tests'.
@@ -1735,6 +1829,74 @@ mod tests {
             &pictures.come().expect("come"),
             Names::Cid
         ));
+    }
+
+    /// An attachment the page names by `cid:` is the page's to show: the
+    /// pages made before the page was read for its names show it below,
+    /// and are made again without it once it is.
+    #[test]
+    fn an_attachment_the_page_names_leaves_the_band() {
+        let (message, mut pictures) = crate::ui::pictures::tests::logo_and_photo();
+        let html = Content::Html("<p>see <img src='cid:logo@x'></p>");
+        pictures.show_html(true);
+        let show = |held: &mut Held, pictures: &Pictures| {
+            let one = Scale::default();
+            held.show(
+                "m",
+                "Subject: Hi",
+                html,
+                BODY,
+                one,
+                None,
+                Some(pictures),
+                true,
+            );
+            held.settle();
+        };
+        let mut held = Held::default();
+        show(&mut held, &pictures);
+        let shown = text(held.get().expect("shown"));
+        assert!(shown.contains("logo.png"), "{shown}");
+        assert!(shown.contains("photo.png"), "{shown}");
+        let tree = &held.get().expect("shown").page.tree;
+        pictures.name(&message, Some(tree)).expect("named");
+        show(&mut held, &pictures);
+        let shown = text(held.get().expect("shown"));
+        assert!(!shown.contains("logo.png"), "{shown}");
+        assert!(shown.contains("photo.png"), "{shown}");
+    }
+
+    /// A drawing painted again lays again a page with drawings, and not
+    /// one with none to lay, as a page stepped down to its text.
+    #[test]
+    fn a_repaint_lays_again_only_a_page_with_drawings() {
+        let html = "<body style=margin:0><svg><rect width=99 height=99 fill=red /></svg>";
+        let sized = "<body style=margin:0><svg width=40 height=20>\
+                     <rect width=99 height=99 fill=red /></svg>";
+        let pictures = crate::ui::pictures::tests::repainted(html, sized);
+        let come = pictures.come().expect("come");
+        assert!(come.repainted() > 0);
+        assert!(page_wants(&made("Subject: Hi", html), &come));
+        assert!(!page_wants(&made("Subject: Hi", "<p>no drawing"), &come));
+    }
+
+    /// Pictures come that the shown page lays none of still cue the
+    /// view that it is shown with them all: drawings waiting for such a
+    /// page are painted again.
+    #[test]
+    fn pictures_the_page_lays_none_of_still_cue_the_view() {
+        use crate::ui::pictures::tests::{come, png};
+        let one = Scale::default();
+        let html = "<p>no picture</p>";
+        let mut held = Held::default();
+        held.show_html("m", "Subject: Hi", html, BODY, one, None, None);
+        held.settle();
+        assert!(held.take_shown());
+        let pictures = come("logo@x", &png(4, 4));
+        held.show_html("m", "Subject: Hi", html, BODY, one, None, Some(&pictures));
+        assert!(!held.working());
+        assert_eq!(held.get().expect("shown").pictures_come(), pictures.count());
+        assert!(held.take_shown());
     }
 
     /// A `cid:` picture that comes after the band's lays the message's
@@ -2266,6 +2428,7 @@ mod tests {
         // in the same frame: none later is asked for.
         let mut held = Held {
             in_frame: Duration::from_secs(60),
+            shown: false,
             ..Held::default()
         };
         show(&mut held, None);
@@ -2278,6 +2441,65 @@ mod tests {
             held.get().map(|paged| (paged.pictures, paged.y)),
             Some((1, y))
         );
+    }
+
+    /// Pages laid with pictures whose drawing was painted again are laid
+    /// with all of them: their count is the pictures' own, so a page made
+    /// with them, for a new frame or whole after a layout beside it was
+    /// refused, is neither laid nor made again for the same frame.
+    #[test]
+    fn a_page_made_with_a_drawing_painted_again_is_laid_no_more() {
+        let one = Scale::default();
+        let html = format!(
+            "<body style=margin:0><svg><rect width=10 height=10 fill=red /></svg>{}",
+            "<div style='color:#123'>a</div>".repeat(400)
+        );
+        let sized = html.replace("<svg>", "<svg width=300 height=150>");
+        let pictures = crate::ui::pictures::tests::repainted(&html, &sized);
+        // Made for a new frame with them, as after a resize.
+        let mut held = Held::default();
+        held.show_html("m", "Subject: Hi", &html, BODY, one, None, Some(&pictures));
+        held.settle();
+        assert_eq!(held.get().map(|paged| paged.pictures), Some(2));
+        held.show_html("m", "Subject: Hi", &html, BODY, one, None, Some(&pictures));
+        assert!(!held.working(), "laid again for the frame it was made for");
+
+        // Made whole after its layout beside was refused, at the least
+        // budget the page is made whole in.
+        let styled = |limit| {
+            Paged::make("m", "Subject: Hi", &html, BODY, one, None, limit, None)
+                .is_some_and(|paged| paged.note().is_none())
+        };
+        let (mut low, mut high) = (1usize << 16, BUDGET);
+        while high - low > 64 {
+            let mid = low + (high - low) / 2;
+            if styled(mid) {
+                high = mid;
+            } else {
+                low = mid;
+            }
+        }
+        let show = |held: &mut Held, pictures: Option<&Pictures>| {
+            held.show_html_within("m", "Subject: Hi", &html, BODY, one, None, high, pictures);
+        };
+        let mut held = Held::default();
+        show(&mut held, None);
+        held.settle();
+        show(&mut held, Some(&pictures));
+        assert!(held.working());
+        held.settle();
+        assert!(held.beside.is_some());
+        let mut jobs = 0;
+        for _ in 0..4 {
+            show(&mut held, Some(&pictures));
+            if held.working() {
+                jobs += 1;
+                held.settle();
+            }
+        }
+        assert_eq!(jobs, 1, "made whole once");
+        let made = held.get().expect("made whole");
+        assert_eq!((made.pictures, made.note()), (2, None));
     }
 
     /// td-mail takes an `img`'s `src` alone: one with only a `srcset` is
@@ -2400,6 +2622,7 @@ mod tests {
         let one = Scale::default();
         let mut held = Held {
             in_frame: Duration::from_secs(60),
+            shown: false,
             ..Held::default()
         };
         held.show_html("m", "Subject: Hi", "<p>a", BODY, one, None, None);

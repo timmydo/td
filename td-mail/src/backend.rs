@@ -1056,8 +1056,9 @@ fn queue_offline(
 }
 
 /// Part `blob_id`'s bytes, a picture of `content_type`, from the account's
-/// own download URL, the fetch service asked to refuse a body past
-/// `limit`; kept in memory, never written.
+/// own download URL, on the account's own origin, as is every redirect
+/// it follows, the fetch service asked to refuse a body past `limit`;
+/// kept in memory, never written.
 fn fetch_picture(
     client: &JmapClient,
     blob_id: &str,
@@ -1065,7 +1066,7 @@ fn fetch_picture(
     limit: u64,
 ) -> Result<Vec<u8>, String> {
     client
-        .download_blob(blob_id, "picture", content_type, Some(limit))
+        .download_picture(blob_id, content_type, limit)
         .map_err(|e| td_alloc::format(format_args!("{e}")).unwrap_or_default())
         .and_then(|bytes| {
             if bytes.len() as u64 > limit {
@@ -4758,6 +4759,101 @@ mod tests {
         let server = serve(&listener, vec![0; 65]);
         assert!(fetch_picture(&client, "blob-2", "image/png", 64).is_err());
         assert!(server.join().unwrap().contains("limit 64\n"));
+    }
+
+    /// A picture is fetched only from the account's own origin, its
+    /// scheme, host and port: a redirect within it is followed, and one
+    /// to any other origin is refused before any request goes there, so
+    /// the picture is not shown and the fetch service is asked nothing
+    /// more; a download URL elsewhere is not asked at all.
+    #[test]
+    fn a_picture_is_fetched_only_from_the_accounts_origin() {
+        use std::io::{BufRead, Write};
+        use std::os::unix::net::UnixListener;
+        use std::time::{Duration, Instant};
+        let _env = crate::testing::env_lock();
+        let dir = td_fs::TempDir::new("mail-picture-origin").unwrap();
+        std::env::set_var("XDG_RUNTIME_DIR", dir.path());
+        std::fs::create_dir(dir.join("td-fetch")).unwrap();
+        let listener = UnixListener::bind(dir.join("td-fetch/socket")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        // Answers the requests `replies` come for, in turn, within a
+        // second each: the head of each request asked.
+        let serve = |listener: &UnixListener, replies: Vec<Vec<u8>>| {
+            let listener = listener.try_clone().unwrap();
+            thread::spawn(move || {
+                let mut heads = Vec::new();
+                for reply in replies {
+                    let deadline = Instant::now() + Duration::from_secs(1);
+                    let mut socket = loop {
+                        match listener.accept() {
+                            Ok((socket, _)) => break Some(socket),
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                if Instant::now() > deadline {
+                                    break None;
+                                }
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(error) => panic!("accept: {error}"),
+                        }
+                    };
+                    let Some(socket) = socket.as_mut() else {
+                        break;
+                    };
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+                    let mut head = String::new();
+                    loop {
+                        let mut line = String::new();
+                        assert!(reader.read_line(&mut line).unwrap() > 0);
+                        head.push_str(&line);
+                        if line.starts_with("body ") {
+                            break;
+                        }
+                    }
+                    let _ = socket.write_all(&reply);
+                    heads.push(head);
+                }
+                heads
+            })
+        };
+        let moved = |location: &str| {
+            format!("td-fetch 1\nstatus 302\nheader location: {location}\nbody 0\n\n").into_bytes()
+        };
+        let png = b"td-fetch 1\nstatus 200\nbody 4\n\n\x89PNG".to_vec();
+        let client = JmapClient::downloading_for_tests(
+            "https://mail.invalid/download/{accountId}/{blobId}/{name}?type={type}",
+        );
+        // Within the origin, its port the scheme's own spelled out.
+        let server = serve(
+            &listener,
+            vec![moved("https://MAIL.invalid:443/elsewhere/p"), png.clone()],
+        );
+        let fetched = fetch_picture(&client, "b1", "image/png", 64);
+        let heads = server.join().unwrap();
+        assert_eq!(fetched.as_deref(), Ok(&b"\x89PNG"[..]));
+        assert_eq!(heads.len(), 2);
+        assert!(heads[1].contains("url https://MAIL.invalid:443/elsewhere/p\n"));
+        for elsewhere in [
+            "https://other.invalid/p",
+            "http://mail.invalid/p",
+            "https://mail.invalid:8443/p",
+            "//other.invalid/p",
+        ] {
+            let server = serve(&listener, vec![moved(elsewhere), png.clone()]);
+            let fetched = fetch_picture(&client, "b1", "image/png", 64);
+            let heads = server.join().unwrap();
+            assert!(fetched.is_err(), "{elsewhere}");
+            assert_eq!(heads.len(), 1, "{elsewhere}");
+        }
+        let off = JmapClient::downloading_for_tests(
+            "https://cdn.invalid/download/{accountId}/{blobId}/{name}?type={type}",
+        );
+        let server = serve(&listener, vec![png.clone()]);
+        assert!(fetch_picture(&off, "b1", "image/png", 64).is_err());
+        assert!(server.join().unwrap().is_empty());
     }
 
     /// Offline, a picture asked for is answered at once as not

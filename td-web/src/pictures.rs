@@ -1216,7 +1216,7 @@ impl Pictures {
             // paints at the box that ratio gives, and answers with it.
             let object = boxes.get(at).copied().flatten();
             let viewport = object.map(|(width, height)| (width as f32, height as f32));
-            let Some(color) = color_of(laid, entry.node) else {
+            let Some(color) = laid.color(entry.node) else {
                 entry.state = State::Refused(Why::Skipped);
                 continue;
             };
@@ -1796,7 +1796,7 @@ impl Pictures {
         let gone = self.inbox.gone.load(Ordering::SeqCst);
         for entry in self.entries.iter_mut() {
             let skipped = matches!(entry.state, State::Refused(Why::Skipped));
-            if entry.drawing && skipped && color_of(laid, entry.node).is_some() {
+            if entry.drawing && skipped && laid.color(entry.node).is_some() {
                 entry.state = match gone {
                     true => State::Refused(Why::Stopped),
                     false => State::Wanted,
@@ -2272,27 +2272,9 @@ fn laid_boxes(
             }
         }
     }
-    nodes.sort_unstable();
     let mut boxes = BudgetVec::filled(term, entries.len(), None)?;
-    for (node, width, height) in laid.replaced() {
-        let Ok(found) = nodes.binary_search_by_key(&node.index(), |&(node, _)| node) else {
-            continue;
-        };
-        let slot = nodes.get(found).and_then(|&(_, at)| boxes.get_mut(at));
-        if let Some(slot) = slot {
-            slot.get_or_insert((width, height));
-        }
-    }
+    laid.replaced_boxes(&mut nodes, &mut boxes);
     Ok(boxes)
-}
-
-/// The color of `node`'s box in `laid`, red, green, blue and alpha: what
-/// an inline drawing's `currentColor` is; none with no box.
-fn color_of(laid: &Laid, node: NodeId) -> Option<[u8; 4]> {
-    let styled = laid.styled();
-    let style = styled.node_of(styled.box_of(node)?)?.style;
-    let color = styled.style(style)?.color();
-    Some([color.red, color.green, color.blue, color.alpha])
 }
 
 /// What drawing `node` is painted for in `laid` beside its box: its
@@ -2300,7 +2282,7 @@ fn color_of(laid: &Laid, node: NodeId) -> Option<[u8; 4]> {
 /// with no box.
 fn look_of(laid: &Laid, node: NodeId) -> Option<Look> {
     Some(Look {
-        color: color_of(laid, node)?,
+        color: laid.color(node)?,
         scale: laid.want.scale,
         viewport: laid.laid_size(node),
     })
@@ -3456,7 +3438,7 @@ pub(crate) mod tests {
         .laid
         .unwrap();
         assert_eq!(laid.laid_box(node), Some((4, 4)));
-        assert_eq!(color_of(&laid, node), Some(BLUE));
+        assert_eq!(laid.color(node), Some(BLUE));
         assert_eq!(laid.laid_size(node), Some((4.0, 4.0)));
         // Painted in red, for scale 2, or for 4.25 CSS px, its box's
         // pixels the same: let go. In blue for scale 1 at 4, the

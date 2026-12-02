@@ -69,15 +69,20 @@ reads; a blob attached twice is shown once. A JPEG is decoded within
 eighth scales that fits it when its own size does not, so a 12 MP phone
 photo is decoded at a quarter of its size; another format is held to
 the message's 24 MiB term, so a 1920x1080 PNG screenshot is shown and a
-2560x1440 one is not. At most 16 are asked for, after the `cid:` ones
-and counted apart from them, those the HTML names not counted, so
-inline images crowd out no photo; they share the message's 24 MiB term
+2560x1440 one is not. They are listed from the message's own list of
+its attachments, never from its HTML. At most 16 are asked for, after
+the `cid:` ones its page names, which are known once it is first laid
+(while it is shown, none is asked for before), and counted apart from
+them, those the page names not counted, so inline images crowd out no
+photo; they share the message's 24 MiB term
 with the `cid:` ones: one that does not come, as
 when offline, or does not decode or fit, leaves its name over an empty
 place. A is still how an attachment is downloaded or opened.
 
 A message shown as its HTML page shows below it the attachments its
-HTML does not show itself. A message shown as its text (a plain part,
+page does not show itself, by an `img` naming its `cid:`; until the
+page is first laid, all of them, and it is then made again without
+those it shows, where it was read. A message shown as its text (a plain part,
 or HTML shown as text with h) shows them all, the ones its HTML names
 by `cid:` included, and is then itself laid as a page: td-mail's text
 page of the same text, above the attachments, scrolled with them by the
@@ -86,7 +91,8 @@ i hides the pictures and shows the message as its text in the pane
 again, where it can be selected and copied, and i shows them again;
 over an HTML page, i hides only the pictures below it. Another message
 opens with its pictures shown. The status row offers i when a message
-has pictures to show. A text page shows the first 512 KiB of the text,
+has pictures to show below it as it is shown: none when its HTML page
+shows them all. A text page shows the first 512 KiB of the text,
 as an HTML page does of its HTML, and the status row says when the rest
 is not shown.
 
@@ -100,24 +106,28 @@ asked for with h (or HTML in the bar). The page is the HTML part, with
 its `style` elements and `style` attributes, and the pictures it names
 among the message's own parts: an `img` whose `src` is a `cid:` URL
 naming a part's Content-ID shows that part, fetched from your account's
-own server when the HTML is first shown, one at a time. Only the HTML
-the page lays (to td-mail's input limit) is read for those URLs, and it
-is read as text: any `cid:` URL in it is asked for, not only an `img`'s,
-so a part that an inline `<svg>`'s `<image>`, a `url()`, a link or the
-text names is fetched from that server too and takes a place, though
-nothing shows it. At most 16 are asked for, each an image part of a
-type td-picture reads
-(PNG, JPEG, GIF, WebP, AVIF or SVG) of at most 2 MiB, 8 MiB for one
-among the attachments, which is fetched and decoded as an attachment
-is ("Attachment pictures"), an SVG of at most the 1 MiB td-svg reads.
-The message's
-pictures share one 24 MiB term, which each decoding's reckoned peak
-(td-picture/DESIGN.md) must fit beside those already kept: a JPEG
-whose peak at its own size is past the term is decoded at the largest
-of td-jpeg's half, quarter or eighth scales within it, and drawn soft
-at its own size; a JPEG past the term at every scale (a large
-progressive one keeps its coefficients whole), another picture past
-it, or one past what the others left, is not shown. One that does
+own server once the HTML is first laid, one at a time. That fetch, and
+every redirect it follows, keeps to the origin (scheme, host and port)
+of the account's `well_known_url`: a download URL elsewhere is not
+asked, and a redirect to another origin is refused before any request
+goes there, so that picture is not shown; an attachment's picture
+("Attachment pictures") is fetched so too. A server whose downloads
+live on another host shows no pictures; attachments still download.
+Only the `img`s of the page laid (to td-mail's input limit), as
+td-page lists its pictures, are read for those URLs: a `cid:` URL
+anywhere else, in an inline `<svg>`'s `<image>`, a `url()`, a link or
+the text, is never asked for and takes no place. At most 16 are asked
+for, each an image part of a type td-picture reads (PNG, JPEG, GIF,
+WebP, AVIF or SVG) of at most 2 MiB, 8 MiB for one among the
+attachments, which is fetched and decoded as an attachment is
+("Attachment pictures"), an SVG of at most the 1 MiB td-svg reads.
+The message's pictures share one 24 MiB term, which each decoding's
+reckoned peak (td-picture/DESIGN.md) must fit beside those already
+kept: a JPEG whose peak at its own size is past the term is decoded at
+the largest of td-jpeg's half, quarter or eighth scales within it, and
+drawn soft at its own size; a JPEG past the term at every scale (a
+large progressive one keeps its coefficients whole), another picture
+past it, or one past what the others left, is not shown. One that does
 not come, as when offline, or does not decode, leaves its place as the
 page lays an `img` without one; it is not asked for again while the
 message is open. A picture that comes lays the page out again where it
@@ -154,11 +164,35 @@ a font are neither fetched nor drawn, and opening a message still
 reaches no server but your account's.
 
 An `<svg>` written in the HTML itself, an inline drawing, is laid as a
-replaced box at its `width` and `height` attributes or its style, and
-none of its text is laid; td-mail does not yet paint it, so the box is
-blank, with no frame, and one with no size takes no space. Each takes
-one of td-page's 128 picture places (td-page/DESIGN.md §6), not one of
-td-mail's 16, and is never fetched.
+replaced box at its `width` and `height` attributes, SVG lengths read as
+td-svg reads its own size (`20px` is 20, `1em` 16 and `72pt` 96 CSS px,
+and `20abc` or a percentage none, its size then td-svg's own), or its
+style, and none of its text is laid; it is painted as td-web paints one
+(td-web/DESIGN.md §10, "Inline drawings"), on the page thread, once the
+page is first laid and before any part is asked for: written out of
+the page's tree, painted by td-picture in its box's color (its
+`currentColor`) at the box that layout gives it at the window's scale,
+a width alone given its height by its ratio, and the page laid again
+with them all at once. They share the message's SVG bounds with its
+SVG parts: each is charged its markup's length of the 4 MiB, its
+reading of the 16 Mi and its painting of the 192 Mi, each attempt and
+all of one's held to the parts' bounds; one past what is left is not
+read and charged nothing, and is left blank, with no frame. One with no
+box, as one hidden, is skipped. One laid first with no box of an area
+comes back measured only (td-picture/DESIGN.md), its size or ratio
+kept, and the page laid with it gives it its box: one with no size
+lays 300 by 150 CSS px, as browsers lay it, and one with a viewBox
+alone fills the width at its ratio. It is painted once more at that
+box, under what is left of the same bounds, its measuring having spent
+only reading, before any part is asked for. One whose box still has no
+area, or whose painting those bounds refuse, stays blank; none is
+painted a third time. One painted is not painted again at another
+box, as after a resize or at another scale: it is fitted from its
+pixels as an SVG part is. Each takes
+one of td-page's 128 picture places (td-page/DESIGN.md §6), not one
+of td-mail's 16, which are the fetches', and nothing it names is
+fetched: like an SVG part's, its `<image>`, `<use>` and `url()` reach
+no other document, its own parts' `cid:` URLs among them.
 
 Above the page, under a rule td-mail draws, is td-mail's own text of
 the headers and attachments, a document of its own: the message's
@@ -635,9 +669,12 @@ Certificate signatures, expiration and hostname checks remain enabled.
 Other origins, including redirect destinations and separately hosted JMAP
 API or attachment endpoints, use the normal public roots. Configure the
 final discovery URL directly if a private server redirects to another
-origin. Accounts without this setting are unchanged. An unreadable or
-invalid bundle fails the connection; there is no fallback to public roots
-for the configured origin and no certificate-verification bypass.
+origin. A message's pictures, its HTML's and its attachments', are
+never fetched from another origin, whatever the setting (see HTML mail
+and Attachment pictures). Accounts without this
+setting are unchanged. An unreadable or invalid bundle fails the
+connection; there is no fallback to public roots for the configured
+origin and no certificate-verification bypass.
 
 The file must be readable by td-mail itself; inside a jail, use a path
 visible in that application's configuration directory. The fetch service
@@ -969,8 +1006,10 @@ then leaves 20.05 MB under the jail for what the terms leave out, of
 the 20 MB it holds there. The attachments' own page is
 made within the page's 32 MiB budget beside the message's.
 An SVG part's drawing, the painter's scratch and its pixels are all
-charged to the 24 MiB, so it adds nothing to the rule. A message's SVG
-parts cost the page thread their reading and their painting. Reading
+charged to the 24 MiB, so it adds nothing to the rule; so are an
+inline drawing's markup, written out of the page's tree, and its
+painting. A message's SVG parts and inline drawings cost the page
+thread their reading and their painting. Reading
 is not charged to the paint work: a message's is held to 16 Mi of
 td-svg's work, td-html's parse steps among it (`ui::pictures`
 `MESSAGE_SVG_WORK`), and to the 4 MiB of bodies it reads
@@ -991,11 +1030,11 @@ the work, and of runs of `<` 0.27 s, spending 8 Mi; painting the
 (4.6 at the 95th percentile), so a message of 4 MiB of such parts may
 meet the work before its bytes; a 256 KiB diagram and a few logos are
 all shown.
-Each that an `img` of the shown page names lays it out again on the
-page thread, the old layout kept beside the new within the page's
-budget and shown until it comes; refused there, the pages are made
-again whole for it and any after, the old let go first, and put back
-where they were read.
+Each that an `img` of the shown page names, and its inline drawings
+painted, all at once, lay it out again on the page thread, the old
+layout kept beside the new within the page's budget and shown until
+it comes; refused there, the pages are made again whole for it and
+any after, the old let go first, and put back where they were read.
 
 A message is fetched whole, its body values included, to the fetch
 service's 64 MiB ceiling; these limits bound what rendering it costs,

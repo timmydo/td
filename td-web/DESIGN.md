@@ -3245,16 +3245,17 @@ order; each is its own design amendment when it starts:
   with their real target shown first, or with Shift held in the other
   one, which td's mail package makes td-web through the portal's
   handler option (§7), its pages made and its pictures decoded on a
-  thread of td-mail's own. To come: remote content only when asked
-  for; an SVG painted again at the box it is laid in, as td-web paints
-  one, rather than fitted soft from its natural size's pixels; and a
-  message's inline `<svg>` painted, as td-web paints one (§10, "Inline
-  drawings"), which td-mail lays as a blank box today, by a job over
-  the laid tree on its page thread within its own picture bounds; and
-  the parts to ask for found from the `img`s td-page lists rather than
-  any `cid:` URL in the HTML's text, so one an inline drawing's
-  `<image>`, a `url()` or a link names is not asked for, nor takes one
-  of the 16 places.
+  thread of td-mail's own, where a message's inline `<svg>` is painted
+  too, as td-web paints one (§10, "Inline drawings"), at the boxes its
+  first layout gives, and one painted for a box of no area, measured
+  only, once more at the box the page laid with it gives, within the
+  message's picture bounds; the parts
+  it asks for are those the `img`s td-page lists name, never a `cid:`
+  URL a drawing's `<image>`, a `url()` or a link holds. To come: remote
+  content only when asked for; and an SVG part, or an inline drawing
+  once painted, painted again at the box it is laid in after a resize
+  or a change of scale, as td-web paints one, rather than fitted soft
+  from the pixels first painted.
 - **Primary selection**: the page's selection offered as the primary
   selection, and a middle click pasting it into the address row, once
   td-ui's widget window binds it and delivers the middle button.

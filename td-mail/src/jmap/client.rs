@@ -362,6 +362,9 @@ pub struct JmapClient {
     username: String,
     password: String,
     api_url: String,
+    /// The origin of the account's configured `well_known_url`, the one
+    /// a picture is fetched from.
+    account_origin: Option<String>,
     account_id: String,
     download_url: Option<String>,
     upload_url: Option<String>,
@@ -407,6 +410,7 @@ impl JmapClient {
             username: "tester".to_string(),
             password: String::new(),
             api_url: "https://mail.invalid/jmap".to_string(),
+            account_origin: Self::origin("https://mail.invalid/jmap"),
             account_id: "account".to_string(),
             download_url: None,
             upload_url: None,
@@ -692,6 +696,7 @@ impl JmapClient {
             username: username.to_string(),
             password: password.to_string(),
             api_url: session.api_url.clone(),
+            account_origin: Self::origin(well_known_url),
             account_id,
             download_url: session.download_url.clone(),
             upload_url: session.upload_url.clone(),
@@ -2182,6 +2187,32 @@ impl JmapClient {
         content_type: &str,
         limit: Option<u64>,
     ) -> Result<Vec<u8>, JmapError> {
+        self.download(blob_id, name, content_type, limit, None)
+    }
+
+    /// A picture's blob, as [`Self::download_blob`], from the account's
+    /// own origin only: a download URL, or a redirect, with any other
+    /// scheme, host or port is refused before it is asked.
+    pub fn download_picture(
+        &self,
+        blob_id: &str,
+        content_type: &str,
+        limit: u64,
+    ) -> Result<Vec<u8>, JmapError> {
+        // No URL has the empty origin: an account without one admits none.
+        let within = self.account_origin.as_deref().unwrap_or("");
+        self.download(blob_id, "picture", content_type, Some(limit), Some(within))
+    }
+
+    /// The blob, its every request's origin `within`'s when one is given.
+    fn download(
+        &self,
+        blob_id: &str,
+        name: &str,
+        content_type: &str,
+        limit: Option<u64>,
+        within: Option<&str>,
+    ) -> Result<Vec<u8>, JmapError> {
         let download_url = match &self.download_url {
             Some(url) => url,
             None => {
@@ -2202,6 +2233,18 @@ impl JmapClient {
         let mut current_url = url.clone();
         let mut carries = true;
         for _ in 0..5 {
+            if let Some(within) = within {
+                let origin = Self::origin(&current_url);
+                if origin.as_deref() != Some(within) {
+                    return Err(JmapError::Http(
+                        td_alloc::format(format_args!(
+                            "a picture from {} is not on the account's origin {within}",
+                            origin.unwrap_or_default(),
+                        ))
+                        .unwrap_or_default(),
+                    ));
+                }
+            }
             let fetched = get_with_auth(
                 &current_url,
                 carries.then_some(auth.as_str()),

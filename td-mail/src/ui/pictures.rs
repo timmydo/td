@@ -8,11 +8,16 @@
 //! size at the window's scale, within the message's paint work; it reads
 //! no other document, so nothing it names is fetched. A picture that does
 //! not come, or does not decode, paint or fit, leaves its `img` as the
-//! page lays one without a picture.
+//! page lays one without a picture. The parts asked for by `cid:` are
+//! those the page's `img`s name, as td-page lists them, once the page is
+//! made, never a `cid:` URL elsewhere in the HTML. The page's inline
+//! drawings are painted on the page thread too, at the boxes its layout
+//! gives them, within the same SVG bounds; they fetch nothing and take
+//! none of the places.
 //!
 //! Beside them, the message's attachments that are pictures (README
-//! "Attachment pictures"), after the `cid:` ones, at most `MAX_PICTURES`
-//! more, within the same terms: each no larger than
+//! "Attachment pictures"), as its metadata lists them, at most
+//! `MAX_PICTURES` more, within the same terms: each no larger than
 //! `MAX_ATTACHMENT_BODY`, a JPEG decoded within `ATTACHMENT_JPEG_WORK`
 //! and another within `TERM`, kept by their place among them for td-mail's
 //! own markup below the message to name (`attachment_src`), never for
@@ -22,12 +27,17 @@ use std::sync::atomic::AtomicBool;
 
 use crate::jmap::types::{BodyPart, Email};
 use crate::ui::worker::{self, Job, Pending, Taken};
-use td_alloc::{Budget, BudgetShared};
-use td_page::inline::Inline;
+use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString, BudgetVec};
+use td_html::document::NodeId;
+use td_page::inline::{Blank, Inline};
+use td_page::page::Laid;
+use td_page::tree::Tree;
 
 /// The largest picture a message's part is fetched for.
 pub const MAX_BODY: u64 = 2 << 20;
-/// The most pictures one message asks for.
+/// The most pictures one message asks for: the places its fetches take.
+/// Its inline drawings, fetched from nowhere, take none: td-page's own
+/// list of a page's pictures bounds them (`td_page::inline::MAX_PICTURES`).
 pub const MAX_PICTURES: usize = 16;
 /// The term a message's decoded pictures are kept in, each decoding's
 /// reckoned peak charged to it first: no one picture needs more, and
@@ -61,10 +71,9 @@ pub const MESSAGE_SVG_READ: u64 = 4 << 20;
 /// tokenizer step, about 5 to 10 ns on this host; sixteen 256 KiB diagrams
 /// spend 15.3 Mi.
 pub const MESSAGE_SVG_WORK: u64 = 16 << 20;
-/// The most distinct `cid:` URLs read from the HTML, the longest of them,
-/// and the most parts matched against them: hostile HTML or a message of
-/// many parts costs a bounded scan.
-const MAX_URLS: usize = 64;
+/// The longest `img` `src` matched against the parts, and the most parts
+/// matched: hostile HTML or a message of many parts costs a bounded scan
+/// of td-page's bounded list of its pictures.
 const MAX_URL: usize = 1024;
 const MAX_PARTS: usize = 256;
 const LIMITS: td_picture::Limits = td_picture::Limits {
@@ -164,6 +173,36 @@ pub struct Pictures {
     /// The most an SVG's attempt and all its attempts spend:
     /// `PICTURE_PAINT_WORK` and `PICTURE_PAINT_TOTAL`, smaller in tests.
     paint_bounds: (u64, u64),
+    /// Whether the message's page was read for the pictures it names
+    /// (`name`): once.
+    paged: bool,
+    /// The page's inline drawings, by node, until their painting is
+    /// asked (`draw`), and those painted, charged to `term`.
+    drawings: Option<BudgetVec<NodeId>>,
+    drawn: BudgetVec<(NodeId, BudgetShared<Inline>)>,
+    /// Their painting, lent the SVG bounds whole as a decoding is: no
+    /// part is asked for meanwhile.
+    drawing: Option<Pending<Draw, Drew>>,
+    /// Those first painted measured only, their box with no area yet,
+    /// to paint once more at the box the page laid with them gives
+    /// (`draw_again`): no part is asked for meanwhile either.
+    again: Option<BudgetVec<NodeId>>,
+    /// Whether `drawing` is that painting again.
+    drawing_again: bool,
+    /// How many were painted again: each one more come.
+    repainted: usize,
+}
+
+/// What painting the drawings again does (`Pictures::draw_again`).
+#[derive(Debug, PartialEq)]
+pub enum Redraw {
+    /// Nothing: none waits to be painted again, or a job is out.
+    Nothing,
+    /// Asked of the page thread: its answer comes by `poll`.
+    Painting,
+    /// Those waiting stay as they are, unpainted: the parts may be
+    /// asked for.
+    Given,
 }
 
 /// What an answer for a part asks of the view.
@@ -260,12 +299,126 @@ impl Decode {
     }
 }
 
+/// A message's inline drawings to paint on the page thread into its
+/// term, each written out of `tree` and painted as td-web paints one
+/// (td-picture's `Paint::inline`): in its box's color, at its box in CSS
+/// px at `scale`, within the SVG bounds left, `work`, `reading` and
+/// `read`, each attempt and all of a drawing's held to `bounds`.
+pub struct Draw {
+    tree: BudgetShared<Tree>,
+    each: BudgetVec<ToDraw>,
+    /// Where those painted go, room made for each by the caller.
+    drawn: Option<BudgetVec<(NodeId, BudgetShared<Inline>)>>,
+    term: Budget,
+    scale: f64,
+    work: u64,
+    reading: u64,
+    read: u64,
+    bounds: (u64, u64),
+}
+
+/// A drawing to paint: its node, its box's color and its box.
+struct ToDraw {
+    node: NodeId,
+    color: [u8; 4],
+    object: Option<(f64, f64)>,
+}
+
+/// The drawings painted, by node, and the bounds left.
+pub struct Drew {
+    drawn: Option<BudgetVec<(NodeId, BudgetShared<Inline>)>>,
+    left: u64,
+    reading: u64,
+    read: u64,
+}
+
+impl Draw {
+    /// Each drawing in turn until `cancel`: written out within what
+    /// td-svg reads, its markup's length charged to what is left of
+    /// `MESSAGE_SVG_READ` before it is read, and none read once the paint
+    /// work is spent; one td-picture refuses is left blank.
+    pub fn run(mut self, cancel: &AtomicBool) -> Drew {
+        let mut drawn = self.drawn.take();
+        let mut drew = Drew {
+            drawn: None,
+            left: self.work,
+            reading: self.reading,
+            read: self.read,
+        };
+        for each in self.each.iter() {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            let Some(inline) = self.one(each, &mut drew, cancel) else {
+                continue;
+            };
+            // Room was made for each.
+            let pushed = drawn
+                .as_mut()
+                .is_some_and(|drawn| drawn.push_within_capacity((each.node, inline)).is_ok());
+            if !pushed {
+                break;
+            }
+        }
+        drew.drawn = drawn;
+        drew
+    }
+
+    fn one(
+        &self,
+        each: &ToDraw,
+        drew: &mut Drew,
+        cancel: &AtomicBool,
+    ) -> Option<BudgetShared<Inline>> {
+        // With an allowance spent, none is read: not written out either.
+        if drew.left == 0 || drew.reading == 0 || drew.read == 0 {
+            return None;
+        }
+        let mut markup = BudgetString::new(&self.term).ok()?;
+        self.tree
+            .svg_markup(each.node, &mut markup, td_picture::MAX_SVG_BODY)
+            .ok()?;
+        let length = u64::try_from(markup.len()).ok()?;
+        // Neither its bytes nor its work taken unless both cover it:
+        // td-svg's first charge is the markup's length, and one that
+        // cannot pay it would spend the work left refusing it.
+        if length > drew.read || length > drew.reading {
+            return None;
+        }
+        drew.read -= length;
+        let paint = td_picture::Paint {
+            scale: self.scale,
+            least: td_picture::LEAST_SHARE,
+            object: each.object,
+            color: each.color,
+            inline: true,
+            each: self.bounds.0,
+            work: &mut drew.left,
+            reading: &mut drew.reading,
+            cancel,
+            total: self.bounds.1,
+            // Read again at the box its ratio gives, from what is left.
+            bytes: Some(&mut drew.read),
+            pixels: None,
+        };
+        let painted =
+            td_picture::paint_inline(markup.as_bytes(), &self.term, LIMITS, paint).ok()?;
+        drop(markup);
+        BudgetShared::new(&self.term, painted.into_inline(None)).ok()
+    }
+}
+
 /// The pictures come, as a page laid on the page thread names them.
 pub struct Come {
     named: Vec<(String, BudgetShared<Inline>)>,
     /// The attachments' pictures, by their place among those shown.
     attached: Vec<(usize, BudgetShared<Inline>)>,
+    drawn: BudgetVec<(NodeId, BudgetShared<Inline>)>,
     fitted: Budget,
+    /// `Pictures::count` when it was taken.
+    count: usize,
+    /// How many drawings had been painted again.
+    repainted: usize,
 }
 
 /// Which pictures an `img`'s `src` may name: the message's HTML names a
@@ -283,9 +436,11 @@ pub fn attachment_src(at: usize) -> Option<String> {
 }
 
 impl Come {
-    /// How many have come.
+    /// How many had come, as `Pictures::count` says: drawings painted
+    /// among them, each painted again once more, so a page laid with
+    /// these is laid with all that had.
     pub fn count(&self) -> usize {
-        self.named.len() + self.attached.len()
+        self.count
     }
 
     /// The picture an `img`'s `src` names, if it has come.
@@ -312,6 +467,29 @@ impl Come {
         }
     }
 
+    /// Inline drawing `node`'s painting, if it has come.
+    pub fn drawn(&self, node: NodeId) -> Option<&BudgetShared<Inline>> {
+        self.drawn
+            .iter()
+            .find_map(|(at, inline)| (*at == node).then_some(inline))
+    }
+
+    /// The picture `tree`'s picture `node` shows among `names`': the one
+    /// its `src` names, or for the message's page its drawing painted.
+    pub fn at(&self, names: Names, tree: &Tree, node: NodeId) -> Option<&BudgetShared<Inline>> {
+        let named = tree.src(node).and_then(|src| self.of(names, src));
+        match names {
+            Names::Cid => named.or_else(|| self.drawn(node)),
+            Names::Attached => named,
+        }
+    }
+
+    /// How many drawings had been painted again when these were taken:
+    /// a page laid with fewer is laid again, though it names no more.
+    pub fn repainted(&self) -> usize {
+        self.repainted
+    }
+
     /// The term a layout's fitted copies are charged to.
     pub fn fitted(&self) -> &Budget {
         &self.fitted
@@ -319,17 +497,75 @@ impl Come {
 }
 
 impl Pictures {
-    /// The pictures `email`'s `html`, as far as its page lays it, names
-    /// by `cid:` URL among its parts, then its attachments that are
-    /// pictures, at most `MAX_PICTURES` of each, to be asked for, its
-    /// HTML page not yet shown (`show_html`); none when there are none,
-    /// or when td-alloc refuses the terms.
-    pub fn of(email: &Email, html: Option<&str>) -> Option<Self> {
-        let urls = match html {
-            Some(html) => cid_urls(html)?,
-            None => Vec::new(),
+    /// `email`'s pictures: its attachments that are pictures, as its
+    /// metadata lists them, at most `MAX_PICTURES`, and, with its page,
+    /// `tree`, the pictures it names (`name`); to be asked for, its HTML
+    /// page not yet shown (`show_html`). They are kept in `term` and their
+    /// fitted copies in `fitted`, the caller's (`TERM` and `FITTED`), the
+    /// drawings' bookkeeping charged to `term`. None when there are none,
+    /// or when td-alloc refuses.
+    pub fn of(email: &Email, tree: Option<&Tree>, term: Budget, fitted: Budget) -> Option<Self> {
+        let mut pictures = Self {
+            email: td_alloc::string(&email.id).ok()?,
+            html_shown: false,
+            asked: Vec::new(),
+            waiting: None,
+            shown: Vec::new(),
+            decoding: None,
+            drawn: BudgetVec::new(&term).ok()?,
+            term,
+            fitted,
+            paint_left: MESSAGE_PAINT_WORK,
+            read_left: MESSAGE_SVG_READ,
+            reading_left: MESSAGE_SVG_WORK,
+            paint_bounds: (PICTURE_PAINT_WORK, PICTURE_PAINT_TOTAL),
+            paged: false,
+            drawings: None,
+            drawing: None,
+            again: None,
+            drawing_again: false,
+            repainted: 0,
         };
-        let mut asked: Vec<Wanted> = Vec::new();
+        pictures.attach(email)?;
+        if let Some(tree) = tree {
+            pictures.name(email, Some(tree))?;
+        }
+        (!pictures.asked.is_empty() || pictures.drawings.is_some()).then_some(pictures)
+    }
+
+    /// Reads the message's page, `tree`, once, for the pictures it names:
+    /// the parts its `img`s name by `cid:` URL, at most `MAX_PICTURES`,
+    /// and its inline drawings, to be painted (`draw`). A `cid:` URL
+    /// anywhere else, a drawing's `<image>`, a `url()` or a link, names
+    /// none; a page refused, no tree, names none at all. An attachment it
+    /// names is its page's to show, and no longer counts among the
+    /// attachments' places. A blob fetched already is not again, its
+    /// picture shown for the new names too. Whether it names any, and so
+    /// changes what the page and the band show; none when td-alloc
+    /// refuses.
+    pub fn name(&mut self, email: &Email, tree: Option<&Tree>) -> Option<bool> {
+        if std::mem::replace(&mut self.paged, true) {
+            return Some(false);
+        }
+        let Some(tree) = tree else {
+            return Some(false);
+        };
+        let mut urls: Vec<&str> = Vec::new();
+        let mut drawings =
+            td_alloc::BudgetVec::with_capacity(&self.term, tree.pictures().len()).ok()?;
+        for &node in tree.pictures() {
+            if tree.drawing(node) {
+                // Within the capacity of one per picture.
+                drawings.push_within_capacity(node).ok()?;
+                continue;
+            }
+            let Some(src) = tree.src(node).filter(|src| src.len() <= MAX_URL) else {
+                continue;
+            };
+            if !urls.contains(&src) {
+                td_alloc::push(&mut urls, src).ok()?;
+            }
+        }
         // A part among the attachments is fetched as an attachment is.
         let parts = [
             (email.html_body.as_deref(), MAX_BODY),
@@ -338,23 +574,62 @@ impl Pictures {
         let listed = parts
             .into_iter()
             .flat_map(|(list, most)| list.into_iter().flatten().map(move |part| (part, most)));
+        let mut cids = 0;
         if !urls.is_empty() {
             for (part, most) in listed.take(MAX_PARTS) {
-                if asked.len() >= MAX_PICTURES {
+                if cids >= MAX_PICTURES {
                     break;
                 }
-                let Some(wanted) = wanted(part, &urls, most) else {
+                let Some(mut wanted) = wanted(part, &urls, most) else {
                     continue;
                 };
-                if asked.iter().any(|had| had.cid == wanted.cid) {
+                if self
+                    .asked
+                    .iter()
+                    .any(|had| had.attached.is_none() && had.cid == wanted.cid)
+                {
                     continue;
                 }
-                td_alloc::push(&mut asked, wanted).ok()?;
+                let blob = wanted.blob_id.as_str();
+                let tried = self
+                    .asked
+                    .iter()
+                    .any(|had| had.tried && had.blob_id == blob);
+                let had = self
+                    .shown
+                    .iter()
+                    .find(|(at, _)| blob_of(&self.asked, *at) == blob)
+                    .map(|(_, inline)| inline.try_clone());
+                wanted.tried = tried;
+                let at = self.asked.len();
+                td_alloc::push(&mut self.asked, wanted).ok()?;
+                if let Some(inline) = had {
+                    td_alloc::push(&mut self.shown, (at, inline.ok()?)).ok()?;
+                }
+                cids += 1;
             }
         }
-        // Counted apart from the `cid:` parts, those the HTML names not at
-        // all: each is one of them, which bound them, so inline images
-        // crowd out no photo. Their places run on whole.
+        self.drawings = (!drawings.is_empty()).then_some(drawings);
+        self.attach(email)?;
+        Some(cids > 0 || self.drawings.is_some())
+    }
+
+    /// The drawings waiting to be painted, or painted again, let go
+    /// unpainted: the page that would lay them was refused, and names
+    /// none.
+    pub fn forgo_drawings(&mut self) {
+        self.drawings = None;
+        self.again = None;
+    }
+
+    /// The attachments that are pictures, by their places, as the
+    /// `cid:` parts asked for so far name them: those named are their
+    /// page's to show, and counted apart from the others, each one of
+    /// them, which bound them, so inline images crowd out no photo. An
+    /// attachment already listed keeps its place, as a page's names only
+    /// free places; one newly within them is added, its blob tried if it
+    /// was.
+    fn attach(&mut self, email: &Email) -> Option<()> {
         let mut at = 0;
         let mut own = 0;
         for part in email.attachments.iter().flatten().take(MAX_PARTS) {
@@ -362,13 +637,17 @@ impl Pictures {
                 continue;
             };
             let blob = wanted.blob_id.as_str();
-            if asked
+            let place = |had: &Wanted| had.attached.as_ref().map(|attached| attached.at);
+            // A blob attached twice is shown once, at its first place.
+            if self
+                .asked
                 .iter()
-                .any(|had| had.attached.is_some() && had.blob_id == blob)
+                .any(|had| had.blob_id == blob && place(had).is_some_and(|place| place != at))
             {
                 continue;
             }
-            let in_html = asked
+            let in_html = self
+                .asked
                 .iter()
                 .any(|had| had.attached.is_none() && had.blob_id == blob);
             // Past the count, one the HTML names is still its blob's
@@ -376,32 +655,100 @@ impl Pictures {
             if !in_html && own >= MAX_PICTURES {
                 continue;
             }
-            if let Some(attached) = wanted.attached.as_mut() {
-                attached.in_html = in_html;
+            let tried = self
+                .asked
+                .iter()
+                .any(|had| had.tried && had.blob_id == blob);
+            let listed = self
+                .asked
+                .iter_mut()
+                .find(|had| had.blob_id == blob && place(had) == Some(at));
+            match listed.and_then(|had| had.attached.as_mut()) {
+                Some(attached) => attached.in_html = in_html,
+                None => {
+                    if let Some(attached) = wanted.attached.as_mut() {
+                        attached.in_html = in_html;
+                    }
+                    wanted.tried = tried;
+                    td_alloc::push(&mut self.asked, wanted).ok()?;
+                }
             }
-            td_alloc::push(&mut asked, wanted).ok()?;
             at += 1;
             if !in_html {
                 own += 1;
             }
         }
-        if asked.is_empty() {
-            return None;
+        Some(())
+    }
+
+    /// Asks the page thread, once, to paint the inline drawings at the
+    /// boxes `laid`, the layout of the page `tree` is, gives them, each in
+    /// its box's color at the layout's scale, lent what is left of the
+    /// paint work, `MESSAGE_SVG_WORK` and `MESSAGE_SVG_READ`: a drawing
+    /// with no box is skipped, and none asked when no part is asked or
+    /// decoding yet, so no two jobs are lent them. Whether it was asked.
+    pub fn draw(&mut self, tree: &BudgetShared<Tree>, laid: &Laid) -> bool {
+        if !self.idle() {
+            return false;
         }
-        Some(Self {
-            email: td_alloc::string(&email.id).ok()?,
-            html_shown: false,
-            asked,
-            waiting: None,
-            shown: Vec::new(),
-            decoding: None,
-            term: Budget::new(TERM + 4 * Budget::metadata_bytes()).ok()?,
-            fitted: Budget::new(FITTED + 4 * Budget::metadata_bytes()).ok()?,
-            paint_left: MESSAGE_PAINT_WORK,
-            read_left: MESSAGE_SVG_READ,
-            reading_left: MESSAGE_SVG_WORK,
-            paint_bounds: (PICTURE_PAINT_WORK, PICTURE_PAINT_TOTAL),
-        })
+        let Some(drawings) = self.drawings.take() else {
+            return false;
+        };
+        self.ask_draw(&drawings, tree, laid)
+    }
+
+    /// Asks the page thread, once, to paint again the drawings first
+    /// painted measured only, at the boxes `laid`, a layout of `tree`
+    /// laying them so, gives them now, under what is left of the same
+    /// bounds: their measuring spent only reading. One still with no box
+    /// of an area, or refused for the bounds, stays blank; none is
+    /// painted a third time.
+    pub fn draw_again(&mut self, tree: &BudgetShared<Tree>, laid: &Laid) -> Redraw {
+        if !self.idle() {
+            return Redraw::Nothing;
+        }
+        let Some(again) = self.again.take() else {
+            return Redraw::Nothing;
+        };
+        if self.ask_draw(&again, tree, laid) {
+            self.drawing_again = true;
+            Redraw::Painting
+        } else {
+            Redraw::Given
+        }
+    }
+
+    /// Asks the page thread to paint `drawings` as `laid` lays them,
+    /// lent what is left of the bounds: whether it was asked.
+    fn ask_draw(&mut self, drawings: &[NodeId], tree: &BudgetShared<Tree>, laid: &Laid) -> bool {
+        let Ok((each, drawn)) = batch(drawings, laid, &self.term) else {
+            return false;
+        };
+        if each.is_empty() {
+            return false;
+        }
+        let (Ok(tree), Ok(term)) = (tree.try_clone(), self.term.try_clone()) else {
+            return false;
+        };
+        let job = Draw {
+            tree,
+            each,
+            drawn: Some(drawn),
+            term,
+            scale: f64::from(laid.want.scale.max(1)),
+            work: self.paint_left,
+            reading: self.reading_left,
+            read: self.read_left,
+            bounds: self.paint_bounds,
+        };
+        let Some(pending) = worker::ask(job, Job::Draw) else {
+            return false;
+        };
+        self.paint_left = 0;
+        self.reading_left = 0;
+        self.read_left = 0;
+        self.drawing = Some(pending);
+        true
     }
 
     /// Whether these are message `email`'s.
@@ -434,13 +781,26 @@ impl Pictures {
     /// td-alloc refuses the copy.
     pub fn attachments(&self) -> Option<Vec<(usize, String)>> {
         let mut names = Vec::new();
-        for part in self.asked.iter().filter(|part| self.wanted_now(part)) {
-            if let Some(attached) = part.attached.as_ref() {
-                let name = td_alloc::string(&attached.name).ok()?;
-                td_alloc::push(&mut names, (attached.at, name)).ok()?;
-            }
+        for (at, name) in self.below() {
+            let name = td_alloc::string(name).ok()?;
+            td_alloc::push(&mut names, (at, name)).ok()?;
         }
         Some(names)
+    }
+
+    /// `attachments`, not copied.
+    pub fn below(&self) -> impl Iterator<Item = (usize, &str)> {
+        self.asked
+            .iter()
+            .filter(|part| self.wanted_now(part))
+            .filter_map(|part| part.attached.as_ref())
+            .map(|attached| (attached.at, attached.name.as_str()))
+    }
+
+    /// Whether the message has attachments that are pictures, shown
+    /// below it or not: its page's names leave this as it is.
+    pub fn any_attachment(&self) -> bool {
+        self.asked.iter().any(|part| part.attached.is_some())
     }
 
     /// Whether any attachment is shown below the message.
@@ -450,9 +810,10 @@ impl Pictures {
             .any(|part| part.attached.is_some() && self.wanted_now(part))
     }
 
-    /// Whether none is awaited or decoding: the next may be asked for.
+    /// Whether none is awaited or decoding, nor the drawings painting:
+    /// the next may be asked for, no job lent the bounds.
     pub fn idle(&self) -> bool {
-        self.waiting.is_none() && self.decoding.is_none()
+        self.waiting.is_none() && self.decoding.is_none() && self.drawing.is_none()
     }
 
     /// The next part to fetch as the page is shown, now awaited: each
@@ -463,11 +824,23 @@ impl Pictures {
     /// `MESSAGE_SVG_READ`, as it would not be read.
     pub fn next_ask(&mut self) -> Option<&Wanted> {
         self.waiting = None;
+        // With the page shown, none is asked before it names its own,
+        // which go first. The drawings hold the SVG bounds: none is asked
+        // while they paint, nor, with the page shown, before they are
+        // painted, again too when one was measured only.
+        if self.drawing.is_some()
+            || (self.html_shown && (!self.paged || self.drawings.is_some() || self.again.is_some()))
+        {
+            return None;
+        }
         loop {
+            // The `cid:` parts first, then the attachments.
+            let untried = |part: &Wanted| !part.tried && self.wanted_now(part);
             let at = self
                 .asked
                 .iter()
-                .position(|part| !part.tried && self.wanted_now(part))?;
+                .position(|part| part.attached.is_none() && untried(part))
+                .or_else(|| self.asked.iter().position(untried))?;
             let (before, rest) = self.asked.split_at_mut(at);
             let (part, after) = rest.split_first_mut()?;
             part.tried = true;
@@ -575,6 +948,31 @@ impl Pictures {
     /// for every Content-ID naming its blob. None while it decodes, or
     /// when none does.
     pub fn poll(&mut self) -> Option<bool> {
+        if let Some(pending) = self.drawing.as_ref() {
+            let drew = match pending.take() {
+                Taken::Waiting => return None,
+                Taken::Done(drew) => Some(drew),
+                Taken::Lost => None,
+            };
+            self.drawing = None;
+            let Some(drew) = drew else {
+                return Some(false);
+            };
+            self.paint_left = drew.left;
+            self.reading_left = drew.reading;
+            self.read_left = drew.read;
+            let again = std::mem::take(&mut self.drawing_again);
+            let Some(drawn) = drew.drawn else {
+                return Some(false);
+            };
+            if again {
+                return Some(self.repaint(drawn));
+            }
+            self.again = measured(&drawn, &self.term);
+            let kept = !drawn.is_empty();
+            self.drawn = drawn;
+            return Some(kept);
+        }
         let (at, pending) = self.decoding.as_ref()?;
         let inline = match pending.take() {
             Taken::Waiting => return None,
@@ -590,9 +988,33 @@ impl Pictures {
         Some(inline.is_some_and(|inline| self.keep(at, inline)))
     }
 
-    /// Whether a picture is decoding.
+    /// The drawings painted again, `drawn`, each in place of the one
+    /// measured only, which one measured only again stays: whether any
+    /// was.
+    fn repaint(&mut self, drawn: BudgetVec<(NodeId, BudgetShared<Inline>)>) -> bool {
+        let mut painted = 0usize;
+        for (node, inline) in drawn {
+            if inline.blank().is_some() {
+                continue;
+            }
+            if let Some(slot) = self.drawn.iter_mut().find(|(at, _)| *at == node) {
+                slot.1 = inline;
+                painted += 1;
+            }
+        }
+        self.repainted = self.repainted.saturating_add(painted);
+        painted > 0
+    }
+
+    /// The term the pictures, and their bookkeeping, are kept in.
+    #[cfg(test)]
+    pub fn term(&self) -> &Budget {
+        &self.term
+    }
+
+    /// Whether a picture is decoding, or the drawings painting.
     pub fn decoding(&self) -> bool {
-        self.decoding.is_some()
+        self.decoding.is_some() || self.drawing.is_some()
     }
 
     /// `poll`, waited for.
@@ -602,9 +1024,13 @@ impl Pictures {
         self.poll()
     }
 
-    /// Waits until the picture decoding, if one is, has done.
+    /// Waits until the picture decoding, or the drawings painting, if
+    /// one is, has done.
     #[cfg(test)]
     pub fn wait_decoded(&self) {
+        if let Some(pending) = self.drawing.as_ref() {
+            pending.wait_ready();
+        }
         if let Some((_, pending)) = self.decoding.as_ref() {
             pending.wait_ready();
         }
@@ -627,9 +1053,10 @@ impl Pictures {
         kept
     }
 
-    /// How many have come: a page laid with fewer is laid again.
+    /// How many have come, drawings painted among them, and each painted
+    /// again once more: a page laid with fewer is laid again.
     pub fn count(&self) -> usize {
-        self.shown.len()
+        self.shown.len() + self.drawn.len() + self.repainted
     }
 
     /// The pictures come, for a page laid on the page thread. None when
@@ -648,12 +1075,77 @@ impl Pictures {
                 }
             }
         }
+        let mut drawn = td_alloc::BudgetVec::with_capacity(&self.term, self.drawn.len()).ok()?;
+        for (node, inline) in self.drawn.iter() {
+            drawn
+                .push_within_capacity((*node, inline.try_clone().ok()?))
+                .ok()?;
+        }
         Some(Come {
             named,
             attached,
+            drawn,
             fitted: self.fitted.try_clone().ok()?,
+            count: self.count(),
+            repainted: self.repainted,
         })
     }
+}
+
+/// Those of `drawn` measured only, to paint again, charged to `term`:
+/// none when there are none, or `term` refuses their list, as they then
+/// stay blank.
+fn measured(drawn: &[(NodeId, BudgetShared<Inline>)], term: &Budget) -> Option<BudgetVec<NodeId>> {
+    let is_measured = |inline: &BudgetShared<Inline>| inline.blank() == Some(Blank::Measured);
+    let count = drawn
+        .iter()
+        .filter(|(_, inline)| is_measured(inline))
+        .count();
+    if count == 0 {
+        return None;
+    }
+    let mut again = td_alloc::BudgetVec::with_capacity(term, count).ok()?;
+    for (node, inline) in drawn {
+        if is_measured(inline) {
+            again.push_within_capacity(*node).ok()?;
+        }
+    }
+    Some(again)
+}
+
+/// The batch of `drawings` to paint as `laid` lays them, charged to
+/// `term`: each with a box in its box's color, at the box in CSS px its
+/// layout first gives it, found in one pass over what it replaced
+/// (`Laid::replaced_boxes`); and room for each one painted.
+#[allow(clippy::type_complexity)]
+fn batch(
+    drawings: &[NodeId],
+    laid: &Laid,
+    term: &Budget,
+) -> Result<(BudgetVec<ToDraw>, BudgetVec<(NodeId, BudgetShared<Inline>)>), BudgetError> {
+    let mut nodes = td_alloc::BudgetVec::with_capacity(term, drawings.len())?;
+    for (at, node) in drawings.iter().enumerate() {
+        nodes
+            .push_within_capacity((node.index(), at))
+            .map_err(|_| BudgetError::Limit)?;
+    }
+    let mut boxes = BudgetVec::filled(term, drawings.len(), None)?;
+    laid.replaced_boxes(&mut nodes, &mut boxes);
+    let mut each = td_alloc::BudgetVec::with_capacity(term, drawings.len())?;
+    for (at, &node) in drawings.iter().enumerate() {
+        let Some(color) = laid.color(node) else {
+            continue;
+        };
+        let object = boxes.get(at).copied().flatten();
+        each.push_within_capacity(ToDraw {
+            node,
+            color,
+            object,
+        })
+        .map_err(|_| BudgetError::Limit)?;
+    }
+    let drawn = td_alloc::BudgetVec::with_capacity(term, each.len())?;
+    Ok((each, drawn))
 }
 
 /// Whether `part` is declared an SVG.
@@ -740,42 +1232,6 @@ fn attachment(part: &BodyPart, at: usize) -> Option<Wanted> {
     })
 }
 
-/// The distinct `cid:` URLs in `html`, its scheme in any case, each read
-/// to the next quote, space or angle bracket, in one pass: at most
-/// `MAX_URLS`, none longer than `MAX_URL`. None when td-alloc refuses.
-fn cid_urls(html: &str) -> Option<Vec<&str>> {
-    let bytes = html.as_bytes();
-    let mut urls: Vec<&str> = Vec::new();
-    let mut at = 0;
-    while let Some(rest) = bytes.get(at..) {
-        let Some(found) = rest
-            .windows(4)
-            .position(|four| four.eq_ignore_ascii_case(b"cid:"))
-        else {
-            break;
-        };
-        let start = at + found;
-        let tail = bytes.get(start..).unwrap_or_default();
-        let len = tail
-            .iter()
-            .position(|&byte| {
-                matches!(byte, b'"' | b'\'' | b'>' | b'<') || byte.is_ascii_whitespace()
-            })
-            .unwrap_or(tail.len());
-        at = start + len;
-        let Some(url) = html.get(start..at).filter(|url| url.len() <= MAX_URL) else {
-            continue;
-        };
-        if !urls.contains(&url) {
-            td_alloc::push(&mut urls, url).ok()?;
-            if urls.len() >= MAX_URLS {
-                break;
-            }
-        }
-    }
-    Some(urls)
-}
-
 /// Whether `url`, a `cid:` URL, names `cid`: its scheme in any case, then
 /// its rest percent-decoded byte for byte (RFC 2392).
 pub fn names(url: &str, cid: &str) -> bool {
@@ -852,13 +1308,13 @@ pub(crate) mod tests {
         png
     }
 
-    /// The pictures `email`'s shown `html` names by `cid:` URL alone,
-    /// its attachments shown below it left out.
-    fn of_html(email: &Email, html: &str) -> Option<Pictures> {
-        let mut pictures = Pictures::of(email, Some(html))?;
-        pictures.asked.retain(|part| part.attached.is_none());
-        pictures.show_html(true);
-        (!pictures.asked.is_empty()).then_some(pictures)
+    /// `Pictures::of` `email` and the page `html` makes, as td-page
+    /// parses it, if one.
+    pub(crate) fn of_page(email: &Email, html: Option<&str>) -> Option<Pictures> {
+        let budget = Budget::new(64 << 20).unwrap();
+        let tree =
+            html.map(|html| Tree::parse(html, td_page::tree::Source::Markup, &budget).unwrap());
+        Pictures::of(email, tree.as_ref(), terms().0, terms().1)
     }
 
     /// Message `e1`'s pictures asked for: each `(blob, cid)`, a PNG.
@@ -869,6 +1325,7 @@ pub(crate) mod tests {
     /// Message `e1`'s pictures asked for: each `(blob, cid)`, declared
     /// `kind`.
     fn asking_as(parts: &[(&str, &str)], kind: &str) -> Pictures {
+        let term = Budget::new(TERM + 4 * Budget::metadata_bytes()).unwrap();
         Pictures {
             email: "e1".to_string(),
             html_shown: true,
@@ -886,13 +1343,38 @@ pub(crate) mod tests {
             waiting: None,
             shown: Vec::new(),
             decoding: None,
-            term: Budget::new(TERM + 4 * Budget::metadata_bytes()).unwrap(),
+            drawn: BudgetVec::new(&term).unwrap(),
+            term,
             fitted: Budget::new(FITTED + 4 * Budget::metadata_bytes()).unwrap(),
             paint_left: MESSAGE_PAINT_WORK,
             read_left: MESSAGE_SVG_READ,
             reading_left: MESSAGE_SVG_WORK,
             paint_bounds: (PICTURE_PAINT_WORK, PICTURE_PAINT_TOTAL),
+            paged: true,
+            drawings: None,
+            drawing: None,
+            again: None,
+            drawing_again: false,
+            repainted: 0,
         }
+    }
+
+    /// The pictures the page `html` makes names, as td-page parses it,
+    /// shown: its `cid:` parts and its drawings, `email`'s attachments
+    /// shown below it left out.
+    fn of_html(email: &Email, html: &str) -> Option<Pictures> {
+        let mut pictures = of_page(email, Some(html))?;
+        pictures.asked.retain(|part| part.attached.is_none());
+        pictures.show_html(true);
+        (!pictures.asked.is_empty() || pictures.drawings.is_some()).then_some(pictures)
+    }
+
+    /// A message's picture terms, as the view gives them.
+    pub(crate) fn terms() -> (Budget, Budget) {
+        (
+            Budget::new(TERM + 4 * Budget::metadata_bytes()).unwrap(),
+            Budget::new(FITTED + 4 * Budget::metadata_bytes()).unwrap(),
+        )
     }
 
     /// Message `e1`'s pictures with each `(cid, body)` come, decoded.
@@ -1030,6 +1512,50 @@ pub(crate) mod tests {
         }
     }
 
+    /// Message `e1` with two PNG attachments, `logo.png` (blob `b-logo`),
+    /// which its HTML may name as `cid:logo@x`, and `photo.png`
+    /// (`b-photo`), and its pictures, its page not yet read.
+    pub(crate) fn logo_and_photo() -> (Email, Pictures) {
+        let named = |blob: &str, cid: Option<&str>, name: &str| BodyPart {
+            name: Some(name.to_string()),
+            ..part(blob, "image/png", cid, None)
+        };
+        let message = email(vec![
+            named("b-logo", Some("logo@x"), "logo.png"),
+            named("b-photo", None, "photo.png"),
+        ]);
+        let pictures = of_page(&message, None).unwrap();
+        (message, pictures)
+    }
+
+    /// The `cid:` parts are known only once the page is read for its
+    /// names: until then, with it shown, none is asked for. A picture
+    /// fetched as an attachment before, its text shown, is then shown for
+    /// the `cid:` URL naming it too, and is not fetched again.
+    #[test]
+    fn a_picture_come_before_its_page_is_read_is_shown_for_its_name() {
+        let (message, mut pictures) = logo_and_photo();
+        pictures.show_html(true);
+        assert!(pictures.next_ask().is_none());
+        pictures.show_html(false);
+        assert_eq!(pictures.next_ask().unwrap().blob_id, "b-logo");
+        assert_eq!(
+            answer(&mut pictures, "b-logo", Some(&png(4, 4))),
+            Some(true)
+        );
+        assert_eq!(pictures.count(), 1);
+        let page = laid_page("<img src='cid:logo@x'>");
+        pictures.name(&message, Some(&page.tree)).unwrap();
+        assert_eq!(pictures.count(), 2);
+        assert!(pictures.come().unwrap().named("cid:logo@x").is_some());
+        pictures.show_html(true);
+        let below = pictures.attachments().unwrap();
+        assert_eq!(below, [(1, "photo.png".to_string())]);
+        assert_eq!(pictures.next_ask().unwrap().blob_id, "b-photo");
+        assert_eq!(answer(&mut pictures, "b-photo", None), Some(false));
+        assert!(pictures.next_ask().is_none());
+    }
+
     /// A message's attachments that are pictures are each asked for once,
     /// within `MAX_ATTACHMENT_BODY`: one of a type td-picture reads and a
     /// size within it, an SVG within what td-svg reads, a blob twice
@@ -1061,7 +1587,7 @@ pub(crate) mod tests {
         let html = Some("<img src=cid:a@x>");
         let below = |pictures: &Pictures| pictures.attachments().unwrap();
         let place = |at: usize, name: &str| (at, name.to_string());
-        let mut text = Pictures::of(&message, html).unwrap();
+        let mut text = of_page(&message, html).unwrap();
         assert_eq!(
             below(&text),
             [
@@ -1082,7 +1608,7 @@ pub(crate) mod tests {
         assert_eq!(below(&text), [place(1, "photo.jpg"), place(2, "unnamed")]);
         assert!(text.next_ask().is_none());
 
-        let mut page = Pictures::of(&message, html).unwrap();
+        let mut page = of_page(&message, html).unwrap();
         page.show_html(true);
         assert_eq!(page.next_ask().unwrap().blob_id, "b-a");
         // Attached too, so fetched as an attachment whichever entry asks.
@@ -1102,13 +1628,13 @@ pub(crate) mod tests {
         let mut busy = email(icons.clone());
         busy.html_body = Some(icons);
         busy.attachments = Some(vec![named("b-photo", "image/jpeg", None, 100, "photo.jpg")]);
-        let crowded = Pictures::of(&busy, Some(&html)).unwrap();
+        let crowded = of_page(&busy, Some(&html)).unwrap();
         assert_eq!(below(&crowded), [place(0, "photo.jpg")]);
         let mut inline: Vec<BodyPart> = (0..8)
             .map(|n| part(&format!("i{n}"), "image/gif", Some(&format!("i{n}")), None))
             .collect();
         inline.extend((0..4).map(|n| part(&format!("p{n}"), "image/jpeg", None, None)));
-        let mixed = Pictures::of(&email(inline), Some(&html)).unwrap();
+        let mixed = of_page(&email(inline), Some(&html)).unwrap();
         assert_eq!(below(&mixed).len(), 12);
         // Sixteen inline images among the attachments, as JMAP lists a
         // related part's, crowd out no photo after them either.
@@ -1116,7 +1642,7 @@ pub(crate) mod tests {
             .map(|n| part(&format!("i{n}"), "image/gif", Some(&format!("i{n}")), None))
             .collect();
         related.push(named("b-photo", "image/jpeg", None, 100, "photo.jpg"));
-        let mut inline = Pictures::of(&email(related), Some(&html)).unwrap();
+        let mut inline = of_page(&email(related), Some(&html)).unwrap();
         inline.show_html(true);
         assert_eq!(below(&inline), [place(MAX_PICTURES, "photo.jpg")]);
         inline.show_html(false);
@@ -1133,7 +1659,7 @@ pub(crate) mod tests {
             Some(MAX_BODY + 1),
         ));
         photos.push(part("b-17th", "image/jpeg", None, None));
-        let mut late = Pictures::of(&email(photos), Some("<img src=cid:wide>")).unwrap();
+        let mut late = of_page(&email(photos), Some("<img src=cid:wide>")).unwrap();
         late.show_html(false);
         let shown = below(&late);
         assert_eq!(shown.len(), MAX_PICTURES + 1);
@@ -1143,7 +1669,7 @@ pub(crate) mod tests {
         assert_eq!(late.limit(), MAX_ATTACHMENT_BODY);
         // No attachment that is a picture, no HTML naming one: none.
         let none = email(vec![part("b-doc", "application/pdf", None, None)]);
-        assert!(Pictures::of(&none, None).is_none());
+        assert!(of_page(&none, None).is_none());
     }
 
     /// An attachment is decoded within its own limits: a PNG past a
@@ -1264,10 +1790,10 @@ pub(crate) mod tests {
         );
         assert!(pictures.of_email("e1") && !pictures.of_email("e2"));
         assert!(of_html(&email, "<img src='https://e.example/a'>").is_none());
-        // A `srcset` elsewhere asks for nothing.
-        assert!(of_html(&email, "<img srcset='https://e.example/a 2x'>").is_none());
+        // A `srcset`, though it names a part, asks for nothing.
+        assert!(of_html(&email, "<img srcset='cid:a%40x'>").is_none());
         // Nor does a `picture`'s source: its `img`'s `cid:` part alone.
-        let picture = "<picture><source srcset='https://e.example/a 2x'>\
+        let picture = "<picture><source srcset='cid:jpg'>\
                        <img src='cid:a%40x'></picture>";
         let asked: Vec<String> = of_html(&email, picture)
             .unwrap()
@@ -1286,32 +1812,393 @@ pub(crate) mod tests {
         assert_eq!(pictures.asked.len(), MAX_PICTURES);
     }
 
-    /// The HTML is read once for its `cid:` URLs, however hostile: a run
-    /// of `cid:` with nothing between, which a scan from each occurrence
-    /// to its end makes quadratic, and many parts to match, cost one pass
-    /// and a bounded match. At most `MAX_URLS` distinct URLs are read, and
-    /// none longer than `MAX_URL`.
+    /// The parts are matched against td-page's bounded list of the
+    /// page's pictures, however hostile the HTML: a run of `cid:` with
+    /// nothing between names none, an `img` past td-page's list is not
+    /// read though a part matches it, a part past `MAX_PARTS` is not
+    /// matched though an `img` names it, and many parts cost a bounded
+    /// match. A `src` of `MAX_URL` names its part; one longer, none.
     #[test]
-    fn the_html_is_read_once_for_its_cid_urls() {
-        let hostile = "cid:".repeat(128 << 10);
-        assert!(cid_urls(&hostile).unwrap().is_empty());
-        let parts: Vec<BodyPart> = (0..2 * MAX_PARTS)
-            .map(|n| part(&format!("b{n}"), "image/png", Some(&format!("c{n}")), None))
-            .collect();
+    fn the_pages_imgs_are_matched_within_bounds() {
+        let at = |url: usize| format!("{}{}", "u", "x".repeat(url - 5));
+        let mut parts = vec![
+            part("b-past-img", "image/png", Some("past-img"), None),
+            part("b-at", "image/png", Some(&at(MAX_URL)), None),
+            part("b-over", "image/png", Some(&at(MAX_URL + 1)), None),
+        ];
+        let filler = MAX_PARTS - parts.len() - 1;
+        parts.extend(
+            (0..filler).map(|n| part(&format!("b{n}"), "image/png", Some(&format!("c{n}")), None)),
+        );
+        // The last part matched, and the first past them.
+        parts.push(part("b-last", "image/png", Some("last-part"), None));
+        parts.push(part("b-past", "image/png", Some("past-part"), None));
         let email = email(parts);
+        let asked = |html: &str| -> Vec<String> {
+            of_html(&email, html).map_or(Vec::new(), |pictures| {
+                pictures.asked.iter().map(|p| p.cid.clone()).collect()
+            })
+        };
         let started = std::time::Instant::now();
-        assert!(of_html(&email, &hostile).is_none());
+        assert!(of_html(&email, &"cid:".repeat(128 << 10)).is_none());
         let many = "<img src=cid:c1 >".repeat(32 << 10);
-        assert_eq!(of_html(&email, &many).unwrap().asked.len(), 1);
-        // Quadratic, these took minutes; read once, well under a second
-        // in a debug build.
+        assert_eq!(asked(&many), ["c1"]);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
-        let distinct: String = (0..2 * MAX_URLS).map(|n| format!("cid:u{n} ")).collect();
-        let urls = cid_urls(&distinct).unwrap();
-        assert_eq!(urls.len(), MAX_URLS);
-        assert_eq!(urls.first(), Some(&"cid:u0"));
-        let long = format!("cid:{} cid:short", "x".repeat(MAX_URL));
-        assert_eq!(cid_urls(&long).unwrap(), ["cid:short"]);
+        // td-page lists 128 pictures: the 129th `img` names nothing.
+        let listed: String = (0..td_page::inline::MAX_PICTURES)
+            .map(|n| format!("<img src=cid:none{n}>"))
+            .collect();
+        assert!(asked(&format!("{listed}<img src=cid:past-img>")).is_empty());
+        assert_eq!(asked("<img src=cid:past-img>"), ["past-img"]);
+        let parted = asked("<img src=cid:last-part><img src=cid:past-part>");
+        assert_eq!(parted, ["last-part"]);
+        let url = |len: usize| format!("<img src=cid:{}>", at(len));
+        assert_eq!(asked(&url(MAX_URL)), [at(MAX_URL)]);
+        assert!(asked(&url(MAX_URL + 1)).is_empty());
+    }
+
+    /// `html` made and laid as td-mail lays a message's page, 600 CSS px
+    /// wide at scale one.
+    fn laid_page(html: &str) -> td_page::pipeline::Page {
+        use td_ui::raster::TextFamily;
+        let budget = Budget::new(64 << 20).unwrap();
+        let want = td_page::page::Want {
+            width: 600.0,
+            height: 400.0,
+            scale: 1,
+            body: TextFamily::Sans,
+            styles: true,
+            pictures: 0,
+        };
+        let metrics = td_ui::prose::Metrics::new(None, td_ui::raster::Scale::default());
+        let mut measure = td_page::fonts::Measure::new(metrics, TextFamily::Sans);
+        let markup = td_alloc::BudgetString::copy(&budget, html).unwrap();
+        let markup = BudgetShared::new(&budget, markup).unwrap();
+        let cancel = AtomicBool::new(false);
+        td_page::pipeline::markup_page(markup, want, &mut measure, &cancel, &budget).unwrap()
+    }
+
+    /// Message `email`'s pictures of `page`, its drawings asked painted
+    /// and that painting waited for: whether it was asked.
+    fn drawn_on(email: &Email, page: &td_page::pipeline::Page) -> (Pictures, bool) {
+        let mut pictures = Pictures::of(email, Some(&page.tree), terms().0, terms().1).unwrap();
+        pictures.show_html(true);
+        let asked = pictures.draw(&page.tree, page.laid.as_deref().unwrap());
+        pictures.wait_decoded();
+        pictures.poll();
+        (pictures, asked)
+    }
+
+    /// The `[blue, green, red, alpha]` of `inline`'s picture at `(x, y)`.
+    fn bgra(inline: &Inline, (x, y): (usize, usize)) -> [u8; 4] {
+        let picture = inline.picture();
+        let at = (y * picture.width + x) * 4;
+        picture.bgra[at..at + 4].try_into().unwrap()
+    }
+
+    /// An inline drawing is painted on the page thread as td-web paints
+    /// one: in its box's color, its `currentColor` blue, at the box its
+    /// layout gives it, 40 by 20 CSS px by its style, not its own 20 by
+    /// 10; and named by its node for the page laid again.
+    #[test]
+    fn an_inline_drawing_is_painted_in_its_boxs_color_at_its_box() {
+        let page = laid_page(
+            "<body style=margin:0><p style=color:#0000ff>\
+             <svg width=20 height=10 style='width:40px;height:20px'>\
+             <rect width=20 height=10 fill=currentColor /></svg>",
+        );
+        let (pictures, asked) = drawn_on(&email(Vec::new()), &page);
+        assert!(asked);
+        assert_eq!(pictures.count(), 1);
+        let node = page.tree.pictures()[0];
+        let come = pictures.come().unwrap();
+        let drawn = come.drawn(node).unwrap();
+        assert_eq!((drawn.picture().width, drawn.picture().height), (40, 20));
+        assert_eq!(bgra(drawn, (5, 5)), [255, 0, 0, 255]);
+    }
+
+    /// The pictures of message `parts` named by page `a`, its drawing
+    /// first painted measured only for want of a box with an area, then
+    /// asked painted again at the boxes page `b` gives, its nodes `a`'s:
+    /// the pictures, whether that was asked, and what came of it.
+    fn drawn_again(
+        parts: Vec<BodyPart>,
+        a: &td_page::pipeline::Page,
+        b: &td_page::pipeline::Page,
+        spent: bool,
+    ) -> (Pictures, Redraw, Option<bool>) {
+        let (mut pictures, asked) = drawn_on(&email(parts), a);
+        assert!(asked);
+        let node = a.tree.pictures()[0];
+        let first = pictures.come().unwrap();
+        assert_eq!(first.drawn(node).unwrap().blank(), Some(Blank::Measured));
+        // The part waits for the drawing painted again.
+        assert!(pictures.again.is_some());
+        assert!(pictures.next_ask().is_none());
+        if spent {
+            pictures.paint_left = 0;
+        }
+        let redraw = pictures.draw_again(&b.tree, b.laid.as_deref().unwrap());
+        let came = pictures.settle();
+        (pictures, redraw, came)
+    }
+
+    /// Pictures of a message with no parts whose page `html` holds one
+    /// drawing with no size: painted measured only at first, then again
+    /// at the box page `sized`, the same but for its size, lays it in;
+    /// its count is 2, one drawn and one painted again.
+    pub(crate) fn repainted(html: &str, sized: &str) -> Pictures {
+        let (a, b) = (laid_page(html), laid_page(sized));
+        let (pictures, redraw, came) = drawn_again(Vec::new(), &a, &b, false);
+        assert_eq!(
+            (redraw, came, pictures.count()),
+            (Redraw::Painting, Some(true), 2)
+        );
+        pictures
+    }
+
+    /// A drawing painted measured only, its first box of no area, is
+    /// painted once more at the box a page laid with it gives, before any
+    /// part is asked for: one more come, which lays the page again. It is
+    /// not painted a third time.
+    #[test]
+    fn a_drawing_measured_only_is_painted_once_more_at_its_box() {
+        let page = |svg: &str| {
+            laid_page(&format!(
+                "<body style=margin:0>{svg}<rect width=99 height=99 fill=red /></svg>\
+                 <img src=cid:a@x>"
+            ))
+        };
+        let (a, b) = (page("<svg>"), page("<svg width=40 height=20>"));
+        let parts = vec![part("blob-a", "image/png", Some("<a@x>"), None)];
+        let (mut pictures, redraw, came) = drawn_again(parts, &a, &b, false);
+        assert_eq!(
+            (redraw, came, pictures.count()),
+            (Redraw::Painting, Some(true), 2)
+        );
+        let node = a.tree.pictures()[0];
+        let come = pictures.come().unwrap();
+        let drawn = come.drawn(node).unwrap();
+        assert_eq!(drawn.blank(), None);
+        assert_eq!((drawn.picture().width, drawn.picture().height), (40, 20));
+        assert_eq!(bgra(drawn, (20, 10)), [0, 0, 255, 255]);
+        let laid = b.laid.as_deref().unwrap();
+        assert_eq!(pictures.draw_again(&b.tree, laid), Redraw::Nothing);
+        assert_eq!(
+            pictures.next_ask().map(|part| part.blob_id.as_str()),
+            Some("blob-a")
+        );
+    }
+
+    /// A drawing painted measured only again, its box still of no area,
+    /// or refused its painting for want of the message's bounds, stays as
+    /// it came, blank: nothing more has come, and it is not tried again.
+    #[test]
+    fn a_drawing_measured_again_or_refused_its_bounds_stays_blank() {
+        let page = |svg: &str| {
+            laid_page(&format!(
+                "<body style=margin:0>{svg}<rect width=99 height=99 fill=red /></svg>"
+            ))
+        };
+        let none = page("<svg viewBox='0 0 2 1' style='width:0;height:0'>");
+        let (bare, sized) = (page("<svg>"), page("<svg width=40 height=20>"));
+        for (a, b, spent) in [(&none, &none, false), (&bare, &sized, true)] {
+            let (mut pictures, redraw, came) = drawn_again(Vec::new(), a, b, spent);
+            assert_eq!(
+                (redraw, came, pictures.count()),
+                (Redraw::Painting, Some(false), 1)
+            );
+            let node = a.tree.pictures()[0];
+            let come = pictures.come().unwrap();
+            assert_eq!(come.drawn(node).unwrap().blank(), Some(Blank::Measured));
+            let laid = b.laid.as_deref().unwrap();
+            assert_eq!(pictures.draw_again(&b.tree, laid), Redraw::Nothing);
+        }
+    }
+
+    /// The drawings are charged to the message's SVG bounds as its SVG
+    /// parts are: their markup's length to `MESSAGE_SVG_READ` before it
+    /// is read, their reading to `MESSAGE_SVG_WORK` and their painting to
+    /// the paint work. One whose markup is past the bytes left, or with
+    /// no paint work left, is not read, and nothing is charged for it.
+    /// While they paint, holding the bounds, no part is asked for; then
+    /// the part is.
+    #[test]
+    fn inline_drawings_are_charged_to_the_messages_svg_bounds() {
+        let html = "<img src=cid:a><svg width=20 height=10>\
+                    <rect width=20 height=10 fill=red /></svg>";
+        let page = laid_page(html);
+        let node = page.tree.pictures()[1];
+        let mut markup = td_alloc::BudgetString::new(&page.budget).unwrap();
+        page.tree
+            .svg_markup(node, &mut markup, td_picture::MAX_SVG_BODY)
+            .unwrap();
+        let length = markup.len() as u64;
+        let message = email(vec![part("b-a", "image/png", Some("a"), None)]);
+        let mut pictures = Pictures::of(&message, Some(&page.tree), terms().0, terms().1).unwrap();
+        assert!(pictures.draw(&page.tree, page.laid.as_deref().unwrap()));
+        assert!(pictures.next_ask().is_none());
+        pictures.wait_decoded();
+        assert_eq!(pictures.poll(), Some(true));
+        assert_eq!(pictures.read_left, MESSAGE_SVG_READ - length);
+        assert!(pictures.reading_left < MESSAGE_SVG_WORK);
+        assert!(pictures.paint_left < MESSAGE_PAINT_WORK);
+        assert_eq!(pictures.next_ask().unwrap().blob_id, "b-a");
+        for (read, paint) in [(length - 1, MESSAGE_PAINT_WORK), (length, 0)] {
+            let mut pictures =
+                Pictures::of(&message, Some(&page.tree), terms().0, terms().1).unwrap();
+            pictures.read_left = read;
+            pictures.paint_left = paint;
+            assert!(pictures.draw(&page.tree, page.laid.as_deref().unwrap()));
+            pictures.wait_decoded();
+            assert_eq!(pictures.poll(), Some(false));
+            assert_eq!(pictures.count(), 0);
+            assert_eq!(
+                (pictures.read_left, pictures.paint_left),
+                (read, paint),
+                "{read} {paint}"
+            );
+            assert_eq!(pictures.reading_left, MESSAGE_SVG_WORK);
+        }
+    }
+
+    /// A drawing whose markup's length is past the td-svg work left,
+    /// which td-svg would refuse at its first charge, is not read, and
+    /// none of the bytes or the work is spent on it: a smaller one after
+    /// it in the batch is painted. With an allowance spent, none is
+    /// written out.
+    #[test]
+    fn a_drawing_past_the_work_left_leaves_the_next_its_allowance() {
+        let big = format!(
+            "<svg width=20 height=10>{}</svg>",
+            "<rect width=20 height=10 fill=red />".repeat(2000)
+        );
+        let html = format!("{big}<svg width=20 height=10><rect width=20 height=10 /></svg>");
+        let page = laid_page(&html);
+        let length = |at: usize| {
+            let mut markup = td_alloc::BudgetString::new(&page.budget).unwrap();
+            let node = page.tree.pictures()[at];
+            page.tree
+                .svg_markup(node, &mut markup, td_picture::MAX_SVG_BODY)
+                .unwrap();
+            markup.len() as u64
+        };
+        let (big, small) = (length(0), length(1));
+        let mut pictures =
+            Pictures::of(&email(Vec::new()), Some(&page.tree), terms().0, terms().1).unwrap();
+        pictures.reading_left = big - 1;
+        assert!(pictures.draw(&page.tree, page.laid.as_deref().unwrap()));
+        pictures.wait_decoded();
+        assert_eq!(pictures.poll(), Some(true));
+        let come = pictures.come().unwrap();
+        assert!(come.drawn(page.tree.pictures()[0]).is_none());
+        assert!(come.drawn(page.tree.pictures()[1]).is_some());
+        assert_eq!(pictures.read_left, MESSAGE_SVG_READ - small);
+    }
+
+    /// The drawings' bookkeeping is the caller's: their list, their batch,
+    /// the room for those painted and the snapshot a layout takes are
+    /// charged to the term the view gives, and under a stepped
+    /// reservation limit each step either asks their painting or refuses
+    /// cleanly, nothing lent and nothing panicking, until one admits it.
+    #[test]
+    fn the_drawings_bookkeeping_is_the_terms_and_refuses_cleanly() {
+        let html = "<svg width=20 height=10><rect width=20 height=10 /></svg>\
+                    <svg width=20 height=10><rect width=20 height=10 /></svg>";
+        let page = laid_page(html);
+        let laid = page.laid.as_deref().unwrap();
+        let (term, fitted) = terms();
+        let held = term.try_clone().unwrap();
+        let bare = held.used();
+        let mut pictures =
+            Pictures::of(&email(Vec::new()), Some(&page.tree), term, fitted).unwrap();
+        let listed = held.used();
+        assert!(listed > bare, "{listed} {bare}");
+        assert!(pictures.draw(&page.tree, laid));
+        pictures.wait_decoded();
+        assert_eq!(pictures.poll(), Some(true));
+        let before = held.used();
+        let come = pictures.come().unwrap();
+        assert!(held.used() > before);
+        drop(come);
+        assert_eq!(held.used(), before);
+        let mut asked = None;
+        for limit in 0..64 {
+            let (term, fitted) = terms();
+            let made = td_alloc::with_reservation_limit(limit, || {
+                let mut pictures =
+                    Pictures::of(&email(Vec::new()), Some(&page.tree), term, fitted)?;
+                let drew = pictures.draw(&page.tree, laid);
+                Some((pictures, drew))
+            });
+            match made {
+                Some((mut pictures, true)) => {
+                    pictures.wait_decoded();
+                    assert_eq!(pictures.poll(), Some(true), "{limit}");
+                    assert_eq!(pictures.count(), 2);
+                    asked = Some(limit);
+                    break;
+                }
+                Some((pictures, false)) => {
+                    assert_eq!(pictures.paint_left, MESSAGE_PAINT_WORK, "{limit}");
+                    assert!(!pictures.decoding(), "{limit}");
+                }
+                None => {}
+            }
+        }
+        assert!(asked.is_some_and(|limit| limit > 0));
+    }
+
+    /// A drawing with no box, as one hidden, is skipped: not painted,
+    /// nothing charged, nothing asked of the page thread.
+    #[test]
+    fn a_drawing_with_no_box_is_skipped() {
+        let page = laid_page(
+            "<svg width=20 height=10 style=display:none>\
+             <rect width=20 height=10 fill=red /></svg>",
+        );
+        let (pictures, asked) = drawn_on(&email(Vec::new()), &page);
+        assert!(!asked);
+        assert_eq!(pictures.count(), 0);
+        assert_eq!(pictures.paint_left, MESSAGE_PAINT_WORK);
+        assert_eq!(pictures.read_left, MESSAGE_SVG_READ);
+        assert_eq!(pictures.reading_left, MESSAGE_SVG_WORK);
+    }
+
+    /// Only an `img`'s `cid:` URL, as td-page lists the page's pictures,
+    /// names a part: one a drawing's `<image>` names, one in a `url()`, a
+    /// link's or the text's, names none, takes no place and is fetched
+    /// for nothing. Drawings take none of the `MAX_PICTURES` places.
+    #[test]
+    fn only_an_imgs_cid_url_names_a_part() {
+        let message = email(vec![
+            part("b-a", "image/png", Some("a"), None),
+            part("b-b", "image/png", Some("b"), None),
+            part("b-c", "image/png", Some("c"), None),
+            part("b-d", "image/png", Some("d"), None),
+        ]);
+        let html = "<svg width=4 height=4><image href='cid:a' width=4 height=4/>\
+                    <image xlink:href='cid:a' width=4 height=4/></svg>\
+                    <p style='background:url(cid:b)'>cid:c <a href='cid:d'>d</a>";
+        let mut pictures = of_html(&message, html).unwrap();
+        assert!(pictures.asked.is_empty());
+        assert_eq!(pictures.drawings.as_ref().map_or(0, |d| d.len()), 1);
+        assert!(pictures.next_ask().is_none());
+        assert!(of_html(&message, "<p style='background:url(cid:b)'>cid:c").is_none());
+        let many: Vec<BodyPart> = (0..MAX_PICTURES)
+            .map(|n| part(&format!("b{n}"), "image/gif", Some(&format!("p{n}")), None))
+            .collect();
+        let html: String = (0..MAX_PICTURES)
+            .map(|n| format!("<img src=cid:p{n}><svg width=4 height=4></svg>"))
+            .collect();
+        let pictures = of_html(&email(many), &html).unwrap();
+        assert_eq!(
+            (
+                pictures.asked.len(),
+                pictures.drawings.as_ref().map_or(0, |d| d.len())
+            ),
+            (MAX_PICTURES, MAX_PICTURES)
+        );
     }
 
     /// Pictures are asked for one at a time, each blob once: the next on

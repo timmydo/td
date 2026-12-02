@@ -4363,6 +4363,8 @@ mod frame_tests {
             "<img src=cid:a@x><img src=cid:b@x>",
             Some(parts),
         );
+        // Asked for once the page is made, as its `img`s name them.
+        session.settle_work();
         let asked = |cmd_rx: &Receiver<BackendCommand>| -> Vec<String> {
             cmd_rx
                 .try_iter()

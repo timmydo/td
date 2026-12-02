@@ -4,7 +4,8 @@
 
 td-layout lays out td-html's immutable document with td-css computed values.
 It is a `no_std` library (`td-std/DESIGN.md`) with path dependencies on
-td-alloc, td-html, td-css, td-dom and td-math, with no external dependencies.
+td-alloc, td-html, td-css, td-dom, td-math and td-svg (for an inline
+drawing's size attributes, §5), with no external dependencies.
 Whole-pixel and 1/64-pixel geometry uses td-math for rounding.
 Rounding to nearest takes ties away from zero. The library does not
 fetch, decode images, paint, run scripts, handle input, or
@@ -477,10 +478,18 @@ subtree is its picture's, painted by the caller (td-web/DESIGN.md §10,
 "Inline drawings"), so none of it, its text neither, is laid.
 Its content size comes from its CSS width and height, then its width
 and height attributes, then the intrinsic size the caller supplies, then
-the 300 by 150 CSS px placeholder. An attribute counts when it parses as
-a finite number from 0 to td-css MAX_ABSOLUTE_VALUE (1,000,000 px);
-otherwise, a percentage included, it is absent. Box-sizing applies to
-the CSS values; attributes and intrinsic sizes are content sizes.
+the 300 by 150 CSS px placeholder. An `img`'s attribute is read by
+HTML's rules for parsing dimension values: after ASCII whitespace,
+digits and an optional fraction, whatever follows ignored, so `20px` is
+20; one with no leading digit (a sign, a word), or a percentage, `50.%`
+among them, is absent. An inline drawing's are SVG lengths, read by
+td-svg's `attribute_length` as td-svg reads the root's own size, so it
+is laid at the size it is drawn at: `1em` is 16 px and `72pt` 96, at
+the initial font size; a percentage, a negative or anything else, as
+`20abc`, is absent, its size left to td-svg's measure. Either counts
+when it is a number from 0 to td-css MAX_ABSOLUTE_VALUE (1,000,000 px).
+Box-sizing applies to the CSS values; attributes and intrinsic sizes
+are content sizes.
 
 **Intrinsic sizes.** `Request::intrinsic` names the caller's
 `IntrinsicSizes` lookup, `Sync` so a request stays `Send` and `Sync`,

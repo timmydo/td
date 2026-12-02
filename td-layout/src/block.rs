@@ -14,7 +14,7 @@ use float::{units, Clear, Floats, Item, Kind, View};
 use td_alloc::{Budget, BudgetVec};
 use td_css::values::Length;
 use td_css::{ComputedStyle, ComputedValue, Property};
-use td_html::document::NodeId;
+use td_html::document::{Namespace, NodeId};
 use td_math::f64::{ceil, floor};
 
 #[cfg(test)]
@@ -2030,10 +2030,17 @@ fn sized(
             .node(b.node)
             .and_then(|n| n.element())
             .ok_or(Error::Invalid)?;
+        // An `img`'s by HTML's dimension rules; an inline drawing's are
+        // SVG lengths, read as td-svg reads its own size, so it is laid
+        // at the size it is drawn at.
+        let svg = element.namespace == Namespace::Svg;
         let attribute = |name| {
             element
                 .attribute(name)
-                .and_then(|v| v.trim().parse::<f64>().ok())
+                .and_then(|value| match svg {
+                    true => td_svg::attribute_length(value),
+                    false => dimension(value),
+                })
                 .filter(|n| n.is_finite() && (0.0..=MAX_VIEWPORT).contains(n))
         };
         let attributes = (attribute("width"), attribute("height"));
@@ -2125,6 +2132,33 @@ impl Bounds {
     fn height(self, h: f64) -> f64 {
         h.min(self.max_height).max(self.min_height)
     }
+}
+/// A `width` or `height` attribute's length in CSS px, by HTML's rules
+/// for parsing dimension values: ASCII whitespace, then digits and an
+/// optional fraction, whatever follows ignored (`20px` is 20). None
+/// without a leading digit (a sign, a word) or for a percentage, which
+/// sizes no replaced box here.
+fn dimension(value: &str) -> Option<f64> {
+    let value = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let digits = |from: usize| {
+        value.as_bytes().get(from..).map_or(0, |rest| {
+            rest.iter().take_while(|b| b.is_ascii_digit()).count()
+        })
+    };
+    let whole = digits(0);
+    if whole == 0 {
+        return None;
+    }
+    // Past a point, with or without digits after it, a `%` still makes
+    // a percentage (`50.%`).
+    let point = value.as_bytes().get(whole) == Some(&b'.');
+    let fraction = if point { digits(whole + 1) } else { 0 };
+    let after = if point { whole + 1 + fraction } else { whole };
+    if value.as_bytes().get(after) == Some(&b'%') {
+        return None;
+    }
+    let end = if fraction > 0 { after } else { whole };
+    value.get(..end)?.parse::<f64>().ok()
 }
 /// A replaced element's used content size (DESIGN.md §5): CSS 2.2
 /// §10.3.2 and §10.6.2, with the attributes between the CSS value and the
@@ -2399,6 +2433,60 @@ mod tests {
         let out = layout(&styled, &mut Metrics, &Request::new(300.0, 300.0)).unwrap();
         assert_eq!(find(&doc, &out, "inner").content.x, 100.0);
         assert_eq!(find(&doc, &out, "inner").content.y, 100.0);
+    }
+    /// A dimension attribute is read by HTML's rules: digits and a
+    /// fraction after any whitespace, whatever follows them ignored; no
+    /// leading digit, or a percentage, is no length.
+    #[test]
+    fn a_dimension_attribute_is_read_as_html_reads_it() {
+        for (value, want) in [
+            ("20px", Some(20.0)),
+            (" 20 ", Some(20.0)),
+            ("\t\n20", Some(20.0)),
+            ("20.5abc", Some(20.5)),
+            ("10.5pt", Some(10.5)),
+            ("7.", Some(7.0)),
+            ("7.x", Some(7.0)),
+            ("abc", None),
+            ("-3", None),
+            ("+3", None),
+            (".5", None),
+            ("", None),
+            ("50%", None),
+            ("50.5%", None),
+            ("50.%", None),
+        ] {
+            assert_eq!(dimension(value), want, "{value:?}");
+        }
+        for (html, size) in [
+            ("<p>a<img width=40px height=20.5abc>b", (40.0, 20.5)),
+            ("<p>a<img width=40px>b", (40.0, 150.0)),
+            ("<p>a<svg width=20px height='10px '></svg>b", (20.0, 10.0)),
+            ("<p>a<img width=50% height=abc>b", (300.0, 150.0)),
+        ] {
+            assert_eq!(image_size(html, "", None), size, "{html}");
+        }
+    }
+    /// An inline drawing's `width` and `height` are SVG lengths, read as
+    /// td-svg reads its own size, so it is laid at the size it is drawn
+    /// at: `1em` is 16 px, `72pt` 96; one not a length is as absent, its
+    /// size left to td-svg's measure. An `img`'s are still HTML's.
+    #[test]
+    fn an_inline_drawings_size_attributes_are_svg_lengths() {
+        let svg =
+            |attributes: &str| image_size(&format!("<p>a<svg {attributes}></svg>b"), "", None);
+        assert_eq!(svg("width=1em height=1em"), (16.0, 16.0));
+        assert_eq!(svg("width=72pt height=36pt"), (96.0, 48.0));
+        assert_eq!(svg("width=20px height=10px"), (20.0, 10.0));
+        assert_eq!(svg("width=' 20 ' height=10"), (20.0, 10.0));
+        assert_eq!(svg("width=20abc height=10"), svg("height=10"));
+        assert_eq!(svg("width=50% height=10"), svg("height=10"));
+        assert_eq!(svg("width=-2 height=10"), svg("height=10"));
+        assert_ne!(svg("height=10").0, 20.0);
+        assert_eq!(
+            image_size("<p>a<img width=40px height=20pt>b", "", None),
+            (40.0, 20.0)
+        );
     }
     #[test]
     fn inline_images_have_attribute_placeholders_and_source_ids() {
@@ -2852,6 +2940,13 @@ mod tests {
     }
     #[test]
     fn hostile_attribute_ratios_cost_only_their_box() {
+        // 1e-310, subnormal, written as HTML reads a dimension: no
+        // exponent, which it ignores, as it does whatever follows.
+        let tiny = format!("0.{}1", "0".repeat(309));
+        assert_eq!(dimension(&tiny), Some(1e-310));
+        assert_eq!(dimension("1e-310"), Some(1.0));
+        let wide_thin = format!("width=1 height={tiny}");
+        let thin_tall = format!("width={tiny} height=1");
         for (attributes, css, want) in [
             (
                 "width=1000000 height=0.000001",
@@ -2863,13 +2958,9 @@ mod tests {
                 "img{max-width:10px}",
                 (10.0, 0.00000000001),
             ),
-            ("width=1 height=1e-310", "img{height:1000px}", (1.0, 1000.0)),
-            (
-                "width=1e-310 height=1",
-                "img{width:1000px}",
-                (1000.0, MAX_VIEWPORT),
-            ),
-            ("width=1e-310 height=1", "img{height:1000px}", (0.0, 1000.0)),
+            (&wide_thin, "img{height:1000px}", (1.0, 1000.0)),
+            (&thin_tall, "img{width:1000px}", (1000.0, MAX_VIEWPORT)),
+            (&thin_tall, "img{height:1000px}", (0.0, 1000.0)),
         ] {
             let html = format!("<p><img {attributes}>x");
             let (w, h) = image_size(&html, css, None);

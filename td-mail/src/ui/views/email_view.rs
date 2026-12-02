@@ -4,7 +4,7 @@ use crate::jmap::types::{Email, Mailbox};
 use crate::rules;
 use crate::ui::input::Key;
 use crate::ui::page::{Content, Held, Paged};
-use crate::ui::pictures::{Answered, Pictures};
+use crate::ui::pictures::{Answered, Pictures, Redraw};
 use crate::ui::views::{
     strip_newlines, text_scroll, wrap_text, Body, Row, Scene, Scroll, View, ViewAction,
 };
@@ -447,15 +447,26 @@ impl EmailView {
         Self::html_in(self.email.as_ref()?, self.html_at?)
     }
 
-    /// Whether the shown message has attachments that are pictures.
+    /// Whether the shown message has attachments that are pictures, its
+    /// page naming them or not: what its page key follows, so reading
+    /// the page for its names never changes the key.
     fn has_attached(&self) -> bool {
+        self.pictures
+            .as_ref()
+            .is_some_and(|pictures| pictures.of_email(&self.email_id) && pictures.any_attachment())
+    }
+
+    /// Whether any of them is shown below it as it is shown now: those
+    /// its HTML page names are the page's. i shows and hides these.
+    fn shows_attached(&self) -> bool {
         self.pictures
             .as_ref()
             .is_some_and(|pictures| pictures.of_email(&self.email_id) && pictures.any_attached())
     }
 
-    /// Whether its attachments' pictures are shown below it: a message
-    /// shown as its text is then a page of that text.
+    /// Whether its attachments' pictures are shown below it, the user's
+    /// i: a message shown as its text is then a page of that text, and
+    /// an HTML page lays a band of those its page does not name.
     fn pictured(&self) -> bool {
         self.show_pictures && self.has_attached()
     }
@@ -552,44 +563,95 @@ impl EmailView {
     }
 
     /// Asks the account's server for the shown message's pictures, one
-    /// at a time and each once a message: those its HTML names by `cid:`
-    /// URL among its parts (as far as its page lays it) while that page
-    /// is shown, and its attachments that are pictures. Another message's
-    /// are let go.
-    fn ask_pictures(&mut self) {
+    /// at a time and each once a message: its attachments that are
+    /// pictures, as its metadata lists them, and, once its page is made
+    /// and shown, the parts its `img`s name by `cid:` URL (as far as it is
+    /// laid), after its inline drawings are painted on the page thread.
+    /// Another message's are let go. Until its HTML page is made none is
+    /// asked while it is shown, as no `cid:` part is known; its coming asks
+    /// again (`poll_work`).
+    fn ask_pictures(&mut self) -> bool {
         let shown = self.page_html().is_some();
         let Some(email) = self.email.as_ref() else {
-            return;
+            return false;
         };
-        if !self
+        let key = self.text_key();
+        let paged = self.page.get().filter(|paged| shown && paged.of_key(&key));
+        // Refused, the page shows none of the names.
+        let tree = paged
+            .filter(|paged| paged.refused.is_none())
+            .map(|paged| &*paged.page().tree);
+        let named = match self
             .pictures
-            .as_ref()
-            .is_some_and(|pictures| pictures.of_email(&email.id))
+            .as_mut()
+            .filter(|pictures| pictures.of_email(&email.id))
         {
-            // The HTML its page lays, shown now or not: shown with h, its
-            // `cid:` parts are asked for then.
-            let at = self.html_at.or_else(|| Self::html_at(email, true));
-            let html = at.and_then(|at| Self::html_in(email, at));
-            let html = html.map(|html| crate::compose::HTML_LIMITS.read(html));
-            self.pictures = Pictures::of(email, html);
-        }
+            // td-alloc refusing, the page names fewer.
+            Some(pictures) if paged.is_some() => pictures.name(email, tree).unwrap_or(true),
+            Some(_) => false,
+            None => {
+                // The message's picture terms, the view's to give.
+                let overhead = 4 * td_alloc::Budget::metadata_bytes();
+                let term = td_alloc::Budget::new(crate::ui::pictures::TERM + overhead).ok();
+                let fitted = td_alloc::Budget::new(crate::ui::pictures::FITTED + overhead).ok();
+                self.pictures = term
+                    .zip(fitted)
+                    .and_then(|(term, fitted)| Pictures::of(email, tree, term, fitted));
+                tree.is_some() && self.pictures.is_some()
+            }
+        };
         let Some(pictures) = self.pictures.as_mut() else {
-            return;
+            return named;
         };
         pictures.show_html(shown);
-        // One awaited or decoding asks for the next when it is done.
+        // One awaited, decoding or painting asks for the next when it is
+        // done.
         if pictures.idle() {
             self.ask_next_picture();
         }
+        named
+    }
+
+    /// The pictures of the shown message's page, asked once it is made
+    /// and shown, by the view's poll or within a frame's wait: whether
+    /// its names change what it or its band shows, which asks a frame.
+    fn pictures_of_page(&mut self) -> bool {
+        self.page.take_shown() && self.ask_pictures()
     }
 
     /// Asks for the next of the message's pictures, if one is left.
     /// The pictures' own message names the request: the view may have
     /// moved on to another whose body has not come.
+    /// The shown message's page's drawings come first: painted once its
+    /// layout gives them boxes, and those measured only painted again
+    /// once a page laid with all come gives them theirs.
     fn ask_next_picture(&mut self) {
+        let key = self.text_key();
+        let shown = self.page_html().is_some();
+        let paged = self.page.get().filter(|paged| shown && paged.of_key(&key));
         let Some(pictures) = self.pictures.as_mut() else {
             return;
         };
+        let laid = paged
+            .filter(|paged| paged.refused.is_none())
+            .and_then(|paged| Some((paged, paged.page().laid.as_deref()?)));
+        match laid.filter(|_| pictures.of_email(&self.email_id)) {
+            Some((paged, laid)) => {
+                let tree = &paged.page().tree;
+                if pictures.draw(tree, laid) {
+                    return;
+                }
+                let all = paged.pictures_come() == pictures.count();
+                if all && pictures.draw_again(tree, laid) == Redraw::Painting {
+                    return;
+                }
+            }
+            // A page shown that lays nothing never paints its drawings.
+            None if paged.is_some() && pictures.of_email(&self.email_id) => {
+                pictures.forgo_drawings();
+            }
+            None => {}
+        }
         let Ok(email_id) = td_alloc::string(pictures.email()) else {
             return;
         };
@@ -946,7 +1008,7 @@ impl EmailView {
             } else {
                 ""
             };
-            let picture_hint = if self.has_attached() {
+            let picture_hint = if self.shows_attached() {
                 " i:pictures"
             } else {
                 ""
@@ -1309,7 +1371,7 @@ impl View for EmailView {
                 ViewAction::Continue
             }
             Key::Char('i') => {
-                if self.has_attached() {
+                if self.shows_attached() {
                     self.show_pictures = !self.show_pictures;
                     self.page.clear();
                     self.status_message = td_alloc::string(if self.show_pictures {
@@ -1382,6 +1444,9 @@ impl View for EmailView {
 
     fn poll_work(&mut self) -> bool {
         let page = self.page.poll();
+        // Pages shown since, by this poll or within a frame's wait, which
+        // no later poll takes, name their pictures.
+        let named = self.pictures_of_page();
         let decoded = self.pictures.as_mut().and_then(Pictures::poll);
         if decoded.is_some() {
             self.ask_next_picture();
@@ -1392,7 +1457,7 @@ impl View for EmailView {
             .pictures
             .as_ref()
             .is_some_and(|pictures| pictures.of_email(&self.email_id));
-        page || (decoded == Some(true) && shown)
+        page || named || (decoded == Some(true) && shown)
     }
 
     fn working(&self) -> bool {
@@ -1410,12 +1475,12 @@ impl View for EmailView {
     #[cfg(test)]
     fn settle_work(&mut self) -> bool {
         let working = self.working();
-        self.page.settle();
-        if let Some(pictures) = self.pictures.as_ref() {
-            pictures.wait_decoded();
-        }
-        self.poll_work();
-        working
+        // Waited for, not taken: `poll_work` takes the page, which asks
+        // for the pictures it names, a job of its own; one asked and done
+        // within the same poll, as a small drawing's, asks a layout.
+        self.wait_work();
+        let polled = self.poll_work();
+        working || polled || self.working()
     }
 
     fn lay_out_page(&mut self, rect: Option<Rect>, scale: Scale, faces: Option<&Faces>) {
@@ -1500,9 +1565,10 @@ impl View for EmailView {
                 self.pending_forward = false;
                 match result.as_ref() {
                     Ok(email) => {
-                        // The quotation is rendered with the page let go.
+                        // The quotation is rendered with the page let go,
+                        // made from the answer: the message shown is kept
+                        // whole, its parts the pictures are found among.
                         self.page.clear();
-                        self.email = Some(email.clone());
                         if is_forward {
                             let draft =
                                 compose::build_forward_draft(email, &self.reply_from_address);
@@ -1811,11 +1877,16 @@ mod tests {
     #[test]
     fn a_messages_cid_pictures_are_asked_for_one_at_a_time_and_kept() {
         let (mut view, cmd_rx, email) = cid_view(false);
-        for _ in 0..2 {
+        for time in 0..2 {
             view.on_response(&BackendResponse::EmailBody {
                 id: "e1".to_string(),
                 result: Box::new(Ok(email.clone())),
             });
+            // None is asked for until the page names them.
+            if time == 0 {
+                assert!(asked_pictures(&cmd_rx).is_empty());
+            }
+            assert!(held(&mut view));
         }
         assert_eq!(asked_pictures(&cmd_rx), asked("blob-2"));
         let came = picture_came;
@@ -1855,6 +1926,7 @@ mod tests {
             id: "e1".to_string(),
             result: Box::new(Ok(email.clone())),
         });
+        assert!(held(&mut view));
         assert_eq!(asked_pictures(&cmd_rx), asked("blob-2"));
         view.email_id = "e2".to_string();
         let png = crate::ui::pictures::tests::png(4, 4);
@@ -1866,6 +1938,7 @@ mod tests {
             id: "e1".to_string(),
             result: Box::new(Ok(email)),
         });
+        assert!(held(&mut view));
         assert!(asked_pictures(&cmd_rx).is_empty());
         assert!(came(&mut view, "blob-4"));
         // Each kept for its Content-ID and as an attachment.
@@ -1968,6 +2041,11 @@ mod tests {
             id: "e1".to_string(),
             result: Box::new(Ok(email)),
         });
+        // None is asked for until its page names its own.
+        assert!(asked_pictures(&cmd_rx).is_empty());
+        // Its page, cut, names none of its parts: none is its to show,
+        // all three are below it, asked for as attachments.
+        assert!(held(&mut view));
         assert_eq!(asked_pictures(&cmd_rx), asked("blob-2"));
         let below = view.pictures.as_ref().and_then(Pictures::attachments);
         assert_eq!(below.map(|below| below.len()), Some(3));
@@ -1989,8 +2067,11 @@ mod tests {
         assert_eq!(asked_pictures(&cmd_rx), asked("blob-2"));
         view.handle_key(Key::Char('h'), 10);
         assert!(view.page_html().is_some());
+        // Its page made, its `cid:` parts are known.
+        assert!(held(&mut view));
         view.handle_key(Key::Char('h'), 10);
         view.handle_key(Key::Char('h'), 10);
+        assert!(held(&mut view));
         assert!(asked_pictures(&cmd_rx).is_empty());
         view.on_picture("e1", "blob-2", &mut Some(Err("offline".to_string())));
         assert_eq!(asked_pictures(&cmd_rx), asked("blob-4"));
@@ -2038,6 +2119,119 @@ mod tests {
         height: 400,
     };
 
+    /// The view's work settled as the window settles it: its pages laid
+    /// out for `rect` again whenever a poll asks, until none does.
+    fn settle_at(view: &mut EmailView, rect: Rect) {
+        loop {
+            view.lay_out_page(Some(rect), Scale::default(), None);
+            if !view.settle_work() {
+                break;
+            }
+        }
+    }
+
+    /// `cid_view` with no attachment but those its HTML names: none is
+    /// left below its page once the page is read.
+    fn named_cid_view(plain: bool) -> (EmailView, mpsc::Receiver<BackendCommand>, Email) {
+        let (view, cmd_rx, mut email) = cid_view(plain);
+        if let Some(parts) = email.attachments.as_mut() {
+            parts.retain(|part| part.part_id != "3");
+        }
+        (view, cmd_rx, email)
+    }
+
+    /// The view laid out for `rect` once, then as the window runs it: its
+    /// work waited for and polled, and laid out again only when a poll
+    /// asks for a frame, until none does and none is working.
+    fn window(view: &mut EmailView, rect: Rect) {
+        view.lay_out_page(Some(rect), Scale::default(), None);
+        for _ in 0..64 {
+            view.wait_work();
+            if view.poll_work() {
+                view.lay_out_page(Some(rect), Scale::default(), None);
+            } else if !view.working() {
+                return;
+            }
+        }
+        panic!("the window never settled");
+    }
+
+    /// A message whose attachments its page names, every one, shows none
+    /// below the page once it is read, and offers no i: the read asks for
+    /// a frame, and the page is made again without them in it, though,
+    /// offline, none of its pictures comes.
+    #[test]
+    fn a_page_naming_every_attachment_is_shown_with_none_below() {
+        let (mut view, cmd_rx, email) = named_cid_view(false);
+        view.on_response(&BackendResponse::EmailBody {
+            id: "e1".to_string(),
+            result: Box::new(Ok(email)),
+        });
+        view.page.wait_in_frames(std::time::Duration::from_secs(60));
+        assert!(view.status().contains("i:pictures"), "{}", view.status());
+        window(&mut view, RECT);
+        let paged = view.page().and_then(Held::get).unwrap();
+        assert!(!paged.has_band());
+        assert!(!view.status().contains("i:pictures"), "{}", view.status());
+        assert_eq!(asked_pictures(&cmd_rx), asked("blob-2"));
+        view.on_picture("e1", "blob-2", &mut Some(Err("offline".to_string())));
+        assert_eq!(asked_pictures(&cmd_rx), asked("blob-4"));
+        view.on_picture("e1", "blob-4", &mut Some(Err("offline".to_string())));
+        assert!(asked_pictures(&cmd_rx).is_empty());
+        assert!(!view.page().and_then(Held::get).unwrap().has_band());
+    }
+
+    /// Reading the page for its names asks for a frame, and the page
+    /// made again without the attachments it names in its band is put
+    /// back where it was read.
+    #[test]
+    fn a_page_read_for_its_names_keeps_its_place() {
+        let (mut view, _cmd_rx, mut email) = named_cid_view(false);
+        let value = email.body_values.get_mut("1").unwrap();
+        value.value = format!("{}{}", "<p>line</p>".repeat(200), value.value);
+        view.on_response(&BackendResponse::EmailBody {
+            id: "e1".to_string(),
+            result: Box::new(Ok(email)),
+        });
+        view.lay_out_page(Some(RECT), Scale::default(), None);
+        view.page.settle();
+        assert!(view.page().and_then(Held::get).unwrap().has_band());
+        assert!(view.page_mut().unwrap().scroll_lines(5));
+        let y = view.page().and_then(Held::get).unwrap().y();
+        assert!(y > 0);
+        assert!(view.poll_work());
+        view.lay_out_page(Some(RECT), Scale::default(), None);
+        view.page.settle();
+        let paged = view.page().and_then(Held::get).unwrap();
+        assert!(!paged.has_band());
+        assert_eq!(paged.y(), y);
+    }
+
+    /// A page refused once its drawings are found leaves them unpainted,
+    /// as it names nothing: the parts are asked for still.
+    #[test]
+    fn a_refused_page_leaves_its_drawings_and_asks_the_parts() {
+        let (mut view, cmd_rx, mut email) = cid_view(true);
+        let value = email.body_values.get_mut("1").unwrap();
+        value.value = format!(
+            "{}<svg width=10 height=10><rect width=10 height=10 fill=red /></svg>",
+            value.value
+        );
+        view.on_response(&BackendResponse::EmailBody {
+            id: "e1".to_string(),
+            result: Box::new(Ok(email)),
+        });
+        assert_eq!(asked_pictures(&cmd_rx), asked("blob-2"));
+        view.handle_key(Key::Char('h'), 10);
+        view.lay_out_page(Some(RECT), Scale::default(), None);
+        view.page.settle();
+        // Read with blob-2 awaited: its drawing waits to be painted.
+        view.poll_work();
+        view.page.get_mut().unwrap().refused = Some("memory");
+        view.on_picture("e1", "blob-2", &mut Some(Err("offline".to_string())));
+        assert_eq!(asked_pictures(&cmd_rx), asked("blob-4"));
+    }
+
     /// The view's pages, laid out for `RECT` as the session lays them.
     fn held(view: &mut EmailView) -> bool {
         view.lay_out_page(Some(RECT), Scale::default(), None);
@@ -2062,6 +2256,7 @@ mod tests {
             id: "e1".to_string(),
             result: Box::new(Ok(email)),
         });
+        assert!(held(&mut view));
         assert_eq!(asked_pictures(&cmd_rx), asked_svg("blob-2"));
         let named = svg(
             "<image href='http://e.example/a.png' width='24' height='12'/>\
@@ -2081,6 +2276,218 @@ mod tests {
         assert!(after.is_empty(), "{}", after.len());
     }
 
+    /// A message whose HTML holds an inline drawing that names
+    /// pictures elsewhere, an `<image>` on a server, a `<use>` of another
+    /// document, a fill's `url()` and an `<image>` of one of its own
+    /// parts by `cid:`, and a `url()`, a link and text naming parts by
+    /// `cid:`, makes no request at all, not even for its own parts: the
+    /// drawing is painted on the page thread in its box's color and laid,
+    /// and nothing else is asked of the account. Its parts are its HTML's,
+    /// not attachments, which would be asked for as such.
+    #[test]
+    fn an_inline_drawing_fetches_nothing_it_names() {
+        let (mut view, cmd_rx, mut email) = cid_view(false);
+        let parts = email.attachments.take().unwrap();
+        email.html_body.as_mut().unwrap().extend(parts);
+        email.body_values.insert(
+            "1".into(),
+            crate::jmap::types::BodyValue {
+                value: "<p style='color:#0000ff;background:url(cid:mark@e.example)'>\
+                        <svg xmlns:xlink='http://www.w3.org/1999/xlink' width=24 height=12>\
+                        <image href='http://e.example/a.png' width='24' height='12'/>\
+                        <image xlink:href='https://e.example/b.png' width='24' height='12'/>\
+                        <use href='http://e.example/c.svg#r'/>\
+                        <rect width='24' height='12' fill='url(http://e.example/d.svg#g)'/>\
+                        <image href='cid:logo@e.example' width='24' height='12'/>\
+                        <rect width='12' height='12' fill='currentColor'/></svg>\
+                        cid:unnamed@e.example <a href='cid:mark@e.example'>mark</a>"
+                    .to_string(),
+                is_encoding_problem: false,
+                is_truncated: false,
+            },
+        );
+        view.on_response(&BackendResponse::EmailBody {
+            id: "e1".to_string(),
+            result: Box::new(Ok(email)),
+        });
+        let before: Vec<BackendCommand> = cmd_rx.try_iter().collect();
+        assert!(held(&mut view));
+        settle_at(&mut view, RECT);
+        assert_eq!(view.pictures.as_ref().map(Pictures::count), Some(1));
+        let paged = view.page().and_then(Held::get).unwrap();
+        let page = paged.page();
+        let node = page.tree.pictures()[0];
+        let laid = page.laid.as_deref().unwrap();
+        let (drawn, _) = laid.fitted_by(laid.fitted(node).unwrap()).unwrap();
+        assert_eq!(&drawn.bgra[..4], &[255, 0, 0, 255]);
+        let fetched = |commands: &[BackendCommand]| {
+            commands
+                .iter()
+                .filter(|c| matches!(c, BackendCommand::FetchPicture { .. }))
+                .count()
+        };
+        assert_eq!(fetched(&before), 0);
+        let after: Vec<BackendCommand> = cmd_rx.try_iter().collect();
+        assert!(after.is_empty(), "{}", after.len());
+    }
+
+    /// A page made within the frame that asked for it, as the window
+    /// waits for one, is shown at once and names its pictures all the
+    /// same: its drawing is painted and its `cid:` image asked for, though
+    /// no later poll takes a page.
+    #[test]
+    fn a_page_made_within_its_frame_starts_its_pictures() {
+        // Its page names every attachment: none is left below it.
+        let (mut view, cmd_rx, mut email) = named_cid_view(false);
+        let value = email.body_values.get_mut("1").unwrap();
+        value.value = format!(
+            "{}<svg width=10 height=10><rect width=10 height=10 fill=red /></svg>",
+            value.value
+        );
+        view.on_response(&BackendResponse::EmailBody {
+            id: "e1".to_string(),
+            result: Box::new(Ok(email)),
+        });
+        view.page.wait_in_frames(std::time::Duration::from_secs(60));
+        view.lay_out_page(Some(RECT), Scale::default(), None);
+        assert!(view.page().and_then(Held::get).is_some());
+        assert!(!view.page.working());
+        while view.settle_work() {}
+        assert_eq!(view.pictures.as_ref().map(Pictures::count), Some(1));
+        assert_eq!(asked_pictures(&cmd_rx), asked("blob-2"));
+    }
+
+    /// A drawing laid first with no box of an area comes back measured
+    /// only, and is painted once more at the box the page laid with it
+    /// gives: one with no size lays 300 by 150 CSS px, as browsers lay
+    /// it, and is painted there; one sized `20px` is laid and painted at
+    /// 20 by 10; one with a viewBox alone fills the page's 624 CSS px at
+    /// its ratio and is painted there, red at its middle.
+    #[test]
+    fn drawings_laid_with_no_box_at_first_are_painted_at_their_laid_boxes() {
+        for (svg, size) in [
+            ("<svg>", (300, 150)),
+            ("<svg width=20px height=10px viewBox='0 0 2 1'>", (20, 10)),
+            // SVG lengths, laid as td-svg draws them: not cropped.
+            ("<svg width=1em height=1em>", (16, 16)),
+            ("<svg width=72pt height=36pt>", (96, 48)),
+            ("<svg viewBox='0 0 2 1'>", (624, 312)),
+        ] {
+            let (mut view, _cmd_rx, mut email) = cid_view(false);
+            let value = email.body_values.get_mut("1").unwrap();
+            value.value = format!(
+                "<body style=margin:0>{svg}<rect width=10000 height=10000 fill=red /></svg>"
+            );
+            view.on_response(&BackendResponse::EmailBody {
+                id: "e1".to_string(),
+                result: Box::new(Ok(email)),
+            });
+            assert!(held(&mut view));
+            settle_at(&mut view, RECT);
+            let page = view.page().and_then(Held::get).unwrap().page();
+            let node = page.tree.pictures()[0];
+            let laid = page.laid.as_deref().unwrap();
+            let laid_size = (size.0 as f32, size.1 as f32);
+            assert_eq!(
+                (laid.blank(node), laid.laid_size(node)),
+                (None, Some(laid_size)),
+                "{svg}"
+            );
+            let come = view.pictures.as_ref().and_then(Pictures::come).unwrap();
+            let drawn = come.drawn(node).unwrap();
+            let picture = drawn.picture();
+            assert_eq!((picture.width, picture.height), size, "{svg}");
+            let middle = (picture.height / 2 * picture.width + picture.width / 2) * 4;
+            assert_eq!(picture.bgra[middle..middle + 4], [0, 0, 255, 255], "{svg}");
+        }
+    }
+
+    /// A drawing first painted measured only that cannot be painted
+    /// again, the message's term refusing its batch, stays as it came,
+    /// and the parts its message's `img`s name are asked for all the
+    /// same: none waits on it.
+    #[test]
+    fn a_drawing_not_painted_again_leaves_the_parts_asked_for() {
+        let (mut view, cmd_rx, mut email) = cid_view(false);
+        let value = email.body_values.get_mut("1").unwrap();
+        value.value = format!(
+            "{}<svg><rect width=10 height=10 fill=red /></svg>",
+            value.value
+        );
+        view.on_response(&BackendResponse::EmailBody {
+            id: "e1".to_string(),
+            result: Box::new(Ok(email)),
+        });
+        assert!(held(&mut view));
+        // The first painting comes, measured only: no part is asked yet.
+        view.wait_work();
+        assert!(view.poll_work());
+        assert!(asked_pictures(&cmd_rx).is_empty());
+        view.lay_out_page(Some(RECT), Scale::default(), None);
+        view.wait_work();
+        let term = view.pictures.as_ref().unwrap().term().try_clone().unwrap();
+        let hold = term.charge(term.limit() - term.used()).unwrap();
+        view.poll_work();
+        assert!(!view.working());
+        assert_eq!(asked_pictures(&cmd_rx), asked("blob-2"));
+        drop(hold);
+    }
+
+    /// A page asked before the drawings' first painting came, for
+    /// another frame, lays none of them: they are not painted again for
+    /// it, at its boxes of no area, but for the page laid with them
+    /// after, at 300 by 150 CSS px.
+    #[test]
+    fn drawings_are_painted_again_for_a_page_laid_with_them() {
+        let (mut view, _cmd_rx, mut email) = cid_view(false);
+        let value = email.body_values.get_mut("1").unwrap();
+        value.value =
+            "<body style=margin:0><svg><rect width=10000 height=10000 fill=red /></svg>".into();
+        view.on_response(&BackendResponse::EmailBody {
+            id: "e1".to_string(),
+            result: Box::new(Ok(email)),
+        });
+        assert!(held(&mut view));
+        let wide = Rect { width: 480, ..RECT };
+        view.lay_out_page(Some(wide), Scale::default(), None);
+        assert_eq!(view.pictures.as_mut().unwrap().settle(), Some(true));
+        // The page asked with none come is shown: not one to paint for.
+        view.wait_work();
+        assert!(view.poll_work());
+        assert_eq!(view.page().and_then(Held::get).unwrap().pictures_come(), 0);
+        settle_at(&mut view, wide);
+        let page = view.page().and_then(Held::get).unwrap().page();
+        let node = page.tree.pictures()[0];
+        let laid = page.laid.as_deref().unwrap();
+        assert_eq!(laid.blank(node), None);
+        let come = view.pictures.as_ref().and_then(Pictures::come).unwrap();
+        let picture = come.drawn(node).unwrap().picture();
+        assert_eq!((picture.width, picture.height), (300, 150));
+    }
+
+    /// A reply's answer, which carries no attachments, come before the
+    /// page is laid neither loses the message's parts nor its pictures:
+    /// the quotation is made from the answer, and the page laid after
+    /// asks for the part its `img` names.
+    #[test]
+    fn a_reply_before_the_page_keeps_the_messages_parts() {
+        let (mut view, cmd_rx, email) = cid_view(false);
+        view.on_response(&BackendResponse::EmailBody {
+            id: "e1".to_string(),
+            result: Box::new(Ok(email.clone())),
+        });
+        let mut projected = email.clone();
+        projected.attachments = None;
+        view.pending_reply_all = Some(false);
+        view.on_response(&BackendResponse::EmailForReply {
+            id: "e1".to_string(),
+            result: Box::new(Ok(projected)),
+        });
+        assert!(view.pending_compose.is_some());
+        assert!(held(&mut view));
+        assert_eq!(asked_pictures(&cmd_rx), asked("blob-2"));
+    }
+
     /// A picture's answer from an account goes to the first view bound
     /// to that account that awaits it, below the top as well (a reply
     /// above its message): not to one bound to another account awaiting
@@ -2095,6 +2502,7 @@ mod tests {
                 id: "e1".to_string(),
                 result: Box::new(Ok(email)),
             });
+            assert!(held(view));
         };
         let (mut moved_on, moved_on_rx, _) = cid_view(false);
         shown(&mut moved_on);
@@ -2140,6 +2548,7 @@ mod tests {
             result: Box::new(Ok(email)),
         });
         view.lay_out_page(Some(RECT), Scale::new(2).unwrap(), None);
+        view.settle_work();
         assert_eq!(asked_pictures(&cmd_rx), asked_svg("blob-2"));
         assert!(picture_came(&mut view, "e1", "blob-2", &svg("")));
         let come = view.pictures.as_ref().and_then(Pictures::come).unwrap();
