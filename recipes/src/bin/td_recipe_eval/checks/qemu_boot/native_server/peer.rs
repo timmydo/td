@@ -126,8 +126,8 @@ pub(super) struct Peer {
     sessions: bool,
 }
 
-pub(super) fn child(parent: &Path, leaf: &str) -> Result<PathBuf, String> {
-    let parent = parent.to_str().ok_or("non-UTF-8 peer fixture path")?;
+pub(in super::super) fn child(parent: &Path, leaf: &str) -> Result<PathBuf, String> {
+    let parent = parent.to_str().ok_or("non-UTF-8 native fixture path")?;
     line(format_args!("{parent}/{leaf}")).map(PathBuf::from)
 }
 

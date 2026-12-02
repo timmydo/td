@@ -1639,7 +1639,7 @@ fn validate_target_refusal(
     Ok(())
 }
 
-fn interrupted_lengths(line: &str) -> Option<(u64, u64)> {
+pub(super) fn interrupted_lengths(line: &str) -> Option<(u64, u64)> {
     let mut fields = line
         .strip_prefix(protocol::INTERRUPTED_MARKER)?
         .strip_prefix(' ')?

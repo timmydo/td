@@ -511,8 +511,6 @@ recipes/src/bin/td_recipe_eval/checks/qemu_boot/live.rs	allocating-constructor	1
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/live.rs	allocating-conversion	8
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/live.rs	allocation-macro	23
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/live.rs	unchecked-growth-or-clone	9
-recipes/src/bin/td_recipe_eval/checks/qemu_boot/media.rs	allocating-conversion	2
-recipes/src/bin/td_recipe_eval/checks/qemu_boot/media.rs	allocation-macro	2
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/media.rs	unchecked-growth-or-clone	3
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/nocloud.rs	allocating-conversion	6
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/nocloud.rs	allocation-macro	8

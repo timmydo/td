@@ -8,8 +8,8 @@ deployment publisher. Version 1's profile is active, which claims this:
 with UEFI, as increment 7's end-to-end evidence shows. `qemu-boot-live` is
 that evidence, run on demand rather than by `check` or `ready`; it boots
 the medium as USB storage, `./test-iso` boots it as optical media by hand,
-and `qemu-boot-media` and `qemu-install-system` boot their own media both
-ways. Version 1 fixes the keyboard layout at `us`: a choice of layout waits
+and `qemu-install-system` boots its own media both ways.
+`native-boot-media` checks optical and raw-disk discovery on KVM. Version 1 fixes the keyboard layout at `us`: a choice of layout waits
 for a keyboard catalog, a later increment. From ENCRYPTION.md increment
 7, the selector's disk-recovery prompt reads the kernel's US keymap
 whatever layout is chosen ("Keyboard console"). Every home-path consumer
@@ -666,8 +666,8 @@ command line td-setup cannot read leaves it off.
 the same verified deployment and with a key made for the run, through UEFI
 firmware as USB mass storage behind an xHCI controller, read-only, with an
 empty sparse virtio disk after it. This oracle boots the medium only as USB;
-optical media stay supported, and `qemu-install-system` and
-`qemu-boot-media` boot media both ways. Firmware passes no command line on
+optical media stay supported, and `qemu-install-system` boots its media
+through both optical and USB firmware. Firmware passes no command line on
 the removable-media path, so the run's private copy of the firmware's
 variables holds one boot entry, `Boot0000` first in `BootOrder`, naming only
 `\EFI\BOOT\BOOTX64.EFI`, which firmware loads from the first filesystem

@@ -4,7 +4,7 @@ The offline installer uses one image for optical and USB boot, as required
 by [INSTALLER.md](INSTALLER.md). `engine/src/iso9660.rs` defines the initial
 metadata writer. It is a pure formatter: it neither opens a destination nor
 supplies the FAT contents, deployment or a live boot profile.
-Its unit tests establish layout properties; `qemu-boot-media` below proves
+Its unit tests establish layout properties; `native-boot-media` below proves
 firmware loading, and `qemu-boot-live` ([INSTALLER.md](INSTALLER.md)) the
 live and installed sessions booted as USB storage.
 
@@ -257,24 +257,20 @@ deployment onto its RAM volume and checks the provisioned SSH login.
 
 ## Repeatable firmware oracle
 
-`td-recipe-eval qemu-boot-media` builds the declared source-built kernel
-and tiny diagnostic initramfs and assembles one disposable hybrid image
-with the Rust ISO and FAT writers. It boots those same bytes first as
-optical media, then as USB mass storage behind an xHCI controller. Both
-boots use cold private firmware variables and read-only media. Networking
-is disabled; firmware loads the kernel and initrd from the image without
-QEMU kernel injection or a command-line override. The
-firmware discovery and configuration requirements are the same as
-`qemu-boot-uefi` in DESIGN.md.
+`td-recipe-eval native-boot-media /absolute/path/to/td-vmm` builds the
+declared kernel and diagnostic initramfs and assembles one hybrid image
+with the Rust ISO and FAT writers. Pinned OVMF boots that image twice on
+KVM. The read-only CD-ROM exposes the El Torito catalog, and the read-only
+virtio disk exposes the GPT. Both entries name the same FAT ESP. Each
+boot starts with a private copy of the firmware variables in guest memory.
+The image supplies the kernel and initramfs. Two further boots isolate the
+paths. The CD-ROM has its protective MBR and both GPT headers erased. The
+raw disk has its ISO descriptors and boot catalog erased. Every guest must
+print `TD-USERLAND-OK` on serial before its deadline.
 
-Both attachments must reach the diagnostic initramfs's actual userspace
-marker. This proves firmware loading of the shared ESP, kernel and initrd;
-it does not prove the kernel can mount the ISO, verify a deployment,
-run the compositor or boot an installed disk; `qemu-boot-live` proves
-those for the live profile booted as USB storage and the disk it installs
-([INSTALLER.md](INSTALLER.md)). `qemu-boot-media` accepts no output or
-device destination; exclusive files in its private scratch directory are
-removed on completion.
+The command takes its disk and firmware paths from its private temporary
+directory. `qemu-boot-live` exercises the graphical live session through
+USB and boots the disk it installs ([INSTALLER.md](INSTALLER.md)).
 
 ## Linux payload access
 

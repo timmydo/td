@@ -723,17 +723,6 @@ pub fn qemu_boot_uefi_cli(args: &[String]) -> Result<(), String> {
     )
 }
 
-/// Boot one unchanged ISO through optical and USB firmware discovery.
-pub fn qemu_boot_media_cli(args: &[String]) -> Result<(), String> {
-    crate::checks::accel::headless_from_env()?;
-    qemu_kernel_cli(
-        args,
-        "qemu-boot-media",
-        &[],
-        crate::checks::qemu_boot::media::run,
-    )
-}
-
 /// Install a signed tiny fixture inside QEMU, then boot without its media.
 pub fn qemu_install_cli(args: &[String]) -> Result<(), String> {
     crate::checks::accel::headless_from_env()?;
@@ -1238,6 +1227,10 @@ pub fn native_boot_cli(command: &str, args: &[String]) -> Result<(), String> {
                     "td-jail-seccomp-probe",
                 ],
                 crate::checks::qemu_boot::native_server::run,
+            ),
+            "native-boot-media" => (
+                &["linux-x86-64", "ovmf-test-firmware"],
+                crate::checks::qemu_boot::media::run,
             ),
             "native-install" => (
                 &["td-install-qemu-test", "ovmf-test-firmware"],
@@ -10282,14 +10275,9 @@ chmod 755 '{}'
         }
         assert_eq!(
             kernel_delegates,
-            [
-                "qemu_boot_cli",
-                "qemu_boot_uefi_cli",
-                "qemu_boot_media_cli",
-                "qemu_install_cli"
-            ]
-            .into_iter()
-            .collect()
+            ["qemu_boot_cli", "qemu_boot_uefi_cli", "qemu_install_cli"]
+                .into_iter()
+                .collect()
         );
         for delegate in kernel_delegates {
             assert!(
@@ -11714,7 +11702,6 @@ chmod 755 '{}'
             "qemu_boot_erofs_cli",
             "qemu_boot_kexec_cli",
             "qemu_boot_live_cli",
-            "qemu_boot_media_cli",
             "qemu_boot_net_cli",
             "qemu_boot_session_cli",
             "qemu_boot_server_cli",

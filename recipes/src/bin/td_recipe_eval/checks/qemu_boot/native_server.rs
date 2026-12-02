@@ -13,6 +13,7 @@ use super::{
     TD_FIRSTBOOT_STABLE_MARKER,
 };
 mod peer;
+pub(super) use peer::child;
 use std::io::{self, Read};
 use std::os::{
     fd::OwnedFd,
@@ -699,14 +700,26 @@ impl Guest {
         }
     }
     pub(super) fn stop(&mut self) -> io::Result<()> {
-        use std::os::unix::process::ExitStatusExt;
-        self.0.kill()?;
-        if self.0.wait()?.signal() != Some(9) {
+        if self.stop_or_reset()? {
             return Err(io::Error::other(
                 "guest stopped before the oracle cut power",
             ));
         }
         Ok(())
+    }
+
+    /// Reap the guest and report whether it reset before the power cut.
+    pub(super) fn stop_or_reset(&mut self) -> io::Result<bool> {
+        use std::os::unix::process::ExitStatusExt;
+        self.0.kill()?;
+        let status = self.0.wait()?;
+        if status.signal() == Some(9) {
+            Ok(false)
+        } else if status.success() {
+            Ok(true)
+        } else {
+            Err(io::Error::other("guest failed before the oracle cut power"))
+        }
     }
 }
 

@@ -666,6 +666,12 @@ it installs a signed release fixture and copies the stopped disk. A healthy
 candidate stays current across a cold boot with its attempt counter cleared.
 On the other copy, three guest-requested reboots lead to unattended rollback
 to a healthy previous deployment with the same machine identity.
+The `native-boot-media` step cold-boots the same hybrid ISO as a CD-ROM
+and as a raw virtio disk on td-vmm with pinned OVMF. It also boots each
+with the other discovery path disabled. All four boots must reach the
+diagnostic initramfs. Run it directly with
+`td-recipe-eval native-boot-media /absolute/path/to/td-vmm`.
+
 The `native-install` step boots the optical installer fixture on td-vmm,
 installs to private virtio disks with 512-byte and 4096-byte sectors,
 checks duplicate-UUID refusal and boots each installed deployment twice
