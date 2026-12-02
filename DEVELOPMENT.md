@@ -81,8 +81,9 @@ build already runs under an inherited filter, the probe first proves that an
 unconfined i386 `int 0x80` `exit(0)` runs there, then that td-jail's filter
 kills one. The probe runs no i386 ELF; x32 and `CONFIG_COMPAT_32BIT_TIME`
 are not required. td-jail's opt-in live development test
-(`td-jail/tests/development_launch.rs`, `#[ignore]`) does build and run a
-static i386 executable, so it also needs a `cc` that targets `-m32`.
+(`td-jail/tests/development_launch.rs`, `#[ignore]`) runs a static i386
+getpid/exit executable emitted by the fixture and builds its nested probe
+with native Rust. It needs no i386 toolchain or host C compiler.
 
 ## Allocation source guard
 
@@ -1215,9 +1216,11 @@ td-link there, as Rust's linker driver only),
 and the td-update, td-vm and td-vm-guest tests that compile Rust helpers
 let rustc use the host's default linker driver. Those fixtures disable
 rustc's bundled LLD selection so the Guix driver keeps its runtime paths.
-Tests that compile C still require a host C toolchain. Nor is a workspace naming a Flathub runtime one, whose `/usr`
-would supply that `gcc`: td-builder refuses to run on a td system that
-has a `/usr` (TRUST.md, "Trust zones").
+The ignored td-agent native preparation cases accept a recorded C
+limitation and require a passing Rust probe and Cargo test. Its C++
+interoperability case is a separate opt-in with feature `test-cpp`.
+Use a native development workspace on td. td-builder refuses to run in a
+workspace with a Flathub runtime's `/usr` (TRUST.md, "Trust zones").
 
 On td the `net-test` preflight warms the archives for `net/Cargo.lock`
 through the deployed td-feed and runs frozen Cargo against the verified

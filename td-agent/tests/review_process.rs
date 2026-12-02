@@ -146,11 +146,21 @@ impl Fixture {
 
     fn no_workspaces(&self) {
         let root = self.config.join("td-agent/reviews");
-        assert!(fs::read_dir(root).unwrap().all(|e| !e
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with("run-")));
+        if td_agent::workspace_slot::product().unwrap() {
+            // Installed reviews own an account slot outside the fixture config.
+            assert!(!root.exists());
+            assert!(self.logs().iter().any(|log| log.lines().any(|line| {
+                let event = td_json::parse(line).unwrap();
+                event.get("kind").and_then(Json::as_str) == Some("cleanup")
+                    && event.get_path(&["data", "success"]).and_then(Json::as_bool) == Some(true)
+            })));
+        } else {
+            assert!(fs::read_dir(root).unwrap().all(|e| !e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("run-")));
+        }
         assert_eq!(
             fs::read_to_string(self.source.join("source-only")).unwrap(),
             "ORIGINAL REVIEWED\n"
@@ -167,6 +177,23 @@ impl Fixture {
             "stop",
         )
     }
+}
+
+fn last_tool_output(request: &mock_fetch::Recorded) -> String {
+    let body = td_json::parse(&request.text()).unwrap();
+    let message = body
+        .get("messages")
+        .and_then(Json::as_arr)
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|msg| msg.get("role").and_then(Json::as_str) == Some("tool"))
+        .unwrap();
+    message
+        .get("content")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned()
 }
 
 fn models() -> Reply {
@@ -769,16 +796,7 @@ fn full_tool_output_survives_model_truncation() {
         String::from_utf8_lossy(&result.stderr)
     );
     let requests = mock.requests();
-    let body = td_json::parse(&requests[2].text()).unwrap();
-    let messages = body.get("messages").and_then(Json::as_arr).unwrap();
-    let result = messages
-        .iter()
-        .rev()
-        .find(|message| message.get("role").and_then(Json::as_str) == Some("tool"))
-        .unwrap()
-        .get("content")
-        .and_then(Json::as_str)
-        .unwrap();
+    let result = last_tool_output(&requests[2]);
     assert!(!result.contains("TRACE_MIDDLE"));
     assert!(result.contains("output shortened"));
     assert!(result.len() <= 8192);
@@ -838,7 +856,17 @@ fn cargo_runs_offline_with_build_outputs_in_scratch() {
     let fixture = Fixture::new();
     let mock = MockFetch::start(
         &fixture.root.join("run"),
-        vec![models(), tool("shell", Json::Obj(vec![("command".into(), Json::Str("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=gcc cargo test --locked --offline".into()))])), fixture.final_reply()],
+        vec![
+            models(),
+            tool(
+                "shell",
+                Json::Obj(vec![(
+                    "command".into(),
+                    Json::Str("cargo test --locked --offline".into()),
+                )]),
+            ),
+            fixture.final_reply(),
+        ],
     );
     let result = run(&fixture, &mock, "0.02");
     assert!(
@@ -1407,13 +1435,13 @@ fn review_grep_alternation_works_without_an_extended_flag() {
 }
 
 #[test]
-#[ignore = "needs user namespaces, TD_AGENT_JAIL, TD_AGENT_TXT and a host C/Rust toolchain"]
+#[ignore = "needs user namespaces, TD_AGENT_JAIL, TD_AGENT_TXT and a Rust toolchain"]
 fn native_preparation_links_plain_rust_without_agent_compiler_overrides() {
     native_preparation_with_selectors(false);
 }
 
 #[test]
-#[ignore = "needs user namespaces, TD_AGENT_JAIL, TD_AGENT_TXT and a host C/Rust toolchain"]
+#[ignore = "needs user namespaces, TD_AGENT_JAIL, TD_AGENT_TXT and a Rust toolchain"]
 fn native_preparation_preserves_inherited_bare_tool_selectors() {
     native_preparation_with_selectors(true);
 }
@@ -1423,19 +1451,43 @@ fn native_preparation_with_selectors(inherit_selectors: bool) {
     let host_bin = fixture.root.join("host-bin");
     fs::create_dir(&host_bin).unwrap();
     let parent_path = std::env::var_os("PATH").unwrap();
+    let product = td_agent::workspace_slot::product().unwrap();
     let system = td_agent::jail::system_path(Some(&parent_path));
-    for (name, driver) in [("cc", "gcc"), ("c++", "g++"), ("review-cat", "cat")] {
-        let source = system
-            .iter()
-            .map(|dir| dir.join(driver))
-            .find(|path| path.is_file())
-            .unwrap();
-        std::os::unix::fs::symlink(fs::canonicalize(source).unwrap(), host_bin.join(name)).unwrap();
-    }
+    let shell = system
+        .iter()
+        .map(|dir| dir.join("sh"))
+        .find(|path| path.is_file())
+        .unwrap();
+    let (cc, cxx, shell_check) = if product {
+        ("sh", "git", "sh -c 'echo SYSTEM_SHELL_OK'")
+    } else {
+        for name in ["review-sh", "review-second-sh"] {
+            std::os::unix::fs::symlink(fs::canonicalize(&shell).unwrap(), host_bin.join(name))
+                .unwrap();
+        }
+        (
+            "review-sh",
+            "review-second-sh",
+            r#"set -eu
+: > "$CARGO_TARGET_DIR/alias-control"
+rm "$CARGO_TARGET_DIR/alias-control"
+if rm /opt/workspace/path/review-sh; then exit 1; fi
+review-sh -c 'echo ALIAS_OK'"#,
+        )
+    };
     let inherited_path = std::env::join_paths(
         std::iter::once(host_bin.clone()).chain(std::env::split_paths(&parent_path)),
     )
     .unwrap();
+    let check_selectors = if inherit_selectors {
+        format!(
+            r#"test "$CC" = "$(command -v {cc})"
+test "$CXX" = "$(command -v {cxx})""#
+        )
+    } else {
+        r#"test -z "${CC+x}${CXX+x}""#.into()
+    };
+    let shell_check = format!("set -eu\n{check_selectors}\n{shell_check}");
     let mock = MockFetch::start(
         &fixture.root.join("run"),
         vec![
@@ -1446,10 +1498,7 @@ fn native_preparation_with_selectors(inherit_selectors: bool) {
             ),
             tool(
                 "shell",
-                Json::Obj(vec![(
-                    "command".into(),
-                    Json::Str("set -eu; if [ -n \"${CC:-}\" ]; then test \"$CC\" = /opt/workspace/path/cc; test \"$CXX\" = /opt/workspace/path/c++; fi; mkdir -p \"$CARGO_TARGET_DIR\"; printf '%s\\n' '#include <vector>' 'int main() { std::vector<int> v{1,2}; return v.size() != 2; }' > \"$CARGO_TARGET_DIR/native.cpp\"; c++ \"$CARGO_TARGET_DIR/native.cpp\" -o \"$CARGO_TARGET_DIR/native-cpp\"; \"$CARGO_TARGET_DIR/native-cpp\"; echo CXX_OK; review-cat /opt/workspace/path/../does-not-exist 2>/dev/null && exit 1; printf ALIAS_OK | review-cat; if rm /opt/workspace/path/cc; then echo TOOLCHAIN_WRITABLE; exit 1; else echo TOOLCHAIN_READ_ONLY; fi".into()),
-                )]),
+                Json::Obj(vec![("command".into(), Json::Str(shell_check))]),
             ),
             fixture.final_reply(),
         ],
@@ -1457,7 +1506,7 @@ fn native_preparation_with_selectors(inherit_selectors: bool) {
     let mut command = fixture.command(&mock, "0.02");
     command.env("PATH", inherited_path);
     if inherit_selectors {
-        command.env("CC", "cc").env("CXX", "c++");
+        command.env("CC", cc).env("CXX", cxx);
     } else {
         command.env_remove("CC").env_remove("CXX");
     }
@@ -1468,23 +1517,25 @@ fn native_preparation_with_selectors(inherit_selectors: bool) {
         String::from_utf8_lossy(&result.stderr)
     );
     let requests = mock.requests();
+    let cargo_result = last_tool_output(&requests[2]);
     assert!(
-        requests[1]
-            .text()
-            .contains("Native C and Rust compile/link probes passed"),
-        "{}",
-        fixture.logs()[0]
-            .lines()
-            .filter(|l| l.contains("native_build_preflight"))
-            .collect::<Vec<_>>()
-            .join("\n")
+        cargo_result.starts_with("[exit status 0]") && cargo_result.contains("1 passed; 0 failed"),
+        "{cargo_result}"
     );
-    assert!(requests[2].text().contains("1 passed; 0 failed"));
-    assert!(requests[3].text().contains("CXX_OK"));
-    assert!(requests[3].text().contains("ALIAS_OK"));
-    assert!(fixture.logs()[0].contains("alias=review-cat "));
-    assert!(requests[3].text().contains("TOOLCHAIN_READ_ONLY"));
-    assert!(requests[3].text().contains("Read-only file system"));
+    let shell_result = last_tool_output(&requests[3]);
+    assert!(
+        shell_result.starts_with("[exit status 0]"),
+        "{shell_result}"
+    );
+    let marker = if product {
+        "SYSTEM_SHELL_OK"
+    } else {
+        "ALIAS_OK"
+    };
+    assert!(
+        shell_result.lines().any(|line| line == marker),
+        "{shell_result}"
+    );
     let log = fixture.logs().remove(0);
     let events: Vec<Json> = log.lines().map(|l| td_json::parse(l).unwrap()).collect();
     if inherit_selectors {
@@ -1494,30 +1545,86 @@ fn native_preparation_with_selectors(inherit_selectors: bool) {
                 event.get("kind").and_then(Json::as_str) == Some("native_build_environment")
             })
             .unwrap();
-        assert_eq!(
-            environment.get_path(&["data", "CC"]).and_then(Json::as_str),
-            Some("/opt/workspace/path/cc")
-        );
-        assert_eq!(
-            environment
-                .get_path(&["data", "CXX"])
-                .and_then(Json::as_str),
-            Some("/opt/workspace/path/c++")
-        );
+        for (key, name) in [("CC", cc), ("CXX", cxx)] {
+            let value = environment
+                .get_path(&["data", key])
+                .and_then(Json::as_str)
+                .unwrap();
+            let path = Path::new(value);
+            assert!(path.is_absolute() && path.ends_with(name), "{value}");
+            if !product {
+                assert_eq!(path.parent(), Some(Path::new("/opt/workspace/path")));
+            }
+        }
     }
     let probes: Vec<_> = events
         .iter()
         .filter(|e| e.get("kind").and_then(Json::as_str) == Some("native_build_preflight"))
         .collect();
     assert_eq!(probes.len(), 2);
-    assert!(probes
-        .iter()
-        .all(|e| e.get_path(&["data", "available"]).and_then(Json::as_bool) == Some(true)));
+    let available = |program| {
+        probes
+            .iter()
+            .find(|event| {
+                event.get_path(&["data", "program"]).and_then(Json::as_str) == Some(program)
+            })
+            .and_then(|event| {
+                event
+                    .get_path(&["data", "available"])
+                    .and_then(Json::as_bool)
+            })
+            .unwrap()
+    };
+    assert!(available("rustc"), "{probes:?}");
+    let c_available = available("cc");
+    if Path::new("/etc/td-rust.tsv").is_file() {
+        assert!(!c_available, "{probes:?}");
+    }
+    assert_eq!(
+        requests[1].text().contains("cc compile/link unavailable"),
+        !c_available
+    );
     assert!(events
         .iter()
         .any(|e| e.get("kind").and_then(Json::as_str) == Some("billing_key_sha256")));
     assert!(!log.contains("TD_AGENT_REVIEW_COMPILER"));
     assert!(!log.contains("native_tool_alias"));
+    fixture.no_workspaces();
+}
+
+#[cfg(feature = "test-cpp")]
+#[test]
+#[ignore = "C++ interoperability on hosts with c++, user namespaces, TD_AGENT_JAIL and TD_AGENT_TXT"]
+fn native_cpp_interoperability() {
+    let fixture = Fixture::new();
+    let command = r#"set -eu
+mkdir -p "$CARGO_TARGET_DIR"
+printf '%s\n' '#include <vector>' 'int main() { std::vector<int> v{1,2}; return v.size() != 2; }' > "$CARGO_TARGET_DIR/native.cpp"
+c++ "$CARGO_TARGET_DIR/native.cpp" -o "$CARGO_TARGET_DIR/native-cpp"
+"$CARGO_TARGET_DIR/native-cpp"
+echo CXX_OK"#;
+    let mock = MockFetch::start(
+        &fixture.root.join("run"),
+        vec![
+            models(),
+            tool(
+                "shell",
+                Json::Obj(vec![("command".into(), Json::Str(command.into()))]),
+            ),
+            fixture.final_reply(),
+        ],
+    );
+    let result = run(&fixture, &mock, "0.02");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let output = last_tool_output(&mock.requests()[2]);
+    assert!(
+        output.starts_with("[exit status 0]") && output.lines().any(|line| line == "CXX_OK"),
+        "{output}"
+    );
     fixture.no_workspaces();
 }
 
@@ -1561,12 +1668,6 @@ fn declared_sources_compile_and_failed_tests_keep_cargos_actual_status() {
     fs::write(
         fixture.source.join("fixture.rs"),
         "#[test]\nfn fails() { assert_eq!(include_str!(\"dep/data\"), \"WRONG\"); }\n",
-    )
-    .unwrap();
-    fs::create_dir(fixture.source.join(".cargo")).unwrap();
-    fs::write(
-        fixture.source.join(".cargo/config.toml"),
-        "[target.x86_64-unknown-linux-gnu]\nlinker = \"gcc\"\n",
     )
     .unwrap();
     amend_fixture(&mut fixture);

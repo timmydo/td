@@ -237,22 +237,11 @@ mod tests {
             println!("REVIEW-PRIVATE-RUST-OK");
         }}"#)).unwrap();
         let executable = scratch.join("probe");
-        let runtime = Command::new("cc")
-            .arg("-print-file-name=libgcc_s.so.1")
-            .output()
-            .unwrap();
-        assert!(runtime.status.success());
-        let runtime = fs::canonicalize(String::from_utf8(runtime.stdout).unwrap().trim()).unwrap();
-        let runpath = format!(
-            "-Clink-arg=-Wl,-rpath,{}",
-            runtime.parent().unwrap().display()
-        );
         let built = invoke(
             "rustc".into(),
             vec![
                 source.display().to_string(),
-                "-Clink-arg=-Wl,--threads=1".into(),
-                runpath,
+                "-Clinker-features=-lld".into(),
                 "--sysroot".into(),
                 copied.display().to_string(),
                 "-o".into(),

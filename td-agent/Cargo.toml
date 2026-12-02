@@ -18,6 +18,7 @@ license = "MIT"
 # enables it, and nothing does by default.
 [features]
 test-key-root = []
+test-cpp = []
 
 # The `td-agent` recipe builds it for the image (DESIGN.md §17). The
 # control socket's tests bind under owner-checked fixtures, as td-ui's do.

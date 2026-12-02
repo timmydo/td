@@ -322,7 +322,9 @@ retain validation and results. Older traces may retain `native_tool_alias`
 records from the retired review-specific compiler forwarder. Failures are
 explicit model-visible limitations, not test passes. On a td system, whose
 `cc` is td-link, the C probe reports that limitation and the Rust probe
-links. These probes establish
+links. The native preparation fixture requires a real Rust test to pass
+and checks that the review reports the C probe’s result. The separate
+`test-cpp` interoperability fixture needs a C++ compiler. These probes establish
 basic compilation/linking, not every package's required tool or library.
 
 On td, review preparation first runs the installed `/bin/td-rust path`

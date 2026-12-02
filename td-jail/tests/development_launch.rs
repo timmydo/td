@@ -2,6 +2,9 @@
 //! which workspace admission reserves, for example this worktree's scratch.
 #![forbid(unsafe_code)]
 
+#[path = "support/i386.rs"]
+mod i386;
+
 use std::error::Error;
 use std::fs;
 use std::io::{Read, Write};
@@ -12,6 +15,25 @@ use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+#[test]
+fn nested_probe_foreign_calls_are_fixed() {
+    let source = td_source_scan::strip_comments(include_str!("support/development_probe.rs"));
+    let source: String = source.split_whitespace().collect();
+    assert_eq!(source.matches("#[allow(unsafe_code)]").count(), 1);
+    assert!(source.contains("#![deny(unsafe_code)]"));
+    assert_eq!(source.matches("unsafe{").count(), 3);
+    for call in [
+        "unsafe{unshare(NEWUSER_NEWNS)}",
+        "unsafe{syscall(250,0usize,0usize,0usize,0usize,0usize)}",
+        r#"unsafe{syscall(428,AT_FDCWD,c"../repository".as_ptr(),OPEN_TREE_CLONE)}"#,
+    ] {
+        assert!(source.contains(call), "{call}");
+    }
+    assert!(source.contains("constNEWUSER_NEWNS:c_int=0x1000_0000|0x0002_0000;"));
+    assert!(source.contains("constAT_FDCWD:c_int=-100;"));
+    assert!(source.contains("constOPEN_TREE_CLONE:c_int=1;"));
+}
 
 #[test]
 #[ignore = "requires user namespaces and TMPDIR inside the worktree scratch"]
@@ -29,10 +51,10 @@ fn development_shares_host_network_and_hides_ungranted_files() -> Result<(), Box
         fs::set_permissions(&path, fs::Permissions::from_mode(0o1777))?;
         scratch.push_str(&format!("scratch={}\n", path.display()));
     }
-    let source = base.join("development.c");
-    fs::write(&source, include_str!("development_probe.c"))?;
-    let compiler = Command::new("cc")
-        .arg(&source)
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/development_probe.rs");
+    let compiler = Command::new("rustc")
+        .args(["--edition=2021", "-Clinker-features=-lld"])
+        .arg(source)
         .arg("-o")
         .arg(base.join("tree/nested-probe"))
         .output()?;
@@ -41,19 +63,7 @@ fn development_shares_host_network_and_hides_ungranted_files() -> Result<(), Box
         "{}",
         String::from_utf8_lossy(&compiler.stderr)
     );
-    let compat = base.join("compat.S");
-    fs::write(&compat, ".global _start\n.text\n_start:\nmov $20, %eax\nint $0x80\ntest %eax, %eax\njle fail\nxor %ebx, %ebx\njmp done\nfail:\nmov $1, %ebx\ndone:\nmov $1, %eax\nint $0x80\n")?;
-    let compiler = Command::new("cc")
-        .args(["-m32", "-nostdlib", "-static", "-Wl,--build-id=none"])
-        .arg(&compat)
-        .arg("-o")
-        .arg(base.join("tree/compat-probe"))
-        .output()?;
-    assert!(
-        compiler.status.success(),
-        "{}",
-        String::from_utf8_lossy(&compiler.stderr)
-    );
+    i386::write_probe(&base.join("tree/compat-probe"))?;
     let repository = base.join("repository");
     for name in [
         "objects/info",
@@ -75,11 +85,10 @@ fn development_shares_host_network_and_hides_ungranted_files() -> Result<(), Box
     fs::write(
         base.join("tree/inputs"),
         format!(
-            "{}\n{}\n{}\n{}\n",
+            "{}\n{}\n{}\n",
             listener.local_addr()?,
             fs::read_link("/proc/self/ns/net")?.display(),
-            secret.display(),
-            repository.display()
+            secret.display()
         ),
     )?;
     let spec = base.join("spec");
@@ -155,7 +164,7 @@ fn development_probe() -> Result<(), Box<dyn Error>> {
     let address = lines.next().ok_or("missing host address")?;
     let network = lines.next().ok_or("missing host network")?;
     let secret = lines.next().ok_or("missing host secret path")?;
-    let repository = lines.next().ok_or("missing repository path")?;
+
     assert_eq!(
         fs::read_link("/proc/self/ns/net")?.to_string_lossy(),
         network
@@ -183,12 +192,15 @@ fn development_probe() -> Result<(), Box<dyn Error>> {
         .args(["--exact", "home_probe", "--ignored"])
         .status()?
         .success());
-    let nested = Command::new("./nested-probe").arg(repository).output()?;
-    assert!(
-        nested.status.success(),
-        "nested: {}",
-        String::from_utf8_lossy(&nested.stderr)
-    );
+    let nested = Command::new("./nested-probe").output()?;
+    if !nested.status.success() {
+        println!(
+            "nested probe {}: {}",
+            nested.status,
+            String::from_utf8_lossy(&nested.stderr)
+        );
+        return Err("nested probe failed".into());
+    }
     assert!(Command::new("./compat-probe").status()?.success());
     println!("\ndevelopment-boundary=passed");
     Ok(())

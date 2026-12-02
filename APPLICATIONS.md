@@ -3873,9 +3873,10 @@ still fail. This is a development compatibility policy, not a kernel attack
 surface minimization policy.
 
 The live development probe exercises nested user/mount namespaces and tmpfs,
-proves inherited readonly mounts cannot be remounted or detached, and attempts
-both nonrecursive bind and open_tree clones of protected Git metadata. It
-also runs an i386 executable. Interpreter tests cover both denial tables and
+proves inherited readonly mounts cannot be remounted or detached, and checks
+that the kernel refuses nonrecursive bind and open_tree clones of a fixture
+repository containing locked child mounts. A static i386 program checks
+getpid and exit. The fixture uses only Rust and the native Rust linker. Interpreter tests cover both denial tables and
 ABI dispatch, including x32, without depending on host kernel defaults.
 
 `runtime`, which may follow the profile, `entry` and `home` appear

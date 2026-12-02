@@ -2261,10 +2261,16 @@ The workspace launch test reads the optional kernel fallback interface
 datagram socket. Its two requests are SIOCGIFHWADDR and SIOCGIFFLAGS,
 each with a 40-byte x86-64 ifreq for that name. It requires hardware
 type ARPHRD_SIT and IFF_UP clear.
-The test-only C development probe calls unshare, uid/gid-map writes, mount,
-umount2, keyctl, open_tree and move_mount to exercise this policy; its i386
-assembly companion only gets its PID and exits. Neither is a shipped wrapper. No syscall, operation
-or namespace flag set is added. Its mount plan
+The standalone Rust development probe under `td-jail/tests/support/`
+uses this module's mount and detach wrappers in its own nested namespace.
+Its test-only FFI admits three fixed x86-64 calls. It unshares
+CLONE_NEWUSER | CLONE_NEWNS, checks keyctl with all-zero arguments for
+EPERM and checks open_tree(AT_FDCWD, "../repository", OPEN_TREE_CLONE)
+for refusal. The path names the fixture's sibling repository. The call
+returns no descriptor for use by the probe. The integration test pins the
+calls and flags. Rust file operations set the uid/gid maps and setgroups
+policy. The static ELF32 companion only gets its PID and exits. Neither
+helper enters a shipped program. Its mount plan
 is the compiled base plan, with `/tmp` and `/var/tmp` executable; the
 host's compiled system-tree list bound recursively read-only, `nosuid`
 and `nodev`, or recreated as the same link; a `/run` holding only a
