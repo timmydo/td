@@ -24,6 +24,11 @@ target-recipe = []
 td-backlight = { path = "../td-backlight" }
 td-pulse = { path = "../td-pulse" }
 
+# The heap facade td-inflate's gzip.rs names its types through; the tests
+# alone mount that file.
+[dev-dependencies]
+td-std = { path = "../td-std" }
+
 [workspace]
 
 [lints.clippy]

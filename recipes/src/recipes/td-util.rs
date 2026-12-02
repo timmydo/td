@@ -160,6 +160,10 @@ const CIVIL: &[(&str, &str)] = &[
     ("tzif.rs", include_str!("../../../td-civil/src/tzif.rs")),
 ];
 
+// td-inflate's gzip.rs names its heap types through td-std, whose one file
+// is built as an rlib beside td-civil's.
+const STD: &[(&str, &str)] = &[("lib.rs", include_str!("../../../td-std/src/lib.rs"))];
+
 // Cargo exposes these helpers through td-fs. The bootstrap recipe stages
 // the same publication module as its rlib root.
 const FS: &[(&str, &str)] = &[
@@ -225,6 +229,13 @@ pub fn build(name: &str, rust: &str) -> Recipe {
             "{src}/libtd_fs.rlib",
             "{src}/td-fs/src/publication.rs",
         ),
+        (
+            "std",
+            STD,
+            "td_std",
+            "{src}/libtd_std.rlib",
+            "{src}/td-std/src/lib.rs",
+        ),
     ] {
         for (file, source) in files {
             steps.push(Step::WriteFile {
@@ -288,6 +299,8 @@ pub fn build(name: &str, rust: &str) -> Recipe {
                 "td_civil={src}/libtd_civil.rlib",
                 "--extern",
                 "td_fs={src}/libtd_fs.rlib",
+                "--extern",
+                "td_std={src}/libtd_std.rlib",
                 &main_rs,
             ],
         )
@@ -310,13 +323,13 @@ pub fn build(name: &str, rust: &str) -> Recipe {
 
 #[cfg(test)]
 mod tests {
-    use super::{CIVIL, ENGINE, FS, MAIN_RS, MODULES};
+    use super::{CIVIL, ENGINE, FS, MAIN_RS, MODULES, STD};
 
     #[test]
     fn embedded_sources_do_not_contain_recipe_template_tokens() {
         let sources = std::iter::once(("main", MAIN_RS))
             .chain(MODULES.iter().copied())
-            .chain(CIVIL.iter().chain(FS).copied())
+            .chain(CIVIL.iter().chain(FS).chain(STD).copied())
             .chain(ENGINE.iter().map(|(name, _, source)| (*name, *source)));
         const TOKENS: &[&str] = &[
             "{root}",
@@ -433,6 +446,11 @@ mod tests {
         for (file, source) in CIVIL {
             let on_disk = std::fs::read_to_string(civil.join(file)).unwrap();
             assert_eq!(*source, on_disk, "the embedded td-civil {file} must match");
+        }
+        let facade = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../td-std/src");
+        for (file, source) in STD {
+            let on_disk = std::fs::read_to_string(facade.join(file)).unwrap();
+            assert_eq!(*source, on_disk, "the embedded td-std {file} must match");
         }
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         for (name, path, source) in ENGINE {

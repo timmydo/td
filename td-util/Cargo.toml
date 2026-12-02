@@ -18,6 +18,8 @@ path = "src/main.rs"
 [dependencies]
 td-civil = { path = "../td-civil" }
 td-fs = { path = "../td-fs" }
+# The heap facade td-inflate's mounted gzip.rs names its types through.
+td-std = { path = "../td-std" }
 
 [dev-dependencies]
 td-source-scan = { path = "../td-source-scan" }

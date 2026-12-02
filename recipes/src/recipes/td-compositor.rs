@@ -263,6 +263,14 @@ const PULSE: &[(&str, &str)] = &[
     ),
 ];
 
+/// td-std, the heap facade td-inflate's gzip.rs names its types through:
+/// compiled to an rlib for the session tests, the one build that mounts
+/// that file.
+const STD: &[(&str, &str)] = &[(
+    "td-std/src/lib.rs",
+    include_str!("../../../td-std/src/lib.rs"),
+)];
+
 #[cfg(test)]
 fn declared_modules() -> Vec<&'static str> {
     let mut names = Vec::new();
@@ -305,12 +313,13 @@ pub fn recipe() -> Recipe {
         "{src}/td-civil/src",
         "{src}/td-disks/src",
         "{src}/td-pulse/src",
+        "{src}/td-std/src",
     ] {
         steps.push(Step::MkDir {
             path: directory.into(),
         });
     }
-    for (name, source) in STAGED_FILES.iter().chain(PULSE) {
+    for (name, source) in STAGED_FILES.iter().chain(PULSE).chain(STD) {
         steps.push(Step::WriteFile {
             path: format!("{{src}}/{name}"),
             content: (*source).into(),
@@ -373,6 +382,31 @@ pub fn recipe() -> Recipe {
             ],
         )
         .env("SOURCE_DATE_EPOCH", "1"),
+        // For the session tests alone, so without panic=abort as td-pulse.
+        target_rustc(
+            "{src}",
+            rustc,
+            &[
+                "--edition",
+                "2021",
+                "--crate-type",
+                "rlib",
+                "--crate-name",
+                "td_std",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "-C",
+                "opt-level=s",
+                "-C",
+                "target-feature=+crt-static",
+                "-C",
+                "relocation-model=static",
+                "-o",
+                "{src}/libtd_std.rlib",
+                "{src}/td-std/src/lib.rs",
+            ],
+        )
+        .env("SOURCE_DATE_EPOCH", "1"),
         target_rustc(
             "{src}",
             rustc,
@@ -429,6 +463,8 @@ pub fn recipe() -> Recipe {
                 "td_backlight={src}/libtd_backlight.rlib",
                 "--extern",
                 "td_pulse={src}/libtd_pulse.rlib",
+                "--extern",
+                "td_std={src}/libtd_std.rlib",
                 "--edition",
                 "2021",
                 "--test",
@@ -608,6 +644,29 @@ mod tests {
         assert!(args
             .windows(2)
             .any(|pair| pair == ["-o", "{root}/session-tests"]));
+    }
+
+    /// gzip.rs, which the session tests alone mount, names td-std: only
+    /// that build links its rlib, and what is staged is td-std's file.
+    #[test]
+    fn recipe_links_td_std_into_the_session_tests_alone() {
+        let steps = recipe().steps.unwrap_or_default();
+        let facade = ["--extern", "td_std={src}/libtd_std.rlib"];
+        let linked: Vec<_> = steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Run { argv, .. } => Some(argv),
+                _ => None,
+            })
+            .filter(|argv| argv.windows(2).any(|pair| pair == facade))
+            .collect();
+        assert_eq!(linked.len(), 1);
+        assert!(linked
+            .iter()
+            .all(|argv| argv.iter().any(|arg| arg == "td_compositor_session_tests")));
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../td-std/src/lib.rs");
+        let on_disk = std::fs::read_to_string(source).unwrap();
+        assert_eq!(STD, [("td-std/src/lib.rs", on_disk.as_str())]);
     }
 
     /// A `#[path]` the flat layout cannot follow fails only in the target

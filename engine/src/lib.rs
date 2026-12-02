@@ -19,7 +19,7 @@
 //! installer `#[path]`-includes them (together with `crc32`) exactly as
 //! td-boot includes `sha256`. Neither bin uses `gpt` or `fat`.
 //!
-//! The `gzip` module mounts td-inflate's one std-only implementation shared
+//! The `gzip` module mounts td-inflate's one implementation, shared
 //! by builder source extraction, `td-net`'s bounded OSTree acquisition
 //! (on the target only through `td-app`) and the `ostree_deploy`
 //! materializer. td-inflate opens no file, so `gzip_file` reads one whole
@@ -78,6 +78,11 @@ pub mod exit;
 pub mod fat;
 pub mod flathub_app;
 pub mod gpt;
+// td-inflate's gzip.rs names its heap types through td-std, whose `format`,
+// `string` and `vec` are alloc's own; this workspace takes no crate beyond
+// its own, so alloc stands in under that name. td-inflate's tests hold the
+// file to those three.
+extern crate alloc as td_std;
 #[path = "../../td-inflate/src/gzip.rs"]
 pub mod gzip;
 pub mod gzip_file;

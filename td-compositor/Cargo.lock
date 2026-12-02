@@ -12,8 +12,13 @@ version = "0.1.0"
 dependencies = [
  "td-backlight",
  "td-pulse",
+ "td-std",
 ]
 
 [[package]]
 name = "td-pulse"
+version = "0.1.0"
+
+[[package]]
+name = "td-std"
 version = "0.1.0"

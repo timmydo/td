@@ -3,7 +3,7 @@ name = "td-inflate"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Bounded std-only gzip, zlib and raw DEFLATE decoding"
+description = "Bounded no_std gzip, zlib and raw DEFLATE decoding over td-std"
 
 [workspace]
 
@@ -21,3 +21,4 @@ indexing_slicing = "deny"
 
 [dependencies]
 td-alloc = { path = "../td-alloc" }
+td-std = { path = "../td-std" }

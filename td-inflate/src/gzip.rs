@@ -1,10 +1,17 @@
 //! Bounded gzip, zlib and raw-DEFLATE reader shared by td's programs.
 //!
-//! Kept in-tree and std-only for the same reason as `tar.rs`: source seed
-//! preparation should not require host unpackers or an external dependency.
+//! Kept in-tree and dependency-free for the same reason as `tar.rs`: source
+//! seed preparation should not require host unpackers or an external
+//! dependency. It decodes bytes and opens no file. Its heap types come from
+//! `td_std`, its reservations from `crate::allocation` (td-alloc) and its
+//! checksums from `crate::crc32`, all of which a mounting crate supplies
+//! (td-std/DESIGN.md).
 
 use crate::allocation;
 use crate::crc32::crc32;
+use td_std::format;
+use td_std::string::{String, ToString};
+use td_std::vec::Vec;
 
 /// Allocation-free errors from the hostile-input raw decoder.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -15,8 +22,8 @@ pub enum RawError {
     BlockLimit(usize),
     Allocation,
 }
-impl std::fmt::Display for RawError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for RawError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Message(message) => f.write_str(message),
             Self::Value(message, value) => write!(f, "{message} {value}"),
@@ -26,7 +33,7 @@ impl std::fmt::Display for RawError {
         }
     }
 }
-impl std::error::Error for RawError {}
+impl core::error::Error for RawError {}
 impl From<&'static str> for RawError {
     fn from(value: &'static str) -> Self {
         Self::Message(value)

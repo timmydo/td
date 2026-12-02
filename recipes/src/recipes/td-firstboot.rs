@@ -579,6 +579,7 @@ mod tests {
         for library in [
             "td_civil={src}/libtd_civil.rlib",
             "td_fs={src}/libtd_fs.rlib",
+            "td_std={src}/libtd_std.rlib",
         ] {
             let at = proven.iter().position(|arg| arg == library).unwrap();
             let flag_at = at.checked_sub(1).unwrap();

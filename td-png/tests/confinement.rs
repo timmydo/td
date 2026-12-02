@@ -105,6 +105,8 @@ fn the_manifest_has_no_dependencies_and_joins_the_gate() {
     let manifest = read("Cargo.toml");
     assert!(manifest.contains("[workspace]\n"), "own workspace root");
     assert!(manifest.contains("td-alloc = { path = \"../td-alloc\" }"));
+    // The heap facade the mounted gzip.rs names its types through.
+    assert!(manifest.contains("td-std = { path = \"../td-std\" }"));
     assert!(manifest.contains("[package.metadata.td-gate]\nclippy-all-targets = true\n"));
     for lint in [
         "unwrap_used",
@@ -118,8 +120,9 @@ fn the_manifest_has_no_dependencies_and_joins_the_gate() {
         assert!(manifest.contains(&format!("{lint} = \"deny\"")), "{lint}");
     }
     let lock = read("Cargo.lock");
-    assert_eq!(lock.matches("[[package]]").count(), 2);
+    assert_eq!(lock.matches("[[package]]").count(), 3);
     assert!(lock.contains("name = \"td-png\""));
+    assert!(lock.contains("name = \"td-std\""));
 }
 
 #[test]

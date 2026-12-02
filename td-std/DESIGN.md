@@ -80,7 +80,11 @@ workspace takes no crate beyond its own, so it names `alloc` as
 `td_std`; that holds only while the file names nothing of td-std but
 alloc's `string` and `vec`, which td-encoding's tests pin. td-regex is
 another: td-txt mounts its `regex.rs` and depends on td-std, and its
-recipe builds td-std's rlib first.
+recipe builds td-std's rlib first. td-inflate is a third: td-util,
+td-png and td-compositor's tests mount its `gzip.rs` and depend on
+td-std, and the engine names `alloc` as `td_std` for it as the evaluator
+does for td-encoding, which holds while the file names nothing of td-std
+but `format`, `string` and `vec`, as td-inflate's test pins.
 
 ## Exports
 

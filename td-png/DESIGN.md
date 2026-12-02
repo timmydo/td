@@ -175,7 +175,8 @@ Python's zlib when the encoder landed.
 nothing, the checksum and td-inflate mounts and td-util's encoder and
 nothing else,
 the encoder reaching only `crate::deflate` and `crate::crc32` (and no
-`super::` outside its tests), a manifest depending only on td-alloc, the
+`super::` outside its tests), a manifest depending only on td-alloc and
+td-std (the heap facade the mounted inflater names its types through), the
 bounds above, the fixture inventory, `shapes.png`'s
 length, every hash the decode test holds being the README's, and the
 expansion contract stated in `src/lib.rs`.

@@ -94,6 +94,7 @@ name = "td-png"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
+ "td-std",
 ]
 
 [[package]]
