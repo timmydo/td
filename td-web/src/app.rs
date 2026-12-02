@@ -202,6 +202,13 @@ struct Click {
     count: u8,
 }
 
+/// Whether `node`'s picture is drawn in what `laid` lays: not a box
+/// drawn with nothing in it, its copy refused or its drawing measured
+/// only, which the status row counts not shown.
+fn drawn_in(laid: Option<&BudgetShared<Laid>>, node: NodeId) -> bool {
+    !laid.is_some_and(|laid| laid.refused(node) || laid.measured(node))
+}
+
 struct Clock {
     epoch: Instant,
     #[cfg(test)]
@@ -432,6 +439,10 @@ pub struct App {
     pictures_term: usize,
     /// The overlap steps one layout's fitted copies take (`FIT_WORK`).
     fit_work: u64,
+    /// `PAGE_PAINT_WORK` as a page's pictures are made with, before any
+    /// drawing can be posted to spend it.
+    #[cfg(test)]
+    paint_work: Option<u64>,
     /// How long a picture's fetch is given.
     picture_wait: Duration,
     /// The most subresource slots its pictures take at once.
@@ -663,6 +674,8 @@ impl App {
             picture_slots: pictures::PICTURE_SLOTS,
             pictures_term: crate::memory::PICTURES,
             fit_work: pictures::FIT_WORK,
+            #[cfg(test)]
+            paint_work: None,
             surface,
             focus: Focus::Address,
             address: entry(MAX_ADDRESS)?,
@@ -1124,6 +1137,10 @@ impl App {
             &environment,
         ) {
             self.current.pictures = pictures;
+        }
+        #[cfg(test)]
+        if let (Some(work), Some(pictures)) = (self.paint_work, &self.current.pictures) {
+            pictures.give_paint(work);
         }
     }
 
@@ -2568,7 +2585,7 @@ impl App {
                 );
             }
             let laid = self.current.laid();
-            let drawn = |node| !laid.is_some_and(|laid| laid.refused(node));
+            let drawn = |node| drawn_in(laid, node);
             if let Some(count) = self.current.pictures.as_ref().map(|p| p.count(drawn)) {
                 if count.out {
                     add_part(
@@ -6279,10 +6296,7 @@ mod tests {
                         "{name} at {scale}: pictures {:?}, refused {why:?}, laid by {settles} \
                          settles taking {relaid:.1?}, the last {:.1?} after the page, the term \
                          holding {:.2} MiB",
-                        pictures.count(|node| !app
-                            .current
-                            .laid()
-                            .is_some_and(|laid| laid.refused(node))),
+                        pictures.count(|node| drawn_in(app.current.laid(), node)),
                         shown.elapsed(),
                         pictures.term().used() as f64 / 1048576.0,
                     );
@@ -9599,6 +9613,47 @@ mod tests {
                           <rect width='5' height='5' fill='red'/>\
                           <rect x='5' width='5' height='5' fill='blue'/></svg>";
 
+    /// An SVG `img` of no natural width is a clear pixel at any box,
+    /// laid with no copy and never painted again: at 1 CSS px or 40, none
+    /// of the page's repaint work or bytes is spent on it.
+    #[test]
+    fn an_empty_svg_image_is_not_painted_again() {
+        for style in ["width:1px;height:1px", "width:40px;height:20px"] {
+            let table = Arc::new(
+                Table::default()
+                    .page(
+                        "https://example.org/e",
+                        "text/html",
+                        &format!("<body style=margin:0><img src=/e.svg alt=e style='{style}'>"),
+                    )
+                    .reply(
+                        "https://example.org/e.svg",
+                        200,
+                        &[("content-type", "image/svg+xml")],
+                        b"<svg xmlns='http://www.w3.org/2000/svg' width='0' height='10'>\
+                          <rect width='10' height='10' fill='red'/></svg>",
+                    ),
+            );
+            let mut app = app_at(table, 1);
+            typed(&mut app, "example.org/e");
+            pictured_ticking(&mut app);
+            assert_eq!(shown(&app).repaints(), 0, "{style}");
+            assert_eq!(
+                shown(&app).paint_left().1,
+                pictures::PAGE_REPAINT_WORK,
+                "{style}"
+            );
+            let node = laid(&app).tree().pictures()[0];
+            assert_eq!(
+                laid(&app).blank(node),
+                Some(td_page::inline::Blank::Empty),
+                "{style}"
+            );
+            assert_eq!(notes(&mut app), "", "{style}");
+            slots_free(&app);
+        }
+    }
+
     /// The picture drawn for the first fit of the layout shown, and the
     /// multiple of its size it is drawn at.
     fn drawn(app: &App) -> (&td_ui::picture::Fitted, usize) {
@@ -10234,6 +10289,40 @@ mod tests {
         assert_eq!(pixel(&app, &pixels, point), [255, 0, 0, 255]);
         slots_free(&app);
         slots_free(&alone);
+    }
+
+    /// A drawing whose first painting, at the box its ratio gives, was
+    /// refused for the page's work is measured only; refused its painting
+    /// again too, its box stays blank, and the status row says it is not
+    /// shown, as it does of a copy refused.
+    #[test]
+    fn a_drawing_measured_only_and_not_painted_again_is_not_shown() {
+        let table = Arc::new(Table::default().page(
+            "https://example.org/m",
+            "text/html",
+            "<body style=margin:0><svg viewBox='0 0 2 1' style=width:40px>\
+             <rect width=2 height=1 fill=#0000ff /></svg>",
+        ));
+        let mut app = app_at(table, 1);
+        // None of the paint work from the start: the poll that makes its
+        // pictures may post its drawing too.
+        app.paint_work = Some(0);
+        typed(&mut app, "example.org/m");
+        until(&mut app, "the page did not come", |app| {
+            app.current.pictures.is_some()
+        });
+        // No repaint is posted until its painting comes and is laid.
+        app.current.pictures.as_mut().unwrap().give_repaint(0);
+        pictured_ticking(&mut app);
+        let nodes = picture_nodes(&app);
+        let node = laid(&app).tree().pictures()[0];
+        assert!(laid(&app).measured(node));
+        assert_eq!(shown(&app).repaints(), 0);
+        let pixels = window_pixels(&mut app);
+        let point = picture_point(&app, nodes[0]);
+        assert_ne!(pixel(&app, &pixels, point), [255, 0, 0, 255]);
+        assert_eq!(notes(&mut app), "the page's picture is not shown");
+        slots_free(&app);
     }
 
     /// A drawing laid at 20.25 CSS px from 0, 20 device pixels, is first

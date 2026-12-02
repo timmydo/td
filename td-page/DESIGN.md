@@ -530,6 +530,12 @@ draws a broken inline `<svg>`, but its link's `SELECTED` frame when that
 link is marked. It knows a replaced box for a drawing by its node's SVG
 namespace, td-layout replacing only an HTML `img` and a drawing, not by
 `Tree::drawing`'s walk up its ancestors, which no redraw takes. A
+replaced box's picture that is a clear pixel beside its natural size
+(`Inline::blank`: a drawing `Blank::Measured` only, or an image
+`Blank::Empty` at any box) is laid with no copy fitted, its box
+recorded and nothing drawn in it (`Laid::blank`); in a link marked it
+is framed as the link, but its `alt` text is not drawn, as a picture
+there is. A
 replaced box's picture is given (`Laid::replaced`, `Laid::laid_size`),
 fitted and drawn in the box its layout records: a block-level one's
 content box, an inline one's border box, its line's replaced fragment

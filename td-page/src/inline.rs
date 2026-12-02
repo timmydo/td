@@ -71,6 +71,9 @@ pub struct Inline {
     natural: (u32, u32),
     /// Every pixel opaque: drawn by copying, not blending.
     opaque: bool,
+    /// Its pixels a clear pixel beside its natural size, not a painting
+    /// (`blank`).
+    blank: Option<Blank>,
     /// Its pixels to a CSS px: a `srcset` candidate's, else 1. An `f32`,
     /// to keep an `Inline` small.
     density: f32,
@@ -101,6 +104,18 @@ enum Natural {
     /// Its drawing's ratio alone, its width to its height
     /// (`Inline::ratio`).
     Ratio,
+}
+
+/// What an `Inline` that is a clear pixel is (`Inline::with_blank`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Blank {
+    /// Measured only: an inline drawing not yet painted at the box it is
+    /// laid in, its box of no area, or its painting refused; painted
+    /// there next.
+    Measured,
+    /// Empty at any box: an image of a zero natural side, which draws
+    /// nothing whatever box it is laid in; never painted again.
+    Empty,
 }
 
 /// The larger side of a ratio as an `Inline` keeps it.
@@ -161,6 +176,7 @@ impl Inline {
             picture,
             natural: (saturate(natural.0), saturate(natural.1)),
             opaque,
+            blank: None,
             density: 1.0,
             kind: Natural::Pixels,
             source: None,
@@ -191,6 +207,18 @@ impl Inline {
             source: Some(source),
             ..self
         }
+    }
+
+    /// Its pixels a clear pixel beside its natural size and ratio, which
+    /// a layout lays it by, recording its box with no copy of that pixel
+    /// fitted to it and nothing drawn there.
+    pub fn with_blank(self, blank: Option<Blank>) -> Self {
+        Self { blank, ..self }
+    }
+
+    /// What its clear pixel is, if it is one (`with_blank`).
+    pub fn blank(&self) -> Option<Blank> {
+        self.blank
     }
 
     /// Painted for a box of `width` by `height` device pixels: in that

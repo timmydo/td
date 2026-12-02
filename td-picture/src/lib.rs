@@ -10,7 +10,7 @@
 //! most one decoding may hold. The memory rules this reckons with are
 //! td-web/DESIGN.md §10's.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use td_ui::picture::{Picture, MAX_PICTURE_AXIS, MAX_PICTURE_PIXELS};
 
@@ -640,18 +640,26 @@ pub struct Painted {
     /// asked, or, inline with one zero side, that box with the side its
     /// ratio gives (`td_page::inline::by_ratio`).
     pub object: Option<(f64, f64)>,
+    /// `picture` is a clear pixel beside `natural`, no painting
+    /// (`td_page::inline::Inline::with_blank`): `Measured`, inline, for a
+    /// box of no area or one its painting was refused, to be painted at
+    /// the box it is laid in; `Empty`, an image of a zero natural side,
+    /// clear at any box.
+    pub blank: Option<td_page::inline::Blank>,
 }
 
 impl Painted {
     /// As a layout lays it, told `witness` as it drops: by its natural
-    /// size (`Inline::painted`), or by its ratio alone (`Inline::ratio`).
-    /// Its pixels move into it, charged where they were painted.
+    /// size (`Inline::painted`), or by its ratio alone (`Inline::ratio`),
+    /// its `blank` with it. Its pixels move into it, charged where they
+    /// were painted.
     pub fn into_inline(self, witness: Option<td_page::inline::Witness>) -> td_page::inline::Inline {
-        if self.ratio_only {
+        let inline = if self.ratio_only {
             td_page::inline::Inline::ratio(self.picture, self.natural, witness)
         } else {
             td_page::inline::Inline::painted(self.picture, self.natural, witness)
-        }
+        };
+        inline.with_blank(self.blank)
     }
 }
 
@@ -789,11 +797,20 @@ pub fn paint_inline(
     } else {
         1.0
     };
-    // All its readings are lent one `MAX_SVG_WORK` together.
+    // All its readings are lent one `MAX_SVG_WORK` together. A reading
+    // again takes its bytes from `bytes` only when it has them and the
+    // work td-svg first charges, the markup's length; else none, `None`.
+    let length = u64::try_from(markup.len()).unwrap_or(u64::MAX);
     let mut lend = MAX_SVG_WORK;
-    let mut read = |object: Option<(f64, f64)>| {
+    let mut read = |object: Option<(f64, f64)>, bytes: Option<&mut u64>| {
         // With none, td-svg refuses it at its first charge, unread.
         let lent = (*reading).min(lend);
+        if let Some(bytes) = bytes {
+            if *bytes < length || lent < length {
+                return None;
+            }
+            *bytes -= length;
+        }
         let options = td_svg::Options {
             color: td_svg::Rgba {
                 red,
@@ -810,9 +827,10 @@ pub fn paint_inline(
         let spent = spent.min(lent);
         *reading = reading.saturating_sub(spent);
         lend = lend.saturating_sub(spent);
-        read.map_err(Error::Svg)
+        Some(read.map_err(Error::Svg))
     };
-    let drawing = read(object)?;
+    let drawing =
+        read(object, None).ok_or(Error::Svg(td_svg::Error::Limit(td_svg::Limit::Work)))??;
     let (natural, ratio_only) = self::natural(drawing.intrinsic());
     // Inline in a box with one zero side, a width alone before its ratio
     // came: painted at the box its ratio gives, which a layout lays it in
@@ -824,6 +842,10 @@ pub fn paint_inline(
         .and_then(|object| td_page::inline::by_ratio(natural, ratio_only, object))
         .map(|(w, h)| (w.min(most), h.min(most)));
     let measured = |natural: (f64, f64), ratio_only: bool| -> Result<Painted, Error> {
+        // Stopped, it is stopped, not measured.
+        if cancel.load(Ordering::SeqCst) {
+            return Err(Error::Paint(td_page::vector::Error::Cancelled));
+        }
         Ok(Painted {
             picture: empty(term)?,
             natural,
@@ -831,6 +853,7 @@ pub fn paint_inline(
             scale: asked,
             short_of_room: false,
             object: asked_object,
+            blank: Some(td_page::inline::Blank::Measured),
         })
     };
     let (drawing, natural, ratio_only, object) = match resized {
@@ -840,21 +863,24 @@ pub fn paint_inline(
         // Its viewport or media are of the box: read again at that one,
         // its bytes and work charged again, within what is left.
         Some(resized) => {
-            let length = u64::try_from(markup.len()).unwrap_or(u64::MAX);
-            let Some(bytes) = bytes.filter(|bytes| **bytes >= length) else {
+            let Some(bytes) = bytes else {
                 return measured(natural, ratio_only);
             };
-            *bytes -= length;
             drop(drawing);
-            match read(Some(resized)) {
-                Ok(again) => {
+            match read(Some(resized), Some(bytes)) {
+                Some(Ok(again)) => {
                     let (natural, ratio_only) = self::natural(again.intrinsic());
                     (again, natural, ratio_only, Some(resized))
                 }
-                Err(_) => return measured(natural, ratio_only),
+                Some(Err(_)) | None => return measured(natural, ratio_only),
             }
         }
     };
+    // Stopped before its painting, it is stopped: neither a clear pixel
+    // nor attempts with no work, which reach no painter to see it.
+    if cancel.load(Ordering::SeqCst) {
+        return Err(Error::Paint(td_page::vector::Error::Cancelled));
+    }
     let at = object.unwrap_or(natural);
     // Inline into a box, the box alone decides: its root's own size
     // only fed the layout (td-svg/DESIGN.md §2).
@@ -867,6 +893,12 @@ pub fn paint_inline(
             scale: asked,
             short_of_room: false,
             object,
+            // An image of a zero natural side is clear at any box; one
+            // whose box is yet to have an area, measured for it.
+            blank: Some(match !inline && !sized {
+                true => td_page::inline::Blank::Empty,
+                false => td_page::inline::Blank::Measured,
+            }),
         });
     }
     let least = asked
@@ -939,6 +971,7 @@ pub fn paint_inline(
                 scale: onto.0 / at.0,
                 short_of_room,
                 object,
+                blank: None,
             })
         } else {
             Err(td_page::vector::Error::Work)
@@ -954,20 +987,41 @@ pub fn paint_inline(
                 scale /= 2.0;
                 halving = halving.saturating_mul(2);
             }
-            // The box its ratio gave refused: its intrinsic size given,
-            // for its layout's own box.
-            Err(_) if resized.is_some() => {
-                return Ok(Painted {
-                    picture: empty(term)?,
-                    natural,
-                    ratio_only,
-                    scale: asked,
-                    short_of_room,
-                    object: asked_object,
-                });
+            Err(refused) => {
+                let ratio = resized.is_some();
+                let stopped = ratio && cancel.load(Ordering::SeqCst);
+                return match last_refusal(refused, stopped, ratio) {
+                    Some(refused) => Err(Error::Paint(refused)),
+                    // The box its ratio gave refused: its intrinsic size
+                    // given, for its layout's own box.
+                    None => Ok(Painted {
+                        picture: empty(term)?,
+                        natural,
+                        ratio_only,
+                        scale: asked,
+                        short_of_room,
+                        object: asked_object,
+                        blank: Some(td_page::inline::Blank::Measured),
+                    }),
+                };
             }
-            Err(refused) => return Err(Error::Paint(refused)),
         }
+    }
+}
+
+/// What a painting refused at its last attempt comes to: the painter's
+/// own refusal, or, at the box its ratio gave, measured (`None`), unless
+/// `stopped` since, as one stopped is never measured.
+fn last_refusal(
+    refused: td_page::vector::Error,
+    stopped: bool,
+    ratio: bool,
+) -> Option<td_page::vector::Error> {
+    match refused {
+        td_page::vector::Error::Cancelled => Some(refused),
+        _ if ratio && stopped => Some(td_page::vector::Error::Cancelled),
+        _ if ratio => None,
+        refused => Some(refused),
     }
 }
 
@@ -2365,6 +2419,145 @@ mod tests {
         assert_eq!(paint(&light, length).3, 0);
         let (pixels, object, ..) = paint(&light, length - 1);
         assert_eq!((pixels, object), ((1, 1), Some((40.0, 0.0))));
+    }
+
+    /// `body` painted inline at scale 1 into `object` within `reading` of
+    /// td-svg's work and `bytes` to read it again, stopped if `cancel`:
+    /// what comes, the work left to read and the bytes left.
+    fn inline_into(
+        body: &str,
+        object: (f64, f64),
+        (reading, bytes): (u64, Option<u64>),
+        cancel: bool,
+    ) -> (Result<Painted, Error>, u64, Option<u64>) {
+        inline_with(body, object, (reading, bytes), cancel, 1 << 22)
+    }
+
+    /// `inline_into` with `work` to paint it.
+    fn inline_with(
+        body: &str,
+        object: (f64, f64),
+        (reading, bytes): (u64, Option<u64>),
+        cancel: bool,
+        work: u64,
+    ) -> (Result<Painted, Error>, u64, Option<u64>) {
+        let term = td_alloc::Budget::new(64 << 20).unwrap();
+        let mut reading = reading;
+        let mut bytes = bytes;
+        let cancel = AtomicBool::new(cancel);
+        let paint = Paint {
+            scale: 1.0,
+            least: LEAST_SHARE,
+            object: Some(object),
+            color: BLACK,
+            inline: true,
+            each: 1 << 22,
+            work: &mut { work },
+            reading: &mut reading,
+            cancel: &cancel,
+            total: 1 << 22,
+            bytes: bytes.as_mut(),
+            pixels: None,
+        };
+        let out = paint_inline(body.as_bytes(), &term, LIMITS, paint);
+        (out, reading, bytes)
+    }
+
+    /// An image of a zero natural side is empty at any box, never to be
+    /// painted again; a drawing, or an image painted for a box of no
+    /// area, is measured for the box it will be laid in.
+    #[test]
+    fn an_image_of_no_natural_side_is_empty_at_any_box() {
+        let zero = svg("width='0' height='10'", "<rect width='10' height='10'/>");
+        let sized = svg("width='10' height='10'", "<rect width='10' height='10'/>");
+        let blank = |body: &str, inline: bool, object| drawn(body, BLACK, inline, object).blank;
+        use td_page::inline::Blank::{Empty, Measured};
+        assert_eq!(blank(&zero, false, None), Some(Empty));
+        assert_eq!(blank(&zero, false, Some((40.0, 20.0))), Some(Empty));
+        assert_eq!(blank(&sized, false, Some((0.0, 20.0))), Some(Measured));
+        assert_eq!(blank(&sized, false, None), None);
+        assert_eq!(blank(&zero, true, Some((0.0, 0.0))), Some(Measured));
+    }
+
+    /// A refusal at the last attempt is the painter's own, though the
+    /// painting was stopped meanwhile: an image refused its room stays
+    /// refused for its resources. Only one that would be measured, at
+    /// the box its ratio gave, is stopped instead.
+    #[test]
+    fn a_painters_own_refusal_is_kept_though_stopped_meanwhile() {
+        use td_page::vector::Error::{Cancelled, Memory, Work};
+        assert_eq!(last_refusal(Memory, true, false), Some(Memory));
+        assert!(Error::Paint(Memory).resources());
+        assert_eq!(last_refusal(Work, true, false), Some(Work));
+        assert_eq!(last_refusal(Work, true, true), Some(Cancelled));
+        assert_eq!(last_refusal(Memory, false, true), None);
+        assert_eq!(last_refusal(Cancelled, false, true), Some(Cancelled));
+        assert_eq!(last_refusal(Cancelled, false, false), Some(Cancelled));
+    }
+
+    /// A painting at the box its ratio gives, stopped, is stopped: not
+    /// measured, as a refused one is; so with no work, which reaches no
+    /// painter to see it, for one it would read again with no bytes, for
+    /// a box of no area, and at its own box with no work.
+    #[test]
+    fn a_ratio_painting_stopped_is_stopped_not_measured() {
+        let body = svg("viewBox='0 0 10 5'", "<rect width='10' height='5'/>");
+        let media = svg(
+            "viewBox='0 0 10 5'",
+            "<style media='(min-width: 1px)'>rect{fill:blue}</style><rect width='10' height='5'/>",
+        );
+        for (body, object, work) in [
+            (&body, (40.0, 0.0), 1 << 22),
+            (&body, (40.0, 0.0), 0),
+            (&media, (40.0, 0.0), 1 << 22),
+            // A box of no area, a clear pixel with no painting.
+            (&body, (0.0, 0.0), 1 << 22),
+            // Its own box, with no work to reach a painter.
+            (&body, (40.0, 20.0), 0),
+        ] {
+            let (out, ..) = inline_with(body, object, (u64::MAX, None), true, work);
+            assert!(
+                matches!(out, Err(Error::Paint(td_page::vector::Error::Cancelled))),
+                "{object:?} {work} {:?}",
+                out.map(|painted| painted.blank)
+            );
+        }
+        let (out, ..) = inline_into(&body, (40.0, 0.0), (u64::MAX, None), false);
+        assert_eq!(out.map(|painted| size(&painted)).ok(), Some((40, 20)));
+    }
+
+    /// A reading again whose work left cannot pay td-svg's first charge,
+    /// the markup's length, takes none of its bytes: it is measured, the
+    /// bytes kept for another; with that work, it reads.
+    #[test]
+    fn a_reading_again_the_work_cannot_begin_takes_no_bytes() {
+        let body = svg(
+            "viewBox='0 0 10 5'",
+            "<style media='(min-width: 1px)'>rect{fill:blue}</style>\
+             <rect width='100%' height='100%'/>",
+        );
+        let length = body.len() as u64;
+        // Its first reading's work, measured with no bytes to read again.
+        let (out, left, _) = inline_into(&body, (40.0, 0.0), (u64::MAX, None), false);
+        assert_eq!(out.unwrap().blank, Some(td_page::inline::Blank::Measured));
+        let first = u64::MAX - left;
+        let (out, _, bytes) = inline_into(
+            &body,
+            (40.0, 0.0),
+            (first + length - 1, Some(length)),
+            false,
+        );
+        let out = out.unwrap();
+        assert_eq!(
+            (out.blank.is_some(), out.object, bytes),
+            (true, Some((40.0, 0.0)), Some(length))
+        );
+        let (out, _, bytes) = inline_into(&body, (40.0, 0.0), (u64::MAX, Some(length)), false);
+        let out = out.unwrap();
+        assert_eq!(
+            (size(&out), out.blank.is_some(), bytes),
+            ((40, 20), false, Some(0))
+        );
     }
 
     /// Inline in a box with one zero side, a width alone before its ratio

@@ -567,10 +567,14 @@ impl Drawing {
     }
 
     /// Whether reading it read its box (`Options::object`) beyond what
-    /// `fit` does at any box: an inline root with no viewBox, the box its
-    /// viewport and what its percentages are of, or a `<style media>`
-    /// evaluated against the box. One that did not draws at another box,
-    /// through `fit`, as it would read at that box.
+    /// `fit` does at any box: with no viewBox, an inline root, the box
+    /// its viewport and what its percentages are of, or an image's whose
+    /// width or height is not absolute, the viewBox it is fitted as if it
+    /// had taken from the box; or a `<style media>` evaluated against
+    /// the box. One read at a box that did not draws at another box,
+    /// through `fit`, as it would read at that box. The promise is
+    /// between two readings at boxes: one read with none, at its natural
+    /// size, read no box and says so, but may read otherwise at one.
     pub fn read_box(&self) -> bool {
         self.of_box
     }

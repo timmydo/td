@@ -827,7 +827,7 @@ pub(crate) mod tests {
         BudgetShared::new(page, BudgetString::copy(page, text).unwrap()).unwrap()
     }
 
-    fn made(text: &str, want: Want, page: &Budget) -> Result<Page, Refusal> {
+    pub(crate) fn made(text: &str, want: Want, page: &Budget) -> Result<Page, Refusal> {
         let cancel = AtomicBool::new(false);
         markup_page(markup(page, text), want, &mut measure(want), &cancel, page)
     }
@@ -1330,7 +1330,7 @@ pub(crate) mod tests {
 
     /// `made`'s parts for a relayout at `want` on `rung`, in `budget`; the
     /// old layout given with it, kept or to be let go.
-    fn again_of(
+    pub(crate) fn again_of(
         made: &Page,
         rung: Rung,
         old: Option<BudgetShared<Laid>>,
@@ -1352,7 +1352,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn relaid(again: Again) -> Result<Page, Refusal> {
+    pub(crate) fn relaid(again: Again) -> Result<Page, Refusal> {
         let want = again.want;
         let cancel = AtomicBool::new(false);
         super::again(again, &mut measure(want), &cancel)

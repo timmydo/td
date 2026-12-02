@@ -722,8 +722,13 @@ impl<'d, 's> Builder<'d, 's> {
                 side(self.given(&node, HEIGHT), object.1),
             ),
         };
-        // Inline, a root with no viewBox has the box as its viewport.
-        self.out.of_box |= self.inline && boxed && !matches!(view_box, ViewBox::Rect(_));
+        // With no viewBox, the box is the viewport of an inline root, and
+        // of an image's whose width or height is not absolute, the size
+        // it is fitted as if it had (`Drawing::fit`).
+        let absolute = |given: Given| matches!(given, Given::Is(Length::User(v)) if v >= 0.0);
+        let sized = absolute(self.given(&node, WIDTH)) && absolute(self.given(&node, HEIGHT));
+        self.out.of_box |=
+            boxed && !matches!(view_box, ViewBox::Rect(_)) && (self.inline || !sized);
         let viewport = match view_box {
             ViewBox::Rect(v) => (v.width, v.height),
             _ => self.out.own,

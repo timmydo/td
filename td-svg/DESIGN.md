@@ -89,10 +89,13 @@ td-html type: td-html's refusals are wrapped in `Markup`.
   size; a side not finite or negative is the default object size's, 300
   by 150, and one past the values' invariant is clamped to it.
   `Drawing::read_box` says whether a reading read its box beyond what
-  `fit` does at any box: inline, a root with no viewBox, the box its
-  viewport; or a `<style media>` evaluated against the box. A caller
-  may draw one that did not at another box as read (td-picture's
-  width-alone drawings).
+  `fit` does at any box: with no viewBox, an inline root, the box its
+  viewport, or an image's whose width or height is not absolute, the
+  size it is fitted as if it had taken from the box; or a `<style
+  media>` evaluated against the box. A caller may draw one read at a
+  box that did not at another box as read (td-picture's width-alone
+  drawings). The promise holds between two readings at boxes: one read
+  with no box read none, and may read otherwise at one.
 
 Everything reading holds is charged to `memory`. On return only the
 `Drawing` remains charged, and dropping it returns its charge. A budget

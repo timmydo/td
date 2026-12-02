@@ -1644,6 +1644,10 @@ impl Pictures {
             if *came > self.settled || waits || replacing || !inline.is_painted() {
                 continue;
             }
+            // Clear at any box, it has nothing to paint again for one.
+            if inline.blank() == Some(td_page::inline::Blank::Empty) {
+                continue;
+            }
             let data = inline.source().is_none();
             if data
                 && !entry.drawing
@@ -1653,10 +1657,10 @@ impl Pictures {
             {
                 continue;
             }
-            // A box whose copy was refused too: painted for it, it is
-            // drawn with none, and at any halving sharper than its
-            // placeholder.
-            let refused = laid.refused(entry.node);
+            // A box whose copy was refused too, or one measured only,
+            // its clear pixel no detail: painted for it, it is drawn with
+            // none, and at any halving sharper than its placeholder.
+            let refused = laid.refused(entry.node) || laid.measured(entry.node);
             let Some(box_) = laid.laid_box(entry.node) else {
                 continue;
             };
@@ -2024,6 +2028,12 @@ impl Pictures {
     pub fn give_reread(&mut self, bytes: u64) {
         self.reread_bytes = bytes;
         self.inbox.reread.store(bytes, Ordering::SeqCst);
+    }
+
+    /// `PAGE_PAINT_WORK` left as `work` for its first paintings.
+    #[cfg(test)]
+    pub fn give_paint(&self, work: u64) {
+        self.inbox.paint.store(work, Ordering::SeqCst);
     }
 
     /// The page's reading for its first paintings spent.
@@ -3609,6 +3619,120 @@ pub(crate) mod tests {
                 .and_then(td_layout::block::ratio_of),
             Some(1.0)
         );
+    }
+
+    /// A drawing measured only, its painting at its ratio's box refused
+    /// for the page's paint work, is laid at 3000 by 4000 with no copy of
+    /// its clear pixel, which would hold 48 MB of its 64 MiB term, and is
+    /// painted again down to `LEAST_SHARE`: whole, in that term's room.
+    #[test]
+    fn a_measured_drawing_is_laid_with_no_copy_and_painted_whole() {
+        let url = Url::parse("https://measured.example/").unwrap();
+        let page = Budget::new(512 << 20).unwrap();
+        let made = drawing_page(
+            "<body style=margin:0><svg viewBox='0 0 3 4' style=width:3000px>\
+             <rect width=3 height=4 fill=#0000ff /></svg>",
+            &page,
+        );
+        let node = made.tree.pictures()[0];
+        let env = Environment::default();
+        let mut pictures = Pictures::new(&made.tree, &url, &page, 64 << 20, FIT_WORK, &env)
+            .unwrap()
+            .unwrap();
+        pictures.inbox.paint.store(1000, Ordering::SeqCst);
+        let first = made.laid.as_ref().unwrap();
+        let (job, _) = pictures.batch(&made.tree, first, 0).unwrap();
+        decode_drawings(job);
+        assert!(pictures.take());
+        pictures.settled = pictures.came;
+        let State::Shown { inline, .. } = &pictures.entries[0].state else {
+            panic!("not shown");
+        };
+        assert_eq!(inline.blank(), Some(td_page::inline::Blank::Measured));
+        let want = td_page::page::Want {
+            pictures: 1,
+            ..crate::made::WANT
+        };
+        let set = pictures.set(&made.tree, &env, &page).unwrap();
+        let laid = td_page::pipeline::again(
+            td_page::pipeline::Again {
+                pictures: Some(set),
+                ..crate::document::tests::again_of(&made, want)
+            },
+            &mut crate::made::measure(want),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .laid
+        .unwrap();
+        assert_eq!(laid.laid_box(node), Some((3000, 4000)));
+        assert!(laid.measured(node) && laid.fitted(node).is_none());
+        assert_eq!(laid.copies(), 0);
+        let next = pictures.repaint_next(&laid).unwrap();
+        assert_eq!(next.least, td_picture::LEAST_SHARE);
+        repaint(pictures.repaint_job(&laid, &made.tree, &next).unwrap());
+        pictures.repaint_at = Some(0);
+        assert!(pictures.repainted(10, |_| {}));
+        let (inline, _) = pictures.agains[0].arrived.as_ref().unwrap();
+        let picture = inline.picture();
+        assert_eq!((picture.width, picture.height), (3000, 4000));
+        assert_eq!(inline.blank(), None);
+    }
+
+    /// A narrow drawing measured only is painted again down to
+    /// `LEAST_SHARE`, as one refused a copy is, not to the least its clear
+    /// pixel's share of its 8 by 128 box would give, 3/8: given work
+    /// enough only for an eighth of that box, it is painted there, at 1 by
+    /// 16, not refused for want of the work a half would take.
+    #[test]
+    fn a_narrow_measured_drawing_is_painted_again_at_an_eighth() {
+        let url = Url::parse("https://narrow.example/").unwrap();
+        let page = Budget::new(512 << 20).unwrap();
+        let made = drawing_page(
+            "<body style=margin:0><svg viewBox='0 0 1 16' style=width:8px>\
+             <rect width=1 height=16 fill=#0000ff /></svg>",
+            &page,
+        );
+        let node = made.tree.pictures()[0];
+        let env = Environment::default();
+        let mut pictures = Pictures::new(&made.tree, &url, &page, 64 << 20, FIT_WORK, &env)
+            .unwrap()
+            .unwrap();
+        pictures.inbox.paint.store(0, Ordering::SeqCst);
+        let first = made.laid.as_ref().unwrap();
+        let (job, _) = pictures.batch(&made.tree, first, 0).unwrap();
+        decode_drawings(job);
+        assert!(pictures.take());
+        pictures.settled = pictures.came;
+        let want = td_page::page::Want {
+            pictures: 1,
+            ..crate::made::WANT
+        };
+        let set = pictures.set(&made.tree, &env, &page).unwrap();
+        let laid = td_page::pipeline::again(
+            td_page::pipeline::Again {
+                pictures: Some(set),
+                ..crate::document::tests::again_of(&made, want)
+            },
+            &mut crate::made::measure(want),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .laid
+        .unwrap();
+        assert_eq!(laid.laid_box(node), Some((8, 128)));
+        assert!(laid.measured(node));
+        // Enough for an eighth's 16 pixels, short of a quarter's 64 on
+        // the half of it a quarter is lent and of a half's 256 on all.
+        pictures.inbox.repaint.store(512, Ordering::SeqCst);
+        let next = pictures.repaint_next(&laid).unwrap();
+        assert_eq!(next.least, td_picture::LEAST_SHARE);
+        repaint(pictures.repaint_job(&laid, &made.tree, &next).unwrap());
+        pictures.repaint_at = Some(0);
+        assert!(pictures.repainted(10, |_| {}));
+        let (inline, _) = pictures.agains[0].arrived.as_ref().unwrap();
+        let picture = inline.picture();
+        assert_eq!((picture.width, picture.height), (1, 16));
     }
 
     /// A batch of drawings short of room for the index of their boxes is

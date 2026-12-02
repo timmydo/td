@@ -1244,7 +1244,9 @@ fn paint_picture(
         .node(r.node)
         .and_then(|node| node.element())
         .is_some_and(|e| e.namespace == Namespace::Svg);
-    if !selected && drawing {
+    // A clear pixel, measured or empty, draws nothing.
+    let blank = laid.blank(r.node).is_some();
+    if !selected && (drawing || blank) {
         return;
     }
     let frame_colour = if selected { SELECTED } else { BORDER };
@@ -1270,7 +1272,8 @@ fn paint_picture(
     ] {
         p.fill(side, frame_colour, clip);
     }
-    if fitted.is_some() {
+    // A clear pixel is its picture, drawn as nothing: no `alt` text.
+    if fitted.is_some() || blank {
         return;
     }
     if let Some(alt) = laid.tree().alt(r.node).filter(|alt| !alt.is_empty()) {
@@ -1824,6 +1827,81 @@ mod tests {
         };
         let (out, _) = draws(markup, chosen);
         assert_eq!((framed(&out, BORDER), framed(&out, SELECTED)), (4, 4));
+    }
+
+    /// An `img` whose picture is a clear pixel, measured or empty, draws
+    /// nothing in its box, as its pixel would: in a link chosen, its
+    /// frame shows the link, but no `alt` text, as there is a picture.
+    #[test]
+    fn a_blank_picture_in_a_chosen_link_draws_its_frame_not_its_alt() {
+        use crate::inline::{Blank, Inline, Set, Shown};
+        use crate::memory::Resident;
+        use crate::page::Want;
+        use crate::pipeline::tests::{again_of, made, relaid};
+        use crate::pipeline::Rung;
+        use td_alloc::{BudgetShared, BudgetVec};
+        use td_ui::picture::Fitted;
+        let root = Budget::new(512 << 20).unwrap();
+        let made = made(
+            "<body style=margin:0><a href=x><img src=/a.svg alt=hello \
+             style='width:40px;height:20px'></a>",
+            WANT,
+            &root,
+        )
+        .unwrap();
+        let node = made.tree.pictures()[0];
+        let link = made
+            .tree
+            .document()
+            .nodes()
+            .find(|(_, node)| node.element().is_some_and(|e| e.name.as_str() == "a"))
+            .unwrap()
+            .0;
+        let chosen = Marks {
+            link: Some(link),
+            ..Marks::default()
+        };
+        let term = Budget::new(16 << 20).unwrap();
+        for blank in [None, Some(Blank::Measured), Some(Blank::Empty)] {
+            let bgra = vec![0; 4];
+            let charge = term.charge(bgra.len()).unwrap();
+            let capacity = bgra.capacity();
+            let fitted = Fitted {
+                width: 1,
+                height: 1,
+                bgra,
+            };
+            let picture = Resident::new(fitted, charge, capacity).unwrap();
+            let inline = Inline::painted(picture, (0.0, 20.0), None).with_blank(blank);
+            let mut shown = BudgetVec::new(&term).unwrap();
+            shown
+                .try_push(Shown::new(node, BudgetShared::new(&term, inline).unwrap()))
+                .unwrap();
+            let want = Want {
+                pictures: 1,
+                ..WANT
+            };
+            let page = relaid(crate::pipeline::Again {
+                pictures: Some(Set::new(shown, &term, 32 << 20).unwrap()),
+                ..again_of(&made, Rung::Own, None, false, want, &root)
+            })
+            .unwrap();
+            let laid = page.laid.as_ref().unwrap();
+            assert_eq!(laid.blank(node), blank);
+            assert_eq!(laid.fitted(node).is_some(), blank.is_none());
+            let mut out = Vec::new();
+            paint(
+                laid,
+                &mut measure(want),
+                &frame(),
+                frame().pane,
+                &chosen,
+                &mut Scratch::new_empty(),
+                &mut |d| out.push(d),
+            );
+            let framed = fills(&out).iter().filter(|(_, c)| *c == SELECTED).count();
+            assert_eq!((framed, glyphs(&out)), (4, String::new()), "{blank:?}");
+        }
     }
 
     /// Whether a replaced box is a drawing is read off its node, not

@@ -2230,8 +2230,23 @@ the box's (`td_svg::Drawing::read_box`), its bytes then charged again
 to `PAGE_SVG_READ` and both readings within one `MAX_SVG_WORK`. Short
 of those bytes or that work, or its painting at that box refused for
 the page's paint work, it comes measured, a clear pixel with its
-natural size and ratio, for the box asked: laid at its own box, its
-max-height's or another, it is painted again for that. One with a
+natural size and ratio, for the box asked (`Blank::Measured`): laid
+at its own box, its max-height's or another, its box is recorded with
+no copy of that pixel fitted to it, nothing drawn there
+(`Laid::measured`), and it is painted again for it, down to
+`LEAST_SHARE`, its placeholder no detail to keep
+(`a_measured_drawing_is_laid_with_no_copy_and_painted_whole`: at 3000
+by 4000 a copy would hold 48 MB of its 64 MiB term and leave its
+painting again half the size;
+`a_narrow_measured_drawing_is_painted_again_at_an_eighth`). Until that
+comes its box is blank, and the status row counts it not shown, as a
+picture whose copy was refused is
+(`a_drawing_measured_only_and_not_painted_again_is_not_shown`). An SVG
+`img` of a zero natural side is a clear pixel at any box
+(`Blank::Empty`): laid with no copy alike, but never painted again
+(`an_empty_svg_image_is_not_painted_again`). A reading again takes its bytes only
+when the work left can pay td-svg's first charge, the markup's length,
+and a painting stopped as the page goes is stopped, not measured. One with a
 height alone is given its width alike, and one with no ratio is a clear
 pixel. A `height: 0` the page set with a width is not told from
 an auto one there and is painted at its ratio's box too: no more than
@@ -2261,25 +2276,7 @@ not done. To come: an inline drawing read and drawn in its content box,
 as a block-level one is, its padding and border beside it, once
 td-layout records an inline replaced box's padding and border without
 growing its fragment, which its hit testing, selection, `alt` text and
-line overflow keep as the border box. Also to come, from the review
-that closed this work:
-
-- a measured drawing (a clear pixel with its natural size and ratio)
-  is fitted to its laid box like any picture, so a huge box can spend
-  the pictures term on transparent pixels and leave its real repaint
-  no room, and the placeholder counts as detail to `repaint_least`: a
-  measured-only mark through layout, its box recorded unfitted and
-  its first real repaint allowed down to `LEAST_SHARE`;
-- `Drawing::read_box()` is false for an image whose viewport was
-  synthesized from the box it was read at, so its reuse guarantee
-  holds only for boxed inline readings, the one td-picture relies on:
-  mark box-derived image viewports, or narrow the guarantee;
-- a ratio paint cancelled at its first op comes back as a measured
-  `Ok`, not `Cancelled` (td-web lets it go, its inbox closed, but
-  td-picture's contract is broken): propagate the cancellation first;
-- a reading again debits the markup's bytes even when the work left
-  under the shared `MAX_SVG_WORK` cannot pay td-svg's first charge:
-  check that before debiting.
+line overflow keep as the border box.
 
 `measure_drawing_batches` (ignored; run alone, release),
 polling the window at its own pace (`wait_ms`) by the real clock, shows

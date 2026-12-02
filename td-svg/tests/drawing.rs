@@ -3752,3 +3752,27 @@ fn a_reading_says_whether_it_read_its_box() {
     assert!(!read("width='10' height='5'", rect, true, boxed));
     assert!(!read("width='10' height='5'", media, false, None));
 }
+
+/// An image with no viewBox read into a box is fitted as if it had one
+/// of its width and height, each the box's where it gives none: that
+/// viewport is the box's, so its reading read the box, and drawn at
+/// another box it is not what reading it there gives. One whose width
+/// and height are both absolute did not.
+#[test]
+fn an_images_viewport_taken_from_its_box_is_read_of_it() {
+    let read = |root: &str| {
+        let markup = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' {root}><rect width='10' height='10'/></svg>"
+        );
+        let options = Options {
+            image: true,
+            object: Some((20.0, 20.0)),
+            ..Options::default()
+        };
+        parse(&markup, &budget(), options).unwrap().read_box()
+    };
+    assert!(read(""));
+    assert!(read("width='10'"));
+    assert!(read("width='50%' height='10'"));
+    assert!(!read("width='10' height='10'"));
+}

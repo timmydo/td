@@ -78,17 +78,29 @@ painted.
    (`td_page::inline::by_ratio`: the ratio as `Inline` keeps it and
    td-layout's `by_ratio` derives the side, so the box is the one its
    layout lays it in once it comes, to the bit). Read once if its
-   reading read no box but through `fit` (`td_svg::Drawing::read_box`:
+   reading at the box asked read no box but through `fit`
+   (`td_svg::Drawing::read_box`, a promise between readings at boxes:
    a viewBox's root with no `<style media>`), the drawing read is
    painted at that box. One that did, its viewport or media the box's,
    is read again at it, its body's bytes taken again from
    `Paint::bytes` and its work from what the first left of one
-   `MAX_SVG_WORK` its readings share. With no ratio it is a clear pixel
-   for the box asked; with no bytes or work to read it again, or its
-   painting at that box refused at every attempt, it is measured: a
-   clear pixel, its natural size and ratio, for the box asked, so a
-   layout lays it at its own box and it is painted again for that. The
-   box it was read for is `Painted::object`;
+   `MAX_SVG_WORK` its readings share, neither taken unless that work
+   can pay td-svg's first charge, the markup's length. With no ratio it
+   is a clear pixel for the box asked; with no bytes or work to read it
+   again, or its painting at that box refused at every attempt, it is
+   measured: a clear pixel, its natural size and ratio, for the box
+   asked, so a layout lays it at its own box and it is painted again
+   for that. Stopped by `cancel` before its painting, it is `Cancelled`,
+   never measured nor a clear pixel for a box of no area, though no
+   attempt had the work to reach a painter that would see it; stopped
+   during it, a refusal at its last attempt is the painter's own, as an
+   image refused its room stays refused for its resources, but one at
+   the box its ratio gave is `Cancelled`, not measured.
+   The box it was read for is `Painted::object`, and its clear pixel is
+   `Painted::blank`, the `td_page::inline::Blank` a layout fits no copy
+   of: `Measured`, inline, for a box of no area or one its painting was
+   refused, to be painted at its box; `Empty`, an image of a zero
+   natural side, clear at any box and never painted again;
 4. paints it with td-page's painter (`td_page::vector::paint_onto`) into
    the box, else a box of its natural size, times `scale` (one not
    positive and finite is 1), scaled down as one to td-ui's axis and

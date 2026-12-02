@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::fonts::Measure;
-use crate::inline::{FitCopy, Inline, Set};
+use crate::inline::{Blank, FitCopy, Inline, Set};
 use crate::sheets::Omitted;
 use crate::tree::{Tree, NONE};
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetVec};
@@ -397,6 +397,9 @@ pub struct Fit {
 enum Drawn {
     Scaled(BudgetShared<Inline>, usize),
     Copy(BudgetShared<FitCopy>, usize),
+    /// A clear pixel (`Inline::blank`): its box is laid, nothing drawn
+    /// in it and no copy of the pixel made.
+    Blank(Blank),
 }
 
 /// The share of the pictures term a copy past td-ui's bounds may hold, as
@@ -505,6 +508,18 @@ fn fit(
             continue;
         }
         let size = (w as f32, h as f32);
+        // A clear pixel is not fitted: its box, however large, holds no
+        // copy of it.
+        if let Some(blank) = picture.blank() {
+            fits.try_push(Fit {
+                node: index,
+                width,
+                height,
+                size,
+                copy: Drawn::Blank(blank),
+            })?;
+            continue;
+        }
         // A picture painted for this very box, in its pixels over a whole
         // factor rounded up, the copy's or its halvings short of work or
         // room, twice, four or eight times it, holds the box stretched
@@ -534,7 +549,7 @@ fn fit(
                         Drawn::Copy(copy, _) if copy.from() == picture.serial() => {
                             Some(copy.try_clone())
                         }
-                        Drawn::Copy(..) | Drawn::Scaled(..) => None,
+                        Drawn::Copy(..) | Drawn::Scaled(..) | Drawn::Blank(_) => None,
                     })
                     .transpose()?;
                 let made = match kept {
@@ -968,10 +983,27 @@ impl Laid {
 
     /// The id a paint names `node`'s picture by, if it was laid with one.
     pub fn fitted(&self, node: NodeId) -> Option<u64> {
-        self.fits
+        let at = self
+            .fits
             .binary_search_by_key(&node.index(), |fit| fit.node)
-            .ok()
-            .map(|at| at as u64)
+            .ok()?;
+        let blank = matches!(self.fits.get(at)?.copy, Drawn::Blank(_));
+        (!blank).then_some(at as u64)
+    }
+
+    /// What `node`'s picture is laid as, if a clear pixel
+    /// (`Inline::blank`): its box drawn with nothing in it.
+    pub fn blank(&self, node: NodeId) -> Option<Blank> {
+        match self.fit_of(node)?.copy {
+            Drawn::Blank(blank) => Some(blank),
+            Drawn::Scaled(..) | Drawn::Copy(..) => None,
+        }
+    }
+
+    /// Whether `node`'s picture is laid `Blank::Measured`: a drawing not
+    /// yet painted at its box, which it is to be.
+    pub fn measured(&self, node: NodeId) -> bool {
+        self.blank(node) == Some(Blank::Measured)
     }
 
     /// Whether the picture a paint names by `id` is opaque throughout.
@@ -980,7 +1012,7 @@ impl Laid {
         match fit.map(|fit| &fit.copy) {
             Some(Drawn::Scaled(inline, _)) => inline.opaque(),
             Some(Drawn::Copy(copy, _)) => copy.opaque(),
-            None => false,
+            Some(Drawn::Blank(_)) | None => false,
         }
     }
 
@@ -1004,7 +1036,7 @@ impl Laid {
     pub fn fit_copy(&self, node: usize) -> Option<&BudgetShared<FitCopy>> {
         match &self.fits.iter().find(|fit| fit.node == node)?.copy {
             Drawn::Copy(copy, _) => Some(copy),
-            Drawn::Scaled(..) => None,
+            Drawn::Scaled(..) | Drawn::Blank(_) => None,
         }
     }
 
@@ -1014,7 +1046,7 @@ impl Laid {
     pub fn factor(&self, node: usize) -> Option<usize> {
         match &self.fits.iter().find(|fit| fit.node == node)?.copy {
             Drawn::Scaled(_, factor) => Some(*factor),
-            Drawn::Copy(..) => None,
+            Drawn::Copy(..) | Drawn::Blank(_) => None,
         }
     }
 
@@ -1022,10 +1054,11 @@ impl Laid {
     /// size it is drawn at.
     pub fn fitted_by(&self, id: u64) -> Option<(&Fitted, usize)> {
         let fit = self.fits.get(usize::try_from(id).ok()?)?;
-        Some(match &fit.copy {
-            Drawn::Scaled(inline, factor) => (inline.picture(), *factor),
-            Drawn::Copy(copy, factor) => (copy.fitted(), *factor),
-        })
+        match &fit.copy {
+            Drawn::Scaled(inline, factor) => Some((inline.picture(), *factor)),
+            Drawn::Copy(copy, factor) => Some((copy.fitted(), *factor)),
+            Drawn::Blank(_) => None,
+        }
     }
 
     pub fn styled(&self) -> &Styled {
