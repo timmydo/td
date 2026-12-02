@@ -2443,27 +2443,28 @@ client may hold (section 12).
   would not have; foreign keys are judged at the end as always. A
   failed migration does no more builds or maintenance and cannot
   activate; it is cancelled.
-- **Program**: the new source's migration commands,
-  `command name() for migration { ... }`, without parameters or roles
-  and admin only, each its version's own (a command of the old
-  source's program declared again is refused, `Refusal::Program`; a
-  first version declares none). Once every pass is done each runs, in
-  declaration order, as the program `Builder::program_step(caller)`:
-  an ordinary transaction planned and executed like a command, against
-  the new schema's tables, its new indexes complete. It reads the head
-  and the record, two visits the planner keeps for it with the head's
-  put back, counted one more command; so a restart resumes at the
-  next, and none runs twice. It writes an existing table in the format
-  the active schema reads, and refuses (`Invalid`, nothing applied) a
-  column added since set to other than its default, uploads, and any
-  write to a table the active schema holds to more than the new one
-  does: one that loses or changes an index, loses a check, or is the
-  child or parent of a foreign key the new schema drops or changes.
-  Run under the new schema, such a write would go unchecked by the
-  active one's rule, and a cancel keeps it. Its
-  SHA-256, over each command's declaration as spelled from `command`
-  to its closing brace, each after its length as a `u32` big endian,
-  is the ledger's program digest.
+- **Program**: the new source's migration commands, `command name() for
+  migration { ... }`, without parameters or roles and admin only, each
+  its version's own (a command of the old source's program declared
+  again is refused, `Refusal::Program`; a first version `create` or
+  `Prepare` makes declares none, while an import's target may declare
+  the export's version's own program, which ran where it was exported,
+  and no other, section 17). Once every pass is done each runs, in
+  declaration order, as the program `Builder::program_step(caller)`: an
+  ordinary transaction planned and executed like a command, against the
+  new schema's tables, its new indexes complete. It reads the head and
+  the record, two visits the planner keeps for it with the head's put
+  back, counted one more command; so a restart resumes at the next, and
+  none runs twice. It writes an existing table in the format the active
+  schema reads, and refuses (`Invalid`, nothing applied) a column added
+  since set to other than its default, uploads, and any write to a table
+  the active schema holds to more than the new one does: one that loses
+  or changes an index, loses a check, or is the child or parent of a
+  foreign key the new schema drops or changes. Run under the new schema,
+  such a write would go unchecked by the active one's rule, and a cancel
+  keeps it. Its SHA-256, over each command's declaration as spelled from
+  `command` to its closing brace, each after its length as a `u32` big
+  endian, is the ledger's program digest.
 - **Scheduling**: `Builder::work` names what the writer runs next
   between client groups: nothing more once failed; then a merge of a
   pending trigram index whose rows need one
@@ -2538,15 +2539,18 @@ snapshots, uploads, reads, `Wait`, `Now` and `Stats` itself; it queues a
 queue, a ring of slot numbers that never holds more than the slots, and
 waits unlocked for the writer to post the answer into its buffer; should
 the writer return without posting it, the wait ends within a tick of
-that and answers `Busy`. The writer takes up to 64 queued slots at once,
-client requests or one admin request alone, and runs the client ones as
-one engine call on its own executor; while a migration is begun each
-group is one request, whose program runs through the builder's hook
-(section 15). Between groups it runs one maintenance step, in this
-order: a checkpoint when due; the pending migration's next work (a
-pending trigram merge, a build step, a program command); receipts past
-their horizon and those of roles the catalog no longer names (section
-12); each active trigram index's merge before its vacuum (section 14). A
+that and answers `Busy`. A posted answer always wins: the wait looks for
+it again, under its lock, after seeing the writer gone, so that a writer
+that posts and then returns is never answered `Busy`, which a first send
+would retry. The writer takes up to 64 queued slots at once, client
+requests or one admin request alone, and runs the client ones as one
+engine call on its own executor; while a migration is begun each group
+is one request, whose program runs through the builder's hook (section
+15). Between groups it runs one maintenance step, in this order: a
+checkpoint when due; the pending migration's next work (a pending
+trigram merge, a build step, a program command); receipts past their
+horizon and those of roles the catalog no longer names (section 12);
+each active trigram index's merge before its vacuum (section 14). A
 step aborted `Budget` runs again with half its slice, and a committed
 one doubles it back toward its ceiling. One that still aborts at a slice
 of one, or fails otherwise, backs its kind (the migration's work, or the
@@ -2681,6 +2685,7 @@ the server, its command line and tests):
 | `Activate` | `op:u8 op_id[16]` | `Status` `commit_seq:u64 version:u64` |
 | `Verify` | empty | `Stream` (text lines), `Status` `findings:u64 commit_seq:u64 state[32] receipts[32]` |
 | `Backup` | empty | `Stream` (the backup stream), `Status` `commit_seq:u64 frames:u64 blocks:u64` |
+| `Export` | empty | `Stream` (the export stream), `Status` `commit_seq:u64 frames:u64 bytes:u64 state[32] sha256[32]` |
 | `SetBarrier` | `set:u8`, 0 or 1 | `Status` `commit_seq:u64` |
 
 A `Status` body is `0` and its fields, or `1`, `len:u8` and a message.
@@ -2706,15 +2711,18 @@ if it cannot it logs why, `Stats` says `migration failed`, writes are
 `Busy`, and the admin's cancel ends it. A `Prepare` is refused whose
 schema, plans and catalog with its source do not fit the 32 MiB a
 generation gives them, or whose executor does not fit its 8 MiB, both
-charged to the server's budget (section 10). `Verify` and `Backup`
-have the writer checkpoint and hold that checkpoint (section 17), then
-the connection's thread streams from the hold while the writer goes on;
-one runs at a time, a second refused while it does. `SetBarrier`
+charged to the server's budget (section 10). `Verify`, `Backup` and
+`Export` have the writer checkpoint and hold that checkpoint (section
+17), then the connection's thread streams from the hold while the
+writer goes on; one of them runs at a time: the connection takes the
+generation's audit memory before it queues the request and holds it
+until the stream ends, and another is refused while it does.
+`SetBarrier`
 checkpoints with the barrier bit set or cleared, then serves
 accordingly. `Follow` is answered `Denied` until section 17's step
 builds it, and `Grow`, which runs offline (section 3). The command
 line's `prepare`, `begin`, `activate`, `cancel`, `stats`, `stop`,
-`verify --run`, `backup` and `barrier` send these.
+`verify --run`, `backup`, `export --run` and `barrier` send these.
 
 ### Protocol
 
@@ -2747,17 +2755,17 @@ most 262,140 bytes. Fields are little endian. Kinds:
 | 0x0A `BlobRead` | 0x49 `Uploading` | |
 | 0x0B `Wait` | 0x4A `Ticket` | |
 | 0x0C `Now` | 0x4B `Bytes` | |
-| 0x20 to 0x28: admin | 0x4C `Woken` | |
+| 0x20 to 0x29: admin | 0x4C `Woken` | |
 | | 0x4D `Time` | |
 | | 0x50 `Status`, 0x51 `Stream` | |
 
 The admin requests are `Stats`, `Checkpoint`, `Verify`, `Backup`,
-`Follow`, `Prepare`, `Activate`, `SetBarrier` and `Grow`, in that
-order from 0x20. Their bodies, and those of `Status` and `Stream`, are
-framed here and opaque: their contents belong to the steps that build
-them (the `Stats` report, the `Verify`, `Backup` and `Follow` streams
-of section 17, `Prepare`'s source, which exceeds a frame, and
-`Changes`).
+`Follow`, `Prepare`, `Activate`, `SetBarrier`, `Grow` and `Export`, in
+that order from 0x20. Their bodies, and those of `Status` and
+`Stream`, are framed here and opaque: their contents belong to the
+steps that build them (the `Stats` report, the `Verify`, `Backup`,
+`Export` and `Follow` streams of section 17, `Prepare`'s source, which
+exceeds a frame, and `Changes`).
 
 A flag bit is defined only where named: `Query` bit 0, a continuation
 follows; `Done` bit 0, partial; `Committed` bit 0, the result is
@@ -3161,7 +3169,280 @@ exported version or a later one, matching columns by name, through the
 ordinary insert path so every index and constraint is rebuilt and
 checked; the new store has a new epoch and the export's `now_ms` as its
 clock floor (section 16). Receipts are not exported; the new epoch makes
-every earlier operation resolve as `Forgotten` (section 12).
+every earlier operation resolve as `Forgotten` (section 12). As built
+(`td_db::export` the framing and its reader, the server's executor the
+tables' part, `td_db_server::logical` the commands):
+
+*The export stream*, integers little endian but in the bodies the
+state digest hashes, which are its own bytes, big endian:
+
+```text
+frame      kind:u8 zero[3] len:u32 index:u64 body[len] link[16]
+           link = H128(previous link || kind .. end of body); the
+           first frame's previous link is 16 zero bytes; a body is
+           at most 256 KiB
+1 header   "TDDBEXP1" format:u32 (1) store_id[16] store_epoch[16]
+           commit_seq:u64 now_ms:i64 version:u64 digest[32]
+           state[32] source_len:u32 ledger_rows:u32
+2 source   a piece of the schema source, 1 byte to 256 KiB
+3 ledger   a ledger row: its key, version:u64 big endian, its value
+4 table    01 name columns:u16, each live column's name and
+           type:u8 bound:u16 nullable:u8; a name len:u16 and bytes
+11 formats format:u16, then since:u16 a column of the table frame
+           before it, big endian: the table's row format and the
+           format each column was added in
+5 rows     one or more whole rows, each 01 and a value a column
+6 end      00
+7 blob     01 id[32] length:u64 refs:u64
+8 data     a piece of the blob before it
+9 index    entries id[32] offset:u64
+10 trailer frames:u64 tables:u64 rows:u64 blobs:u64
+           blob_bytes:u64 index_at:u64 sha256[32]
+```
+
+The frames are numbered from 0 in this order: the header; the source
+in pieces, `source_len` bytes whose SHA-256 is the header's `digest`
+(none, `version` 0 and a zero digest for a store without a schema);
+the `ledger_rows` rows of the ledger, keys ascending; for each table
+in bytewise name order its table frame, its formats frame, its rows in
+primary key order, each rows frame filled until the next row would
+pass 256 KiB, and an end; an end; each blob of the blobs tree in id
+order, its blob frame then its data, 256 KiB a frame but the last,
+none for an empty blob; an end; the index, each blob's id and the
+offset of its blob frame from the stream's start, 4,096 entries a
+frame but the last, none without blobs; the trailer. The trailer's
+counts are the frames before it, the tables, rows, blobs and blob
+bytes, and the offset where the index begins (the trailer's own
+without blobs); its SHA-256 is of every byte before its frame. Nothing
+follows. The table, rows, end and blob bodies are the state digest's
+own bytes in its order, so the state digest is SHA-256 over its tag,
+`version`, `digest` and those bodies, which a reader recomputes
+without the schema. The writer digests the snapshot first, for the
+header, then writes it, digesting what it writes, and refuses the
+export if the two differ; a row that does not decode refuses it as it
+refuses the digest. Two exports of one commit are the same bytes; of
+two commits with one state, their headers differ in `commit_seq` and
+`now_ms`, and so every link and the SHA-256. The link is unkeyed
+(section 4): it finds damage, not a forger. Memory: an executor, a
+frame, a canonical row (the key's bound, a row value's and five bytes
+a column), and the hash states.
+
+*Export*: the admin's `Export` has the writer hold a checkpoint as for
+`Backup`, and the connection's thread reads the hold twice, the digest
+and then the stream, gathering the stream a wire frame at a time in
+the slot's scratch and sending a piece only after it has seen the hold
+still valid; then `Status` `commit_seq frames bytes state sha256`. The
+digest asks, a thousand rows, blob heads or ledger rows at a time,
+whether the hold is still valid and the server running, as the stream
+does before each blob's piece and each blob's index entry, and ends
+refused when not; while nothing is sent, an empty `Stream` frame every
+10 seconds tells the reader it goes on, so that the command line's
+read timeout bounds a silence, not the export. While the writer
+checkpoints for the hold, its slot locked, the connection's thread
+holds the connection's stream out of the slot, taken before the
+request is queued (given back if the queue refuses it), and is its
+only writer until the answer is posted: its keepalives need no lock
+the writer holds and never interleave with the answer, and one that
+fails, whole or after a part, shuts the stream down and closes the
+connection with no further frame.
+`td-db-server export --run DIR --out FILE` writes it to a new 0600
+file, removed unless the stream ends in an ok `Status`, synced with
+its directory. `export --store FILE --out FILE` exports a store no
+process serves as the offline verify reads it: through a read-only
+descriptor holding the lock, from the durable checkpoint by a
+read-only view, writing nothing to the store, unless its log has
+entries to replay, which it says, then opening the store as every open
+does. Its `--out` is removed on any refusal after it is made, a
+recovery's included. `verify-export --in FILE` reads an export whole,
+a frame's buffer at a time, and checks every frame's link and number,
+the order and shape of every frame, the source's length, at most 1 MiB
+(section 18), its pieces each a whole body but the last, and SHA-256
+against the header, the ledger's keys ascending, the table names
+ascending, each table frame (names of 1 to 64 bytes, unique within it,
+types within their limits), each formats frame (a format a column,
+none past the table's, ascending), each row decoding by its table
+frame's columns, the rows packed as the writer packs them (a rows
+frame but a table's first only where its first row would not fit the
+one before), the blob ids ascending and each blob's data, in the
+canonical split, hashing to its id, each blob's `refs` at least 1 and,
+summed over the blobs, the references the rows' blob values make
+(compared as sums of a 128-bit term per id, odd, from its SHA-256),
+the index naming exactly the blobs' frames, at most 4,096 entries in
+any frame, the trailer's length, counts and SHA-256, the recomputed
+state digest against the header's, and nothing after the trailer; a
+store without a schema has no ledger rows and no tables. Then the
+schema, which `td_db` cannot read: its source validates, of the
+header's version, every ledger row decodes and the last is that
+version's and source's, its program digest that of the source's own
+migration commands (zeros for none), so that no stream claims a
+program ran that its source does not declare, and the table frames are
+exactly the ones its live tables and columns, names and types, make.
+Rows' key order needs the schema; an import refuses a repeated key at
+its primary key probe and needs no order.
+
+*Import*, `td-db-server import --in FILE --store NEW [--schema FILE]
+[--drop LIST] [--size N] [--log N]`, in order:
+
+1. The export is read whole and checked as `verify-export` checks it,
+   keeping its schema source and its tables' formats. A refused stream
+   makes nothing.
+2. The target schema is `--schema`'s source or the export's own, and
+   everything that can refuse it is checked before anything is made, in
+   the caller's budget: it must validate, name the export's store and be
+   of its version or a later one; of its version it must be its source
+   byte for byte. It is planned. Each of the export's tables is mapped
+   onto it as step 4 says, each `--drop` must name something, and it is
+   prepared as a first version (`Prepared::imported`). Its migration
+   commands are taken only when they are the export's version's own
+   program, which ran where it was exported: their digest must be the
+   export's last ledger row's program digest, else the import is
+   refused, saying to import at the export's version and migrate online
+   (`Prepare`, `Begin`, `Activate`). Taken, they are never run, built or
+   queued; the ledger records the version activated with their digest,
+   as the migration that ran them did, and never a program that did not
+   run. `create` still refuses a first version that declares one
+   (section 15). Its tables keep the export's row formats where the
+   target can read them: a column takes the format the export's was
+   added in, one the export lacks the format after the export's table's,
+   and a table takes format 0, every column in every row, unless every
+   format so made is a codec a row can be read by: the columns' formats
+   never decreasing in declaration order (the check `Catalog::bind`
+   makes, shared, so that a format 0 after a later one falls back to
+   format 0 rather than refusing), no key column past format 0, and each
+   column past format 0 one an older row reads as its default or null.
+3. `NEW` spelled as a directory (a trailing `/`, or a last component `.`
+   or `..`) is refused: its file name alone would name another file.
+   `NEW`'s directory is resolved to its canonical absolute path
+   (`canonicalize`: the current directory for a relative `NEW`, every
+   symbolic link followed), and that directory must be the importing
+   user's alone: owned by it or root and writable by neither group nor
+   others, each directory above it on the resolved path owned by it or
+   root and writable by neither unless sticky, as `td_fs` checks a
+   private socket's. Every name below is under the resolved directory,
+   never spelled through a link or the current directory again. With
+   every directory on that path private or sticky, only the importing
+   user's or root's processes can rename an entry in it, or the path's
+   own directories. A directory spelled in `PATH_MAX` (4,096) bytes or
+   more is refused before it is resolved. The resolution is the one
+   allocation outside the import's budget: the standard library copies
+   the spelled path (under `PATH_MAX`) into a C string, and copies the
+   resolved one out of `realpath`, which for a relative path below a
+   deep current directory can exceed `PATH_MAX` (glibc grows its
+   buffer); a resolved path past it is then refused by the first stat
+   of its directories (`ENAMETOOLONG`).
+   Both are freed before anything is made. Neither input,
+   `--in` or `--schema`'s file (by device and inode), may be at either
+   name below; both are checked before anything is touched. An import
+   removes only files it made itself, each checked by identity first,
+   with one exception below. `NEW` must not exist: when it does and a
+   `NEW.importing` is there, the import makes the lock as below; under
+   it, a `NEW.importing` that is the same file as `NEW`, left by a crash
+   between the link and its removal, is removed and said, which loses
+   nothing, any other file there is named and left as found, and the
+   import is refused; with `NEW` existing, a file at the lock's name is
+   probed as below, and held locked, it is a publisher's between its two
+   removals and the import is refused as running; else it is named in
+   the refusal; it is never removed unless this import made it. The
+   import makes `NEW.importing.lock` itself (new, 0600, `O_EXCL`),
+   `flock`s it (one it cannot lock is removed, a failure of that removal
+   said) and holds it throughout. A file already at its name is never
+   taken or removed: if a process holds it locked, an import is running
+   and this one is refused; otherwise it is a leftover of an earlier
+   import, one an import made a moment ago and has not yet locked, or
+   not an import's at all, named with `NEW.importing`, both left as
+   found, and the import is refused, saying to remove them if no import
+   is running. Under the lock alone is `NEW.importing` made, published
+   or removed, and each removal or link first checks that the name still
+   names the file (device and inode) the import made. A `NEW.importing`
+   already there is named and left as found and refuses the import the
+   same way. The store is made at `NEW.importing` as `create` makes one
+   (new, 0600, locked, no-copy-on-write on btrfs), with the export's
+   store id, a new random store epoch and the export's `now_ms` as its
+   clock's floor, and checkpointed at once with the barrier bit set; the
+   target is activated as its first version. The lock's file is removed
+   while held as a refused import ends, a failure said; once linked,
+   only by the publication, before the directory's sync (step 6).
+4. The export is read a second time, every frame checked again and the
+   whole held to the first read's summary. Each table frame's columns
+   map onto the target table's by name. A column both have must have
+   one type code in both; its bound and nullability may differ, each
+   value held to the target's column. A table the target lacks, or a
+   column its table lacks, is refused unless `--drop` names it,
+   `TABLE` or `TABLE.COLUMN` in a comma-separated list of at most 64;
+   a dropped table's rows are counted, not loaded. A `--drop` naming a
+   table or column the target has, or nothing the export holds, is
+   refused: a drop is said, never inferred from absence. A target
+   column the export lacks takes its default, else null when nullable,
+   as an instant migration's added column (section 15); else the
+   import is refused, naming it.
+5. Each row is encoded in its target table's codec, in the oldest of the
+   table's row formats that holds it (one past which every column holds
+   its default, as a row of that format reads it), so that an import
+   into the export's version stores no row longer than its source did,
+   and gathered into a batch, at most 256 rows and 1 MiB, which runs as
+   the admin's transaction with no receipt through the insert path: its
+   primary key probed, each check evaluated, the row put, each index
+   entry put with its unique probe, its trigram documents and blob
+   references made. Each blob a batch's rows name is found by the
+   index's binary search and uploaded from the export as a client's
+   upload is, its SHA-256 checked at its end; a batch holds at most 16
+   uploads and 64 blob references. A blob rows of two batches name is
+   uploaded for each, the store keeping one and giving back the other's
+   extents. An imported blob's trigram document is `overflow`, as the
+   server's own uploads are as built. A batch past a transaction's
+   bounds, or past the whole log ring, runs again halved; `Busy` for
+   trigram pending rows merges them first, and trigram indexes are
+   merged before each batch while they need it and at the end; `Busy`
+   for space or for a full log checkpoints; `Space` refuses the import,
+   a larger `--size` the remedy. A row the target refuses refuses the
+   import, naming its table, its place among the export's rows of that
+   table from 1, its key, and why: its primary key repeated, which check
+   (its place in its table, from 1), a unique index, or the column whose
+   value it cannot hold (its key unsaid only when the value is the
+   key's), or a row past a page's inline bound in its table's oldest
+   format that holds it.
+6. Foreign keys are not checked a row at a time: tables load in name
+   order, a table may name itself or one after it, and references may
+   cycle. Once every row is in, the store is checkpointed and verified
+   whole as the offline verify does, which checks every foreign key,
+   index entry, check and blob reference; any finding refuses the
+   import. Into the export's own version the state digest must also be
+   the header's. Only then is the file linked as `NEW`, without
+   replacing anything. Once linked, every outcome syncs the directory
+   and says a link was made. `NEW` is checked to be the file the import
+   made; if it names another, that is said loudly, left as found, and
+   the import refused as linked. Else `NEW.importing` and then the lock
+   are removed, each while it names the import's own file, and the
+   directory synced, which covers both removals; any of these steps'
+   failure refuses saying the store is published and naming the step.
+   From the link on, the publication alone owns `NEW.importing` and the
+   lock: what it left, the import's own cleanup leaves too, so that what
+   it said stays true and every removal is one the sync covers; when
+   `NEW` names another file, both are left with it and said. The barrier
+   stays set.
+
+The link is by name, not by descriptor (td-db adds no system call for
+it): what it trusts is the resolved directory, which step 3 holds to
+this user alone, so that only this user's or root's processes could
+swap a file in between the check and the link, and the check after it
+says so. A refusal at any step after the first and before the link
+removes what the import made, `NEW.importing` and its lock. A process
+killed before the link leaves `NEW.importing` and the lock, never
+`NEW`: no server is pointed at it, its barrier is set, and the next
+import of `NEW` names both and is refused, leaving them for their
+human to remove. Killed after the link, it leaves `NEW`, whole and
+verified, with `NEW.importing` naming the same file and the lock; the
+next import of `NEW` is refused naming the lock, and once it is
+removed, removes `NEW.importing` as above. Killed after
+`NEW.importing`'s removal and before the lock's, it leaves `NEW` and
+the lock; the next import of `NEW` is refused as existing, naming the
+lock, which it leaves. A power loss after the link and before the
+directory's sync differs: `NEW` may be absent, and `NEW.importing` and
+the lock may survive, which the next import names as above. Receipts
+and the ledger are not replayed: the new store's ledger is its own
+first activation's, and the old epoch's operations resolve
+`Forgotten`. Memory: two schemas with their plans and the first
+version's catalog, an executor, a batch and two frames.
 
 `verify` exists for each artifact: store (pointer chain, free set by
 reachability, index entries against rows, foreign keys, blob chunks and
@@ -3347,8 +3628,10 @@ before it was set keep their binding.
 | Build step | 256 rows, each its table's insert bound; past its reads, again smaller |
 | Deferred verdicts | 1,024 rows, 64 KiB of keys a transaction; past them, at the write |
 | Pending migrations | 1; its program's commands 2,048, run once each |
-| Backup pin | default 1 h, 1 ms to 24 h (`backup-max-ms`); one backup or verify at a time |
+| Backup pin | default 1 h, 1 ms to 24 h (`backup-max-ms`); one backup, export or verify at a time |
 | Backup stream | frames of at most 1 MiB; runs of 1 to 127 blocks |
+| Export stream | bodies of at most 256 KiB; a source of 1 MiB; 4,096 index entries a frame |
+| Import batch | 256 rows, 1 MiB, 16 uploads, 64 blob references; halved past a transaction's bounds or the log ring; `--drop` 64 names |
 | Verify | a bit a block, a block a level; 1,000 findings listed a pass; blob ids counted 65,536 a pass |
 
 Every loop in the engine is bounded by one of these or by the file
@@ -3871,6 +4154,106 @@ answer.
   `verify-backup` and by `restore`, which leaves no file; and a reader
   stalled past a short `backup-max-ms` ends refused, `Stats` then
   showing no hold.
+- **Export and import** (section 17): the framing
+  (`td-db/src/tests/export.rs`) reads back as written, two tables, a
+  ledger row and blobs past a data frame and past an index frame, each
+  found by the index; every byte flipped, every prefix, a byte after the
+  trailer, each frame dropped and each pair swapped with the chain
+  rewritten, each trailer count changed, a header state or schema digest
+  changed, a row that does not decode and a blob's byte changed are
+  refused, as are what a writer never writes: rows split where they fit
+  one frame, a blob counting a reference no row makes or none, a row
+  naming a blob the export lacks, a formats frame out of shape, a source
+  past 1 MiB, a table of a store without a schema, an index frame of
+  4,097 entries, a source in pieces short of a whole body but the last,
+  and a lookup past the last frame number; a column's format asked past
+  any is none; and 2,000 seeded mutations return without a panic. In the
+  executor (`src/exec/tests/export.rs`), td-mta's store with blobs, a
+  trigram index and rows of two formats after a migration exports with
+  its audit's state digest, the same bytes again past a checkpoint and
+  from a hold, and imports into its version, with a clock far behind the
+  export's, to the same state digest and audit, a new epoch, the store
+  id, the export's `now_ms` as its floor, the barrier set, no receipts
+  and the old epoch's operation `Forgotten`; a later version with a
+  dropped column, a nullable and a defaulted column added and an index
+  added takes it with `--drop`, the new columns their null and default,
+  and verifies clean, and refuses it without the drop, with a drop of a
+  kept column or of nothing; a later check, unique index or narrower
+  column the data violates is refused naming the table, the row and why,
+  another type or a new column with no value naming the column, and
+  through the command's path leaves no file under either name; 600
+  accounts and 120 blobs import in bounded batches to the same state; a
+  3,900-byte row under a 200-byte defaulted column added instantly
+  imports into its version in its own row format; 200 rows of 3 KiB load
+  into a 1 MiB log, a batch past its ring halved, one past what is left
+  of it checkpointed; the export's digest asks whether to go on before
+  its first byte, and stops; an export whose table frame omits a
+  declared column, whose header's version is not its source's, whose
+  ledger row does not decode or whose last ledger row names another
+  source or a program its source does not declare is refused by the
+  export's check and the import; an import running elsewhere is refused;
+  a file at the temporary name with no lock beside it, held locked or
+  not, is named and left as found, and the import is made once it is
+  removed; an existing store is refused, and a damaged export refused
+  before anything is made; with the imports' lock held, another import's
+  file is left alone, and with it released both are named and left as
+  found; the export as the import's own file is refused before anything
+  is removed; a file put in place of the import's is never published;
+  once linked, through the import, the temporary name and then the lock
+  are removed before the directory's sync, a failed removal of either
+  refusing saying the store is published, said once and still true once
+  the import ends, and a store name naming another file after the link
+  is said, left, synced and refused as linked, the temporary name and
+  lock left with it; a lock left beside an existing store is named by
+  the next import's refusal and left, and one held there refuses it as
+  running; a store spelled as a directory (`new/`, `new/.`, `sub/..`),
+  or with a directory past `PATH_MAX`, is refused with nothing made; the
+  export's blob index asks whether to go on before each entry; a
+  keepalive goes on while the writer holds the slot, the stream taken
+  before the request is queued, so a writer that takes the slot at once
+  does not stop it, its frames whole and before the answer, never holds
+  up the post, and one that fails shuts the stream down; an answer
+  posted by a writer that then ends is taken, never answered `Busy`; a
+  row past the inline bound is refused naming its table, row and key, no
+  column; a `--drop` of a store without a schema is refused; and a
+  target of an older version, one that does not validate and a drop of
+  nothing are refused in a directory where nothing can be made; a
+  version whose migration program ran imports into that version, the
+  program not run again, to the export's state digest, a clean audit and
+  a ledger row with its program's digest, and into a later version
+  keeping it, while `Prepared::first` still refuses it, and one into a
+  later version with a program of its own is refused, saying to import
+  and then migrate online; a history the target cannot read, a nullable
+  column added made required with no default, loads in the current
+  layout and takes an ordinary insert into a populated and an empty
+  table, as does a nullable column added ahead of an older one; a row of
+  the largest key and row value, the value a default, exports and
+  imports; a store is published only in a directory no other user can
+  change, resolved: a private one inside one anyone can write, named
+  through a link, is refused, and a private one named through a link in
+  one anyone can write is taken; the schema's file at either of the
+  import's names, and a store, an empty file of another mode or one just
+  as an import makes its lock at the lock's, are refused and left whole;
+  and the store's other name and the lock a crash after the link left
+  are named and left by the next import, which, the lock removed,
+  removes the other name, the store's own file, and refuses, any other
+  file there left as found. In process: an export by the command line
+  while a client writes holds exactly the rows committed at its commit,
+  passes `verify-export` with the state and SHA-256 it reported, is the
+  same bytes when taken twice quiet, agrees with the online verify and
+  the offline export, and imports to that state, served behind the
+  barrier under a new epoch with those rows once cleared; a flipped
+  byte, a dropped frame, reordered frames, a truncated trailer and a
+  changed header state are refused by `verify-export` and `import`,
+  which leaves no file, and a relative store under a current directory
+  its group can write is refused, and imported once it is private; and
+  an import killed once its file exists leaves that file, its lock and
+  no store, the next import naming both and leaving them, and once they
+  are removed importing and verifying to the export's state; an offline
+  export of a killed store it cannot open to recover leaves no `--out`;
+  and of two backups sent at once one is held, the other refused with
+  one checkpoint between them, and a backup, export or verify asked
+  while it streams is refused without another.
 
 The gate runs fixed seeds and a bounded number of fresh ones; the
 `td-db-sim` binary runs a given seed or soaks, and prints a failing

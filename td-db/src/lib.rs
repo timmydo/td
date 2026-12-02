@@ -20,6 +20,11 @@ pub mod db;
 pub mod digest;
 pub mod engine;
 pub mod error;
+pub mod export;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#[path = "tests/export.rs"]
+mod export_tests;
 pub mod freeset;
 pub mod io;
 pub mod key;

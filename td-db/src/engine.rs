@@ -19,8 +19,8 @@ use crate::cache::{Cache, Reads};
 use crate::checksum::H128;
 use crate::db::{Attached, Db, Snapshot};
 use crate::error::{
-    Error, BUSY_CACHE, BUSY_CACHE_TABLE, BUSY_GROUP_ALLOCS, BUSY_GROUP_RETRY, BUSY_RELEASES,
-    BUSY_SPACE_WAIT, BUSY_TXN_CACHE,
+    Error, BUSY_CACHE, BUSY_CACHE_TABLE, BUSY_GROUP_ALLOCS, BUSY_GROUP_RETRY, BUSY_LOG_FULL,
+    BUSY_RELEASES, BUSY_SPACE_WAIT, BUSY_TXN_CACHE, LOG_TOO_LARGE,
 };
 use crate::freeset::{BITS_PER_PAGE, RELEASE_RUNS};
 use crate::io::{Clock, IoOp, Storage};
@@ -1041,9 +1041,9 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             let mut no_room = None;
             if g.len == 0 {
                 if self.group.entry_size_with(n) as u64 > ring {
-                    no_room = Some(Error::Invalid("transaction too large for the log"));
+                    no_room = Some(Error::Invalid(LOG_TOO_LARGE));
                 } else if !fits_log(self, n) {
-                    no_room = Some(Error::Busy("log full"));
+                    no_room = Some(Error::Busy(BUSY_LOG_FULL));
                 }
             }
             if !open {
@@ -1094,11 +1094,9 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                             continue;
                         }
                         if self.group.entry_size_with(size) as u64 > ring {
-                            Some(Outcome::Rejected(Error::Invalid(
-                                "transaction too large for the log",
-                            )))
+                            Some(Outcome::Rejected(Error::Invalid(LOG_TOO_LARGE)))
                         } else if !fits_log(self, size) {
-                            Some(Outcome::Rejected(Error::Busy("log full")))
+                            Some(Outcome::Rejected(Error::Busy(BUSY_LOG_FULL)))
                         } else {
                             None
                         }
@@ -2542,7 +2540,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 .saturating_add(self.group.entry_size_with(n) as u64)
                 > self.ring.bytes()
             {
-                return Err(Error::Busy("log full"));
+                return Err(Error::Busy(BUSY_LOG_FULL));
             }
             if let Err(e) = self.begin_group(g.first_seq) {
                 return Err(self.fail(e));

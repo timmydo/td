@@ -411,7 +411,7 @@ impl Executor<'_> {
 
     /// Put (`Some` row length in `scr.rbuf`) or delete the row whose
     /// key is in `scr.kbuf`.
-    fn put_row<A: Access>(
+    pub(super) fn put_row<A: Access>(
         &mut self,
         a: &mut A,
         tree: u32,
@@ -463,7 +463,7 @@ impl Executor<'_> {
 
     /// Put or delete the entries of the table's indexes in `mask` (a
     /// bit per index of its run) for the row image in [`ROW_REGISTER`].
-    fn entries<A: Access>(
+    pub(super) fn entries<A: Access>(
         &mut self,
         a: &mut A,
         cx: &Ctx<'_>,
@@ -642,7 +642,7 @@ impl Executor<'_> {
     /// Blob references of the table's blob columns in `changed`: a
     /// removal for each non-null old value (`old`), an addition for each
     /// new one (`new`, `usize::MAX` for none), where the two differ.
-    fn blobs<A: Access>(
+    pub(super) fn blobs<A: Access>(
         &mut self,
         a: &mut A,
         cx: &Ctx<'_>,

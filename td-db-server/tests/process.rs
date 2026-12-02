@@ -115,12 +115,57 @@ fn short_root() -> PathBuf {
     })
 }
 
+/// A private directory for import destinations that passes the
+/// importer's own directory rule (DESIGN.md §17): the destination's
+/// directory the test user's and written by no group or other, each
+/// directory above it root's or the test user's and written by group or
+/// others only if sticky. Tried in turn: the temporary directory (on a
+/// host a sticky root-owned `/tmp`, in the gate's private trusted root
+/// the test user's own, where `/home` reads as the overflow UID and the
+/// checkout fails), then the checkout's `.td-build-cache/t`.
+fn import_dir() -> TempDir {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let uid = std::fs::metadata("/proc/self").unwrap().uid();
+    let fits = |p: &Path| {
+        p.ancestors().all(|a| {
+            std::fs::symlink_metadata(a).is_ok_and(|m| {
+                m.is_dir()
+                    && (m.uid() == 0 || m.uid() == uid)
+                    && (m.mode() & 0o022 == 0 || m.mode() & 0o1000 != 0)
+            })
+        })
+    };
+    let own = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.td-build-cache/t");
+    let _ = std::fs::create_dir_all(&own);
+    for p in [std::env::temp_dir(), own] {
+        let Ok(p) = std::fs::canonicalize(p) else {
+            continue;
+        };
+        if !fits(&p) {
+            continue;
+        }
+        let Ok(d) = TempDir::new_in(&p, "tddb-import") else {
+            continue;
+        };
+        if std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).is_ok() {
+            return d;
+        }
+    }
+    panic!(
+        "no directory for import destinations: the temporary directory and the \
+         checkout's .td-build-cache fail the importer's directory rule"
+    )
+}
+
 /// A store and its run directory in a fresh directory under the
 /// target's, on the worktree's filesystem; its run directory under a
-/// short private parent (`short_root`).
+/// short private parent (`short_root`); import destinations in a
+/// private directory (`import_dir`).
 struct Fixture {
     _dir: TempDir,
     _run_dir: TempDir,
+    _import_dir: TempDir,
+    import: PathBuf,
     store: PathBuf,
     run: PathBuf,
     config: PathBuf,
@@ -131,8 +176,11 @@ impl Fixture {
     fn new(schema: Option<&str>, config: &str) -> Self {
         let dir = TempDir::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")), "p").unwrap();
         let run_dir = TempDir::new_in(&short_root(), "tddb").unwrap();
+        let import_dir = import_dir();
         let root = dir.path().to_path_buf();
         let f = Fixture {
+            import: import_dir.path().to_path_buf(),
+            _import_dir: import_dir,
             store: root.join("store"),
             run: run_dir.path().join("run"),
             config: root.join("config"),
@@ -161,6 +209,11 @@ impl Fixture {
 
     /// Start serving and wait until the admin socket answers.
     fn start(&self) -> Server {
+        self.start_store(&self.store)
+    }
+
+    /// `serve` on `store` with this fixture's run directory and config.
+    fn start_store(&self, store: &Path) -> Server {
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -168,7 +221,7 @@ impl Fixture {
             .unwrap();
         let child = Command::new(bin())
             .args(["serve", "--store"])
-            .arg(&self.store)
+            .arg(store)
             .arg("--run")
             .arg(&self.run)
             .arg("--config")
@@ -1743,4 +1796,470 @@ fn upload_big(c: &mut Client<'_, Sock>, data: &[u8]) -> [u8; 32] {
         c.blob_data(part).unwrap();
     }
     c.blob_end().unwrap()
+}
+
+/// Store `data` as the blob of row `id`.
+fn put_blob(c: &mut Client<'_, Sock>, epoch: [u8; 16], id: u32, data: &[u8]) {
+    let blob = upload_big(c, data);
+    let pb = c.statement("putb").unwrap();
+    let args = [
+        Arg::Value(Value::Uint(id.into())),
+        Arg::Value(Value::Blob(&blob)),
+    ];
+    let h = head(c, epoch, op_id(4));
+    let o = c.txn(
+        &h,
+        &[CallIn {
+            statement: pb,
+            args: &args,
+        }],
+    );
+    assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
+}
+
+/// The ids of table `t` an export holds, read through its reader.
+fn export_ids(path: &Path) -> Vec<u64> {
+    let bytes = std::fs::read(path).unwrap();
+    let mut ids = vec![];
+    let mut buf = vec![0u8; td_db::export::BODY_MAX];
+    td_db::export::read(&bytes[..], &mut buf, &mut |i| {
+        if let td_db::export::Item::Row(v) = i {
+            let Some(Value::Uint(id)) = v.first() else {
+                panic!("a row of another shape");
+            };
+            ids.push(*id);
+        }
+        Ok(())
+    })
+    .unwrap();
+    ids
+}
+
+/// `export --run` into `out`: its commit and its report.
+fn export_online(f: &Fixture, out: &Path) -> (u64, String) {
+    let (st, said) = run(&[
+        os("export"),
+        os("--run"),
+        f.run.as_os_str(),
+        os("--out"),
+        out.as_os_str(),
+    ]);
+    assert!(st.success(), "{said}{}", f.log_text());
+    let at = said
+        .split_whitespace()
+        .nth(3)
+        .and_then(|x| x.trim_end_matches(':').parse().ok())
+        .unwrap_or_else(|| panic!("{said}"));
+    (at, said)
+}
+
+/// The value after `key ` anywhere in a report line.
+fn after<'a>(report: &'a str, key: &str) -> &'a str {
+    report
+        .split(", ")
+        .find_map(|p| p.trim().strip_prefix(key).and_then(|r| r.strip_prefix(' ')))
+        .map(|v| v.split([',', ';', ' ', '\n']).next().unwrap_or(""))
+        .unwrap_or_else(|| panic!("no {key} in {report}"))
+}
+
+#[test]
+fn an_export_while_clients_write_holds_its_snapshot_and_imports() {
+    let f = Fixture::new(Some(V1), &config(""));
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(V1.as_bytes(), &b).unwrap();
+    let dg = digest(V1.as_bytes());
+    let mut app = connect(&f, "app", &s, &b);
+    let e = app.hello(&dg, "app").unwrap().store_epoch;
+    for id in 1..=300 {
+        put(&mut app, e, id, id).unwrap();
+    }
+    let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    put_blob(&mut app, e, 1000, &data);
+    drop(app);
+
+    // An export while a client writes: what it holds is its snapshot's.
+    let stop = Arc::new(AtomicBool::new(false));
+    let w = recording_writer(&f, stop.clone());
+    std::thread::sleep(Duration::from_millis(200));
+    let out = f.store.with_file_name("export");
+    let (at, said) = export_online(&f, &out);
+    std::thread::sleep(Duration::from_millis(200));
+    stop.store(true, Ordering::Relaxed);
+    let written = w.join().unwrap();
+    assert!(written.iter().any(|&(_, c)| c > at), "no write after it");
+    assert!(written.iter().any(|&(_, c)| c <= at), "no write before it");
+    let mut want: Vec<u64> = (1..=300).chain([1000]).collect();
+    want.extend(
+        written
+            .iter()
+            .filter(|&&(_, c)| c <= at)
+            .map(|&(id, _)| u64::from(id)),
+    );
+    want.sort_unstable();
+    assert_eq!(export_ids(&out), want);
+    let (st, checked) = run(&[os("verify-export"), os("--in"), out.as_os_str()]);
+    assert!(st.success(), "{checked}");
+    assert!(checked.contains(&format!("at commit {at} ")), "{checked}");
+    assert_eq!(after(&checked, "state"), after(&said, "state"));
+    assert_eq!(after(&checked, "sha256"), after(&said, "sha256"));
+
+    // Quiet, exported twice: the same bytes, and the state verify gives.
+    let report = verify_online(&f);
+    let one = f.store.with_file_name("one");
+    let two = f.store.with_file_name("two");
+    let (_, said) = export_online(&f, &one);
+    export_online(&f, &two);
+    assert!(std::fs::read(&one).unwrap() == std::fs::read(&two).unwrap());
+    assert_eq!(after(&said, "state"), field(&report, "state"));
+    assert!(f.stop(child).success());
+    // Offline, from the stopped store: the same state.
+    let three = f.store.with_file_name("three");
+    let (st, offline) = run(&[
+        os("export"),
+        os("--store"),
+        f.store.as_os_str(),
+        os("--out"),
+        three.as_os_str(),
+    ]);
+    assert!(st.success(), "{offline}");
+    assert_eq!(after(&offline, "state"), field(&report, "state"));
+
+    // Imported into its own version: its state, a new epoch, the
+    // barrier set until the admin clears it, and the rows.
+    let new = f.import.join("imported");
+    let (st, said) = run(&[
+        os("import"),
+        os("--in"),
+        out.as_os_str(),
+        os("--store"),
+        new.as_os_str(),
+        os("--size"),
+        os("64M"),
+    ]);
+    assert!(st.success(), "{said}");
+    assert!(said.contains("the barrier is set"), "{said}");
+    let (st, offline) = run(&[os("verify"), os("--store"), new.as_os_str()]);
+    assert!(st.success(), "{offline}");
+    assert_eq!(field(&offline, "state"), after(&checked, "state"));
+    let file = std::fs::File::open(&new).unwrap();
+    assert!(td_db_server::file::check_open(&file).is_ok());
+    drop(file);
+    // Served where it was made: the import's directory may be on another
+    // filesystem than the fixture's (the gate's private /tmp).
+    let child = f.start_store(&new);
+    let mut c = connect(&f, "app", &s, &b);
+    assert_eq!(
+        c.hello(&dg, "c").err(),
+        Some(Error::Refused(Refusal::Barrier))
+    );
+    let (st, said) = run(&[os("barrier"), os("--run"), f.run.as_os_str(), os("--clear")]);
+    assert!(st.success(), "{said}");
+    let mut c = connect(&f, "app", &s, &b);
+    let ne = c.hello(&dg, "c").unwrap().store_epoch;
+    assert_ne!(ne, e);
+    let rows: Vec<u64> = all(&mut c).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(rows, want);
+    drop(c);
+    assert!(f.stop(child).success());
+}
+
+#[test]
+fn a_tampered_export_is_refused_by_verify_export_and_import() {
+    let f = Fixture::new(Some(V1), &config(""));
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(V1.as_bytes(), &b).unwrap();
+    let mut app = connect(&f, "app", &s, &b);
+    let e = app
+        .hello(&digest(V1.as_bytes()), "app")
+        .unwrap()
+        .store_epoch;
+    for id in 1..=50 {
+        put(&mut app, e, id, id).unwrap();
+    }
+    put_blob(&mut app, e, 1000, b"a blob");
+    drop(app);
+    let out = f.store.with_file_name("export");
+    export_online(&f, &out);
+    assert!(f.stop(child).success());
+    let good = std::fs::read(&out).unwrap();
+    let fs = frames_of(&good);
+    assert!(fs.len() >= 8);
+    let mut flipped = good.clone();
+    let mid = good.len() / 2;
+    flipped[mid] ^= 0x10;
+    let mut dropped = fs.clone();
+    dropped.remove(2);
+    let mut swapped = fs.clone();
+    swapped.swap(2, 3);
+    // The header's state digest, at its frame's body offset 100.
+    let mut state = good.clone();
+    state[16 + 100] ^= 1;
+    let cases = [
+        ("a flipped byte", flipped),
+        ("a dropped frame", dropped.concat()),
+        ("reordered frames", swapped.concat()),
+        ("a truncated trailer", good[..good.len() - 5].to_vec()),
+        ("a wrong state digest", state),
+    ];
+    let bad = f.store.with_file_name("bad");
+    let target = f.import.join("target");
+    let temp = f.import.join("target.importing");
+    for (what, bytes) in cases {
+        std::fs::write(&bad, &bytes).unwrap();
+        let (st, _) = run(&[os("verify-export"), os("--in"), bad.as_os_str()]);
+        assert_eq!(st.code(), Some(1), "{what}");
+        let (st, _) = run(&[
+            os("import"),
+            os("--in"),
+            bad.as_os_str(),
+            os("--store"),
+            target.as_os_str(),
+            os("--size"),
+            os("16M"),
+        ]);
+        assert_eq!(st.code(), Some(1), "{what}");
+        assert!(!target.exists() && !temp.exists(), "{what}");
+    }
+    std::fs::write(&bad, &good).unwrap();
+    let (st, said) = run(&[os("verify-export"), os("--in"), bad.as_os_str()]);
+    assert!(st.success(), "{said}");
+    // A relative store is resolved against the current directory, held
+    // to the rule with every one above it: one its group can write
+    // refuses it, though the directory the path names is private.
+    use std::os::unix::fs::PermissionsExt;
+    let shared = f.import.join("shared");
+    let sub = shared.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let mode = |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m));
+    mode(&shared, 0o770).unwrap();
+    mode(&sub, 0o700).unwrap();
+    let relative = || {
+        Command::new(bin())
+            .current_dir(&shared)
+            .args([
+                os("import"),
+                os("--in"),
+                bad.as_os_str(),
+                os("--store"),
+                os("sub/new"),
+                os("--size"),
+                os("16M"),
+            ])
+            .output()
+            .unwrap()
+    };
+    let o = relative();
+    let said = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert_eq!(o.status.code(), Some(1), "{said}");
+    assert!(said.contains("writable by group or others"), "{said}");
+    assert_eq!(std::fs::read_dir(&sub).unwrap().count(), 0);
+    // Its own alone, the same import is published there.
+    mode(&shared, 0o700).unwrap();
+    let o = relative();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(sub.join("new").is_file());
+}
+
+#[test]
+fn an_import_killed_midway_is_never_taken_for_its_store() {
+    use std::os::unix::process::ExitStatusExt;
+    let f = Fixture::new(Some(V1), &config(""));
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(V1.as_bytes(), &b).unwrap();
+    let mut app = connect(&f, "app", &s, &b);
+    let e = app
+        .hello(&digest(V1.as_bytes()), "app")
+        .unwrap()
+        .store_epoch;
+    for id in 1..=20 {
+        put(&mut app, e, id, id).unwrap();
+    }
+    // Large enough that loading it outlasts the poll below.
+    let data: Vec<u8> = (0..(20u32 << 20)).map(|i| (i % 249) as u8).collect();
+    put_blob(&mut app, e, 1000, &data);
+    drop(app);
+    let out = f.store.with_file_name("export");
+    let (_, said) = export_online(&f, &out);
+    assert!(f.stop(child).success());
+
+    let new = f.import.join("new");
+    let temp = f.import.join("new.importing");
+    let args = [
+        os("import"),
+        os("--in"),
+        out.as_os_str(),
+        os("--store"),
+        new.as_os_str(),
+        os("--size"),
+        os("96M"),
+    ];
+    let mut import = Command::new(bin())
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(60);
+    while !temp.exists() {
+        assert!(import.try_wait().unwrap().is_none(), "it ended first");
+        assert!(Instant::now() < until, "no import file");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // Killed by its pid, recorded at spawn.
+    import.kill().unwrap();
+    let st = wait(&mut import, Duration::from_secs(20));
+    assert_eq!(st.signal(), Some(9), "{st}");
+    assert!(temp.exists() && !new.exists());
+    // The next import refuses, naming both, and leaves them as found.
+    let lock = f.import.join("new.importing.lock");
+    let (st, again) = run(&args);
+    assert_eq!(st.code(), Some(1), "{again}");
+    assert!(
+        again.contains("new.importing.lock: a leftover of an earlier import")
+            && again.contains("new.importing); left as found"),
+        "{again}"
+    );
+    assert!(temp.exists() && lock.exists() && !new.exists());
+    // Removed by their human, the import finishes.
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::remove_file(&temp).unwrap();
+    let (st, again) = run(&args);
+    assert!(st.success(), "{again}");
+    assert!(new.exists() && !temp.exists() && !lock.exists());
+    let (st, offline) = run(&[os("verify"), os("--store"), new.as_os_str()]);
+    assert!(st.success(), "{offline}");
+    assert_eq!(field(&offline, "state"), after(&said, "state"));
+}
+
+#[test]
+fn an_offline_export_that_cannot_recover_leaves_no_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new(Some(V1), &config(""));
+    let mut child = f.start();
+    let b = budget();
+    let s = Schema::parse(V1.as_bytes(), &b).unwrap();
+    let mut app = connect(&f, "app", &s, &b);
+    let e = app
+        .hello(&digest(V1.as_bytes()), "app")
+        .unwrap()
+        .store_epoch;
+    for id in 1..=5 {
+        put(&mut app, e, id, id).unwrap();
+    }
+    drop(app);
+    // SIGKILL to the pid this test spawned: the log holds commits the
+    // checkpoint does not, which an export must recover, and the store
+    // cannot be opened to write.
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let mode = |m| std::fs::set_permissions(&f.store, std::fs::Permissions::from_mode(m));
+    mode(0o400).unwrap();
+    let out = f.store.with_file_name("export");
+    let o = cli(&[
+        os("export"),
+        os("--store"),
+        f.store.as_os_str(),
+        os("--out"),
+        out.as_os_str(),
+    ]);
+    mode(0o600).unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(!o.status.success(), "{said}");
+    assert!(said.contains("needs recovery"), "{said}");
+    assert!(!out.exists(), "{said}");
+}
+
+/// The `checkpoints` a server's stats count.
+fn checkpoints(a: &mut UnixStream) -> u64 {
+    let mut buf = vec![0u8; BUF];
+    let mut text = String::new();
+    let r = adm::call(a, Admin::Stats, &[], &mut buf, &mut |b| {
+        text.push_str(&String::from_utf8_lossy(b))
+    });
+    assert!(matches!(r, Ok(Reply::Status(_))));
+    field(&text, "checkpoints").parse().unwrap()
+}
+
+#[test]
+fn a_second_backup_export_or_verify_is_refused_before_the_writer_holds() {
+    let g = gid();
+    let f = Fixture::new(
+        Some(V1),
+        &format!(
+            "connections 4\nwrite-timeout-ms 30000\n\
+             role app group {g}\nrole ro group {g}\n"
+        ),
+    );
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(V1.as_bytes(), &b).unwrap();
+    let dg = digest(V1.as_bytes());
+    let mut app = connect(&f, "app", &s, &b);
+    let e = app.hello(&dg, "app").unwrap().store_epoch;
+    // More than the socket buffers hold, so that the backup stalls.
+    for n in 0..8u32 {
+        let data: Vec<u8> = (0..1_000_000u32).map(|i| (i ^ n) as u8).collect();
+        put_blob(&mut app, e, n, &data);
+    }
+    // The two admin slots.
+    let mut a = f.admin();
+    let mut c = f.admin();
+    let mut buf = vec![0u8; BUF];
+    let r = adm::call(&mut a, Admin::Checkpoint, &[], &mut buf, &mut |_| {});
+    assert!(matches!(r, Ok(Reply::Status(_))));
+    let before = checkpoints(&mut a);
+    // Two sent at once: one is held and streams, stalled by a reader
+    // that reads no further; the other is refused before the writer
+    // checkpoints and holds for it.
+    let mut frame = vec![0u8; BUF];
+    let n = wire::Request::Admin {
+        admin: Admin::Backup,
+        body: &[],
+    }
+    .encode(&mut frame)
+    .unwrap();
+    a.write_all(&frame[..n]).unwrap();
+    c.write_all(&frame[..n]).unwrap();
+    let mut refused = Vec::new();
+    for (i, s) in [&mut a, &mut c].into_iter().enumerate() {
+        let mut h = [0u8; HEAD];
+        s.read_exact(&mut h).unwrap();
+        let head = wire::Head::parse(&h).unwrap();
+        if head.kind == Kind::Status {
+            let mut body = vec![0u8; head.body];
+            s.read_exact(&mut body).unwrap();
+            assert_eq!(
+                adm::status(&body),
+                Err("a backup, export or verify is running")
+            );
+            refused.push(i);
+        } else {
+            assert_eq!(head.kind, Kind::Stream);
+        }
+    }
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    let (held, mut other) = if refused == [0] { (c, a) } else { (a, c) };
+    assert_eq!(checkpoints(&mut other), before + 1);
+    // While it streams, each other is refused so too.
+    for kind in [Admin::Backup, Admin::Export, Admin::Verify] {
+        let r = adm::call(&mut other, kind, &[], &mut buf, &mut |_| {});
+        let Ok(Reply::Status(n)) = r else {
+            panic!("{kind:?}: {r:?}");
+        };
+        assert_eq!(
+            adm::status(&buf[..n]),
+            Err("a backup, export or verify is running"),
+            "{kind:?}"
+        );
+    }
+    assert_eq!(checkpoints(&mut other), before + 1);
+    drop((held, other, app));
+    assert!(f.stop(child).success());
 }

@@ -70,6 +70,12 @@ pub const BUSY_TXN_CACHE: &str = "transaction exceeds the cache";
 pub const BUSY_RELEASES: &str = "release queue full";
 pub const BUSY_GROUP_ALLOCS: &str = "group allocations";
 pub const BUSY_SPACE_WAIT: &str = "space awaits a checkpoint";
+/// The log's free space is short of a transaction's entry: a checkpoint
+/// frees it.
+pub const BUSY_LOG_FULL: &str = "log full";
+/// `Invalid`: a transaction's entry past the whole log ring; a smaller
+/// one may fit.
+pub const LOG_TOO_LARGE: &str = "transaction too large for the log";
 /// A group was abandoned after a re-applied member was refused: send
 /// its requests again.
 pub const BUSY_GROUP_RETRY: &str = "group abandoned, retry";

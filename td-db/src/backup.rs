@@ -120,7 +120,7 @@ fn put(out: &mut [u8], at: usize, b: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-fn head_bytes(kind: u8, len: usize, index: u64) -> Result<[u8; HEAD], Error> {
+pub(crate) fn head_bytes(kind: u8, len: usize, index: u64) -> Result<[u8; HEAD], Error> {
     let mut h = [0u8; HEAD];
     h[0] = kind;
     let len = u32::try_from(len).map_err(|_| Error::Invalid("a frame's length"))?;
@@ -129,7 +129,7 @@ fn head_bytes(kind: u8, len: usize, index: u64) -> Result<[u8; HEAD], Error> {
     Ok(h)
 }
 
-fn link_of(h: Sha256) -> [u8; 16] {
+pub(crate) fn link_of(h: Sha256) -> [u8; 16] {
     let mut l = [0u8; 16];
     for (o, b) in l.iter_mut().zip(h.finalize()) {
         *o = b;
@@ -434,7 +434,7 @@ fn read_exact<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<(), StreamError> {
     Ok(())
 }
 
-fn u32_at(b: &[u8], at: usize) -> u32 {
+pub(crate) fn u32_at(b: &[u8], at: usize) -> u32 {
     let mut x = [0u8; 4];
     if let Some(s) = b.get(at..at + 4) {
         x.copy_from_slice(s);
@@ -442,7 +442,7 @@ fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(x)
 }
 
-fn u64_at(b: &[u8], at: usize) -> u64 {
+pub(crate) fn u64_at(b: &[u8], at: usize) -> u64 {
     let mut x = [0u8; 8];
     if let Some(s) = b.get(at..at + 8) {
         x.copy_from_slice(s);
@@ -450,7 +450,7 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(x)
 }
 
-fn arr16(b: &[u8], at: usize) -> [u8; 16] {
+pub(crate) fn arr16(b: &[u8], at: usize) -> [u8; 16] {
     let mut x = [0u8; 16];
     if let Some(s) = b.get(at..at + 16) {
         x.copy_from_slice(s);

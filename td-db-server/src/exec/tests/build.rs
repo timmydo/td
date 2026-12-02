@@ -79,7 +79,7 @@ fn run(e: &mut Eng<'_>, p: &dyn Program, request: &[u8]) -> Outcome {
     try_run(e, p, request).unwrap()
 }
 
-fn begin(e: &mut Eng<'_>, next: &Prepared, s2: &Schema<'_>) -> Outcome {
+pub(super) fn begin(e: &mut Eng<'_>, next: &Prepared, s2: &Schema<'_>) -> Outcome {
     let b = Begin {
         next,
         source: s2.source(),
@@ -107,7 +107,12 @@ fn settle(e: &mut Eng<'_>, b: &mut Builder<'_>) -> Work {
 }
 
 /// Every step to the end and the activation: whether each committed.
-fn finish(e: &mut Eng<'_>, b: &mut Builder<'_>, next: &Prepared, s2: &Schema<'_>) -> bool {
+pub(super) fn finish(
+    e: &mut Eng<'_>,
+    b: &mut Builder<'_>,
+    next: &Prepared,
+    s2: &Schema<'_>,
+) -> bool {
     for _ in 0..1_000 {
         let w = match e.snapshot().ok().map(|s| b.work(&s)) {
             Some(Ok(w)) => w,

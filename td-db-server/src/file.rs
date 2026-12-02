@@ -48,6 +48,10 @@ pub enum FileError {
     Verify(VerifyError),
     /// A verify that found this many things wrong.
     Findings(u64),
+    /// An export stream refused.
+    Export(td_db::export::ExportError),
+    /// An import refused (DESIGN.md §17).
+    Import(crate::logical::Refusal),
 }
 
 impl std::fmt::Display for FileError {
@@ -63,6 +67,8 @@ impl std::fmt::Display for FileError {
             FileError::Stream(e) => write!(f, "{e}"),
             FileError::Verify(e) => write!(f, "verify: {e}"),
             FileError::Findings(n) => write!(f, "verify found {n} things wrong"),
+            FileError::Export(e) => write!(f, "{e}"),
+            FileError::Import(r) => write!(f, "{r}"),
         }
     }
 }
@@ -106,7 +112,7 @@ pub fn check_open(file: &File) -> Result<(), FileError> {
     Ok(())
 }
 
-fn lock(file: &File) -> Result<(), FileError> {
+pub(crate) fn lock(file: &File) -> Result<(), FileError> {
     match file.try_lock() {
         Ok(()) => Ok(()),
         Err(TryLockError::WouldBlock) => Err(FileError::Locked),
@@ -177,7 +183,7 @@ pub fn sync_parent(path: &Path) -> Result<(), FileError> {
         .map_err(|e| FileError::Io("sync the directory", e))
 }
 
-fn random16() -> Result<[u8; 16], FileError> {
+pub(crate) fn random16() -> Result<[u8; 16], FileError> {
     let mut b = [0u8; 16];
     td_primitives::random::fill(&mut b).map_err(|_| FileError::Schema("no random source"))?;
     Ok(b)
@@ -207,30 +213,48 @@ fn initialise(file: File, new: &NewStore<'_>) -> Result<(), FileError> {
 }
 
 /// The bytes one schema takes while it parses, plans and activates.
-const SCHEMA_BUDGET: usize = 40 << 20;
+pub(crate) const SCHEMA_BUDGET: usize = 40 << 20;
 
 /// Activate `source` as a new store's first version: one activation
 /// from no catalog (DESIGN.md §15, "Bootstrap").
-fn bootstrap(
-    engine: &mut Engine<'_, &FileStorage, SystemClock>,
+pub(crate) fn bootstrap<S: Storage + Copy, C: Clock>(
+    engine: &mut Engine<'_, S, C>,
     source: &[u8],
 ) -> Result<(), FileError> {
     let budget = Budget::new(SCHEMA_BUDGET).map_err(|_| FileError::Schema("memory"))?;
     let s = Schema::parse(source, &budget).map_err(|_| FileError::Schema("does not validate"))?;
     Plans::new(&s, &budget).map_err(|_| FileError::Schema("does not plan"))?;
     let first = Prepared::first(&s, &budget).map_err(|_| FileError::Schema("no catalog"))?;
+    activate_first(engine, &s, &first)
+}
+
+/// Activate the schema `s`, already planned, as a new store's first
+/// version, its catalog `first`.
+pub(crate) fn activate_first<S: Storage + Copy, C: Clock>(
+    engine: &mut Engine<'_, S, C>,
+    s: &Schema<'_>,
+    first: &Prepared,
+) -> Result<(), FileError> {
     let act = Activation {
-        next: &first,
-        source,
+        next: first,
+        source: s.source(),
     };
     let request = act.request();
     let r = TxnRequest {
         role: ADMIN_ROLE,
         op_id: [0; 16],
         epoch: engine.superblock().store_epoch,
-        expires_ms: u64::try_from(engine.db().clock().wall_ms())
-            .unwrap_or(0)
-            .saturating_add(3_600_000),
+        // The store's clock may stand ahead of the wall's: an import's
+        // floor (DESIGN.md §16).
+        expires_ms: u64::try_from(
+            engine
+                .db()
+                .clock()
+                .wall_ms()
+                .max(engine.superblock().now_ms),
+        )
+        .unwrap_or(0)
+        .saturating_add(3_600_000),
         schema_version: s.version(),
         statements: &[],
         request: &request,
@@ -266,11 +290,12 @@ pub fn grow(path: &Path, size: u64) -> Result<(), FileError> {
 }
 
 /// Memory for one verify's schema, executor and checks.
-const VERIFY_BUDGET: usize = SCHEMA_BUDGET + crate::server::EXEC_BYTES + AUDIT_EXTRA + (8 << 20);
+pub(crate) const VERIFY_BUDGET: usize =
+    SCHEMA_BUDGET + crate::server::EXEC_BYTES + AUDIT_EXTRA + (8 << 20);
 
 /// Run `f` with an executor of the schema `snap`'s catalog holds, or
 /// none if it holds none.
-fn with_executor<S: Storage, C: Clock, R>(
+pub(crate) fn with_executor<S: Storage, C: Clock, R>(
     snap: &td_db::db::Snapshot<'_, S, C>,
     budget: &Budget,
     f: impl FnOnce(Option<&mut Executor<'_>>) -> R,
@@ -294,7 +319,7 @@ fn with_executor<S: Storage, C: Clock, R>(
 /// Verify the store in `storage` (DESIGN.md §17): recover it, as every
 /// open does, checkpoint and hold that checkpoint, then run every check
 /// on it, each finding and the sums to `line`.
-fn verify_storage(
+pub(crate) fn verify_storage(
     storage: &FileStorage,
     line: &mut dyn FnMut(std::fmt::Arguments<'_>) -> bool,
 ) -> Result<Verified, FileError> {

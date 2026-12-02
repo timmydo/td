@@ -40,6 +40,9 @@ enum Next {
     Close,
     /// The writer's request: queue it and wait.
     Queue,
+    /// A backup's, export's or verify's: the same, the generation's
+    /// `Audit` taken first and held until its stream ends.
+    QueueAudit,
 }
 
 /// Serve slot `i` until the generation ends; at a stop, close it.
@@ -70,7 +73,22 @@ pub(crate) fn run<'d>(
             Next::Keep => {}
             Next::Close => close(hub, i, &mut lock(slot).conn.st),
             Next::Queue => {
-                if writer(hub, gen, i, slot) == Next::Close {
+                if writer(hub, i, slot, None) == Next::Close {
+                    close(hub, i, &mut lock(slot).conn.st);
+                }
+            }
+            Next::QueueAudit => {
+                // Taken before the request is queued, so that two cannot
+                // both have the writer checkpoint and hold.
+                let next = match super::hold::audit_free(gen) {
+                    Some(a) => writer(hub, i, slot, Some(a)),
+                    None => {
+                        let mut g = lock(slot);
+                        g.conn.have = 0;
+                        refuse(&mut g.conn.st, "a backup, export or verify is running")
+                    }
+                };
+                if next == Next::Close {
                     close(hub, i, &mut lock(slot).conn.st);
                 }
             }
@@ -306,7 +324,7 @@ fn serve<'d>(hub: &Hub<'d>, gen: &Gen<'_>, i: usize, slot: &Mutex<Slot<'_, 'd>>)
     st.received_ns = hub.now_ns();
     let frame = inbuf.as_slice().get(..*have).unwrap_or_default();
     let next = request(hub, gen, i, frame, st);
-    if next != Next::Queue {
+    if !matches!(next, Next::Queue | Next::QueueAudit) {
         *have = 0;
     }
     sync_held(hub, st);
@@ -314,34 +332,46 @@ fn serve<'d>(hub: &Hub<'d>, gen: &Gen<'_>, i: usize, slot: &Mutex<Slot<'_, 'd>>)
 }
 
 /// The writer's request in the slot's buffer: queue it, wait for its
-/// answer with the slot unlocked, and send it.
-fn writer(hub: &Hub<'_>, gen: &Gen<'_>, i: usize, slot: &Mutex<Slot<'_, '_>>) -> Next {
+/// answer with the slot unlocked, and send it; a hold the writer left,
+/// served with `audit`, which every path drops.
+fn writer(
+    hub: &Hub<'_>,
+    i: usize,
+    slot: &Mutex<Slot<'_, '_>>,
+    audit: Option<MutexGuard<'_, super::Audit<'_>>>,
+) -> Next {
     let (Some(mail), Ok(idx)) = (hub.mail.get(i), u16::try_from(i)) else {
         return Next::Close;
     };
-    mail.arm();
     let stopping = || hub.stopping() || !hub.running();
-    if !hub.queue.enqueue(idx) {
-        let mut g = lock(slot);
-        let c = &mut *g.conn;
-        let kind = c
-            .inbuf
-            .as_slice()
-            .get(..HEAD)
-            .and_then(|h| Head::parse(h).ok());
-        c.have = 0;
-        // Not taken: a `Prepare` sent again starts over.
-        c.st.source.clear();
-        let a = match kind.map(|h| h.kind) {
-            Some(Kind::Txn) if !stopping() => Answer::SchemaChanged,
-            _ if stopping() => Answer::Busy("the server is stopping"),
-            _ => Answer::Busy("the schema is changing"),
-        };
-        return send(&mut c.st, &a);
-    }
-    let posted = mail.wait(&|| hub.writer_done());
+    let mut take = || audit.is_some().then(|| Own::take(&mut lock(slot).conn.st));
+    let waited = queue_wait(
+        mail,
+        &mut take,
+        &mut || hub.queue.enqueue(idx),
+        &|| hub.writer_done(),
+        super::hold::KEEPALIVE,
+    );
+    let (own, posted) = match waited {
+        Ok(w) => w,
+        Err(own) => {
+            let mut g = lock(slot);
+            if let Some(o) = own {
+                // Not queued: the stream goes back unwritten.
+                let _ = o.put(&mut g.conn.st);
+            }
+            return refuse_queue(&mut g, stopping());
+        }
+    };
     let mut g = lock(slot);
     g.conn.have = 0;
+    if let Some(o) = own {
+        if !o.put(&mut g.conn.st) {
+            // Shut down at its keepalive's failure: nothing more is sent.
+            g.conn.st.hold = None;
+            return Next::Close;
+        }
+    }
     if !posted {
         // The writer is gone without answering: nothing will. A hold it
         // left before it went is dropped with the request, not kept
@@ -356,14 +386,114 @@ fn writer(hub: &Hub<'_>, gen: &Gen<'_>, i: usize, slot: &Mutex<Slot<'_, '_>>) ->
     }
     sync_held(hub, &mut g.conn.st);
     if g.conn.st.hold.is_some() {
-        // A backup or verify: its stream, from the writer's hold.
-        return if super::hold::serve(hub, gen, &mut g.conn.st) {
+        // A backup, export or verify: its stream, from the writer's hold.
+        return if super::hold::serve(hub, &mut g.conn.st, audit) {
             Next::Keep
         } else {
             Next::Close
         };
     }
     write_out(&mut g.conn.st)
+}
+
+/// Queue a writer's request with `enqueue` and wait on `mail` for its
+/// answer, `gone` saying no writer will post it. An audit's stream is
+/// first held out of its slot by `take`, before the request is queued:
+/// once queued, the writer may lock the slot through its whole
+/// checkpoint, and the keepalives sent from here after each `every` of
+/// silence need no lock it holds. `Err` when the queue refused the
+/// request, with the stream to give back.
+fn queue_wait(
+    mail: &super::Mail,
+    take: &mut dyn FnMut() -> Option<Own>,
+    enqueue: &mut dyn FnMut() -> bool,
+    gone: &dyn Fn() -> bool,
+    every: Duration,
+) -> Result<(Option<Own>, bool), Option<Own>> {
+    mail.arm();
+    let mut own = take();
+    if !enqueue() {
+        return Err(own);
+    }
+    let posted = mail.wait(&mut || {
+        if let Some(o) = own.as_mut() {
+            o.keepalive(every);
+        }
+        gone()
+    });
+    Ok((own, posted))
+}
+
+/// Answer a request the writer's queue refused.
+fn refuse_queue(g: &mut MutexGuard<'_, Slot<'_, '_>>, stopping: bool) -> Next {
+    let c = &mut *g.conn;
+    let kind = c
+        .inbuf
+        .as_slice()
+        .get(..HEAD)
+        .and_then(|h| Head::parse(h).ok());
+    c.have = 0;
+    // Not taken: a `Prepare` sent again starts over.
+    c.st.source.clear();
+    let a = match kind.map(|h| h.kind) {
+        Some(Kind::Txn) if !stopping => Answer::SchemaChanged,
+        _ if stopping => Answer::Busy("the server is stopping"),
+        _ => Answer::Busy("the schema is changing"),
+    };
+    send(&mut c.st, &a)
+}
+
+/// A connection's stream held by its thread, out of the slot, while a
+/// backup, export or verify waits on the writer's checkpoint: only this
+/// thread writes to it until the answer is posted and it is put back,
+/// so keepalives and the answer never interleave.
+struct Own {
+    stream: Option<UnixStream>,
+    last: Instant,
+    limit: Duration,
+    broken: bool,
+}
+
+impl Own {
+    fn take(st: &mut St<'_>) -> Self {
+        Self {
+            stream: st.stream.take(),
+            last: st.last,
+            limit: st.write_limit,
+            broken: false,
+        }
+    }
+
+    /// An empty `Stream` frame once the connection has been silent for
+    /// `every`, so that its reader's timeout bounds a silence, not the
+    /// wait (DESIGN.md §17). A write that fails, whole or after a part,
+    /// shuts the stream down: no frame follows it.
+    fn keepalive(&mut self, every: Duration) {
+        if self.broken || self.last.elapsed() < every {
+            return;
+        }
+        let mut b = [0u8; 32];
+        let n = encode(&mut b, &Answer::Stream(&[]));
+        let sent = match (self.stream.as_mut(), b.get(..n)) {
+            (Some(s), Some(frame)) => write_by(s, frame, Instant::now() + self.limit),
+            _ => false,
+        };
+        if sent {
+            self.last = Instant::now();
+        } else {
+            self.broken = true;
+            if let Some(s) = self.stream.as_ref() {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+
+    /// Put the stream back: false if a keepalive broke it.
+    fn put(self, st: &mut St<'_>) -> bool {
+        st.stream = self.stream;
+        st.last = self.last;
+        !self.broken
+    }
 }
 
 /// Serve `frame`, a whole request.
@@ -919,12 +1049,7 @@ fn admin_request(hub: &Hub<'_>, gen: &Gen<'_>, st: &mut St<'_>, a: Admin, body: 
             let n = w.len();
             send(st, &Answer::Status(b.get(..n).unwrap_or_default()))
         }
-        Admin::Verify | Admin::Backup => {
-            if super::hold::audit_free(gen).is_none() {
-                return refuse(st, "a backup or verify is running");
-            }
-            Next::Queue
-        }
+        Admin::Verify | Admin::Backup | Admin::Export => Next::QueueAudit,
         Admin::SetBarrier => match body {
             [0 | 1] => Next::Queue,
             _ => refuse(st, "a barrier body is set:u8, 0 or 1"),
@@ -1016,4 +1141,150 @@ fn stats(hub: &Hub<'_>, gen: &Gen<'_>, st: &mut St<'_>) -> Next {
         return Next::Close;
     }
     send(st, &Answer::Status(&[adm::OK]))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    fn keepalive_frame() -> Vec<u8> {
+        let mut b = [0u8; 32];
+        let n = encode(&mut b, &Answer::Stream(&[]));
+        b[..n].to_vec()
+    }
+
+    #[test]
+    fn keepalives_go_on_while_the_writer_holds_the_slot() {
+        let (a, mut peer) = UnixStream::pair().unwrap();
+        let slot = Mutex::new(Some(a));
+        let mail = super::super::Mail::new();
+        let (held, writer_holds) = std::sync::mpsc::channel();
+        let mut own = None;
+        std::thread::scope(|sc| {
+            let mut take = || {
+                Some(Own {
+                    stream: slot.lock().unwrap().take(),
+                    last: Instant::now(),
+                    limit: Duration::from_secs(1),
+                    broken: false,
+                })
+            };
+            // Queued, the writer takes the slot at once, before this
+            // thread runs again, and holds it through its checkpoint,
+            // then posts its answer.
+            let mut enqueue = || {
+                let held = held.clone();
+                let mail = &mail;
+                let slot = &slot;
+                sc.spawn(move || {
+                    let _g = slot.lock().unwrap();
+                    held.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(450));
+                    mail.post();
+                });
+                writer_holds.recv().unwrap();
+                true
+            };
+            let r = queue_wait(
+                &mail,
+                &mut take,
+                &mut enqueue,
+                &|| false,
+                Duration::from_millis(50),
+            );
+            let (o, posted) = r.ok().unwrap();
+            assert!(posted);
+            own = o;
+        });
+        // Every frame whole, and the answer's after them all: written
+        // by this thread alone once the stream is back.
+        let mut own = own.unwrap();
+        assert!(!own.broken);
+        let mut s = own.stream.take().unwrap();
+        s.write_all(b"answer").unwrap();
+        drop(s);
+        let mut got = Vec::new();
+        peer.read_to_end(&mut got).unwrap();
+        let k = keepalive_frame();
+        let (frames, answer) = got.split_at(got.len() - 6);
+        assert_eq!(answer, b"answer");
+        assert!(frames.len() >= 2 * k.len(), "{} bytes", frames.len());
+        for f in frames.chunks(k.len()) {
+            assert_eq!(f, &k[..]);
+        }
+    }
+
+    #[test]
+    fn a_posted_answer_wins_over_a_writer_gone() {
+        let mail = super::super::Mail::new();
+        mail.arm();
+        // The writer posts, then ends, while the wait asks whether it is
+        // gone: its answer is taken, not refused as lost.
+        assert!(mail.wait(&mut || {
+            mail.post();
+            true
+        }));
+    }
+
+    #[test]
+    fn a_slow_keepalive_never_holds_up_the_post() {
+        use std::sync::atomic::AtomicBool;
+        let mail = super::super::Mail::new();
+        mail.arm();
+        let asked = AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            let writer = sc.spawn(|| {
+                while !asked.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+                let t = Instant::now();
+                mail.post();
+                t.elapsed()
+            });
+            // A keepalive's write to a slow reader, up to its limit.
+            let posted = mail.wait(&mut || {
+                asked.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(400));
+                false
+            });
+            assert!(posted);
+            let took = writer.join().unwrap();
+            assert!(took < Duration::from_millis(200), "the post took {took:?}");
+        });
+    }
+
+    #[test]
+    fn a_keepalive_that_fails_ends_the_stream() {
+        let (a, mut peer) = UnixStream::pair().unwrap();
+        // A peer that stopped reading: its buffer full.
+        a.set_nonblocking(true).unwrap();
+        let mut filled = 0usize;
+        let mut w = &a;
+        for chunk in [4096usize, 1] {
+            let b = vec![7u8; chunk];
+            while let Ok(n) = w.write(&b) {
+                filled += n;
+            }
+        }
+        a.set_nonblocking(false).unwrap();
+        let mut own = Own {
+            stream: Some(a),
+            last: Instant::now() - Duration::from_secs(60),
+            limit: Duration::from_millis(50),
+            broken: false,
+        };
+        own.keepalive(Duration::from_millis(1));
+        assert!(own.broken);
+        own.keepalive(Duration::from_millis(1));
+        // Shut down: what was written, at most a part of the one frame,
+        // then the end; no frame follows the failure.
+        let mut got = Vec::new();
+        peer.read_to_end(&mut got).unwrap();
+        assert!(got.len() >= filled, "{} of {filled}", got.len());
+        let tail = &got[filled..];
+        assert!(tail.len() < keepalive_frame().len());
+        assert!(keepalive_frame().starts_with(tail));
+    }
 }

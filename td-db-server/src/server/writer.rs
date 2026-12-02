@@ -12,7 +12,7 @@
 use super::admin::{self as adm, Body};
 use super::answer;
 use super::serve::SCHEMA_BYTES;
-use super::{encode, lock, End, Gen, Hold, Hub, SEngine, Slot, TICK};
+use super::{encode, lock, End, Gen, Hold, HoldKind, Hub, SEngine, Slot, TICK};
 use crate::catalog::{Activation, Begin, Cancel, Pending, Prepared, ADMIN_ROLE};
 use crate::exec::{
     Builder, Call, Executor, Maintain, Upload, Work, BUILD_SLICE, MERGE_SLICE, VACUUM_SLICE,
@@ -522,7 +522,7 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                 }
             }
             Some(Admin::Activate) => step = self.activate(&mut g, body, pend),
-            Some(a @ (Admin::Verify | Admin::Backup)) => {
+            Some(a @ (Admin::Verify | Admin::Backup | Admin::Export)) => {
                 // Checkpoint and hold it; the connection streams from
                 // the hold while this goes on (DESIGN.md §17).
                 match self.engine.hold(u64::from(self.hub.cfg.backup_max_ms)) {
@@ -532,7 +532,11 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                         g.conn.st.hold = Some(Hold {
                             snap,
                             sb,
-                            backup: a == Admin::Backup,
+                            kind: match a {
+                                Admin::Backup => HoldKind::Backup,
+                                Admin::Export => HoldKind::Export,
+                                _ => HoldKind::Verify,
+                            },
                         });
                     }
                     Err(e) => {

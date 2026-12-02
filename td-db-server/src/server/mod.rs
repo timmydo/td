@@ -199,18 +199,30 @@ impl Mail {
 
     /// Wait for the answer: true once posted, false if `gone` says no
     /// writer will post it, so that a lost post cannot hold a thread.
-    pub(crate) fn wait(&self, gone: &dyn Fn() -> bool) -> bool {
-        let mut g = lock(&self.done);
-        while !*g {
-            if gone() {
+    /// `gone` is asked each tick with nothing locked: a keepalive it
+    /// writes never holds up the post. A posted answer always wins: a
+    /// writer that posts and then ends while `gone` runs is seen posted.
+    pub(crate) fn wait(&self, gone: &mut dyn FnMut() -> bool) -> bool {
+        loop {
+            if *lock(&self.done) {
+                return true;
+            }
+            let ended = gone();
+            let g = lock(&self.done);
+            if *g {
+                return true;
+            }
+            if ended {
                 return false;
             }
-            g = match self.posted.wait_timeout(g, TICK) {
+            let g = match self.posted.wait_timeout(g, TICK) {
                 Ok((g, _)) => g,
                 Err(p) => p.into_inner().0,
             };
+            if *g {
+                return true;
+            }
         }
-        true
     }
 }
 
@@ -538,11 +550,19 @@ pub(crate) struct St<'d> {
     pub hold: Option<Hold<'d>>,
 }
 
-/// A checkpoint held for a backup or a verify.
+/// A checkpoint held for a backup, an export or a verify.
 pub(crate) struct Hold<'d> {
     pub snap: SSnap<'d>,
     pub sb: td_db::superblock::Superblock,
-    pub backup: bool,
+    pub kind: HoldKind,
+}
+
+/// What a hold streams (DESIGN.md §17).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HoldKind {
+    Verify,
+    Backup,
+    Export,
 }
 
 impl Conn<'_> {

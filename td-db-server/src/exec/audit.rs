@@ -58,7 +58,7 @@ pub struct Shown {
 }
 
 impl Shown {
-    fn of(k: &[u8]) -> Self {
+    pub fn of(k: &[u8]) -> Self {
         let mut bytes = [0u8; KEY_SHOWN];
         let n = k.len().min(KEY_SHOWN);
         if let (Some(d), Some(s)) = (bytes.get_mut(..n), k.get(..n)) {
@@ -213,7 +213,7 @@ pub fn empty_state() -> [u8; 32] {
 }
 
 /// Table indexes in name order.
-fn by_name(s: &Schema<'_>, budget: &Budget) -> Result<BudgetVec<u32>, ExecError> {
+pub(super) fn by_name(s: &Schema<'_>, budget: &Budget) -> Result<BudgetVec<u32>, ExecError> {
     let n = s.tables().len();
     let mut v = td_alloc::BudgetVec::with_capacity(budget, n).map_err(|_| super::ALLOC)?;
     for t in 0..n {
@@ -374,6 +374,8 @@ impl Executor<'_> {
         let mut batch: BudgetVec<Counted> =
             td_alloc::BudgetVec::with_capacity(budget, BLOB_BATCH).map_err(|_| super::ALLOC)?;
         let mut after: Option<[u8; 32]> = None;
+        // The blobs tree's entries read, asking `alive` as the rows do.
+        let mut scanned = 0u64;
         loop {
             batch.clear();
             let from = after.map(|id| blob::key(&id, u8::MAX));
@@ -394,6 +396,10 @@ impl Executor<'_> {
                     };
                     if kl != blob::KEY_LEN || k.last() != Some(&0) {
                         continue;
+                    }
+                    scanned += 1;
+                    if scanned.is_multiple_of(ALIVE_ROWS) && !alive() {
+                        return Err(STOPPED);
                     }
                     let mut id = [0u8; 32];
                     id.copy_from_slice(k.get(..32).ok_or(super::BAD)?);
@@ -452,7 +458,18 @@ impl Executor<'_> {
         snap: &Snapshot<'_, S, C>,
         budget: &Budget,
     ) -> Result<[u8; 32], ExecError> {
-        let a = self.audit(snap, budget, false, &|| true, &mut |_| {})?;
+        self.state_digest_while(snap, budget, &|| true)
+    }
+
+    /// The same, asking `alive` as an audit does; false ends it,
+    /// [`STOPPED`].
+    pub fn state_digest_while<S: Storage, C: Clock>(
+        &mut self,
+        snap: &Snapshot<'_, S, C>,
+        budget: &Budget,
+        alive: &dyn Fn() -> bool,
+    ) -> Result<[u8; 32], ExecError> {
+        let a = self.audit(snap, budget, false, alive, &mut |_| {})?;
         if a.problems > 0 {
             return Err(UNDECODABLE);
         }

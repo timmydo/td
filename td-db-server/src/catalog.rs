@@ -786,13 +786,12 @@ impl Catalog {
         // A column's format is at most its table's, the order formats
         // add columns in.
         for (t, &format) in s.tables().iter().zip(self.formats.iter()) {
-            let mut last = 0;
-            for c in t.columns.ids() {
-                let since = *self.since.get(c as usize).ok_or(mismatch)?;
-                if since > format || since < last {
-                    return Err(CatalogError::Corrupt("a column's row format"));
-                }
-                last = since;
+            let since = t
+                .columns
+                .ids()
+                .map(|c| self.since.get(c as usize).copied().unwrap_or(u16::MAX));
+            if !formats_hold(format, since) {
+                return Err(CatalogError::Corrupt("a column's row format"));
             }
         }
         let mut bytes = 0usize;
@@ -1014,6 +1013,9 @@ pub struct Prepared {
     map: BudgetVec<u8>,
     drops: BudgetVec<u32>,
     build: Option<Build>,
+    /// An imported version's program, run at its source and not here:
+    /// its digest, which the ledger records; zeros for none.
+    ran: [u8; 32],
 }
 
 /// What a migration builds and runs between [`Begin`] and its
@@ -1071,8 +1073,24 @@ pub fn digest(source: &[u8]) -> [u8; 32] {
     Sha256::digest(source)
 }
 
+/// Whether `since`, the row format each of a table's columns was added
+/// in, in declaration order, is one its rows at `format` are read by
+/// (the check [`Catalog::bind`] makes): none past `format`, and none
+/// before the one declared ahead of it, the order formats add columns
+/// in.
+pub(crate) fn formats_hold(format: u16, since: impl IntoIterator<Item = u16>) -> bool {
+    let mut last = 0;
+    for s in since {
+        if s > format || s < last {
+            return false;
+        }
+        last = s;
+    }
+    true
+}
+
 /// The SHA-256 of `s`'s program, zeros for none.
-fn program_digest(s: &Schema<'_>) -> [u8; 32] {
+pub(crate) fn program_digest(s: &Schema<'_>) -> [u8; 32] {
     let mut h = Sha256::new();
     let mut any = false;
     for st in s.statements().iter().filter(|st| st.migration) {
@@ -1106,12 +1124,39 @@ impl Prepared {
     /// statement ids from 1 in declaration order. A first version runs
     /// no program.
     pub fn first(s: &Schema<'_>, budget: &Budget) -> Result<Self, CatalogError> {
+        Self::first_of(s, &[], &[], false, budget)
+    }
+
+    /// An import's first version (DESIGN.md §17): as [`Prepared::first`],
+    /// each table's row format and each column's the format it was added
+    /// in given by declaration index, the export's carried (empty gives
+    /// every one format 0; the catalog's check holds the rest). Its
+    /// migration commands, if it declares any, are its version's program
+    /// as already run where it was exported: never run, built or queued
+    /// here, the ledger recording the version activated with their
+    /// digest.
+    pub fn imported(
+        s: &Schema<'_>,
+        formats: &[u16],
+        since: &[u16],
+        budget: &Budget,
+    ) -> Result<Self, CatalogError> {
+        Self::first_of(s, formats, since, true, budget)
+    }
+
+    fn first_of(
+        s: &Schema<'_>,
+        formats: &[u16],
+        since: &[u16],
+        ran: bool,
+        budget: &Budget,
+    ) -> Result<Self, CatalogError> {
         if s.version() == 0 {
             return Err(CatalogError::Mismatch(
                 "a store's first version is 1 or more",
             ));
         }
-        if s.statements().iter().any(|st| st.migration) {
+        if !ran && s.statements().iter().any(|st| st.migration) {
             return Err(CatalogError::Mismatch(
                 "a store's first version declares no migration command",
             ));
@@ -1135,6 +1180,13 @@ impl Prepared {
             s.statements().len(),
         ];
         let mut c = Catalog::empty(&head, counts, budget)?;
+        if !formats.is_empty() || !since.is_empty() {
+            if formats.len() != c.formats.len() || since.len() != c.since.len() {
+                return Err(CatalogError::Mismatch("formats of another schema's shape"));
+            }
+            c.formats.copy_from_slice(formats);
+            c.since.copy_from_slice(since);
+        }
         for t in c.tables.iter_mut() {
             *t = c.next_tree;
             c.next_tree = c.next_tree.checked_add(1).ok_or(TREES)?;
@@ -1171,6 +1223,10 @@ impl Prepared {
             None,
             budget,
         )
+        .map(|p| Self {
+            ran: if ran { program_digest(s) } else { [0; 32] },
+            ..p
+        })
     }
 
     /// Prepare (DESIGN.md §15): `new`, validated, classified against
@@ -1394,6 +1450,7 @@ impl Prepared {
             map,
             drops,
             build,
+            ran: [0; 32],
         })
     }
 
@@ -1417,6 +1474,13 @@ impl Prepared {
     /// [`Begin`] before it activates.
     pub fn build(&self) -> Option<&Build> {
         self.build.as_ref()
+    }
+
+    /// Its program's digest, which the ledger records: the one it runs,
+    /// or an imported version's, run where it was exported; zeros for
+    /// none.
+    pub fn program(&self) -> &[u8; 32] {
+        self.build.as_ref().map_or(&self.ran, |b| &b.program_digest)
     }
 
     /// The version and digest of the catalog it was prepared from,
@@ -1627,9 +1691,7 @@ fn request(tag: u8, next: &Prepared) -> [u8; REQUEST_LEN] {
     let _ = put(&mut r, 0, &[tag]);
     let _ = put(&mut r, 1, &n.version.to_be_bytes());
     let _ = put(&mut r, 9, &n.digest);
-    if let Some(b) = &next.build {
-        let _ = put(&mut r, 41, &b.program_digest);
-    }
+    let _ = put(&mut r, 41, next.program());
     if let Some(b) = next.base {
         let _ = put(&mut r, 73, &b.digest);
     }
@@ -1869,15 +1931,10 @@ impl Program for Activation<'_> {
             ..next.head()
         };
         tx.put(Write::Entry, CATALOG, &HEAD, &head.encode())?;
-        let program = self
-            .next
-            .build
-            .as_ref()
-            .map_or([0; 32], |b| b.program_digest);
         let row = LedgerRow {
             version: next.version,
             source: next.digest,
-            program,
+            program: *self.next.program(),
             store_epoch: tx.store_epoch(),
             commit_seq: tx.commit_seq(),
             now_ms: tx.now_ms(),

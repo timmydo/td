@@ -8,6 +8,7 @@
 
 mod audit;
 mod build;
+mod export;
 mod migrate;
 mod model;
 mod trigram;

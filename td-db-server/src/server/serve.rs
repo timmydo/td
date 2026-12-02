@@ -9,7 +9,8 @@ use super::{
 };
 use crate::catalog::{Catalog, CatalogError, Pending};
 use crate::config::{Config, ADMIN, ADMIN_SLOTS, CONNECTIONS_MAX, ROLES_MAX};
-use crate::exec::{Executor, AUDIT_EXTRA};
+use crate::exec::{Executor, AUDIT_EXTRA, EXPORT_EXTRA};
+
 use crate::file::{self, FileError};
 use std::io::{self, Write as _};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -146,9 +147,10 @@ pub(crate) fn budget_limit(cfg: &Config) -> usize {
         .saturating_add(AUDIT_BYTES)
 }
 
-/// What a backup or a verify may take: an executor, its blob batch,
-/// and a store's reachability bitmap and pages (DESIGN.md §17).
-pub(crate) const AUDIT_BYTES: usize = EXEC_BYTES + AUDIT_EXTRA + (8 << 20);
+/// What a backup, an export or a verify may take: an executor, its blob
+/// batch, an export's frame and row buffers, and a store's reachability
+/// bitmap and pages (DESIGN.md §17).
+pub(crate) const AUDIT_BYTES: usize = EXEC_BYTES + AUDIT_EXTRA + EXPORT_EXTRA + (8 << 20);
 
 /// Whether schema role `r` holds a command with a `blob` parameter, so
 /// may upload.

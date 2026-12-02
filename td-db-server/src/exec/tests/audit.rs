@@ -11,7 +11,7 @@ use td_db::digest;
 use td_db::superblock::FLAG_BARRIER;
 use td_db::verify::{self, Note};
 
-fn audit(e: &Eng<'_>, ex: &mut Executor<'_>) -> (Audited, Vec<Problem>) {
+pub(super) fn audit(e: &Eng<'_>, ex: &mut Executor<'_>) -> (Audited, Vec<Problem>) {
     let snap = e.snapshot().unwrap();
     let mut found = Vec::new();
     let a = ex
@@ -39,7 +39,7 @@ fn physical(s: &SimStorage) -> Vec<String> {
     out
 }
 
-fn call(e: &mut Eng<'_>, ex: &mut Executor<'_>, role: &str, name: &str, a: Vec<MArg>) {
+pub(super) fn call(e: &mut Eng<'_>, ex: &mut Executor<'_>, role: &str, name: &str, a: Vec<MArg>) {
     let st = ex.s.statement(name).unwrap();
     let (o, _) = command(e, ex, role, &[(st, &a, &[])]);
     assert!(matches!(o, Outcome::Committed(_)), "{name}: {o:?}");
@@ -56,7 +56,7 @@ fn raw(e: &mut Eng<'_>, ops: &[Op<'_>]) {
     assert!(matches!(o.results(), [Outcome::Committed(_)]));
 }
 
-const BODIES: [&[u8]; 3] = [
+pub(super) const BODIES: [&[u8]; 3] = [
     b"Subject: lunch on friday\r\n\r\nshall we meet at noon?",
     b"Subject: the quarterly report\r\n\r\nattached, as promised",
     b"no",
@@ -65,7 +65,7 @@ const BODIES: [&[u8]; 3] = [
 /// td-mta's store at version 1 with accounts, mailboxes and mail (its
 /// blobs and trigram documents), migrated to version 2, then written
 /// in both row formats. The version 2 schema and its catalog's store.
-fn populated(d: &Disk, f: impl FnOnce(&mut Eng<'_>, &Schema<'_>, &Catalog, &SDb<'_>)) {
+pub(super) fn populated(d: &Disk, f: impl FnOnce(&mut Eng<'_>, &Schema<'_>, &Catalog, &SDb<'_>)) {
     let src1 = format!("{MTA}{MTA_SEED}");
     let src2 = mta_v2();
     let s1 = schema(&src1);

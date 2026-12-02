@@ -92,6 +92,7 @@ pub enum Kind {
     Activate = 0x26,
     SetBarrier = 0x27,
     Grow = 0x28,
+    Export = 0x29,
     Ready = 0x40,
     Snapshot = 0x41,
     Ended = 0x42,
@@ -141,6 +142,7 @@ pub const KINDS: &[Kind] = &[
     Kind::Activate,
     Kind::SetBarrier,
     Kind::Grow,
+    Kind::Export,
     Kind::Ready,
     Kind::Snapshot,
     Kind::Ended,
@@ -505,6 +507,7 @@ pub enum Admin {
     Activate,
     SetBarrier,
     Grow,
+    Export,
 }
 
 impl Admin {
@@ -519,6 +522,7 @@ impl Admin {
             Admin::Activate => Kind::Activate,
             Admin::SetBarrier => Kind::SetBarrier,
             Admin::Grow => Kind::Grow,
+            Admin::Export => Kind::Export,
         }
     }
 
@@ -533,6 +537,7 @@ impl Admin {
             Kind::Activate => Admin::Activate,
             Kind::SetBarrier => Admin::SetBarrier,
             Kind::Grow => Admin::Grow,
+            Kind::Export => Admin::Export,
             _ => return None,
         })
     }

@@ -410,6 +410,7 @@ fn every_frame_round_trips() {
             Admin::Activate,
             Admin::SetBarrier,
             Admin::Grow,
+            Admin::Export,
         ] {
             for b in [&body[..0], &body[..]] {
                 req(frame_of(|buf| {
@@ -561,6 +562,7 @@ fn kinds_are_numbered_as_designed() {
         (Kind::Now, 0x0C),
         (Kind::Stats, 0x20),
         (Kind::Grow, 0x28),
+        (Kind::Export, 0x29),
         (Kind::Ready, 0x40),
         (Kind::Time, 0x4D),
         (Kind::Status, 0x50),
@@ -578,7 +580,7 @@ fn kinds_are_numbered_as_designed() {
             assert_eq!(k.is_request(), b < 0x40);
         }
     }
-    assert_eq!(KINDS.len(), 45);
+    assert_eq!(KINDS.len(), 46);
     assert_eq!(BODY_MAX, (256 << 10) - 4);
     assert_eq!(CONTINUATION_MAX, 9_052);
 }

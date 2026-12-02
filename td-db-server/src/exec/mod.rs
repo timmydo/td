@@ -19,6 +19,8 @@ mod access;
 mod audit;
 mod build;
 mod eval;
+mod export;
+mod import;
 mod lookup;
 mod merge;
 mod postings;
@@ -46,6 +48,13 @@ pub use audit::{
     empty_state, Audited, Problem, Shown, ALIVE_ROWS, AUDIT_EXTRA, BLOB_BATCH, STOPPED, UNDECODABLE,
 };
 pub use build::{BuildStep, Builder, ProgramStep, Work, BUILD_SLICE, BUSY_MIGRATION};
+pub use export::{
+    export, table_frame, tables_in_order, ExportOf, Exported, CANON_ROW, EXPORT_EXTRA,
+};
+pub use import::{
+    entry as import_entry_at, ColumnFrom, Entry as ImportEntry, ImportRows, RowRefusal, Why,
+    ENTRY_HEAD as IMPORT_ENTRY_HEAD, IMPORT_ROWS,
+};
 use std::cell::RefCell;
 use std::hash::BuildHasher;
 use td_alloc::{Budget, BudgetVec};

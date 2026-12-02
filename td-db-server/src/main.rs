@@ -14,11 +14,18 @@
 //! td-db-server begin|activate|cancel --run DIR
 //! td-db-server verify --run DIR
 //! td-db-server backup --run DIR --out FILE
+//! td-db-server export --run DIR --out FILE
+//! td-db-server export --store FILE --out FILE
+//! td-db-server verify-export --in FILE
+//! td-db-server import --in FILE --store NEW [--schema FILE] [--drop LIST]
+//!     [--size N] [--log N]
 //! td-db-server barrier --run DIR --clear|--set
 //! ```
 //!
-//! `verify` with `--store` checks a store no process serves, with
-//! `--run` the serving one through its admin socket (DESIGN.md §17).
+//! `verify` and `export` with `--store` act on a store no process
+//! serves, with `--run` on the serving one through its admin socket
+//! (DESIGN.md §17). `--drop` names the tables, `TABLE`, and columns,
+//! `TABLE.COLUMN`, comma-separated, an import's target schema dropped.
 //!
 //! Sizes are bytes, or with a `K`, `M` or `G` suffix. Exit status: 0
 //! done (for `serve`, an orderly stop), 1 a failure of the store or
@@ -33,8 +40,11 @@ use std::process::ExitCode;
 use std::time::Duration;
 use td_db_client::schema::SOURCE_MAX;
 use td_db_client::wire::{Admin, BUF};
+use td_db_server::audit::Hex;
 use td_db_server::config::{Config, ADMIN, FILE_MAX};
 use td_db_server::file::{self, NewStore, DEFAULT_SIZE};
+use td_db_server::logical;
+
 use td_db_server::server::admin::{self as adm, Reply, PREPARE_CHUNK};
 use td_db_server::server::{self, Exit, FixedPath, Options};
 
@@ -46,7 +56,11 @@ const USAGE: &str = "usage: td-db-server create --store FILE [--size N] [--log N
        td-db-server verify-backup --in FILE
        td-db-server stats|stop|begin|activate|cancel|verify --run DIR
        td-db-server prepare --run DIR --schema FILE
-       td-db-server backup --run DIR --out FILE
+       td-db-server backup|export --run DIR --out FILE
+       td-db-server export --store FILE --out FILE
+       td-db-server verify-export --in FILE
+       td-db-server import --in FILE --store NEW [--schema FILE] [--drop LIST]
+           [--size N] [--log N]
        td-db-server barrier --run DIR --clear|--set
 ";
 
@@ -86,6 +100,7 @@ struct Flags {
     to: Option<String>,
     input: Option<String>,
     out: Option<String>,
+    drop: Option<String>,
     /// `--clear` or `--set`: the barrier's.
     barrier: Option<bool>,
 }
@@ -125,6 +140,7 @@ fn flags(mut it: impl Iterator<Item = std::ffi::OsString>) -> Option<Flags> {
             "--to" => &mut f.to,
             "--in" => &mut f.input,
             "--out" => &mut f.out,
+            "--drop" => &mut f.drop,
             _ => return None,
         };
         if slot.is_some() {
@@ -150,9 +166,12 @@ fn main() -> ExitCode {
         Some("verify") if f.store.is_some() => verify(&f),
         Some("restore") => restore(&f),
         Some("verify-backup") => verify_backup(&f),
+        Some("export") if f.store.is_some() => export_store(&f),
+        Some("verify-export") => verify_export(&f),
+        Some("import") => import(&f),
         Some(
             c @ ("stats" | "stop" | "prepare" | "begin" | "activate" | "cancel" | "verify"
-            | "backup" | "barrier"),
+            | "backup" | "export" | "barrier"),
         ) => admin(c, &f),
         _ => usage(),
     }
@@ -254,6 +273,97 @@ fn verify_backup(f: &Flags) -> ExitCode {
     }
 }
 
+fn export_store(f: &Flags) -> ExitCode {
+    let (Some(store), Some(out)) = (f.store(), f.out.as_deref()) else {
+        return usage();
+    };
+    match logical::export_store(Path::new(store), Path::new(out), &mut print) {
+        Ok(x) => {
+            print(format_args!(
+                "export of commit {}: {} frames, {} bytes, state {}, sha256 {}",
+                x.header.commit_seq,
+                x.frames,
+                x.bytes,
+                Hex(&x.header.state),
+                Hex(&x.sha256)
+            ));
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(1, format_args!("{store}: {e}")),
+    }
+}
+
+fn verify_export(f: &Flags) -> ExitCode {
+    let Some(input) = f.input.as_deref() else {
+        return usage();
+    };
+    match logical::verify_export(Path::new(input)) {
+        Ok(s) => {
+            print(format_args!(
+                "export of store {} at commit {} version {}: {} frames, {} tables, \
+                 {} rows, {} blobs, state {}, sha256 {}",
+                Hex(&s.header.store_id),
+                s.header.commit_seq,
+                s.header.version,
+                s.frames,
+                s.counts.tables,
+                s.counts.rows,
+                s.counts.blobs,
+                Hex(&s.header.state),
+                Hex(&s.sha256)
+            ));
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(1, format_args!("{input}: {e}")),
+    }
+}
+
+fn import(f: &Flags) -> ExitCode {
+    let (Some(input), Some(store)) = (f.input.as_deref(), f.store()) else {
+        return usage();
+    };
+    let Some(sz) = f.size.as_deref().map_or(Some(DEFAULT_SIZE), size) else {
+        return usage();
+    };
+    let Some(log) = f.log.as_deref().map_or(Some(file::default_log(sz)), size) else {
+        return usage();
+    };
+    let source = match f.schema.as_deref() {
+        Some(p) => match td_fs::read_bounded(Path::new(p), SOURCE_MAX as u64) {
+            Ok(s) => Some(s),
+            Err(e) => return fail(2, format_args!("{p}: {e}")),
+        },
+        None => None,
+    };
+    let o = logical::ImportOptions {
+        input: Path::new(input),
+        store: Path::new(store),
+        schema: source.as_deref(),
+        schema_path: f.schema.as_deref().map(Path::new),
+        drop: f.drop.as_deref().unwrap_or(""),
+        size: sz,
+        log,
+    };
+    match logical::import(&o, &mut print) {
+        Ok(i) => {
+            print(format_args!(
+                "imported commit {} of store {}: {} tables, {} rows, {} left out, \
+                 {} uploads; epoch {}, state {}; the barrier is set",
+                i.summary.header.commit_seq,
+                Hex(&i.summary.header.store_id),
+                i.loaded.tables,
+                i.loaded.rows,
+                i.loaded.dropped,
+                i.loaded.uploads,
+                Hex(&i.store_epoch),
+                Hex(&i.verified.state)
+            ));
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(1, format_args!("{store}: {e}")),
+    }
+}
+
 fn serve(f: &Flags) -> ExitCode {
     let (Some(store), Some(run), Some(config)) = (f.store(), f.run(), f.config.as_deref()) else {
         return usage();
@@ -326,11 +436,16 @@ fn admin(cmd: &str, f: &Flags) -> ExitCode {
                 &mut out,
             )
         }
-        "backup" => {
+        "backup" | "export" => {
             let Some(o) = f.out.as_deref() else {
                 return usage();
             };
-            return backup(&mut s, Path::new(o), &mut buf);
+            let kind = if cmd == "backup" {
+                Admin::Backup
+            } else {
+                Admin::Export
+            };
+            return stream_to(&mut s, kind, Path::new(o), &mut buf);
         }
         "stop" => adm::call(&mut s, Admin::Checkpoint, &[adm::STOP], &mut buf, &mut out),
         "begin" | "activate" | "cancel" => {
@@ -378,9 +493,9 @@ fn admin(cmd: &str, f: &Flags) -> ExitCode {
     }
 }
 
-/// `Backup` into a new file at `out`, removed unless the stream ends in
-/// an ok `Status`.
-fn backup(s: &mut UnixStream, out: &Path, buf: &mut [u8]) -> ExitCode {
+/// `Backup` or `Export` into a new file at `out`, removed unless the
+/// stream ends in an ok `Status`.
+fn stream_to(s: &mut UnixStream, kind: Admin, out: &Path, buf: &mut [u8]) -> ExitCode {
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
         .write(true)
@@ -399,7 +514,7 @@ fn backup(s: &mut UnixStream, out: &Path, buf: &mut [u8]) -> ExitCode {
             }
         }
     };
-    let r = adm::call(s, Admin::Backup, &[], buf, &mut sink);
+    let r = adm::call(s, kind, &[], buf, &mut sink);
     // Anything but an ok `Status` and a synced file removes it.
     let refused = |args: std::fmt::Arguments<'_>| {
         let _ = std::fs::remove_file(out);
@@ -413,13 +528,25 @@ fn backup(s: &mut UnixStream, out: &Path, buf: &mut [u8]) -> ExitCode {
                 (Err(e), _) => refused(format_args!("{}: {e}", out.display())),
                 (Ok(()), Err(e)) => refused(format_args!("{}: {e}", out.display())),
                 (Ok(()), Ok(())) => {
-                    let _ = writeln!(
-                        std::io::stdout(),
-                        "backup of commit {}: {} frames, {} blocks",
-                        adm::u64_at(fields, 0).unwrap_or(0),
-                        adm::u64_at(fields, 8).unwrap_or(0),
-                        adm::u64_at(fields, 16).unwrap_or(0)
-                    );
+                    let _ = if kind == Admin::Export {
+                        writeln!(
+                            std::io::stdout(),
+                            "export of commit {}: {} frames, {} bytes, state {}, sha256 {}",
+                            adm::u64_at(fields, 0).unwrap_or(0),
+                            adm::u64_at(fields, 8).unwrap_or(0),
+                            adm::u64_at(fields, 16).unwrap_or(0),
+                            Hex(fields.get(24..56).unwrap_or_default()),
+                            Hex(fields.get(56..88).unwrap_or_default())
+                        )
+                    } else {
+                        writeln!(
+                            std::io::stdout(),
+                            "backup of commit {}: {} frames, {} blocks",
+                            adm::u64_at(fields, 0).unwrap_or(0),
+                            adm::u64_at(fields, 8).unwrap_or(0),
+                            adm::u64_at(fields, 16).unwrap_or(0)
+                        )
+                    };
                     ExitCode::SUCCESS
                 }
             },

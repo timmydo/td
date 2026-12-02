@@ -13,6 +13,7 @@ pub mod catalog;
 pub mod config;
 pub mod exec;
 pub mod file;
+pub mod logical;
 mod nocow_sys;
 pub mod server;
 
