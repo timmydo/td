@@ -101,7 +101,6 @@ mod tests {
                 },
                 BootPlan {
                     disk: Some(BootDisk::new(absent, false)),
-                    seed: None,
                     mem: "512",
                     target_marker: MARKER,
                     kill_on_marker: true,
@@ -120,7 +119,6 @@ mod tests {
                     devices: Devices::ALL,
                     screen: None,
                     shell: None,
-                    host_login: None,
                 },
                 absent,
                 Duration::from_secs(1),

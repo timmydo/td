@@ -844,7 +844,7 @@ reach the jail.
   with one fingerprint, and td's refusal to write a protected one; `-Y sign`/`verify` crossed. A file copied up and down through a
   command for each client against `td-sshd`, by digest on the far side too, a copy that
   cannot be written, read from its status, and `ssh -s sftp` refused. `openssh-x86-64` is
-  built for this alone, without `scp` or `sftp`:
+  a test peer, built without `scp` or `sftp`:
   a catalog test holds that no shipped image and no other recipe names it, and the
   image's root-tree check holds `/bin/sshd`, OpenSSH's helpers and any OpenSSH store
   item absent. Every form of the image's rendered policy (`td-firstboot`'s
@@ -857,8 +857,7 @@ reach the jail.
   runner holds the driver's count of checks to the number it has, so a leg cannot quietly
   stop running.
 - Boot: `TD-SSHD-OK`, `TD-ROOT-SSH-REFUSED` and the Git clone, push and reclone legs;
-  `td-vm`, `host_login` and other host oracles keep driving the guest from a stock
-  host OpenSSH, so that interoperation is exercised on each integration run.
+  The published server disk accepts stock OpenSSH from a second KVM guest.
   `TD-SSHD-JAIL-OK`, under the autotest token and required by the oracle on both
   profiles, comes from the running daemon's `/proc`: boot health connects with a
   client that does not yet trust the host, so it asks about the host key after the
@@ -877,10 +876,11 @@ reach the jail.
   provisioned key to append the refused key to the account's own
   `~/.ssh/authorized_keys`. A new login with that key must return the
   account's name. The peer also requests a PTY, uploads 2 MiB with
-  `RekeyLimit=1M`, checks the client's completed rekey count, and compares
-  the downloaded file byte for byte. On the published NVMe disk,
-  `qemu-boot-server` uses the host SSH client to exercise PTY allocation,
-  rekey and file transfer with an independent implementation. These boots exercise the
+  `RekeyLimit=1M`, checks the client's rekey diagnostics, and compares
+  both the live echo and the downloaded file byte for byte. A fresh copy of the published disk
+  boots with a NoCloud seed. Its peer runs the recipe-built OpenSSH client
+  with td's glibc, checks both baked and seed keys and requires a second
+  NEWKEYS exchange during the transfer. These boots exercise the
   privileged server paths: `--single-user` exercises no `chroot`, credential switch or
   uid change, and neither do the tests above.
 
@@ -901,7 +901,7 @@ were; `ssh_policy.rs` renders §5's subset; the `sshd` account, its uid and
 `/etc/ssh/ssh_config` is `HashKnownHosts yes`. A host key an earlier deployment minted
 stays valid, and a machine keeps its identity across the cutover.
 
-`openssh-x86-64` stays as `td-ssh-test`'s peer alone. `openssh-x86-64-test` is gone:
+`openssh-x86-64` supplies only SSH test peers. `openssh-x86-64-test` is gone:
 `td-ssh-test` logs in through every program it covered, and what else it held (the
 shipped ELF's RUNPATH, `_FORTIFY_SOURCE` and absent libraries) were claims about an
 artifact no image now carries. Its `sshd -T` reading of the policy became that test's

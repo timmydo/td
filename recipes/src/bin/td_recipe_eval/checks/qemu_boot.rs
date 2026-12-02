@@ -35,7 +35,6 @@ pub(crate) mod encrypted;
 pub(crate) mod encrypted_boot;
 mod feed;
 pub(crate) mod guest_screens;
-mod host_login;
 pub(crate) mod install;
 pub(crate) mod live;
 pub(crate) mod media;
@@ -864,7 +863,6 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
         &initramfs,
         BootPlan {
             disk: None,
-            seed: None,
             mem: "256",
             target_marker: MARKER,
             kill_on_marker: true,
@@ -883,7 +881,6 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
             devices: Devices::ALL,
             screen: None,
             shell: None,
-            host_login: None,
         },
         runner.scratch_dir(),
     )?;
@@ -929,7 +926,6 @@ pub(crate) fn run_erofs(runner: &RecipeCheckRunner) -> Result<(), String> {
         &initramfs,
         BootPlan {
             disk: Some(BootDisk::new(&disk, true)),
-            seed: None,
             mem: "256",
             target_marker: EROFS_MARKER,
             kill_on_marker: true,
@@ -948,7 +944,6 @@ pub(crate) fn run_erofs(runner: &RecipeCheckRunner) -> Result<(), String> {
             devices: Devices::ALL,
             screen: None,
             shell: None,
-            host_login: None,
         },
         runner.scratch_dir(),
     )?;
@@ -1078,7 +1073,6 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
         &init_cpio,
         BootPlan {
             disk: Some(BootDisk::new(&volume, true)),
-            seed: None,
             mem: SYSTEM_GUEST_MEMORY_MIB,
             target_marker: td_boot_protocol::SELECTED_PREVIOUS_MARKER,
             kill_on_marker: true,
@@ -1097,7 +1091,6 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
             devices: Devices::ALL,
             screen: None,
             shell: None,
-            host_login: None,
         },
         runner.scratch_dir(),
     )?;
@@ -1693,7 +1686,6 @@ fn boot_system_once(
         source,
         BootPlan {
             disk: Some(BootDisk::new(volume, false)),
-            seed: None,
             mem: SYSTEM_GUEST_MEMORY_MIB,
             target_marker: GREETER_MARKER,
             kill_on_marker: false,
@@ -1712,7 +1704,6 @@ fn boot_system_once(
             devices: Devices::ALL,
             screen: None,
             shell: None,
-            host_login: None,
         },
         scratch,
         boot_timeout(),
@@ -1739,7 +1730,6 @@ fn boot_failed_target_once(
         init_cpio,
         BootPlan {
             disk: Some(BootDisk::new(volume, false)),
-            seed: None,
             mem: SYSTEM_GUEST_MEMORY_MIB,
             target_marker: SYSTEM_SHUTDOWN_MARKER,
             kill_on_marker: false,
@@ -1758,7 +1748,6 @@ fn boot_failed_target_once(
             devices: Devices::ALL,
             screen: None,
             shell: None,
-            host_login: None,
         },
         scratch,
     )?;
@@ -3070,7 +3059,6 @@ pub(crate) fn run_session(runner: &RecipeCheckRunner) -> Result<(), String> {
         &init_cpio,
         BootPlan {
             disk: Some(BootDisk::new(&disk, false)),
-            seed: None,
             mem: SYSTEM_GUEST_MEMORY_MIB,
             target_marker: GREETER_MARKER,
             kill_on_marker: false,
@@ -3089,7 +3077,6 @@ pub(crate) fn run_session(runner: &RecipeCheckRunner) -> Result<(), String> {
             devices: Devices::ALL,
             screen: None,
             shell: None,
-            host_login: None,
         },
         runner.scratch_dir(),
     )?;
@@ -3287,7 +3274,6 @@ pub(crate) fn run_audio(runner: &RecipeCheckRunner) -> Result<(), String> {
         &init_cpio,
         BootPlan {
             disk: Some(BootDisk::new(&disk, false)),
-            seed: None,
             mem: SYSTEM_GUEST_MEMORY_MIB,
             target_marker: GREETER_MARKER,
             kill_on_marker: true,
@@ -3310,7 +3296,6 @@ pub(crate) fn run_audio(runner: &RecipeCheckRunner) -> Result<(), String> {
             devices: Devices::ALL,
             screen: None,
             shell: Some(&steps),
-            host_login: None,
         },
         runner.scratch_dir(),
     )
@@ -3633,7 +3618,6 @@ pub(crate) fn run_audio_hotplug(runner: &RecipeCheckRunner) -> Result<(), String
         &init_cpio,
         BootPlan {
             disk: Some(BootDisk::new(&disk, false)),
-            seed: None,
             mem: SYSTEM_GUEST_MEMORY_MIB,
             target_marker: GREETER_MARKER,
             kill_on_marker: true,
@@ -3656,7 +3640,6 @@ pub(crate) fn run_audio_hotplug(runner: &RecipeCheckRunner) -> Result<(), String
             devices: Devices::ALL,
             screen: None,
             shell: Some(&steps),
-            host_login: None,
         },
         runner.scratch_dir(),
     )?;
@@ -3760,7 +3743,6 @@ pub(crate) fn run_net(runner: &RecipeCheckRunner) -> Result<(), String> {
         &init_cpio,
         BootPlan {
             disk: Some(BootDisk::new(&disk, false)),
-            seed: None,
             mem: SYSTEM_GUEST_MEMORY_MIB,
             target_marker: GREETER_MARKER,
             kill_on_marker: false,
@@ -3779,7 +3761,6 @@ pub(crate) fn run_net(runner: &RecipeCheckRunner) -> Result<(), String> {
             devices: Devices::ALL,
             screen: None,
             shell: None,
-            host_login: None,
         },
         runner.scratch_dir(),
     )?;
@@ -3915,7 +3896,6 @@ pub(crate) fn run_kexec(runner: &RecipeCheckRunner) -> Result<(), String> {
         &initramfs,
         BootPlan {
             disk: None,
-            seed: None,
             mem: "512",
             target_marker: KEXEC_STAGE2_MARKER,
             kill_on_marker: true,
@@ -3934,7 +3914,6 @@ pub(crate) fn run_kexec(runner: &RecipeCheckRunner) -> Result<(), String> {
             devices: Devices::ALL,
             screen: None,
             shell: None,
-            host_login: None,
         },
         runner.scratch_dir(),
     )?;
@@ -5344,9 +5323,6 @@ struct BootPlan<'a> {
     /// installation fixtures may select AHCI or NVMe.
     /// Probe EROFS images are read-only; system volumes allow @var writes.
     disk: Option<BootDisk<'a>>,
-    /// A NoCloud seed (`nocloud::write_seed`) on the q35 machine's AHCI
-    /// optical drive beside the disk, as `cloud-localds` media is attached.
-    seed: Option<&'a Path>,
     /// Guest RAM in MiB (qemu `-m`). Diskless/probe and standalone kexec boots use
     /// smaller fixed plans; system boots use `SYSTEM_GUEST_MEMORY_MIB` so repeated
     /// selector handoffs retain room after the deployment populates the page cache.
@@ -5395,10 +5371,6 @@ struct BootPlan<'a> {
     /// and the greeter are seen; a marker kill waits for every report, and
     /// a boot that ends without them fails.
     shell: Option<&'a [serial_shell::ShellStep]>,
-    /// SSH logins from the host once the marker is seen, over a loopback
-    /// forward only this plan's user network gets; a marker kill waits for
-    /// them, and the login records its outcome for the caller.
-    host_login: Option<&'a host_login::HostLogin>,
     /// Typed at console prompts as they arrive, over the same serial
     /// socket the shell uses; the marker kill waits for the last.
     answers: Option<&'a serial_shell::ConsoleAnswers<'a>>,
@@ -5568,9 +5540,6 @@ fn boot(
 
 #[derive(Clone, Copy)]
 enum FirmwareAttachment {
-    /// The disk alone on an NVMe controller, as an EC2 Nitro instance's EBS
-    /// root volume is presented.
-    Nvme,
     /// The ordinary disk carries the native installer fixture serial.
     InstalledFixture,
     /// A private decoy precedes the installed disk on the same bus.
@@ -5580,10 +5549,6 @@ enum FirmwareAttachment {
     /// Only an owned regular image in the installer medium-claim oracle.
     WritableUsbFixture,
 }
-
-/// The serial of `FirmwareAttachment::Nvme`'s namespace, within NVMe
-/// Identify's 20 bytes.
-const NVME_ROOT_SERIAL: &str = "td-root-volume";
 
 /// Firmware reads its kernel/initrd from the disk carried by BootPlan.
 #[derive(Clone, Copy)]
@@ -5691,7 +5656,7 @@ fn boot_source(
         source,
         BootSource::Firmware {
             installation_target: Some(_),
-            attachment: FirmwareAttachment::Nvme | FirmwareAttachment::InstalledFixture,
+            attachment: FirmwareAttachment::InstalledFixture,
             ..
         }
     ) {
@@ -6059,11 +6024,7 @@ fn boot_source(
     // with no host network config; 10.0.2.2 is the host's loopback, where the feed
     // listens. virtio-net-pci is the NIC the guest's VIRTIO_NET driver binds; the
     // guest autodetects it (eth0) and brings it up.
-    // A host login adds its one loopback forward to the guest's sshd.
-    if let Some(login) = plan.host_login {
-        cmd.arg("-netdev").arg(login.netdev()?);
-        cmd.args(["-device", QEMU_USER_NET_DEVICE]);
-    } else if plan.user_net || feed.is_some() {
+    if plan.user_net || feed.is_some() {
         cmd.arg("-netdev").arg(QEMU_USER_NETDEV);
         cmd.args(["-device", QEMU_USER_NET_DEVICE]);
     } else {
@@ -6149,20 +6110,6 @@ fn boot_source(
                         Some(1),
                         disk.sector_size,
                     )?;
-                } else if matches!(
-                    source,
-                    BootSource::Firmware {
-                        attachment: FirmwareAttachment::Nvme,
-                        ..
-                    }
-                ) {
-                    DiskBus::Nvme.attach(
-                        &mut cmd,
-                        crate::checks::vm_profile::DRIVE_ID,
-                        NVME_ROOT_SERIAL,
-                        Some(1),
-                        disk.sector_size,
-                    )?;
                 } else {
                     cmd.arg("-device").arg(format!(
                         "{}{}",
@@ -6172,14 +6119,6 @@ fn boot_source(
                 }
             }
         }
-    }
-    // q35's AHCI takes the seed as its first free port. Only a firmware boot
-    // is given one.
-    if let Some(seed) = plan.seed {
-        if !matches!(source, BootSource::Firmware { .. }) {
-            return Err("a NoCloud seed needs a firmware boot's q35 AHCI".into());
-        }
-        cmd.arg("-drive").arg(media::optical_drive_arg(seed));
     }
     if let BootSource::Firmware {
         attachment:
@@ -6235,7 +6174,6 @@ fn boot_source(
         .zip(qmp_path.clone())
         .map(|(expect, path)| ScreenWatch::new(expect, path));
     let mut shell = plan.shell.map(serial_shell::SerialShell::new);
-    let mut host_login = plan.host_login.map(host_login::HostLogin::start);
     let mut responder = plan
         .answers
         .map(|answers| serial_shell::ConsoleResponder::new(answers, CAP));
@@ -6350,17 +6288,6 @@ fn boot_source(
                 ));
             }
         }
-        if let Some(login) = host_login.as_mut() {
-            if let Err(error) = login.poll(evidence.target) {
-                let _ = child.kill();
-                let _ = child.wait();
-                let console = String::from_utf8_lossy(&buf);
-                return Err(format!(
-                    "{error}. Last serial output:\n{}",
-                    tail(&console, 80)
-                ));
-            }
-        }
         // On the VT when the plan says so, else on the serial line.
         let answered = match (responder.as_mut(), vt_typist.as_mut(), serial_port.as_mut()) {
             (Some(responder), Some(typist), _) => {
@@ -6419,7 +6346,6 @@ fn boot_source(
         });
         let waits = screen.as_ref().is_some_and(|watch| !watch.seen)
             || shell.as_ref().is_some_and(|controller| !controller.done())
-            || host_login.as_ref().is_some_and(|login| !login.done())
             || responder
                 .as_ref()
                 .is_some_and(|responder| !responder.done())
@@ -15576,7 +15502,6 @@ mod tests {
         let script = [];
         let plan = |append: &'static str, read_only: bool| BootPlan {
             disk: Some(BootDisk::new(&medium, read_only)),
-            seed: None,
             mem: "64",
             target_marker: "never",
             kill_on_marker: false,
@@ -15595,7 +15520,6 @@ mod tests {
             devices: Devices::ALL,
             screen: None,
             shell: None,
-            host_login: None,
         };
         let kernel = Path::new("/nonexistent/bzImage");
         let live = BootSource::LiveSetup {
@@ -15661,7 +15585,6 @@ mod tests {
         for other in ["screen", "shell", "answers", "input"] {
             let plan = BootPlan {
                 disk: None,
-                seed: None,
                 mem: "64",
                 target_marker: "never",
                 kill_on_marker: false,
@@ -15683,7 +15606,6 @@ mod tests {
                     check: &check,
                 }),
                 shell: (other == "shell").then_some(&shell[..]),
-                host_login: None,
             };
             let source = BootSource::Direct {
                 kernel,

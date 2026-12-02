@@ -4,7 +4,7 @@ use crate::shared::{
 };
 use crate::types::{Recipe, Step};
 
-// Stock OpenSSH Portable, TEST-ONLY: td-ssh-test's peer and nothing else's
+// Stock OpenSSH Portable for the recipe and native boot test peers
 // (td-ssh/DESIGN.md §9). No image holds it, which a catalog test and the image's
 // root-tree check both hold. It stays the no-libcrypto profile, so a
 // peer with internal crypto only. zlib, PAM, Kerberos, PKCS#11, FIDO, libedit and

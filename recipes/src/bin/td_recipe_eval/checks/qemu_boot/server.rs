@@ -1,181 +1,24 @@
-//! Cold-boot the published disk on NVMe and verify OpenSSH interoperability.
-
-use std::fs;
-use std::path::{Path, PathBuf};
-
-use super::host_login::HostLogin;
+//! Headless server metadata and runtime evidence shared by the native boot cases.
 use super::nocloud;
-use super::server_image::{self, Format, ImageInputs};
 use super::{
-    boot_source, boot_timeout, efi, find_qemu, require_selected_deployment, tail,
-    validate_primary_selection, BootDisk, BootPlan, BootResult, BootSource, Devices,
-    FirmwareAttachment, GIT_RUNTIME_MARKER, GREETER_MARKER, RIPGREP_FD_RUNTIME_MARKER,
-    ROOT_SSH_REFUSED_MARKER, SSHD_JAIL_MARKER, SSHD_MARKER, SU_ABSENT_MARKER,
-    SYSTEM_BOOT_SUCCESS_MARKER, SYSTEM_ETC_MUTABLE_MARKER, SYSTEM_ETC_RO_MARKER,
-    SYSTEM_GUEST_MEMORY_MIB, SYSTEM_LOGIN_DIRECTORY_MARKER, SYSTEM_ROOT_RO_MARKER,
+    GIT_RUNTIME_MARKER, GREETER_MARKER, RIPGREP_FD_RUNTIME_MARKER, ROOT_SSH_REFUSED_MARKER,
+    SSHD_JAIL_MARKER, SSHD_MARKER, SU_ABSENT_MARKER, SYSTEM_ETC_MUTABLE_MARKER,
+    SYSTEM_ETC_RO_MARKER, SYSTEM_LOGIN_DIRECTORY_MARKER, SYSTEM_ROOT_RO_MARKER,
     SYSTEM_STATE_OWNER_MARKER, SYSTEM_STATE_WRITABLE_MARKER, TD_BUSD_RUNTIME_MARKER,
     TD_COMPOSITOR_KMS_MARKER, TD_FIREFOX_BOOT_MARKER, TD_INIT_RUNTIME_MARKER,
     TD_JAIL_KILL_REAPS_MARKER, TD_JAIL_SECCOMP_PROBE_MARKER, TD_JAIL_TRANSITION_MARKER,
     TD_LOGIN_RUNTIME_MARKER, TD_PRINCIPALS_MARKER, TD_SANDBOX_KERNEL_MARKER, TD_TXT_RUNTIME_MARKER,
     TD_UTIL_RUNTIME_MARKER, UUTILS_RUNTIME_MARKER,
 };
-use crate::check_runner::RecipeCheckRunner;
-use td_recipe::td_boot_protocol;
-
+use std::path::Path;
 pub(crate) const STEM: &str = "server-x86-64";
 
-const HEALTH_REBOOT_MARKER: &str = td_recipe::shared::SERVER_HEALTH_REBOOT_MARKER;
-const HEALTH_STEADY_MARKER: &str = td_recipe::shared::SERVER_HEALTH_STEADY_MARKER;
-
-const IMAGE_ACCOUNT: &str = "grace";
 /// The hostname the disk image's seed names, not the image's default.
 const SEED_HOSTNAME: &str = "td-seeded";
 const METADATA_NONE_MARKER: &str = "TD-METADATA-NONE";
 const CLOUD_METADATA_NONE_MARKER: &str = "TD-CLOUD-METADATA-NONE";
 /// A boot with no seed and no cloud.
 pub(super) const UNSEEDED: &[&str] = &[METADATA_NONE_MARKER, CLOUD_METADATA_NONE_MARKER];
-/// No display: nothing on a server draws. The direct-boot PC machine keeps
-/// its built-in i8042 keyboard controller, which only q35 can leave out.
-const HEADLESS: Devices = Devices {
-    display: false,
-    keyboard: true,
-};
-
-pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
-    let qemu = find_qemu()?;
-    let firmware = efi::firmware(&qemu)?;
-    let inputs = ImageInputs::build(runner)?;
-    image_boot(runner, &qemu, &firmware, &inputs)?;
-    println!("PASS: published NVMe server disk cold-boots under UEFI and accepts verified OpenSSH logins");
-    Ok(())
-}
-
-fn image_boot(
-    runner: &RecipeCheckRunner,
-    qemu: &str,
-    (code, vars_template): &(PathBuf, PathBuf),
-    inputs: &ImageInputs,
-) -> Result<(), String> {
-    let label = "NVMe image firmware boot";
-    let dir = runner.scratch_dir().join("server-image");
-    match fs::remove_dir_all(&dir) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            return Err(format!("remove stale {}: {error}", dir.display()));
-        }
-        _ => {}
-    }
-    fs::create_dir(&dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
-    let client = dir.join("ssh-client");
-    let login = HostLogin::prepare(&client, STEM, IMAGE_ACCOUNT)?;
-    let identity = server_image::root_owned_identity(runner)?;
-    let disk = dir.join("server.img");
-    let id = server_image::compose(
-        inputs,
-        &identity,
-        login.account(),
-        server_image::DEFAULT_DISK_GIB * 1024 * 1024 * 1024,
-        Format::Raw,
-        &dir,
-        &disk,
-    )?;
-    // As `cloud-localds` writes one: the hostname in meta-data, keys in
-    // user-data under a user whose name the baked account overrides, and
-    // a key of a type the server does not admit, which is skipped.
-    let seed = dir.join("seed.iso");
-    write_server_seed(&seed, &login.seed_key()?)?;
-    let vars = dir.join("vars.fd");
-    efi::copy_input(vars_template, &vars)?;
-    println!(
-        "   [qemu-boot-server] firmware cold-boots the composed NVMe image {} (deployment {id})",
-        disk.display()
-    );
-    let result = boot_source(
-        qemu,
-        BootSource::Firmware {
-            code,
-            vars: &vars,
-            attachment: FirmwareAttachment::Nvme,
-            installation_target: None,
-        },
-        BootPlan {
-            disk: Some(BootDisk::new(&disk, false)),
-            seed: Some(&seed),
-            mem: SYSTEM_GUEST_MEMORY_MIB,
-            target_marker: HEALTH_STEADY_MARKER,
-            kill_on_marker: true,
-            extra_append: "",
-            user_net: true,
-            audio: false,
-            physical_input: None,
-            capture_firefox_audio: false,
-            audio_switch: None,
-            tpm_socket: None,
-            side_channel: None,
-            answers: None,
-            cut: false,
-            keep_console: None,
-            screens: None,
-            devices: HEADLESS,
-            screen: None,
-            shell: None,
-            host_login: Some(&login),
-        },
-        &dir,
-        boot_timeout(),
-    )?;
-    println!(
-        "   [qemu-boot-server] {label} elapsed: {:.2}s",
-        result.elapsed.as_secs_f64()
-    );
-    // The volume partition of the NVMe namespace, not a virtio disk.
-    let on_nvme = result.console.lines().any(|line| {
-        line.starts_with("TD-BOOT-VOLUME ") && line.trim_end().ends_with(" /dev/nvme0n1p2")
-    });
-    if !on_nvme {
-        return Err(format!(
-            "the {label} did not find its volume on the NVMe disk. Last serial \
-                     output:\n{}",
-            tail(&result.console, 80)
-        ));
-    }
-    validate_primary_selection(&result, label)?;
-    require_selected_deployment(
-        &result,
-        td_boot_protocol::SELECTED_CURRENT_MARKER,
-        &id,
-        label,
-    )?;
-    let evidence = &result.evidence;
-    let rebooted = result
-        .console
-        .lines()
-        .any(|line| super::reports_marker(line, HEALTH_REBOOT_MARKER));
-    if evidence.kernel_panic
-        || !evidence.boot_success
-        || !evidence.target
-        || !evidence.initramfs_freed
-        || !result.marker_killed
-        || rebooted
-        || !evidence.firstboot_new
-        || !evidence.sshd
-        || evidence.host_key.is_none()
-    {
-        return Err(format!(
-            "the {label} did not free its initramfs, mint a new identity, start td-sshd, record \
-             health \
-             {SYSTEM_BOOT_SUCCESS_MARKER:?} and reach {HEALTH_STEADY_MARKER:?} - {}. \
-             Last serial output:\n{}",
-            result.reason,
-            tail(&result.console, 80)
-        ));
-    }
-    no_attempt_state(&result, label)?;
-    no_desktop(&result, label)?;
-    validate_seeded(&result, label)?;
-    login.verdict(evidence.host_key.as_deref())?;
-    fs::remove_dir_all(&dir).map_err(|error| format!("remove {}: {error}", dir.display()))
-}
-
 pub(super) fn write_server_seed(path: &Path, key: &str) -> Result<(), String> {
     let user = format!(
         "#cloud-config\n\
@@ -188,7 +31,7 @@ pub(super) fn write_server_seed(path: &Path, key: &str) -> Result<(), String> {
     );
     nocloud::write_seed(
         path,
-        &format!("instance-id: td-qemu-boot-server\nlocal-hostname: {SEED_HOSTNAME}\n"),
+        &format!("instance-id: td-native-server\nlocal-hostname: {SEED_HOSTNAME}\n"),
         &user,
     )
 }
@@ -200,41 +43,6 @@ pub(super) fn seeded_markers(device: &str) -> [String; 4] {
         format!("TD-HOSTNAME-READY {SEED_HOSTNAME}"),
         "TD-CLOUD-METADATA-SKIPPED nocloud".to_string(),
     ]
-}
-
-/// The seed, /dev/sr0 on q35's AHCI, was read once, its hostname
-/// taken and applied, one key written and the RSA key skipped, and the
-/// cloud sources stood aside.
-fn validate_seeded(result: &BootResult, label: &str) -> Result<(), String> {
-    let expected = seeded_markers("/dev/sr0");
-    let metadata: Vec<&str> = result
-        .console
-        .lines()
-        .map(str::trim_end)
-        .filter(|line| {
-            line.starts_with("TD-METADATA-")
-                || line.starts_with("TD-CLOUD-METADATA-")
-                || line.starts_with("TD-HOSTNAME-READY ")
-        })
-        .collect();
-    if !super::reports_markers(&metadata, &expected) {
-        return Err(format!(
-            "the {label} should have reported {expected:?} for its NoCloud seed, but \
-             reported {metadata:?}. Last serial output:\n{}",
-            tail(&result.console, 80)
-        ));
-    }
-    Ok(())
-}
-
-fn no_attempt_state(result: &BootResult, label: &str) -> Result<(), String> {
-    if result.evidence.attempt_consumed || result.evidence.attempts_exhausted {
-        return Err(format!(
-            "the {label} consumed or exhausted a boot-attempt budget. Last serial output:\n{}",
-            tail(&result.console, 80)
-        ));
-    }
-    Ok(())
 }
 
 pub(super) fn missing_runtime_marker(evidence: &super::ConsoleEvidence) -> Option<&'static str> {
@@ -264,16 +72,6 @@ pub(super) fn missing_runtime_marker(evidence: &super::ConsoleEvidence) -> Optio
     required
         .into_iter()
         .find_map(|(seen, marker)| (!seen).then_some(marker))
-}
-
-fn no_desktop(result: &BootResult, label: &str) -> Result<(), String> {
-    if let Some(marker) = desktop_marker(&result.evidence) {
-        return Err(format!(
-            "the server's {label} printed desktop evidence {marker}. Last serial output:\n{}",
-            tail(&result.console, 80)
-        ));
-    }
-    Ok(())
 }
 
 pub(super) fn desktop_marker(evidence: &super::ConsoleEvidence) -> Option<&'static str> {

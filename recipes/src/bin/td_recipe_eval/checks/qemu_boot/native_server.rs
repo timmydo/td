@@ -164,7 +164,7 @@ fn published(
     let (code, vars) = firmware(runner, root)?;
     let disk_dir = TempDir::new_in(root, "disk").map_err(|e| error("create disk fixture", e))?;
     let root = disk_dir.path();
-    let peer = peer::Peer::published(runner, root, "grace")?;
+    let peer = peer::Peer::published(runner, root, "grace", None)?;
     let account =
         ProvisionedAccount::new(super::server::STEM, "grace", peer.public_key.trim_end())?;
     let disk = peer::child(root, "server.img")?;
@@ -191,26 +191,52 @@ fn published(
         metadata: None,
         peer: Some(&peer),
     };
-    machine.boot(
-        "",
-        &[
-            "efi: EFI v2.7 by EDK II",
-            &partition,
-            &selected,
-            KEXEC,
-            "TD-PRIMARY-PROFILE-READY grace",
-            TD_FIRSTBOOT_NEW_MARKER,
-            SYSTEM_ROOT_RO_MARKER,
-            SYSTEM_STATE_WRITABLE_MARKER,
-            SYSTEM_BOOT_SUCCESS_MARKER,
-            SERVER_HEALTH_STEADY_MARKER,
-        ],
-        End::Cut,
-    )?;
+    let markers = [
+        "efi: EFI v2.7 by EDK II",
+        &partition,
+        &selected,
+        KEXEC,
+        "TD-PRIMARY-PROFILE-READY grace",
+        TD_FIRSTBOOT_NEW_MARKER,
+        SYSTEM_ROOT_RO_MARKER,
+        SYSTEM_STATE_WRITABLE_MARKER,
+        SYSTEM_BOOT_SUCCESS_MARKER,
+        SERVER_HEALTH_STEADY_MARKER,
+    ];
+    {
+        let seeded_dir =
+            TempDir::new_in(root, "seeded").map_err(|e| error("create seeded disk fixture", e))?;
+        let seeded_root = seeded_dir.path();
+        let baked = peer::child(root, "metadata")?;
+        let seeded_peer = peer::Peer::published(runner, seeded_root, "grace", Some(&baked))?;
+        if seeded_peer.public_key == peer.public_key {
+            return Err(message("NoCloud and baked SSH keys must differ"));
+        }
+        let seed = peer::child(seeded_root, "seed.iso")?;
+        super::server::write_server_seed(&seed, seeded_peer.public_key.trim_end())?;
+        let digest = crate::sha256::sha256_file(&seed).map_err(|e| error("hash seed", e))?;
+        let copy = peer::child(seeded_root, "server.img")?;
+        crate::checks::bundle::copy_sparse_new(&disk, &copy)
+            .map_err(|e| error("copy published disk before first boot", e))?;
+        let expected = super::server::seeded_markers("/dev/vdb");
+        let metadata = expected.each_ref().map(String::as_str);
+        Machine {
+            volume: &copy,
+            seed: Some(&seed),
+            metadata: Some(&metadata),
+            peer: Some(&seeded_peer),
+            ..machine
+        }
+        .boot("", &markers, End::Cut)?;
+        if crate::sha256::sha256_file(&seed).map_err(|e| error("rehash seed", e))? != digest {
+            return Err(message("published disk boot modified its NoCloud seed"));
+        }
+    }
+    machine.boot("", &markers, End::Cut)?;
     let iso_dir = TempDir::new_in(scratch.path(), "optical")
         .map_err(|e| error("create optical fixture", e))?;
     let root = iso_dir.path();
-    let peer = peer::Peer::published(runner, root, "hedy")?;
+    let peer = peer::Peer::published(runner, root, "hedy", None)?;
     let account = ProvisionedAccount::new(super::server::STEM, "hedy", peer.public_key.trim_end())?;
     let iso = peer::child(root, "server.iso")?;
     let id = super::server_image::compose_iso(inputs, &account, root, &iso)?;
@@ -633,7 +659,7 @@ impl Machine<'_> {
         let start = Instant::now();
         let timeout = super::boot_timeout();
         let checks = match self.source {
-            Source::Ovmf { .. } => Checks::Published,
+            Source::Ovmf { .. } => Checks::Published(self.metadata),
             Source::Linux { .. } => Checks::Fixture(self.metadata),
         };
         let key = observe(&mut serial, markers, end, start, timeout, checks)
@@ -731,7 +757,7 @@ impl Drop for Guest {
 }
 
 enum Checks<'a> {
-    Published,
+    Published(Option<&'a [&'a str]>),
     Fixture(Option<&'a [&'a str]>),
 }
 
@@ -747,8 +773,7 @@ fn observe(
 ) -> Result<Option<Fingerprint>, String> {
     let mut records = Records {
         seeded: match checks {
-            Checks::Published => None,
-            Checks::Fixture(metadata) => metadata,
+            Checks::Published(metadata) | Checks::Fixture(metadata) => metadata,
         },
         ..Records::default()
     };
@@ -819,7 +844,9 @@ fn observe(
             return Err(error("server did not report metadata record", missing));
         }
         match checks {
-            Checks::Published if !(records.evidence.initramfs_freed && records.evidence.sshd) => {
+            Checks::Published(_)
+                if !(records.evidence.initramfs_freed && records.evidence.sshd) =>
+            {
                 return Err(message(
                     "published server did not free its initramfs and start sshd",
                 ));
@@ -829,7 +856,7 @@ fn observe(
                     return Err(error("healthy server did not report", marker));
                 }
             }
-            Checks::Published => {}
+            Checks::Published(_) => {}
         }
     }
     Ok(records.key)

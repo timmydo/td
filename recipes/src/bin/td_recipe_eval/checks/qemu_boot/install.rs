@@ -2602,7 +2602,6 @@ pub(super) fn target_plan<'a>(target: &'a TargetDisk, marker: &'a str) -> BootPl
 pub(super) fn plan<'a>(path: &'a Path, read_only: bool, marker: &'a str) -> BootPlan<'a> {
     BootPlan {
         disk: Some(BootDisk::new(path, read_only)),
-        seed: None,
         mem: "2048",
         target_marker: marker,
         kill_on_marker: true,
@@ -2621,7 +2620,6 @@ pub(super) fn plan<'a>(path: &'a Path, read_only: bool, marker: &'a str) -> Boot
         devices: Devices::ALL,
         screen: None,
         shell: None,
-        host_login: None,
     }
 }
 
@@ -3861,7 +3859,7 @@ mod tests {
             BootSource::Firmware {
                 code: absent,
                 vars: absent,
-                attachment: FirmwareAttachment::Nvme,
+                attachment: FirmwareAttachment::InstalledFixture,
                 installation_target: Some(&target),
             },
             plan(absent, true, protocol::INSTALL_MARKER),

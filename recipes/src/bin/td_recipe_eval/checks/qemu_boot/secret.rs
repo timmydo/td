@@ -148,7 +148,6 @@ pub(crate) fn run_system(
             &initramfs,
             BootPlan {
                 disk: Some(BootDisk::new(&volume, false)),
-                seed: None,
                 mem: SYSTEM_GUEST_MEMORY_MIB,
                 target_marker: &marker,
                 kill_on_marker: cut,
@@ -167,7 +166,6 @@ pub(crate) fn run_system(
                 devices: Devices::ALL,
                 screen: None,
                 shell: None,
-                host_login: None,
             },
             runner.scratch_dir(),
             Duration::from_secs(600),
@@ -397,7 +395,6 @@ pub(crate) fn run(
                         .filter(|_| name.starts_with("tpm-"))
                         .map(|path| BootDisk::new(path, *name != "tpm-seal"))
                 },
-                seed: None,
                 mem: "512",
                 target_marker: fixture::PASS,
                 kill_on_marker: false,
@@ -425,7 +422,6 @@ pub(crate) fn run(
                 devices: Devices::ALL,
                 screen: None,
                 shell: None,
-                host_login: None,
             },
             runner.scratch_dir(),
             Duration::from_secs(if desktop { 300 } else { 180 }),
@@ -592,7 +588,6 @@ fn run_powercuts(
             &archive,
             BootPlan {
                 disk: Some(BootDisk::new(&disk, false)),
-                seed: None,
                 mem: "512",
                 target_marker: &marker,
                 kill_on_marker: cut,
@@ -606,7 +601,6 @@ fn run_powercuts(
                 side_channel: None,
                 screen: None,
                 shell: None,
-                host_login: None,
                 answers: None,
                 cut: false,
                 keep_console: None,

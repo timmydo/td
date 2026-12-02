@@ -1,4 +1,4 @@
-//! A NoCloud seed for `qemu-boot-server` (td-svc/DESIGN.md §10, "Instance
+//! A NoCloud seed for `native-boot-server` (td-svc/DESIGN.md §10, "Instance
 //! metadata"): an ISO 9660 volume labelled `cidata` whose root holds
 //! `meta-data` and `user-data`, named by Rock Ridge as `cloud-localds` and
 //! `genisoimage -volid cidata -rock` write it. The engine's installer writer

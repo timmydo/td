@@ -654,6 +654,9 @@ composed deployment on its fresh RAM volume. For each image a second KVM
 guest checks the baked SSH account and key against the console fingerprint.
 It exercises service status and log access, refusal of service control,
 an account-owned SSH key, a PTY and a 2 MiB transfer across a rekey.
+A fresh copy of the published disk also boots with a read-only NoCloud
+seed. A private peer uses the recipe-built OpenSSH client for the same
+session checks and must authenticate with both the seed and baked keys.
 The step also boots the server selector directly and checks a
 synced write across two cold boots of a private Btrfs disk. A first boot
 with a read-only NoCloud disk verifies the hostname and the exact installed
@@ -699,7 +702,7 @@ The tier then warms the system
 image's inputs and exports the declared Flathub refs into the host's feed (`warm
 --flathub`, APPLICATIONS.md §W.9), which the oracles' guests fetch
 Firefox and its runtime from, then runs
-`qemu-boot-system`, `qemu-boot-server`, `qemu-boot-audio`,
+`qemu-boot-system`, `qemu-boot-audio`,
 `qemu-boot-audio-hotplug`, `qemu-deploy-rollback`, `qemu-admin-update`, `qemu-remote-desktop`,
 `qemu-boot-live` and `qemu-install-system`, each with a banner saying what it proves, its
 outcome and wall time, recorded in the check history as

@@ -1879,9 +1879,9 @@ virtio-net, NVMe and gVNIC for GCE, with KVM guest support. td-boot
 finds the volume on any of their disks (`sd*`, `nvme*`, `vd*`), and
 td-netd's watcher leases an address on any Ethernet interface backed
 by a device and renews it at half its lifetime. The console is `ttyS0`
-at 115200 baud, the serial port all three expose. `qemu-boot-server`
-boots the image from an NVMe disk, as Nitro attaches an EBS root
-volume; no cloud boot is tested.
+at 115200 baud, the serial port all three expose. `native-boot-server`
+cold-boots the published disk on virtio under OVMF. Azure and EC2
+metadata interoperability runs against private fixtures.
 
 Each cloud takes the image as a UEFI disk with Secure Boot off, since
 the EFI-stub kernel is unsigned. Azure: upload the `--vhd` image as a
@@ -1979,14 +1979,13 @@ Secure Boot is off, and read a server's unencrypted volume
 trusted as whoever can write the medium, and a seed attached to a live
 boot adds keys for the same reason.
 
-`qemu-boot-server`'s disk-image boot attaches a seed on q35's AHCI
-optical drive. Its `meta-data` names the host `td-seeded`, and its
+`native-boot-server` attaches a read-only NoCloud seed disk to a fresh
+copy of the published server disk. Its `meta-data` names the host `td-seeded`, and its
 `user-data` offers a key made for the run, under another user's name,
 and an RSA key. The boot must report the RSA key skipped, the seed
-applied from `/dev/sr0` with one key, and `TD-HOSTNAME-READY
-td-seeded`, and the run's key must log in as the image's account.
-The native server check attaches the same seed format as a read-only
-virtio disk. It checks the records for `/dev/vdb` and requests the
+applied from `/dev/vdb` with one key and `TD-HOSTNAME-READY
+td-seeded`. A diskless OpenSSH peer logs in as the image's account
+with each of the seed and baked keys. A direct boot also requests the
 `td.test.nocloud-key` boot probe, which hashes the live key file sshd
 reads. Its digest must match the single offered Ed25519 key and newline.
 On the same boot, `td.test.isolated-network` reads the status written by

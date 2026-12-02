@@ -16,6 +16,17 @@ use std::{
 };
 use td_engine::cpio::{Entry, Kind};
 
+/// Bytes that are not their own neighbours, so a dropped or repeated block shows.
+fn payload() -> Result<Vec<u8>, String> {
+    let mut bytes = td_engine::allocation::filled(2 * 1024 * 1024, 0).map_err(|_| String::new())?;
+    let mut state = 0xcbf2_9ce4_8422_2325u64;
+    for byte in &mut bytes {
+        state = state.wrapping_mul(0x0000_0100_0000_01b3) ^ (state >> 29);
+        *byte = state as u8;
+    }
+    Ok(bytes)
+}
+
 const INIT: &[u8] = br#"#!/bin/sh
 set -e
 export PATH=/bin HOME=/root USER=root
@@ -25,24 +36,35 @@ export PATH=/bin HOME=/root USER=root
 /bin/td-netd up eth0
 /bin/td-ssh-keygen -q -t ed25519 -N '' -f /run/stranger
 account=$(/bin/td-util cat /root/account)
+transport() {
+    if [ -f /run/openssh ]; then
+        /run/ld-linux-x86-64.so.2 --library-path /run /run/openssh -o LogLevel=ERROR "$@"
+    else
+        /bin/td-ssh "$@"
+    fi
+}
 client() {
-    /bin/td-ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/run/known "$@"
+    transport -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/run/known "$@"
 }
 ssh() {
     client -i "$1" "${2:-$account}@192.0.2.2" id -un
 }
+cr=$(/bin/td-util printf '\r')
+refused() {
+    rc=0
+    diagnostic=$(ssh "$1" "$2" 2>&1) || rc=$?
+    [ "$rc" = 255 ] && [ "${diagnostic%"$cr"}" = "$2@192.0.2.2: Permission denied (publickey)." ]
+}
 who=$(ssh /root/metadata)
 [ "$who" = "$account" ]
 identity=/root/metadata
+if [ -f /run/openssh ]; then [ -f /root/provisioned ]; fi
 if [ -f /root/provisioned ]; then
     identity=/root/provisioned
     who=$(ssh "$identity")
     [ "$who" = "$account" ]
 fi
-rc=0
-ssh "$identity" root > /run/refusal 2>&1 || rc=$?
-[ "$rc" = 255 ]
-[ "$(/bin/td-util cat /run/refusal)" = "root@192.0.2.2: Permission denied (publickey)." ]
+refused "$identity" root
 echo TD-PEER-LOGIN-OK
 read host kind blob < /run/known
 [ "$host" = 192.0.2.2 ]
@@ -50,10 +72,7 @@ read host kind blob < /run/known
 echo "$kind $blob" > /run/server.pub
 set -- $(/bin/td-ssh-keygen -l -f /run/server.pub)
 echo "TD-PEER-HOSTKEY $2"
-rc=0
-ssh /run/stranger > /run/refusal 2>&1 || rc=$?
-[ "$rc" = 255 ]
-[ "$(/bin/td-util cat /run/refusal)" = "$account@192.0.2.2: Permission denied (publickey)." ]
+refused /run/stranger "$account"
 echo TD-PEER-STRANGER-REFUSED
 if [ -f /root/session-payload ]; then
     session() { client -i "$identity" -l "$account" "$@"; }
@@ -71,15 +90,26 @@ if [ -f /root/session-payload ]; then
     pty=$(session -tt 192.0.2.2 '/bin/td-util readlink /proc/self/fd/0' </dev/null)
     case "$pty" in /dev/pts/[0-9]*) ;; *) exit 1 ;; esac
     echo TD-PEER-PTY-OK
-    session -v -o RekeyLimit=1M 192.0.2.2 '/bin/cat > copied-payload' < /root/session-payload 2> /run/rekey
+    session -v -o RekeyLimit=1M 192.0.2.2 '/bin/tee copied-payload' < /root/session-payload > /run/echoed 2> /run/rekey
+    /bin/td-util cmp /root/session-payload /run/echoed
     rekeyed=no
+    initial=no
     while read -r level action count unit; do
+        count=${count%"$cr"}
+        if [ "$level $action $count" = 'debug1: SSH2_MSG_NEWKEYS sent' ] && [ -z "$unit" ]; then
+            if [ "$initial" = yes ]; then rekeyed=openssh; fi
+            initial=yes
+        fi
         if [ "$level" = debug1: ] && [ "$action" = rekeyed ] && [ "$unit" = times ] && [ "$count" -gt 0 ]; then rekeyed=yes; fi
     done < /run/rekey
-    [ "$rekeyed" = yes ]
+    [ "$rekeyed" != no ]
     session 192.0.2.2 '/bin/cat copied-payload && /bin/rm copied-payload' > /run/received
     /bin/td-util cmp /root/session-payload /run/received
-    echo TD-PEER-REKEY-COPY-OK
+    if [ "$rekeyed" = openssh ]; then
+        echo TD-PEER-OPENSSH-REKEY-COPY-OK
+    else
+        echo TD-PEER-REKEY-COPY-OK
+    fi
 fi
 /bin/td-init reboot -f
 "#;
@@ -123,7 +153,7 @@ pub(super) struct Peer {
     pub(super) cloud: Option<&'static str>,
     kernel: PathBuf,
     initrd: PathBuf,
-    sessions: bool,
+    session_marker: Option<&'static str>,
 }
 
 pub(in super::super) fn child(parent: &Path, leaf: &str) -> Result<PathBuf, String> {
@@ -243,7 +273,7 @@ impl Peer {
             public_key,
             kernel,
             initrd,
-            sessions: false,
+            session_marker: None,
         })
     }
 
@@ -251,20 +281,44 @@ impl Peer {
         runner: &RecipeCheckRunner,
         root: &Path,
         account: &str,
+        baked: Option<&Path>,
     ) -> Result<Self, String> {
         let mut peer = Self::prepare(runner, root, account, None)?;
-        let payload = super::super::host_login::payload()?;
+        let payload = payload()?;
         let archive = td_engine::cpio::build(&[file("root/session-payload", 0o400, &payload)])?;
-        let len = fs::metadata(&peer.initrd)
+        peer.append_archive(&archive)?;
+        peer.session_marker = Some("TD-PEER-REKEY-COPY-OK");
+        if let Some(baked) = baked {
+            let read =
+                |path: &Path| fs::read(path).map_err(|e| error("read stock SSH peer input", e));
+            let ssh = read(&child(&output(runner, "openssh-x86-64")?, "bin/ssh")?)?;
+            let glibc = child(
+                &output(runner, "glibc-x86-64")?,
+                crate::checks::rust_toolchain::GLIBC_STAGE,
+            )?;
+            let loader = read(&child(&glibc, "lib/ld-linux-x86-64.so.2")?)?;
+            let libc = read(&child(&glibc, "lib/libc.so.6")?)?;
+            let secret = read(baked)?;
+            peer.append_archive(&td_engine::cpio::build(&[
+                file("run/openssh", 0o755, &ssh),
+                file("run/ld-linux-x86-64.so.2", 0o755, &loader),
+                file("run/libc.so.6", 0o755, &libc),
+                file("root/provisioned", 0o600, &secret),
+            ])?)?;
+            peer.session_marker = Some("TD-PEER-OPENSSH-REKEY-COPY-OK");
+        }
+        Ok(peer)
+    }
+
+    fn append_archive(&self, archive: &[u8]) -> Result<(), String> {
+        let len = fs::metadata(&self.initrd)
             .map_err(|e| error("stat peer archive", e))?
             .len();
         super::super::append_initramfs(
-            &peer.initrd,
+            &self.initrd,
             usize::try_from(len).map_err(|e| error("peer archive size", e))?,
-            &archive,
-        )?;
-        peer.sessions = true;
-        Ok(peer)
+            archive,
+        )
     }
 
     fn spawn(
@@ -337,16 +391,30 @@ impl Peer {
             "TD-PEER-SERVICE-OBSERVED",
             "TD-PEER-ACCOUNT-KEY-OK",
             "TD-PEER-PTY-OK",
-            "TD-PEER-REKEY-COPY-OK",
+            self.session_marker.unwrap_or_default(),
         ];
         observe(
             &mut serial,
-            if self.sessions { &published } else { &basic },
+            if self.session_marker.is_some() {
+                &published
+            } else {
+                &basic
+            },
             End::Reboot,
             start,
             timeout,
             super::Checks::Fixture(None),
         )?;
         child.wait_reset(start, timeout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_transfer_crosses_the_rekey_limit_and_shows_a_moved_block() {
+        let bytes = super::payload().unwrap();
+        assert_eq!(bytes.len(), 2 * 1024 * 1024);
+        assert_ne!(bytes.get(..4096), bytes.get(4096..8192));
     }
 }

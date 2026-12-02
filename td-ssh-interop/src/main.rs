@@ -39,7 +39,7 @@ const TRANSFER_BYTES: usize = 4 * 1024 * 1024;
 const DIGEST_FLAG: &str = "--digest";
 const EMIT_FLAG: &str = "--emit";
 const FOREVER_FLAG: &str = "--forever";
-/// `cat`, which this sandbox's login has none of: the booted image's own is `host_login`'s.
+/// `cat`, which this sandbox's login has none of: the native server boot checks the image's own.
 const COPY_FLAG: &str = "--copy";
 /// What each multiplexed session sends, and how many there are: together more
 /// outstanding than a rekey may hold back, on a connection that keeps rekeying.

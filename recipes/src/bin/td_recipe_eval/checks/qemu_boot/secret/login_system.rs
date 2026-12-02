@@ -572,7 +572,6 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
             },
             BootPlan {
                 disk: Some(BootDisk::new(&volume, false)),
-                seed: None,
                 mem: SYSTEM_GUEST_MEMORY_MIB,
                 target_marker: &marker,
                 kill_on_marker: cut,
@@ -591,7 +590,6 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
                 devices: Devices::ALL,
                 screen: None,
                 shell: None,
-                host_login: None,
             },
             runner.scratch_dir(),
             PHASE_TIMEOUT,

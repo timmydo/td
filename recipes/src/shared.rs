@@ -1107,8 +1107,7 @@ pub const GIT_RUNTIME_MARKER: &str = "TD-GIT-RUN-OK";
 /// file, and remote exec. Not the rest of the daemon: the child that reads an account's
 /// own keys (this key's file comes first, and the search stops there), the signer's
 /// jail (no rekey), PTY or a file copied. The native server's diskless SSH peer
-/// exercises all four. The NVMe server boot checks rekey, PTY and file transfer
-/// with the host SSH client.
+/// exercises all four, including with stock OpenSSH on the seeded disk boot.
 pub const SSHD_MARKER: &str = "TD-SSHD-OK";
 
 /// Printed by the root-owned health target, only under the QEMU autotest token, after it

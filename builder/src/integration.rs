@@ -55,7 +55,7 @@ const STEPS: &[Step] = &[
     Step {
         name: NATIVE_SERVER,
         argv: &[],
-        proves: "OVMF cold-boots the published server disk and optical live ISO on KVM and a peer logs in with each baked key; the KVM server provisions a NoCloud seed, obtains an isolated DHCP lease and DNS answer, provisions Azure and EC2 against private metadata peers and verifies provisioned and metadata keys over guest-to-guest SSH, retains Btrfs state after power loss, keeps a healthy candidate across reboot and rolls a failed candidate back",
+        proves: "OVMF cold-boots the published server disk and optical live ISO on KVM and a peer logs in with each baked key and stock OpenSSH exercises the seeded published disk; the KVM server provisions a NoCloud seed, obtains an isolated DHCP lease and DNS answer, provisions Azure and EC2 against private metadata peers and verifies provisioned and metadata keys over guest-to-guest SSH, retains Btrfs state after power loss, keeps a healthy candidate across reboot and rolls a failed candidate back",
     },
     Step {
         name: NATIVE_UEFI,
@@ -84,11 +84,6 @@ const STEPS: &[Step] = &[
         proves: "the system image boots to its services and session, installs Firefox \
                  through root's application-cache operation, and serves td-software's \
                  install and status requests from its control socket",
-    },
-    Step {
-        name: "qemu-boot-server",
-        argv: &["qemu-boot-server"],
-        proves: "the published NVMe server disk boots under UEFI, reads its AHCI NoCloud seed and accepts host OpenSSH logins",
     },
     Step {
         name: "qemu-boot-audio",
@@ -571,7 +566,7 @@ mod tests {
         assert_eq!(code, 0);
         assert!(
             line.contains(
-                "of 17 oracle(s), 8 passed (0 from the memo), 1 unprovisioned, 0 failed, 8 not run"
+                "of 16 oracle(s), 8 passed (0 from the memo), 1 unprovisioned, 0 failed, 7 not run"
             ),
             "{line}"
         );
@@ -597,7 +592,7 @@ mod tests {
         let (line, code) = verdict(&warm_gap);
         assert_eq!(code, td_engine::exit::EXIT_UNPROVISIONED);
         assert!(
-            line.contains("0 passed (0 from the memo), 0 unprovisioned, 0 failed, 17 not run"),
+            line.contains("0 passed (0 from the memo), 0 unprovisioned, 0 failed, 16 not run"),
             "{line}"
         );
         // Every oracle from the memo, warm skipped: a pass that booted nothing,
@@ -611,7 +606,6 @@ mod tests {
             (NATIVE_UEFI, Outcome::Pass, s(1)),
             (NATIVE_INSTALL, Outcome::Pass, s(1)),
             ("qemu-boot-system", Outcome::Memo, s(0)),
-            ("qemu-boot-server", Outcome::Memo, s(0)),
             ("qemu-boot-audio", Outcome::Memo, s(0)),
             ("qemu-boot-audio-hotplug", Outcome::Memo, s(0)),
             ("qemu-deploy-rollback", Outcome::Memo, s(0)),
@@ -623,7 +617,7 @@ mod tests {
         let (line, code) = verdict(&all_memo);
         assert_eq!(code, 0);
         assert!(
-            line.contains("16 passed (9 from the memo), 0 unprovisioned"),
+            line.contains("15 passed (8 from the memo), 0 unprovisioned"),
             "{line}"
         );
         assert_eq!(Outcome::Memo.word(), "memo");

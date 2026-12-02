@@ -752,10 +752,6 @@ const ORACLES: &[(&str, &[&str])] = &[
         "qemu-boot-system",
         &["system-x86-64", "td-btrfs", "td-jail-seccomp-probe"],
     ),
-    (
-        "qemu-boot-server",
-        &["server-x86-64", "td-btrfs", "td-jail-seccomp-probe"],
-    ),
     ("qemu-boot-live", &["system-x86-64"]),
     (
         "qemu-boot-audio",
@@ -1174,28 +1170,6 @@ pub fn qemu_boot_system_cli(args: &[String]) -> Result<(), String> {
     crate::checks::qemu_boot::run_system(&runner)
 }
 
-/// `td-recipe-eval qemu-boot-server [server-x86-64]` — the headless profile's
-/// boot proof: one persistent volume, booted through the selector to the
-/// deployment's health acknowledgement, with td-sshd up and nothing graphical
-/// started. Host-side, like every qemu oracle.
-pub fn qemu_boot_server_cli(args: &[String]) -> Result<(), String> {
-    const STEM: &str = crate::checks::qemu_boot::server::STEM;
-    if args.len() > 1 || args.first().is_some_and(|stem| stem != STEM) {
-        return Err(format!("usage: qemu-boot-server [{STEM}]"));
-    }
-    oracle_host(true)?;
-    let targets = oracle_targets("qemu-boot-server")?;
-    ensure_targets_provenance(targets)?;
-    let root = env::current_dir().map_err(|error| format!("current dir: {error}"))?;
-    let name = scratch_name("qemu-boot", &[STEM]);
-    let runner = RecipeCheckRunner::new(root, &name)?
-        .with_streamed_progress()
-        .with_allowed_builds(oracle_reach(targets)?);
-    warm_operator_inputs(&runner, targets);
-    let _lock = lock_ladder_for_run(&runner)?;
-    crate::checks::qemu_boot::server::run(&runner)
-}
-
 /// Boot a native integration fixture with the specified td-vmm.
 pub fn native_boot_cli(command: &str, args: &[String]) -> Result<(), String> {
     let [vmm] = args else {
@@ -1210,6 +1184,7 @@ pub fn native_boot_cli(command: &str, args: &[String]) -> Result<(), String> {
                 &[
                     crate::checks::qemu_boot::server::STEM,
                     "td-cloud-fixture",
+                    "openssh-x86-64",
                     "ovmf-test-firmware",
                     "td-net",
                     "td-btrfs",
@@ -10247,7 +10222,6 @@ chmod 755 '{}'
             "qemu_install_system_cli",
             "qemu_boot_erofs_cli",
             "qemu_boot_system_cli",
-            "qemu_boot_server_cli",
             "native_boot_cli",
             "qemu_boot_session_cli",
             "qemu_boot_net_cli",
@@ -11695,7 +11669,6 @@ chmod 755 '{}'
             "qemu_boot_live_cli",
             "qemu_boot_net_cli",
             "qemu_boot_session_cli",
-            "qemu_boot_server_cli",
             "native_boot_cli",
             "qemu_boot_system_cli",
             "qemu_deploy_rollback_cli",

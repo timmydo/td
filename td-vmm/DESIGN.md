@@ -201,8 +201,11 @@ deployment ID and the UUID of the volume on `/dev/ram0`, the ISO account's
 SSH login and unchanged ISO bytes. On both published images the peer checks
 the account's service observation rights, adds a previously refused key,
 requests a PTY and compares a 2 MiB file after a rekeyed upload and
-download. `qemu-boot-server` retains NVMe,
-NoCloud on AHCI and host OpenSSH interoperability.
+download. On a fresh copy of the published disk the server also consumes
+a read-only NoCloud seed on /dev/vdb. An isolated peer runs the stock
+OpenSSH client from the test recipe, verifies the console fingerprint,
+authenticates with the distinct seeded and baked keys and repeats the
+session checks. The second NEWKEYS exchange proves a rekey occurred.
 
 With `--control SOCKET`, the initialized machine binds a mode-0600 Unix
 datagram socket in a private directory. The four bytes `stop` request a
