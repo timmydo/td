@@ -57,20 +57,15 @@ fn commit(root: &Path, subject: &str) -> String {
     git(root, &["rev-parse", "HEAD"])
 }
 #[test]
-fn selected_release_requires_passing_first_parent_and_live_ancestry_even_with_override() {
+fn forward_and_maintenance_select_their_release_and_both_require_live_ancestry() {
     let tmp = TempDir::new("mta-deploy-select").unwrap();
     let root = tmp.path();
     git(root, &["init", "-q", "-b", "main"]);
     let before = commit(root, "before");
     let live = commit(root, "live");
-    let passed = commit(root, "passed");
+    let tip = commit(root, "tip");
     git(root, &["checkout", "-qb", "side", &before]);
     let side = commit(root, "side");
-    git(root, &["checkout", "-q", "main"]);
-    git(root, &["merge", "-q", "--no-ff", "-m", "merge", "side"]);
-    let tip = git(root, &["rev-parse", "HEAD"]);
-    let verdicts = root.join("verdicts");
-    fs::create_dir(&verdicts).unwrap();
     let local = Local {
         host: Host::default(),
         root: root.into(),
@@ -78,30 +73,66 @@ fn selected_release_requires_passing_first_parent_and_live_ancestry_even_with_ov
         key: PathBuf::new(),
         ssh_options: Vec::new(),
     };
-    fs::write(verdicts.join(&side), "pass 0 1 2\n").unwrap();
-    fs::write(verdicts.join(&tip), "pass 0 incomplete\n").unwrap();
-    assert_eq!(
-        local.select(&tip, &live, false, &verdicts).unwrap(),
-        (live.clone(), None)
-    );
-    fs::write(verdicts.join(&passed), "pass 0  123  456\n").unwrap();
-    assert_eq!(
-        local.select(&tip, &live, false, &verdicts).unwrap(),
-        (passed, Some("pass 0 123 456".into()))
-    );
-    fs::write(verdicts.join(&tip), "pass 0 789 999").unwrap();
-    assert_eq!(
-        local.select(&tip, &live, false, &verdicts).unwrap(),
-        (tip.clone(), Some("pass 0 789 999".into()))
-    );
-    fs::remove_dir_all(&verdicts).unwrap();
-    assert_eq!(
-        local.select(&tip, &live, true, &verdicts).unwrap(),
-        (tip, None)
-    );
-    for skip in [false, true] {
-        assert!(local.select(&side, &live, skip, &verdicts).is_err());
+    assert_eq!(local.select(&tip, &live, true).unwrap(), tip);
+    assert_eq!(local.select(&tip, &live, false).unwrap(), live);
+    for forward in [false, true] {
+        assert!(local.select(&side, &live, forward).is_err());
     }
+    let command = local.git();
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        assert!(command
+            .get_envs()
+            .any(|(key, value)| key == name && value.is_none()));
+    }
+    let scratch = TempDir::new_in(root, "qualification").unwrap();
+    let worktrees = || git(root, &["worktree", "list", "--porcelain"]);
+    let initial = worktrees();
+    let hooks = root.join("hooks");
+    fs::create_dir(&hooks).unwrap();
+    let hook = hooks.join("post-checkout");
+    fs::write(&hook, "#!/bin/sh\ntouch hook-modified-source\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(hook, fs::Permissions::from_mode(0o755)).unwrap();
+    git(root, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+    let error = local
+        .with_mail_source(scratch.path(), &tip, |candidate| {
+            assert_eq!(git(candidate, &["rev-parse", "HEAD"]), tip);
+            assert!(candidate.join(".git").is_file());
+            assert!(!candidate.join("hook-modified-source").exists());
+            fs::write(candidate.join("build-output"), "owned fixture").unwrap();
+            Err("qualifying mail failed".into())
+        })
+        .unwrap_err();
+    assert_eq!(error.to_string(), "qualifying mail failed");
+    assert_eq!(worktrees(), initial);
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), side);
+}
+
+#[test]
+fn mail_verdict_requires_all_checks_and_binds_release_and_controller() {
+    let tmp = TempDir::new("mta-deploy-mail-checks").unwrap();
+    let cache = tmp.path();
+    let scratch = TempDir::new_in(cache, "scratch").unwrap();
+    let run = |revision: &str, controller: &str, ok: bool| {
+        checks::verified(cache, scratch.path(), revision, controller, || {
+            require(ok, "mail test failed")
+        })
+    };
+    fs::create_dir(cache.join("verdicts")).unwrap();
+    fs::write(cache.join("verdicts/a"), "pass 0 1 2\n").unwrap();
+    assert!(run("a", "x", false).is_err());
+    let pass = run("a", "x", true).unwrap();
+    assert_eq!(pass, "mail-postgres pass a controller x");
+    assert_eq!(run("a", "x", false).unwrap(), pass);
+    assert!(run("b", "x", false).is_err());
+    assert!(run("a", "y", false).is_err());
+    fs::write(cache.join("mail-release-passes/a"), "partial").unwrap();
+    assert!(run("a", "x", false).is_err());
 }
 
 #[test]

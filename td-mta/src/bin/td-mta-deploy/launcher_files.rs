@@ -261,7 +261,7 @@ pub(super) fn provision_host(args: &[String]) -> R<()> {
             v.host_key.is_none(),
             "--host-key-sha256 belongs to --write-target",
         )?;
-        let (local, target, _) = session(v.config)?;
+        let (local, target) = session(v.config)?;
         let mut fields = v.fields;
         td_alloc::push(&mut fields, ("host_name", target.host_name.as_str()))?;
         let (text, config) = HostConfig::render(&fields)?;

@@ -20,6 +20,8 @@ use std::{
 };
 use td_json::Json;
 
+#[path = "launcher_checks.rs"]
+mod checks;
 #[path = "launcher_closure.rs"]
 mod closure;
 #[path = "launcher_converge.rs"]
@@ -54,7 +56,7 @@ Options: [--window-seconds 1..3600] [--jmap-account ACCOUNT] [--config FILE]
   [--irreversible --schema-target N --revision HEX] (required by a
   deployment that migrates the database: authorises the migration of
   that revision to schema N, as the refusal names it)
-Select a verified origin/main revision and deploy it to the configured host,
+Test fetched origin/main with the mail and PostgreSQL suites and deploy it,
 or switch its PostgreSQL from the Debian one or another td closure to td's
 source-built one, applying what the reviewed minor-release table says each
 release in between needs; --to-debian returns it to the retained Debian one.
@@ -300,23 +302,6 @@ fn live_path(path: &str) -> R<&str> {
             .ok_or("unrecognized live release")?,
     )
 }
-fn verdict(path: &Path) -> R<Option<String>> {
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let text = fs::read_to_string(path)?;
-    let mut f = text.split_whitespace();
-    let (Some("pass"), Some("0"), Some(a), Some(b), None) =
-        (f.next(), f.next(), f.next(), f.next(), f.next())
-    else {
-        return Ok(None);
-    };
-    if [a, b].iter().all(|s| s.bytes().all(|c| c.is_ascii_digit())) {
-        Ok(Some(fmt(format_args!("pass 0 {a} {b}"))?))
-    } else {
-        Ok(None)
-    }
-}
 fn quote(text: &str, out: &mut String) -> R<()> {
     td_alloc::push_str(out, "'")?;
     for (i, segment) in text.split('\'').enumerate() {
@@ -346,10 +331,29 @@ struct Local {
     /// Trust exactly the enrolled host key, when there is one.
     ssh_options: Vec<String>,
 }
+// A caller inside a Git hook may have exported its own worktree and index.
+fn clear_git_location(command: &mut Command) -> &mut Command {
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_NAMESPACE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_SHALLOW_FILE",
+        "GIT_GRAFT_FILE",
+        "GIT_PREFIX",
+        "GIT_IMPLICIT_WORK_TREE",
+    ] {
+        command.env_remove(name);
+    }
+    command.env("GIT_NO_REPLACE_OBJECTS", "1")
+}
 impl Local {
     fn git(&self) -> Command {
         let mut c = Command::new("git");
-        c.current_dir(&self.root);
+        clear_git_location(&mut c).current_dir(&self.root);
         c
     }
     fn ssh(&self, args: &[&str]) -> R<Command> {
@@ -437,47 +441,12 @@ impl Local {
         )?;
         Ok((tip, controller))
     }
-    fn select(
-        &self,
-        tip: &str,
-        live: &str,
-        skip: bool,
-        state: &Path,
-    ) -> R<(String, Option<String>)> {
+    fn select(&self, tip: &str, live: &str, forward: bool) -> R<String> {
         require(
             self.is_ancestor(live, tip)?,
             "live release is not an ancestor of advertised main",
         )?;
-        if skip {
-            println!("Skipping the main-integration verdict check for fetched origin/main.");
-            return Ok((owned(tip)?, None));
-        }
-        if let Some((rev, row)) = self.verified_after(tip, live, state)? {
-            return Ok((rev, Some(row)));
-        }
-        if live != tip {
-            println!("No newer landed revision has a passing main-integration verdict. Checking the deployed release.");
-        }
-        Ok((owned(live)?, None))
-    }
-    /// The newest first-parent descendant of `live` up to `tip` with a
-    /// passing verdict in `state`, and that verdict.
-    fn verified_after(&self, tip: &str, live: &str, state: &Path) -> R<Option<(String, String)>> {
-        let revs = self.host.out(self.git().args([
-            "rev-list",
-            "--first-parent",
-            tip,
-            &fmt(format_args!("^{live}"))?,
-        ]))?;
-        for rev in revs.lines() {
-            revision(rev)?;
-            if self.is_ancestor(live, rev)? {
-                if let Some(row) = verdict(&child(state, rev)?)? {
-                    return Ok(Some((owned(rev)?, row)));
-                }
-            }
-        }
-        Ok(None)
+        owned(if forward { tip } else { live })
     }
     fn save(&self, path: &str, value: &Json) -> R<()> {
         self.save_bytes(path, fmt(format_args!("{value}"))?.as_bytes())
@@ -794,11 +763,12 @@ impl Local {
         now()
     }
 }
-/// The operator's home (absolute), the target configuration `config` or
-/// the default path names, and a session to the host it names.
-fn session(config: Option<&str>) -> R<(Local, Target, PathBuf)> {
+/// Load the selected target configuration and connect using the enrolled host key.
+fn session(config: Option<&str>) -> R<(Local, Target)> {
     let host = Host::default();
-    let root = PathBuf::from(host.out(Command::new("git").args(["rev-parse", "--show-toplevel"]))?);
+    let root = PathBuf::from(host.out(
+        clear_git_location(&mut Command::new("git")).args(["rev-parse", "--show-toplevel"]),
+    )?);
     let home = operator_home()?;
     let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
     let target = Target::load(config.map(Path::new), &home, xdg.as_deref())?;
@@ -816,7 +786,7 @@ fn session(config: Option<&str>) -> R<(Local, Target, PathBuf)> {
                 .ok_or("deploy target: invalid identity")?,
         )?),
     };
-    Ok((local, target, home))
+    Ok((local, target))
 }
 fn operator_home() -> R<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("operator home")?);
@@ -994,7 +964,7 @@ fn write_ended(out: &mut impl std::io::Write, end: &Ended, mut details: Json) ->
 /// Everything up to and including the job: refusals before it are the
 /// caller's to report. A convergence reports its own end and gives None.
 fn deploy(opts: &Options<'_>, args: &[String], state: &mut converge::Session) -> R<Option<Job>> {
-    let (local, target, home) = session(opts.config)?;
+    let (local, target) = session(opts.config)?;
     let account = opts.account.unwrap_or(&target.jmap_account);
     local.login()?;
     // The host's own description names its build mirror and identity.
@@ -1009,27 +979,7 @@ fn deploy(opts: &Options<'_>, args: &[String], state: &mut converge::Session) ->
     let (tip, controller) = local.origin_revisions()?;
     let live = local.remote(&["readlink", "-f", "/opt/td-mta/bin/td-mta"])?;
     let live = live_path(&live)?;
-    let base = match std::env::var_os("TD_MAIN_INTEGRATION_DIR") {
-        Some(p) => PathBuf::from(p),
-        None => child(&home, ".local/state/td/main-integration")?,
-    };
-    let verdicts = child(&base, "verdicts")?;
-    let (selected, verdict) = if opts.binaries
-        || opts.retire
-        || opts.recover
-        || opts.rollback
-        || opts.converge
-        || opts.restore
-        || opts.refresh
-    {
-        require(
-            local.is_ancestor(live, &tip)?,
-            "live release is not an ancestor of advertised main",
-        )?;
-        (owned(live)?, None)
-    } else {
-        local.select(&tip, live, opts.skip, &verdicts)?
-    };
+    let selected = local.select(&tip, live, activation(opts))?;
     // An authorisation covers the revision it was given for, never one
     // main moved to since.
     require(opts.revision.is_none_or(|r| r == selected), MOVED)?;
@@ -1079,6 +1029,17 @@ fn deploy(opts: &Options<'_>, args: &[String], state: &mut converge::Session) ->
     let cache = child(&local.root, ".td-build-cache")?;
     fs::create_dir_all(&cache)?;
     let scratch = td_fs::TempDir::new_in(&cache, "mta-deploy")?;
+    let verdict = if selected != live && !opts.skip {
+        Some(checks::verified(
+            &cache,
+            scratch.path(),
+            &selected,
+            &controller,
+            || local.with_mail_source(scratch.path(), &selected, |path| local.mail_checks(path)),
+        )?)
+    } else {
+        None
+    };
     let binary = local.artifact(scratch.path(), &controller)?;
     let closure = match &live_server {
         Some((_, live_minor)) if !opts.to_debian => {

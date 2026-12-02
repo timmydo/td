@@ -592,18 +592,29 @@ after the upgrade unless that mail is separately preserved.
 
 ## Deploy from the development machine
 
-Run `./td-mta/deploy` from the root of the reviewed development checkout. The command
-fetches shared main, selects the newest first-parent descendant of the
-installed release with a passing main-integration verdict on this machine,
-and pushes that exact Git object into the host's build mirror over the SSH
-identity its [target configuration](#deploy-target-configuration) names.
-It checks the deployed tree and refuses divergent history. When no newer
-revision qualifies it checks the running release and leaves mail online.
-The main-integration runner owns the verdicts (see DEVELOPMENT.md).
-To deploy the fetched main tip even when its integration verdict is missing
-or failed, run `./td-mta/deploy --skip-tests`. The deployment receipt records
-the override. Ancestry, production preflight, schema recovery, and service
-verification still run as applicable.
+Run `./td-mta/deploy` from the root of the reviewed development checkout.
+The launcher fetches shared main and checks that the installed release is
+its ancestor. Before pushing a newer revision to the production build
+mirror, it tests that exact revision in a clean checkout on the development
+machine. A failing check stops the deployment before a production job
+starts. If the fetched revision is already installed, the launcher checks
+the running release.
+
+The mail release checks run the td-postgres and td-mta unit suites, the
+PostgreSQL 17 integration suite for the client, mail service, deployment
+and restore drill, and the td-built PostgreSQL package check. The development
+machine needs the host tools listed under “Native mail fixtures” in
+DEVELOPMENT.md. The launcher records the pass in the job and reuses it from
+the operator checkout's `.td-build-cache/mail-release-passes/` when both
+the candidate and controller revisions match. A grant-approval retry can
+therefore use the same pass. The distribution's desktop and VM tests run
+separately.
+
+An explicit `./td-mta/deploy --skip-tests` deploys the fetched main tip
+without running the mail release checks. The receipt records the override.
+Ancestry, production preflight, schema recovery, and service verification
+still run as applicable.
+
 The launcher builds the Rust controller from a clean checkout of its
 submitted commit, using Cargo's frozen dependency set, the
 `x86_64-unknown-linux-musl` Rust standard library and `rust-lld`.
@@ -707,7 +718,7 @@ or migrated anything (`recovery`, or `schema_before` other than
 forward fix is the path. The job is otherwise an ordinary activation of
 a retained release whose provenance the controller checks: the same
 fence, budget, verification and automatic rollback, with no
-main-integration verdict: that release was the one live before. Unlike an update it does not require the live release healthy
+new mail test run: that release was the one live before. Unlike an update it does not require the live release healthy
 first: it records `live_unhealthy` and the launcher's first JMAP check
 may fail. It refuses if the release rolled back to would itself
 migrate the database, or its runtime check refuses the current grants:
@@ -719,7 +730,7 @@ first). Retirement removes job
 directories after seven days (at once with `--all`), and with them what
 a rollback reads. A
 second `--rollback` returns to the release the first one replaced, and
-a plain `./td-mta/deploy` selects the newest verified main again, so
+a plain `./td-mta/deploy` tests the current main tip again or reuses its mail pass, so
 land the fix first. Rolling back the executable never restores a
 database backup: that would discard mail accepted since. A rollback does
 not change the selected configuration; `--converge-config --plan`
