@@ -73,6 +73,55 @@ const EMPTY_ROLE: Role = Role {
 /// A role setting `check` defaults.
 const UNSET: u32 = u32::MAX;
 
+/// The longest directory path a setting names.
+pub const DIR_MAX: usize = 512;
+
+/// Whether byte `c` ends a word of the configuration: ASCII whitespace
+/// or control, or `#`, which begins a comment.
+pub(crate) fn ends_word(c: u8) -> bool {
+    c.is_ascii_whitespace() || c.is_ascii_control() || c == b'#'
+}
+
+/// Whether `b` is one word as [`Config::parse`] reads one: UTF-8, not
+/// empty, and no byte that ends a word. Whatever names a directory the
+/// configuration can name is one, and so prints as one token in
+/// `Stats`.
+pub fn is_word(b: &[u8]) -> bool {
+    !b.is_empty() && std::str::from_utf8(b).is_ok() && !b.iter().copied().any(ends_word)
+}
+
+/// A directory a setting names, held without allocating: one
+/// `archive::parent_path` admits, as `archive-enable` does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dir {
+    b: [u8; DIR_MAX],
+    n: u16,
+}
+
+impl Dir {
+    fn of(v: &str) -> Option<Self> {
+        let b = v.as_bytes();
+        if !crate::archive::parent_path(std::path::Path::new(v)) {
+            return None;
+        }
+        let mut d = Dir {
+            b: [0; DIR_MAX],
+            n: u16::try_from(b.len()).ok()?,
+        };
+        d.b.get_mut(..b.len())?.copy_from_slice(b);
+        Some(d)
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        self.b.get(..usize::from(self.n)).unwrap_or_default()
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        use std::os::unix::ffi::OsStrExt;
+        std::path::Path::new(std::ffi::OsStr::from_bytes(self.bytes()))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
     roles: [Role; ROLES_MAX],
@@ -97,6 +146,9 @@ pub struct Config {
     /// The longest a backup, or an online verify, holds its checkpoint
     /// (DESIGN.md §17).
     pub backup_max_ms: u32,
+    /// The directory of the log archive's epoch directories (DESIGN.md
+    /// §17): named exactly when the store's archive flag is set.
+    pub archive: Option<Dir>,
 }
 
 /// A refused configuration: the line and why.
@@ -128,6 +180,7 @@ impl Default for Config {
             write_timeout_ms: 10_000,
             admin_idle_ms: 600_000,
             backup_max_ms: 3_600_000,
+            archive: None,
         }
     }
 }
@@ -185,7 +238,10 @@ impl Config {
                 what,
             };
             let content = line.split('#').next().unwrap_or_default();
-            let mut words = content.split_ascii_whitespace();
+            // Words are what `is_word` holds: split where one ends.
+            let mut words = content
+                .split(|c: char| u8::try_from(c).is_ok_and(ends_word))
+                .filter(|w| !w.is_empty());
             let Some(key) = words.next() else {
                 continue;
             };
@@ -201,6 +257,7 @@ impl Config {
                 "upload-timeout-ms" => 256,
                 "uploads-per-connection" => 512,
                 "backup-max-ms" => 1024,
+                "archive" => 2048,
                 "role" => 0,
                 _ => return Err(err("unknown key")),
             };
@@ -252,6 +309,10 @@ impl Config {
                 "backup-max-ms" => {
                     c.backup_max_ms =
                         small(v, 1, 86_400_000, "backup-max-ms: 1 to 86400000").map_err(err)?
+                }
+                "archive" => {
+                    let what = "archive: an absolute directory path, at most 512 bytes";
+                    c.archive = Some(v.and_then(Dir::of).ok_or(err(what))?);
                 }
                 _ => c.role_line(v, &mut words).map_err(err)?,
             }
@@ -481,5 +542,55 @@ mod tests {
         }
         let many: String = (0..17).map(|i| format!("role r{i} group 1\n")).collect();
         assert_eq!(Config::parse(&many).unwrap_err().line, 17);
+    }
+
+    #[test]
+    fn archive_parses_and_refuses() {
+        let c = Config::parse("archive /var/td/archive\n").unwrap();
+        assert_eq!(c.archive.unwrap().bytes(), b"/var/td/archive");
+        assert_eq!(Config::parse("").unwrap().archive, None);
+        for (text, line) in [
+            ("archive", 1),
+            ("archive relative/dir", 1),
+            ("archive /a/../b", 1),
+            ("archive /a/./b", 1),
+            ("archive /a/b/", 1),
+            ("archive /a//b", 1),
+            ("archive /", 1),
+            ("archive /a\0b", 1),
+            ("archive /a /b", 1),
+            ("archive /a\narchive /b", 2),
+            ("archive-mode required", 1),
+        ] {
+            let e = Config::parse(text).unwrap_err();
+            assert_eq!(e.line, line, "{text}: {e}");
+        }
+        let long = format!("archive /{}\n", "a".repeat(DIR_MAX));
+        assert_eq!(Config::parse(&long).unwrap_err().line, 1);
+    }
+
+    /// A directory with a space, a tab, a `#`, a newline or a control
+    /// character in it is no word of the configuration: no line names
+    /// it, and neither the configuration nor `archive-enable` takes it.
+    #[test]
+    fn an_archive_directory_is_one_word() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::Path;
+        for bad in ["/a b", "/a\tb", "/a#b", "/a\nb", "/a\rb", "/a\u{1}b"] {
+            assert!(!is_word(bad.as_bytes()), "{bad:?}");
+            assert!(!crate::archive::parent_path(Path::new(bad)), "{bad:?}");
+            assert!(Dir::of(bad).is_none(), "{bad:?}");
+            let line = format!("archive {bad}\n");
+            let named = Config::parse(&line).ok().and_then(|c| c.archive);
+            assert!(named.is_none_or(|d| d.bytes() != bad.as_bytes()), "{bad:?}");
+        }
+        let raw: &[u8] = b"/a\xffb";
+        assert!(!is_word(raw));
+        assert!(!crate::archive::parent_path(Path::new(
+            std::ffi::OsStr::from_bytes(raw)
+        )));
+        assert!(is_word(b"/a/b"));
+        let c = Config::parse("archive /a/b # here\n").unwrap();
+        assert_eq!(c.archive.map(|d| d.bytes() == b"/a/b"), Some(true));
     }
 }

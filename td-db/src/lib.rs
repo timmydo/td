@@ -5,6 +5,11 @@
 //! [`io::Clock`], so the whole engine runs deterministically over
 //! [`sim::SimStorage`] in tests and simulation.
 
+pub mod archive;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#[path = "tests/archive.rs"]
+mod archive_tests;
 pub mod backup;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]

@@ -32,6 +32,9 @@ pub struct Checkpoint {
     pub now_ms: i64,
     pub directory_root: Pointer,
     pub flags: u64,
+    /// Under the archive flag, the archived LSN it records (DESIGN.md
+    /// §17).
+    pub archived_lsn: u64,
 }
 
 impl Checkpoint {
@@ -44,6 +47,7 @@ impl Checkpoint {
             now_ms: sb.now_ms,
             directory_root: sb.directory_root,
             flags: sb.flags,
+            archived_lsn: sb.archived_lsn,
         }
     }
 }
@@ -115,6 +119,7 @@ impl<S: Storage> Store<S> {
             free_set_root: root,
             blocks_used: free.used(),
             flags: 0,
+            archived_lsn: 0,
         };
         superblock::write_pair(&storage, &sb)?;
         Ok((
@@ -178,7 +183,10 @@ impl<S: Storage> Store<S> {
         SUPERBLOCKS + self.superblock.log_blocks
     }
 
-    /// Refuse a checkpoint with unknown flags or a regression.
+    /// Refuse a checkpoint with unknown flags or a regression, and one
+    /// whose archived LSN would not decode: under the archive flag it
+    /// must lie in the log the checkpoint keeps (DESIGN.md §17), and,
+    /// the flag kept, not move back.
     fn check(&self, next: &Checkpoint) -> Result<(), Error> {
         if self.failed {
             return Err(Error::Failed);
@@ -187,8 +195,16 @@ impl<S: Storage> Store<S> {
         if next.flags & !KNOWN_FLAGS != 0
             || next.commit_seq < sb.commit_seq
             || next.log_lsn < sb.log_lsn
+            || !superblock::lsn_fits(next.log_lsn, sb.log_blocks)
         {
             return Err(Error::Invalid("checkpoint"));
+        }
+        let archived = |flags: u64| flags & superblock::FLAG_ARCHIVE != 0;
+        if archived(next.flags)
+            && (!superblock::archived_fits(next.archived_lsn, next.log_lsn, sb.log_blocks)
+                || (archived(sb.flags) && next.archived_lsn < sb.archived_lsn))
+        {
+            return Err(Error::Invalid("a checkpoint's archived LSN"));
         }
         Ok(())
     }
@@ -236,6 +252,11 @@ impl<S: Storage> Store<S> {
                 free_set_root: root,
                 blocks_used: free.used(),
                 flags: next.flags,
+                archived_lsn: if next.flags & superblock::FLAG_ARCHIVE != 0 {
+                    next.archived_lsn
+                } else {
+                    0
+                },
                 ..store.superblock
             };
             superblock::write_pair(&store.storage, &sb)?;
@@ -426,7 +447,7 @@ mod tests {
         store.checkpoint(&mut free, &next, Pins::NONE).unwrap();
         let writes = s.stats().unwrap().writes;
         for bad in [
-            Checkpoint { flags: 4, ..next },
+            Checkpoint { flags: 8, ..next },
             Checkpoint {
                 commit_seq: 4,
                 ..next
@@ -526,7 +547,7 @@ mod tests {
         next.commit_seq = 3;
         store.checkpoint(&mut free, &next, Pins::NONE).unwrap();
         for bad in [
-            Checkpoint { flags: 4, ..next },
+            Checkpoint { flags: 8, ..next },
             Checkpoint {
                 commit_seq: 2,
                 ..next
@@ -539,6 +560,87 @@ mod tests {
             assert_eq!(s.size().unwrap(), SIZE);
             assert_eq!(free.blocks(), 512);
         }
+    }
+
+    /// No checkpoint writes an archived LSN that would not decode, in
+    /// either place a store writes a superblock; one that fits is
+    /// written and reads back.
+    #[test]
+    fn a_checkpoint_refuses_an_archived_lsn_that_does_not_fit() {
+        let s = sim();
+        let (mut store, mut free) = Store::create(&s, &options()).unwrap();
+        let mut next = Checkpoint::of(store.superblock());
+        next.commit_seq = 3;
+        next.log_lsn = 8192;
+        store.checkpoint(&mut free, &next, Pins::NONE).unwrap();
+        let flags = superblock::FLAG_ARCHIVE;
+        for archived_lsn in [12288, 4097] {
+            let bad = Checkpoint {
+                flags,
+                archived_lsn,
+                ..next
+            };
+            let refused = Error::Invalid("a checkpoint's archived LSN");
+            assert_eq!(
+                store.checkpoint(&mut free, &bad, Pins::NONE).err(),
+                Some(refused)
+            );
+            assert_eq!(
+                store
+                    .grow(&UNLIMITED, &mut free, SIZE * 2, &bad, Pins::NONE)
+                    .err(),
+                Some(refused)
+            );
+        }
+        let good = Checkpoint {
+            flags,
+            archived_lsn: 4096,
+            ..next
+        };
+        store.checkpoint(&mut free, &good, Pins::NONE).unwrap();
+        // The flag kept, the archived LSN does not move back; cleared
+        // and set again, it starts where the enable says.
+        let back = Checkpoint {
+            archived_lsn: 0,
+            ..good
+        };
+        assert_eq!(
+            store.checkpoint(&mut free, &back, Pins::NONE).err(),
+            Some(Error::Invalid("a checkpoint's archived LSN"))
+        );
+        store.checkpoint(&mut free, &good, Pins::NONE).unwrap();
+        let (mut store, mut free, _) = Store::open(&s).unwrap();
+        assert_eq!(store.superblock().archived_lsn, 4096);
+        let clear = Checkpoint {
+            flags: 0,
+            archived_lsn: 0,
+            ..good
+        };
+        store.checkpoint(&mut free, &clear, Pins::NONE).unwrap();
+        store.checkpoint(&mut free, &back, Pins::NONE).unwrap();
+    }
+
+    /// No checkpoint writes a log LSN its superblock would not decode:
+    /// off a sector, or without a ring and a sector short of 2^64.
+    #[test]
+    fn a_checkpoint_refuses_a_log_lsn_that_does_not_fit() {
+        let s = sim();
+        let (mut store, mut free) = Store::create(&s, &options()).unwrap();
+        let next = Checkpoint::of(store.superblock());
+        for log_lsn in [8193, u64::MAX - 4095] {
+            let bad = Checkpoint { log_lsn, ..next };
+            assert_eq!(
+                store.checkpoint(&mut free, &bad, Pins::NONE).err(),
+                Some(Error::Invalid("checkpoint"))
+            );
+        }
+        let good = Checkpoint {
+            log_lsn: 8192,
+            ..next
+        };
+        store.checkpoint(&mut free, &good, Pins::NONE).unwrap();
+        let (store, _, _) = Store::open(&s).unwrap();
+        assert_eq!(store.superblock().log_lsn, 8192);
     }
 
     #[test]

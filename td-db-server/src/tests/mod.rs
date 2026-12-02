@@ -3,7 +3,83 @@
 //! value-pinned calls, the files that may name `unsafe` and the one
 //! caller; and the kernel's answer on the test's own filesystem.
 
+mod archive;
 mod server;
+
+/// Held by the tests that set the archive's failure hooks, and those the
+/// hooks would fail: they are the process's.
+static ARCHIVE_HOOKS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A failure hook of the process's, armed while this is held and reset
+/// when it is dropped, by an unwinding assertion's too: no later test
+/// finds it armed.
+pub(crate) struct Hook(&'static std::sync::atomic::AtomicBool);
+
+impl Hook {
+    /// `hook`, armed now.
+    pub(crate) fn armed(hook: &'static std::sync::atomic::AtomicBool) -> Self {
+        let h = Hook(hook);
+        h.arm();
+        h
+    }
+
+    /// `hook`, to arm later while this is held.
+    pub(crate) fn unarmed(hook: &'static std::sync::atomic::AtomicBool) -> Self {
+        Hook(hook)
+    }
+
+    pub(crate) fn arm(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for Hook {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The archive's unfinished copies watched in `dir` while this is held,
+/// and not once it is dropped (`archive::TEE_WATCH`).
+pub(crate) struct Watch;
+
+impl Watch {
+    pub(crate) fn on(dir: crate::archive::At) -> Self {
+        *crate::archive::TEE_WATCH
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(dir);
+        Watch
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        *crate::archive::TEE_WATCH
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
+/// A hook armed, or a directory watched, when an assertion fails is
+/// reset as it unwinds.
+#[test]
+fn a_hook_is_reset_when_an_assertion_fails() {
+    use std::sync::atomic::Ordering;
+    let _serial = ARCHIVE_HOOKS.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = crate::archive::At::of(Path::new("/a"), b"", b"").unwrap();
+    let r = std::panic::catch_unwind(|| {
+        let _tee = Hook::armed(&crate::archive::FAIL_TEE);
+        let later = Hook::unarmed(&crate::server::FAIL_GENERATION);
+        later.arm();
+        let _watch = Watch::on(dir);
+        let armed = crate::archive::FAIL_TEE.load(Ordering::SeqCst);
+        assert!(!armed, "an assertion that fails with the hooks armed");
+    });
+    assert!(r.is_err());
+    assert!(!crate::archive::FAIL_TEE.load(Ordering::SeqCst));
+    assert!(!crate::server::FAIL_GENERATION.load(Ordering::SeqCst));
+    assert!(crate::archive::TEE_WATCH.lock().unwrap().is_none());
+}
 
 use crate::file::{check_open, prepare_new, FileError};
 use crate::nocow_sys::{self, BTRFS_SUPER_MAGIC, FS_NOCOW_FL};

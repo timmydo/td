@@ -32,7 +32,7 @@ use crate::error::Error;
 use crate::freeset::{BITS_PER_PAGE, INDEX_SLOTS};
 use crate::io::Storage;
 use crate::layout::{read_block, Block, Header, Kind, Pointer, BLOCK, BLOCK64, LOG_FIRST};
-use crate::superblock::{self, Superblock, FLAG_BARRIER};
+use crate::superblock::{self, Superblock, FLAG_ARCHIVE, FLAG_BARRIER};
 use std::fmt;
 use std::io::Read;
 use td_alloc::{Budget, BudgetVec};
@@ -658,7 +658,10 @@ pub fn restore<R: Read>(
     storage.sync().map_err(|e| StreamError::Store(e.into()))?;
     let sb = Superblock {
         store_epoch: epoch,
-        flags: summary.superblock.flags | FLAG_BARRIER,
+        // A restore is a store of its own: its archive is enabled
+        // again explicitly, if at all (DESIGN.md §17).
+        flags: (summary.superblock.flags | FLAG_BARRIER) & !FLAG_ARCHIVE,
+        archived_lsn: 0,
         ..summary.superblock
     };
     superblock::write_pair(storage, &sb).map_err(StreamError::Store)?;

@@ -14,6 +14,7 @@
 
 pub mod admin;
 pub mod answer;
+mod archiver;
 mod conn;
 mod hold;
 mod log;
@@ -21,10 +22,16 @@ mod serve;
 mod wake;
 mod writer;
 
+#[cfg(test)]
+pub(crate) use archiver::FAIL_SEGMENT_SYNC;
+#[cfg(test)]
+pub(crate) use archiver::{ARCHIVER_BYTES, PAUSE};
+#[cfg(test)]
+pub(crate) use serve::{budget_limit, AUDIT_BYTES};
 pub use serve::{serve, Exit, Fail, Options, Where};
 pub(crate) use writer::EXEC_BYTES;
 #[cfg(test)]
-pub(crate) use writer::FAIL_BUILDER;
+pub(crate) use writer::{FAIL_BUILDER, FAIL_GENERATION};
 
 use crate::catalog::Catalog;
 use crate::config::{Config, Role, ADMIN_SLOTS, ROLES_MAX};
@@ -312,6 +319,20 @@ impl Obs {
     }
 }
 
+/// The log archive's epoch directory and what the archiver publishes
+/// for `Stats` (DESIGN.md §17).
+#[derive(Default)]
+pub(crate) struct ArchiveObs {
+    /// The store's epoch's archive directory, under an archive.
+    pub dir: Option<crate::archive::At>,
+    /// Where the archive's history starts.
+    pub start_lsn: AtomicU64,
+    /// Segments written since the server started.
+    pub segments: AtomicU64,
+    /// Its last step failed: it tries again each second.
+    pub stalled: AtomicBool,
+}
+
 /// What the writer publishes of the engine for `Stats`.
 #[derive(Default)]
 pub(crate) struct EngineObs {
@@ -405,6 +426,7 @@ pub(crate) struct Hub<'d> {
     pub execs: Mutex<[u32; ROLES_MAX]>,
     /// The generation's writer has returned: nothing queued is answered.
     pub writer_done: AtomicBool,
+    pub archive: ArchiveObs,
 }
 
 impl Hub<'_> {
@@ -495,6 +517,8 @@ impl Hub<'_> {
 pub(crate) enum Refused {
     Invalid,
     Store(td_db::error::Error),
+    /// The archive's copy of the upload failed (DESIGN.md §17).
+    Archive,
 }
 
 /// A connection slot's lasting state: its stream and what it holds
@@ -518,6 +542,8 @@ pub(crate) struct St<'d> {
     /// `Begin`'s age limit, in ns.
     pub snap_limit: u64,
     pub upload: Option<SUpload<'d>>,
+    /// The upload's copy into the log archive, under an archive.
+    pub tee: Option<crate::archive::Tee>,
     /// A refused upload: what `BlobEnd` answers.
     pub refused: Option<Refused>,
     pub tickets: [Option<STicket<'d>>; MAX_UPLOADS],
@@ -577,6 +603,7 @@ impl Conn<'_> {
                 snap: None,
                 snap_limit: 0,
                 upload: None,
+                tee: None,
                 refused: None,
                 tickets: std::array::from_fn(|_| None),
                 tickets_next: 0,

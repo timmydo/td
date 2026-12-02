@@ -1288,9 +1288,9 @@ pub fn importing(store: &Path, f: &mut dyn FnMut(&Path)) -> bool {
 }
 
 /// A file's identity: its device and inode.
-type Ident = (u64, u64);
+pub(crate) type Ident = (u64, u64);
 
-fn ident(f: &File) -> Result<Ident, FileError> {
+pub(crate) fn ident(f: &File) -> Result<Ident, FileError> {
     let m = f.metadata().map_err(|e| FileError::Io("stat", e))?;
     Ok((m.dev(), m.ino()))
 }
@@ -1314,7 +1314,7 @@ fn remove_if(path: &Path, id: Ident) -> Result<bool, FileError> {
 }
 
 /// This process's uid, as `td_fs` reads it: the owner of `/proc/self`.
-fn own_uid() -> Result<u32, FileError> {
+pub(crate) fn own_uid() -> Result<u32, FileError> {
     std::fs::metadata("/proc/self")
         .map(|m| m.uid())
         .map_err(|e| FileError::Io("/proc/self", e))
@@ -1662,12 +1662,6 @@ pub(crate) fn import_with(
     let input = File::open(o.input).map_err(|e| FileError::Io("open the export", e))?;
     let input_id = ident(&input)?;
     let x = read_export(&input, &budget)?;
-    let store = destination(o.store, line)?;
-    let store = store.path();
-    let tmp = Temp::of(store, IMPORTING).ok_or(FileError::Schema("a path past 4 KiB"))?;
-    let lock_path = Temp::of(store, IMPORT_LOCK).ok_or(FileError::Schema("a path past 4 KiB"))?;
-    // Before anything is touched: neither input is a file an import of
-    // this store makes, or removes.
     let schema_id = match o.schema_path {
         Some(p) => {
             let m = std::fs::metadata(p).map_err(|e| FileError::Io("stat the schema", e))?;
@@ -1675,9 +1669,65 @@ pub(crate) fn import_with(
         }
         None => None,
     };
-    for id in [Some(input_id), schema_id].into_iter().flatten() {
+    let admitted = std::cell::RefCell::new(None);
+    make_new(
+        o.store,
+        &[Some(input_id), schema_id],
+        after,
+        line,
+        &mut |line| {
+            let a = admit(&x, o.schema, o.drop, &budget, line)?;
+            *admitted.borrow_mut() = Some(a);
+            Ok(())
+        },
+        &mut |f, p, line| {
+            let a = admitted.borrow();
+            let a = a.as_ref().ok_or(FileError::Schema("not admitted"))?;
+            import_into(f, &input, &x, a, o, p, &budget, line)
+        },
+    )
+}
+
+/// What [`make_new`] runs once the new store's names are checked and
+/// before anything is made.
+pub(crate) type Admit<'x> =
+    dyn FnMut(&mut dyn FnMut(fmt::Arguments<'_>) -> bool) -> Result<(), FileError> + 'x;
+
+/// What [`make_new`] runs to make the store in its temporary file:
+/// made, checkpointed, synced and verified, then published by
+/// [`publish_by`] with the publication's names.
+pub(crate) type Fill<'x, T> = dyn FnMut(
+        File,
+        &Publication<'_>,
+        &mut dyn FnMut(fmt::Arguments<'_>) -> bool,
+    ) -> Result<T, FileError>
+    + 'x;
+
+/// Make a new store at `spelled` as an import makes one (DESIGN.md
+/// §17), and a recovery from a backup and an archive: its directory
+/// held to be the user's alone, no input at one of the import's own
+/// names, refused when it exists (a crash's second name of a published
+/// one cleared first), then `admit`; under the imports' lock, made by
+/// `fill` in the temporary file, new, locked and no-copy-on-write, and
+/// published by it. The temporary file is removed on any refusal before
+/// the link, and the lock once done.
+pub(crate) fn make_new<T>(
+    spelled: &Path,
+    inputs: &[Option<Ident>],
+    after: &After<'_>,
+    line: &mut dyn FnMut(fmt::Arguments<'_>) -> bool,
+    admit: &mut Admit<'_>,
+    fill: &mut Fill<'_, T>,
+) -> Result<T, FileError> {
+    let store = destination(spelled, line)?;
+    let store = store.path();
+    let tmp = Temp::of(store, IMPORTING).ok_or(FileError::Schema("a path past 4 KiB"))?;
+    let lock_path = Temp::of(store, IMPORT_LOCK).ok_or(FileError::Schema("a path past 4 KiB"))?;
+    // Before anything is touched: no input is a file an import of this
+    // store makes, or removes.
+    for id in inputs.iter().flatten() {
         for own in [tmp.path(), lock_path.path()] {
-            if names(own, id)? {
+            if names(own, *id)? {
                 line(format_args!(
                     "{}: an input of this import, at one of its own files' names",
                     own.display()
@@ -1702,14 +1752,12 @@ pub(crate) fn import_with(
         }
         return Err(refused(Refusal::Exists));
     }
-    let a = admit(&x, o.schema, o.drop, &budget, line)?;
+    admit(line)?;
     let lock = take_import_lock(lock_path.path(), tmp.path(), line)?;
     let linked = Cell::new(false);
     let r = ident(&lock).and_then(|lid| {
         let own = (lock_path.path(), lid);
-        import_locked(
-            &input, &x, &a, o, store, &tmp, own, &linked, after, &budget, line,
-        )
+        make_locked(store, &tmp, own, &linked, after, line, fill)
     });
     // Once linked, the publication owns the lock's name: never touched
     // here after it.
@@ -1721,20 +1769,15 @@ pub(crate) fn import_with(
     r
 }
 
-#[allow(clippy::too_many_arguments)]
-fn import_locked(
-    input: &File,
-    x: &ExportRead,
-    a: &Admitted<'_>,
-    o: &ImportOptions<'_>,
+fn make_locked<T>(
     store: &Path,
     tmp: &Temp,
     lock: (&Path, Ident),
     linked: &Cell<bool>,
     after: &After<'_>,
-    budget: &Budget,
     line: &mut dyn FnMut(fmt::Arguments<'_>) -> bool,
-) -> Result<Imported, FileError> {
+    fill: &mut Fill<'_, T>,
+) -> Result<T, FileError> {
     let made = OpenOptions::new()
         .read(true)
         .write(true)
@@ -1760,7 +1803,7 @@ fn import_locked(
                 linked,
                 after,
             };
-            import_into(f, input, x, a, o, &p, budget, line)
+            fill(f, &p, line)
         });
     // Once linked, the publication owns the temporary name too.
     if r.is_err() && !linked.get() {
@@ -1790,13 +1833,37 @@ pub fn create<'d, S: Storage + Copy, C: Clock>(
 }
 
 /// What an import publishes, and how.
-struct Publication<'a> {
+pub(crate) struct Publication<'a> {
     store: &'a Path,
     tmp: &'a Temp,
     lock: (&'a Path, Ident),
     id: Ident,
     linked: &'a Cell<bool>,
     after: &'a After<'a>,
+}
+
+impl Publication<'_> {
+    /// The temporary name the store is made under.
+    pub(crate) fn tmp(&self) -> &Path {
+        self.tmp.path()
+    }
+
+    /// Publish the store made, whole and verified, under its name, as
+    /// [`publish_by`] does.
+    pub(crate) fn publish(
+        &self,
+        line: &mut dyn FnMut(fmt::Arguments<'_>) -> bool,
+    ) -> Result<(), FileError> {
+        publish_by(
+            self.tmp.path(),
+            self.store,
+            self.id,
+            self.lock,
+            self.linked,
+            self.after,
+            line,
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1842,7 +1909,7 @@ fn import_into(
         return Err(refused(Refusal::State));
     }
     // Under its name only now: whole, verified, still locked.
-    publish_by(p.tmp.path(), p.store, p.id, p.lock, p.linked, p.after, line)?;
+    p.publish(line)?;
     Ok(Imported {
         summary: x.summary,
         loaded,
@@ -2012,14 +2079,10 @@ fn write_store_export(
         ));
         drop(reader);
         let storage = FileStorage::new(file::open(path)?).map_err(Error::Io)?;
-        let db = Db::new(
-            Cache::new(&storage, DEFAULT_FRAMES)?,
-            SystemClock::new(),
-            &DbConfig::default(),
-        )?;
-        let (mut engine, _) = Engine::open_retrying(&db)?;
-        let (snap, sb) = engine.hold(u64::MAX / 2_000_000)?;
-        write_export(&snap, &sb, budget, dst)?
+        file::with_recovered(&storage, &DbConfig::default(), |engine| {
+            let (snap, sb) = engine.hold(u64::MAX / 2_000_000)?;
+            write_export(&snap, &sb, budget, dst)
+        })?
     } else {
         let db = Db::new(
             Cache::new(&reader, DEFAULT_FRAMES)?,

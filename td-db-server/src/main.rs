@@ -20,12 +20,25 @@
 //! td-db-server import --in FILE --store NEW [--schema FILE] [--drop LIST]
 //!     [--size N] [--log N]
 //! td-db-server barrier --run DIR --clear|--set
+//! td-db-server archive-enable --store FILE --dir DIR
+//! td-db-server archive-disable --store FILE
+//! td-db-server verify-archive --dir DIR
+//! td-db-server prune-archive --dir DIR --before FILE
+//! td-db-server recover --backup FILE --archive DIR --store NEW
+//!     [--to-commit N | --to-time MS] [--size N]
 //! ```
 //!
 //! `verify` and `export` with `--store` act on a store no process
 //! serves, with `--run` on the serving one through its admin socket
 //! (DESIGN.md §17). `--drop` names the tables, `TABLE`, and columns,
 //! `TABLE.COLUMN`, comma-separated, an import's target schema dropped.
+//! `archive-enable` and `archive-disable` turn a stopped store's log
+//! archive on, under the directory a server's `archive` line names, and
+//! off. `verify-archive` and `prune-archive` take an epoch's archive
+//! directory; `prune-archive` removes what recovery from the backup
+//! `--before` and later ones does not need. `recover` restores a backup
+//! into a new store and replays the archive's log to commit `N`, to wall
+//! time `MS` in milliseconds, or to its end (DESIGN.md §17).
 //!
 //! Sizes are bytes, or with a `K`, `M` or `G` suffix. Exit status: 0
 //! done (for `serve`, an orderly stop), 1 a failure of the store or
@@ -62,6 +75,12 @@ const USAGE: &str = "usage: td-db-server create --store FILE [--size N] [--log N
        td-db-server import --in FILE --store NEW [--schema FILE] [--drop LIST]
            [--size N] [--log N]
        td-db-server barrier --run DIR --clear|--set
+       td-db-server archive-enable --store FILE --dir DIR
+       td-db-server archive-disable --store FILE
+       td-db-server verify-archive --dir DIR
+       td-db-server prune-archive --dir DIR --before FILE
+       td-db-server recover --backup FILE --archive DIR --store NEW
+           [--to-commit N | --to-time MS] [--size N]
 ";
 
 fn fail(code: u8, args: std::fmt::Arguments<'_>) -> ExitCode {
@@ -88,9 +107,92 @@ fn size(v: &str) -> Option<u64> {
     digits.parse::<u64>().ok()?.checked_mul(1 << shift)
 }
 
+// Each flag, a bit of `Flags::given`.
+const STORE: u32 = 1 << 0;
+const RUN: u32 = 1 << 1;
+const CONFIG: u32 = 1 << 2;
+const SCHEMA: u32 = 1 << 3;
+const SIZE: u32 = 1 << 4;
+const LOG: u32 = 1 << 5;
+const TO: u32 = 1 << 6;
+const IN: u32 = 1 << 7;
+const OUT: u32 = 1 << 8;
+const DROP: u32 = 1 << 9;
+const DIR: u32 = 1 << 10;
+const BACKUP: u32 = 1 << 11;
+const ARCHIVE: u32 = 1 << 12;
+const TO_COMMIT: u32 = 1 << 13;
+const TO_TIME: u32 = 1 << 14;
+const BEFORE: u32 = 1 << 15;
+const BARRIER: u32 = 1 << 16;
+
+/// Each flag by name, its bit.
+const FLAG_BITS: &[(&str, u32)] = &[
+    ("--store", STORE),
+    ("--run", RUN),
+    ("--config", CONFIG),
+    ("--schema", SCHEMA),
+    ("--size", SIZE),
+    ("--log", LOG),
+    ("--to", TO),
+    ("--in", IN),
+    ("--out", OUT),
+    ("--drop", DROP),
+    ("--dir", DIR),
+    ("--backup", BACKUP),
+    ("--archive", ARCHIVE),
+    ("--to-commit", TO_COMMIT),
+    ("--to-time", TO_TIME),
+    ("--before", BEFORE),
+    ("--clear", BARRIER),
+    ("--set", BARRIER),
+];
+
+/// Each command's forms and the flags each takes: a command is run only
+/// when one of its forms takes every flag given, so a flag another
+/// command takes is a usage error, never ignored.
+const COMMANDS: &[(&str, u32)] = &[
+    ("create", STORE | SIZE | LOG | SCHEMA),
+    ("serve", STORE | RUN | CONFIG),
+    ("grow", STORE | TO),
+    ("verify", STORE),
+    ("verify", RUN),
+    ("restore", IN | STORE | SIZE),
+    ("verify-backup", IN),
+    ("stats", RUN),
+    ("stop", RUN),
+    ("begin", RUN),
+    ("activate", RUN),
+    ("cancel", RUN),
+    ("prepare", RUN | SCHEMA),
+    ("backup", RUN | OUT),
+    ("export", RUN | OUT),
+    ("export", STORE | OUT),
+    ("verify-export", IN),
+    ("import", IN | STORE | SCHEMA | DROP | SIZE | LOG),
+    ("barrier", RUN | BARRIER),
+    ("archive-enable", STORE | DIR),
+    ("archive-disable", STORE),
+    ("verify-archive", DIR),
+    ("prune-archive", DIR | BEFORE),
+    (
+        "recover",
+        BACKUP | ARCHIVE | STORE | TO_COMMIT | TO_TIME | SIZE,
+    ),
+];
+
+/// Whether a form of `cmd` takes every flag in `given`.
+fn admitted(cmd: &str, given: u32) -> bool {
+    COMMANDS
+        .iter()
+        .any(|&(c, takes)| c == cmd && given & !takes == 0)
+}
+
 /// The options after the command: each `--name value` once.
 #[derive(Default)]
 struct Flags {
+    /// The flags given, by their bits.
+    given: u32,
     store: Option<String>,
     run: Option<String>,
     config: Option<String>,
@@ -101,6 +203,12 @@ struct Flags {
     input: Option<String>,
     out: Option<String>,
     drop: Option<String>,
+    dir: Option<String>,
+    backup: Option<String>,
+    archive: Option<String>,
+    to_commit: Option<String>,
+    to_time: Option<String>,
+    before: Option<String>,
     /// `--clear` or `--set`: the barrier's.
     barrier: Option<bool>,
 }
@@ -117,6 +225,11 @@ impl Flags {
 fn flags(mut it: impl Iterator<Item = std::ffi::OsString>) -> Option<Flags> {
     let mut f = Flags::default();
     while let Some(k) = it.next() {
+        let bit = FLAG_BITS
+            .iter()
+            .find(|&&(n, _)| Some(n) == k.to_str())
+            .map(|&(_, b)| b)?;
+        f.given |= bit;
         let flag = match k.to_str()? {
             "--clear" => Some(false),
             "--set" => Some(true),
@@ -141,6 +254,12 @@ fn flags(mut it: impl Iterator<Item = std::ffi::OsString>) -> Option<Flags> {
             "--in" => &mut f.input,
             "--out" => &mut f.out,
             "--drop" => &mut f.drop,
+            "--dir" => &mut f.dir,
+            "--backup" => &mut f.backup,
+            "--archive" => &mut f.archive,
+            "--to-commit" => &mut f.to_commit,
+            "--to-time" => &mut f.to_time,
+            "--before" => &mut f.before,
             _ => return None,
         };
         if slot.is_some() {
@@ -159,6 +278,9 @@ fn main() -> ExitCode {
     let Some(f) = flags(args) else {
         return usage();
     };
+    if !cmd.to_str().is_some_and(|c| admitted(c, f.given)) {
+        return usage();
+    }
     match cmd.to_str() {
         Some("create") => create(&f),
         Some("serve") => serve(&f),
@@ -169,6 +291,11 @@ fn main() -> ExitCode {
         Some("export") if f.store.is_some() => export_store(&f),
         Some("verify-export") => verify_export(&f),
         Some("import") => import(&f),
+        Some("archive-enable") => archive_enable(&f),
+        Some("archive-disable") => archive_disable(&f),
+        Some("verify-archive") => verify_archive(&f),
+        Some("prune-archive") => prune_archive(&f),
+        Some("recover") => recover(&f),
         Some(
             c @ ("stats" | "stop" | "prepare" | "begin" | "activate" | "cancel" | "verify"
             | "backup" | "export" | "barrier"),
@@ -246,6 +373,159 @@ fn restore(f: &Flags) -> ExitCode {
                 td_db_server::audit::Hex(&s.header.store_id),
                 s.blocks
             ));
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(1, format_args!("{store}: {e}")),
+    }
+}
+
+fn archive_enable(f: &Flags) -> ExitCode {
+    let (Some(store), Some(dir)) = (f.store(), f.dir.as_deref()) else {
+        return usage();
+    };
+    match td_db_server::archive::enable(Path::new(store), Path::new(dir)) {
+        Ok(e) => {
+            if !print(format_args!(
+                "archived from LSN {}, commit {}, into {}",
+                e.start.pos.lsn,
+                e.start.pos.seq,
+                e.dir.path().display()
+            )) {
+                return fail(
+                    1,
+                    format_args!(
+                        "{store}: its log is archived now, into {}, but standard output \
+                         failed",
+                        e.dir.path().display()
+                    ),
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(1, format_args!("{store}: {e}")),
+    }
+}
+
+fn archive_disable(f: &Flags) -> ExitCode {
+    let Some(store) = f.store() else {
+        return usage();
+    };
+    match td_db_server::archive::disable(Path::new(store)) {
+        Ok(was) => {
+            let said = if was {
+                "the log is no longer archived"
+            } else {
+                "the log was not archived"
+            };
+            if !print(format_args!("{said}")) {
+                return fail(
+                    1,
+                    format_args!("{store}: {said}, but standard output failed"),
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(1, format_args!("{store}: {e}")),
+    }
+}
+
+fn prune_archive(f: &Flags) -> ExitCode {
+    let (Some(dir), Some(before)) = (f.dir.as_deref(), f.before.as_deref()) else {
+        return usage();
+    };
+    match td_db_server::archive::prune_archive(Path::new(dir), Path::new(before), &mut print) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) => fail(1, format_args!("{dir}: {e}")),
+    }
+}
+
+fn verify_archive(f: &Flags) -> ExitCode {
+    let Some(dir) = f.dir.as_deref() else {
+        return usage();
+    };
+    match td_db_server::archive::verify_archive(Path::new(dir), &mut print) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) => fail(1, format_args!("{dir}: {e}")),
+    }
+}
+
+fn number(v: &str) -> Option<u64> {
+    if v.is_empty() || v.len() > 20 || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    v.parse().ok()
+}
+
+/// A decimal number, `-` before it for one below zero: a clock.
+fn signed(v: &str) -> Option<i64> {
+    match v.strip_prefix('-') {
+        Some(m) => number(m).and_then(|m| 0i64.checked_sub_unsigned(m)),
+        None => number(v).and_then(|m| i64::try_from(m).ok()),
+    }
+}
+
+fn recover(f: &Flags) -> ExitCode {
+    use td_db_server::recover::{self as pitr, RecoverOptions, Target};
+    let (Some(backup), Some(archive), Some(store)) =
+        (f.backup.as_deref(), f.archive.as_deref(), f.store())
+    else {
+        return usage();
+    };
+    let target = match (f.to_commit.as_deref(), f.to_time.as_deref()) {
+        (None, None) => Target::End,
+        (Some(n), None) => match number(n) {
+            Some(n) => Target::Commit(n),
+            None => return usage(),
+        },
+        (None, Some(ms)) => match signed(ms) {
+            Some(ms) => Target::Time(ms),
+            None => return usage(),
+        },
+        _ => return usage(),
+    };
+    let Some(sz) = f.size.as_deref().map_or(Some(None), |s| size(s).map(Some)) else {
+        return usage();
+    };
+    let o = RecoverOptions {
+        backup: Path::new(backup),
+        archive: Path::new(archive),
+        store: Path::new(store),
+        target,
+        size: sz,
+    };
+    match pitr::recover(&o, &mut print) {
+        Ok(r) => {
+            // Where the archive ended as listed: a server beside the
+            // recovery may have added segments since, not read.
+            let listed = match r.listed_end {
+                Some(e) => print(format_args!(
+                    "the archive as listed ends at LSN {}, commit {}",
+                    e.pos.lsn, e.pos.seq
+                )),
+                None => print(format_args!(
+                    "the archive as listed ends in a segment not read as the archive's to its end"
+                )),
+            };
+            if !listed
+                || !print(format_args!(
+                    "recovered from commit {} to commit {} ({} entries, clock {}) under epoch {}; \
+                     the barrier is set",
+                    r.base_commit,
+                    r.commit_seq,
+                    r.entries,
+                    r.now_ms,
+                    Hex(&r.store_epoch),
+                ))
+            {
+                return fail(
+                    1,
+                    format_args!(
+                        "{store}: recovered to commit {} and published, but standard \
+                         output failed",
+                        r.commit_seq
+                    ),
+                );
+            }
             ExitCode::SUCCESS
         }
         Err(e) => fail(1, format_args!("{store}: {e}")),
@@ -654,4 +934,81 @@ fn describe(cmd: &str, fields: &[u8], out: &mut [u8]) -> usize {
         ),
     };
     w.1
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::{admitted, COMMANDS, FLAG_BITS, USAGE};
+
+    /// The bits of the flags a usage token names, `--clear|--set` and
+    /// bracketed ones included.
+    fn bits(token: &str) -> u32 {
+        token
+            .trim_matches(|c| c == '[' || c == ']')
+            .split('|')
+            .filter(|t| t.starts_with("--"))
+            .map(|t| {
+                let bit = FLAG_BITS.iter().find(|&&(n, _)| n == t);
+                assert!(bit.is_some(), "{t} is no flag");
+                bit.unwrap().1
+            })
+            .fold(0, |a, b| a | b)
+    }
+
+    /// Every form the usage text gives: its commands and its flags.
+    fn forms(mut each: impl FnMut(&str, u32)) {
+        let mut text = USAGE.strip_prefix("usage: ").unwrap();
+        while !text.is_empty() {
+            // A form and its continuation lines.
+            let end = text
+                .match_indices("\n       td-db-server ")
+                .next()
+                .map_or(text.len(), |(i, _)| i);
+            let form = &text[..end];
+            text = text[end..].trim_start();
+            let mut tokens = form.split_whitespace();
+            assert_eq!(tokens.next(), Some("td-db-server"));
+            let cmds = tokens.next().unwrap();
+            let given = tokens.fold(0, |a, t| a | bits(t));
+            for c in cmds.split('|') {
+                each(c, given);
+            }
+        }
+    }
+
+    /// The rule for every command: each form the usage text gives is
+    /// admitted with all its flags, and a flag no form of the command
+    /// takes is refused, so it is a usage error and never ignored. The
+    /// table and the usage text name the same commands.
+    #[test]
+    fn a_command_takes_only_its_own_flags() {
+        let mut seen = 0;
+        forms(|cmd, given| {
+            seen += 1;
+            assert!(admitted(cmd, given), "{cmd} {given:#x}");
+            assert!(COMMANDS.iter().any(|&(c, _)| c == cmd), "{cmd}");
+        });
+        assert!(seen >= COMMANDS.len());
+        for &(cmd, _) in COMMANDS {
+            let mut takes = 0;
+            forms(|c, given| {
+                if c == cmd {
+                    takes |= given;
+                }
+            });
+            assert_ne!(takes, 0, "{cmd} is not in the usage text");
+            for &(name, bit) in FLAG_BITS {
+                assert_eq!(admitted(cmd, bit), takes & bit != 0, "{cmd} {name}");
+            }
+        }
+        // The reviewer's cases, two forms' flags mixed, and no command.
+        assert!(!admitted("recover", bits("--to")));
+        assert!(!admitted("recover", bits("--before")));
+        assert!(!admitted("prune-archive", bits("--to-commit")));
+        assert!(!admitted("archive-disable", bits("--dir")));
+        assert!(!admitted("verify", bits("--store") | bits("--run")));
+        assert!(!admitted("export", bits("--store") | bits("--run")));
+        assert!(!admitted("nothing", 0));
+    }
 }

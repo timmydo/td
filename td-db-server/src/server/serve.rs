@@ -1,5 +1,6 @@
 //! Opening the store, binding the sockets, and the generations.
 
+use super::archiver::{Archiver, ARCHIVER_BYTES};
 use super::log::Log;
 use super::wake::Wake;
 use super::writer::EXEC_BYTES;
@@ -24,7 +25,7 @@ use td_db::cache::Cache;
 use td_db::db::{Db, DbConfig, MAX_READERS};
 use td_db::engine::Engine;
 use td_db::io::{FileStorage, SystemClock};
-use td_db::superblock::FLAG_BARRIER;
+use td_db::superblock::{FLAG_ARCHIVE, FLAG_BARRIER};
 use td_db::types::Type;
 use td_db_client::schema::{Body, Schema, Ty, SOURCE_MAX};
 use td_db_client::wire::Answer;
@@ -136,15 +137,21 @@ const MEMORY: Fail = Fail::Msg("the server's memory");
 
 /// The bytes the server's budget admits (DESIGN.md §10): every slot's
 /// buffers, the admin's sources and the writer's, two schemas, the
-/// pool's executors, the writer's and a builder's, and a backup's or
-/// verify's.
+/// pool's executors, the writer's and a builder's, a backup's or
+/// verify's, and the archiver's (DESIGN.md §17).
 pub(crate) fn budget_limit(cfg: &Config) -> usize {
+    let archiver = if cfg.archive.is_some() {
+        ARCHIVER_BYTES
+    } else {
+        0
+    };
     cfg.slots()
         .saturating_mul(SLOT_BYTES)
         .saturating_add(3 * SOURCE_MAX)
         .saturating_add(2 * SCHEMA_BYTES)
         .saturating_add((cfg.executors as usize + 2).saturating_mul(EXEC_BYTES))
         .saturating_add(AUDIT_BYTES)
+        .saturating_add(archiver)
 }
 
 /// What a backup, an export or a verify may take: an executor, its blob
@@ -392,6 +399,27 @@ pub fn serve(opts: &Options<'_>) -> Result<Exit, Fail> {
     let mut key = [0u8; 32];
     td_primitives::random::fill(&mut key).map_err(|_| Fail::Msg("no random source"))?;
     let sb = *engine.superblock();
+    // The store's archive flag and the configuration agree, either way
+    // (DESIGN.md §17): only the offline commands change the flag.
+    let archive_dir = match (sb.flags & FLAG_ARCHIVE != 0, cfg.archive) {
+        (true, Some(d)) => Some(
+            crate::archive::epoch_dir(d.path(), &sb.store_id, &sb.store_epoch)
+                .map_err(Fail::File)?,
+        ),
+        (false, None) => None,
+        (true, None) => {
+            return Err(Fail::Msg(
+                "the store's log is archived and the configuration names no archive: \
+                 name its directory, or archive-disable the store",
+            ))
+        }
+        (false, Some(_)) => {
+            return Err(Fail::Msg(
+                "the configuration names an archive and the store's log is not archived: \
+                 archive-enable the store, or remove the archive line",
+            ))
+        }
+    };
     let budget = Budget::new(budget_limit(&cfg)).map_err(|_| MEMORY)?;
     let (mut conns, mail, obs) = hub_parts(&cfg, &budget).map_err(|e| Fail::Io("memory", e))?;
     let hub = Hub {
@@ -418,6 +446,10 @@ pub fn serve(opts: &Options<'_>) -> Result<Exit, Fail> {
         uploads: std::array::from_fn(|_| AtomicU32::new(0)),
         execs: Mutex::new([0; ROLES_MAX]),
         writer_done: AtomicBool::new(false),
+        archive: super::ArchiveObs {
+            dir: archive_dir,
+            ..super::ArchiveObs::default()
+        },
     };
     hub.log.line(format_args!(
         "recovered to commit {}: {} entries replayed{}",
@@ -429,8 +461,15 @@ pub fn serve(opts: &Options<'_>) -> Result<Exit, Fail> {
             ""
         }
     ));
+    // Everything a start checks comes before what it changes: the run
+    // directory and the archive's are checked and the sockets bound (and
+    // unbound if the start fails) before the archiver takes up the
+    // archive (DESIGN.md §16).
     let uid = own_uid()?;
     check_run(opts.run, uid)?;
+    if let Some(d) = cfg.archive {
+        crate::archive::check_parent(d.path()).map_err(Fail::File)?;
+    }
     remove_stale(opts.run, &cfg, uid);
     let mut listeners: [Option<(UnixListener, td_fs::SocketPath, usize)>; ROLES_MAX + 1] =
         std::array::from_fn(|_| None);
@@ -459,6 +498,18 @@ pub fn serve(opts: &Options<'_>) -> Result<Exit, Fail> {
             }
         }
     }
+    // The epoch directory's lock is held by the server to its end and
+    // not only by the archiver: an upload's unfinished copy in a slot
+    // left to the end is removed with the slots, after the archiver is
+    // gone, a stop or a failure alike.
+    let (archiver, held) = match hub.archive.dir.map(|d| Archiver::start(&hub, d, &budget)) {
+        None => (None, None),
+        Some(Ok((a, held))) => (Some(a), Some(held)),
+        Some(Err(e)) => {
+            unbind(&listeners);
+            return Err(Fail::File(e));
+        }
+    };
     let exit = std::thread::scope(|outer| {
         for (l, _, role) in listeners.iter().flatten() {
             let hub = &hub;
@@ -468,6 +519,21 @@ pub fn serve(opts: &Options<'_>) -> Result<Exit, Fail> {
                 .spawn_scoped(outer, move || acceptor(hub, l, *role));
             if spawned.is_err() {
                 hub.fail();
+            }
+        }
+        let mut archiving = None;
+        if let Some(a) = archiver {
+            let spawned = std::thread::Builder::new()
+                .name("td-db-archive".into())
+                .stack_size(SMALL_STACK)
+                .spawn_scoped(outer, move || a.run());
+            match spawned {
+                Ok(h) => archiving = Some(h),
+                Err(_) => {
+                    hub.log
+                        .line(format_args!("the archiver's thread did not start"));
+                    hub.fail();
+                }
             }
         }
         hub.log.line(format_args!(
@@ -483,6 +549,25 @@ pub fn serve(opts: &Options<'_>) -> Result<Exit, Fail> {
             Exit::Failed => hub.fail(),
             Exit::Stopped => hub.request_stop(),
         }
+        // An orderly stop, the writer done: the archiver drains what
+        // the log holds, then one more checkpoint records its place, so
+        // that the store's record of the archive is its end (DESIGN.md
+        // §17). One that fails fails the stop, as the writer's last
+        // checkpoint does.
+        let mut exit = exit;
+        if let Some(h) = archiving {
+            let drained = match std::thread::ScopedJoinHandle::join(h) {
+                Ok(a) if exit == Exit::Stopped && !hub.failed() => a.drain(),
+                _ => Err(FileError::Archive("not drained")),
+            };
+            let recorded = drained.and_then(|()| engine.checkpoint().map_err(FileError::Store));
+            if let Err(e) = recorded {
+                if exit == Exit::Stopped {
+                    hub.log.line(format_args!("the archive at the stop: {e}"));
+                    exit = Exit::Failed;
+                }
+            }
+        }
         for (_, p, _) in listeners.iter().flatten() {
             wake_acceptor(p.as_path());
         }
@@ -492,6 +577,7 @@ pub fn serve(opts: &Options<'_>) -> Result<Exit, Fail> {
     drop(listeners);
     drop(conns);
     drop(engine);
+    drop(held);
     hub.log.line(format_args!(
         "{}",
         match exit {

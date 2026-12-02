@@ -53,6 +53,13 @@ pub(crate) const EXEC_BYTES: usize = 8 << 20;
 pub(crate) static FAIL_BUILDER: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Set by a test to fail the generation at the writer's next pass, the
+/// server failing a while after the generation ends: so a connection
+/// sees it ending, not failed, and leaves its slot's state to the end.
+#[cfg(test)]
+pub(crate) static FAIL_GENERATION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// What a pass of the writer's loop ended with.
 enum Step {
     End(End),
@@ -263,6 +270,10 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
     /// End the generation: close the queue and answer what is queued.
     fn finish(self, e: End) -> End {
         self.hub.end_generation();
+        #[cfg(test)]
+        if e == End::Failed && FAIL_GENERATION.swap(false, Ordering::SeqCst) {
+            std::thread::sleep(super::TICK * 4);
+        }
         let mut idx = [0u16; GROUP];
         loop {
             let n = self.hub.queue.pop(&mut idx, Duration::ZERO, &|_| 0);
@@ -399,6 +410,10 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
         let admins = self.hub.cfg.connections as usize;
         loop {
             if self.hub.failed() || self.engine.failed() {
+                return Step::End(End::Failed);
+            }
+            #[cfg(test)]
+            if FAIL_GENERATION.load(Ordering::SeqCst) {
                 return Step::End(End::Failed);
             }
             if self.hub.stopping() {

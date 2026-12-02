@@ -15,7 +15,20 @@ pub const LEN: usize = SECTOR;
 
 pub const FLAG_BARRIER: u64 = 1;
 pub const FLAG_FOLLOWER: u64 = 2;
-pub(crate) const KNOWN_FLAGS: u64 = FLAG_BARRIER | FLAG_FOLLOWER;
+/// The log is archived (DESIGN.md §17): `archived_lsn` bounds the
+/// ring's reclaim. Set and cleared only by the offline archive commands.
+pub const FLAG_ARCHIVE: u64 = 4;
+pub(crate) const KNOWN_FLAGS: u64 = FLAG_BARRIER | FLAG_FOLLOWER | FLAG_ARCHIVE;
+
+/// A place in the log: the LSN after an entry, the last commit sequence
+/// before it, and the chain value there (the checksum of the entry
+/// that ends there).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LogPos {
+    pub lsn: u64,
+    pub seq: u64,
+    pub chain: H128,
+}
 
 /// One checkpoint's root of trust.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +49,9 @@ pub struct Superblock {
     pub free_set_root: Pointer,
     pub blocks_used: u64,
     pub flags: u64,
+    /// Under [`FLAG_ARCHIVE`], the LSN the archive had copied and
+    /// synced to when this checkpoint was taken; else zero.
+    pub archived_lsn: u64,
 }
 
 /// The copy slots: pair A at blocks 0 and 2, pair B at 1 and 3.
@@ -70,8 +86,12 @@ impl Superblock {
         let _ = self.free_set_root.encode(out, 176);
         let _ = put_u64(out, 200, self.blocks_used);
         let _ = put_u64(out, 208, self.flags);
-        // 216..256 are reserved: written zero, ignored on read. The
-        // catalog's head is the schema's one record (DESIGN.md §15).
+        // 216..224 hold the archived LSN under FLAG_ARCHIVE alone, else
+        // zero; 224..256 are reserved: written zero, ignored on read.
+        // The catalog's head is the schema's one record (§15).
+        if self.flags & FLAG_ARCHIVE != 0 {
+            let _ = put_u64(out, 216, self.archived_lsn);
+        }
         let checksum = H128::of(out.get(16..).unwrap_or_default());
         let _ = put(out, 0, &checksum.0);
     }
@@ -94,7 +114,7 @@ impl Superblock {
             return Ok(None);
         }
         let field = |at| u64_at(buf, at).unwrap_or_default();
-        let sb = Self {
+        let mut sb = Self {
             store_id: array(buf, 32).unwrap_or_default(),
             store_epoch: array(buf, 48).unwrap_or_default(),
             sequence: field(64),
@@ -110,9 +130,20 @@ impl Superblock {
             free_set_root: Pointer::decode(buf, 176).unwrap_or_default(),
             blocks_used: field(200),
             flags: field(208),
+            archived_lsn: 0,
         };
         if sb.flags & !KNOWN_FLAGS != 0 {
             return Err(Error::Format("superblock flags"));
+        }
+        if !lsn_fits(sb.log_lsn, sb.log_blocks) {
+            return Err(Error::corrupt("superblock log LSN", 0));
+        }
+        // Without the flag the bytes are reserved: ignored.
+        if sb.flags & FLAG_ARCHIVE != 0 {
+            sb.archived_lsn = field(216);
+            if !archived_fits(sb.archived_lsn, sb.log_lsn, sb.log_blocks) {
+                return Err(Error::corrupt("superblock archived LSN", 0));
+            }
         }
         Ok(Some(sb))
     }
@@ -122,6 +153,41 @@ impl Superblock {
         let mut buf = [0u8; LEN];
         self.encode(0, &mut buf);
         H128::of(buf.get(32..).unwrap_or_default())
+    }
+}
+
+/// Whether `lsn` can be a checkpoint's log position with a ring of
+/// `log_blocks`: at a sector, with a ring's bytes and a sector more
+/// still short of 2^64 (DESIGN.md §3). The one bound: every LSN the log
+/// reaches from a checkpoint, an entry's end, the probe past the last
+/// and the ring's end, is then a `u64`. A superblock that does not hold
+/// it does not decode, and no checkpoint writes one.
+pub(crate) fn lsn_fits(lsn: u64, log_blocks: u64) -> bool {
+    let ring = (log_blocks / 2).saturating_mul(BLOCK64);
+    lsn.is_multiple_of(SECTOR as u64)
+        && ring
+            .checked_add(SECTOR as u64)
+            .and_then(|r| lsn.checked_add(r))
+            .is_some()
+}
+
+/// Whether `archived`, an archived LSN, lies in the log a checkpoint at
+/// `log_lsn` with a ring of `log_blocks` keeps: at a sector, not past
+/// the checkpoint nor a ring behind it (DESIGN.md §17). A superblock
+/// that does not hold this does not decode, so no checkpoint writes one.
+pub(crate) fn archived_fits(archived: u64, log_lsn: u64, log_blocks: u64) -> bool {
+    let ring = (log_blocks / 2).saturating_mul(BLOCK64);
+    archived.is_multiple_of(SECTOR as u64) && archived <= log_lsn && log_lsn - archived <= ring
+}
+
+/// The oldest LSN whose log the checkpoint `sb` keeps live in the ring:
+/// its `log_lsn`, or under the archive flag the archived LSN, which is
+/// never past it (DESIGN.md §5). Ring room is counted from here.
+pub(crate) fn kept_from(sb: &Superblock) -> u64 {
+    if sb.flags & FLAG_ARCHIVE != 0 {
+        sb.log_lsn.min(sb.archived_lsn)
+    } else {
+        sb.log_lsn
     }
 }
 
@@ -246,7 +312,8 @@ mod tests {
                 checksum: H128::of(b"f"),
             },
             blocks_used: 77,
-            flags: FLAG_BARRIER,
+            flags: FLAG_BARRIER | FLAG_ARCHIVE,
+            archived_lsn: 4096 * sequence.saturating_sub(1),
         }
     }
 
@@ -267,26 +334,99 @@ mod tests {
         }
     }
 
-    /// Bytes 216..256, where a schema version and digest once were,
-    /// are written zero and ignored on read: the catalog's head is the
-    /// schema's one record (DESIGN.md §3, §15).
+    /// Encode `sb` as copy `copy` with `f` applied to its bytes, the
+    /// checksum made again.
+    fn bytes_with(sb: &Superblock, copy: u32, f: impl Fn(&mut [u8; LEN])) -> [u8; LEN] {
+        let mut buf = [0u8; LEN];
+        sb.encode(copy, &mut buf);
+        f(&mut buf);
+        let checksum = H128::of(&buf[16..]);
+        buf[..16].copy_from_slice(&checksum.0);
+        buf
+    }
+
+    /// Under FLAG_ARCHIVE bytes 216..224 hold the archived LSN; 224..256
+    /// are reserved, written zero and ignored on read (DESIGN.md §3).
     #[test]
-    fn the_reserved_bytes_are_zero_and_ignored() {
+    fn the_archived_lsn_is_its_bytes_and_the_rest_reserved() {
         let sb = sample(4);
         let mut buf = [0u8; LEN];
         sb.encode(2, &mut buf);
+        assert_eq!(u64_at(&buf, 216), Some(3 * 4096));
+        assert!(buf[224..256].iter().all(|&b| b == 0));
+        let other = bytes_with(&sb, 2, |b| b[224..256].fill(0xAB));
+        assert_eq!(Superblock::decode(&other, 2).unwrap(), Some(sb));
+    }
+
+    /// Without FLAG_ARCHIVE, bytes 216..256 are reserved: written zero,
+    /// ignored on read, so twins that differ only there still agree.
+    #[test]
+    fn without_the_archive_flag_its_bytes_stay_reserved() {
+        let sb = Superblock {
+            flags: FLAG_BARRIER,
+            archived_lsn: 0,
+            ..sample(4)
+        };
+        let mut buf = [0u8; LEN];
+        // An archived LSN given without the flag is not written.
+        Superblock {
+            archived_lsn: 4096,
+            ..sb
+        }
+        .encode(2, &mut buf);
         assert!(buf[216..256].iter().all(|&b| b == 0));
-        buf[216..256].fill(0xAB);
-        let checksum = H128::of(&buf[16..]);
-        buf[..16].copy_from_slice(&checksum.0);
-        assert_eq!(Superblock::decode(&buf, 2).unwrap(), Some(sb));
+        let a = bytes_with(&sb, 0, |b| b[216..256].fill(0xAB));
+        let b = bytes_with(&sb, 2, |b| b[216..256].fill(0x5C));
+        assert_eq!(Superblock::decode(&a, 0).unwrap(), Some(sb));
+        assert_eq!(Superblock::decode(&b, 2).unwrap(), Some(sb));
+        let s = store();
+        s.write_at(&a, 0).unwrap();
+        s.write_at(&b, 2 * BLOCK64).unwrap();
+        assert_eq!(select(&s).unwrap().superblock, sb);
+    }
+
+    /// With the flag, an archived LSN the checkpoint's log cannot hold
+    /// is refused: off a sector, past the checkpoint, or more than a
+    /// ring behind it.
+    #[test]
+    fn an_archived_lsn_outside_the_log_refuses() {
+        let sb = sample(4);
+        let ring = (sb.log_blocks / 2) * BLOCK64;
+        let at = |log_lsn, archived_lsn| Superblock {
+            log_lsn,
+            archived_lsn,
+            ..sb
+        };
+        let far = sb.log_lsn + ring;
+        for g in [
+            at(sb.log_lsn, 0),
+            at(sb.log_lsn, sb.log_lsn),
+            at(far, far - ring),
+        ] {
+            let mut buf = [0u8; LEN];
+            g.encode(1, &mut buf);
+            assert_eq!(Superblock::decode(&buf, 1).unwrap(), Some(g));
+        }
+        for b in [
+            at(sb.log_lsn, 100),
+            at(sb.log_lsn, sb.log_lsn + 4096),
+            at(far, far - ring - 4096),
+        ] {
+            let mut buf = [0u8; LEN];
+            b.encode(1, &mut buf);
+            assert!(
+                matches!(Superblock::decode(&buf, 1), Err(Error::Corrupt(_))),
+                "{}",
+                b.archived_lsn
+            );
+        }
     }
 
     #[test]
     fn unknown_format_and_flags_refuse() {
         let mut sb = sample(1);
         let mut buf = [0u8; LEN];
-        sb.flags = 4;
+        sb.flags = 8;
         sb.encode(1, &mut buf);
         assert!(Superblock::decode(&buf, 1).is_err());
         sb.flags = 0;
@@ -357,6 +497,31 @@ mod tests {
                 s.crash_with(|_| fate).unwrap();
                 assert_eq!(select(&s).unwrap().superblock.sequence, 7, "{cut} {fate:?}");
             }
+        }
+    }
+
+    /// A log LSN off a sector, or one a ring and a sector short of 2^64,
+    /// does not decode; the last that leaves that room does.
+    #[test]
+    fn a_log_lsn_off_a_sector_or_at_the_end_does_not_decode() {
+        let sb = Superblock {
+            flags: FLAG_BARRIER,
+            archived_lsn: 0,
+            ..sample(4)
+        };
+        let ring = sb.log_blocks / 2 * BLOCK64;
+        let sector = SECTOR as u64;
+        let last = (u64::MAX - ring - sector) / sector * sector;
+        for (log_lsn, ok) in [
+            (sb.log_lsn + 1, false),
+            (u64::MAX - sector + 1, false),
+            (last + sector, false),
+            (last, true),
+        ] {
+            let mut buf = [0u8; LEN];
+            Superblock { log_lsn, ..sb }.encode(2, &mut buf);
+            let r = Superblock::decode(&buf, 2);
+            assert_eq!(r.is_ok(), ok, "{log_lsn:#x}: {r:?}");
         }
     }
 

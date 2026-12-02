@@ -17,8 +17,8 @@ use td_alloc::{Budget, BudgetVec};
 use td_db::backup::{self, StreamError, Summary};
 use td_db::cache::{Cache, DEFAULT_FRAMES, MIN_FRAMES};
 use td_db::db::{Db, DbConfig};
-use td_db::engine::{Engine, Outcome, Request, TxnRequest};
-use td_db::error::Error;
+use td_db::engine::{Engine, Outcome, Request, TxnRequest, REPLAY_FRAMES_MAX};
+use td_db::error::{Error, BUSY_CACHE, BUSY_CACHE_TABLE};
 use td_db::io::{Clock, FileStorage, Storage, SystemClock};
 use td_db::layout::{BLOCK64, MAX_LOG, MIN_LOG};
 use td_db::store::{Checkpoint, CreateOptions, Store};
@@ -52,6 +52,10 @@ pub enum FileError {
     Export(td_db::export::ExportError),
     /// An import refused (DESIGN.md §17).
     Import(crate::logical::Refusal),
+    /// The log archive, or a recovery from it, refused (DESIGN.md §17).
+    Archive(&'static str),
+    /// An archive segment that does not read.
+    Segment(td_db::archive::ArchiveError),
 }
 
 impl std::fmt::Display for FileError {
@@ -69,6 +73,8 @@ impl std::fmt::Display for FileError {
             FileError::Findings(n) => write!(f, "verify found {n} things wrong"),
             FileError::Export(e) => write!(f, "{e}"),
             FileError::Import(r) => write!(f, "{r}"),
+            FileError::Archive(m) => write!(f, "the archive: {m}"),
+            FileError::Segment(e) => write!(f, "{e}"),
         }
     }
 }
@@ -274,20 +280,54 @@ pub(crate) fn activate_first<S: Storage + Copy, C: Clock>(
 pub fn grow(path: &Path, size: u64) -> Result<(), FileError> {
     let file = open(path)?;
     let storage = FileStorage::new(file).map_err(Error::Io)?;
-    {
-        let db = Db::new(
-            Cache::new(&storage, DEFAULT_FRAMES)?,
-            SystemClock::new(),
-            &DbConfig::default(),
-        )?;
-        let (mut engine, _) = Engine::open_retrying(&db)?;
-        engine.checkpoint()?;
-    }
-    let (mut store, mut free, _) = Store::open(&storage)?;
+    grow_storage(&storage, size)
+}
+
+/// Grow the store `storage` to `size` bytes: recovered and
+/// checkpointed, then grown by a checkpoint of its own.
+pub(crate) fn grow_storage(storage: &FileStorage, size: u64) -> Result<(), FileError> {
+    with_recovered(storage, &DbConfig::default(), |engine| {
+        engine.checkpoint().map_err(FileError::Store)
+    })?;
+    let (mut store, mut free, _) = Store::open(storage)?;
     let next = Checkpoint::of(store.superblock());
     let admission = td_alloc::Alloc::UNLIMITED;
     store.grow(&admission, &mut free, size, &next, td_db::db::Pins::NONE)?;
     Ok(())
+}
+
+/// Whether `e` is the cache's own limit, which a larger cache lifts: its
+/// frames full of a group's pages, or a shard of its table full of
+/// their addresses, the table being sized from the frames.
+pub(crate) fn needs_cache(e: &Error) -> bool {
+    matches!(e, Error::Busy(BUSY_CACHE | BUSY_CACHE_TABLE))
+}
+
+/// The one offline open of a store (DESIGN.md §7, §16): `storage`
+/// recovered, as every open does, then `f` with its engine. Recovery
+/// replays a group whole in the cache, and a primary with a larger cache
+/// may have committed one that the default does not hold: on the
+/// cache's own limit the open is tried again in a cache twice the size,
+/// up to the default plus a group's allocations, which any group fits.
+/// A failed open writes nothing but the selected superblock pair's own
+/// bytes, so trying again is safe.
+pub(crate) fn with_recovered<R>(
+    storage: &FileStorage,
+    config: &DbConfig,
+    f: impl FnOnce(&mut Engine<'_, &FileStorage, SystemClock>) -> Result<R, FileError>,
+) -> Result<R, FileError> {
+    let mut frames = DEFAULT_FRAMES;
+    loop {
+        let db = Db::new(Cache::new(storage, frames)?, SystemClock::new(), config)?;
+        let opened = Engine::open_retrying(&db);
+        match opened {
+            Ok((mut engine, _)) => return f(&mut engine),
+            Err(e) if needs_cache(&e) && frames < REPLAY_FRAMES_MAX => {
+                frames = frames.saturating_mul(2).min(REPLAY_FRAMES_MAX);
+            }
+            Err(e) => return Err(FileError::Store(e)),
+        }
+    }
 }
 
 /// Memory for one verify's schema, executor and checks.
@@ -324,18 +364,14 @@ pub(crate) fn verify_storage(
     storage: &FileStorage,
     line: &mut dyn FnMut(std::fmt::Arguments<'_>) -> bool,
 ) -> Result<Verified, FileError> {
-    let db = Db::new(
-        Cache::new(storage, DEFAULT_FRAMES)?,
-        SystemClock::new(),
-        &DbConfig::default(),
-    )?;
-    let (mut engine, _) = Engine::open_retrying(&db)?;
-    let (snap, sb) = engine.hold(u64::MAX / 2_000_000)?;
-    let budget = Budget::new(VERIFY_BUDGET).map_err(|_| FileError::Schema("memory"))?;
-    let r = with_executor(&snap, &budget, |ex| {
-        audit::run(storage, &snap, &sb, ex, &budget, &|| true, line)
-    })?;
-    r.map_err(FileError::Verify)
+    with_recovered(storage, &DbConfig::default(), |engine| {
+        let (snap, sb) = engine.hold(u64::MAX / 2_000_000)?;
+        let budget = Budget::new(VERIFY_BUDGET).map_err(|_| FileError::Schema("memory"))?;
+        let r = with_executor(&snap, &budget, |ex| {
+            audit::run(storage, &snap, &sb, ex, &budget, &|| true, line)
+        })?;
+        r.map_err(FileError::Verify)
+    })
 }
 
 /// Verify the store at `path`, served by no process (DESIGN.md §17),
@@ -459,19 +495,7 @@ fn restore_into(
     sync_parent(path)?;
     let have = storage.size().map_err(Error::Io)?;
     if let Some(n) = size.filter(|&n| n > have) {
-        {
-            let db = Db::new(
-                Cache::new(&storage, DEFAULT_FRAMES)?,
-                SystemClock::new(),
-                &DbConfig::default(),
-            )?;
-            let (mut engine, _) = Engine::open_retrying(&db)?;
-            engine.checkpoint()?;
-        }
-        let (mut store, mut free, _) = Store::open(&storage)?;
-        let next = Checkpoint::of(store.superblock());
-        let admission = td_alloc::Alloc::UNLIMITED;
-        store.grow(&admission, &mut free, n, &next, td_db::db::Pins::NONE)?;
+        grow_storage(&storage, n)?;
     }
     let v = verify_storage(&storage, line)?;
     if v.findings > 0 {

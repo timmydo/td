@@ -29,9 +29,10 @@ use crate::freeset::FreeSet;
 use crate::io::{Clock, Storage};
 use crate::layout::{Header, Kind, BLOCK, BLOCK64};
 use crate::receipt::{self, Head, RECEIPTS};
-use crate::superblock::Superblock;
+use crate::superblock::{LogPos, Superblock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 /// Reader slots: one per connection by default (DESIGN.md §16, §18).
 pub const DEFAULT_READERS: usize = 128;
@@ -39,6 +40,27 @@ pub const MAX_READERS: usize = 1024;
 /// The snapshot age limit (DESIGN.md §10, §18).
 pub const DEFAULT_SNAPSHOT_MAX_MS: u64 = 30_000;
 pub const MAX_SNAPSHOT_MAX_MS: u64 = 300_000;
+
+/// The log's places, as the writer and the archiver publish them for
+/// every thread (DESIGN.md §5, §17): where the durable log ends and
+/// what the archive has copied and synced, with the ring's geometry
+/// and the store's identity, which a reader of the ring needs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LogState {
+    pub end: LogPos,
+    /// The `now_ms` of the entry that ends at `end`.
+    pub end_now_ms: i64,
+    /// The archive has copied and synced the log before this LSN; the
+    /// next checkpoint records it. Without an archive, unused.
+    pub archived_lsn: u64,
+    pub store_id: [u8; 16],
+    pub store_epoch: [u8; 16],
+    pub log_first: u64,
+    pub log_blocks: u64,
+    /// Bumped whenever an engine attaches: positions of another
+    /// engine's life are not compared with this one's.
+    pub life: u64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DbConfig {
@@ -131,6 +153,9 @@ pub struct Db<S: Storage, C: Clock> {
     slots: Vec<Slot>,
     snapshot_max_ns: u64,
     attached: AtomicBool,
+    /// The log's places (DESIGN.md §17), and its signal that they moved.
+    log: Mutex<LogState>,
+    log_moved: Condvar,
 }
 
 impl<S: Storage, C: Clock> Db<S, C> {
@@ -170,7 +195,51 @@ impl<S: Storage, C: Clock> Db<S, C> {
             slots,
             snapshot_max_ns: config.snapshot_max_ms.saturating_mul(1_000_000),
             attached: AtomicBool::new(false),
+            log: Mutex::new(LogState::default()),
+            log_moved: Condvar::new(),
         })
+    }
+
+    /// The log's places as last published.
+    pub fn log_state(&self) -> Result<LogState, Error> {
+        Ok(*self.log.lock().map_err(|_| Error::Poisoned)?)
+    }
+
+    /// Change the log's places and tell whoever waits.
+    pub(crate) fn update_log(&self, f: impl FnOnce(&mut LogState)) -> Result<(), Error> {
+        f(&mut *self.log.lock().map_err(|_| Error::Poisoned)?);
+        self.log_moved.notify_all();
+        Ok(())
+    }
+
+    /// The log's places once the durable end passes `lsn` of this
+    /// engine's `life`, or once `wait` passes, whichever is first: a
+    /// wakeup for anything else, or for nothing, waits on.
+    pub fn wait_log(&self, life: u64, lsn: u64, wait: Duration) -> Result<LogState, Error> {
+        let g = self.log.lock().map_err(|_| Error::Poisoned)?;
+        let (g, _) = self
+            .log_moved
+            .wait_timeout_while(g, wait, |s| s.life == life && s.end.lsn <= lsn)
+            .map_err(|_| Error::Poisoned)?;
+        Ok(*g)
+    }
+
+    /// The archive has copied and synced the log before `lsn` of the
+    /// engine's `life` (DESIGN.md §17): it moves forward, never back,
+    /// and never past the durable end. The next checkpoint records it.
+    /// An LSN off a sector is no entry's end, and is refused.
+    pub fn archived_to(&self, life: u64, lsn: u64) -> Result<bool, Error> {
+        if !lsn.is_multiple_of(crate::log::SECTOR64) {
+            return Err(Error::Invalid("an archived LSN off a sector"));
+        }
+        let mut moved = false;
+        self.update_log(|s| {
+            if s.life == life && lsn > s.archived_lsn && lsn <= s.end.lsn {
+                s.archived_lsn = lsn;
+                moved = true;
+            }
+        })?;
+        Ok(moved)
     }
 
     pub fn cache(&self) -> &Cache<S> {
@@ -757,6 +826,40 @@ mod tests {
             ..DbConfig::default()
         };
         Db::new(cache, clock, &config).unwrap()
+    }
+
+    /// A wait for the log's end is not cut short by a change to anything
+    /// else, as the archive's place moving notifies, and ends at once
+    /// for the end passing or another life.
+    #[test]
+    fn wait_log_waits_through_other_changes() {
+        let s = SimStorage::new(0, 1 << 20, 1).unwrap();
+        let clock = SimClock::new(0);
+        let d = db(&s, &clock, 1);
+        let life = d.log_state().unwrap().life;
+        let wait = Duration::from_millis(300);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    d.update_log(|st| st.archived_lsn = st.archived_lsn.wrapping_add(1))
+                        .unwrap();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let t = std::time::Instant::now();
+            let r = d.wait_log(life, 0, wait);
+            let waited = t.elapsed();
+            // Stopped before anything is judged: a failure ends the test.
+            stop.store(true, Ordering::SeqCst);
+            r.unwrap();
+            assert!(waited >= wait, "{waited:?}");
+        });
+        d.update_log(|st| st.end.lsn = 4096).unwrap();
+        let t = std::time::Instant::now();
+        assert_eq!(d.wait_log(life, 0, wait).unwrap().end.lsn, 4096);
+        assert_eq!(d.wait_log(life + 1, 4096, wait).unwrap().end.lsn, 4096);
+        assert!(t.elapsed() < wait);
     }
 
     /// Revoke every active slot, as the checkpoint's scan does past the

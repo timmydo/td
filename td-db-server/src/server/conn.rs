@@ -118,6 +118,7 @@ fn close(hub: &Hub<'_>, i: usize, st: &mut St<'_>) {
     st.snap = None;
     st.hold = None;
     st.upload = None;
+    st.tee = None;
     st.refused = None;
     for t in st.tickets.iter_mut() {
         *t = None;
@@ -650,6 +651,7 @@ fn request<'d>(hub: &Hub<'d>, gen: &Gen<'_>, i: usize, frame: &[u8], st: &mut St
             timeout_ms,
         } => {
             st.upload = None;
+            st.tee = None;
             st.refused = None;
             sync_held(hub, st);
             if schema_role.is_none() {
@@ -683,9 +685,27 @@ fn request<'d>(hub: &Hub<'d>, gen: &Gen<'_>, i: usize, frame: &[u8], st: &mut St
             }
             st.held += 1;
             let timeout = timeout_ms.min(hub.cfg.upload_timeout_ms);
+            // Under an archive its bytes go to the archive too, there
+            // before its ticket is answered (DESIGN.md §17).
+            let tee = match hub
+                .archive
+                .dir
+                .as_ref()
+                .map(|d| crate::archive::Tee::begin(d, i))
+            {
+                Some(Err(e)) => {
+                    count.fetch_sub(1, Ordering::SeqCst);
+                    st.held -= 1;
+                    hub.log.line(format_args!("archive: an upload's copy: {e}"));
+                    return send(st, &Answer::Busy("the archive"));
+                }
+                Some(Ok(t)) => Some(t),
+                None => None,
+            };
             match hub.db.begin_upload(length, sha256, u64::from(timeout)) {
                 Ok(u) => {
                     st.upload = Some(u);
+                    st.tee = tee;
                     st.upload_until = hub
                         .now_ns()
                         .saturating_add(u64::from(timeout).saturating_mul(1_000_000));
@@ -706,10 +726,16 @@ fn request<'d>(hub: &Hub<'d>, gen: &Gen<'_>, i: usize, frame: &[u8], st: &mut St
             if let Some(u) = st.upload.as_mut() {
                 if let Err(e) = u.write(d) {
                     st.upload = None;
+                    st.tee = None;
                     st.refused = Some(match e {
                         Error::Invalid(_) => Refused::Invalid,
                         e => Refused::Store(e),
                     });
+                } else if let Some(Err(e)) = st.tee.as_mut().map(|t| t.write(d)) {
+                    hub.log.line(format_args!("archive: an upload's copy: {e}"));
+                    st.upload = None;
+                    st.tee = None;
+                    st.refused = Some(Refused::Archive);
                 }
                 Next::Keep
             } else if st.refused.is_some() {
@@ -724,14 +750,24 @@ fn request<'d>(hub: &Hub<'d>, gen: &Gen<'_>, i: usize, frame: &[u8], st: &mut St
                 return match r {
                     Refused::Invalid => send(st, &invalid()),
                     Refused::Store(e) => send(st, &answer::store_error(&e)),
+                    Refused::Archive => send(st, &Answer::Busy("the archive")),
                 };
             }
             let Some(u) = st.upload.take() else {
                 return Next::Close;
             };
+            let tee = st.tee.take();
             match u.end() {
                 Ok(t) => {
                     let id = *t.id();
+                    // The archive has the bytes before the ticket is
+                    // answered; else the ticket goes, its extents with
+                    // it (DESIGN.md §17).
+                    if let Some(Err(e)) = tee.map(|c| c.finish(&id)) {
+                        drop(t);
+                        hub.log.line(format_args!("archive: an upload's copy: {e}"));
+                        return send(st, &Answer::Busy("the archive"));
+                    }
                     let free = st.tickets.iter().position(Option::is_none);
                     let at = free.unwrap_or(st.tickets_next % st.tickets.len().max(1));
                     st.tickets_next = at.wrapping_add(1);
@@ -1065,6 +1101,26 @@ fn refuse(st: &mut St<'_>, message: &str) -> Next {
     send(st, &Answer::Status(b.get(..n).unwrap_or_default()))
 }
 
+/// The archive's `Stats` lines (DESIGN.md §16).
+fn archive_stats(hub: &Hub<'_>, t: &mut Text<'_>) {
+    let r = Ordering::Relaxed;
+    let log = hub.db.log_state().unwrap_or_default();
+    let a = &hub.archive;
+    if let Some(dir) = a.dir.as_ref() {
+        let _ = write!(
+            t,
+            "archive {}\narchive_start_lsn {}\narchived_lsn {}\narchive_behind_bytes {}\n\
+             archive_segments {}\narchive_stalled {}\n",
+            dir.path().display(),
+            a.start_lsn.load(r),
+            log.archived_lsn,
+            log.end.lsn.saturating_sub(log.archived_lsn),
+            a.segments.load(r),
+            u8::from(a.stalled.load(r)),
+        );
+    }
+}
+
 /// `Stats`: `name value` lines in `Stream` frames, then `Status`.
 fn stats(hub: &Hub<'_>, gen: &Gen<'_>, st: &mut St<'_>) -> Next {
     let e = &hub.engine;
@@ -1104,6 +1160,7 @@ fn stats(hub: &Hub<'_>, gen: &Gen<'_>, st: &mut St<'_>) -> Next {
         hub.db.holds(),
         u8::from(hub.barrier.load(Ordering::SeqCst)),
     );
+    archive_stats(hub, &mut t);
     let now = hub.ms();
     for (k, role) in hub.cfg.roles().iter().enumerate() {
         let n = hub

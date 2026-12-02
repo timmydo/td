@@ -17,12 +17,12 @@ use crate::btree::{self, Budget, Cursor, Direction, Root, Start, Step, Writer, M
 use crate::bytes::{put, put_u64, u64_at};
 use crate::cache::{Cache, Reads};
 use crate::checksum::H128;
-use crate::db::{Attached, Db, Snapshot};
+use crate::db::{Attached, Db, LogState, Snapshot};
 use crate::error::{
     Error, BUSY_CACHE, BUSY_CACHE_TABLE, BUSY_GROUP_ALLOCS, BUSY_GROUP_RETRY, BUSY_LOG_FULL,
     BUSY_RELEASES, BUSY_SPACE_WAIT, BUSY_TXN_CACHE, LOG_TOO_LARGE,
 };
-use crate::freeset::{BITS_PER_PAGE, RELEASE_RUNS};
+use crate::freeset::{FreeSet, BITS_PER_PAGE, GROUP_ALLOCS, RELEASE_RUNS};
 use crate::io::{Clock, IoOp, Storage};
 use crate::key::KEY_MAX;
 use crate::layout::{verify, Block, Header, Kind, Pointer, BLOCK, BLOCK64};
@@ -37,7 +37,7 @@ use crate::receipt::{
 };
 pub use crate::receipt::{RECEIPTS, RECEIPT_EXPIRY};
 use crate::store::{Checkpoint, CreateOptions, Store};
-use crate::superblock::{self, Superblock};
+use crate::superblock::{self, LogPos, Superblock, FLAG_ARCHIVE};
 use crate::txn::{
     Access, Program, Slot, Stop, Tx, TxCursor, Write, MAX_CURSORS, MAX_READS, MAX_ROW_WRITES,
     MAX_VISITS,
@@ -637,6 +637,8 @@ pub struct Engine<'d, S: Storage + Copy, C: Clock> {
     scratch: Vec<Block>,
     failed: bool,
     last_checkpoint_ns: u64,
+    /// A write was refused `Busy("log full")` since the last checkpoint.
+    ring_refused: bool,
 }
 
 impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
@@ -648,6 +650,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             let (store, free) = db.synced(|| Store::create(*db.cache().storage(), opts))?;
             db.install_free(free)?;
             let engine = Self::assemble(db, attached, store)?;
+            engine.publish_log_start()?;
             engine.db.publish(engine.published)?;
             engine.serve()?;
             Ok(engine)
@@ -668,6 +671,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             let (store, free, repaired) = db.synced(|| Store::open(*db.cache().storage()))?;
             db.install_free(free)?;
             let mut engine = Self::assemble(db, attached, store)?;
+            engine.publish_log_start()?;
             let report = engine.recover(repaired)?;
             engine.serve()?;
             Ok((engine, report))
@@ -769,8 +773,68 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             scratch: td_alloc::filled(1, [0; BLOCK])?,
             failed: false,
             last_checkpoint_ns: now,
+            ring_refused: false,
             store,
         })
+    }
+
+    /// Publish the log's places as the durable superblock has them, for
+    /// a new engine's life (DESIGN.md §17): where its log ends, and
+    /// what the archive had copied when the superblock was written.
+    fn publish_log_start(&self) -> Result<(), Error> {
+        let sb = *self.store.superblock();
+        self.db.update_log(|s| {
+            s.life = s.life.wrapping_add(1);
+            s.store_id = sb.store_id;
+            s.store_epoch = sb.store_epoch;
+            s.log_first = sb.log_first;
+            s.log_blocks = sb.log_blocks;
+            s.end = LogPos {
+                lsn: sb.log_lsn,
+                seq: sb.commit_seq,
+                chain: sb.log_chain,
+            };
+            s.end_now_ms = sb.now_ms;
+            s.archived_lsn = if sb.flags & FLAG_ARCHIVE != 0 {
+                sb.archived_lsn
+            } else {
+                sb.log_lsn
+            };
+        })
+    }
+
+    /// Where the log ends: the next entry's LSN, the last commit and the
+    /// chain value there.
+    pub fn log_end(&self) -> LogPos {
+        LogPos {
+            lsn: self.next_lsn,
+            seq: self.published.commit_seq,
+            chain: self.chain,
+        }
+    }
+
+    fn publish_end(&self) -> Result<(), Error> {
+        let end = self.log_end();
+        let now = self.published.now_ms;
+        self.db.update_log(|s| {
+            s.end = end;
+            s.end_now_ms = now;
+        })
+    }
+
+    /// The store's log is archived (DESIGN.md §17).
+    fn archiving(&self) -> bool {
+        self.store.superblock().flags & FLAG_ARCHIVE != 0
+    }
+
+    /// What the archive has copied now, as its thread published it,
+    /// never past the log's end.
+    fn archived_now(&self) -> u64 {
+        let a = self
+            .db
+            .log_state()
+            .map_or(self.store.superblock().archived_lsn, |s| s.archived_lsn);
+        a.min(self.next_lsn)
     }
 
     /// Call `hook` with a count before each guarded operation's check.
@@ -844,10 +908,16 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         self.trees
     }
 
-    /// Log bytes in use: from the durable checkpoint's `log_lsn` on.
+    /// Log bytes in use: from the durable checkpoint's `log_lsn` on, or,
+    /// under the archive, from the archived LSN that checkpoint recorded
+    /// if that is older (DESIGN.md §5, §17).
     pub fn log_used(&self) -> u64 {
-        self.next_lsn
-            .saturating_sub(self.store.superblock().log_lsn)
+        self.next_lsn.saturating_sub(self.log_kept_from())
+    }
+
+    /// The oldest LSN the ring keeps.
+    fn log_kept_from(&self) -> u64 {
+        superblock::kept_from(self.store.superblock())
     }
 
     pub fn log_capacity(&self) -> u64 {
@@ -918,7 +988,20 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             .monotonic_ns()
             .saturating_sub(self.last_checkpoint_ns);
         let behind = self.published.commit_seq > self.store.superblock().commit_seq;
-        self.log_used().saturating_mul(4) >= self.ring.bytes()
+        // What a checkpoint now would free of the ring: all of it but
+        // what the archive has yet to copy.
+        let used = self.log_used();
+        let kept = if self.archiving() {
+            self.archived_now()
+        } else {
+            self.next_lsn
+        };
+        let freeable = kept.saturating_sub(self.log_kept_from());
+        // A write refused for the ring waits for any of it a checkpoint
+        // frees: the archive's small step past a full ring is enough.
+        (used.saturating_mul(4) >= self.ring.bytes()
+            && freeable.saturating_mul(16) >= self.ring.bytes())
+            || (self.ring_refused && freeable > 0)
             || self.cache.dirty().saturating_mul(2) >= self.cache.frames()
             || reclaimable.saturating_mul(2) >= RELEASE_RUNS as u64
             || (reclaimable > 0 && available.saturating_mul(4) < grid)
@@ -1043,6 +1126,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 if self.group.entry_size_with(n) as u64 > ring {
                     no_room = Some(Error::Invalid(LOG_TOO_LARGE));
                 } else if !fits_log(self, n) {
+                    self.ring_refused = true;
                     no_room = Some(Error::Busy(BUSY_LOG_FULL));
                 }
             }
@@ -1096,6 +1180,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                         if self.group.entry_size_with(size) as u64 > ring {
                             Some(Outcome::Rejected(Error::Invalid(LOG_TOO_LARGE)))
                         } else if !fits_log(self, size) {
+                            self.ring_refused = true;
                             Some(Outcome::Rejected(Error::Busy(BUSY_LOG_FULL)))
                         } else {
                             None
@@ -1778,13 +1863,19 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             now_ms: now,
         };
         let (entry, header) = self.group.seal(&seal)?;
+        // The end is a `u64` before anything is written (DESIGN.md §3).
+        let end = self
+            .next_lsn
+            .checked_add(header.size64())
+            .ok_or(Error::Invalid("log position"))?;
         self.ring
             .write(self.store.storage(), self.next_lsn, entry)?;
         let storage = *self.store.storage();
         self.db.synced(|| storage.sync().map_err(Error::Io))?;
-        self.next_lsn += header.size64();
+        self.next_lsn = end;
         self.chain = header.checksum;
         self.publish(header.last_seq(), directory, now)?;
+        self.publish_end()?;
         self.group_ended()
     }
 
@@ -2092,18 +2183,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             .checkpoint_need
             .saturating_add(owed.saturating_mul(OP_RELEASES))
             .saturating_add(releases);
-        if free.available() < need_blocks {
-            self.pressed = self.txn_pending > 0;
-            return Err(if self.txn_pending > 0 {
-                Error::Busy(BUSY_SPACE_WAIT)
-            } else {
-                Error::Space
-            });
-        }
-        if (free.release_room() as u64) < need_releases {
-            self.pressed = true;
-            return Err(Error::Busy(BUSY_RELEASES));
-        }
+        self.keep_room(&free, need_blocks, need_releases)?;
         let allocs = owed.saturating_mul(OP_BLOCKS).saturating_add(blocks);
         if (free.group_alloc_room() as u64) < allocs {
             return Err(Error::Busy(BUSY_GROUP_ALLOCS));
@@ -2112,6 +2192,38 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         // finds it when it allocates, and so does a re-applied group.
         free.raise_claim(need_blocks);
         Ok(())
+    }
+
+    /// Refuse unless `free` has `blocks` available and room for
+    /// `releases`, each counting a checkpoint's own need: what every
+    /// write keeps so that a checkpoint can always run.
+    fn keep_room(&mut self, free: &FreeSet, blocks: u64, releases: u64) -> Result<(), Error> {
+        if free.available() < blocks {
+            self.pressed = self.txn_pending > 0;
+            return Err(if self.txn_pending > 0 {
+                Error::Busy(BUSY_SPACE_WAIT)
+            } else {
+                Error::Space
+            });
+        }
+        if (free.release_room() as u64) < releases {
+            self.pressed = true;
+            return Err(Error::Busy(BUSY_RELEASES));
+        }
+        Ok(())
+    }
+
+    /// What a checkpoint needs of the free set, blocks and releases.
+    #[cfg(test)]
+    pub(crate) fn checkpoint_need(&self) -> u64 {
+        self.checkpoint_need
+    }
+
+    /// Hold every write to a checkpoint needing `n`, for a test to reach
+    /// a reserve real groups keep well clear of.
+    #[cfg(test)]
+    pub(crate) fn set_checkpoint_need(&mut self, n: u64) {
+        self.checkpoint_need = n;
     }
 
     fn touched_mut(&mut self, i: usize) -> Result<&mut Touched, Error> {
@@ -2540,6 +2652,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 .saturating_add(self.group.entry_size_with(n) as u64)
                 > self.ring.bytes()
             {
+                self.ring_refused = true;
                 return Err(Error::Busy(BUSY_LOG_FULL));
             }
             if let Err(e) = self.begin_group(g.first_seq) {
@@ -2799,9 +2912,46 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
 
     /// A checkpoint whose superblock carries `flags` (DESIGN.md §3):
     /// how the barrier is set or cleared durably.
+    /// The archive flag is the store's and stays as it is: only
+    /// [`Self::set_archive`] changes it.
     pub fn checkpoint_flags(&mut self, flags: u64) -> Result<(), Error> {
+        let archive = self.archiving();
+        self.checkpoint_archive(flags, archive, None)
+    }
+
+    /// Set or clear the archive flag (DESIGN.md §17), by a checkpoint
+    /// that records the archive copied to the log's end: the offline
+    /// `archive-enable` and `archive-disable`. The archive of a store
+    /// that takes it up starts at that end; one taken up already is
+    /// refused, since moving its place would drop what it has not
+    /// copied. What the archiver reads changes only once the checkpoint
+    /// is durable.
+    pub fn set_archive(&mut self, on: bool) -> Result<(), Error> {
         self.live()?;
-        match self.checkpoint_inner(flags) {
+        if on && self.archiving() {
+            return Err(Error::Invalid("the store's log is archived already"));
+        }
+        let end = self.next_lsn;
+        let flags = self.store.superblock().flags;
+        self.checkpoint_archive(flags, on, Some(end))?;
+        self.db.update_log(|s| s.archived_lsn = end)
+    }
+
+    /// A checkpoint with `flags`, the archive flag as `archive` says,
+    /// recording `archived` as copied, or what the archiver published.
+    fn checkpoint_archive(
+        &mut self,
+        flags: u64,
+        archive: bool,
+        archived: Option<u64>,
+    ) -> Result<(), Error> {
+        self.live()?;
+        let flags = if archive {
+            flags | FLAG_ARCHIVE
+        } else {
+            flags & !FLAG_ARCHIVE
+        };
+        match self.checkpoint_inner(flags, archived) {
             Ok(()) => Ok(()),
             Err(e) if fatal(&e) => Err(self.fail(e)),
             Err(e) => Err(e),
@@ -2829,8 +2979,9 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         Ok((snap, sb))
     }
 
-    fn checkpoint_inner(&mut self, flags: u64) -> Result<(), Error> {
+    fn checkpoint_inner(&mut self, flags: u64, archived: Option<u64>) -> Result<(), Error> {
         self.cache.flush_dirty()?;
+        let kept_from = self.log_kept_from();
         let next = Checkpoint {
             commit_seq: self.published.commit_seq,
             log_lsn: self.next_lsn,
@@ -2838,6 +2989,12 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             now_ms: self.published.now_ms,
             directory_root: self.published.directory.ptr,
             flags,
+            // What the archive has copied: never past the log's end.
+            archived_lsn: if flags & FLAG_ARCHIVE != 0 {
+                archived.map_or_else(|| self.archived_now(), |a| a.min(self.next_lsn))
+            } else {
+                0
+            },
         };
         // Taken now, on the writer thread between groups: a snapshot
         // that begins later pins the published sequence, which is this
@@ -2847,6 +3004,11 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         let db = self.db;
         let store = &mut self.store;
         self.reclaimed = db.synced(|| store.checkpoint(&mut *db.free_set()?, &next, pins))?;
+        // A refused write waits for a checkpoint that frees ring: one
+        // that frees none leaves it waiting (DESIGN.md §6).
+        if self.log_kept_from() > kept_from {
+            self.ring_refused = false;
+        }
         self.last_checkpoint_ns = self.db.clock().monotonic_ns();
         self.linked_bytes = 0;
         Ok(())
@@ -2885,9 +3047,10 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             report.transactions_replayed += u64::from(h.count);
             self.replay(&h)?;
             report.entries_replayed += 1;
-            lsn += h.size64();
+            lsn = entry_end(&h)?;
         }
         self.db.publish(self.published)?;
+        self.publish_end()?;
         // Writes the replayed pages, syncs, then the next pair, syncs.
         self.checkpoint()?;
         report.commit_seq = self.published.commit_seq;
@@ -3023,9 +3186,195 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         applied?;
         let directory = self.seal_trees().map_err(not_applicable)?;
         self.writer.end_group(&mut *self.db.free_set()?)?;
-        self.next_lsn = h.lsn + h.size64();
+        self.next_lsn = entry_end(h)?;
         self.chain = h.checksum;
         self.publish(h.last_seq(), directory, h.now_ms)
+    }
+
+    /// Point-in-time recovery's replay (DESIGN.md §17): apply `entry`,
+    /// a whole log entry of an archive, through recovery's replay path,
+    /// unguarded, as the store that wrote it admitted it. It must follow
+    /// this store's log end: its LSN, its chain, the next commit and a
+    /// clock not behind; its epoch is the archived store's. Each blob it
+    /// links is uploaded first, `blob` writing the bytes of the blob of
+    /// that id and length through the sink it is given, and linked in
+    /// this store's own extents, its chunk hashes the entry's. Nothing
+    /// is synced and nothing written to this store's log: the next
+    /// checkpoint makes the entry durable, and the log end it records is
+    /// the entry's. A refusal undoes the whole entry; `Space` and `Busy`
+    /// may pass once a checkpoint has reclaimed what replay released,
+    /// and `Busy("cache")` in a larger cache, [`REPLAY_FRAMES_MAX`] at
+    /// most. A store whose own log is archived replays none: its ring
+    /// would not hold what its archive had yet to copy.
+    pub fn replay_archived(
+        &mut self,
+        entry: &[u8],
+        blob: &mut BlobSource<'_>,
+    ) -> Result<(), Error> {
+        self.live()?;
+        if self.archiving() {
+            return Err(Error::Invalid("an archived store replays no archive"));
+        }
+        let h = crate::log::verify(entry).ok_or(Error::corrupt("log entry", 0))?;
+        let payload = entry
+            .get(HEADER..HEADER + h.payload_len())
+            .filter(|_| entry.len() == h.size())
+            .ok_or(Error::corrupt("log entry length", 0))?;
+        crate::log::validate(payload, h.count)?;
+        if h.lsn != self.next_lsn
+            || h.prev != self.chain
+            || self.published.commit_seq.checked_add(1) != Some(h.first_seq)
+            || h.now_ms < self.published.now_ms
+        {
+            return Err(Error::Invalid("an entry that does not follow the log"));
+        }
+        match self.replay_linking(payload, &h, blob) {
+            Ok(()) => self.publish_end(),
+            Err(e) if fatal(&e) => Err(self.fail(e)),
+            Err(e) => {
+                // Nothing of it stays: the group goes whole, and so do
+                // the uploads it took.
+                self.engine_ops = false;
+                let undone = self
+                    .discard_writer()
+                    .and_then(|()| self.group_ended())
+                    .map(|()| self.restart_trees());
+                match undone {
+                    Ok(()) => Err(e),
+                    Err(u) => Err(self.fail(u)),
+                }
+            }
+        }
+    }
+
+    fn replay_linking(
+        &mut self,
+        payload: &[u8],
+        h: &EntryHeader,
+        blob: &mut BlobSource<'_>,
+    ) -> Result<(), Error> {
+        self.begin_group(h.first_seq)?;
+        let now_ns = self.db.clock().monotonic_ns();
+        let mut txns = Txns::new(payload, h.count);
+        // The log is trusted to create the engine's trees.
+        self.engine_ops = true;
+        let applied = (|| {
+            let mut seq = h.first_seq;
+            while let Some(t) = txns.next_txn()? {
+                let mut ops = t.ops();
+                while let Some(op) = ops.next_op()? {
+                    match op {
+                        Op::BlobLink {
+                            id, length, hashes, ..
+                        } => self.replay_link(id, length, hashes, seq, now_ns, blob)?,
+                        op => self.apply_op(op, false)?,
+                    }
+                }
+                seq += 1;
+            }
+            Ok::<(), Error>(())
+        })();
+        self.engine_ops = false;
+        applied?;
+        let directory = self.seal_trees()?;
+        // Unguarded, the group still leaves a checkpoint's room, as the
+        // primary's did when it ended: across the primary's checkpoints
+        // a replay's releases wait on its own, and a group that would
+        // take that room is undone whole for the caller to checkpoint
+        // and replay again.
+        let mut free = self.db.free_set()?;
+        let need = self.checkpoint_need;
+        self.keep_room(&free, need, need)?;
+        self.writer.end_group(&mut free)?;
+        drop(free);
+        self.next_lsn = entry_end(h)?;
+        self.chain = h.checksum;
+        self.publish(h.last_seq(), directory, h.now_ms)?;
+        self.group_ended()
+    }
+
+    /// Upload the blob `id` of `length` from `blob`, unsynced, and link
+    /// it for the transaction at `seq` in its own extents, its chunk
+    /// hashes `hashes`.
+    fn replay_link(
+        &mut self,
+        id: &[u8; 32],
+        length: u64,
+        hashes: &[u8],
+        seq: u64,
+        now_ns: u64,
+        blob: &mut BlobSource<'_>,
+    ) -> Result<(), Error> {
+        let db = self.db;
+        // Its store admitted it: it leaves only a checkpoint's room.
+        let mut u =
+            db.begin_upload_leaving(length, id, blob::MAX_UPLOAD_MS, Some(self.checkpoint_need))?;
+        blob(id, length, &mut |d| u.write(d))?;
+        let t = u.end_unsynced()?;
+        let mut runs = [0u8; MAX_RUNS * RUN_LEN];
+        let mut got = std::mem::take(&mut self.link_hashes);
+        // Taken, the ticket is the group's: spent when it ends, given
+        // back when it is undone.
+        let r = db
+            .uploads_take(&t.add(), seq, now_ns, &mut runs, &mut got)
+            .and_then(|(_, nr, nh)| {
+                if got.get(..nh) != Some(hashes) {
+                    return Err(Error::corrupt("blob bytes other than the entry's", 0));
+                }
+                let runs = runs.get(..nr).ok_or(Error::Invalid("blob link buffer"))?;
+                self.linked_bytes = self.linked_bytes.saturating_add(length);
+                self.group_linked = self.group_linked.saturating_add(length);
+                self.apply_op(
+                    Op::BlobLink {
+                        id,
+                        length,
+                        runs,
+                        hashes,
+                    },
+                    false,
+                )
+            });
+        self.link_hashes = got;
+        r
+    }
+}
+
+/// What supplies an archived entry's blob to [`Engine::replay_archived`]:
+/// called with its id and length, it writes the blob's bytes in order,
+/// 64 KiB at most a call, through the sink it is given.
+pub type BlobSource<'f> =
+    dyn FnMut(&[u8; 32], u64, &mut dyn FnMut(&[u8]) -> Result<(), Error>) -> Result<(), Error> + 'f;
+
+/// The cache an offline replay of any entry fits (DESIGN.md §17): every
+/// page a group pins unsealed is one it allocated, and a group allocates
+/// at most [`GROUP_ALLOCS`] blocks whatever its store's cache, beside
+/// the default cache for the pages it reads. A replay starts smaller and
+/// grows to this as an entry needs.
+pub const REPLAY_FRAMES_MAX: usize = crate::cache::DEFAULT_FRAMES + GROUP_ALLOCS;
+
+/// Read the entry at `lsn` of the ring `state` describes into `buf`, at
+/// least [`crate::log::MAX_ENTRY`] bytes, as recovery reads one: either
+/// copy that verifies at that position in the state's epoch. `None` when
+/// none does there now: never written, overwritten by a later lap, or
+/// torn. The archiver reads the ring so, beside the writer: an entry it
+/// gets verified and is the one at `lsn`. It reads nothing at or past
+/// the state's durable end, where the writer may be writing, and an
+/// entry that would end past it is not one.
+pub fn read_logged(
+    storage: &dyn Storage,
+    state: &LogState,
+    lsn: u64,
+    buf: &mut [u8],
+) -> Result<Option<EntryHeader>, Error> {
+    let ring = Ring::new(state.log_first, state.log_blocks)?;
+    let room = state.end.lsn.saturating_sub(lsn).min(ring.bytes());
+    if room < SECTOR64 {
+        return Ok(None);
+    }
+    match read_entry(storage, ring, state.store_epoch, lsn, room, false, buf) {
+        Ok(Found::Valid(h)) => Ok(Some(h)),
+        Ok(Found::Claimed | Found::Nothing) | Err(Error::LogChanged) => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -3521,12 +3870,23 @@ fn read_copy(
         .get_mut(SECTOR64 as usize..size)
         .ok_or(Error::Invalid("group buffer"))?;
     if !rest.is_empty() {
-        ring.read(storage, copy, lsn + SECTOR64, rest)?;
+        let after = lsn
+            .checked_add(SECTOR64)
+            .ok_or(Error::corrupt("log position", 0))?;
+        ring.read(storage, copy, after, rest)?;
     }
     Ok(match buf.get(..size).and_then(crate::log::verify) {
         Some(v) if v == h => Found::Valid(h),
         _ => Found::Claimed,
     })
+}
+
+/// Where the entry `h` ends: a `u64`, as its parse holds, checked here
+/// so that no caller relies on that.
+fn entry_end(h: &EntryHeader) -> Result<u64, Error> {
+    h.lsn
+        .checked_add(h.size64())
+        .ok_or(Error::corrupt("log position", 0))
 }
 
 /// What [`scan_log`] calls with each entry's payload and op count.
@@ -3547,18 +3907,32 @@ pub(crate) fn scan_log(
 ) -> Result<Scanned, Error> {
     let bytes = ring.bytes();
     let epoch = sb.store_epoch;
+    // The ring holds live log from here: under the archive, what it has
+    // not copied lies before `log_lsn` (DESIGN.md §5), and neither the
+    // read nor the probe comes round to it.
+    let kept = superblock::kept_from(sb);
     let (mut lsn, mut chain, mut seq, mut now) =
         (sb.log_lsn, sb.log_chain, sb.commit_seq, sb.now_ms);
     let (mut entries, mut torn) = (0u64, false);
+    // Every LSN below is checked, not only bounded by the superblock's
+    // decode (`superblock::lsn_fits`): a superblock given here directly
+    // cannot make it wrap or panic.
+    let past = || Error::corrupt("log position", 0);
     loop {
-        let room = bytes.saturating_sub(lsn - sb.log_lsn);
+        let room = bytes.saturating_sub(lsn.saturating_sub(kept));
         // A full ring ends the log: the next position is the oldest
         // live entry's.
         if room < SECTOR64 {
             break;
         }
         let h = match read_entry(storage, ring, epoch, lsn, room, false, buf)? {
-            Found::Valid(h) if h.prev == chain && h.first_seq == seq + 1 && h.now_ms >= now => h,
+            Found::Valid(h)
+                if h.prev == chain
+                    && seq.checked_add(1) == Some(h.first_seq)
+                    && h.now_ms >= now =>
+            {
+                h
+            }
             // An entry that verifies at its own position in this
             // store's epoch was written in this lap after its
             // predecessor was synced, so it chains unless damaged.
@@ -3577,7 +3951,7 @@ pub(crate) fn scan_log(
         crate::log::validate(payload, h.count)?;
         each(payload, h.count)?;
         entries += 1;
-        lsn += h.size64();
+        lsn = lsn.checked_add(h.size64()).ok_or_else(past)?;
         chain = h.checksum;
         seq = h.last_seq();
         now = h.now_ms;
@@ -3586,16 +3960,16 @@ pub(crate) fn scan_log(
     // damaged durable entry, not a torn tail. The next entry starts at
     // most one largest entry on, and before the ring comes round to the
     // entries already read.
-    let mut p = lsn + SECTOR64;
     let last = lsn
         .saturating_add(PROBE)
-        .min((sb.log_lsn + bytes).saturating_sub(SECTOR64));
-    while p <= last {
-        let room = bytes.saturating_sub(p - sb.log_lsn);
-        if let Found::Valid(_) = read_entry(storage, ring, epoch, p, room, true, buf)? {
+        .min(kept.saturating_add(bytes).saturating_sub(SECTOR64));
+    let mut p = lsn.checked_add(SECTOR64);
+    while let Some(at) = p.filter(|&at| at <= last) {
+        let room = bytes.saturating_sub(at.saturating_sub(kept));
+        if let Found::Valid(_) = read_entry(storage, ring, epoch, at, room, true, buf)? {
             return Err(Error::corrupt("log entry damaged before the tail", 0));
         }
-        p += SECTOR64;
+        p = at.checked_add(SECTOR64);
     }
     Ok(Scanned {
         end: lsn,
@@ -3634,6 +4008,44 @@ mod tests {
     use crate::db::{DbConfig, DEFAULT_SNAPSHOT_MAX_MS};
     use crate::layout::{read_block, LOG_FIRST};
     use crate::log::TxnRecord;
+
+    /// The log's scan, given a superblock no decode admits, at the end
+    /// of the LSNs or off a sector, neither wraps nor panics: its probe
+    /// stops short of 2^64.
+    #[test]
+    fn scan_log_never_panics_at_the_end_of_the_lsns() {
+        let s = SimStorage::new(1 << 20, 1 << 20, 1).unwrap();
+        let ring = Ring::new(LOG_FIRST, 16).unwrap();
+        let mut buf = vec![0u8; crate::log::MAX_ENTRY];
+        for log_lsn in [
+            u64::MAX - SECTOR64 + 1,
+            u64::MAX - 2 * SECTOR64 + 1,
+            u64::MAX - ring.bytes(),
+            u64::MAX - 10,
+        ] {
+            let sb = Superblock {
+                store_id: [1; 16],
+                store_epoch: [2; 16],
+                sequence: 1,
+                parent: H128::default(),
+                block_count: 256,
+                log_first: LOG_FIRST,
+                log_blocks: 16,
+                commit_seq: 1,
+                log_lsn,
+                log_chain: H128::default(),
+                now_ms: 0,
+                directory_root: Default::default(),
+                free_set_root: Default::default(),
+                blocks_used: 0,
+                flags: 0,
+                archived_lsn: 0,
+            };
+            if let Ok(sc) = scan_log(&s, ring, &sb, &mut buf, &mut |_, _| Ok(())) {
+                assert_eq!((sc.end, sc.entries), (log_lsn, 0), "{log_lsn:#x}");
+            }
+        }
+    }
 
     fn kind_at(level: usize) -> Kind {
         if level == 0 {

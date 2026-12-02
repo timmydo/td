@@ -174,6 +174,11 @@ struct Fixture {
 
 impl Fixture {
     fn new(schema: Option<&str>, config: &str) -> Self {
+        Self::with_args(schema, config, &[])
+    }
+
+    /// A fixture whose store `create` makes with `args` besides.
+    fn with_args(schema: Option<&str>, config: &str, args: &[&str]) -> Self {
         let dir = TempDir::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")), "p").unwrap();
         let run_dir = TempDir::new_in(&short_root(), "tddb").unwrap();
         let import_dir = import_dir();
@@ -191,9 +196,11 @@ impl Fixture {
         std::fs::create_dir(&f.run).unwrap();
         std::fs::write(&f.config, config).unwrap();
         let mut c = Command::new(bin());
-        c.args(["create", "--store"])
-            .arg(&f.store)
-            .args(["--size", "64M"]);
+        c.args(["create", "--store"]).arg(&f.store);
+        if !args.contains(&"--size") {
+            c.args(["--size", "64M"]);
+        }
+        c.args(args);
         if let Some(s) = schema {
             let p = root.join("schema");
             std::fs::write(&p, s).unwrap();
@@ -2262,4 +2269,1737 @@ fn a_second_backup_export_or_verify_is_refused_before_the_writer_holds() {
     assert_eq!(checkpoints(&mut other), before + 1);
     drop((held, other, app));
     assert!(f.stop(child).success());
+}
+
+// Section 17: the log archive and point-in-time recovery.
+
+/// A private directory for archives: the server's, mode 0700.
+fn archive_parent() -> TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let d = TempDir::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")), "archive").unwrap();
+    std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    d
+}
+
+/// `archive-enable` on `f`'s store under `parent`: the epoch directory.
+fn enable(f: &Fixture, parent: &Path) -> PathBuf {
+    let (st, out) = run(&[
+        os("archive-enable"),
+        os("--store"),
+        f.store.as_os_str(),
+        os("--dir"),
+        parent.as_os_str(),
+    ]);
+    assert!(st.success(), "{out}");
+    let dir = PathBuf::from(out.trim().rsplit_once(" into ").unwrap().1);
+    assert_eq!(dir.parent(), Some(parent));
+    dir
+}
+
+/// `f`'s configuration, with `extra`.
+fn configure(f: &Fixture, extra: &str) {
+    std::fs::write(&f.config, config(extra)).unwrap();
+}
+
+fn stats(f: &Fixture) -> String {
+    let (s, out) = run(&[os("stats"), os("--run"), f.run.as_os_str()]);
+    assert!(s.success(), "{out}{}", f.log_text());
+    out
+}
+
+fn stat(f: &Fixture, key: &str) -> u64 {
+    let s = stats(f);
+    field(&s, key)
+        .parse()
+        .unwrap_or_else(|_| panic!("{key} in {s}"))
+}
+
+/// Wait until `ok` holds, at most 30 s.
+fn until(what: &str, mut ok: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while !ok() {
+        assert!(Instant::now() < end, "never: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+/// `recover` into `store` with `target`: its status and report.
+fn recover(backup: &Path, archive: &Path, store: &Path, target: &[&str]) -> (ExitStatus, String) {
+    let mut args = vec![
+        os("recover"),
+        os("--backup"),
+        backup.as_os_str(),
+        os("--archive"),
+        archive.as_os_str(),
+        os("--store"),
+        store.as_os_str(),
+    ];
+    args.extend(target.iter().map(|t| os(t)));
+    run(&args)
+}
+
+fn verify_offline(store: &Path) -> String {
+    let (st, out) = run(&[os("verify"), os("--store"), store.as_os_str()]);
+    assert!(st.success(), "{out}");
+    out
+}
+
+fn verify_archive(dir: &Path) -> (ExitStatus, String) {
+    run(&[os("verify-archive"), os("--dir"), dir.as_os_str()])
+}
+
+/// The state, receipts and commit of a verify's report.
+fn digests(report: &str) -> (String, String, String) {
+    (
+        field(report, "state").to_string(),
+        field(report, "receipts").to_string(),
+        field(report, "commit").to_string(),
+    )
+}
+
+/// The names in `dir` that start with `prefix`, in order.
+fn named(dir: &Path, prefix: &str) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with(prefix))
+        .collect();
+    v.sort();
+    v
+}
+
+/// A copy of the archive at `from`, its files whole, in a directory of
+/// the same name under a parent of its own.
+fn copy_archive(from: &Path) -> (TempDir, PathBuf) {
+    let p = archive_parent();
+    let d = p.path().join(from.file_name().unwrap());
+    td_fs::private_dir(&d).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let path = e.unwrap().path();
+        std::fs::copy(&path, d.join(path.file_name().unwrap())).unwrap();
+    }
+    (p, d)
+}
+
+/// `backup --run` of `f` into `out`: its commit.
+fn backup(f: &Fixture, out: &Path) -> u64 {
+    let (st, said) = run(&[
+        os("backup"),
+        os("--run"),
+        f.run.as_os_str(),
+        os("--out"),
+        out.as_os_str(),
+    ]);
+    assert!(st.success(), "{said}");
+    said.strip_prefix("backup of commit ")
+        .and_then(|r| r.split(':').next())
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// `serve` of `f`'s store, which must refuse to start: its log.
+fn start_fails(f: &Fixture) -> String {
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&f.log)
+        .unwrap();
+    let before = f.log_text().len();
+    let child = Command::new(bin())
+        .args(["serve", "--store"])
+        .arg(&f.store)
+        .arg("--run")
+        .arg(&f.run)
+        .arg("--config")
+        .arg(&f.config)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log)
+        .spawn()
+        .unwrap();
+    let mut child = Server(child);
+    let st = wait(&mut child, Duration::from_secs(20));
+    assert!(!st.success(), "it started: {}", f.log_text());
+    f.log_text()[before..].to_string()
+}
+
+/// `n` puts on one connection from `from`, value `v`.
+fn puts(f: &Fixture, from: u32, n: u32, v: u32) {
+    let b = budget();
+    let s = Schema::parse(V1.as_bytes(), &b).unwrap();
+    let mut app = connect(f, "app", &s, &b);
+    let e = app
+        .hello(&digest(V1.as_bytes()), "app")
+        .unwrap()
+        .store_epoch;
+    for id in from..from + n {
+        put(&mut app, e, id, v).unwrap();
+    }
+}
+
+/// Re-encode the segment at `p` with its header changed by `f`, sealed
+/// to match: a whole segment, of another store or epoch.
+fn reheader(p: &Path, f: impl Fn(&mut td_db::archive::Header)) {
+    use td_db::archive::{Header, Seal, SECTOR};
+    let mut b = std::fs::read(p).unwrap();
+    let (mut h, _) = Header::decode(&b[..SECTOR]).unwrap();
+    f(&mut h);
+    let mut head = [0u8; SECTOR];
+    h.encode(&mut head);
+    b[..SECTOR].copy_from_slice(&head);
+    let n = b.len();
+    let mut seal = Seal::decode(&b[n - SECTOR..]).unwrap();
+    seal.header = td_db::checksum::H128(head[..16].try_into().unwrap());
+    let mut tail = [0u8; SECTOR];
+    seal.encode(&mut tail);
+    b[n - SECTOR..].copy_from_slice(&tail);
+    std::fs::write(p, b).unwrap();
+}
+
+#[test]
+fn an_archive_recovers_a_backup_to_a_commit_a_time_and_its_end() {
+    let parent = archive_parent();
+    let f = Fixture::new(Some(V1), &config(""));
+    let archive = enable(&f, parent.path());
+    configure(&f, &format!("archive {}\n", parent.path().display()));
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(V1.as_bytes(), &b).unwrap();
+    let dg = digest(V1.as_bytes());
+    let mut app = connect(&f, "app", &s, &b);
+    let e = app.hello(&dg, "app").unwrap().store_epoch;
+    for id in 1..=50 {
+        put(&mut app, e, id, id).unwrap();
+    }
+    let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    put_blob(&mut app, e, 1000, &data);
+    let base = f.store.with_file_name("base");
+    let base_commit = backup(&f, &base);
+
+    // Clients write; a verify between their commits is the first point.
+    let stop = Arc::new(AtomicBool::new(false));
+    let w = recording_writer(&f, stop.clone());
+    std::thread::sleep(Duration::from_millis(300));
+    let first = digests(&verify_online(&f));
+    std::thread::sleep(Duration::from_millis(200));
+    stop.store(true, Ordering::Relaxed);
+    let written = w.join().unwrap();
+    let c1: u64 = first.2.parse().unwrap();
+    assert!(written.iter().any(|&(_, c)| c > c1), "no write after it");
+    // A blob after the backup, then quiet: the second point, and a time
+    // between it and the next write.
+    put_blob(&mut app, e, 1001, &data[..70_000]);
+    let second = digests(&verify_online(&f));
+    std::thread::sleep(Duration::from_millis(30));
+    let t = now_ms();
+    std::thread::sleep(Duration::from_millis(30));
+    drop(app);
+    assert!(f.stop(child).success());
+    // Restarts go on where the archive ends.
+    let child = f.start();
+    puts(&f, 3000, 10, 7);
+    assert!(f.stop(child).success());
+    let child = f.start();
+    puts(&f, 3010, 10, 7);
+    let third = digests(&verify_online(&f));
+    until("the archive copies the last commit", || {
+        stat(&f, "archive_behind_bytes") == 0
+    });
+    assert!(f.stop(child).success());
+    // Nothing temporary, and the marker of a running server gone.
+    let all = named(&archive, "");
+    assert!(
+        all.iter()
+            .all(|n| n == "archive" || n.starts_with("seg-") || n.starts_with("blob-")),
+        "{all:?}"
+    );
+
+    let (st, out) = verify_archive(&archive);
+    assert!(st.success(), "{out}");
+    assert!(out.contains("findings 0"), "{out}");
+
+    // To the first point's commit, the second's time, and the end, from
+    // the epoch directory or its parent.
+    for (target, want, dir) in [
+        (
+            vec!["--to-commit".to_string(), first.2.clone()],
+            &first,
+            &archive,
+        ),
+        (
+            vec!["--to-time".to_string(), t.to_string()],
+            &second,
+            &archive,
+        ),
+        (vec![], &third, &parent.path().to_path_buf()),
+    ] {
+        let store = f.import.join("pitr");
+        let target: Vec<&str> = target.iter().map(String::as_str).collect();
+        let (st, said) = recover(&base, dir, &store, &target);
+        assert!(st.success(), "{target:?}: {said}");
+        assert_eq!(
+            &digests(&verify_offline(&store)),
+            want,
+            "{target:?}: {said}"
+        );
+        std::fs::remove_file(&store).unwrap();
+    }
+    // A commit the archive never reached, and one before the backup.
+    let store = f.import.join("past");
+    let c3: u64 = third.2.parse().unwrap();
+    let (st, said) = recover(
+        &base,
+        &archive,
+        &store,
+        &["--to-commit", &(c3 + 1000).to_string()],
+    );
+    assert!(!st.success(), "{said}");
+    let (st, _) = recover(&base, &archive, &store, &["--to-commit", "1"]);
+    assert!(!st.success());
+    assert!(!store.exists());
+    // The backup's own commit: the backup alone.
+    let (st, out) = recover(
+        &base,
+        &archive,
+        &store,
+        &["--to-commit", &base_commit.to_string()],
+    );
+    assert!(st.success(), "{out}");
+    assert_eq!(digests(&verify_offline(&store)).2, base_commit.to_string());
+    std::fs::remove_file(&store).unwrap();
+
+    // Another store's archive, to take a segment of.
+    let other_parent = archive_parent();
+    let other = Fixture::new(Some(V1), &config(""));
+    let other_dir = enable(&other, other_parent.path());
+    configure(
+        &other,
+        &format!("archive {}\n", other_parent.path().display()),
+    );
+    let child = other.start();
+    puts(&other, 1, 5, 1);
+    assert!(other.stop(child).success());
+    let foreign = other_dir.join(&named(&other_dir, "seg-")[0]);
+
+    // Damage: each refused by verify-archive, and by a recovery that
+    // needs what was damaged, which then leaves nothing. The segment
+    // damaged is after the backup and before the archive's last.
+    let segs = named(&archive, "seg-");
+    assert!(segs.len() >= 3, "{segs:?}");
+    let first_seg = segs[segs.len() - 2].clone();
+    let small_blob = named(&archive, "blob-")
+        .into_iter()
+        .find(|n| std::fs::metadata(archive.join(n)).unwrap().len() == 70_000)
+        .unwrap();
+    type Damage<'a> = Box<dyn Fn(&Path) + 'a>;
+    let flip = |p: &Path, at: usize| {
+        let mut bytes = std::fs::read(p).unwrap();
+        bytes[at] ^= 0x40;
+        std::fs::write(p, bytes).unwrap();
+    };
+    let damages: Vec<(&str, Damage<'_>)> = vec![
+        (
+            "a flipped byte",
+            Box::new(|d: &Path| {
+                flip(&d.join(&first_seg), 4096 + 40);
+            }),
+        ),
+        (
+            "a truncated segment",
+            Box::new(|d: &Path| {
+                let p = d.join(&first_seg);
+                let n = std::fs::metadata(&p).unwrap().len();
+                let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+                f.set_len(n - 5000).unwrap();
+            }),
+        ),
+        (
+            "a segment without its seal",
+            Box::new(|d: &Path| {
+                let p = d.join(&first_seg);
+                let n = std::fs::metadata(&p).unwrap().len();
+                let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+                f.set_len(n - 4096).unwrap();
+            }),
+        ),
+        (
+            "a missing segment",
+            Box::new(|d: &Path| std::fs::remove_file(d.join(&first_seg)).unwrap()),
+        ),
+        (
+            "a missing blob",
+            Box::new(|d: &Path| std::fs::remove_file(d.join(&small_blob)).unwrap()),
+        ),
+        (
+            "a damaged blob",
+            Box::new(|d: &Path| flip(&d.join(&small_blob), 1234)),
+        ),
+        (
+            "another epoch's segment",
+            Box::new(|d: &Path| reheader(&d.join(&first_seg), |h| h.store_epoch[0] ^= 1)),
+        ),
+        (
+            "another store's segment",
+            Box::new(|d: &Path| reheader(&d.join(&first_seg), |h| h.store_id[0] ^= 1)),
+        ),
+        (
+            "another store's segment under its name",
+            Box::new(|d: &Path| {
+                let n = std::fs::metadata(&foreign).unwrap().len();
+                assert!(n > 0);
+                std::fs::copy(&foreign, d.join(&first_seg)).unwrap();
+            }),
+        ),
+    ];
+    for (what, damage) in &damages {
+        let (_p, copy) = copy_archive(&archive);
+        damage(&copy);
+        let (st, out) = verify_archive(&copy);
+        assert!(!st.success(), "{what}: {out}");
+        if what.starts_with("another") {
+            // Found at its header, its entries and links unread, and
+            // the archive's next segment not held to its end.
+            assert!(out.contains(", findings 1\n"), "{what}: {out}");
+            assert!(!out.contains("does not begin where"), "{what}: {out}");
+        }
+        let (st, said) = recover(&base, &copy, &store, &[]);
+        assert!(!st.success(), "{what}: {said}");
+        assert!(!store.exists(), "{what}");
+        assert!(
+            std::fs::read_dir(&f.import).unwrap().next().is_none(),
+            "{what}: a file left"
+        );
+    }
+    // The last segment another store's: a recovery that stops before
+    // it goes on, and names no end of the archive's from it.
+    let (_p, copy) = copy_archive(&archive);
+    reheader(&copy.join(segs.last().unwrap()), |h| h.store_id[0] ^= 1);
+    let (st, said) = recover(
+        &base,
+        &copy,
+        &store,
+        &["--to-commit", &base_commit.to_string()],
+    );
+    assert!(st.success(), "{said}");
+    assert!(!said.contains("ends at LSN"), "{said}");
+    assert!(said.contains("not read as the archive's"), "{said}");
+}
+
+#[test]
+fn serve_refuses_an_archive_flag_and_configuration_that_disagree() {
+    let parent = archive_parent();
+    let f = Fixture::new(Some(V1), &config(""));
+    let line = format!("archive {}\n", parent.path().display());
+    // Configured, the store's log not archived: refused, nothing made.
+    configure(&f, &line);
+    let log = start_fails(&f);
+    assert!(log.contains("archive-enable the store"), "{log}");
+    assert!(named(parent.path(), "").is_empty());
+    let dir = enable(&f, parent.path());
+    assert_eq!(named(&dir, ""), vec!["archive"]);
+    // Archived, not configured: refused.
+    configure(&f, "");
+    let log = start_fails(&f);
+    assert!(log.contains("archive-disable the store"), "{log}");
+    configure(&f, &line);
+    let child = f.start();
+    puts(&f, 1, 5, 1);
+    // A second enable, and a disable, of a served store: refused.
+    let (st, out) = run(&[os("archive-disable"), os("--store"), f.store.as_os_str()]);
+    assert!(!st.success(), "{out}");
+    assert!(f.stop(child).success());
+    let (st, out) = run(&[
+        os("archive-enable"),
+        os("--store"),
+        f.store.as_os_str(),
+        os("--dir"),
+        parent.path().as_os_str(),
+    ]);
+    assert!(!st.success(), "{out}");
+    let (st, out) = run(&[os("archive-disable"), os("--store"), f.store.as_os_str()]);
+    assert!(st.success() && out.contains("no longer archived"), "{out}");
+    let log = start_fails(&f);
+    assert!(log.contains("archive-enable the store"), "{log}");
+    // The epoch's archive is left as it was, and a second history of
+    // the epoch is refused.
+    assert!(!named(&dir, "seg-").is_empty());
+    let (st, out) = run(&[
+        os("archive-enable"),
+        os("--store"),
+        f.store.as_os_str(),
+        os("--dir"),
+        parent.path().as_os_str(),
+    ]);
+    assert!(!st.success(), "{out}");
+    configure(&f, "");
+    let child = f.start();
+    puts(&f, 10, 5, 1);
+    assert!(f.stop(child).success());
+    // A restore, an import and a recovery clear the flag: a backup of
+    // an archived store restores to one served without an archive.
+    configure(&f, &line);
+    let other = archive_parent();
+    let (st, out) = run(&[
+        os("archive-enable"),
+        os("--store"),
+        f.store.as_os_str(),
+        os("--dir"),
+        other.path().as_os_str(),
+    ]);
+    assert!(st.success(), "{out}");
+    configure(&f, &format!("archive {}\n", other.path().display()));
+    let child = f.start();
+    let base = f.store.with_file_name("base");
+    backup(&f, &base);
+    assert!(f.stop(child).success());
+    let restored = f.import.join("restored");
+    let (st, out) = run(&[
+        os("restore"),
+        os("--in"),
+        base.as_os_str(),
+        os("--store"),
+        restored.as_os_str(),
+    ]);
+    assert!(st.success(), "{out}");
+    configure(&f, "");
+    let child = f.start_store(&restored);
+    assert!(f.stop(child).success());
+}
+
+/// A killed server leaves its archive's temporaries, which the next
+/// start removes, and no gap: the archive goes on from where it ended,
+/// and recovers to the last commit.
+#[test]
+fn a_kill_leaves_temporaries_and_no_gap() {
+    let parent = archive_parent();
+    let f = Fixture::new(Some(V1), &config(""));
+    let archive = enable(&f, parent.path());
+    configure(&f, &format!("archive {}\n", parent.path().display()));
+    let mut child = f.start();
+    puts(&f, 1, 20, 1);
+    let base = f.store.with_file_name("base");
+    backup(&f, &base);
+    let stop = Arc::new(AtomicBool::new(false));
+    let w = recording_writer(&f, stop.clone());
+    std::thread::sleep(Duration::from_millis(300));
+    // Killed mid-write: the pid this test spawned.
+    child.kill().unwrap();
+    let _ = child.wait();
+    stop.store(true, Ordering::Relaxed);
+    let _ = w.join();
+    // What a crash mid-copy leaves.
+    std::fs::write(archive.join("seg.tmp"), vec![0x5a; 10_000]).unwrap();
+    std::fs::write(archive.join("upload-3.tmp"), vec![0x5a; 10_000]).unwrap();
+    assert!(archive.join("running").exists());
+    // A prune is refused until a server drained the archive.
+    let (st, out) = run(&[
+        os("prune-archive"),
+        os("--dir"),
+        archive.as_os_str(),
+        os("--before"),
+        base.as_os_str(),
+    ]);
+    assert!(!st.success() && out.is_empty(), "{out}");
+    let child = f.start();
+    assert!(!archive.join("seg.tmp").exists());
+    assert!(!archive.join("upload-3.tmp").exists());
+    puts(&f, 5000, 10, 3);
+    let last = digests(&verify_online(&f));
+    assert!(f.stop(child).success());
+    assert!(!archive.join("running").exists());
+    let (st, out) = verify_archive(&archive);
+    assert!(st.success(), "{out}");
+    let store = f.import.join("resumed");
+    let (st, said) = recover(&base, &archive, &store, &[]);
+    assert!(st.success(), "{said}");
+    assert_eq!(digests(&verify_offline(&store)), last);
+}
+
+/// `prune-archive` keeps what recovery from its backup, and any later,
+/// needs: the segments from the backup's place on and the blobs they
+/// link. A crash part-way, after its header and before the files go,
+/// leaves an archive that verifies and recovers, which a prune again
+/// finishes; and a server goes on from it.
+#[test]
+fn a_pruned_archive_recovers_from_its_backup_on() {
+    let parent = archive_parent();
+    let f = Fixture::new(Some(V1), &config(""));
+    let archive = enable(&f, parent.path());
+    configure(&f, &format!("archive {}\n", parent.path().display()));
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(V1.as_bytes(), &b).unwrap();
+    let mut app = connect(&f, "app", &s, &b);
+    let e = app
+        .hello(&digest(V1.as_bytes()), "app")
+        .unwrap()
+        .store_epoch;
+    let blob = |seed: u8, n: usize| -> Vec<u8> { (0..n).map(|i| (i as u8) ^ seed).collect() };
+    put_blob(&mut app, e, 1, &blob(1, 100_000));
+    let first = f.store.with_file_name("first");
+    backup(&f, &first);
+    put_blob(&mut app, e, 2, &blob(2, 110_000));
+    puts(&f, 100, 20, 1);
+    until("the archive copies", || {
+        stat(&f, "archive_behind_bytes") == 0
+    });
+    let second = f.store.with_file_name("second");
+    backup(&f, &second);
+    put_blob(&mut app, e, 3, &blob(3, 120_000));
+    puts(&f, 200, 20, 1);
+    let prune = |before: &Path| {
+        run(&[
+            os("prune-archive"),
+            os("--dir"),
+            archive.as_os_str(),
+            os("--before"),
+            before.as_os_str(),
+        ])
+    };
+    // Not while a server holds it.
+    let (st, out) = prune(&second);
+    assert!(!st.success(), "{out}");
+    let last = digests(&verify_online(&f));
+    drop(app);
+    assert!(f.stop(child).success());
+    let (_whole_parent, whole) = copy_archive(&archive);
+    let blobs = named(&archive, "blob-");
+    assert_eq!(blobs.len(), 3);
+    let (st, out) = prune(&second);
+    assert!(st.success(), "{out}");
+    let kept = named(&archive, "seg-");
+    assert!(kept.len() < named(&whole, "seg-").len(), "{kept:?}");
+    // Only the blob linked after the second backup stays.
+    let after = named(&archive, "blob-");
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert_eq!(
+        std::fs::metadata(archive.join(&after[0])).unwrap().len(),
+        120_000
+    );
+    let (st, out) = verify_archive(&archive);
+    assert!(st.success(), "{out}");
+    let store = f.import.join("pruned");
+    let (st, said) = recover(&second, &archive, &store, &[]);
+    assert!(st.success(), "{said}");
+    assert_eq!(digests(&verify_offline(&store)), last);
+    std::fs::remove_file(&store).unwrap();
+    // The first backup's history is gone.
+    let (st, said) = recover(&first, &archive, &store, &[]);
+    assert!(!st.success() && said.is_empty(), "{said}");
+    assert!(!store.exists());
+    // A crash after the header moved: the removed files back.
+    for n in named(&whole, "") {
+        if n != "archive" && !archive.join(&n).exists() {
+            std::fs::copy(whole.join(&n), archive.join(&n)).unwrap();
+        }
+    }
+    let (st, out) = verify_archive(&archive);
+    assert!(st.success(), "{out}");
+    assert!(out.contains("before the archive's start"), "{out}");
+    let (st, said) = recover(&second, &archive, &store, &[]);
+    assert!(st.success(), "{said}");
+    assert_eq!(digests(&verify_offline(&store)), last);
+    std::fs::remove_file(&store).unwrap();
+    let (st, out) = prune(&second);
+    assert!(st.success(), "{out}");
+    assert_eq!(named(&archive, "seg-"), kept);
+    assert_eq!(named(&archive, "blob-"), after);
+    // A server goes on from the pruned archive.
+    let child = f.start();
+    puts(&f, 300, 10, 2);
+    let last = digests(&verify_online(&f));
+    assert!(f.stop(child).success());
+    let (st, out) = verify_archive(&archive);
+    assert!(st.success(), "{out}");
+    let (st, said) = recover(&second, &archive, &store, &[]);
+    assert!(st.success(), "{said}");
+    assert_eq!(digests(&verify_offline(&store)), last);
+}
+
+/// Re-encode the seal of the segment at `p` as changed by `f`.
+fn reseal(p: &Path, f: impl Fn(&mut td_db::archive::Seal)) {
+    use td_db::archive::{Seal, SECTOR};
+    let mut b = std::fs::read(p).unwrap();
+    let n = b.len();
+    let mut seal = Seal::decode(&b[n - SECTOR..]).unwrap();
+    f(&mut seal);
+    let mut tail = [0u8; SECTOR];
+    seal.encode(&mut tail);
+    b[n - SECTOR..].copy_from_slice(&tail);
+    std::fs::write(p, b).unwrap();
+}
+
+/// Every file in `dir` and its bytes, by name: the archive as it is,
+/// but for the empty `prune.lock` a prune or a recovery makes on demand,
+/// which holds nothing of it.
+fn contents(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    named(dir, "")
+        .into_iter()
+        .filter(|n| n != "prune.lock")
+        .map(|n| {
+            let b = std::fs::read(dir.join(&n)).unwrap();
+            (n, b)
+        })
+        .collect()
+}
+
+/// The segments in `dir` beginning at `lsn` or after, by first LSN.
+fn segments_from(dir: &Path, lsn: u64) -> Vec<(u64, String)> {
+    named(dir, "seg-")
+        .into_iter()
+        .filter_map(|n| Some((td_db::archive::parse_segment_name(n.as_bytes())?, n)))
+        .filter(|&(l, _)| l >= lsn)
+        .collect()
+}
+
+/// What a prune keeps is read whole before it changes anything (DESIGN.md
+/// §17): a segment missing just after the backup's place, or further
+/// after, refuses it with the archive as it was, and so does an epoch
+/// directory that is not private. Recovery checks the place itself
+/// before a target can stop it: a backup of a fork, at the LSN where a
+/// segment of the archive's history begins, is refused even to its own
+/// commit. A server refuses an archive whose end's clock is past its
+/// log's.
+#[test]
+fn a_prune_and_a_recovery_check_the_history_they_keep() {
+    let parent = archive_parent();
+    let f = Fixture::new(Some(V1), &config(""));
+    let archive = enable(&f, parent.path());
+    configure(&f, &format!("archive {}\n", parent.path().display()));
+    let child = f.start();
+    let copied = || {
+        until("the archive copies", || {
+            stat(&f, "archive_behind_bytes") == 0
+        })
+    };
+    puts(&f, 0, 10, 1);
+    copied();
+    assert!(f.stop(child).success());
+    // A fork of the store and its archive, stopped.
+    let fork = f.import.join("fork");
+    {
+        let mut out = std::fs::File::create_new(&fork).unwrap();
+        td_db_server::file::prepare_new(&out).unwrap();
+        std::io::copy(&mut std::fs::File::open(&f.store).unwrap(), &mut out).unwrap();
+        out.sync_all().unwrap();
+    }
+    let (fork_parent, _fork_archive) = copy_archive(&archive);
+    let child = f.start();
+    let base = f.store.with_file_name("base");
+    backup(&f, &base);
+    for k in 1..4 {
+        puts(&f, 100 * k, 10, 1);
+        copied();
+    }
+    assert!(f.stop(child).success());
+    // The fork's first batch as long as the store's, other values.
+    configure(&f, &format!("archive {}\n", fork_parent.path().display()));
+    let child = f.start_store(&fork);
+    puts(&f, 100, 10, 2);
+    let forked = f.store.with_file_name("forked");
+    let fork_commit = backup(&f, &forked);
+    assert!(f.stop(child).success());
+    configure(&f, &format!("archive {}\n", parent.path().display()));
+    let sb = td_db::backup::read(&std::fs::File::open(&base).unwrap(), &mut |_| Ok(()))
+        .unwrap()
+        .superblock;
+    let after = segments_from(&archive, sb.log_lsn);
+    assert!(after.len() >= 3, "{after:?}");
+    assert_eq!(after[0].0, sb.log_lsn, "the backup's place begins one");
+    let prune = |dir: &Path| {
+        run(&[
+            os("prune-archive"),
+            os("--dir"),
+            dir.as_os_str(),
+            os("--before"),
+            base.as_os_str(),
+        ])
+    };
+    // A segment missing just after the place, then one further after.
+    for gone in [&after[0].1, &after[1].1] {
+        let (_p, copy) = copy_archive(&archive);
+        std::fs::remove_file(copy.join(gone)).unwrap();
+        let was = contents(&copy);
+        let (st, out) = prune(&copy);
+        assert!(!st.success(), "{gone}: {out}");
+        assert_eq!(contents(&copy), was, "{gone}");
+        let (st, out) = verify_archive(&copy);
+        assert!(!st.success(), "{gone}: {out}");
+    }
+    // An epoch directory others can read.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let (_p, copy) = copy_archive(&archive);
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let was = contents(&copy);
+        let (st, out) = prune(&copy);
+        assert!(!st.success(), "{out}");
+        assert_eq!(contents(&copy), was);
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    // The fork's place is where a segment of the store's history
+    // begins, at another chain: refused though the target is the
+    // fork's own commit, which no entry need be read to reach.
+    let at = td_db::backup::read(&std::fs::File::open(&forked).unwrap(), &mut |_| Ok(()))
+        .unwrap()
+        .superblock;
+    assert!(after.iter().any(|&(l, _)| l == at.log_lsn), "{after:?}");
+    assert_ne!((at.log_lsn, at.log_chain), (sb.log_lsn, sb.log_chain));
+    let store = f.import.join("recovered");
+    let (st, said) = recover(
+        &forked,
+        &archive,
+        &store,
+        &["--to-commit", &fork_commit.to_string()],
+    );
+    assert!(!st.success(), "{said}");
+    assert!(!store.exists());
+    // The archive's end with a clock past the log's.
+    let last = archive.join(&after[after.len() - 1].1);
+    let whole = std::fs::read(&last).unwrap();
+    reseal(&last, |s| s.end.now_ms += 1_000_000_000);
+    let log = start_fails(&f);
+    assert!(log.contains("another history"), "{log}");
+    std::fs::write(&last, &whole).unwrap();
+    let child = f.start();
+    assert!(f.stop(child).success());
+    // Whole, the prune goes through.
+    let (st, out) = prune(&archive);
+    assert!(st.success(), "{out}");
+    let (st, out) = verify_archive(&archive);
+    assert!(st.success(), "{out}");
+}
+
+/// `args` run with standard output on `/dev/full`: its status and
+/// standard error.
+fn run_full(args: &[&std::ffi::OsStr]) -> (ExitStatus, String) {
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let o = Command::new(bin())
+        .args(args)
+        .stdout(Stdio::from(full))
+        .output()
+        .unwrap();
+    (o.status, String::from_utf8_lossy(&o.stderr).into_owned())
+}
+
+fn enable_args<'a>(f: &'a Fixture, parent: &'a Path) -> [&'a std::ffi::OsStr; 5] {
+    [
+        os("archive-enable"),
+        os("--store"),
+        f.store.as_os_str(),
+        os("--dir"),
+        parent.as_os_str(),
+    ]
+}
+
+/// `archive-enable` takes the epoch directory's lock before it looks in
+/// it, and admits a header there only as the one it would write, at
+/// the log's end: an enable again at the same place goes on, and one
+/// after commits made unarchived, over a directory holding only the
+/// header, is refused with the directory unchanged. A directory named
+/// with a trailing slash through a link, an empty one and a 0755 one
+/// are refused.
+#[test]
+fn archive_enable_admits_only_the_header_it_would_write() {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = archive_parent();
+    let f = Fixture::new(Some(V1), &config(""));
+    let disable = || run(&[os("archive-disable"), os("--store"), f.store.as_os_str()]);
+    // Refused directories, nothing made.
+    let link = f.import.join("link");
+    std::os::unix::fs::symlink(parent.path(), &link).unwrap();
+    let mut slashed = link.as_os_str().to_owned();
+    slashed.push("/");
+    let open = f.import.join("open");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for bad in [Path::new(&slashed), Path::new(""), &open] {
+        let (st, out) = run(&enable_args(&f, bad));
+        assert!(!st.success(), "{bad:?}: {out}");
+    }
+    assert!(named(parent.path(), "").is_empty());
+    assert!(named(&open, "").is_empty());
+    // `DIR` as a configuration could name it, or refused: a relative
+    // path to a private directory, one past 512 bytes, and one with a
+    // space, each leave the store unarchived and the directory empty.
+    let private = |p: &Path| {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(p)
+            .unwrap();
+    };
+    let rel = f.import.join("rel");
+    private(&rel);
+    let o = Command::new(bin())
+        .current_dir(&f.import)
+        .args(enable_args(&f, Path::new("rel")))
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(named(&rel, "").is_empty());
+    let long = f
+        .import
+        .join("a".repeat(200))
+        .join("b".repeat(200))
+        .join("c".repeat(200));
+    private(&long);
+    let (st, out) = run(&enable_args(&f, &long));
+    assert!(!st.success(), "{out}");
+    assert!(named(&long, "").is_empty());
+    // Nor one no configuration line can name: a space in it.
+    let spaced = f.import.join("a b");
+    private(&spaced);
+    let (st, out) = run(&enable_args(&f, &spaced));
+    assert!(!st.success(), "{out}");
+    assert!(named(&spaced, "").is_empty());
+    let (st, out) = disable();
+    assert!(st.success() && out.contains("was not archived"), "{out}");
+    // A copy of the store, its log not archived, for the lock below.
+    let fork = f.import.join("fork");
+    {
+        let mut out = std::fs::File::create_new(&fork).unwrap();
+        td_db_server::file::prepare_new(&out).unwrap();
+        std::io::copy(&mut std::fs::File::open(&f.store).unwrap(), &mut out).unwrap();
+        out.sync_all().unwrap();
+    }
+    let dir = enable(&f, parent.path());
+    let header = std::fs::read(dir.join("archive")).unwrap();
+    // Disabled and enabled again at the same place: the same header.
+    let (st, out) = disable();
+    assert!(st.success(), "{out}");
+    let (st, out) = run(&enable_args(&f, parent.path()));
+    assert!(st.success(), "{out}");
+    assert_eq!(named(&dir, ""), vec!["archive"]);
+    assert_eq!(std::fs::read(dir.join("archive")).unwrap(), header);
+    // Beside its own header, a header's temporary that is not a file
+    // refuses the enable, which leaves the store unarchived and the
+    // directory as it was; a crash's, a file, is removed.
+    let (st, out) = disable();
+    assert!(st.success(), "{out}");
+    let tmp = dir.join("archive.tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let o = cli(&enable_args(&f, parent.path()));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{err}");
+    assert!(err.contains("archive.tmp is not a file"), "{err}");
+    assert_eq!(named(&dir, ""), vec!["archive", "archive.tmp"]);
+    let (st, out) = disable();
+    assert!(st.success() && out.contains("was not archived"), "{out}");
+    std::fs::remove_dir(&tmp).unwrap();
+    std::fs::write(&tmp, b"a crash's").unwrap();
+    let (st, out) = run(&enable_args(&f, parent.path()));
+    assert!(st.success(), "{out}");
+    assert_eq!(named(&dir, ""), vec!["archive"]);
+    assert_eq!(std::fs::read(dir.join("archive")).unwrap(), header);
+    // A prune's or a recovery's lock beside it is admitted and kept, as
+    // a file of this user's only: a symlink under its name refuses the
+    // enable, which leaves the store unarchived.
+    let (st, out) = disable();
+    assert!(st.success(), "{out}");
+    std::os::unix::fs::symlink("archive", dir.join("prune.lock")).unwrap();
+    let o = cli(&enable_args(&f, parent.path()));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("prune.lock is not a file of this user's"),
+        "{err}"
+    );
+    let (st, out) = disable();
+    assert!(st.success() && out.contains("was not archived"), "{out}");
+    std::fs::remove_file(dir.join("prune.lock")).unwrap();
+    std::fs::write(dir.join("prune.lock"), b"").unwrap();
+    let (st, out) = run(&enable_args(&f, parent.path()));
+    assert!(st.success(), "{out}");
+    assert_eq!(named(&dir, ""), vec!["archive", "prune.lock"]);
+    std::fs::remove_file(dir.join("prune.lock")).unwrap();
+    // Held by a server: an enable of the copy is refused for that,
+    // before it looks at what the directory holds.
+    configure(&f, &format!("archive {}\n", parent.path().display()));
+    let child = f.start();
+    let mut args = enable_args(&f, parent.path());
+    args[2] = fork.as_os_str();
+    let o = cli(&args);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "{err}");
+    assert!(err.contains("another process holds the archive"), "{err}");
+    assert!(f.stop(child).success());
+    configure(&f, "");
+    // Disabled, commits unarchived, enabled again: refused, unchanged.
+    let (st, out) = disable();
+    assert!(st.success(), "{out}");
+    let child = f.start();
+    puts(&f, 1, 5, 1);
+    assert!(f.stop(child).success());
+    let was = contents(&dir);
+    assert_eq!(named(&dir, ""), vec!["archive"]);
+    let (st, out) = run(&enable_args(&f, parent.path()));
+    assert!(!st.success(), "{out}");
+    assert_eq!(contents(&dir), was);
+}
+
+/// The archive's commands fail, status 1 with a diagnostic, when their
+/// report cannot be written, saying what they did: an enable and a
+/// disable done, a prune stopped once its start moved (prune again
+/// finishes it), and a recovery that leaves nothing.
+#[test]
+fn archive_commands_fail_when_their_report_cannot_be_written() {
+    let parent = archive_parent();
+    let f = Fixture::new(Some(V1), &config(""));
+    let (st, err) = run_full(&enable_args(&f, parent.path()));
+    assert_eq!(st.code(), Some(1), "{err}");
+    assert!(err.contains("archived now"), "{err}");
+    let disable = [os("archive-disable"), os("--store"), f.store.as_os_str()];
+    let (st, err) = run_full(&disable);
+    assert_eq!(st.code(), Some(1), "{err}");
+    assert!(
+        err.contains("no longer archived, but standard output failed"),
+        "{err}"
+    );
+    let (st, out) = run(&disable);
+    assert!(st.success() && out.contains("was not archived"), "{out}");
+    let dir = enable(&f, parent.path());
+    configure(&f, &format!("archive {}\n", parent.path().display()));
+    let child = f.start();
+    puts(&f, 0, 10, 1);
+    let base = f.store.with_file_name("base");
+    backup(&f, &base);
+    puts(&f, 100, 10, 1);
+    assert!(f.stop(child).success());
+    let prune = [
+        os("prune-archive"),
+        os("--dir"),
+        dir.as_os_str(),
+        os("--before"),
+        base.as_os_str(),
+    ];
+    let segments = named(&dir, "seg-");
+    let (st, err) = run_full(&prune);
+    assert_eq!(st.code(), Some(1), "{err}");
+    assert!(err.contains("once the new start was written"), "{err}");
+    assert_eq!(named(&dir, "seg-"), segments);
+    let (st, out) = verify_archive(&dir);
+    assert!(
+        st.success() && out.contains("before the archive's start"),
+        "{out}"
+    );
+    let (st, out) = run(&prune);
+    assert!(st.success(), "{out}");
+    assert!(named(&dir, "seg-").len() < segments.len());
+    let store = f.import.join("recovered");
+    let (st, err) = run_full(&[
+        os("recover"),
+        os("--backup"),
+        base.as_os_str(),
+        os("--archive"),
+        dir.as_os_str(),
+        os("--store"),
+        store.as_os_str(),
+    ]);
+    assert_eq!(st.code(), Some(1), "{err}");
+    assert!(
+        err.contains("standard output failed: nothing is made"),
+        "{err}"
+    );
+    assert!(!store.exists());
+    assert!(named(&f.import, "recovered").is_empty(), "{err}");
+}
+
+/// A server's refused start leaves the archive as it was, a crash's
+/// temporaries included, and one whose `running` mark is not a file of
+/// its own is refused; `verify-archive` holds what keeps a linked blob
+/// from reading against the blob, reading on.
+#[test]
+fn a_refused_archiver_start_and_an_unreadable_blob_leave_and_say_what_they_should() {
+    let parent = archive_parent();
+    let f = Fixture::new(Some(V1), &config(""));
+    let dir = enable(&f, parent.path());
+    configure(&f, &format!("archive {}\n", parent.path().display()));
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(V1.as_bytes(), &b).unwrap();
+    let mut app = connect(&f, "app", &s, &b);
+    let e = app
+        .hello(&digest(V1.as_bytes()), "app")
+        .unwrap()
+        .store_epoch;
+    let data: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+    put_blob(&mut app, e, 1, &data);
+    drop(app);
+    puts(&f, 100, 5, 1);
+    assert!(f.stop(child).success());
+    // A segment missing: refused, the temporaries left.
+    let segs = named(&dir, "seg-");
+    let last = dir.join(segs.last().unwrap());
+    let whole = std::fs::read(&last).unwrap();
+    std::fs::remove_file(&last).unwrap();
+    for t in ["seg.tmp", "upload-3.tmp", "archive.tmp"] {
+        std::fs::write(dir.join(t), b"left").unwrap();
+    }
+    let log = start_fails(&f);
+    assert!(log.contains("segments are missing"), "{log}");
+    assert_eq!(named(&dir, "seg.tmp"), vec!["seg.tmp"]);
+    assert_eq!(named(&dir, "upload-"), vec!["upload-3.tmp"]);
+    assert_eq!(named(&dir, "archive.tmp"), vec!["archive.tmp"]);
+    std::fs::write(&last, &whole).unwrap();
+    // A `running` that is not the server's file: refused.
+    std::fs::create_dir(dir.join("running")).unwrap();
+    let log = start_fails(&f);
+    assert!(log.contains("running mark"), "{log}");
+    std::fs::remove_dir(dir.join("running")).unwrap();
+    let child = f.start();
+    assert!(f.stop(child).success());
+    assert!(named(&dir, "").iter().all(|n| !n.ends_with(".tmp")));
+    assert!(!dir.join("running").exists());
+    // A directory under a linked blob's name.
+    let blobs = named(&dir, "blob-");
+    assert_eq!(blobs.len(), 1);
+    let blob = dir.join(&blobs[0]);
+    std::fs::remove_file(&blob).unwrap();
+    std::fs::create_dir(&blob).unwrap();
+    let (st, out) = verify_archive(&dir);
+    assert!(!st.success(), "{out}");
+    let id = blobs[0].strip_prefix("blob-").unwrap();
+    assert!(
+        out.lines().any(|l| l.starts_with(&format!("blob {id}: "))),
+        "{out}"
+    );
+    assert!(out.contains("findings 1"), "{out}");
+    assert!(!out.contains("does not begin"), "{out}");
+    for seg in named(&dir, "seg-") {
+        assert!(
+            out.lines()
+                .any(|l| l.starts_with(&format!("segment {seg}: ")) && l.contains("entries")),
+            "{seg}: {out}"
+        );
+    }
+}
+
+/// Every command holds an archive directory to the server's check before
+/// it reads anything there: `verify-archive` and `recover`, in either
+/// of its forms, refuse a link to one and a 0755 one. A backup at the
+/// archive's start is held to the start's clock by `prune-archive` and
+/// `recover` alike. A server whose `running` mark is not its file at
+/// the stop exits 1.
+#[test]
+fn archive_directories_clocks_and_marks_are_checked() {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = archive_parent();
+    let f = Fixture::new(Some(V1), &config(""));
+    let dir = enable(&f, parent.path());
+    configure(&f, &format!("archive {}\n", parent.path().display()));
+    let child = f.start();
+    let base = f.store.with_file_name("base");
+    backup(&f, &base);
+    assert!(f.stop(child).success());
+    let store = f.import.join("recovered");
+    let mode = |p: &Path, m: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    // Another command's flag is a usage error, never ignored: a
+    // recovery with `grow`'s `--to`, and a prune with a recovery's
+    // target, make and change nothing.
+    let was = contents(&dir);
+    let (st, said) = recover(&base, &dir, &store, &["--to", "5"]);
+    assert_eq!(st.code(), Some(2), "{said}");
+    assert!(!store.exists());
+    let (st, out) = run(&[
+        os("prune-archive"),
+        os("--dir"),
+        dir.as_os_str(),
+        os("--before"),
+        base.as_os_str(),
+        os("--to-commit"),
+        os("1"),
+    ]);
+    assert_eq!(st.code(), Some(2), "{out}");
+    assert_eq!(contents(&dir), was);
+    // Whole: both read it, both forms.
+    let (st, out) = verify_archive(&dir);
+    assert!(st.success(), "{out}");
+    for a in [&dir, parent.path()] {
+        let (st, said) = recover(&base, a, &store, &[]);
+        assert!(st.success(), "{said}");
+        std::fs::remove_file(&store).unwrap();
+    }
+    // Links to the epoch directory and to `DIR`.
+    let to_dir = f.import.join("to-dir");
+    let to_parent = f.import.join("to-parent");
+    std::os::unix::fs::symlink(&dir, &to_dir).unwrap();
+    std::os::unix::fs::symlink(parent.path(), &to_parent).unwrap();
+    let (st, out) = verify_archive(&to_dir);
+    assert!(!st.success(), "{out}");
+    for a in [&to_dir, &to_parent] {
+        let (st, said) = recover(&base, a, &store, &[]);
+        assert!(!st.success(), "{a:?}: {said}");
+        assert!(!store.exists());
+    }
+    // 0755: the epoch directory, then `DIR`.
+    mode(&dir, 0o755);
+    let (st, out) = verify_archive(&dir);
+    assert!(!st.success(), "{out}");
+    for a in [&dir, parent.path()] {
+        let (st, said) = recover(&base, a, &store, &[]);
+        assert!(!st.success(), "{a:?}: {said}");
+        assert!(!store.exists());
+    }
+    mode(&dir, 0o700);
+    mode(parent.path(), 0o755);
+    let (st, said) = recover(&base, parent.path(), &store, &[]);
+    assert!(!st.success(), "{said}");
+    assert!(!store.exists());
+    mode(parent.path(), 0o700);
+    // The start's clock past the backup's: refused by both.
+    let header = dir.join("archive");
+    let whole = std::fs::read(&header).unwrap();
+    let mut h = td_db::archive::ArchiveHeader::decode(&whole).unwrap();
+    h.start.now_ms += 1_000_000_000;
+    let mut b = [0u8; td_db::archive::SECTOR];
+    h.encode(&mut b);
+    std::fs::write(&header, b).unwrap();
+    let (st, out) = run(&[
+        os("prune-archive"),
+        os("--dir"),
+        dir.as_os_str(),
+        os("--before"),
+        base.as_os_str(),
+    ]);
+    assert!(!st.success(), "{out}");
+    let (st, said) = recover(&base, &dir, &store, &[]);
+    assert!(!st.success(), "{said}");
+    assert!(!store.exists());
+    std::fs::write(&header, &whole).unwrap();
+    // `running` replaced by a directory while served: the stop fails.
+    let child = f.start();
+    puts(&f, 0, 3, 1);
+    std::fs::remove_file(dir.join("running")).unwrap();
+    std::fs::create_dir(dir.join("running")).unwrap();
+    assert!(!f.stop(child).success(), "{}", f.log_text());
+    assert!(f.log_text().contains("running mark"), "{}", f.log_text());
+    std::fs::remove_dir(dir.join("running")).unwrap();
+    let child = f.start();
+    assert!(f.stop(child).success());
+    let (st, out) = verify_archive(&dir);
+    assert!(st.success(), "{out}");
+    // Segments now follow the start: with the start's clock a
+    // millisecond past the backup's, in the header and the first
+    // segment alike, a segment still whole and the archive's, both
+    // still refuse.
+    let segs = segments_from(&dir, 0);
+    assert!(!segs.is_empty());
+    let first = dir.join(&segs[0].1);
+    let seg = std::fs::read(&first).unwrap();
+    let mut h = td_db::archive::ArchiveHeader::decode(&whole).unwrap();
+    h.start.now_ms += 1;
+    h.encode(&mut b);
+    std::fs::write(&header, b).unwrap();
+    reheader(&first, |s| s.first.now_ms += 1);
+    let (st, out) = verify_archive(&dir);
+    assert!(st.success(), "{out}");
+    let unheld = |args: &[&std::ffi::OsStr]| {
+        let o = cli(args);
+        let says = b"does not hold the backup's place";
+        assert!(!o.status.success());
+        assert!(o.stderr.windows(says.len()).any(|w| w == says), "{o:?}");
+    };
+    let prune = [
+        os("prune-archive"),
+        os("--dir"),
+        dir.as_os_str(),
+        os("--before"),
+        base.as_os_str(),
+    ];
+    let recovery = [
+        os("recover"),
+        os("--backup"),
+        base.as_os_str(),
+        os("--archive"),
+        dir.as_os_str(),
+        os("--store"),
+        store.as_os_str(),
+    ];
+    unheld(&prune);
+    unheld(&recovery);
+    assert!(!store.exists());
+    std::fs::write(&header, &whole).unwrap();
+    std::fs::write(&first, &seg).unwrap();
+    let (st, out) = run(&prune);
+    assert!(st.success(), "{out}");
+    let (st, said) = run(&recovery);
+    assert!(st.success(), "{said}");
+}
+
+/// More than the rows of 850-byte pads an 8 KiB leaf holds: the stride
+/// at which each row a transaction updates is on a leaf of its own.
+const STRIDE: u32 = 10;
+/// Rows one transaction writes at most (DESIGN.md §18).
+const TXN_ROWS: u32 = 4096;
+
+const VL: &str = "store p version 1;
+role app;
+table w { id u32, v u32, pad bytes(..850), primary key (id), }
+command fill(ids [u32; 1024], pad bytes(..850)) for app {
+    for i in $ids { insert w (id, v, pad) values (i, 0, $pad); }
+}
+command touch(ids [u32; 1024], v u32) for app {
+    for i in $ids { update w set v = $v where id = i; }
+}
+query sweep(lo u32) for app { select id from w where id >= $lo limit 4096 scan 4096 }
+";
+
+/// Read every row of `w` once, below `total`, so that a transaction's
+/// leaves are in the cache: one reads 256 from storage at most.
+fn warm(c: &mut Client<'_, Sock>, total: u32) {
+    let st = c.statement("sweep").unwrap();
+    let mut lo = 0u32;
+    while lo < total {
+        let mut cont = Continuation::new();
+        let args = [Arg::Value(Value::Uint(lo.into()))];
+        let mut n = 0u32;
+        c.query(st, &args, &mut cont, &mut |_| n += 1).unwrap();
+        assert!(n > 0);
+        lo += n;
+    }
+}
+
+/// A transaction of `TXN_ROWS` rows from `from`, `step` apart: inserted
+/// with `pad` when `v` is `None`, else set to `v`. Whether it committed;
+/// only an update may abort, past a transaction's 256 storage reads
+/// should the cache have let a leaf go.
+fn rows_txn(c: &mut Client<'_, Sock>, e: [u8; 16], from: u32, step: u32, v: Option<u32>) -> bool {
+    let pad = [7u8; 850];
+    let st = c
+        .statement(if v.is_some() { "touch" } else { "fill" })
+        .unwrap();
+    let ids: Vec<Vec<Value<'_>>> = (0..TXN_ROWS / 1024)
+        .map(|k| {
+            (0..1024)
+                .map(|i| Value::Uint((from + (k * 1024 + i) * step).into()))
+                .collect()
+        })
+        .collect();
+    let second = match v {
+        Some(v) => Value::Uint(v.into()),
+        None => Value::Bytes(&pad),
+    };
+    let args: Vec<[Arg<'_>; 2]> = ids
+        .iter()
+        .map(|a| [Arg::Array(a), Arg::Value(second)])
+        .collect();
+    let calls: Vec<CallIn<'_>> = args
+        .iter()
+        .map(|a| CallIn {
+            statement: st,
+            args: a,
+        })
+        .collect();
+    let h = TxnHead {
+        deadline_ms: 10_000,
+        ..head(c, e, op_id(9))
+    };
+    let o = c.txn(&h, &calls);
+    let committed = matches!(o, Outcome::Committed { .. });
+    let budget = matches!(
+        o,
+        Outcome::Aborted {
+            reason: wire::AbortReason::Budget,
+            ..
+        }
+    );
+    assert!(committed || (budget && v.is_some()), "{o:?}");
+    committed
+}
+
+/// A primary whose cache is far larger than recovery's commits a group
+/// that pins more pages than recovery's cache holds; recovery takes it
+/// in a larger cache, and reaches the primary's state (DESIGN.md §17).
+#[test]
+fn recovery_replays_a_group_from_a_primary_with_a_far_larger_cache() {
+    let parent = archive_parent();
+    let g = gid();
+    let cfg = format!("connections 8\ncache-frames 32768\nrole app group {g} quota 6\n");
+    let f = Fixture::with_args(Some(VL), &cfg, &["--size", "512M"]);
+    let archive = enable(&f, parent.path());
+    std::fs::write(
+        &f.config,
+        format!("{cfg}archive {}\n", parent.path().display()),
+    )
+    .unwrap();
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(VL.as_bytes(), &b).unwrap();
+    let dg = digest(VL.as_bytes());
+    let mut app = connect(&f, "app", &s, &b);
+    let e = app.hello(&dg, "app").unwrap().store_epoch;
+    // Two transactions' rows, each on a leaf of its own.
+    let total = 2 * TXN_ROWS * STRIDE;
+    for k in 0..total / TXN_ROWS {
+        assert!(rows_txn(&mut app, e, k * TXN_ROWS, 1, None));
+    }
+    let base = f.store.with_file_name("base");
+    backup(&f, &base);
+    drop(app);
+    assert!(f.stop(child).success());
+    // Both in one group: a first transaction holds the writer while the
+    // two are queued behind it. A recovery that needed the larger cache
+    // says so; else the burst is tried again.
+    let store = f.import.join("large");
+    let mut v = 1;
+    let mut tries = 0;
+    let burst = |from: u32, v: u32| {
+        let path = f.socket("app");
+        std::thread::spawn(move || {
+            let b = budget();
+            let s = Schema::parse(VL.as_bytes(), &b).unwrap();
+            let stream = UnixStream::connect(path).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(60)))
+                .unwrap();
+            let mut c = Client::new(Sock(stream), &s, &b).unwrap();
+            let e = c.hello(&digest(VL.as_bytes()), "b").unwrap().store_epoch;
+            rows_txn(&mut c, e, from, STRIDE, Some(v))
+        })
+    };
+    loop {
+        let child = f.start();
+        let mut app = connect(&f, "app", &s, &b);
+        app.hello(&dg, "app").unwrap();
+        warm(&mut app, total);
+        drop(app);
+        let first = burst(0, v);
+        std::thread::sleep(Duration::from_millis(5));
+        let pair = [burst(0, v + 1), burst(TXN_ROWS * STRIDE, v + 2)];
+        let mut all = first.join().unwrap();
+        for t in pair {
+            all &= t.join().unwrap();
+        }
+        assert!(f.stop(child).success());
+        // The stopped primary verified while recovery runs: each is long
+        // in a debug build.
+        let (want, (st, said)) = std::thread::scope(|sc| {
+            let primary = sc.spawn(|| digests(&verify_offline(&f.store)));
+            let r = recover(&base, &archive, &store, &[]);
+            (primary.join().unwrap(), r)
+        });
+        assert!(st.success(), "{said}");
+        assert_eq!(digests(&verify_offline(&store)), want);
+        if all && said.contains("replaying in 16384 frames") {
+            break;
+        }
+        std::fs::remove_file(&store).unwrap();
+        tries += 1;
+        assert!(tries < 4, "never one group: {said}");
+        v += 3;
+    }
+    // Such a group again, the server killed before any checkpoint: the
+    // offline opens recover it in a grown cache, `archive-disable` on
+    // the store and `verify` on a copy of it (DESIGN.md §16).
+    let child = f.start();
+    let mut app = connect(&f, "app", &s, &b);
+    app.hello(&dg, "app").unwrap();
+    warm(&mut app, total);
+    drop(app);
+    let first = burst(0, v + 3);
+    std::thread::sleep(Duration::from_millis(5));
+    let pair = [burst(0, v + 4), burst(TXN_ROWS * STRIDE, v + 5)];
+    first.join().unwrap();
+    for t in pair {
+        t.join().unwrap();
+    }
+    drop(child);
+    let copy = f.import.join("killed");
+    {
+        let mut out = std::fs::File::create_new(&copy).unwrap();
+        td_db_server::file::prepare_new(&out).unwrap();
+        std::io::copy(&mut std::fs::File::open(&f.store).unwrap(), &mut out).unwrap();
+        out.sync_all().unwrap();
+    }
+    // The two at once: each recovery is long in a debug build.
+    std::thread::scope(|sc| {
+        let verify = sc.spawn(|| verify_offline(&copy));
+        let (st, out) = run(&[os("archive-disable"), os("--store"), f.store.as_os_str()]);
+        assert!(st.success() && out.contains("no longer archived"), "{out}");
+        let report = verify.join().unwrap();
+        assert!(report.contains("entries past the checkpoint"), "{report}");
+    });
+}
+
+/// A prune never moves the start over a gap, wherever it is: with the
+/// archive's first segment there, the next missing and the ones after
+/// it there up to one beginning at the backup's place, the prune is
+/// refused for a segment missing before the backup and the archive is
+/// unchanged; so it is with the first missing too, with every segment
+/// to the place's own missing, and with the place's and the one before
+/// it missing. A recovery needs none before the place's: with them gone
+/// it recovers the same state, and it holds the directory's lock
+/// shared, refused while one is held alone. Whole again, the prune goes
+/// through, keeping the segments from the place on.
+#[test]
+fn a_prune_refuses_a_gap_before_the_backup() {
+    let parent = archive_parent();
+    let f = Fixture::new(Some(V1), &config(""));
+    let archive = enable(&f, parent.path());
+    configure(&f, &format!("archive {}\n", parent.path().display()));
+    // Two sessions' segments, then a backup where the third begins.
+    for k in 0..2 {
+        let child = f.start();
+        puts(&f, 100 * k, 5, 1);
+        assert!(f.stop(child).success());
+    }
+    let child = f.start();
+    let base = f.store.with_file_name("base");
+    backup(&f, &base);
+    puts(&f, 300, 5, 1);
+    assert!(f.stop(child).success());
+    let sb = td_db::backup::read(&std::fs::File::open(&base).unwrap(), &mut |_| Ok(()))
+        .unwrap()
+        .superblock;
+    // At least a segment a session before the place, which begins one.
+    let segs = segments_from(&archive, 0);
+    let before = segs.iter().filter(|&&(l, _)| l < sb.log_lsn).count();
+    assert!(before >= 2, "{segs:?}");
+    assert!(
+        segs.iter().any(|&(l, _)| l == sb.log_lsn),
+        "the backup's place begins one: {segs:?}"
+    );
+    let prune = |dir: &Path| {
+        let o = cli(&[
+            os("prune-archive"),
+            os("--dir"),
+            dir.as_os_str(),
+            os("--before"),
+            base.as_os_str(),
+        ]);
+        let says = b"a segment missing or not the archive's before the backup";
+        assert!(!o.status.success(), "{o:?}");
+        assert!(o.stderr.windows(says.len()).any(|w| w == says), "{o:?}");
+    };
+    // The place's segment, the one before it and every one up to it:
+    // so no segment begins at the place, and none or one before it ends
+    // short of it.
+    let at = segs.iter().position(|&(l, _)| l == sb.log_lsn).unwrap();
+    let to_place: Vec<usize> = (0..=at).collect();
+    for gone in [&[1][..], &[0, 1][..], &to_place[..], &[at - 1, at][..]] {
+        let (_p, copy) = copy_archive(&archive);
+        for &g in gone {
+            std::fs::remove_file(copy.join(&segs[g].1)).unwrap();
+        }
+        let was = contents(&copy);
+        prune(&copy);
+        assert_eq!(contents(&copy), was, "{gone:?}");
+        // To `verify-archive` a gap is one a segment follows; an
+        // archive cut short at its end is whole, only shorter.
+        let (st, out) = verify_archive(&copy);
+        let followed = gone
+            .iter()
+            .any(|&g| g + 1 < segs.len() && !gone.contains(&(g + 1)));
+        assert_eq!(st.success(), !followed, "{gone:?}: {out}");
+    }
+    // Recovery reads from the backup's segment on: every segment before
+    // it gone, the start unmoved, it recovers the state the whole
+    // archive recovers.
+    let whole = f.import.join("whole");
+    let (st, said) = recover(&base, &archive, &whole, &[]);
+    assert!(st.success(), "{said}");
+    let (_p, copy) = copy_archive(&archive);
+    for (_, n) in &segs[..at] {
+        std::fs::remove_file(copy.join(n)).unwrap();
+    }
+    let part = f.import.join("part");
+    let (st, said) = recover(&base, &copy, &part, &[]);
+    assert!(st.success(), "{said}");
+    assert_eq!(
+        digests(&verify_offline(&part)),
+        digests(&verify_offline(&whole))
+    );
+    // The history's lock, `prune.lock`: held alone, as a prune holds
+    // it, it refuses a recovery, which makes nothing; held shared, as a
+    // recovery holds it, it refuses a prune, which changes nothing. The
+    // directory's own lock, a server's, does not refuse the recovery.
+    let history = |dir: &Path| {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(dir.join("prune.lock"))
+            .unwrap()
+    };
+    let says = |o: &std::process::Output, what: &[u8]| {
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+        assert!(o.stderr.windows(what.len()).any(|w| w == what), "{o:?}");
+    };
+    let recovery = |to: &Path| {
+        cli(&[
+            os("recover"),
+            os("--backup"),
+            base.as_os_str(),
+            os("--archive"),
+            copy.as_os_str(),
+            os("--store"),
+            to.as_os_str(),
+        ])
+    };
+    let locked = f.import.join("locked");
+    // Anything but a file of this user's under its name is refused: a
+    // symlink, even to a file of the archive's.
+    let _ = std::fs::remove_file(copy.join("prune.lock"));
+    std::os::unix::fs::symlink("archive", copy.join("prune.lock")).unwrap();
+    says(
+        &recovery(&locked),
+        b"prune.lock is not a file of this user's",
+    );
+    assert!(!locked.exists());
+    std::fs::remove_file(copy.join("prune.lock")).unwrap();
+    let lock = history(&copy);
+    lock.try_lock().unwrap();
+    says(&recovery(&locked), b"a prune holds the archive");
+    assert!(!locked.exists());
+    lock.unlock().unwrap();
+    // The prune below succeeds once this is let go.
+    let shared = history(&archive);
+    shared.try_lock_shared().unwrap();
+    let was = contents(&archive);
+    let o = cli(&[
+        os("prune-archive"),
+        os("--dir"),
+        archive.as_os_str(),
+        os("--before"),
+        base.as_os_str(),
+    ]);
+    says(&o, b"a recovery holds the archive");
+    assert_eq!(contents(&archive), was);
+    drop(shared);
+    let dir_lock = std::fs::File::open(&copy).unwrap();
+    dir_lock.try_lock().unwrap();
+    let o = recovery(&locked);
+    assert!(o.status.success(), "{o:?}");
+    drop(dir_lock);
+    drop(lock);
+    let (st, out) = run(&[
+        os("prune-archive"),
+        os("--dir"),
+        archive.as_os_str(),
+        os("--before"),
+        base.as_os_str(),
+    ]);
+    assert!(st.success(), "{out}");
+    assert_eq!(
+        segments_from(&archive, 0),
+        segments_from(&archive, sb.log_lsn)
+    );
+    let (st, out) = verify_archive(&archive);
+    assert!(st.success(), "{out}");
+}
+
+/// A recovery runs beside a server of the archive's epoch that goes on
+/// committing (DESIGN.md §17): the server holds the directory's lock,
+/// the recovery only the history's, shared. One to the commit the
+/// primary verified at a quiet point has the primary's state there;
+/// one to the end replays the archive as it listed it, names where that
+/// ends, and has the state a recovery to that commit from the archive
+/// after the server stops has. The writer uploads and links blobs too,
+/// one the recoveries read uploaded again and again as they run: a
+/// duplicate leaves the blob's copy as it was, which they read.
+#[test]
+fn a_recovery_runs_beside_a_serving_server() {
+    let parent = archive_parent();
+    let f = Fixture::new(Some(V1), &config(""));
+    let archive = enable(&f, parent.path());
+    configure(&f, &format!("archive {}\n", parent.path().display()));
+    let child = f.start();
+    let copied = || {
+        until("the archive copies", || {
+            stat(&f, "archive_behind_bytes") == 0
+        })
+    };
+    puts(&f, 0, 10, 1);
+    let base = f.store.with_file_name("base");
+    backup(&f, &base);
+    puts(&f, 100, 10, 1);
+    let bytes = |seed: u8, n: usize| -> Vec<u8> { (0..n).map(|i| (i as u8) ^ seed).collect() };
+    let same = bytes(7, 80_000);
+    let b = budget();
+    let schema = Schema::parse(V1.as_bytes(), &b).unwrap();
+    let hello =
+        |c: &mut Client<'_, Sock>| c.hello(&digest(V1.as_bytes()), "app").unwrap().store_epoch;
+    {
+        let mut app = connect(&f, "app", &schema, &b);
+        let e = hello(&mut app);
+        put_blob(&mut app, e, 9_000, &same);
+        put_blob(&mut app, e, 9_001, &bytes(9, 40_000));
+    }
+    copied();
+    let want = digests(&verify_online(&f));
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let at = f.import.join("at");
+    let end = f.import.join("end");
+    // The writer stops before anything is judged, so a failure ends
+    // the test rather than leaving it waiting on the writer.
+    let (written, to_at, to_end) = std::thread::scope(|sc| {
+        let writer = sc.spawn(|| {
+            let mut app = connect(&f, "app", &schema, &b);
+            let e = hello(&mut app);
+            let mut k = 0u32;
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                put(&mut app, e, 1000 + k, 2).unwrap();
+                // The blob the recoveries read, again; now and then a
+                // new one.
+                put_blob(&mut app, e, 10_000 + k, &same);
+                if k.is_multiple_of(4) {
+                    put_blob(&mut app, e, 20_000 + k, &bytes(k as u8, 30_000));
+                }
+                k += 1;
+            }
+            k
+        });
+        let to_at = recover(&base, &archive, &at, &["--to-commit", want.2.as_str()]);
+        let to_end = recover(&base, &archive, &end, &[]);
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        (writer.join().unwrap(), to_at, to_end)
+    });
+    assert!(to_at.0.success(), "{}", to_at.1);
+    let (st, said) = to_end;
+    assert!(st.success(), "{said}");
+    assert!(written > 0);
+    // The recovery made the history's lock: empty, private, its own.
+    let m = std::fs::symlink_metadata(archive.join("prune.lock")).unwrap();
+    assert!(m.file_type().is_file());
+    assert_eq!((m.mode() & 0o7777, m.len()), (0o600, 0));
+    assert!(
+        said.contains("the archive as listed ends at LSN "),
+        "{said}"
+    );
+    assert_eq!(digests(&verify_offline(&at)), want);
+    let got = digests(&verify_offline(&end));
+    assert!(got.2.parse::<u64>().unwrap() >= want.2.parse::<u64>().unwrap());
+    assert!(f.stop(child).success(), "{}", f.log_text());
+    // Again from the archive whole, its epoch directory 0500 as on
+    // read-only media: the lock there is opened as it is.
+    let again = f.import.join("again");
+    let mode = |m: u32| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    mode(0o500);
+    let (st, said) = recover(&base, &archive, &again, &["--to-commit", got.2.as_str()]);
+    mode(0o700);
+    assert!(st.success(), "{said}");
+    assert_eq!(digests(&verify_offline(&again)), got);
+    let (st, out) = verify_archive(&archive);
+    assert!(st.success(), "{out}");
 }

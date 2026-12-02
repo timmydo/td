@@ -479,6 +479,19 @@ impl<S: Storage, C: Clock> Db<S, C> {
         id: &[u8; 32],
         timeout_ms: u64,
     ) -> Result<Upload<'_, S, C>, Error> {
+        self.begin_upload_leaving(length, id, timeout_ms, None)
+    }
+
+    /// [`Self::begin_upload`], leaving `leave` free blocks when given
+    /// instead of a client's floor and its link's margin: an archived
+    /// entry's blob, which its store admitted (DESIGN.md §17).
+    pub(crate) fn begin_upload_leaving(
+        &self,
+        length: u64,
+        id: &[u8; 32],
+        timeout_ms: u64,
+        leave: Option<u64>,
+    ) -> Result<Upload<'_, S, C>, Error> {
         if self.failed() {
             return Err(Error::Failed);
         }
@@ -512,10 +525,10 @@ impl<S: Storage, C: Clock> Db<S, C> {
         let link = (parts(length, MAX_RUNS) as u64)
             .saturating_add(6)
             .saturating_mul(OP_BLOCKS);
-        let floor = if blocks == 0 {
-            0
-        } else {
-            up.floor.saturating_add(link).max(free.claim())
+        let floor = match (blocks, leave) {
+            (0, _) => 0,
+            (_, Some(leave)) => leave.max(free.claim()),
+            (_, None) => up.floor.saturating_add(link).max(free.claim()),
         };
         if free.available() < blocks.saturating_add(floor) {
             return Err(Error::Space);
@@ -911,7 +924,18 @@ impl<'d, S: Storage, C: Clock> Upload<'d, S, C> {
 
     /// Check the length and SHA-256, sync the bytes, and yield the
     /// ticket. A failed sync fails the store (DESIGN.md §7, §11).
-    pub fn end(mut self) -> Result<Ticket<'d, S, C>, Error> {
+    pub fn end(self) -> Result<Ticket<'d, S, C>, Error> {
+        self.end_with(true)
+    }
+
+    /// [`Self::end`] without the sync: an offline replay's, whose next
+    /// checkpoint syncs the bytes before anything durable names them
+    /// (DESIGN.md §17).
+    pub(crate) fn end_unsynced(self) -> Result<Ticket<'d, S, C>, Error> {
+        self.end_with(false)
+    }
+
+    fn end_with(mut self, sync: bool) -> Result<Ticket<'d, S, C>, Error> {
         self.live()?;
         let mine = self
             .db
@@ -931,7 +955,7 @@ impl<'d, S: Storage, C: Clock> Upload<'d, S, C> {
         if digest != self.id {
             return Err(Error::Invalid("blob digest mismatch"));
         }
-        if self.length > 0 {
+        if sync && self.length > 0 {
             let storage = self.db.cache().storage();
             self.db.synced(|| storage.sync().map_err(Error::Io))?;
         }

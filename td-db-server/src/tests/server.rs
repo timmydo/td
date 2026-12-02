@@ -1,12 +1,14 @@
-//! The server in process (DESIGN.md §15, §16), for what a process test
-//! cannot induce: a builder that fails after its `Begin` committed, and
-//! a pending migration a restarted server cannot resume.
+//! The server in process (DESIGN.md §15, §16, §17), for what a process
+//! test cannot induce: a builder that fails after its `Begin` committed,
+//! a pending migration a restarted server cannot resume, and an upload
+//! whose copy into the archive fails.
 
+use super::{Hook, Watch};
 use crate::catalog::digest;
 use crate::config::Config;
 use crate::file::{self, NewStore};
 use crate::server::admin::{self as adm, Reply};
-use crate::server::{serve, Exit, Options, FAIL_BUILDER};
+use crate::server::{serve, Exit, Options, FAIL_BUILDER, PAUSE};
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
@@ -14,10 +16,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use td_alloc::Budget;
-use td_db_client::client::{Client, Outcome, Transport, TransportError};
+use td_db_client::client::{Client, Outcome, Refusal, Transport, TransportError};
 use td_db_client::schema::Schema;
 use td_db_client::wire::{Admin, Arg, CallIn, Kind, TxnHead, BUF};
 use td_db_types::Value;
+use td_primitives::sha::Digest;
 
 const V1: &str = "store p version 1;
 role app;
@@ -194,29 +197,98 @@ fn short_root() -> Option<PathBuf> {
 
 /// Serve `store` while `f` runs, then stop it orderly.
 fn served(store: &Path, run: &Path, f: impl FnOnce()) {
+    served_with(store, run, "", f);
+}
+
+/// [`served`], `extra` added to the configuration.
+fn served_with(store: &Path, run: &Path, extra: &str, f: impl FnOnce()) {
     let g = std::fs::metadata("/proc/self").unwrap().gid();
-    let config = Config::parse(&format!("connections 4\nrole app group {g}\n")).unwrap();
+    let config = Config::parse(&format!("connections 4\nrole app group {g}\n{extra}")).unwrap();
     let opts = Options { store, run, config };
-    std::thread::scope(|sc| {
-        let server = sc.spawn(|| serve(&opts));
-        let until = Instant::now() + Duration::from_secs(20);
-        while UnixStream::connect(run.join("admin/socket")).is_err() {
-            assert!(
-                !server.is_finished() && Instant::now() < until,
-                "never ready"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        // A failed assertion still stops the server, or the scope waits
-        // on it forever.
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    let (exit, ()) = serving(&opts, || {
+        f();
         call(&mut admin(run), Admin::Checkpoint, &[adm::STOP]).unwrap();
-        let exit = server.join().unwrap();
-        if let Err(p) = r {
-            std::panic::resume_unwind(p);
-        }
-        assert_eq!(exit.unwrap(), Exit::Stopped);
     });
+    assert_eq!(exit, Exit::Stopped);
+}
+
+/// Serve with `opts` while `f` runs, once the admin socket answers: `f`
+/// ends the server, by a stop or a failure it arms, and what it returns
+/// is dropped only after the server has ended. A failed assertion, in
+/// `f` or while the server starts, still stops the server, or the scope
+/// would wait on it forever.
+fn serving<T>(opts: &Options<'_>, f: impl FnOnce() -> T) -> (Exit, T) {
+    std::thread::scope(|sc| {
+        let server = sc.spawn(|| serve(opts));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let until = Instant::now() + Duration::from_secs(20);
+            while UnixStream::connect(opts.run.join("admin/socket")).is_err() {
+                assert!(
+                    !server.is_finished() && Instant::now() < until,
+                    "never ready"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            f()
+        }));
+        if r.is_err() {
+            stop_quietly(opts.run, || server.is_finished());
+        }
+        let exit = server.join().unwrap();
+        match r {
+            Ok(t) => (exit.unwrap(), t),
+            Err(p) => std::panic::resume_unwind(p),
+        }
+    })
+}
+
+/// Ask the server at `run` to stop until `done`, for a while, panicking
+/// at nothing: a failed assertion's path out of [`serving`].
+fn stop_quietly(run: &Path, done: impl Fn() -> bool) {
+    let until = Instant::now() + Duration::from_secs(20);
+    let mut buf = vec![0u8; BUF];
+    while !done() && Instant::now() < until {
+        if let Ok(mut a) = UnixStream::connect(run.join("admin/socket")) {
+            let _ = a.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = adm::call(
+                &mut a,
+                Admin::Checkpoint,
+                &[adm::STOP],
+                &mut buf,
+                &mut |_| {},
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A failed assertion while served stops the server and comes out as
+/// the panic it was, rather than a scope waiting on the server: the
+/// store then serves again.
+#[test]
+fn a_failed_assertion_while_served_stops_the_server() {
+    let dir = td_fs::TempDir::new_in(&short_root().unwrap(), "tdsf").unwrap();
+    let store = dir.path().join("store");
+    let run = dir.path().join("run");
+    std::fs::create_dir(&run).unwrap();
+    file::create(
+        &store,
+        &NewStore {
+            size: 64 << 20,
+            log_bytes: file::default_log(64 << 20),
+            schema: Some(V1.as_bytes()),
+        },
+    )
+    .unwrap();
+    let r = std::panic::catch_unwind(|| {
+        served(&store, &run, || {
+            assert!(put(&run, 1));
+            let up = UnixStream::connect(run.join("admin/socket")).is_ok();
+            assert!(!up, "an assertion that fails while served");
+        });
+    });
+    assert!(r.is_err());
+    served(&store, &run, || assert!(put(&run, 2)));
 }
 
 #[test]
@@ -242,7 +314,7 @@ fn a_failed_builder_cancels_its_begin_and_a_cancel_reads_the_store() {
         prepare(&mut a, &src2).unwrap();
         // Begun, its builder failing: cancelled at once, not left
         // pending with every write `Busy`.
-        FAIL_BUILDER.store(true, Ordering::SeqCst);
+        let _fail = Hook::armed(&FAIL_BUILDER);
         let e = activate(&mut a, adm::BEGIN).unwrap_err();
         assert!(e.contains("begun and cancelled"), "{e}");
         assert!(stats(&mut a).contains("migration none\n"));
@@ -265,7 +337,7 @@ fn a_failed_builder_cancels_its_begin_and_a_cancel_reads_the_store() {
     // Restarted with the migration pending and a builder that fails:
     // writes wait on it, and the admin's cancel ends it from the store's
     // record, nothing prepared in this process.
-    FAIL_BUILDER.store(true, Ordering::SeqCst);
+    let fail = Hook::armed(&FAIL_BUILDER);
     served(&store, &run, || {
         let mut a = admin(&run);
         let until = Instant::now() + Duration::from_secs(10);
@@ -278,4 +350,555 @@ fn a_failed_builder_cancels_its_begin_and_a_cancel_reads_the_store() {
         assert!(stats(&mut a).contains("migration none\n"));
         assert!(put_soon(&run, 3));
     });
+    drop(fail);
+}
+
+const VB: &str = "store p version 1;
+role app;
+table t { id u32, b blob, primary key (id), }
+command putb(id u32, b blob) for app { insert t (id, b) values ($id, $b); }
+";
+
+/// Upload `data` on `c`: the ticket's id, or the refusal.
+fn upload(c: &mut Client<'_, Sock>, data: &[u8]) -> Result<[u8; 32], td_db_client::client::Error> {
+    let id: [u8; 32] = td_primitives::sha::Sha256::digest(data);
+    c.blob_begin(data.len() as u64, &id, 60_000)?;
+    for part in data.chunks(64 << 10) {
+        c.blob_data(part)?;
+    }
+    c.blob_end()
+}
+
+/// Link the blob `id` as row `row`'s: whether it committed.
+fn link(c: &mut Client<'_, Sock>, epoch: [u8; 16], row: u32, id: &[u8; 32]) -> bool {
+    let st = c.statement("putb").unwrap();
+    let mut op_id = [0u8; 16];
+    td_primitives::random::fill(&mut op_id).unwrap();
+    let h = TxnHead {
+        op_id,
+        epoch,
+        expires_ms: c.now().unwrap() + 3_600_000,
+        deadline_ms: 5_000,
+    };
+    let args = [
+        Arg::Value(Value::Uint(row.into())),
+        Arg::Value(Value::Blob(id)),
+    ];
+    matches!(
+        c.txn(
+            &h,
+            &[CallIn {
+                statement: st,
+                args: &args,
+            }],
+        ),
+        Outcome::Committed { .. }
+    )
+}
+
+/// Under an archive an upload's bytes are its blob's file in the
+/// archive, synced, when its ticket is answered (DESIGN.md §17); one
+/// whose copy fails is answered `Busy`, its ticket dropped with its
+/// extents, so nothing links it, and nothing of it is left in the
+/// archive.
+#[test]
+fn an_upload_is_in_the_archive_before_its_ticket_or_busy() {
+    use td_db_client::client::Error as CError;
+    let dir = td_fs::TempDir::new_in(&short_root().unwrap(), "tdup").unwrap();
+    let (store, run) = (dir.path().join("s"), dir.path().join("r"));
+    let parent = dir.path().join("a");
+    std::fs::create_dir(&run).unwrap();
+    td_fs::private_dir(&parent).unwrap();
+    file::create(
+        &store,
+        &NewStore {
+            size: 64 << 20,
+            log_bytes: 1 << 20,
+            schema: Some(VB.as_bytes()),
+        },
+    )
+    .unwrap();
+    let on = crate::archive::enable(&store, &parent).unwrap();
+    let epoch_dir = on.dir.path().to_path_buf();
+    let extra = format!("archive {}\n", parent.display());
+    let _serial = super::ARCHIVE_HOOKS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let blob_file = |id: &[u8; 32]| {
+        epoch_dir.join(std::str::from_utf8(&td_db::archive::blob_name(id)).unwrap())
+    };
+    let uploads_left = || {
+        std::fs::read_dir(&epoch_dir)
+            .unwrap()
+            .filter(|e| {
+                let n = e.as_ref().unwrap().file_name();
+                n.to_str().unwrap().starts_with("upload-")
+            })
+            .count()
+    };
+    let linked = std::cell::Cell::new([[0u8; 32]; 4]);
+    served_with(&store, &run, &extra, || {
+        let b = Budget::new(16 << 20).unwrap();
+        let s = Schema::parse(VB.as_bytes(), &b).unwrap();
+        let stream = UnixStream::connect(run.join("app/socket")).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut c = Client::new(Sock(stream), &s, &b).unwrap();
+        let epoch = c.hello(&digest(VB.as_bytes()), "t").unwrap().store_epoch;
+        let data: Vec<u8> = (0..150_000u32).map(|i| (i % 249) as u8).collect();
+        let id = upload(&mut c, &data).unwrap();
+        // There as the ticket is: no wait.
+        assert_eq!(std::fs::read(blob_file(&id)).unwrap(), data);
+        assert_eq!(uploads_left(), 0);
+        assert!(link(&mut c, epoch, 1, &id));
+        // The copy's publication fails: Busy, and no ticket.
+        let other: Vec<u8> = data.iter().map(|b| b ^ 0x55).collect();
+        let other_id: [u8; 32] = td_primitives::sha::Sha256::digest(&other);
+        let fail = Hook::armed(&crate::archive::FAIL_TEE);
+        let r = upload(&mut c, &other);
+        assert!(!crate::archive::FAIL_TEE.load(Ordering::SeqCst));
+        drop(fail);
+        assert!(matches!(r, Err(CError::Refused(Refusal::Busy))), "{r:?}");
+        assert!(!blob_file(&other_id).exists());
+        assert_eq!(uploads_left(), 0);
+        assert!(!link(&mut c, epoch, 2, &other_id), "a ticket was kept");
+        // The next upload of the same bytes goes through.
+        assert_eq!(upload(&mut c, &other).unwrap(), other_id);
+        assert!(blob_file(&other_id).exists());
+        assert!(link(&mut c, epoch, 2, &other_id));
+        // Two more, linked by one transaction: an entry of two links.
+        let pair = [data.len() + 1, data.len() + 2].map(|n| {
+            let d: Vec<u8> = (0..n as u32).map(|i| (i % 241) as u8).collect();
+            upload(&mut c, &d).unwrap()
+        });
+        let st = c.statement("putb").unwrap();
+        let mut op_id = [0u8; 16];
+        td_primitives::random::fill(&mut op_id).unwrap();
+        let h = TxnHead {
+            op_id,
+            epoch,
+            expires_ms: c.now().unwrap() + 3_600_000,
+            deadline_ms: 5_000,
+        };
+        let args = [3u32, 4].map(|row| row.into());
+        let a3 = [
+            Arg::Value(Value::Uint(args[0])),
+            Arg::Value(Value::Blob(&pair[0])),
+        ];
+        let a4 = [
+            Arg::Value(Value::Uint(args[1])),
+            Arg::Value(Value::Blob(&pair[1])),
+        ];
+        let calls = [
+            CallIn {
+                statement: st,
+                args: &a3,
+            },
+            CallIn {
+                statement: st,
+                args: &a4,
+            },
+        ];
+        assert!(matches!(c.txn(&h, &calls), Outcome::Committed { .. }));
+        linked.set([id, other_id, pair[0], pair[1]]);
+    });
+    // The dropped ticket's extents went back: the store verifies whole.
+    let v = file::verify(&store, &mut |_| true).unwrap();
+    assert_eq!(v.findings, 0);
+    // `verify-archive` reads no more once its report is lost: not past
+    // a header line it could not write, nor a blob past the finding it
+    // could not write about the one before.
+    use crate::archive::{verify_archive, BLOBS_CHECKED};
+    let checked = |line: &mut dyn FnMut(std::fmt::Arguments<'_>) -> bool| {
+        BLOBS_CHECKED.with(|n| n.set(0));
+        let r = verify_archive(&epoch_dir, line);
+        (r, BLOBS_CHECKED.with(std::cell::Cell::get))
+    };
+    let (r, n) = checked(&mut |_| true);
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(n, 4);
+    let mut at_blob = |a: std::fmt::Arguments<'_>| {
+        let mut b = [0u8; 512];
+        let _ = std::io::Write::write_fmt(&mut &mut b[..], a);
+        !b.starts_with(b"blob ")
+    };
+    let ids = linked.get();
+    // Within an entry: its first link's finding lost, not its second.
+    for id in &ids[2..] {
+        std::fs::remove_file(blob_file(id)).unwrap();
+    }
+    let (r, n) = checked(&mut at_blob);
+    assert!(
+        matches!(
+            r,
+            Err(file::FileError::Verify(crate::audit::VerifyError::Gone))
+        ),
+        "{r:?}"
+    );
+    assert_eq!(n, 3);
+    for id in &ids[..2] {
+        std::fs::remove_file(blob_file(id)).unwrap();
+    }
+    let (r, n) = checked(&mut |_| false);
+    assert!(
+        matches!(
+            r,
+            Err(file::FileError::Verify(crate::audit::VerifyError::Gone))
+        ),
+        "{r:?}"
+    );
+    assert_eq!(n, 0);
+    // Across entries: the first entry's finding lost, no later read.
+    let (r, n) = checked(&mut at_blob);
+    assert!(
+        matches!(
+            r,
+            Err(file::FileError::Verify(crate::audit::VerifyError::Gone))
+        ),
+        "{r:?}"
+    );
+    assert_eq!(n, 1);
+}
+
+/// A segment renamed into place whose directory sync fails does not
+/// wedge the archiver (DESIGN.md §17): the next step syncs again and
+/// goes on, no segment written twice; the stop drains and exits as
+/// stopped; the archive verifies, holding every commit.
+#[test]
+fn a_failed_directory_sync_after_a_segments_rename_is_retried() {
+    let dir = td_fs::TempDir::new_in(&short_root().unwrap(), "tdbq").unwrap();
+    let (store, run) = (dir.path().join("s"), dir.path().join("r"));
+    let parent = dir.path().join("a");
+    std::fs::create_dir(&run).unwrap();
+    td_fs::private_dir(&parent).unwrap();
+    file::create(
+        &store,
+        &NewStore {
+            size: 64 << 20,
+            log_bytes: 1 << 20,
+            schema: Some(V1.as_bytes()),
+        },
+    )
+    .unwrap();
+    let on = crate::archive::enable(&store, &parent).unwrap();
+    let extra = format!("archive {}\n", parent.display());
+    let mut last = 0;
+    let _serial = super::ARCHIVE_HOOKS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    served_with(&store, &run, &extra, || {
+        let mut a = admin(&run);
+        let b = Budget::new(16 << 20).unwrap();
+        let s = Schema::parse(V1.as_bytes(), &b).unwrap();
+        let stream = UnixStream::connect(run.join("app/socket")).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut c = Client::new(Sock(stream), &s, &b).unwrap();
+        let epoch = c.hello(&digest(V1.as_bytes()), "t").unwrap().store_epoch;
+        let st = c.statement("put").unwrap();
+        let mut put_on = |id: u32| {
+            let mut op_id = [0u8; 16];
+            td_primitives::random::fill(&mut op_id).unwrap();
+            let h = TxnHead {
+                op_id,
+                epoch,
+                expires_ms: c.now().unwrap() + 3_600_000,
+                deadline_ms: 5_000,
+            };
+            let args = [
+                Arg::Value(Value::Uint(id.into())),
+                Arg::Value(Value::Uint(1)),
+            ];
+            let calls = [CallIn {
+                statement: st,
+                args: &args,
+            }];
+            let o = c.txn(&h, &calls);
+            assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
+        };
+        put_on(1);
+        let until = Instant::now() + Duration::from_secs(10);
+        while stat_of(&stats(&mut a), "archive_behind_bytes") != 0 {
+            assert!(Instant::now() < until, "never copied");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let fail = Hook::armed(&crate::server::FAIL_SEGMENT_SYNC);
+        put_on(2);
+        let until = Instant::now() + Duration::from_secs(5);
+        while stat_of(&stats(&mut a), "archive_stalled") == 0 {
+            assert!(Instant::now() < until, "the sync never failed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!crate::server::FAIL_SEGMENT_SYNC.load(Ordering::SeqCst));
+        drop(fail);
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let t = stats(&mut a);
+            if stat_of(&t, "archive_stalled") == 0 && stat_of(&t, "archive_behind_bytes") == 0 {
+                break;
+            }
+            assert!(Instant::now() < until, "never copying again: {t}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        put_on(3);
+        last = stat_of(&stats(&mut a), "commit_seq");
+    });
+    let r = crate::archive::verify_archive(on.dir.path(), &mut |_| true).unwrap();
+    assert_eq!((r.findings, r.end.pos.seq), (0, last), "{r:?}");
+    assert!(!on.dir.path().join("running").exists());
+}
+
+/// `archive-enable` again over the header it would write, a crash's or
+/// a failed sync's, syncs the epoch directory before it sets the flag:
+/// the header's rename is durable first.
+#[test]
+fn an_enable_again_over_its_own_header_syncs_its_directory() {
+    let dir = td_fs::TempDir::new_in(&short_root().unwrap(), "tdbr").unwrap();
+    let store = dir.path().join("s");
+    let parent = dir.path().join("a");
+    td_fs::private_dir(&parent).unwrap();
+    file::create(
+        &store,
+        &NewStore {
+            size: 64 << 20,
+            log_bytes: 1 << 20,
+            schema: Some(V1.as_bytes()),
+        },
+    )
+    .unwrap();
+    let on = crate::archive::enable(&store, &parent).unwrap();
+    assert!(crate::archive::disable(&store).unwrap());
+    crate::archive::LAST_SYNCED.with(|s| s.set(None));
+    let again = crate::archive::enable(&store, &parent).unwrap();
+    assert_eq!(again.start, on.start);
+    let last = crate::archive::LAST_SYNCED.with(|s| s.get()).unwrap();
+    assert_eq!(last.path(), on.dir.path());
+}
+
+/// The named stat's value in `text`.
+fn stat_of(text: &str, name: &str) -> u64 {
+    let v = text
+        .lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse().ok());
+    assert!(v.is_some(), "no {name} in {text}");
+    v.unwrap_or_default()
+}
+
+/// A stalled archive holds the ring (DESIGN.md §6, §17): writes are
+/// refused once the ring is full of what it has not copied, never
+/// overwriting it, and go on once it copies again and a checkpoint frees
+/// the ring. Nothing is lost: the archive verifies, and holds every
+/// commit.
+#[test]
+fn a_stalled_archive_holds_the_ring_and_writes_wait_for_it() {
+    let dir = td_fs::TempDir::new_in(&short_root().unwrap(), "tdbp").unwrap();
+    let (store, run) = (dir.path().join("s"), dir.path().join("r"));
+    let parent = dir.path().join("a");
+    std::fs::create_dir(&run).unwrap();
+    td_fs::private_dir(&parent).unwrap();
+    file::create(
+        &store,
+        &NewStore {
+            size: 64 << 20,
+            log_bytes: 1 << 20,
+            schema: Some(V1.as_bytes()),
+        },
+    )
+    .unwrap();
+    let on = crate::archive::enable(&store, &parent).unwrap();
+    let extra = format!("archive {}\n", parent.display());
+    let mut last = 0;
+    let _serial = super::ARCHIVE_HOOKS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    served_with(&store, &run, &extra, || {
+        let mut a = admin(&run);
+        let b = Budget::new(16 << 20).unwrap();
+        let s = Schema::parse(V1.as_bytes(), &b).unwrap();
+        let stream = UnixStream::connect(run.join("app/socket")).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut c = Client::new(Sock(stream), &s, &b).unwrap();
+        let epoch = c.hello(&digest(V1.as_bytes()), "t").unwrap().store_epoch;
+        let st = c.statement("put").unwrap();
+        // One connection's `put`: committed, or refused `Busy`.
+        let mut put_on = |id: u32| {
+            let mut op_id = [0u8; 16];
+            td_primitives::random::fill(&mut op_id).unwrap();
+            let h = TxnHead {
+                op_id,
+                epoch,
+                expires_ms: c.now().unwrap() + 3_600_000,
+                deadline_ms: 5_000,
+            };
+            let args = [
+                Arg::Value(Value::Uint(id.into())),
+                Arg::Value(Value::Uint(1)),
+            ];
+            let calls = [CallIn {
+                statement: st,
+                args: &args,
+            }];
+            let o = c.txn(&h, &calls);
+            let committed = matches!(o, Outcome::Committed { .. });
+            let busy = matches!(o, Outcome::Refused(Refusal::Busy));
+            assert!(committed || busy, "{o:?}");
+            committed
+        };
+        assert!(put_on(1));
+        let pause = Hook::armed(&PAUSE);
+        let until = Instant::now() + Duration::from_secs(5);
+        while stat_of(&stats(&mut a), "archive_stalled") == 0 {
+            assert!(Instant::now() < until, "never stalled");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Refused once the ring is full of what the archive has not
+        // copied: a checkpoint may first free what it had, then nothing
+        // more, a checkpoint's while later or not.
+        let mut id = 2;
+        loop {
+            while put_on(id) {
+                id += 1;
+                assert!(id < 5_000, "the ring never filled");
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            if !put_on(id) {
+                break;
+            }
+            id += 1;
+        }
+        let t = stats(&mut a);
+        assert!(
+            stat_of(&t, "archive_behind_bytes") > 256 << 10,
+            "refused before the ring was full: {t}"
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!put_on(id));
+        drop(pause);
+        let until = Instant::now() + Duration::from_secs(10);
+        while !put_on(id) {
+            assert!(Instant::now() < until, "never went on");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        last = stat_of(&stats(&mut a), "commit_seq");
+    });
+    let r = crate::archive::verify_archive(on.dir.path(), &mut |_| true).unwrap();
+    assert_eq!((r.findings, r.end.pos.seq), (0, last), "{r:?}");
+}
+
+/// §10's budget figures (DESIGN.md) are the code's: each part, and the
+/// whole with the defaults, rounded up to the KiB or MiB it states.
+#[test]
+fn the_budget_is_the_documented_one() {
+    use crate::server::{budget_limit, ARCHIVER_BYTES, AUDIT_BYTES, EXEC_BYTES, SLOT_BYTES};
+    let kib = |b: usize| b.div_ceil(1 << 10);
+    assert_eq!(kib(SLOT_BYTES), 821);
+    assert_eq!(kib(AUDIT_BYTES), 19_915);
+    // Section 16's "an executor and 11,723 KiB more".
+    assert_eq!(kib(AUDIT_BYTES - EXEC_BYTES), 11_723);
+    assert_eq!(kib(ARCHIVER_BYTES), 8_196);
+    for (text, slots, mib) in [("", 130, 335), ("archive /a\n", 130, 343)] {
+        let cfg = Config::parse(text).unwrap();
+        assert_eq!((cfg.connections, cfg.executors), (128, 16));
+        assert_eq!(cfg.slots(), slots, "{text:?}");
+        assert_eq!(budget_limit(&cfg).div_ceil(1 << 20), mib, "{text:?}");
+    }
+}
+
+/// An upload still open when the server stops, orderly or failed: a
+/// connection that sees its generation end before the server fails
+/// leaves its slot, and the upload's unfinished copy in the archive,
+/// to be dropped with the slots after the archiver is gone. The epoch
+/// directory's lock is still held then, as for anything a server does
+/// in the archive, and the copy's temporary is gone.
+#[test]
+fn an_upload_open_at_the_end_is_removed_under_the_archives_lock() {
+    for failed in [false, true] {
+        upload_open_at_the_end(failed);
+    }
+}
+
+fn upload_open_at_the_end(failed: bool) {
+    use crate::archive::TEE_DROPS;
+    let dir = td_fs::TempDir::new_in(&short_root().unwrap(), "tdul").unwrap();
+    let (store, run) = (dir.path().join("s"), dir.path().join("r"));
+    let parent = dir.path().join("a");
+    std::fs::create_dir(&run).unwrap();
+    td_fs::private_dir(&parent).unwrap();
+    file::create(
+        &store,
+        &NewStore {
+            size: 64 << 20,
+            log_bytes: 1 << 20,
+            schema: Some(VB.as_bytes()),
+        },
+    )
+    .unwrap();
+    let on = crate::archive::enable(&store, &parent).unwrap();
+    let _serial = super::ARCHIVE_HOOKS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let watch = Watch::on(on.dir);
+    for n in &TEE_DROPS {
+        n.store(0, Ordering::SeqCst);
+    }
+    let uploads_left = || {
+        std::fs::read_dir(on.dir.path())
+            .unwrap()
+            .filter(|e| {
+                let n = e.as_ref().unwrap().file_name();
+                n.to_str().unwrap().starts_with("upload-")
+            })
+            .count()
+    };
+    let g = std::fs::metadata("/proc/self").unwrap().gid();
+    let config = Config::parse(&format!(
+        "connections 4\nrole app group {g}\narchive {}\n",
+        parent.display()
+    ))
+    .unwrap();
+    let opts = Options {
+        store: &store,
+        run: &run,
+        config,
+    };
+    let b = Budget::new(16 << 20).unwrap();
+    let s = Schema::parse(VB.as_bytes(), &b).unwrap();
+    // Armed, if at all, while the upload is open: reset only once the
+    // server has ended, as an unwinding assertion resets it.
+    let fail = Hook::unarmed(&crate::server::FAIL_GENERATION);
+    let (exit, c) = serving(&opts, || {
+        let stream = UnixStream::connect(run.join("app/socket")).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut c = Client::new(Sock(stream), &s, &b).unwrap();
+        c.hello(&digest(VB.as_bytes()), "t").unwrap();
+        let data = [7u8; 1 << 17];
+        let id: [u8; 32] = td_primitives::sha::Sha256::digest(&data);
+        c.blob_begin(data.len() as u64, &id, 60_000).unwrap();
+        c.blob_data(&data[..1 << 16]).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        while uploads_left() == 0 {
+            assert!(Instant::now() < until, "no copy begun");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if failed {
+            fail.arm();
+        } else {
+            call(&mut admin(&run), Admin::Checkpoint, &[adm::STOP]).unwrap();
+        }
+        // Open, the upload with it, until the server has ended.
+        c
+    });
+    drop((c, fail, watch));
+    let want = if failed { Exit::Failed } else { Exit::Stopped };
+    assert_eq!(exit, want);
+    let unlocked = TEE_DROPS[0].load(Ordering::SeqCst);
+    let locked = TEE_DROPS[1].load(Ordering::SeqCst);
+    assert_eq!((unlocked, locked), (0, 1));
+    assert_eq!(uploads_left(), 0);
 }

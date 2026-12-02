@@ -224,12 +224,28 @@ off  len  field
 152  24   directory_root  pointer to the tree directory's root
 176  24   free_set_root   pointer to the free-set index page
 200  8    blocks_used
-208  8    flags           bit 0 barrier, bit 1 follower
-216  40   reserved        written zero, ignored on read: the
-                          schema's version and digest are the
-                          catalog head's (section 15)
+208  8    flags           bit 0 barrier, bit 1 follower, bit 2
+                          archive (section 17)
+216  8    archived_lsn    with bit 2: the LSN the archive has
+                          copied to
+224  32   reserved        written zero, ignored on read
 256  ..   zero
 ```
+
+`archived_lsn` is read and written only with bit 2 set: without it
+bytes 216..224 are reserved like the rest, so a store written before
+the archive reads the same, and twins that differ only there agree.
+With it, an LSN off a sector, past `log_lsn` or more than a ring
+behind it refuses the copy `Corrupt`. With or without it, a `log_lsn`
+off a sector, or one with less than a ring's bytes and a sector more
+below 2^64, refuses the copy `Corrupt`, and no checkpoint writes one
+(`Invalid`): every LSN the log reaches from a checkpoint, an entry's
+end, the probe past the last and the ring's end, is then a `u64`, and
+the log's scan and replay check each addition besides. It is the one
+field the archive
+adds: where the archive ends in commits, chain and clock is the
+archive's own to say (section 17). The schema's version and digest are
+the catalog head's (section 15), not the superblock's.
 
 Integers are little endian in every format here except inside keys.
 Open reads all four copies and takes the highest valid sequence, even
@@ -321,8 +337,8 @@ from the log alone. Its runs must cover `length` in whole blocks
 exactly, at most 64 and none empty; a `blob_ref` moves by +1 or -1.
 Anything else is `Corrupt`. A link enters the blobs tree with no
 references; the `blob_ref` after it in the same record gives the
-first. Archive and follower replay allocate their own extents and take
-the bytes from the archive or the stream (section 17).
+first. Point-in-time recovery's replay allocates its own extents and
+takes the bytes from the archive (section 17).
 
 A transaction record is its ops alone. Its receipt is puts among them
 (section 12), so the op id, digest, expiry and result are not repeated
@@ -348,11 +364,13 @@ dense `u64`s; a group's transactions take consecutive ones; a snapshot
 is a group boundary. Readers never observe state that is not durable.
 
 Log space in use is the next entry's LSN minus the durable checkpoint's
-`log_lsn` or, when `archive = required`, minus the smaller of that
-`log_lsn` and the archived LSN the same checkpoint recorded (a
-superblock field the archive adds, section 17; until it exists only
-`log_lsn` bounds reclaim). Space is reclaimed only behind both, so log
-the archive has not copied stays intact. An entry fits when the space in
+`log_lsn` or, under the archive flag, minus the smaller of that
+`log_lsn` and the `archived_lsn` the same checkpoint recorded (section
+3). Space is reclaimed only behind both, so log the archive has not
+copied stays intact. That smaller LSN is where the live log begins,
+and recovery bounds its scan by a ring from there (section 7), not
+from `log_lsn`: a full ring under a lagging archive ends a ring past
+the archived LSN. An entry fits when the space in
 use plus its padded size is at most the capacity `C`. A transaction that
 does not fit behind the open group closes it first; one that does not
 fit an empty ring is refused with `Busy("log full")`, one larger than
@@ -431,9 +449,10 @@ megabyte).
 Blob extents follow the same rule: the commit that drops a blob's last
 reference deletes its manifest and releases its runs at that commit, so
 a snapshot pinned before reads it until the pin ends, and the runs are
-reused only after the next durable checkpoint with no older pin. How a
-required archive has a blob's bytes before its extents can be reused
-is the archive's to provide (section 17).
+reused only after the next durable checkpoint with no older pin. The
+archive holds nothing back here: it has a blob's bytes before the
+upload's ticket is answered (sections 11, 17), so no extent waits for
+it.
 
 A **space reserve** is withheld from ordinary transactions so that
 deletes, which also consume blocks under copy-on-write, and checkpoints
@@ -494,8 +513,11 @@ checks counted on.
 
 Triggers: ring 25% used (counting log kept for the archive) while
 commits or archive progress since the last checkpoint can free at least
-a sixteenth of it; archive progress that frees anything the archive
-keeps from reuse; half the cache dirty; releases a checkpoint could
+a sixteenth of it; a write refused `Busy("log full")` and no
+checkpoint since that freed ring, while one now would free any of it,
+however little the archive's step (a checkpoint that frees none, as
+one before the archive moves, leaves the refusal waiting); half the
+cache dirty; releases a checkpoint could
 reclaim now filling half the release queue; free blocks under a quarter
 of the grid while any such release waits; 1 GiB of blob bytes linked;
 60 s since the last one with commits pending; admin request. A release
@@ -558,9 +580,11 @@ groups and checkpoints.
    set.
 2. Before anything else is written, rewrite each copy of `N`'s pair
    with its own bytes, one at a time, each followed by `sync_data`.
-3. Pass one: from `log_lsn`, read entries. A copy of the entry at `L`
-   verifies when its magic, its `lsn` equal to `L`, `store_epoch`, an
-   end within one ring of `log_lsn`, zero padding and checksum hold;
+3. Pass one: from `log_lsn`, read entries. Ring room counts from where
+   the live log begins, `K`: `log_lsn`, or under the archive flag the
+   smaller of it and `archived_lsn` (section 5). A copy of the entry at
+   `L` verifies when its magic, its `lsn` equal to `L`, `store_epoch`,
+   an end within one ring of `K`, zero padding and checksum hold;
    the entry is valid when either copy verifies, and two verified
    copies that differ are `Corrupt`. A read error in one copy counts
    only when the other does not verify. A valid entry must hold the
@@ -571,12 +595,12 @@ groups and checkpoints.
    damage no crash explains. Reserve every `blob_link` extent,
    requiring each to be free in the checkpoint bitmap and in no other
    link (`Corrupt` otherwise), before replay allocates anything; replay
-   of the link makes it live. The log ends without a read when the entries
-   fill the ring: the next position is `log_lsn`'s own.
+   of the link makes it live. The log ends without a read when the
+   entries fill the ring: the next position is `K`'s own.
 4. At the first `L` where neither copy is valid, probe both copies at
    each following sector boundary through one largest entry (8 MiB +
-   4 KiB) on, inclusive, and before the ring comes round to `log_lsn`,
-   for an entry valid there. Finding one means a durable entry is
+   4 KiB) on, inclusive, and before the ring comes round to `K`, for
+   an entry valid there. Finding one means a durable entry is
    damaged in the middle of the log: refuse with `Corrupt` and require
    restore. Otherwise the failure is the torn tail of an unacknowledged
    group and the log ends there. A stale entry from an earlier lap
@@ -603,6 +627,17 @@ groups and checkpoints.
 Nothing durable is rewritten in place but `N`'s pair, one copy at a
 time, so a crash anywhere in recovery leaves `N`, its pages, its free
 set and its log, and recovery from it is repeatable.
+
+Replay holds a group whole in the cache, and a primary with a larger
+cache may have committed one the default does not hold. The server's
+offline commands that open a store (`verify --store`, `export`,
+`grow`, `archive-enable`, `archive-disable`, and the verify ending an
+import, a restore or a recovery) open it through one path: recovery in
+the default cache and, on `Busy("cache")` or `Busy("cache table")`,
+again in one twice the size, up to the default plus a group's 65,536
+allocations, which any group fits. An open that fails so has written
+only `N`'s own bytes, so trying again is safe. A server opens with
+the cache its configuration names.
 
 An entry with one verifying copy is applied whether or not its group
 was acknowledged: an unacknowledged group is `Unknown` to its clients,
@@ -676,6 +711,12 @@ replayed operation that does not apply (an unknown tree, an argument
 over a limit) is `Corrupt`. The probe reads client data: a payload
 shaped as a verifying entry at a sector boundary inside a torn entry
 makes recovery refuse, never answer wrongly.
+
+Recovery reads nothing for the archive. The ring keeps what the
+archive has not copied (section 5), and the checkpoint's
+`archived_lsn` stands until the archiver reports more; no extent is
+held for it (section 6). A store whose archive flag is set opens,
+offline or served, as any other.
 
 Recovery work is bounded by the log area, each entry read in both
 copies by each pass, and two superblock writes.
@@ -1030,7 +1071,7 @@ more, at most 4.5 MiB, until it ends. Plans keep at most 4 MiB, their
 scratch included while they are made.
 
 As built (section 16) a slot holds three 260 KiB frame buffers and 1,024
-blob handles, 812 KiB. Executors are not per slot but a pool:
+blob handles, 821 KiB. Executors are not per slot but a pool:
 `executors` of them (default the connections, at most 16) that the
 connections' queries share, each role within its share and a query
 finding none answered `Busy` (section 16), and the writer's own, which
@@ -1042,13 +1083,19 @@ activation leaves a server that cannot start its pool. The budget's
 ceiling is
 
 ```text
-(connections + 2) × 812 KiB      every slot's buffers, the admin's two
+(connections + 2) × 821 KiB      every slot's buffers, the admin's two
 + 3 × 1 MiB                      the admin's sources and the writer's
 + 2 × 32 MiB                     the active schema and a prepared one
 + (executors + 2) × 8 MiB        the pool, the writer's and a builder's
++ 19,915 KiB                     a backup's, export's or verify's
++ 8,196 KiB                      the archiver's entry, with `archive`
 ```
 
-314 MiB with the defaults (128 connections, 16 executors). Measured
+With the defaults (128 connections, 16 executors) that is 335 MiB, and
+343 MiB with an archive, rounded up;
+`the_budget_is_the_documented_one` holds these figures to the code's
+(`server::budget_limit`). An upload's copy into the archive takes no
+memory: it writes the frame it was sent. Measured
 with the defaults and a small schema the budget holds 148 MB, 115 MB
 with one executor (2.2 MB each); the process is a few MB resident at
 start, a buffer's pages touched as it is used. A connection thread's
@@ -1090,7 +1137,24 @@ Write path, entirely on the connection thread, through the shared `Db`
 3. `BlobEnd`: length and SHA-256 must match (`Invalid`, extents given
    back); the thread syncs, so the writer's later group sync does not
    pay for these bytes, and a failed sync fails the store (section 7);
-   the reply is a ticket valid on this connection.
+   the reply is a ticket valid on this connection. Under an archive
+   (section 17) each `BlobData` is also written to `upload-SLOT.tmp`
+   in the archive's directory, and at `BlobEnd`, the store's upload
+   ended, that file is synced, hard-linked as `blob-SHA256` (a link
+   never replaces a name) and its temporary name removed, and the
+   directory synced, before the ticket is answered. A file of the name
+   there already, as the client always uploads, is read back: kept,
+   its inode unchanged, when its length and SHA-256 are the upload's,
+   so a recovery or verify reading it beside the server is never
+   refused for the copy changing; replaced by a rename only when
+   damaged, which a reader would refuse anyway. Kept or replaced, its
+   bytes are synced and then the directory, as for a new name, before
+   the ticket is answered: the upload that made it may not have synced
+   it yet, or had its sync fail. A duplicate upload so
+   costs its bytes read back too, and only a duplicate does; the
+   archive's filesystem must take hard links. Its failure at any step
+   drops the ticket, giving its extents back, and answers `Busy`; the
+   archive's failure never fails the store.
 4. A transaction passes the ticket as a `blob` parameter; the engine
    takes `BlobChange::Add` or `Remove(id)`, at most 64, applied before
    its tree operations, gains first. A ticket that is spent, released
@@ -2499,8 +2563,10 @@ row but a write to it, which writes the table's format.
 process, supervised by td-svc. Threads:
 
 - one **writer**;
-- one **checkpoint** thread (early write-out; scrub and archive come
-  with section 17's steps);
+- one **checkpoint** thread (early write-out; scrub comes with its
+  step);
+- one **archiver** thread when the configuration names an archive,
+  for the process's life (section 17);
 - one **acceptor** per role socket and one for the admin's;
 - `connections` **connection** threads (default 128, ceiling 508),
   each owning a slot's buffers and two reader slots (a held snapshot
@@ -2592,8 +2658,9 @@ closes. The shares guarantee a role its uploads only while the roles'
 `uploads` sum to at most 16, which the defaults give four roles.
 
 The configuration is a text file of `key value` lines, `#` starting a
-comment; every key at most once, an unknown key or a value out of
-range refused with its line number, parsed without allocating:
+comment; a word is UTF-8 and ends at ASCII whitespace, a control
+character or `#`; every key at most once, an unknown key or a value
+out of range refused with its line number, parsed without allocating:
 
 ```text
 connections 128            # 1 to 508 role slots
@@ -2607,6 +2674,7 @@ uploads-per-connection 2   # 1 to 16
 write-timeout-ms 10000
 admin-idle-ms 600000
 backup-max-ms 3600000      # 1 to 86,400,000: a backup's hold
+archive DIR                # absolute, plain, one word, <= 512 bytes
 role NAME group GID [reserve N] [quota N] [idle-ms N] [uploads N]
      [executors N] [executor-reserve N]                  # one line
 ```
@@ -2623,18 +2691,29 @@ frame buffers (request, answer, rows) and 1,024 blob handles, the
 admin slots' 1 MiB sources, and per generation two schemas (the active
 one and a prepared migration's), the executor pool, the writer's
 executor and a builder's, and the one backup or verify that runs at
-a time (an executor and 11 MiB more, section 17). Nothing is allocated
-per request: a page's
+a time (an executor and 11,723 KiB more, section 17), and the archiver's
+entry buffer. Nothing is allocated per request: a page's
 rows go out a frame at a time from the slot's buffer, and a `Txn`'s
 canonical bytes are built in it.
 
 Supervision: the exit status is 0 after an orderly stop, 1 when the
-store fails (section 7) or cannot be opened, 2 on a usage or
-configuration error. SIGTERM keeps its default action: catching it
+store fails (section 7) or cannot be opened, a checkpoint at the stop
+fails (the writer's last, or the one after the archiver drains), or
+the archiver's drain at the stop fails or its `running` mark is not
+there to remove (the mark then stays, section 17), 2 on a usage or
+configuration error. A start
+opens and recovers the store, checks that its archive flag and the
+configuration agree (an
+`archive` line exactly when the flag is set, either way refused with
+what to run), checks the run directory and the archive's, binds the
+sockets, and only then takes up the archive (section 17), before
+anything is served; a start that fails unbinds its sockets and leaves
+the archive as it was. SIGTERM keeps its default action: catching it
 needs a signal syscall surface, and recovery makes a stop by signal as
 safe as a crash. The orderly stop is the admin's `Checkpoint` with
 body `[1]` (`td-db-server stop --run DIR`): the writer checkpoints,
-answers, and the server closes its sockets and exits 0. Each acceptor,
+answers, the archiver copies what the log holds and a checkpoint
+records it, and the server closes its sockets and exits 0. Each acceptor,
 blocked in `accept`, is woken by a connection of its own made from a
 thread that the stop does not wait for: a full backlog blocks that
 connect, but then `accept` has connections to return anyway, and the
@@ -2723,10 +2802,17 @@ generation's audit memory before it queues the request and holds it
 until the stream ends, and another is refused while it does.
 `SetBarrier`
 checkpoints with the barrier bit set or cleared, then serves
-accordingly. `Follow` is answered `Denied` until section 17's step
-builds it, and `Grow`, which runs offline (section 3). The command
-line's `prepare`, `begin`, `activate`, `cancel`, `stats`, `stop`,
-`verify --run`, `backup`, `export --run` and `barrier` send these.
+accordingly. `Follow` is answered `Denied` (section 17), and `Grow`,
+which runs offline (section 3). The command line's `prepare`, `begin`,
+`activate`, `cancel`, `stats`, `stop`, `verify --run`, `backup`,
+`export --run` and `barrier` send these; `archive-enable`,
+`archive-disable`, `verify-archive`, `prune-archive` and `recover` run
+offline (section 17). One table names each command's forms and the
+flags each takes (`main.rs`, `COMMANDS`): a command runs only when one
+of its forms takes every flag given, so another command's flag, such
+as `recover`'s `--to-commit` given to `prune-archive` or `grow`'s
+`--to` given to `recover`, is a usage error (exit 2) that does
+nothing, never a flag ignored.
 
 ### Protocol
 
@@ -2982,7 +3068,12 @@ and maintenance steps run, the migration's state, snapshots held,
 cache frames and dirty ones, uptime, the holds in force, a revoked one
 not counted (`holds`, section 17) and the barrier, each role's
 connections, and per occupied slot its role, requests and snapshot age;
-the per-tree and blob counts are `verify`'s report (section 17).
+the per-tree and blob counts are `verify`'s report (section 17). With
+an archive: its epoch directory (one word, as its `DIR` is, so one
+token on its line), `archive_start_lsn` (where its history
+starts), `archived_lsn`, `archive_behind_bytes` (the durable log end
+less the archived LSN), `archive_segments` written since start, and
+`archive_stalled` (its last step failed).
 
 ## 17. Backup, shipping and export
 
@@ -3075,42 +3166,288 @@ written. The store is then opened (recovery finds an empty ring and
 checkpoints; the file is the restore's own), grown to `--size` when
 larger, and verified; any finding removes it too.
 
-**Log archive**: an ordered series of files holding each durable log
-entry byte for byte, with the blobs those entries link, from which
-point-in-time recovery and followers replay. Its mechanism (segments,
-how and when blob bytes are copied, how a crashed segment resumes) is
-designed and reviewed with its own increment. What it must guarantee is
-fixed now:
+**Log archive**: each durable log entry of one store epoch byte for
+byte, in segments written once, with the blobs those entries link,
+from which point-in-time recovery replays. It is on or off per store,
+offline only:
 
-- Under `required`, log it has not copied is kept: space in use counts
-  it, a full ring refuses with `Busy("log full")` until the archive
-  advances, and every checkpoint, with or without new commits, records
-  the archived LSN that bounds reclaim (sections 5, 6).
-- `archive = required` never records a gap, and has every blob's bytes
-  before any extent holding them can be reused; anything it keeps from
-  reuse to ensure that survives a restart and is freed once the archive
-  passes what it protects, archive progress alone triggering the
-  checkpoint that reclaims it (section 6). `archive = best-effort` may
-  record gaps and is invalid past one.
-- Replay from it allocates its own extents (section 5).
-- An upload no transaction links costs it nothing beyond the upload
-  limits of section 11, and its writes are atomic: a crash leaves
-  nothing that reads as a complete blob or entry it is not.
-- It is continuous only from a base backup taken in its epoch and mode.
-  After an epoch change (restore, point-in-time recovery, import,
-  promotion), a best-effort period or a gap it starts again from a new
-  backup, and `Stats` says so until one exists.
-- An admin `Follow` stream waits for nothing; a follower that falls
-  behind the ring or meets a gap starts again from a backup.
+```text
+td-db-server archive-enable --store FILE --dir DIR
+td-db-server archive-disable --store FILE
+td-db-server verify-archive --dir EPOCHDIR
+td-db-server prune-archive --dir EPOCHDIR --before BACKUP
+td-db-server recover --backup FILE --archive DIR --store NEW
+    [--to-commit N | --to-time MS] [--size N]
+```
 
-**Point-in-time recovery**: restore a physical backup, replay archive
-entries through recovery's own apply path up to a commit sequence or a
-`now_ms`, new epoch, barrier set.
+Every directory these commands and the configuration's `archive` name
+is a plain path: not empty nor the root, no NUL, and no empty, `.` or
+`..` component past a leading `/`, so no trailing or doubled slash can
+make a lookup follow a link the name ends in; no name is ever made in
+the root. `DIR`, as the configuration's `archive` and `archive-enable`
+name it, is held to one rule besides: absolute, at most 512 bytes,
+and one word of the configuration (UTF-8, no whitespace, control
+character or `#`, section 16), one check shared with the parser, so
+whatever an enable takes a server can be configured with and `Stats`
+prints as one token, and
+every name under its epoch directories (the longest a blob's, 69
+bytes) fits. `DIR` must be a private directory of the server's user
+(no group or other bits, not a link), as each epoch directory is. One
+check holds a directory to this before anything in it is read or
+written, by the server and by every command naming one:
+`archive-enable` (`DIR`, then the epoch directory), `verify-archive`
+and `prune-archive` (the epoch directory), and `recover` (`DIR` then
+its epoch directory, or the epoch directory itself).
 
-**Follower**: a server opened with the follower flag applies a `Follow`
-stream continuously and serves queries read-only. Promotion clears the
-flag under a new epoch. Because the log is logical the follower's file
-is not byte-identical; equality is by state digest.
+`archive-enable` makes the store's epoch directory under `DIR`, takes
+its lock before it looks in it, writes its header starting at the log's
+end, then checkpoints the store with the archive flag and `archived_lsn`
+there (section 3). A crash between leaves the directory with its header
+alone, the one the next `archive-enable` would write, which it admits
+and keeps, syncing the directory before the flag is set so the header's
+rename is durable first. A header's temporary, `archive.tmp`, beside
+it is a crash's and removed when it is a regular file of the server's
+user; anything else under that name refuses the enable before it
+changes anything. A `prune.lock` beside it is a prune's or a
+recovery's and is kept when it is a regular file of the user's (its
+bytes mean nothing to a lock); anything else under that name refuses
+the enable. Any other header, one damaged or not a regular
+file, a segment, a blob or anything else there is another history of the
+epoch's and is refused: the operator moves the old archive away. The
+engine's `set_archive` refuses to take up an archive a store has
+already, which would move its place past what it has not copied, and
+changes what the archiver reads only once its checkpoint is durable.
+`archive-disable` checkpoints the flag clear and leaves the archive as
+it is. A restore, a recovery and an import make stores without the flag.
+A server's configuration names `DIR` exactly when its store has the
+flag; either mismatch refuses the start, saying which command or line
+puts it right. There is no best-effort archive: an archived store never
+lets the archive fall behind its ring.
+
+Files, in `DIR/STOREID-EPOCH` (each id 32 hex digits):
+
+```text
+archive          header, one sector: "TDDBARH1", format 1, store_id,
+                 store_epoch, and the start: the LSN, commit, chain
+                 and clock where the archive's history begins
+seg-LSN          a segment, LSN its first entry's in 16 hex digits
+blob-SHA256      a blob's bytes, whole
+running          a server took the archive and has not drained it
+seg.tmp          a segment being written
+upload-SLOT.tmp  an upload's copy (section 11)
+archive.tmp      a header being replaced
+prune.lock       the history's lock: a prune's alone, a recovery's
+                 shared; empty, made on demand
+```
+
+A segment is a header sector ("TDDBARC1", format 2, store_id,
+store_epoch, and the place it begins: LSN, commit, chain and clock),
+then at least one entry, each the log's bytes as the ring holds them,
+then a seal sector ("TDDBARCS": the place it ends, its entry count and
+its header's checksum). Each sector carries its own checksum and
+every entry its own; the reader takes nothing after the seal.
+
+Every file is written under a temporary name, synced, renamed to its
+name (a blob's linked, section 11, so a whole copy is never replaced)
+and the directory synced; a published segment never changes. The
+archiver, one thread holding the directory's `flock`, copies what the
+writer has made durable. The server holds the lock too, to its end:
+past the archiver's drain or failure, until the connection slots are
+dropped, since a slot a connection left as its generation ended may
+hold an upload's unfinished copy, whose temporary is removed then.
+The archiver reads the entries past its end from the ring as recovery
+reads them (either copy that verifies at that LSN in the store's
+epoch, and nothing at or past the durable end it was given, nor an
+entry that would end past it), each following the one
+before in LSN, chain, commit and clock, writes them as `seg.tmp` until
+they pass 16 MiB (so up to a largest entry past it), publishes it as
+`seg-LSN`, and only then reports the archived LSN, which the next
+checkpoint records. A directory sync that fails after the rename is
+tried again by the next step, which then advances: the segment is not
+written twice, nor its name met as another's. Under load it lets entries
+gather 250 ms, a wait that a wakeup for anything but the log's end
+passing does not cut short; idle, stopping, 4 MiB behind or a quarter
+of the ring behind, it writes at once. A failed step is logged, `Stats` says
+`archive_stalled 1`, and it is tried again each second; nothing else
+waits on it but the ring. At an orderly stop it copies what the log
+holds, removes `running` and a checkpoint records its place.
+
+At start it takes the lock, refuses a header of another store or epoch,
+and finds its end: the last segment's seal, or the header's start
+without one. A seal ends its segment only where its first and last
+sectors agree: it decodes only at a sector and over at least one entry,
+and the segment's length less its two sectors is the LSNs between its
+first place and its end, whole sectors, at least one per entry, the
+end's commit at least the first's plus its entries and its clock not
+behind the first's. The end must be at or past
+the checkpoint's `archived_lsn` (else segments are missing), not past
+the log's end, and where the ring holds the next entry that entry must
+follow it in chain, commit and clock; at the log's end it must be the
+log's own place, its clock not past the log's. Anything else refuses the
+start and leaves the archive as it was. Only then, with the server's
+second handle on the lock taken, so that nothing after can fail for it,
+does it remove the temporaries a crash left (`seg.tmp`, `archive.tmp`,
+`upload-N.tmp`: its own names, nothing else) and mark the archive
+`running`, syncing the directory; a `running` there already, a server's
+that did not drain, must be a regular file of the server's own, which
+its drain removes, or the start is refused.
+
+The invariants:
+
+- The ring keeps what the archive has not copied: space in use counts
+  it from the checkpoint's `archived_lsn`, a write that would overrun
+  it is refused `Busy("log full")`, and once the archive moves a
+  checkpoint frees the ring (sections 5, 6). The archive is never
+  behind the ring and records no gap; there is no mode in which it may.
+- An entry is in the archive, synced under its name, before the store
+  records it copied; the archived LSN never passes the durable log,
+  and is an entry's end: one off a sector is refused (`Invalid`) and
+  moves nothing. While the flag stays set no checkpoint records it
+  behind the one before (`Invalid`).
+- A blob is in the archive, synced under its name, before the ticket
+  that can link it is answered; an upload whose copy fails gets no
+  ticket. So every blob an archived entry links is there, whatever
+  happened to its extents since. The cost: an upload never linked
+  keeps its `blob-` file, archive space, until a prune finds no kept
+  segment linking it.
+- A segment is whole or absent, written once; a crash leaves only
+  temporaries, which the next start removes, and a `running` marker.
+  Its name is taken only when a look finds it not there (any other
+  failure to look refuses the step), and a step that fails before or
+  at the rename removes its `seg.tmp`.
+- The archive's history is one epoch's, continuous from its header's
+  start: each segment begins where the one before it ends, the first
+  at the start. A recovery needs a backup of that epoch at or after
+  the start.
+
+`verify-archive` reads the whole archive: the header, then each segment
+from the start, its header, every entry, its seal, its store and epoch
+the header's and its first place where the one before ends, and every
+blob an entry links, its length, chunk hashes and SHA-256. A segment's
+header is held to its store, epoch and name before its entries are
+read (by every reader of segments): one of another archive is a
+finding, as one that does not read whole is, its entries and links not
+counted and the next segment not held to its end. Whatever keeps a
+linked blob from reading, its absence or any other error, is a finding
+against that blob, and the segment linking it is still read whole and
+the next checked to continue it. A segment wholly before the start (a
+prune a crash stopped) is named and not read. Each finding is a line,
+and any makes it fail; once a line cannot be written, from the header's
+on, nothing more is read or hashed.
+
+Each of these commands reports on standard output. One whose report
+cannot be written exits 1, saying on standard error what it had done:
+an enable or a disable done, a prune stopped once its new start was
+written (as a crash there would, and a prune again finishes it), a
+recovery published or, before that, nothing made: a recovery whose
+growth note or whose verify's report, before it publishes, cannot be
+written says "standard output failed: nothing is made".
+
+`prune-archive` first holds the epoch directory to be private, as a
+server does, takes its lock (so no server holds it) and refuses while
+`running` is there, then takes the history's lock, `prune.lock`, alone
+(so no recovery reads the archive; one that does refuses the prune,
+which changes nothing): a server that stopped without draining may have
+linked blobs in log it has not yet copied. It reads the backup's place,
+which must be of the archive's store and epoch, at or after its start,
+and held and continued by the archive, as recovery holds it: one check,
+`PlaceCheck`, which both commands feed each segment's header and entry
+as they read them. The place is the backup's log end (LSN, last commit,
+chain value, clock). The archive's start, or the entry that ends there,
+must be that place with a clock not past the backup's; the entry that
+begins there, in the same segment or the next, must follow it in chain
+and next commit with a clock not behind; and a segment that begins at
+the place's LSN must begin with the place, the clock of the entry ending
+there not past the backup's. This holds at the archive's start with or
+without segments after it, and across a segment boundary. Before it
+changes anything it reads every segment it keeps whole, from the one
+that begins at the place or holds it to the last: each the archive's,
+each beginning where the one before ends (the first kept, if the
+archive's first, at its start), every blob they link gathered: at most
+1,048,576 distinct ids, a repeat of one already held never refused nor
+counted, the list sorted only when it fills. First, one walk from the
+header's start to the segment that begins at or holds the place reads
+each only at its header and seal (`segment_ends`): each the archive's,
+each continuing the one before, the last reaching the place. Any break
+in it, the place's own segment missing or one before it, is named as
+before the backup, and no segment it does not keep is read for links. A
+segment missing or damaged anywhere, before the backup's place or after
+it, refuses the prune with the archive as it was, so a prune never moves
+the start over a gap for `verify-archive` to pass. Then it writes the
+header's new start, the place where the first kept segment begins (or
+the archive's end when the place is), then removes the segments wholly
+before it and the blobs no kept segment links, then syncs the directory.
+A crash after the header leaves segments before the start, which verify
+and recovery skip and the next prune removes.
+
+**Point-in-time recovery**: `recover` reads the backup whole, finds
+the archive (the epoch directory, or the one under `DIR`), takes the
+history's lock, `prune.lock`, shared and holds it to its end. Only a
+prune removes from an archive, and it takes that lock alone; a server
+only adds, each segment whole once named, and holds the directory's
+lock, not this one. So recoveries run beside each other and beside a
+server of the epoch, but not beside a prune: one refuses the recovery,
+which makes nothing. The lock is a regular file of the user's, opened
+as it is when there, so an archive on read-only media that holds one
+is read, and made only when missing (0600, `O_EXCL`); it is never
+truncated or renamed, so every holder locks one inode. Anything else
+under its name, a symlink among them, is refused as not a file of the
+user's; a failure to look at or open it is said as an I/O error.
+The recovery reads the header once and lists the segments once, the
+server's temporaries not among them: every pass, the first and those
+that grow the cache, reads no segment past that listing. A commit past
+its end is refused; a time or the end replays to it, and the report
+names that end ("the archive as listed ends at LSN L, commit C"), past
+which a server beside it may have gone on: the last listed segment's
+seal, read only when its header is the archive's and its name's, else
+the report says the end was not read as the archive's. It refuses an
+archive of another store or epoch and a backup before its start, then
+makes the new store as an import does (`NEW.importing`, published when
+whole): the backup restored under a new epoch with the barrier set and
+the archive flag clear, grown to `--size`, then the archive's entries
+after the backup's place replayed offline, in the spirit of recovery's
+replay, to the commit, the time or the end: through
+`Engine::replay_archived`, each entry checked to follow the store's log
+end (LSN, chain, next commit, clock), its blobs uploaded from their
+`blob-` files without a sync and linked in the new store's own
+extents, the chunk hashes the entry's. No sync and nothing is written
+to the new store's log until a checkpoint, which the replay takes when
+the writer would, and on `Space` or `Busy`, once, before refusing.
+The backup's place, the store's log end and its clock, is checked by
+the prune's `PlaceCheck`, each segment's header and entry given to it
+before any entry is applied or a target can stop the replay, and no
+entry given once the place is found not held. So a backup of another
+history, at an LSN where a segment of the archive's begins, is refused
+even to its own commit, which no entry need be applied to reach, and a
+backup at the archive's start is held to the start's clock whether
+segments follow it or not.
+Replay is unguarded (section 12) but keeps the checkpoint's room as a
+live write does: before a replayed group ends, the free blocks and the
+release queue's room must each cover what a checkpoint needs
+(`Engine::keep_room`, the guard's own check). A group that would leave
+less, as releases pile up across many of the primary's checkpoints
+with none of the replay's own between, is undone whole and refused
+`Space` or `Busy`, so the checkpoint the replay then takes runs and
+the entry replays after it. It starts with the default cache and,
+on `Busy("cache")` or a full shard of its table (`Busy("cache
+table")`, the table being sized from the frames), checkpoints and goes
+on in one twice the size, up
+to the default plus a group's 65,536 allocations, which any group fits:
+so a recovery works whatever cache the primary had. A commit target
+must end its group; `--to-time` takes the entries whose clock is at or
+before it. It reads from the segment that begins at or holds the
+backup's place: those before it may be gone, and the first it reads is
+held to the archive's start only when it is the segment there or the
+place is before every segment. Each segment it reads is read whole,
+seal included, and must be the archive's and continue the one before;
+a segment missing,
+damaged, of another store or epoch, a blob missing or not its link's,
+or an archive that ends before the commit asked for refuses, leaving
+nothing. The store is synced, verified and published.
+
+**Follower**: not built. `Follow` is answered `Denied`. A future
+replica will read the archive's immutable segments, as recovery does;
+nothing in the archive anticipates a stream.
 
 **State digest**: SHA-256 over the logical state: the schema version and
 digest; for each table in name order, its name and its live columns'
@@ -3450,7 +3787,7 @@ version's catalog, an executor, a batch and two frames.
 
 `verify` exists for each artifact: store (pointer chain, free set by
 reachability, index entries against rows, foreign keys, blob chunks and
-reference counts), backup stream, archive segment chain, export.
+reference counts), backup stream, the log archive (above), export.
 
 The store's, as built, runs on a hold of a checkpoint (above):
 `verify --run DIR` as the admin's `Verify` on the serving store's
@@ -3634,6 +3971,7 @@ before it was set keep their binding.
 | Pending migrations | 1; its program's commands 2,048, run once each |
 | Backup pin | default 1 h, 1 ms to 24 h (`backup-max-ms`); one backup, export or verify at a time |
 | Backup stream | frames of at most 1 MiB; runs of 1 to 127 blocks |
+| Log archive | a segment's entries end once past 16 MiB, so under 16 MiB plus a largest entry; one archiver a directory; a listing of 1,048,576 segments and a prune's 1,048,576 linked blobs within their budgets; recovery's cache to 8,192 + 65,536 frames |
 | Export stream | bodies of at most 256 KiB; a source of 1 MiB; 4,096 index entries a frame |
 | Import batch | 256 rows, 1 MiB, 16 uploads, 64 blob references; halved past a transaction's bounds or the log ring; `--drop` 64 names |
 | Verify | a bit a block, a block a level; 1,000 findings listed a pass; blob ids counted 65,536 a pass |
@@ -4164,6 +4502,175 @@ answer.
   `verify-backup` and by `restore`, which leaves no file; and a reader
   stalled past a short `backup-max-ms` ends refused, `Stats` then
   showing no hold.
+- **Log archive and recovery** (section 17). Over simulated stores
+  (`td-db/src/tests/archive.rs`): an archived store's ring fills with
+  what it has not copied, checkpoints freeing none of it, until a write
+  is `Busy("log full")`, every entry since the archived LSN still
+  reading; a checkpoint that frees none of it leaves the refused write
+  waiting, and a small archive step after it makes a checkpoint due
+  that frees the ring; a ring full to its last sector behind an archive
+  that lags its checkpoint opens, and the offline log check agrees,
+  with one copy of the oldest entry not copied unreadable, pass one
+  bounded from the archived LSN; `set_archive(true)` on an archived
+  store is refused with its place kept, and one whose checkpoint fails,
+  or on a failed engine, leaves the archiver's place as it was; without
+  the flag the ring keeps
+  nothing; the flag changes only by `set_archive`, a checkpoint
+  keeping it; entries replayed in order give the primary's logical
+  state and log end with no sync until the checkpoint, and a store
+  whose own log is archived replays none; a replayed group that would
+  leave less than a checkpoint's room is refused `Space` and undone
+  whole, and one that leaves exactly it replays; a long archive of
+  updates replayed with no checkpoint between entries refuses an entry
+  for that room and replays it after a checkpoint, every entry leaving
+  the room and the replica reaching the primary's state; an archived
+  LSN off a sector is refused and moves nothing; the ring read for the
+  archive reads nothing at or past the durable end of the state it is
+  given, an entry written after that state was taken nor one the end
+  cuts short, and reads the entry within it; a link without its
+  blob's bytes applies nothing; a group a primary of 4,096 frames
+  committed is `Busy("cache")` in 256 frames, unchanged, and applies
+  in 1,024; a
+  blob replayed needs only a checkpoint's room; a segment reads back,
+  and a damaged header, a flipped byte, swapped or dropped entries, an
+  empty segment, a seal of other contents, bytes after it and a cut
+  anywhere are refused; a seal of no entries or off a sector does not
+  decode, and one ends its segment only at the length, commits and
+  clock its header and size say, over at least one entry, a sector or
+  more each, and whole sectors; boundary places and a wrapping LSN are
+  refused; the header reads back and refuses damage; the names round
+  trip. The superblock's `archived_lsn` is read only with the flag,
+  and one outside the checkpoint's log is refused, as is one behind
+  the last while the flag stays, and not once it is cleared; a
+  `log_lsn` off a sector or without a ring and a sector below 2^64
+  does not decode, the last that leaves that room does, and no
+  checkpoint writes one (`superblock.rs`, `store.rs`); the log's scan,
+  given such a superblock directly, neither wraps nor panics; a wait
+  for the log's end outlasts notifications of anything else and ends
+  at once for the end passing or another life (`db.rs`). In process
+  (`td-db-server/src/tests`): an upload's bytes are its `blob-` file
+  the moment its ticket is answered, and
+  one whose copy fails is `Busy`, links nothing, leaves no file and
+  the store verifies; a stalled archive's ring refuses writes `Busy`
+  once full, and they go on once it copies, the archive holding every
+  commit; the temporaries a crash leaves, and only they, are removed;
+  a header replaced over a crash's temporary reads; an upload's copy
+  over a whole one keeps its inode, again and again, each syncing the
+  directory before its ticket, and over one damaged, at another length
+  or the same, replaces it; an upload's
+  copy whose sync, injected after the copy is taken, or whose
+  publication fails, and a header whose rename fails, leave no
+  temporary; the history's lock is made 0600 when missing and opened
+  as it is, its bytes kept, refuses one alone while held shared, is
+  refused as not the user's file when a symlink or a directory, and
+  one the user cannot open is an I/O error; a seal that
+  does not end its segment by length, commits or clock is refused
+  where the archiver and a prune find the end; an empty path, the
+  root, a NUL, a `.` or `..` and an empty component (a trailing or
+  doubled slash) are not plain, make no name, and are refused in the
+  configuration, a link's name with a trailing slash among them, as is
+  a 0755 `DIR`; `DIR` is absolute, at most 512 bytes, under which the
+  longest blob name fits, and one word: a space, a tab, a `#`, a
+  newline, a control character or bytes not UTF-8 in it are refused
+  by `archive-enable`'s check and by the configuration alike; a hook
+  armed or a directory watched when an assertion fails is reset as it
+  unwinds, and a failed assertion while served stops the server and
+  the store serves again; recovery grows its cache
+  for `Busy("cache")` and `Busy("cache table")` alone; `remove_own`
+  reports a name it cannot look at, other than a missing one; a failed
+  directory sync after a segment's rename is retried and the archiver
+  goes on, the stop draining and the archive verifying whole; an
+  enable again over its own header syncs the epoch directory; an
+  upload open when the server stops, orderly or failed with its
+  generation ended first, has its unfinished copy removed with the
+  epoch directory's lock still held; `verify-archive` whose report is
+  lost reads no blob past the header's line, nor one past the blob
+  finding it could not write; the
+  place check holds a backup at the archive's start, with and without
+  segments, within a segment and across a boundary, to the commit and
+  chain of the entry ending there, that entry's clock (or the segment
+  header's) not past the backup's and the next one's not behind; a
+  prune's links, at a limit of three, refuse only a new id past it,
+  never a duplicate, and sort no more for duplicates once sorted; the
+  budgets hold
+  1,048,576 segments and links; and the budget is section 10's. As
+  processes (`tests/process.rs`): a store archived while clients
+  write, stopped and restarted between, recovers from its backup to a
+  commit, a time and the end, each with the state, receipts and commit
+  the online verify reported there, from the epoch directory or its
+  parent; a commit past the archive and one before the backup are
+  refused, the backup's own commit recovers the backup; a flipped
+  byte, a truncated segment, one without its seal, a missing segment,
+  a missing or damaged blob, and a segment of another epoch or store,
+  re-sealed or another archive's file under its name, are each
+  refused by `verify-archive` and by `recover`, which leaves nothing,
+  another store's or epoch's segment `verify-archive`'s one finding,
+  the archive's next segment not held to its end;
+  `serve` refuses a configured archive the store does not have and an
+  archived store configured without one, `archive-enable` and
+  `archive-disable` refuse a served store, a second enable and a second
+  history of the epoch, a disabled store keeps its archive, and a
+  restore of an archived store's backup serves without one; a server
+  killed mid-write leaves `seg.tmp`, an upload's temporary and
+  `running`, a prune is refused, the next start removes them and goes
+  on with no gap, and recovery reaches the last commit; a prune keeps
+  the segments from the later backup's on and the one blob linked
+  after it, refuses while served, recovers from that backup and not the
+  earlier, and the removed files put back, as a crash after the header
+  leaves them, verify and recover, a prune again removes them, and a
+  server goes on from it; a segment missing just after the backup's
+  place, or further after, refuses a prune with the archive unchanged
+  and `verify-archive` still failing, as does an epoch directory others
+  can read; so does one missing before the backup's place, the
+  archive's first segment there or not, named as before the backup,
+  and so with every segment to the place's own missing, and with the
+  place's and the one before it missing; a recovery with every
+  segment before the backup's gone recovers the state the whole
+  archive does, and is refused, making nothing, while `prune.lock` is
+  held alone or is a symlink, but not while the directory's lock, a
+  server's, is held; a prune is refused, changing nothing, while
+  `prune.lock` is held shared; `archive-enable` admits and keeps a
+  `prune.lock` file and refuses a symlink under its name, the store
+  unarchived; recoveries beside a server that keeps committing and
+  uploading, one blob they read uploaded again and again, one to the
+  commit the online verify reported with its state, one to the end
+  naming the end it listed, make `prune.lock` empty and 0600, and the
+  latter has the state a recovery to its commit has once the server
+  stops, from the epoch directory made 0500 too; a recovery that stops
+  before a last segment of another store's names no end from it;
+  `recover` given `--to` and `prune-archive` given `--to-commit` exit 2
+  and change nothing, and a unit test holds every command to the
+  flags its usage lines name; a backup of a fork, at the LSN where a
+  segment of the
+  archive's history begins, is refused even to its own commit; a
+  server refuses an archive whose end's clock is past its log's;
+  `archive-enable` refuses a link's name with a trailing slash, an
+  empty path, a 0755 directory, a relative path to a private one, one
+  past 512 bytes and one with a space, making nothing, goes on at the
+  same place over its own header, removing a crash's `archive.tmp` beside
+  it and refused, the store unarchived and nothing changed, by a
+  directory under that name, is refused while a server holds the epoch
+  directory, and after commits made unarchived is refused over a
+  directory holding only the header, which stays as it was; with
+  standard output on `/dev/full`, enable and disable exit 1 having
+  done their work, a prune stops once its start moved and a prune
+  again finishes it, and a recovery exits 1 leaving nothing, saying
+  so; a start
+  refused for a missing segment leaves the crash's temporaries, one
+  whose `running` is a directory is refused, and a start after removes
+  them; a directory under a linked blob's name is a finding against
+  that blob, every segment still read whole; `verify-archive` and
+  `recover` in either form refuse a link to an archive directory and a
+  0755 one; a backup at the archive's start whose clock is behind the
+  start's is refused by `prune-archive` and `recover`, with no segment
+  and with segments after it, a millisecond behind, the segments still
+  verifying whole; a server whose
+  `running` mark became a directory exits 1 at the stop; and
+  a group of two transactions of 4,096
+  updates on leaves of their own, from a primary of 32,768 frames,
+  recovers in a grown cache to the primary's state; such a group
+  again, the server killed before a checkpoint, is recovered in a grown
+  cache by `archive-disable` and by `verify --store` on a copy.
 - **Export and import** (section 17): the framing
   (`td-db/src/tests/export.rs`) reads back as written, two tables, a
   ledger row and blobs past a data frame and past an index frame, each

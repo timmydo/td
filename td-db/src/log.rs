@@ -354,6 +354,8 @@ impl EntryHeader {
             return None;
         }
         h.first_seq.checked_add(u64::from(h.count))?;
+        // Its end is a place: `lsn + size64` never wraps.
+        h.lsn.checked_add(pad(HEADER + len) as u64)?;
         Some(h)
     }
 
