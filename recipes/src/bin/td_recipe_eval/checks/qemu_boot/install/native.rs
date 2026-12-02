@@ -34,7 +34,11 @@ pub(super) fn boot(
             command
                 .arg("--cdrom-ro")
                 .arg(disk.path)
-                .arg("--install-target")
+                .arg(if target.read_only {
+                    "--install-target-ro"
+                } else {
+                    "--install-target"
+                })
                 .arg(&target.path);
         }
         (FirmwareAttachment::InstalledFixture, None) => {

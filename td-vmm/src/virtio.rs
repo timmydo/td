@@ -10,7 +10,7 @@ pub(super) enum Medium {
 }
 pub(super) enum Companion {
     Seed(std::ffi::OsString),
-    InstallTarget(std::ffi::OsString),
+    InstallTarget(Block),
 }
 enum Backend {
     Disk(Block),
@@ -56,24 +56,21 @@ impl Bus {
                 Some(disk)
             }
             Some(Companion::Seed(_)) => return Err(invalid("--seed-ro needs a primary disk")),
-            Some(Companion::InstallTarget(path)) => {
-                let target = Block::install_target(Path::new(&path))?;
-                match primary {
-                    None => {
-                        boot_order = Some(crate::firmware::PRIMARY_DISK);
-                        primary = Some(Medium::Disk(target));
-                        None
-                    }
-                    Some(Medium::Disk(_)) => {
-                        boot_order = Some(crate::firmware::SECONDARY_DISK);
-                        Some(target)
-                    }
-                    Some(Medium::Optical(_)) => {
-                        boot_order = Some(crate::firmware::OPTICAL);
-                        Some(target)
-                    }
+            Some(Companion::InstallTarget(target)) => match primary {
+                None => {
+                    boot_order = Some(crate::firmware::PRIMARY_DISK);
+                    primary = Some(Medium::Disk(target));
+                    None
                 }
-            }
+                Some(Medium::Disk(_)) => {
+                    boot_order = Some(crate::firmware::SECONDARY_DISK);
+                    Some(target)
+                }
+                Some(Medium::Optical(_)) => {
+                    boot_order = Some(crate::firmware::OPTICAL);
+                    Some(target)
+                }
+            },
             None => None,
         };
         Ok(Self {

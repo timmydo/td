@@ -45,7 +45,7 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO] [--seed-ro RAW | --install-target RAW] [--net isolated|pair-server|pair-client] [--cloud azure|ec2] [--control SOCKET] [--memory-mib 256..2048]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--net isolated|pair-server|pair-client] [--cloud azure|ec2] [--control SOCKET] [--memory-mib 256..2048]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -85,8 +85,13 @@ fn run() -> io::Result<()> {
             });
         } else if flag == "--seed-ro" && companion.is_none() {
             companion = Some(virtio::Companion::Seed(path));
-        } else if flag == "--install-target" && first == "--ovmf" && companion.is_none() {
-            companion = Some(virtio::Companion::InstallTarget(path));
+        } else if (flag == "--install-target" || flag == "--install-target-ro")
+            && first == "--ovmf"
+            && companion.is_none()
+        {
+            companion = Some(virtio::Companion::InstallTarget(
+                block::Block::install_target(path.as_ref(), flag == "--install-target")?,
+            ));
         } else if flag == "--control" && control.is_none() {
             control = Some(path);
         } else if flag == "--memory-mib" && memory_mib.is_none() {

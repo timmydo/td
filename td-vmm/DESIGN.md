@@ -80,7 +80,10 @@ For a detached boot, this target alone occupies PCI device 2. With a
 raw primary disk it occupies device 3 and appears as `/dev/vdb`. Both
 detached configurations name the target's actual PCI device in the
 read-only fw_cfg `bootorder` file. The seed and
-installer target share one slot.
+installer target share one slot. `--install-target-ro IMAGE` selects the
+same serial, PCI slot and firmware boot order, opens the image read-only
+with a shared lock and exposes the virtio read-only feature. The installer
+uses this attachment to verify refusal on a protected destination.
 
 With a primary disk attached, `--seed-ro IMAGE` adds a second raw disk on
 `/dev/vdb`. It has a read-only descriptor, shared lock and read-only

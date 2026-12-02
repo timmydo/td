@@ -2229,7 +2229,7 @@ retains the valid manifest but substitutes corrupt `root.erofs` bytes.
 Both optical and USB boots must report the payload hash mismatch without
 an installation-success marker. The host seeds each refusal target with
 nonzero canaries and compares its complete byte length and SHA-256
-before and after QEMU exits. A refusal after changing the GPT, ESP,
+before boot and after the VM exits. A refusal after changing the GPT, ESP,
 volume or sparse gaps fails the oracle. Unit tests exercise all
 three payloads, including missing files and symlinks. This is source
 preflight, not complete device, space or firmware-selector admission.
@@ -2255,12 +2255,12 @@ followed by a VM power cut, not a model of every storage power-loss window.
 The same oracle boots valid media against undersized and read-only private
 targets. Specific layout refusals and whole-target digests establish that
 neither case changed target bytes or reached partition refresh/publication.
-Both media attachments run these cases.
-QEMU block-backend write protection is not exclusive device admission.
+The optical refusals run on td-vmm and their USB counterparts run on
+QEMU. Each runner presents the protected destination read-only.
 Additional cases exercise real scratch exhaustion before formatting writes
-and refusal to format mounted, writable USB source media. The writable
-source test requires an exclusive open to succeed after source unmounts
-and preserves both complete images. The
+on both runners. On QEMU the installer also refuses to format mounted,
+writable USB source media. The writable source test requires an exclusive
+open to succeed after source unmounts and preserves both complete images. The
 [fixture design](../td-install-qemu-test/DESIGN.md) owns the complete boot
 roster and the exact evidence for these cases.
 

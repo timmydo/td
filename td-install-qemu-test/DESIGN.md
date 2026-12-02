@@ -23,8 +23,10 @@ installation on a 512-byte virtio disk runs on td-vmm with pinned OVMF.
 Two independent installations from that ISO must produce distinct UUIDs.
 The host boots the first installed disk with a duplicate volume identity, alone
 and after a blank disk. The optical interrupted-publication, refusal
-and reinstallation sequence also runs on td-vmm. QEMU exercises the USB
-recovery sequence and the other controller and media cases. Each fixture boot defaults to 180 seconds. A positive
+and reinstallation sequence also runs on td-vmm, as do the optical
+undersized-target, read-only-target, scratch-exhaustion and corrupt-payload
+cases. QEMU runs their USB counterparts and the other controller cases.
+Each fixture boot defaults to 180 seconds. A positive
 TD_QEMU_BOOT_TIMEOUT_SECS overrides that limit.
 Target discovery also retries a matched node that has not yet appeared in
 /dev or whose read-only open returns ENXIO, within its thirty-second
@@ -55,7 +57,7 @@ installation, a check that no loop device was left bound, partition refresh
 and sync.
 
 Before any layout write, the guest polls for thirty seconds among exactly
-three fixed candidate paths: /dev/sr0 (SATA optical) and /dev/sda or
+three fixed candidate paths: /dev/sr0 (optical) and /dev/sda or
 /dev/sdb (USB), excluding the selected installation target. QEMU adds an
 empty default CD-ROM in both attachments: /dev/sr1 during optical boots
 (outside this candidate list) and /dev/sr0 during USB boots. A read-only
@@ -280,7 +282,7 @@ replaces only `root.erofs`, retaining its manifest. Both optical and USB
 boots must report the root payload hash mismatch and no installation success
 marker. The host exclusively creates each such target, seeds nonzero
 canaries at its beginning, middle and end, and records its byte length and a
-SHA-256 over the entire disk. After QEMU exits, both must remain identical.
+SHA-256 over the entire disk. After the VM exits, both must remain identical.
 This also detects changes between the canaries and inside sparse gaps;
 merely observing a refusal is not enough. Each negative boot must
 independently prove read-only access to the expected media device. Unit
@@ -308,9 +310,8 @@ Both optical and USB attachments run all four interruption/recovery boots.
 Four further boots use the valid normal ISO with undersized and read-only
 targets, through both media attachments. The host requires the specific
 layout refusal, no partition refresh or publication, and an unchanged
-whole-file length and digest after QEMU is reaped. The read-only target is
-protected by QEMU's block backend; this proves guest refusal and byte
-preservation under emulated write protection, not exclusive disk admission.
+whole-file length and digest after the host reaps the VM. Both runners
+present a write-protected virtio disk with the expected fixture serial.
 The successful installation/duplicate-identity/reboot matrix also runs
 with 4096-byte logical and physical sectors on the virtio target and its
 reordered companions. The fixture reads the target's bounded sysfs logical
@@ -380,7 +381,7 @@ captured console.
 
 The fixture formats complete protocol records before write_all, avoiding
 formatter-induced split writes. One write does not make serial delivery
-atomic: QEMU can observe a refusal prefix while the UART is still sending
+atomic: the host can observe a refusal prefix while the UART is still sending
 its reason. Every fixture failure therefore appends a separate
 `TD-INSTALL-REFUSAL-COMPLETE` record after the full diagnostic. Negative
 boot plans stop on that final record, and validators still require the
@@ -423,7 +424,7 @@ The host parses a uniquely prefixed report only after bounding its byte
 length (including the guest stdout newline) and JSON nesting. It checks
 version/scope, unique device names and queried fields, and compares
 target/source capacities with the private
-files it attached. Target geometry and write protection must match QEMU's
+files it attached. Target geometry and write protection must match the runner's
 configuration, its serial must match the fixture serial, and the source
 must report the expected write protection and optical/USB sector size.
 Only the dedicated writable-media case expects a writable source.
@@ -545,7 +546,7 @@ it. No such probe writes the destination. The host requires both scratch
 markers, the actual mkfs zeroing diagnostic, a failed mkfs.btrfs
 scratch-image operation and the installer failure.
 Partition refresh, publication and deployment selection must be absent.
-After QEMU is reaped, the host checks the destination's complete byte
+After the host reaps the VM, it checks the destination's complete byte
 length and SHA-256 against its pre-boot canaries and sparse gaps. An
 arbitrary fixture failure or a mount error cannot satisfy this oracle.
 This proves the current coordinated formatter refuses one real staging

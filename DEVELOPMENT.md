@@ -673,7 +673,10 @@ The second boot must find the same state after the disk moves to
 `/dev/vdb`. On another disk, the installer interrupts publication while
 the staged kernel is incomplete. After a power cut the detached disk must
 refuse to select a deployment. Reinstalling from the original ISO must
-create a new volume identity and boot the expected deployment.
+create a new volume identity and boot the expected deployment. The optical
+installer must also refuse an undersized or read-only destination, exhausted
+scratch space, and a root payload that fails manifest verification. Each
+refusal must preserve the length and SHA-256 of the entire destination.
 Run this case with
 `td-recipe-eval native-install /absolute/path/to/td-vmm`. These native
 steps run before desktop image warming, including on a memo hit. To

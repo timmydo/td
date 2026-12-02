@@ -656,9 +656,47 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
         &expected,
     )?;
     validate_fixture_boot(&installed, &expected, &uuid, "/dev/vda2", &id)?;
-    let FixtureMachine::Qemu(qemu) = machine else {
-        println!("PASS: native optical installs generated distinct volume identities, refused duplicate identities and preserved state across disk reordering; the interrupted installation refused to boot and reinstallation restored a verified boot");
-        return Ok(());
+    let refuse = |case: &str,
+                  image: &Path,
+                  bytes: u64,
+                  read_only: bool,
+                  source_id: Option<&str>|
+     -> Result<BootResult, String> {
+        let mut target =
+            TargetDisk::with_capacity(scratch.path(), &format!("{case}-{name}.img"), bytes)?;
+        target.seed_preservation_canaries()?;
+        let before = target.fingerprint()?;
+        target.read_only = read_only;
+        let vars = scratch.path().join(format!("{case}-{name}-vars.fd"));
+        efi::copy_input(&vars_template, &vars)?;
+        println!("   [{label}] checking {case} refusal through {name} media");
+        let result = machine.boot(
+            BootSource::Firmware {
+                code: &code,
+                vars: &vars,
+                attachment,
+                installation_target: Some(&target),
+            },
+            refusal_plan(image),
+            scratch.path(),
+            timeout,
+        )?;
+        if target.fingerprint()? != before {
+            return Err(format!(
+                "{case} {name} refusal changed the destination\n{}",
+                tail(&result.console, 80)
+            ));
+        }
+        require_live_reports(
+            &result,
+            &target,
+            source_device,
+            image,
+            false,
+            InventoryBefore::Fresh,
+            source_id,
+        )?;
+        Ok(result)
     };
     for (case, bytes, read_only, diagnostic) in [
         (
@@ -674,47 +712,8 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
             "td-install: Operation not permitted (os error 1)",
         ),
     ] {
-        for (name, attachment, source_device) in [
-            ("optical", FirmwareAttachment::Optical, "/dev/sr0"),
-            ("usb", FirmwareAttachment::Usb, "/dev/sda"),
-        ] {
-            let mut target =
-                TargetDisk::with_capacity(scratch.path(), &format!("{case}-{name}.img"), bytes)?;
-            target.seed_preservation_canaries()?;
-            let before = target.fingerprint()?;
-            target.read_only = read_only;
-            let vars = scratch.path().join(format!("{case}-{name}-vars.fd"));
-            efi::copy_input(&vars_template, &vars)?;
-            println!("   [qemu-install] refusing {case} target through {name} media");
-            let refused = boot_source(
-                &qemu,
-                BootSource::Firmware {
-                    code: &code,
-                    vars: &vars,
-                    attachment,
-                    installation_target: Some(&target),
-                },
-                refusal_plan(&iso),
-                scratch.path(),
-                timeout,
-            )?;
-            if target.fingerprint()? != before {
-                return Err(format!(
-                    "{case} {name} refusal changed the target\n{}",
-                    tail(&refused.console, 80)
-                ));
-            }
-            validate_target_refusal(&refused, source_device, diagnostic)?;
-            require_live_reports(
-                &refused,
-                &target,
-                source_device,
-                &iso,
-                false,
-                InventoryBefore::Fresh,
-                None,
-            )?;
-        }
+        let result = refuse(case, &iso, bytes, read_only, None)?;
+        validate_target_refusal(&result, source_device, diagnostic)?;
     }
     let limited_live = scratch.path().join("limited-scratch.cpio");
     write(
@@ -723,47 +722,58 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
     )?;
     let limited_iso = scratch.path().join("limited-scratch.iso");
     media::write_image_with_payloads(&limited_iso, &kernel, &limited_live, &payloads)?;
-    for (name, attachment, source_device) in [
-        ("optical", FirmwareAttachment::Optical, "/dev/sr0"),
-        ("usb", FirmwareAttachment::Usb, "/dev/sda"),
-    ] {
-        let target = TargetDisk::create(scratch.path(), &format!("scratch-{name}.img"))?;
-        target.seed_preservation_canaries()?;
-        let before = target.fingerprint()?;
-        let vars = scratch.path().join(format!("scratch-{name}-vars.fd"));
-        efi::copy_input(&vars_template, &vars)?;
-        println!(
-            "   [qemu-install] refusing exhausted scratch through {name} media before disk writes"
-        );
-        let refused = boot_source(
-            &qemu,
-            BootSource::Firmware {
-                code: &code,
-                vars: &vars,
-                attachment,
-                installation_target: Some(&target),
-            },
-            refusal_plan(&limited_iso),
-            scratch.path(),
-            timeout,
-        )?;
-        if target.fingerprint()? != before {
-            return Err(format!(
-                "scratch exhaustion through {name} media changed the destination\n{}",
-                tail(&refused.console, 80)
-            ));
-        }
-        validate_scratch_refusal(&refused, source_device)?;
-        require_live_reports(
-            &refused,
-            &target,
-            source_device,
-            &limited_iso,
-            false,
-            InventoryBefore::Fresh,
-            Some(&id),
-        )?;
+    let refused = refuse(
+        "scratch",
+        &limited_iso,
+        MINIMUM_TARGET_BYTES,
+        false,
+        Some(&id),
+    )?;
+    validate_scratch_refusal(&refused, source_device)?;
+
+    // Retain the authentic manifest and replace only one payload.
+    let corrupt_root = scratch.path().join("corrupt-root.erofs");
+    write(&corrupt_root, b"tampered installation payload\n")?;
+    let mut corrupt_payloads = payloads.clone();
+    let root_payload = corrupt_payloads
+        .iter_mut()
+        .find(|(name, _)| *name == "ROOT.EROFS")
+        .ok_or("installation media has no root payload")?;
+    root_payload.1 = corrupt_root;
+    let corrupt_iso = scratch.path().join("corrupt-root.iso");
+    media::write_image_with_payloads(&corrupt_iso, &kernel, &live, &corrupt_payloads)?;
+    let refused = refuse(
+        "corrupt-root",
+        &corrupt_iso,
+        MINIMUM_TARGET_BYTES,
+        false,
+        None,
+    )?;
+    require(
+        &refused,
+        protocol::REFUSAL_COMPLETE_MARKER,
+        "refusal completion",
+    )?;
+    require(
+        &refused,
+        &format!("{} {source_device}", protocol::MEDIA_MARKER),
+        "refused media access",
+    )?;
+    if !refused.console.lines().any(|line| {
+        line.strip_prefix(protocol::REFUSED_PREFIX)
+            .is_some_and(|rest| rest.starts_with(' '))
+    }) || !refused.console.contains("root.erofs hash mismatch:")
+        || refused.console.contains(protocol::INSTALL_MARKER)
+    {
+        return Err(format!(
+            "corrupt-root {name} fixture did not prove root.erofs hash mismatch\n{}",
+            tail(&refused.console, 80)
+        ));
     }
+    let FixtureMachine::Qemu(qemu) = machine else {
+        println!("PASS: native optical installation, UUID binding, persistent reordered boots and recovery after interrupted publication; undersized and read-only targets, exhausted scratch and corrupt payload refusals preserved every destination byte");
+        return Ok(());
+    };
     let protected_live = scratch.path().join("protected-media.cpio");
     write(
         &protected_live,
@@ -830,85 +840,8 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
         false,
         None,
     )?;
-    let refuse = |case: &str, image: &Path, diagnostic: &str| -> Result<(), String> {
-        for (name, attachment, source_device) in [
-            ("optical", FirmwareAttachment::Optical, "/dev/sr0"),
-            ("usb", FirmwareAttachment::Usb, "/dev/sda"),
-        ] {
-            let target = TargetDisk::create(scratch.path(), &format!("{case}-{name}.img"))?;
-            target.seed_preservation_canaries()?;
-            let before = target.fingerprint()?;
-            let vars = scratch.path().join(format!("{case}-{name}-vars.fd"));
-            efi::copy_input(&vars_template, &vars)?;
-            println!("   [qemu-install] refusing {case} {name} media before disk writes");
-            let refused = boot_source(
-                &qemu,
-                BootSource::Firmware {
-                    code: &code,
-                    vars: &vars,
-                    attachment,
-                    installation_target: Some(&target),
-                },
-                refusal_plan(image),
-                scratch.path(),
-                timeout,
-            )?;
-            // boot_source has reaped QEMU; compare all bytes, including sparse gaps.
-            if target.fingerprint()? != before {
-                return Err(format!(
-                    "{case} {name} installation changed the destination\n{}",
-                    tail(&refused.console, 80)
-                ));
-            }
-            require(
-                &refused,
-                protocol::REFUSAL_COMPLETE_MARKER,
-                "refusal completion",
-            )?;
-            require(
-                &refused,
-                &format!("{} {source_device}", protocol::MEDIA_MARKER),
-                "refused media access",
-            )?;
-            require_live_reports(
-                &refused,
-                &target,
-                source_device,
-                image,
-                false,
-                InventoryBefore::Fresh,
-                None,
-            )?;
-            if !refused.evidence.target
-                || !refused.console.lines().any(|line| {
-                    line.strip_prefix(protocol::REFUSED_PREFIX)
-                        .is_some_and(|rest| rest.starts_with(' '))
-                })
-                || !refused.console.contains(diagnostic)
-                || refused.console.contains(protocol::INSTALL_MARKER)
-            {
-                return Err(format!(
-                    "{case} {name} fixture did not prove {diagnostic}\n{}",
-                    tail(&refused.console, 80)
-                ));
-            }
-        }
-        Ok(())
-    };
-    // Retain the authentic manifest and replace only one payload.
-    let corrupt_root = scratch.path().join("corrupt-root.erofs");
-    write(&corrupt_root, b"tampered installation payload\n")?;
-    let mut corrupt_payloads = payloads.clone();
-    let root_payload = corrupt_payloads
-        .iter_mut()
-        .find(|(name, _)| *name == "ROOT.EROFS")
-        .ok_or("installation media has no root payload")?;
-    root_payload.1 = corrupt_root;
-    let corrupt_iso = scratch.path().join("corrupt-root.iso");
-    media::write_image_with_payloads(&corrupt_iso, &kernel, &live, &corrupt_payloads)?;
-    refuse("corrupt-root", &corrupt_iso, "root.erofs hash mismatch:")?;
     println!(
-        "PASS: native optical/USB virtio/NVMe 512-byte/4Kn and AHCI 512-byte installation and USB interrupted-publication refusal/reinstallation; guest-generated UUID binding across verified kexec and reordered disks; duplicate identity refusal; mounted writable USB media, undersized/read-only targets, exhausted scratch and corrupt-payload optical/USB refusals preserve every target byte; two persistent installed boots"
+        "PASS: native optical/USB virtio/NVMe 512-byte/4Kn and AHCI 512-byte installation and USB interrupted-publication refusal/reinstallation; guest-generated UUID binding across verified kexec and reordered disks; duplicate identity refusal; mounted writable USB media, undersized/read-only targets, exhausted scratch and corrupt-payload USB refusals preserve every target byte; two persistent installed boots"
     );
     Ok(())
 }

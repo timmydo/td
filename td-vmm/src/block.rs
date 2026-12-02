@@ -50,8 +50,8 @@ impl Block {
         })
     }
 
-    pub(super) fn install_target(path: &Path) -> io::Result<Self> {
-        let mut disk = Self::open(path, true)?;
+    pub(super) fn install_target(path: &Path, writable: bool) -> io::Result<Self> {
+        let mut disk = Self::open(path, writable)?;
         disk.id = b"td-install-test\0\0\0\0\0";
         Ok(disk)
     }
@@ -175,17 +175,32 @@ mod tests {
         Descriptor { addr, len, flags }
     }
     #[test]
-    fn installer_id_is_scoped_to_the_exclusively_locked_target() -> io::Result<()> {
+    fn installer_target_reports_its_serial_and_enforces_the_requested_access() -> io::Result<()> {
         let dir = td_fs::TempDir::new("td-vmm-install-id")?;
         let image = dir.path().join("target");
         fs::write(&image, [0; 512])?;
         let mem = File::create_new(dir.path().join("ram"))?;
-        let target = Block::install_target(&image)?;
+        mem.set_len(512)?;
+        let target = Block::install_target(&image, true)?;
         assert!(Block::open(&image, false).is_err());
         assert_eq!(target.features(), FLUSH);
         let id = [descriptor(0, 20, 2)];
         assert_eq!(target.transfer(&mem, 8, 0, &id, 0)?, (0, 21));
         assert_eq!(read_at::<20>(&mem, 0)?, *b"td-install-test\0\0\0\0\0");
+        drop(target);
+
+        let protected = Block::install_target(&image, false)?;
+        let _reader = Block::open(&image, false)?;
+        assert!(protected.disk.write_at(&[1], 0).is_err());
+        assert!(Block::open(&image, true).is_err());
+        assert_eq!(protected.features(), FLUSH | READ_ONLY);
+        assert_eq!(protected.transfer(&mem, 8, 0, &id, 0)?, (0, 21));
+        assert_eq!(read_at::<20>(&mem, 0)?, *b"td-install-test\0\0\0\0\0");
+        assert_eq!(
+            protected.transfer(&mem, 1, 0, &[descriptor(0, 512, 0)], 0)?,
+            (1, 1)
+        );
+        assert_eq!(fs::read(&image)?, [0; 512]);
         Ok(())
     }
 
