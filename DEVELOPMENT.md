@@ -667,6 +667,11 @@ it installs a signed release fixture and copies the stopped disk. A healthy
 candidate stays current across a cold boot with its attempt counter cleared.
 On the other copy, three guest-requested reboots lead to unattended rollback
 to a healthy previous deployment with the same machine identity.
+The `native-boot-uefi` step cold-boots the EFI partition produced by
+`td-install layout` and verifies boot from a second disk when the first
+has an empty EFI partition. Run it directly with
+`td-recipe-eval native-boot-uefi /absolute/path/to/td-vmm`.
+
 The `native-boot-media` step cold-boots the same hybrid ISO as a CD-ROM
 and as a raw virtio disk on td-vmm with pinned OVMF. It also boots each
 with the other discovery path disabled. All four boots must reach the

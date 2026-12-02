@@ -5568,7 +5568,6 @@ fn boot(
 
 #[derive(Clone, Copy)]
 enum FirmwareAttachment {
-    Virtio,
     /// The disk alone on an NVMe controller, as an EC2 Nitro instance's EBS
     /// root volume is presented.
     Nvme,
@@ -5692,9 +5691,7 @@ fn boot_source(
         source,
         BootSource::Firmware {
             installation_target: Some(_),
-            attachment: FirmwareAttachment::Virtio
-                | FirmwareAttachment::Nvme
-                | FirmwareAttachment::InstalledFixture,
+            attachment: FirmwareAttachment::Nvme | FirmwareAttachment::InstalledFixture,
             ..
         }
     ) {

@@ -483,8 +483,8 @@ recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	unchecked-growth-or-clone	61
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/build_iso.rs	allocating-conversion	12
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/build_iso.rs	allocation-macro	28
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/build_iso.rs	unchecked-growth-or-clone	2
-recipes/src/bin/td_recipe_eval/checks/qemu_boot/efi.rs	allocating-conversion	16
-recipes/src/bin/td_recipe_eval/checks/qemu_boot/efi.rs	allocation-macro	24
+recipes/src/bin/td_recipe_eval/checks/qemu_boot/efi.rs	allocating-conversion	13
+recipes/src/bin/td_recipe_eval/checks/qemu_boot/efi.rs	allocation-macro	21
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/efi.rs	unchecked-growth-or-clone	20
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/encrypted.rs	allocating-constructor	5
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/encrypted.rs	allocating-conversion	28

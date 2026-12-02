@@ -2181,38 +2181,20 @@ cluster; the installer does not carry a separately maintained parser.
 The existing QEMU system oracle boots with `-kernel` and stays. It is the
 fast path and it tests the deployment machinery, not the firmware.
 
-A **second** oracle boots the real thing: `-M q35` with an OVMF pflash
-code/vars pair, the vars a writable per-run copy. It needs no new host
-dependency — the qemu that `find_qemu()` already locates ships
-`edk2-x86_64-code.fd` and `edk2-i386-vars.fd` under its own `share/qemu` — so
-the firmware is located relative to that binary and its absence is a loud
-failure, as `find_qemu`'s is. This bundling is host-package-specific;
-matching distro OVMF paths are also tried;
-`TD_QEMU_EFI_CODE` and `TD_QEMU_EFI_VARS` can select an explicit pair
-(both or neither). The pair must have Secure Boot disabled and emit the
-EDK II BdsDxe disk-lookup diagnostic used by the negative control. The tool
-checks bounded regular files; it cannot infer those firmware policies from
-the bytes. Firmware is solely a host test input.
+`td-recipe-eval native-boot-uefi /absolute/path/to/td-vmm` exercises the
+firmware entry and initrd handoff. The source-built `td-install layout`
+populates the EFI system partition on an exclusively created private 6 GiB
+disk with the declared kernel and its diagnostic initramfs. Pinned OVMF
+on KVM must boot that disk twice to `TD-USERLAND-OK`, first writable,
+then read-only. Each boot starts with fresh firmware variables.
 
-The initial `td-recipe-eval qemu-boot-uefi [linux-x86-64]` increment
-proves the firmware entry and initrd handoff with the recipe's tiny
-td-sh initramfs. It builds and runs the source-built `td-install` on
-an exclusively created private 6 GiB sparse disk, populating the ESP
-from the kernel recipe. It starts q35, on KVM alone unless
-`TD_QEMU_ACCEL=tcg` (`checks/accel.rs`), with cold per-run variables
-and the disk writable, and requires the real userspace marker without
-`-kernel`, `-initrd` or `-append`. The same disk must pass a second cold
-boot with another fresh variables copy and the disk read-only. A second
-disk laid out with an empty ESP must remain without that marker for the
-bounded negative observation and emit BdsDxe's `Not Found` refusal for
-the `UEFI Misc Device` boot attempt. The positive leg runs first to
-reject a broken firmware pair promptly. The pair-or-none layout
-interface makes the negative control an empty ESP, rather than an ESP
-containing only INITRD. No disk destination is accepted from the
-operator. Only the installed disk is attached. This proves the
-installer's EFI file path with a tiny diagnostic initramfs; it does not
-format Btrfs, run installation inside a guest, or boot a system
-deployment. The full deployment oracle described below remains required.
+Two further boots attach a second read-only disk in a fixed slot. Its
+initramfs reports a distinct marker. With the populated disk first,
+firmware must still boot the first disk. Replacing only the first disk
+with a `td-install layout` disk containing an empty EFI system partition
+must reach the second disk's marker. A silent or stalled guest fails.
+The test owns all disk paths. The full deployment oracle below exercises
+Btrfs formatting, installation inside the guest and installed deployments.
 
 `td-recipe-eval native-install` and `qemu-install` share a guest installation fixture,
 [td-install-qemu-test](../td-install-qemu-test/DESIGN.md). Its source-built

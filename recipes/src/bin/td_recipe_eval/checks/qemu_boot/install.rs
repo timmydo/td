@@ -3852,22 +3852,20 @@ mod tests {
 
     #[test]
     fn additional_target_requires_source_media_before_any_firmware_io() {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let scratch = Scratch {
-            dir: create_scratch_dir(&env::temp_dir(), &SEQ).unwrap(),
-        };
-        let target = TargetDisk::create(&scratch.dir, "target.img").unwrap();
+        let scratch =
+            release_delivery::fixture_temp::TempDir::new("td-install-target-source").unwrap();
+        let target = TargetDisk::create(scratch.path(), "target.img").unwrap();
         let absent = Path::new("/td-install-fixture-absent");
         let result = boot_source(
             "/td-install-fixture-no-qemu",
             BootSource::Firmware {
                 code: absent,
                 vars: absent,
-                attachment: FirmwareAttachment::Virtio,
+                attachment: FirmwareAttachment::Nvme,
                 installation_target: Some(&target),
             },
             plan(absent, true, protocol::INSTALL_MARKER),
-            &scratch.dir,
+            scratch.path(),
             Duration::from_secs(1),
         );
         assert_eq!(

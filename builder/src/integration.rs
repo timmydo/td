@@ -14,9 +14,11 @@ pub(crate) const GOAL: &str = "integration";
 
 pub(crate) const POSTGRES: &str = "postgres-integration";
 pub(crate) const POSTGRES_PACKAGE: &str = "postgresql-x86-64-test";
+const NATIVE_UEFI: &str = "native-boot-uefi";
 const NATIVE_MEDIA: &str = "native-boot-media";
 const NATIVE_INSTALL: &str = "native-install";
 const NATIVE_SERVER: &str = "native-boot-server";
+const NATIVE_BOOTS: &[&str] = &[NATIVE_SERVER, NATIVE_MEDIA, NATIVE_UEFI, NATIVE_INSTALL];
 const VM_WORKSPACE: &str = "vm-workspace";
 const VM_LIFECYCLE: &str = "vm-lifecycle";
 
@@ -54,6 +56,11 @@ const STEPS: &[Step] = &[
         name: NATIVE_SERVER,
         argv: &[],
         proves: "OVMF cold-boots the published server disk and optical live ISO on KVM and a peer logs in with each baked key; the KVM server provisions a NoCloud seed, obtains an isolated DHCP lease and DNS answer, provisions Azure and EC2 against private metadata peers and verifies provisioned and metadata keys over guest-to-guest SSH, retains Btrfs state after power loss, keeps a healthy candidate across reboot and rolls a failed candidate back",
+    },
+    Step {
+        name: NATIVE_UEFI,
+        argv: &[],
+        proves: "pinned firmware boots the EFI partition written by td-install twice and selects a separate bootable disk when the first EFI partition is empty",
     },
     Step {
         name: NATIVE_MEDIA,
@@ -122,6 +129,14 @@ const STEPS: &[Step] = &[
         proves: "the installer installs the system from its medium and it boots",
     },
 ];
+
+fn uses_image_memo(name: &str) -> bool {
+    !NATIVE_BOOTS.contains(&name)
+        && !matches!(
+            name,
+            "warm" | VM_WORKSPACE | VM_LIFECYCLE | POSTGRES | POSTGRES_PACKAGE
+        )
+}
 
 /// What `ready` prints when a branch leaves this tier to main.
 pub(crate) fn deferred_note() -> String {
@@ -250,19 +265,7 @@ pub(crate) fn run(root: &Path, eval: &str) -> i32 {
     }
     let every_hit = STEPS
         .iter()
-        .filter(|step| {
-            !matches!(
-                step.name,
-                "warm"
-                    | NATIVE_MEDIA
-                    | NATIVE_INSTALL
-                    | NATIVE_SERVER
-                    | VM_WORKSPACE
-                    | VM_LIFECYCLE
-                    | POSTGRES
-                    | POSTGRES_PACKAGE
-            )
-        })
+        .filter(|step| uses_image_memo(step.name))
         .all(|step| matches!(ask_memo(root, eval, step.name), Memo::Hit(_)));
     let mut results: Vec<(&str, Outcome, Duration)> = Vec::new();
     for step in STEPS {
@@ -271,9 +274,8 @@ pub(crate) fn run(root: &Path, eval: &str) -> i32 {
                 println!(">> {GOAL}: warm skipped — every image oracle answers from the memo");
                 continue;
             }
-            "warm" | NATIVE_MEDIA | NATIVE_INSTALL | NATIVE_SERVER | VM_WORKSPACE
-            | VM_LIFECYCLE | POSTGRES | POSTGRES_PACKAGE => Memo::Unasked,
-            name => ask_memo(root, eval, name),
+            name if uses_image_memo(name) => ask_memo(root, eval, name),
+            _ => Memo::Unasked,
         };
         match &memo {
             Memo::Hit(key) => {
@@ -346,10 +348,7 @@ fn run_step(root: &Path, eval: &str, step: &Step) -> Outcome {
                 return Outcome::Fail;
             }
         }
-    } else if matches!(
-        step.name,
-        VM_LIFECYCLE | NATIVE_SERVER | NATIVE_MEDIA | NATIVE_INSTALL
-    ) {
+    } else if step.name == VM_LIFECYCLE || NATIVE_BOOTS.contains(&step.name) {
         return run_kvm_step(root, eval, step.name);
     } else if step.name == VM_WORKSPACE {
         return run_vm_cases(root, None);
@@ -387,7 +386,7 @@ fn run_kvm_step(root: &Path, eval: &str, step: &str) -> Outcome {
                 return Outcome::Fail;
             }
         };
-    if matches!(step, NATIVE_SERVER | NATIVE_MEDIA | NATIVE_INSTALL) {
+    if NATIVE_BOOTS.contains(&step) {
         let mut command = Command::new(eval);
         command.arg(step).arg(binary);
         return run_command(root, step, command);
@@ -490,37 +489,17 @@ fn verdict(results: &[(&str, Outcome, Duration)]) -> (String, i32) {
         1
     } else if oracles
         .iter()
-        .filter(|r| {
-            !matches!(
-                r.0,
-                NATIVE_MEDIA
-                    | NATIVE_INSTALL
-                    | NATIVE_SERVER
-                    | VM_WORKSPACE
-                    | VM_LIFECYCLE
-                    | POSTGRES
-                    | POSTGRES_PACKAGE
-            )
-        })
+        .filter(|r| uses_image_memo(r.0))
         .all(|r| r.1 == Outcome::HostGap)
         || results.iter().any(|r| {
-            matches!(
-                r.0,
-                VM_LIFECYCLE | NATIVE_SERVER | NATIVE_MEDIA | NATIVE_INSTALL
-            ) && r.1 == Outcome::HostGap
+            (r.0 == VM_LIFECYCLE || NATIVE_BOOTS.contains(&r.0)) && r.1 == Outcome::HostGap
         })
     {
         td_engine::exit::EXIT_UNPROVISIONED
-    } else if [
-        POSTGRES,
-        POSTGRES_PACKAGE,
-        VM_WORKSPACE,
-        NATIVE_SERVER,
-        NATIVE_MEDIA,
-        NATIVE_INSTALL,
-    ]
-    .iter()
-    .all(|name| results.iter().any(|r| r.0 == *name && r.1 == Outcome::Pass))
+    } else if [POSTGRES, POSTGRES_PACKAGE, VM_WORKSPACE]
+        .iter()
+        .chain(NATIVE_BOOTS)
+        .all(|name| results.iter().any(|r| r.0 == *name && r.1 == Outcome::Pass))
     {
         0
     } else {
@@ -582,6 +561,7 @@ mod tests {
             (VM_WORKSPACE, Outcome::Pass, s(1)),
             (NATIVE_SERVER, Outcome::Pass, s(1)),
             (NATIVE_MEDIA, Outcome::Pass, s(1)),
+            (NATIVE_UEFI, Outcome::Pass, s(1)),
             (NATIVE_INSTALL, Outcome::Pass, s(1)),
             ("warm", Outcome::Pass, s(1)),
             ("qemu-boot-system", Outcome::Pass, s(600)),
@@ -591,7 +571,7 @@ mod tests {
         assert_eq!(code, 0);
         assert!(
             line.contains(
-                "of 16 oracle(s), 7 passed (0 from the memo), 1 unprovisioned, 0 failed, 8 not run"
+                "of 17 oracle(s), 8 passed (0 from the memo), 1 unprovisioned, 0 failed, 8 not run"
             ),
             "{line}"
         );
@@ -604,6 +584,7 @@ mod tests {
             VM_WORKSPACE,
             NATIVE_SERVER,
             NATIVE_MEDIA,
+            NATIVE_UEFI,
             NATIVE_INSTALL,
         ] {
             let available: Vec<_> = one_ran.iter().copied().filter(|r| r.0 != missing).collect();
@@ -616,7 +597,7 @@ mod tests {
         let (line, code) = verdict(&warm_gap);
         assert_eq!(code, td_engine::exit::EXIT_UNPROVISIONED);
         assert!(
-            line.contains("0 passed (0 from the memo), 0 unprovisioned, 0 failed, 16 not run"),
+            line.contains("0 passed (0 from the memo), 0 unprovisioned, 0 failed, 17 not run"),
             "{line}"
         );
         // Every oracle from the memo, warm skipped: a pass that booted nothing,
@@ -627,6 +608,7 @@ mod tests {
             (VM_WORKSPACE, Outcome::Pass, s(1)),
             (NATIVE_SERVER, Outcome::Pass, s(1)),
             (NATIVE_MEDIA, Outcome::Pass, s(1)),
+            (NATIVE_UEFI, Outcome::Pass, s(1)),
             (NATIVE_INSTALL, Outcome::Pass, s(1)),
             ("qemu-boot-system", Outcome::Memo, s(0)),
             ("qemu-boot-server", Outcome::Memo, s(0)),
@@ -641,7 +623,7 @@ mod tests {
         let (line, code) = verdict(&all_memo);
         assert_eq!(code, 0);
         assert!(
-            line.contains("15 passed (9 from the memo), 0 unprovisioned"),
+            line.contains("16 passed (9 from the memo), 0 unprovisioned"),
             "{line}"
         );
         assert_eq!(Outcome::Memo.word(), "memo");

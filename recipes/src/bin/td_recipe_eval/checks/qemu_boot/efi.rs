@@ -1,100 +1,111 @@
 //! Host firmware oracle; its disposable disk never names an operator device.
 use super::*;
 const DISK_BYTES: u64 = 6 * 1024 * 1024 * 1024;
-const NEGATIVE_SECONDS: u64 = 20;
+const FALLBACK_MARKER: &str = "TD-EFI-FALLBACK-OK";
 const MAX_INPUT: u64 = 256 * 1024 * 1024;
 
-pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
-    let qemu = find_qemu()?;
-    let (code, vars_template) = firmware(&qemu)?;
+pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
+    use native_console::{boot_to_marker, error, AfterMarker};
+    use native_server::child;
+    let scratch =
+        release_delivery::fixture_temp::TempDir::new_in(runner.scratch_dir(), "efi-layout")
+            .map_err(|e| error("create EFI layout fixture", e))?;
+    let root = scratch.path();
+    let (code, vars) = native_server::firmware(runner, root)?;
     let (kernel, initramfs) = build_kernel(runner)?;
     runner.prepare_recipe_target("td-install")?;
-    let build_out = runner.build_plan("td-install")?;
-    let installer = runner
-        .ladder_out_from(&build_out, "td-install")?
-        .join("bin/td-install");
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let scratch = Scratch {
-        dir: create_scratch_dir(runner.scratch_dir(), &SEQ)?,
-    };
-    println!("   [qemu-boot-uefi] kernel: {}\n      initramfs: {}\n      firmware: {}\n      vars template: {}",
-        kernel.display(), initramfs.display(), code.display(), vars_template.display());
-    for (phase, present) in [("boot", true), ("reboot", true), ("missing", false)] {
-        let disk = scratch
-            .dir
-            .join(if present { "boot.img" } else { "missing.img" });
-        if phase != "reboot" {
-            write_disk(&installer, &disk, &kernel, &initramfs, present)?;
+    let built = runner.build_plan("td-install")?;
+    let installer = child(
+        &runner.ladder_out_from(&built, "td-install")?,
+        "bin/td-install",
+    )?;
+    let populated = child(root, "boot.img")?;
+    let empty = child(root, "empty.img")?;
+    let fallback = child(root, "fallback.img")?;
+    write_disk(&installer, &populated, Some((&kernel, &initramfs)))?;
+
+    let boot = |phase: &str, primary: &Path, access: &str, with_fallback: bool, marker: &str| {
+        println!("   [native-boot-uefi] {phase}");
+        let mut command = Command::new(vmm);
+        command
+            .arg("--ovmf")
+            .arg(&code)
+            .arg(&vars)
+            .args(["--memory-mib", "512", access])
+            .arg(primary);
+        if with_fallback {
+            command.arg("--seed-ro").arg(&fallback);
         }
-        let vars = scratch.dir.join(format!("{phase}-vars.fd"));
-        copy_input(&vars_template, &vars)?;
-        println!("   [qemu-boot-uefi] {phase}: cold firmware boot, EFI entry present: {present}");
-        let result = boot_source(
-            &qemu,
-            BootSource::Firmware {
-                code: &code,
-                vars: &vars,
-                attachment: FirmwareAttachment::Virtio,
-                installation_target: None,
-            },
-            BootPlan {
-                disk: Some(BootDisk::new(&disk, phase != "boot")),
-                seed: None,
-                mem: "512",
-                target_marker: MARKER,
-                kill_on_marker: true,
-                extra_append: "",
-                user_net: false,
-                audio: false,
-                physical_input: None,
-                capture_firefox_audio: false,
-                audio_switch: None,
-                tpm_socket: None,
-                side_channel: None,
-                answers: None,
-                cut: false,
-                keep_console: None,
-                screens: None,
-                devices: Devices::ALL,
-                screen: None,
-                shell: None,
-                host_login: None,
-            },
-            &scratch.dir,
-            if present {
-                boot_timeout()
-            } else {
-                Duration::from_secs(NEGATIVE_SECONDS)
-            },
-        )?;
-        if result.evidence.target != present {
-            return Err(format!(
-                "UEFI entry present={present}, userspace marker={} — {}\n{}",
-                result.evidence.target,
-                result.reason,
-                tail(&result.console, 60),
-            ));
-        }
-        // A missing executable should leave firmware running, not crash QEMU.
-        if !present
-            && (result.exited_clean
-                || result.elapsed < Duration::from_secs(NEGATIVE_SECONDS)
-                || !missing_entry_observed(&result.console))
+        let result = boot_to_marker(command, marker, boot_timeout(), AfterMarker::AllowReset)
+            .map_err(|reason| error(phase, reason))?;
+        let other = if marker == MARKER {
+            FALLBACK_MARKER
+        } else {
+            MARKER
+        };
+        if result
+            .console
+            .lines()
+            .any(|line| reports_marker(line, other))
         {
-            return Err(format!("missing-entry firmware did not complete the expected refusal (elapsed {:?}) — {}\n{}",
-                result.elapsed, result.reason, tail(&result.console, 60)));
+            return Err(error(phase, "both boot disks reported userspace"));
         }
-    }
-    println!("PASS: x86-64 UEFI boots td-install's GPT/FAT BOOTX64.EFI and INITRD twice to {MARKER}; missing-entry control has no userspace marker");
+        Ok(())
+    };
+    boot(
+        "writable installed ESP",
+        &populated,
+        "--disk-rw",
+        false,
+        MARKER,
+    )?;
+    boot(
+        "read-only installed ESP",
+        &populated,
+        "--disk-ro",
+        false,
+        MARKER,
+    )?;
+    let rescue_initrd = child(root, "fallback.cpio")?;
+    fallback_initramfs(&initramfs, &rescue_initrd)?;
+    write_disk(&installer, &fallback, Some((&kernel, &rescue_initrd)))?;
+    write_disk(&installer, &empty, None)?;
+    boot(
+        "populated ESP precedes fallback",
+        &populated,
+        "--disk-ro",
+        true,
+        MARKER,
+    )?;
+    boot(
+        "empty ESP yields to fallback",
+        &empty,
+        "--disk-ro",
+        true,
+        FALLBACK_MARKER,
+    )?;
+    println!("PASS: td-install's EFI layout boots twice and firmware passes an empty ESP to the next bootable disk");
     Ok(())
 }
 
-fn missing_entry_observed(console: &str) -> bool {
-    console.lines().any(|line| {
-        line.contains("BdsDxe: failed to load Boot")
-            && line.contains("\"UEFI Misc Device\"")
-            && line.ends_with(": Not Found")
-    })
+fn fallback_initramfs(source: &Path, destination: &Path) -> Result<(), String> {
+    use td_engine::cpio::{self, Entry, Kind};
+    copy_input(source, destination)?;
+    let length = fs::metadata(destination)
+        .map_err(|e| native_console::error("fallback initramfs metadata", e))?
+        .len();
+    let length = usize::try_from(length)
+        .map_err(|e| native_console::error("fallback initramfs length", e))?;
+    let init = td_engine::allocation::format(format_args!(
+        "#!/bin/sh\necho {FALLBACK_MARKER}\nexec /bin/td-init reboot -f\n"
+    ))
+    .map_err(|_| String::new())?;
+    let archive = cpio::build(&[Entry {
+        name: "init",
+        mode: 0o755,
+        kind: Kind::File(init.as_bytes()),
+    }])?;
+    append_initramfs(destination, length, &archive)
 }
 
 pub(crate) fn firmware(qemu: &str) -> Result<(PathBuf, PathBuf), String> {
@@ -173,9 +184,7 @@ pub(super) fn copy_input(source: &Path, destination: &Path) -> Result<(), String
 fn write_disk(
     installer: &Path,
     path: &Path,
-    kernel: &Path,
-    initramfs: &Path,
-    present: bool,
+    boot_files: Option<(&Path, &Path)>,
 ) -> Result<(), String> {
     // The source-built installer receives only an exclusively created scratch
     // file. Firmware subsequently reads exactly those bytes, with no media.
@@ -194,7 +203,7 @@ fn write_disk(
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::null());
-    if present {
+    if let Some((kernel, initramfs)) = boot_files {
         command.arg(kernel).arg(initramfs);
     }
     let status = command
@@ -505,14 +514,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn negative_requires_the_firmware_disk_lookup_refusal() {
-        assert!(missing_entry_observed("BdsDxe: failed to load Boot0001 \"UEFI Misc Device\" from PciRoot(0x0)/Pci(0x2,0x0): Not Found\r\n"));
-        assert!(!missing_entry_observed(""));
-        assert!(!missing_entry_observed("UEFI Interactive Shell v2.2"));
-        assert!(!missing_entry_observed("BdsDxe: failed to load Boot0001 \"UEFI Misc Device\" from PciRoot(0x0): Security Violation"));
-    }
-
-    #[test]
     fn flash_paths_preserve_literal_commas_and_units() {
         assert_eq!(
             pflash_arg(Path::new("/scratch/a,b/code.fd"), 0, true),
@@ -692,22 +693,10 @@ mod tests {
 
     #[test]
     fn disk_creation_refuses_an_existing_destination() {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let scratch = Scratch {
-            dir: create_scratch_dir(&env::temp_dir(), &SEQ).unwrap(),
-        };
-        let source = scratch.dir.join("source");
-        let disk = scratch.dir.join("disk");
-        fs::write(&source, b"input").unwrap();
+        let scratch = release_delivery::fixture_temp::TempDir::new("td-efi-exclusive").unwrap();
+        let disk = scratch.path().join("disk");
         fs::write(&disk, b"preserve").unwrap();
-        assert!(write_disk(
-            Path::new("/does-not-exist/td-install"),
-            &disk,
-            &source,
-            &source,
-            true
-        )
-        .is_err());
+        assert!(write_disk(Path::new("/does-not-exist/td-install"), &disk, None).is_err());
         assert_eq!(fs::read(&disk).unwrap(), b"preserve");
     }
 }

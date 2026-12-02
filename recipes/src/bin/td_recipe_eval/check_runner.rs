@@ -712,17 +712,6 @@ pub fn qemu_boot_cli(args: &[String]) -> Result<(), String> {
     qemu_kernel_cli(args, "qemu-boot", &[], crate::checks::qemu_boot::run)
 }
 
-/// Cold host-firmware oracle; no direct kernel or initrd injection.
-pub fn qemu_boot_uefi_cli(args: &[String]) -> Result<(), String> {
-    crate::checks::accel::headless_from_env()?;
-    qemu_kernel_cli(
-        args,
-        "qemu-boot-uefi",
-        &["td-install"],
-        crate::checks::qemu_boot::efi::run,
-    )
-}
-
 /// Install a signed tiny fixture inside QEMU, then boot without its media.
 pub fn qemu_install_cli(args: &[String]) -> Result<(), String> {
     crate::checks::accel::headless_from_env()?;
@@ -1227,6 +1216,10 @@ pub fn native_boot_cli(command: &str, args: &[String]) -> Result<(), String> {
                     "td-jail-seccomp-probe",
                 ],
                 crate::checks::qemu_boot::native_server::run,
+            ),
+            "native-boot-uefi" => (
+                &["linux-x86-64", "td-install", "ovmf-test-firmware"],
+                crate::checks::qemu_boot::efi::run,
             ),
             "native-boot-media" => (
                 &["linux-x86-64", "ovmf-test-firmware"],
@@ -10275,9 +10268,7 @@ chmod 755 '{}'
         }
         assert_eq!(
             kernel_delegates,
-            ["qemu_boot_cli", "qemu_boot_uefi_cli", "qemu_install_cli"]
-                .into_iter()
-                .collect()
+            ["qemu_boot_cli", "qemu_install_cli"].into_iter().collect()
         );
         for delegate in kernel_delegates {
             assert!(
@@ -11707,7 +11698,6 @@ chmod 755 '{}'
             "qemu_boot_server_cli",
             "native_boot_cli",
             "qemu_boot_system_cli",
-            "qemu_boot_uefi_cli",
             "qemu_deploy_rollback_cli",
             "qemu_admin_update_cli",
             "qemu_remote_desktop_cli",
