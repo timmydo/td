@@ -358,46 +358,6 @@ fn add_td_term_environment(
     Ok(())
 }
 
-/// Points the command's `TMPDIR` at `~/.tmp` in place of the jail's
-/// `/tmp`, a 256 MiB tmpfs (DESIGN.md, "Temporary files"), or leaves the
-/// environment as it is when that directory cannot be had.
-fn add_temporary_directory(
-    environment: &mut Vec<(OsString, OsString)>,
-    home: &Path,
-) -> io::Result<()> {
-    let Some(dir) = temporary_directory(home) else {
-        return Ok(());
-    };
-    environment.retain(|(k, _)| k != "TMPDIR");
-    td_alloc::push(environment, (crate::owned("TMPDIR")?.into(), dir)).map_err(crate::refused)
-}
-
-/// `~/.tmp`, created 0700 when absent and set to 0700 when it has another
-/// mode. None when it cannot be created or is not a directory the home's
-/// owner owns (a link, a file), so a damaged one never costs the sandbox
-/// a shell.
-fn temporary_directory(home: &Path) -> Option<OsString> {
-    use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    let mut bytes = td_alloc::copy(home.as_os_str().as_bytes()).ok()?;
-    td_alloc::extend_from_slice(&mut bytes, b"/.tmp").ok()?;
-    let dir = OsString::from_vec(bytes);
-    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(_) => return None,
-    }
-    let owner = std::fs::symlink_metadata(home).ok()?.uid();
-    let found = std::fs::symlink_metadata(&dir).ok()?;
-    if !found.is_dir() || found.uid() != owner {
-        return None;
-    }
-    if found.mode() & 0o7777 != 0o700 {
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok()?;
-    }
-    Some(dir)
-}
-
 pub fn inside(arguments: Vec<OsString>) -> io::Result<u8> {
     if std::env::current_exe()? != Path::new("/opt/workspace/bin/td-sandbox") {
         return Err(err("internal entry requires the workspace jail"));
@@ -428,7 +388,6 @@ pub fn inside(arguments: Vec<OsString>) -> io::Result<u8> {
     environment.retain(|(k, _)| k != "PATH" && k != "TERM");
     add_td_term_environment(&mut environment, terminal, &term)?;
     environment.extend([("PATH".into(), path), ("TERM".into(), term)]);
-    add_temporary_directory(&mut environment, &home)?;
     for ca in ["/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem"] {
         if Path::new(ca).is_file() {
             environment.extend([
@@ -594,74 +553,6 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
     use std::time::Instant;
-
-    #[test]
-    fn temporary_files_go_to_the_accounts_own_private_directory() -> io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let home = td_fs::TempDir::new("sandbox-tmpdir")?;
-        let dir = home.join(".tmp");
-        assert_eq!(
-            temporary_directory(&home),
-            Some(dir.clone().into_os_string())
-        );
-        assert_eq!(std::fs::metadata(&dir)?.mode() & 0o7777, 0o700);
-        std::fs::write(dir.join("kept"), b"x")?;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
-        assert_eq!(
-            temporary_directory(&home),
-            Some(dir.clone().into_os_string())
-        );
-        assert_eq!(std::fs::metadata(&dir)?.mode() & 0o7777, 0o700);
-        assert!(
-            dir.join("kept").exists(),
-            "an existing ~/.tmp keeps its files"
-        );
-
-        let linked = td_fs::TempDir::new("sandbox-tmpdir-link")?;
-        std::os::unix::fs::symlink(home.path(), linked.join(".tmp"))?;
-        assert_eq!(temporary_directory(&linked), None);
-        let file = td_fs::TempDir::new("sandbox-tmpdir-file")?;
-        std::fs::write(file.join(".tmp"), b"")?;
-        assert_eq!(temporary_directory(&file), None);
-        Ok(())
-    }
-
-    /// td-jail starts the entry with exactly these (td-jail/src/workspace.rs,
-    /// APPLICATIONS.md §C), TMPDIR=/tmp among them: the command's replaces
-    /// it, once, or the jail's stays when ~/.tmp cannot be had.
-    #[test]
-    fn the_command_gets_tmpdir_on_disk_in_place_of_the_jails() -> io::Result<()> {
-        let jail = |home: &Path| -> Vec<(OsString, OsString)> {
-            [
-                ("HOME", home.as_os_str()),
-                ("LANG", "C.UTF-8".as_ref()),
-                ("PATH", "/bin".as_ref()),
-                ("TERM", "dumb".as_ref()),
-                ("TMPDIR", "/tmp".as_ref()),
-            ]
-            .into_iter()
-            .map(|(k, v)| (k.into(), v.to_os_string()))
-            .collect()
-        };
-        let tmpdir = |env: &[(OsString, OsString)]| -> Vec<OsString> {
-            env.iter()
-                .filter(|(k, _)| k == "TMPDIR")
-                .map(|(_, v)| v.clone())
-                .collect()
-        };
-        let home = td_fs::TempDir::new("sandbox-tmpdir-env")?;
-        let mut env = jail(&home);
-        add_temporary_directory(&mut env, &home)?;
-        assert_eq!(tmpdir(&env), [home.join(".tmp").into_os_string()]);
-        assert_eq!(env.len(), 5);
-
-        let broken = td_fs::TempDir::new("sandbox-tmpdir-env-broken")?;
-        std::fs::write(broken.join(".tmp"), b"")?;
-        let mut env = jail(&broken);
-        add_temporary_directory(&mut env, &broken)?;
-        assert_eq!(tmpdir(&env), [OsString::from("/tmp")]);
-        Ok(())
-    }
 
     #[test]
     fn td_term_pty_advertises_color_and_its_terminfo_database() {

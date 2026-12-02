@@ -145,7 +145,7 @@ fn unshare_path(home: &Path, given_home: &Path, path: &Path) -> io::Result<Strin
 }
 
 /// What root answered a creation: the account, or that a sandbox of the
-/// name already holds files in its home or grant rows, which root never
+/// name already holds files or grant rows, which root never
 /// creates over.
 enum Created {
     New(u32),
@@ -164,7 +164,7 @@ fn ask_create(name: &str, intake: &impl Intake) -> io::Result<Created> {
 fn explain(name: &str, e: io::Error) -> io::Error {
     match e.to_string().as_str() {
         intake::EXISTS => failure(format_args!(
-            "root already holds a sandbox named {name}, with files in its home or grants: \
+            "root already holds a sandbox named {name}, with files or grants: \
              `td-sandbox adopt {name}` records it here, `td-sandbox delete {name}` discards it"
         )),
         intake::DELETED => failure(format_args!(

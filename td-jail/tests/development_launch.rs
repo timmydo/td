@@ -1,5 +1,4 @@
-//! Live development-profile boundary checks. TMPDIR must be outside /tmp,
-//! which workspace admission reserves, for example this worktree's scratch.
+//! Live development-profile boundary checks.
 #![forbid(unsafe_code)]
 
 #[path = "support/i386.rs"]
@@ -36,9 +35,10 @@ fn nested_probe_foreign_calls_are_fixed() {
 }
 
 #[test]
-#[ignore = "requires user namespaces and TMPDIR inside the worktree scratch"]
+#[ignore = "requires user namespaces"]
 fn development_shares_host_network_and_hides_ungranted_files() -> Result<(), Box<dyn Error>> {
-    let owned = td_fs::TempDir::new("development")?;
+    let parent = fs::canonicalize(env!("CARGO_TARGET_TMPDIR"))?;
+    let owned = td_fs::TempDir::new_in(&parent, "development")?;
     let base = fs::canonicalize(owned.path())?;
     for name in ["home", "tree"] {
         fs::create_dir(base.join(name))?;

@@ -96,14 +96,9 @@ pub const KVM_DEVICE: &str = "/dev/kvm";
 pub const KVM_RDEV: u64 = (10 << 8) | 232;
 pub const KVM_SPEC_SUFFIX: &str = ".kvm";
 pub const KVM_REQUEST_PREFIX: &str = "kvm ";
-/// The directory below `DIRECTORY` holding each workspace account's
-/// scratch tree, named by its uid: the persistent `/tmp`, `/var/tmp`,
-/// `/dev/shm` and `/run` of its jails, outside its home, since a jail's
-/// directories may not nest (td-authd/DESIGN.md, "Workload account
-/// ledger"). A sandbox has none.
+/// Root's directory of per-account scratch trees, each named by uid.
 pub const SCRATCH: &str = "workload-scratch";
-/// A scratch tree's directories, in the order td-jail binds a spec's
-/// scratch lines at `/tmp`, `/var/tmp`, `/dev/shm` and `/run`.
+/// The fixed on-disk layout, also understood by the previous deployment.
 pub const SCRATCH_NAMES: &[&str] = &["tmp", "var-tmp", "shm", "run"];
 
 /// Which of td-agent's slot pools a workspace slot belongs to.
@@ -277,12 +272,13 @@ impl Kind {
         std::path::PathBuf::from(format!("{DIRECTORY}/{}/{uid}", self.homes()))
     }
 
-    /// Whether root makes this kind's accounts a scratch tree below
-    /// `SCRATCH`: a workspace's, whose tools run one jail per call and
-    /// keep their temporary files and background jobs between them. A
-    /// sandbox's shell is one launch, whose own temporary trees serve it.
-    pub fn scratch(self) -> bool {
-        matches!(self, Self::Workspace)
+    /// The on-disk directories this kind mounts in its development jail.
+    pub fn scratch_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Sandbox => &["tmp", "var-tmp"],
+            Self::Workspace => SCRATCH_NAMES,
+            Self::Application => &[],
+        }
     }
 
     /// The part of `uids` allocation draws from.

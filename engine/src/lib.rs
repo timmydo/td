@@ -548,15 +548,12 @@ mod account_ledger_reader {
         assert_eq!(every, WORKLOAD_KIND_ROWS);
     }
 
-    /// Only a workspace's account has a scratch tree, whose directories
-    /// stand in td-jail's order of its persistent scratch targets: `/tmp`,
-    /// `/var/tmp`, `/dev/shm` and `/run`.
     #[test]
-    fn only_a_workspace_has_a_scratch_tree() {
+    fn scratch_directories_follow_the_account_kind() {
         use crate::workload_accounts::{Kind, SCRATCH, SCRATCH_NAMES};
-        assert!(Kind::Workspace.scratch());
-        assert!(!Kind::Sandbox.scratch());
-        assert!(!Kind::Application.scratch());
+        assert_eq!(Kind::Workspace.scratch_names(), SCRATCH_NAMES);
+        assert_eq!(Kind::Sandbox.scratch_names(), ["tmp", "var-tmp"]);
+        assert!(Kind::Application.scratch_names().is_empty());
         assert_eq!(SCRATCH_NAMES, ["tmp", "var-tmp", "shm", "run"]);
         assert_ne!(SCRATCH, Kind::Workspace.homes());
     }

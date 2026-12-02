@@ -712,6 +712,17 @@ where
     if let Caller::Account(kind) = caller {
         require_account_spec(&spec, kind, uid)?;
         spec.account_private = true;
+        if kind == Kind::Sandbox {
+            let tree = PathBuf::from(crate::text(format_args!(
+                "{}/{}/{uid}",
+                crate::workload_accounts::DIRECTORY,
+                crate::workload_accounts::SCRATCH
+            ))?);
+            for name in kind.scratch_names() {
+                crate::allocation::push(&mut spec.scratch, joined(&tree, name.as_ref())?)
+                    .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+            }
+        }
         let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
         // A workspace binds, and examines, only the views its spec's lines
         // name: another running instance's may be released or published
@@ -928,8 +939,8 @@ fn configuration_installed(config: &Path) -> io::Result<bool> {
 }
 
 /// A ledger caller's spec, which root wrote: the account's own home. A
-/// sandbox's names no directory, since the account has none of its own and
-/// reaches the human's through every view its manifest lists. A
+/// sandbox's spec names no directory. The ledger uid determines its scratch
+/// sources and its manifest lists every view of the human's directories. A
 /// workspace's may name the four persistent scratch directories of its own
 /// tree, in their order (`account_scratch`), and directories of the human's
 /// by role, each of which must be a view its manifest lists

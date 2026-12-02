@@ -799,7 +799,7 @@ adds the lowest uid of 66560 through 98303 that no row of any kind holds
 and that no retained principal row (of any owner), passwd uid or gid,
 group gid, entry of `/var/lib/td/applications` or `/var/lib/td/workloads`,
 `td-app-UID` or `td-workload-UID` cgroup at the unified root,
-`/run/user/UID` entry or workspace scratch tree below
+`/run/user/UID` entry or workload scratch tree below
 `/var/lib/td/workload-scratch` names: one taken set for every kind, so
 a uid one kind left behind is never another's. Each directory is read
 under the lock, listed without following links, its names taken in
@@ -891,23 +891,18 @@ this allocation added, an existing home, delegation or `/run/user/UID`
 the account owns refuses, as for an application. A failed preparation
 leaves the row, and the next allocation completes it.
 
-A workspace's account also gets a scratch tree, the persistent `/tmp`,
-`/var/tmp`, `/dev/shm` and `/run` of its jails, which td-agent's tools
-need between calls, each call one jail, for temporary files and
-background jobs. It lies outside the home, since td-jail refuses a
-spec whose directories nest. A sandbox's shell is one launch, served by
-its jail's own temporary trees and a `TMPDIR` in its home
-(td-sandbox/DESIGN.md, "Temporary files"), so a sandbox has none
-(`Kind::scratch`). The tree is `/var/lib/td/workload-scratch/UID`
-(`SCRATCH`), below a root-owned mode-0755 `workload-scratch` created
-when absent: a directory of root's and the account's group at mode
-0710, holding `tmp`, `var-tmp`, `shm` and `run` (`SCRATCH_NAMES`, in the
-order td-jail binds a spec's scratch lines, which td-jail's tests tie to
-its targets), each the account's at mode 1777, as td-jail requires of
-persistent scratch. The tree's group keeps every other account from the
+Sandbox and workspace accounts get a scratch tree for persistent
+`/tmp` and `/var/tmp`. Workspace accounts also use it for `/dev/shm`
+and `/run` between tool calls. The tree is outside the home so the jail's
+directories do not nest. Root prepares `/var/lib/td/workload-scratch/UID`
+under a root-owned mode-0755 parent. Each uid directory is owned by
+root and the account's group at mode 0710. Both kinds use the same four directories on disk so that deletion by a
+retained deployment empties the entire tree. A sandbox mounts only
+`tmp` and `var-tmp`. A workspace also mounts `shm` and `run`. Each belongs to
+the account at mode 1777. The tree's group keeps every other account from the
 1777 directories: no passwd or group entry may hold a gid of the
 ledger's ranges (`LEDGER_UIDS`, above), so only the account has its
-group. The account reaches its four directories by name and can neither
+group. The account reaches its directories by name and can neither
 list the tree nor add, rename or remove an entry of it, so it cannot put
 a link or another tree in one's place. Root makes the tree its own at
 0700, each directory its own, then the account's at 1777, and gives the
@@ -2504,11 +2499,13 @@ view whose source has gone, which only a later instance would bind.
 ### Creation, deletion and grants
 
 A sandbox or slot the ledger holds is **held** when the grant table
-holds any row of its name or its account's home anything but root's
-deletion mark; a slot is held, too, while any directory of its scratch
-tree lists anything or its delegation's `cgroup.events` says `populated
+holds any row of its name, the account's home holds anything besides
+root's deletion mark, or any directory of its scratch tree holds files.
+A slot is also held while its delegation's `cgroup.events` says `populated
 1`, which a conversation that ended without deleting its slot leaves for
-the next to refuse rather than inherit. Root reads each top-level
+the next to refuse rather than inherit. Before firstboot publishes the tree at mode 0710, a missing child or an
+empty root-owned staging directory permits creation to resume. A listing
+with files counts as held even then. Root reads each top-level
 listing alone, through a descriptor that follows no link and must be the
 account's, and walks nothing. `status` answers `ok absent`, `ok free UID`
 or `ok held UID`.
@@ -2544,11 +2541,9 @@ requires it to be the account's, and removes everything below it
 iteratively, each directory opened by a handle that follows no link and
 given back its owner's mode first, links and files removed without being
 followed, refusing past 128 levels, and walking again, at most four
-times, until the home lists empty. When root made the account a scratch
-tree, a workspace's ("Workload account ledger"), it then empties each of
-the tree's four directories the same way and keeps them, set back to
-1777 through a handle that follows no link; a sandbox's account has no
-tree, and an absent one has nothing to empty. Root walks no tree a
+times, until the home lists empty. The account then empties each of its
+four scratch directories the same way and restores mode 1777 through
+a handle that follows no link. An absent tree has nothing to empty. Root walks no tree a
 workload wrote.
 Root then marks the home deleted: a new file of root's, `.td-deleted`,
 made through the home's descriptor and never through a link. It answers

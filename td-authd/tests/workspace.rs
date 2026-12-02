@@ -1534,7 +1534,7 @@ fn emptying_a_home_removes_everything_below_it_and_follows_no_link() {
 
 /// A workspace's account empties each directory of its scratch tree as it
 /// empties its home, keeping the four directories; a link in one is never
-/// followed. An account without a tree, a sandbox's, has nothing more to
+/// followed. An account without a tree has nothing more to
 /// empty; a tree of another account's directories, or one missing a
 /// directory, refuses.
 #[test]
@@ -2154,18 +2154,42 @@ fn a_scratch_tree_holds_files_by_its_listings() {
     let state = temp.path();
     let uid = fs::metadata(state).unwrap().uid();
     let other = uid.wrapping_add(1);
-    assert!(!scratch_holds(state, uid).unwrap());
+    assert!(!scratch_holds(state, uid, uid).unwrap());
     let tree = state.join(accounts::SCRATCH).join(uid.to_string());
     for name in accounts::SCRATCH_NAMES {
         fs::create_dir_all(tree.join(name)).unwrap();
     }
-    assert!(!scratch_holds(state, uid).unwrap());
+    fs::set_permissions(&tree, fs::Permissions::from_mode(0o710)).unwrap();
+    assert!(!scratch_holds(state, uid, uid).unwrap());
     fs::write(tree.join("shm/left"), b"").unwrap();
-    assert!(scratch_holds(state, uid).unwrap());
-    assert!(!scratch_holds(state, other).unwrap());
+    assert!(scratch_holds(state, uid, uid).unwrap());
+
+    // Root was interrupted before it handed the first child to the account.
+    // A create retry reads the partial tree before invoking firstboot.
+    assert!(!scratch_holds(state, other, uid).unwrap());
     let theirs = state.join(accounts::SCRATCH).join(other.to_string());
     fs::create_dir_all(theirs.join("tmp")).unwrap();
-    assert!(scratch_holds(state, other).is_err());
+    for path in [theirs.clone(), theirs.join("tmp")] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let retry = || {
+        let state = State {
+            uid: other,
+            held: scratch_holds(state, other, uid)?,
+            deleted: false,
+        };
+        create(Some(state), || Ok(other), |_| Ok(()), |_| ())
+    };
+    assert_eq!(retry().unwrap(), other);
+    fs::write(theirs.join("tmp/kept"), b"state").unwrap();
+    assert_eq!(retry(), Err(EXISTS.into()));
+    fs::remove_file(theirs.join("tmp/kept")).unwrap();
+    std::os::unix::fs::symlink(tree.join("tmp"), theirs.join("var-tmp")).unwrap();
+    assert!(retry().is_err());
+    fs::remove_file(theirs.join("var-tmp")).unwrap();
+    // Once published, a missing or wrongly owned child is a refusal.
+    fs::set_permissions(&theirs, fs::Permissions::from_mode(0o710)).unwrap();
+    assert!(retry().is_err());
     temp.cleanup().unwrap();
 }
 

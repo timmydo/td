@@ -1143,7 +1143,7 @@ fn require_form(ledger: &accounts::Ledger, launch: &Exec) -> Result<(), String> 
 /// `workspace-empty UID`, run as a deleted sandbox's or workspace's
 /// account: its credentials and session leaf checked, then everything in
 /// its home removed, the home itself kept, and the same in each directory
-/// of its scratch tree, a workspace's. Root never walks a tree the account
+/// of its scratch tree. Root never walks a tree the account
 /// controls; the account removes only what it may.
 pub(crate) fn empty(arguments: &[String]) -> Result<(), String> {
     let [uid] = arguments else {
@@ -1161,9 +1161,7 @@ pub(crate) fn empty(arguments: &[String]) -> Result<(), String> {
 
 /// Empties each directory of the account `uid`'s scratch tree below
 /// `state`, as its home is emptied, keeping the directories, which only
-/// root may add or remove, at the mode 1777 root gave them: the tree a
-/// workspace's account holds. A sandbox's account has none, and an absent
-/// tree has nothing to empty.
+/// root may add or remove, at the mode 1777 root gave them. An absent tree has nothing to empty.
 fn empty_scratch(state: &Path, uid: u32) -> Result<(), String> {
     let trees = joined(state, accounts::SCRATCH.as_ref())?;
     let tree = joined(&trees, text(format_args!("{uid}"))?.as_ref())?;
@@ -1400,22 +1398,44 @@ fn unmark(home: &Path, uid: u32, marker: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether any directory of the account `uid`'s scratch tree below `state`
-/// holds anything, from each one's listing alone: root opens each without
-/// following a link, requires it to be the account's, and walks nothing.
-/// An absent tree holds nothing.
-fn scratch_holds(state: &Path, uid: u32) -> Result<bool, String> {
+/// Inspect only the top-level listings. Before firstboot opens the parent
+/// to the account, it can still be creating or handing over the children.
+fn scratch_holds(state: &Path, uid: u32, root: u32) -> Result<bool, String> {
     let trees = joined(state, accounts::SCRATCH.as_ref())?;
     let tree = joined(&trees, text(format_args!("{uid}"))?.as_ref())?;
-    match fs::symlink_metadata(&tree) {
-        Ok(_) => {}
+    let owner = match fs::symlink_metadata(&tree) {
+        Ok(metadata) => metadata,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(message(format_args!("inspect {}: {e}", tree.display()))),
+    };
+    if !owner.is_dir() || owner.uid() != root || owner.mode() & 0o7777 & !0o710 != 0 {
+        return Err("invalid scratch parent".into());
     }
+    let unpublished = owner.mode() & 0o010 == 0;
     for name in accounts::SCRATCH_NAMES {
-        let directory = owned_home(&joined(&tree, name.as_ref())?, uid)?;
+        let path = joined(&tree, name.as_ref())?;
+        let directory = match OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW | O_DIRECTORY)
+            .open(&path)
+        {
+            Ok(directory) => directory,
+            Err(e) if unpublished && e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(message(format_args!("open {}: {e}", path.display()))),
+        };
+        let metadata = directory
+            .metadata()
+            .map_err(|e| message(format_args!("{e}")))?;
+        if metadata.uid() != uid
+            && !(unpublished && metadata.uid() == root && metadata.mode() & 0o7777 & !0o700 == 0)
+        {
+            return Err(message(format_args!(
+                "invalid scratch directory {}",
+                path.display()
+            )));
+        }
         let mut listing = fs::read_dir(fd_path(&directory)?)
-            .map_err(|e| message(format_args!("list {}: {e}", tree.display())))?;
+            .map_err(|e| message(format_args!("list {}: {e}", path.display())))?;
         if listing.next().is_some() {
             return Ok(true);
         }
@@ -1968,12 +1988,12 @@ impl Serve for Root<'_> {
         let home = kind.home(uid);
         let held = grant_views::read_table()?.holds_any(kind, name)
             || holds_files(&home, uid, 0)?
-            || (kind.scratch()
-                && (scratch_holds(Path::new(accounts::DIRECTORY), uid)?
-                    || delegation_of(Path::new(CGROUPS), uid)?
-                        .map(|directory| populated(&directory))
-                        .transpose()?
-                        .unwrap_or(false)));
+            || scratch_holds(Path::new(accounts::DIRECTORY), uid, 0)?
+            || (kind == Kind::Workspace
+                && delegation_of(Path::new(CGROUPS), uid)?
+                    .map(|directory| populated(&directory))
+                    .transpose()?
+                    .unwrap_or(false));
         Ok(Some(State {
             uid,
             deleted: marked(&home, uid, 0)?,

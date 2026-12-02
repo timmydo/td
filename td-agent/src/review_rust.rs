@@ -145,11 +145,14 @@ mod tests {
         assert!(!rejected.exists());
     }
     #[test]
-    #[ignore = "needs TD_AGENT_TEST_PROGRAM, TD_AGENT_JAIL, TD_AGENT_TXT and executable TMPDIR"]
+    #[ignore = "needs TD_AGENT_TEST_PROGRAM, TD_AGENT_JAIL and TD_AGENT_TXT"]
     fn prepared_compiler_runs_in_an_offline_review_jail() {
         use crate::host::{Call, Up};
         use std::time::{Duration, Instant};
-        let dir = td_fs::TempDir::new("review-rust-jail").unwrap();
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.td-build-cache/agent-scratch");
+        fs::create_dir_all(&parent).unwrap();
+        let dir =
+            td_fs::TempDir::new_in(&fs::canonicalize(parent).unwrap(), "review-rust-jail").unwrap();
         let scratch = dir.join("scratch");
         let home = dir.join("home");
         let specs = dir.join("specs");

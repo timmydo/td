@@ -72,8 +72,8 @@ their existing views. Removing a record discards its destination overrides.
 The optional private `kvm` file holds one line, `on` or `off`. Without
 that file KVM is off. Reads and atomic replacements use `kvm.lock`.
 
-A sandbox is **held** when its account's home holds files or the grant
-table holds a row of its name; root answers `status NAME` with `absent`
+A sandbox is **held** when its account's home or temporary directories hold files or
+the grant table holds a row of its name; root answers `status NAME` with `absent`
 (no ledger row), `free UID` or `held UID`. Root never creates over a held
 sandbox, so a lost record never costs a sandbox its files or grants.
 
@@ -142,8 +142,8 @@ Root deletes a sandbox in one order: it clears every grant row the name
 holds, directories, sockets and network, through the grant table's one
 writer (`td-firstboot grant-table 1000 clear sandbox NAME`); then, when
 the ledger holds the name, it prepares the account and has the account
-empty its own home (`td-login exec-service-as tdwUID -- td-authd
-workspace-empty UID`), so root walks no tree a workload wrote. The
+empty its own home and temporary directories (`td-login exec-service-as
+tdwUID -- td-authd workspace-empty UID`), so root walks no tree a workload wrote. The
 emptying opens each directory without following a link, restores its
 owner's mode where the sandbox narrowed it, removes links without
 following them, refuses past 128 levels, and walks again, at most four
@@ -261,33 +261,22 @@ launch requires the runtime to be installed again.
 
 ## Temporary files
 
-A sandbox has no scratch tree (td-authd/DESIGN.md, "Workload account
-ledger"): its jail's `/tmp` and `/var/tmp` are fresh tmpfs mounts of
-256 MiB each, in memory and gone when the session ends. That is too
-small and the wrong medium for builds and test suites, td's own among
-them: fixtures that write disk images or git repositories fill it, and
-td-builder refuses memory-backed build scratch.
+Each named sandbox has a disk-backed `/tmp` and `/var/tmp`. The command
+inherits `TMPDIR=/tmp`. Programs using either spelling have the space
+available on the filesystem holding `/var/lib/td/workload-scratch`.
+On installed td this is persistent storage. Each sandbox has its own two
+directories under its ledger uid, outside the home and the human's
+grants (td-authd/DESIGN.md, "Workload account ledger").
 
-So the in-jail relay gives the command `TMPDIR=~/.tmp`, on the account's
-disk-backed home, in place of the `TMPDIR=/tmp` td-jail starts the entry
-with (APPLICATIONS.md §C). The directory is created mode 0700 when absent
-and set to 0700 when it has another mode. One that is not a directory
-the home's owner owns, a link or a file, is not used; that check is
-hygiene, not a boundary, since everything in the home is the account's
-already, and a grant view placed at `~/.tmp` passes it, its files
-then holding the temporary ones. When `~/.tmp` is not used or cannot be
-created, the command keeps the jail's `TMPDIR=/tmp`, so a damaged one
-never costs the sandbox a shell. The path is kept short on purpose:
-fixtures put Unix sockets below `TMPDIR`, and a socket path longer than
-107 bytes cannot be bound.
-
-`~/.tmp` persists like the rest of the home and is shared by the
-sandbox's concurrent sessions, where the jail's `/tmp` was fresh per
-session, so a fixed name under it can meet another session's or a
-crashed run's. Nothing empties it: remove its contents from a shell of
-the sandbox when no other session runs. Programs that ignore `TMPDIR`
-and name `/tmp` still get the tmpfs. The first launch creates it, so a
-launched sandbox's home always holds files ("Who keeps what").
+Sessions of the same sandbox share temporary files. They survive exit
+and reboot. A sandbox can remove them itself, and deleting the sandbox
+empties both directories. Existing sandboxes get the directories on
+their next preparation. Any files previously stored in `~/.tmp` stay in
+the home. On rollback to a deployment using `~/.tmp`, the sandbox sees
+its earlier temporary-file policy. That deployment can report a sandbox
+with only disk scratch as free. Creating its record again retains the
+same ledger account and the files, which reappear after upgrading.
+Deleting it on either deployment empties the disk scratch. `/dev/shm` remains a separate per-launch 512 MiB tmpfs.
 
 ## Authority
 
@@ -486,9 +475,7 @@ record's removal, each request line and answer as root's intake parses
 them, home-relative grant paths, a held sandbox never created over and
 its adoption, the import's drops, adoptions, bounds, report and
 convergence after an interruption, `init-default`'s order, its refusal
-of a linked `~/sandbox` and its completion of a seed cut short, the
-command's `TMPDIR` replacing the jail's with `~/.tmp` and kept when a
-link or file stands there, and a source pin that td-sandbox starts no
+of a linked `~/sandbox` and its completion of a seed cut short, and a source pin that td-sandbox starts no
 program outside the jail.
 td-authd's tests cover the intake's verbs, `status`, a creation that
 never goes over a held sandbox, the deletion's order, mark and home

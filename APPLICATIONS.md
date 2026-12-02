@@ -3837,7 +3837,7 @@ Unix sockets and datagram pairs. It binds the canonical regular-file target of
 refuses launch. Host-local services and sockets are intentionally reachable;
 the filesystem grants do not constrain the authority those services expose.
 The stage-2 protocol carries the exact development/confined profile word,
-persistent/ephemeral scratch word and runtime/native word. Only development may request persistent
+scratch policy word and runtime/native word. Only development may request persistent
 scratch: exactly four `scratch` source lines after `home`, mapped in order
 to `/tmp`, `/var/tmp`, `/dev/shm` and `/run`. Sources pass the same directory,
 overlap, mount-identity and pseudo-filesystem admission as other grants and
@@ -3993,7 +3993,12 @@ with the kind's own departures:
   directory, and bound at the human's own path below the human's home,
   read-only or writable as listed. A sandbox's spec has no `scratch`,
   `worktree`, `checkout`, `repository`, `read` or `write` line, and every
-  view its manifest lists is bound as a shared directory. A workspace's
+  view its manifest lists is bound as a shared directory. For a sandbox
+  td-jail derives the two sources `/var/lib/td/workload-scratch/UID/tmp`
+  and `var-tmp` beneath the same uid directory from the ledger identity.
+  It binds them at `/tmp` and `/var/tmp` with the persistent scratch
+  checks above. The stage-2 word `sandbox-tmp` selects those two mounts
+  with a fresh `/dev/shm` and the usual per-launch `/run`. A workspace's
   (td-authd/DESIGN.md, "Workspace instances") may have, with
   `development`, exactly the four `scratch` lines of its own tree,
   `/var/lib/td/workload-scratch/UID/{tmp,var-tmp,shm,run}` in that order,

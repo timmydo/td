@@ -5416,9 +5416,9 @@ fixtures; ordinary workspace execution no longer starts or connects a proxy.
 The live `td-jail/tests/development_launch.rs` fixture connects from an
 instance to a real host-loopback listener, compares network namespace identity,
 opens Unix stream and datagram sockets, checks read-only resolver configuration,
-and proves an ungranted host file is absent. Run it with `TMPDIR` under the
-worktree's `.td-build-cache/agent-scratch/` and `--ignored`; its owned TempDir
-reclaims the fixture. Existing isolated-profile tests retain their socket and
+and proves an ungranted host file is absent. Run `cargo test --manifest-path td-jail/Cargo.toml --test development_launch
+-- --ignored`. The fixture places its grants under Cargo's target directory,
+which must be outside the jail's reserved trees (including `/tmp`). Existing isolated-profile tests retain their socket and
 network-isolation assertions.
 
 ## 11. Approval

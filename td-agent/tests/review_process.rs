@@ -26,6 +26,7 @@ const PROGRAM: &str = env!("CARGO_BIN_EXE_td-agent");
 
 struct Fixture {
     _owned: td_fs::TempDir,
+    runtime: td_fs::TempDir,
     root: PathBuf,
     source: PathBuf,
     config: PathBuf,
@@ -38,7 +39,11 @@ impl Fixture {
     }
 
     fn with_unrelated_filename(non_utf8: bool) -> Self {
-        let owned = td_fs::TempDir::new("r").unwrap();
+        // The jail reserves /tmp. Keep its grants in the build tree and the
+        // mock's Unix socket at a short path independent of that tree.
+        let parent = fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let owned = td_fs::TempDir::new_in(&parent, "r").unwrap();
+        let runtime = td_fs::TempDir::new_in(Path::new("/tmp"), "review-run").unwrap();
         let root = fs::canonicalize(owned.path()).unwrap();
         let source = root.join("input");
         fs::create_dir(&source).unwrap();
@@ -101,6 +106,7 @@ impl Fixture {
         fs::set_permissions(key, fs::Permissions::from_mode(0o600)).unwrap();
         Self {
             _owned: owned,
+            runtime,
             root,
             source,
             config,
@@ -309,7 +315,7 @@ fn local_commit_review_resolves_frontier_aliases_at_high_effort() {
             }
         };
         let mock = MockFetch::start(
-            &fixture.root.join("run"),
+            fixture.runtime.path(),
             vec![replace(models()), replace(fixture.final_reply())],
         );
         let template = fixture.command(&mock, "0.02");
@@ -377,7 +383,7 @@ fn local_commit_review_resolves_frontier_aliases_at_high_effort() {
 #[ignore = "needs user namespaces, TD_AGENT_JAIL and TD_AGENT_TXT"]
 fn missing_frontier_model_refuses_before_completion_and_cleans_up() {
     let fixture = Fixture::new();
-    let mock = MockFetch::start(&fixture.root.join("run"), vec![models()]);
+    let mock = MockFetch::start(fixture.runtime.path(), vec![models()]);
     let template = fixture.command(&mock, "0.02");
     let mut command = Command::new(PROGRAM);
     command
@@ -407,7 +413,7 @@ fn configured_frontier_alias_cannot_bypass_resolution_without_a_turn_limit() {
     .unwrap();
     let input = fixture.root.join("commit.txt");
     fs::write(&input, "commit 1234567890\n\n    fixture review\n").unwrap();
-    let mock = MockFetch::start(&fixture.root.join("run"), vec![models()]);
+    let mock = MockFetch::start(fixture.runtime.path(), vec![models()]);
     let template = fixture.command(&mock, "0.02");
     let mut command = Command::new(PROGRAM);
     command.args(["review"]).arg(input).stdin(Stdio::null());
@@ -428,7 +434,7 @@ fn provider_routing_prices_selected_endpoints_and_keeps_the_session_across_turns
     let fixture = Fixture::new();
     let endpoints = Reply::Http { status: 200, headers: vec![], body: format!(r#"{{"data":{{"id":"{MODEL}","endpoints":[{{"tag":"cheap/fp8","context_length":1000000,"max_completion_tokens":32768,"supported_parameters":["reasoning","tools","max_tokens"],"pricing":{{"prompt":"0.00000001","completion":"0.00000001"}}}},{{"tag":"dear","context_length":1000000,"supported_parameters":["reasoning","tools","max_tokens"],"pricing":{{"prompt":"0.01","completion":"0.01"}}}}]}}}}"#).into_bytes() };
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![
             endpoints,
             tool(
@@ -500,7 +506,7 @@ fn diff_review_routes_and_explains_default_price_ceiling_refusals() {
             models()
         };
         let mock = MockFetch::start(
-            &fixture.root.join("run"),
+            fixture.runtime.path(),
             vec![
                 first,
                 Reply::Http {
@@ -558,7 +564,7 @@ fn tools_read_only_source_write_scratch_expand_sparse_and_cleanup() {
     let fixture = Fixture::new();
     let args = Json::Obj(vec![("command".into(), Json::Str("if printf BAD > source-only; then echo SOURCE_WRITABLE; else echo SOURCE_READ_ONLY; fi; cat source-only; mkdir -p \"$CARGO_TARGET_DIR\"; printf SCRATCH_OK > \"$CARGO_TARGET_DIR/marker\"; cat \"$CARGO_TARGET_DIR/marker\"".into()))]);
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![
             models(),
             tool("shell", args),
@@ -716,7 +722,7 @@ fn a_staged_repository_borrows_its_stores_objects() {
         .join(blob[2..].trim())
         .exists());
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![
             models(),
             tool(
@@ -774,7 +780,7 @@ fn a_staged_repository_borrows_its_stores_objects() {
 fn full_tool_output_survives_model_truncation() {
     let fixture = Fixture::new();
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![
             models(),
             tool(
@@ -837,7 +843,7 @@ fn corrupt_owner_link_is_reported_without_blocking_new_reviews() {
     let key = fixture.config.join("td-agent/openrouter.key");
     std::os::unix::fs::symlink(&key, corrupt.join("owner.lock")).unwrap();
     let original = fs::read(&key).unwrap();
-    let mock = MockFetch::start(&fixture.root.join("run"), vec![models()]);
+    let mock = MockFetch::start(fixture.runtime.path(), vec![models()]);
     let result = run(&fixture, &mock, "0");
     assert!(!result.status.success());
     assert_eq!(mock.requests().len(), 1);
@@ -855,7 +861,7 @@ fn corrupt_owner_link_is_reported_without_blocking_new_reviews() {
 fn cargo_runs_offline_with_build_outputs_in_scratch() {
     let fixture = Fixture::new();
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![
             models(),
             tool(
@@ -894,7 +900,7 @@ fn wrong_commit_identity_never_reaches_stdout() {
             "stop",
         )
     };
-    let mock = MockFetch::start(&fixture.root.join("run"), vec![models(), wrong(), wrong()]);
+    let mock = MockFetch::start(fixture.runtime.path(), vec![models(), wrong(), wrong()]);
     let result = run(&fixture, &mock, "0.02");
     assert!(!result.status.success());
     assert!(result.stdout.is_empty());
@@ -920,7 +926,7 @@ fn a_review_with_a_preamble_is_asked_to_restate_once() {
         "stop",
     );
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![models(), preamble, fixture.final_reply()],
     );
     let result = run(&fixture, &mock, "0.02");
@@ -954,7 +960,7 @@ fn a_review_with_a_preamble_is_asked_to_restate_once() {
 #[ignore = "needs user namespaces, TD_AGENT_JAIL and TD_AGENT_TXT"]
 fn zero_cap_sends_no_completion_and_cleanup_runs() {
     let fixture = Fixture::new();
-    let mock = MockFetch::start(&fixture.root.join("run"), vec![models()]);
+    let mock = MockFetch::start(fixture.runtime.path(), vec![models()]);
     let result = run(&fixture, &mock, "0");
     assert!(!result.status.success());
     assert_eq!(mock.requests().len(), 1);
@@ -975,7 +981,7 @@ fn zero_cap_sends_no_completion_and_cleanup_runs() {
 fn forbidden_tools_and_cut_reviews_cannot_be_accepted() {
     let fixture = Fixture::new();
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![
             models(),
             tool("write_file", Json::Obj(Vec::new())),
@@ -992,7 +998,7 @@ fn forbidden_tools_and_cut_reviews_cannot_be_accepted() {
 #[ignore = "needs user namespaces, TD_AGENT_JAIL and TD_AGENT_TXT"]
 fn killed_review_is_collected_on_the_next_invocation() {
     let fixture = Fixture::new();
-    let mock = MockFetch::start(&fixture.root.join("run"), vec![models(), Reply::Hang]);
+    let mock = MockFetch::start(fixture.runtime.path(), vec![models(), Reply::Hang]);
     let mut child = fixture
         .command(&mock, "0.02")
         .stdout(Stdio::null())
@@ -1020,7 +1026,7 @@ fn diff_only_trace_keeps_rate_limit_and_malformed_response_bytes() {
     let malformed = b"malformed response \xff".to_vec();
     let headers = vec![("content-type".into(), "application/json".into())];
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![
             models(),
             Reply::Http {
@@ -1130,7 +1136,7 @@ fn diff_only_trace_keeps_rate_limit_and_malformed_response_bytes() {
 fn connection_failures_close_the_logged_attempt_and_preserve_budget_and_cleanup() {
     let fixture = Fixture::new();
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![
             models(),
             Reply::Error("transport: fixture connection refused".into()),
@@ -1209,7 +1215,7 @@ fn binary_output_is_preserved_in_trace() {
     let fixture = Fixture::new();
     let bytes = 4 * 1024 * 1024;
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![
             models(),
             tool(
@@ -1261,7 +1267,7 @@ fn capped_results_warn_on_repetition_and_recover_from_bad_arguments() {
         Json::Str("printf '%09000d' 0".into()),
     )]);
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![
             models(),
             tool("shell", args.clone()),
@@ -1360,7 +1366,7 @@ fn full_instructions_are_commit_pinned_and_survive_followup_requests() {
     amend_fixture(&mut fixture);
     fs::write(fixture.source.join("AGENTS.md"), "HOST_TAMPERED\n").unwrap();
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![
             models(),
             tool(
@@ -1418,7 +1424,7 @@ fn review_grep_alternation_works_without_an_extended_flag() {
         Json::Str("ORIGINAL|REVIEWED".into()),
     )]);
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![models(), tool("grep", args), fixture.final_reply()],
     );
     let result = run(&fixture, &mock, "0.02");
@@ -1489,7 +1495,7 @@ test "$CXX" = "$(command -v {cxx})""#
     };
     let shell_check = format!("set -eu\n{check_selectors}\n{shell_check}");
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![
             models(),
             tool(
@@ -1604,7 +1610,7 @@ c++ "$CARGO_TARGET_DIR/native.cpp" -o "$CARGO_TARGET_DIR/native-cpp"
 "$CARGO_TARGET_DIR/native-cpp"
 echo CXX_OK"#;
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![
             models(),
             tool(
@@ -1633,7 +1639,7 @@ echo CXX_OK"#;
 fn review_grep_brace_filters_match_files_instead_of_silently_missing_them() {
     let fixture = Fixture::new();
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![
             models(),
             tool(
@@ -1672,7 +1678,7 @@ fn declared_sources_compile_and_failed_tests_keep_cargos_actual_status() {
     .unwrap();
     amend_fixture(&mut fixture);
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![
             models(),
             tool("cargo_test", Json::Obj(Vec::new())),
@@ -1715,7 +1721,7 @@ fn incomplete_explicit_vendor_stops_before_a_model_completion() {
     amend_fixture(&mut fixture);
     let vendor = fixture.root.join("vendor");
     fs::create_dir(&vendor).unwrap();
-    let mock = MockFetch::start(&fixture.root.join("run"), vec![models()]);
+    let mock = MockFetch::start(fixture.runtime.path(), vec![models()]);
     let result = fixture
         .command(&mock, "0.02")
         .arg("--vendor")
@@ -1738,7 +1744,7 @@ fn malformed_source_inputs_remain_reviewable_limitations() {
     fs::write(fixture.source.join("Cargo.toml"), manifest).unwrap();
     amend_fixture(&mut fixture);
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![models(), fixture.final_reply()],
     );
     let result = run(&fixture, &mock, "0.02");
@@ -1763,7 +1769,7 @@ fn full_seeded_instructions_are_sized_before_any_paid_completion() {
     )
     .unwrap();
     amend_fixture(&mut fixture);
-    let mock = MockFetch::start(&fixture.root.join("run"), vec![models()]);
+    let mock = MockFetch::start(fixture.runtime.path(), vec![models()]);
     let result = fixture
         .command(&mock, "0.02")
         .args(["--context-tokens", "1024"])
@@ -1781,7 +1787,7 @@ fn full_seeded_instructions_are_sized_before_any_paid_completion() {
 fn unrelated_non_utf8_filenames_do_not_prevent_guidance_discovery() {
     let fixture = Fixture::with_unrelated_filename(true);
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![models(), fixture.final_reply()],
     );
     let result = run(&fixture, &mock, "0.02");
@@ -1800,7 +1806,7 @@ fn tracked_guidance_directories_are_refused_before_completion() {
     fs::create_dir(fixture.source.join("AGENTS.md")).unwrap();
     fs::write(fixture.source.join("AGENTS.md/data"), "NOT_INSTRUCTIONS\n").unwrap();
     amend_fixture(&mut fixture);
-    let mock = MockFetch::start(&fixture.root.join("run"), vec![models()]);
+    let mock = MockFetch::start(fixture.runtime.path(), vec![models()]);
     let result = run(&fixture, &mock, "0.02");
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr)
@@ -1816,7 +1822,7 @@ fn explicit_runner_overrides_an_absent_repository_runner() {
     fs::create_dir(fixture.source.join(".cargo")).unwrap();
     fs::write(fixture.source.join(".cargo/config.toml"), "[target.x86_64-unknown-linux-gnu]\nrunner = [\"/absent/repository-runner\", \"run-capped\"]\n").unwrap();
     amend_fixture(&mut fixture);
-    let mock = MockFetch::start(&fixture.root.join("run"), vec![models(), tool("shell", Json::Obj(vec![
+    let mock = MockFetch::start(fixture.runtime.path(), vec![models(), tool("shell", Json::Obj(vec![
         ("command".into(), Json::Str("mkdir -p \"$CARGO_TARGET_DIR/project\"; cp Cargo.toml Cargo.lock fixture.rs \"$CARGO_TARGET_DIR/project/\"; cargo test --offline --locked --manifest-path \"$CARGO_TARGET_DIR/project/Cargo.toml\"".into())),
     ])), fixture.final_reply()]);
     let runner = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1861,7 +1867,7 @@ fn anthropic_requests_cache_a_stable_conversation_prefix() {
         _ => panic!("expected HTTP fixture"),
     };
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![
             models(),
             replace(tool(
@@ -1947,7 +1953,7 @@ fn explicit_vendor_resolves_locked_dependencies_offline() {
     fs::write(fixture.source.join("Cargo.toml"), root_manifest).unwrap();
     fs::write(fixture.source.join("Cargo.lock"), format!("version = 4\n[[package]]\nname = \"review-process-fixture\"\nversion = \"0.1.0\"\ndependencies = [\"review-vendor-fixture\"]\n[[package]]\nname = \"review-vendor-fixture\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{checksum}\"\n")).unwrap();
     amend_fixture(&mut fixture);
-    let mock = MockFetch::start(&fixture.root.join("run"), vec![models(), tool("shell", Json::Obj(vec![
+    let mock = MockFetch::start(fixture.runtime.path(), vec![models(), tool("shell", Json::Obj(vec![
         ("command".into(), Json::Str("mkdir -p \"$CARGO_TARGET_DIR/project\"; cp Cargo.toml Cargo.lock fixture.rs \"$CARGO_TARGET_DIR/project/\"; cargo test --offline --locked --manifest-path \"$CARGO_TARGET_DIR/project/Cargo.toml\"".into())),
     ])), fixture.final_reply()]);
     let result = fixture
@@ -1992,7 +1998,7 @@ fn unusable_automatic_runner_is_a_limitation_and_root_preflight_has_priority() {
     fs::write(&runner, "#!/bin/sh\nexit 1\n").unwrap();
     fs::set_permissions(&runner, fs::Permissions::from_mode(0o700)).unwrap();
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![models(), fixture.final_reply()],
     );
     let result = run(&fixture, &mock, "0.02");
@@ -2032,7 +2038,7 @@ fn commit_controlled_preflight_details_are_quoted_outside_the_system_prompt() {
     fs::write(fixture.source.join("Cargo.toml"), manifest).unwrap();
     amend_fixture(&mut fixture);
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![models(), fixture.final_reply()],
     );
     let result = run(&fixture, &mock, "0.02");
@@ -2061,7 +2067,7 @@ fn retry_identity_and_raw_usage_belong_to_the_successful_attempt() {
     let fixture = Fixture::new();
     let limited=Reply::Http {status:429,headers:vec![("content-type".into(),"application/json".into()),("retry-after".into(),"0".into())],body:br#"{"provider":"Rejected provider","model":"rejected/model","usage":{"prompt_tokens_details":{"cached_tokens":999}},"error":{"message":"retry"}}"#.to_vec()};
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![models(), limited, fixture.final_reply()],
     );
     let result = run(&fixture, &mock, "0.02");
@@ -2137,7 +2143,7 @@ fn review_compacts_without_losing_recent_tool_pairs_or_full_trace() {
         *body = value.to_string().into_bytes();
     }
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![
             models(),
             tool("shell", args),
@@ -2257,7 +2263,7 @@ fn oversized_compaction_input_is_bounded_before_the_summary_request() {
         *body = value.to_string().into_bytes();
     }
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![
             models(),
             tool("shell", args),
@@ -2358,7 +2364,7 @@ fn provider_context_refusal_compacts_once_and_preserves_its_reservation() {
         body: br#"{"error":{"message":"context length exceeded"}}"#.to_vec(),
     };
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![
             models(),
             tool("shell", args.clone()),
@@ -2408,7 +2414,7 @@ fn repeated_provider_context_refusal_is_not_retried_indefinitely() {
         body: br#"{"error":{"message":"context length exceeded"}}"#.to_vec(),
     };
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![
             models(),
             tool("shell", args.clone()),
@@ -2460,7 +2466,7 @@ fn compaction_leaves_the_last_affordable_request_for_the_final_answer() {
         *body = value.to_string().into_bytes();
     }
     let mock = MockFetch::start(
-        &fixture.root.join("run"),
+        fixture.runtime.path(),
         vec![models(), tool("shell", args), latest, fixture.final_reply()],
     );
     let result = fixture
@@ -2486,7 +2492,7 @@ fn compaction_leaves_the_last_affordable_request_for_the_final_answer() {
 #[ignore = "needs user namespaces, TD_AGENT_JAIL and TD_AGENT_TXT"]
 fn unusable_context_room_fails_before_a_paid_request() {
     let fixture = Fixture::new();
-    let mock = MockFetch::start(&fixture.root.join("run"), vec![models()]);
+    let mock = MockFetch::start(fixture.runtime.path(), vec![models()]);
     let result = fixture
         .command(&mock, "0.02")
         .args(["--context-tokens", "1024"])
@@ -2509,7 +2515,7 @@ fn request_limit_reserves_its_last_slot_for_a_final_review() {
         replies.push(tool("shell", args.clone()));
     }
     replies.push(fixture.final_reply());
-    let mock = MockFetch::start(&fixture.root.join("run"), replies);
+    let mock = MockFetch::start(fixture.runtime.path(), replies);
     let result = run(&fixture, &mock, "0.10");
     assert!(
         result.status.success(),

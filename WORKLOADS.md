@@ -234,10 +234,10 @@ A workload account's home is root-created at mode 0700:
 `/var/lib/td/applications/<uid>` for applications, as today, and
 `/var/lib/td/workloads/<uid>` for sandboxes and workspaces. A sandbox's
 home is there; the per-profile homes td-sandbox kept before stay where
-they were, untouched (td-sandbox/DESIGN.md, "Import"). A workspace's
-account also has a scratch tree, `/var/lib/td/workload-scratch/<uid>`,
-root's with four directories of the account's, the persistent `/tmp`,
-`/var/tmp`, `/dev/shm` and `/run` of its jails, outside the home since a
+they were, untouched (td-sandbox/DESIGN.md, "Import"). Sandbox and workspace
+accounts also have a scratch tree, `/var/lib/td/workload-scratch/<uid>`,
+holding the sandbox's persistent `/tmp` and `/var/tmp`. Workspace
+accounts also keep `/dev/shm` and `/run` there. The tree is outside the home since a
 jail's directories may not nest (td-authd/DESIGN.md, "Workload account
 ledger").
 

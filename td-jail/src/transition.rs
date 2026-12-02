@@ -475,13 +475,32 @@ impl Stage2Action {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScratchMounts {
+    Ephemeral,
+    Sandbox,
+    Workspace,
+}
+
+impl ScratchMounts {
+    fn for_workspace(plan: &WorkspacePlan) -> Self {
+        if plan.sandbox {
+            Self::Sandbox
+        } else if plan.scratch.is_empty() {
+            Self::Ephemeral
+        } else {
+            Self::Workspace
+        }
+    }
+}
+
 /// What stage 2 of a `workspace` launch was told: the plan it reads back
 /// and the entry it starts. The environment is not carried; it follows
 /// from `home`, `path` and `runtime` (`workspace::environment`).
 #[derive(Debug, Eq, PartialEq)]
 pub struct Stage2Workspace {
     development: bool,
-    persistent: bool,
+    scratch: ScratchMounts,
     /// A runtime is bound at `/usr`, in place of the host's `/usr`, `/lib` and
     /// `/lib64`.
     runtime: bool,
@@ -2377,7 +2396,7 @@ fn prepare_base_mounts(
     identity: Identity,
     terminal: bool,
     executable_scratch: bool,
-    persistent: bool,
+    scratch: ScratchMounts,
 ) -> io::Result<String> {
     let dev = format!("{NEW_ROOT}/dev");
     mount_tmpfs(&dev, sys::MS_NOSUID | sys::MS_NOEXEC, "mode=0755")?;
@@ -2392,7 +2411,7 @@ fn prepare_base_mounts(
         mount_bind_read_only(&format!("/dev/{name}"), &target)?;
     }
 
-    if !persistent {
+    if scratch != ScratchMounts::Workspace {
         mount_tmpfs(
             &format!("{dev}/shm"),
             sys::MS_NOSUID | sys::MS_NODEV | sys::MS_NOEXEC,
@@ -2420,7 +2439,7 @@ fn prepare_base_mounts(
     symlink("/proc/self/fd/1", format!("{dev}/stdout"))?;
     symlink("/proc/self/fd/2", format!("{dev}/stderr"))?;
 
-    if !persistent {
+    if scratch == ScratchMounts::Ephemeral {
         let scratch = if executable_scratch {
             sys::MS_NOSUID | sys::MS_NODEV
         } else {
@@ -2556,7 +2575,7 @@ fn prepare_mount_plan(
     }
 
     let terminal = application.is_some_and(|plan| plan.terminal);
-    let dev = prepare_base_mounts(identity, terminal, false, false)?;
+    let dev = prepare_base_mounts(identity, terminal, false, ScratchMounts::Ephemeral)?;
     for key in security_keys {
         key.mount()?;
     }
@@ -3744,7 +3763,7 @@ fn require_base_plan(
     token: &[u8; TOKEN_LEN],
     terminal: bool,
     executable_scratch: bool,
-    persistent: bool,
+    scratch: ScratchMounts,
 ) -> io::Result<String> {
     require_mode("/", 0o755)?;
     require_mode("/dev", 0o755)?;
@@ -3790,7 +3809,7 @@ fn require_base_plan(
         &["ro", "nosuid", "noexec"],
         &["rw", "nodev"],
     )?;
-    let (scratch, not_scratch): (&[&str], &[&str]) = if executable_scratch {
+    let (scratch_flags, not_scratch): (&[&str], &[&str]) = if executable_scratch {
         (&["rw", "nosuid", "nodev"], &["ro", "noexec"])
     } else {
         (&["rw", "nosuid", "nodev", "noexec"], &["ro"])
@@ -3799,11 +3818,11 @@ fn require_base_plan(
         require_mount(
             &mountinfo,
             path,
-            if persistent { None } else { Some("tmpfs") },
-            scratch,
+            (scratch == ScratchMounts::Ephemeral).then_some("tmpfs"),
+            scratch_flags,
             not_scratch,
         )?;
-        if !persistent {
+        if scratch == ScratchMounts::Ephemeral {
             require_mount_super_option(&mountinfo, path, "size=262144k")?;
         }
         require_writable_directory(path, token)?;
@@ -3811,11 +3830,11 @@ fn require_base_plan(
     require_mount(
         &mountinfo,
         "/dev/shm",
-        if persistent { None } else { Some("tmpfs") },
+        (scratch != ScratchMounts::Workspace).then_some("tmpfs"),
         &["rw", "nosuid", "nodev", "noexec"],
         &["ro"],
     )?;
-    if !persistent {
+    if scratch != ScratchMounts::Workspace {
         require_mount_super_option(&mountinfo, "/dev/shm", "size=524288k")?;
     } else {
         require_mount(
@@ -3895,7 +3914,14 @@ fn require_mount_plan(
         let name = crate::text(format_args!("hidraw{index}"))?;
         crate::allocation::push(&mut key_names, name).map_err(|_| io::ErrorKind::OutOfMemory)?;
     }
-    let mountinfo = require_base_plan(&key_names, false, token, terminal, false, false)?;
+    let mountinfo = require_base_plan(
+        &key_names,
+        false,
+        token,
+        terminal,
+        false,
+        ScratchMounts::Ephemeral,
+    )?;
     if !key_names.is_empty() {
         require_names("/sys", &["bus", "class", "devices"])?;
         require_names("/sys/bus", &[])?;
@@ -7049,10 +7075,10 @@ fn stage2_workspace_arguments(
         } else {
             "confined"
         }),
-        OsString::from(if plan.scratch.is_empty() {
-            "ephemeral"
-        } else {
-            "persistent"
+        OsString::from(match ScratchMounts::for_workspace(plan) {
+            ScratchMounts::Ephemeral => "ephemeral",
+            ScratchMounts::Workspace => "persistent",
+            ScratchMounts::Sandbox => "sandbox-tmp",
         }),
         OsString::from(if plan.runtime.is_some() {
             "runtime"
@@ -7151,9 +7177,10 @@ where
         Some("confined") => false,
         _ => return Err(usage_error()),
     };
-    let persistent = match args.next().as_deref().and_then(OsStr::to_str) {
-        Some("persistent") if development => true,
-        Some("ephemeral") => false,
+    let scratch = match args.next().as_deref().and_then(OsStr::to_str) {
+        Some("persistent") if development => ScratchMounts::Workspace,
+        Some("sandbox-tmp") if development => ScratchMounts::Sandbox,
+        Some("ephemeral") => ScratchMounts::Ephemeral,
         _ => return Err(usage_error()),
     };
     let (runtime, native) = match args.next().as_deref().and_then(OsStr::to_str) {
@@ -7217,9 +7244,9 @@ where
         path.push(directory);
     }
     let (sandbox_home, kvm) = match args.next().as_deref().and_then(OsStr::to_str) {
-        Some(STAGE2_HOME_ARG) => (false, false),
-        Some("--sandbox-home") if development && !persistent => (true, false),
-        Some("--sandbox-kvm-home") if development && !persistent => (true, true),
+        Some(STAGE2_HOME_ARG) if scratch != ScratchMounts::Sandbox => (false, false),
+        Some("--sandbox-home") if scratch == ScratchMounts::Sandbox => (true, false),
+        Some("--sandbox-kvm-home") if scratch == ScratchMounts::Sandbox => (true, true),
         _ => return Err(usage_error()),
     };
     let home = tree(args.next())?;
@@ -7314,7 +7341,7 @@ where
     expect(STAGE2_ARGUMENTS_ARG, args)?;
     let plan = Stage2Workspace {
         development,
-        persistent,
+        scratch,
         runtime,
         native,
         kvm,
@@ -7430,7 +7457,12 @@ fn prepare_workspace_mount_plan(plan: &WorkspacePlan, identity: Identity) -> io:
             format!("{NEW_ROOT}{}/{}", workspace::ALIAS_DIR, alias.name),
         )?;
     }
-    let dev = prepare_base_mounts(identity, plan.development, true, !plan.scratch.is_empty())?;
+    let dev = prepare_base_mounts(
+        identity,
+        plan.development,
+        true,
+        ScratchMounts::for_workspace(plan),
+    )?;
     if let Some(source) = &plan.kvm {
         mount_sandbox_kvm(source, identity.uid)?;
     }
@@ -7905,14 +7937,7 @@ fn require_workspace_mount_plan(plan: &Stage2Workspace, token: &[u8; TOKEN_LEN])
             "detached host root remains reachable in the fresh root",
         ));
     }
-    let mountinfo = require_base_plan(
-        &[],
-        plan.kvm,
-        token,
-        plan.development,
-        true,
-        plan.persistent,
-    )?;
+    let mountinfo = require_base_plan(&[], plan.kvm, token, plan.development, true, plan.scratch)?;
     if plan.kvm {
         require_mount(
             &mountinfo,
@@ -8010,7 +8035,7 @@ fn require_workspace_mount_plan(plan: &Stage2Workspace, token: &[u8; TOKEN_LEN])
     if plan.native {
         require_native_abi(&workspace::native_abi()?)?;
     }
-    for name in if plan.persistent {
+    for name in if plan.scratch == ScratchMounts::Workspace {
         BTreeSet::new()
     } else {
         read_dir_names("/run")?
@@ -8393,7 +8418,7 @@ fn require_planned_rows(plan: &Stage2Workspace, mountinfo: &str) -> io::Result<(
         .into_iter()
         .map(PathBuf::from)
         .collect();
-    if plan.persistent {
+    if plan.scratch == ScratchMounts::Workspace {
         planned.push(PathBuf::from("/run"));
     }
     planned.push(PathBuf::from(workspace::PROGRAM_DIR));
@@ -8650,7 +8675,7 @@ mod tests {
         };
         let plan = Stage2Workspace {
             development: false,
-            persistent: false,
+            scratch: ScratchMounts::Ephemeral,
             runtime: false,
             native: false,
             kvm: false,
@@ -8880,6 +8905,7 @@ mod tests {
         assert!(parse_stage2_workspace(&mut words(good).into_iter()).is_ok());
 
         let personal = good
+            .replace("ephemeral", "sandbox-tmp")
             .replace("confined", "development")
             .replace("--home", "--sandbox-home")
             .replace("/h ", "/var/home/timmy ")
@@ -8897,7 +8923,8 @@ mod tests {
         .is_err());
         for invalid in [
             personal.replace("development", "confined"),
-            personal.replace("ephemeral", "persistent"),
+            personal.replace("sandbox-tmp", "persistent"),
+            personal.replace("sandbox-tmp", "ephemeral"),
             personal.replace("/var/home/timmy/src/td", "/var/home/timmy"),
             personal.replace("/var/home/timmy/src/td", "/etc/overlay"),
             personal.replace("/var/home/timmy", "/var/lib/td/workloads/3"),
@@ -8964,7 +8991,7 @@ mod tests {
     fn a_workspace_runtime_is_one_mount_and_its_trees_hold_no_host_link() {
         let plan_of = |runtime, native| Stage2Workspace {
             development: false,
-            persistent: false,
+            scratch: ScratchMounts::Ephemeral,
             runtime,
             native,
             kvm: false,

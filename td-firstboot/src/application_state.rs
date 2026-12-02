@@ -3,7 +3,7 @@
 //! application whose account predates the workload account ledger, or empty
 //! for one an install allocated, then, while the human's session runs, by
 //! the install. A sandbox's or workspace's is made empty when root
-//! allocates its account, and a workspace's scratch tree beside it.
+//! allocates its account, and its scratch tree beside it.
 
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, OpenOptions, Permissions};
@@ -252,9 +252,8 @@ pub(crate) fn create(application: &str, uid: u32, fresh: bool) -> Result<(), Str
 /// mode 0700, below a root-owned mode-0755 `workloads` made when absent.
 /// Nothing of the human's is moved in; a published home is left as it
 /// stands, root's interrupted creation, empty, is completed, and a `fresh`
-/// account refuses any existing home, as `create` does. A kind with a
-/// scratch tree (`Kind::scratch`, a workspace's) then gets `scratch`'s.
-/// The caller holds the principal lock.
+/// account refuses any existing home, as `create` does. The account also gets its
+/// scratch directories. The caller holds the principal lock.
 pub(crate) fn create_workload(
     kind: crate::workload_accounts::Kind,
     uid: u32,
@@ -265,34 +264,25 @@ pub(crate) fn create_workload(
     {
         return Err("invalid workload account uid".into());
     }
-    workload(&LIVE, kind, (uid, uid), fresh)
+    workload(&LIVE, (uid, uid), fresh)
 }
 
 /// `create_workload`'s preparation below `place`.
-fn workload(
-    place: &Place,
-    kind: crate::workload_accounts::Kind,
-    account: Owner,
-    fresh: bool,
-) -> Result<(), String> {
+fn workload(place: &Place, account: Owner, fresh: bool) -> Result<(), String> {
     home(place, Purpose::Workload, account, fresh)?;
-    if kind.scratch() {
-        scratch(place, account, fresh)?;
-    }
-    Ok(())
+    scratch(place, account, fresh)
 }
 
-/// The scratch tree of a workspace's account, `workload-scratch/UID`
+/// The scratch tree of a workload account, `workload-scratch/UID`
 /// (td-authd/DESIGN.md, "Workload account ledger"), below a root-owned
 /// mode-0755 `workload-scratch` made when absent: root's directory of the
-/// account's group at mode 0710, holding `SCRATCH_NAMES`, each the
-/// account's at mode 1777, which its jails bind at `/tmp`, `/var/tmp`,
-/// `/dev/shm` and `/run`. The tree's group keeps every other account out,
+/// account's group at mode 0710, holding four directories at mode 1777.
+/// Each belongs to the account. The tree's group keeps every other account out,
 /// since no passwd or group entry may hold a ledger gid; the account
 /// reaches its four directories by name and can neither list the tree nor
 /// add, rename or remove an entry of it, so it cannot replace one. A mode
-/// it changed on one of its own is restored and what it holds kept. The tree is made root's at 0700 and given to the account's group
-/// last, each directory made root's, then given; root's interrupted
+/// it changed on one of its own is restored and what it holds kept. The tree is made root's at 0700
+/// and given to the account's group last, each directory made root's, then given; root's interrupted
 /// creation, its directories empty, is completed, and a `fresh` account
 /// refuses any existing tree. The caller holds the principal lock.
 fn scratch(place: &Place, account: Owner, fresh: bool) -> Result<(), String> {
@@ -861,7 +851,7 @@ fn matches_owner(ids: &dyn Ownership, metadata: &Metadata, owner: Owner) -> bool
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::workload_accounts::Kind;
+    use crate::workload_accounts::{Kind, SCRATCH_NAMES};
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -994,11 +984,7 @@ mod tests {
         }
 
         fn workload(&self, fresh: bool) -> Result<(), String> {
-            workload(&self.place(), Kind::Sandbox, WORKLOAD, fresh)
-        }
-
-        fn workspace(&self, fresh: bool) -> Result<(), String> {
-            workload(&self.place(), Kind::Workspace, WORKLOAD, fresh)
+            workload(&self.place(), WORKLOAD, fresh)
         }
 
         fn scratch_tree(&self) -> PathBuf {
@@ -1273,11 +1259,21 @@ mod tests {
         // human's state where it was.
         assert_eq!(fs::read_dir(&workloads).unwrap().count(), 1);
         assert!(!homes.temp.path().join("applications").exists());
-        // A sandbox has no scratch tree.
-        assert!(!homes.temp.path().join("workload-scratch").exists());
+        let scratch = homes.scratch_tree();
+        assert_eq!(fs::read_dir(&scratch).unwrap().count(), 4);
+        for name in SCRATCH_NAMES {
+            let directory = scratch.join(name);
+            assert_eq!(homes.owner(&directory), WORKLOAD);
+            assert_eq!(fs::metadata(directory).unwrap().mode() & 0o7777, 0o1777);
+        }
+        // Preparing a sandbox from an older deployment creates its missing tree.
+        fs::remove_dir_all(&scratch).unwrap();
+        homes.workload(false).unwrap();
+        fs::write(scratch.join("tmp/kept"), b"temp").unwrap();
         assert_eq!(fs::read(&record).unwrap(), b"the human's");
         fs::write(home.join("kept"), b"state").unwrap();
         homes.workload(false).unwrap();
+        assert_eq!(fs::read(scratch.join("tmp/kept")).unwrap(), b"temp");
         assert_eq!(fs::read(home.join("kept")).unwrap(), b"state");
         assert!(homes.workload(true).is_err());
         assert_eq!(fs::read(home.join("kept")).unwrap(), b"state");
@@ -1292,7 +1288,7 @@ mod tests {
     #[test]
     fn a_workspace_gets_a_scratch_tree_of_four_directories_of_its_own() {
         let homes = Homes::new();
-        homes.workspace(true).unwrap();
+        homes.workload(true).unwrap();
         assert_eq!(homes.owner(&homes.workload_home()), WORKLOAD);
         let base = homes.temp.path().join("workload-scratch");
         assert_eq!(homes.owner(&base), homes.root);
@@ -1306,7 +1302,7 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["run", "shm", "tmp", "var-tmp"]);
-        for name in crate::workload_accounts::SCRATCH_NAMES {
+        for name in SCRATCH_NAMES {
             let path = tree.join(name);
             assert_eq!(homes.owner(&path), WORKLOAD, "{name}");
             assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o1777);
@@ -1316,9 +1312,9 @@ mod tests {
         for (name, mode) in [("tmp", 0o700), ("run", 0o2755), ("shm", 0o500)] {
             fs::set_permissions(tree.join(name), Permissions::from_mode(mode)).unwrap();
         }
-        homes.workspace(false).unwrap();
+        homes.workload(false).unwrap();
         assert_eq!(fs::read(tree.join("tmp/kept")).unwrap(), b"state");
-        for name in crate::workload_accounts::SCRATCH_NAMES {
+        for name in SCRATCH_NAMES {
             let path = tree.join(name);
             assert_eq!(homes.owner(&path), WORKLOAD, "{name}");
             assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o1777);
@@ -1326,7 +1322,7 @@ mod tests {
         assert_eq!(fs::metadata(&tree).unwrap().mode() & 0o7777, 0o710);
         // A new row refuses the tree, whose home it refuses first; the
         // tree's own preparation refuses it too, apart from the home's.
-        assert!(homes.workspace(true).is_err());
+        assert!(homes.workload(true).is_err());
         assert!(scratch(&homes.place(), WORKLOAD, true).is_err());
         assert_eq!(fs::read(tree.join("tmp/kept")).unwrap(), b"state");
     }
@@ -1353,7 +1349,7 @@ mod tests {
         assert_eq!(homes.owner(&tree), homes.root);
         scratch(&homes.place(), WORKLOAD, false).unwrap();
         assert_eq!(homes.owner(&tree), (homes.root.0, WORKLOAD.1));
-        for name in crate::workload_accounts::SCRATCH_NAMES {
+        for name in SCRATCH_NAMES {
             assert_eq!(homes.owner(&tree.join(name)), WORKLOAD, "{name}");
             let mode = fs::metadata(tree.join(name)).unwrap().mode() & 0o7777;
             assert_eq!(mode, 0o1777, "{name}");
