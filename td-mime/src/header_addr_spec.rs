@@ -31,8 +31,8 @@ impl From<header_message_ids::Error> for Error {
         }
     }
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Malformed => f.write_str("malformed addr-spec"),
             Self::NestingLimit => f.write_str("addr-spec comment nesting limit"),
@@ -42,7 +42,7 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 /// The shared identifier grammar is entered without enclosing angle brackets.
 pub struct Cursor<'a> {
     inner: header_message_ids::Cursor<'a>,

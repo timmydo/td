@@ -29,8 +29,8 @@ pub enum Error {
     InvalidState,
     InvalidOwner,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::Work(_) => "MIME delimiter work refusal",
             Self::InvalidBoundary => "invalid MIME boundary",
@@ -40,7 +40,7 @@ impl std::fmt::Display for Error {
         })
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 const BODY_BYTES_PER_TURN: usize = 128;
 
 /// Events are provisional offsets, never part/tree/blob publication authority.
@@ -221,7 +221,7 @@ impl Scanner {
         Ok(())
     }
 }
-const _: () = assert!(std::mem::size_of::<Scanner>() <= 192);
+const _: () = assert!(core::mem::size_of::<Scanner>() <= 192);
 
 /// Private resident adapter; source and original admission stay with its owner.
 pub(crate) struct Core<'a> {
@@ -473,8 +473,8 @@ impl Scan {
         })
     }
 }
-const _: () = assert!(std::mem::size_of::<Cursor<'_, '_>>() <= 160);
-const _: () = assert!(std::mem::size_of::<Stream<'_, '_>>() <= 160);
+const _: () = assert!(core::mem::size_of::<Cursor<'_, '_>>() <= 160);
+const _: () = assert!(core::mem::size_of::<Stream<'_, '_>>() <= 160);
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {

@@ -27,8 +27,8 @@ pub enum Error {
     InterpretationLimit,
     InvalidState,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Truncated => f.write_str("incomplete resident headers"),
             Self::Headers(error) => write!(f, "header selection: {error}"),
@@ -38,7 +38,7 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 impl From<Stop> for Error {
     fn from(error: Stop) -> Self {
         Self::Work(error)

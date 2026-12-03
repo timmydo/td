@@ -90,7 +90,7 @@ pub struct Cursor<'a, 'w> {
 }
 impl<'a, 'w> Cursor<'a, 'w> {
     pub fn new(
-        extent: std::ops::Range<u64>,
+        extent: core::ops::Range<u64>,
         limits: impl Into<Limits>,
         parts: &'w mut [Part],
     ) -> Result<Self, Error> {
@@ -114,7 +114,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
             max_depth: limits.mime_depth,
             max_headers: u64::try_from(limits.header_bytes).map_err(|_| Error::InvalidLimits)?,
             headers: 0,
-            frames: std::array::from_fn(|_| None),
+            frames: core::array::from_fn(|_| None),
             depth: 0,
             current: Part {
                 entity_start: extent.start,
@@ -249,7 +249,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
         work.charge(
             now,
             Charge {
-                output_bytes: u64::try_from(std::mem::size_of::<Part>())
+                output_bytes: u64::try_from(core::mem::size_of::<Part>())
                     .map_err(|_| Error::InvalidState)?,
                 ..Charge::default()
             },
@@ -599,7 +599,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
 }
 
 const _: () = assert!(
-    std::mem::size_of::<Cursor<'_, '_>>() + std::mem::size_of::<HeaderBudget>() <= 16 * 1024
+    core::mem::size_of::<Cursor<'_, '_>>() + core::mem::size_of::<HeaderBudget>() <= 16 * 1024
 );
 
 #[cfg(test)]

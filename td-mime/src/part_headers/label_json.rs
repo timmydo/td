@@ -27,8 +27,8 @@ pub enum Error {
     Admission(nfc::Error),
     InvalidState,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Headers(error) => write!(f, "part metadata headers: {error}"),
             Self::Labels(error) => write!(f, "part metadata labels: {error}"),
@@ -38,8 +38,8 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Headers(error) => Some(error),
             Self::Labels(error) => Some(error),
@@ -186,7 +186,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
                     return Ok(Status::Yield);
                 }
                 let Owner::Headers(cursor, backing, location_backing) =
-                    std::mem::replace(&mut self.owner, Owner::Retired)
+                    core::mem::replace(&mut self.owner, Owner::Retired)
                 else {
                     return Err(Error::InvalidState);
                 };
@@ -221,7 +221,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
                     return Ok(Status::Yield);
                 }
                 let Owner::Labels(cursor, scratch, backing) =
-                    std::mem::replace(&mut self.owner, Owner::Retired)
+                    core::mem::replace(&mut self.owner, Owner::Retired)
                 else {
                     return Err(Error::InvalidState);
                 };
@@ -249,7 +249,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
                     return Ok(Status::Yield);
                 }
                 let Owner::Location(cursor, scratch) =
-                    std::mem::replace(&mut self.owner, Owner::Retired)
+                    core::mem::replace(&mut self.owner, Owner::Retired)
                 else {
                     return Err(Error::InvalidState);
                 };
@@ -299,7 +299,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
     }
 }
 const _: () = assert!(
-    std::mem::size_of::<Cursor<'_, '_>>() + std::mem::size_of::<HeaderBudget>() <= 6 * 1024
+    core::mem::size_of::<Cursor<'_, '_>>() + core::mem::size_of::<HeaderBudget>() <= 6 * 1024
 );
 
 #[cfg(test)]

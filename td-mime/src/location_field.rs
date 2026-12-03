@@ -19,8 +19,8 @@ pub enum Error {
     Admission(nfc::Error),
     InvalidState,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Selection(error) => write!(f, "location selection: {error}"),
             Self::Words(error) => write!(f, "location words: {error}"),
@@ -30,8 +30,8 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Selection(error) => Some(error),
             Self::Words(error) => Some(error),
@@ -105,7 +105,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
             self.failure = Some(error);
             self.end = None;
             self.spelling = None;
-            let owner = std::mem::replace(&mut self.owner, Owner::Retired);
+            let owner = core::mem::replace(&mut self.owner, Owner::Retired);
             let budgets = match (error, owner) {
                 (Error::Selection(selection::Error::Malformed), Owner::Selection(cursor)) => {
                     Some(cursor.discard())
@@ -226,7 +226,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
                 selection::Status::Yield => Ok(Status::Yield),
                 selection::Status::Complete(_) => {
                     let Owner::Selection(cursor) =
-                        std::mem::replace(&mut self.owner, Owner::Retired)
+                        core::mem::replace(&mut self.owner, Owner::Retired)
                     else {
                         return Err(Error::InvalidState);
                     };
@@ -241,7 +241,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
                 word::Status::Yield => Ok(Status::Yield),
                 word::Status::Scalar(value) => Ok(Status::Scalar(value)),
                 word::Status::Complete => {
-                    let Owner::Words(cursor) = std::mem::replace(&mut self.owner, Owner::Retired)
+                    let Owner::Words(cursor) = core::mem::replace(&mut self.owner, Owner::Retired)
                     else {
                         return Err(Error::InvalidState);
                     };
@@ -265,7 +265,8 @@ impl<'a, 'w> Cursor<'a, 'w> {
                 literal::Status::Yield => Ok(Status::Yield),
                 literal::Status::Octet { byte, .. } => Ok(Status::Scalar(char::from(byte))),
                 literal::Status::Complete => {
-                    let Owner::Literal(cursor) = std::mem::replace(&mut self.owner, Owner::Retired)
+                    let Owner::Literal(cursor) =
+                        core::mem::replace(&mut self.owner, Owner::Retired)
                     else {
                         return Err(Error::InvalidState);
                     };
@@ -295,7 +296,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
     }
 }
 const _: () =
-    assert!(std::mem::size_of::<Cursor<'_, '_>>() + std::mem::size_of::<HeaderBudget>() <= 640);
+    assert!(core::mem::size_of::<Cursor<'_, '_>>() + core::mem::size_of::<HeaderBudget>() <= 640);
 
 #[cfg(test)]
 #[path = "location_field/tests.rs"]

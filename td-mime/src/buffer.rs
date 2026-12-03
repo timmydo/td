@@ -1,6 +1,6 @@
 //! Reusable caller-owned storage. Constructors and operations allocate nothing.
 //! Callers budget storage and the work of copying/formatting; capacity is fixed.
-use std::fmt;
+use core::fmt;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -19,7 +19,7 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 /// Disjoint byte regions borrowed from an existing arena.
 ///
@@ -44,7 +44,7 @@ impl<'a> Arena<'a> {
         if length > self.remaining.len() {
             return Err(Error::Capacity);
         }
-        let (allocated, tail) = std::mem::take(&mut self.remaining)
+        let (allocated, tail) = core::mem::take(&mut self.remaining)
             .split_at_mut_checked(length)
             .ok_or(Error::InvalidCount)?;
         self.remaining = tail;
@@ -167,7 +167,7 @@ impl<'a> TextBuffer<'a> {
     }
 
     pub fn as_str(&self) -> Result<&str, Error> {
-        std::str::from_utf8(self.wire.readable()?).map_err(|_| Error::Formatting)
+        core::str::from_utf8(self.wire.readable()?).map_err(|_| Error::Formatting)
     }
 
     /// Visible output bytes, not a work counter for failed formatting attempts.

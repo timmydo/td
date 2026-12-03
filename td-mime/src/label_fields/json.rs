@@ -47,8 +47,8 @@ fn window_error(error: td_json::retain::Error) -> Error {
         td_json::retain::Error::InvalidState => Error::InvalidState,
     }
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::ContentId(error) => write!(f, "retained CID JSON: {error}"),
             Self::ContentLanguage(error) => write!(f, "retained language JSON: {error}"),
@@ -58,7 +58,7 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Status {
     Yield,
@@ -156,7 +156,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
         self.outcome(result)
     }
     fn budgets(&mut self) -> Result<(&'w mut Meter, &'w mut HeaderBudget), Error> {
-        match std::mem::replace(&mut self.owner, Owner::Retired) {
+        match core::mem::replace(&mut self.owner, Owner::Retired) {
             Owner::Budgets(work, budget) => Ok((work, budget)),
             _ => Err(Error::InvalidState),
         }
@@ -183,7 +183,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
                     .advance(progress.written)
                     .map_err(window_error)?;
                 if progress.status == cid::Status::Complete {
-                    let Owner::Id(cursor) = std::mem::replace(&mut self.owner, Owner::Retired)
+                    let Owner::Id(cursor) = core::mem::replace(&mut self.owner, Owner::Retired)
                     else {
                         return Err(Error::InvalidState);
                     };
@@ -216,7 +216,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
                     .map_err(window_error)?;
                 if progress.status == language::Status::Complete {
                     let Owner::Language(cursor) =
-                        std::mem::replace(&mut self.owner, Owner::Retired)
+                        core::mem::replace(&mut self.owner, Owner::Retired)
                     else {
                         return Err(Error::InvalidState);
                     };
@@ -266,7 +266,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
     }
 }
 const _: () =
-    assert!(std::mem::size_of::<Cursor<'_, '_>>() + std::mem::size_of::<HeaderBudget>() <= 1024);
+    assert!(core::mem::size_of::<Cursor<'_, '_>>() + core::mem::size_of::<HeaderBudget>() <= 1024);
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]

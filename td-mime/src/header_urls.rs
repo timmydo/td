@@ -64,8 +64,8 @@ impl From<header_cfws::Error> for Error {
         }
     }
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Malformed => f.write_str("malformed URL header"),
             Self::NestingLimit => f.write_str("URL header comment nesting limit"),
@@ -75,7 +75,7 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 #[derive(Clone, Copy)]
 enum Grammar {
     First,
@@ -97,7 +97,7 @@ pub struct Cursor<'a> {
     complete: bool,
     failure: Option<Error>,
 }
-const _: () = assert!(std::mem::size_of::<uri::Validator<DecodeError>>() <= 128);
+const _: () = assert!(core::mem::size_of::<uri::Validator<DecodeError>>() <= 128);
 impl<'a> Cursor<'a> {
     pub const fn new(source: &'a [u8], mode: Mode) -> Self {
         Self {

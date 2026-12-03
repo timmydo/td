@@ -43,7 +43,7 @@ impl<'a> Cursor<'a> {
     /// Bind the proof to its exact extent within one admitted field value.
     pub fn new(proof: Validated<'a>, field: &'a [u8], name: Extent) -> Result<Self, Error> {
         let source = field.get(name.start..name.end).ok_or(Error::InvalidState)?;
-        if !std::ptr::eq(source, proof.source) {
+        if !core::ptr::eq(source, proof.source) {
             return Err(Error::InvalidState);
         }
         Ok(Self {
@@ -68,7 +68,7 @@ impl<'a> Cursor<'a> {
         self.problem
     }
     pub(crate) fn at(&self, other: &Self) -> bool {
-        std::ptr::eq(self.field, other.field) && self.name == other.name && self.turn == other.turn
+        core::ptr::eq(self.field, other.field) && self.name == other.name && self.turn == other.turn
     }
     pub fn poll(&mut self, now: Tick, work: &mut Meter) -> Result<Status, Error> {
         self.poll_with_work(now, work)

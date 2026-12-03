@@ -1,6 +1,6 @@
 //! Per-job charged counters; no I/O, cancellation of kernel calls or scheduler.
 use crate::time::{Deadline, Tick};
-use std::{
+use core::{
     num::NonZeroU64,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -49,8 +49,8 @@ pub enum Stop {
     Unlinks,
 }
 
-impl std::fmt::Display for Stop {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Stop {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::Deadline => "work deadline expired",
             Self::IoBytes => "work I/O budget exhausted",
@@ -60,7 +60,7 @@ impl std::fmt::Display for Stop {
         })
     }
 }
-impl std::error::Error for Stop {}
+impl core::error::Error for Stop {}
 
 /// Charge before bounded work, including replay and failed operations.
 /// The first refusal is sticky; it cannot be cleared by retrying a smaller

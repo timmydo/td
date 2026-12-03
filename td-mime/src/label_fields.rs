@@ -42,8 +42,8 @@ pub enum Error {
     InterpretationLimit,
     InvalidState,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::InvalidRange => f.write_str("invalid MIME label header range"),
             Self::Truncated => f.write_str("incomplete resident MIME label headers"),
@@ -55,7 +55,7 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 impl From<decode_work::Error> for Error {
     fn from(error: decode_work::Error) -> Self {
         match error {
@@ -361,7 +361,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
     }
 }
 const _: () =
-    assert!(std::mem::size_of::<Cursor<'_, '_>>() + std::mem::size_of::<HeaderBudget>() <= 768);
+    assert!(core::mem::size_of::<Cursor<'_, '_>>() + core::mem::size_of::<HeaderBudget>() <= 768);
 
 #[cfg(test)]
 #[path = "label_fields/tests.rs"]

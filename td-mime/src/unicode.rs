@@ -1,7 +1,7 @@
 //! Fixed Unicode 17 lookups. Decomposition is recursive, without reordering.
 #[path = "unicode_tables.rs"]
 mod tables;
-use std::cmp::Ordering;
+use core::cmp::Ordering;
 
 /// Table-free scalar classification; callers own filtering and diagnostics.
 pub fn is_noncharacter(value: char) -> bool {
@@ -12,12 +12,12 @@ pub fn is_noncharacter(value: char) -> bool {
 /// A compiled table violated its checked generation contract.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InvalidTable;
-impl std::fmt::Display for InvalidTable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for InvalidTable {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("invalid compiled Unicode table")
     }
 }
-impl std::error::Error for InvalidTable {}
+impl core::error::Error for InvalidTable {}
 
 /// One to four recursively decomposed scalars, still in source order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

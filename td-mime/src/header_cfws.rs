@@ -13,8 +13,8 @@ pub enum Error {
     InterpretationLimit,
     InvalidState,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Malformed => f.write_str("malformed header comment"),
             Self::NestingLimit => f.write_str("header comment nesting limit"),
@@ -24,7 +24,7 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 impl From<crate::decode_work::Error> for Error {
     fn from(error: crate::decode_work::Error) -> Self {
         match error {

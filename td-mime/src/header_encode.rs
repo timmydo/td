@@ -16,8 +16,8 @@ pub enum Error {
     InvalidText,
     Incomplete,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Work(stop) => stop.fmt(f),
             Self::InvalidOwner => f.write_str("header encoder work owner mismatch"),
@@ -26,7 +26,7 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 impl From<Stop> for Error {
     fn from(value: Stop) -> Self {
         Self::Work(value)
@@ -220,4 +220,4 @@ fn body_error(error: base64_encode::Error) -> Error {
 #[path = "header_encode_tests.rs"]
 mod tests;
 
-const _: () = assert!(std::mem::size_of::<Cursor<'_>>() <= 160);
+const _: () = assert!(core::mem::size_of::<Cursor<'_>>() <= 160);

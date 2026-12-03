@@ -110,8 +110,8 @@ pub enum Error {
     Parameter(protocol::Error),
     Delimiter(delimiter::Error),
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::InvalidRange => "invalid MIME entity range",
             Self::IncompleteSource => "incomplete MIME entity source",
@@ -130,8 +130,8 @@ impl std::fmt::Display for Error {
         })
     }
 }
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Work(error) => Some(error),
             Self::Metadata(error) => Some(error),
@@ -242,7 +242,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
 }
 
 const _: () = assert!(
-    std::mem::size_of::<Cursor<'_, '_>>() + std::mem::size_of::<HeaderBudget>() <= 16 * 1024
+    core::mem::size_of::<Cursor<'_, '_>>() + core::mem::size_of::<HeaderBudget>() <= 16 * 1024
 );
 
 #[cfg(test)]

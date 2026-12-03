@@ -57,8 +57,8 @@ pub enum Error {
     Work(Stop),
     InterpretationLimit,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::InvalidLimits => "invalid MIME body-list limits",
             Self::PartLimit => "MIME body-list part limit",
@@ -71,8 +71,8 @@ impl std::fmt::Display for Error {
         })
     }
 }
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         if let Self::Work(stop) = self {
             Some(stop)
         } else {
@@ -102,7 +102,7 @@ impl Class {
         work.charge(
             now,
             Charge {
-                output_bytes: std::mem::size_of::<Self>() as u64,
+                output_bytes: core::mem::size_of::<Self>() as u64,
                 ..Charge::default()
             },
         )
@@ -406,7 +406,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
                     .charge(
                         now,
                         Charge {
-                            io_bytes: std::mem::size_of::<Node>() as u64,
+                            io_bytes: core::mem::size_of::<Node>() as u64,
                             ..Charge::default()
                         },
                     )
@@ -551,7 +551,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
                     .charge(
                         now,
                         Charge {
-                            io_bytes: (std::mem::size_of::<Node>() + 1) as u64,
+                            io_bytes: (core::mem::size_of::<Node>() + 1) as u64,
                             ..Charge::default()
                         },
                     )
@@ -594,12 +594,12 @@ impl<'a, 'w> Cursor<'a, 'w> {
     }
 }
 const _: () = assert!(
-    std::mem::size_of::<Cursor<'_, '_>>() + std::mem::size_of::<HeaderBudget>() <= 16 * 1024
+    core::mem::size_of::<Cursor<'_, '_>>() + core::mem::size_of::<HeaderBudget>() <= 16 * 1024
 );
 const _: () = assert!(
-    std::mem::size_of::<crate::structure::Part>()
-        + std::mem::size_of::<Node>()
-        + std::mem::size_of::<u8>()
+    core::mem::size_of::<crate::structure::Part>()
+        + core::mem::size_of::<Node>()
+        + core::mem::size_of::<u8>()
         <= 64
 );
 

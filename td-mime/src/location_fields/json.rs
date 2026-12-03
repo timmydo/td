@@ -17,8 +17,8 @@ pub enum Error {
     Admission(nfc::Error),
     InvalidState,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Selection(error) => write!(f, "source-bound location selection: {error}"),
             Self::Retention(error) => write!(f, "source-bound location retention: {error}"),
@@ -27,8 +27,8 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Selection(error) => Some(error),
             Self::Retention(error) => Some(error),
@@ -142,7 +142,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
             Owner::Selection(cursor) => {
                 if cursor.poll(now).map_err(Error::Selection)? == super::Status::Complete {
                     let Owner::Selection(cursor) =
-                        std::mem::replace(&mut self.owner, Owner::Retired)
+                        core::mem::replace(&mut self.owner, Owner::Retired)
                     else {
                         return Err(Error::InvalidState);
                     };
@@ -171,7 +171,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
             Owner::Retention(cursor) => {
                 if cursor.poll(now).map_err(Error::Retention)? == retained::Status::Complete {
                     let Owner::Retention(cursor) =
-                        std::mem::replace(&mut self.owner, Owner::Retired)
+                        core::mem::replace(&mut self.owner, Owner::Retired)
                     else {
                         return Err(Error::InvalidState);
                     };
@@ -214,7 +214,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
     }
 }
 const _: () =
-    assert!(std::mem::size_of::<Cursor<'_, '_>>() + std::mem::size_of::<HeaderBudget>() <= 1536);
+    assert!(core::mem::size_of::<Cursor<'_, '_>>() + core::mem::size_of::<HeaderBudget>() <= 1536);
 
 #[cfg(test)]
 #[path = "json/tests.rs"]

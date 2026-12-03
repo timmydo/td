@@ -59,8 +59,8 @@ pub enum Error {
     ForbiddenForm,
     InvalidState,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Work(error) => write!(f, "header property work: {error}"),
             Self::InvalidProperty => f.write_str("invalid header property"),
@@ -69,7 +69,7 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 impl From<Stop> for Error {
     fn from(stop: Stop) -> Self {
         Self::Work(stop)

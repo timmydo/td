@@ -43,8 +43,8 @@ pub enum Error {
     InterpretationLimit,
     InvalidState,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::UnsupportedGrammar => f.write_str("unsupported header value grammar"),
             Self::UnsupportedForm => f.write_str("unsupported header value form"),
@@ -65,7 +65,7 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 impl From<crate::header_message_ids::Error> for Error {
     fn from(error: crate::header_message_ids::Error) -> Self {
         Self::MessageIds(error)
@@ -413,7 +413,7 @@ impl<'a, 'w, P: Projection<'a, 'w>> Core<'a, 'w, P> {
             td_header::resident::slice(self.input, self.base, field.value_start..field.value_end)
                 .ok_or(Error::InvalidState)?;
         let Owner::Budgets(work, budget, workspace) =
-            std::mem::replace(&mut self.owner, Owner::Retired)
+            core::mem::replace(&mut self.owner, Owner::Retired)
         else {
             return Err(Error::InvalidState);
         };
@@ -500,7 +500,7 @@ impl<'a, 'w, P: Projection<'a, 'w>> Core<'a, 'w, P> {
                 });
             }
             Phase::Release => {
-                let Owner::Value(source) = std::mem::replace(&mut self.owner, Owner::Retired)
+                let Owner::Value(source) = core::mem::replace(&mut self.owner, Owner::Retired)
                 else {
                     return Err(Error::InvalidState);
                 };

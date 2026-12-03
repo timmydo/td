@@ -196,7 +196,7 @@ impl<const GROUPED: bool> Source<'_, '_, GROUPED> {
                 Name::Comment(extent) => (extent, header_name::Kind::Comment),
             };
             let Owner::Budgets(work, budget, scratch) =
-                std::mem::replace(&mut self.owner, Owner::Retired)
+                core::mem::replace(&mut self.owner, Owner::Retired)
             else {
                 return Err(Error::InvalidState);
             };
@@ -323,7 +323,8 @@ impl<const GROUPED: bool> Source<'_, '_, GROUPED> {
                 return Ok(progress);
             }
             Phase::FinishName => {
-                let Owner::Name(cursor) = std::mem::replace(&mut self.owner, Owner::Retired) else {
+                let Owner::Name(cursor) = core::mem::replace(&mut self.owner, Owner::Retired)
+                else {
                     return Err(Error::InvalidState);
                 };
                 self.problem |= cursor.is_encoding_problem();
@@ -342,7 +343,7 @@ impl<const GROUPED: bool> Source<'_, '_, GROUPED> {
                     .get(extent.start..extent.end)
                     .ok_or(Error::InvalidState)?;
                 let Owner::Budgets(work, budget, scratch) =
-                    std::mem::replace(&mut self.owner, Owner::Retired)
+                    core::mem::replace(&mut self.owner, Owner::Retired)
                 else {
                     return Err(Error::InvalidState);
                 };
@@ -370,7 +371,7 @@ impl<const GROUPED: bool> Source<'_, '_, GROUPED> {
             }
             Phase::FinishAddress => {
                 let Owner::Address(cursor, scratch) =
-                    std::mem::replace(&mut self.owner, Owner::Retired)
+                    core::mem::replace(&mut self.owner, Owner::Retired)
                 else {
                     return Err(Error::InvalidState);
                 };

@@ -39,8 +39,8 @@ impl From<literal::Error> for Error {
         }
     }
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::MalformedCfws => f.write_str("malformed literal location CFWS"),
             Self::NestingLimit => f.write_str("literal location comment nesting limit"),
@@ -52,7 +52,7 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Status {
     Yield,
@@ -127,7 +127,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
             Phase::Select(cursor) => match cursor.poll(now)? {
                 selection::Status::Yield => Ok(Status::Yield),
                 selection::Status::Complete(_) => {
-                    let Phase::Select(cursor) = std::mem::replace(&mut self.phase, Phase::Empty)
+                    let Phase::Select(cursor) = core::mem::replace(&mut self.phase, Phase::Empty)
                     else {
                         return Err(Error::InvalidState);
                     };
@@ -173,7 +173,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
     }
 }
 const _: () =
-    assert!(std::mem::size_of::<Cursor<'_, '_>>() + std::mem::size_of::<HeaderBudget>() <= 384);
+    assert!(core::mem::size_of::<Cursor<'_, '_>>() + core::mem::size_of::<HeaderBudget>() <= 384);
 
 #[cfg(test)]
 #[path = "location_literal_field/tests.rs"]

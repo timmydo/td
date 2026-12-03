@@ -279,7 +279,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
         Ok((value, self.work, self.budget))
     }
 }
-const _: () = assert!(std::mem::size_of::<Cursor<'_, '_>>() <= 2048);
+const _: () = assert!(core::mem::size_of::<Cursor<'_, '_>>() <= 2048);
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]

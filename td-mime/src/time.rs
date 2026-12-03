@@ -5,12 +5,12 @@ pub struct Tick(pub u64);
 pub struct Deadline(Tick);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Overflow;
-impl std::fmt::Display for Overflow {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Overflow {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("monotonic deadline overflow")
     }
 }
-impl std::error::Error for Overflow {}
+impl core::error::Error for Overflow {}
 impl Deadline {
     pub fn after(now: Tick, milliseconds: u64) -> Result<Self, Overflow> {
         now.0

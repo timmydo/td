@@ -70,8 +70,8 @@ impl<'w> Retained<'w> {
     }
 }
 
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Decode(error) => write!(f, "MIME filename: {error}"),
             Self::Admission(error) => write!(f, "MIME filename admission: {error}"),
@@ -80,8 +80,8 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Decode(error) => Some(error),
             Self::Admission(error) => Some(error),
@@ -223,7 +223,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
                     return self.next_or_complete(false, false);
                 };
                 let Owner::Budgets(work, budget, scratch) =
-                    std::mem::replace(&mut self.owner, Owner::Retired)
+                    core::mem::replace(&mut self.owner, Owner::Retired)
                 else {
                     return Err(Error::InvalidState);
                 };
@@ -254,7 +254,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
                     Ok(Status::Yield)
                 }
                 normalized::Status::Complete(decoded) => {
-                    let Owner::Value(value) = std::mem::replace(&mut self.owner, Owner::Retired)
+                    let Owner::Value(value) = core::mem::replace(&mut self.owner, Owner::Retired)
                     else {
                         return Err(Error::InvalidState);
                     };

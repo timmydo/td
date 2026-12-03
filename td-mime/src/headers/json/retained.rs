@@ -100,8 +100,9 @@ impl<'a, 'w, 'o> Cursor<'a, 'w, 'o> {
         ))
     }
 }
-const _: () =
-    assert!(std::mem::size_of::<Cursor<'_, '_, '_>>() + std::mem::size_of::<HeaderBudget>() <= 640);
+const _: () = assert!(
+    core::mem::size_of::<Cursor<'_, '_, '_>>() + core::mem::size_of::<HeaderBudget>() <= 640
+);
 #[cfg(test)]
 pub use tests::probe as probe_allocations;
 #[cfg(test)]

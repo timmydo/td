@@ -36,8 +36,8 @@ impl From<Stop> for Error {
         Self::Work(value)
     }
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::NestingLimit => f.write_str("address boundary nesting limit"),
             Self::Work(error) => write!(f, "address boundary work: {error}"),
@@ -46,7 +46,7 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 impl From<DecodeError> for Error {
     fn from(error: DecodeError) -> Self {
         match error {

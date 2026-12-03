@@ -31,8 +31,8 @@ pub enum Error {
     ResponseCapacity,
     InvalidState,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Headers(e) => write!(f, "header array scanning: {e}"),
             Self::Raw(e) => write!(f, "header array Raw value: {e}"),
@@ -44,7 +44,7 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 enum Owner<'a, 'w> {
     Budgets(&'w mut Meter, &'w mut HeaderBudget),
     Raw(header_raw::Budgeted<'a, 'w>),
@@ -207,7 +207,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
         };
         let bytes = td_header::resident::slice(self.input.source, self.input.base, range)
             .ok_or(Error::InvalidState)?;
-        let Owner::Budgets(work, budget) = std::mem::replace(&mut self.owner, Owner::Retired)
+        let Owner::Budgets(work, budget) = core::mem::replace(&mut self.owner, Owner::Retired)
         else {
             return Err(Error::InvalidState);
         };
@@ -323,7 +323,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
             .poll(&mut Source::BudgetedRaw(raw), now, output)
             .map_err(Error::Json)?;
         if progress.status == Status::Complete {
-            let Owner::Raw(raw) = std::mem::replace(&mut self.owner, Owner::Retired) else {
+            let Owner::Raw(raw) = core::mem::replace(&mut self.owner, Owner::Retired) else {
                 return Err(Error::InvalidState);
             };
             self.encoding_problem |= raw.is_encoding_problem();
@@ -372,8 +372,8 @@ impl<'a, 'w> Cursor<'a, 'w> {
     }
 }
 const _: () =
-    assert!(std::mem::size_of::<Cursor<'_, '_>>() + std::mem::size_of::<HeaderBudget>() <= 512);
-const _: () = assert!(std::mem::size_of::<Completion<'_>>() <= 64);
+    assert!(core::mem::size_of::<Cursor<'_, '_>>() + core::mem::size_of::<HeaderBudget>() <= 512);
+const _: () = assert!(core::mem::size_of::<Completion<'_>>() <= 64);
 #[cfg(test)]
 pub use tests::probe as probe_allocations;
 #[cfg(test)]

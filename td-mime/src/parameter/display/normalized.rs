@@ -14,16 +14,16 @@ pub enum Error {
     Parameter(ParameterError),
     Normalization(nfc::Error),
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Parameter(error) => write!(f, "parameter normalization source: {error}"),
             Self::Normalization(error) => write!(f, "parameter normalization: {error}"),
         }
     }
 }
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Parameter(error) => Some(error),
             Self::Normalization(error) => Some(error),
@@ -78,7 +78,7 @@ impl td_nfc::Admission for Context<'_> {
 impl td_nfc::Source for Source<'_> {
     type Error = Error;
     fn at(&self, other: &Self) -> bool {
-        std::ptr::eq(self.source, other.source)
+        core::ptr::eq(self.source, other.source)
             && self.kind == other.kind
             && self.attribute == other.attribute
             && self.turn == other.turn

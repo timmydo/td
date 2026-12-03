@@ -13,8 +13,8 @@ pub enum Error {
     InvalidOwner,
     InvalidState,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Work(error) => error.fmt(f),
             Self::InvalidOwner => f.write_str("base64 encoder work owner mismatch"),
@@ -22,7 +22,7 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 impl From<Stop> for Error {
     fn from(error: Stop) -> Self {
         Self::Work(error)
@@ -230,7 +230,7 @@ impl Encoder {
     }
 }
 
-const _: () = assert!(std::mem::size_of::<Encoder>() <= 80);
+const _: () = assert!(core::mem::size_of::<Encoder>() <= 80);
 
 #[cfg(test)]
 #[path = "base64_encode_tests.rs"]

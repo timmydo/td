@@ -33,8 +33,8 @@ pub enum Error {
     Admission(nfc::Error),
     InvalidState,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::InvalidRange => f.write_str("invalid resident location range"),
             Self::Truncated => f.write_str("incomplete resident location headers"),
@@ -45,7 +45,7 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 impl From<headers::Error> for Error {
     fn from(error: headers::Error) -> Self {
         Self::Headers(error)
@@ -247,7 +247,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
                 } else {
                     let source = self.range(field.value_start, field.value_end)?;
                     let Owner::Budgets(work, budget) =
-                        std::mem::replace(&mut self.owner, Owner::Retired)
+                        core::mem::replace(&mut self.owner, Owner::Retired)
                     else {
                         return Err(Error::InvalidState);
                     };
@@ -263,7 +263,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
                     Ok(location::Status::Yield | location::Status::Scalar(_)) => {}
                     Ok(location::Status::Complete) => {
                         let Owner::Field(cursor) =
-                            std::mem::replace(&mut self.owner, Owner::Retired)
+                            core::mem::replace(&mut self.owner, Owner::Retired)
                         else {
                             return Err(Error::InvalidState);
                         };
@@ -275,7 +275,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
                     }
                     Err(_) => {
                         let Owner::Field(cursor) =
-                            std::mem::replace(&mut self.owner, Owner::Retired)
+                            core::mem::replace(&mut self.owner, Owner::Retired)
                         else {
                             return Err(Error::InvalidState);
                         };
@@ -322,7 +322,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
     }
 }
 const _: () =
-    assert!(std::mem::size_of::<Cursor<'_, '_>>() + std::mem::size_of::<HeaderBudget>() <= 1024);
+    assert!(core::mem::size_of::<Cursor<'_, '_>>() + core::mem::size_of::<HeaderBudget>() <= 1024);
 
 #[cfg(test)]
 #[path = "location_fields/tests.rs"]

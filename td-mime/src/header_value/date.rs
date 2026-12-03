@@ -188,7 +188,7 @@ impl Source<'_, '_> {
                 if let header_date::Status::Complete(date) =
                     source.poll(now).map_err(Error::Date)?
                 {
-                    let Owner::Parse(source) = std::mem::replace(&mut self.owner, Owner::Retired)
+                    let Owner::Parse(source) = core::mem::replace(&mut self.owner, Owner::Retired)
                     else {
                         return Err(Error::InvalidState);
                     };

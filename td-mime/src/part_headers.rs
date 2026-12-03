@@ -21,8 +21,8 @@ pub enum Error {
     OutputCapacity,
     InvalidState,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Metadata(e) => write!(f, "MIME part headers: {e}"),
             Self::Charset(e) => write!(f, "MIME part charset: {e}"),
@@ -34,8 +34,8 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Metadata(e) => Some(e),
             Self::Charset(e) => Some(e),
@@ -452,7 +452,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
                         .map_err(Error::Admission)?;
                     if let Some(source) = self.fields.content_type {
                         let Owner::Budgets(work, budget, scratch) =
-                            std::mem::replace(&mut self.owner, Owner::Retired)
+                            core::mem::replace(&mut self.owner, Owner::Retired)
                         else {
                             return Err(Error::InvalidState);
                         };
@@ -477,7 +477,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
                         protocol::Status::Complete(_)
                     ) {
                         let Owner::Charset(cursor, scratch) =
-                            std::mem::replace(&mut self.owner, Owner::Retired)
+                            core::mem::replace(&mut self.owner, Owner::Retired)
                         else {
                             return Err(Error::InvalidState);
                         };
@@ -496,7 +496,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
                         .charge_local(work, now, 0, 1, &mut self.credit)
                         .map_err(Error::Admission)?;
                     let Owner::Budgets(work, budget, scratch) =
-                        std::mem::replace(&mut self.owner, Owner::Retired)
+                        core::mem::replace(&mut self.owner, Owner::Retired)
                     else {
                         return Err(Error::InvalidState);
                     };
@@ -515,7 +515,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
                         filename::Status::Complete(_)
                     ) {
                         let Owner::Filename(cursor) =
-                            std::mem::replace(&mut self.owner, Owner::Retired)
+                            core::mem::replace(&mut self.owner, Owner::Retired)
                         else {
                             return Err(Error::InvalidState);
                         };
@@ -534,7 +534,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
                         .charge_local(work, now, 0, 1, &mut self.credit)
                         .map_err(Error::Admission)?;
                     let Owner::Budgets(work, budget, scratch) =
-                        std::mem::replace(&mut self.owner, Owner::Retired)
+                        core::mem::replace(&mut self.owner, Owner::Retired)
                     else {
                         return Err(Error::InvalidState);
                     };
@@ -558,7 +558,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
                         == label_fields::Status::Complete
                     {
                         let Owner::Labels(cursor, scratch) =
-                            std::mem::replace(&mut self.owner, Owner::Retired)
+                            core::mem::replace(&mut self.owner, Owner::Retired)
                         else {
                             return Err(Error::InvalidState);
                         };
@@ -581,7 +581,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
     }
 }
 const _: () = assert!(
-    std::mem::size_of::<Cursor<'_, '_>>() + std::mem::size_of::<HeaderBudget>() <= 16 * 1024
+    core::mem::size_of::<Cursor<'_, '_>>() + core::mem::size_of::<HeaderBudget>() <= 16 * 1024
 );
 
 #[cfg(test)]

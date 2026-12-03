@@ -14,8 +14,8 @@ pub enum Error {
     InterpretationLimit,
     InvalidState,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Work(error) => write!(f, "header text work: {error}"),
             Self::InvalidState => f.write_str("invalid header text state"),
@@ -23,7 +23,7 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 impl From<crate::decode_work::Error> for Error {
     fn from(error: crate::decode_work::Error) -> Self {
         match error {
@@ -227,7 +227,7 @@ impl<'a> Cursor<'a> {
     // Immutable deterministic input makes the turn ordinal an O(1) exact
     // checkpoint identity. Failed cursors are retired before comparison.
     pub(crate) fn at(&self, other: &Self) -> bool {
-        std::ptr::eq(self.source, other.source)
+        core::ptr::eq(self.source, other.source)
             && self.turn == other.turn
             && self.placement.grammar == other.placement.grammar
     }

@@ -53,7 +53,7 @@ impl<'a> Cursor<'a> {
         }
     }
     pub(crate) fn at(&self, other: &Self) -> bool {
-        std::ptr::eq(self.source, other.source) && self.turn == other.turn
+        core::ptr::eq(self.source, other.source) && self.turn == other.turn
     }
     pub const fn is_encoding_problem(&self) -> bool {
         self.problem

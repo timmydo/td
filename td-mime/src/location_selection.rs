@@ -15,8 +15,8 @@ pub enum Error {
     InterpretationLimit,
     InvalidState,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::Malformed => "malformed leading URI CFWS",
             Self::NestingLimit => "URI spelling comment nesting limit",
@@ -26,7 +26,7 @@ impl std::fmt::Display for Error {
         })
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 impl From<td_header::uri::spelling::Error<decode_work::Error>> for Error {
     fn from(error: td_header::uri::spelling::Error<decode_work::Error>) -> Self {
         use td_header::uri::spelling::Error as Shared;
@@ -125,10 +125,11 @@ impl<'a, 'w> Cursor<'a, 'w> {
         Ok((self.work, self.budget, spelling))
     }
 }
+const _: () = assert!(
+    core::mem::size_of::<td_header::uri::spelling::Cursor<'_, decode_work::Error>>() <= 160
+);
 const _: () =
-    assert!(std::mem::size_of::<td_header::uri::spelling::Cursor<'_, decode_work::Error>>() <= 160);
-const _: () =
-    assert!(std::mem::size_of::<Cursor<'_, '_>>() + std::mem::size_of::<HeaderBudget>() <= 256);
+    assert!(core::mem::size_of::<Cursor<'_, '_>>() + core::mem::size_of::<HeaderBudget>() <= 256);
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]

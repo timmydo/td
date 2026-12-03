@@ -8,7 +8,7 @@ use crate::{
 #[path = "list/kind.rs"]
 mod kind;
 use kind::{Event, Ids, Kind, Urls};
-pub(super) struct ListMode<K>(std::marker::PhantomData<K>);
+pub(super) struct ListMode<K>(core::marker::PhantomData<K>);
 pub(super) type IdsMode = ListMode<Ids>;
 pub(super) type UrlsMode = ListMode<Urls>;
 impl<'a, 'w, K: Kind> Projection<'a, 'w> for ListMode<K> {
@@ -230,7 +230,7 @@ impl<K: Kind> Source<'_, '_, K> {
                     }
                     Err(error) if error == K::MALFORMED => {
                         let Owner::Convert(cursor) =
-                            std::mem::replace(&mut self.owner, Owner::Retired)
+                            core::mem::replace(&mut self.owner, Owner::Retired)
                         else {
                             return Err(Error::InvalidState);
                         };

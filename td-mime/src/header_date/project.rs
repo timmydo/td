@@ -22,8 +22,8 @@ pub enum Error {
     InterpretationLimit,
     InvalidState,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::InterpretationLimit => f.write_str("date projection interpretation limit"),
             Self::Capacity => f.write_str("date output capacity"),
@@ -32,7 +32,7 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 impl From<WorkError> for Error {
     fn from(error: WorkError) -> Self {
@@ -167,7 +167,7 @@ fn render_with_work<'a>(
             return Err(Error::InvalidState);
         }
     }
-    let text = std::str::from_utf8(output).map_err(|_| Error::InvalidState)?;
+    let text = core::str::from_utf8(output).map_err(|_| Error::InvalidState)?;
     Ok(Outcome::Date(text))
 }
 fn listed_leap(date: Date) -> Result<bool, Error> {
@@ -187,9 +187,9 @@ fn listed_leap(date: Date) -> Result<bool, Error> {
         }
         let middle = low + (high - low) / 2;
         match key.cmp(dates.get(middle).ok_or(Error::InvalidState)?) {
-            std::cmp::Ordering::Less => high = middle,
-            std::cmp::Ordering::Equal => return Ok(true),
-            std::cmp::Ordering::Greater => low = middle + 1,
+            core::cmp::Ordering::Less => high = middle,
+            core::cmp::Ordering::Equal => return Ok(true),
+            core::cmp::Ordering::Greater => low = middle + 1,
         }
     }
     if low != high {

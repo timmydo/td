@@ -19,8 +19,8 @@ pub enum Error {
     Normalize(nfc::Error),
     InvalidState,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Phrase(error) => write!(f, "display-name phrase: {error}"),
             Self::Comment(error) => write!(f, "display-name comment: {error}"),
@@ -29,7 +29,7 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 enum Grammar<'a> {
     Phrase(header_phrase::Cursor<'a>),
     Comment(header_comment::Cursor<'a>),
@@ -223,7 +223,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
             budget,
             scratch,
             ..
-        } = std::mem::replace(&mut self.owner, Owner::Retired)
+        } = core::mem::replace(&mut self.owner, Owner::Retired)
         else {
             return Err(Error::InvalidState);
         };

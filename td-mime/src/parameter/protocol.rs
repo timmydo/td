@@ -43,16 +43,16 @@ pub enum Error {
     Parameter(super::Error),
     OutputCapacity,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Parameter(error) => write!(f, "MIME protocol parameter: {error}"),
             Self::OutputCapacity => f.write_str("MIME protocol parameter output capacity"),
         }
     }
 }
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Parameter(error) => Some(error),
             Self::OutputCapacity => None,

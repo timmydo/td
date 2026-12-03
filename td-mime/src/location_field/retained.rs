@@ -28,8 +28,8 @@ pub enum Error {
     OutputCapacity,
     InvalidState,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Projection(error) => write!(f, "retained location projection: {error}"),
             Self::Admission(error) => write!(f, "retained location admission: {error}"),
@@ -38,8 +38,8 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Projection(error) => Some(error),
             Self::Admission(error) => Some(error),
@@ -170,7 +170,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
             Phase::Start => {
                 if let Some(source) = self.source {
                     let Owner::Budgets(work, budget) =
-                        std::mem::replace(&mut self.owner, Owner::Retired)
+                        core::mem::replace(&mut self.owner, Owner::Retired)
                     else {
                         return Err(Error::InvalidState);
                     };
@@ -196,7 +196,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
                     return Err(Error::InvalidState);
                 }
                 if progress.status == json::Status::Complete {
-                    let Owner::Field(cursor) = std::mem::replace(&mut self.owner, Owner::Retired)
+                    let Owner::Field(cursor) = core::mem::replace(&mut self.owner, Owner::Retired)
                     else {
                         return Err(Error::InvalidState);
                     };
@@ -239,7 +239,7 @@ impl<'a, 'w> Cursor<'a, 'w> {
     }
 }
 const _: () =
-    assert!(std::mem::size_of::<Cursor<'_, '_>>() + std::mem::size_of::<HeaderBudget>() <= 1024);
+    assert!(core::mem::size_of::<Cursor<'_, '_>>() + core::mem::size_of::<HeaderBudget>() <= 1024);
 #[cfg(test)]
 #[path = "retained/tests.rs"]
 mod tests;

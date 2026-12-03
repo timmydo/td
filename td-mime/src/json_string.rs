@@ -15,8 +15,8 @@ pub enum Error {
     Work(Stop),
     InvalidState,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Source(error) => write!(f, "JSON string source: {error}"),
             Self::Raw(error) => write!(f, "JSON Raw source: {error}"),
@@ -29,7 +29,7 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 impl From<crate::header_message_ids::Error> for Error {
     fn from(error: crate::header_message_ids::Error) -> Self {
         Self::MessageIds(error)

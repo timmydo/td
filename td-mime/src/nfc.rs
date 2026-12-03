@@ -12,8 +12,8 @@ pub enum Error {
     InvalidState,
     InvalidTable,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Work(error) => write!(f, "NFC work: {error}"),
             Self::InterpretationLimit => f.write_str("NFC interpretation limit"),
@@ -22,7 +22,7 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 /// Prepaid interpretation work bound to its original meter and header budget.
 #[derive(Debug, Default)]
@@ -211,7 +211,7 @@ impl<'a> Source<'a> {
                     text: right,
                     position: at,
                 },
-            ) => std::ptr::eq(text, right) && position == at,
+            ) => core::ptr::eq(text, right) && position == at,
             (Input::Header(left), Input::Header(right)) => left.at(&right),
             (Input::Phrase(left), Input::Phrase(right)) => left.at(&right),
             (Input::Comment(left), Input::Comment(right)) => left.at(&right),
