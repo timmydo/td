@@ -25,9 +25,17 @@ pub(super) fn boot(
         .arg(vars)
         .args(["--memory-mib", plan.mem]);
     let sector_size = match (attachment, installation_target) {
-        (FirmwareAttachment::Optical, Some(target)) => {
+        (FirmwareAttachment::Optical | FirmwareAttachment::NativeRawSource, Some(target)) => {
+            if !disk.read_only {
+                return Err(error("native-install", "expected read-only source media"));
+            }
+            let medium = if matches!(attachment, FirmwareAttachment::Optical) {
+                "--cdrom-ro"
+            } else {
+                "--install-source-ro"
+            };
             command
-                .arg("--cdrom-ro")
+                .arg(medium)
                 .arg(disk.path)
                 .arg(if target.read_only {
                     "--install-target-ro"

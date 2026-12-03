@@ -2199,10 +2199,9 @@ Btrfs formatting, installation inside the guest and installed deployments.
 `td-recipe-eval native-install` and `qemu-install` share a guest installation fixture,
 [td-install-qemu-test](../td-install-qemu-test/DESIGN.md). Its source-built
 PID 1 runs td-install format, which publishes the deployment through
-a loop over its own claim, on an exclusively created target. The optical
-virtio installations and cold boots run under td-vmm with pinned OVMF
-at both 512-byte and 4Kn sector sizes. QEMU exercises the other media
-and controller combinations. Both runners use the same ISO format. After installation, the host detaches media and cold-boots only
+a loop over its own claim, on an exclusively created target. Pinned OVMF boots both optical and read-only raw
+media on td-vmm, installs to 512-byte and 4Kn virtio disks and cold-boots
+the results. The small AHCI and NVMe cases run on QEMU. Both runners use the same ISO format. After installation, the host detaches media and cold-boots only
 the destination, requiring verified selector kexec, a read from the
 installed EROFS payload, persistent Btrfs state across two boots, and
 successful deployment acknowledgement. Before layout, the live fixture

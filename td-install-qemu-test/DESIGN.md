@@ -18,16 +18,17 @@ refuses outside PID 1 and admits exactly one whole virtio, SCSI-named AHCI
 or NVMe namespace target with that serial; it accepts no command-line
 destination. This is test identification, not a real installer
 authorization mechanism. Firmware variables are private copies, networking is disabled,
-and the host boot runner owns deadlines and guest teardown. The optical
-installations on 512-byte and 4Kn virtio disks run on td-vmm with pinned
-OVMF. A second fresh 512-byte installation from the same ISO brings the
-total to three, each with a distinct UUID. At both sector sizes, the host
+and the host boot runner owns deadlines and guest teardown. Pinned OVMF boots the same hybrid image as optical media or a
+read-only virtio disk and installs to 512-byte and 4Kn virtio destinations.
+A second fresh optical 512-byte installation brings the native total to
+five distinct volume UUIDs. At both sector sizes, the host
 boots the installed disk with a duplicate volume identity, alone and after
 a blank disk of matching geometry. The optical interrupted-publication, refusal
 and reinstallation sequence also runs on td-vmm, as do the optical
 undersized-target, read-only-target, scratch-exhaustion and corrupt-payload
 cases. A writable virtio source exercises mounted-media exclusion on td-vmm.
-QEMU runs the USB counterparts of the optical cases and the other controller cases.
+QEMU runs the USB interruption and refusal cases and the AHCI and NVMe
+installations. The full-system matrix also boots USB on virtio.
 Each fixture boot defaults to 180 seconds. A positive
 TD_QEMU_BOOT_TIMEOUT_SECS overrides that limit.
 Target discovery also retries a matched node that has not yet appeared in
@@ -58,9 +59,10 @@ full-system installation runs the installation service instead
 installation, a check that no loop device was left bound, partition refresh
 and sync.
 
-The optical and USB installer modes poll for thirty seconds among exactly
-three fixed candidate paths: /dev/sr0 (optical) and /dev/sda or
-/dev/sdb (USB), excluding the selected installation target. QEMU adds an
+The installer polls for thirty seconds among /dev/sr0 (optical) and
+/dev/sda or /dev/sdb (USB), excluding the selected installation target.
+When the serial identifies /dev/vdb as the destination and /dev/vda is
+read-only, the fixture also checks /dev/vda for the raw hybrid medium. QEMU adds an
 empty default CD-ROM in both attachments: /dev/sr1 during optical boots
 (outside this candidate list) and /dev/sr0 during USB boots. A read-only
 block-device open must succeed; Linux ENOMEDIUM (123) skips an empty drive
@@ -428,7 +430,7 @@ version/scope, unique device names and queried fields, and compares
 target/source capacities with the private
 files it attached. Target geometry and write protection must match the runner's
 configuration, its serial must match the fixture serial, and the source
-must report the expected write protection and optical/USB sector size.
+must report the expected write protection and sector size of its attachment.
 Only the dedicated writable-media case expects a writable source.
 Fresh targets must report no target partitions before formatting; explicit
 reinstallation may retain them. Every reported device number must be unique.

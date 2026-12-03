@@ -67,6 +67,7 @@ pub(super) const SECONDARY_DISK: &BootOrder = &BootOrder::new(b"/pci@i0cf8/scsi@
 pub(super) const OPTICAL: &BootOrder = &BootOrder::new(b"/pci@i0cf8/scsi@2/channel@0/disk@0,0\n\0");
 const ORDER_ITEM: u16 = 0x20;
 
+#[derive(Debug, Eq, PartialEq)]
 pub(super) struct BootOrder {
     path: &'static [u8],
     directory: [u8; 68],

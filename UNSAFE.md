@@ -3705,11 +3705,11 @@ named, as a whole identifier, only at its definition, its one call in
 `loop_device.rs` and its test; and `loop_device.rs` as the only module
 naming the layer, through one plain import. Kernel tests issue both
 requests on a regular file and require ENOTTY. Binding a real loop needs
-privilege, so the QEMU installation fixture is the kernel validation: its
-ordinary legs publish through this path on optical and USB media to virtio
-and NVMe targets at 512-byte and 4Kn sectors and to AHCI at 512-byte,
-including a reinstall over an interrupted publication, and require the loop
-to have cleared afterwards. The full-system diagnostic, whose guest
+privilege. The booted installation fixture validates this path and requires
+the loop to clear after publication, including a reinstall after interruption.
+It uses optical and read-only raw media with 512-byte and 4Kn virtio targets
+on td-vmm, and optical and USB media with 512-byte and 4Kn NVMe targets
+and 512-byte AHCI targets on QEMU. The full-system diagnostic, whose guest
 already holds a read-only root loop, runs the same fixture route.
 
 Residuals. The claim's: a non-exclusive raw writer, or a privileged process

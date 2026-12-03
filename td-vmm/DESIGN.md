@@ -75,6 +75,9 @@ exclusively locked writable raw disk. Direct Linux boot can attach a
 writable installation source with `--disk-rw SOURCE --install-target DEST`.
 Its destination virtio serial is `td-install-test`, the serial the
 unattended installation fixture accepts.
+With `--install-source-ro IMAGE`, OVMF boots the read-only hybrid disk at PCI
+slot 2 and the installer target appears as `/dev/vdb`. The source keeps
+512-byte sectors for the embedded GPT even with a 4Kn destination.
 With an optical boot medium the target appears as `/dev/vda`. The
 firmware boot order names the CD-ROM at PCI device 2, SCSI target 0,
 LUN 0, including when the target contains a bootable EFI partition.
@@ -87,7 +90,7 @@ same serial, PCI slot and firmware boot order, opens the image read-only
 with a shared lock and exposes the virtio read-only feature. The installer
 uses this attachment to verify refusal on a protected destination.
 `--install-sector-size 512|4096` selects the logical sector size for the
-installer target and any raw disk preceding it. The default is 512.
+installer target and any preceding `--disk-ro` or `--disk-rw` disk. The default is 512.
 Both images must contain whole logical sectors. For 4096-byte sectors
 the device offers VIRTIO_BLK_F_BLK_SIZE and reports 4096 in blk_size.
 Virtio capacity and request offsets still count 512-byte sectors. Reads

@@ -692,10 +692,11 @@ with the other discovery path disabled. All four boots must reach the
 diagnostic initramfs. Run it directly with
 `td-recipe-eval native-boot-media /absolute/path/to/td-vmm`.
 
-The `native-install` step boots the optical installer fixture on td-vmm,
+The `native-install` step boots the hybrid installer as an optical or read-only
+raw disk on td-vmm,
 installs to private virtio disks with 512-byte and 4096-byte sectors,
 checks duplicate-UUID refusal and boots each installed deployment twice
-with the optical media detached.
+with the installation media detached.
 The second boot must find the same state after the disk moves to
 `/dev/vdb`. On another disk, the installer interrupts publication while
 the staged kernel is incomplete. After a power cut the detached disk must

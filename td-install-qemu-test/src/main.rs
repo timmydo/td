@@ -287,7 +287,11 @@ fn media_device(target: &str, paths: &[&'static str]) -> Result<&'static str, St
 }
 
 fn mount_source(target: &str) -> Result<&'static str, String> {
-    mount_fixture_media(target, &["/dev/sr0", "/dev/sda", "/dev/sdb"])
+    if target == "/dev/vdb" && read(Path::new("/sys/class/block/vda/ro"), 2)? == b"1\n" {
+        mount_fixture_media(target, &["/dev/sr0", "/dev/sda", "/dev/sdb", "/dev/vda"])
+    } else {
+        mount_fixture_media(target, &["/dev/sr0", "/dev/sda", "/dev/sdb"])
+    }
 }
 
 fn mount_fixture_media(target: &str, paths: &[&'static str]) -> Result<&'static str, String> {

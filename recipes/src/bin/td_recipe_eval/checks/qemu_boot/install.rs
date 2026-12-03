@@ -37,6 +37,10 @@ impl TargetDisk {
         )
     }
 
+    fn install_name(&self, source: &str) -> &'static str {
+        self.bus.name(source == "/dev/vda")
+    }
+
     pub(super) fn fingerprint(&self) -> Result<(u64, String), String> {
         image_fingerprint(&self.path)
     }
@@ -435,22 +439,18 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
         (DiskBus::Nvme, SectorSize::Bytes512),
         (DiskBus::Nvme, SectorSize::Bytes4096),
     ] {
+        if native != matches!(bus, DiskBus::Virtio) {
+            continue;
+        }
+        let raw_medium = match bus {
+            DiskBus::Virtio => ("raw", FirmwareAttachment::NativeRawSource, "/dev/vda"),
+            DiskBus::Ahci => ("usb", FirmwareAttachment::Usb, "/dev/sdb"),
+            DiskBus::Nvme => ("usb", FirmwareAttachment::Usb, "/dev/sda"),
+        };
         for (name, attachment, source_device) in [
             ("optical", FirmwareAttachment::Optical, "/dev/sr0"),
-            ("usb", FirmwareAttachment::Usb, "/dev/sda"),
+            raw_medium,
         ] {
-            let native_case = matches!(
-                (bus, attachment),
-                (DiskBus::Virtio, FirmwareAttachment::Optical)
-            );
-            if native_case != native {
-                continue;
-            }
-            let source_device = if matches!(bus, DiskBus::Ahci) && name == "usb" {
-                "/dev/sdb"
-            } else {
-                source_device
-            };
             let name = format!("{name}-{}-{}", bus.label(), sector_size.bytes());
             let mut target = TargetDisk::create(scratch.path(), &format!("{name}.img"))?;
             target.sector_size = sector_size;
@@ -470,7 +470,7 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
                     scratch.path(),
                     timeout,
                 )?;
-                let uuid = record_volume_identity(&result, target, &mut volume_ids)?;
+                let uuid = record_volume_identity(&result, target, source_device, &mut volume_ids)?;
                 require_installation(&result, &uuid, source_device, target)?;
                 require_live_reports(
                     &result,
@@ -489,7 +489,10 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
                 Ok(uuid)
             };
             let uuid = install(&name, &target)?;
-            if native && matches!(sector_size, SectorSize::Bytes512) {
+            if native
+                && matches!(attachment, FirmwareAttachment::Optical)
+                && matches!(sector_size, SectorSize::Bytes512)
+            {
                 let fresh = TargetDisk::create(scratch.path(), "second-install.img")?;
                 install("second-optical-virtio-512", &fresh)?;
             }
@@ -562,8 +565,8 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
             }
         }
     }
-    if native && volume_ids.len() != 3 {
-        return Err("native-install requires three independent volume identities".into());
+    if native && volume_ids.len() != 5 {
+        return Err("native-install requires five independent volume identities".into());
     }
     let interrupted_live = scratch.path().join("interrupted.cpio");
     write(
@@ -606,7 +609,7 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
         true,
         protocol::INTERRUPTED_MARKER,
     )?;
-    let uuid = record_volume_identity(&interrupted, &target, &mut volume_ids)?;
+    let uuid = record_volume_identity(&interrupted, &target, source_device, &mut volume_ids)?;
     validate_interruption(&interrupted, kernel_bytes, &uuid, source_device)?;
     require_live_reports(
         &interrupted,
@@ -632,7 +635,7 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
     validate_interrupted_boot(&broken, &refused, &uuid)?;
     println!("   [{label}] reinstalling after interrupted publication through {name} media");
     let repaired = boot("repair", &iso, attachment, true, protocol::INSTALL_MARKER)?;
-    let uuid = record_volume_identity(&repaired, &target, &mut volume_ids)?;
+    let uuid = record_volume_identity(&repaired, &target, source_device, &mut volume_ids)?;
     require_installation(&repaired, &uuid, source_device, &target)?;
     require_live_reports(
         &repaired,
@@ -767,7 +770,7 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
         ));
     }
     let FixtureMachine::Native(vmm) = machine else {
-        println!("PASS: USB virtio and optical/USB NVMe installations on 512-byte and 4Kn disks, optical/USB AHCI installations on 512-byte disks, USB interruption recovery and refusals");
+        println!("PASS: optical/USB NVMe installations on 512-byte and 4Kn disks, optical/USB AHCI installations on 512-byte disks, USB interruption recovery and refusals");
         return Ok(());
     };
     let protected_live = scratch.path().join("protected-media.cpio");
@@ -828,7 +831,7 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
         None,
     )?;
     println!(
-        "PASS: native optical installation on 512-byte and 4Kn virtio disks, UUID binding, persistent reordered boots, interruption recovery and refusals. The mounted writable source refused all formatters and released its claim after unmount. Both disks retained their contents."
+        "PASS: native optical and raw disk installation on 512-byte and 4Kn virtio disks, UUID binding, persistent reordered boots, interruption recovery and refusals. The mounted writable source refused all formatters and released its claim after unmount. Both disks retained their contents."
     );
     Ok(())
 }
@@ -1438,7 +1441,7 @@ fn require_live_reports(
         source_name: source_device
             .strip_prefix("/dev/")
             .ok_or("invalid fixture media path")?,
-        target_name: target.bus.name(false),
+        target_name: target.install_name(source_device),
         before,
     };
     let plan_expected =
@@ -1879,7 +1882,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
                 "   [qemu-install-system] {name} installation elapsed: {:.2}s",
                 result.elapsed.as_secs_f64()
             );
-            let uuid = record_volume_identity(&result, &target, &mut volume_ids)?;
+            let uuid = record_volume_identity(&result, &target, source_device, &mut volume_ids)?;
             require_installation(&result, &uuid, source_device, &target)?;
             // The installation service wrote this disk, under consent, with
             // the volume identity of the review it held.
@@ -2517,9 +2520,13 @@ pub(super) fn image_volume_identity(path: &Path) -> Result<String, String> {
 fn record_volume_identity(
     result: &BootResult,
     target: &TargetDisk,
+    source_device: &str,
     previous: &mut std::collections::BTreeSet<String>,
 ) -> Result<String, String> {
-    let device = format!("/dev/{}", partition_name(target.bus.name(false), 2));
+    let device = format!(
+        "/dev/{}",
+        partition_name(target.install_name(source_device), 2)
+    );
     let uuid = reported_volume_identity(&result.console, &device).map_err(|error| {
         format!(
             "installation volume identity: {error}; {}\n{}",
@@ -2551,7 +2558,7 @@ fn require_installation(
     let partition_evidence = format!(
         "{} {uuid} /dev/{}",
         protocol::PARTITIONS_MARKER,
-        partition_name(target.bus.name(false), 2)
+        partition_name(target.install_name(source_device), 2)
     );
     if !result
         .console
@@ -2997,13 +3004,13 @@ mod tests {
         result.reason = "fixture timed out before formatting".into();
         result.console = "early source refusal\n".into();
         let mut seen = std::collections::BTreeSet::new();
-        let error = record_volume_identity(&result, &target, &mut seen).unwrap_err();
+        let error = record_volume_identity(&result, &target, "/dev/sr0", &mut seen).unwrap_err();
         assert!(error.contains("missing formatted volume identity"));
         assert!(error.contains(&result.reason));
         assert!(error.contains("early source refusal"));
         assert!(seen.is_empty());
         result.console = format!("{} {uuid} /dev/vda2\n", protocol::PARTITIONS_MARKER);
-        assert!(record_volume_identity(&result, &target, &mut seen).is_err());
+        assert!(record_volume_identity(&result, &target, "/dev/sr0", &mut seen).is_err());
         assert!(seen.is_empty());
         let mut header = [0u8; 80];
         header[32..48].copy_from_slice(&[
@@ -3018,10 +3025,10 @@ mod tests {
         let offset = td_boot_protocol::PARTITION_ALIGN_BYTES + td_boot_protocol::ESP_BYTES + 65536;
         file.write_all_at(&header, offset).unwrap();
         assert_eq!(
-            record_volume_identity(&result, &target, &mut seen).unwrap(),
+            record_volume_identity(&result, &target, "/dev/sr0", &mut seen).unwrap(),
             uuid
         );
-        assert!(record_volume_identity(&result, &target, &mut seen).is_err());
+        assert!(record_volume_identity(&result, &target, "/dev/sr0", &mut seen).is_err());
         // Read from the image alone, it is the canonical form, and only a v4
         // UUID is one.
         assert_eq!(image_volume_identity(&target.path).unwrap(), uuid);
@@ -3038,7 +3045,7 @@ mod tests {
         seen.clear();
         header[32] ^= 1;
         file.write_all_at(&header, offset).unwrap();
-        assert!(record_volume_identity(&result, &target, &mut seen).is_err());
+        assert!(record_volume_identity(&result, &target, "/dev/sr0", &mut seen).is_err());
         assert!(seen.is_empty());
     }
 

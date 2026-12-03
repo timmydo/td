@@ -45,7 +45,7 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--net isolated|pair-server|pair-client] [--cloud azure|ec2] [--control SOCKET] [--memory-mib 256..2048]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--net isolated|pair-server|pair-client] [--cloud azure|ec2] [--control SOCKET] [--memory-mib 256..2048]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -64,6 +64,11 @@ fn run() -> io::Result<()> {
             medium = Some(virtio::Medium::Disk(block::Block::open(
                 path.as_ref(),
                 flag == "--disk-rw",
+            )?));
+        } else if flag == "--install-source-ro" && first == "--ovmf" && medium.is_none() {
+            medium = Some(virtio::Medium::InstallSource(block::Block::open(
+                path.as_ref(),
+                false,
             )?));
         } else if flag == "--cdrom-ro" && first == "--ovmf" && medium.is_none() {
             medium = Some(virtio::Medium::Optical(optical::Drive::open(

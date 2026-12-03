@@ -6,6 +6,7 @@ const BAR_SIZE: u16 = 64;
 const IRQ: u8 = 11;
 pub(super) enum Medium {
     Disk(Block),
+    InstallSource(Block),
     Optical(crate::optical::Drive),
 }
 pub(super) enum Companion {
@@ -66,11 +67,18 @@ impl Bus {
                     boot_order = Some(crate::firmware::SECONDARY_DISK);
                     Some(target)
                 }
+                Some(Medium::InstallSource(_)) => {
+                    boot_order = Some(crate::firmware::PRIMARY_DISK);
+                    Some(target)
+                }
                 Some(Medium::Optical(_)) => {
                     boot_order = Some(crate::firmware::OPTICAL);
                     Some(target)
                 }
             },
+            None if matches!(primary, Some(Medium::InstallSource(_))) => {
+                return Err(invalid("--install-source-ro requires an installer target"));
+            }
             None => None,
         };
         Ok(Self {
@@ -83,7 +91,7 @@ impl Bus {
                 primary.map(|medium| {
                     Device::new(
                         match medium {
-                            Medium::Disk(b) => Backend::Disk(b),
+                            Medium::Disk(b) | Medium::InstallSource(b) => Backend::Disk(b),
                             Medium::Optical(d) => Backend::Optical(d),
                         },
                         0xc001,
@@ -526,6 +534,38 @@ mod tests {
         assert!(!bus.pending());
         assert_eq!(read_at::<2>(&mem, 0x2002)?, [1, 0]);
         assert_eq!(read_at::<64>(&mem, 0x4000 + network::HEADER as u64)?, frame);
+        Ok(())
+    }
+
+    #[test]
+    fn read_only_source_and_reordered_installations_boot_different_disks() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("td-vmm-installer-boot-order")?;
+        let source = dir.path().join("source");
+        let dest = dir.path().join("target");
+        fs::write(&source, [0; 512])?;
+        fs::write(&dest, [0; 512])?;
+        for (primary, expected) in [
+            (
+                Medium::InstallSource as fn(Block) -> Medium,
+                crate::firmware::PRIMARY_DISK,
+            ),
+            (Medium::Disk, crate::firmware::SECONDARY_DISK),
+        ] {
+            let bus = Bus::new(
+                Some(primary(Block::open(&source, false)?)),
+                Some(Companion::InstallTarget(Block::install_target(
+                    &dest, true,
+                )?)),
+                None,
+            )?;
+            assert_eq!(bus.boot_order, Some(expected));
+        }
+        assert!(Bus::new(
+            Some(Medium::InstallSource(Block::open(&source, false)?)),
+            None,
+            None
+        )
+        .is_err());
         Ok(())
     }
 

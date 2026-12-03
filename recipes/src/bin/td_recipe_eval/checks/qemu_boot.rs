@@ -5309,6 +5309,7 @@ enum FirmwareAttachment {
     InstalledFixtureReordered,
     Optical,
     Usb,
+    NativeRawSource,
 }
 
 /// Firmware reads its kernel/initrd from the disk carried by BootPlan.
@@ -5421,6 +5422,15 @@ fn boot_source(
         }
     ) {
         return Err("an installation target requires optical or USB source media".into());
+    }
+    if matches!(
+        source,
+        BootSource::Firmware {
+            attachment: FirmwareAttachment::NativeRawSource,
+            ..
+        }
+    ) {
+        return Err("raw installer firmware boots require td-vmm".into());
     }
     validate_boot_plan_tokens(plan.extra_append)?;
     let setup_input = plan
