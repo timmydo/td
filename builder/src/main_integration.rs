@@ -1,5 +1,5 @@
 //! `td-builder main-integration`: the integration tier's runner on main.
-//! No branch's `ready` boots the qemu oracles (`affected::boot_path` only
+//! No branch's `ready` boots the KVM oracles (`affected::boot_path` only
 //! names a boot-path change), nor runs a recipe check whose key differs
 //! from a pass on record only in the builder engine or evaluator, so this
 //! is where they run: after landings, on the newest `origin/main`, in a
@@ -18,7 +18,7 @@
 //!
 //! The state lives outside every checkout, in `TD_MAIN_INTEGRATION_DIR` or
 //! `~/.local/state/td/main-integration`: `tree/` (the worktree, whose
-//! ignored build caches and oracle memo survive between runs),
+//! ignored build caches and recipe memos survive between runs),
 //! `verdicts/SHA`, `logs/SHA.log`, `running` while a run is in progress,
 //! and `runner.lock`, held for a runner's whole life so two cannot share
 //! the tree. The repository is named by its common git directory, so a
@@ -373,7 +373,7 @@ fn newest_passing<'a>(
 }
 
 /// Point the runner's worktree at `sha`, creating it on first use. Ignored
-/// files (`target/`, `.td-build-cache/`, the oracle memo) are kept: they
+/// files (`target/`, `.td-build-cache/`, the recipe memo) are kept: they
 /// are what makes the next run cheaper than the first.
 fn prepare_tree(repo: &Path, state: &State, sha: &str) -> Result<PathBuf, String> {
     let tree = state.tree();
@@ -454,7 +454,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 /// recipe-check scope, a branch run's deferral of engine-only recipe
 /// checks (main is where they run), a gate-disable list that could drop
 /// the recipe gate and leave a green with nothing checked, a
-/// `TD_CHECK_FULL` that would boot past the memo every run, and git's
+/// `TD_CHECK_FULL` that would rerun cached recipe checks every time, and git's
 /// repository overrides.
 fn scrub(cmd: &mut Command) -> &mut Command {
     for var in [
@@ -523,7 +523,7 @@ fn run_tier(tree: &Path, log: &Path) -> Result<Option<i32>, String> {
 /// What a run asks the head's builder: every recipe check, unscoped and
 /// undeferred, which a branch's `ready` leaves to main when only the
 /// builder engine or evaluator changed since a check's last pass, then the
-/// qemu oracles, which run only once the gates pass.
+/// KVM oracles, which run only once the gates pass.
 const TIER_ARGS: &[&str] = &["check", "recipe-checks", crate::integration::GOAL];
 
 /// What one pass did.

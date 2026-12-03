@@ -2147,7 +2147,7 @@ fn compute_selection(root: &Path, changed: &[String]) -> Selection {
             map_path(root, &roster, p, &mut sel);
             if boot_path(p) {
                 sel.add_note(&format!(
-                    "{p} is on the boot path: the system-level qemu oracles \
+                    "{p} is on the boot path: the system-level KVM oracles \
                      run on main after it lands; `td-builder check {}` runs \
                      them here by hand",
                     crate::integration::GOAL
@@ -2170,11 +2170,12 @@ fn compute_selection(root: &Path, changed: &[String]) -> Selection {
 /// A change to one's code, manifest, lock or build script, or to its recipe
 /// file of the same name, is named in the selection's notes as on the boot
 /// path. The integration tier still runs on main alone: a branch's `ready`
-/// never waits on the qemu oracles. Its tests, docs and ignore files are not
+/// never waits on the KVM oracles. Its tests, docs and ignore files are not
 /// named.
 const BOOT_CRATES: &[&str] = &[
     "td-boot",
     "td-btrfs",
+    "td-desktop-peer",
     "td-firstboot",
     "td-init",
     "td-install",
@@ -2187,6 +2188,7 @@ const BOOT_CRATES: &[&str] = &[
     "td-sh",
     "td-svc",
     "td-tpm",
+    "td-vmm",
 ];
 
 /// Beyond the boot crates: the kernel and system recipes, the oracles'
@@ -2201,6 +2203,7 @@ const BOOT_FILES: &[&str] = &[
     "recipes/src/bin/td_recipe_eval/checks/accel.rs",
     "recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs",
     "builder/src/integration.rs",
+    "builder/src/native_tests.rs",
 ];
 
 fn boot_path(p: &str) -> bool {
@@ -7568,6 +7571,7 @@ mod tests {
                 "td-agent",
                 "td-authd",
                 "td-desktop",
+                "td-desktop-peer",
                 "td-editor",
                 "td-jail",
                 "td-mail",
@@ -7700,6 +7704,9 @@ mod tests {
         for path in [
             "td-init/src/main.rs",
             "td-sh/src/lib.rs",
+            "td-vmm/src/main.rs",
+            "td-desktop-peer/src/clipboard.rs",
+            "builder/src/native_tests.rs",
             "td-boot/src/protocol.rs",
             "td-login/src/main.rs",
             "td-svc/src/main.rs",
@@ -10631,6 +10638,7 @@ mod tests {
                 "td-authd",
                 "td-compositor",
                 "td-desktop",
+                "td-desktop-peer",
                 "td-dua",
                 "td-editor",
                 "td-firstboot",
@@ -10683,7 +10691,7 @@ mod tests {
         // The format check rides with the workspace.
         // td-picture reads td-ui for its pictures: its test and Clippy legs,
         // as do td-mixer for its panel and td-desktop for its viewer.
-        assert_eq!(comp.len(), 85, "{comp:?}");
+        assert_eq!(comp.len(), 87, "{comp:?}");
         // Runtime td-vm/ spellings conservatively connect the same reader set.
         assert_eq!(vm, comp);
         assert_eq!(
@@ -10695,6 +10703,7 @@ mod tests {
                 "td-busd",
                 "td-compositor",
                 "td-desktop",
+                "td-desktop-peer",
                 "td-dua",
                 "td-editor",
                 "td-firstboot",
@@ -10740,6 +10749,7 @@ mod tests {
                 "td-boot",
                 "td-compositor",
                 "td-desktop",
+                "td-desktop-peer",
                 "td-dua",
                 "td-editor",
                 "td-firstboot",

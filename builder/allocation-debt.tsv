@@ -124,9 +124,9 @@ builder/src/install_mta_setup.rs	allocating-conversion	59
 builder/src/install_mta_setup.rs	allocation-macro	86
 builder/src/install_mta_setup.rs	heap-owner	3
 builder/src/install_mta_setup.rs	unchecked-growth-or-clone	35
-builder/src/integration.rs	allocating-conversion	9
+builder/src/integration.rs	allocating-conversion	6
 builder/src/integration.rs	allocation-macro	5
-builder/src/integration.rs	unchecked-growth-or-clone	2
+builder/src/integration.rs	unchecked-growth-or-clone	1
 builder/src/lock.rs	allocating-conversion	3
 builder/src/lock.rs	allocation-macro	2
 builder/src/lock.rs	unchecked-growth-or-clone	1
@@ -460,9 +460,9 @@ recipes/build.rs	unchecked-growth-or-clone	45
 recipes/src/bin/td-recipe-eval.rs	allocating-conversion	3
 recipes/src/bin/td-recipe-eval.rs	allocation-macro	7
 recipes/src/bin/td_recipe_eval/check_runner.rs	allocating-constructor	2
-recipes/src/bin/td_recipe_eval/check_runner.rs	allocating-conversion	237
-recipes/src/bin/td_recipe_eval/check_runner.rs	allocation-macro	328
-recipes/src/bin/td_recipe_eval/check_runner.rs	unchecked-growth-or-clone	144
+recipes/src/bin/td_recipe_eval/check_runner.rs	allocating-conversion	229
+recipes/src/bin/td_recipe_eval/check_runner.rs	allocation-macro	322
+recipes/src/bin/td_recipe_eval/check_runner.rs	unchecked-growth-or-clone	143
 recipes/src/bin/td_recipe_eval/checks/accel.rs	allocating-conversion	2
 recipes/src/bin/td_recipe_eval/checks/accel.rs	allocation-macro	8
 recipes/src/bin/td_recipe_eval/checks/basic.rs	allocating-conversion	1

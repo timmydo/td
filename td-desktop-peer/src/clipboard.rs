@@ -1,6 +1,6 @@
 //! Exercise selection transfer through two real editors and a viewer reconnect.
 use super::{
-    changed_columns, child, error, lock, text_file, wait, Guest, Login, Process, Result, Viewer,
+    changed_columns, child, error, lock, text_file, wait, Login, Physical, Process, Result, Viewer,
 };
 use std::fs;
 use std::path::Path;
@@ -22,12 +22,17 @@ const INACTIVE: [u8; 3] = [0xc8, 0xc4, 0xbb];
 fn highlighted_row(pixels: &[u8], color: [u8; 3]) -> Option<usize> {
     let mut rows = (110..510).filter(|y| {
         let start = 3 * (800 * y + 10);
-        pixels
-            .get(start..start + 180 * 3)
-            .is_some_and(|line| line.chunks_exact(3).filter(|rgb| *rgb == color).count() >= 12)
+        pixels.get(start..start + 180 * 3).is_some_and(|line| {
+            line.as_chunks::<3>()
+                .0
+                .iter()
+                .filter(|rgb| rgb.as_slice() == color)
+                .count()
+                >= 12
+        })
     });
     let first = rows.next()?;
-    Some((first + rows.last().unwrap_or(first)) / 2)
+    Some((first + rows.next_back().unwrap_or(first)) / 2)
 }
 
 pub(super) fn exercise(
@@ -35,7 +40,7 @@ pub(super) fn exercise(
     login: &Login,
     viewer: &Path,
     editor: &Path,
-    guest: &mut Guest,
+    guest: &mut Physical,
 ) -> Result<()> {
     let file = child(login.work, "host-text")?;
     fs::write(&file, FROM_HOST).map_err(error)?;

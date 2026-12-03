@@ -242,15 +242,14 @@ existing step. Each step checks its own guest or management evidence.
 | Integration workloads | Machine and evidence required |
 | --- | --- |
 | VM lifecycle, workspace and enrollment | Independent instance disks, exclusive ownership across supervisor loss, live run state and isolated force-stop for two simultaneous machines. |
-| Headless server and admin update | Persistent block storage, guest-initiated reboot, cloud seed media and metadata, a network with the test feed and loopback SSH forwards, and real guest health/rollback evidence. |
+| Headless server and admin update | Persistent block storage, guest-initiated reboot, cloud seed media and metadata, paired private networking, a feed guest and loopback SSH, and real guest health/rollback evidence. |
 | System and deployment rollback | Selector and kexec handoffs, writable Btrfs media, physical input, captured display and serial channels, and evidence from the unmodified services and desktop. |
 | Audio routing and hotplug | Two virtio-sound cards with separate PCM captures. A PCIe slot inserts and removes the second card while the stock audio service runs. |
 | Live media and installation | Firmware boot from the produced media, writable EFI variables, the disk controllers and boot order of each scenario, then boot from the installed disk. |
+| Remote desktop | A locked enrolled desktop accepts the stock viewer over SSH from a second KVM guest. The host reads physical scanout and sends attention keys independently of the viewer. |
 
-Each backend needs its own oracle memo identity, including the monitor
-and device implementation that produced the result. The integration
-runner counts a step as passed only after it observes the td behavior
-that step specifies. The PostgreSQL steps retain their existing native runners. The
+The integration runner boots the machines for each run and records the
+observed verdict. The PostgreSQL steps retain their existing native runners. The
 `vm-workspace` step runs the workspace and enrollment cases using
 td-vm's own disk operations. The independent `vm-lifecycle` step runs
 two real KVM guests on

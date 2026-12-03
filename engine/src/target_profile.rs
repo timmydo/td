@@ -104,6 +104,7 @@ pub const RUST_PROFILED_RECIPES: &[&str] = &[
     "td-cloud-fixture",
     "td-compositor",
     "td-desktop",
+    "td-desktop-peer",
     "td-disks",
     "td-dua",
     "td-editor",

@@ -106,16 +106,18 @@ and host-key errors through the existing td-remote error path.
 
 ## Acceptance criteria
 
-The integration tier runs `td-recipe-eval qemu-remote-desktop` against the
-installed system. It provisions a disposable enrolled guest and SSH keys,
-drives the native viewer on a separate headless compositor, and inspects
-guest scanout through QMP. A second editor on the viewer machine supplies
+The integration tier runs `native-remote-desktop` on td-vmm. It provisions
+an enrolled system with disposable SSH keys. A second guest runs the viewer,
+OpenSSH and its own headless compositor over a private Ethernet link.
+The host independently captures the enrolled guest's scanout through td-vmm. A second editor on the viewer machine supplies
 and receives multiline text through its Wayland clipboard. The test checks
 the saved files on both machines, disconnects with the pointer button held,
 and checks the selection after reconnecting.
 
 To exercise the foreign-distro build, run `./install-apps` on the Wayland
-host and pass the installed viewer to the same test.
+host and pass the installed x86-64 Linux viewer to the test. The viewer runs
+inside the peer guest. Dynamically linked builds use the pinned GNU loader,
+glibc and GCC runtime. The compatibility command resolves `td-vmm` on PATH.
 
 ```sh
 td-recipe-eval qemu-remote-desktop "$HOME/.local/bin/td-desktop"

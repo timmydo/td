@@ -8847,9 +8847,9 @@ leaves the old file or the new one. td-svc stops the daemon with
 or a power-off loses at most that window; only the daemon's own end,
 every output gone, hands over what is unwritten and waits for the write.
 A failed write is said once until one succeeds, a missing directory is
-said at start, and the daemon plays on either way. `qemu-boot-system`
+said at start, and the daemon plays on either way. `native-boot-system`
 proves a level kept: its install boot's four volume-down keys leave the
-HDA output at 80%, and its audit boot, four boots later on the same
+virtio output at 80%, and its audit boot, four boots later on the same
 volume, requires its own four keys to read 75% down to 60%.
 
 The `native-boot-audio` integration step boots the stock desktop on KVM
@@ -9999,7 +9999,7 @@ build is left without an administrative path.
    that no longer exists, and put the refusal evidence,
    `TD-ROOT-SSH-REFUSED` and `TD-SU-ABSENT`, in the same stock-image
    `/etc/bootsuccess` run under the autotest token, which
-   `qemu-boot-system` and the installed-system QEMU path drive;
+   `native-boot-system` and `native-install-system` drive;
    `td-login/THREAT-MODEL.md` §8 states each marker's conditions. The
    root key the refusal fixture seeds (`stage_root_ssh_refusal_fixture`
    in `qemu_boot.rs`, and `td-install-qemu-test`'s

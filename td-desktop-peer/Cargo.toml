@@ -1,0 +1,26 @@
+[package]
+name = "td-desktop-peer"
+version = "0.1.0"
+edition = "2021"
+description = "Private KVM viewer integration fixture"
+license = "MIT"
+
+[workspace]
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+
+[dependencies]
+td-alloc = { path = "../td-alloc" }

@@ -244,14 +244,6 @@ pub(crate) fn q35_accel_arg(name: &str) -> String {
     }
 }
 
-/// What a check's boot asks qemu for under this environment, without asking
-/// the host: the accelerator a pass is keyed on. A boot gets exactly these or
-/// does not boot, so the probe would add nothing to the key.
-pub(crate) fn headless_names_from_env() -> Result<&'static [&'static str], String> {
-    let forced = std::env::var_os(ACCEL_ENV);
-    Ok(headless_plan(|| KvmStatus::Usable, forced_accel(forced.as_deref())?)?.names)
-}
-
 fn headless_plan(
     probe: impl FnOnce() -> KvmStatus,
     forced: Option<&str>,

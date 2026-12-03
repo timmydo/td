@@ -1,14 +1,9 @@
-//! `td-builder check integration`: the PostgreSQL and system-level QEMU oracles. The latter
-//! boot the system image in a VM with the host's qemu and firmware. They
-//! run on the host after the sandboxed gates pass, never inside the gate
-//! sandbox, and are not part of `check`: main runs them after a landing,
-//! and a branch's `ready` never does, saying so when it defers them; a
-//! boot-path change (`affected::boot_path`) is named in its notes.
+//! Post-landing PostgreSQL and hardware-accelerated system checks.
 
 use crate::native_tests::{
     NATIVE_ADMIN, NATIVE_AUDIO, NATIVE_BOOTS, NATIVE_HOTPLUG, NATIVE_INSTALL,
-    NATIVE_INSTALL_SYSTEM, NATIVE_LIVE, NATIVE_MEDIA, NATIVE_ROLLBACK, NATIVE_SERVER,
-    NATIVE_SYSTEM, NATIVE_UEFI,
+    NATIVE_INSTALL_SYSTEM, NATIVE_LIVE, NATIVE_MEDIA, NATIVE_REMOTE, NATIVE_ROLLBACK,
+    NATIVE_SERVER, NATIVE_SYSTEM, NATIVE_UEFI,
 };
 use std::path::Path;
 use std::process::Command;
@@ -115,19 +110,11 @@ const STEPS: &[Step] = &[
                  install and status requests from its control socket",
     },
     Step {
-        name: "qemu-remote-desktop",
-        argv: &["qemu-remote-desktop"],
+        name: NATIVE_REMOTE,
+        argv: &[],
         proves: "a primary SSH viewer launches and edits behind an enrolled console lock, and pauses for physical secure attention",
     },
 ];
-
-fn uses_image_memo(name: &str) -> bool {
-    !NATIVE_BOOTS.contains(&name)
-        && !matches!(
-            name,
-            "warm" | VM_WORKSPACE | VM_LIFECYCLE | POSTGRES | POSTGRES_PACKAGE
-        )
-}
 
 /// What `ready` prints when a branch leaves this tier to main.
 pub(crate) fn deferred_note() -> String {
@@ -137,7 +124,7 @@ pub(crate) fn deferred_note() -> String {
         .map(|s| s.name)
         .collect();
     format!(
-        "deferred to main: the PostgreSQL and system-level qemu oracles ({}), which main \
+        "deferred to main: the PostgreSQL and system-level KVM oracles ({}), which main \
          runs after a landing; `td-builder check {GOAL}` runs them by hand",
         names.join(", ")
     )
@@ -146,8 +133,6 @@ pub(crate) fn deferred_note() -> String {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Outcome {
     Pass,
-    /// Passed before with every input it boots unchanged; booted nothing.
-    Memo,
     HostGap,
     Fail,
 }
@@ -164,125 +149,17 @@ impl Outcome {
     fn word(self) -> &'static str {
         match self {
             Outcome::Pass => "pass",
-            Outcome::Memo => "memo",
             Outcome::HostGap => "host-gap",
             Outcome::Fail => "fail",
         }
     }
 }
 
-/// What the oracle memo said of a step before it ran.
-#[derive(Debug, PartialEq)]
-enum Memo {
-    /// Not asked (`warm`), or the question failed: the oracle boots.
-    Unasked,
-    Hit(String),
-    Miss(String, String),
-}
-
-/// The evaluator's answer line, `hit KEY` or `miss KEY WHY`, or None for
-/// anything else: a key that is not a sha256 hex digest is no answer, so a
-/// garbled reply boots rather than passes.
-fn parse_memo(line: &str) -> Option<Memo> {
-    let mut words = line.splitn(3, ' ');
-    let (verdict, key, rest) = (words.next()?, words.next()?, words.next());
-    let hex = key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    match (verdict, hex, rest) {
-        ("hit", true, None) => Some(Memo::Hit(key.to_string())),
-        ("miss", true, why) => Some(Memo::Miss(
-            key.to_string(),
-            why.unwrap_or_default().to_string(),
-        )),
-        _ => None,
-    }
-}
-
-/// Ask the evaluator whether `name` passed before with every input it boots
-/// unchanged (`td-recipe-eval oracle-memo`, which also answers a miss under
-/// `TD_CHECK_FULL`). A failure to ask is not an answer: the oracle boots.
-fn ask_memo(root: &Path, eval: &str, name: &str) -> Memo {
-    let mut cmd = Command::new(eval);
-    cmd.args(["oracle-memo", name]).current_dir(root);
-    crate::host_bin::arm_check_child(&mut cmd);
-    let out = match cmd.output() {
-        Ok(out) if out.status.success() => out,
-        Ok(out) => {
-            eprintln!(
-                "{GOAL}: oracle-memo {name} failed (it boots): {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-            return Memo::Unasked;
-        }
-        Err(e) => {
-            eprintln!("{GOAL}: could not ask the oracle memo for {name} (it boots): {e}");
-            return Memo::Unasked;
-        }
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.lines().last().unwrap_or_default();
-    parse_memo(line).unwrap_or_else(|| {
-        eprintln!("{GOAL}: oracle-memo {name} said {line:?} (it boots)");
-        Memo::Unasked
-    })
-}
-
-/// Forget or record `name`'s pass under `key` through the evaluator:
-/// `--forget` before a boot, so a doubted pass that then fails is not
-/// answered from; `--record` after a pass, which the evaluator declines if
-/// the inputs moved during the boot.
-fn tell_memo(root: &Path, eval: &str, name: &str, flag: &str, key: &str) {
-    let mut cmd = Command::new(eval);
-    cmd.args(["oracle-memo", name, flag, key]).current_dir(root);
-    crate::host_bin::arm_check_child(&mut cmd);
-    if !cmd.status().is_ok_and(|s| s.success()) {
-        eprintln!("{GOAL}: oracle-memo {name} {flag} failed (non-fatal)");
-    }
-}
-
-/// Run the steps with the evaluator at `eval`, each with its wall time, and
-/// record each in the check history. An oracle that passed before with
-/// every input it boots unchanged answers from the memo and boots nothing
-/// (`TD_CHECK_FULL` boots it anyway). Warming supplies the native
-/// installed-system application boot. Each memo is queried at its step, since
-/// the boots before it can take an hour. A `warm` that does not pass stops
-/// the rest, which would fail or build cold on its account. The exit: 0
-/// when nothing failed and at least one oracle ran or answered,
-/// `EXIT_UNPROVISIONED` with its sentinel when no oracle could run on this
-/// host (a skip is not a pass), 1 on any failure.
+/// Run each step and record the observed result. Later application boots need a successful warm.
 pub(crate) fn run(root: &Path, eval: &str) -> i32 {
     println!(">> {GOAL}: {} step(s) on the host", STEPS.len());
-    if std::env::var_os("TD_CHECK_FULL").is_some() {
-        println!(">> {GOAL}: TD_CHECK_FULL is set — every oracle boots, memo or not");
-    }
     let mut results: Vec<(&str, Outcome, Duration)> = Vec::new();
     for step in STEPS {
-        let memo = match step.name {
-            name if uses_image_memo(name) => ask_memo(root, eval, name),
-            _ => Memo::Unasked,
-        };
-        match &memo {
-            Memo::Hit(key) => {
-                println!(
-                    "================ {GOAL} {}: PASS from the memo (key {}): passed here \
-                     before with every input it boots unchanged; TD_CHECK_FULL=1 boots it \
-                     again ================",
-                    step.name,
-                    key.get(..12).unwrap_or(key)
-                );
-                record(root, eval, step.name, Outcome::Memo, Duration::ZERO);
-                results.push((step.name, Outcome::Memo, Duration::ZERO));
-                continue;
-            }
-            Memo::Miss(key, why) => {
-                println!(
-                    "   [memo] {GOAL} {} boots (key {}): {why}",
-                    step.name,
-                    key.get(..12).unwrap_or(key)
-                );
-                tell_memo(root, eval, step.name, "--forget", key);
-            }
-            Memo::Unasked => {}
-        }
         println!(
             "================ {GOAL} {}: {} ================",
             step.name, step.proves
@@ -297,9 +174,6 @@ pub(crate) fn run(root: &Path, eval: &str) -> i32 {
             took.as_secs_f64()
         );
         record(root, eval, step.name, outcome, took);
-        if let (Outcome::Pass, Memo::Miss(key, _)) = (outcome, &memo) {
-            tell_memo(root, eval, step.name, "--record", key);
-        }
         results.push((step.name, outcome, took));
         if step.name == "warm" && outcome != Outcome::Pass {
             println!(
@@ -312,10 +186,7 @@ pub(crate) fn run(root: &Path, eval: &str) -> i32 {
     let (line, code) = verdict(&results);
     println!("{line}");
     if code == td_engine::exit::EXIT_UNPROVISIONED {
-        println!(
-            ">> {GOAL}: UNPROVISIONED — KVM unavailable for a native VM step or no system boot oracle could run \
-             (qemu, /dev/kvm, or OVMF for the UEFI boots); a skip is not a pass"
-        );
+        println!(">> {GOAL}: UNPROVISIONED — a required integration prerequisite is unavailable");
         // A caller reads a host gap by the code and the sentinel together.
         eprintln!("{}", td_engine::exit::UNPROVISIONED_SENTINEL);
     }
@@ -428,10 +299,9 @@ fn verdict(results: &[(&str, Outcome, Duration)]) -> (String, i32) {
         .map(|(n, o, t)| format!("{n} {} {:.1}s", o.word(), t.as_secs_f64()))
         .collect();
     let line = format!(
-        ">> {GOAL}: of {total} oracle(s), {} passed ({} from the memo), {} unprovisioned, \
+        ">> {GOAL}: of {total} oracle(s), {} passed, {} unprovisioned, \
          {} failed, {} not run: {}",
-        count(Outcome::Pass) + count(Outcome::Memo),
-        count(Outcome::Memo),
+        count(Outcome::Pass),
         count(Outcome::HostGap),
         count(Outcome::Fail),
         total.saturating_sub(oracles.len()),
@@ -440,20 +310,13 @@ fn verdict(results: &[(&str, Outcome, Duration)]) -> (String, i32) {
     let failed = results.iter().any(|r| r.1 == Outcome::Fail);
     let code = if failed {
         1
-    } else if oracles
-        .iter()
-        .filter(|r| r.0 == NATIVE_SYSTEM || uses_image_memo(r.0))
-        .all(|r| r.1 == Outcome::HostGap)
-        || results.iter().any(|r| {
-            (r.0 == VM_LIFECYCLE || NATIVE_BOOTS.contains(&r.0)) && r.1 == Outcome::HostGap
-        })
-    {
+    } else if results.iter().any(|r| r.1 == Outcome::HostGap) {
         td_engine::exit::EXIT_UNPROVISIONED
-    } else if [POSTGRES, POSTGRES_PACKAGE, VM_WORKSPACE]
-        .iter()
-        .chain(NATIVE_BOOTS)
-        .all(|name| results.iter().any(|r| r.0 == *name && r.1 == Outcome::Pass))
-    {
+    } else if STEPS.iter().all(|step| {
+        results
+            .iter()
+            .any(|r| r.0 == step.name && r.1 == Outcome::Pass)
+    }) {
         0
     } else {
         1
@@ -480,157 +343,28 @@ fn record(root: &Path, eval: &str, name: &str, outcome: Outcome, took: Duration)
 mod tests {
     use super::*;
 
-    /// A failure fails the tier; every oracle a host gap is its own skip,
-    /// not a pass; one oracle that ran is a pass beside gaps.
     #[test]
-    fn the_verdict_counts_a_skip_apart_from_a_pass() {
-        let s = Duration::from_secs;
-        let gap = Outcome::HostGap;
-        let all_gap = [
-            ("warm", Outcome::Pass, s(1)),
-            (NATIVE_SYSTEM, gap, s(0)),
-            ("qemu-remote-desktop", gap, s(0)),
-        ];
-        assert_eq!(verdict(&all_gap).1, td_engine::exit::EXIT_UNPROVISIONED);
-        let manager_only = [
-            (VM_LIFECYCLE, Outcome::Pass, s(1)),
-            (NATIVE_SYSTEM, gap, s(0)),
-        ];
-        assert_eq!(
-            verdict(&manager_only).1,
-            td_engine::exit::EXIT_UNPROVISIONED
-        );
-        let missing_manager_tools = [
-            (VM_LIFECYCLE, gap, s(0)),
-            (NATIVE_SYSTEM, Outcome::Pass, s(1)),
-        ];
-        assert_eq!(
-            verdict(&missing_manager_tools).1,
-            td_engine::exit::EXIT_UNPROVISIONED
-        );
-        let one_ran = [
-            (POSTGRES, Outcome::Pass, s(3)),
-            (POSTGRES_PACKAGE, Outcome::Pass, s(2)),
-            (VM_WORKSPACE, Outcome::Pass, s(1)),
-            (NATIVE_SERVER, Outcome::Pass, s(1)),
-            (NATIVE_MEDIA, Outcome::Pass, s(1)),
-            (NATIVE_UEFI, Outcome::Pass, s(1)),
-            (NATIVE_INSTALL, Outcome::Pass, s(1)),
-            (NATIVE_ROLLBACK, Outcome::Pass, s(1)),
-            (NATIVE_ADMIN, Outcome::Pass, s(1)),
-            (NATIVE_LIVE, Outcome::Pass, s(1)),
-            (NATIVE_AUDIO, Outcome::Pass, s(1)),
-            (NATIVE_INSTALL_SYSTEM, Outcome::Pass, s(1)),
-            (NATIVE_HOTPLUG, Outcome::Pass, s(1)),
-            ("warm", Outcome::Pass, s(1)),
-            (NATIVE_SYSTEM, Outcome::Pass, s(600)),
-            ("qemu-remote-desktop", gap, s(0)),
-        ];
-        let (line, code) = verdict(&one_ran);
-        assert_eq!(code, 0);
-        assert!(
-            line.contains(
-                "of 16 oracle(s), 14 passed (0 from the memo), 1 unprovisioned, 0 failed, 1 not run"
-            ),
-            "{line}"
-        );
-        assert!(line.contains("native-boot-system pass 600.0s"), "{line}");
-        assert_ne!(verdict(&[(POSTGRES, Outcome::Pass, s(1))]).1, 0);
-        assert_ne!(verdict(&[(NATIVE_SYSTEM, Outcome::Pass, s(1))]).1, 0);
-        for missing in [
-            POSTGRES,
-            POSTGRES_PACKAGE,
-            VM_WORKSPACE,
-            NATIVE_SERVER,
-            NATIVE_MEDIA,
-            NATIVE_UEFI,
-            NATIVE_INSTALL,
-            NATIVE_ROLLBACK,
-            NATIVE_ADMIN,
-            NATIVE_LIVE,
-            NATIVE_AUDIO,
-            NATIVE_INSTALL_SYSTEM,
-            NATIVE_HOTPLUG,
-            NATIVE_SYSTEM,
-        ] {
-            let available: Vec<_> = one_ran.iter().copied().filter(|r| r.0 != missing).collect();
-            assert_ne!(verdict(&available).1, 0);
+    fn the_tier_requires_an_observed_pass_for_every_step() {
+        let passed: Vec<_> = STEPS
+            .iter()
+            .map(|step| (step.name, Outcome::Pass, Duration::ZERO))
+            .collect();
+        assert_eq!(verdict(&passed).1, 0);
+        for i in 0..passed.len() {
+            let mut results = passed.clone();
+            results[i].1 = Outcome::HostGap;
+            assert_eq!(verdict(&results).1, td_engine::exit::EXIT_UNPROVISIONED);
+            results[i].1 = Outcome::Fail;
+            assert_eq!(verdict(&results).1, 1);
+            results.remove(i);
+            assert_eq!(verdict(&results).1, 1);
         }
-        let failed = [("warm", Outcome::Fail, s(1))];
-        assert_eq!(verdict(&failed).1, 1);
-        // A warm the host could not run stops the tier as a gap, not a pass.
-        let warm_gap = [("warm", gap, s(0))];
-        let (line, code) = verdict(&warm_gap);
-        assert_eq!(code, td_engine::exit::EXIT_UNPROVISIONED);
-        assert!(
-            line.contains("0 passed (0 from the memo), 0 unprovisioned, 0 failed, 16 not run"),
-            "{line}"
-        );
-        // Every oracle from the memo, warm skipped: a pass that booted nothing,
-        // counted as passed and said to be the memo's.
-        let all_memo = [
-            (POSTGRES, Outcome::Pass, s(3)),
-            (POSTGRES_PACKAGE, Outcome::Pass, s(2)),
-            (VM_WORKSPACE, Outcome::Pass, s(1)),
-            (NATIVE_SERVER, Outcome::Pass, s(1)),
-            (NATIVE_MEDIA, Outcome::Pass, s(1)),
-            (NATIVE_UEFI, Outcome::Pass, s(1)),
-            (NATIVE_INSTALL, Outcome::Pass, s(1)),
-            (NATIVE_ROLLBACK, Outcome::Pass, s(1)),
-            (NATIVE_ADMIN, Outcome::Pass, s(1)),
-            (NATIVE_SYSTEM, Outcome::Pass, s(0)),
-            (NATIVE_AUDIO, Outcome::Pass, s(0)),
-            (NATIVE_HOTPLUG, Outcome::Pass, s(0)),
-            ("qemu-remote-desktop", Outcome::Memo, s(0)),
-            (NATIVE_LIVE, Outcome::Pass, s(0)),
-            (NATIVE_INSTALL_SYSTEM, Outcome::Pass, s(0)),
-        ];
-        let (line, code) = verdict(&all_memo);
-        assert_eq!(code, 0);
-        assert!(
-            line.contains("15 passed (1 from the memo), 0 unprovisioned"),
-            "{line}"
-        );
-        assert_eq!(Outcome::Memo.word(), "memo");
+        assert_eq!(Outcome::of(None), Outcome::Fail);
         assert_eq!(Outcome::of(Some(0)), Outcome::Pass);
         assert_eq!(
             Outcome::of(Some(td_engine::exit::EXIT_UNPROVISIONED)),
             Outcome::HostGap
         );
-        assert_eq!(Outcome::of(None), Outcome::Fail);
-    }
-
-    #[test]
-    fn only_a_well_formed_memo_answer_counts() {
-        let key = "0123456789abcdef".repeat(4);
-        assert_eq!(
-            parse_memo(&format!("hit {key}")),
-            Some(Memo::Hit(key.clone()))
-        );
-        assert_eq!(
-            parse_memo(&format!("miss {key} recipe system-x86-64 changed")),
-            Some(Memo::Miss(
-                key.clone(),
-                "recipe system-x86-64 changed".into()
-            ))
-        );
-        assert_eq!(
-            parse_memo(&format!("miss {key}")),
-            Some(Memo::Miss(key.clone(), String::new()))
-        );
-        // A garbled reply boots: no key, a short or non-hex key, extra words
-        // after a hit, an unknown verdict.
-        for line in [
-            "",
-            "hit",
-            "hit ",
-            "hit bogus",
-            &format!("hit {}", key.to_uppercase()),
-            &format!("hit {key} extra"),
-            &format!("pass {key}"),
-        ] {
-            assert_eq!(parse_memo(line), None, "{line:?}");
-        }
     }
 
     #[test]
@@ -646,7 +380,7 @@ mod tests {
             NATIVE_HOTPLUG,
             NATIVE_ROLLBACK,
             NATIVE_ADMIN,
-            "qemu-remote-desktop",
+            NATIVE_REMOTE,
             NATIVE_LIVE,
             NATIVE_INSTALL_SYSTEM,
         ] {

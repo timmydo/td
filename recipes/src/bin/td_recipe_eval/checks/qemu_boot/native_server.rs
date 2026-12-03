@@ -13,7 +13,7 @@ use super::{
     TD_FIRSTBOOT_STABLE_MARKER,
 };
 mod peer;
-pub(super) use peer::child;
+pub(super) use peer::{child, keypair, output};
 use std::io::{self, Read};
 use std::os::{
     fd::OwnedFd,

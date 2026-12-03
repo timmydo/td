@@ -726,146 +726,14 @@ fn oracle_host(uefi: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// The boot timeout override an oracle reads (`qemu_boot`'s ceiling, and the
-/// guest's success wait the live and install boots derive from it).
-const BOOT_TIMEOUT_ENV: &str = "TD_QEMU_BOOT_TIMEOUT_SECS";
-
 const ADMIN_TARGETS: &[&str] = &["system-x86-64", "td-btrfs", "td-install-qemu-test"];
 
-/// The host oracles the integration tier runs, with the recipes each builds.
-/// One table, so a CLI and its memo key cannot disagree about what an
-/// oracle boots.
-const ORACLES: &[(&str, &[&str])] = &[(
-    "qemu-remote-desktop",
-    &[
-        "system-x86-64",
-        "td-btrfs",
-        "td-desktop",
-        "td-compositor",
-        "td-editor",
-    ],
-)];
-
-fn oracle_targets(name: &str) -> Result<&'static [&'static str], String> {
-    ORACLES
-        .iter()
-        .find(|(n, _)| *n == name)
-        .map(|(_, targets)| *targets)
-        .ok_or_else(|| {
-            let names: Vec<&str> = ORACLES.iter().map(|(n, _)| *n).collect();
-            format!(
-                "no host oracle `{name}`; the oracles are {}",
-                names.join(", ")
-            )
-        })
-}
-
-/// What an oracle may build: its targets' closure, which is what its key
-/// reads. A build outside it is refused, as a check's is, so a pass is never
-/// recorded for a boot of something the key did not see.
+/// Limit each boot to the declared targets and their inputs.
 fn oracle_reach(targets: &[&str]) -> Result<BTreeSet<String>, String> {
     Ok(recipe_closure(targets)?
         .into_iter()
         .map(|node| node.stem)
         .collect())
-}
-
-/// An oracle's verdict memo lives beside the checks', as pseudo-check 0.
-fn oracle_memo_stem(name: &str) -> String {
-    format!("oracle-{name}")
-}
-
-/// `td-recipe-eval oracle-memo ORACLE [--forget KEY | --record KEY]` — the
-/// integration tier's result memo. Alone it prints `hit KEY` when this
-/// oracle passed before with every input it boots unchanged (the same
-/// components as a check's key over its recipes, beside the oracle's name,
-/// the accelerator it would use and the boot timeout it would pass the
-/// guest), else `miss KEY WHY`; under `TD_CHECK_FULL` it is always a miss,
-/// as a check is. `--forget KEY` removes a pass recorded under KEY, which the
-/// tier does before every boot so a doubted pass that then fails is not
-/// answered from; `--record KEY` records a pass for KEY if the inputs still
-/// key to it.
-pub fn oracle_memo_cli(args: &[String]) -> Result<(), String> {
-    let usage = || "usage: oracle-memo ORACLE [--forget KEY | --record KEY]".to_string();
-    let name = args.first().ok_or_else(usage)?;
-    let (forget, record) = match args.get(1..).unwrap_or(&[]) {
-        [] => (None, None),
-        [flag, key] if flag == "--forget" => (Some(key.as_str()), None),
-        [flag, key] if flag == "--record" => (None, Some(key.as_str())),
-        _ => return Err(usage()),
-    };
-    // A key names a file under the memo dir: only a digest is one.
-    let digest =
-        |k: &str| k.len() == 64 && k.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    if forget.or(record).is_some_and(|k| !digest(k)) {
-        return Err(format!(
-            "oracle-memo: a KEY is a sha256 hex digest\n{}",
-            usage()
-        ));
-    }
-    let targets = oracle_targets(name)?;
-    let stem = oracle_memo_stem(name);
-    let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
-    let runner = RecipeCheckRunner::new(root, &scratch_name("oracle-memo", &[name]))?;
-    if let Some(doubted) = forget {
-        // The forget makes way for a boot that may fail; a host without KVM
-        // boots nothing, so a pass earned elsewhere stands.
-        if let Err(gap) = crate::checks::accel::headless_from_env() {
-            if gap.starts_with(HOST_GAP) {
-                eprintln!("oracle-memo: {name}'s pass kept: this host will not boot it");
-                return Ok(());
-            }
-        }
-        return runner.forget_check_verdict(&stem, 0, doubted);
-    }
-    let components = runner.oracle_verdict_components(name, targets)?;
-    let key = verdict_key_of(&components);
-    match record {
-        Some(earned) if earned == key => {
-            // Shared, as every other memo writer: a sweep reaps every memo
-            // temp and every pass no record names yet.
-            let _ladder = lock_ladder(&runner.lock_path(), LadderLock::Shared)?;
-            runner.write_check_verdict_memo(&stem, 0, &key, &components)
-        }
-        Some(_) => {
-            eprintln!("oracle-memo: {name}'s pass not recorded: its inputs changed during the run");
-            Ok(())
-        }
-        None if check_memo_bypassed() => {
-            println!("miss {key} {CHECK_FULL_ENV} is set");
-            Ok(())
-        }
-        None if runner.check_verdict_memoized(&stem, 0, &key) => {
-            println!("hit {key}");
-            Ok(())
-        }
-        None => {
-            let why = runner.explain_verdict_miss(&stem, 0, &key, &components);
-            println!("miss {key} {why}");
-            Ok(())
-        }
-    }
-}
-
-/// Boot the production live medium into its session and the installer wizard.
-
-/// The rest of a system-image oracle's CLI, once it has its argument and a
-/// host with KVM: its `ORACLES` targets proven and warmed under the ladder
-/// lock, then `run`.
-fn system_oracle(
-    name: &str,
-    run: impl FnOnce(&RecipeCheckRunner) -> Result<(), String>,
-) -> Result<(), String> {
-    let targets = oracle_targets(name)?;
-    ensure_targets_provenance(targets)?;
-    let root = env::current_dir().map_err(|error| format!("current dir: {error}"))?;
-    let scratch = scratch_name(name, &["system-x86-64"]);
-    let runner = RecipeCheckRunner::new(root, &scratch)?
-        .with_streamed_progress()
-        .with_allowed_builds(oracle_reach(targets)?);
-    warm_operator_inputs(&runner, targets);
-    let _lock = lock_ladder_for_run(&runner)?;
-    run(&runner)
 }
 
 pub fn qemu_remote_desktop_cli(args: &[String]) -> Result<(), String> {
@@ -874,10 +742,35 @@ pub fn qemu_remote_desktop_cli(args: &[String]) -> Result<(), String> {
         [path] if Path::new(path).is_absolute() => Some(Path::new(path)),
         _ => return Err("usage: qemu-remote-desktop [/absolute/path/to/td-desktop]".into()),
     };
-    oracle_host(false)?;
-    system_oracle("qemu-remote-desktop", |runner| {
-        crate::checks::qemu_boot::update::desktop::run(runner, viewer)
-    })
+    native_desktop_cli(Path::new("td-vmm"), viewer)
+}
+
+fn native_desktop_cli(vmm: &Path, viewer: Option<&Path>) -> Result<(), String> {
+    let targets = &[
+        "system-x86-64",
+        "td-btrfs",
+        "td-desktop",
+        "td-compositor",
+        "td-editor",
+        "td-desktop-peer",
+        "gcc-runtime",
+        "td-ssh",
+        "td-netd",
+        "openssh-x86-64",
+        "glibc-x86-64",
+    ];
+    crate::checks::accel::require_native_kvm()?;
+    ensure_targets_provenance(targets)?;
+    let root = env::current_dir().map_err(|e| {
+        td_engine::allocation::format(format_args!("current dir: {e}")).unwrap_or_default()
+    })?;
+    let name = scratch_name("qemu-boot", &["native-remote-desktop"]);
+    let runner = RecipeCheckRunner::new(root, &name)?
+        .with_streamed_progress()
+        .with_allowed_builds(oracle_reach(targets)?);
+    crate::warm::preflight(&runner, targets)?;
+    let _lock = lock_ladder_for_run(&runner)?;
+    crate::checks::qemu_boot::update::desktop::run(&runner, vmm, viewer)
 }
 
 pub fn qemu_admin_update_cli(args: &[String]) -> Result<(), String> {
@@ -986,6 +879,12 @@ fn qemu_kernel_cli(
 
 /// Boot a native integration fixture with the specified td-vmm.
 pub fn native_boot_cli(command: &str, args: &[String]) -> Result<(), String> {
+    if command == "native-remote-desktop" {
+        let [vmm] = args else {
+            return Err("usage: native-remote-desktop TD-VMM".into());
+        };
+        return native_desktop_cli(Path::new(vmm), None);
+    }
     let legacy = match command {
         "qemu-boot-system" => Some(("native-boot-system", "system-x86-64")),
         "qemu-boot-audio-hotplug" => Some(("native-boot-audio-hotplug", "system-x86-64")),
@@ -2755,7 +2654,7 @@ fn undeclared_build(target: &str) -> String {
     format!(
         "check builds `{target}', which neither its owner's closure nor its runner's \
          declared builds hold — add it to `CheckRunner::extra_builds` (types.rs), or for \
-         a host oracle to `ORACLES` (check_runner.rs), so the verdict key and the reach \
+         a host oracle to its native recipe targets, so the build and its reach \
          read it"
     )
 }
@@ -4707,8 +4606,7 @@ impl RecipeCheckRunner {
     /// The key components of building `roots`: each closure recipe's value and
     /// source digest, the builder engine, the seed patches, the closure's
     /// cargo locks and local sources, and the evaluator. A check's key is
-    /// these beside its own; a host oracle's is these beside its name and
-    /// accelerator (`oracle_verdict_components`).
+    /// these beside its own.
     fn closure_verdict_components(&self, roots: &[&str]) -> Result<Vec<(String, String)>, String> {
         let mut out = Vec::new();
         let closure = recipe_closure(roots)?;
@@ -4759,53 +4657,6 @@ impl RecipeCheckRunner {
             "evaluator".to_string(),
             env!("TD_EVALUATOR_SOURCE_FINGERPRINT").to_string(),
         ));
-        Ok(out)
-    }
-
-    /// A host oracle's key components: what its recipes are built from, its
-    /// name, the accelerator it would boot on, since a KVM pass is not
-    /// evidence for a TCG boot, the boot timeout override, which reaches
-    /// the guest's command line as well as the host's deadline, and the boot
-    /// harnesses' own sources, which the recipe checks' `evaluator`
-    /// component leaves out (`HOST_CHECK_SOURCES` in build.rs).
-    fn oracle_verdict_components(
-        &self,
-        name: &str,
-        targets: &[&str],
-    ) -> Result<Vec<(String, String)>, String> {
-        let accel = crate::checks::accel::headless_names_from_env()?;
-        let mut out = vec![
-            (
-                "oracle".to_string(),
-                digest_of(|h| {
-                    hash_field(h, name.as_bytes());
-                    Ok(())
-                })?,
-            ),
-            (
-                "accelerator".to_string(),
-                digest_of(|h| {
-                    for name in accel {
-                        hash_field(h, name.as_bytes());
-                    }
-                    Ok(())
-                })?,
-            ),
-            (
-                "boot-timeout".to_string(),
-                digest_of(|h| {
-                    let set = env::var_os(BOOT_TIMEOUT_ENV);
-                    hash_field(h, if set.is_some() { b"set" } else { b"unset" });
-                    hash_field(h, set.as_deref().unwrap_or_default().as_encoded_bytes());
-                    Ok(())
-                })?,
-            ),
-            (
-                "host-evaluator".to_string(),
-                env!("TD_EVALUATOR_HOST_SOURCE_FINGERPRINT").to_string(),
-            ),
-        ];
-        out.extend(self.closure_verdict_components(targets)?);
         Ok(out)
     }
 
@@ -4914,6 +4765,7 @@ impl RecipeCheckRunner {
     /// components that differ from the most recently used pass on record
     /// for this check under another key, or that there is none. Read-only
     /// and best-effort: a memo dir it cannot list says so.
+    #[cfg(test)]
     fn explain_verdict_miss(
         &self,
         stem: &str,
@@ -11406,7 +11258,7 @@ chmod 755 '{}'
     /// every recipe check's `evaluator` component, which is sound only while
     /// no recipe check runs them. Held by name, both ways: no runner module
     /// and no other evaluator file names a harness module; in this file
-    /// exactly the host commands and the oracle key do; and whatever here
+    /// only the host commands do; and whatever here
     /// calls one of those is itself a host command. A new caller reds here
     /// and has to say which side it is on.
     #[test]
@@ -11528,13 +11380,9 @@ chmod 755 '{}'
             "qemu_login_system_cli",
             "run_cli",
             "server_image_cli",
-            // The integration tier's memo, which keeps a pass a host without
-            // KVM will not boot.
-            "oracle_memo_cli",
+            "native_desktop_cli",
             // Called from those commands alone.
             "oracle_host",
-            // The oracle key, which holds the harnesses' fingerprint.
-            "oracle_verdict_components",
         ]
         .into_iter()
         .map(str::to_string)
@@ -11634,11 +11482,12 @@ chmod 755 '{}'
             .filter(|(_, _, found)| !found.is_empty())
             .map(|(f, _, _)| f.clone())
             .collect();
-        assert_eq!(callers, expected);
-        // And nothing else here reaches them: each caller of one is one, or
-        // the `oracle-memo` command that reads the oracle key.
-        let mut hosts = expected.clone();
-        hosts.insert("oracle_memo_cli".to_string());
+        // The compatibility CLI delegates to native_desktop_cli. Both are
+        // host-only entry points, but only the latter reaches the harness.
+        let mut direct_callers = expected.clone();
+        assert!(direct_callers.remove("qemu_remote_desktop_cli"));
+        assert_eq!(callers, direct_callers);
+        let hosts = &expected;
         for (caller, line, _) in &lines {
             if item_fn(line).is_some() {
                 continue;
@@ -11653,11 +11502,6 @@ chmod 755 '{}'
                 );
             }
         }
-        assert_eq!(env!("TD_EVALUATOR_HOST_SOURCE_FINGERPRINT").len(), 64);
-        assert_ne!(
-            env!("TD_EVALUATOR_HOST_SOURCE_FINGERPRINT"),
-            env!("TD_EVALUATOR_SOURCE_FINGERPRINT")
-        );
     }
 
     /// The check's key takes its components in order, the declared builds'
@@ -11722,16 +11566,19 @@ chmod 755 '{}'
         for chunk in text.split("\npub fn qemu_").skip(1) {
             let body = chunk.split("\n}\n").next().unwrap();
             let name = body.split('(').next().unwrap();
-            let asked = ["headless_from_env()?", "oracle_host("]
-                .iter()
-                .filter_map(|a| body.find(a))
-                .min()
-                .unwrap_or_else(|| panic!("qemu_{name} never asks for KVM"));
+            let asked = [
+                "headless_from_env()?",
+                "oracle_host(",
+                "native_desktop_cli(",
+            ]
+            .iter()
+            .filter_map(|a| body.find(a))
+            .min()
+            .unwrap_or_else(|| panic!("qemu_{name} never asks for KVM"));
             for builds in [
                 "ensure_targets_provenance(",
                 "RecipeCheckRunner::new(",
                 "qemu_kernel_cli(",
-                "system_oracle(",
             ] {
                 if let Some(at) = body.find(builds) {
                     assert!(asked < at, "qemu_{name} reaches {builds} before KVM");
@@ -11740,58 +11587,6 @@ chmod 755 '{}'
             seen += 1;
         }
         assert!(seen >= 10, "{seen} boot commands");
-    }
-
-    /// A host oracle keys on its name, its accelerator and everything its
-    /// recipes are built from, the same closure components a check's key
-    /// holds; two oracles over the same image key apart; a pass recorded
-    /// under the key is found by it, as a check's is.
-    #[test]
-    fn an_oracle_keys_on_its_image_its_name_and_its_accelerator() {
-        let lw = env::temp_dir().join(format!("td-oracle-key-{}", process::id()));
-        let _ = fs::remove_dir_all(&lw);
-        let mut runner = shared_test_runner(&lw);
-        runner.root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .to_path_buf();
-        runner.engine_fp.set(Ok("e".repeat(64))).unwrap();
-        let parts = |name: &str| {
-            runner
-                .oracle_verdict_components(name, oracle_targets(name).unwrap())
-                .unwrap()
-        };
-        let system = parts("qemu-remote-desktop");
-        let names: Vec<&str> = system.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(
-            names.get(..4),
-            Some(&["oracle", "accelerator", "boot-timeout", "host-evaluator"][..])
-        );
-        assert_eq!(names.last(), Some(&"evaluator"));
-        for name in [
-            "recipe system-x86-64",
-            "sources system-x86-64",
-            "recipe td-btrfs",
-            "builder-engine",
-        ] {
-            assert!(names.contains(&name), "{name}: {names:?}");
-        }
-        let install = runner
-            .oracle_verdict_components(
-                "another-oracle",
-                oracle_targets("qemu-remote-desktop").unwrap(),
-            )
-            .unwrap();
-        assert_ne!(verdict_key_of(&system), verdict_key_of(&install));
-        assert!(oracle_targets("qemu-boot-nothing").is_err());
-        let stem = oracle_memo_stem("qemu-remote-desktop");
-        let key = verdict_key_of(&install);
-        assert!(!runner.check_verdict_memoized(&stem, 0, &key));
-        runner
-            .write_check_verdict_memo(&stem, 0, &key, &install)
-            .unwrap();
-        assert!(runner.check_verdict_memoized(&stem, 0, &key));
-        let _ = fs::remove_dir_all(&lw);
     }
 
     /// A nested build counts once, at the outermost call; the phases print

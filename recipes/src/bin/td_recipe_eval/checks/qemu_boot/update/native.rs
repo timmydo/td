@@ -50,6 +50,30 @@ impl Desktop {
         deadline: Instant,
         extra: &str,
     ) -> Result<Guest> {
+        Self::spawn_link(
+            vmm,
+            options,
+            pass,
+            deadline,
+            extra,
+            None,
+            Some(&options.disk),
+        )
+    }
+
+    pub(super) fn spawn_link(
+        vmm: &Path,
+        options: &Options,
+        pass: u64,
+        deadline: Instant,
+        extra: &str,
+        peer: Option<(UnixDatagram, &str)>,
+        disk: Option<&Path>,
+    ) -> Result<Guest> {
+        let (input, network) = match peer {
+            Some((socket, role)) => (Stdio::from(std::os::fd::OwnedFd::from(socket)), role),
+            None => (Stdio::null(), "isolated"),
+        };
         // Pathname sockets have a 107-byte limit independent of the volume path.
         let dir = TempDir::new("td-rb").map_err(|e| error("create desktop endpoints", e))?;
         let desktop = Self {
@@ -66,8 +90,8 @@ impl Desktop {
             .map_err(|_| String::new())?;
         let log = super::private_file(&child(&options.work, &log_name)?)?;
         let err = super::private_file(&child(&options.work, &err_name)?)?;
-        let machine = Command::new(vmm)
-            .arg(&options.kernel)
+        let mut cmd = Command::new(vmm);
+        cmd.arg(&options.kernel)
             .arg(&options.selector)
             .arg(
                 td_engine::allocation::format(format_args!(
@@ -75,8 +99,11 @@ impl Desktop {
                 ))
                 .map_err(|_| String::new())?,
             )
-            .args(["--memory-mib", "2048", "--net", "isolated", "--disk-rw"])
-            .arg(&options.disk)
+            .args(["--memory-mib", "2048", "--net", network]);
+        if let Some(disk) = disk {
+            cmd.arg("--disk-rw").arg(disk);
+        }
+        let machine = cmd
             .arg("--serial-input")
             .arg(&desktop.serial)
             .arg("--keyboard")
@@ -85,7 +112,7 @@ impl Desktop {
             .arg(&desktop.screen)
             .arg("--control")
             .arg(&desktop.control)
-            .stdin(Stdio::null())
+            .stdin(input)
             .stdout(Stdio::piped())
             .stderr(err)
             .spawn()

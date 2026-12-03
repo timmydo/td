@@ -637,7 +637,7 @@ as above) and that crate's reader closure. Today that crate is td-vm,
 whose boot-profile test includes evaluator checks. Recipe-checks still
 treats an evaluator path as a miss and lists every check.
 
-The PostgreSQL and system-level QEMU oracles share the post-landing tier, `td-builder check
+The PostgreSQL and system-level KVM oracles share the post-landing tier, `td-builder check
 integration`, which `check` alone does not include. It runs on the host,
 never in the gate sandbox. Each run checks the native PostgreSQL suite and
 `postgresql-x86-64-test#1`, the recipe-built server's cluster. The package
@@ -709,7 +709,7 @@ A writable source disk must also stay excluded while mounted. After the
 guest releases its mounts, it must be able to claim the source exclusively.
 The host checks that both disks retain every byte. Run this case with
 `td-recipe-eval native-install /absolute/path/to/td-vmm`. These native
-steps run before desktop image warming, including on a memo hit. To
+steps run before desktop image warming. To
 run just the native server oracle from a checkout, invoke
 `td-recipe-eval native-boot-server /absolute/path/to/td-vmm`.
 The `native-deploy-rollback` step boots a private two-deployment desktop
@@ -742,46 +742,23 @@ Run it after warming with
 The `native-boot-system` step runs the transactional desktop boots on KVM,
 including the two physical-input Firefox sessions and the capture of the
 first session's audio. Its application feed is a private guest on the same
-isolated link. The remaining step is `qemu-remote-desktop`.
+isolated link. The `native-remote-desktop` step boots a second guest with
+the viewer, its headless compositor and the pinned OpenSSH client. It
+checks the enrolled machine's physical lock and secure attention while the
+viewer edits files and exchanges clipboard contents across the private link.
 Each step has a banner saying what it proves, its
 outcome and wall time, recorded in the check history as
 `integration:STEP` (`td-recipe-eval check-history integration`). On its
 own it runs only those steps; beside gate goals (`td-builder check check
 integration`), it runs after the gates pass and says so when they do
-not. The native lifecycle and server cases need read/write access to
-`/dev/kvm`. The workspace and lifecycle cases use the capped runner's
-private test root. In
-`TD_TEST_TRUSTED_ROOT=kvm` mode it also binds the caller's accessible
-KVM character device (10:232), pinned before entering the namespace.
-Missing KVM access for the lifecycle case or an entirely unavailable image
-boot suite gives an unprovisioned result. Each system image boot also
-requires KVM. A td desktop gives its primary account read/write access at boot.
-Other hosts typically use membership in the `kvm` group, from a login started
-after joining it. An oracle never falls back to TCG, several times slower,
-and without KVM it is a host gap. The administration, deployment rollback and remote desktop tests use their
-own private writable raw volumes across guest restarts. A q35 firmware boot splits the
-irqchip under KVM (`checks/accel.rs`): with it in the host kernel, OVMF
-hung polling AHCI on QEMU 10.2.1.
-`TD_QEMU_ACCEL=tcg` emulates on purpose, keyed apart. It needs the
-host's qemu, and OVMF for the system installer (found beside qemu or in
-/usr/share/OVMF, or named by
-`TD_QEMU_EFI_CODE` and `TD_QEMU_EFI_VARS`). An oracle the host cannot
-run is an unprovisioned skip; when none could run the tier exits 69,
-which is not a pass. An oracle that passed before
-with every input it boots unchanged (the same components as a recipe
-check's key over its recipes, beside its name, its accelerator list and
-`TD_QEMU_BOOT_TIMEOUT_SECS`) answers from its memo and boots nothing,
-as `td-recipe-eval oracle-memo ORACLE` reports. The native installed-system
-step always uses the warmed feed. Each is asked again when its step is reached, its
-pass is forgotten before it boots, and `TD_CHECK_FULL=1` boots them all,
-so a doubted pass that fails is gone, though a host without KVM, which
-boots nothing, keeps it; an oracle whose question failed boots without
-forgetting or recording. The memo does not see the host's qemu,
-firmware or KVM; the key is read when asked and again when a pass
-is recorded, not between.
+not. The VM boots require read/write access to `/dev/kvm`. On td use
+`td-sandbox device NAME kvm on` and start a new session. The native
+guests use private sockets for their network, display, keyboard and
+pointer. Firmware boots use the recipe-pinned OVMF. A missing KVM
+device or permission is a host gap (exit 69). A failed check exits 1.
+The tier records a pass only after all required checks run successfully.
 
-It belongs to main. On a provisioned host (qemu, OVMF, and `/dev/kvm`
-for the user), `td-builder main-integration run`, started from any
+On a provisioned host, `td-builder main-integration run`, started from any
 checkout of the repository, fetches `origin/main` five minutes after
 each pass and runs that head's own `td-builder check recipe-checks
 integration` in a detached worktree of its own, under
@@ -804,17 +781,17 @@ fail, host-gap, running or none yet) and exits 0, 1 or 69 as `run
 --once` does, or 3 while it has no verdict. A red one is healed as any
 red gate on main is (`ci/revert-suspect.sh`), and `run --once --again`
 re-runs the newest head once a red's cause is understood. One runner
-holds the state at a time; its hour of qemu takes the check host's
+holds the state at a time; the system guests take the check host's
 memory like any check, so a host of its own keeps it out of the agents'
 way. No branch's
-`ready` runs it, so an hour of qemu never holds a landing: the
+`ready` runs it, so the integration boots run after landing: the
 selection prints that the tier is deferred to main, and names in its
 notes a change to the boot path — the code, manifest, lock or build
-script of td-boot, td-btrfs, td-firstboot, td-init, td-install,
+script of td-boot, td-btrfs, td-desktop-peer, td-firstboot, td-init, td-install,
 td-install-qemu-test, td-json, td-kexec, td-login, td-protector, td-sh,
-td-svc or td-tpm, or the recipe of the same name; the linux-x86-64,
+td-svc, td-tpm or td-vmm, or the recipe of the same name; the linux-x86-64,
 system-x86-64 or server-x86-64 recipe; the
-oracles' code; or `builder/src/integration.rs`. The cost is that a
+oracles' code; or the integration and native test dispatch in `builder/src/`. The cost is that a
 boot-breaking change is found on main, after it lands. A branch that
 expects to touch the boot can run the tier by hand with `td-builder
 check integration` before pushing.

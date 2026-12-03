@@ -161,7 +161,10 @@ pub(in super::super) fn child(parent: &Path, leaf: &str) -> Result<PathBuf, Stri
     line(format_args!("{parent}/{leaf}")).map(PathBuf::from)
 }
 
-pub(super) fn output(runner: &RecipeCheckRunner, recipe: &str) -> Result<PathBuf, String> {
+pub(in super::super) fn output(
+    runner: &RecipeCheckRunner,
+    recipe: &str,
+) -> Result<PathBuf, String> {
     runner.prepare_recipe_target(recipe)?;
     let build = runner.build_plan(recipe)?;
     runner.ladder_out_from(&build, recipe)
@@ -175,7 +178,7 @@ fn file<'a>(name: &'a str, mode: u32, bytes: &'a [u8]) -> Entry<'a> {
     }
 }
 
-pub(super) fn keypair(keygen_path: &Path, private: &Path) -> Result<String, String> {
+pub(in super::super) fn keypair(keygen_path: &Path, private: &Path) -> Result<String, String> {
     let ok = Command::new(keygen_path)
         .env_clear()
         .args([

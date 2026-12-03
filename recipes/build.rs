@@ -15,9 +15,8 @@
 //! so the key names the logic that runs rather than whatever the tree holds
 //! when a check starts (see `evaluator_source_fingerprint`): what is a
 //! check's own content into `TD_EVALUATOR_CHECK_SOURCE_FINGERPRINT`, the
-//! shared code into `TD_EVALUATOR_SOURCE_FINGERPRINT`, and the host-only boot
-//! harnesses into `TD_EVALUATOR_HOST_SOURCE_FINGERPRINT`, which only the
-//! integration oracles' key holds (`HOST_CHECK_SOURCES`).
+//! shared code into `TD_EVALUATOR_SOURCE_FINGERPRINT`. Host-only boot
+//! harnesses rebuild the evaluator and are excluded from recipe check keys.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -406,18 +405,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         "cargo:rustc-env=TD_EVALUATOR_CHECK_SOURCE_FINGERPRINT={}",
         fingerprints.checks
     );
-    println!(
-        "cargo:rustc-env=TD_EVALUATOR_HOST_SOURCE_FINGERPRINT={}",
-        fingerprints.host
-    );
     Ok(())
 }
 
 /// Evaluator sources only the host-side commands and the integration
 /// oracles run: the boot harnesses and what they alone mount. No recipe
 /// check's runner reaches them (`checks/mod.rs` dispatches to the others,
-/// and a test holds that boundary), so they key an oracle's verdict through
-/// `TD_EVALUATOR_HOST_SOURCE_FINGERPRINT` and not every recipe check's. A
+/// and a test holds that boundary), so recipe check keys exclude them. A
 /// trailing `/` names a directory.
 const HOST_CHECK_SOURCES: &[&str] = &[
     "recipes/src/bin/td_recipe_eval/publish.rs",
@@ -771,8 +765,7 @@ fn shared_file_entry(repo: &Path, file: &str) -> Result<String, Box<dyn Error>> 
 /// the walk does not follow one and skipping it would fingerprint less than
 /// the compiler reads.
 ///
-/// Split three ways. The boot harnesses (`HOST_CHECK_SOURCES`) go to the
-/// oracles' key alone. What is a check's own content though every check's
+/// Exclude the boot harnesses (`HOST_CHECK_SOURCES`). What is a check's own content though every check's
 /// key holds it — the check bodies under `CHECK_BODIES`, the source pins
 /// (`PIN_TABLES`), a recipe file, fixture or probe the evaluator reads
 /// (`evaluator_reads` under `RECIPE_EMBED_DIRS`; that set also names
@@ -833,7 +826,7 @@ fn evaluator_source_fingerprint(
             walk_sources(&root.join(entry).join("src"), &mut embedded)?;
         }
         // What a shared module compiles in runs in every check, so it may
-        // not be one of the harness files only the oracles' key holds.
+        // not be a host-only harness file.
         for file in &embedded {
             let rel = file.strip_prefix(root)?.to_str().unwrap_or("");
             if is_host_check_source(rel) {
@@ -851,7 +844,6 @@ fn evaluator_source_fingerprint(
     files.dedup();
     let mut h = sha256::Sha256::new();
     let mut checks = sha256::Sha256::new();
-    let mut host = sha256::Sha256::new();
     let mut listed = Vec::with_capacity(files.len());
     let mut check_listed = Vec::new();
     for file in &files {
@@ -860,14 +852,12 @@ fn evaluator_source_fingerprint(
             .to_str()
             .ok_or("non-UTF-8 path under the evaluator sources")?;
         println!("cargo:rerun-if-changed={}", file.display());
-        if per_recipe.contains(rel) {
+        if per_recipe.contains(rel) || is_host_check_source(rel) {
             continue;
         }
         let digest = sha256::sha256_file(file)
             .map_err(|e| format!("fingerprint {}: {e}", file.display()))?;
-        let into = if is_host_check_source(rel) {
-            &mut host
-        } else if rel.starts_with(CHECK_BODIES)
+        let into = if rel.starts_with(CHECK_BODIES)
             || PIN_TABLES.contains(&rel)
             || (evaluator_reads.contains(rel)
                 && RECIPE_EMBED_DIRS.iter().any(|dir| rel.starts_with(dir)))
@@ -888,7 +878,6 @@ fn evaluator_source_fingerprint(
     Ok(EvaluatorFingerprints {
         shared: sha256::to_base16(&h.finalize()),
         checks: sha256::to_base16(&checks.finalize()),
-        host: sha256::to_base16(&host.finalize()),
         listed,
         check_listed,
     })
@@ -903,12 +892,11 @@ const CHECK_BODIES: &str = "recipes/src/bin/td_recipe_eval/checks/";
 /// key only through the evaluator's sources.
 const PIN_TABLES: &[&str] = &["recipes/src/source_pins.rs", "recipes/src/debian-root.lock"];
 
-/// The evaluator fingerprint's three parts (`evaluator_source_fingerprint`),
+/// The evaluator fingerprint's two parts (`evaluator_source_fingerprint`),
 /// with the files the recipe-check parts cover: all, and `checks`' alone.
 struct EvaluatorFingerprints {
     shared: String,
     checks: String,
-    host: String,
     listed: Vec<String>,
     check_listed: Vec<String>,
 }

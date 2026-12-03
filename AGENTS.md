@@ -169,7 +169,7 @@ The single full pass/fail command is:
 cargo run --release --manifest-path builder/Cargo.toml -- check
 ```
 
-The system-level qemu oracles are the separate `td-builder check
+The system-level KVM oracles are the separate `td-builder check
 integration` tier, which main runs after a landing and no branch's
 `ready` runs; `DEVELOPMENT.md` says how.
 
