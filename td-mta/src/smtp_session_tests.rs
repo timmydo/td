@@ -912,6 +912,10 @@ fn data_refusals_have_content_free_diagnostics() {
 
 #[test]
 fn rate_limit_refuses_the_next_mail_and_charges_only_acceptance() {
+    crate::performance::tests::with_isolated_counters(check_rate_refusal);
+}
+
+fn check_rate_refusal() {
     fixture(|routes| {
         let mut s = session(routes);
         begin(&mut s, "");
@@ -934,7 +938,7 @@ fn rate_limit_refuses_the_next_mail_and_charges_only_acceptance() {
         };
         let before = refused();
         s.feed(b"MAIL FROM:<>\r\n").unwrap();
-        assert!(refused() > before);
+        assert_eq!(refused() - before, 1);
         assert_eq!(
             reply(&s),
             "421 4.7.0 Too much mail from this address, try again later\r\n"

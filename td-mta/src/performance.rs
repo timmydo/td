@@ -353,9 +353,36 @@ fn encode_samples(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    /// Exact counter assertions need a process with no competing writers or readers.
+    pub(crate) fn with_isolated_counters(check: impl FnOnce()) {
+        const CHILD_CASE: &str = "TD_MTA_COUNTER_TEST_CASE";
+        let thread = std::thread::current();
+        let case = thread.name().unwrap();
+        if std::env::var(CHILD_CASE).as_deref() == Ok(case) {
+            check();
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", case, "--format=terse"])
+            .env(CHILD_CASE, case)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success()
+                && stdout
+                    .lines()
+                    .any(|line| line.starts_with("test result: ok. 1 passed;")),
+            "{case}: {}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[test]
     fn complete_status_fits_its_bound_and_marks_unavailable_samples() {
         let maximum = Sample {

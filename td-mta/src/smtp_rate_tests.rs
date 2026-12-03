@@ -120,6 +120,10 @@ fn settled_entries_are_reused_before_any_debt_is_forgotten() {
 
 #[test]
 fn a_full_table_forgets_unthrottled_keys_before_throttled_ones() {
+    crate::performance::tests::with_isolated_counters(check_evictions);
+}
+
+fn check_evictions() {
     // Generous blocks let unthrottled keys owe far longer than the
     // throttled key's refusal lasts; they are still forgotten first.
     let policy = Policy {
@@ -147,7 +151,7 @@ fn a_full_table_forgets_unthrottled_keys_before_throttled_ones() {
         );
         assert!(rates.limited(heavy, Tick(1)));
     }
-    assert!(evictions() >= before + SMTP_RATE_PEERS as u64);
+    assert_eq!(evictions() - before, SMTP_RATE_PEERS as u64);
 }
 
 #[test]
