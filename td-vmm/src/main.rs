@@ -191,7 +191,13 @@ fn run() -> io::Result<()> {
         bytes
     })?;
     let boot = if ovmf {
-        kvm::Boot::Ovmf(firmware::load(Path::new(&second), Path::new(&third))?)
+        let budget = td_alloc::Budget::new(4 << 20)
+            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        kvm::Boot::Ovmf(firmware::load(
+            Path::new(&second),
+            Path::new(&third),
+            &budget,
+        )?)
     } else {
         kvm::Boot::Linux(boot::load(
             memory.bytes(),

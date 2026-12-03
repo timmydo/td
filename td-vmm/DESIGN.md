@@ -78,9 +78,11 @@ td-vmm --ovmf code.fd vars.fd --memory-mib 2048 --disk-rw server.img --net isola
 ```
 
 The bootstrap vCPU starts at its architectural reset vector. Slot 1 maps
-a private, read-only ROM ending at 4 GiB, with the variables template
-below the code. The pair must fill 2 or 4 MiB. The guest's variable
-services use volatile storage. Each invocation starts fresh. The KVM
+the read-only firmware code ending at 4 GiB. A private flash array below
+it starts with the supplied variables, including EFI boot entries and
+their load options. The pair fills 2 or 4 MiB. The firmware can program
+individual bytes, read status and erase 4 KiB blocks. Each invocation
+starts from the input template, which the monitor opens read-only. The KVM
 identity-map and TSS pages sit below the ROM. Firmware sees one bootstrap
 processor with APIC ID zero, low-memory sizing in CMOS, a read-only
 fw_cfg PIO interface and a PIIX power-management timer. Its ISA bridge

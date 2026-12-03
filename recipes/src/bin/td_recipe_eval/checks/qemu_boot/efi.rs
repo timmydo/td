@@ -12,6 +12,10 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
             .map_err(|e| error("create EFI layout fixture", e))?;
     let root = scratch.path();
     let (code, vars) = native_server::firmware(runner, root)?;
+    const OPTION: &str = "td.efi-options=1";
+    let entry = child(root, "entry.fd")?;
+    copy_input(&vars, &entry)?;
+    boot_entry(&entry, "td installed disk", OPTION)?;
     let (kernel, initramfs) = build_kernel(runner)?;
     runner.prepare_recipe_target("td-install")?;
     let built = runner.build_plan("td-install")?;
@@ -27,7 +31,12 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
     let screen_dir = super::release_delivery::fixture_temp::TempDir::new("td-gop")
         .map_err(|e| error("create firmware display directory", e))?;
     let screen = child(screen_dir.path(), "screen")?;
-    let boot = |phase: &str, primary: &Path, access: &str, with_fallback: bool, marker: &str| {
+    let boot = |phase: &str,
+                primary: &Path,
+                access: &str,
+                with_fallback: bool,
+                marker: &str,
+                template: &Path| {
         println!("   [native-boot-uefi] {phase}");
         let mut command = Command::new(vmm);
         let memory = if marker == FALLBACK_MARKER {
@@ -38,7 +47,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
         command
             .arg("--ovmf")
             .arg(&code)
-            .arg(&vars)
+            .arg(template)
             .args(["--memory-mib", memory, access])
             .arg(primary);
         if marker == FALLBACK_MARKER {
@@ -86,6 +95,17 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
                 "Linux did not bind simpledrm to the firmware framebuffer",
             ));
         }
+        let options = result
+            .console
+            .lines()
+            .find_map(|line| line.strip_prefix("Kernel command line: "))
+            .ok_or_else(|| error(phase, "missing Linux command line"))?;
+        if options.split_ascii_whitespace().any(|word| word == OPTION) != (template == entry) {
+            return Err(error(
+                phase,
+                "Linux command line disagrees with private firmware variables",
+            ));
+        }
         let other = if marker == MARKER {
             FALLBACK_MARKER
         } else {
@@ -106,6 +126,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
         "--disk-rw",
         false,
         MARKER,
+        &vars,
     )?;
     boot(
         "read-only installed ESP",
@@ -113,6 +134,15 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
         "--disk-ro",
         false,
         MARKER,
+        &vars,
+    )?;
+    boot(
+        "installed ESP with a firmware boot entry",
+        &populated,
+        "--disk-ro",
+        false,
+        MARKER,
+        &entry,
     )?;
     let rescue_initrd = child(root, "fallback.cpio")?;
     fallback_initramfs(&initramfs, &rescue_initrd)?;
@@ -124,6 +154,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
         "--disk-ro",
         true,
         MARKER,
+        &vars,
     )?;
     boot(
         "empty ESP yields to fallback",
@@ -131,6 +162,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
         "--disk-ro",
         true,
         FALLBACK_MARKER,
+        &vars,
     )?;
     println!("PASS: td-install's EFI layout boots twice and firmware passes an empty ESP to the next bootable disk");
     Ok(())

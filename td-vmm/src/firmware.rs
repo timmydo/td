@@ -22,21 +22,113 @@ fn input(path: &Path) -> io::Result<(File, usize)> {
     Ok((file, info.len() as usize))
 }
 
-pub(super) fn load(code: &Path, vars: &Path) -> io::Result<Ram> {
+pub(super) struct Image {
+    pub(super) rom: Ram,
+    pub(super) vars: Flash,
+}
+
+pub(super) fn load(code: &Path, vars: &Path, budget: &td_alloc::Budget) -> io::Result<Image> {
     let (mut code, code_len) = input(code)?;
     let (mut vars, vars_len) = input(vars)?;
     let total = vars_len + code_len;
     if !matches!(total, 0x200000 | 0x400000) {
         return Err(invalid("expected a matching 2 or 4 MiB OVMF pair"));
     }
-    let mut rom = Ram::new(total)?;
-    let (template, executable) = rom
-        .bytes()
-        .split_at_mut_checked(vars_len)
-        .ok_or_else(|| invalid("OVMF image layout"))?;
-    vars.read_exact(template)?;
-    code.read_exact(executable)?;
-    Ok(rom)
+    let mut rom = Ram::new(code_len)?;
+    code.read_exact(rom.bytes())?;
+    let mut bytes = td_alloc::Buffer::filled(budget, vars_len, 0)
+        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    vars.read_exact(&mut bytes)?;
+    Ok(Image {
+        rom,
+        vars: Flash {
+            base: (1u64 << 32) - total as u64,
+            bytes,
+            mode: Mode::Array,
+            status: 0,
+        },
+    })
+}
+
+enum Mode {
+    Array,
+    Status,
+    Program(usize),
+    Erase(usize),
+}
+
+pub(super) struct Flash {
+    base: u64,
+    bytes: td_alloc::Buffer<u8>,
+    mode: Mode,
+    status: u8,
+}
+
+impl Flash {
+    pub(super) fn access(&mut self, addr: u64, data: &mut [u8], write: bool) {
+        let Some(offset) = addr
+            .checked_sub(self.base)
+            .and_then(|n| usize::try_from(n).ok())
+        else {
+            return;
+        };
+        if !write {
+            if let Some(src) = self.bytes.get(offset..).and_then(|s| s.get(..data.len())) {
+                if matches!(self.mode, Mode::Array) {
+                    data.copy_from_slice(src);
+                } else {
+                    data.fill(self.status);
+                }
+            }
+            return;
+        }
+        let [byte] = *data else { return };
+        if offset >= self.bytes.len() {
+            return;
+        }
+        match self.mode {
+            Mode::Program(at) => {
+                self.status = 0x90;
+                if at == offset {
+                    if let Some(value) = self.bytes.get_mut(at) {
+                        if *value & byte == byte {
+                            *value = byte;
+                            self.status = 0x80;
+                        }
+                    }
+                }
+                self.mode = Mode::Status;
+            }
+            Mode::Erase(block) => {
+                self.status = 0xa0;
+                if byte == 0xd0 && offset / 4096 == block {
+                    if let Some(page) = self
+                        .bytes
+                        .get_mut(block * 4096..)
+                        .and_then(|s| s.get_mut(..4096))
+                    {
+                        page.fill(0xff);
+                        self.status = 0x80;
+                    }
+                }
+                self.mode = Mode::Status;
+            }
+            _ => match byte {
+                0xff => self.mode = Mode::Array,
+                0x50 => {
+                    self.status = 0;
+                    self.mode = Mode::Status;
+                }
+                0x70 => self.mode = Mode::Status,
+                0x10 | 0x40 => self.mode = Mode::Program(offset),
+                0x20 => self.mode = Mode::Erase(offset / 4096),
+                _ => {
+                    self.status = 0xb0;
+                    self.mode = Mode::Status;
+                }
+            },
+        }
+    }
 }
 
 /// PIIX ISA bridge and its fixed, enabled power-management I/O window.
@@ -165,17 +257,67 @@ mod tests {
         v.write_all_at(b"vars", 0)?;
         c.write_all_at(b"code", 0)?;
         c.write_all_at(b"reset", (2 << 20) - 4096 - 16)?;
-        let mut rom = load(&code, &vars)?;
-        assert_eq!(rom.bytes().get(..4), Some(b"vars".as_slice()));
-        assert_eq!(rom.bytes().get(4096..4100), Some(b"code".as_slice()));
+        let budget = td_alloc::Budget::new(8192).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        let small = td_alloc::Budget::new(4095).map_err(|_| io::ErrorKind::OutOfMemory)?;
         assert_eq!(
-            rom.bytes().get((2 << 20) - 16..(2 << 20) - 11),
+            load(&code, &vars, &small).err().map(|e| e.kind()),
+            Some(io::ErrorKind::OutOfMemory)
+        );
+        let Image {
+            mut rom,
+            vars: flash,
+        } = load(&code, &vars, &budget)?;
+        assert_eq!(flash.bytes.get(..4), Some(b"vars".as_slice()));
+        assert_eq!(rom.bytes().get(..4), Some(b"code".as_slice()));
+        assert_eq!(
+            rom.bytes()
+                .get((2 << 20) - 4096 - 16..(2 << 20) - 4096 - 11),
             Some(b"reset".as_slice())
         );
         v.set_len(8192)?;
-        assert!(load(&code, &vars).is_err());
+        assert!(load(&code, &vars, &budget).is_err());
         v.set_len(1)?;
-        assert!(load(&code, &vars).is_err());
+        assert!(load(&code, &vars, &budget).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn flash_commands_only_change_the_selected_byte_or_erase_block(
+    ) -> Result<(), td_alloc::BudgetError> {
+        let base = 0xffc0_0000;
+        let mut flash = Flash {
+            base,
+            bytes: td_alloc::Buffer::filled(&td_alloc::Budget::new(16384)?, 8192, 0xff)?,
+            mode: Mode::Array,
+            status: 0,
+        };
+        let mut read = [0xff];
+        flash.access(base, &mut [0x50], true);
+        flash.access(base, &mut [0x70], true);
+        flash.access(base, &mut read, false);
+        assert_eq!(read, [0]);
+        for (addr, value) in [(base + 2, 0x73), (base + 4096, 0x40)] {
+            flash.access(addr, &mut [0x10], true);
+            flash.access(addr, &mut [value], true);
+        }
+        flash.access(base + 2, &mut [0x10], true);
+        flash.access(base + 2, &mut [0xff], true);
+        flash.access(base + 2, &mut read, false);
+        assert_ne!(read[0] & 0x10, 0);
+        flash.access(base + 2, &mut [0xff], true);
+        flash.access(base + 2, &mut read, false);
+        assert_eq!(read, [0x73]);
+        flash.access(base + 2, &mut [0x20], true);
+        flash.access(base + 2, &mut [0xd0], true);
+        flash.access(base, &mut [0xff], true);
+        assert!(flash
+            .bytes
+            .get(..4096)
+            .is_some_and(|page| page.iter().all(|b| *b == 0xff)));
+        assert_eq!(flash.bytes.get(4096), Some(&0x40));
+        flash.access(base - 1, &mut [0x20], true);
+        flash.access(base + 8192, &mut [0xd0], true);
+        assert_eq!(flash.bytes.get(4096), Some(&0x40));
         Ok(())
     }
 

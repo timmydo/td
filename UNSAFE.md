@@ -4434,7 +4434,8 @@ namespace. Low RAM occupies slot zero. RAM above 3 GiB occupies slot two at
 4 GiB in the same sparse mapping. The intervening PCI aperture is
 unregistered and all virtio rings and descriptors exclude it. Firmware boot adds an owned
 memfd in slot one with KVM_MEM_READONLY, ending at 4 GiB. Its mapping
-outlives the VM. For firmware video, slot three maps only its dedicated
+outlives the VM. The adjacent variables area is outside the slot. Bounded
+MMIO accesses reach a private byte array owned by the monitor. For firmware video, slot three maps only its dedicated
 memfd at a 4 MiB aligned PCI BAR between the end of low RAM and the
 IOAPIC. Disabling or relocating the BAR removes the old slot before a
 new one is registered. The video mapping also outlives the VM.

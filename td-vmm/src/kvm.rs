@@ -277,7 +277,7 @@ fn set_cpu(kvm: &File, cpu: &File, boot: &Boot) -> io::Result<()> {
 
 pub(super) enum Boot {
     Linux(usize),
-    Ovmf(Ram),
+    Ovmf(crate::firmware::Image),
 }
 
 // Slot 3 exposes only a separately owned video buffer. A BAR move first
@@ -320,7 +320,7 @@ impl FirmwareDisplay {
 
 pub(super) fn execute(
     ram: Ram,
-    boot: Boot,
+    mut boot: Boot,
     bus: crate::virtio::Bus,
     control: Option<&std::path::Path>,
     screen: Option<&std::path::Path>,
@@ -388,7 +388,7 @@ pub(super) fn execute(
             )?;
         }
     }
-    if let Boot::Ovmf(rom) = &boot {
+    if let Boot::Ovmf(crate::firmware::Image { rom, .. }) = &boot {
         // Second slot, KVM_MEM_READONLY, ending immediately below 4 GiB.
         let region = [
             (2u64 << 32) | 1,
@@ -431,8 +431,13 @@ pub(super) fn execute(
     let key_socket = keyboard.map(crate::input_endpoint).transpose()?;
     let serial_socket = serial_input.map(crate::input_endpoint).transpose()?;
     let receiver = bus.receiver()?;
-    let firmware = matches!(boot, Boot::Ovmf(_))
-        .then(|| crate::firmware::Platform::new(ram.0.len, bus.boot_order));
+    let firmware = match &mut boot {
+        Boot::Ovmf(crate::firmware::Image { vars, .. }) => Some((
+            crate::firmware::Platform::new(ram.0.len, bus.boot_order),
+            vars,
+        )),
+        Boot::Linux(_) => None,
+    };
     let shared = SharedBus {
         bus: std::sync::Mutex::new(bus),
         serial: crate::serial::Port::default(),
@@ -558,7 +563,7 @@ fn run_cpu(
     run: &mut Mapping,
     mem: &File,
     shared: &SharedBus,
-    mut firmware: Option<crate::firmware::Platform>,
+    mut firmware: Option<(crate::firmware::Platform, &mut crate::firmware::Flash)>,
     mut display: Option<&mut FirmwareDisplay>,
 ) -> io::Result<()> {
     let mut console = io::stdout().lock();
@@ -613,7 +618,7 @@ fn run_cpu(
                             shared.consumed.notify_one();
                         }
                     }
-                    if let Some(platform) = &mut firmware {
+                    if let Some((platform, _)) = &mut firmware {
                         platform.port(port, word, direction == 0);
                     }
                     if let [value] = word {
@@ -631,7 +636,7 @@ fn run_cpu(
                             0x71 if direction == 0 => {
                                 *value = firmware
                                     .as_ref()
-                                    .and_then(|p| p.memory_cmos(clock_select))
+                                    .and_then(|(p, _)| p.memory_cmos(clock_select))
                                     .unwrap_or_else(|| {
                                         clock_register(clock_select, td_civil::now_unix())
                                     });
@@ -650,11 +655,18 @@ fn run_cpu(
                 }
             }
             6 => {
+                let addr = u64::from_le_bytes(field(map, 32)?);
+                let len = u32::from_le_bytes(field(map, 48)?) as usize;
                 let [write] = field(map, 52)?;
+                let data = map
+                    .get_mut(40..48)
+                    .and_then(|s| s.get_mut(..len))
+                    .ok_or_else(|| invalid("invalid MMIO size"))?;
                 if write == 0 {
-                    map.get_mut(40..48)
-                        .ok_or_else(|| invalid("short MMIO exit"))?
-                        .fill(0xff);
+                    data.fill(0xff);
+                }
+                if let Some((_, vars)) = &mut firmware {
+                    vars.access(addr, data, write != 0);
                 }
             }
             8 => return Err(invalid("KVM guest shutdown (possible triple fault)")),
