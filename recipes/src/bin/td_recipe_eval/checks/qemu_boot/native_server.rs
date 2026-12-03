@@ -442,6 +442,69 @@ impl Machine<'_> {
         Ok(())
     }
 
+    fn read_only_recovery(&self, previous: &str) -> Result<(), String> {
+        let Source::Linux {
+            kernel,
+            selector,
+            btrfs,
+        } = self.source
+        else {
+            return Err(message("read-only trial requires a direct-boot fixture"));
+        };
+        let parent = self.volume.parent().ok_or("missing trial directory")?;
+        let initrd = child(parent, "replay-initramfs.cpio")?;
+        let length =
+            std::fs::copy(selector, &initrd).map_err(|e| error("copy replay initramfs", e))?;
+        // A power cut can leave the install in the Btrfs tree log. Unmount
+        // this private clone cleanly without selecting or starting a deployment.
+        let archive = td_engine::cpio::build(&[td_engine::cpio::Entry {
+            name: "init",
+            mode: 0o755,
+            kind: td_engine::cpio::Kind::File(
+                b"#!/bin/td-boot initramfs
+set -e
+/bin/mount -t btrfs -o rw,nodev,nosuid,noexec /dev/vda /volume
+/bin/umount /volume
+echo TD-BTRFS-REPLAY-COMPLETE
+exec /bin/reboot -f
+",
+            ),
+        }])?;
+        super::append_initramfs(
+            &initrd,
+            usize::try_from(length).map_err(|e| error("replay initramfs size", e))?,
+            &archive,
+        )?;
+        Machine {
+            source: Source::Linux {
+                kernel,
+                selector: &initrd,
+                btrfs,
+            },
+            ..*self
+        }
+        .run(
+            "",
+            &["TD-BTRFS-REPLAY-COMPLETE"],
+            End::Reboot,
+            DiskAccess::ReadWrite,
+        )?;
+        let digest =
+            crate::sha256::sha256_file(self.volume).map_err(|e| error("hash pending disk", e))?;
+        self.run(
+            "",
+            &[protocol::BOOKKEEPING_UNAVAILABLE_MARKER, previous],
+            End::Cut,
+            DiskAccess::ReadOnly,
+        )?;
+        if crate::sha256::sha256_file(self.volume).map_err(|e| error("rehash pending disk", e))?
+            != digest
+        {
+            return Err(message("read-only recovery modified the pending disk"));
+        }
+        Ok(())
+    }
+
     fn transactions(
         &self,
         initial: &str,
@@ -472,13 +535,18 @@ impl Machine<'_> {
             ],
             End::Cut,
         )?;
-        // Fork the stopped, checked disk before either boot can consume the first attempt.
+        let previous = line(format_args!(
+            "{} {initial}",
+            protocol::SELECTED_PREVIOUS_MARKER
+        ))?;
+        // Keep the power-cut original for the failed-boot sequence.
         crate::checks::bundle::copy_sparse_new(self.volume, trial)
             .map_err(|e| error("copy installed candidate disk", e))?;
         let successful = Machine {
             volume: trial,
             ..*self
         };
+        successful.read_only_recovery(&previous)?;
         successful.acknowledge(&healthy, candidate, &select_candidate, key)?;
 
         let fail = line(format_args!("{healthy} {BOOT_FAIL_TARGET_CMDLINE_TOKEN}"))?;
@@ -503,10 +571,6 @@ impl Machine<'_> {
         let exhausted = line(format_args!(
             "{} {candidate} -> {initial}",
             protocol::ATTEMPTS_EXHAUSTED_MARKER
-        ))?;
-        let previous = line(format_args!(
-            "{} {initial}",
-            protocol::SELECTED_PREVIOUS_MARKER
         ))?;
         let seen = self.boot(
             &healthy,
@@ -578,6 +642,12 @@ enum End {
 }
 
 #[derive(Clone, Copy)]
+enum DiskAccess {
+    ReadOnly,
+    ReadWrite,
+}
+
+#[derive(Clone, Copy)]
 enum Source<'a> {
     Linux {
         kernel: &'a Path,
@@ -602,6 +672,21 @@ struct Machine<'a> {
 
 impl Machine<'_> {
     fn boot(&self, token: &str, markers: &[&str], end: End) -> Result<Fingerprint, String> {
+        self.run(token, markers, end, DiskAccess::ReadWrite)?
+            .ok_or_else(|| message("boot reported no host key"))
+    }
+
+    fn run(
+        &self,
+        token: &str,
+        markers: &[&str],
+        end: End,
+        access: DiskAccess,
+    ) -> Result<Option<Fingerprint>, String> {
+        let disk = match access {
+            DiskAccess::ReadOnly => "--disk-ro",
+            DiskAccess::ReadWrite => "--disk-rw",
+        };
         let (mut serial, guest) =
             UnixStream::pair().map_err(|e| error("create serial channel", e))?;
         let mut command = Command::new(self.vmm);
@@ -610,7 +695,7 @@ impl Machine<'_> {
                 kernel, selector, ..
             } => {
                 command.arg(kernel).arg(selector).arg(kernel_append(token));
-                "--disk-rw"
+                disk
             }
             Source::Ovmf {
                 code,
@@ -621,7 +706,7 @@ impl Machine<'_> {
                 if optical {
                     "--cdrom-ro"
                 } else {
-                    "--disk-rw"
+                    disk
                 }
             }
         };
@@ -700,7 +785,7 @@ impl Machine<'_> {
         if let Source::Linux { btrfs, .. } = self.source {
             check_persistent_volume(btrfs, self.volume)?;
         }
-        key.ok_or_else(|| message("boot reported no host key"))
+        Ok(key)
     }
 }
 
@@ -969,6 +1054,20 @@ impl Records<'_> {
                 return Ok(expected == Some(RAM_VOLUME));
             }
         }
+        if expected == Some(protocol::BOOKKEEPING_UNAVAILABLE_MARKER)
+            && text.starts_with(protocol::BOOKKEEPING_UNAVAILABLE_MARKER)
+        {
+            let diagnostic = text
+                .strip_prefix(protocol::BOOKKEEPING_UNAVAILABLE_MARKER)
+                .and_then(|tail| tail.strip_prefix(": "))
+                .filter(|detail| !detail.trim().is_empty())
+                .ok_or("missing bookkeeping diagnostic")?;
+            println!(
+                "native-boot-server: {}: {diagnostic}",
+                protocol::BOOKKEEPING_UNAVAILABLE_MARKER
+            );
+            return Ok(true);
+        }
         if let Some(marker) =
             expected.filter(|s| *s != RAM_VOLUME && super::reports_marker(text, s))
         {
@@ -996,6 +1095,45 @@ impl Records<'_> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn read_only_fallback_requires_a_diagnostic_then_the_exact_previous_deployment(
+    ) -> io::Result<()> {
+        let diagnostic = "TD-BOOT-BOOKKEEPING-UNAVAILABLE: read-only file system";
+        let previous = "TD-BOOT-SELECTED-PREVIOUS retained";
+        for (console, valid) in [
+            (format!("{diagnostic}\n{previous}\n"), true),
+            (format!("{previous}\n{diagnostic}\n"), false),
+            (
+                format!("{}\n{previous}\n", protocol::BOOKKEEPING_UNAVAILABLE_MARKER),
+                false,
+            ),
+            (
+                format!("{diagnostic}\nTD-BOOT-SELECTED-PREVIOUS other\n"),
+                false,
+            ),
+            (
+                format!(
+                    "{diagnostic}\nTD-BOOT-ATTEMPT-CONSUMED candidate remaining=2\n{previous}\n"
+                ),
+                false,
+            ),
+        ] {
+            let (mut reader, mut writer) = UnixStream::pair()?;
+            writer.write_all(console.as_bytes())?;
+            drop(writer);
+            let result = observe(
+                &mut reader,
+                &[protocol::BOOKKEEPING_UNAVAILABLE_MARKER, previous],
+                End::Cut,
+                Instant::now(),
+                Duration::from_secs(1),
+                Checks::Fixture(None),
+            );
+            assert_eq!(result.is_ok(), valid, "{console}: {result:?}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn live_handoff_requires_composed_deployment_and_matching_ram_volume() {

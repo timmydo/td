@@ -666,9 +666,12 @@ client logs in over the paired Ethernet link with the metadata key, checks the
 server fingerprint and verifies that sshd refuses a different key. The Azure and EC2 boots reuse one provisioned disk.
 A private peer verifies the metadata requests, including Azure’s ready report
 and EC2’s token. SSH checks both the baked and metadata keys. On a fresh disk
-it installs a signed release fixture and copies the stopped disk. A healthy
+it installs a signed release fixture. On a private copy a guest replays the
+Btrfs log and unmounts without selecting a deployment. With that copy attached
+read-only, the selector must report unavailable bookkeeping and select the
+previous deployment, preserving the complete disk digest. A healthy
 candidate stays current across a cold boot with its attempt counter cleared.
-On the other copy, three guest-requested reboots lead to unattended rollback
+On the original power-cut disk, three guest-requested reboots lead to unattended rollback
 to a healthy previous deployment with the same machine identity.
 The `native-boot-uefi` step cold-boots the EFI partition produced by
 `td-install layout` and verifies boot from a second disk when the first

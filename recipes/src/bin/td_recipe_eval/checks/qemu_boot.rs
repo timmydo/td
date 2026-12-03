@@ -966,7 +966,7 @@ pub(crate) fn run_erofs(runner: &RecipeCheckRunner) -> Result<(), String> {
 /// `qemu-boot-system`: the headless end-to-end proof of persistent deployment boot.
 /// It builds a Btrfs volume containing a verified deployment, an incoming candidate,
 /// and @var. One fixture proves a pending candidate is acknowledged and stays free of
-/// attempt state; a selector-only fixture covers read-only bookkeeping recovery. A fresh
+/// attempt state. A fresh
 /// fixture then fails every configured candidate attempt before the health target and
 /// must automatically restore verified previous. A final fixture proves corrupt-current
 /// fallback independently. Every full boot also asserts the immutable root, writable
@@ -1065,60 +1065,6 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
             tail(&first.console, 80)
         ));
     }
-    check_persistent_volume(&btrfs, &volume)?;
-
-    let read_only_recovery = boot(
-        &qemu,
-        &bzimage,
-        &init_cpio,
-        BootPlan {
-            disk: Some(BootDisk::new(&volume, true)),
-            mem: SYSTEM_GUEST_MEMORY_MIB,
-            target_marker: td_boot_protocol::SELECTED_PREVIOUS_MARKER,
-            kill_on_marker: true,
-            extra_append: "",
-            user_net: false,
-            audio: false,
-            physical_input: None,
-            capture_firefox_audio: false,
-            audio_switch: None,
-            tpm_socket: None,
-            side_channel: None,
-            answers: None,
-            cut: false,
-            keep_console: None,
-            screens: None,
-            devices: Devices::ALL,
-            screen: None,
-            shell: None,
-        },
-        runner.scratch_dir(),
-    )?;
-    println!(
-        "   [qemu-boot-system] read-only bookkeeping recovery elapsed: {:.2}s",
-        read_only_recovery.elapsed.as_secs_f64()
-    );
-    if !read_only_recovery.evidence.target
-        || !read_only_recovery.evidence.bookkeeping_unavailable
-        || !read_only_recovery.evidence.selected_previous
-        || read_only_recovery.evidence.selected_current
-        || read_only_recovery.evidence.current_rejected
-        || read_only_recovery.evidence.attempt_consumed
-        || read_only_recovery.evidence.attempts_exhausted
-        || read_only_recovery.evidence.kernel_panic
-    {
-        return Err(format!(
-            "the read-only bookkeeping fixture did not recover the verified previous deployment \
-             without mutating attempt state. Last serial output:\n{}",
-            tail(&read_only_recovery.console, 80)
-        ));
-    }
-    require_selected_deployment(
-        &read_only_recovery,
-        td_boot_protocol::SELECTED_PREVIOUS_MARKER,
-        &fixture.initial_id,
-        "read-only bookkeeping recovery boot",
-    )?;
     check_persistent_volume(&btrfs, &volume)?;
 
     let healthy_tokens =
@@ -1500,9 +1446,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
     println!(
         "PASS: system-x86-64 transactionally installed and booted a new content-addressed \
          deployment ({SYSTEM_DEPLOY_INSTALL_MARKER}), rolled that deployment back to the one \
-         running and reinstalled it ({SYSTEM_DEPLOY_ROLLBACK_MARKER}), recovered verified \
-         previous when boot \
-         bookkeeping was read-only ({BOOKKEEPING_UNAVAILABLE_MARKER}), acknowledged a healthy \
+         running and reinstalled it ({SYSTEM_DEPLOY_ROLLBACK_MARKER}), acknowledged a healthy \
          pending candidate and proved its durable attempt state stayed cleared, consumed {} unacknowledged boot \
          attempts in a fresh fixture ({}) and automatically restored the retained successful \
          deployment ({}), \

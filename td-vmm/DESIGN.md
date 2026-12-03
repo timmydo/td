@@ -170,11 +170,15 @@ handoff, a read-only EROFS root and writable Btrfs state. The first
 boot creates and syncs a marker under `/var`. After a power cut the
 second must report the retained identity and read that marker. On a fresh
 transactional volume the running server installs a candidate acquired from
-a signed local release fixture. The oracle copies the stopped disk before
-the first candidate attempt. On one copy a healthy candidate must consume
-one attempt, report steady health, and boot again as current with the
-same host key and no attempt consumption or exhaustion. On the other
-copy each failed boot
+a signed local release fixture. The oracle keeps the power-cut disk for failed boots and
+copies it for the healthy trial. A private guest mounts and unmounts the
+copy to replay the Btrfs log without running a selector. With the copy
+attached read-only, the stock selector must report unavailable bookkeeping,
+then select the exact previous deployment. The complete disk digest must
+match before and after this boot. On the same copy a writable healthy
+candidate must consume one attempt, report steady health and boot again as
+current with the same host key and no attempt consumption or exhaustion.
+On the original disk each failed boot
 must report the exact remaining attempt count, healthwatch’s reboot decision
 and completed shutdown, then reset the machine. After exhaustion the selector
 must boot the expected previous deployment, which must reach steady health
