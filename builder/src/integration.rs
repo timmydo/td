@@ -5,6 +5,10 @@
 //! and a branch's `ready` never does, saying so when it defers them; a
 //! boot-path change (`affected::boot_path`) is named in its notes.
 
+use crate::native_tests::{
+    NATIVE_ADMIN, NATIVE_BOOTS, NATIVE_INSTALL, NATIVE_MEDIA, NATIVE_ROLLBACK, NATIVE_SERVER,
+    NATIVE_UEFI,
+};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -14,18 +18,6 @@ pub(crate) const GOAL: &str = "integration";
 
 pub(crate) const POSTGRES: &str = "postgres-integration";
 pub(crate) const POSTGRES_PACKAGE: &str = "postgresql-x86-64-test";
-const NATIVE_UEFI: &str = "native-boot-uefi";
-const NATIVE_MEDIA: &str = "native-boot-media";
-const NATIVE_INSTALL: &str = "native-install";
-const NATIVE_SERVER: &str = "native-boot-server";
-const NATIVE_ROLLBACK: &str = "native-deploy-rollback";
-const NATIVE_BOOTS: &[&str] = &[
-    NATIVE_SERVER,
-    NATIVE_MEDIA,
-    NATIVE_UEFI,
-    NATIVE_INSTALL,
-    NATIVE_ROLLBACK,
-];
 const VM_WORKSPACE: &str = "vm-workspace";
 const VM_LIFECYCLE: &str = "vm-lifecycle";
 
@@ -85,6 +77,11 @@ const STEPS: &[Step] = &[
         proves: "an approved deploy-rollback selects the previous system, and an approved set-hostname names the system, at the next boot",
     },
     Step {
+        name: NATIVE_ADMIN,
+        argv: &[],
+        proves: "the guest acquires signed releases through restricted SSH administration, refuses expired metadata and root rollback, resumes HTTP transfers, and rolls back failed boots",
+    },
+    Step {
         name: "warm",
         argv: &["warm", "system-x86-64", "--flathub"],
         proves: "the system image's pinned inputs are present, and the host's feed holds the \
@@ -114,11 +111,6 @@ const STEPS: &[Step] = &[
         name: "qemu-remote-desktop",
         argv: &["qemu-remote-desktop"],
         proves: "a primary SSH viewer launches and edits behind an enrolled console lock, and pauses for physical secure attention",
-    },
-    Step {
-        name: "qemu-admin-update",
-        argv: &["qemu-admin-update"],
-        proves: "the guest acquires signed releases through restricted SSH administration, refuses expired metadata and root rollback, resumes HTTP transfers, and rolls back failed boots",
     },
     Step {
         name: "qemu-boot-live",
@@ -350,8 +342,13 @@ fn run_step(root: &Path, eval: &str, step: &Step) -> Outcome {
                 return Outcome::Fail;
             }
         }
-    } else if step.name == VM_LIFECYCLE || NATIVE_BOOTS.contains(&step.name) {
-        return run_kvm_step(root, eval, step.name);
+    } else if NATIVE_BOOTS.contains(&step.name) {
+        return Outcome::of(Some(crate::native_tests::run_boot(root, eval, step.name)));
+    } else if step.name == VM_LIFECYCLE {
+        return match crate::native_tests::kvm_tool(root, step.name) {
+            Ok((_scratch, binary)) => run_vm_cases(root, Some(&binary)),
+            Err(code) => Outcome::of(Some(code)),
+        };
     } else if step.name == VM_WORKSPACE {
         return run_vm_cases(root, None);
     } else {
@@ -370,30 +367,6 @@ fn run_step(root: &Path, eval: &str, step: &Step) -> Outcome {
     }
     cmd.args(step.argv);
     run_command(root, step.name, cmd)
-}
-
-fn run_kvm_step(root: &Path, eval: &str, step: &str) -> Outcome {
-    if let Err(error) = crate::sandbox::test_kvm_device() {
-        println!(">> {GOAL} {step}: open /dev/kvm: {error}");
-        return match error.kind() {
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => Outcome::HostGap,
-            _ => Outcome::Fail,
-        };
-    }
-    let (_scratch, binary) =
-        match crate::native_tests::build_tool(root, "td-vmm/Cargo.toml", "td-vmm") {
-            Ok(tool) => tool,
-            Err(error) => {
-                eprintln!("{GOAL}: {error}");
-                return Outcome::Fail;
-            }
-        };
-    if NATIVE_BOOTS.contains(&step) {
-        let mut command = Command::new(eval);
-        command.arg(step).arg(binary);
-        return run_command(root, step, command);
-    }
-    run_vm_cases(root, Some(&binary))
 }
 
 fn run_vm_cases(root: &Path, vmm: Option<&Path>) -> Outcome {
@@ -450,19 +423,8 @@ fn run_vm_cases(root: &Path, vmm: Option<&Path>) -> Outcome {
     Outcome::Pass
 }
 
-fn run_command(root: &Path, name: &str, mut cmd: Command) -> Outcome {
-    cmd.current_dir(root);
-    // An oracle runs for many minutes: it must not outlive `td-builder
-    // stop` or a dead check host, holding the ladder lock.
-    crate::host_bin::arm_check_child(&mut cmd);
-    let status = cmd.status();
-    match &status {
-        Ok(st) => Outcome::of(st.code()),
-        Err(e) => {
-            eprintln!("{GOAL}: could not start {name}: {e}");
-            Outcome::Fail
-        }
-    }
+fn run_command(root: &Path, name: &str, cmd: Command) -> Outcome {
+    Outcome::of(Some(crate::native_tests::command_code(root, name, cmd)))
 }
 
 /// The summary line and exit code for `results`: the oracles counted, every
@@ -566,6 +528,7 @@ mod tests {
             (NATIVE_UEFI, Outcome::Pass, s(1)),
             (NATIVE_INSTALL, Outcome::Pass, s(1)),
             (NATIVE_ROLLBACK, Outcome::Pass, s(1)),
+            (NATIVE_ADMIN, Outcome::Pass, s(1)),
             ("warm", Outcome::Pass, s(1)),
             ("qemu-boot-system", Outcome::Pass, s(600)),
             ("qemu-boot-live", gap, s(0)),
@@ -574,7 +537,7 @@ mod tests {
         assert_eq!(code, 0);
         assert!(
             line.contains(
-                "of 16 oracle(s), 9 passed (0 from the memo), 1 unprovisioned, 0 failed, 6 not run"
+                "of 16 oracle(s), 10 passed (0 from the memo), 1 unprovisioned, 0 failed, 5 not run"
             ),
             "{line}"
         );
@@ -590,6 +553,7 @@ mod tests {
             NATIVE_UEFI,
             NATIVE_INSTALL,
             NATIVE_ROLLBACK,
+            NATIVE_ADMIN,
         ] {
             let available: Vec<_> = one_ran.iter().copied().filter(|r| r.0 != missing).collect();
             assert_ne!(verdict(&available).1, 0);
@@ -615,10 +579,10 @@ mod tests {
             (NATIVE_UEFI, Outcome::Pass, s(1)),
             (NATIVE_INSTALL, Outcome::Pass, s(1)),
             (NATIVE_ROLLBACK, Outcome::Pass, s(1)),
+            (NATIVE_ADMIN, Outcome::Pass, s(1)),
             ("qemu-boot-system", Outcome::Memo, s(0)),
             ("qemu-boot-audio", Outcome::Memo, s(0)),
             ("qemu-boot-audio-hotplug", Outcome::Memo, s(0)),
-            ("qemu-admin-update", Outcome::Memo, s(0)),
             ("qemu-remote-desktop", Outcome::Memo, s(0)),
             ("qemu-boot-live", Outcome::Memo, s(0)),
             ("qemu-install-system", Outcome::Memo, s(0)),
@@ -626,7 +590,7 @@ mod tests {
         let (line, code) = verdict(&all_memo);
         assert_eq!(code, 0);
         assert!(
-            line.contains("15 passed (7 from the memo), 0 unprovisioned"),
+            line.contains("15 passed (6 from the memo), 0 unprovisioned"),
             "{line}"
         );
         assert_eq!(Outcome::Memo.word(), "memo");
@@ -683,6 +647,7 @@ mod tests {
             "qemu-boot-audio",
             "qemu-boot-audio-hotplug",
             NATIVE_ROLLBACK,
+            NATIVE_ADMIN,
             "qemu-remote-desktop",
             "qemu-boot-live",
             "qemu-install-system",

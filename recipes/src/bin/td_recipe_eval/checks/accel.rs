@@ -184,6 +184,16 @@ fn kvm_status() -> KvmStatus {
     kvm_status_from(arch, node_opens)
 }
 
+/// Direct td-vmm invocations require a native x86 KVM guest.
+pub(crate) fn require_native_kvm() -> Result<(), String> {
+    match kvm_status().refusal() {
+        None => Ok(()),
+        Some(why) => {
+            Err(td_engine::allocation::format(format_args!("{HOST_GAP}{why}")).unwrap_or_default())
+        }
+    }
+}
+
 /// The plan for this process: `TD_QEMU_ACCEL` when set, else the probe.
 pub(crate) fn from_env() -> Result<AccelPlan, String> {
     let forced = std::env::var_os(ACCEL_ENV);

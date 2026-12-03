@@ -8,6 +8,79 @@ type Result<T> = std::result::Result<T, String>;
 const LINE_LIMIT: u64 = 64 * 1024;
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 
+pub(crate) const NATIVE_UEFI: &str = "native-boot-uefi";
+pub(crate) const NATIVE_MEDIA: &str = "native-boot-media";
+pub(crate) const NATIVE_INSTALL: &str = "native-install";
+pub(crate) const NATIVE_SERVER: &str = "native-boot-server";
+pub(crate) const NATIVE_ADMIN: &str = "native-admin-update";
+pub(crate) const NATIVE_ROLLBACK: &str = "native-deploy-rollback";
+pub(crate) const NATIVE_BOOTS: &[&str] = &[
+    NATIVE_SERVER,
+    NATIVE_MEDIA,
+    NATIVE_UEFI,
+    NATIVE_INSTALL,
+    NATIVE_ROLLBACK,
+    NATIVE_ADMIN,
+];
+
+/// The publisher uses the same checkout-built monitor as the integration tier.
+pub(crate) fn native_boot(args: &[String]) -> std::process::ExitCode {
+    let [step, evaluator] = args else {
+        eprintln!("usage: td-builder native-boot NATIVE-STEP EVALUATOR");
+        return std::process::ExitCode::FAILURE;
+    };
+    if !NATIVE_BOOTS.contains(&step.as_str()) {
+        eprintln!("td-builder native-boot: unknown native integration step {step}");
+        return std::process::ExitCode::FAILURE;
+    }
+    let code = run_boot(Path::new("."), evaluator, step);
+    if code == td_engine::exit::EXIT_UNPROVISIONED {
+        eprintln!("{}", td_engine::exit::UNPROVISIONED_SENTINEL);
+    }
+    std::process::ExitCode::from(u8::try_from(code).unwrap_or(1))
+}
+
+pub(crate) fn kvm_tool(root: &Path, step: &str) -> std::result::Result<(Scratch, PathBuf), i32> {
+    if let Err(error) = crate::sandbox::test_kvm_device() {
+        println!(">> native-boot {step}: open /dev/kvm: {error}");
+        return Err(match error.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => {
+                td_engine::exit::EXIT_UNPROVISIONED
+            }
+            _ => 1,
+        });
+    }
+    build_tool(root, "td-vmm/Cargo.toml", "td-vmm").map_err(|error| {
+        eprintln!("native-boot: {error}");
+        1
+    })
+}
+
+pub(crate) fn run_boot(root: &Path, eval: &str, step: &str) -> i32 {
+    let (_scratch, binary) = match kvm_tool(root, step) {
+        Ok(tool) => tool,
+        Err(code) => return code,
+    };
+    let mut command = Command::new(eval);
+    command.arg(step).arg(binary);
+    command_code(root, step, command)
+}
+
+pub(crate) fn command_code(root: &Path, name: &str, mut cmd: Command) -> i32 {
+    cmd.current_dir(root);
+    // An oracle runs for many minutes: it must not outlive `td-builder
+    // stop` or a dead check host, holding the ladder lock.
+    crate::host_bin::arm_check_child(&mut cmd);
+    let status = cmd.status();
+    match &status {
+        Ok(st) => st.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("td-builder: could not start {name}: {e}");
+            1
+        }
+    }
+}
+
 pub(crate) struct Scratch(PathBuf);
 
 impl Scratch {

@@ -208,6 +208,12 @@ which operation the person sees and approves. The second boot checks the
 rollback selection and retained hostname. The third checks the approved
 hostname and the empty hostname request slot.
 
+The local `native-admin-update` oracle uses the same desktop devices.
+The guest contacts its fixture release server and restricted SSH service
+on loopback. Six boots cover request approval, rejection of expired
+metadata, interrupted transfer and resume, root rotation and refusal of
+root rollback, reboot, boot failure and recovery to the previous system.
+
 The independent `native-boot-server` integration step builds the runner
 and the server image, provisions the selector with a fresh volume UUID
 and boots the same private writable disk twice with 2 GiB of RAM. Each

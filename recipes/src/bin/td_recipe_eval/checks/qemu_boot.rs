@@ -9427,7 +9427,7 @@ impl Qmp {
                         | "b"
                         | "h"
                         | "q"
-                        // `qemu-admin-update`'s trusted-main update.
+                        // `native-admin-update`'s trusted-main update.
                         | "u"
                         // The compositor's volume key, before Firefox's tone.
                         | "volumedown"

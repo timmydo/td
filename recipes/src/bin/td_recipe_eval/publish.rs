@@ -612,10 +612,10 @@ pub(crate) fn cli(args: &[String]) -> Result<(), String> {
     }
     if options.test {
         run(&builder, &["check".into()])?;
-        crate::check_runner::qemu_admin_update_cli(&[])?;
+        crate::checks::qemu_boot::update::admin::from_checkout(&builder)?;
         atomic(
             &dir.join("tests-passed"),
-            "td-builder check\nqemu-admin-update\n",
+            "td-builder check\nnative-admin-update\n",
         )?;
     }
     boot_info_source::finish(&repo, &source)?;

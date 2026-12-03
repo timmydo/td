@@ -284,7 +284,7 @@ pub(super) fn run(guest: &mut Guest, work: &Path) -> Result<()> {
         "attention closing after U",
         |pixels| Ok(!menu_row_matches(pixels, 276, "TD SECURE ATTENTION")?),
     )?;
-    // `submit` saw it queued; the guest may reach upstream, so the admin
+    // `submit` saw it queued. The admin
     // key ends the job here, whatever source phase it is in.
     guest.command(&format!(
         "cp /run/td-volume/td/admin-fixture/ssh-key {KEY} && chmod 600 {KEY}"

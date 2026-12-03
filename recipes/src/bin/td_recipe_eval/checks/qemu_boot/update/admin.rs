@@ -256,12 +256,40 @@ fn shutdown(mut guest: Guest) -> Result<()> {
     }
 }
 
-pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner) -> Result<()> {
-    let accel = match crate::checks::accel::headless_from_env()?.names {
-        ["kvm"] => "kvm",
-        ["tcg"] => "tcg",
-        _ => return Err("one VM accelerator required".into()),
+pub(crate) fn from_checkout(builder: &Path) -> Result<()> {
+    let failed = |e: std::io::Error| {
+        td_engine::allocation::format(format_args!("native-admin-update: {e}")).unwrap_or_default()
     };
+    let eval = std::env::current_exe().map_err(failed)?;
+    let status = std::process::Command::new(builder)
+        .args(["native-boot", "native-admin-update"])
+        .arg(eval)
+        .status()
+        .map_err(failed)?;
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(td_engine::exit::EXIT_UNPROVISIONED) => {
+            Err(td_engine::allocation::format(format_args!(
+                "{}native-admin-update prerequisite unavailable",
+                crate::check_runner::HOST_GAP
+            ))
+            .unwrap_or_default())
+        }
+        Some(td_engine::exit::EXIT_PROVENANCE_REJECTED) => {
+            Err(td_engine::allocation::format(format_args!(
+                "{}native-admin-update input rejected",
+                crate::check_runner::PROVENANCE_REJECTED
+            ))
+            .unwrap_or_default())
+        }
+        _ => Err(
+            td_engine::allocation::format(format_args!("native-admin-update: {status}"))
+                .unwrap_or_default(),
+        ),
+    }
+}
+
+pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, vmm: &Path) -> Result<()> {
     let (kernel, template, deployment) = boot::build_system(runner)?;
     let (mkfs, btrfs) = boot::build_btrfs_tools(runner)?;
     let owned = boot::release_delivery::fixture_temp::TempDir::new("td-admin-oracle")
@@ -295,12 +323,11 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner) -> Result<()>
         work: work.to_path_buf(),
         timeout: Duration::from_secs(5400),
         rollback: false,
-        accel,
+        accel: "kvm",
     };
     let deadline = Instant::now() + options.timeout;
-    let disk = super::super::drive_arg(&options.disk, false);
     let result = (|| {
-        let mut guest = Guest::healthy(&options, 1, deadline, &disk, |_| Ok(()))?;
+        let mut guest = super::native::Desktop::boot(vmm, &options, 1, deadline, |_| Ok(()))?;
         guest.command("mkdir -p /var/home/tester/.td-admin-oracle && chmod 700 /var/home/tester/.td-admin-oracle && cp /run/td-volume/td/admin-fixture/client /var/home/tester/.td-admin-oracle/client && chmod 700 /var/home/tester/.td-admin-oracle/client")?;
         local::run(&mut guest, work)?;
         let lines = guest.command(&format!("{CLIENT} exercise"))?;
@@ -326,7 +353,7 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner) -> Result<()>
         println!("TD-ADMIN-PUBLIC-LINE");
         guest.send(&format!("{CLIENT} reboot"))?;
         shutdown(guest)?;
-        let mut guest = Guest::healthy(&options, 2, deadline, &disk, |_| Ok(()))?;
+        let mut guest = super::native::Desktop::boot(vmm, &options, 2, deadline, |_| Ok(()))?;
         let cmdline = guest.scalar("cat /proc/cmdline", |line| super::kernel_id(line).is_some())?;
         if super::kernel_id(&cmdline) != Some(first.as_str()) {
             return Err("downloaded candidate did not boot".into());
@@ -337,28 +364,28 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner) -> Result<()>
         })?;
         shutdown(guest)?;
         for (pass, remaining) in [(3, 2), (4, 1), (5, 0)] {
-            Guest::spawn(
+            super::native::Desktop::spawn(
+                vmm,
                 &options,
                 pass,
                 deadline,
-                &disk,
                 boot::BOOT_FAIL_TARGET_CMDLINE_TOKEN,
             )?
             .failed_boot(&second, remaining)?;
         }
         let mut evidence = super::RollbackEvidence::default();
-        let guest = Guest::healthy(&options, 6, deadline, &disk, |line| {
+        let guest = super::native::Desktop::boot(vmm, &options, 6, deadline, |line| {
             evidence.observe(line, &second, &first, true)
         })?;
         evidence.finish(true)?;
         guest.stop()?;
-        println!("PASS: qemu-admin-update: local H approval, status-only primary account and U, guest SSH update, expiry, interrupted HTTP/cache resume, root rotation/rollback refusal, default reboot, health and automatic rollback");
+        println!("PASS: native-admin-update: local H approval, status-only primary account and U, guest SSH update, expiry, interrupted HTTP/cache resume, root rotation/rollback refusal, default reboot, health and automatic rollback");
         Ok(())
     })();
     let logs = runner.scratch_dir().join("admin-update");
     fs::create_dir_all(&logs).map_err(|e| e.to_string())?;
     for pass in 1..=6 {
-        for prefix in ["serial", "qemu"] {
+        for prefix in ["serial", "vmm"] {
             let name = format!("{prefix}-{pass}.log");
             if work.join(&name).exists() {
                 fs::copy(work.join(&name), logs.join(name)).map_err(|e| e.to_string())?;

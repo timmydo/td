@@ -45,7 +45,7 @@ command. The lower-level [release commands](RELEASES.md#local-operator-workflow)
 remain available for other operator workflows.
 
 Tests are opt-in: `--test` runs `td-builder check` and the installed
-`qemu-admin-update` oracle before promotion. Missing test prerequisites or a
+`native-admin-update` oracle before promotion. Missing test prerequisites or a
 failed test stop publication. Without that flag, no test pass is claimed.
 Signature, manifest, full-payload and ISO verification always run; they cannot
 be disabled. Tests are separate from those integrity checks. The public HTTPS
@@ -57,7 +57,7 @@ this command does not claim a tested installation or public guest upgrade.
 Run as your ordinary build user, including `timmy`, from any clone. No paths
 under another account are compiled in and no sudo is needed for publishing.
 The host still needs the ordinary td build prerequisites; `--test` also needs
-its check environment, QEMU and KVM access.
+its check environment and read/write access to /dev/kvm on x86-64 Linux.
 
 The default configuration is `~/.config/td-publisher/publish.json` and default
 state is `~/.local/share/td-publisher`. Absolute `XDG_CONFIG_HOME` and

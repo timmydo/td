@@ -366,7 +366,7 @@ deployment it restores, or none if that deployment predates this.
 
 ## Installed-machine oracle
 
-`td-recipe-eval qemu-admin-update` exercises the installed service, its
+`td-recipe-eval native-admin-update /absolute/path/to/td-vmm` exercises the installed service, its
 restricted SSH command, unprivileged downloader, root-owned replay state,
 publication and reboot on a disposable desktop VM. The ordinary primary
 account hosts an untrusted loopback repository using a target-built fixture;
@@ -385,10 +385,8 @@ job to `failed` without an installation, `td-admin logs` answers,
 cannot reach, and the selectors are unchanged. Then the menu's `U`,
 pressed once the menu has been on glass past the settle, shows `UPDATE
 FROM MAIN STARTED`. Its job is later than the approved one and records
-a source phase: queued, `fetching main` or `building`. The fixture's
-admin key cancels it, because the guest's user network may reach
-upstream, and it ends `failed` with the selectors unchanged, online or
-offline. The test provisions policy
+a source phase: queued, `fetching main` or `building`. The fixture's admin key requests cancellation. The test requires a
+failed job and unchanged selectors. The isolated guest has no public route. The test provisions policy
 out of band and does not grant an ordinary account a policy-setting command.
 The fixture executable and keys are absent from distribution images.
 

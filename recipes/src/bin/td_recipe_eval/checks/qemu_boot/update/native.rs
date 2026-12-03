@@ -37,6 +37,25 @@ impl Desktop {
         deadline: Instant,
         mut observe: impl FnMut(&str) -> Result<()>,
     ) -> Result<Guest> {
+        let mut guest = Self::spawn(vmm, options, pass, deadline, "")?;
+        guest.until(Duration::from_secs(1800), |line| {
+            observe(line)?;
+            Ok(crate::checks::qemu_boot::reports_marker(
+                line,
+                td_recipe::shared::SYSTEM_BOOT_SUCCESS_MARKER,
+            )
+            .then_some(()))
+        })?;
+        Ok(guest)
+    }
+
+    pub(super) fn spawn(
+        vmm: &Path,
+        options: &Options,
+        pass: u64,
+        deadline: Instant,
+        extra: &str,
+    ) -> Result<Guest> {
         // Pathname sockets have a 107-byte limit independent of the volume path.
         let dir = TempDir::new("td-rb").map_err(|e| error("create desktop endpoints", e))?;
         let desktop = Self {
@@ -56,7 +75,12 @@ impl Desktop {
         let machine = Command::new(vmm)
             .arg(&options.kernel)
             .arg(&options.selector)
-            .arg("console=ttyS0 rdinit=/init panic=-1")
+            .arg(
+                td_engine::allocation::format(format_args!(
+                    "console=ttyS0 rdinit=/init panic=-1 {extra}"
+                ))
+                .map_err(|_| String::new())?,
+            )
             .args(["--memory-mib", "2048", "--net", "isolated", "--disk-rw"])
             .arg(&options.disk)
             .arg("--serial-input")
@@ -72,16 +96,7 @@ impl Desktop {
             .stderr(err)
             .spawn()
             .map_err(|e| error("start native desktop", e))?;
-        let mut guest = Guest::from_child(machine, log, deadline, |_| Ok(Input::Native(desktop)))?;
-        guest.until(Duration::from_secs(1800), |line| {
-            observe(line)?;
-            Ok(crate::checks::qemu_boot::reports_marker(
-                line,
-                td_recipe::shared::SYSTEM_BOOT_SUCCESS_MARKER,
-            )
-            .then_some(()))
-        })?;
-        Ok(guest)
+        Guest::from_child(machine, log, deadline, |_| Ok(Input::Native(desktop)))
     }
 
     fn send(&self, path: &Path, bytes: &[u8], end: Instant) -> Result<()> {
@@ -120,6 +135,7 @@ impl Desktop {
                     Some("b") => (0, 0x32),
                     Some("h") => (0, 0x33),
                     Some("q") => (0, 0x15),
+                    Some("u") => (0, 0x3c),
                     _ => return Err(error("native keyboard", "unsupported key")),
                 };
                 self.send(&self.keyboard, &[extended | u8::from(release), code], end)?;

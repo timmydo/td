@@ -9102,6 +9102,7 @@ fn main() -> ExitCode {
         // main-integration run|status — the qemu oracles on main after
         // landings, which no branch's ready runs. See
         // builder/src/main_integration.rs.
+        Some("native-boot") => native_tests::native_boot(args.get(2..).unwrap_or(&[])),
         Some("main-integration") => main_integration::main(args.get(2..).unwrap_or(&[])),
         // Internal process-lifetime boundary. It is intentionally absent from
         // user-facing help; check-host and gate-run construct it themselves.

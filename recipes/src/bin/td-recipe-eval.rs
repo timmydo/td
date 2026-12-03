@@ -473,7 +473,7 @@ fn main() {
                 die_runner(&e);
             }
         }
-        Some(command @ ("qemu-boot" | "qemu-boot-erofs" | "qemu-boot-kexec" | "native-deploy-rollback" | "qemu-deploy-rollback" | "native-boot-kernel" | "native-boot-erofs" | "native-boot-kexec" | "native-boot-server" | "native-install" | "native-boot-media" | "native-boot-uefi")) => {
+        Some(command @ ("qemu-boot" | "qemu-boot-erofs" | "qemu-boot-kexec" | "native-admin-update" | "native-deploy-rollback" | "qemu-deploy-rollback" | "native-boot-kernel" | "native-boot-erofs" | "native-boot-kexec" | "native-boot-server" | "native-install" | "native-boot-media" | "native-boot-uefi")) => {
             if let Err(e) = check_runner::native_boot_cli(command, args.get(2..).unwrap_or(&[])) {
                 die_runner(&e);
             }
@@ -620,7 +620,7 @@ fn main() {
                 die(&e);
             }
         }
-        _ => die("usage: td-recipe-eval list|emit|check-list|check-count|check-script|check-run|build-run|check-history|clear-store|gc-store|qemu-secret|qemu-secret-system|qemu-login-system|native-boot-kernel|native-boot-uefi|native-boot-media|qemu-install|qemu-install-system|qemu-install-encrypted|qemu-boot-encrypted|qemu-boot-live|compose-iso|build-iso|server-image|test-iso|native-boot-erofs|qemu-boot-system|qemu-boot-audio|qemu-boot-audio-hotplug|native-deploy-rollback|qemu-admin-update|qemu-remote-desktop|qemu-update|qemu-boot-net|native-boot-kexec|run|bundle|warm|verify-store|payload-closure|application-closure|vendor-warm-args|source-pins|source-watches|build-root-pins|build-root-seed|source-pin|seed-digests|local-source-roster"),
+        _ => die("usage: td-recipe-eval list|emit|check-list|check-count|check-script|check-run|build-run|check-history|clear-store|gc-store|qemu-secret|qemu-secret-system|qemu-login-system|native-boot-kernel|native-boot-uefi|native-boot-media|qemu-install|qemu-install-system|qemu-install-encrypted|qemu-boot-encrypted|qemu-boot-live|compose-iso|build-iso|server-image|test-iso|native-boot-erofs|qemu-boot-system|qemu-boot-audio|qemu-boot-audio-hotplug|native-deploy-rollback|native-admin-update|qemu-admin-update|qemu-remote-desktop|qemu-update|qemu-boot-net|native-boot-kexec|run|bundle|warm|verify-store|payload-closure|application-closure|vendor-warm-args|source-pins|source-watches|build-root-pins|build-root-seed|source-pin|seed-digests|local-source-roster"),
     }
 }
 

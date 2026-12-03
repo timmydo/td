@@ -325,7 +325,7 @@ Firefox readiness/input dependency. This covers signed acquisition through insta
 it does not exercise the SSH administration service or HTTP inside the VM.
 The network tests separately cover loopback HTTP and interrupted transfers.
 
-`qemu-admin-update` additionally boots the desktop deployment normally, with
+`native-admin-update` additionally boots the desktop deployment normally, with
 an oracle-owned public repository and initial publisher/admin-key policy on
 its disposable volume. A target-built test client runs as the primary user,
 serves that repository on guest loopback, and invokes the installed restricted

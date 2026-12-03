@@ -717,12 +717,17 @@ disk three times with td-vmm. It uses the AT keyboard, captured display
 and ttyS0 to check physical approval and refusal, rollback, hostname
 backoff and persistence. Run it directly with
 `td-recipe-eval native-deploy-rollback /absolute/path/to/td-vmm`.
+The `native-admin-update` step tests signed updates over guest loopback,
+with the real admin daemon, SSH server, physical approval and automatic
+rollback. It runs six boots on a private disk. `publish --test` builds
+td-vmm from the checkout and runs the same local oracle. The separate
+operator command `qemu-admin-update --public` retains its public network.
 The tier then warms the system
 image's inputs and exports the declared Flathub refs into the host's feed (`warm
 --flathub`, APPLICATIONS.md §W.9), which the oracles' guests fetch
 Firefox and its runtime from, then runs
 `qemu-boot-system`, `qemu-boot-audio`,
-`qemu-boot-audio-hotplug`, `qemu-admin-update`, `qemu-remote-desktop`,
+`qemu-boot-audio-hotplug`, `qemu-remote-desktop`,
 `qemu-boot-live` and `qemu-install-system`, each with a banner saying what it proves, its
 outcome and wall time, recorded in the check history as
 `integration:STEP` (`td-recipe-eval check-history integration`). On its

@@ -730,6 +730,8 @@ fn oracle_host(uefi: bool) -> Result<(), String> {
 /// guest's success wait the live and install boots derive from it).
 const BOOT_TIMEOUT_ENV: &str = "TD_QEMU_BOOT_TIMEOUT_SECS";
 
+const ADMIN_TARGETS: &[&str] = &["system-x86-64", "td-btrfs", "td-install-qemu-test"];
+
 /// The host oracles the integration tier runs, with the recipes each builds.
 /// One table, so a CLI and its memo key cannot disagree about what an
 /// oracle boots.
@@ -756,10 +758,6 @@ const ORACLES: &[(&str, &[&str])] = &[
             "td-compositor",
             "td-editor",
         ],
-    ),
-    (
-        "qemu-admin-update",
-        &["system-x86-64", "td-btrfs", "td-install-qemu-test"],
     ),
     (
         "qemu-install-system",
@@ -946,13 +944,15 @@ pub fn qemu_remote_desktop_cli(args: &[String]) -> Result<(), String> {
 }
 
 pub fn qemu_admin_update_cli(args: &[String]) -> Result<(), String> {
-    let public = if args.is_empty() {
-        None
-    } else {
-        Some(crate::checks::qemu_boot::update::admin::public::Public::parse(args)?)
-    };
+    if args.is_empty() {
+        let root = env::current_dir().map_err(|e| {
+            td_engine::allocation::format(format_args!("current dir: {e}")).unwrap_or_default()
+        })?;
+        return crate::checks::qemu_boot::update::admin::from_checkout(&checkout_builder(&root)?);
+    }
+    let public = crate::checks::qemu_boot::update::admin::public::Public::parse(args)?;
     oracle_host(false)?;
-    let targets = oracle_targets("qemu-admin-update")?;
+    let targets = ADMIN_TARGETS;
     ensure_targets_provenance(targets)?;
     let root = env::current_dir().map_err(|error| error.to_string())?;
     let name = scratch_name("qemu-admin-update", &["system-x86-64"]);
@@ -961,11 +961,7 @@ pub fn qemu_admin_update_cli(args: &[String]) -> Result<(), String> {
         .with_allowed_builds(oracle_reach(targets)?);
     warm_operator_inputs(&runner, targets);
     let _lock = lock_ladder_for_run(&runner)?;
-    if let Some(public) = public {
-        crate::checks::qemu_boot::update::admin::public::run(&runner, &public)
-    } else {
-        crate::checks::qemu_boot::update::admin::run(&runner)
-    }
+    crate::checks::qemu_boot::update::admin::public::run(&runner, &public)
 }
 
 /// Install the production system from an ISO inside a disposable QEMU machine.
@@ -1157,6 +1153,7 @@ pub fn native_boot_cli(command: &str, args: &[String]) -> Result<(), String> {
                 &["linux-x86-64", "ovmf-test-firmware"],
                 crate::checks::qemu_boot::media::run,
             ),
+            "native-admin-update" => (ADMIN_TARGETS, crate::checks::qemu_boot::update::admin::run),
             "native-deploy-rollback" => (
                 &["system-x86-64", "td-btrfs"],
                 crate::checks::qemu_boot::update::run_deploy_rollback,
@@ -1167,6 +1164,7 @@ pub fn native_boot_cli(command: &str, args: &[String]) -> Result<(), String> {
             ),
             _ => return Err("unknown native integration fixture".into()),
         };
+    crate::checks::accel::require_native_kvm()?;
     ensure_targets_provenance(targets)?;
     let root = env::current_dir().map_err(|e| {
         td_engine::allocation::format(format_args!("current dir: {e}")).unwrap_or_default()
@@ -6609,6 +6607,11 @@ pub(crate) fn find_td_builder_self(root: &Path) -> Result<PathBuf, String> {
             path.display()
         ));
     }
+    checkout_builder(root)
+}
+
+/// The binary built by this checkout for release verification.
+pub(crate) fn checkout_builder(root: &Path) -> Result<PathBuf, String> {
     // Workspace member: the build output lands in the workspace-root target dir.
     let release = root.join("target/release/td-builder");
     if is_executable(&release) {
