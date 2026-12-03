@@ -336,6 +336,7 @@ const FIREFOX_DOWNLOAD_NAME: &str = "td-firefox-download.txt";
 const FIREFOX_EVIDENCE_PATH: &str = "/run/td-firefox-evidence-ok";
 const FIREFOX_EVIDENCE_TMP_PATH: &str = "/run/.td-firefox-evidence.tmp";
 const FIREFOX_EVIDENCE: &str = "td-firefox-evidence-v1";
+const SANDBOX_COMPLETION_PATH: &str = "/run/td-sandbox-evidence-complete";
 const FIREFOX_COMPLETION_PATH: &str = "/run/td-firefox-evidence-complete";
 const FIREFOX_COMPLETION_TMP_PATH: &str = "/run/.td-firefox-evidence-complete.tmp";
 const FIREFOX_COMPLETION: &str = "td-firefox-evidence-complete-v1";
@@ -2113,15 +2114,16 @@ fn build_desktop_td_svc_conf() -> String {
          # root's mark; then the seeded default writes and runs in\n\
          # ~/sandbox. A pty session is not driven: no tool in /bin opens\n\
          # one. A run the intake refused after its answer is in\n\
-         # /var/log/svc/workspace-intake.log.\n\
+         # /var/log/svc/workspace-intake.log. Run after both other oracle\n\
+         # writers have finished with the principal and grant tables.\n\
          [sandbox-evidence]\n\
          type=oneshot\n\
          unless-exists={applications_on_demand}\n\
          exec=/bin/sh -c 'case \" $(/bin/cat /proc/cmdline) \" in *\" {autotest_cmdline_token} \"*) :;; *) exit 0;; esac; home=$(/bin/td-login exec-primary -- /bin/printenv HOME) || exit 1; old=$(/bin/td-login exec-primary -- /bin/td-sandbox delete oracle 2>&1); /bin/td-login exec-primary -- /bin/mkdir -p -m 0700 \"$home/sandbox-oracle\" || exit 1; /bin/td-login exec-primary -- /bin/touch \"$home/sandbox-oracle-public\" || exit 1; /bin/td-login exec-primary -- /bin/chmod 0644 \"$home/sandbox-oracle-public\" || exit 1; real=$(/bin/td-login exec-primary -- /bin/readlink -f \"$home/sandbox-oracle\") || exit 1; public=$(/bin/td-login exec-primary -- /bin/readlink -f \"$home/sandbox-oracle-public\") || exit 1; canon=$(/bin/td-login exec-primary -- /bin/readlink -f \"$home\") || exit 1; seeded=$(/bin/td-login exec-primary -- /bin/readlink -f \"$home/sandbox\") || exit 1; /bin/td-login exec-primary -- /bin/rm -f \"$real/probe\" \"$seeded/sandbox-oracle-probe\" || exit 1; said=$(/bin/td-login exec-primary -- /bin/td-sandbox create oracle 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the create failed: %s\\n\" \"$said\"; exit 1; }}; said=$(/bin/td-login exec-primary -- /bin/td-sandbox share oracle \"$real\" --write 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the share failed: %s\\n\" \"$said\"; exit 1; }}; said=$(/bin/td-login exec-primary -- /bin/td-sandbox network oracle off 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the network off failed: %s\\n\" \"$said\"; exit 1; }}; ran=$(/bin/td-login exec-primary -- /bin/td-sandbox run oracle -- /bin/sh -c \"u=; while read -r k a b; do case \\\"\\$k\\\" in Uid:) u=\\$a;; esac; done </proc/self/status; [ \\\"\\$u\\\" -ge 98304 ] && [ \\\"\\$u\\\" -le 131071 ] || {{ echo \\\"the run is no sandbox account: uid \\$u\\\"; exit 1; }}; /bin/td-util printf \\\"#!/bin/sh\\\\necho sandbox-ran\\\\n\\\" > \\\"$real/probe\\\" && /bin/chmod 0755 \\\"$real/probe\\\" && r=\\$(\\\"$real/probe\\\") && [ \\\"\\$r\\\" = sandbox-ran ] || {{ echo \\\"the granted directory is not writable and executable\\\"; exit 1; }}; if /bin/cat \\\"$public\\\"; then echo \\\"the run read a world-readable file of the home it was not granted\\\"; exit 1; fi; l=\\$(/bin/ls -A \\\"$canon\\\") && [ \\\"\\$l\\\" = sandbox-oracle ] || {{ echo \\\"the home lists more than the grant, or nothing: \\$l\\\"; exit 1; }}; [ -x \\\"\\$HOME/sandbox-oracle/probe\\\" ] || exit 1; [ \\\"\\$TMPDIR\\\" = /tmp ] && /bin/td-util printf first > /tmp/td-scratch-probe && /bin/td-util printf second > /var/tmp/td-scratch-probe || exit 1; /bin/td-agent workspace-probe offline-network || exit 1; /bin/mkdir -p \\\"\\$HOME/a/b\\\" && /bin/td-util printf x > \\\"\\$HOME/a/b/f\\\" && /bin/chmod 000 \\\"\\$HOME/a\\\" || {{ echo \\\"the run cannot fill its own home\\\"; exit 1; }}; echo sandbox-inside-ok\" 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the run failed: %s\\n\" \"$ran\"; exit 1; }}; case \"$ran\" in *sandbox-inside-ok*) :;; *) {{ /bin/td-util printf \"sandbox-evidence: the run proved nothing: %s\\n\" \"$ran\"; exit 1; }};; esac; owner=$(/bin/ls -ln \"$real/probe\" 2>&1); case \"$owner\" in *\" 1000 1000 \"*) :;; *) {{ /bin/td-util printf \"sandbox-evidence: the probe the sandbox wrote is not owned by the human on disk: %s\\n\" \"$owner\"; exit 1; }};; esac; uid=$(/bin/rg -o -r \"\\$1\" \"^sandbox\\toracle\\t([0-9]+)$\" /var/lib/td/accounts.tsv) || {{ /bin/td-util printf \"sandbox-evidence: %s\\n\" \"the ledger holds no row of the oracle\"; exit 1; }}; /bin/td-login exec-primary -- /bin/rm -rf \"$home/.local/share/td-sandbox/.profiles/oracle\" || exit 1; if said=$(/bin/td-login exec-primary -- /bin/td-sandbox create oracle 2>&1); then {{ /bin/td-util printf \"sandbox-evidence: a create went over the held sandbox: %s\\n\" \"$said\"; exit 1; }}; fi; case \"$said\" in *\"td-sandbox adopt oracle\"*) :;; *) {{ /bin/td-util printf \"sandbox-evidence: the create over the held sandbox said: %s\\n\" \"$said\"; exit 1; }};; esac; [ -e \"/var/lib/td/workloads/$uid/a\" ] || {{ /bin/td-util printf \"sandbox-evidence: the refused create lost the home: %s\\n\" \"$uid\"; exit 1; }}; said=$(/bin/td-login exec-primary -- /bin/td-sandbox adopt oracle 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the adopt failed: %s\\n\" \"$said\"; exit 1; }}; said=$(/bin/td-login exec-primary -- /bin/td-sandbox network oracle host 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the network host failed: %s\\n\" \"$said\"; exit 1; }}; /bin/td-login exec-primary -- /bin/td-sandbox share oracle \"$real\" --write --at /work/td || exit 1; /bin/td-login exec-primary -- /bin/td-sandbox home oracle \"$canon\" || exit 1; \
          ran=$(/bin/td-login exec-primary -- /bin/td-sandbox run oracle -- /bin/sh -c \"[ \\\"\\$HOME\\\" = \\\"$canon\\\" ] && [ \\\"\\$(pwd)\\\" = \\\"\\$HOME\\\" ] && /bin/rg -Fxq \\\"td:x:$uid:$uid:td:\\$HOME:/bin/sh\\\" /etc/passwd && [ -d \\\"\\$HOME/a\\\" ] && [ ! -e \\\"\\$HOME/sandbox-oracle-public\\\" ] && [ ! -e \\\"\\$HOME/sandbox-oracle/probe\\\" ] && [ \\\"\\$(/work/td/probe)\\\" = sandbox-ran ] && /bin/td-util printf private > \\\"\\$HOME/.td-sandbox-oracle-private\\\" || {{ echo \\\"sandbox home or grant verification failed\\\"; exit 1; }}; \
          [ \\\"\\$(/bin/cat /tmp/td-scratch-probe)\\\" = first ] && [ \\\"\\$(/bin/cat /var/tmp/td-scratch-probe)\\\" = second ] || exit 1; /bin/td-agent workspace-probe host-network || exit 1; echo sandbox-host-ok\" 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the host run failed: %s\\n\" \"$ran\"; exit 1; }}; case \"$ran\" in *sandbox-host-ok*) :;; *) {{ /bin/td-util printf \"sandbox-evidence: the host run proved nothing: %s\\n\" \"$ran\"; exit 1; }};; esac; [ ! -e \"$canon/.td-sandbox-oracle-private\" ] && /bin/td-login exec-primary -- /bin/td-sandbox home oracle private || exit 1; kept=$(/bin/td-login exec-primary -- /bin/td-sandbox run oracle -- /bin/cat \"/var/lib/td/workloads/$uid/.td-sandbox-oracle-private\") && [ \"$kept\" = private ] || {{ echo \"private home contents did not persist\"; exit 1; }}; \
-         /bin/rg -q \"^sandbox\\toracle\\tdirectory\\trw\\tsandbox-oracle$\" /var/lib/td/grants.tsv && /bin/rg -q \"^sandbox\\toracle\\tnetwork\\thost$\" /var/lib/td/grants.tsv || {{ /bin/td-util printf \"sandbox-evidence: the grant table lacks the rows of the oracle: %s\\n\" \"$(/bin/rg \"^sandbox\\toracle\\t\" /var/lib/td/grants.tsv 2>&1)\"; exit 1; }}; said=$(/bin/td-login exec-primary -- /bin/td-sandbox delete oracle 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the delete failed: %s\\n\" \"$said\"; exit 1; }}; /bin/rg -q \"^td-grants-v1$\" /var/lib/td/grants.tsv || {{ /bin/td-util printf \"sandbox-evidence: %s\\n\" \"the grant table is unreadable\"; exit 1; }}; if left=$(/bin/rg \"^sandbox\\toracle\\t\" /var/lib/td/grants.tsv 2>&1); then {{ /bin/td-util printf \"sandbox-evidence: rows remain after the delete: %s\\n\" \"$left\"; exit 1; }}; fi; /bin/rg -q \"^sandbox\\toracle\\t$uid$\" /var/lib/td/accounts.tsv || {{ /bin/td-util printf \"sandbox-evidence: %s\\n\" \"the ledger lost the row of the oracle\"; exit 1; }}; left=$(/bin/ls -A \"/var/lib/td/workloads/$uid\" 2>&1); [ \"$left\" = .td-deleted ] || {{ /bin/td-util printf \"sandbox-evidence: the deleted home holds more than the deletion mark: %s\\n\" \"$left\"; exit 1; }}; ran=$(/bin/td-login exec-primary -- /bin/td-sandbox run default -- /bin/sh -c \"/bin/td-util printf \\\"#!/bin/sh\\\\necho default-ran\\\\n\\\" > \\\"$seeded/sandbox-oracle-probe\\\" && /bin/chmod 0755 \\\"$seeded/sandbox-oracle-probe\\\" && r=\\$(\\\"$seeded/sandbox-oracle-probe\\\") && [ \\\"\\$r\\\" = default-ran ] || {{ echo \\\"the default sandbox cannot write and run in ~/sandbox\\\"; exit 1; }}; echo sandbox-default-ok\" 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the default run failed: %s\\n\" \"$ran\"; exit 1; }}; case \"$ran\" in *sandbox-default-ok*) :;; *) {{ /bin/td-util printf \"sandbox-evidence: the default run proved nothing: %s\\n\" \"$ran\"; exit 1; }};; esac; /bin/td-login exec-primary -- /bin/rm -f \"$seeded/sandbox-oracle-probe\" || exit 1; /bin/echo {sandbox_marker}'\n\
-         after=sandbox-default,workspace-intake\n\
+         /bin/rg -q \"^sandbox\\toracle\\tdirectory\\trw\\tsandbox-oracle$\" /var/lib/td/grants.tsv && /bin/rg -q \"^sandbox\\toracle\\tnetwork\\thost$\" /var/lib/td/grants.tsv || {{ /bin/td-util printf \"sandbox-evidence: the grant table lacks the rows of the oracle: %s\\n\" \"$(/bin/rg \"^sandbox\\toracle\\t\" /var/lib/td/grants.tsv 2>&1)\"; exit 1; }}; said=$(/bin/td-login exec-primary -- /bin/td-sandbox delete oracle 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the delete failed: %s\\n\" \"$said\"; exit 1; }}; /bin/rg -q \"^td-grants-v1$\" /var/lib/td/grants.tsv || {{ /bin/td-util printf \"sandbox-evidence: %s\\n\" \"the grant table is unreadable\"; exit 1; }}; if left=$(/bin/rg \"^sandbox\\toracle\\t\" /var/lib/td/grants.tsv 2>&1); then {{ /bin/td-util printf \"sandbox-evidence: rows remain after the delete: %s\\n\" \"$left\"; exit 1; }}; fi; /bin/rg -q \"^sandbox\\toracle\\t$uid$\" /var/lib/td/accounts.tsv || {{ /bin/td-util printf \"sandbox-evidence: %s\\n\" \"the ledger lost the row of the oracle\"; exit 1; }}; left=$(/bin/ls -A \"/var/lib/td/workloads/$uid\" 2>&1); [ \"$left\" = .td-deleted ] || {{ /bin/td-util printf \"sandbox-evidence: the deleted home holds more than the deletion mark: %s\\n\" \"$left\"; exit 1; }}; ran=$(/bin/td-login exec-primary -- /bin/td-sandbox run default -- /bin/sh -c \"/bin/td-util printf \\\"#!/bin/sh\\\\necho default-ran\\\\n\\\" > \\\"$seeded/sandbox-oracle-probe\\\" && /bin/chmod 0755 \\\"$seeded/sandbox-oracle-probe\\\" && r=\\$(\\\"$seeded/sandbox-oracle-probe\\\") && [ \\\"\\$r\\\" = default-ran ] || {{ echo \\\"the default sandbox cannot write and run in ~/sandbox\\\"; exit 1; }}; echo sandbox-default-ok\" 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the default run failed: %s\\n\" \"$ran\"; exit 1; }}; case \"$ran\" in *sandbox-default-ok*) :;; *) {{ /bin/td-util printf \"sandbox-evidence: the default run proved nothing: %s\\n\" \"$ran\"; exit 1; }};; esac; /bin/td-login exec-primary -- /bin/rm -f \"$seeded/sandbox-oracle-probe\" || exit 1; /bin/echo {sandbox_marker} && /bin/touch {SANDBOX_COMPLETION_PATH}'\n\
+         after=sandbox-default,agent-workspace-evidence,grant-evidence\n\
          timeout={sandbox_evidence}\n\
          \n\
          [agent-workspace-evidence]\n\
@@ -4558,7 +4560,7 @@ fn build_profile(sys: &SystemDef) -> String {
          input=$(/bin/td-util cat {firefox_input_completion_path} 2>/dev/null); \
          [ \"$input\" = {firefox_input_completion} ] && input_ok=1; fi; \
          [ \"$status\" = {HEALTH_RECORD_SUCCESS} ] && [ \"$firefox\" = {firefox_evidence} ] && \
-         [ \"$firefox_complete\" = {firefox_completion} ] && [ \"$input_ok\" = 1 ] && break; \
+         [ \"$firefox_complete\" = {firefox_completion} ] && [ \"$input_ok\" = 1 ] && [ -f {SANDBOX_COMPLETION_PATH} ] && break; \
          if [ \"$status\" = {HEALTH_RECORD_SUCCESS} ]; then \
          firefox_wait=$((firefox_wait+1)); \
          [ \"$firefox_wait\" -ge {firefox_greeter_wait} ] && break; fi; \
@@ -10256,7 +10258,9 @@ mod tests {
         // The deleted home holds root's mark alone.
         assert!(after.contains(r#"left=$(/bin/ls -A "/var/lib/td/workloads/$uid" 2>&1);"#));
         assert!(after.contains(r#"[ "$left" = .td-deleted ] ||"#));
-        assert!(exec.ends_with(&format!("/bin/echo {TD_SANDBOX_ACCOUNT_MARKER}'")));
+        assert!(exec.ends_with(&format!(
+            "/bin/echo {TD_SANDBOX_ACCOUNT_MARKER} && /bin/touch {SANDBOX_COMPLETION_PATH}'"
+        )));
         assert_eq!(exec.matches("/bin/echo ").count(), 1);
         assert!(td_engine::workload_grants::validate_path(b"sandbox-oracle").is_ok());
         // An oracle's boot only, as the grant oracle's units, and off the
@@ -10267,7 +10271,11 @@ mod tests {
         );
         assert_eq!(
             unit_after("sandbox-evidence"),
-            ["sandbox-default", "workspace-intake"]
+            [
+                "sandbox-default",
+                "agent-workspace-evidence",
+                "grant-evidence"
+            ]
         );
         for unit in TD_SVC_UNITS {
             assert!(
@@ -10426,7 +10434,11 @@ mod tests {
             ("agent-workspace-evidence", vec!["workspace-intake"]),
             (
                 "sandbox-evidence",
-                vec!["sandbox-default", "workspace-intake"],
+                vec![
+                    "sandbox-default",
+                    "agent-workspace-evidence",
+                    "grant-evidence",
+                ],
             ),
             ("terminal", vec!["wayland"]),
             ("media", vec!["td-firstboot"]),
@@ -15695,7 +15707,7 @@ mod tests {
                     "[ \"$input\" = {FIREFOX_INPUT_COMPLETION} ] && input_ok=1"
                 ))
                 && profile.contains(&format!(
-                    "[ \"$status\" = td-boot-success-v1 ] && [ \"$firefox\" = {FIREFOX_EVIDENCE} ] && [ \"$firefox_complete\" = {FIREFOX_COMPLETION} ] && [ \"$input_ok\" = 1 ] && break"
+                    "[ \"$status\" = td-boot-success-v1 ] && [ \"$firefox\" = {FIREFOX_EVIDENCE} ] && [ \"$firefox_complete\" = {FIREFOX_COMPLETION} ] && [ \"$input_ok\" = 1 ] && [ -f {SANDBOX_COMPLETION_PATH} ] && break"
                 )),
             "Firefox evidence must be exact without controlling deployment health"
         );
