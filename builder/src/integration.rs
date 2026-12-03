@@ -18,7 +18,14 @@ const NATIVE_UEFI: &str = "native-boot-uefi";
 const NATIVE_MEDIA: &str = "native-boot-media";
 const NATIVE_INSTALL: &str = "native-install";
 const NATIVE_SERVER: &str = "native-boot-server";
-const NATIVE_BOOTS: &[&str] = &[NATIVE_SERVER, NATIVE_MEDIA, NATIVE_UEFI, NATIVE_INSTALL];
+const NATIVE_ROLLBACK: &str = "native-deploy-rollback";
+const NATIVE_BOOTS: &[&str] = &[
+    NATIVE_SERVER,
+    NATIVE_MEDIA,
+    NATIVE_UEFI,
+    NATIVE_INSTALL,
+    NATIVE_ROLLBACK,
+];
 const VM_WORKSPACE: &str = "vm-workspace";
 const VM_LIFECYCLE: &str = "vm-lifecycle";
 
@@ -73,6 +80,11 @@ const STEPS: &[Step] = &[
         proves: "the optical and raw-disk installer boots write 512-byte-sector and 4Kn virtio destinations, refuses duplicate volume identities and boots the same deployment twice across disk reordering on KVM; an interrupted publication refuses to boot until reinstallation, rejected installs preserve the entire destination, and the formatter refuses the mounted writable source until unmount",
     },
     Step {
+        name: NATIVE_ROLLBACK,
+        argv: &[],
+        proves: "an approved deploy-rollback selects the previous system, and an approved set-hostname names the system, at the next boot",
+    },
+    Step {
         name: "warm",
         argv: &["warm", "system-x86-64", "--flathub"],
         proves: "the system image's pinned inputs are present, and the host's feed holds the \
@@ -97,11 +109,6 @@ const STEPS: &[Step] = &[
         proves: "td-audio follows a USB output plugged in, out and back in: listed without \
                  taking over, the unplug falling back to HDA, and the return playing again as \
                  the human's choice at its old level",
-    },
-    Step {
-        name: "qemu-deploy-rollback",
-        argv: &["qemu-deploy-rollback"],
-        proves: "an approved deploy-rollback selects the previous system, and an approved set-hostname names the system, at the next boot",
     },
     Step {
         name: "qemu-remote-desktop",
@@ -558,6 +565,7 @@ mod tests {
             (NATIVE_MEDIA, Outcome::Pass, s(1)),
             (NATIVE_UEFI, Outcome::Pass, s(1)),
             (NATIVE_INSTALL, Outcome::Pass, s(1)),
+            (NATIVE_ROLLBACK, Outcome::Pass, s(1)),
             ("warm", Outcome::Pass, s(1)),
             ("qemu-boot-system", Outcome::Pass, s(600)),
             ("qemu-boot-live", gap, s(0)),
@@ -566,7 +574,7 @@ mod tests {
         assert_eq!(code, 0);
         assert!(
             line.contains(
-                "of 16 oracle(s), 8 passed (0 from the memo), 1 unprovisioned, 0 failed, 7 not run"
+                "of 16 oracle(s), 9 passed (0 from the memo), 1 unprovisioned, 0 failed, 6 not run"
             ),
             "{line}"
         );
@@ -581,6 +589,7 @@ mod tests {
             NATIVE_MEDIA,
             NATIVE_UEFI,
             NATIVE_INSTALL,
+            NATIVE_ROLLBACK,
         ] {
             let available: Vec<_> = one_ran.iter().copied().filter(|r| r.0 != missing).collect();
             assert_ne!(verdict(&available).1, 0);
@@ -605,10 +614,10 @@ mod tests {
             (NATIVE_MEDIA, Outcome::Pass, s(1)),
             (NATIVE_UEFI, Outcome::Pass, s(1)),
             (NATIVE_INSTALL, Outcome::Pass, s(1)),
+            (NATIVE_ROLLBACK, Outcome::Pass, s(1)),
             ("qemu-boot-system", Outcome::Memo, s(0)),
             ("qemu-boot-audio", Outcome::Memo, s(0)),
             ("qemu-boot-audio-hotplug", Outcome::Memo, s(0)),
-            ("qemu-deploy-rollback", Outcome::Memo, s(0)),
             ("qemu-admin-update", Outcome::Memo, s(0)),
             ("qemu-remote-desktop", Outcome::Memo, s(0)),
             ("qemu-boot-live", Outcome::Memo, s(0)),
@@ -617,7 +626,7 @@ mod tests {
         let (line, code) = verdict(&all_memo);
         assert_eq!(code, 0);
         assert!(
-            line.contains("15 passed (8 from the memo), 0 unprovisioned"),
+            line.contains("15 passed (7 from the memo), 0 unprovisioned"),
             "{line}"
         );
         assert_eq!(Outcome::Memo.word(), "memo");
@@ -673,7 +682,7 @@ mod tests {
             "qemu-boot-system",
             "qemu-boot-audio",
             "qemu-boot-audio-hotplug",
-            "qemu-deploy-rollback",
+            NATIVE_ROLLBACK,
             "qemu-remote-desktop",
             "qemu-boot-live",
             "qemu-install-system",

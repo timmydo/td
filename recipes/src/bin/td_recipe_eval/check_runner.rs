@@ -757,7 +757,6 @@ const ORACLES: &[(&str, &[&str])] = &[
             "td-editor",
         ],
     ),
-    ("qemu-deploy-rollback", &["system-x86-64", "td-btrfs"]),
     (
         "qemu-admin-update",
         &["system-x86-64", "td-btrfs", "td-install-qemu-test"],
@@ -912,21 +911,6 @@ pub fn qemu_boot_audio_hotplug_cli(args: &[String]) -> Result<(), String> {
     system_oracle(
         "qemu-boot-audio-hotplug",
         crate::checks::qemu_boot::run_audio_hotplug,
-    )
-}
-
-/// `deploy-rollback` approved by Enter (td-authd/DESIGN.md, "Elevation
-/// operations"): the system image on a two-deployment fixture volume, its
-/// prompt read off the screen, and the reboot it selects.
-pub fn qemu_deploy_rollback_cli(args: &[String]) -> Result<(), String> {
-    const STEM: &str = "system-x86-64";
-    if args.len() > 1 || args.first().is_some_and(|value| value != STEM) {
-        return Err("usage: qemu-deploy-rollback [system-x86-64]".into());
-    }
-    oracle_host(false)?;
-    system_oracle(
-        "qemu-deploy-rollback",
-        crate::checks::qemu_boot::update::run_deploy_rollback,
     )
 }
 
@@ -1126,6 +1110,7 @@ pub fn qemu_boot_system_cli(args: &[String]) -> Result<(), String> {
 /// Boot a native integration fixture with the specified td-vmm.
 pub fn native_boot_cli(command: &str, args: &[String]) -> Result<(), String> {
     let legacy = match command {
+        "qemu-deploy-rollback" => Some(("native-deploy-rollback", "system-x86-64")),
         "qemu-boot" => Some(("native-boot-kernel", "linux-x86-64")),
         "qemu-boot-erofs" => Some(("native-boot-erofs", "linux-x86-64")),
         "qemu-boot-kexec" => Some(("native-boot-kexec", "kexec-spike-x86-64")),
@@ -1171,6 +1156,10 @@ pub fn native_boot_cli(command: &str, args: &[String]) -> Result<(), String> {
             "native-boot-media" => (
                 &["linux-x86-64", "ovmf-test-firmware"],
                 crate::checks::qemu_boot::media::run,
+            ),
+            "native-deploy-rollback" => (
+                &["system-x86-64", "td-btrfs"],
+                crate::checks::qemu_boot::update::run_deploy_rollback,
             ),
             "native-install" => (
                 &["td-install-qemu-test", "ovmf-test-firmware"],
@@ -11608,7 +11597,6 @@ chmod 755 '{}'
             "qemu_boot_session_cli",
             "native_boot_cli",
             "qemu_boot_system_cli",
-            "qemu_deploy_rollback_cli",
             "qemu_admin_update_cli",
             "qemu_remote_desktop_cli",
             "qemu_boot_audio_cli",

@@ -7083,14 +7083,13 @@ after a press that ends the request, a security key's own keyboard and
 the lock surface. Source pins hold what they cannot: that no test-only
 switch decides `B` or `H`, that only the evdev target offers the
 attempt a press, and that the rule above is the only approval.
-`qemu-deploy-rollback` reads a booted system's rollback and hostname
+`native-deploy-rollback` reads a booted system's rollback and hostname
 prompts and the `H` row off the screen and shows that injected input
 and a non-Enter key first commit nothing and that production's control
 socket refuses key requests outright (td-authd/DESIGN.md, "Elevation
 operations"); `qemu-update` approves an update with Enter
 (td-update/DESIGN.md). Both press Enter about 700 ms after the prompt
-is on glass, since QEMU's key timing cannot place a press inside the
-500 ms settle; host tests alone hold the settle.
+is on glass, to allow the 500 ms settle. Host tests exercise the timing boundary.
 
 The login-key disclosures, enrollment's and the one-key and
 remove-every-key removal disclosures (TOKEN-LOGIN.md increment 5's A4),

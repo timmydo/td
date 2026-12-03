@@ -3617,7 +3617,7 @@ refusal before the selectors, both before a description, each `9d`
 answer, exact presentation before one commit, a pair
 moved after selection starting no helper, the helper's argv and its
 reaping; confinement pins hold the fixed argv, the empty environment,
-the second read and the selector reader's one use. `qemu-deploy-rollback`
+the second read and the selector reader's one use. `native-deploy-rollback`
 (an integration-tier oracle) boots the system image on a volume whose
 `current` and `previous` differ, reads the prompt off the screen, shows
 that a key other than Enter pressed first commits nothing and leaves
@@ -3757,7 +3757,7 @@ requester before the old name is read, a cancelled or uncommitted
 request writing nothing, one commit writing once, and a saved name
 changed since selection left alone; confinement pins hold the socket,
 greeting, write path and order, and that the intake spawns nothing and
-names no kernel hostname interface. `qemu-deploy-rollback` then, as UID
+names no kernel hostname interface. `native-deploy-rollback` then, as UID
 1000, sees a malformed name refused, requests a name and sees a second
 request turned away while it waits, reads tag 12's old and new names
 off the screen, presses a key other than Enter first and sees the

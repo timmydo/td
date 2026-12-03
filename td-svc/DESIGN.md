@@ -1549,8 +1549,8 @@ deliberate rather than a gap someone forgot to close:
   (ESRCH), and against an invalid signal number (EINVAL, the one refusal that
   does not depend on whether the suite runs as root).
 - **The kernel path joining them** is covered on the desktop only by the
-  `qemu-deploy-rollback` oracle, which main's integration tier runs: it sends
-  Ctrl+Alt+Delete as QEMU keys, requires the attention menu, closes it with
+  `native-deploy-rollback` oracle, which main's integration tier runs: it sends
+  Ctrl+Alt+Delete through the native AT keyboard, requires the attention menu, closes it with
   Escape and requires the same `boot_id` afterwards. That shows a press does
   not reboot while the compositor runs, not that the sentinel received it;
   `ctrl_alt_del()` delivering SIGINT to `cad_pid`, and the server's reboot,

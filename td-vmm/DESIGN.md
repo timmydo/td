@@ -200,6 +200,14 @@ private raw disks, kills one supervisor, proves lock retention and
 duplicate-launch and deletion refusal, then force-stops each guest
 through its own endpoint.
 
+The `native-deploy-rollback` step boots a private desktop Btrfs volume
+three times. The B key requests rollback from the secure-attention menu.
+The logged-in user requests a hostname change through the serial shell.
+The oracle sends Set 2 keys and reads the compositor's scanout to check
+which operation the person sees and approves. The second boot checks the
+rollback selection and retained hostname. The third checks the approved
+hostname and the empty hostname request slot.
+
 The independent `native-boot-server` integration step builds the runner
 and the server image, provisions the selector with a fresh volume UUID
 and boots the same private writable disk twice with 2 GiB of RAM. Each

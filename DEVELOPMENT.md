@@ -712,12 +712,17 @@ The host checks that both disks retain every byte. Run this case with
 steps run before desktop image warming, including on a memo hit. To
 run just the native server oracle from a checkout, invoke
 `td-recipe-eval native-boot-server /absolute/path/to/td-vmm`.
+The `native-deploy-rollback` step boots a private two-deployment desktop
+disk three times with td-vmm. It uses the AT keyboard, captured display
+and ttyS0 to check physical approval and refusal, rollback, hostname
+backoff and persistence. Run it directly with
+`td-recipe-eval native-deploy-rollback /absolute/path/to/td-vmm`.
 The tier then warms the system
 image's inputs and exports the declared Flathub refs into the host's feed (`warm
 --flathub`, APPLICATIONS.md §W.9), which the oracles' guests fetch
 Firefox and its runtime from, then runs
 `qemu-boot-system`, `qemu-boot-audio`,
-`qemu-boot-audio-hotplug`, `qemu-deploy-rollback`, `qemu-admin-update`, `qemu-remote-desktop`,
+`qemu-boot-audio-hotplug`, `qemu-admin-update`, `qemu-remote-desktop`,
 `qemu-boot-live` and `qemu-install-system`, each with a banner saying what it proves, its
 outcome and wall time, recorded in the check history as
 `integration:STEP` (`td-recipe-eval check-history integration`). On its

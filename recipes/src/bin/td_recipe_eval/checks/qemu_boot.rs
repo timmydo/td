@@ -9422,7 +9422,7 @@ impl Qmp {
                         | "v"
                         | "w"
                         | "x"
-                        // `qemu-deploy-rollback`'s `B` and `H`, and the
+                        // `native-deploy-rollback`'s `B` and `H`, and the
                         // letter that ends a request unapproved.
                         | "b"
                         | "h"
@@ -9431,7 +9431,7 @@ impl Qmp {
                         | "u"
                         // The compositor's volume key, before Firefox's tone.
                         | "volumedown"
-                        // `qemu-deploy-rollback`'s Ctrl+Alt+Delete, the
+                        // `native-deploy-rollback`'s Ctrl+Alt+Delete, the
                         // second attention chord.
                         | "delete"
                 )

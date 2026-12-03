@@ -1,5 +1,5 @@
 //! Host-only release update oracle over a disposable overlay of an installation,
-//! and `qemu-deploy-rollback`, which drives request `1d` on the system image.
+//! and `native-deploy-rollback`, which drives request `1d` on the system image.
 use super::{find_qemu, find_qemu_tool, qmp_deadline, qmp_json_path, Qmp, QMP_IO_TIMEOUT};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use td_recipe::{shared, td_boot_protocol};
 pub(crate) mod admin;
 pub(crate) mod desktop;
+mod native;
 
 use crate::atlas::{Slot, Style, PAGE_WIDTH};
 use crate::face::Face;
@@ -111,9 +112,14 @@ fn private_file(path: &Path) -> Result<File> {
         .map_err(|e| format!("create {}: {e}", path.display()))
 }
 
+enum Input {
+    Pipe(ChildStdin),
+    Native(native::Desktop),
+}
+
 struct Guest {
     child: Child,
-    input: ChildStdin,
+    input: Input,
     lines: Option<Receiver<String>>,
     reader: Option<JoinHandle<Result<()>>>,
     qmp: Option<Qmp>,
@@ -293,11 +299,26 @@ impl Guest {
             .stdout(Stdio::piped())
             .stderr(error);
         println!("[qemu-update] boot {pass} accelerator={}", options.accel);
-        let mut child = command
+        let child = command
             .spawn()
             .map_err(|e| format!("start update VM: {e}"))?;
+        Self::from_child(child, log, deadline, |child| {
+            child
+                .stdin
+                .take()
+                .map(Input::Pipe)
+                .ok_or_else(|| "VM has no serial input".into())
+        })
+    }
+
+    fn from_child(
+        mut child: Child,
+        log: File,
+        deadline: Instant,
+        input: impl FnOnce(&mut Child) -> Result<Input>,
+    ) -> Result<Self> {
         let pipes = (|| {
-            let input = child.stdin.take().ok_or("VM has no serial input")?;
+            let input = input(&mut child)?;
             let output = child.stdout.take().ok_or("VM has no serial output")?;
             Ok::<_, String>((input, output))
         })();
@@ -400,10 +421,14 @@ impl Guest {
     }
 
     fn send(&mut self, command: &str) -> Result<()> {
-        self.input
+        let input = match &mut self.input {
+            Input::Native(desktop) => return desktop.command(command, self.deadline),
+            Input::Pipe(pipe) => pipe,
+        };
+        input
             .write_all(command.as_bytes())
-            .and_then(|()| self.input.write_all(b"\n"))
-            .and_then(|()| self.input.flush())
+            .and_then(|()| input.write_all(b"\n"))
+            .and_then(|()| input.flush())
             .map_err(|e| format!("send VM command: {e}"))
     }
 
@@ -485,29 +510,45 @@ impl Guest {
 
     fn key(&mut self, keys: &[&str]) -> Result<()> {
         let end = self.exchange_deadline()?;
-        self.qmp()?.key_chord_until(keys, end)
+        match &self.input {
+            Input::Native(desktop) => desktop.key(keys, end),
+            Input::Pipe(_) => self.qmp()?.key_chord_until(keys, end),
+        }
     }
 
     fn stop(mut self) -> Result<()> {
         let end = self.deadline.min(Instant::now() + Duration::from_secs(30));
-        self.qmp()?.exchange_until(r#"{"execute":"quit"}"#, end)?;
+        match &self.input {
+            Input::Native(desktop) => desktop.cut(end)?,
+            Input::Pipe(_) => {
+                self.qmp()?.exchange_until(r#"{"execute":"quit"}"#, end)?;
+            }
+        }
         self.lines.take();
         loop {
             if let Some(status) = self
                 .child
                 .try_wait()
-                .map_err(|e| format!("wait for QEMU quit: {e}"))?
+                .map_err(|e| format!("wait for VM exit: {e}"))?
             {
                 if !status.success() {
-                    return Err(format!("QEMU quit failed: {status}"));
+                    return Err(format!("VM exit failed: {status}"));
                 }
                 return Ok(());
             }
             if Instant::now() >= end {
-                return Err("QEMU did not exit after quit".into());
+                return Err("VM did not exit after power cut".into());
             }
             thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    fn park_pointer(&mut self, end: Instant) -> Result<()> {
+        // The native machine is keyboard-only. A QEMU tablet can obscure text.
+        if matches!(self.input, Input::Pipe(_)) {
+            self.qmp()?.move_absolute_until(0, 0, end)?;
+        }
+        Ok(())
     }
 
     /// A screendump within `budget` that `accept` takes, captured as fast
@@ -520,18 +561,17 @@ impl Guest {
         mut accept: impl FnMut(&[u8]) -> Result<bool>,
     ) -> Result<Vec<u8>> {
         let end = self.deadline.min(Instant::now() + budget);
-        let filename = qmp_json_path(path)?;
         loop {
             let exchange = self.exchange_deadline()?;
-            self.qmp()?
-                .exchange_until(
-                    &format!(
-                        "{{\"execute\":\"screendump\",\"arguments\":{{\"filename\":{filename}}}}}"
-                    ),
-                    exchange,
-                )
-                .map_err(|error| format!("capture {what}: {error}"))?;
-            let bytes = read_capture(path)?;
+            let bytes = match &self.input {
+                Input::Native(desktop) => desktop.capture(path, exchange)?,
+                Input::Pipe(_) => {
+                    let filename = qmp_json_path(path)?;
+                    self.qmp()?.exchange_until(&format!("{{\"execute\":\"screendump\",\"arguments\":{{\"filename\":{filename}}}}}"), exchange)
+                        .map_err(|error| format!("capture {what}: {error}"))?;
+                    read_capture(path)?
+                }
+            };
             if accept(ppm(&bytes)?)? {
                 return Ok(bytes);
             }
@@ -549,7 +589,7 @@ impl Guest {
         for _ in 0..20 {
             self.key(&["ctrl", "alt", "esc"])?;
             let end = self.exchange_deadline()?;
-            self.qmp()?.move_absolute_until(0, 0, end)?;
+            self.park_pointer(end)?;
             self.screen_until(
                 path,
                 Duration::from_secs(20),
@@ -592,7 +632,7 @@ impl Guest {
             )?;
             self.key(&["ctrl", "alt", "esc"])?;
             let end = self.exchange_deadline()?;
-            self.qmp()?.move_absolute_until(0, 0, end)?;
+            self.park_pointer(end)?;
             let mut shown = false;
             self.screen_until(
                 path,
@@ -901,7 +941,9 @@ fn hostname_denied(guest: &mut Guest, work: &Path, old: &str) -> Result<u64> {
         Requested::Waiting(_) => return Err("a second request was admitted while one waits".into()),
     }
     guest.hostname_prompt(&capture, old, NEW_HOSTNAME, 0)?;
-    println!("[qemu-deploy-rollback] H shows tag 12 for {old} to {NEW_HOSTNAME}, asking for Enter");
+    println!(
+        "[native-deploy-rollback] H shows tag 12 for {old} to {NEW_HOSTNAME}, asking for Enter"
+    );
     guest.decline()?;
     guest.screen_until(
         &capture,
@@ -932,7 +974,7 @@ fn hostname_denied(guest: &mut Guest, work: &Path, old: &str) -> Result<u64> {
         _ => return Err("the backoff did not refuse a request within its window".into()),
     }
     println!(
-        "[qemu-deploy-rollback] a letter pressed first ended the hostname request \
+        "[native-deploy-rollback] a letter pressed first ended the hostname request \
          unwritten; the count reads 1 and the backoff refused the next request"
     );
     Ok(admitted)
@@ -951,7 +993,7 @@ fn hostname_approved(guest: &mut Guest, work: &Path, old: &str, admitted: u64) -
     let capture = work.join("hostname.ppm");
     guest.hostname_menu(&capture, &hostname_row(HOSTNAME_EMPTY, 1))?;
     guest.key(&["esc"])?;
-    println!("[qemu-deploy-rollback] the backoff's count survived the reboot");
+    println!("[native-deploy-rollback] the backoff's count survived the reboot");
     let closes = admitted.saturating_add(FIRST_REFUSAL);
     let mut refused = 0u32;
     let waiting = loop {
@@ -983,7 +1025,7 @@ fn hostname_approved(guest: &mut Guest, work: &Path, old: &str, admitted: u64) -
             }
         }
     };
-    println!("[qemu-deploy-rollback] the backoff refused {refused} requests after the reboot");
+    println!("[native-deploy-rollback] the backoff refused {refused} requests after the reboot");
     guest.hostname_prompt(&capture, old, NEW_HOSTNAME, 1)?;
     guest.approve()?;
     guest.screen_until(
@@ -1012,7 +1054,7 @@ fn hostname_approved(guest: &mut Guest, work: &Path, old: &str, admitted: u64) -
     }
     guest.hostname_menu(&capture, HOSTNAME_EMPTY)?;
     guest.key(&["esc"])?;
-    println!("[qemu-deploy-rollback] Enter saved {NEW_HOSTNAME} and cleared the count");
+    println!("[native-deploy-rollback] Enter saved {NEW_HOSTNAME} and cleared the count");
     Ok(())
 }
 
@@ -1196,7 +1238,7 @@ fn ctrl_alt_delete_opens_attention(guest: &mut Guest, capture: &Path) -> Result<
     let before = boot_id(guest)?;
     guest.key(&["ctrl", "alt", "delete"])?;
     let end = guest.exchange_deadline()?;
-    guest.qmp()?.move_absolute_until(0, 0, end)?;
+    guest.park_pointer(end)?;
     guest.screen_until(
         capture,
         Duration::from_secs(20),
@@ -1218,7 +1260,7 @@ fn ctrl_alt_delete_opens_attention(guest: &mut Guest, capture: &Path) -> Result<
         return Err("Ctrl+Alt+Delete rebooted the guest: its boot_id changed".into());
     }
     println!(
-        "[qemu-deploy-rollback] Ctrl+Alt+Delete opened the attention menu, Escape closed it, \
+        "[native-deploy-rollback] Ctrl+Alt+Delete opened the attention menu, Escape closed it, \
          and the guest did not reboot"
     );
     Ok(())
@@ -1237,7 +1279,7 @@ fn deploy_rollback(guest: &mut Guest, work: &Path, current: &str, previous: &str
     ctrl_alt_delete_opens_attention(guest, &capture)?;
     guest.rollback_prompt(&capture, current, previous)?;
     println!(
-        "[qemu-deploy-rollback] prompt names current {current} and previous {previous}, \
+        "[native-deploy-rollback] prompt names current {current} and previous {previous}, \
          asking for Enter"
     );
     // KEY_ENTER, then KEY_Q, as the control socket's key requests.
@@ -1260,7 +1302,9 @@ fn deploy_rollback(guest: &mut Guest, work: &Path, current: &str, previous: &str
     }
     guest.hold_rollback_prompt(&capture, current, previous, "injected keys")?;
     unchanged(guest, current, previous, "injected keys")?;
-    println!("[qemu-deploy-rollback] injected Enter and letter left the prompt and both selectors");
+    println!(
+        "[native-deploy-rollback] injected Enter and letter left the prompt and both selectors"
+    );
     guest.decline()?;
     guest.screen_until(
         &capture,
@@ -1274,7 +1318,7 @@ fn deploy_rollback(guest: &mut Guest, work: &Path, current: &str, previous: &str
     )?;
     unchanged(guest, current, previous, "a letter pressed first")?;
     println!(
-        "[qemu-deploy-rollback] a letter pressed first ended the request and left both selectors"
+        "[native-deploy-rollback] a letter pressed first ended the request and left both selectors"
     );
     guest.rollback_prompt(&capture, current, previous)?;
     guest.approve()?;
@@ -1290,7 +1334,7 @@ fn deploy_rollback(guest: &mut Guest, work: &Path, current: &str, previous: &str
     guest.key(&["esc"])?;
     unchanged(guest, previous, previous, "the approved rollback")
         .map_err(|_| "the approved rollback did not make previous current".to_string())?;
-    println!("[qemu-deploy-rollback] Enter rolled back to {previous}");
+    println!("[native-deploy-rollback] Enter rolled back to {previous}");
     Ok(())
 }
 
@@ -1299,27 +1343,18 @@ fn deploy_rollback(guest: &mut Guest, work: &Path, current: &str, previous: &str
 /// own, the rollback phase and the first hostname phase, then a reboot
 /// that selects `previous` and the second hostname phase, then a reboot
 /// that reports the new name.
-pub(crate) fn run_deploy_rollback(runner: &crate::check_runner::RecipeCheckRunner) -> Result<()> {
-    println!("[qemu-deploy-rollback] building the system image and the rollback fixture");
-    use std::sync::atomic::AtomicU64;
-    // The tier's selection: KVM, or software emulation when
-    // `TD_QEMU_ACCEL=tcg` asks for it.
-    let accel = match crate::checks::accel::headless_from_env()?.names {
-        ["kvm"] => "kvm",
-        ["tcg"] => "tcg",
-        names => {
-            return Err(format!("qemu-deploy-rollback: no single accelerator in {names:?}").into())
-        }
-    };
+pub(crate) fn run_deploy_rollback(
+    runner: &crate::check_runner::RecipeCheckRunner,
+    vmm: &Path,
+) -> Result<()> {
+    println!("[native-deploy-rollback] building the system image and the rollback fixture");
     let (kernel, selector_template, deployment) = super::build_system(runner)?;
     let (mkfs, btrfs) = super::build_btrfs_tools(runner)?;
     let identity = super::RunVolume::generate()?;
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let scratch = super::Scratch {
-        dir: super::create_qmp_scratch_dir(&std::env::temp_dir(), &SEQ)?,
-    };
-    let initramfs = super::provision_selector(&selector_template, &scratch.dir, &identity)?;
-    let volume = scratch.dir.join("rollback.btrfs");
+    let scratch = super::release_delivery::fixture_temp::TempDir::new("td-rollback")
+        .map_err(|e| format!("create rollback fixture: {e}"))?;
+    let initramfs = super::provision_selector(&selector_template, scratch.path(), &identity)?;
+    let volume = scratch.path().join("rollback.btrfs");
     let fixture = super::create_persistent_volume_layout(
         &deployment,
         &mkfs,
@@ -1338,7 +1373,7 @@ pub(crate) fn run_deploy_rollback(runner: &crate::check_runner::RecipeCheckRunne
     if current == previous {
         return Err("the rollback fixture's current did not differ from previous".into());
     }
-    let work = scratch.dir.join("w");
+    let work = scratch.path().join("w");
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&work)
@@ -1351,15 +1386,14 @@ pub(crate) fn run_deploy_rollback(runner: &crate::check_runner::RecipeCheckRunne
         work,
         timeout: Duration::from_secs(5400),
         rollback: false,
-        accel,
+        accel: "kvm",
     };
     let deadline = Instant::now()
         .checked_add(options.timeout)
         .ok_or("oracle deadline overflow")?;
-    let disk = super::drive_arg(&options.disk, false);
     let run = || -> Result<()> {
         let mut ready = None;
-        let mut guest = Guest::healthy(&options, 1, deadline, &disk, |line| {
+        let mut guest = native::Desktop::boot(vmm, &options, 1, deadline, |line| {
             hostname_ready(&mut ready, line)
         })?;
         let old = ready.ok_or("the first boot reported no TD-HOSTNAME-READY")?;
@@ -1375,7 +1409,7 @@ pub(crate) fn run_deploy_rollback(runner: &crate::check_runner::RecipeCheckRunne
         guest.command("sync")?;
         guest.stop()?;
         let mut ready = None;
-        let mut guest = Guest::healthy(&options, 2, deadline, &disk, |line| {
+        let mut guest = native::Desktop::boot(vmm, &options, 2, deadline, |line| {
             hostname_ready(&mut ready, line)
         })?;
         if ready.as_deref() != Some(old.as_str()) {
@@ -1390,7 +1424,7 @@ pub(crate) fn run_deploy_rollback(runner: &crate::check_runner::RecipeCheckRunne
         guest.command("sync")?;
         guest.stop()?;
         let mut ready = None;
-        let mut guest = Guest::healthy(&options, 3, deadline, &disk, |line| {
+        let mut guest = native::Desktop::boot(vmm, &options, 3, deadline, |line| {
             hostname_ready(&mut ready, line)
         })?;
         if ready.as_deref() != Some(NEW_HOSTNAME) {
@@ -1403,7 +1437,9 @@ pub(crate) fn run_deploy_rollback(runner: &crate::check_runner::RecipeCheckRunne
         }
         guest.hostname_menu(&options.work.join("hostname.ppm"), HOSTNAME_EMPTY)?;
         guest.key(&["esc"])?;
-        println!("[qemu-deploy-rollback] the next boot reported TD-HOSTNAME-READY {NEW_HOSTNAME}");
+        println!(
+            "[native-deploy-rollback] the next boot reported TD-HOSTNAME-READY {NEW_HOSTNAME}"
+        );
         guest.command("sync")?;
         guest.stop()
     };
@@ -1415,20 +1451,23 @@ pub(crate) fn run_deploy_rollback(runner: &crate::check_runner::RecipeCheckRunne
                 "serial-1.log",
                 "serial-2.log",
                 "serial-3.log",
-                "qemu-1.log",
-                "qemu-2.log",
-                "qemu-3.log",
+                "vmm-1.log",
+                "vmm-2.log",
+                "vmm-3.log",
                 "rollback.ppm",
                 "hostname.ppm",
             ] {
                 let _ = fs::copy(options.work.join(name), keep.join(name));
             }
-            eprintln!("[qemu-deploy-rollback] evidence kept in {}", keep.display());
+            eprintln!(
+                "[native-deploy-rollback] evidence kept in {}",
+                keep.display()
+            );
         }
         return Err(error);
     }
     println!(
-        "[qemu-deploy-rollback] PASS (KVM): request 1d's prompt named the pair; \
+        "[native-deploy-rollback] PASS (KVM): request 1d's prompt named the pair; \
          control-socket keys and a letter pressed first committed nothing; Enter rolled \
          back and the next boot selected {previous}; request 1e's prompt named both names, \
          a letter pressed first wrote nothing and counted, the backoff refused and \
