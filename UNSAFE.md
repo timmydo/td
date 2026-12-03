@@ -4441,7 +4441,11 @@ IOAPIC. Disabling or relocating the BAR removes the old slot before a
 new one is registered. The video mapping also outlives the VM.
 The VMX identity map is at 0xff7fc000 and the three
 TSS pages start at 0xff7fd000, below either supported ROM.
-The monitor drives COM1 IRQ 4 and the shared virtio disk and network interrupt on IRQ 11.
+The monitor drives COM1 IRQ 4 and the shared virtio interrupt on IRQ 11.
+Under the bus lock, the playback clock reads bounded descriptor and sample
+ranges through the RAM file, publishes the used entry, then tests interrupt
+suppression and updates IRQ 11. The clock only borrows file descriptors.
+The registered mapping and the vCPU descriptor remain on the vCPU thread.
 The optional i8042 keyboard uses IRQ 1. Its receive thread can change
 that line under the same controller lock as the vCPU port handler.
 It receives neither a vCPU descriptor nor access to guest memory.

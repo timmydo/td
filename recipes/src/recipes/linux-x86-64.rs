@@ -216,6 +216,7 @@ const CONFIG: &[&str] = &[
     "CONFIG_SOUND=y",
     "CONFIG_SND=y",
     "CONFIG_SND_PCM=y",
+    "CONFIG_SND_VIRTIO=y",
     "# CONFIG_SND_PCM_OSS is not set",
     "CONFIG_SND_PCI=y",
     "CONFIG_SND_HDA_INTEL=y",

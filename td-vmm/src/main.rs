@@ -11,6 +11,7 @@ mod network;
 mod optical;
 mod screen;
 mod serial;
+mod sound;
 mod vbe;
 mod virtio;
 
@@ -78,7 +79,7 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--net isolated|pair-server|pair-client] [--cloud azure|ec2] [--control SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--serial-input SOCKET] [--memory-mib 256..4096]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--net isolated|pair-server|pair-client] [--cloud azure|ec2] [--control SOCKET] [--sound silent|NEW-WAV] [--screen SOCKET] [--keyboard SOCKET] [--serial-input SOCKET] [--memory-mib 256..4096]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -91,6 +92,7 @@ fn run() -> io::Result<()> {
     let mut cloud = None;
     let mut control = None;
     let mut screen = None;
+    let mut sound = None;
     let mut keyboard = None;
     let mut serial_input = None;
     let mut memory_mib = None;
@@ -143,6 +145,8 @@ fn run() -> io::Result<()> {
             serial_input = Some(path);
         } else if flag == "--keyboard" && keyboard.is_none() {
             keyboard = Some(path);
+        } else if flag == "--sound" && sound.is_none() {
+            sound = Some(path);
         } else if flag == "--screen" && screen.is_none() {
             screen = Some(path);
         } else if flag == "--control" && control.is_none() {
@@ -180,11 +184,17 @@ fn run() -> io::Result<()> {
             "OVMF requires a boot medium and does not accept --cloud",
         ));
     }
+    let bytes = memory_mib.unwrap_or(256) << 20;
     let mut bus = virtio::Bus::new(medium, companion, nic)?;
+    if let Some(path) = sound {
+        bus.sound = Some(sound::Device::new(
+            (path != "silent").then(|| Path::new(&path)),
+            bytes.min(boot::LOW_LIMIT),
+        )?);
+    }
     if ovmf {
         bus.enable_firmware_chipset();
     }
-    let bytes = memory_mib.unwrap_or(256) << 20;
     let mut memory = kvm::Ram::new(if bytes > boot::LOW_LIMIT {
         boot::HIGH_BASE + (bytes - boot::LOW_LIMIT)
     } else {

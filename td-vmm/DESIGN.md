@@ -160,6 +160,22 @@ after the kernel mounts the attached image and td-util reads its expected
 sentinel. Its device interface is specified by
 [Virtio 1.2](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html).
 
+## Sound
+
+`--sound silent` adds a modern virtio PCI sound device. Linux uses its
+built-in virtio-snd driver to publish one playback PCM. It accepts
+48 kHz stereo signed 16-bit little-endian frames. There are no capture
+streams or mixer controls. `--sound PATH` exclusively creates a private
+WAV file and records the frames as each period plays. The monitor caps
+the capture at 768 MiB. The monitor and guest never open a host audio device.
+
+The device has a 4 KiB memory BAR, four split queues and one shared INTx
+line. The driver supplies the descriptor, available and used ring addresses
+separately. Every ring and buffer must fit in one guest RAM region. A
+timer consumes one playback request per period under the same bus lock as
+the vCPU. It accesses guest memory through bounded positional file I/O,
+publishes the completion and updates IRQ 11 if the driver requested it.
+
 ## Isolated guest network
 
 `--net isolated` attaches a legacy virtio-net PCI function in slot 3 for direct boot or slot 4 for firmware boot.
@@ -291,11 +307,13 @@ The guest has no access to this host endpoint.
 Only `src/kvm.rs` can enter the kernel through raw calls, adopt a newly
 created descriptor, or borrow a mapping as bytes. It opens the fixed
 `/dev/kvm` path without following its final link, verifies character
-device 10:232 and API 12, and passes only value-pinned requests. Only the vCPU thread enters the vCPU. The link, keyboard and serial receivers can set their respective VM IRQ levels. The registered RAM mapping outlives
+device 10:232 and API 12, and passes only value-pinned requests. Only the vCPU thread enters the vCPU. The audio clock and the link, keyboard and serial receivers can set their respective VM IRQ levels. The registered RAM mapping outlives
 both descriptors. Userspace borrows RAM before registration and the
 vCPU run page between synchronous runs. All exit-data ranges are checked
 against the mapping. The optional disk is an explicitly named regular file. Virtio uses
-positioned reads and writes on the memory file after the vCPU exits. The
+positioned reads and writes on the memory file. The playback timer serves
+the transmit queue concurrently with guest execution. Other queues run
+on vCPU exits. The
 display worker reads only the direct-boot framebuffer aperture or the
 dedicated firmware video buffer through a cloned descriptor. A client supplies no address or length. No
 Rust slice aliases memory registered with KVM. The syscall inventory is recorded in

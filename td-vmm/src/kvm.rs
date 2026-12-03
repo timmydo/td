@@ -431,6 +431,7 @@ pub(super) fn execute(
     let key_socket = keyboard.map(crate::input_endpoint).transpose()?;
     let serial_socket = serial_input.map(crate::input_endpoint).transpose()?;
     let receiver = bus.receiver()?;
+    let has_sound = bus.sound.is_some();
     let firmware = match &mut boot {
         Boot::Ovmf(crate::firmware::Image { vars, .. }) => Some((
             crate::firmware::Platform::new(ram.0.len, bus.boot_order),
@@ -445,6 +446,7 @@ pub(super) fn execute(
             .as_ref()
             .map(|_| crate::keyboard::Keyboard::default()),
         consumed: std::sync::Condvar::new(),
+        sound_changed: std::sync::Condvar::new(),
         stopped: std::sync::atomic::AtomicBool::new(false),
     };
     let mem = &ram.1;
@@ -466,6 +468,14 @@ pub(super) fn execute(
                     set_irq(&vm, [4, u32::from(level)])
                 }) {
                     eprintln!("td-vmm: serial receiver: {e}");
+                    std::process::exit(1);
+                }
+            })?;
+        }
+        if has_sound {
+            std::thread::Builder::new().spawn_scoped(scope, || {
+                if let Err(e) = shared.sound_clock(&vm, mem) {
+                    eprintln!("td-vmm: audio clock: {e}");
                     std::process::exit(1);
                 }
             })?;
@@ -500,6 +510,7 @@ impl Drop for StopReceivers<'_> {
             .stopped
             .store(true, std::sync::atomic::Ordering::Release);
         self.0.consumed.notify_all();
+        self.0.sound_changed.notify_all();
     }
 }
 
@@ -508,6 +519,7 @@ struct SharedBus {
     keyboard: Option<crate::keyboard::Keyboard>,
     bus: std::sync::Mutex<crate::virtio::Bus>,
     consumed: std::sync::Condvar,
+    sound_changed: std::sync::Condvar,
     stopped: std::sync::atomic::AtomicBool,
 }
 impl SharedBus {
@@ -516,6 +528,37 @@ impl SharedBus {
             .lock()
             .map_err(|_| invalid("virtio bus lock poisoned"))
     }
+    fn sound_clock(&self, vm: &File, mem: &File) -> io::Result<()> {
+        use std::{sync::atomic::Ordering, time::Instant};
+        let mut bus = self.lock()?;
+        while !self.stopped.load(Ordering::Acquire) {
+            if let Some(deadline) = bus.sound.as_ref().and_then(|s| s.deadline()) {
+                let now = Instant::now();
+                if now >= deadline {
+                    let before = bus.irq();
+                    if let Some(sound) = &mut bus.sound {
+                        sound.complete_period(mem)?;
+                    }
+                    if before != bus.irq() {
+                        set_irq(vm, bus.irq())?;
+                    }
+                    continue;
+                }
+                bus = self
+                    .sound_changed
+                    .wait_timeout(bus, deadline - now)
+                    .map_err(|_| invalid("audio timer lock poisoned"))?
+                    .0;
+            } else {
+                bus = self
+                    .sound_changed
+                    .wait(bus)
+                    .map_err(|_| invalid("audio timer lock poisoned"))?;
+            }
+        }
+        Ok(())
+    }
+
     fn listen(&self, socket: std::os::unix::net::UnixDatagram, vm: &File) -> io::Result<()> {
         use std::sync::atomic::Ordering;
         // One extra byte distinguishes an oversized datagram from an MTU-sized one.
@@ -599,7 +642,11 @@ fn run_cpu(
                         let mut bus = shared.lock()?;
                         let pending = bus.pending();
                         let before = bus.irq();
+                        let deadline = bus.sound.as_ref().and_then(|s| s.deadline());
                         bus.port(port, word, direction == 0, mem)?;
+                        if deadline != bus.sound.as_ref().and_then(|s| s.deadline()) {
+                            shared.sound_changed.notify_one();
+                        }
                         if let Some(display) = display.as_deref_mut() {
                             if let Some(offset) = bus.display_config(port) {
                                 display.card.config(offset, word, direction == 0);
@@ -664,6 +711,20 @@ fn run_cpu(
                     .ok_or_else(|| invalid("invalid MMIO size"))?;
                 if write == 0 {
                     data.fill(0xff);
+                }
+                {
+                    let mut bus = shared.lock()?;
+                    let before = bus.irq();
+                    if let Some(sound) = &mut bus.sound {
+                        let deadline = sound.deadline();
+                        sound.access(addr, data, write != 0, mem)?;
+                        if sound.deadline() != deadline {
+                            shared.sound_changed.notify_one();
+                        }
+                    }
+                    if before != bus.irq() {
+                        set_irq(vm, bus.irq())?;
+                    }
                 }
                 if let Some((_, vars)) = &mut firmware {
                     vars.access(addr, data, write != 0);

@@ -1,7 +1,7 @@
 //! Legacy virtio PCI transport shared by disk and Ethernet functions.
 use crate::{block::Block, invalid, network};
 use std::{fs::File, io, os::unix::fs::FileExt, path::Path};
-const QUEUE: u16 = 128;
+pub(super) const QUEUE: u16 = 128;
 const BAR_SIZE: u16 = 64;
 const IRQ: u8 = 11;
 pub(super) enum Medium {
@@ -31,9 +31,14 @@ struct Device {
 #[derive(Clone, Copy, Default)]
 struct Queue {
     pfn: u32,
+    cursor: Cursor,
+}
+#[derive(Clone, Copy, Default)]
+pub(super) struct Cursor {
     avail: u16,
     used: u16,
 }
+
 pub(super) struct Bus {
     address: u32,
     firmware: bool,
@@ -41,6 +46,7 @@ pub(super) struct Bus {
     incoming: [u8; network::MAX_PACKET],
     pending: usize,
     slots: [Option<Device>; 3],
+    pub(super) sound: Option<crate::sound::Device>,
 }
 
 impl Bus {
@@ -82,6 +88,7 @@ impl Bus {
             None => None,
         };
         Ok(Self {
+            sound: None,
             address: 0,
             firmware: false,
             boot_order,
@@ -168,7 +175,10 @@ impl Bus {
             d.command & 0x400 == 0
                 && (d.irq || (matches!(d.backend, Backend::Network(_)) && self.pending()))
         });
-        [u32::from(IRQ), u32::from(asserted)]
+        [
+            u32::from(IRQ),
+            u32::from(asserted || self.sound.as_ref().is_some_and(|s| s.interrupt())),
+        ]
     }
 
     pub(super) fn port(
@@ -179,7 +189,7 @@ impl Bus {
         mem: &File,
     ) -> io::Result<()> {
         self.deliver(mem)?;
-        if self.slots.iter().all(Option::is_none) {
+        if self.slots.iter().all(Option::is_none) && self.sound.is_none() {
             return Ok(());
         }
         if port == 0xcf8 && word.len() == 4 {
@@ -208,6 +218,11 @@ impl Bus {
                     };
                     if let Some(Some(device)) = self.slots.get_mut(index) {
                         device.config(offset, word, read)?;
+                    }
+                }
+                0x80003000 => {
+                    if let Some(sound) = &mut self.sound {
+                        sound.config(offset, word, read, mem)?;
                     }
                 }
                 _ => {}
@@ -398,35 +413,71 @@ impl Queue {
         &mut self,
         mem: &File,
         limit: u16,
-        mut service: impl FnMut(&[Descriptor]) -> io::Result<u32>,
+        service: impl FnMut(&[Descriptor]) -> io::Result<u32>,
     ) -> io::Result<bool> {
         if self.pfn == 0 {
             return Ok(false);
         }
 
-        let ram_size = mem.metadata()?.len();
         let table = u64::from(self.pfn) << 12;
         let avail = table + u64::from(QUEUE) * 16;
         let used = (avail + 6 + u64::from(QUEUE) * 2 + 4095) & !4095;
-        checked(
-            ram_size,
+        self.cursor.drain(
+            mem,
+            Ring {
+                table,
+                avail,
+                used,
+                size: QUEUE,
+            },
+            limit,
+            service,
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Ring {
+    pub(super) table: u64,
+    pub(super) avail: u64,
+    pub(super) used: u64,
+    pub(super) size: u16,
+}
+
+impl Cursor {
+    pub(super) fn drain(
+        &mut self,
+        mem: &File,
+        ring: Ring,
+        limit: u16,
+        mut service: impl FnMut(&[Descriptor]) -> io::Result<u32>,
+    ) -> io::Result<bool> {
+        let Ring {
             table,
-            (used - table) as usize + 4 + usize::from(QUEUE) * 8,
-        )?;
-        let notify = u16::from_le_bytes(read_at(mem, avail)?) & 1 == 0;
+            avail,
+            used,
+            size,
+        } = ring;
+        if size == 0 || !size.is_power_of_two() || size > QUEUE {
+            return Err(invalid("invalid virtio queue size"));
+        }
+        let ram_size = mem.metadata()?.len();
+        checked(ram_size, table, usize::from(size) * 16)?;
+        checked(ram_size, avail, 6 + usize::from(size) * 2)?;
+        checked(ram_size, used, 6 + usize::from(size) * 8)?;
         let end = u16::from_le_bytes(read_at(mem, avail + 2)?);
-        if end.wrapping_sub(self.avail) > QUEUE {
+        if end.wrapping_sub(self.avail) > size {
             return Err(invalid("virtio queue overrun"));
         }
         let count = end.wrapping_sub(self.avail).min(limit);
         for _ in 0..count {
             let head =
-                u16::from_le_bytes(read_at(mem, avail + 4 + u64::from(self.avail % QUEUE) * 2)?);
+                u16::from_le_bytes(read_at(mem, avail + 4 + u64::from(self.avail % size) * 2)?);
             let mut chain = [Descriptor::default(); QUEUE as usize];
             let mut index = head;
             let mut n = 0usize;
             loop {
-                if index >= QUEUE {
+                if index >= size || n >= usize::from(size) {
                     return Err(invalid("virtio descriptor index outside queue"));
                 }
                 let raw: [u8; 16] = read_at(mem, table + u64::from(index) * 16)?;
@@ -452,7 +503,7 @@ impl Queue {
                 .get(..n)
                 .ok_or_else(|| invalid("invalid chain size"))?;
             let len = service(chain)?;
-            let item = used + 4 + u64::from(self.used % QUEUE) * 8;
+            let item = used + 4 + u64::from(self.used % size) * 8;
 
             mem.write_all_at(&u32::from(head).to_le_bytes(), item)?;
             mem.write_all_at(&len.to_le_bytes(), item + 4)?;
@@ -460,7 +511,13 @@ impl Queue {
             self.used = self.used.wrapping_add(1);
             mem.write_all_at(&self.used.to_le_bytes(), used + 2)?;
         }
-        Ok(notify && count != 0)
+        if count == 0 {
+            return Ok(false);
+        }
+        // A running driver can unmask interrupts and recheck used.idx while
+        // the audio clock is servicing its request.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        Ok(u16::from_le_bytes(read_at(mem, avail)?) & 1 == 0)
     }
 }
 #[derive(Clone, Copy, Default)]
@@ -485,7 +542,7 @@ pub(super) fn read_at<const N: usize>(mem: &File, addr: u64) -> io::Result<[u8; 
     mem.read_exact_at(&mut b, addr)?;
     Ok(b)
 }
-fn store(b: &mut [u8], start: usize, data: &[u8]) -> io::Result<()> {
+pub(super) fn store(b: &mut [u8], start: usize, data: &[u8]) -> io::Result<()> {
     b.get_mut(start..)
         .and_then(|b| b.get_mut(..data.len()))
         .ok_or_else(|| invalid("PCI register out of range"))?
@@ -498,7 +555,7 @@ pub(super) fn part<const N: usize>(b: &[u8], start: usize) -> io::Result<[u8; N]
         .and_then(|r| r.try_into().ok())
         .ok_or_else(|| invalid("short device register"))
 }
-fn value(b: &[u8]) -> io::Result<u32> {
+pub(super) fn value(b: &[u8]) -> io::Result<u32> {
     let mut v = [0; 4];
     store(&mut v, 0, b)?;
     Ok(u32::from_le_bytes(v))
@@ -508,6 +565,30 @@ fn value(b: &[u8]) -> io::Result<u32> {
 mod tests {
     use super::*;
     use std::fs;
+    #[test]
+    fn interrupt_suppression_is_sampled_after_completion() -> io::Result<()> {
+        let root = td_fs::TempDir::new("virtio-suppression")?;
+        let mem = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(root.path().join("ram"))?;
+        mem.set_len(128)?;
+        let ring = Ring {
+            table: 0,
+            avail: 32,
+            used: 64,
+            size: 1,
+        };
+        mem.write_all_at(&[1, 0, 1, 0], 32)?;
+        assert!(Cursor::default().drain(&mem, ring, 1, |_| {
+            mem.write_all_at(&[0, 0], 32)?;
+            Ok(0)
+        })?);
+        assert_eq!(read_at::<2>(&mem, 66)?, [1, 0]);
+        Ok(())
+    }
+
     #[test]
     fn dma_accepts_each_ram_bank_and_rejects_the_aperture() {
         let low = crate::boot::LOW_LIMIT as u64;
