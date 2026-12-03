@@ -1,12 +1,13 @@
 //! Physical keyboard, scanout, ttyS0 and power for the native desktop oracle.
 use super::{Guest, Input, Options, Result};
-use crate::checks::qemu_boot::{native_server::child, release_delivery::fixture_temp::TempDir};
+use crate::checks::qemu_boot::{
+    native_input, native_server::child, release_delivery::fixture_temp::TempDir,
+};
 use std::{
     fs,
     os::unix::net::UnixDatagram,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -22,12 +23,6 @@ pub(super) struct Desktop {
 fn error(context: &str, cause: impl std::fmt::Display) -> String {
     td_engine::allocation::format(format_args!("{context}: {cause}")).unwrap_or_default()
 }
-fn time_left(end: Instant) -> Result<Duration> {
-    end.checked_duration_since(Instant::now())
-        .filter(|t| !t.is_zero())
-        .ok_or_else(|| error("native desktop", "deadline reached"))
-}
-
 impl Desktop {
     pub(super) fn boot(
         vmm: &Path,
@@ -98,52 +93,14 @@ impl Desktop {
         Guest::from_child(machine, log, deadline, |_| Ok(Input::Native(desktop)))
     }
 
-    fn send(&self, path: &Path, bytes: &[u8], end: Instant) -> Result<()> {
-        self.tx
-            .set_write_timeout(Some(time_left(end)?))
-            .map_err(|e| error("set desktop input timeout", e))?;
-        if self
-            .tx
-            .send_to(bytes, path)
-            .map_err(|e| error("send desktop input", e))?
-            != bytes.len()
-        {
-            return Err(error("desktop input", "short datagram"));
-        }
-        Ok(())
-    }
     pub(super) fn command(&self, command: &str, end: Instant) -> Result<()> {
-        for chunk in command.as_bytes().chunks(4096) {
-            self.send(&self.serial, chunk, end)?;
-        }
-        self.send(&self.serial, b"\n", end)
+        native_input::line(&self.tx, &self.serial, command, end)
     }
     pub(super) fn cut(&self, end: Instant) -> Result<()> {
-        self.send(&self.control, b"stop", end)
+        native_input::send(&self.tx, &self.control, b"stop", end)
     }
     pub(super) fn key(&self, keys: &[&str], end: Instant) -> Result<()> {
-        for release in [false, true] {
-            for i in 0..keys.len() {
-                let at = if release { keys.len() - 1 - i } else { i };
-                let (extended, code) = match keys.get(at).copied() {
-                    Some("ctrl") => (0, 0x14),
-                    Some("alt") => (0, 0x11),
-                    Some("esc") => (0, 0x76),
-                    Some("ret") => (0, 0x5a),
-                    Some("delete") => (2, 0x71),
-                    Some("b") => (0, 0x32),
-                    Some("h") => (0, 0x33),
-                    Some("q") => (0, 0x15),
-                    Some("u") => (0, 0x3c),
-                    _ => return Err(error("native keyboard", "unsupported key")),
-                };
-                self.send(&self.keyboard, &[extended | u8::from(release), code], end)?;
-            }
-            if !release {
-                thread::sleep(time_left(end)?.min(Duration::from_millis(40)));
-            }
-        }
-        Ok(())
+        native_input::key(&self.tx, &self.keyboard, keys, end)
     }
     pub(super) fn capture(&self, path: &Path, end: Instant) -> Result<Vec<u8>> {
         let bytes = crate::checks::qemu_boot::native_console::screen(&self.screen, end)?;

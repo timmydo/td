@@ -2116,22 +2116,18 @@ pub(super) fn cold_boots(
     installed: &Installed<'_>,
     run: &ColdBoots<'_>,
 ) -> Result<BootResult, String> {
-    cold_boots_inner(qemu, firmware, target, installed, run, None)
+    cold_boots_inner(
+        native_live::Monitor::Qemu(qemu),
+        firmware,
+        target,
+        installed,
+        run,
+        None,
+    )
 }
 
-pub(super) fn cold_boots_existing(
-    qemu: &str,
-    firmware: &Firmware<'_>,
-    target: &TargetDisk,
-    installed: &Installed<'_>,
-    run: &ColdBoots<'_>,
-    previous: &BootResult,
-) -> Result<BootResult, String> {
-    cold_boots_inner(qemu, firmware, target, installed, run, Some(previous))
-}
-
-fn cold_boots_inner(
-    qemu: &str,
+pub(super) fn cold_boots_inner(
+    monitor: native_live::Monitor<'_>,
     firmware: &Firmware<'_>,
     target: &TargetDisk,
     installed: &Installed<'_>,
@@ -2175,8 +2171,7 @@ fn cold_boots_inner(
         };
         boot_plan.shell = steps.as_deref();
         println!("   [{label}] cold system boot {count}, {name} media detached");
-        let result = boot_source(
-            qemu,
+        let result = monitor.boot(
             BootSource::Firmware {
                 code: firmware.code,
                 vars: &vars,
@@ -2200,11 +2195,15 @@ fn cold_boots_inner(
             "   [{label}] {name} cold boot {count} console tail: {} bytes",
             result.console.len()
         );
-        validate_installed_as(
+        validate_installed_display(
             &result,
             &device,
             installed,
             count == 1 && previous.is_none(),
+            match monitor {
+                native_live::Monitor::Qemu(_) => "virtio_gpu",
+                native_live::Monitor::Native(_) => "simpledrm",
+            },
         )?;
         if let Some(previous) = previous {
             require_same_identity(previous, &result, "before reinstall", "after reinstall")?;
@@ -2306,6 +2305,16 @@ pub(super) fn validate_installed_as(
     installed: &Installed<'_>,
     fresh: bool,
 ) -> Result<(), String> {
+    validate_installed_display(result, device, installed, fresh, "virtio_gpu")
+}
+
+fn validate_installed_display(
+    result: &BootResult,
+    device: &str,
+    installed: &Installed<'_>,
+    fresh: bool,
+    expected_driver: &str,
+) -> Result<(), String> {
     let Installed {
         uuid,
         id,
@@ -2385,7 +2394,7 @@ pub(super) fn validate_installed_as(
     if let Some(zone) = zone {
         require_clock_zone(result, zone)?;
     }
-    validate_compositor_boot(result)
+    validate_compositor_boot(result, expected_driver)
 }
 
 /// The compositor's clock line as td-svc copies the `[wayland]` unit's

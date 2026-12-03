@@ -1,35 +1,17 @@
-//! `qemu-boot-live`: the production live profile boots from its own medium
+//! `native-boot-live`: the production live profile boots from its own medium
 //! into the graphical session, opens the installer wizard, and a person's
 //! keys carry it through the destination and settings pages to the
 //! installation service's review, back, to a second review, and through
 //! the compositor's consent to an installed disk (td-install/INSTALLER.md
 //! increment 6, and increment 7's firmware boot of the medium).
 //!
-//! The medium is `build-iso`'s, composed by the same function from the same
-//! verified store deployment, and firmware boots it as USB mass storage:
-//! the run's private copy of the firmware's variables holds one boot entry, the medium's removable
-//! loader with the autotest and wizard-evidence tokens as its load options,
-//! which the kernel appends to its built-in command line and the live
-//! selector hands on. The selector finds, mounts and verifies the medium,
-//! and an empty sparse disk after it is the only eligible destination.
-//!
-//! Once the live session says the wizard is ready, every key is pressed
-//! through QEMU's emulated keyboard only after td-setup says it showed the
-//! state that key is for, so a key cannot land on a page or field it was
-//! not meant for. When td-setup says the service released the review it
-//! left, and again when it asks for consent to the second, QEMU's own count
-//! of writes, discards and zone appends on the target must be zero.
-//! Consent is given as a person gives it: the secure attention chord, the
-//! menu's `I`, and Enter only once the compositor's prompt shows, pixel for
-//! pixel and nothing else, exactly the disk, its size and serial, the host,
-//! the account and the deployment's prefix reviewed (Enter again while the
-//! prompt stays and nothing is written, since the compositor drops an Enter
-//! stamped before its receipt); then Escape from the installed notice, by
-//! which the target must have been written. Once td-setup says the
-//! installation completed, Return asks for its restart, and the live phase
-//! ends only when the guest has torn down in order, the kernel restarting
-//! rather than powering off, and QEMU has left by itself under `-no-reboot`;
-//! the target must then hold the installer's whole GPT layout.
+//! The native run boots the same hybrid image as build-iso through the
+//! optical drive. A private EFI boot entry carries the autotest and setup
+//! evidence tokens through the unmodified kernel and live selector.
+//! The host types on the AT keyboard as each wizard page appears. It checks
+//! the private target for writes after withdrawal and before confirmation,
+//! then requires the guest to complete an orderly restart and verifies both
+//! GPT copies on the installed disk.
 //!
 //! With the medium detached, the installed disk then cold-boots through
 //! firmware twice, alone and then renamed behind a decoy disk, and each boot
@@ -43,8 +25,8 @@
 //! file it wrote into that same home on the first.
 use super::build_iso::{live_medium, LiveMedium};
 use super::install::{
-    cold_boots, image_volume_identity, installation_timeout, system_target_capacity, ColdBoots,
-    Firmware, Installed, TargetDisk,
+    cold_boots_inner, image_volume_identity, installation_timeout, system_target_capacity,
+    ColdBoots, Firmware, Installed, TargetDisk,
 };
 use super::recovery_screen::KeyGlyphs;
 use super::setup_input::{typed, Act, KeyCell, SetupStep, INSTALL_TIMEOUT, STEP_TIMEOUT};
@@ -55,7 +37,7 @@ const TD_SETUP_LIVE_MARKER: &str = td_recipe::shared::TD_SETUP_LIVE_MARKER;
 /// The live volume is half of RAM and the live session runs on the rest.
 const LIVE_MEMORY_MIB: &str = "4096";
 /// The destination the wizard should list: the only virtio disk. The
-/// medium, USB storage attached read-only, is excluded twice: as the
+/// medium, attached read-only, is excluded twice: as the
 /// source's disk and as unwritable.
 const TARGET_KERNEL_NAME: &str = "vda";
 const USERNAME: &str = "dana";
@@ -110,11 +92,11 @@ impl WizardStorage {
     }
 }
 
-/// One live boot of `iso` through firmware as USB mass storage, the
+/// One live boot of `iso` through firmware, with the
 /// wizard driven through `wizard` onto `target`, a disk of `capacity`
 /// bytes, to the restart its completion page asks for.
 pub(super) struct LiveRun<'a> {
-    pub(super) qemu: &'a str,
+    pub(super) monitor: native_live::Monitor<'a>,
     pub(super) code: &'a Path,
     pub(super) vars: &'a Path,
     pub(super) iso: &'a Path,
@@ -137,8 +119,7 @@ pub(super) fn drive_wizard(run: &LiveRun<'_>) -> Result<BootResult, String> {
         autotest_wait_token(timeout),
         td_recipe::shared::SETUP_INPUT_CMDLINE_TOKEN
     );
-    let result = boot_source(
-        run.qemu,
+    let result = run.monitor.boot(
         BootSource::LiveSetup {
             code: run.code,
             vars: run.vars,
@@ -215,10 +196,7 @@ fn require_build_reported(result: &BootResult, what: &str) -> Result<(), String>
     Ok(())
 }
 
-pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
-    let qemu = find_qemu()?;
-    // Found before the long live run, which the cold boots follow.
-    let (code, vars) = efi::firmware(&qemu)?;
+pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
     let (kernel, selector, deployment) = build_system(runner)?;
     // The bar draws in the image's outline face: the oracle draws the
     // expected text from the same recipe's regular style, before the long
@@ -236,6 +214,8 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
     let scratch = Scratch {
         dir: create_scratch_dir(runner.scratch_dir(), &SEQ)?,
     };
+    let (code, vars) = native_server::firmware(runner, &scratch.dir)?;
+    let monitor = native_live::Monitor::Native(vmm);
     let assembled = scratch.dir.join("deployment");
     td_engine::boot_info_source::assemble(&deployment, &assembled, &oracle_build())?;
     let LiveMedium {
@@ -257,9 +237,9 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
     let target_name = "target.raw";
     let capacity = system_target_capacity(payload_bytes)?;
     let target = TargetDisk::with_capacity(&scratch.dir, target_name, capacity)?;
-    println!("   [qemu-boot-live] booting deployment {id} live from its medium through firmware");
+    println!("   [native-boot-live] booting deployment {id} live from its medium through firmware");
     let live_session = drive_wizard(&LiveRun {
-        qemu: &qemu,
+        monitor,
         code: &code,
         vars: &vars,
         iso: &iso,
@@ -268,7 +248,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
         tpm_socket: None,
         keep_console: None,
         scratch: &scratch.dir,
-        label: "qemu-boot-live",
+        label: "native-boot-live",
     })?;
     require_build_reported(&live_session, "the live session")?;
     require_partitioned(&scratch.dir.join(target_name), capacity)?;
@@ -276,8 +256,8 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
     // through firmware, as the account and host it was given.
     let uuid = image_volume_identity(&scratch.dir.join(target_name))?;
     let zone_on_bar = |pixels: &[u8]| zone_text.ends(pixels);
-    let before_reinstall = cold_boots(
-        &qemu,
+    let before_reinstall = cold_boots_inner(
+        monitor,
         &Firmware {
             code: &code,
             vars: &vars,
@@ -297,13 +277,14 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
                 env::var("TD_QEMU_BOOT_TIMEOUT_SECS").ok().as_deref(),
                 900,
             ),
-            label: "qemu-boot-live",
+            label: "native-boot-live",
             screen: Some(ScreenExpect {
                 what: "the status bar's clock in the configured zone",
                 check: &zone_on_bar,
             }),
             session: true,
         },
+        None,
     )?;
     require_build_reported(&before_reinstall, "the installed system")?;
     let reinstall_wizard = Wizard {
@@ -311,7 +292,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
         ..LIVE_WIZARD
     };
     drive_wizard(&LiveRun {
-        qemu: &qemu,
+        monitor,
         code: &code,
         vars: &vars,
         iso: &iso,
@@ -320,13 +301,13 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
         tpm_socket: None,
         keep_console: None,
         scratch: &scratch.dir,
-        label: "qemu-reinstall-live",
+        label: "native-reinstall-live",
     })?;
     if image_volume_identity(&scratch.dir.join(target_name))? != uuid {
         return Err("reinstall changed the existing volume UUID".into());
     }
-    super::install::cold_boots_existing(
-        &qemu,
+    cold_boots_inner(
+        monitor,
         &Firmware {
             code: &code,
             vars: &vars,
@@ -346,16 +327,16 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
                 env::var("TD_QEMU_BOOT_TIMEOUT_SECS").ok().as_deref(),
                 900,
             ),
-            label: "qemu-reinstall-live",
+            label: "native-reinstall-live",
             screen: None,
             session: true,
         },
-        &before_reinstall,
+        Some(&before_reinstall),
     )?;
     println!(
-        "PASS: USB firmware boot, wizard confirmation, installation and two cold boots; \
+        "PASS: optical firmware boot, wizard confirmation, installation and two cold boots; \
          preserving reinstall and two more cold boots retained volume {uuid}, \
-         {USERNAME}@{HOSTNAME}, timezone {ZONE} and the personal file's bytes and inode"
+         {USERNAME}@{HOSTNAME}, timezone {ZONE} and the personal file's bytes and home directory inode"
     );
     Ok(())
 }

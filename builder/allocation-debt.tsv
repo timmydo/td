@@ -461,7 +461,7 @@ recipes/src/bin/td-recipe-eval.rs	allocating-conversion	3
 recipes/src/bin/td-recipe-eval.rs	allocation-macro	7
 recipes/src/bin/td_recipe_eval/check_runner.rs	allocating-constructor	2
 recipes/src/bin/td_recipe_eval/check_runner.rs	allocating-conversion	237
-recipes/src/bin/td_recipe_eval/check_runner.rs	allocation-macro	333
+recipes/src/bin/td_recipe_eval/check_runner.rs	allocation-macro	332
 recipes/src/bin/td_recipe_eval/check_runner.rs	unchecked-growth-or-clone	144
 recipes/src/bin/td_recipe_eval/checks/accel.rs	allocating-conversion	2
 recipes/src/bin/td_recipe_eval/checks/accel.rs	allocation-macro	8
@@ -530,8 +530,8 @@ recipes/src/bin/td_recipe_eval/checks/qemu_boot/server_image.rs	allocating-const
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/server_image.rs	allocating-conversion	15
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/server_image.rs	allocation-macro	56
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/server_image.rs	unchecked-growth-or-clone	26
-recipes/src/bin/td_recipe_eval/checks/qemu_boot/setup_input.rs	allocating-conversion	7
-recipes/src/bin/td_recipe_eval/checks/qemu_boot/setup_input.rs	allocation-macro	10
+recipes/src/bin/td_recipe_eval/checks/qemu_boot/setup_input.rs	allocating-conversion	6
+recipes/src/bin/td_recipe_eval/checks/qemu_boot/setup_input.rs	allocation-macro	9
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/setup_input.rs	heap-owner	1
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/setup_input.rs	unchecked-growth-or-clone	2
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/test_iso.rs	allocating-conversion	8

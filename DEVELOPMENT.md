@@ -722,13 +722,16 @@ with the real admin daemon, SSH server, physical approval and automatic
 rollback. It runs six boots on a private disk. `publish --test` builds
 td-vmm from the checkout and runs the same local oracle. The separate
 operator command `qemu-admin-update --public` retains its public network.
+The `native-boot-live` step drives the graphical installer from the production
+optical medium and checks the detached system twice both before and after
+a preserving reinstall. Run it directly with
+`td-recipe-eval native-boot-live /absolute/path/to/td-vmm`.
 The tier then warms the system
 image's inputs and exports the declared Flathub refs into the host's feed (`warm
 --flathub`, APPLICATIONS.md §W.9), which the oracles' guests fetch
 Firefox and its runtime from, then runs
 `qemu-boot-system`, `qemu-boot-audio`,
-`qemu-boot-audio-hotplug`, `qemu-remote-desktop`,
-`qemu-boot-live` and `qemu-install-system`, each with a banner saying what it proves, its
+`qemu-boot-audio-hotplug`, `qemu-remote-desktop` and `qemu-install-system`, each with a banner saying what it proves, its
 outcome and wall time, recorded in the check history as
 `integration:STEP` (`td-recipe-eval check-history integration`). On its
 own it runs only those steps; beside gate goals (`td-builder check check
@@ -748,7 +751,7 @@ own private writable raw volumes across guest restarts. A q35 firmware boot spli
 irqchip under KVM (`checks/accel.rs`): with it in the host kernel, OVMF
 hung polling AHCI on QEMU 10.2.1.
 `TD_QEMU_ACCEL=tcg` emulates on purpose, keyed apart. It needs the
-host's qemu, and OVMF for the last two (found beside qemu or in
+host's qemu, and OVMF for the system installer (found beside qemu or in
 /usr/share/OVMF, or named by
 `TD_QEMU_EFI_CODE` and `TD_QEMU_EFI_VARS`). An oracle the host cannot
 run is an unprovisioned skip; when none could run the tier exits 69,

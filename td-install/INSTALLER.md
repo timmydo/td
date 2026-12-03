@@ -4,10 +4,9 @@ This is the contract for td's offline graphical installer. It extends
 [DESIGN.md](DESIGN.md), which owns the disk layout and the single
 deployment publisher. Version 1's profile is active, which claims this:
 `./build-iso` composes its installation image ([README](../README.md),
-[MEDIA.md](MEDIA.md)), and that image installs td onto a disk under QEMU
-with UEFI, as increment 7's end-to-end evidence shows. `qemu-boot-live` is
+[MEDIA.md](MEDIA.md)), and that image installs td onto a disk through UEFI on KVM, as increment 7's end-to-end evidence shows. `native-boot-live` is
 that evidence, run on demand rather than by `check` or `ready`; it boots
-the medium as USB storage, `./test-iso` boots it as optical media by hand,
+the medium as optical media, `./test-iso` boots it as optical media by hand,
 and `qemu-install-system` boots its own media both ways.
 `native-boot-media` checks optical and raw-disk discovery on KVM. Version 1 fixes the keyboard layout at `us`: a choice of layout waits
 for a keyboard catalog, a later increment. From ENCRYPTION.md increment
@@ -662,12 +661,11 @@ compositor overlay that keeps the window's keyboard focus while taking keys
 is not visible to it. The evidence changes nothing the wizard does; a
 command line td-setup cannot read leaves it off.
 
-`td-recipe-eval qemu-boot-live` boots the medium `build-iso` composes, from
+`td-recipe-eval native-boot-live /absolute/path/to/td-vmm` boots the medium `build-iso` composes, from
 the same verified deployment and with a key made for the run, through UEFI
-firmware as USB mass storage behind an xHCI controller, read-only, with an
-empty sparse virtio disk after it. This oracle boots the medium only as USB;
-optical media stay supported, and `qemu-install-system` boots its media
-through both optical and USB firmware. Firmware passes no command line on
+firmware on td-vmm as a read-only virtio-scsi CD-ROM alongside an empty
+sparse virtio disk. The native installer and media-discovery oracles also
+exercise the raw hybrid disk. Firmware passes no command line on
 the removable-media path, so the run's private copy of the firmware's
 variables holds one boot entry, `Boot0000` first in `BootOrder`, naming only
 `\EFI\BOOT\BOOTX64.EFI`, which firmware loads from the first filesystem
@@ -679,20 +677,20 @@ template OVMF would reformat (a firmware volume header of the wrong length,
 revision, kind or checksum), a store holding a variable edk2 has not
 finished writing, any boot entry, `BootOrder` or `BootNext`, or no erased
 room is refused. Once `TD-SETUP-LIVE-READY` is seen it drives the wizard
-through QEMU's emulated keyboard, acting only after td-setup has said the
+through td-vmm's AT keyboard, acting only after td-setup has said the
 state the act is for: welcome, the one listed destination, a username,
 hostname and time zone typed a key at a time, the service's review of
 exactly those, naming unencrypted storage for want of a TPM with the
 keyboard console found, back from the review until td-setup says the
 service released it, and the same review again. Return on the settled review confirms the installation directly.
-QEMU's count of changes to the target, writes, discards and zone appends
-alike, must be zero both after withdrawing and before the final confirmation.
-Once td-setup says the
+The host sets the private raw disk's modification time to the Unix epoch
+before boot and checks the same open file after withdrawal and before
+confirmation. An actual write changes that timestamp, even when it writes
+identical bytes. Once td-setup says the
 installation completed, with Restart selected, the drive presses Return;
 the live phase ends only when the guest's orderly reboot has printed
 `TD-SHUTDOWN-OK` and then the kernel's `reboot: Restarting system`, which a
-power-off does not print, without a kernel panic, and QEMU, under
-`-no-reboot`, has exited by itself and cleanly. The target must then hold
+power-off does not print, without a kernel panic, and td-vmm has exited successfully on guest reset. The target must then hold
 the installer's GPT layout, primary and backup whole. A lost or garbled
 evidence line fails the run as soon as a later line shows the gap, and a
 state that does not follow its act within five minutes, or an installed
@@ -712,14 +710,13 @@ acknowledge a healthy deployment and flip the compositor's pages, with a
 machine-id, host key and the account's home under `/var/home` that the first
 boot created and the second found, and with every compositor session's clock
 naming Asia/Tokyo. Once a boot reports success, its display is captured
-through QMP, at most once a second for two minutes and before the boot is
+through the private td-vmm screen socket, at most once a second for two minutes and before the boot is
 stopped, until the status bar's clock ends in the configured zone's offset,
 UTC+09:00 for Asia/Tokyo, drawn as the compositor draws it from the image's
 outline face; a boot whose display never shows it fails. The name and the
 offset come from the one clock the compositor loaded from `/etc/timezone`.
-Each boot's serial console is also a socket the oracle types into, QEMU
-waiting for it before the guest starts and logging what the guest writes to
-the console file it reads: once a boot reports success and the greeter has
+The oracle reads td-vmm's bounded ttyS0 log and sends keystrokes through
+the private serial input socket. Once a boot reports success and the greeter has
 logged the account in on ttyS0, its login shell must, within two minutes of
 that success, report `id -un`, the home a bare `cd` from `/` reaches through
 `HOME` with `pwd -P`, and `/etc/timezone` as `dana /var/home/dana
@@ -2113,24 +2110,24 @@ not discover `/etc/zoneinfo` automatically.
 6. Add the native wizard, target recipe and live startup integration. Use
    native compositor tests for navigation, rendering, input, errors and
    progress; fixtures cannot grant ordinary clients installer confirmation. A live
-   boot starts the wizard ("Live startup"), and `qemu-boot-live` drives it
+   boot starts the wizard ("Live startup"), and `native-boot-live` drives it
    with physical keys through the service's review and the compositor's
    consent to an installed disposable disk, which then cold-boots through
    firmware as the configured account and host.
-7. Activate version 1's profile only after the end-to-end QEMU evidence:
+7. Activate version 1's profile only after the end-to-end firmware boot evidence:
    boot the ISO, complete the UI flow onto a disposable disk, detach the
    media, boot that disk through firmware, and observe the configured
    account in the compositor with its settings and persistent home.
    Increment 6 proves the flow and the firmware boots with the account,
    host and home reported, the zone named by the compositor's clock and
    shown on it, and the account's login shell keeping a file in the same
-   home across both boots, and `qemu-boot-live` boots the ISO itself
-   through firmware as USB mass storage. The profile is active; the parts
+   home across both boots, and `native-boot-live` boots the ISO itself
+   through firmware as optical media. The profile is active; the parts
    of version 1 named at the top of this document remain.
 
 Use per-run disposable disks and firmware variables. No test discovers or
 opens an operator's real disk for writing. Exercise both supported media
-attachments (`qemu-boot-live` alone boots only USB), corrupt deployment
+attachments (`native-boot-live` uses the optical attachment), corrupt deployment
 payloads, insufficient capacity and scratch, interrupted installation,
 changed disk ordering and a second installed boot. Require actual
 rendered/input and installed-session evidence, not only serial markers

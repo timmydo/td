@@ -1,0 +1,211 @@
+//! Firmware boots of the graphical installer and its detached target.
+use super::*;
+use native_console::error;
+use native_server::{child, Guest};
+use release_delivery::fixture_temp::TempDir;
+use std::os::unix::net::UnixDatagram;
+
+#[derive(Clone, Copy)]
+pub(super) enum Monitor<'a> {
+    Native(&'a Path),
+    Qemu(&'a str),
+}
+
+impl Monitor<'_> {
+    pub(super) fn boot(
+        self,
+        source: BootSource<'_>,
+        plan: BootPlan<'_>,
+        scratch: &Path,
+        timeout: Duration,
+    ) -> Result<BootResult, String> {
+        match self {
+            Self::Qemu(qemu) => boot_source(qemu, source, plan, scratch, timeout),
+            Self::Native(vmm) => boot(vmm, source, plan, timeout),
+        }
+    }
+}
+
+fn boot(
+    vmm: &Path,
+    source: BootSource<'_>,
+    plan: BootPlan<'_>,
+    timeout: Duration,
+) -> Result<BootResult, String> {
+    let root = TempDir::new("td-live").map_err(|e| error("create native desktop endpoints", e))?;
+    let root = root.path();
+    let mut command = Command::new(vmm);
+    let disk = plan.disk.as_ref().ok_or("native desktop requires a disk")?;
+    let screen = child(root, "screen")?;
+    let keyboard = child(root, "keyboard")?;
+    let serial = child(root, "serial")?;
+    let mut setup = match source {
+        BootSource::LiveSetup {
+            code,
+            vars,
+            target,
+            script,
+        } => {
+            let copy = child(root, "vars.fd")?;
+            efi::copy_input(vars, &copy)?;
+            efi::boot_entry(&copy, LIVE_ENTRY, &firmware_options(plan.extra_append))?;
+            command
+                .arg("--ovmf")
+                .arg(code)
+                .arg(copy)
+                .arg("--cdrom-ro")
+                .arg(disk.path)
+                .arg("--install-target")
+                .arg(&target.path);
+            let file = OpenOptions::new()
+                .write(true)
+                .open(&target.path)
+                .map_err(|e| error("open private installer disk", e))?;
+            Some(setup_input::SetupInputController::native(
+                &keyboard, &screen, file, script,
+            )?)
+        }
+        BootSource::Firmware {
+            code,
+            vars,
+            attachment,
+            installation_target,
+        } => {
+            command.arg("--ovmf").arg(code).arg(vars);
+            match (attachment, installation_target) {
+                (FirmwareAttachment::InstalledFixture, None) => (),
+                (FirmwareAttachment::InstalledFixtureReordered, Some(decoy)) => {
+                    command.arg("--disk-ro").arg(&decoy.path);
+                }
+                _ => return Err(error("native cold boot", "unsupported disk arrangement")),
+            }
+            command.arg("--install-target").arg(disk.path);
+            None
+        }
+        _ => return Err(error("native desktop", "requires firmware")),
+    };
+    let log = child(root, "console")?;
+    let output = File::create_new(&log).map_err(|e| error("create native console", e))?;
+    let tx = UnixDatagram::unbound().map_err(|e| error("create native serial sender", e))?;
+    command
+        .args(["--memory-mib", plan.mem])
+        .arg("--screen")
+        .arg(&screen)
+        .arg("--keyboard")
+        .arg(&keyboard)
+        .arg("--serial-input")
+        .arg(&serial);
+    let start = Instant::now();
+    let end = start
+        .checked_add(timeout)
+        .ok_or("native desktop deadline overflow")?;
+    let mut guest = Guest(
+        command
+            .stdin(Stdio::null())
+            .stdout(output)
+            .spawn()
+            .map_err(|e| error("boot native desktop", e))?,
+    );
+    let mut evidence = ConsoleEvidence::default();
+    let mut bytes = Vec::new();
+    let mut file = None;
+    let mut restart = None;
+    let mut shell = plan.shell.map(serial_shell::SerialShell::new);
+    let mut display = match plan.screen {
+        Some(expect) => Some(ScreenWatch::native(expect, child(root, "screen")?)),
+        None => None,
+    };
+    let check_log = || {
+        let size = fs::metadata(&log)
+            .map_err(|e| error("stat native UART log", e))?
+            .len();
+        if size > MAX_CONSOLE_BYTES {
+            return Err(error("native UART exceeded on-disk byte limit", size));
+        }
+        Ok(())
+    };
+    let result = (|| loop {
+        check_log()?;
+        let marker = plan.target_marker.as_bytes();
+        drain_console(&log, &mut file, &mut bytes, marker, false, &mut evidence)?;
+        if evidence.kernel_panic {
+            return Err(error("native desktop", "guest kernel panic"));
+        }
+        if let Some(asked) = restart {
+            setup_input::restart_progress(&evidence, asked, Instant::now())?;
+        } else if let Some(controller) = &mut setup {
+            if controller.progress(&evidence)? {
+                evidence.td_setup_script_complete = true;
+                restart = Some(Instant::now());
+            }
+        }
+        if let Some(shell) = &mut shell {
+            shell.poll_with(
+                &mut |line| native_input::line(&tx, &serial, line, end),
+                &mut |_| Err(error("native shell", "unexpected QMP request")),
+                evidence.target,
+                evidence.greeter,
+                &bytes,
+            )?;
+        }
+        if let Some(display) = &mut display {
+            display.poll(evidence.target)?;
+        }
+        if let Some(status) = guest
+            .0
+            .try_wait()
+            .map_err(|e| error("wait for native desktop", e))?
+        {
+            check_log()?;
+            drain_console_to_eof(&log, &mut file, &mut bytes, marker, &mut evidence)?;
+            if status.success() && !plan.kill_on_marker {
+                return Ok(true);
+            }
+            return Err(error("native desktop exited early", status));
+        }
+        if plan.kill_on_marker
+            && evidence.target
+            && display.as_ref().is_none_or(|d| d.seen)
+            && shell.as_ref().is_none_or(|s| s.done())
+        {
+            guest
+                .stop()
+                .map_err(|e| error("stop installed desktop", e))?;
+            check_log()?;
+            drain_console_to_eof(&log, &mut file, &mut bytes, marker, &mut evidence)?;
+            return Ok(false);
+        }
+        if Instant::now() >= end {
+            return Err(error("native desktop timed out", plan.target_marker));
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    })();
+    let console = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => {
+            // Either edge of the retained UART window can split a scalar.
+            let mut text = String::new();
+            for part in error.as_bytes().utf8_chunks() {
+                td_engine::allocation::push_str(&mut text, part.valid())
+                    .map_err(|_| String::new())?;
+                if !part.invalid().is_empty() {
+                    td_engine::allocation::push_str(&mut text, "�").map_err(|_| String::new())?;
+                }
+            }
+            text
+        }
+    };
+    let reset = result.map_err(|e| error(&e, tail(&console, 100)))?;
+    if let Some(shell) = &shell {
+        shell.verify(&console)?;
+    }
+    Ok(BootResult {
+        evidence,
+        exited_clean: reset,
+        marker_killed: !reset,
+        reason: String::new(),
+        console,
+        elapsed: start.elapsed(),
+        firefox_audio: FirefoxAudioCapture::NotRequested,
+    })
+}

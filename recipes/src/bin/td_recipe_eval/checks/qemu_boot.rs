@@ -11,6 +11,8 @@ pub(crate) mod install;
 pub(crate) mod live;
 pub(crate) mod media;
 mod native_console;
+mod native_input;
+mod native_live;
 pub(crate) mod native_server;
 mod nocloud;
 pub(crate) mod recovery_screen;
@@ -2251,7 +2253,7 @@ fn validate_system_boot(
             tail(&result.console, 80)
         ));
     }
-    validate_compositor_boot(result)?;
+    validate_compositor_boot(result, "virtio_gpu")?;
     if !result.evidence.td_jail_seccomp {
         return Err(format!(
             "td-jail completed its transition, but the non-shipped target seccomp probe marker \
@@ -2594,16 +2596,12 @@ fn require_primary_profile(result: &BootResult, name: &str) -> Result<(), String
 
 /// Require that the running compositor drives the card: its KMS backend set a
 /// mode, and its first page flip completed.
-fn validate_compositor_boot(result: &BootResult) -> Result<(), String> {
+fn validate_compositor_boot(result: &BootResult, expected_driver: &str) -> Result<(), String> {
     let Some(report) = result.evidence.td_compositor_kms.as_deref() else {
         return Err(format!(
             "td-compositor's KMS marker ({TD_COMPOSITOR_KMS_MARKER:?}) was absent. The kernel \
-             pins CONFIG_DRM, CONFIG_DRM_VIRTIO_GPU and CONFIG_DRM_VIRTIO_GPU_KMS and QEMU \
-             attaches a virtio-vga, so /dev/dri/card0 exists on every boot of this image and \
-             the compositor is started with td-seatd's selected card. An absent marker is one \
-             of: the node was missing and the compositor fell back to /dev/fb0, td-seatd did \
-             not grant the card to the compositor account, DRM mastership was refused, no \
-             connector offered a driveable mode, or the swap chain's ADDFB2, SETCRTC or \
+             must provide a usable DRM card to td-seatd. The compositor may have fallen \
+             back to /dev/fb0, lacked mastership or a driveable mode, or the swap chain's ADDFB2, SETCRTC or \
              read-back failed. Last serial output:\n{}",
             tail(&result.console, 80)
         ));
@@ -2618,12 +2616,9 @@ fn validate_compositor_boot(result: &BootResult) -> Result<(), String> {
             .unwrap_or_default()
     };
     let driver = field("driver=");
-    if driver != "virtio_gpu" {
+    if driver != expected_driver {
         return Err(format!(
-            "td-compositor drives a card behind {driver:?} rather than \"virtio_gpu\". QEMU is \
-             started with `-vga none -device virtio-vga`, so anything else means the image \
-             booted against a different display device than the one its kernel config pins \
-             for. Report was: {report}"
+            "td-compositor reported display driver {driver:?}, expected {expected_driver:?}: {report}"
         ));
     }
     // `modeset=ok` is printed only after the CRTC was read BACK and agreed:
@@ -5185,6 +5180,7 @@ const SCREEN_INTERVAL: Duration = Duration::from_secs(1);
 /// Captures the display through QMP, once the boot reached its marker,
 /// until the plan's check accepts a capture.
 struct ScreenWatch<'a> {
+    native: bool,
     expect: ScreenExpect<'a>,
     path: PathBuf,
     capture: PathBuf,
@@ -5200,6 +5196,7 @@ impl<'a> ScreenWatch<'a> {
     fn new(expect: ScreenExpect<'a>, path: PathBuf) -> Self {
         let capture = path.with_file_name("screen.ppm");
         Self {
+            native: false,
             expect,
             path,
             capture,
@@ -5208,6 +5205,13 @@ impl<'a> ScreenWatch<'a> {
             until: None,
             seen: false,
             failed: None,
+        }
+    }
+
+    fn native(expect: ScreenExpect<'a>, path: PathBuf) -> Self {
+        Self {
+            native: true,
+            ..Self::new(expect, path)
         }
     }
 
@@ -5259,6 +5263,10 @@ impl<'a> ScreenWatch<'a> {
     /// One capture, its QMP I/O bounded by the watch's own deadline.
     fn capture_matches(&mut self, until: Instant) -> Result<bool, String> {
         let deadline = qmp_deadline(QMP_IO_TIMEOUT)?.min(until);
+        if self.native {
+            let frame = native_console::screen(&self.path, deadline)?;
+            return (self.expect.check)(update::ppm(&frame)?);
+        }
         if self.qmp.is_none() {
             self.qmp = Some(Qmp::connect_until(&self.path, deadline)?);
         }
@@ -13662,6 +13670,9 @@ mod tests {
 
     /// The compositor rows' own complaint, or empty when they pass.
     fn compositor_complaint(kms: Option<&str>, flip: Option<&str>) -> String {
+        compositor_complaint_for(kms, flip, "virtio_gpu")
+    }
+    fn compositor_complaint_for(kms: Option<&str>, flip: Option<&str>, driver: &str) -> String {
         let mut evidence = healthy_evidence();
         evidence.td_compositor_kms = kms.map(str::to_string);
         evidence.td_compositor_flip = flip.map(str::to_string);
@@ -13674,10 +13685,28 @@ mod tests {
             elapsed: Duration::from_secs(1),
             firefox_audio: FirefoxAudioCapture::NotRequested,
         };
-        validate_compositor_boot(&result).err().unwrap_or_default()
+        validate_compositor_boot(&result, driver)
+            .err()
+            .unwrap_or_default()
     }
 
     const HEALTHY_FLIP_REPORT: &str = "cookie=0x2 flip=ok";
+
+    #[test]
+    fn firmware_and_qemu_boots_must_bind_their_own_display_driver() {
+        let native = HEALTHY_KMS_REPORT.replace("virtio_gpu", "simpledrm");
+        for (report, driver, ok) in [
+            (native.as_str(), "simpledrm", true),
+            (native.as_str(), "virtio_gpu", false),
+            (HEALTHY_KMS_REPORT, "simpledrm", false),
+        ] {
+            assert_eq!(
+                compositor_complaint_for(Some(report), Some(HEALTHY_FLIP_REPORT), driver)
+                    .is_empty(),
+                ok
+            );
+        }
+    }
 
     /// The healthy reports pass, and the boot's own walk reaches the rows.
     #[test]

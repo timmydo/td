@@ -179,6 +179,17 @@ impl<'a> SerialShell<'a> {
         greeter: bool,
         console: &[u8],
     ) -> Result<(), String> {
+        self.poll_with(&mut |line| port.send(line), qmp, target, greeter, console)
+    }
+
+    pub(super) fn poll_with(
+        &mut self,
+        send: &mut dyn FnMut(&str) -> Result<(), String>,
+        qmp: &mut dyn FnMut(&str) -> Result<(), String>,
+        target: bool,
+        greeter: bool,
+        console: &[u8],
+    ) -> Result<(), String> {
         if self.done() || !target {
             return Ok(());
         }
@@ -211,7 +222,7 @@ impl<'a> SerialShell<'a> {
                     format!("QEMU refused the {} step's change: {error}", step.report)
                 })?;
             }
-            port.send(&step.command)?;
+            send(&step.command)?;
             self.sent = true;
         }
         if answered(step, &String::from_utf8_lossy(console))? {

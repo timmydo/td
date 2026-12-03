@@ -6,8 +6,8 @@
 //! boot-path change (`affected::boot_path`) is named in its notes.
 
 use crate::native_tests::{
-    NATIVE_ADMIN, NATIVE_BOOTS, NATIVE_INSTALL, NATIVE_MEDIA, NATIVE_ROLLBACK, NATIVE_SERVER,
-    NATIVE_UEFI,
+    NATIVE_ADMIN, NATIVE_BOOTS, NATIVE_INSTALL, NATIVE_LIVE, NATIVE_MEDIA, NATIVE_ROLLBACK,
+    NATIVE_SERVER, NATIVE_UEFI,
 };
 use std::path::Path;
 use std::process::Command;
@@ -82,6 +82,10 @@ const STEPS: &[Step] = &[
         proves: "the guest acquires signed releases through restricted SSH administration, refuses expired metadata and root rollback, resumes HTTP transfers, and rolls back failed boots",
     },
     Step {
+        name: NATIVE_LIVE, argv: &[],
+        proves: "the firmware-booted live wizard installs and reinstalls the system; four cold boots preserve the volume, account, timezone and home file",
+    },
+    Step {
         name: "warm",
         argv: &["warm", "system-x86-64", "--flathub"],
         proves: "the system image's pinned inputs are present, and the host's feed holds the \
@@ -111,11 +115,6 @@ const STEPS: &[Step] = &[
         name: "qemu-remote-desktop",
         argv: &["qemu-remote-desktop"],
         proves: "a primary SSH viewer launches and edits behind an enrolled console lock, and pauses for physical secure attention",
-    },
-    Step {
-        name: "qemu-boot-live",
-        argv: &["qemu-boot-live"],
-        proves: "the live medium boots through UEFI firmware",
     },
     Step {
         name: "qemu-install-system",
@@ -500,7 +499,7 @@ mod tests {
         let all_gap = [
             ("warm", Outcome::Pass, s(1)),
             ("qemu-boot-system", gap, s(0)),
-            ("qemu-boot-live", gap, s(0)),
+            ("qemu-install-system", gap, s(0)),
         ];
         assert_eq!(verdict(&all_gap).1, td_engine::exit::EXIT_UNPROVISIONED);
         let manager_only = [
@@ -529,15 +528,16 @@ mod tests {
             (NATIVE_INSTALL, Outcome::Pass, s(1)),
             (NATIVE_ROLLBACK, Outcome::Pass, s(1)),
             (NATIVE_ADMIN, Outcome::Pass, s(1)),
+            (NATIVE_LIVE, Outcome::Pass, s(1)),
             ("warm", Outcome::Pass, s(1)),
             ("qemu-boot-system", Outcome::Pass, s(600)),
-            ("qemu-boot-live", gap, s(0)),
+            ("qemu-install-system", gap, s(0)),
         ];
         let (line, code) = verdict(&one_ran);
         assert_eq!(code, 0);
         assert!(
             line.contains(
-                "of 16 oracle(s), 10 passed (0 from the memo), 1 unprovisioned, 0 failed, 5 not run"
+                "of 16 oracle(s), 11 passed (0 from the memo), 1 unprovisioned, 0 failed, 4 not run"
             ),
             "{line}"
         );
@@ -554,6 +554,7 @@ mod tests {
             NATIVE_INSTALL,
             NATIVE_ROLLBACK,
             NATIVE_ADMIN,
+            NATIVE_LIVE,
         ] {
             let available: Vec<_> = one_ran.iter().copied().filter(|r| r.0 != missing).collect();
             assert_ne!(verdict(&available).1, 0);
@@ -584,13 +585,13 @@ mod tests {
             ("qemu-boot-audio", Outcome::Memo, s(0)),
             ("qemu-boot-audio-hotplug", Outcome::Memo, s(0)),
             ("qemu-remote-desktop", Outcome::Memo, s(0)),
-            ("qemu-boot-live", Outcome::Memo, s(0)),
+            (NATIVE_LIVE, Outcome::Pass, s(0)),
             ("qemu-install-system", Outcome::Memo, s(0)),
         ];
         let (line, code) = verdict(&all_memo);
         assert_eq!(code, 0);
         assert!(
-            line.contains("15 passed (6 from the memo), 0 unprovisioned"),
+            line.contains("15 passed (5 from the memo), 0 unprovisioned"),
             "{line}"
         );
         assert_eq!(Outcome::Memo.word(), "memo");
@@ -649,7 +650,7 @@ mod tests {
             NATIVE_ROLLBACK,
             NATIVE_ADMIN,
             "qemu-remote-desktop",
-            "qemu-boot-live",
+            NATIVE_LIVE,
             "qemu-install-system",
         ] {
             assert!(note.contains(name), "{note}");

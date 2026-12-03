@@ -1201,7 +1201,7 @@ fn wizard(runner: &RecipeCheckRunner, bench: &Bench, tpm: &Path) -> Result<Strin
     };
     println!("   [{LABEL}] the default wizard under swtpm, with a display and keyboard");
     let driven = live::drive_wizard(&live::LiveRun {
-        qemu: &bench.qemu,
+        monitor: super::native_live::Monitor::Qemu(&bench.qemu),
         code: &bench.code,
         vars: &vars,
         iso: &iso,

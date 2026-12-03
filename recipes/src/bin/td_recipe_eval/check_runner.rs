@@ -740,7 +740,6 @@ const ORACLES: &[(&str, &[&str])] = &[
         "qemu-boot-system",
         &["system-x86-64", "td-btrfs", "td-jail-seccomp-probe"],
     ),
-    ("qemu-boot-live", &["system-x86-64"]),
     (
         "qemu-boot-audio",
         &["system-x86-64", "td-btrfs", "td-jail-seccomp-probe"],
@@ -867,25 +866,6 @@ pub fn oracle_memo_cli(args: &[String]) -> Result<(), String> {
 }
 
 /// Boot the production live medium into its session and the installer wizard.
-pub fn qemu_boot_live_cli(args: &[String]) -> Result<(), String> {
-    const STEM: &str = "system-x86-64";
-    if args.len() > 1 || args.first().is_some_and(|value| value != STEM) {
-        return Err("usage: qemu-boot-live [system-x86-64]".into());
-    }
-    oracle_host(true)?;
-    let targets = oracle_targets("qemu-boot-live")?;
-    ensure_targets_provenance(targets)?;
-    let root = env::current_dir().map_err(|error| format!("current dir: {error}"))?;
-    let name = scratch_name("qemu-boot-live", &[STEM]);
-    let runner = RecipeCheckRunner::new(root, &name)?
-        .with_streamed_progress()
-        .with_allowed_builds(oracle_reach(targets)?);
-    if let Err(error) = crate::warm::preflight(&runner, targets) {
-        eprintln!("   [warm] {error} — continuing; the build reports what it cannot resolve");
-    }
-    let _lock = lock_ladder_for_run(&runner)?;
-    crate::checks::qemu_boot::live::run(&runner)
-}
 
 /// `qemu-boot-audio`: td-audio moves a playing stream from the HDA output
 /// to a USB one mid-tone. Host-side only, like every QEMU oracle.
@@ -1106,6 +1086,7 @@ pub fn qemu_boot_system_cli(args: &[String]) -> Result<(), String> {
 /// Boot a native integration fixture with the specified td-vmm.
 pub fn native_boot_cli(command: &str, args: &[String]) -> Result<(), String> {
     let legacy = match command {
+        "qemu-boot-live" => Some(("native-boot-live", "system-x86-64")),
         "qemu-deploy-rollback" => Some(("native-deploy-rollback", "system-x86-64")),
         "qemu-boot" => Some(("native-boot-kernel", "linux-x86-64")),
         "qemu-boot-erofs" => Some(("native-boot-erofs", "linux-x86-64")),
@@ -1148,6 +1129,14 @@ pub fn native_boot_cli(command: &str, args: &[String]) -> Result<(), String> {
             "native-boot-uefi" => (
                 &["linux-x86-64", "td-install", "ovmf-test-firmware"],
                 crate::checks::qemu_boot::efi::run,
+            ),
+            "native-boot-live" => (
+                &[
+                    "system-x86-64",
+                    "ovmf-test-firmware",
+                    "jetbrains-mono-nerd-font",
+                ],
+                crate::checks::qemu_boot::live::run,
             ),
             "native-boot-media" => (
                 &["linux-x86-64", "ovmf-test-firmware"],
@@ -11595,7 +11584,6 @@ chmod 755 '{}'
             "bundle_usage",
             "parse_bundle_args",
             "qemu_boot_encrypted_cli",
-            "qemu_boot_live_cli",
             "qemu_boot_net_cli",
             "qemu_boot_session_cli",
             "native_boot_cli",
@@ -11860,14 +11848,14 @@ chmod 755 '{}'
         ] {
             assert!(names.contains(&name), "{name}: {names:?}");
         }
-        let live = parts("qemu-boot-live");
-        assert_ne!(verdict_key_of(&system), verdict_key_of(&live));
+        let install = parts("qemu-install-system");
+        assert_ne!(verdict_key_of(&system), verdict_key_of(&install));
         assert!(oracle_targets("qemu-boot-nothing").is_err());
-        let stem = oracle_memo_stem("qemu-boot-live");
-        let key = verdict_key_of(&live);
+        let stem = oracle_memo_stem("qemu-install-system");
+        let key = verdict_key_of(&install);
         assert!(!runner.check_verdict_memoized(&stem, 0, &key));
         runner
-            .write_check_verdict_memo(&stem, 0, &key, &live)
+            .write_check_verdict_memo(&stem, 0, &key, &install)
             .unwrap();
         assert!(runner.check_verdict_memoized(&stem, 0, &key));
         let _ = fs::remove_dir_all(&lw);

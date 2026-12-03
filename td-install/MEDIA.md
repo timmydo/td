@@ -5,8 +5,8 @@ by [INSTALLER.md](INSTALLER.md). `engine/src/iso9660.rs` defines the initial
 metadata writer. It is a pure formatter: it neither opens a destination nor
 supplies the FAT contents, deployment or a live boot profile.
 Its unit tests establish layout properties; `native-boot-media` below proves
-firmware loading, and `qemu-boot-live` ([INSTALLER.md](INSTALLER.md)) the
-live and installed sessions booted as USB storage.
+firmware loading, and `native-boot-live` ([INSTALLER.md](INSTALLER.md)) the
+optical live boot and subsequent boots of the installed disk.
 
 The format uses a primary ISO-9660 descriptor, a flat root directory and
 level-3 file sections. It follows
@@ -223,7 +223,7 @@ destination is a fresh private 16 GiB sparse raw file. Both boots attach
 forwarder and no inbound forward, so the guest reaches the host's network
 as an outbound client, and its gateway address reaches services on the
 host's loopback. Host QEMU must therefore include user-mode (slirp)
-networking. The installer still downloads nothing; `qemu-boot-live`,
+networking. The installer still downloads nothing; `native-boot-live`,
 which attaches no NIC, is the offline-installation evidence.
 The runner tries KVM on x86-64 when `/dev/kvm` opens read-write, then falls
 back to software emulation if KVM initialization fails. `TD_QEMU_ACCEL=tcg`
@@ -249,8 +249,8 @@ printed before cleanup. Set `TMPDIR` to choose where the sparse disk grows.
 firmware pair as the existing firmware oracles.
 
 This runner is how a person tries a `./build-iso` medium by hand, and the
-one that boots the live profile as optical media; `qemu-boot-live` is the
-automated end-to-end oracle, which boots it as USB storage
+one that boots the live profile as optical media; `native-boot-live` is the
+automated end-to-end oracle, which boots it as optical media on td-vmm
 ([INSTALLER.md](INSTALLER.md)). For the published server live ISO,
 `native-boot-server` boots the optical path on KVM, follows the verified
 deployment onto its RAM volume and checks the provisioned SSH login.
@@ -269,8 +269,7 @@ raw disk has its ISO descriptors and boot catalog erased. Every guest must
 print `TD-USERLAND-OK` on serial before its deadline.
 
 The command takes its disk and firmware paths from its private temporary
-directory. `qemu-boot-live` exercises the graphical live session through
-USB and boots the disk it installs ([INSTALLER.md](INSTALLER.md)).
+directory. `native-boot-live` exercises the graphical live session from the optical medium and boots the disk it installs ([INSTALLER.md](INSTALLER.md)).
 
 ## Linux payload access
 
@@ -359,7 +358,7 @@ D6); the live branch never releases, opens a volume or runs it. Then it:
    and installs unencrypted. The console says the cap is starting, since
    a stuck TPM holds each command for the kernel's timeout, and then
    names each outcome (from ENCRYPTION.md increment 7, on the VT as well
-   as the serial console, "Keyboard console"); `qemu-boot-live` attaches
+   as the serial console, "Keyboard console"); `native-boot-live` attaches
    no TPM, so its boot is the skip's evidence;
 1. takes half of `MemTotal` as the RAM disk size, refusing less than
    512 MiB;
@@ -438,7 +437,7 @@ loop is already bound, `@var` is mounted, and the medium is moved to
 no bundled `td/source`, and everything it writes is lost at power-off.
 Its graphical session differs from an installed one in its windows: it
 opens the installer wizard and no other (INSTALLER.md "Live startup"),
-which `qemu-boot-live` proves on this medium, and td-authd binds its
+which `native-boot-live` proves on this medium, and td-authd binds its
 setup intake in place of the deployment intake. The live session is also
 what the installer's keyboard-console probe observes (ENCRYPTION.md
 "Activation"), which every plan records and which, with the TPM probe,

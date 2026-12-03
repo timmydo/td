@@ -1,17 +1,19 @@
 //! Drives the live installer wizard with physical keys: once the live
 //! session says the wizard is ready, each step waits until td-setup's boot
 //! evidence says it showed a page state with every one of the step's
-//! fields, after every state it acted on, and then acts through QEMU's
-//! emulated keyboard. Return on the settled review confirms installation.
+//! fields, after every state it acted on, and then acts through the
+//! guest keyboard. Return on the settled review confirms installation.
 //! The guest learns nothing from the host but keys.
 
 use super::recovery_screen::{KeyGlyphs, DIGITS};
 use super::update::{ppm, read_capture};
+use super::{native_console, native_input};
 use super::{qmp_deadline, qmp_json_path, ConsoleEvidence, Qmp, QMP_IO_TIMEOUT};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+use std::{fs::File, os::unix::net::UnixDatagram, time::SystemTime};
 
 /// How long a state may take to follow its key, or the ready marker, under
 /// TCG: a review reads the medium's deployment, the rest is one frame.
@@ -35,7 +37,7 @@ const MARKERS_KEPT: usize = 16;
 const KEY_SHOWN_TIMEOUT: Duration = Duration::from_secs(60);
 const KEY_SHOWN_INTERVAL: Duration = Duration::from_millis(500);
 
-/// The disposable target disk's serial, as the wizard's destinations see it.
+/// Serial presented by the QEMU-backed encrypted installer fixture.
 pub(crate) const TARGET_SERIAL: &str = "td-setup-target";
 
 /// The recovery key as the oracle read it from the display, its digits
@@ -199,9 +201,7 @@ pub(super) fn markers(console: &str) -> String {
 
 /// The decision one capture makes in `attention`, at `now`.
 pub(super) struct SetupInputController<'a> {
-    path: PathBuf,
-    capture: PathBuf,
-    qmp: Option<Qmp>,
+    controls: Controls<'a>,
     script: &'a [SetupStep],
     step: usize,
     /// Evidence lines already acted on; a step matches only a later one.
@@ -210,12 +210,57 @@ pub(super) struct SetupInputController<'a> {
     since: Option<Instant>,
 }
 
+enum Controls<'a> {
+    Qmp {
+        path: PathBuf,
+        capture: PathBuf,
+        qmp: Option<Qmp>,
+    },
+    Native {
+        tx: UnixDatagram,
+        keyboard: &'a std::path::Path,
+        screen: &'a std::path::Path,
+        target: File,
+    },
+}
+
 impl<'a> SetupInputController<'a> {
     pub(super) fn new(path: PathBuf, capture: PathBuf, script: &'a [SetupStep]) -> Self {
+        Self::with_controls(
+            Controls::Qmp {
+                path,
+                capture,
+                qmp: None,
+            },
+            script,
+        )
+    }
+    pub(super) fn native(
+        keyboard: &'a std::path::Path,
+        screen: &'a std::path::Path,
+        target: File,
+        script: &'a [SetupStep],
+    ) -> Result<Self, String> {
+        // Every accepted write to this regular-file backing updates its mtime,
+        // including a write of identical bytes. Wind it back before boot.
+        target
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .map_err(|e| native_console::error("set installer disk write baseline", e))?;
+        let tx = UnixDatagram::unbound()
+            .map_err(|e| native_console::error("create keyboard sender", e))?;
+        Ok(Self::with_controls(
+            Controls::Native {
+                tx,
+                keyboard,
+                screen,
+                target,
+            },
+            script,
+        ))
+    }
+    fn with_controls(controls: Controls<'a>, script: &'a [SetupStep]) -> Self {
         Self {
-            path,
-            capture,
-            qmp: None,
+            controls,
             script,
             step: 0,
             consumed: 0,
@@ -274,13 +319,11 @@ impl<'a> SetupInputController<'a> {
                 .checked_add(found)
                 .and_then(|index| index.checked_add(1))
                 .ok_or("setup evidence index overflow")?;
-            if step.untouched {
-                let writes = self.target_writes()?;
-                if writes != 0 {
-                    return Err(format!(
-                        "the target disk took {writes} writes before the wizard consented"
-                    ));
-                }
+            if step.untouched && self.target_written()? {
+                return Err(native_console::error(
+                    "installer disk",
+                    "written before wizard consent",
+                ));
             }
             match &step.act {
                 Act::Keys(keys) if keys.is_empty() => {}
@@ -294,9 +337,8 @@ impl<'a> SetupInputController<'a> {
                         std::thread::sleep(Duration::from_millis(600));
                     }
                     let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
-                    let qmp = self.qmp(deadline)?;
                     for key in keys {
-                        qmp.press_until(key, deadline)?;
+                        self.press_until(key, deadline)?;
                     }
                 }
                 Act::ReadKey(glyphs, cell) => {
@@ -311,18 +353,18 @@ impl<'a> SetupInputController<'a> {
         Ok(true)
     }
 
-    fn qmp(&mut self, deadline: Instant) -> Result<&mut Qmp, String> {
-        if self.qmp.is_none() {
-            self.qmp = Some(Qmp::connect_until(&self.path, deadline)?);
+    fn press_until(&mut self, key: &str, deadline: Instant) -> Result<(), String> {
+        match &mut self.controls {
+            Controls::Native { tx, keyboard, .. } => {
+                native_input::key(tx, keyboard, &[key], deadline)
+            }
+            Controls::Qmp { path, qmp, .. } => {
+                connection(path, qmp, deadline)?.press_until(key, deadline)
+            }
         }
-        self.qmp
-            .as_mut()
-            .ok_or_else(|| "QMP controller disappeared before wizard input".to_string())
     }
-
     fn press(&mut self, key: &str) -> Result<(), String> {
-        let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
-        self.qmp(deadline)?.press_until(key, deadline)
+        self.press_until(key, qmp_deadline(QMP_IO_TIMEOUT)?)
     }
 
     /// The recovery key the display shows, read with `glyphs` from
@@ -347,8 +389,12 @@ impl<'a> SetupInputController<'a> {
     /// The display as QEMU scans it out now.
     fn screen(&mut self) -> Result<Vec<u8>, String> {
         let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
-        let filename = qmp_json_path(&self.capture)?;
-        self.qmp(deadline)?
+        let (path, capture, qmp) = match &mut self.controls {
+            Controls::Native { screen, .. } => return native_console::screen(screen, deadline),
+            Controls::Qmp { path, capture, qmp } => (path, capture, qmp),
+        };
+        let filename = qmp_json_path(capture)?;
+        connection(path, qmp, deadline)?
             .exchange_until(
                 &format!(
                     "{{\"execute\":\"screendump\",\"arguments\":{{\"filename\":{filename}}}}}"
@@ -356,14 +402,23 @@ impl<'a> SetupInputController<'a> {
                 deadline,
             )
             .map_err(|error| format!("capture the secure attention screen: {error}"))?;
-        read_capture(&self.capture)
+        read_capture(capture)
     }
 
-    /// Writes, discards and zone appends QEMU completed on the target disk.
-    pub(super) fn target_writes(&mut self) -> Result<u64, String> {
-        let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
-        self.qmp(deadline)?
-            .drive_writes_until(super::install::TARGET_DRIVE_ID, deadline)
+    fn target_written(&mut self) -> Result<bool, String> {
+        match &mut self.controls {
+            Controls::Native { target, .. } => target
+                .metadata()
+                .and_then(|m| m.modified())
+                .map(|mtime| mtime != SystemTime::UNIX_EPOCH)
+                .map_err(|e| native_console::error("stat installer disk", e)),
+            Controls::Qmp { path, qmp, .. } => {
+                let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
+                Ok(connection(path, qmp, deadline)?
+                    .drive_writes_until(super::install::TARGET_DRIVE_ID, deadline)?
+                    != 0)
+            }
+        }
     }
 
     /// The state the script waits for, if it has not finished.
@@ -372,10 +427,41 @@ impl<'a> SetupInputController<'a> {
     }
 }
 
+fn connection<'a>(
+    path: &std::path::Path,
+    qmp: &'a mut Option<Qmp>,
+    deadline: Instant,
+) -> Result<&'a mut Qmp, String> {
+    if qmp.is_none() {
+        *qmp = Some(Qmp::connect_until(path, deadline)?);
+    }
+    qmp.as_mut()
+        .ok_or_else(|| native_console::error("wizard input", "missing QMP connection"))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+    #[test]
+    fn native_disk_witness_detects_a_write_of_identical_bytes(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::FileExt;
+        let dir = super::super::release_delivery::fixture_temp::TempDir::new("td-setup-disk")?;
+        let path = dir.path().join("disk");
+        let disk = File::create_new(&path)?;
+        disk.write_all_at(&[0x5a], 0)?;
+        let mut controls =
+            SetupInputController::native(dir.path(), dir.path(), disk.try_clone()?, &[])?;
+        assert!(!controls.target_written()?);
+        let mut byte = [0];
+        disk.read_exact_at(&mut byte, 0)?;
+        assert!(!controls.target_written()?);
+        disk.write_all_at(&byte, 0)?;
+        assert!(controls.target_written()?);
+        Ok(())
+    }
+
     #[test]
     fn a_restart_asked_for_fails_on_refusal_loss_or_its_bound() {
         let asked = Instant::now();
