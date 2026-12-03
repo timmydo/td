@@ -735,22 +735,16 @@ const ADMIN_TARGETS: &[&str] = &["system-x86-64", "td-btrfs", "td-install-qemu-t
 /// The host oracles the integration tier runs, with the recipes each builds.
 /// One table, so a CLI and its memo key cannot disagree about what an
 /// oracle boots.
-const ORACLES: &[(&str, &[&str])] = &[
-    (
-        "qemu-boot-system",
-        &["system-x86-64", "td-btrfs", "td-jail-seccomp-probe"],
-    ),
-    (
-        "qemu-remote-desktop",
-        &[
-            "system-x86-64",
-            "td-btrfs",
-            "td-desktop",
-            "td-compositor",
-            "td-editor",
-        ],
-    ),
-];
+const ORACLES: &[(&str, &[&str])] = &[(
+    "qemu-remote-desktop",
+    &[
+        "system-x86-64",
+        "td-btrfs",
+        "td-desktop",
+        "td-compositor",
+        "td-editor",
+    ],
+)];
 
 fn oracle_targets(name: &str) -> Result<&'static [&'static str], String> {
     ORACLES
@@ -990,45 +984,10 @@ fn qemu_kernel_cli(
     run(&runner)
 }
 
-/// `td-recipe-eval qemu-boot-system [system-x86-64]` — the persistent deployment
-/// boot proof. It builds the system and target Btrfs tools, creates one volume,
-/// and boots through installation, healthy updates, failed attempts and fallback
-/// using selector, verified kexec, loop-mounted EROFS and persistent @var.
-/// Reboots must retain identity and synced state; the sequence proves the
-/// immutable root, target-owned state, clean shutdown and offline Btrfs checks.
-/// This is host-side because the gate sandbox has no host qemu.
-pub fn qemu_boot_system_cli(args: &[String]) -> Result<(), String> {
-    const STEM: &str = "system-x86-64";
-    let stem = args.first().map(String::as_str).unwrap_or(STEM);
-    if stem != STEM {
-        return Err(format!(
-            "qemu-boot-system only supports {STEM} (got '{stem}'); usage: qemu-boot-system [{STEM}]"
-        ));
-    }
-    if args.get(1).is_some() {
-        return Err(format!("usage: qemu-boot-system [{STEM}]"));
-    }
-    oracle_host(false)?;
-    // Provenance planning FIRST — before the runner exists (re #469):
-    // a rejected graph spawns no subprocess.
-    let targets = oracle_targets("qemu-boot-system")?;
-    ensure_targets_provenance(targets)?;
-
-    let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
-    // Reuse the `qemu-boot-` scratch prefix so the stale-scratch reaper still cleans
-    // a killed system boot's per-boot directories (it can hold a multi-GiB kernel build).
-    let scratch_name = scratch_name("qemu-boot", &[stem]);
-    let runner = RecipeCheckRunner::new(root, &scratch_name)?
-        .with_streamed_progress()
-        .with_allowed_builds(oracle_reach(targets)?);
-    warm_operator_inputs(&runner, targets);
-    let _lock = lock_ladder_for_run(&runner)?;
-    crate::checks::qemu_boot::run_system(&runner)
-}
-
 /// Boot a native integration fixture with the specified td-vmm.
 pub fn native_boot_cli(command: &str, args: &[String]) -> Result<(), String> {
     let legacy = match command {
+        "qemu-boot-system" => Some(("native-boot-system", "system-x86-64")),
         "qemu-boot-audio-hotplug" => Some(("native-boot-audio-hotplug", "system-x86-64")),
         "qemu-boot-audio" => Some(("native-boot-audio", "system-x86-64")),
         "qemu-install-system" => Some(("native-install-system", "system-x86-64")),
@@ -1075,6 +1034,16 @@ pub fn native_boot_cli(command: &str, args: &[String]) -> Result<(), String> {
             "native-boot-uefi" => (
                 &["linux-x86-64", "td-install", "ovmf-test-firmware"],
                 crate::checks::qemu_boot::efi::run,
+            ),
+            "native-boot-system" => (
+                &[
+                    "system-x86-64",
+                    "td-btrfs",
+                    "td-jail-seccomp-probe",
+                    "td-net",
+                    "td-netd",
+                ],
+                crate::checks::qemu_boot::run_system,
             ),
             "native-boot-audio-hotplug" => (
                 &["system-x86-64", "td-btrfs", "td-jail-seccomp-probe"],
@@ -10110,7 +10079,6 @@ chmod 755 '{}'
         );
         for harness in [
             "qemu_kernel_cli",
-            "qemu_boot_system_cli",
             "native_boot_cli",
             "qemu_boot_session_cli",
             "qemu_boot_net_cli",
@@ -11551,7 +11519,6 @@ chmod 755 '{}'
             "qemu_boot_net_cli",
             "qemu_boot_session_cli",
             "native_boot_cli",
-            "qemu_boot_system_cli",
             "qemu_admin_update_cli",
             "qemu_remote_desktop_cli",
             "qemu_install_cli",
@@ -11772,7 +11739,7 @@ chmod 755 '{}'
             }
             seen += 1;
         }
-        assert!(seen >= 11, "{seen} boot commands");
+        assert!(seen >= 10, "{seen} boot commands");
     }
 
     /// A host oracle keys on its name, its accelerator and everything its
@@ -11794,7 +11761,7 @@ chmod 755 '{}'
                 .oracle_verdict_components(name, oracle_targets(name).unwrap())
                 .unwrap()
         };
-        let system = parts("qemu-boot-system");
+        let system = parts("qemu-remote-desktop");
         let names: Vec<&str> = system.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(
             names.get(..4),
@@ -11809,7 +11776,12 @@ chmod 755 '{}'
         ] {
             assert!(names.contains(&name), "{name}: {names:?}");
         }
-        let install = parts("qemu-remote-desktop");
+        let install = runner
+            .oracle_verdict_components(
+                "another-oracle",
+                oracle_targets("qemu-remote-desktop").unwrap(),
+            )
+            .unwrap();
         assert_ne!(verdict_key_of(&system), verdict_key_of(&install));
         assert!(oracle_targets("qemu-boot-nothing").is_err());
         let stem = oracle_memo_stem("qemu-remote-desktop");

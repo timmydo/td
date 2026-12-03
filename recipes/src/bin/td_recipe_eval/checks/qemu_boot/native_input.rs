@@ -51,6 +51,9 @@ fn scan(key: &str) -> Option<(u8, u8)> {
     Some(match key.as_bytes() {
         [c @ b'a'..=b'z'] => (0, *LETTERS.get(usize::from(c - b'a'))?),
         [c @ b'0'..=b'9'] => (0, *DIGITS.get(usize::from(c - b'0'))?),
+        b"shift" => (0, 0x12),
+        b"meta_l" => (2, 0x1f),
+        b"volumedown" => (2, 0x21),
         b"ctrl" => (0, 0x14),
         b"alt" => (0, 0x11),
         b"esc" => (0, 0x76),
@@ -83,4 +86,58 @@ pub(super) fn key(
         emit(key, true)?;
     }
     Ok(())
+}
+
+pub(super) struct Seat {
+    tx: UnixDatagram,
+    keyboard: std::path::PathBuf,
+    pointer: std::path::PathBuf,
+    x: u16,
+    y: u16,
+    buttons: u8,
+}
+impl Seat {
+    pub fn new(root: &Path) -> Result<Self, String> {
+        Ok(Self {
+            tx: UnixDatagram::unbound().map_err(|e| error("create desktop input socket", e))?,
+            keyboard: super::native_server::child(root, "keyboard")?,
+            pointer: super::native_server::child(root, "pointer")?,
+            x: 0,
+            y: 0,
+            buttons: 0,
+        })
+    }
+    pub fn key(&self, keys: &[&str], end: Instant) -> Result<(), String> {
+        key(&self.tx, &self.keyboard, keys, end)
+    }
+    fn report(&self, wheel: i8, end: Instant) -> Result<(), String> {
+        let [xl, xh] = self.x.to_le_bytes();
+        let [yl, yh] = self.y.to_le_bytes();
+        send(
+            &self.tx,
+            &self.pointer,
+            &[xl, xh, yl, yh, self.buttons, wheel as u8],
+            end,
+        )
+    }
+    pub fn move_to(&mut self, x: u16, y: u16, end: Instant) -> Result<(), String> {
+        self.x = x;
+        self.y = y;
+        self.report(0, end)
+    }
+    pub fn button(&mut self, name: &str, down: bool, end: Instant) -> Result<(), String> {
+        let mask = match name {
+            "left" => 1,
+            "right" => 2,
+            "wheel-down" if down => return self.report(-1, end),
+            "wheel-down" => return Ok(()),
+            _ => return Err(error("unknown pointer button", name)),
+        };
+        if down {
+            self.buttons |= mask;
+        } else {
+            self.buttons &= !mask;
+        }
+        self.report(0, end)
+    }
 }

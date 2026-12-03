@@ -827,7 +827,7 @@ branch gate, which is a weaker guarantee than the rest of this document
 describes. `system-x86-64` owns no gated check, so the oracle that latches
 this marker runs only in a full image build; `td-builder ready` goes green
 over a commit that broke the pointer entirely. Every claim above about
-what the marker catches is therefore a claim about `qemu-boot-system`, and
+what the marker catches is therefore a claim about `native-boot-system`, and
 whoever changes this path should run it rather than trusting the gate.
 
 Absolute axes are declared per device rather than per report, so each node is
@@ -4652,9 +4652,8 @@ open (`drm_master_check_perm`'s `was_master`).
 
 Discovery gates graphical readiness. A card that exists but offers no
 connector with a mode fails `open_kms`, and with it the compositor's start,
-like any other card error; only a missing card falls back to fbdev. The QEMU
-check requires both markers, the `virtio_gpu` driver and a non-zero scanout
-size.
+like any other card error; only a missing card falls back to fbdev. The native deployment check requires both markers, the `simpledrm` driver
+and a non-zero scanout size. The operator QEMU session checks `virtio_gpu`.
 
 No framebuffer, socket, allocation, process, or filesystem operation passes
 through that surface, and no input REPORT: every evdev record td acts on is

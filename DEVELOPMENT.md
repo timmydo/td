@@ -739,7 +739,10 @@ media. It checks two detached boots per disk and runs the jailed
 applications on the raw-installed disk using a private KVM guest as their feed.
 Run it after warming with
 `td-recipe-eval native-install-system /absolute/path/to/td-vmm`.
-The remaining steps are `qemu-boot-system` and `qemu-remote-desktop`.
+The `native-boot-system` step runs the transactional desktop boots on KVM,
+including the two physical-input Firefox sessions and the capture of the
+first session's audio. Its application feed is a private guest on the same
+isolated link. The remaining step is `qemu-remote-desktop`.
 Each step has a banner saying what it proves, its
 outcome and wall time, recorded in the check history as
 `integration:STEP` (`td-recipe-eval check-history integration`). On its

@@ -10,6 +10,7 @@ const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 
 pub(crate) const NATIVE_UEFI: &str = "native-boot-uefi";
 pub(crate) const NATIVE_HOTPLUG: &str = "native-boot-audio-hotplug";
+pub(crate) const NATIVE_SYSTEM: &str = "native-boot-system";
 pub(crate) const NATIVE_AUDIO: &str = "native-boot-audio";
 pub(crate) const NATIVE_INSTALL_SYSTEM: &str = "native-install-system";
 pub(crate) const NATIVE_LIVE: &str = "native-boot-live";
@@ -26,6 +27,7 @@ pub(crate) const NATIVE_BOOTS: &[&str] = &[
     NATIVE_ROLLBACK,
     NATIVE_ADMIN,
     NATIVE_LIVE,
+    NATIVE_SYSTEM,
     NATIVE_AUDIO,
     NATIVE_INSTALL_SYSTEM,
     NATIVE_HOTPLUG,

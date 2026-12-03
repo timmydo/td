@@ -863,11 +863,15 @@ pub(crate) fn run_erofs(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), St
 /// must automatically restore verified previous. A final fixture proves corrupt-current
 /// fallback independently. Every full boot also asserts the immutable root, writable
 /// state, and clean self-exit; healthy boots assert the runtime target.
-pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
-    let qemu = find_qemu()?;
+pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
     let mut release_delivery = release_delivery::Delivery::new(runner, "system-x86-64")?;
     let (bzimage, selector, deployment) = build_system(runner)?;
     let (mkfs, btrfs) = build_btrfs_tools(runner)?;
+    let machine = SystemMachine {
+        runner,
+        vmm,
+        mkfs: &mkfs,
+    };
     let seccomp_probe = build_td_jail_seccomp_probe(runner)?;
     // One volume identity for the run: its UUID rides the selector this boots.
     // Root-owned, because the oracle's `td-boot update` passes refuse a channel
@@ -895,7 +899,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
     }
 
     println!(
-        "   [qemu-boot-system] {qemu} exercises transactional install, boot-attempt rollback, and corrupt-current fallback: selector -> verified kexec -> loop-mounted root.erofs + persistent @var -> greeter\n              shim kernel:    {}\n              initramfs:      {}\n              Btrfs volume:   {}\n              initial:        {}\n              candidate:      {}",
+        "   [native-boot-system] td-vmm exercises transactional install, boot-attempt rollback, and corrupt-current fallback: selector -> verified kexec -> loop-mounted root.erofs + persistent @var -> greeter\n              shim kernel:    {}\n              initramfs:      {}\n              Btrfs volume:   {}\n              initial:        {}\n              candidate:      {}",
         bzimage.display(),
         init_cpio.display(),
         volume.display(),
@@ -910,7 +914,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
     );
     let first_tokens = firefox_input_boot_tokens(&install_tokens);
     let first = boot_system_once(
-        &qemu,
+        &machine,
         &bzimage,
         &init_cpio,
         &volume,
@@ -920,6 +924,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
         false,
     )?;
     validate_system_boot(
+        "simpledrm",
         &first,
         PersistencePhase::Write,
         IdentityPhase::Fresh,
@@ -962,7 +967,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
     let healthy_tokens =
         format!("{AUTOTEST_CMDLINE_TOKEN} {wait_token} {PERSIST_READ_CMDLINE_TOKEN}");
     let healthy_candidate = boot_system_once(
-        &qemu,
+        &machine,
         &bzimage,
         &init_cpio,
         &volume,
@@ -980,6 +985,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
         return Err("reordered system boot did not resolve its UUID on /dev/vdb".into());
     }
     validate_system_boot(
+        "simpledrm",
         &healthy_candidate,
         PersistencePhase::Read,
         IdentityPhase::Reused,
@@ -1017,7 +1023,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
     check_persistent_volume(&btrfs, &volume)?;
 
     let stable_candidate = boot_system_once(
-        &qemu,
+        &machine,
         &bzimage,
         &init_cpio,
         &volume,
@@ -1027,6 +1033,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
         false,
     )?;
     validate_system_boot(
+        "simpledrm",
         &stable_candidate,
         PersistencePhase::Read,
         IdentityPhase::Reused,
@@ -1064,7 +1071,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
     // its kept levels.
     let audit_tokens = firefox_audit_boot_tokens(&healthy_tokens);
     let seccomp_audit = boot_system_once(
-        &qemu,
+        &machine,
         &bzimage,
         &init_cpio,
         &volume,
@@ -1074,6 +1081,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
         false,
     )?;
     validate_system_boot(
+        "simpledrm",
         &seccomp_audit,
         PersistencePhase::Read,
         IdentityPhase::Reused,
@@ -1121,7 +1129,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
         return Err("recreated transaction fixture changed deployment ids".to_string());
     }
     let failure_install = boot_system_once(
-        &qemu,
+        &machine,
         &bzimage,
         &init_cpio,
         &volume,
@@ -1131,6 +1139,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
         false,
     )?;
     validate_system_boot(
+        "simpledrm",
         &failure_install,
         PersistencePhase::Write,
         IdentityPhase::Fresh,
@@ -1179,7 +1188,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
     for attempt in 1..=td_boot_protocol::DEFAULT_BOOT_ATTEMPTS {
         let ordinal = format!("candidate attempt {attempt}");
         let candidate = boot_failed_target_once(
-            &qemu,
+            &machine,
             &bzimage,
             &init_cpio,
             &volume,
@@ -1213,7 +1222,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
     let rollback_tokens =
         format!("{AUTOTEST_CMDLINE_TOKEN} {wait_token} {PERSIST_READ_CMDLINE_TOKEN}");
     let automatic_rollback = boot_system_once(
-        &qemu,
+        &machine,
         &bzimage,
         &init_cpio,
         &volume,
@@ -1223,6 +1232,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
         false,
     )?;
     validate_system_boot(
+        "simpledrm",
         &automatic_rollback,
         PersistencePhase::Read,
         IdentityPhase::Reused,
@@ -1250,7 +1260,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
     check_persistent_volume(&btrfs, &volume)?;
 
     let stable_rollback = boot_system_once(
-        &qemu,
+        &machine,
         &bzimage,
         &init_cpio,
         &volume,
@@ -1260,6 +1270,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
         false,
     )?;
     validate_system_boot(
+        "simpledrm",
         &stable_rollback,
         PersistencePhase::Read,
         IdentityPhase::Reused,
@@ -1311,7 +1322,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
     }
     let fallback_tokens = format!("{AUTOTEST_CMDLINE_TOKEN} {wait_token}");
     let fallback = boot_system_once(
-        &qemu,
+        &machine,
         &bzimage,
         &init_cpio,
         &volume,
@@ -1321,6 +1332,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
         false,
     )?;
     validate_system_boot(
+        "simpledrm",
         &fallback,
         PersistencePhase::None,
         IdentityPhase::Fresh,
@@ -1385,7 +1397,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
          ({TD_JAIL_KILL_REAPS_MARKER}) and the detached production watcher removed \
          that instance's populated application cgroup, then assigned the single-user \
          graphical seat and brought \
-         the software Wayland socket up on virtio-gpu ({TD_WAYLAND_RUNTIME_MARKER}), \
+         the software Wayland socket up on the native KMS device ({TD_WAYLAND_RUNTIME_MARKER}), \
          read an absolute position and its span off the virtio tablet \
          ({TD_POINTER_ABSOLUTE_MARKER}), \
          presented the td-native wl_shm TERMINAL and received its first frame callback \
@@ -1412,7 +1424,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
          to focus the document ({TD_FIREFOX_FILE_CHOOSER_ARMED_MARKER}), closed a fresh \
          read-only focus probe ({TD_FIREFOX_FILE_CHOOSER_FOCUSED_MARKER}), and opened \
          Firefox's native picker with physical Control+O, \
-         matched the portal's announced frame to its centred QMP-captured pixels \
+         matched the portal's announced frame to its centred scanout pixels \
          ({TD_PORTAL_FILE_CHOOSER_PRESENTED_PREFIX}), physically selected the download, and \
          validated its exact name, size and bytes in Firefox ({TD_FIREFOX_FILE_CHOOSER_MARKER}), \
          then held one Marionette session for five minutes across 31 exact HTTPS \
@@ -1495,8 +1507,41 @@ fn kernel_append(extra: &str) -> String {
     }
 }
 
+struct SystemMachine<'a> {
+    runner: &'a RecipeCheckRunner,
+    vmm: &'a Path,
+    mkfs: &'a Path,
+}
+
+impl SystemMachine<'_> {
+    fn boot(
+        &self,
+        source: BootSource<'_>,
+        plan: BootPlan<'_>,
+        scratch: &Path,
+    ) -> Result<BootResult, String> {
+        if !feed::serves(true, plan.extra_append) {
+            return native_live::boot(self.vmm, source, plan, boot_timeout(), None);
+        }
+        let root = release_delivery::fixture_temp::TempDir::new_in(scratch, "system-feed")
+            .map_err(|e| native_console::error("create system feed fixture", e))?;
+        let (_peer, link) = feed::native::start(self.runner, self.vmm, self.mkfs, root.path())?;
+        let tokens = feed::append(plan.extra_append, feed::native::ENDPOINT);
+        native_live::boot(
+            self.vmm,
+            source,
+            BootPlan {
+                extra_append: &tokens,
+                ..plan
+            },
+            boot_timeout(),
+            Some(link),
+        )
+    }
+}
+
 fn boot_system_once(
-    qemu: &str,
+    machine: &SystemMachine,
     bzimage: &Path,
     init_cpio: &Path,
     volume: &Path,
@@ -1517,8 +1562,7 @@ fn boot_system_once(
             initramfs: init_cpio,
         }
     };
-    let result = boot_source(
-        qemu,
+    let result = machine.boot(
         source,
         BootPlan {
             disk: Some(BootDisk::new(volume, false)),
@@ -1542,17 +1586,16 @@ fn boot_system_once(
             shell: None,
         },
         scratch,
-        boot_timeout(),
     )?;
     println!(
-        "   [qemu-boot-system] {label} elapsed: {:.2}s",
+        "   [native-boot-system] {label} elapsed: {:.2}s",
         result.elapsed.as_secs_f64()
     );
     Ok(result)
 }
 
 fn boot_failed_target_once(
-    qemu: &str,
+    machine: &SystemMachine,
     bzimage: &Path,
     init_cpio: &Path,
     volume: &Path,
@@ -1560,10 +1603,11 @@ fn boot_failed_target_once(
     label: &str,
     scratch: &Path,
 ) -> Result<BootResult, String> {
-    let result = boot(
-        qemu,
-        bzimage,
-        init_cpio,
+    let result = machine.boot(
+        BootSource::Direct {
+            kernel: bzimage,
+            initramfs: init_cpio,
+        },
         BootPlan {
             disk: Some(BootDisk::new(volume, false)),
             mem: SYSTEM_GUEST_MEMORY_MIB,
@@ -1588,7 +1632,7 @@ fn boot_failed_target_once(
         scratch,
     )?;
     println!(
-        "   [qemu-boot-system] {label} failed-target reboot elapsed: {:.2}s",
+        "   [native-boot-system] {label} failed-target reboot elapsed: {:.2}s",
         result.elapsed.as_secs_f64()
     );
     Ok(result)
@@ -1752,8 +1796,8 @@ fn validate_firefox_input(result: &BootResult, expect_audio_capture: bool) -> Re
         ),
         (
             result.evidence.td_firefox_file_chooser_pixels,
-            "QMP centred FileChooser pixel proof",
-            "the QMP display did not contain the centred chooser palette and selection",
+            "centred FileChooser pixel proof",
+            "the captured display did not contain the centred chooser palette and selection",
         ),
         (
             result.evidence.td_firefox_file_chooser,
@@ -1885,6 +1929,7 @@ enum IdentityPhase {
 }
 
 fn validate_system_boot(
+    expected_driver: &str,
     result: &BootResult,
     persistence: PersistencePhase,
     identity: IdentityPhase,
@@ -2253,7 +2298,7 @@ fn validate_system_boot(
             tail(&result.console, 80)
         ));
     }
-    validate_compositor_boot(result, "virtio_gpu")?;
+    validate_compositor_boot(result, expected_driver)?;
     if !result.evidence.td_jail_seccomp {
         return Err(format!(
             "td-jail completed its transition, but the non-shipped target seccomp probe marker \
@@ -2313,7 +2358,7 @@ fn validate_system_boot(
             "the serial boot and userland health checks passed, but the graphical runtime \
              marker ({TD_WAYLAND_RUNTIME_MARKER:?}) was absent — td-seatd did not assign \
              the DRM card and the evdev seat to uid 993, the unprivileged compositor could \
-             not paint its first frame through the virtio-gpu card, or its peer-admitted \
+             not paint its first frame through its expected KMS card, or its peer-admitted \
              Wayland socket never began listening. The serial greeter remains the recovery path. Last serial output:\n{}",
             tail(&result.console, 80)
         ));
@@ -3394,6 +3439,7 @@ pub(crate) fn run_audio_hotplug(runner: &RecipeCheckRunner, vmm: &Path) -> Resul
 
 fn validate_session_boot(result: &BootResult) -> Result<(), String> {
     validate_system_boot(
+        "virtio_gpu",
         result,
         PersistencePhase::None,
         IdentityPhase::Fresh,
@@ -8715,9 +8761,112 @@ fn terminal_clipboard_coordinates(
     ))
 }
 
+enum PhysicalSeat {
+    Qmp(Qmp),
+    Native(native_input::Seat),
+}
+impl PhysicalSeat {
+    fn key_chord_until(&mut self, keys: &[&str], end: Instant) -> Result<(), String> {
+        match self {
+            Self::Qmp(q) => q.key_chord_until(keys, end),
+            Self::Native(n) => n.key(keys, end),
+        }
+    }
+    fn move_absolute_until(&mut self, x: u16, y: u16, end: Instant) -> Result<(), String> {
+        match self {
+            Self::Qmp(q) => q.move_absolute_until(x, y, end),
+            Self::Native(n) => n.move_to(x, y, end),
+        }
+    }
+    fn button_state_until(&mut self, button: &str, down: bool, end: Instant) -> Result<(), String> {
+        match self {
+            Self::Qmp(q) => q.button_state_until(button, down, end),
+            Self::Native(n) => n.button(button, down, end),
+        }
+    }
+    fn button_until(&mut self, button: &str, end: Instant) -> Result<(), String> {
+        match self {
+            Self::Qmp(q) => q.button_until(button, end),
+            Self::Native(n) => {
+                n.button(button, true, end)?;
+                n.button(button, false, end)
+            }
+        }
+    }
+    fn capture_portal_frame_until(
+        &mut self,
+        path: &Path,
+        presentation: PortalPresentation,
+        end: Instant,
+    ) -> Result<(), String> {
+        match self {
+            Self::Qmp(q) => q.capture_portal_frame_until(path, presentation, end),
+            Self::Native(_) => {
+                validate_portal_frame(&native_console::screen(path, end)?, presentation)
+            }
+        }
+    }
+    fn key_x_until(&mut self, deadline: Instant) -> Result<(), String> {
+        self.key_chord_until(&["x"], deadline)
+    }
+
+    fn type_clipboard_target_until(&mut self, deadline: Instant) -> Result<(), String> {
+        for byte in TERMINAL_CLIPBOARD_TEXT {
+            let chord: &[&str] = match byte {
+                b'W' => &["shift", "w"],
+                b'c' => &["c"],
+                b'e' => &["e"],
+                b'l' => &["l"],
+                b'm' => &["m"],
+                b'o' => &["o"],
+                _ => return Err("terminal clipboard text escaped the closed key set".to_string()),
+            };
+            self.key_chord_until(chord, deadline)?;
+        }
+        Ok(())
+    }
+
+    fn clipboard_paste_until(&mut self, deadline: Instant) -> Result<(), String> {
+        self.key_chord_until(&["ctrl", "v"], deadline)?;
+        // This harmless modifier tap follows every key event in the QEMU
+        // command. Firefox observes its keyup before it may classify the
+        // attempt, so no host sleep guesses when TCG finished the batch.
+        self.key_chord_until(&["shift"], deadline)
+    }
+
+    fn download_activate_until(&mut self, deadline: Instant) -> Result<(), String> {
+        self.key_chord_until(&["ret"], deadline)?;
+        // As with paste, a distinct modifier keyup is the guest-observed end
+        // of every event in the activation command.
+        self.key_chord_until(&["shift"], deadline)
+    }
+
+    fn file_chooser_open_until(&mut self, deadline: Instant) -> Result<(), String> {
+        self.move_absolute_until(24_576, 16_384, deadline)?;
+        self.button_until("left", deadline)?;
+        // The click lands inside the chooser's rectangle, and the compositor
+        // paints its cursor into the screenshot the portal's checksum cannot
+        // include. Park it in the gap below the tiles, where focus stays put.
+        self.move_absolute_until(
+            qmp_absolute_pixel(PORTAL_POINTER_PARK.0, QMP_OUTPUT_WIDTH)?,
+            qmp_absolute_pixel(PORTAL_POINTER_PARK.1, QMP_OUTPUT_HEIGHT)?,
+            deadline,
+        )
+    }
+
+    fn file_chooser_command_until(&mut self, deadline: Instant) -> Result<(), String> {
+        self.key_chord_until(&["ctrl", "o"], deadline)
+    }
+
+    fn file_chooser_select_until(&mut self, deadline: Instant) -> Result<(), String> {
+        self.key_chord_until(&["ret"], deadline)
+    }
+}
+
 struct PhysicalInputController {
+    boot_deadline: Option<Instant>,
     path: PathBuf,
-    qmp: Option<Qmp>,
+    qmp: Option<PhysicalSeat>,
     phase: PhysicalInputPhase,
     terminal_focus_floor: Option<u32>,
     clipboard_focus_retries: u8,
@@ -8732,6 +8881,7 @@ impl PhysicalInputController {
         Self {
             path,
             qmp: None,
+            boot_deadline: None,
             phase: PhysicalInputPhase::AuthorityArm,
             terminal_focus_floor: None,
             clipboard_focus_retries: 0,
@@ -8741,6 +8891,11 @@ impl PhysicalInputController {
     }
 
     fn progress(&mut self, evidence: &mut ConsoleEvidence) -> Result<(), String> {
+        let outer = self.boot_deadline;
+        let exchange_deadline = || {
+            let end = qmp_deadline(QMP_IO_TIMEOUT)?;
+            Ok::<_, String>(outer.map_or(end, |boot| end.min(boot)))
+        };
         if evidence.td_firefox_input_failed {
             return Err(format!(
                 "the guest's firefox-input unit gave up ({TD_FIREFOX_INPUT_FAILED_MARKER}); \
@@ -8748,15 +8903,18 @@ impl PhysicalInputController {
             ));
         }
         if self.phase == PhysicalInputPhase::AuthorityArm && evidence.td_terminal_authority_armed {
-            let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
-            let mut qmp = Qmp::connect_until(&self.path, deadline)?;
-            qmp.key_chord_until(&["meta_l", "t"], deadline)?;
-            self.qmp = Some(qmp);
+            let deadline = exchange_deadline()?;
+            if self.qmp.is_none() {
+                self.qmp = Some(PhysicalSeat::Qmp(Qmp::connect_until(&self.path, deadline)?));
+            }
+            if let Some(input) = &mut self.qmp {
+                input.key_chord_until(&["meta_l", "t"], deadline)?;
+            }
             self.phase = PhysicalInputPhase::AuthorityLaunch;
         }
         if self.phase == PhysicalInputPhase::AuthorityLaunch && evidence.td_terminal_authority_ready
         {
-            let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
+            let deadline = exchange_deadline()?;
             self.qmp
                 .as_mut()
                 .ok_or_else(|| {
@@ -8769,9 +8927,9 @@ impl PhysicalInputController {
             self.phase = PhysicalInputPhase::Arm;
         }
         if self.phase == PhysicalInputPhase::Arm && evidence.td_firefox_input_armed {
-            let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
+            let deadline = exchange_deadline()?;
             if self.qmp.is_none() {
-                self.qmp = Some(Qmp::connect_until(&self.path, deadline)?);
+                self.qmp = Some(PhysicalSeat::Qmp(Qmp::connect_until(&self.path, deadline)?));
             }
             self.qmp
                 .as_mut()
@@ -8780,7 +8938,7 @@ impl PhysicalInputController {
             self.phase = PhysicalInputPhase::Cursor;
         }
         if self.phase == PhysicalInputPhase::Cursor && evidence.td_application_cursor {
-            let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
+            let deadline = exchange_deadline()?;
             let qmp = self
                 .qmp
                 .as_mut()
@@ -8792,7 +8950,7 @@ impl PhysicalInputController {
             self.phase = PhysicalInputPhase::Focus;
         }
         if self.phase == PhysicalInputPhase::Focus && evidence.td_firefox_input_focused {
-            let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
+            let deadline = exchange_deadline()?;
             let qmp = self
                 .qmp
                 .as_mut()
@@ -8850,7 +9008,7 @@ impl PhysicalInputController {
                 .unwrap_or_default());
             }
             if applied {
-                let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
+                let deadline = exchange_deadline()?;
                 let qmp = self.qmp.as_mut().ok_or_else(|| {
                     td_engine::allocation::format(format_args!(
                         "QMP controller disappeared before the volume keys"
@@ -8869,7 +9027,7 @@ impl PhysicalInputController {
             }
         }
         if self.phase == PhysicalInputPhase::Menu && evidence.td_firefox_input_menu {
-            let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
+            let deadline = exchange_deadline()?;
             self.terminal_focus_floor = evidence.td_term_clipboard_focus;
             let qmp = self
                 .qmp
@@ -8885,7 +9043,7 @@ impl PhysicalInputController {
                 .td_term_clipboard_focus
                 .is_some_and(|serial| Some(serial) != self.terminal_focus_floor)
         {
-            let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
+            let deadline = exchange_deadline()?;
             let qmp = self
                 .qmp
                 .as_mut()
@@ -8898,7 +9056,7 @@ impl PhysicalInputController {
             let Some(target) = evidence.td_term_clipboard_target else {
                 return Ok(());
             };
-            let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
+            let deadline = exchange_deadline()?;
             let qmp = self
                 .qmp
                 .as_mut()
@@ -8913,7 +9071,7 @@ impl PhysicalInputController {
         if self.phase == PhysicalInputPhase::TerminalSelection
             && evidence.td_term_clipboard_selection
         {
-            let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
+            let deadline = exchange_deadline()?;
             let qmp = self
                 .qmp
                 .as_mut()
@@ -8925,7 +9083,7 @@ impl PhysicalInputController {
             && evidence.td_term_clipboard
             && evidence.td_firefox_clipboard_refocus_armed
         {
-            let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
+            let deadline = exchange_deadline()?;
             let qmp = self
                 .qmp
                 .as_mut()
@@ -8940,7 +9098,7 @@ impl PhysicalInputController {
         if self.phase == PhysicalInputPhase::FirefoxFocus
             && evidence.td_firefox_clipboard_session_ready
         {
-            let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
+            let deadline = exchange_deadline()?;
             let qmp = self
                 .qmp
                 .as_mut()
@@ -8952,7 +9110,7 @@ impl PhysicalInputController {
             && evidence.td_firefox_clipboard_focus_retry_one
             && self.clipboard_focus_retries == 0
         {
-            let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
+            let deadline = exchange_deadline()?;
             let qmp = self.qmp.as_mut().ok_or_else(|| {
                 "QMP controller disappeared before Firefox URL-focus retry".to_string()
             })?;
@@ -8963,7 +9121,7 @@ impl PhysicalInputController {
             && evidence.td_firefox_clipboard_focus_retry_two
             && self.clipboard_focus_retries == 1
         {
-            let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
+            let deadline = exchange_deadline()?;
             let qmp = self.qmp.as_mut().ok_or_else(|| {
                 "QMP controller disappeared before Firefox URL-focus retry".to_string()
             })?;
@@ -8972,7 +9130,7 @@ impl PhysicalInputController {
         }
         if self.phase == PhysicalInputPhase::FirefoxPasteArm && evidence.td_firefox_clipboard_armed
         {
-            let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
+            let deadline = exchange_deadline()?;
             let qmp = self
                 .qmp
                 .as_mut()
@@ -8984,7 +9142,7 @@ impl PhysicalInputController {
             && evidence.td_firefox_clipboard_retry
             && evidence.td_term_clipboard_sent
         {
-            let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
+            let deadline = exchange_deadline()?;
             let qmp = self
                 .qmp
                 .as_mut()
@@ -8993,7 +9151,7 @@ impl PhysicalInputController {
             self.phase = PhysicalInputPhase::FirefoxPasteRetried;
         }
         if download_is_armed(self.phase, evidence) {
-            let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
+            let deadline = exchange_deadline()?;
             let qmp = self
                 .qmp
                 .as_mut()
@@ -9005,7 +9163,7 @@ impl PhysicalInputController {
             && evidence.td_firefox_download
             && evidence.td_firefox_file_chooser_refocus_armed
         {
-            let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
+            let deadline = exchange_deadline()?;
             let qmp = self.qmp.as_mut().ok_or_else(|| {
                 "QMP controller disappeared before Firefox FileChooser refocus".to_string()
             })?;
@@ -9020,7 +9178,7 @@ impl PhysicalInputController {
         if self.phase == PhysicalInputPhase::FirefoxFileChooserInputFocus
             && evidence.td_firefox_file_chooser_focused
         {
-            let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
+            let deadline = exchange_deadline()?;
             let qmp = self.qmp.as_mut().ok_or_else(|| {
                 "QMP controller disappeared before Firefox Open File command".to_string()
             })?;
@@ -9033,13 +9191,13 @@ impl PhysicalInputController {
             let presentation = evidence
                 .td_firefox_file_chooser_presented
                 .ok_or_else(|| "FileChooser presentation disappeared".to_string())?;
-            let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
+            let deadline = exchange_deadline()?;
             let qmp = self.qmp.as_mut().ok_or_else(|| {
                 "QMP controller disappeared before FileChooser selection".to_string()
             })?;
             qmp.capture_portal_frame_until(&self.path, presentation, deadline)?;
             evidence.td_firefox_file_chooser_pixels = true;
-            let selection_deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
+            let selection_deadline = exchange_deadline()?;
             qmp.file_chooser_select_until(selection_deadline)?;
             self.phase = PhysicalInputPhase::FirefoxFileChooserSelect;
         }
@@ -9120,62 +9278,6 @@ impl Qmp {
         self.exchange_until(&format!(
             "{{\"execute\":\"input-send-event\",\"arguments\":{{\"events\":[{{\"type\":\"abs\",\"data\":{{\"axis\":\"x\",\"value\":{x}}}}},{{\"type\":\"abs\",\"data\":{{\"axis\":\"y\",\"value\":{y}}}}}]}}}}"
         ), deadline)
-    }
-
-    fn key_x_until(&mut self, deadline: Instant) -> Result<(), String> {
-        self.key_chord_until(&["x"], deadline)
-    }
-
-    fn type_clipboard_target_until(&mut self, deadline: Instant) -> Result<(), String> {
-        for byte in TERMINAL_CLIPBOARD_TEXT {
-            let chord: &[&str] = match byte {
-                b'W' => &["shift", "w"],
-                b'c' => &["c"],
-                b'e' => &["e"],
-                b'l' => &["l"],
-                b'm' => &["m"],
-                b'o' => &["o"],
-                _ => return Err("terminal clipboard text escaped the closed key set".to_string()),
-            };
-            self.key_chord_until(chord, deadline)?;
-        }
-        Ok(())
-    }
-
-    fn clipboard_paste_until(&mut self, deadline: Instant) -> Result<(), String> {
-        self.key_chord_until(&["ctrl", "v"], deadline)?;
-        // This harmless modifier tap follows every key event in the QEMU
-        // command. Firefox observes its keyup before it may classify the
-        // attempt, so no host sleep guesses when TCG finished the batch.
-        self.key_chord_until(&["shift"], deadline)
-    }
-
-    fn download_activate_until(&mut self, deadline: Instant) -> Result<(), String> {
-        self.key_chord_until(&["ret"], deadline)?;
-        // As with paste, a distinct modifier keyup is the guest-observed end
-        // of every event in the activation command.
-        self.key_chord_until(&["shift"], deadline)
-    }
-
-    fn file_chooser_open_until(&mut self, deadline: Instant) -> Result<(), String> {
-        self.move_absolute_until(24_576, 16_384, deadline)?;
-        self.button_until("left", deadline)?;
-        // The click lands inside the chooser's rectangle, and the compositor
-        // paints its cursor into the screenshot the portal's checksum cannot
-        // include. Park it in the gap below the tiles, where focus stays put.
-        self.move_absolute_until(
-            qmp_absolute_pixel(PORTAL_POINTER_PARK.0, QMP_OUTPUT_WIDTH)?,
-            qmp_absolute_pixel(PORTAL_POINTER_PARK.1, QMP_OUTPUT_HEIGHT)?,
-            deadline,
-        )
-    }
-
-    fn file_chooser_command_until(&mut self, deadline: Instant) -> Result<(), String> {
-        self.key_chord_until(&["ctrl", "o"], deadline)
-    }
-
-    fn file_chooser_select_until(&mut self, deadline: Instant) -> Result<(), String> {
-        self.key_chord_until(&["ret"], deadline)
     }
 
     fn capture_portal_frame_until(
@@ -9445,7 +9547,11 @@ fn validate_portal_screenshot(path: &Path, presentation: PortalPresentation) -> 
     if bytes.len() > MAX_SCREENSHOT_BYTES {
         return Err("QMP portal screenshot grew beyond its byte ceiling".to_string());
     }
-    let (width, height, pixels) = parse_ppm(&bytes)?;
+    validate_portal_frame(&bytes, presentation)
+}
+
+fn validate_portal_frame(bytes: &[u8], presentation: PortalPresentation) -> Result<(), String> {
+    let (width, height, pixels) = parse_ppm(bytes)?;
     if width != QMP_OUTPUT_WIDTH as usize || height != QMP_OUTPUT_HEIGHT as usize {
         return Err(format!(
             "QMP portal screenshot has unexpected dimensions {width}x{height}"
@@ -11533,7 +11639,7 @@ mod tests {
             source.contains("qmp.capture_portal_frame_until(&self.path, presentation, deadline)?;")
         );
         assert!(source.contains(concat!(
-            "let selection_deadline = qmp_deadline(QMP_IO_TIMEOUT)?;\n",
+            "let selection_deadline = exchange_deadline()?;\n",
             "            qmp.file_chooser_select_until(selection_deadline)?;"
         )));
     }
@@ -12997,6 +13103,7 @@ mod tests {
             firefox_audio: FirefoxAudioCapture::NotRequested,
         };
         let complaint = validate_system_boot(
+            "virtio_gpu",
             &result,
             PersistencePhase::None,
             IdentityPhase::Fresh,
@@ -13012,6 +13119,7 @@ mod tests {
         let mut without = result;
         without.evidence.td_jail_kill_reaps = false;
         let complaint = validate_system_boot(
+            "virtio_gpu",
             &without,
             PersistencePhase::None,
             IdentityPhase::Fresh,
@@ -13091,6 +13199,7 @@ mod tests {
         };
         let validate = |result: &BootResult| {
             validate_system_boot(
+                "virtio_gpu",
                 result,
                 PersistencePhase::None,
                 IdentityPhase::Fresh,
@@ -13142,6 +13251,7 @@ mod tests {
         result.evidence.shutdown = true;
         let validate = |result: &BootResult| {
             validate_system_boot(
+                "virtio_gpu",
                 result,
                 PersistencePhase::None,
                 IdentityPhase::Fresh,
@@ -13177,6 +13287,7 @@ mod tests {
         result.evidence.shutdown = true;
         let validate = |result: &BootResult| {
             validate_system_boot(
+                "virtio_gpu",
                 result,
                 PersistencePhase::None,
                 IdentityPhase::Fresh,
@@ -13502,6 +13613,7 @@ mod tests {
             firefox_audio: FirefoxAudioCapture::NotRequested,
         };
         validate_system_boot(
+            "virtio_gpu",
             &result,
             PersistencePhase::None,
             IdentityPhase::Fresh,
@@ -13528,6 +13640,7 @@ mod tests {
         };
         let validate = |result: &BootResult| {
             validate_system_boot(
+                "virtio_gpu",
                 result,
                 PersistencePhase::None,
                 IdentityPhase::Fresh,

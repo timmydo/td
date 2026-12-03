@@ -7,7 +7,8 @@
 
 use crate::native_tests::{
     NATIVE_ADMIN, NATIVE_AUDIO, NATIVE_BOOTS, NATIVE_HOTPLUG, NATIVE_INSTALL,
-    NATIVE_INSTALL_SYSTEM, NATIVE_LIVE, NATIVE_MEDIA, NATIVE_ROLLBACK, NATIVE_SERVER, NATIVE_UEFI,
+    NATIVE_INSTALL_SYSTEM, NATIVE_LIVE, NATIVE_MEDIA, NATIVE_ROLLBACK, NATIVE_SERVER,
+    NATIVE_SYSTEM, NATIVE_UEFI,
 };
 use std::path::Path;
 use std::process::Command;
@@ -107,8 +108,8 @@ const STEPS: &[Step] = &[
         proves: "the installation service installs the full deployment from optical and raw media; signed applications run on the installed disk using a private KVM feed peer",
     },
     Step {
-        name: "qemu-boot-system",
-        argv: &["qemu-boot-system"],
+        name: NATIVE_SYSTEM,
+        argv: &[],
         proves: "the system image boots to its services and session, installs Firefox \
                  through root's application-cache operation, and serves td-software's \
                  install and status requests from its control socket",
@@ -441,7 +442,7 @@ fn verdict(results: &[(&str, Outcome, Duration)]) -> (String, i32) {
         1
     } else if oracles
         .iter()
-        .filter(|r| uses_image_memo(r.0))
+        .filter(|r| r.0 == NATIVE_SYSTEM || uses_image_memo(r.0))
         .all(|r| r.1 == Outcome::HostGap)
         || results.iter().any(|r| {
             (r.0 == VM_LIFECYCLE || NATIVE_BOOTS.contains(&r.0)) && r.1 == Outcome::HostGap
@@ -487,13 +488,13 @@ mod tests {
         let gap = Outcome::HostGap;
         let all_gap = [
             ("warm", Outcome::Pass, s(1)),
-            ("qemu-boot-system", gap, s(0)),
+            (NATIVE_SYSTEM, gap, s(0)),
             ("qemu-remote-desktop", gap, s(0)),
         ];
         assert_eq!(verdict(&all_gap).1, td_engine::exit::EXIT_UNPROVISIONED);
         let manager_only = [
             (VM_LIFECYCLE, Outcome::Pass, s(1)),
-            ("qemu-boot-system", gap, s(0)),
+            (NATIVE_SYSTEM, gap, s(0)),
         ];
         assert_eq!(
             verdict(&manager_only).1,
@@ -501,7 +502,7 @@ mod tests {
         );
         let missing_manager_tools = [
             (VM_LIFECYCLE, gap, s(0)),
-            ("qemu-boot-system", Outcome::Pass, s(1)),
+            (NATIVE_SYSTEM, Outcome::Pass, s(1)),
         ];
         assert_eq!(
             verdict(&missing_manager_tools).1,
@@ -522,7 +523,7 @@ mod tests {
             (NATIVE_INSTALL_SYSTEM, Outcome::Pass, s(1)),
             (NATIVE_HOTPLUG, Outcome::Pass, s(1)),
             ("warm", Outcome::Pass, s(1)),
-            ("qemu-boot-system", Outcome::Pass, s(600)),
+            (NATIVE_SYSTEM, Outcome::Pass, s(600)),
             ("qemu-remote-desktop", gap, s(0)),
         ];
         let (line, code) = verdict(&one_ran);
@@ -533,9 +534,9 @@ mod tests {
             ),
             "{line}"
         );
-        assert!(line.contains("qemu-boot-system pass 600.0s"), "{line}");
+        assert!(line.contains("native-boot-system pass 600.0s"), "{line}");
         assert_ne!(verdict(&[(POSTGRES, Outcome::Pass, s(1))]).1, 0);
-        assert_ne!(verdict(&[("qemu-boot-system", Outcome::Pass, s(1))]).1, 0);
+        assert_ne!(verdict(&[(NATIVE_SYSTEM, Outcome::Pass, s(1))]).1, 0);
         for missing in [
             POSTGRES,
             POSTGRES_PACKAGE,
@@ -550,6 +551,7 @@ mod tests {
             NATIVE_AUDIO,
             NATIVE_INSTALL_SYSTEM,
             NATIVE_HOTPLUG,
+            NATIVE_SYSTEM,
         ] {
             let available: Vec<_> = one_ran.iter().copied().filter(|r| r.0 != missing).collect();
             assert_ne!(verdict(&available).1, 0);
@@ -576,7 +578,7 @@ mod tests {
             (NATIVE_INSTALL, Outcome::Pass, s(1)),
             (NATIVE_ROLLBACK, Outcome::Pass, s(1)),
             (NATIVE_ADMIN, Outcome::Pass, s(1)),
-            ("qemu-boot-system", Outcome::Memo, s(0)),
+            (NATIVE_SYSTEM, Outcome::Pass, s(0)),
             (NATIVE_AUDIO, Outcome::Pass, s(0)),
             (NATIVE_HOTPLUG, Outcome::Pass, s(0)),
             ("qemu-remote-desktop", Outcome::Memo, s(0)),
@@ -586,7 +588,7 @@ mod tests {
         let (line, code) = verdict(&all_memo);
         assert_eq!(code, 0);
         assert!(
-            line.contains("15 passed (2 from the memo), 0 unprovisioned"),
+            line.contains("15 passed (1 from the memo), 0 unprovisioned"),
             "{line}"
         );
         assert_eq!(Outcome::Memo.word(), "memo");
@@ -639,7 +641,7 @@ mod tests {
             POSTGRES_PACKAGE,
             VM_LIFECYCLE,
             VM_WORKSPACE,
-            "qemu-boot-system",
+            NATIVE_SYSTEM,
             NATIVE_AUDIO,
             NATIVE_HOTPLUG,
             NATIVE_ROLLBACK,

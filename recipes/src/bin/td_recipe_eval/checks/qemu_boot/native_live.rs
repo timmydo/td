@@ -41,6 +41,14 @@ pub(super) fn boot(
     let keyboard = child(root, "keyboard")?;
     let serial = child(root, "serial")?;
     let slot = child(root, "pci-slot")?;
+    let audio_path = plan
+        .capture_firefox_audio
+        .then(|| child(root, "firefox.wav"))
+        .transpose()?;
+    let ceiling = audio_path
+        .as_ref()
+        .map(|_| firefox_audio_capture_ceiling(timeout))
+        .transpose()?;
     let mut setup = match source {
         BootSource::LiveSetup {
             code,
@@ -85,14 +93,21 @@ pub(super) fn boot(
             None
         }
         BootSource::Direct { kernel, initramfs }
-            if plan.audio_switch.is_some() || link.is_some() =>
-        {
+        | BootSource::DirectReordered { kernel, initramfs } => {
             command
                 .arg(kernel)
                 .arg(initramfs)
-                .arg(kernel_append(plan.extra_append))
-                .arg("--disk-rw")
-                .arg(disk.path);
+                .arg(kernel_append(plan.extra_append));
+            if matches!(source, BootSource::DirectReordered { .. }) {
+                let decoy = child(root, "preceding.raw")?;
+                File::create_new(&decoy)
+                    .and_then(|f| f.set_len(1024 * 1024))
+                    .map_err(|e| error("create preceding disk", e))?;
+                command.arg("--disk-ro").arg(decoy).arg("--install-target");
+            } else {
+                command.arg("--disk-rw");
+            }
+            command.arg(disk.path);
             if let Some(audio) = &plan.audio_switch {
                 command
                     .arg("--sound")
@@ -102,7 +117,9 @@ pub(super) fn boot(
                 if audio.hotplug {
                     command.arg("--sound-hotplug").arg(&slot);
                 }
-            } else {
+            } else if let Some(wav) = &audio_path {
+                command.arg("--sound").arg(wav);
+            } else if plan.audio {
                 command.args(["--sound", "silent"]);
             }
             if link.is_some() {
@@ -123,6 +140,9 @@ pub(super) fn boot(
         .arg(&keyboard)
         .arg("--serial-input")
         .arg(&serial);
+    if plan.devices.display && plan.devices.keyboard {
+        command.arg("--pointer").arg(child(root, "pointer")?);
+    }
     let start = Instant::now();
     let end = start
         .checked_add(timeout)
@@ -137,7 +157,15 @@ pub(super) fn boot(
             .spawn()
             .map_err(|e| error("boot native desktop", e))?,
     );
-    let mut evidence = ConsoleEvidence::default();
+    let mut evidence = ConsoleEvidence::for_input(plan.physical_input);
+    let mut physical = if plan.physical_input.is_some() {
+        let mut ctl = PhysicalInputController::new(child(root, "screen")?);
+        ctl.boot_deadline = Some(end);
+        ctl.qmp = Some(PhysicalSeat::Native(native_input::Seat::new(root)?));
+        Some(ctl)
+    } else {
+        None
+    };
     let mut bytes = Vec::new();
     let mut file = None;
     let mut restart = None;
@@ -150,6 +178,17 @@ pub(super) fn boot(
         let size = fs::metadata(&log)
             .map_err(|e| error("stat native UART log", e))?
             .len();
+        if let Some((path, limit)) = audio_path.as_ref().zip(ceiling) {
+            match fs::metadata(path) {
+                Ok(meta) if meta.len() > limit => {
+                    return Err(error("native audio exceeded on-disk byte limit", limit))
+                }
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error("stat native audio", e))
+                }
+                _ => (),
+            }
+        }
         if size > MAX_CONSOLE_BYTES {
             return Err(error("native UART exceeded on-disk byte limit", size));
         }
@@ -161,6 +200,9 @@ pub(super) fn boot(
         drain_console(&log, &mut file, &mut bytes, marker, false, &mut evidence)?;
         if evidence.kernel_panic {
             return Err(error("native desktop", "guest kernel panic"));
+        }
+        if let Some(input) = &mut physical {
+            input.progress(&mut evidence)?;
         }
         if let Some(asked) = restart {
             setup_input::restart_progress(&evidence, asked, Instant::now())?;
@@ -188,7 +230,18 @@ pub(super) fn boot(
             )?;
         }
         if let Some(display) = &mut display {
+            if evidence.target && display.until.is_none() {
+                display.until = Some(
+                    Instant::now()
+                        .checked_add(SCREEN_TIMEOUT)
+                        .unwrap_or(end)
+                        .min(end),
+                );
+            }
             display.poll(evidence.target)?;
+        }
+        if Instant::now() >= end {
+            return Err(error("native desktop timed out", plan.target_marker));
         }
         if let Some(status) = guest
             .0
@@ -213,9 +266,6 @@ pub(super) fn boot(
             check_log()?;
             drain_console_to_eof(&log, &mut file, &mut bytes, marker, &mut evidence)?;
             return Ok(false);
-        }
-        if Instant::now() >= end {
-            return Err(error("native desktop timed out", plan.target_marker));
         }
         std::thread::sleep(Duration::from_millis(40));
     })();
@@ -245,6 +295,12 @@ pub(super) fn boot(
         reason: String::new(),
         console,
         elapsed: start.elapsed(),
-        firefox_audio: FirefoxAudioCapture::NotRequested,
+        firefox_audio: match audio_path.zip(ceiling) {
+            Some((p, limit)) => match verify_firefox_audio(&p, limit) {
+                Ok(proof) => FirefoxAudioCapture::Verified(proof),
+                Err(e) => FirefoxAudioCapture::Invalid(e),
+            },
+            None => FirefoxAudioCapture::NotRequested,
+        },
     })
 }
