@@ -327,6 +327,7 @@ pub(super) fn execute(
     keyboard: Option<&std::path::Path>,
     serial_input: Option<&std::path::Path>,
     hotplug: Option<&std::path::Path>,
+    pointer: Option<&std::path::Path>,
 ) -> io::Result<()> {
     let kvm = OpenOptions::new()
         .read(true)
@@ -432,6 +433,7 @@ pub(super) fn execute(
     let key_socket = keyboard.map(crate::input_endpoint).transpose()?;
     let serial_socket = serial_input.map(crate::input_endpoint).transpose()?;
     let receiver = bus.receiver()?;
+    let pointer_socket = pointer.map(crate::input_endpoint).transpose()?;
     let slot_socket = hotplug.map(crate::input_endpoint).transpose()?;
     let has_sound = bus.sound.iter().any(Option::is_some);
     let firmware = match &mut boot {
@@ -448,6 +450,7 @@ pub(super) fn execute(
             .as_ref()
             .map(|_| crate::keyboard::Keyboard::default()),
         consumed: std::sync::Condvar::new(),
+        pointer_changed: std::sync::Condvar::new(),
         sound_changed: std::sync::Condvar::new(),
         stopped: std::sync::atomic::AtomicBool::new(false),
     };
@@ -470,6 +473,14 @@ pub(super) fn execute(
                     set_irq(&vm, [4, u32::from(level)])
                 }) {
                     eprintln!("td-vmm: serial receiver: {e}");
+                    std::process::exit(1);
+                }
+            })?;
+        }
+        if let Some(socket) = pointer_socket {
+            std::thread::Builder::new().spawn_scoped(scope, || {
+                if let Err(e) = shared.pointer(socket, &vm, mem) {
+                    eprintln!("td-vmm: pointer: {e}");
                     std::process::exit(1);
                 }
             })?;
@@ -529,6 +540,7 @@ struct SharedBus {
     keyboard: Option<crate::keyboard::Keyboard>,
     bus: std::sync::Mutex<crate::virtio::Bus>,
     consumed: std::sync::Condvar,
+    pointer_changed: std::sync::Condvar,
     sound_changed: std::sync::Condvar,
     stopped: std::sync::atomic::AtomicBool,
 }
@@ -538,6 +550,49 @@ impl SharedBus {
             .lock()
             .map_err(|_| invalid("virtio bus lock poisoned"))
     }
+    fn pointer(
+        &self,
+        socket: std::os::unix::net::UnixDatagram,
+        vm: &File,
+        mem: &File,
+    ) -> io::Result<()> {
+        use std::sync::atomic::Ordering;
+        let mut buf = [0; 7];
+        while !self.stopped.load(Ordering::Acquire) {
+            let Some(report) =
+                crate::pointer::Report::parse(crate::receive_input(&socket, &mut buf)?)
+            else {
+                continue;
+            };
+            let mut bus = self.lock()?;
+            let Some(generation) = bus.pointer.as_ref().map(|p| p.generation()) else {
+                return Ok(());
+            };
+            loop {
+                let before = bus.irq();
+                let Some(pointer) = &mut bus.pointer else {
+                    return Ok(());
+                };
+                if pointer.generation() != generation {
+                    break;
+                }
+                let done = pointer.report(mem, report)?;
+                if before != bus.irq() {
+                    set_irq(vm, bus.irq())?;
+                }
+                if done || self.stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                bus = self
+                    .pointer_changed
+                    .wait_timeout(bus, crate::INPUT_WAIT)
+                    .map_err(|_| invalid("tablet input lock poisoned"))?
+                    .0;
+            }
+        }
+        Ok(())
+    }
+
     fn hotplug(&self, socket: std::os::unix::net::UnixDatagram, vm: &File) -> io::Result<()> {
         let mut buf = [0; 16];
         while !self.stopped.load(std::sync::atomic::Ordering::Acquire) {
@@ -756,6 +811,12 @@ fn run_cpu(
                     let before = bus.irq();
                     let deadline = bus.sound_deadline();
                     bus.sound_access(addr, data, write != 0, mem)?;
+                    if let Some(pointer) = &mut bus.pointer {
+                        pointer.access(addr, data, write != 0, mem)?;
+                        if write != 0 {
+                            shared.pointer_changed.notify_one();
+                        }
+                    }
                     if bus.sound_deadline() != deadline {
                         shared.sound_changed.notify_one();
                     }

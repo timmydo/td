@@ -4446,6 +4446,9 @@ Under the bus lock, the playback clock reads bounded descriptor and sample
 ranges through the RAM file, publishes the used entry, then tests interrupt
 suppression and updates IRQ 11. The clock only borrows file descriptors.
 The registered mapping and the vCPU descriptor remain on the vCPU thread.
+The optional pointer receiver writes complete virtio-input events into
+bounds-checked guest buffers through the RAM file under that same lock.
+It borrows the VM descriptor for IRQ 11 and never receives the vCPU.
 The optional PCIe slot receiver updates slot presence and drives IRQ 10
 under the bus lock. It has no access to guest memory or the vCPU.
 The optional i8042 keyboard uses IRQ 1. Its receive thread can change

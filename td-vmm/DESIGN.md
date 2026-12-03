@@ -45,6 +45,15 @@ frame captured during repaint can contain more than one refresh.
 The caller owns the private mode-0700 socket directory and removes
 the endpoint after the VM exits.
 
+`--pointer SOCKET` attaches a modern virtio-input tablet in PCI slot 8.
+Linux exposes its absolute X/Y axes, left and right buttons and relative
+wheel through evdev. Each private datagram is six bytes: little-endian
+X and Y (0–32767), a two-bit button mask (left then right), and a signed
+wheel delta (−1, 0 or 1). A complete report ends in SYN_REPORT. Under
+the bus lock the monitor writes to posted event buffers and signals the
+shared IRQ 11. It waits for room for a whole report, drops input when the
+driver is disabled, and never opens a host input device.
+
 With either boot path, `--keyboard SOCKET` attaches one untranslated AT
 keyboard on i8042 ports 0x60/0x64, IRQ 1. The Linux atkbd driver
 registers a normal evdev keyboard. Each datagram at the private
@@ -323,13 +332,13 @@ The guest has no access to this host endpoint.
 Only `src/kvm.rs` can enter the kernel through raw calls, adopt a newly
 created descriptor, or borrow a mapping as bytes. It opens the fixed
 `/dev/kvm` path without following its final link, verifies character
-device 10:232 and API 12, and passes only value-pinned requests. Only the vCPU thread enters the vCPU. The audio clock and the link, PCIe slot, keyboard and serial receivers can set their respective VM IRQ levels. The registered RAM mapping outlives
+device 10:232 and API 12, and passes only value-pinned requests. Only the vCPU thread enters the vCPU. The audio clock and the link, PCIe slot, keyboard, pointer and serial receivers can set their respective VM IRQ levels. The registered RAM mapping outlives
 both descriptors. Userspace borrows RAM before registration and the
 vCPU run page between synchronous runs. All exit-data ranges are checked
 against the mapping. The optional disk is an explicitly named regular file. Virtio uses
 positioned reads and writes on the memory file. The playback timer serves
-the transmit queue concurrently with guest execution. Other queues run
-on vCPU exits. The
+the transmit queue and the pointer receiver serves the event queue
+concurrently with guest execution. Other queues run on vCPU exits. The
 display worker reads only the direct-boot framebuffer aperture or the
 dedicated firmware video buffer through a cloned descriptor. A client supplies no address or length. No
 Rust slice aliases memory registered with KVM. The syscall inventory is recorded in

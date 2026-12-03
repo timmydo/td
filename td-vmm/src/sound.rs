@@ -1,7 +1,8 @@
 //! A modern virtio PCI sound card with one stereo playback stream.
 use crate::{
     invalid,
-    virtio::{store, value, Cursor, Descriptor, Ring, QUEUE},
+    modern::{Backend, Function, Queue},
+    virtio::{store, value, Descriptor, QUEUE},
 };
 use std::{
     fs::{File, OpenOptions},
@@ -17,28 +18,6 @@ const IO_ERR: u32 = 0x8003;
 const UNSUPPORTED: u32 = 0x8002;
 const BYTES_PER_SECOND: u64 = 48_000 * 4;
 const MAX_CAPTURE: u64 = 768 << 20;
-
-#[derive(Clone, Copy)]
-struct Queue {
-    ring: Ring,
-    cursor: Cursor,
-    enabled: bool,
-}
-
-impl Default for Queue {
-    fn default() -> Self {
-        Self {
-            ring: Ring {
-                table: 0,
-                avail: 0,
-                used: 0,
-                size: QUEUE,
-            },
-            cursor: Cursor::default(),
-            enabled: false,
-        }
-    }
-}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum State {
@@ -57,21 +36,60 @@ struct Stream {
     next: Option<Instant>,
 }
 
-pub(super) struct Device {
-    low_end: usize,
-    command: u16,
-    bar: u32,
-    feature_select: u32,
-    driver_select: u32,
-    negotiated: [u32; 2],
-    status: u8,
-    selected: u16,
-    queues: [Queue; 4],
-    irq: bool,
-    proxy: [u8; 16],
+pub(super) type Device = Function<Playback, 4>;
+pub(super) struct Playback {
     stream: Stream,
     capture: Option<File>,
     written: u64,
+}
+
+impl Backend<4> for Playback {
+    const ID: u16 = 25;
+    const CLASS: [u8; 4] = [1, 0, 1, 4];
+    const CONFIG_LEN: usize = 12;
+    fn config(&mut self, offset: usize, data: &mut [u8], write: bool) {
+        if !write {
+            for (at, byte) in (offset..).zip(data.iter_mut()) {
+                *byte = u8::from(at == 4);
+            }
+        }
+    }
+    fn reset(&mut self) {
+        self.stream = Stream::default();
+    }
+    fn bus_master(&mut self, enabled: bool) {
+        if !enabled {
+            self.stream.next = None;
+        } else if self.stream.state == State::Playing && self.stream.next.is_none() {
+            self.stream.next = Some(Instant::now() + period_time(self.stream.period));
+        }
+    }
+    fn notify(&mut self, queue: u32, queues: &mut [Queue; 4], mem: &File) -> io::Result<bool> {
+        let [control, _, tx, _] = queues;
+        let mut interrupt = false;
+        if queue == 0 && control.enabled {
+            let stream = &mut self.stream;
+            let mut flushed = false;
+            interrupt |= control.cursor.drain(mem, control.ring, QUEUE, |chain| {
+                let (bytes, released) = control_request(mem, chain, stream)?;
+                if released && tx.enabled {
+                    flushed |= tx
+                        .cursor
+                        .drain(mem, tx.ring, QUEUE, |chain| tx_status(mem, chain, OK))?;
+                }
+                Ok(bytes)
+            })?;
+            interrupt |= flushed;
+        }
+        if (queue == 2 || queue == 0)
+            && tx.enabled
+            && self.stream.state == State::Playing
+            && self.stream.next.is_none()
+        {
+            self.stream.next = Some(Instant::now() + period_time(self.stream.period));
+        }
+        Ok(interrupt)
+    }
 }
 
 impl Device {
@@ -87,293 +105,27 @@ impl Device {
         } else {
             None
         };
-        Ok(Self {
+        Ok(Self::with_backend(
+            Playback {
+                stream: Stream::default(),
+                capture,
+                written: 0,
+            },
             low_end,
-            command: 0,
             bar,
-            feature_select: 0,
-            driver_select: 0,
-            negotiated: [0; 2],
-            status: 0,
-            selected: 0,
-            queues: [Queue::default(); 4],
-            irq: false,
-            proxy: [0; 16],
-            stream: Stream::default(),
-            capture,
-            written: 0,
-        })
-    }
-
-    pub(super) fn detach(&mut self) {
-        self.reset();
-        self.command = 0;
-        self.status = 0;
-        self.proxy = [0; 16];
-        self.bar = 0;
-    }
-
-    fn reset(&mut self) {
-        self.negotiated = [0; 2];
-        self.feature_select = 0;
-        self.driver_select = 0;
-        self.queues = [Queue::default(); 4];
-        self.stream = Stream::default();
-        self.selected = 0;
-        self.irq = false;
-    }
-
-    pub(super) fn interrupt(&self) -> bool {
-        self.command & 0x400 == 0 && self.irq
+        ))
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
-        self.stream.next
-    }
-
-    pub(super) fn config(
-        &mut self,
-        offset: usize,
-        data: &mut [u8],
-        read: bool,
-        mem: &File,
-    ) -> io::Result<()> {
-        if (0x88..0x98).contains(&offset) {
-            let start = offset - 0x88;
-            if start >= 12 && self.proxy.first() == Some(&0) {
-                let size = value(
-                    self.proxy
-                        .get(8..12)
-                        .ok_or_else(|| invalid("PCI proxy length"))?,
-                )? as usize;
-                let at = value(
-                    self.proxy
-                        .get(4..8)
-                        .ok_or_else(|| invalid("PCI proxy offset"))?,
-                )? as usize;
-                if matches!(size, 1 | 2 | 4) && at.is_multiple_of(size) && at < 4096 {
-                    if !read {
-                        store(&mut self.proxy, start, data)?;
-                    }
-                    let mut register = [0; 4];
-                    let buf = register
-                        .get_mut(..size)
-                        .ok_or_else(|| invalid("PCI proxy size"))?;
-                    buf.copy_from_slice(
-                        self.proxy
-                            .get(12..12 + size)
-                            .ok_or_else(|| invalid("PCI proxy data"))?,
-                    );
-                    self.register(at, buf, !read, mem)?;
-                    store(&mut self.proxy, 12, buf)?;
-                }
-            }
-            if read {
-                if let Some(src) = self.proxy.get(start..).and_then(|b| b.get(..data.len())) {
-                    data.copy_from_slice(src);
-                }
-            } else if start == 0 || (4..12).contains(&start) {
-                store(&mut self.proxy, start, data)?;
-            }
-            return Ok(());
-        }
-        if !read {
-            match (offset, data.len()) {
-                (4 | 5, 1) | (4, 2 | 4) => {
-                    let mut bytes = self.command.to_le_bytes();
-                    let count = data.len().min(2);
-                    store(
-                        &mut bytes,
-                        offset - 4,
-                        data.get(..count)
-                            .ok_or_else(|| invalid("PCI command length"))?,
-                    )?;
-                    self.command = u16::from_le_bytes(bytes) & 0x406;
-                    if self.command & 4 == 0 {
-                        self.stream.next = None;
-                    } else if self.stream.state == State::Playing && self.stream.next.is_none() {
-                        self.stream.next = Some(Instant::now() + period_time(self.stream.period));
-                    }
-                }
-                (0x10, 4) => self.bar = value(data)? & !0xfff,
-                _ => (),
-            }
-            return Ok(());
-        }
-        let mut cfg = [0; 256];
-        store(&mut cfg, 0, &0x1059_1af4u32.to_le_bytes())?;
-        store(&mut cfg, 4, &self.command.to_le_bytes())?;
-        store(
-            &mut cfg,
-            6,
-            &(0x10 | (u16::from(self.irq) << 3)).to_le_bytes(),
-        )?;
-        store(&mut cfg, 8, &[1, 0, 1, 4])?;
-        store(&mut cfg, 0x10, &self.bar.to_le_bytes())?;
-        store(&mut cfg, 0x2c, &0x0019_1af4u32.to_le_bytes())?;
-        store(&mut cfg, 0x34, &[0x40])?;
-        store(&mut cfg, 0x3c, &[11, 1])?;
-        for (at, next, size, kind, start, len) in [
-            (0x40, 0x50, 16, 1, 0u32, 56u32),
-            (0x50, 0x64, 20, 2, 0x80, 16),
-            (0x64, 0x74, 16, 3, 0x100, 1),
-            (0x74, 0x84, 16, 4, 0x200, 12),
-            (0x84, 0, 20, 5, 0, 0),
-        ] {
-            store(&mut cfg, at, &[9, next, size, kind])?;
-            store(&mut cfg, at + 8, &start.to_le_bytes())?;
-            store(&mut cfg, at + 12, &len.to_le_bytes())?;
-        }
-        store(&mut cfg, 0x60, &4u32.to_le_bytes())?;
-        if let Some(slice) = cfg.get(offset..).and_then(|b| b.get(..data.len())) {
-            data.copy_from_slice(slice);
-        }
-        Ok(())
-    }
-
-    pub(super) fn access(
-        &mut self,
-        addr: u64,
-        data: &mut [u8],
-        write: bool,
-        mem: &File,
-    ) -> io::Result<()> {
-        if self.command & 2 == 0 || (self.bar as usize) < self.low_end || self.bar >= 0xfec0_0000 {
-            return Ok(());
-        }
-        let Some(offset) = addr.checked_sub(u64::from(self.bar)).filter(|n| *n < 4096) else {
-            return Ok(());
-        };
-        self.register(offset as usize, data, write, mem)
-    }
-
-    fn register(
-        &mut self,
-        offset: usize,
-        data: &mut [u8],
-        write: bool,
-        mem: &File,
-    ) -> io::Result<()> {
-        if !write {
-            let mut cfg = [0; 0x210];
-            store(
-                &mut cfg,
-                4,
-                &u32::from(self.feature_select == 1).to_le_bytes(),
-            )?;
-            store(&mut cfg, 0, &self.feature_select.to_le_bytes())?;
-            store(&mut cfg, 8, &self.driver_select.to_le_bytes())?;
-            if let Some(features) = self.negotiated.get(self.driver_select as usize) {
-                store(&mut cfg, 12, &features.to_le_bytes())?;
-            }
-            store(&mut cfg, 16, &u16::MAX.to_le_bytes())?;
-            store(&mut cfg, 18, &4u16.to_le_bytes())?;
-            store(&mut cfg, 20, &[self.status, 0])?;
-            store(&mut cfg, 22, &self.selected.to_le_bytes())?;
-            if let Some(q) = self.queues.get(usize::from(self.selected)) {
-                store(&mut cfg, 24, &q.ring.size.to_le_bytes())?;
-                store(&mut cfg, 26, &u16::MAX.to_le_bytes())?;
-                store(&mut cfg, 28, &u16::from(q.enabled).to_le_bytes())?;
-                store(&mut cfg, 30, &self.selected.to_le_bytes())?;
-                for (at, addr) in [(32, q.ring.table), (40, q.ring.avail), (48, q.ring.used)] {
-                    store(&mut cfg, at, &addr.to_le_bytes())?;
-                }
-            }
-            store(&mut cfg, 0x100, &[u8::from(self.irq)])?;
-            store(&mut cfg, 0x204, &1u32.to_le_bytes())?;
-            if let Some(slice) = cfg.get(offset..).and_then(|b| b.get(..data.len())) {
-                data.copy_from_slice(slice);
-            }
-            if offset == 0x100 {
-                self.irq = false;
-            }
-            return Ok(());
-        }
-        if (0x80..0x90).contains(&offset) && self.command & 4 != 0 && self.status & 0xcc == 12 {
-            return self.notify(value(data)?, mem);
-        }
-        match (offset, data.len()) {
-            (0, 4) => self.feature_select = value(data)?,
-            (8, 4) => self.driver_select = value(data)?,
-            (12, 4) if self.status & 8 == 0 => {
-                if let Some(features) = self.negotiated.get_mut(self.driver_select as usize) {
-                    *features = value(data)?;
-                }
-            }
-            (20, 1) => {
-                let mut status = value(data)? as u8;
-                if status & 8 != 0 && self.negotiated != [0, 1] {
-                    status &= !8;
-                }
-                self.status = status;
-                if status == 0 {
-                    self.reset();
-                }
-            }
-            (22, 2) => self.selected = value(data)? as u16,
-            _ => {
-                let Some(q) = self.queues.get_mut(usize::from(self.selected)) else {
-                    return Ok(());
-                };
-                if !q.enabled {
-                    match (offset, data.len()) {
-                        (24, 2) => {
-                            let size = value(data)? as u16;
-                            if size.is_power_of_two() && size <= QUEUE {
-                                q.ring.size = size;
-                            }
-                        }
-                        (28, 2) if value(data)? == 1 => q.enabled = true,
-                        (32..=55, 4 | 8) => {
-                            let dest = match offset {
-                                32..=39 => &mut q.ring.table,
-                                40..=47 => &mut q.ring.avail,
-                                _ => &mut q.ring.used,
-                            };
-                            let mut bytes = dest.to_le_bytes();
-                            store(&mut bytes, offset % 8, data)?;
-                            *dest = u64::from_le_bytes(bytes);
-                        }
-                        _ => (),
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn notify(&mut self, queue: u32, mem: &File) -> io::Result<()> {
-        let [control, _, tx, _] = &mut self.queues;
-        if queue == 0 && control.enabled {
-            let stream = &mut self.stream;
-            let mut flushed = false;
-            self.irq |= control.cursor.drain(mem, control.ring, QUEUE, |chain| {
-                let (bytes, released) = control_request(mem, chain, stream)?;
-                if released && tx.enabled {
-                    flushed |= tx
-                        .cursor
-                        .drain(mem, tx.ring, QUEUE, |chain| tx_status(mem, chain, OK))?;
-                }
-                Ok(bytes)
-            })?;
-            self.irq |= flushed;
-        }
-        if (queue == 2 || queue == 0)
-            && tx.enabled
-            && self.stream.state == State::Playing
-            && self.stream.next.is_none()
-        {
-            self.stream.next = Some(Instant::now() + period_time(self.stream.period));
-        }
-        Ok(())
+        self.backend.stream.next
     }
 
     pub(super) fn complete_period(&mut self, mem: &File) -> io::Result<()> {
-        let Some(previous) = self.stream.next.take() else {
+        let Some(previous) = self.backend.stream.next.take() else {
             return Ok(());
         };
         let [_, _, tx, _] = &mut self.queues;
-        if self.stream.state != State::Playing || !tx.enabled || self.command & 4 == 0 {
+        if self.backend.stream.state != State::Playing || !tx.enabled || self.command & 4 == 0 {
             return Ok(());
         }
         let mut handled = false;
@@ -390,12 +142,12 @@ impl Device {
                 None
             };
             let valid = total != 0
-                && total <= u64::from(self.stream.period)
+                && total <= u64::from(self.backend.stream.period)
                 && total.is_multiple_of(4)
                 && id == Some([0; 4]);
             if valid {
-                if let Some(capture) = &mut self.capture {
-                    let size = self.written + total;
+                if let Some(capture) = &mut self.backend.capture {
+                    let size = self.backend.written + total;
                     if size > MAX_CAPTURE - 44 {
                         return Err(invalid("PCM capture limit"));
                     }
@@ -413,19 +165,20 @@ impl Device {
                     let n = size as u32;
                     capture.write_all_at(&(36 + n).to_le_bytes(), 4)?;
                     capture.write_all_at(&n.to_le_bytes(), 40)?;
-                    self.written = size;
+                    self.backend.written = size;
                 }
             }
             write_status(mem, output, if valid { OK } else { IO_ERR })
         })?;
         if handled {
-            let step = period_time(self.stream.period);
+            let step = period_time(self.backend.stream.period);
             let now = Instant::now();
-            self.stream.next = Some(if now.saturating_duration_since(previous) > step * 4 {
-                now + step
-            } else {
-                previous + step
-            });
+            self.backend.stream.next =
+                Some(if now.saturating_duration_since(previous) > step * 4 {
+                    now + step
+                } else {
+                    previous + step
+                });
         }
         Ok(())
     }
@@ -608,6 +361,7 @@ fn control_request(mem: &File, chain: &[Descriptor], s: &mut Stream) -> io::Resu
 mod tests {
     use super::*;
     use crate::virtio::read_at;
+    use crate::virtio::Ring;
 
     fn ram(dir: &td_fs::TempDir) -> io::Result<File> {
         let file = File::options()
@@ -626,8 +380,8 @@ mod tests {
         let path = dir.path().join("capture.wav");
         let mut dev = Device::new(Some(&path), 0, 0xe000_0000)?;
         dev.command = 6;
-        dev.stream.state = State::Playing;
-        dev.stream.period = 4096;
+        dev.backend.stream.state = State::Playing;
+        dev.backend.stream.period = 4096;
         let tx = &mut dev.queues[2];
         tx.enabled = true;
         tx.ring = Ring {
@@ -657,7 +411,7 @@ mod tests {
         mem.write_all_at(&[1, 0, 2, 0, 0, 0, 2, 0], 128)?;
         mem.write_all_at(&[1; 4], 512)?;
         mem.write_all_at(&[1, 2, 3, 4], 524)?;
-        dev.stream.next = Some(Instant::now());
+        dev.backend.stream.next = Some(Instant::now());
         dev.complete_period(&mem)?;
         assert_eq!(read_at::<4>(&mem, 640)?, IO_ERR.to_le_bytes());
         assert!(dev.deadline().is_some());

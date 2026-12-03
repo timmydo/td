@@ -46,6 +46,7 @@ pub(super) struct Bus {
     incoming: [u8; network::MAX_PACKET],
     pending: usize,
     slots: [Option<Device>; 3],
+    pub(super) pointer: Option<crate::pointer::Device>,
     pub(super) port_slot: Option<crate::pcie::Port>,
     pub(super) sound: [Option<crate::sound::Device>; 2],
 }
@@ -90,6 +91,7 @@ impl Bus {
         };
         Ok(Self {
             sound: [None, None],
+            pointer: None,
             port_slot: None,
             address: 0,
             firmware: false,
@@ -217,7 +219,11 @@ impl Bus {
         });
         [
             u32::from(IRQ),
-            u32::from(asserted || self.sound.iter().flatten().any(|s| s.interrupt())),
+            u32::from(
+                asserted
+                    || self.pointer.as_ref().is_some_and(|p| p.interrupt())
+                    || self.sound.iter().flatten().any(|s| s.interrupt()),
+            ),
         ]
     }
 
@@ -229,7 +235,10 @@ impl Bus {
         mem: &File,
     ) -> io::Result<()> {
         self.deliver(mem)?;
-        if self.slots.iter().all(Option::is_none) && self.sound.iter().all(Option::is_none) {
+        if self.slots.iter().all(Option::is_none)
+            && self.sound.iter().all(Option::is_none)
+            && self.pointer.is_none()
+        {
             return Ok(());
         }
         if port == 0xcf8 && word.len() == 4 {
@@ -258,6 +267,11 @@ impl Bus {
                     };
                     if let Some(Some(device)) = self.slots.get_mut(index) {
                         device.config(offset, word, read)?;
+                    }
+                }
+                0x80004000 => {
+                    if let Some(pointer) = &mut self.pointer {
+                        pointer.config(offset, word, read, mem)?;
                     }
                 }
                 0x80003800 if self.port_slot.is_some() => {
@@ -512,8 +526,21 @@ impl Cursor {
         mem: &File,
         ring: Ring,
         limit: u16,
-        mut service: impl FnMut(&[Descriptor]) -> io::Result<u32>,
+        service: impl FnMut(&[Descriptor]) -> io::Result<u32>,
     ) -> io::Result<bool> {
+        Ok(self
+            .drain_batch(mem, ring, 0, limit, service)?
+            .unwrap_or(false))
+    }
+
+    pub(super) fn drain_batch(
+        &mut self,
+        mem: &File,
+        ring: Ring,
+        min: u16,
+        limit: u16,
+        mut service: impl FnMut(&[Descriptor]) -> io::Result<u32>,
+    ) -> io::Result<Option<bool>> {
         let Ring {
             table,
             avail,
@@ -528,10 +555,14 @@ impl Cursor {
         checked(ram_size, avail, 6 + usize::from(size) * 2)?;
         checked(ram_size, used, 6 + usize::from(size) * 8)?;
         let end = u16::from_le_bytes(read_at(mem, avail + 2)?);
-        if end.wrapping_sub(self.avail) > size {
+        let posted = end.wrapping_sub(self.avail);
+        if posted > size {
             return Err(invalid("virtio queue overrun"));
         }
-        let count = end.wrapping_sub(self.avail).min(limit);
+        let count = posted.min(limit);
+        if count < min {
+            return Ok(None);
+        }
         for _ in 0..count {
             let head =
                 u16::from_le_bytes(read_at(mem, avail + 4 + u64::from(self.avail % size) * 2)?);
@@ -574,12 +605,12 @@ impl Cursor {
             mem.write_all_at(&self.used.to_le_bytes(), used + 2)?;
         }
         if count == 0 {
-            return Ok(false);
+            return Ok(Some(false));
         }
         // A running driver can unmask interrupts and recheck used.idx while
         // the audio clock is servicing its request.
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-        Ok(u16::from_le_bytes(read_at(mem, avail)?) & 1 == 0)
+        Ok(Some(u16::from_le_bytes(read_at(mem, avail)?) & 1 == 0))
     }
 }
 #[derive(Clone, Copy, Default)]
