@@ -4,6 +4,7 @@ compile_error!("td-vmm requires x86-64 Linux");
 
 mod block;
 mod boot;
+mod endpoint;
 mod firmware;
 mod keyboard;
 mod kvm;
@@ -25,8 +26,8 @@ use std::{
 
 const INPUT_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
-fn input_endpoint(path: &Path) -> io::Result<UnixDatagram> {
-    td_fs::check_private_socket_parent(path)?;
+fn input_endpoint(endpoint: &endpoint::Endpoint<'_>) -> io::Result<UnixDatagram> {
+    let path = endpoint.bind_path()?;
     let socket = UnixDatagram::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     socket.set_read_timeout(Some(INPUT_WAIT))?;
@@ -59,9 +60,9 @@ fn invalid(message: &'static str) -> io::Error {
 
 /// A process owning the instance directory may explicitly cut power. A blocked
 /// vCPU still has to be stoppable after its supervisor exits.
-fn listen_control(path: &Path) -> io::Result<()> {
+fn listen_control(endpoint: &endpoint::Endpoint<'_>) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    td_fs::check_private_socket_parent(path)?;
+    let path = endpoint.bind_path()?;
     let socket = UnixDatagram::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     std::thread::Builder::new().spawn(move || {
@@ -82,7 +83,7 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--net isolated|pair-server|pair-client|feed-guest|feed-server] [--cloud azure|ec2] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--serial-input SOCKET] [--memory-mib 256..4096]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--net isolated|pair-server|pair-client|feed-guest|feed-server] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--serial-input SOCKET] [--memory-mib 256..4096]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -93,6 +94,7 @@ fn run() -> io::Result<()> {
     let mut install_sector_size = None;
     let mut nic = None;
     let mut cloud = None;
+    let mut endpoint_dir = None;
     let mut control = None;
     let mut screen = None;
     let mut sound = [None, None];
@@ -163,6 +165,17 @@ fn run() -> io::Result<()> {
             *slot = Some(path);
         } else if flag == "--screen" && screen.is_none() {
             screen = Some(path);
+        } else if flag == "--endpoint-dir" && endpoint_dir.is_none() {
+            let mut number = || {
+                args.next()
+                    .and_then(|value| value.to_str()?.parse::<u64>().ok())
+                    .ok_or_else(usage)
+            };
+            endpoint_dir = Some(endpoint::Directory::open(
+                Path::new(&path),
+                number()?,
+                number()?,
+            )?);
         } else if flag == "--control" && control.is_none() {
             control = Some(path);
         } else if flag == "--memory-mib" && memory_mib.is_none() {
@@ -249,16 +262,23 @@ fn run() -> io::Result<()> {
     if let Some(cloud) = cloud {
         boot::cloud_identity(memory.bytes(), cloud)?;
     }
+    let endpoint = |name: &Option<std::ffi::OsString>| {
+        name.as_deref()
+            .map(|name| endpoint::Endpoint::new(name, endpoint_dir.as_ref()))
+            .transpose()
+    };
     kvm::execute(
         memory,
         boot,
         bus,
-        control.as_deref().map(Path::new),
-        screen.as_deref().map(Path::new),
-        keyboard.as_deref().map(Path::new),
-        serial_input.as_deref().map(Path::new),
-        hotplug.as_deref().map(Path::new),
-        pointer.as_deref().map(Path::new),
+        endpoint::Endpoints {
+            control: endpoint(&control)?,
+            screen: endpoint(&screen)?,
+            keyboard: endpoint(&keyboard)?,
+            serial_input: endpoint(&serial_input)?,
+            hotplug: endpoint(&hotplug)?,
+            pointer: endpoint(&pointer)?,
+        },
     )
 }
 

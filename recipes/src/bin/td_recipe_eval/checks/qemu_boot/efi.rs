@@ -28,9 +28,8 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
     let fallback = child(root, "fallback.img")?;
     write_disk(&installer, &populated, Some((&kernel, &initramfs)))?;
 
-    let screen_dir = super::release_delivery::fixture_temp::TempDir::new("td-gop")
-        .map_err(|e| error("create firmware display directory", e))?;
-    let screen = child(screen_dir.path(), "screen")?;
+    let endpoints = native_console::Endpoints::new("td-gop")?;
+    let screen = child(endpoints.sockets(), "screen")?;
     let boot = |phase: &str,
                 primary: &Path,
                 access: &str,
@@ -51,7 +50,8 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
             .args(["--memory-mib", memory, access])
             .arg(primary);
         if marker == FALLBACK_MARKER {
-            command.arg("--screen").arg(&screen);
+            endpoints.grant(&mut command)?;
+            command.args(["--screen", "screen"]);
         }
         if with_fallback {
             command.arg("--seed-ro").arg(&fallback);

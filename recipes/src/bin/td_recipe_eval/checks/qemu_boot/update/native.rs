@@ -1,8 +1,6 @@
 //! Physical keyboard, scanout, ttyS0 and power for the native desktop oracle.
 use super::{Guest, Input, Options, Result};
-use crate::checks::qemu_boot::{
-    native_input, native_server::child, release_delivery::fixture_temp::TempDir,
-};
+use crate::checks::qemu_boot::{native_console::Endpoints, native_input, native_server::child};
 use std::{
     fs,
     os::unix::net::UnixDatagram,
@@ -12,7 +10,7 @@ use std::{
 };
 
 pub(super) struct Desktop {
-    _dir: TempDir,
+    dir: Endpoints,
     serial: PathBuf,
     keyboard: PathBuf,
     screen: PathBuf,
@@ -75,14 +73,14 @@ impl Desktop {
             None => (Stdio::null(), "isolated"),
         };
         // Pathname sockets have a 107-byte limit independent of the volume path.
-        let dir = TempDir::new("td-rb").map_err(|e| error("create desktop endpoints", e))?;
+        let dir = Endpoints::new("td-rb")?;
         let desktop = Self {
-            serial: child(dir.path(), "serial")?,
-            keyboard: child(dir.path(), "keyboard")?,
-            screen: child(dir.path(), "screen")?,
-            control: child(dir.path(), "power")?,
+            serial: child(dir.sockets(), "serial")?,
+            keyboard: child(dir.sockets(), "keyboard")?,
+            screen: child(dir.sockets(), "screen")?,
+            control: child(dir.sockets(), "power")?,
             tx: UnixDatagram::unbound().map_err(|e| error("open desktop control sender", e))?,
-            _dir: dir,
+            dir,
         };
         let log_name = td_engine::allocation::format(format_args!("serial-{pass}.log"))
             .map_err(|_| String::new())?;
@@ -103,15 +101,18 @@ impl Desktop {
         if let Some(disk) = disk {
             cmd.arg("--disk-rw").arg(disk);
         }
+        desktop.dir.grant(&mut cmd)?;
         let machine = cmd
-            .arg("--serial-input")
-            .arg(&desktop.serial)
-            .arg("--keyboard")
-            .arg(&desktop.keyboard)
-            .arg("--screen")
-            .arg(&desktop.screen)
-            .arg("--control")
-            .arg(&desktop.control)
+            .args([
+                "--serial-input",
+                "serial",
+                "--keyboard",
+                "keyboard",
+                "--screen",
+                "screen",
+                "--control",
+                "power",
+            ])
             .stdin(input)
             .stdout(Stdio::piped())
             .stderr(err)

@@ -70,13 +70,9 @@ pub(super) fn boot(
         command.args(["--install-sector-size", "4096"]);
     }
     let _endpoints = if keyboard_console {
-        let root = release_delivery::fixture_temp::TempDir::new("td-install-console")
-            .map_err(|e| error("create installer endpoints", e))?;
-        command
-            .arg("--screen")
-            .arg(native_server::child(root.path(), "screen")?)
-            .arg("--keyboard")
-            .arg(native_server::child(root.path(), "keyboard")?);
+        let root = native_console::Endpoints::new("td-install-console")?;
+        root.grant(&mut command)?;
+        command.args(["--screen", "screen", "--keyboard", "keyboard"]);
         Some(root)
     } else {
         None

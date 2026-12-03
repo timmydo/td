@@ -45,6 +45,17 @@ frame captured during repaint can contain more than one refresh.
 The caller owns the private mode-0700 socket directory and removes
 the endpoint after the VM exits.
 
+By default every socket uses an absolute path with trusted ancestors.
+For a hosted boot the caller holds open the private endpoint directory
+and passes its path, device and inode with `--endpoint-dir DIR DEVICE INODE`.
+The monitor opens the directory without following the final symlink,
+checks the identity, its own UID and mode 0700, and keeps the descriptor.
+In this mode each socket argument is a single filename. Both processes
+address those names through their respective directory descriptors in
+procfs. This works inside the check host's single-UID namespace, where
+host-root-owned ancestors appear unmapped. Kernel, disk and capture file
+arguments retain their usual meaning.
+
 `--pointer SOCKET` attaches a modern virtio-input tablet in PCI slot 8.
 Linux exposes its absolute X/Y axes, left and right buttons and relative
 wheel through evdev. Each private datagram is six bytes: little-endian

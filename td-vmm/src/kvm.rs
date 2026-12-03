@@ -322,12 +322,7 @@ pub(super) fn execute(
     ram: Ram,
     mut boot: Boot,
     bus: crate::virtio::Bus,
-    control: Option<&std::path::Path>,
-    screen: Option<&std::path::Path>,
-    keyboard: Option<&std::path::Path>,
-    serial_input: Option<&std::path::Path>,
-    hotplug: Option<&std::path::Path>,
-    pointer: Option<&std::path::Path>,
+    endpoints: crate::endpoint::Endpoints<'_>,
 ) -> io::Result<()> {
     let kvm = OpenOptions::new()
         .read(true)
@@ -345,7 +340,7 @@ pub(super) fn execute(
     if !(4096..=1 << 20).contains(&len) {
         return Err(invalid("unexpected KVM run mapping size"));
     }
-    let mut display = if matches!(boot, Boot::Ovmf(_)) && screen.is_some() {
+    let mut display = if matches!(boot, Boot::Ovmf(_)) && endpoints.screen.is_some() {
         let refused = |_| io::Error::from(io::ErrorKind::OutOfMemory);
         let budget = td_alloc::Budget::new(1024).map_err(refused)?;
         let mode = crate::screen::Mode::new(&budget, std::sync::atomic::AtomicU32::new(0))
@@ -410,10 +405,10 @@ pub(super) fn execute(
     let cpu = fresh(ioctl(&vm, KVM_CREATE_VCPU, 0)?)?;
     set_cpu(&kvm, &cpu, &boot)?;
     let mut run = Mapping::map(len, &cpu)?;
-    if let Some(path) = control {
+    if let Some(path) = &endpoints.control {
         crate::listen_control(path)?;
     }
-    if let Some(path) = screen {
+    if let Some(path) = &endpoints.screen {
         if let Some(video) = &display {
             let mode = video
                 .card
@@ -430,11 +425,27 @@ pub(super) fn execute(
             )?;
         }
     }
-    let key_socket = keyboard.map(crate::input_endpoint).transpose()?;
-    let serial_socket = serial_input.map(crate::input_endpoint).transpose()?;
+    let key_socket = endpoints
+        .keyboard
+        .as_ref()
+        .map(crate::input_endpoint)
+        .transpose()?;
+    let serial_socket = endpoints
+        .serial_input
+        .as_ref()
+        .map(crate::input_endpoint)
+        .transpose()?;
     let receiver = bus.receiver()?;
-    let pointer_socket = pointer.map(crate::input_endpoint).transpose()?;
-    let slot_socket = hotplug.map(crate::input_endpoint).transpose()?;
+    let pointer_socket = endpoints
+        .pointer
+        .as_ref()
+        .map(crate::input_endpoint)
+        .transpose()?;
+    let slot_socket = endpoints
+        .hotplug
+        .as_ref()
+        .map(crate::input_endpoint)
+        .transpose()?;
     let has_sound = bus.sound.iter().any(Option::is_some);
     let firmware = match &mut boot {
         Boot::Ovmf(crate::firmware::Image { vars, .. }) => Some((

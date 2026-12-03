@@ -2,7 +2,6 @@
 use super::*;
 use native_console::error;
 use native_server::{child, Guest};
-use release_delivery::fixture_temp::TempDir;
 use std::os::unix::net::UnixDatagram;
 
 #[derive(Clone, Copy)]
@@ -33,14 +32,15 @@ pub(super) fn boot(
     timeout: Duration,
     link: Option<UnixDatagram>,
 ) -> Result<BootResult, String> {
-    let root = TempDir::new("td-live").map_err(|e| error("create native desktop endpoints", e))?;
-    let root = root.path();
+    let endpoints = native_console::Endpoints::new("td-live")?;
+    let root = endpoints.files();
+    let sockets = endpoints.sockets();
     let mut command = Command::new(vmm);
     let disk = plan.disk.as_ref().ok_or("native desktop requires a disk")?;
-    let screen = child(root, "screen")?;
-    let keyboard = child(root, "keyboard")?;
-    let serial = child(root, "serial")?;
-    let slot = child(root, "pci-slot")?;
+    let screen = child(sockets, "screen")?;
+    let keyboard = child(sockets, "keyboard")?;
+    let serial = child(sockets, "serial")?;
+    let slot = child(sockets, "pci-slot")?;
     let audio_path = plan
         .capture_firefox_audio
         .then(|| child(root, "firefox.wav"))
@@ -115,7 +115,7 @@ pub(super) fn boot(
                     .arg("--sound")
                     .arg(audio.secondary);
                 if audio.hotplug {
-                    command.arg("--sound-hotplug").arg(&slot);
+                    command.args(["--sound-hotplug", "pci-slot"]);
                 }
             } else if let Some(wav) = &audio_path {
                 command.arg("--sound").arg(wav);
@@ -132,16 +132,19 @@ pub(super) fn boot(
     let log = child(root, "console")?;
     let output = File::create_new(&log).map_err(|e| error("create native console", e))?;
     let tx = UnixDatagram::unbound().map_err(|e| error("create native serial sender", e))?;
-    command
-        .args(["--memory-mib", plan.mem])
-        .arg("--screen")
-        .arg(&screen)
-        .arg("--keyboard")
-        .arg(&keyboard)
-        .arg("--serial-input")
-        .arg(&serial);
+    endpoints.grant(&mut command)?;
+    command.args([
+        "--memory-mib",
+        plan.mem,
+        "--screen",
+        "screen",
+        "--keyboard",
+        "keyboard",
+        "--serial-input",
+        "serial",
+    ]);
     if plan.devices.display && plan.devices.keyboard {
-        command.arg("--pointer").arg(child(root, "pointer")?);
+        command.args(["--pointer", "pointer"]);
     }
     let start = Instant::now();
     let end = start
@@ -159,9 +162,9 @@ pub(super) fn boot(
     );
     let mut evidence = ConsoleEvidence::for_input(plan.physical_input);
     let mut physical = if plan.physical_input.is_some() {
-        let mut ctl = PhysicalInputController::new(child(root, "screen")?);
+        let mut ctl = PhysicalInputController::new(child(sockets, "screen")?);
         ctl.boot_deadline = Some(end);
-        ctl.qmp = Some(PhysicalSeat::Native(native_input::Seat::new(root)?));
+        ctl.qmp = Some(PhysicalSeat::Native(native_input::Seat::new(sockets)?));
         Some(ctl)
     } else {
         None
@@ -171,7 +174,7 @@ pub(super) fn boot(
     let mut restart = None;
     let mut shell = plan.shell.map(serial_shell::SerialShell::new);
     let mut display = match plan.screen {
-        Some(expect) => Some(ScreenWatch::native(expect, child(root, "screen")?)),
+        Some(expect) => Some(ScreenWatch::native(expect, child(sockets, "screen")?)),
         None => None,
     };
     let check_log = || {

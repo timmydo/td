@@ -7,7 +7,6 @@ use std::{
         fs::{FileExt, PermissionsExt},
         net::UnixListener,
     },
-    path::Path,
     time::Duration,
 };
 
@@ -25,8 +24,13 @@ pub(super) fn base(memory: usize) -> io::Result<usize> {
 pub(super) type Mode = td_alloc::BudgetShared<std::sync::atomic::AtomicU32>;
 pub(super) const MAX_WIDTH: usize = 2048;
 
-pub(super) fn listen(path: &Path, ram: File, base: usize, mode: Option<Mode>) -> io::Result<()> {
-    td_fs::check_private_socket_parent(path)?;
+pub(super) fn listen(
+    endpoint: &crate::endpoint::Endpoint<'_>,
+    ram: File,
+    base: usize,
+    mode: Option<Mode>,
+) -> io::Result<()> {
+    let path = endpoint.bind_path()?;
     let listener = UnixListener::bind(path)?;
     fs::set_permissions(path, Permissions::from_mode(0o600))?;
     std::thread::Builder::new().spawn(move || {

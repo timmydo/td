@@ -8,6 +8,54 @@ pub(super) fn error(context: &str, cause: impl std::fmt::Display) -> String {
     allocation::format(format_args!("{context}: {cause}")).unwrap_or_default()
 }
 
+/// Keep the exact directory alive on both sides. Client lookups use our
+/// open descriptor even if an ancestor gets renamed after the guest starts.
+pub(super) struct Endpoints {
+    owner: super::release_delivery::fixture_temp::TempDir,
+    directory: File,
+    client: PathBuf,
+}
+
+impl Endpoints {
+    pub(super) fn new(tag: &str) -> Result<Self, String> {
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+        let owner = super::release_delivery::fixture_temp::TempDir::new(tag)
+            .map_err(|e| error("create endpoint directory", e))?;
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(0x10000 | 0x20000)
+            .open(owner.path())
+            .map_err(|e| error("open endpoint directory", e))?;
+        let client = allocation::format(format_args!("/proc/self/fd/{}", directory.as_raw_fd()))
+            .map_err(|_| String::new())?
+            .into();
+        Ok(Self {
+            owner,
+            directory,
+            client,
+        })
+    }
+    pub(super) fn files(&self) -> &Path {
+        self.owner.path()
+    }
+    pub(super) fn sockets(&self) -> &Path {
+        &self.client
+    }
+    pub(super) fn grant(&self, command: &mut Command) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+        let info = self
+            .directory
+            .metadata()
+            .map_err(|e| error("stat endpoint directory", e))?;
+        command
+            .arg("--endpoint-dir")
+            .arg(self.files())
+            .arg(allocation::format(format_args!("{}", info.dev())).map_err(|_| String::new())?)
+            .arg(allocation::format(format_args!("{}", info.ino())).map_err(|_| String::new())?);
+        Ok(())
+    }
+}
+
 pub(super) enum AfterMarker {
     RequirePowerCut,
     AllowReset,

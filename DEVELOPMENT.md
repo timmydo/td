@@ -754,7 +754,9 @@ integration`), it runs after the gates pass and says so when they do
 not. The VM boots require read/write access to `/dev/kvm`. On td use
 `td-sandbox device NAME kvm on` and start a new session. The native
 guests use private sockets for their network, display, keyboard and
-pointer. Firmware boots use the recipe-pinned OVMF. A missing KVM
+pointer. The evaluator and monitor each hold the same private socket
+directory open so a hosted check can verify its identity across a single-UID
+namespace. Firmware boots use the recipe-pinned OVMF. A missing KVM
 device or permission is a host gap (exit 69). A failed check exits 1.
 The tier records a pass only after all required checks run successfully.
 
