@@ -4424,7 +4424,8 @@ takes one fixed name and MFD_CLOEXEC. mmap maps the private memory file
 or vCPU descriptor shared read/write at offset zero. Only the memory file
 has positioned I/O, which checks every guest range. The optional Linux
 framebuffer reader uses positioned reads from its fixed visible rows while
-the vCPU runs. It takes neither a guest-provided address nor a mapped slice.
+the vCPU runs. Firmware scanout instead reads bounded visible rows from a
+separate 4 MiB memfd. The screen socket supplies no address or length.
 The ioctl requests are GET_API_VERSION, GET_VCPU_MMAP_SIZE,
 GET_SUPPORTED_CPUID, CREATE_VM, SET_TSS_ADDR, SET_IDENTITY_MAP_ADDR,
 SET_USER_MEMORY_REGION, CREATE_IRQCHIP, CREATE_PIT2, CREATE_VCPU,
@@ -4433,7 +4434,11 @@ namespace. Low RAM occupies slot zero. RAM above 3 GiB occupies slot two at
 4 GiB in the same sparse mapping. The intervening PCI aperture is
 unregistered and all virtio rings and descriptors exclude it. Firmware boot adds an owned
 memfd in slot one with KVM_MEM_READONLY, ending at 4 GiB. Its mapping
-outlives the VM. The VMX identity map is at 0xff7fc000 and the three
+outlives the VM. For firmware video, slot three maps only its dedicated
+memfd at a 4 MiB aligned PCI BAR between the end of low RAM and the
+IOAPIC. Disabling or relocating the BAR removes the old slot before a
+new one is registered. The video mapping also outlives the VM.
+The VMX identity map is at 0xff7fc000 and the three
 TSS pages start at 0xff7fd000, below either supported ROM.
 The monitor drives COM1 IRQ 4 and the shared virtio disk and network interrupt on IRQ 11.
 The optional i8042 keyboard uses IRQ 1. Its receive thread can change

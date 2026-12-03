@@ -9,6 +9,7 @@ license = "MIT"
 clippy-all-targets = true
 
 [dependencies]
+td-alloc = { path = "../td-alloc" }
 td-civil = { path = "../td-civil" }
 td-fs = { path = "../td-fs" }
 

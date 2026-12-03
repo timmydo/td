@@ -11,6 +11,7 @@ mod network;
 mod optical;
 mod screen;
 mod serial;
+mod vbe;
 mod virtio;
 
 use std::{
@@ -140,9 +141,9 @@ fn run() -> io::Result<()> {
             });
         } else if flag == "--serial-input" && serial_input.is_none() {
             serial_input = Some(path);
-        } else if flag == "--keyboard" && first != "--ovmf" && keyboard.is_none() {
+        } else if flag == "--keyboard" && keyboard.is_none() {
             keyboard = Some(path);
-        } else if flag == "--screen" && first != "--ovmf" && screen.is_none() {
+        } else if flag == "--screen" && screen.is_none() {
             screen = Some(path);
         } else if flag == "--control" && control.is_none() {
             control = Some(path);

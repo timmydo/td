@@ -280,6 +280,44 @@ pub(super) enum Boot {
     Ovmf(Ram),
 }
 
+// Slot 3 exposes only a separately owned video buffer. A BAR move first
+// removes the previous mapping; the owning buffer outlives the VM.
+struct FirmwareDisplay {
+    vram: Ram,
+    card: crate::vbe::Card,
+    mapped: Option<u32>,
+}
+impl FirmwareDisplay {
+    fn update_mapping(&mut self, vm: &File) -> io::Result<()> {
+        let next = self.card.address();
+        if next != self.mapped {
+            if let Some(old) = self.mapped {
+                let region = [3u64, u64::from(old), 0, 0];
+                ioctl(
+                    vm,
+                    KVM_SET_USER_MEMORY_REGION,
+                    input::<KVM_SET_USER_MEMORY_REGION, _>(&region),
+                )?;
+            }
+            if let Some(new) = next {
+                let region = [
+                    3u64,
+                    u64::from(new),
+                    crate::screen::RESERVATION as u64,
+                    self.vram.0.address.as_ptr() as u64,
+                ];
+                ioctl(
+                    vm,
+                    KVM_SET_USER_MEMORY_REGION,
+                    input::<KVM_SET_USER_MEMORY_REGION, _>(&region),
+                )?;
+            }
+            self.mapped = next;
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn execute(
     ram: Ram,
     boot: Boot,
@@ -305,6 +343,20 @@ pub(super) fn execute(
     if !(4096..=1 << 20).contains(&len) {
         return Err(invalid("unexpected KVM run mapping size"));
     }
+    let mut display = if matches!(boot, Boot::Ovmf(_)) && screen.is_some() {
+        let refused = |_| io::Error::from(io::ErrorKind::OutOfMemory);
+        let budget = td_alloc::Budget::new(1024).map_err(refused)?;
+        let mode = crate::screen::Mode::new(&budget, std::sync::atomic::AtomicU32::new(0))
+            .map_err(refused)?;
+        let vram = Ram::new(crate::screen::RESERVATION)?;
+        Some(FirmwareDisplay {
+            vram,
+            card: crate::vbe::Card::new(mode, ram.0.len.min(crate::boot::LOW_LIMIT)),
+            mapped: None,
+        })
+    } else {
+        None
+    };
     let vm = fresh(ioctl(&kvm, KVM_CREATE_VM, 0)?)?;
     ioctl(&vm, KVM_SET_TSS_ADDR, 0xff7fd000)?;
     let identity = 0xff7fc000u64;
@@ -360,7 +412,21 @@ pub(super) fn execute(
         crate::listen_control(path)?;
     }
     if let Some(path) = screen {
-        crate::screen::listen(path, ram.1.try_clone()?, crate::screen::base(low_end)?)?;
+        if let Some(video) = &display {
+            let mode = video
+                .card
+                .mode
+                .try_clone()
+                .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+            crate::screen::listen(path, video.vram.1.try_clone()?, 0, Some(mode))?;
+        } else {
+            crate::screen::listen(
+                path,
+                ram.1.try_clone()?,
+                crate::screen::base(low_end)?,
+                None,
+            )?;
+        }
     }
     let key_socket = keyboard.map(crate::input_endpoint).transpose()?;
     let serial_socket = serial_input.map(crate::input_endpoint).transpose()?;
@@ -407,7 +473,15 @@ pub(super) fn execute(
                 }
             })?;
         }
-        run_cpu(&cpu, &vm, &mut run, mem, &shared, firmware)
+        run_cpu(
+            &cpu,
+            &vm,
+            &mut run,
+            mem,
+            &shared,
+            firmware,
+            display.as_mut(),
+        )
     })
 }
 
@@ -485,6 +559,7 @@ fn run_cpu(
     mem: &File,
     shared: &SharedBus,
     mut firmware: Option<crate::firmware::Platform>,
+    mut display: Option<&mut FirmwareDisplay>,
 ) -> io::Result<()> {
     let mut console = io::stdout().lock();
     let mut clock_select = 0u8;
@@ -520,6 +595,16 @@ fn run_cpu(
                         let pending = bus.pending();
                         let before = bus.irq();
                         bus.port(port, word, direction == 0, mem)?;
+                        if let Some(display) = display.as_deref_mut() {
+                            if let Some(offset) = bus.display_config(port) {
+                                display.card.config(offset, word, direction == 0);
+                                if direction == 1 {
+                                    display.update_mapping(vm)?;
+                                }
+                            } else {
+                                display.card.port(port, word, direction == 0);
+                            }
+                        }
                         let irq = bus.irq();
                         if irq != before {
                             set_irq(vm, irq)?;

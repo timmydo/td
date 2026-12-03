@@ -45,7 +45,7 @@ frame captured during repaint can contain more than one refresh.
 The caller owns the private mode-0700 socket directory and removes
 the endpoint after the VM exits.
 
-With direct boot, `--keyboard SOCKET` attaches one untranslated AT
+With either boot path, `--keyboard SOCKET` attaches one untranslated AT
 keyboard on i8042 ports 0x60/0x64, IRQ 1. The Linux atkbd driver
 registers a normal evdev keyboard. Each datagram at the private
 mode-0600 Unix socket carries two bytes. Byte one is 0 for make or
@@ -85,6 +85,18 @@ identity-map and TSS pages sit below the ROM. Firmware sees one bootstrap
 processor with APIC ID zero, low-memory sizing in CMOS, a read-only
 fw_cfg PIO interface and a PIIX power-management timer. Its ISA bridge
 occupies PCI slot 1, ahead of the primary disk, seed disk and NIC.
+With `--screen SOCKET`, PCI slot 5 presents a VBE linear framebuffer
+to the firmware's graphics output driver. BAR 0 maps 4 MiB of dedicated
+video memory in the guest PCI window. The firmware programs a packed
+32-bit BGRX mode through the VBE ports. Linux inherits the GOP scanout
+and drives it with simpledrm. The socket returns visible RGB rows at the
+current dimensions or EOF while no supported mode is active. The guest
+can move or disable its PCI mapping. The host captures pixels only from
+the video buffer. The optional keyboard uses the same i8042 device and
+private socket as direct boot. The EFI fallback test writes two distinct
+colors to the Linux framebuffer and checks both pixels in the full
+1280×800 frame returned by the socket.
+
 Firmware discovers the virtio disk, reads its EFI system partition and
 launches the default EFI executable. The disk supplies the kernel,
 selector and command line.
@@ -282,7 +294,7 @@ both descriptors. Userspace borrows RAM before registration and the
 vCPU run page between synchronous runs. All exit-data ranges are checked
 against the mapping. The optional disk is an explicitly named regular file. Virtio uses
 positioned reads and writes on the memory file after the vCPU exits. The
-display worker reads only the fixed framebuffer aperture through a cloned
-memory descriptor. A client supplies no address or length. No
+display worker reads only the direct-boot framebuffer aperture or the
+dedicated firmware video buffer through a cloned descriptor. A client supplies no address or length. No
 Rust slice aliases memory registered with KVM. The syscall inventory is recorded in
 `UNSAFE.md`.

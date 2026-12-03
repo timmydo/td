@@ -14,10 +14,20 @@ pub(super) enum AfterMarker {
 }
 
 pub(super) fn boot_to_marker(
+    command: Command,
+    marker: &str,
+    timeout: Duration,
+    end: AfterMarker,
+) -> Result<BootResult, String> {
+    boot_to_marker_then(command, marker, timeout, end, |_| Ok(()))
+}
+
+pub(super) fn boot_to_marker_then(
     mut command: Command,
     marker: &str,
     timeout: Duration,
     end: AfterMarker,
+    inspect: impl FnOnce(Instant) -> Result<(), String>,
 ) -> Result<BootResult, String> {
     let (mut serial, output) = UnixStream::pair().map_err(|e| error("guest serial", e))?;
     let start = Instant::now();
@@ -40,6 +50,11 @@ pub(super) fn boot_to_marker(
         }
         return Err(report);
     }
+    inspect(
+        start
+            .checked_add(timeout)
+            .ok_or("native boot deadline overflow")?,
+    )?;
     let reset = match end {
         AfterMarker::RequirePowerCut => guest.stop().map(|()| false),
         AfterMarker::AllowReset => guest.stop_or_reset(),
@@ -57,6 +72,44 @@ pub(super) fn boot_to_marker(
         elapsed: start.elapsed(),
         firefox_audio: FirefoxAudioCapture::NotRequested,
     })
+}
+
+/// Read one complete 1280×800 scanout and require EOF under one deadline.
+pub(super) fn screen(path: &Path, end: Instant) -> Result<Vec<u8>, String> {
+    let time_left = || {
+        end.checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| error("native display", "deadline reached"))
+    };
+    let mut socket =
+        UnixStream::connect(path).map_err(|e| error("connect to native display", e))?;
+    const FRAME: usize = b"P6\n1280 800\n255\n".len() + 1280 * 800 * 3;
+    let mut bytes = td_engine::allocation::filled(FRAME, 0).map_err(|_| String::new())?;
+    let mut tail = bytes.as_mut_slice();
+    while !tail.is_empty() {
+        socket
+            .set_read_timeout(Some(time_left()?))
+            .map_err(|e| error("set display timeout", e))?;
+        let n = socket.read(tail).map_err(|e| error("read display", e))?;
+        if n == 0 {
+            return Err(error("native display", "incomplete PPM"));
+        }
+        tail = tail
+            .get_mut(n..)
+            .ok_or_else(|| error("native display", "invalid read"))?;
+    }
+    socket
+        .set_read_timeout(Some(time_left()?))
+        .map_err(|e| error("set display timeout", e))?;
+    match socket.read(&mut [0]) {
+        Ok(0) => (),
+        Ok(_) => return Err(error("native display", "oversized PPM")),
+        Err(e) => return Err(error("finish display capture", e)),
+    }
+    if !bytes.starts_with(b"P6\n1280 800\n255\n") {
+        return Err(error("native display", "unexpected PPM header"));
+    }
+    Ok(bytes)
 }
 
 // Scan each complete line once, retaining the framed inventory and journal

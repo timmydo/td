@@ -103,6 +103,11 @@ impl Bus {
         })
     }
 
+    pub(super) fn display_config(&self, port: u16) -> Option<usize> {
+        ((0xcfc..=0xcff).contains(&port) && self.address & 0x80ffff00 == 0x80002800)
+            .then(|| ((self.address & 0xfc) + u32::from(port - 0xcfc)) as usize)
+    }
+
     pub(super) fn enable_firmware_chipset(&mut self) {
         self.firmware = true;
     }

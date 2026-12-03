@@ -3,8 +3,7 @@ use super::{Guest, Input, Options, Result};
 use crate::checks::qemu_boot::{native_server::child, release_delivery::fixture_temp::TempDir};
 use std::{
     fs,
-    io::Read,
-    os::unix::net::{UnixDatagram, UnixStream},
+    os::unix::net::UnixDatagram,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -147,31 +146,7 @@ impl Desktop {
         Ok(())
     }
     pub(super) fn capture(&self, path: &Path, end: Instant) -> Result<Vec<u8>> {
-        let mut socket =
-            UnixStream::connect(&self.screen).map_err(|e| error("connect to native display", e))?;
-        const FRAME: usize = b"P6\n1280 800\n255\n".len() + 1280 * 800 * 3;
-        let mut bytes = td_engine::allocation::filled(FRAME, 0).map_err(|_| String::new())?;
-        let mut tail = bytes.as_mut_slice();
-        while !tail.is_empty() {
-            socket
-                .set_read_timeout(Some(time_left(end)?))
-                .map_err(|e| error("set display timeout", e))?;
-            let n = socket.read(tail).map_err(|e| error("read display", e))?;
-            if n == 0 {
-                return Err(error("native display", "incomplete PPM"));
-            }
-            tail = tail
-                .get_mut(n..)
-                .ok_or_else(|| error("native display", "invalid read"))?;
-        }
-        socket
-            .set_read_timeout(Some(time_left(end)?))
-            .map_err(|e| error("set display timeout", e))?;
-        match socket.read(&mut [0]) {
-            Ok(0) => (),
-            Ok(_) => return Err(error("native display", "oversized PPM")),
-            Err(e) => return Err(error("finish display capture", e)),
-        }
+        let bytes = crate::checks::qemu_boot::native_console::screen(&self.screen, end)?;
         fs::write(path, &bytes).map_err(|e| error("retain native display capture", e))?;
         Ok(bytes)
     }

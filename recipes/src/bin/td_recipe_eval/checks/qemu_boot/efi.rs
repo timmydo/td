@@ -5,7 +5,7 @@ const FALLBACK_MARKER: &str = "TD-EFI-FALLBACK-OK";
 const MAX_INPUT: u64 = 256 * 1024 * 1024;
 
 pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
-    use native_console::{boot_to_marker, error, AfterMarker};
+    use native_console::{error, AfterMarker};
     use native_server::child;
     let scratch =
         release_delivery::fixture_temp::TempDir::new_in(runner.scratch_dir(), "efi-layout")
@@ -24,6 +24,9 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
     let fallback = child(root, "fallback.img")?;
     write_disk(&installer, &populated, Some((&kernel, &initramfs)))?;
 
+    let screen_dir = super::release_delivery::fixture_temp::TempDir::new("td-gop")
+        .map_err(|e| error("create firmware display directory", e))?;
+    let screen = child(screen_dir.path(), "screen")?;
     let boot = |phase: &str, primary: &Path, access: &str, with_fallback: bool, marker: &str| {
         println!("   [native-boot-uefi] {phase}");
         let mut command = Command::new(vmm);
@@ -38,11 +41,51 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
             .arg(&vars)
             .args(["--memory-mib", memory, access])
             .arg(primary);
+        if marker == FALLBACK_MARKER {
+            command.arg("--screen").arg(&screen);
+        }
         if with_fallback {
             command.arg("--seed-ro").arg(&fallback);
         }
-        let result = boot_to_marker(command, marker, boot_timeout(), AfterMarker::AllowReset)
-            .map_err(|reason| error(phase, reason))?;
+        let result = native_console::boot_to_marker_then(
+            command,
+            marker,
+            boot_timeout(),
+            AfterMarker::AllowReset,
+            |end| {
+                if marker == FALLBACK_MARKER {
+                    let deadline = end.min(Instant::now() + Duration::from_secs(8));
+                    loop {
+                        let frame = native_console::screen(&screen, deadline)?;
+                        if frame.starts_with(b"P6\n1280 800\n255\n\x63\x42\x21\x35\x57\x79") {
+                            break;
+                        }
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            return Err(error(
+                                phase,
+                                "firmware scanout missed the two guest pixels",
+                            ));
+                        }
+                        // DRM can deliver framebuffer damage after the serial marker.
+                        std::thread::sleep(left.min(Duration::from_millis(100)));
+                    }
+                }
+                Ok(())
+            },
+        )
+        .map_err(|reason| error(phase, reason))?;
+        if marker == FALLBACK_MARKER
+            && !result
+                .console
+                .lines()
+                .any(|line| line.contains("[drm] fb0: simpledrmdrmfb frame buffer device"))
+        {
+            return Err(error(
+                phase,
+                "Linux did not bind simpledrm to the firmware framebuffer",
+            ));
+        }
         let other = if marker == MARKER {
             FALLBACK_MARKER
         } else {
@@ -105,8 +148,10 @@ fn fallback_initramfs(source: &Path, destination: &Path) -> Result<(), String> {
         "#!/bin/sh\nset -e\n/bin/td-util mkdir -p /proc\n/bin/td-init mount -t proc proc /proc\n\
          while read -r field value unit; do\n\
            if [ \"$field\" = MemTotal: ] && [ \"$unit\" = kB ] && [ \"$value\" -gt 3670016 ]; then\n\
+             /bin/td-init mount -t devtmpfs dev /dev\n\
+             printf '\\041\\102\\143\\000\\171\\127\\065\\000' > /dev/fb0\n\
              echo {FALLBACK_MARKER}\n\
-             break\n\
+             exec /bin/td-util sleep 600\n\
            fi\n\
          done < /proc/meminfo\nexec /bin/td-init reboot -f\n"
     ))

@@ -80,7 +80,7 @@ fn only_the_kvm_module_owns_raw_resources() {
                 ),
             ];
             let compact = compact.replace(",)", ")");
-            assert_eq!(compact.matches("ioctl(").count(), 2 + requests.len());
+            assert_eq!(compact.matches("ioctl(").count(), 4 + requests.len());
             assert_eq!(compact.matches("constKVM_").count(), requests.len());
             for (name, value, fd, argument) in requests {
                 assert!(compact.contains(&format!("constKVM_{name}:usize={value};")));
@@ -95,6 +95,7 @@ fn only_the_kvm_module_owns_raw_resources() {
                     "{call}"
                 );
             }
+            assert_eq!(compact.matches("ioctl(vm,KVM_SET_USER_MEMORY_REGION,input::<KVM_SET_USER_MEMORY_REGION,_>(&region))").count(), 2);
             assert_eq!(compact.matches("syscall(").count(), 6);
             assert_eq!(compact.matches("fresh(").count(), 4);
             assert_eq!(compact.matches("Mapping::map(").count(), 2);
@@ -105,6 +106,8 @@ fn only_the_kvm_module_owns_raw_resources() {
                 "fresh(syscall(319,[name.as_ptr()asusize,1,0,0,0,0])?)",
                 "syscall(11,[self.address.as_ptr()asusize,self.len,0,0,0,0])",
                 "letidentity=0xff7fc000u64;",
+                "letregion=[3u64,u64::from(old),0,0];",
+                "letregion=[3u64,u64::from(new),crate::screen::RESERVATIONasu64,self.vram.0.address.as_ptr()asu64,];",
                 concat!(
                     "letlow_end=ram.0.len.min(crate::boot::LOW_LIMIT);",
                     "for(slot,start,length)in[(0,0,low_end),",
@@ -142,6 +145,7 @@ fn only_the_kvm_module_owns_raw_resources() {
             "optical.rs",
             "screen.rs",
             "serial.rs",
+            "vbe.rs",
             "virtio.rs"
         ]
         .map(String::from)
