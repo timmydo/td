@@ -31,8 +31,7 @@ use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
 //      corrupt stream) and asserts init, bin/td-sh, bin/sh, bin/td-init,
 //      bin/td-util and dev/console are all present plus the `TD-USERLAND-OK`
 //      /init marker. The behavioural proof that it actually boots is the
-//      host-side `td-recipe-eval qemu-boot linux-x86-64` tool (host qemu), which
-//      cannot run in this host-free BuildOnly rung.
+//      `td-recipe-eval native-boot-kernel TD-VMM` probe on KVM.
 //   7. The linked vmlinux contains dm-crypt, generic/accelerated AES-XTS,
 //      HMAC and SHA-256, and no AF_ALG entry points. Checking the ELF
 //      rejects a kernel that violates either condition even if

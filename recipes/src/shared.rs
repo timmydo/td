@@ -596,7 +596,7 @@ pub fn post_rust_inputs<'a>(extras: &[&'a str]) -> Vec<&'a str> {
 }
 
 /// The exact line the bootable-kernel rung's td-sh `/init` prints on ttyS0 once
-/// the kernel has reached userspace, and that the host-side `qemu-boot` tool asserts
+/// the kernel has reached userspace, and that the `native-boot-kernel` command asserts
 /// on. SINGLE SOURCE OF TRUTH shared by the `/init` script, both initramfs shape
 /// checks, and the boot tool (`checks/qemu_boot.rs`, via `td_recipe::shared`), so the
 /// producer, the gated shape check, and the boot oracle can never silently desync.
@@ -878,7 +878,7 @@ fn link_map_assertions(map: &str, output: &str, inputs: &[&str], libc: LinkedLib
 
 /// The line the bootable-kernel rung's `/init` prints on ttyS0 AFTER it mounts the
 /// attached virtio-blk disk as READ-ONLY erofs and reads `EROFS_PROBE_SENTINEL`
-/// back — the success signal the host-side `qemu-boot-erofs` tool asserts on
+/// back — the success signal the host-side `native-boot-erofs` tool asserts on
 /// (re #549). Emitted only on a successful read-only mount + sentinel read, so
 /// seeing it proves the source-built kernel (EROFS_FS + VIRTIO_BLK) can mount a
 /// td-written erofs image. Distinct from `USERLAND_MARKER`, which the /init prints
@@ -886,7 +886,7 @@ fn link_map_assertions(map: &str, output: &str, inputs: &[&str], libc: LinkedLib
 /// `/init` script, the initramfs shape check, and the boot oracle.
 pub const EROFS_MARKER: &str = "TD-EROFS-RO-OK";
 
-/// The sentinel file the `qemu-boot-erofs` probe writes into the erofs image (via
+/// The sentinel file the `native-boot-erofs` probe writes into the erofs image (via
 /// `td-builder mkfs-erofs`) and the guest `/init` reads back after mounting the
 /// disk read-only. Shared so the image producer (the boot oracle) and the consumer
 /// (the /init script) name the same path.
@@ -1681,13 +1681,9 @@ pub const GIT_HTTPS_TEST_URL: &str = "https://git.kernel.org/pub/scm/git/git.git
 pub const FIREFOX_NETWORK_TEST_URL: &str = "https://git.kernel.org/";
 
 // ── kexec-spike-x86-64 two-kernel boot markers (Phase-0 kexec spike) ─────────────
-// The spike proves the source-built kernel can kexec_file_load(2) + reboot(KEXEC) a
-// SECOND kernel start under qemu TCG. ONE qemu run boots the outer kernel + outer
-// initramfs; the outer /init runs td-kexec to jump into an inner kernel + inner
-// initramfs (a kexec is NOT a machine reset, so `-no-reboot` does not fire on it),
-// and the inner /init prints STAGE2 before a real `reboot -f` exits qemu. Both markers
-// are SINGLE SOURCE OF TRUTH shared by the spike recipe's two /init scripts and the
-// host-side `qemu-boot-kexec` oracle so they can never silently desync.
+// Within a single KVM guest the outer /init runs td-kexec to boot the
+// embedded kernel and initramfs. The two /init scripts and the native
+// oracle share the markers below.
 
 /// Printed by the OUTER /init on ttyS0 once the first kernel reaches userspace, just
 /// before it execs td-kexec. Proves stage-1 ran; the oracle asserts it as a diagnostic
@@ -1697,7 +1693,7 @@ pub const KEXEC_STAGE1_MARKER: &str = "TD-KEXEC-BOOT1";
 /// Printed by the INNER /init on ttyS0 once the kexec'd SECOND kernel reaches userspace.
 /// The spike's success criterion: it cannot appear unless kexec_file_load(2) +
 /// reboot(LINUX_REBOOT_CMD_KEXEC) actually loaded and jumped into the second kernel.
-/// The `qemu-boot-kexec` oracle keys on it (and additionally asserts STAGE1).
+/// The `native-boot-kexec` oracle keys on it (and additionally asserts STAGE1).
 pub const KEXEC_STAGE2_MARKER: &str = "TD-KEXEC-BOOT2";
 
 /// Shell (for `sh -c`) asserting that `initramfs` is a COMPLETE, well-formed newc cpio

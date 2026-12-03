@@ -498,13 +498,9 @@ fn config_script() -> String {
 // remains on EROFS, so OverlayFS is deliberately absent. BLK_DEV_INITRD stays
 // on: the kernel still boots via a minimal initramfs that then mounts and
 // switch_roots into the erofs disk (the switch_root itself is #550). The
-// behavioural proof that this source-built kernel boots to a real userland is the HOST-SIDE tool
-// `td-recipe-eval qemu-boot linux-x86-64` (checks/qemu_boot.rs): it boots the
-// bzImage + initramfs under host qemu (TCG) and asserts the userland marker
-// reaches the console. It is host-side (not a sandboxed gate check) because a qemu
-// boot needs host qemu, which the gate's host-free sandbox hides — see the note
-// at the Recipe builder below. In-sandbox CI coverage is the artifact shape
-// checks (this recipe's producer rung + linux-x86-64-test).
+// operator command `td-recipe-eval native-boot-kernel TD-VMM` boots the
+// kernel and initramfs on KVM and checks the userland marker. The producer
+// rung and linux-x86-64-test check the artifacts in the recipe sandbox.
 //
 // NETWORKING (link-up + DHCP, re the td-netd bring-up daemon): the config turns
 // on the networking stack the static `td-netd` needs — NET (the whole stack),
@@ -1154,9 +1150,9 @@ pub fn recipe() -> Recipe {
     // above add the 8250 console, BINFMT_ELF/SCRIPT, and BLK_DEV_INITRD). Pack a
     // tiny initramfs whose /init prints a marker on ttyS0, optionally mounts an
     // attached erofs disk read-only (re #549) and prints a second marker, then
-    // reboots — so the sibling qemu boot checks can prove the source-built
+    // reboots — so the native boot probes can prove the source-built
     // kernel both reaches a real userland AND mounts the read-only erofs root. The
-    // initramfs is an EXTERNAL artifact (qemu -initrd), keeping bzImage a pure
+    // initramfs is an external boot artifact, keeping bzImage a pure
     // kernel — INITRAMFS_SOURCE stays "".
     //
     // td-util's gen_init_cpio packs the newc cpio from a spec WITHOUT needing
@@ -1168,9 +1164,8 @@ pub fn recipe() -> Recipe {
 
     // The /init the kernel execs (rdinit=/init): a #! script (BINFMT_SCRIPT) that
     // prints the userland marker the boot check greps for, THEN — if a virtio-blk
-    // erofs disk is attached (the `qemu-boot-erofs` tool, re #549) — mounts it
-    // read-only and prints a second marker on success, then `reboot -f` so qemu
-    // (-no-reboot) exits cleanly. echo is a td-sh builtin, so the userland
+    // erofs disk is attached (the `native-boot-erofs` tool, re #549) — mounts it
+    // read-only and prints a second marker on success, then resets with `reboot -f`. echo is a td-sh builtin, so the userland
     // marker prints even if the reboot were unavailable (the boot check's
     // wall-clock ceiling then bounds the run).
     //
@@ -1180,7 +1175,7 @@ pub fn recipe() -> Recipe {
     // as `/bin/td-util <applet>`. `echo` and `[` are td-sh builtins.
     //
     // Disk probe (gated on /dev/vda so a diskless boot is unaffected — the plain
-    // `qemu-boot` check kills qemu on USERLAND_MARKER, printed first, before this
+    // `native-boot-kernel` check stops on USERLAND_MARKER, printed first, before this
     // runs): mount devtmpfs so the virtio-blk node appears, settle briefly for the
     // async probe, then mount /dev/vda READ-ONLY as erofs and read the sentinel the
     // image was built with. The sentinel's CONTENT is read back with `cat` and
@@ -1331,7 +1326,7 @@ pub fn recipe() -> Recipe {
     // bin/sh, bin/td-init, bin/td-util and dev/console are all present and the
     // `TD-USERLAND-OK` /init marker is
     // packed. The producer rung and the fast `linux-x86-64-test` tier run the SAME
-    // check so they cannot drift. The sibling qemu boot tool is the behavioural proof
+    // check so they cannot drift. The native kernel probe is the behavioural proof
     // (it boots this cpio); this is the fast producer-rung shape check.
     let initramfs_check =
         initramfs_cpio_shape_check("{out}/initramfs.cpio", "{in:td-util}/bin/td-util");
@@ -1343,17 +1338,6 @@ pub fn recipe() -> Recipe {
         .build_root()
         .native_inputs(&["td-sh", "td-init", "td-util"])
         .steps(steps)
-    // No behavioural boot check is registered here: a qemu boot needs HOST qemu,
-    // which the gate's host-free `pivot_root` sandbox deliberately hides (the
-    // sandbox exposes only td-built tools by absolute /td/store path — that is why
-    // the RustToolchain check can run the td-BUILT rustc, but a host binary like
-    // qemu is unreachable there). Wiring the boot as a sandboxed recipe check would
-    // make it fail on `find_qemu` on every real runner — a permanently-red, green-
-    // washed check. The boot is instead a HOST-SIDE tool, `td-recipe-eval
-    // qemu-boot linux-x86-64` (checks/qemu_boot.rs), run OUTSIDE the sandbox by an
-    // operator or developer. Automated in-sandbox coverage is the shape checks
-    // above (producer rung) and the linux-x86-64-test BuildOnly check, which
-    // build the bzImage + initramfs and assert they are well-formed.
 }
 
 #[cfg(test)]

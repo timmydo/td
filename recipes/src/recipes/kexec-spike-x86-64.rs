@@ -6,17 +6,9 @@ use crate::types::{Recipe, Step};
 // kexec-spike-x86-64 — the Phase-0 operator spike proving td's source-built kernel
 // can kexec_file_load(2) a SECOND kernel start (the mechanism the image-based boot
 // uses to self-boot a refreshed image). It assembles a two-kernel boot artifact; the
-// actual boot is the host-side `td-recipe-eval qemu-boot-kexec` oracle (host qemu,
-// OUTSIDE the sandbox), exactly as `qemu-boot` boots linux-x86-64.
-//
-// One qemu run, two kernel starts:
-//   * qemu -kernel {out}/bzImage -initrd {out}/outer-initramfs.cpio boots the OUTER
-//     kernel; its /init prints KEXEC_STAGE1_MARKER, then execs td-kexec to
-//     kexec_file_load the inner kernel + inner initramfs and reboot(KEXEC) into it.
-//     A kexec is NOT a machine reset, so qemu's `-no-reboot` does not fire here.
-//   * the kexec'd INNER kernel boots the inner initramfs; its /init prints
-//     KEXEC_STAGE2_MARKER (the success signal — unreachable without a working kexec),
-//     then `reboot -f` (a real reset) makes qemu exit.
+// operator boots it with `td-recipe-eval native-boot-kexec TD-VMM` on KVM.
+// The outer /init reports STAGE1 and calls td-kexec to boot the embedded
+// kernel and initramfs. The inner /init reports STAGE2 and resets.
 // The outer and inner kernel are the SAME td bzImage (it already carries KEXEC_FILE +
 // RELOCATABLE); the outer initramfs simply embeds a copy of it as /kernel/bzImage.
 //
@@ -70,7 +62,7 @@ pub fn recipe() -> Recipe {
 
     // ── Outer initramfs: static td-sh, td-init and td-kexec + a copy of the bzImage + the
     //    inner cpio + a /init that prints STAGE1 then execs td-kexec. The inner cmdline
-    //    mirrors the qemu-boot base (console=ttyS0 panic=-1 rdinit=/init) so STAGE2
+    //    mirrors the outer kernel command line (console=ttyS0 panic=-1 rdinit=/init) so STAGE2
     //    lands on the same serial and an inner panic resets (=> qemu exits). If td-kexec
     //    returns at all it FAILED (reboot(KEXEC) does not return on success), so the
     //    /init prints a failure line and resets so the oracle reds with STAGE1-but-no-

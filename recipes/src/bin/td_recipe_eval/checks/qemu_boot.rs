@@ -1,34 +1,6 @@
-//! Host-side qemu boot validation (re #529): boot the source-built
-//! linux-x86-64 kernel under HOST qemu and prove it reaches a real userland.
-//! Reached only through the `td-recipe-eval qemu-boot` subcommand
-//! (check_runner::qemu_boot_cli), NOT a gated recipe check.
-//!
-//! Why host-side, not a sandboxed gate check — a qemu boot needs a real
-//! `qemu-system-x86_64`, and td has no such artifact. The gate wraps every
-//! recipe check in a host-free `pivot_root` sandbox that exposes only td-built
-//! tools, each reachable by absolute /td/store path (that is how the RustToolchain
-//! check runs the td-BUILT rustc). A HOST binary like qemu is simply not present
-//! in that sandbox, so a gate-registered boot check would fail on `find_qemu` on
-//! every real runner — a permanently-red, green-washed check. Booting therefore
-//! only makes sense OUTSIDE the sandbox, run on the host by an operator or
-//! developer; `build_plan()` still builds the kernel host-free inside its own
-//! nested build jail, and only the resulting bzImage + initramfs are handed to
-//! host qemu.
-//!
-//! Trust model — host qemu is a control-plane TEST tool, not a target input.
-//! Every byte of the ARTIFACT under test is td-built and host-free: the bzImage
-//! is compiled by the Debian build root's pinned GCC, and the initramfs is
-//! td's statically-linked td-sh, td-init and td-util plus a shell /init.
-//! `qemu-system-x86_64` only supplies the virtual machine that RUNS that
-//! artifact — exactly as the
-//! host Rust toolchain is a control-plane SEED that compiles td's control-plane
-//! programs yet never enters a target closure. qemu is never on a recipe's PATH
-//! or argv and contributes nothing to any /td/store output. Adding host qemu as a
-//! test oracle is a new host dependency (AGENTS.md directive 3): it is the
-//! explicitly requested mechanism for booting the kernel, confined to this
-//! host-side TEST tool — it never enters the target artifact graph. If host qemu
-//! is absent the tool FAILS loudly rather than silently passing, so a green result
-//! always means a real boot happened.
+//! Boot tests for td-built kernels, filesystems and system images.
+//! Native probes run the selected artifacts on td-vmm with KVM. The
+//! remaining QEMU tests use a host executable outside the recipe sandbox.
 pub(crate) mod build_iso;
 pub(crate) mod efi;
 pub(crate) mod encrypted;
@@ -81,7 +53,7 @@ const MARKER: &str = td_recipe::shared::USERLAND_MARKER;
 
 /// The line the guest `/init` prints once it has mounted the attached virtio-blk
 /// disk as READ-ONLY erofs and read the sentinel back (re #549). The sole success
-/// criterion of the `qemu-boot-erofs` mode — seeing it proves the source-built
+/// criterion of the `native-boot-erofs` mode — seeing it proves the source-built
 /// kernel's EROFS_FS + VIRTIO_BLK config can mount a td-written erofs image
 /// read-only. Shared with the /init script and the shape check via `td_recipe::shared`.
 const EROFS_MARKER: &str = td_recipe::shared::EROFS_MARKER;
@@ -434,12 +406,12 @@ const FIREFOX_NETWORK_TEST_URL: &str = td_recipe::shared::FIREFOX_NETWORK_TEST_U
 const NETTEST_CMDLINE_TOKEN: &str = td_recipe::shared::NETTEST_CMDLINE_TOKEN;
 
 /// The OUTER /init prints this on ttyS0 before it execs td-kexec — stage-1 reached
-/// userspace. `qemu-boot-kexec` asserts it as a diagnostic that the second boot came
+/// userspace. `native-boot-kexec` asserts it as a diagnostic that the second boot came
 /// from our helper. Shared with the kexec-spike-x86-64 recipe via `td_recipe::shared`.
 const KEXEC_STAGE1_MARKER: &str = td_recipe::shared::KEXEC_STAGE1_MARKER;
 
 /// The kexec'd INNER /init prints this on ttyS0 once the SECOND kernel reaches
-/// userspace — the `qemu-boot-kexec` success criterion, unreachable without a working
+/// userspace — the `native-boot-kexec` success criterion, unreachable without a working
 /// kexec_file_load(2) + reboot(LINUX_REBOOT_CMD_KEXEC). Shared via `td_recipe::shared`.
 const KEXEC_STAGE2_MARKER: &str = td_recipe::shared::KEXEC_STAGE2_MARKER;
 
@@ -841,125 +813,43 @@ struct FirefoxAudioEvidence {
     right_transient_runs: usize,
 }
 
-pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
-    // Locate host qemu FIRST, before the (potentially multi-minute) kernel build:
-    // if qemu is absent the tool can only fail, so fail fast rather than after a
-    // full source build. qemu is a control-plane test tool, never a target input.
-    let qemu = find_qemu()?;
-
-    // Build the kernel producer (its own stem, as RustToolchain builds
-    // rust-toolchain) to get the bzImage + initramfs.cpio, then boot them.
-    let (bzimage, initramfs) = build_kernel(runner)?;
-
-    println!(
-        "   [qemu-boot] {qemu} boots the source-built bzImage with the td-sh initramfs\n              kernel:    {}\n              initramfs: {}",
-        bzimage.display(),
-        initramfs.display()
-    );
-
-    let result = boot(
-        &qemu,
-        &bzimage,
-        &initramfs,
-        BootPlan {
-            disk: None,
-            mem: "256",
-            target_marker: MARKER,
-            kill_on_marker: true,
-            extra_append: "",
-            user_net: false,
-            audio: false,
-            physical_input: None,
-            capture_firefox_audio: false,
-            audio_switch: None,
-            tpm_socket: None,
-            side_channel: None,
-            answers: None,
-            cut: false,
-            keep_console: None,
-            screens: None,
-            devices: Devices::ALL,
-            screen: None,
-            shell: None,
-        },
-        runner.scratch_dir(),
-    )?;
-    if !result.evidence.target {
-        return Err(format!(
-            "kernel did not reach the userland marker {MARKER:?} on ttyS0 — {} \
-             (no console output, a kernel panic before userspace, or the initramfs /init did not run). \
-             Last serial output:\n{}",
-            result.reason,
-            tail(&result.console, 60)
-        ));
+fn kernel_probe(
+    vmm: &Path,
+    images: (PathBuf, PathBuf),
+    memory: &str,
+    disk: Option<&Path>,
+    marker: &str,
+) -> Result<BootResult, String> {
+    let (kernel, initrd) = images;
+    let mut command = Command::new(vmm);
+    command
+        .arg(kernel)
+        .arg(initrd)
+        .arg(kernel_append(""))
+        .args(["--memory-mib", memory]);
+    if let Some(path) = disk {
+        command.arg("--disk-ro").arg(path);
     }
-    println!(
-        "PASS: linux-x86-64 boots under qemu — the source-built kernel reaches userspace and \
-         runs the static td-sh userland ({MARKER} on ttyS0)"
-    );
+    native_console::boot_to_marker(
+        command,
+        marker,
+        boot_timeout(),
+        native_console::AfterMarker::AllowReset,
+    )
+}
+
+pub(crate) fn run_kernel(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
+    kernel_probe(vmm, build_kernel(runner)?, "256", None, MARKER)?;
+    println!("PASS: the kernel ran its td-sh initramfs ({MARKER})");
     Ok(())
 }
 
-/// `qemu-boot-erofs` (re #549): the same host-side boot, but with a READ-ONLY erofs
-/// disk attached over virtio-blk. Proves the source-built kernel's EROFS_FS +
-/// VIRTIO_BLK + VIRTIO_PCI config can mount a td-written erofs image read-only — the
-/// filesystem the two-stage boot (#550) pivots into. The probe image is built by the
-/// in-house `td-builder mkfs-erofs` writer (#548) from a one-file rootfs; the guest
-/// `/init` mounts `/dev/vda` read-only and prints `EROFS_MARKER` only after it also
-/// reads the sentinel back, so a green result is a true read-only-mount proof.
-pub(crate) fn run_erofs(runner: &RecipeCheckRunner) -> Result<(), String> {
-    // qemu first (fail fast if absent), then the kernel, then the probe image.
-    let qemu = find_qemu()?;
-    let (bzimage, initramfs) = build_kernel(runner)?;
-    let disk = build_probe_image(runner)?;
-
-    println!(
-        "   [qemu-boot-erofs] {qemu} boots the source-built bzImage with a read-only erofs virtio-blk disk\n              kernel:    {}\n              initramfs: {}\n              erofs img: {}",
-        bzimage.display(),
-        initramfs.display(),
-        disk.display()
-    );
-
-    let result = boot(
-        &qemu,
-        &bzimage,
-        &initramfs,
-        BootPlan {
-            disk: Some(BootDisk::new(&disk, true)),
-            mem: "256",
-            target_marker: EROFS_MARKER,
-            kill_on_marker: true,
-            extra_append: "",
-            user_net: false,
-            audio: false,
-            physical_input: None,
-            capture_firefox_audio: false,
-            audio_switch: None,
-            tpm_socket: None,
-            side_channel: None,
-            answers: None,
-            cut: false,
-            keep_console: None,
-            screens: None,
-            devices: Devices::ALL,
-            screen: None,
-            shell: None,
-        },
-        runner.scratch_dir(),
-    )?;
-    if !result.evidence.target {
-        return Err(format!(
-            "kernel did not reach the read-only-erofs marker {EROFS_MARKER:?} on ttyS0 — {} \
-             (the initramfs could not mount /dev/vda as read-only erofs, the virtio-blk node did not \
-             appear, or the sentinel {EROFS_PROBE_SENTINEL:?} was unreadable). Last serial output:\n{}",
-            result.reason,
-            tail(&result.console, 60)
-        ));
-    }
-    println!(
-        "PASS: linux-x86-64 mounts a td-written erofs image READ-ONLY over virtio-blk under qemu — \
-         the source-built EROFS_FS + VIRTIO_BLK kernel reads the store-shaped root back ({EROFS_MARKER} on ttyS0)"
-    );
+pub(crate) fn run_erofs(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
+    let scratch = release_delivery::fixture_temp::TempDir::new_in(runner.scratch_dir(), "erofs")
+        .map_err(|e| native_console::error("create EROFS fixture", e))?;
+    let disk = build_probe_image(runner, scratch.path())?;
+    kernel_probe(vmm, build_kernel(runner)?, "256", Some(&disk), EROFS_MARKER)?;
+    println!("PASS: td-sh read the sentinel from the read-only EROFS disk ({EROFS_MARKER})");
     Ok(())
 }
 
@@ -3809,88 +3699,21 @@ pub(crate) fn run_net(runner: &RecipeCheckRunner) -> Result<(), String> {
     Ok(())
 }
 
-/// `qemu-boot-kexec` (Phase-0 kexec spike): the operator proof that the source-built
-/// kernel can kexec_file_load(2) a SECOND kernel start under qemu — the mechanism
-/// the image-based boot uses to self-boot a refreshed image. It boots the
-/// `kexec-spike-x86-64` outer bzImage + outer initramfs; the outer /init prints STAGE1
-/// then execs td-kexec to load and reboot(KEXEC) into the inner kernel + inner
-/// initramfs, whose /init prints STAGE2. STAGE2 is the sole success criterion — it is
-/// unreachable without a working kexec; STAGE1 only refines the FAILURE diagnostic
-/// (and may legitimately have scrolled out of the bounded console buffer once STAGE2
-/// is in). Host-side (never a gated check) for the same reason `qemu-boot` is — the
-/// gate sandbox has no host qemu.
-pub(crate) fn run_kexec(runner: &RecipeCheckRunner) -> Result<(), String> {
-    // qemu first (fail fast if absent), then the spike artifact.
-    let qemu = find_qemu()?;
-    let (bzimage, initramfs) = build_spike(runner)?;
-
-    println!(
-        "   [qemu-boot-kexec] {qemu} boots the source-built bzImage, then the outer /init td-kexecs a SECOND kernel start\n              kernel:    {}\n              initramfs: {}",
-        bzimage.display(),
-        initramfs.display()
-    );
-
-    // Key on STAGE2 and kill on it. 512 MiB so the outer kernel + outer initramfs AND
-    // the kexec-loaded inner kernel + inner initramfs all fit at the instant the jump
-    // happens (a tiny allnoconfig kernel would fit in less, but headroom is free and
-    // an OOM at the kexec would be a confusing failure).
-    let result = boot(
-        &qemu,
-        &bzimage,
-        &initramfs,
-        BootPlan {
-            disk: None,
-            mem: "512",
-            target_marker: KEXEC_STAGE2_MARKER,
-            kill_on_marker: true,
-            extra_append: "",
-            user_net: false,
-            audio: false,
-            physical_input: None,
-            capture_firefox_audio: false,
-            audio_switch: None,
-            tpm_socket: None,
-            side_channel: None,
-            answers: None,
-            cut: false,
-            keep_console: None,
-            screens: None,
-            devices: Devices::ALL,
-            screen: None,
-            shell: None,
-        },
-        runner.scratch_dir(),
-    )?;
-    if !result.evidence.target {
-        // STAGE2 absent — use STAGE1's presence to point at which half regressed.
-        // STAGE1 present isolates the kexec itself; STAGE1 absent USUALLY means the
-        // outer kernel/init never ran, but STAGE1 can also have scrolled out of the
-        // bounded tail ahead of the failure, so that branch is hedged, not asserted.
-        let detail = if result.evidence.kexec_stage1 {
-            "stage-1 ran (STAGE1 seen) but td-kexec's kexec_file_load(2)/reboot(KEXEC) did \
-             not reach stage-2 — the kexec itself failed, or the inner kernel/initramfs did not boot"
-        } else {
-            "STAGE1 is absent from the retained console tail — most likely the outer kernel did \
-             not boot the outer initramfs or its /init did not run, though STAGE1 may instead have \
-             scrolled out of the bounded tail ahead of the failure"
-        };
-        return Err(format!(
-            "the kexec spike did not reach stage-2 {KEXEC_STAGE2_MARKER:?} on ttyS0 — {} — {detail}. \
-             Last serial output:\n{}",
-            result.reason,
-            tail(&result.console, 80)
+pub(crate) fn run_kexec(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
+    let result = kernel_probe(vmm, build_spike(runner)?, "512", None, KEXEC_STAGE2_MARKER)?;
+    if !result
+        .console
+        .lines()
+        .take_while(|l| !reports_marker(l, KEXEC_STAGE2_MARKER))
+        .any(|l| reports_marker(l, KEXEC_STAGE1_MARKER))
+    {
+        return Err(native_console::error(
+            "missing outer kernel marker before handoff",
+            KEXEC_STAGE1_MARKER,
         ));
     }
-    // STAGE2 present ⇒ the kexec worked; STAGE1 necessarily preceded it (its absence from
-    // the bounded buffer is not a failure). Note whether it was still visible, for context.
-    let stage1 = if result.evidence.kexec_stage1 {
-        KEXEC_STAGE1_MARKER
-    } else {
-        "STAGE1 (scrolled out of the console tail)"
-    };
     println!(
-        "PASS: kexec-spike-x86-64 kexecs under qemu — the source-built kernel boots, td-kexec \
-         kexec_file_load(2)+reboot(KEXEC)s a SECOND kernel start ({stage1} -> {KEXEC_STAGE2_MARKER} on ttyS0)"
+        "PASS: td-kexec booted the inner kernel ({KEXEC_STAGE1_MARKER} -> {KEXEC_STAGE2_MARKER})"
     );
     Ok(())
 }
@@ -5021,13 +4844,10 @@ pub(crate) fn check_persistent_volume(btrfs: &Path, output: &Path) -> Result<(),
 /// Build a tiny probe erofs image with the control-plane `td-builder mkfs-erofs`
 /// writer (#548): a rootfs holding duplicate copies of the sentinel the guest `/init` reads
 /// back. Returns the image path (raw erofs bytes) to attach as a virtio-blk disk.
-/// The rootfs and image live in the runner's per-invocation scratch and are rebuilt
-/// fresh (any stale copy removed first) so a prior run's bytes can never be reused.
-fn build_probe_image(runner: &RecipeCheckRunner) -> Result<PathBuf, String> {
-    let scratch = runner.scratch_dir();
+/// The caller owns a fresh directory for both the rootfs and the disk.
+fn build_probe_image(runner: &RecipeCheckRunner, scratch: &Path) -> Result<PathBuf, String> {
     let root = scratch.join("erofs-probe-root");
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).map_err(|e| format!("create {}: {e}", root.display()))?;
+    fs::create_dir(&root).map_err(|e| format!("create {}: {e}", root.display()))?;
     let sentinel = root.join(EROFS_PROBE_SENTINEL);
     // Write the shared content token (trailing newline is fine — the guest reads it
     // via `$(cat …)`, which strips it before the string compare). Reading this exact
@@ -5042,7 +4862,6 @@ fn build_probe_image(runner: &RecipeCheckRunner) -> Result<PathBuf, String> {
         .map_err(|e| format!("copy EROFS sharing probe: {e}"))?;
 
     let img = scratch.join("erofs-probe.img");
-    let _ = fs::remove_file(&img);
     // `td-builder mkfs-erofs ROOTFS-DIR OUT.img` — a control-plane capability (never
     // on a recipe PATH). builder_command() carries the runner's builder provenance.
     let status = runner

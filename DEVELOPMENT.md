@@ -673,6 +673,14 @@ previous deployment, preserving the complete disk digest. A healthy
 candidate stays current across a cold boot with its attempt counter cleared.
 On the original power-cut disk, three guest-requested reboots lead to unattended rollback
 to a healthy previous deployment with the same machine identity.
+Three standalone kernel probes use the same runner. Run
+`td-recipe-eval native-boot-kernel /absolute/path/to/td-vmm` to boot
+the kernel recipe's initramfs. Substitute `native-boot-erofs` to read
+the sentinel from a td-built read-only filesystem or `native-boot-kexec`
+to boot the two-kernel handoff fixture. Existing scripts can use
+`qemu-boot`, `qemu-boot-erofs` and `qemu-boot-kexec` with their optional
+recipe name. These names use `td-vmm` from the caller's path.
+
 The `native-boot-uefi` step cold-boots the EFI partition produced by
 `td-install layout` and verifies boot from a second disk when the first
 has an empty EFI partition. Run it directly with

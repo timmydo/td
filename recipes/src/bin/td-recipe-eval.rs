@@ -404,12 +404,6 @@ fn main() {
                 die_runner(&e);
             }
         }
-        Some("qemu-boot") => {
-            let rest = args.get(2..).unwrap_or(&[]);
-            if let Err(e) = check_runner::qemu_boot_cli(rest) {
-                die_runner(&e);
-            }
-        }
         Some("compose-iso") => {
             if let Err(error) = iso_image::cli(args.get(2..).unwrap_or(&[])) {
                 die(&error);
@@ -467,12 +461,6 @@ fn main() {
                 die_runner(&error);
             }
         }
-        Some("qemu-boot-erofs") => {
-            let rest = args.get(2..).unwrap_or(&[]);
-            if let Err(e) = check_runner::qemu_boot_erofs_cli(rest) {
-                die_runner(&e);
-            }
-        }
         Some("qemu-update") => {
             let rest = args.get(2..).unwrap_or(&[]);
             if let Err(error) = checks::qemu_boot::update::run_cli(rest) {
@@ -485,7 +473,7 @@ fn main() {
                 die_runner(&e);
             }
         }
-        Some(command @ ("native-boot-server" | "native-install" | "native-boot-media" | "native-boot-uefi")) => {
+        Some(command @ ("qemu-boot" | "qemu-boot-erofs" | "qemu-boot-kexec" | "native-boot-kernel" | "native-boot-erofs" | "native-boot-kexec" | "native-boot-server" | "native-install" | "native-boot-media" | "native-boot-uefi")) => {
             if let Err(e) = check_runner::native_boot_cli(command, args.get(2..).unwrap_or(&[])) {
                 die_runner(&e);
             }
@@ -527,12 +515,6 @@ fn main() {
         Some("qemu-boot-net") => {
             let rest = args.get(2..).unwrap_or(&[]);
             if let Err(e) = check_runner::qemu_boot_net_cli(rest) {
-                die_runner(&e);
-            }
-        }
-        Some("qemu-boot-kexec") => {
-            let rest = args.get(2..).unwrap_or(&[]);
-            if let Err(e) = check_runner::qemu_boot_kexec_cli(rest) {
                 die_runner(&e);
             }
         }
@@ -644,7 +626,7 @@ fn main() {
                 die(&e);
             }
         }
-        _ => die("usage: td-recipe-eval list|emit|check-list|check-count|check-script|check-run|build-run|check-history|clear-store|gc-store|qemu-secret|qemu-secret-system|qemu-login-system|qemu-boot|native-boot-uefi|native-boot-media|qemu-install|qemu-install-system|qemu-install-encrypted|qemu-boot-encrypted|qemu-boot-live|compose-iso|build-iso|server-image|test-iso|qemu-boot-erofs|qemu-boot-system|qemu-boot-audio|qemu-boot-audio-hotplug|qemu-deploy-rollback|qemu-admin-update|qemu-remote-desktop|qemu-update|qemu-boot-net|qemu-boot-kexec|run|bundle|warm|verify-store|payload-closure|application-closure|vendor-warm-args|source-pins|source-watches|build-root-pins|build-root-seed|source-pin|seed-digests|local-source-roster"),
+        _ => die("usage: td-recipe-eval list|emit|check-list|check-count|check-script|check-run|build-run|check-history|clear-store|gc-store|qemu-secret|qemu-secret-system|qemu-login-system|native-boot-kernel|native-boot-uefi|native-boot-media|qemu-install|qemu-install-system|qemu-install-encrypted|qemu-boot-encrypted|qemu-boot-live|compose-iso|build-iso|server-image|test-iso|native-boot-erofs|qemu-boot-system|qemu-boot-audio|qemu-boot-audio-hotplug|qemu-deploy-rollback|qemu-admin-update|qemu-remote-desktop|qemu-update|qemu-boot-net|native-boot-kexec|run|bundle|warm|verify-store|payload-closure|application-closure|vendor-warm-args|source-pins|source-watches|build-root-pins|build-root-seed|source-pin|seed-digests|local-source-roster"),
     }
 }
 
@@ -682,10 +664,6 @@ mod tests {
         for (stem, count) in [
             ("rust-toolchain", 1),
             ("linux-x86-64-test", 1),
-            // linux-x86-64 itself registers NO check: its qemu boot is a
-            // host-side tool (`td-recipe-eval qemu-boot`), not a sandboxed gate
-            // check, because a qemu boot needs host qemu the gate sandbox hides
-            // (re #529). Its in-sandbox coverage is linux-x86-64-test above.
             ("td-btrfs-test", 1),
             ("ca-certificates-test", 1),
             ("td-boot-test", 1),

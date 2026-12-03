@@ -4,12 +4,12 @@ use crate::shared::{
 use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
 
 // kexec-spike-x86-64-test: gated shape validation of the two-kernel spike artifact.
-// The actual kexec BOOT needs host qemu and belongs to the operator oracle
-// (`td-recipe-eval qemu-boot-kexec`, OUTSIDE the sandbox); this asserts — per repo
+// The actual kexec BOOT uses td-vmm on KVM and belongs to the operator oracle
+// (`td-recipe-eval native-boot-kexec`, OUTSIDE the sandbox); this asserts — per repo
 // policy that recipes test their output — that the packed artifact is well-formed and
 // complete WITHOUT booting it. Four things, mirroring linux-x86-64-test:
 //   1. {out}/bzImage carries the x86 boot-setup header (0xAA55 at 0x1fe, "HdrS" at
-//      0x202) — it is a real bootable image, the one qemu -kernel loads,
+//      0x202) — it is a real bootable image, the one td-vmm loads,
 //   2. {out}/outer-initramfs.cpio is a COMPLETE newc cpio (070701 magic; td-util
 //      `cpio -t` parses it — reds on a truncated stream) carrying every spike member:
 //      init, bin/td-sh, bin/sh, bin/td-init, bin/td-kexec, dev/console,
@@ -21,7 +21,7 @@ use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
 //      for its own members (init, bin/td-sh, bin/sh, bin/td-init, dev/console), and
 //      its /init extracted and checked for STAGE2. Binding each marker to its own extracted
 //      /init prevents an adjacent archive member from satisfying either check.
-// The behavioural proof that it actually kexecs is `qemu-boot-kexec`, which cannot run
+// The behavioural proof that it actually kexecs is `native-boot-kexec`, which cannot run
 // in this host-free BuildOnly rung.
 pub fn recipe() -> Recipe {
     let bzimage = "{in:kexec-spike-x86-64}/bzImage";

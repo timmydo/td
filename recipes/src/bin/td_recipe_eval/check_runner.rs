@@ -698,20 +698,6 @@ pub fn qemu_login_system_cli(args: &[String]) -> Result<(), String> {
     crate::checks::qemu_boot::secret::login_system::run(&runner)
 }
 
-/// Host-side qemu boot validation (re #529). This is deliberately NOT a gated
-/// recipe check: booting the kernel requires HOST qemu, and the gate wraps
-/// every recipe check in a host-free `pivot_root` sandbox that exposes only
-/// td-built tools by absolute /td/store path — so host qemu is unreachable there
-/// (unlike the RustToolchain check, which runs the td-BUILT rustc). Registering it
-/// as a sandboxed check would therefore fail on `find_qemu` on every real runner. So
-/// the boot is an explicit host-side command an operator or developer runs OUTSIDE
-/// the sandbox: it builds linux-x86-64 (bzImage + initramfs) and boots it under
-/// host qemu, asserting the userland marker reaches ttyS0.
-pub fn qemu_boot_cli(args: &[String]) -> Result<(), String> {
-    crate::checks::accel::headless_from_env()?;
-    qemu_kernel_cli(args, "qemu-boot", &[], crate::checks::qemu_boot::run)
-}
-
 /// Install a signed tiny fixture inside QEMU, then boot without its media.
 pub fn qemu_install_cli(args: &[String]) -> Result<(), String> {
     crate::checks::accel::headless_from_env()?;
@@ -1101,39 +1087,6 @@ fn qemu_kernel_cli(
     run(&runner)
 }
 
-/// `td-recipe-eval qemu-boot-erofs [linux-x86-64]` — the read-only-root boot proof
-/// (re #549). Same host-side boot as `qemu-boot`, but it also builds a probe erofs
-/// image with the control-plane `mkfs-erofs` writer (#548) and attaches it as a
-/// read-only virtio-blk disk; the guest /init mounts it read-only and the tool
-/// asserts the erofs marker. Host-side (never a gated check) for the same reason
-/// `qemu-boot` is — the gate sandbox has no host qemu. See checks/qemu_boot.rs.
-pub fn qemu_boot_erofs_cli(args: &[String]) -> Result<(), String> {
-    const STEM: &str = "linux-x86-64";
-    let stem = args.first().map(String::as_str).unwrap_or(STEM);
-    if stem != STEM {
-        return Err(format!(
-            "qemu-boot-erofs only supports {STEM} (got '{stem}'); usage: qemu-boot-erofs [{STEM}]"
-        ));
-    }
-    if args.get(1).is_some() {
-        return Err(format!("usage: qemu-boot-erofs [{STEM}]"));
-    }
-    // Provenance planning FIRST — before the runner exists (re #469), matching
-    // `qemu_boot_cli`: a rejected graph spawns no subprocess.
-    let targets = [stem];
-    crate::checks::accel::headless_from_env()?;
-    ensure_targets_provenance(&targets)?;
-
-    let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
-    // Reuse the `qemu-boot-` scratch prefix so the stale-scratch reaper still cleans
-    // a killed erofs boot's per-boot directories.
-    let scratch_name = scratch_name("qemu-boot", &[stem]);
-    let runner = RecipeCheckRunner::new(root, &scratch_name)?.with_streamed_progress();
-    warm_operator_inputs(&runner, &targets);
-    let _lock = lock_ladder_for_run(&runner)?;
-    crate::checks::qemu_boot::run_erofs(&runner)
-}
-
 /// `td-recipe-eval qemu-boot-system [system-x86-64]` — the persistent deployment
 /// boot proof. It builds the system and target Btrfs tools, creates one volume,
 /// and boots through installation, healthy updates, failed attempts and fallback
@@ -1153,8 +1106,8 @@ pub fn qemu_boot_system_cli(args: &[String]) -> Result<(), String> {
         return Err(format!("usage: qemu-boot-system [{STEM}]"));
     }
     oracle_host(false)?;
-    // Provenance planning FIRST — before the runner exists (re #469), matching
-    // `qemu_boot_cli`: a rejected graph spawns no subprocess.
+    // Provenance planning FIRST — before the runner exists (re #469):
+    // a rejected graph spawns no subprocess.
     let targets = oracle_targets("qemu-boot-system")?;
     ensure_targets_provenance(targets)?;
 
@@ -1172,7 +1125,23 @@ pub fn qemu_boot_system_cli(args: &[String]) -> Result<(), String> {
 
 /// Boot a native integration fixture with the specified td-vmm.
 pub fn native_boot_cli(command: &str, args: &[String]) -> Result<(), String> {
-    let [vmm] = args else {
+    let legacy = match command {
+        "qemu-boot" => Some(("native-boot-kernel", "linux-x86-64")),
+        "qemu-boot-erofs" => Some(("native-boot-erofs", "linux-x86-64")),
+        "qemu-boot-kexec" => Some(("native-boot-kexec", "kexec-spike-x86-64")),
+        _ => None,
+    };
+    let (command, vmm) = if let Some((native, stem)) = legacy {
+        if args.len() > 1 || args.first().is_some_and(|arg| arg != stem) {
+            return Err(
+                td_engine::allocation::format(format_args!("usage: {command} [{stem}]"))
+                    .unwrap_or_default(),
+            );
+        }
+        (native, "td-vmm")
+    } else if let [vmm] = args {
+        (command, vmm.as_str())
+    } else {
         return Err(
             td_engine::allocation::format(format_args!("usage: {command} TD-VMM"))
                 .unwrap_or_default(),
@@ -1180,6 +1149,9 @@ pub fn native_boot_cli(command: &str, args: &[String]) -> Result<(), String> {
     };
     let (targets, run): (&[&str], fn(&RecipeCheckRunner, &Path) -> Result<(), String>) =
         match command {
+            "native-boot-kernel" => (&["linux-x86-64"], crate::checks::qemu_boot::run_kernel),
+            "native-boot-erofs" => (&["linux-x86-64"], crate::checks::qemu_boot::run_erofs),
+            "native-boot-kexec" => (&["kexec-spike-x86-64"], crate::checks::qemu_boot::run_kexec),
             "native-boot-server" => (
                 &[
                     crate::checks::qemu_boot::server::STEM,
@@ -1214,7 +1186,14 @@ pub fn native_boot_cli(command: &str, args: &[String]) -> Result<(), String> {
     let runner = RecipeCheckRunner::new(root, &name)?
         .with_streamed_progress()
         .with_allowed_builds(oracle_reach(targets)?);
-    crate::warm::preflight(&runner, targets)?;
+    if matches!(
+        command,
+        "native-boot-kernel" | "native-boot-erofs" | "native-boot-kexec"
+    ) {
+        warm_operator_inputs(&runner, targets);
+    } else {
+        crate::warm::preflight(&runner, targets)?;
+    }
     let _lock = lock_ladder_for_run(&runner)?;
     run(&runner, Path::new(vmm))
 }
@@ -1253,8 +1232,8 @@ pub fn qemu_boot_net_cli(args: &[String]) -> Result<(), String> {
     if args.get(1).is_some() {
         return Err(format!("usage: qemu-boot-net [{STEM}]"));
     }
-    // Provenance planning FIRST — before the runner exists (re #469), matching
-    // `qemu_boot_cli`: a rejected graph spawns no subprocess.
+    // Provenance planning FIRST — before the runner exists (re #469):
+    // a rejected graph spawns no subprocess.
     let targets = [stem, "td-btrfs", "td-jail-seccomp-probe"];
     crate::checks::accel::headless_from_env()?;
     ensure_targets_provenance(&targets)?;
@@ -1269,43 +1248,9 @@ pub fn qemu_boot_net_cli(args: &[String]) -> Result<(), String> {
     crate::checks::qemu_boot::run_net(&runner)
 }
 
-/// `td-recipe-eval qemu-boot-kexec [kexec-spike-x86-64]` — the Phase-0 kexec spike proof.
-/// Builds the `kexec-spike-x86-64` two-kernel artifact (a bootable bzImage + an outer
-/// initramfs embedding static td-sh, td-init and td-kexec, a second-boot bzImage, and a
-/// nested inner initramfs) and boots it under host qemu: the outer /init prints STAGE1 then execs
-/// td-kexec to kexec_file_load(2)+reboot(KEXEC) the inner kernel, whose /init prints STAGE2.
-/// It asserts STAGE2 reached (the kexec worked). Host-side (never a gated check) for the
-/// same reason `qemu-boot` is: the gate sandbox has no host qemu. See checks/qemu_boot.rs.
-pub fn qemu_boot_kexec_cli(args: &[String]) -> Result<(), String> {
-    const STEM: &str = "kexec-spike-x86-64";
-    let stem = args.first().map(String::as_str).unwrap_or(STEM);
-    if stem != STEM {
-        return Err(format!(
-            "qemu-boot-kexec only supports {STEM} (got '{stem}'); usage: qemu-boot-kexec [{STEM}]"
-        ));
-    }
-    if args.get(1).is_some() {
-        return Err(format!("usage: qemu-boot-kexec [{STEM}]"));
-    }
-    // Provenance planning FIRST — before the runner exists (re #469), matching
-    // `qemu_boot_cli`: a rejected graph spawns no subprocess.
-    let targets = [stem];
-    crate::checks::accel::headless_from_env()?;
-    ensure_targets_provenance(&targets)?;
-
-    let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
-    // Reuse the `qemu-boot-` scratch prefix so the stale-scratch reaper still cleans a
-    // killed kexec boot's per-boot directories (it can hold a multi-GiB kernel build).
-    let scratch_name = scratch_name("qemu-boot", &[stem]);
-    let runner = RecipeCheckRunner::new(root, &scratch_name)?.with_streamed_progress();
-    warm_operator_inputs(&runner, &targets);
-    let _lock = lock_ladder_for_run(&runner)?;
-    crate::checks::qemu_boot::run_kexec(&runner)
-}
-
 /// `td-recipe-eval run [system-x86-64]` — the interactive distro runner (re #541).
 /// Builds and verifies the complete `system-x86-64` deployment bundle, then
-/// boots it under host qemu with an interactive serial console. Like `qemu-boot`,
+/// boots it under host qemu with an interactive serial console. Like the other operator boot commands,
 /// this is a host-side command run OUTSIDE the gate sandbox (which has no host
 /// qemu and no terminal), never a gated check. See checks/run.rs.
 pub fn run_cli(args: &[String]) -> Result<(), String> {
@@ -1324,14 +1269,14 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     // it off, or qemu's own Ctrl-A X). With stdin not a terminal (piped, redirected, or
     // backgrounded) qemu boots but cannot be driven, so it would hang uncontrollably.
     // Refuse before any planning or build (re #541, Codex review); a headless pass/fail
-    // boot smoke test is the `qemu-boot` check, not this.
+    // kernel smoke test runs through `native-boot-kernel`.
     if !io::stdin().is_terminal() {
         return Err(format!(
             "`run {STEM}` is interactive and needs a terminal on stdin: it wires the guest \
              serial console to this terminal so you can use the greeter and exit the guest \
              (`exit`/Ctrl-D at the shell, or qemu Ctrl-A X). Run it directly in a terminal \
              (not piped, redirected, or backgrounded). For a headless pass/fail boot check, \
-             use the `qemu-boot` check instead."
+             run `td-recipe-eval native-boot-kernel /absolute/path/to/td-vmm`."
         ));
     }
     // Provenance planning FIRST — before the runner exists, so a rejected graph
@@ -3165,7 +3110,7 @@ pub(crate) struct RecipeCheckRunner {
     /// When set, `build_plan` TEES the builder's per-rung stderr to this process's
     /// stderr live instead of swallowing it until the build ends — so an operator
     /// watching a cold multi-minute ladder climb (host-side `run`/`build-run`/
-    /// `qemu-boot`) sees each rung land. Off for gate `check-run`, whose output the
+    /// `native-boot-kernel`) sees each rung land. Off for gate `check-run`, whose output the
     /// gate captures wholesale.
     stream_progress: bool,
     /// Store paths this pin table's seed db vouches: `None` until first asked, then
@@ -10220,12 +10165,10 @@ chmod 755 '{}'
         for harness in [
             "qemu_kernel_cli",
             "qemu_install_system_cli",
-            "qemu_boot_erofs_cli",
             "qemu_boot_system_cli",
             "native_boot_cli",
             "qemu_boot_session_cli",
             "qemu_boot_net_cli",
-            "qemu_boot_kexec_cli",
             "run_cli",
             "server_image_cli",
             "bundle_cli",
@@ -10240,10 +10183,7 @@ chmod 755 '{}'
                 "{harness} must not take the ladder or a lock file directly"
             );
         }
-        assert_eq!(
-            kernel_delegates,
-            ["qemu_boot_cli", "qemu_install_cli"].into_iter().collect()
-        );
+        assert_eq!(kernel_delegates, ["qemu_install_cli"].into_iter().collect());
         for delegate in kernel_delegates {
             assert!(
                 !direct.contains(delegate) && !through_run.contains(delegate),
@@ -11662,10 +11602,7 @@ chmod 755 '{}'
             "bundle_cli",
             "bundle_usage",
             "parse_bundle_args",
-            "qemu_boot_cli",
             "qemu_boot_encrypted_cli",
-            "qemu_boot_erofs_cli",
-            "qemu_boot_kexec_cli",
             "qemu_boot_live_cli",
             "qemu_boot_net_cli",
             "qemu_boot_session_cli",
