@@ -67,3 +67,29 @@ pub(super) fn boot(
         AfterMarker::RequirePowerCut,
     )
 }
+
+pub(super) fn boot_writable_source(
+    vmm: &Path,
+    kernel: &Path,
+    initramfs: &Path,
+    source: &Path,
+    target: &TargetDisk,
+    timeout: Duration,
+) -> Result<BootResult, String> {
+    validate_writable_fixture_image(source)?;
+    let mut command = Command::new(vmm);
+    command
+        .arg(kernel)
+        .arg(initramfs)
+        .arg(kernel_append(""))
+        .args(["--memory-mib", SYSTEM_GUEST_MEMORY_MIB, "--disk-rw"])
+        .arg(source)
+        .arg("--install-target")
+        .arg(&target.path);
+    boot_to_marker(
+        command,
+        protocol::MEDIA_RELEASED_MARKER,
+        timeout,
+        AfterMarker::RequirePowerCut,
+    )
+}

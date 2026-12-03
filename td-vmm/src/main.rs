@@ -87,7 +87,6 @@ fn run() -> io::Result<()> {
         } else if flag == "--seed-ro" && companion.is_none() {
             companion = Some(virtio::Companion::Seed(path));
         } else if (flag == "--install-target" || flag == "--install-target-ro")
-            && first == "--ovmf"
             && companion.is_none()
         {
             companion = Some(virtio::Companion::InstallTarget(

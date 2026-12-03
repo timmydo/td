@@ -704,7 +704,9 @@ create a new volume identity and boot the expected deployment. The optical
 installer must also refuse an undersized or read-only destination, exhausted
 scratch space, and a root payload that fails manifest verification. Each
 refusal must preserve the length and SHA-256 of the entire destination.
-Run this case with
+A writable source disk must also stay excluded while mounted. After the
+guest releases its mounts, it must be able to claim the source exclusively.
+The host checks that both disks retain every byte. Run this case with
 `td-recipe-eval native-install /absolute/path/to/td-vmm`. These native
 steps run before desktop image warming, including on a memo hit. To
 run just the native server oracle from a checkout, invoke

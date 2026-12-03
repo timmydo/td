@@ -237,13 +237,12 @@ fn quiet_kernel_console(
     Ok(())
 }
 
-fn media_device(target: &str) -> Result<&'static str, String> {
+fn media_device(target: &str, paths: &[&'static str]) -> Result<&'static str, String> {
     let started = Instant::now();
     loop {
         let mut found = None;
-        // Exactly one source in this fixed QEMU profile: SATA optical or USB.
         // USB mass-storage probing can finish after PID 1 starts.
-        for path in ["/dev/sr0", "/dev/sda", "/dev/sdb"] {
+        for &path in paths {
             if path == target {
                 continue;
             }
@@ -288,7 +287,11 @@ fn media_device(target: &str) -> Result<&'static str, String> {
 }
 
 fn mount_source(target: &str) -> Result<&'static str, String> {
-    let device = media_device(target)?;
+    mount_fixture_media(target, &["/dev/sr0", "/dev/sda", "/dev/sdb"])
+}
+
+fn mount_fixture_media(target: &str, paths: &[&'static str]) -> Result<&'static str, String> {
+    let device = media_device(target, paths)?;
     applet(&[
         "mount",
         "-t",
@@ -1910,15 +1913,17 @@ fn installed() -> Result<(), String> {
 }
 
 fn protect_writable_media(target: &str) -> Result<(), String> {
-    let device = mount_source(target)?;
-    if device != "/dev/sda"
-        || read(Path::new("/sys/class/block/sda/ro"), 2)? != b"0\n"
+    if target != "/dev/vdb" {
+        return Err("media-claim fixture requires its target on /dev/vdb".into());
+    }
+    let device = mount_fixture_media(target, &["/dev/vda"])?;
+    if read(Path::new("/sys/class/block/vda/ro"), 2)? != b"0\n"
         || read(
-            Path::new("/sys/class/block/sda/queue/logical_block_size"),
+            Path::new("/sys/class/block/vda/queue/logical_block_size"),
             16,
         )? != b"512\n"
     {
-        return Err("media-claim fixture requires writable 512-byte USB media".into());
+        return Err("media-claim fixture requires writable 512-byte virtio media".into());
     }
     inventory(INVENTORY_BEFORE_MARKER)?;
     candidates(CANDIDATES_BEFORE_MARKER)?;

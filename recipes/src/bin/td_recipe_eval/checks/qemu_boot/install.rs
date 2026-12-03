@@ -146,7 +146,7 @@ fn writable_media_bytes(source_bytes: u64) -> Result<u64, String> {
         .max(MINIMUM_TARGET_BYTES)
         .checked_add(511)
         .map(|bytes| bytes & !511)
-        .ok_or_else(|| "writable USB fixture capacity overflows sector alignment".into())
+        .ok_or_else(|| "writable installer fixture capacity overflows sector alignment".into())
 }
 
 fn image_fingerprint(path: &Path) -> Result<(u64, String), String> {
@@ -766,8 +766,8 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
             tail(&refused.console, 80)
         ));
     }
-    let FixtureMachine::Qemu(qemu) = machine else {
-        println!("PASS: native optical installation on 512-byte and 4Kn virtio disks, UUID binding, persistent reordered boots and recovery after interrupted publication; undersized and read-only targets, exhausted scratch and corrupt payload refusals preserved every destination byte");
+    let FixtureMachine::Native(vmm) = machine else {
+        println!("PASS: USB virtio and optical/USB NVMe installations on 512-byte and 4Kn disks, optical/USB AHCI installations on 512-byte disks, USB interruption recovery and refusals");
         return Ok(());
     };
     let protected_live = scratch.path().join("protected-media.cpio");
@@ -781,43 +781,34 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
     let medium = OpenOptions::new()
         .write(true)
         .open(&protected_iso)
-        .map_err(|error| format!("open private writable USB image: {error}"))?;
+        .map_err(|error| format!("open private writable installer image: {error}"))?;
     let bytes = writable_media_bytes(medium.metadata().map_err(|error| error.to_string())?.len())?;
     medium
         .set_len(bytes)
         .and_then(|()| medium.sync_all())
-        .map_err(|error| format!("pad private writable USB image: {error}"))?;
+        .map_err(|error| format!("pad private writable installer image: {error}"))?;
     drop(medium);
     let target = TargetDisk::create(scratch.path(), "protected-media-target.img")?;
     target.seed_preservation_canaries()?;
     let source_before = image_fingerprint(&protected_iso)?;
     if !candidate_geometry(source_before.0, 512) {
-        return Err("writable USB fixture must fit the ordinary destination geometry".into());
+        return Err("writable installer fixture must fit the ordinary destination geometry".into());
     }
     let target_before = target.fingerprint()?;
-    let vars = scratch.path().join("protected-media-vars.fd");
-    efi::copy_input(&vars_template, &vars)?;
-    println!(
-        "   [qemu-install] refusing raw formatting of mounted writable USB installation media"
-    );
-    let protected = boot_source(
-        &qemu,
-        BootSource::Firmware {
-            code: &code,
-            vars: &vars,
-            attachment: FirmwareAttachment::WritableUsbFixture,
-            installation_target: Some(&target),
-        },
-        plan(&protected_iso, false, protocol::MEDIA_RELEASED_MARKER),
-        scratch.path(),
+    println!("   [native-install] checking formatter refusals on mounted writable source media");
+    let protected = native::boot_writable_source(
+        vmm,
+        &kernel,
+        &protected_live,
+        &protected_iso,
+        &target,
         timeout,
     )?;
-    if image_fingerprint(&protected_iso)? != source_before || target.fingerprint()? != target_before
-    {
-        return Err(format!(
-            "writable-media claim test changed source or target bytes\n{}",
-            tail(&protected.console, 80)
-        ));
+    if image_fingerprint(&protected_iso)? != source_before {
+        return Err("writable-media claim test changed the source image".into());
+    }
+    if target.fingerprint()? != target_before {
+        return Err("writable-media claim test changed the destination image".into());
     }
     validate_media_protection(&protected)?;
     validate_live_reports(
@@ -828,8 +819,8 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
             source_read_only: false,
             sector_bytes: 512,
             read_only: false,
-            source_name: "sda",
-            target_name: "vda",
+            source_name: "vda",
+            target_name: "vdb",
             before: InventoryBefore::Fresh,
         },
         false,
@@ -837,7 +828,7 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
         None,
     )?;
     println!(
-        "PASS: USB virtio and optical/USB NVMe installations on 512-byte and 4Kn disks, optical/USB AHCI installations on 512-byte disks, and USB recovery after interrupted publication; guest-generated UUID binding across verified kexec and reordered disks; duplicate identity refusal; mounted writable USB media, undersized/read-only targets, exhausted scratch and corrupt-payload USB refusals preserve every target byte; two persistent installed boots"
+        "PASS: native optical installation on 512-byte and 4Kn virtio disks, UUID binding, persistent reordered boots, interruption recovery and refusals. The mounted writable source refused all formatters and released its claim after unmount. Both disks retained their contents."
     );
     Ok(())
 }
@@ -1509,7 +1500,7 @@ fn refusal_plan(image: &Path) -> BootPlan<'_> {
 }
 
 fn validate_media_protection(result: &BootResult) -> Result<(), String> {
-    let media = format!("{} /dev/sda", protocol::MEDIA_MARKER);
+    let media = format!("{} /dev/vda", protocol::MEDIA_MARKER);
     require(result, &media, "read-only payload access")?;
     let media_records: Vec<_> = result
         .console
@@ -3101,49 +3092,28 @@ mod tests {
     }
 
     #[test]
-    fn writable_usb_invalid_plans_refuse_before_qemu_or_firmware_access() {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let scratch = Scratch {
-            dir: create_scratch_dir(&env::temp_dir(), &SEQ).unwrap(),
-        };
-        let target = TargetDisk::with_capacity(&scratch.dir, "target.img", 4096).unwrap();
-        let image = TargetDisk::with_capacity(&scratch.dir, "source.iso", 4096).unwrap();
-        let missing = scratch.dir.join("missing-firmware");
-        for (attachment, read_only, present_target, reason) in [
-            (
-                FirmwareAttachment::WritableUsbFixture,
-                true,
-                true,
-                "writable USB fixture cannot use a read-only image",
-            ),
-            (
-                FirmwareAttachment::WritableUsbFixture,
-                false,
-                false,
-                "writable USB fixture requires its private target",
-            ),
-            (
-                FirmwareAttachment::Usb,
-                false,
-                true,
-                "optical and USB media oracles require read-only disks",
-            ),
-        ] {
-            let error = boot_source(
+    fn optical_and_usb_firmware_require_read_only_source_images() {
+        let scratch = release_delivery::fixture_temp::TempDir::new("writable-media").unwrap();
+        let target = TargetDisk::with_capacity(scratch.path(), "target.img", 4096).unwrap();
+        let image = TargetDisk::with_capacity(scratch.path(), "source.iso", 4096).unwrap();
+        let missing = scratch.path().join("missing");
+        for attachment in [FirmwareAttachment::Usb, FirmwareAttachment::Optical] {
+            let result = boot_source(
                 "/nonexistent-qemu-must-not-run",
                 BootSource::Firmware {
                     code: &missing,
                     vars: &missing,
                     attachment,
-                    installation_target: present_target.then_some(&target),
+                    installation_target: Some(&target),
                 },
-                plan(&image.path, read_only, protocol::MEDIA_RELEASED_MARKER),
-                &scratch.dir,
+                plan(&image.path, false, protocol::MEDIA_RELEASED_MARKER),
+                scratch.path(),
                 Duration::from_secs(1),
-            )
-            .err()
-            .unwrap();
-            assert_eq!(error, reason);
+            );
+            assert_eq!(
+                result.err().unwrap(),
+                "optical and USB media oracles require read-only disks"
+            );
         }
     }
 
@@ -3151,7 +3121,7 @@ mod tests {
     fn writable_media_protection_requires_both_claim_phases_and_no_installation() {
         let mut result = interrupted_result();
         let console = format!(
-            "{} /dev/sda\n{}\n{}\n",
+            "{} /dev/vda\n{}\n{}\n",
             protocol::MEDIA_MARKER,
             protocol::MEDIA_BUSY_MARKER,
             protocol::MEDIA_RELEASED_MARKER
@@ -3179,10 +3149,10 @@ mod tests {
             result.console = format!("{console}{extra}\n");
             assert!(validate_media_protection(&result).is_err());
         }
-        result.console = console.replace("/dev/sda", "/dev/sdb");
+        result.console = console.replace("/dev/vda", "/dev/vdb");
         assert!(validate_media_protection(&result).is_err());
         result.console = format!(
-            "{} /dev/sda\n{}\n{}\n",
+            "{} /dev/vda\n{}\n{}\n",
             protocol::MEDIA_MARKER,
             protocol::MEDIA_RELEASED_MARKER,
             protocol::MEDIA_BUSY_MARKER
@@ -3200,22 +3170,15 @@ mod tests {
     }
 
     #[test]
-    fn writable_usb_admission_refuses_links_directories_and_read_only_images() {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let scratch = Scratch {
-            dir: create_scratch_dir(&env::temp_dir(), &SEQ).unwrap(),
-        };
-        let target = TargetDisk::with_capacity(&scratch.dir, "media.iso", 4096).unwrap();
-        validate_writable_usb_image(&BootDisk::new(&target.path, false)).unwrap();
-        assert!(validate_writable_usb_image(&BootDisk::new(&target.path, true)).is_err());
-        assert!(validate_writable_usb_image(&BootDisk::new(&scratch.dir, false)).is_err());
-        let link = scratch.dir.join("link");
+    fn writable_source_admission_requires_a_regular_file() {
+        let scratch = release_delivery::fixture_temp::TempDir::new("writable-media").unwrap();
+        let target = TargetDisk::with_capacity(scratch.path(), "media.iso", 4096).unwrap();
+        validate_writable_fixture_image(&target.path).unwrap();
+        assert!(validate_writable_fixture_image(scratch.path()).is_err());
+        let link = scratch.path().join("link");
         std::os::unix::fs::symlink(&target.path, &link).unwrap();
-        assert!(validate_writable_usb_image(&BootDisk::new(&link, false)).is_err());
-        assert!(
-            validate_writable_usb_image(&BootDisk::new(&scratch.dir.join("missing"), false))
-                .is_err()
-        );
+        assert!(validate_writable_fixture_image(&link).is_err());
+        assert!(validate_writable_fixture_image(&scratch.path().join("missing")).is_err());
     }
 
     #[test]

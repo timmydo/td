@@ -2240,8 +2240,8 @@ neither case changed target bytes or reached partition refresh/publication.
 The optical refusals run on td-vmm and their USB counterparts run on
 QEMU. Each runner presents the protected destination read-only.
 Additional cases exercise real scratch exhaustion before formatting writes
-on both runners. On QEMU the installer also refuses to format mounted,
-writable USB source media. The writable source test requires an exclusive
+on both runners. On td-vmm the installer also refuses to format its mounted,
+writable virtio source disk. The writable source test requires an exclusive
 open to succeed after source unmounts and preserves both complete images. The
 [fixture design](../td-install-qemu-test/DESIGN.md) owns the complete boot
 roster and the exact evidence for these cases.

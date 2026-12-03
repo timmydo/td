@@ -26,7 +26,8 @@ boots the installed disk with a duplicate volume identity, alone and after
 a blank disk of matching geometry. The optical interrupted-publication, refusal
 and reinstallation sequence also runs on td-vmm, as do the optical
 undersized-target, read-only-target, scratch-exhaustion and corrupt-payload
-cases. QEMU runs their USB counterparts and the other controller cases.
+cases. A writable virtio source exercises mounted-media exclusion on td-vmm.
+QEMU runs the USB counterparts of the optical cases and the other controller cases.
 Each fixture boot defaults to 180 seconds. A positive
 TD_QEMU_BOOT_TIMEOUT_SECS overrides that limit.
 Target discovery also retries a matched node that has not yet appeared in
@@ -57,7 +58,7 @@ full-system installation runs the installation service instead
 installation, a check that no loop device was left bound, partition refresh
 and sync.
 
-Before any layout write, the guest polls for thirty seconds among exactly
+The optical and USB installer modes poll for thirty seconds among exactly
 three fixed candidate paths: /dev/sr0 (optical) and /dev/sda or
 /dev/sdb (USB), excluding the selected installation target. QEMU adds an
 empty default CD-ROM in both attachments: /dev/sr1 during optical boots
@@ -332,7 +333,7 @@ not by itself demonstrate a UUID discovery defect. AHCI targets are
 restricted to 512-byte logical sectors before constructing QEMU arguments;
 QEMU ide-hd does not support the virtio 4Kn case.
 The same ISO bytes serve all target buses.
-Every fixture boot uses fresh private firmware variables. Interruption and refusal cases retain virtio/512-byte geometry;
+Every firmware boot uses fresh private firmware variables. Interruption and refusal cases retain virtio/512-byte geometry;
 the full-system diagnostic installs through both media attachments onto
 virtio and AHCI at 512-byte geometry, then boots each installation twice
 with media detached and a same-bus preceding decoy on the second boot.
@@ -557,40 +558,38 @@ The full-system matrix remains unchanged.
 
 ## Mounted writable installation media
 
-One dedicated USB boot selects `protect-media` and exposes its exclusively
-created ISO image as writable. The private file is extended to at least
-6 GiB and rounded up to a 512-byte boundary, modeling an ISO flashed onto
-a larger thumbdrive and ensuring the source fits ordinary candidate
-geometry. The host explicitly verifies
-that geometry. The embedded GPT remains at its original offsets; the
-whole-source fingerprint also detects any firmware repair writes. This
-fixture-only firmware attachment refuses read-only images, symlinks,
-non-regular files and a missing private target before
-starting QEMU. All path ancestors and image contents remain owned and
-stable under the host oracle; this is not an admission boundary against
-an adversarial host pathname writer. Other optical/USB boots keep their
-read-only attachment rule.
+One dedicated td-vmm boot selects `protect-media`. It boots the hybrid
+image’s kernel and initramfs directly and attaches that image as a writable
+virtio disk. This avoids firmware creating an `NvVars` file on the ESP. The
+host extends the private regular file to at least 6 GiB on a 512-byte
+boundary and verifies that its geometry makes it large enough for an
+installation. The embedded GPT stays at its original offsets. A digest taken
+before power-on covers the entire device throughout the guest run. Both
+image files live in the host oracle's private scratch directory. td-vmm
+opens and locks the regular files exclusively. The dedicated attachment
+requires a writable source and a destination with the installer fixture
+serial.
 
-The guest mounts ISO9660 and its payload file binds read-only as usual.
-It requires a writable 512-byte /dev/sda source and reports inventory and
-candidates. The host compares both reports with its image geometry and
-requires only the unused destination in the candidate list, excluding the
-mounted writable source. The guest verifies the source, then tries
-all three actual raw formatters against that source. Every command must
-refuse its open with exit status 1, EBUSY, no stdout and unchanged first
-64 KiB before the media-busy record is emitted.
+The guest mounts ISO9660 and its payload file binds read-only as usual. It
+requires the fixture target at /dev/vdb and a writable 512-byte /dev/vda
+source and reports inventory and candidates. The host compares both reports
+with its image geometry and requires only the unused destination in the
+candidate list, excluding the mounted writable source. The guest verifies
+the source, then tries all three actual raw formatters against that source.
+Every command must refuse its open with exit status 1, EBUSY, no stdout and
+unchanged first 64 KiB before the media-busy record is emitted.
 
 The guest then unmounts every payload bind and the ISO filesystem. An
 exclusive read-write open of the same source must now succeed, observe a
-block device and close without writing before the final release record.
-The host requires exactly those two records in order, successful marker
-capture and no installation, publication, deployment-selection or fixture
-failure evidence. After QEMU is reaped, complete length/SHA-256 comparisons
-must preserve both the writable source image and the unused destination,
-including all sparse gaps. No operator block device is passed to QEMU.
+block device and close without writing before the final release record. The
+host requires exactly those two records in order, successful marker capture
+and no installation, publication, deployment-selection or fixture failure
+evidence. After td-vmm is reaped, complete length/SHA-256 comparisons must
+preserve both the writable source image and the unused destination,
+including all sparse gaps. No operator block device is passed to td-vmm.
 
 This proves mounted-source exclusion and the block-claim barrier on one
-writable USB topology. Unmounting deliberately releases that protection;
+writable virtio topology. Unmounting deliberately releases that protection;
 the real service must retain source mounts and bind backing-device
 identity in its plan. No hotplug admission, protection from privileged
 raw I/O or physical thumbdrive compatibility is claimed. The full-system
