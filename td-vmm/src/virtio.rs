@@ -46,7 +46,7 @@ pub(super) struct Bus {
     incoming: [u8; network::MAX_PACKET],
     pending: usize,
     slots: [Option<Device>; 3],
-    pub(super) sound: Option<crate::sound::Device>,
+    pub(super) sound: [Option<crate::sound::Device>; 2],
 }
 
 impl Bus {
@@ -88,7 +88,7 @@ impl Bus {
             None => None,
         };
         Ok(Self {
-            sound: None,
+            sound: [None, None],
             address: 0,
             firmware: false,
             boot_order,
@@ -126,6 +126,14 @@ impl Bus {
             }
         }
         Ok(None)
+    }
+
+    pub(super) fn sound_deadline(&self) -> Option<std::time::Instant> {
+        self.sound
+            .iter()
+            .flatten()
+            .filter_map(|s| s.deadline())
+            .min()
     }
 
     pub(super) fn pending(&self) -> bool {
@@ -177,7 +185,7 @@ impl Bus {
         });
         [
             u32::from(IRQ),
-            u32::from(asserted || self.sound.as_ref().is_some_and(|s| s.interrupt())),
+            u32::from(asserted || self.sound.iter().flatten().any(|s| s.interrupt())),
         ]
     }
 
@@ -189,7 +197,7 @@ impl Bus {
         mem: &File,
     ) -> io::Result<()> {
         self.deliver(mem)?;
-        if self.slots.iter().all(Option::is_none) && self.sound.is_none() {
+        if self.slots.iter().all(Option::is_none) && self.sound.iter().all(Option::is_none) {
             return Ok(());
         }
         if port == 0xcf8 && word.len() == 4 {
@@ -220,8 +228,9 @@ impl Bus {
                         device.config(offset, word, read)?;
                     }
                 }
-                0x80003000 => {
-                    if let Some(sound) = &mut self.sound {
+                slot @ (0x80003000 | 0x80003800) => {
+                    let index = usize::from(slot == 0x80003800);
+                    if let Some(Some(sound)) = self.sound.get_mut(index) {
                         sound.config(offset, word, read, mem)?;
                     }
                 }

@@ -2923,27 +2923,21 @@ pub(crate) fn run_session(runner: &RecipeCheckRunner) -> Result<(), String> {
     Ok(())
 }
 
-/// `qemu-boot-audio`'s two captures, in the plan's `audio_switch` directory.
+/// Paths used by the QEMU hotplug machine.
 const SWITCH_HDA_WAV: &str = "hda.wav";
 const SWITCH_USB_WAV: &str = "usb.wav";
 /// How long `td-audio play` plays, and when the shell switches outputs.
 const SWITCH_TONE_MS: u64 = 4_000;
 const SWITCH_AFTER_SECS: u64 = 1;
-/// The tone's span on each output. The HDA output plays from the stream's
-/// start to the switch, a second after the player starts; the USB output
-/// plays the rest. A switch drops what the old device had queued and not
-/// played, at most its ring (8192 frames, about 171 ms), and nothing is
-/// played twice, so together they are at most the tone. Measured on QEMU
-/// 10.2.1 they lose 225 ms in all, the same every run: the ring and 54 ms
-/// this oracle does not attribute. The floor allows 125 ms past that.
-/// QEMU writes each capture only while its output plays, so the two share
-/// no clock and the hand-over itself is not timed; an overlap or a replay
-/// shows as more than the tone, a longer cut as less than the floor.
+/// Time spent on each playback device. The old ring can lose up to
+/// 8192 queued frames at the switch. The combined span also bounds replay.
 const SWITCH_HDA_MS: (u64, u64) = (300, 1_600);
 const SWITCH_USB_MS: (u64, u64) = (2_300, 3_800);
 const SWITCH_TOTAL_MS: (u64, u64) = (3_650, SWITCH_TONE_MS);
 /// The sinks td-audio derives from QEMU's cards: HDA's id `Intel`, the USB
 /// device's `Audio`.
+const PRIMARY_PCM: &str = "soundcard-0";
+const SECONDARY_PCM: &str = "soundcard-1-0";
 const SWITCH_HDA_SINK: &str = "intel-0";
 const SWITCH_USB_SINK: &str = "audio-0";
 /// The serial shell's reports.
@@ -2955,15 +2949,8 @@ fn switch_captures(dir: &Path) -> (PathBuf, PathBuf) {
     (dir.join(SWITCH_HDA_WAV), dir.join(SWITCH_USB_WAV))
 }
 
-/// The guest's half of `qemu-boot-audio`, typed on ttyS0 as the primary
-/// account, which td-audio admits as a controller. First, once the daemon
-/// answers, it must list both outputs, HDA as output 0 (the default,
-/// lowest card) and USB as output 1; then `td-audio play` plays the tone as
-/// a stream while, a second in, `td-audio output 1` moves it to USB. Each
-/// step reports one line: the outputs, and what `output` and `play` printed
-/// with their exit statuses. Each command is one line, its newlines spelt
-/// `\n` for printf and tr, so no echo of it can begin a report line
-/// (`serial_shell`).
+/// The primary account lists both devices, starts its ordinary playback
+/// client and switches the running stream from the first output to the second.
 fn audio_switch_steps() -> Vec<serial_shell::ShellStep> {
     let dir = "/run/user/1000";
     vec![
@@ -3000,25 +2987,15 @@ fn switch_outputs_listed(payload: &str) -> Result<(), String> {
         line.is_some_and(|line| line.split(' ').take(4).eq(words) && line.split(' ').count() > 4)
     };
     let mut lines = payload.split(';').filter(|line| !line.is_empty());
-    let hda = begins(lines.next(), ["output", "0", SWITCH_HDA_SINK, "active"]);
-    let usb = begins(lines.next(), ["output", "1", SWITCH_USB_SINK, "-"]);
+    let hda = begins(lines.next(), ["output", "0", PRIMARY_PCM, "active"]);
+    let usb = begins(lines.next(), ["output", "1", SECONDARY_PCM, "-"]);
     match (hda, usb, lines.next()) {
         (true, true, None) => Ok(()),
         _ => Err(format!(
-            "the daemon did not list {SWITCH_HDA_SINK} active and {SWITCH_USB_SINK} after it: \
+            "the daemon did not list {PRIMARY_PCM} active and {SECONDARY_PCM} after it: \
              {payload:?}"
         )),
     }
-}
-
-/// Whether a boot failed on the outputs step: the failure itself names its
-/// report. The console tail after it does not count, since once the step
-/// passed that tail holds its report whatever failed later.
-fn the_outputs_step_failed(error: &str) -> bool {
-    error
-        .split(". Last serial output:")
-        .next()
-        .is_some_and(|failure| failure.contains(SWITCH_OUTPUTS_REPORT))
 }
 
 /// What `output 1` and `play` printed, with their exit statuses: the
@@ -3031,7 +3008,7 @@ fn switch_played(payload: &str) -> Result<(), String> {
     };
     let switched = switch
         .split_whitespace()
-        .eq(["output", SWITCH_USB_SINK, "exit", "0"]);
+        .eq(["output", SECONDARY_PCM, "exit", "0"]);
     if switched && played_whole(play, SWITCH_TONE_MS) {
         Ok(())
     } else {
@@ -3071,36 +3048,20 @@ fn played_whole(play: &str, tone_ms: u64) -> bool {
     play.split_whitespace().next() == Some("stream") && seamless && whole
 }
 
-/// `qemu-boot-audio`: the system's audio daemon switches a playing stream
-/// from one output to another mid-tone. The machine has two outputs, the
-/// HDA device and a USB audio device, each captured to its own WAV. From
-/// the serial shell, `td-audio play` plays a four-second 440 Hz tone as an
-/// ordinary client stream, and a second in `td-audio output 1` makes the
-/// USB output the one that plays. The HDA capture must hold the tone's
-/// start and the USB capture the rest, each a clean fit of the tone, and
-/// the player must have sent and drained the whole tone without noticing.
-pub(crate) fn run_audio(runner: &RecipeCheckRunner) -> Result<(), String> {
-    let qemu = find_qemu()?;
+/// Run the stock desktop with two playback devices and validate each capture.
+pub(crate) fn run_audio(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
     let (bzimage, init_cpio, disk, _btrfs) = build_persistent_system(runner)?;
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let captures = Scratch {
-        dir: create_scratch_dir(runner.scratch_dir(), &SEQ)?,
-    };
-    let (hda_wav, usb_wav) = switch_captures(&captures.dir);
+    let captures =
+        release_delivery::fixture_temp::TempDir::new_in(runner.scratch_dir(), "native-audio")
+            .map_err(|e| native_console::error("create native audio captures", e))?;
+    let primary_wav = native_server::child(captures.path(), "primary.wav")?;
+    let secondary_wav = native_server::child(captures.path(), "secondary.wav")?;
     let steps = audio_switch_steps();
-    println!(
-        "   [qemu-boot-audio] {qemu} boots the system with HDA and USB audio outputs, plays a \
-         {SWITCH_TONE_MS} ms tone through td-audio and switches to USB after \
-         {SWITCH_AFTER_SECS} s\n              kernel:        {}\n              initramfs:     \
-         {}\n              Btrfs volume:  {}",
-        bzimage.display(),
-        init_cpio.display(),
-        disk.display()
-    );
-    let result = boot(
-        &qemu,
-        &bzimage,
-        &init_cpio,
+    let result = native_live::Monitor::Native(vmm).boot(
+        BootSource::Direct {
+            kernel: &bzimage,
+            initramfs: &init_cpio,
+        },
         BootPlan {
             disk: Some(BootDisk::new(&disk, false)),
             mem: SYSTEM_GUEST_MEMORY_MIB,
@@ -3112,9 +3073,8 @@ pub(crate) fn run_audio(runner: &RecipeCheckRunner) -> Result<(), String> {
             physical_input: None,
             capture_firefox_audio: false,
             audio_switch: Some(AudioSwitch {
-                hda: &hda_wav,
-                usb: &usb_wav,
-                usb_at_boot: true,
+                hda: &primary_wav,
+                usb: &secondary_wav,
             }),
             tpm_socket: None,
             side_channel: None,
@@ -3127,19 +3087,10 @@ pub(crate) fn run_audio(runner: &RecipeCheckRunner) -> Result<(), String> {
             shell: Some(&steps),
         },
         runner.scratch_dir(),
-    )
-    .map_err(|error| {
-        if the_outputs_step_failed(&error) {
-            format!(
-                "{error}\n(a USB audio device the guest enumerated after td-audio started \
-                 joins only at a rescan, about a second later; this step reads the outputs once)"
-            )
-        } else {
-            error
-        }
-    })?;
+        boot_timeout(),
+    )?;
     println!(
-        "   [qemu-boot-audio] elapsed: {:.2}s",
+        "   [native-boot-audio] elapsed: {:.2}s",
         result.elapsed.as_secs_f64()
     );
     for line in result.console.lines().filter(|line| {
@@ -3148,23 +3099,21 @@ pub(crate) fn run_audio(runner: &RecipeCheckRunner) -> Result<(), String> {
             || line.starts_with(SWITCH_OUTPUTS_REPORT)
             || line.starts_with(SWITCH_PLAYED_REPORT)
     }) {
-        println!("   [qemu-boot-audio] guest: {}", line.trim());
+        println!("   [native-boot-audio] guest: {}", line.trim());
     }
-    // The boot ends with a kill at the marker, before QEMU closes its
-    // captures, so their headers keep QEMU's placeholder sizes.
     let ceiling = firefox_audio_capture_ceiling(boot_timeout())?;
-    let hda = verify_tone_capture(&hda_wav, ceiling, SWITCH_HDA_MS, true)
-        .map_err(|error| format!("the HDA output, before the switch: {error}"))?;
-    let usb = verify_tone_capture(&usb_wav, ceiling, SWITCH_USB_MS, true)
-        .map_err(|error| format!("the USB output, after the switch: {error}"))?;
+    let hda = verify_tone_capture(&primary_wav, ceiling, SWITCH_HDA_MS, false)
+        .map_err(|error| format!("the primary output, before the switch: {error}"))?;
+    let usb = verify_tone_capture(&secondary_wav, ceiling, SWITCH_USB_MS, false)
+        .map_err(|error| format!("the secondary output, after the switch: {error}"))?;
     let total = hda
         .evidence
         .active_ms
         .saturating_add(usb.evidence.active_ms);
-    for (name, tone) in [("HDA", &hda), ("USB", &usb)] {
+    for (name, tone) in [("primary", &hda), ("secondary", &usb)] {
         let evidence = &tone.evidence;
         println!(
-            "   [qemu-boot-audio] {name}: frames {}..={}, {} ms, peak {}, fitted {:.2} Hz, AC RMS \
+            "   [native-boot-audio] {name}: frames {}..={}, {} ms, peak {}, fitted {:.2} Hz, AC RMS \
              {:.1}/{:.1}, mean window correlations {:.4}/{:.4}",
             tone.first,
             tone.last,
@@ -3185,7 +3134,7 @@ pub(crate) fn run_audio(runner: &RecipeCheckRunner) -> Result<(), String> {
         ));
     }
     println!(
-        "PASS: td-audio switched a playing stream from the HDA output to the USB output \
+        "PASS: td-audio switched a playing stream from the primary output to the secondary output \
          mid-tone: {} ms then {} ms of the tone, and the player sent and drained all of it",
         hda.evidence.active_ms, usb.evidence.active_ms
     );
@@ -3458,7 +3407,6 @@ pub(crate) fn run_audio_hotplug(runner: &RecipeCheckRunner) -> Result<(), String
             audio_switch: Some(AudioSwitch {
                 hda: &hda_wav,
                 usb: &usb_wav,
-                usb_at_boot: false,
             }),
             tpm_socket: None,
             side_channel: None,
@@ -6312,17 +6260,11 @@ fn attach_system_audio(command: &mut Command, capture: Option<&Path>) {
     ]);
 }
 
-/// Two paths, in a private directory and not yet existing, for QEMU to
-/// capture system audio to as two outputs: the HDA device's and a USB
-/// audio device's behind its own xHCI controller. The caller reads and
-/// removes them. The USB device is plugged in at power-on
-/// (`qemu-boot-audio`), or left for the shell's steps to plug in over QMP
-/// as `HOTPLUG_ADD` names it (`qemu-boot-audio-hotplug`).
+/// Private WAV paths for the two playback outputs.
 #[derive(Clone, Copy)]
 struct AudioSwitch<'a> {
     hda: &'a Path,
     usb: &'a Path,
-    usb_at_boot: bool,
 }
 
 /// The system's HDA output and a USB audio output, each captured to its own
@@ -6337,9 +6279,6 @@ fn attach_switch_audio(command: &mut Command, switch: AudioSwitch) {
         .arg("-audiodev")
         .arg(wav_audiodev_arg("audio1", switch.usb))
         .args(["-device", "qemu-xhci,id=audio-xhci"]);
-    if switch.usb_at_boot {
-        command.args(["-device", "usb-audio,bus=audio-xhci.0,audiodev=audio1"]);
-    }
 }
 
 fn wav_audiodev_arg(id: &str, path: &Path) -> OsString {
@@ -10141,30 +10080,12 @@ mod tests {
         let switch = AudioSwitch {
             hda: Path::new("/tmp/td,a/hda.wav"),
             usb: Path::new("/tmp/td,a/usb.wav"),
-            usb_at_boot: true,
         };
         attach_switch_audio(&mut command, switch);
         let arguments = command
             .get_args()
             .map(|argument| argument.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
-        // Left for the shell to plug in, the USB device alone is missing:
-        // its bus and its capture are there for it.
-        let mut later = Command::new("qemu-system-x86_64");
-        attach_switch_audio(
-            &mut later,
-            AudioSwitch {
-                usb_at_boot: false,
-                ..switch
-            },
-        );
-        assert_eq!(
-            later
-                .get_args()
-                .map(|argument| argument.to_string_lossy().into_owned())
-                .collect::<Vec<_>>(),
-            arguments.get(..arguments.len() - 2).unwrap()
-        );
         assert_eq!(
             arguments,
             [
@@ -10178,25 +10099,24 @@ mod tests {
                 "wav,id=audio1,path=/tmp/td,,a/usb.wav,out.frequency=48000,out.channels=2,out.format=s16",
                 "-device",
                 "qemu-xhci,id=audio-xhci",
-                "-device",
-                "usb-audio,bus=audio-xhci.0,audiodev=audio1",
             ]
         );
     }
 
-    /// The outputs step passes only two outputs, HDA active first.
+    /// The outputs step passes only two outputs, primary active first.
     #[test]
-    fn the_switch_needs_both_outputs_hda_active_first() {
-        let listed = "output 0 intel-0 active Generic Analog;output 1 audio-0 - USB Audio;";
+    fn the_switch_needs_both_outputs_primary_active_first() {
+        let listed =
+            "output 0 soundcard-0 active Generic Analog;output 1 soundcard-1-0 - USB Audio;";
         assert!(switch_outputs_listed(listed).is_ok());
         for refused in [
             "",
-            "output 0 audio-0 active USB Audio;output 1 intel-0 - Generic Analog;",
-            "output 0 intel-0 active Generic Analog;output 1 card2-0 - USB Audio;",
-            "output 0 intel-0 active HDA Intel;",
-            "output 0 intel-0 - HDA Intel;output 1 audio-0 active USB Audio;",
-            "output 0 intel-0 active HDA Intel;output 2 audio-0 - USB Audio;",
-            "output 0 intel-0 active A;output 1 audio-0 - B;output 2 c-0 - C;",
+            "output 0 soundcard-1-0 active USB Audio;output 1 soundcard-0 - Generic Analog;",
+            "output 0 soundcard-0 active Generic Analog;output 1 card2-0 - USB Audio;",
+            "output 0 soundcard-0 active HDA Intel;",
+            "output 0 soundcard-0 - HDA Intel;output 1 soundcard-1-0 active USB Audio;",
+            "output 0 soundcard-0 active HDA Intel;output 2 soundcard-1-0 - USB Audio;",
+            "output 0 soundcard-0 active A;output 1 soundcard-1-0 - B;output 2 c-0 - C;",
             "td-audio: connect /run/td-audio/native: No such file or directory (os error 2);",
         ] {
             assert!(switch_outputs_listed(refused).is_err(), "{refused:?}");
@@ -10207,23 +10127,23 @@ mod tests {
     /// whole, drained and never overflowed, both exiting 0.
     #[test]
     fn the_switch_needs_the_whole_tone_and_a_clean_switch() {
-        let good = "output audio-0 exit 0 | stream 2 frames 192000 started 1 underflows 0 \
+        let good = "output soundcard-1-0 exit 0 | stream 2 frames 192000 started 1 underflows 0 \
                     overflows 0 exit 0 ";
         assert!(switch_played(good).is_ok());
         for refused in [
-            "output intel-0 exit 0 | stream 2 frames 192000 started 1 underflows 0 overflows 0 exit 0",
-            "output audio-0 exit 0 | stream 2 frames 192000 started 2 underflows 0 overflows 0 exit 0",
-            "output audio-0 exit 0 | stream 2 frames 192000 started 1 underflows 1 overflows 0 exit 0",
-            "output audio-0 exit 1 | stream 2 frames 192000 started 1 underflows 0 overflows 0 exit 0",
+            "output soundcard-0 exit 0 | stream 2 frames 192000 started 1 underflows 0 overflows 0 exit 0",
+            "output soundcard-1-0 exit 0 | stream 2 frames 192000 started 2 underflows 0 overflows 0 exit 0",
+            "output soundcard-1-0 exit 0 | stream 2 frames 192000 started 1 underflows 1 overflows 0 exit 0",
+            "output soundcard-1-0 exit 1 | stream 2 frames 192000 started 1 underflows 0 overflows 0 exit 0",
             "td-audio: the daemon refused: not supported exit 1 | stream 2 frames 192000 \
              started 1 underflows 0 overflows 0 exit 0",
-            "output audio-0 exit 0 | stream 2 frames 96000 started 1 underflows 0 overflows 0 exit 0",
-            "output audio-0 exit 0 | stream 2 frames +192000 started 1 underflows 0 overflows 0 exit 0",
-            "output audio-0 exit 0 | stream 2 frames 0192000 started 1 underflows 0 overflows 0 exit 0",
-            "output audio-0 exit 0 | stream 2 frames 192000 started 1 underflows 0 overflows 1 exit 0",
-            "output audio-0 exit 0 | td-audio: the daemon ended the stream: no output is left \
+            "output soundcard-1-0 exit 0 | stream 2 frames 96000 started 1 underflows 0 overflows 0 exit 0",
+            "output soundcard-1-0 exit 0 | stream 2 frames +192000 started 1 underflows 0 overflows 0 exit 0",
+            "output soundcard-1-0 exit 0 | stream 2 frames 0192000 started 1 underflows 0 overflows 0 exit 0",
+            "output soundcard-1-0 exit 0 | stream 2 frames 192000 started 1 underflows 0 overflows 1 exit 0",
+            "output soundcard-1-0 exit 0 | td-audio: the daemon ended the stream: no output is left \
              to play it exit 1",
-            "output audio-0 exit 0 stream 2 frames 192000 started 1 underflows 0 overflows 0 exit 0",
+            "output soundcard-1-0 exit 0 stream 2 frames 192000 started 1 underflows 0 overflows 0 exit 0",
         ] {
             assert!(switch_played(refused).is_err(), "{refused:?}");
         }
@@ -10367,22 +10287,6 @@ mod tests {
         ] {
             assert!(hotplug_level_applied(hda, usb).is_err(), "{hda} {usb}");
         }
-    }
-
-    /// The late-USB hint is for the outputs step's own failure, not a later
-    /// step's whose console tail holds the outputs report.
-    #[test]
-    fn only_the_outputs_step_failing_gets_the_late_usb_hint() {
-        let tail = ". Last serial output:\nTD-AUDIO-OUTPUTS output 0 intel-0 active A;";
-        assert!(the_outputs_step_failed(&format!(
-            "the serial shell reported \"TD-AUDIO-OUTPUTS output 0 intel-0 active A;\"{tail}"
-        )));
-        assert!(the_outputs_step_failed(
-            "the serial shell did not report TD-AUDIO-OUTPUTS within 120s. Last serial output:\n"
-        ));
-        assert!(!the_outputs_step_failed(&format!(
-            "the serial shell reported \"TD-AUDIO-SWITCHED output intel-0 exit 0 | x\"{tail}"
-        )));
     }
 
     /// Every step is one line, so nothing the console echoes of it can begin

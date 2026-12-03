@@ -741,10 +741,6 @@ const ORACLES: &[(&str, &[&str])] = &[
         &["system-x86-64", "td-btrfs", "td-jail-seccomp-probe"],
     ),
     (
-        "qemu-boot-audio",
-        &["system-x86-64", "td-btrfs", "td-jail-seccomp-probe"],
-    ),
-    (
         "qemu-boot-audio-hotplug",
         &["system-x86-64", "td-btrfs", "td-jail-seccomp-probe"],
     ),
@@ -866,17 +862,6 @@ pub fn oracle_memo_cli(args: &[String]) -> Result<(), String> {
 }
 
 /// Boot the production live medium into its session and the installer wizard.
-
-/// `qemu-boot-audio`: td-audio moves a playing stream from the HDA output
-/// to a USB one mid-tone. Host-side only, like every QEMU oracle.
-pub fn qemu_boot_audio_cli(args: &[String]) -> Result<(), String> {
-    const STEM: &str = "system-x86-64";
-    if args.len() > 1 || args.first().is_some_and(|value| value != STEM) {
-        return Err("usage: qemu-boot-audio [system-x86-64]".into());
-    }
-    oracle_host(false)?;
-    system_oracle("qemu-boot-audio", crate::checks::qemu_boot::run_audio)
-}
 
 /// `qemu-boot-audio-hotplug`: td-audio follows a USB output plugged in,
 /// out and back in while it runs. Host-side only, like every QEMU oracle.
@@ -1086,6 +1071,7 @@ pub fn qemu_boot_system_cli(args: &[String]) -> Result<(), String> {
 /// Boot a native integration fixture with the specified td-vmm.
 pub fn native_boot_cli(command: &str, args: &[String]) -> Result<(), String> {
     let legacy = match command {
+        "qemu-boot-audio" => Some(("native-boot-audio", "system-x86-64")),
         "qemu-boot-live" => Some(("native-boot-live", "system-x86-64")),
         "qemu-deploy-rollback" => Some(("native-deploy-rollback", "system-x86-64")),
         "qemu-boot" => Some(("native-boot-kernel", "linux-x86-64")),
@@ -1129,6 +1115,10 @@ pub fn native_boot_cli(command: &str, args: &[String]) -> Result<(), String> {
             "native-boot-uefi" => (
                 &["linux-x86-64", "td-install", "ovmf-test-firmware"],
                 crate::checks::qemu_boot::efi::run,
+            ),
+            "native-boot-audio" => (
+                &["system-x86-64", "td-btrfs", "td-jail-seccomp-probe"],
+                crate::checks::qemu_boot::run_audio,
             ),
             "native-boot-live" => (
                 &[
@@ -11590,7 +11580,6 @@ chmod 755 '{}'
             "qemu_boot_system_cli",
             "qemu_admin_update_cli",
             "qemu_remote_desktop_cli",
-            "qemu_boot_audio_cli",
             "qemu_boot_audio_hotplug_cli",
             "qemu_install_cli",
             "qemu_install_encrypted_cli",

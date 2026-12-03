@@ -82,6 +82,23 @@ fn boot(
             command.arg("--install-target").arg(disk.path);
             None
         }
+        BootSource::Direct { kernel, initramfs } if plan.audio_switch.is_some() => {
+            let audio = plan
+                .audio_switch
+                .as_ref()
+                .ok_or("missing native playback devices")?;
+            command
+                .arg(kernel)
+                .arg(initramfs)
+                .arg(kernel_append(plan.extra_append))
+                .arg("--disk-rw")
+                .arg(disk.path)
+                .arg("--sound")
+                .arg(audio.hda)
+                .arg("--sound")
+                .arg(audio.usb);
+            None
+        }
         _ => return Err(error("native desktop", "requires firmware")),
     };
     let log = child(root, "console")?;

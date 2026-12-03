@@ -431,7 +431,7 @@ pub(super) fn execute(
     let key_socket = keyboard.map(crate::input_endpoint).transpose()?;
     let serial_socket = serial_input.map(crate::input_endpoint).transpose()?;
     let receiver = bus.receiver()?;
-    let has_sound = bus.sound.is_some();
+    let has_sound = bus.sound.iter().any(Option::is_some);
     let firmware = match &mut boot {
         Boot::Ovmf(crate::firmware::Image { vars, .. }) => Some((
             crate::firmware::Platform::new(ram.0.len, bus.boot_order),
@@ -532,11 +532,16 @@ impl SharedBus {
         use std::{sync::atomic::Ordering, time::Instant};
         let mut bus = self.lock()?;
         while !self.stopped.load(Ordering::Acquire) {
-            if let Some(deadline) = bus.sound.as_ref().and_then(|s| s.deadline()) {
+            if let Some(deadline) = bus.sound_deadline() {
                 let now = Instant::now();
                 if now >= deadline {
                     let before = bus.irq();
-                    if let Some(sound) = &mut bus.sound {
+                    for sound in bus
+                        .sound
+                        .iter_mut()
+                        .flatten()
+                        .filter(|s| s.deadline().is_some_and(|due| due <= now))
+                    {
                         sound.complete_period(mem)?;
                     }
                     if before != bus.irq() {
@@ -642,9 +647,9 @@ fn run_cpu(
                         let mut bus = shared.lock()?;
                         let pending = bus.pending();
                         let before = bus.irq();
-                        let deadline = bus.sound.as_ref().and_then(|s| s.deadline());
+                        let deadline = bus.sound_deadline();
                         bus.port(port, word, direction == 0, mem)?;
-                        if deadline != bus.sound.as_ref().and_then(|s| s.deadline()) {
+                        if deadline != bus.sound_deadline() {
                             shared.sound_changed.notify_one();
                         }
                         if let Some(display) = display.as_deref_mut() {
@@ -715,12 +720,12 @@ fn run_cpu(
                 {
                     let mut bus = shared.lock()?;
                     let before = bus.irq();
-                    if let Some(sound) = &mut bus.sound {
-                        let deadline = sound.deadline();
+                    let deadline = bus.sound_deadline();
+                    for sound in bus.sound.iter_mut().flatten() {
                         sound.access(addr, data, write != 0, mem)?;
-                        if sound.deadline() != deadline {
-                            shared.sound_changed.notify_one();
-                        }
+                    }
+                    if bus.sound_deadline() != deadline {
+                        shared.sound_changed.notify_one();
                     }
                     if before != bus.irq() {
                         set_irq(vm, bus.irq())?;

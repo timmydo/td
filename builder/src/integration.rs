@@ -6,8 +6,8 @@
 //! boot-path change (`affected::boot_path`) is named in its notes.
 
 use crate::native_tests::{
-    NATIVE_ADMIN, NATIVE_BOOTS, NATIVE_INSTALL, NATIVE_LIVE, NATIVE_MEDIA, NATIVE_ROLLBACK,
-    NATIVE_SERVER, NATIVE_UEFI,
+    NATIVE_ADMIN, NATIVE_AUDIO, NATIVE_BOOTS, NATIVE_INSTALL, NATIVE_LIVE, NATIVE_MEDIA,
+    NATIVE_ROLLBACK, NATIVE_SERVER, NATIVE_UEFI,
 };
 use std::path::Path;
 use std::process::Command;
@@ -86,6 +86,11 @@ const STEPS: &[Step] = &[
         proves: "the firmware-booted live wizard installs and reinstalls the system; four cold boots preserve the volume, account, timezone and home file",
     },
     Step {
+        name: NATIVE_AUDIO,
+        argv: &[],
+        proves: "the player drains all frames across a midstream output change and each virtio PCM capture contains its part of the tone",
+    },
+    Step {
         name: "warm",
         argv: &["warm", "system-x86-64", "--flathub"],
         proves: "the system image's pinned inputs are present, and the host's feed holds the \
@@ -97,12 +102,6 @@ const STEPS: &[Step] = &[
         proves: "the system image boots to its services and session, installs Firefox \
                  through root's application-cache operation, and serves td-software's \
                  install and status requests from its control socket",
-    },
-    Step {
-        name: "qemu-boot-audio",
-        argv: &["qemu-boot-audio"],
-        proves: "td-audio moves a playing stream from the HDA output to a USB output mid-tone, \
-                 each output playing its part of the tone and the player told of no seam",
     },
     Step {
         name: "qemu-boot-audio-hotplug",
@@ -529,6 +528,7 @@ mod tests {
             (NATIVE_ROLLBACK, Outcome::Pass, s(1)),
             (NATIVE_ADMIN, Outcome::Pass, s(1)),
             (NATIVE_LIVE, Outcome::Pass, s(1)),
+            (NATIVE_AUDIO, Outcome::Pass, s(1)),
             ("warm", Outcome::Pass, s(1)),
             ("qemu-boot-system", Outcome::Pass, s(600)),
             ("qemu-install-system", gap, s(0)),
@@ -537,7 +537,7 @@ mod tests {
         assert_eq!(code, 0);
         assert!(
             line.contains(
-                "of 16 oracle(s), 11 passed (0 from the memo), 1 unprovisioned, 0 failed, 4 not run"
+                "of 16 oracle(s), 12 passed (0 from the memo), 1 unprovisioned, 0 failed, 3 not run"
             ),
             "{line}"
         );
@@ -555,6 +555,7 @@ mod tests {
             NATIVE_ROLLBACK,
             NATIVE_ADMIN,
             NATIVE_LIVE,
+            NATIVE_AUDIO,
         ] {
             let available: Vec<_> = one_ran.iter().copied().filter(|r| r.0 != missing).collect();
             assert_ne!(verdict(&available).1, 0);
@@ -582,7 +583,7 @@ mod tests {
             (NATIVE_ROLLBACK, Outcome::Pass, s(1)),
             (NATIVE_ADMIN, Outcome::Pass, s(1)),
             ("qemu-boot-system", Outcome::Memo, s(0)),
-            ("qemu-boot-audio", Outcome::Memo, s(0)),
+            (NATIVE_AUDIO, Outcome::Pass, s(0)),
             ("qemu-boot-audio-hotplug", Outcome::Memo, s(0)),
             ("qemu-remote-desktop", Outcome::Memo, s(0)),
             (NATIVE_LIVE, Outcome::Pass, s(0)),
@@ -591,7 +592,7 @@ mod tests {
         let (line, code) = verdict(&all_memo);
         assert_eq!(code, 0);
         assert!(
-            line.contains("15 passed (5 from the memo), 0 unprovisioned"),
+            line.contains("15 passed (4 from the memo), 0 unprovisioned"),
             "{line}"
         );
         assert_eq!(Outcome::Memo.word(), "memo");
@@ -645,7 +646,7 @@ mod tests {
             VM_LIFECYCLE,
             VM_WORKSPACE,
             "qemu-boot-system",
-            "qemu-boot-audio",
+            NATIVE_AUDIO,
             "qemu-boot-audio-hotplug",
             NATIVE_ROLLBACK,
             NATIVE_ADMIN,

@@ -722,6 +722,8 @@ with the real admin daemon, SSH server, physical approval and automatic
 rollback. It runs six boots on a private disk. `publish --test` builds
 td-vmm from the checkout and runs the same local oracle. The separate
 operator command `qemu-admin-update --public` retains its public network.
+The `native-boot-audio` step switches a playing stream between two
+virtio outputs and checks the waveform in both captures.
 The `native-boot-live` step drives the graphical installer from the production
 optical medium and checks the detached system twice both before and after
 a preserving reinstall. Run it directly with
@@ -730,7 +732,7 @@ The tier then warms the system
 image's inputs and exports the declared Flathub refs into the host's feed (`warm
 --flathub`, APPLICATIONS.md §W.9), which the oracles' guests fetch
 Firefox and its runtime from, then runs
-`qemu-boot-system`, `qemu-boot-audio`,
+`qemu-boot-system`,
 `qemu-boot-audio-hotplug`, `qemu-remote-desktop` and `qemu-install-system`, each with a banner saying what it proves, its
 outcome and wall time, recorded in the check history as
 `integration:STEP` (`td-recipe-eval check-history integration`). On its

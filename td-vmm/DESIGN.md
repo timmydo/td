@@ -169,7 +169,10 @@ streams or mixer controls. `--sound PATH` exclusively creates a private
 WAV file and records the frames as each period plays. The monitor caps
 the capture at 768 MiB. The monitor and guest never open a host audio device.
 
-The device has a 4 KiB memory BAR, four split queues and one shared INTx
+The option can be supplied twice for two independently clocked cards in
+PCI slots 6 and 7. Each capture belongs to its card. Both share IRQ 11.
+
+Each device has a 4 KiB memory BAR, four split queues and one shared INTx
 line. The driver supplies the descriptor, available and used ring addresses
 separately. Every ring and buffer must fit in one guest RAM region. A
 timer consumes one playback request per period under the same bus lock as

@@ -9,6 +9,7 @@ const LINE_LIMIT: u64 = 64 * 1024;
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 
 pub(crate) const NATIVE_UEFI: &str = "native-boot-uefi";
+pub(crate) const NATIVE_AUDIO: &str = "native-boot-audio";
 pub(crate) const NATIVE_LIVE: &str = "native-boot-live";
 pub(crate) const NATIVE_MEDIA: &str = "native-boot-media";
 pub(crate) const NATIVE_INSTALL: &str = "native-install";
@@ -23,6 +24,7 @@ pub(crate) const NATIVE_BOOTS: &[&str] = &[
     NATIVE_ROLLBACK,
     NATIVE_ADMIN,
     NATIVE_LIVE,
+    NATIVE_AUDIO,
 ];
 
 /// The publisher uses the same checkout-built monitor as the integration tier.

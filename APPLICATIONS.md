@@ -8852,32 +8852,19 @@ proves a level kept: its install boot's four volume-down keys leave the
 HDA output at 80%, and its audit boot, four boots later on the same
 volume, requires its own four keys to read 75% down to 60%.
 
-The host oracle `qemu-boot-audio`, an integration-tier step, proves a
-switch on emulated hardware. Its machine has QEMU's HDA output and a USB
-audio device behind its own xHCI controller, each captured to its own
-exact 48 kHz stereo S16 WAV. QEMU attaches both at power-on, and the
-daemon finds both at start as its `intel-0` (output 0, active) and
-`audio-0` (output 1); a USB card the guest enumerated after the daemon
-started would join only at a rescan, and the first step, which reads
-the outputs once, says so. On ttyS0 the
-primary account, a controller, waits for the daemon to answer and
-requires exactly those two, starts `td-audio play 4000` (§K.5), and a
-second in makes output 1 the one that plays. The HDA capture must hold
-the tone's start and the USB capture the rest, each passing the Firefox
-proof's tone checks with its own span, 300–1600 ms and 2300–3800 ms,
-together 3650–4000 ms: never more than the tone, and on QEMU 10.2.1 225
-ms less in every run, the old ring and 54 ms not attributed. QEMU writes
-each capture only while its output plays, so the two share no clock and
-the hand-over is not timed; an overlap or a replay would show as more
-than the tone. The player must have sent and drained the whole tone with
-one `STARTED`, no `UNDERFLOW` and no overflow, and the switch must have
-named `audio-0` and exited 0. The boot ends with a kill at the shell's
-last report, before QEMU writes its WAV sizes; the host reads such a
-capture by its own length in whole frames, and only with QEMU's zero
-placeholders, every format field still exact.
+The `native-boot-audio` integration step boots the stock desktop on KVM
+with two td-vmm virtio playback devices. On ttyS0 the primary account
+requires outputs 0 and 1 to be `soundcard-0` (active) and `soundcard-1-0`.
+It starts `td-audio play 4000` and selects output 1 a second later. The
+player must send and drain all 192,000 frames with one start and zero
+underflows and overflows. Each device records a separate 48 kHz stereo
+S16 WAV. The 440 Hz tone must occupy 300–1600 ms on the first output and
+2300–3800 ms on the second, with a combined span of 3650–4000 ms. Those
+bounds allow queued frames on the old device to be discarded at the
+switch. Both WAV files must contain valid lengths at the final report.
 
 The host oracle `qemu-boot-audio-hotplug`, also an integration-tier
-step, proves Hotplug above on the same machine with its USB device left
+step, proves Hotplug above on a QEMU machine with its USB device left
 out at power-on: the oracle plugs it in and out over QMP between the
 serial shell's steps, on the xHCI bus that stays, under one device id,
 each command sent once just before its step's line is typed and a

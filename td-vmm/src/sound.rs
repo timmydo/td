@@ -75,7 +75,7 @@ pub(super) struct Device {
 }
 
 impl Device {
-    pub(super) fn new(path: Option<&Path>, low_end: usize) -> io::Result<Self> {
+    pub(super) fn new(path: Option<&Path>, low_end: usize, bar: u32) -> io::Result<Self> {
         let capture = if let Some(path) = path {
             let mut file = OpenOptions::new()
                 .write(true)
@@ -90,7 +90,7 @@ impl Device {
         Ok(Self {
             low_end,
             command: 0,
-            bar: 0xe000_0000,
+            bar,
             feature_select: 0,
             driver_select: 0,
             negotiated: [0; 2],
@@ -612,7 +612,7 @@ mod tests {
         let dir = td_fs::TempDir::new("sound-pcm")?;
         let mem = ram(&dir)?;
         let path = dir.path().join("capture.wav");
-        let mut dev = Device::new(Some(&path), 0)?;
+        let mut dev = Device::new(Some(&path), 0, 0xe000_0000)?;
         dev.command = 6;
         dev.stream.state = State::Playing;
         dev.stream.period = 4096;
