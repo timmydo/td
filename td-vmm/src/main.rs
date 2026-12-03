@@ -8,6 +8,7 @@ mod firmware;
 mod kvm;
 mod network;
 mod optical;
+mod screen;
 mod serial;
 mod virtio;
 
@@ -45,7 +46,7 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--net isolated|pair-server|pair-client] [--cloud azure|ec2] [--control SOCKET] [--memory-mib 256..2048]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--net isolated|pair-server|pair-client] [--cloud azure|ec2] [--control SOCKET] [--screen SOCKET] [--memory-mib 256..2048]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -57,6 +58,7 @@ fn run() -> io::Result<()> {
     let mut nic = None;
     let mut cloud = None;
     let mut control = None;
+    let mut screen = None;
     let mut memory_mib = None;
     while let Some(flag) = args.next() {
         let path = args.next().ok_or_else(usage)?;
@@ -103,6 +105,8 @@ fn run() -> io::Result<()> {
                 Some("4096") => 4096,
                 _ => return Err(usage()),
             });
+        } else if flag == "--screen" && first != "--ovmf" && screen.is_none() {
+            screen = Some(path);
         } else if flag == "--control" && control.is_none() {
             control = Some(path);
         } else if flag == "--memory-mib" && memory_mib.is_none() {
@@ -151,12 +155,19 @@ fn run() -> io::Result<()> {
             File::open(first)?,
             File::open(second)?,
             third.as_bytes(),
+            screen.is_some(),
         )?)
     };
     if let Some(cloud) = cloud {
         boot::cloud_identity(memory.bytes(), cloud)?;
     }
-    kvm::execute(memory, boot, bus, control.as_deref().map(Path::new))
+    kvm::execute(
+        memory,
+        boot,
+        bus,
+        control.as_deref().map(Path::new),
+        screen.as_deref().map(Path::new),
+    )
 }
 
 fn main() -> ExitCode {

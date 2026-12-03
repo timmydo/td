@@ -131,6 +131,7 @@ fn only_the_kvm_module_owns_raw_resources() {
             "main.rs",
             "network.rs",
             "optical.rs",
+            "screen.rs",
             "serial.rs",
             "virtio.rs"
         ]

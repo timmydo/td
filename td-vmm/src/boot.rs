@@ -42,6 +42,7 @@ pub(super) fn load(
     mut kernel: File,
     mut initrd: File,
     cmdline: &[u8],
+    screen: bool,
 ) -> io::Result<usize> {
     let image_size = size(&kernel)?;
     let initrd_size = size(&initrd)?;
@@ -79,7 +80,11 @@ pub(super) fn load(
     }
     let footprint = u32::from_le_bytes(field(&header, 0x260)?) as usize;
     let initrd_max = u32::from_le_bytes(field(&header, 0x22c)?) as usize;
-    let ram_len = ram.len();
+    let ram_len = if screen {
+        crate::screen::base(ram.len())?
+    } else {
+        ram.len()
+    };
     let initrd_addr = ram_len
         .min(initrd_max + 1)
         .checked_sub(initrd_size)
@@ -109,7 +114,24 @@ pub(super) fn load(
     put(ram, PARAMS + 0x21c, &(initrd_size as u32).to_le_bytes())?;
     put(ram, PARAMS + 0x228, &(CMDLINE as u32).to_le_bytes())?;
     put(ram, CMDLINE, cmdline)?;
-    put(ram, PARAMS + 0x1e8, &[3])?;
+    if screen {
+        use crate::screen::{HEIGHT, RESERVATION, WIDTH};
+        let address = u32::try_from(ram_len).map_err(|_| invalid("framebuffer above 4 GiB"))?;
+        put(ram, PARAMS + 0x0f, &[0x23])?; // VIDEO_TYPE_VLFB
+        put(ram, PARAMS + 0x12, &(WIDTH as u16).to_le_bytes())?;
+        put(ram, PARAMS + 0x14, &(HEIGHT as u16).to_le_bytes())?;
+        put(ram, PARAMS + 0x16, &32u16.to_le_bytes())?;
+        put(ram, PARAMS + 0x18, &address.to_le_bytes())?;
+        put(
+            ram,
+            PARAMS + 0x1c,
+            &((RESERVATION >> 16) as u32).to_le_bytes(),
+        )?;
+        put(ram, PARAMS + 0x24, &((WIDTH * 4) as u16).to_le_bytes())?;
+        put(ram, PARAMS + 0x26, &[8, 16, 8, 8, 8, 0, 8, 24])?;
+    }
+    let entries = if screen { 4 } else { 3 };
+    put(ram, PARAMS + 0x1e8, &[entries])?;
     for (i, (base, len, kind)) in [
         (0u64, 0x9fc00u64, 1u32),
         (0x9fc00, 0x60400, 2),
@@ -120,8 +142,10 @@ pub(super) fn load(
                 .ok_or_else(|| invalid("missing high RAM"))? as u64,
             1,
         ),
+        (ram_len as u64, crate::screen::RESERVATION as u64, 2),
     ]
     .into_iter()
+    .take(usize::from(entries))
     .enumerate()
     {
         let p = PARAMS + 0x2d0 + i * 20;
@@ -239,15 +263,16 @@ mod tests {
         put(&mut header, 4096, b"payload")?;
         fs::write(&kernel, header)?;
         let mut memory = vec![0; 2 << 20];
-        let run = |memory: &mut [u8]| {
+        let run = |memory: &mut [u8], screen| {
             load(
                 memory,
                 File::open(&kernel)?,
                 File::open(&initrd)?,
                 b"console=ttyS0",
+                screen,
             )
         };
-        assert_eq!(run(&mut memory)?, HIGH_RAM);
+        assert_eq!(run(&mut memory, false)?, HIGH_RAM);
         let high_length = PARAMS + 0x2d0 + 2 * 20 + 8;
         assert_eq!(
             u64::from_le_bytes(field(&memory, high_length)?),
@@ -262,9 +287,42 @@ mod tests {
             memory.get(CMDLINE..CMDLINE + 14),
             Some(b"console=ttyS0\0".as_slice())
         );
+        assert!(run(&mut memory, true).is_err());
+        let mut painted = vec![0; (2 << 20) + crate::screen::RESERVATION];
+        assert_eq!(run(&mut painted, true)?, HIGH_RAM);
+        assert_eq!(field::<1>(&painted, PARAMS + 0x1e8)?, [4]);
+        assert_eq!(field::<1>(&memory, PARAMS + 0x0f)?, [0]);
+        assert_eq!(field::<1>(&painted, PARAMS + 0x0f)?, [0x23]);
+        for (offset, expected) in [(0x12, 1280), (0x14, 800), (0x16, 32), (0x24, 5120)] {
+            assert_eq!(
+                u16::from_le_bytes(field(&painted, PARAMS + offset)?),
+                expected
+            );
+        }
+        assert_eq!(u32::from_le_bytes(field(&painted, PARAMS + 0x1c)?), 64);
+        assert_eq!(
+            field::<8>(&painted, PARAMS + 0x26)?,
+            [8, 16, 8, 8, 8, 0, 8, 24]
+        );
+        let fourth = PARAMS + 0x2d0 + 3 * 20;
+        assert_eq!(u64::from_le_bytes(field(&painted, fourth)?), 2 << 20);
+        assert_eq!(
+            u64::from_le_bytes(field(&painted, fourth + 8)?),
+            crate::screen::RESERVATION as u64
+        );
+        assert_eq!(u32::from_le_bytes(field(&painted, fourth + 16)?), 2);
+        assert_eq!(u32::from_le_bytes(field(&painted, PARAMS + 0x18)?), 2 << 20);
+        assert_eq!(
+            u32::from_le_bytes(field(&painted, PARAMS + 0x218)?),
+            0x1ff000
+        );
+        assert_eq!(
+            u64::from_le_bytes(field(&painted, high_length)?),
+            (2 << 20) - HIGH_RAM as u64
+        );
         put(&mut header, 0x260, &0x100000u32.to_le_bytes())?;
         fs::write(&kernel, header)?;
-        assert!(run(&mut memory).is_err());
+        assert!(run(&mut memory, false).is_err());
         Ok(())
     }
 }

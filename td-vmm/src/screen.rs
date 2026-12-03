@@ -1,0 +1,102 @@
+//! Fixed Linux boot framebuffer. Only its visible rows leave the guest.
+use crate::invalid;
+use std::{
+    fs::{self, File, Permissions},
+    io::{self, Write},
+    os::unix::{
+        fs::{FileExt, PermissionsExt},
+        net::UnixListener,
+    },
+    path::Path,
+    time::Duration,
+};
+
+pub(super) const WIDTH: usize = 1280;
+pub(super) const HEIGHT: usize = 800;
+pub(super) const RESERVATION: usize = 4 << 20;
+const _: () = assert!(WIDTH * HEIGHT * 4 <= RESERVATION);
+
+pub(super) fn base(memory: usize) -> io::Result<usize> {
+    memory
+        .checked_sub(RESERVATION)
+        .ok_or_else(|| invalid("insufficient RAM for display"))
+}
+
+pub(super) fn listen(path: &Path, ram: File, base: usize) -> io::Result<()> {
+    td_fs::check_private_socket_parent(path)?;
+    let listener = UnixListener::bind(path)?;
+    fs::set_permissions(path, Permissions::from_mode(0o600))?;
+    std::thread::Builder::new().spawn(move || {
+        for client in listener.incoming() {
+            match client {
+                Ok(mut socket) => {
+                    if socket
+                        .set_write_timeout(Some(Duration::from_secs(1)))
+                        .is_ok()
+                    {
+                        let _ = capture(&ram, base, &mut socket);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    })?;
+    Ok(())
+}
+
+fn capture(ram: &File, base: usize, out: &mut impl Write) -> io::Result<()> {
+    write!(out, "P6\n{WIDTH} {HEIGHT}\n255\n")?;
+    let mut source = [0; WIDTH * 4];
+    let mut row = [0; WIDTH * 3];
+    for y in 0..HEIGHT {
+        ram.read_exact_at(&mut source, (base + y * WIDTH * 4) as u64)?;
+        for ([blue, green, red, _], rgb) in source
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(row.as_chunks_mut::<3>().0)
+        {
+            *rgb = [*red, *green, *blue];
+        }
+        out.write_all(&row)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ppm_contains_only_visible_rgb_in_scanline_order() -> io::Result<()> {
+        let temp = td_fs::TempDir::new("td-vmm-screen")?;
+        let file = File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(temp.path().join("guest"))?;
+        let start = 8192;
+        let visible = WIDTH * HEIGHT * 4;
+        file.set_len((start + RESERVATION) as u64)?;
+        file.write_all_at(b"private", 0)?;
+        file.write_all_at(&[3, 2, 1, 0xfe], start as u64)?;
+        file.write_all_at(&[6, 5, 4, 0xfe], (start + visible - 4) as u64)?;
+        file.write_all_at(b"padding", (start + visible) as u64)?;
+        let mut out = Vec::new();
+        capture(&file, start, &mut out)?;
+        let pixels = out
+            .strip_prefix(b"P6\n1280 800\n255\n")
+            .ok_or_else(|| invalid("missing PPM header"))?;
+        assert_eq!(pixels.len(), WIDTH * HEIGHT * 3);
+        assert!(pixels.starts_with(&[1, 2, 3]) && pixels.ends_with(&[4, 5, 6]));
+        assert_eq!(pixels.iter().filter(|byte| **byte != 0).count(), 6);
+        file.set_len((start + visible - 1) as u64)?;
+        assert_eq!(
+            capture(&file, start, &mut io::sink())
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::UnexpectedEof)
+        );
+        Ok(())
+    }
+}

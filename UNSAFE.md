@@ -4422,7 +4422,9 @@ The paired NIC reads only SOL_SOCKET/SO_TYPE on its cloned stdin descriptor
 and requires SOCK_DGRAM and two unnamed AF_UNIX endpoints. memfd_create
 takes one fixed name and MFD_CLOEXEC. mmap maps the private memory file
 or vCPU descriptor shared read/write at offset zero. Only the memory file
-has positioned I/O, which checks every guest range.
+has positioned I/O, which checks every guest range. The optional Linux
+framebuffer reader uses positioned reads from its fixed visible rows while
+the vCPU runs. It takes neither a guest-provided address nor a mapped slice.
 The ioctl requests are GET_API_VERSION, GET_VCPU_MMAP_SIZE,
 GET_SUPPORTED_CPUID, CREATE_VM, SET_TSS_ADDR, SET_IDENTITY_MAP_ADDR,
 SET_USER_MEMORY_REGION, CREATE_IRQCHIP, CREATE_PIT2, CREATE_VCPU,

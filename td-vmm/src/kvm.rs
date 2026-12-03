@@ -285,6 +285,7 @@ pub(super) fn execute(
     boot: Boot,
     bus: crate::virtio::Bus,
     control: Option<&std::path::Path>,
+    screen: Option<&std::path::Path>,
 ) -> io::Result<()> {
     let kvm = OpenOptions::new()
         .read(true)
@@ -338,6 +339,9 @@ pub(super) fn execute(
     let mut run = Mapping::map(len, &cpu)?;
     if let Some(path) = control {
         crate::listen_control(path)?;
+    }
+    if let Some(path) = screen {
+        crate::screen::listen(path, ram.1.try_clone()?, crate::screen::base(ram.0.len)?)?;
     }
     let receiver = bus.receiver()?;
     let firmware = matches!(boot, Boot::Ovmf(_))

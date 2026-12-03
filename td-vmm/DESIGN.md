@@ -32,6 +32,16 @@ shutdown exit, including a triple fault, is an error.
 The ABI follows the [Linux x86 boot protocol](https://docs.kernel.org/arch/x86/boot.html)
 and the [Linux KVM API](https://docs.kernel.org/virt/kvm/api.html).
 
+With direct boot, `--screen SOCKET` reserves the top 4 MiB of guest RAM
+for a 1280 × 800, 32-bit BGRX framebuffer. The Linux boot parameters
+describe its layout and E820 reservation. Linux can use simpledrm from
+the selector through kexec into the deployed kernel. A connection to
+the mode-0600 Unix stream socket receives one P6 PPM image and EOF.
+A dedicated thread reads the visible rows while the guest runs, so a
+frame captured during repaint can contain more than one refresh.
+The caller owns the private mode-0700 socket directory and removes
+the endpoint after the VM exits.
+
 ## UEFI boot
 
 With a sandbox KVM grant and the code, variables template and disk available
@@ -230,7 +240,9 @@ created descriptor, or borrow a mapping as bytes. It opens the fixed
 device 10:232 and API 12, and passes only value-pinned requests. Only the vCPU thread enters the vCPU. The link receiver can set the VM IRQ level. The registered RAM mapping outlives
 both descriptors. Userspace borrows RAM before registration and the
 vCPU run page between synchronous runs. All exit-data ranges are checked
-against the mapping. The optional disk is an explicitly named regular file. Device I/O uses
-positioned reads and writes on the memory file after the vCPU exits. No
+against the mapping. The optional disk is an explicitly named regular file. Virtio uses
+positioned reads and writes on the memory file after the vCPU exits. The
+display worker reads only the fixed framebuffer aperture through a cloned
+memory descriptor. A client supplies no address or length. No
 Rust slice aliases memory registered with KVM. The syscall inventory is recorded in
 `UNSAFE.md`.
