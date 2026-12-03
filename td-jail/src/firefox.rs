@@ -29,7 +29,7 @@ const NEW_SESSION: &str = r#"[0,1,"WebDriver:NewSession",{}]"#;
 const NEW_SESSION_PREFIX: &str = r#"[1,1,null,{"sessionId":"#;
 const EXECUTE_RESPONSE_PREFIX: &str = "[1,3,null,{\"value\":\"";
 const EXECUTE_RESPONSE_SUFFIX: &str = r#""}]"#;
-const REPORT_PREFIX: &str = "TD-FIREFOX-SUPPORT-V1";
+const REPORT_PREFIX: &str = "TD-FIREFOX-SUPPORT-V2";
 const INPUT_CONTENT_ARMED: &str = "TD-FIREFOX-INPUT-CONTENT-ARMED";
 const INPUT_CHROME_ARMED: &str = "TD-FIREFOX-INPUT-CHROME-ARMED";
 const INPUT_CONTENT_FOCUSED: &str = "TD-FIREFOX-INPUT-CONTENT-FOCUSED";
@@ -751,11 +751,14 @@ const done = arguments[arguments.length - 1];
   try {
     add("gpu", window.windowUtils.gpuProcessPid);
   } catch (_) {}
-  try {
-    if (Services.io.socketProcessLaunched) {
-      add("socket", Services.io.socketProcessId);
-    }
-  } catch (_) {}
+  const socketApi = "socketProcessLaunched" in Services.io ||
+    "socketProcessId" in Services.io;
+  if (socketApi && Services.io.socketProcessLaunched) {
+    add("socket", Services.io.socketProcessId);
+  }
+  if (remoteTypes.socket > 0 && !roles.get("socket").size) {
+    throw new Error("reported socket process has no PID");
+  }
   const roleReports = [];
   for (const [role, pids] of roles) {
     roleReports.push(`${role}:${Array.from(pids).sort((a, b) => a - b).join(".")}`);
@@ -780,7 +783,7 @@ const done = arguments[arguments.length - 1];
   );
   const gtkUsePortal = Services.env.get("GTK_USE_PORTAL");
   done([
-    "TD-FIREFOX-SUPPORT-V1",
+    "TD-FIREFOX-SUPPORT-V2",
     `protocol=${clean(graphics.windowProtocol)}`,
     `compositor=${clean(graphics.windowLayerManagerType)}`,
     `adapter=${clean(graphics.adapterDescription)}`,
@@ -794,6 +797,8 @@ const done = arguments[arguments.length - 1];
     `effective=${clean(sandbox.effectiveContentSandboxLevel)}`,
     `file_picker_portal_pref=${clean(filePickerPortalPref)}`,
     `gtk_use_portal=${clean(gtkUsePortal)}`,
+    `major=${clean(Services.appinfo.version.split(".")[0])}`,
+    `socket_api=${socketApi}`,
     `roles=${roleReports.join(",")}`,
     `media=${Array.from(mediaUtilityPids).sort((a, b) => a - b).join(".") || "none"}`,
     `remote=${remote || "missing"}`,
@@ -825,6 +830,8 @@ pub(crate) struct SupportReport {
     effective: u32,
     file_picker_portal_pref: u32,
     gtk_use_portal: String,
+    major: u32,
+    socket_api: bool,
     roles: Vec<RoleReport>,
     media_utility_pids: Vec<u32>,
     remote: String,
@@ -1530,6 +1537,8 @@ fn parse_report(value: &str) -> io::Result<SupportReport> {
         &take_field(&mut fields, "file_picker_portal_pref")?,
     )?;
     let gtk_use_portal = take_field(&mut fields, "gtk_use_portal")?;
+    let major = parse_u32("major", &take_field(&mut fields, "major")?)?;
+    let socket_api = parse_bool("socket_api", &take_field(&mut fields, "socket_api")?)?;
     let roles = parse_roles(&take_field(&mut fields, "roles")?)?;
     let media_utility_pids = parse_pid_list(&take_field(&mut fields, "media")?)?;
     let remote = take_field(&mut fields, "remote")?;
@@ -1552,6 +1561,8 @@ fn parse_report(value: &str) -> io::Result<SupportReport> {
         effective,
         file_picker_portal_pref,
         gtk_use_portal,
+        major,
+        socket_api,
         roles,
         media_utility_pids,
         remote,
@@ -1753,8 +1764,10 @@ fn validate_report(
             "Firefox's file-picker portal policy is not the pinned automatic policy",
         ));
     }
-    for required in ["content", "socket"] {
-        require_role(report, sandboxes, required)?;
+    require_role(report, sandboxes, "content")?;
+    // Firefox 161 removed the socket process and its nsIIOService attributes.
+    if report.major < 161 || report.socket_api {
+        require_role(report, sandboxes, "socket")?;
     }
     let rdd = role(report, "rdd");
     let utility = role(report, "utility");
@@ -1829,7 +1842,9 @@ fn sandbox_is_nested(sandbox: &ProcessSandbox) -> bool {
 
 fn report_error(report: &SupportReport, sandboxes: &[ProcessSandbox], message: &str) -> io::Error {
     io::Error::other(format!(
-        "{message}: protocol={} compositor={} adapter={} sandbox={}/{}/{}/{}/{}/{}/{}:{} file-picker={}/{} roles={} media={} remote={}",
+        "{message}: Firefox {} socket-api={} protocol={} compositor={} adapter={} sandbox={}/{}/{}/{}/{}/{}/{}:{} file-picker={}/{} roles={} media={} remote={}",
+        report.major,
+        report.socket_api,
         report.protocol,
         report.compositor,
         report.adapter,
@@ -1995,7 +2010,7 @@ mod tests {
         }
     }
 
-    const GOOD_REPORT: &str = "TD-FIREFOX-SUPPORT-V1|protocol=wayland|compositor=WebRender (Software)|adapter=llvmpipe|seccomp_bpf=true|seccomp_tsync=true|privileged_userns=false|userns=false|content_sandbox=true|media_sandbox=true|configured=6|effective=6|file_picker_portal_pref=2|gtk_use_portal=1|roles=content:11.12,gpu:,socket:13,rdd:14,utility:15|media=none|remote=rdd:1,socket:1,utility_jSOracle:1,web:2";
+    const GOOD_REPORT: &str = "TD-FIREFOX-SUPPORT-V2|protocol=wayland|compositor=WebRender (Software)|adapter=llvmpipe|seccomp_bpf=true|seccomp_tsync=true|privileged_userns=false|userns=false|content_sandbox=true|media_sandbox=true|configured=6|effective=6|file_picker_portal_pref=2|gtk_use_portal=1|major=160|socket_api=true|roles=content:11.12,gpu:,socket:13,rdd:14,utility:15|media=none|remote=rdd:1,socket:1,utility_jSOracle:1,web:2";
 
     fn good_sandboxes() -> Vec<ProcessSandbox> {
         [11, 12, 13, 14, 15]
@@ -3243,6 +3258,38 @@ mod tests {
         for malformed in ["media=0", "media=15.15", "media="] {
             assert!(parse_report(&GOOD_REPORT.replace("media=none", malformed)).is_err());
         }
+    }
+
+    #[test]
+    fn socket_process_removal_requires_the_new_release_and_absent_interface() {
+        let without_socket = GOOD_REPORT
+            .replace("socket:13", "socket:")
+            .replace("socket:1,", "");
+        for (major, socket_api, accepted) in [
+            (160, true, false),
+            (160, false, false),
+            (161, true, false),
+            (161, false, true),
+        ] {
+            let wire = without_socket.replace(
+                "major=160|socket_api=true",
+                &format!("major={major}|socket_api={socket_api}"),
+            );
+            let report = parse_report(&wire).unwrap();
+            assert_eq!(
+                validate_report(&report, &good_sandboxes(), false).is_ok(),
+                accepted
+            );
+        }
+        let mut observed = parse_report(GOOD_REPORT).unwrap();
+        observed.major = 161;
+        observed.socket_api = false;
+        let mut weak = good_sandboxes();
+        weak.iter_mut()
+            .find(|s| s.namespace_pid == 13)
+            .unwrap()
+            .filters = 1;
+        assert!(validate_report(&observed, &weak, false).is_err());
     }
 
     #[test]
