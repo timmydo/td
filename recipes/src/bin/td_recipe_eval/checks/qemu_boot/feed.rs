@@ -4,6 +4,8 @@
 //! `td-recipe-eval warm --flathub` filled with `td-feed export flathub`, and
 //! from Flathub only for a ref the feed lacks.
 
+pub(super) mod native;
+
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};

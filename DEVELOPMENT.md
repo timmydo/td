@@ -728,12 +728,17 @@ The `native-boot-live` step drives the graphical installer from the production
 optical medium and checks the detached system twice both before and after
 a preserving reinstall. Run it directly with
 `td-recipe-eval native-boot-live /absolute/path/to/td-vmm`.
-The tier then warms the system
-image's inputs and exports the declared Flathub refs into the host's feed (`warm
---flathub`, APPLICATIONS.md §W.9), which the oracles' guests fetch
-Firefox and its runtime from, then runs
-`qemu-boot-system`,
-`qemu-boot-audio-hotplug`, `qemu-remote-desktop` and `qemu-install-system`, each with a banner saying what it proves, its
+The tier then runs `warm system-x86-64 --flathub` to warm the image
+inputs and export the declared application and runtime into the host
+feed (APPLICATIONS.md §W.9). The `native-install-system` step installs
+the deployment through the installation service from optical and raw
+media. It checks two detached boots per disk and runs the jailed
+applications on the raw-installed disk using a private KVM guest as their feed.
+Run it after warming with
+`td-recipe-eval native-install-system /absolute/path/to/td-vmm`.
+The remaining steps are `qemu-boot-system`,
+`qemu-boot-audio-hotplug` and `qemu-remote-desktop`.
+Each step has a banner saying what it proves, its
 outcome and wall time, recorded in the check history as
 `integration:STEP` (`td-recipe-eval check-history integration`). On its
 own it runs only those steps; beside gate goals (`td-builder check check
@@ -761,8 +766,8 @@ which is not a pass. An oracle that passed before
 with every input it boots unchanged (the same components as a recipe
 check's key over its recipes, beside its name, its accelerator list and
 `TD_QEMU_BOOT_TIMEOUT_SECS`) answers from its memo and boots nothing,
-as `td-recipe-eval oracle-memo ORACLE` reports; when all of them do, the
-warm is skipped too. Each is asked again when its step is reached, its
+as `td-recipe-eval oracle-memo ORACLE` reports. The native installed-system
+step always uses the warmed feed. Each is asked again when its step is reached, its
 pass is forgotten before it boots, and `TD_CHECK_FULL=1` boots them all,
 so a doubted pass that fails is gone, though a host without KVM, which
 boots nothing, keeps it; an oracle whose question failed boots without

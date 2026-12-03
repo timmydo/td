@@ -1,12 +1,12 @@
 # Guest installation fixture
 
 This crate is a diagnostic PID-1 program for `td-recipe-eval native-install`, `qemu-install`
-and the live installation phases of `qemu-install-system`,
+and the live installation phases of `native-install-system`,
 `qemu-install-encrypted` and `qemu-boot-encrypted`.
 It is built from source through the ordinary Rust recipe graph and is never packed
 in the system or graphical installer profile. It adds no user-facing device
 admission or account configuration. In
-`qemu-install-system` it is td-authd's end of the installation service's
+`native-install-system` it is td-authd's end of the installation service's
 consent channel and consents to the review it is sent: a stand-in for a
 person's physical consent inside this disposable guest only.
 
@@ -28,7 +28,7 @@ and reinstallation sequence also runs on td-vmm, as do the optical
 undersized-target, read-only-target, scratch-exhaustion and corrupt-payload
 cases. A writable virtio source exercises mounted-media exclusion on td-vmm.
 QEMU runs the USB interruption and refusal cases and the AHCI and NVMe
-installations. The full-system matrix also boots USB on virtio.
+installations. The full-system matrix boots optical and raw-disk media on td-vmm.
 Each fixture boot defaults to 180 seconds. A positive
 TD_QEMU_BOOT_TIMEOUT_SECS overrides that limit.
 Target discovery also retries a matched node that has not yet appeared in
@@ -337,10 +337,10 @@ QEMU ide-hd does not support the virtio 4Kn case.
 The same ISO bytes serve all target buses.
 Every firmware boot uses fresh private firmware variables. Interruption and refusal cases retain virtio/512-byte geometry;
 the full-system diagnostic installs through both media attachments onto
-virtio and AHCI at 512-byte geometry, then boots each installation twice
-with media detached and a same-bus preceding decoy on the second boot.
-Those twelve full-system boots use the same ISO and require stable
-machine identity per installation and distinct identity across all four.
+virtio at 512-byte geometry, then boots each installation twice with
+media detached and a preceding virtio decoy on the second boot. Those
+six boots require stable machine identity per installation and distinct
+identity across the two installations.
 
 The fixture's serial convention does not implement production installation
 admission. Volume discovery uses the production read-only primitive under
@@ -451,7 +451,7 @@ require only the before report and prohibit an after report; a future
 unmountable-media case needs its own earlier failure expectation. The
 existing whole-target byte comparisons still establish write preservation;
 inventory alone does not. These observations cover all live
-legs of the 59-boot matrix and all four full-system ISO installations without
+legs of the 59-boot matrix and both full-system ISO installations without
 adding boots or changing target admission.
 
 The live fixture also runs `td-install layout-preview` after successful
@@ -498,11 +498,11 @@ The kernel pins BLK_DEV_NVME and NVME_CORE built-in, enables PCI_MSI
 and disables NVME_MULTIPATH, and checks the resolved values before building.
 MSI/MSI-X is the chosen PCI profile, not an NVMe requirement: the driver
 can fall back to INTx. Enabling PCI_MSI also changes interrupt selection
-for other PCI drivers, so the existing virtio/AHCI desktop matrix must
+for other PCI drivers, so the installed virtio desktop must
 pass with this kernel. This is direct PCI namespace coverage in QEMU,
 not a physical NVMe, hotplug,
-multipath, RAID or full-system NVMe compatibility claim. The twelve-boot
-full-system matrix continues to use virtio and AHCI destinations.
+multipath, RAID or full-system NVMe compatibility claim. The native
+full-system matrix uses virtio destinations.
 
 ## Advisory destination reports
 

@@ -21,16 +21,17 @@ impl Monitor<'_> {
     ) -> Result<BootResult, String> {
         match self {
             Self::Qemu(qemu) => boot_source(qemu, source, plan, scratch, timeout),
-            Self::Native(vmm) => boot(vmm, source, plan, timeout),
+            Self::Native(vmm) => boot(vmm, source, plan, timeout, None),
         }
     }
 }
 
-fn boot(
+pub(super) fn boot(
     vmm: &Path,
     source: BootSource<'_>,
     plan: BootPlan<'_>,
     timeout: Duration,
+    link: Option<UnixDatagram>,
 ) -> Result<BootResult, String> {
     let root = TempDir::new("td-live").map_err(|e| error("create native desktop endpoints", e))?;
     let root = root.path();
@@ -82,21 +83,27 @@ fn boot(
             command.arg("--install-target").arg(disk.path);
             None
         }
-        BootSource::Direct { kernel, initramfs } if plan.audio_switch.is_some() => {
-            let audio = plan
-                .audio_switch
-                .as_ref()
-                .ok_or("missing native playback devices")?;
+        BootSource::Direct { kernel, initramfs }
+            if plan.audio_switch.is_some() || link.is_some() =>
+        {
             command
                 .arg(kernel)
                 .arg(initramfs)
                 .arg(kernel_append(plan.extra_append))
                 .arg("--disk-rw")
-                .arg(disk.path)
-                .arg("--sound")
-                .arg(audio.hda)
-                .arg("--sound")
-                .arg(audio.usb);
+                .arg(disk.path);
+            if let Some(audio) = &plan.audio_switch {
+                command
+                    .arg("--sound")
+                    .arg(audio.hda)
+                    .arg("--sound")
+                    .arg(audio.usb);
+            } else {
+                command.args(["--sound", "silent"]);
+            }
+            if link.is_some() {
+                command.args(["--net", "feed-guest"]);
+            }
             None
         }
         _ => return Err(error("native desktop", "requires firmware")),
@@ -118,7 +125,10 @@ fn boot(
         .ok_or("native desktop deadline overflow")?;
     let mut guest = Guest(
         command
-            .stdin(Stdio::null())
+            .stdin(
+                link.map(|socket| Stdio::from(std::os::fd::OwnedFd::from(socket)))
+                    .unwrap_or_else(Stdio::null),
+            )
             .stdout(output)
             .spawn()
             .map_err(|e| error("boot native desktop", e))?,

@@ -9,6 +9,7 @@ use std::{
 
 pub(super) const MAC: [u8; 6] = [0x02, 0x54, 0x44, 0, 0, 2];
 const PEER_MAC: [u8; 6] = [0x02, 0x54, 0x44, 0, 0, 1];
+#[cfg(test)]
 const PEER: [u8; 4] = [192, 0, 2, 1];
 const LEASE: [u8; 4] = [192, 0, 2, 2];
 const BROADCAST: [u8; 6] = [255; 6];
@@ -20,6 +21,13 @@ struct Address {
     mac: [u8; 6],
     ip: [u8; 4],
     router: Option<[u8; 4]>,
+}
+
+impl Address {
+    fn host(self, last: u8) -> [u8; 4] {
+        let [a, b, c, _] = self.ip;
+        [a, b, c, last]
+    }
 }
 
 const SERVER: Address = Address {
@@ -68,8 +76,20 @@ impl Nic {
             wire: Some(socket),
         })
     }
+    pub(super) fn feed_pair(socket: UnixDatagram, serving: bool) -> io::Result<Self> {
+        let mut nic = Self::paired(socket, serving)?;
+        // The stock td-app accepts only the canonical VM feed endpoint.
+        let guest = [10, 0, 2, 15];
+        let feed = [10, 0, 2, 2];
+        (nic.local.ip, nic.other.ip) = if serving {
+            (feed, guest)
+        } else {
+            (guest, feed)
+        };
+        Ok(nic)
+    }
     pub(super) fn cloud_route(&mut self) -> io::Result<()> {
-        if self.wire.is_none() || self.local.mac != SERVER.mac {
+        if self.wire.is_none() || self.local.ip != SERVER.ip {
             return Err(invalid("--cloud requires --net pair-server"));
         }
         self.local.router = Some(self.other.ip);
@@ -217,13 +237,13 @@ fn answer(local: Address, frame: &[u8], out: &mut [u8]) -> Option<usize> {
         0x0806 => {
             if payload.get(..8)? != [0, 1, 8, 0, 6, 4, 0, 1]
                 || payload.get(8..14)? != local.mac
-                || payload.get(24..28)? != PEER
+                || payload.get(24..28)? != local.host(1)
             {
                 return None;
             }
             put(reply, 0, &[0, 1, 8, 0, 6, 4, 0, 2])?;
             put(reply, 8, &PEER_MAC)?;
-            put(reply, 14, &PEER)?;
+            put(reply, 14, &local.host(1))?;
             put(reply, 18, &local.mac)?;
             put(reply, 24, payload.get(14..18)?)?;
             Some(42)
@@ -247,13 +267,13 @@ fn answer(local: Address, frame: &[u8], out: &mut [u8]) -> Option<usize> {
             let (ipout, rest) = reply.split_first_chunk_mut::<20>()?;
             let (udpout, response) = rest.split_first_chunk_mut::<8>()?;
             let (size, dest) = match (word(ports, 0)?, word(ports, 2)?) {
-                (68, 67) if ip.get(16..20)? == [255; 4] || ip.get(16..20)? == PEER => {
+                (68, 67) if ip.get(16..20)? == [255; 4] || ip.get(16..20)? == local.host(1) => {
                     let size = dhcp(local, data, response)?;
                     put(header, 0, &BROADCAST)?;
                     (size, [255; 4])
                 }
-                (_, 53) if ip.get(12..16)? == local.ip && ip.get(16..20)? == PEER => {
-                    (dns(data, response)?, local.ip)
+                (_, 53) if ip.get(12..16)? == local.ip && ip.get(16..20)? == local.host(1) => {
+                    (dns(local, data, response)?, local.ip)
                 }
                 _ => return None,
             };
@@ -262,7 +282,7 @@ fn answer(local: Address, frame: &[u8], out: &mut [u8]) -> Option<usize> {
             put(ipout, 0, &[0x45, 0])?;
             put(ipout, 2, &total.to_be_bytes())?;
             put(ipout, 8, &[64, 17])?;
-            put(ipout, 12, &PEER)?;
+            put(ipout, 12, &local.host(1))?;
             put(ipout, 16, &dest)?;
             let check = checksum(ipout, 0);
             put(ipout, 10, &check.to_be_bytes())?;
@@ -316,7 +336,7 @@ fn dhcp(local: Address, request: &[u8], reply: &mut [u8]) -> Option<usize> {
     }
     let ty = match kind? {
         1 => 2,
-        3 if server.is_none_or(|s| s == PEER)
+        3 if server.is_none_or(|s| s == local.host(1))
             && (requested == Some(local.ip.as_slice())
                 || (requested.is_none() && boot.get(12..16)? == local.ip)) =>
         {
@@ -333,9 +353,10 @@ fn dhcp(local: Address, request: &[u8], reply: &mut [u8]) -> Option<usize> {
     put(head, 28, &local.mac)?;
     put(head, 236, &cookie)?;
     // Only a cloud server routes off-subnet requests to its paired guest.
+    let [a, b, c, server] = local.host(1);
     let options = [
-        53, 1, ty, 54, 4, 192, 0, 2, 1, 1, 4, 255, 255, 255, 0, 6, 4, 192, 0, 2, 1, 51, 4, 0, 0,
-        14, 16,
+        53, 1, ty, 54, 4, a, b, c, server, 1, 4, 255, 255, 255, 0, 6, 4, a, b, c, server, 51, 4, 0,
+        0, 14, 16,
     ];
     let pad = tail.get_mut(..60)?;
     pad.fill(0);
@@ -350,7 +371,7 @@ fn dhcp(local: Address, request: &[u8], reply: &mut [u8]) -> Option<usize> {
     Some(300)
 }
 
-fn dns(query: &[u8], reply: &mut [u8]) -> Option<usize> {
+fn dns(local: Address, query: &[u8], reply: &mut [u8]) -> Option<usize> {
     const QUESTION: &[u8] = b"\x07fixture\x04test\x00\x00\x01\x00\x01";
     let (head, q) = query.split_first_chunk::<12>()?;
     if q != QUESTION || word(head, 2)? & !0x0100 != 0 || head.get(4..)? != [0, 1, 0, 0, 0, 0, 0, 0]
@@ -361,7 +382,8 @@ fn dns(query: &[u8], reply: &mut [u8]) -> Option<usize> {
     put(reply, 2, &(0x8400 | word(head, 2)?).to_be_bytes())?;
     put(reply, 6, &[0, 1])?;
     put(reply, 12, QUESTION)?;
-    let rr = [0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 42];
+    let [a, b, c, host] = local.host(42);
+    let rr = [0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, a, b, c, host];
     put(reply, 12 + q.len(), &rr)?;
     Some(12 + q.len() + rr.len())
 }
@@ -403,6 +425,19 @@ mod tests {
         assert!(left.accepts(&frame));
         frame[38..42].copy_from_slice(&PEER);
         assert!(!left.accepts(&frame));
+        Ok(())
+    }
+
+    #[test]
+    fn feed_pair_owns_the_canonical_endpoint_on_a_private_link() -> io::Result<()> {
+        let (a, b) = UnixDatagram::pair()?;
+        let mut guest = Nic::feed_pair(a, false)?;
+        let feed = Nic::feed_pair(b, true)?;
+        assert_eq!(guest.local.ip, [10, 0, 2, 15]);
+        assert_eq!(feed.local.ip, [10, 0, 2, 2]);
+        assert_eq!(guest.other.ip, feed.local.ip);
+        assert_eq!(guest.local.host(1), [10, 0, 2, 1]);
+        assert!(guest.cloud_route().is_err());
         Ok(())
     }
 

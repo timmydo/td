@@ -353,7 +353,7 @@ impl FixtureMachine<'_> {
     ) -> Result<BootResult, String> {
         match self {
             Self::Qemu(qemu) => boot_source(qemu, source, plan, root, timeout),
-            Self::Native(vmm) => native::boot(vmm, source, plan, timeout),
+            Self::Native(vmm) => native::boot(vmm, source, plan, timeout, false),
         }
     }
 }
@@ -1792,10 +1792,8 @@ fn validate_fixture_boot(
 }
 
 /// Install the stock system through firmware, then retain identity on a cold reboot.
-pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
-    let qemu = find_qemu()?;
+pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
     let timeout = installation_timeout(env::var("TD_QEMU_BOOT_TIMEOUT_SECS").ok().as_deref(), 900);
-    let (code, vars_template) = efi::firmware(&qemu)?;
     let (_, selector, source) = build_system(runner)?;
     let LiveInstaller {
         kernel,
@@ -1803,11 +1801,13 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
         common,
         mut extra,
     } = LiveInstaller::load(runner)?;
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let scratch = Scratch {
-        dir: create_scratch_dir(runner.scratch_dir(), &SEQ)?,
-    };
-    let deployment = scratch.dir.join("source");
+    let owned =
+        release_delivery::fixture_temp::TempDir::new_in(runner.scratch_dir(), "installed-system")
+            .map_err(|e| native_console::error("create native installation directory", e))?;
+    let scratch = owned.path();
+    let (code, vars_template) = native_server::firmware(runner, scratch)?;
+    let (mkfs, _) = build_btrfs_tools(runner)?;
+    let deployment = scratch.join("source");
     fs::create_dir(&deployment).map_err(|error| format!("create system deployment: {error}"))?;
     let mut payload_bytes = 0u64;
     for name in ["bzImage", "initramfs.cpio", "root.erofs", "manifest"] {
@@ -1820,10 +1820,10 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
     verify_deployment(&deployment)?;
     let id = crate::sha256::sha256_file(&deployment.join("manifest"))
         .map_err(|error| format!("hash system manifest: {error}"))?;
-    stage_stock_selector_template(&selector, &scratch.dir.join("selector.cpio"))?;
+    stage_stock_selector_template(&selector, &scratch.join("selector.cpio"))?;
     let payloads: Vec<_> = protocol::MEDIA_FILES
         .iter()
-        .map(|(iso_name, name)| (*iso_name, scratch.dir.join(name)))
+        .map(|(iso_name, name)| (*iso_name, scratch.join(name)))
         .collect();
     extra.extend([
         (
@@ -1837,140 +1837,146 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner) -> Result<(), String> {
             ROOT_SSH_REFUSAL_AUTHORIZATION.as_bytes().to_vec(),
         ),
     ]);
-    let live = scratch.dir.join("installer.cpio");
+    let live = scratch.join("installer.cpio");
     write(
         &live,
         &initramfs(&base, &common, "install-system\n", &extra)?,
     )?;
-    let iso = scratch.dir.join("installer.iso");
+    let iso = scratch.join("installer.iso");
     media::write_image_with_payloads(&iso, &kernel, &live, &payloads)?;
     let capacity = system_target_capacity(payload_bytes)?;
     let mut volume_ids = std::collections::BTreeSet::new();
-    let mut installations: Vec<(String, BootResult)> = Vec::new();
-    for bus in [DiskBus::Virtio, DiskBus::Ahci] {
-        for (media_name, attachment, source_device) in [
-            ("optical", FirmwareAttachment::Optical, "/dev/sr0"),
-            ("usb", FirmwareAttachment::Usb, "/dev/sda"),
-        ] {
-            let source_device = if matches!(bus, DiskBus::Ahci) && media_name == "usb" {
-                "/dev/sdb"
-            } else {
-                source_device
-            };
-            let name = format!("{media_name}-{}", bus.label());
-            let mut target =
-                TargetDisk::with_capacity(&scratch.dir, &format!("{name}.img"), capacity)?;
-            target.bus = bus;
-            let vars = scratch.dir.join(format!("{name}-install-vars.fd"));
-            efi::copy_input(&vars_template, &vars)?;
-            println!(
-                "   [qemu-install-system] installing {payload_bytes} bytes through {name} media"
-            );
-            let result = boot_source(
-                &qemu,
-                BootSource::Firmware {
-                    code: &code,
-                    vars: &vars,
-                    attachment,
-                    installation_target: Some(&target),
-                },
-                plan(&iso, true, protocol::INSTALL_MARKER),
-                &scratch.dir,
+    let mut installations: Vec<(&str, BootResult)> = Vec::new();
+    for (name, attachment, source_device) in [
+        ("optical", FirmwareAttachment::Optical, "/dev/sr0"),
+        ("raw", FirmwareAttachment::NativeRawSource, "/dev/vda"),
+    ] {
+        let target = TargetDisk::with_capacity(scratch, &format!("{name}.img"), capacity)?;
+        let vars = scratch.join(format!("{name}-install-vars.fd"));
+        efi::copy_input(&vars_template, &vars)?;
+        println!(
+            "   [native-install-system] installing {payload_bytes} bytes through {name} media"
+        );
+        let result = native::boot(
+            vmm,
+            BootSource::Firmware {
+                code: &code,
+                vars: &vars,
+                attachment,
+                installation_target: Some(&target),
+            },
+            plan(&iso, true, protocol::INSTALL_MARKER),
+            timeout,
+            true,
+        )?;
+        println!(
+            "   [native-install-system] {name} installation elapsed: {:.2}s",
+            result.elapsed.as_secs_f64()
+        );
+        let uuid = record_volume_identity(&result, &target, source_device, &mut volume_ids)?;
+        require_installation(&result, &uuid, source_device, &target)?;
+        // The installation service wrote this disk, under consent, with
+        // the volume identity of the review it held.
+        require(
+            &result,
+            &format!(
+                "{} {uuid} /dev/{}",
+                protocol::SERVED_MARKER,
+                target.install_name(source_device)
+            ),
+            "installation service",
+        )?;
+        require_live_reports(
+            &result,
+            &target,
+            source_device,
+            &iso,
+            true,
+            InventoryBefore::Fresh,
+            Some(&id),
+        )?;
+        let first = cold_boots_inner(
+            native_live::Monitor::Native(vmm),
+            &Firmware {
+                code: &code,
+                vars: &vars_template,
+            },
+            &target,
+            &Installed {
+                uuid: &uuid,
+                id: &id,
+                username: protocol::USERNAME,
+                hostname: protocol::HOSTNAME,
+                zone: None,
+            },
+            &ColdBoots {
+                scratch,
+                name: &name,
                 timeout,
-            )?;
-            println!(
-                "   [qemu-install-system] {name} installation elapsed: {:.2}s",
-                result.elapsed.as_secs_f64()
+                label: "native-install-system",
+                screen: None,
+                session: false,
+            },
+            None,
+        )?;
+        require_new_installation(&installations, &first, &name)?;
+        if name == "raw" {
+            // Use the installed selector and the same writable volume in the
+            // application boot, after observing both stock firmware boots.
+            let provisioned =
+                provision_selector_as(&selector, scratch, SelectorRole::Installed(&uuid))?;
+            let app_timeout = boot_timeout();
+            let tokens = format!(
+                "{AUTOTEST_CMDLINE_TOKEN} {}",
+                autotest_wait_token(app_timeout)
             );
-            let uuid = record_volume_identity(&result, &target, source_device, &mut volume_ids)?;
-            require_installation(&result, &uuid, source_device, &target)?;
-            // The installation service wrote this disk, under consent, with
-            // the volume identity of the review it held.
-            require(
-                &result,
-                &format!(
-                    "{} {uuid} /dev/{}",
-                    protocol::SERVED_MARKER,
-                    target.bus.name(false)
-                ),
-                "installation service",
-            )?;
-            require_live_reports(
-                &result,
-                &target,
-                source_device,
-                &iso,
-                true,
-                InventoryBefore::Fresh,
-                Some(&id),
-            )?;
-            let first = cold_boots(
-                &qemu,
-                &Firmware {
-                    code: &code,
-                    vars: &vars_template,
+            let mut app_plan = target_plan(&target, GREETER_MARKER);
+            app_plan.kill_on_marker = false;
+            app_plan.mem = INSTALLED_SYSTEM_MEMORY_MIB;
+            println!("   [native-install-system] checking all four jailed applications with the installed timezone");
+            let (_peer, link) = feed::native::start(runner, vmm, &mkfs, scratch)?;
+            let tokens = feed::append(&tokens, feed::native::ENDPOINT);
+            app_plan.extra_append = &tokens;
+            let result = native_live::boot(
+                vmm,
+                BootSource::Direct {
+                    kernel: &deployment.join("bzImage"),
+                    initramfs: &provisioned,
                 },
-                &target,
+                app_plan,
+                app_timeout,
+                Some(link),
+            )?;
+            validate_installed_display(
+                &result,
+                "/dev/vda2",
                 &Installed {
                     uuid: &uuid,
                     id: &id,
                     username: protocol::USERNAME,
                     hostname: protocol::HOSTNAME,
-                    zone: None,
+                    zone: Some(protocol::TIMEZONE_ID),
                 },
-                &ColdBoots {
-                    scratch: &scratch.dir,
-                    name: &name,
-                    timeout,
-                    label: "qemu-install-system",
-                    screen: None,
-                    session: false,
-                },
+                false,
+                "simpledrm",
             )?;
-            require_new_installation(&installations, &first, &name)?;
-            if installations.is_empty() {
-                // Firmware cannot inject autotest tokens. Keep both stock firmware
-                // boots above and add one direct selector boot of that SAME disk.
-                let provisioned =
-                    provision_selector_as(&selector, &scratch.dir, SelectorRole::Installed(&uuid))?;
-                let app_timeout = boot_timeout();
-                let tokens = format!(
-                    "{AUTOTEST_CMDLINE_TOKEN} {}",
-                    autotest_wait_token(app_timeout)
-                );
-                let mut app_plan = target_plan(&target, GREETER_MARKER);
-                app_plan.kill_on_marker = false;
-                app_plan.mem = INSTALLED_SYSTEM_MEMORY_MIB;
-                app_plan.audio = true;
-                app_plan.extra_append = &tokens;
-                println!("   [qemu-install-system] checking all four jailed applications with the installed timezone");
-                let result = boot_with_timeout(
-                    &qemu,
-                    &deployment.join("bzImage"),
-                    &provisioned,
-                    app_plan,
-                    &scratch.dir,
-                    app_timeout,
-                )?;
-                let device = format!("/dev/{}", partition_name(bus.name(false), 2));
-                validate_installed_system(&result, &uuid, &device, &id, false)?;
-                // The autotest boot's health ran the refusal leg against the
-                // root key `seed_system_autotest` put on this volume.
-                require_root_refusal(&result, "installed application evidence")?;
-                require_installed_applications(&result)?;
-                require_same_identity(
-                    &first,
-                    &result,
-                    "firmware installed boot",
-                    "application evidence boot",
-                )?;
-            }
-            fs::remove_file(&target.path)
-                .map_err(|error| format!("remove {}: {error}", target.path.display()))?;
-            installations.push((name, first));
+            // The autotest boot's health ran the refusal leg against the
+            // root key `seed_system_autotest` put on this volume.
+            require_root_refusal(&result, "installed application evidence")?;
+            require_installed_applications(&result)?;
+            require_same_identity(
+                &first,
+                &result,
+                "firmware installed boot",
+                "application evidence boot",
+            )?;
         }
+        fs::remove_file(&target.path)
+            .map_err(|error| format!("remove {}: {error}", target.path.display()))?;
+        td_engine::allocation::push(&mut installations, (name, first))
+            .map_err(|_| String::new())?;
     }
-    println!("PASS: stock system installed offline through optical/USB ISO firmware onto virtio/AHCI disks; immutable root, compositor page flips, acknowledged deployment and stable machine identity across reordered cold boots; all four jailed applications start in an additional direct selector boot of the timezone-configured installed disk");
+    println!("PASS: stock system installed offline through optical and raw disk firmware onto virtio disks; immutable root, compositor page flips, acknowledged deployment and stable machine identity across reordered cold boots; all four jailed applications start in an additional direct selector boot of the timezone-configured installed disk");
     Ok(())
 }
 
@@ -2109,23 +2115,6 @@ pub(super) struct Installed<'a> {
 /// detached: alone, then behind a decoy disk that renames it. Each boot must
 /// be the healthy `installed` system, with a fresh machine identity first
 /// and the same one after. Returns the first boot.
-pub(super) fn cold_boots(
-    qemu: &str,
-    firmware: &Firmware<'_>,
-    target: &TargetDisk,
-    installed: &Installed<'_>,
-    run: &ColdBoots<'_>,
-) -> Result<BootResult, String> {
-    cold_boots_inner(
-        native_live::Monitor::Qemu(qemu),
-        firmware,
-        target,
-        installed,
-        run,
-        None,
-    )
-}
-
 pub(super) fn cold_boots_inner(
     monitor: native_live::Monitor<'_>,
     firmware: &Firmware<'_>,
@@ -2229,7 +2218,7 @@ pub(super) fn cold_boots_inner(
 }
 
 fn require_installed_applications(result: &BootResult) -> Result<(), String> {
-    if !result.exited_clean || result.marker_killed {
+    if !result.exited_clean || result.marker_killed || !result.evidence.shutdown {
         return Err(format!(
             "installed application boot did not shut down cleanly: {}\n{}",
             result.reason,
@@ -2240,6 +2229,7 @@ fn require_installed_applications(result: &BootResult) -> Result<(), String> {
         (TD_MAIL_BOOT_MARKER, result.evidence.td_mail_running),
         (TD_NEWS_BOOT_MARKER, result.evidence.td_news_running),
         (TD_FIREFOX_BOOT_MARKER, result.evidence.td_firefox),
+        (TD_WEB_BOOT_MARKER, result.evidence.td_web_running),
     ] {
         if !present {
             return Err(format!(
@@ -2252,7 +2242,7 @@ fn require_installed_applications(result: &BootResult) -> Result<(), String> {
 }
 
 fn require_new_installation(
-    previous: &[(String, BootResult)],
+    previous: &[(&str, BootResult)],
     next: &BootResult,
     name: &str,
 ) -> Result<(), String> {
@@ -2276,6 +2266,7 @@ pub(super) fn system_target_capacity(payload_bytes: u64) -> Result<u64, String> 
         .ok_or_else(|| "system installation capacity overflow".into())
 }
 
+#[cfg(test)]
 fn validate_installed_system(
     result: &BootResult,
     uuid: &str,
@@ -3377,6 +3368,8 @@ mod tests {
         assert!(require_installed_applications(&healthy_system()).is_err());
         let healthy = || {
             let mut result = healthy_system();
+            result.evidence.td_web_running = true;
+            result.evidence.shutdown = true;
             result.evidence.td_mail_running = true;
             result.evidence.td_news_running = true;
             result.evidence.td_firefox = true;
@@ -3393,6 +3386,8 @@ mod tests {
         assert!(require_installed_applications(&killed).is_err());
         for remove in [
             |e: &mut ConsoleEvidence| e.td_mail_running = false,
+            |e: &mut ConsoleEvidence| e.td_web_running = false,
+            |e: &mut ConsoleEvidence| e.shutdown = false,
             |e: &mut ConsoleEvidence| e.td_news_running = false,
             |e: &mut ConsoleEvidence| e.td_firefox = false,
         ] {
@@ -3608,7 +3603,7 @@ mod tests {
             vec!["system-x86-64".into(), "/dev/sda".into()],
         ] {
             assert_eq!(
-                crate::check_runner::qemu_install_system_cli(&args).unwrap_err(),
+                crate::check_runner::native_boot_cli("qemu-install-system", &args).unwrap_err(),
                 "usage: qemu-install-system [system-x86-64]"
             );
         }

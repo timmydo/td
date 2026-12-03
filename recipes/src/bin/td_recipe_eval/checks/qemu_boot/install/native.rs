@@ -7,6 +7,7 @@ pub(super) fn boot(
     source: BootSource<'_>,
     plan: BootPlan<'_>,
     timeout: Duration,
+    keyboard_console: bool,
 ) -> Result<BootResult, String> {
     let BootSource::Firmware {
         code,
@@ -68,6 +69,18 @@ pub(super) fn boot(
     if matches!(sector_size, SectorSize::Bytes4096) {
         command.args(["--install-sector-size", "4096"]);
     }
+    let _endpoints = if keyboard_console {
+        let root = release_delivery::fixture_temp::TempDir::new("td-install-console")
+            .map_err(|e| error("create installer endpoints", e))?;
+        command
+            .arg("--screen")
+            .arg(native_server::child(root.path(), "screen")?)
+            .arg("--keyboard")
+            .arg(native_server::child(root.path(), "keyboard")?);
+        Some(root)
+    } else {
+        None
+    };
     boot_to_marker(
         command,
         plan.target_marker,

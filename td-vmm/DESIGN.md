@@ -204,6 +204,12 @@ its private DHCP/DNS peer. The client gets `192.0.2.3` and MAC
 the link. Guest Linux supplies TCP. Both guests can run inside one sandbox
 with network access off.
 
+The `feed-guest` and `feed-server` pair uses the same private socket
+transport and MACs. It leases 10.0.2.15 to the application guest and
+10.0.2.2 to the peer running td-feed, the address admitted by the stock
+application manager. The local DHCP and DNS responder uses 10.0.2.1.
+Neither guest receives a default route.
+
 A receive thread stages one MTU-bounded frame and raises the shared IRQ to
 wake the vCPU. The vCPU services the posted RX ring on its next I/O exit.
 IRQ level changes, queue resets and frame delivery serialize on the same

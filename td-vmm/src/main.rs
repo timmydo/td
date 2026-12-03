@@ -79,7 +79,7 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--net isolated|pair-server|pair-client] [--cloud azure|ec2] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--screen SOCKET] [--keyboard SOCKET] [--serial-input SOCKET] [--memory-mib 256..4096]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--net isolated|pair-server|pair-client|feed-guest|feed-server] [--cloud azure|ec2] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--screen SOCKET] [--keyboard SOCKET] [--serial-input SOCKET] [--memory-mib 256..4096]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -118,6 +118,10 @@ fn run() -> io::Result<()> {
                 Some(role @ ("pair-server" | "pair-client")) => {
                     let fd = io::stdin().as_fd().try_clone_to_owned()?;
                     network::Nic::paired(UnixDatagram::from(fd), role == "pair-client")?
+                }
+                Some(role @ ("feed-guest" | "feed-server")) => {
+                    let fd = io::stdin().as_fd().try_clone_to_owned()?;
+                    network::Nic::feed_pair(UnixDatagram::from(fd), role == "feed-server")?
                 }
                 _ => return Err(usage()),
             });

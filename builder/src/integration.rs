@@ -6,8 +6,8 @@
 //! boot-path change (`affected::boot_path`) is named in its notes.
 
 use crate::native_tests::{
-    NATIVE_ADMIN, NATIVE_AUDIO, NATIVE_BOOTS, NATIVE_INSTALL, NATIVE_LIVE, NATIVE_MEDIA,
-    NATIVE_ROLLBACK, NATIVE_SERVER, NATIVE_UEFI,
+    NATIVE_ADMIN, NATIVE_AUDIO, NATIVE_BOOTS, NATIVE_INSTALL, NATIVE_INSTALL_SYSTEM, NATIVE_LIVE,
+    NATIVE_MEDIA, NATIVE_ROLLBACK, NATIVE_SERVER, NATIVE_UEFI,
 };
 use std::path::Path;
 use std::process::Command;
@@ -97,6 +97,11 @@ const STEPS: &[Step] = &[
                  Flathub applications the guests fetch",
     },
     Step {
+        name: NATIVE_INSTALL_SYSTEM,
+        argv: &[],
+        proves: "the installation service installs the full deployment from optical and raw media; signed applications run on the installed disk using a private KVM feed peer",
+    },
+    Step {
         name: "qemu-boot-system",
         argv: &["qemu-boot-system"],
         proves: "the system image boots to its services and session, installs Firefox \
@@ -114,11 +119,6 @@ const STEPS: &[Step] = &[
         name: "qemu-remote-desktop",
         argv: &["qemu-remote-desktop"],
         proves: "a primary SSH viewer launches and edits behind an enrolled console lock, and pauses for physical secure attention",
-    },
-    Step {
-        name: "qemu-install-system",
-        argv: &["qemu-install-system"],
-        proves: "the installer installs the system from its medium and it boots",
     },
 ];
 
@@ -243,8 +243,8 @@ fn tell_memo(root: &Path, eval: &str, name: &str, flag: &str, key: &str) {
 /// Run the steps with the evaluator at `eval`, each with its wall time, and
 /// record each in the check history. An oracle that passed before with
 /// every input it boots unchanged answers from the memo and boots nothing
-/// (`TD_CHECK_FULL` boots it anyway); when every oracle does, `warm` is
-/// skipped too. Each oracle is asked again when its step is reached, since
+/// (`TD_CHECK_FULL` boots it anyway). Warming supplies the native
+/// installed-system application boot. Each memo is queried at its step, since
 /// the boots before it can take an hour. A `warm` that does not pass stops
 /// the rest, which would fail or build cold on its account. The exit: 0
 /// when nothing failed and at least one oracle ran or answered,
@@ -255,17 +255,9 @@ pub(crate) fn run(root: &Path, eval: &str) -> i32 {
     if std::env::var_os("TD_CHECK_FULL").is_some() {
         println!(">> {GOAL}: TD_CHECK_FULL is set — every oracle boots, memo or not");
     }
-    let every_hit = STEPS
-        .iter()
-        .filter(|step| uses_image_memo(step.name))
-        .all(|step| matches!(ask_memo(root, eval, step.name), Memo::Hit(_)));
     let mut results: Vec<(&str, Outcome, Duration)> = Vec::new();
     for step in STEPS {
         let memo = match step.name {
-            "warm" if every_hit => {
-                println!(">> {GOAL}: warm skipped — every image oracle answers from the memo");
-                continue;
-            }
             name if uses_image_memo(name) => ask_memo(root, eval, name),
             _ => Memo::Unasked,
         };
@@ -498,7 +490,7 @@ mod tests {
         let all_gap = [
             ("warm", Outcome::Pass, s(1)),
             ("qemu-boot-system", gap, s(0)),
-            ("qemu-install-system", gap, s(0)),
+            ("qemu-remote-desktop", gap, s(0)),
         ];
         assert_eq!(verdict(&all_gap).1, td_engine::exit::EXIT_UNPROVISIONED);
         let manager_only = [
@@ -529,15 +521,16 @@ mod tests {
             (NATIVE_ADMIN, Outcome::Pass, s(1)),
             (NATIVE_LIVE, Outcome::Pass, s(1)),
             (NATIVE_AUDIO, Outcome::Pass, s(1)),
+            (NATIVE_INSTALL_SYSTEM, Outcome::Pass, s(1)),
             ("warm", Outcome::Pass, s(1)),
             ("qemu-boot-system", Outcome::Pass, s(600)),
-            ("qemu-install-system", gap, s(0)),
+            ("qemu-remote-desktop", gap, s(0)),
         ];
         let (line, code) = verdict(&one_ran);
         assert_eq!(code, 0);
         assert!(
             line.contains(
-                "of 16 oracle(s), 12 passed (0 from the memo), 1 unprovisioned, 0 failed, 3 not run"
+                "of 16 oracle(s), 13 passed (0 from the memo), 1 unprovisioned, 0 failed, 2 not run"
             ),
             "{line}"
         );
@@ -556,6 +549,7 @@ mod tests {
             NATIVE_ADMIN,
             NATIVE_LIVE,
             NATIVE_AUDIO,
+            NATIVE_INSTALL_SYSTEM,
         ] {
             let available: Vec<_> = one_ran.iter().copied().filter(|r| r.0 != missing).collect();
             assert_ne!(verdict(&available).1, 0);
@@ -587,12 +581,12 @@ mod tests {
             ("qemu-boot-audio-hotplug", Outcome::Memo, s(0)),
             ("qemu-remote-desktop", Outcome::Memo, s(0)),
             (NATIVE_LIVE, Outcome::Pass, s(0)),
-            ("qemu-install-system", Outcome::Memo, s(0)),
+            (NATIVE_INSTALL_SYSTEM, Outcome::Pass, s(0)),
         ];
         let (line, code) = verdict(&all_memo);
         assert_eq!(code, 0);
         assert!(
-            line.contains("15 passed (4 from the memo), 0 unprovisioned"),
+            line.contains("15 passed (3 from the memo), 0 unprovisioned"),
             "{line}"
         );
         assert_eq!(Outcome::Memo.word(), "memo");
@@ -652,7 +646,7 @@ mod tests {
             NATIVE_ADMIN,
             "qemu-remote-desktop",
             NATIVE_LIVE,
-            "qemu-install-system",
+            NATIVE_INSTALL_SYSTEM,
         ] {
             assert!(note.contains(name), "{note}");
         }

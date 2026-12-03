@@ -7,7 +7,7 @@ deployment publisher. Version 1's profile is active, which claims this:
 [MEDIA.md](MEDIA.md)), and that image installs td onto a disk through UEFI on KVM, as increment 7's end-to-end evidence shows. `native-boot-live` is
 that evidence, run on demand rather than by `check` or `ready`; it boots
 the medium as optical media, `./test-iso` boots it as optical media by hand,
-and `qemu-install-system` boots its own media both ways.
+and `native-install-system` boots its own media both ways.
 `native-boot-media` checks optical and raw-disk discovery on KVM. Version 1 fixes the keyboard layout at `us`: a choice of layout waits
 for a keyboard catalog, a later increment. From ENCRYPTION.md increment
 7, the selector's disk-recovery prompt reads the kernel's US keymap
@@ -1538,7 +1538,7 @@ will, which the caller that starts the service bounds.
 The service has an execution (DESIGN.md "Executing a consented
 installation") and opens the consent channel, so an execute td-authd answers
 with consent installs. Tests drive the core's two ends with fakes and the
-execution on a regular-file disk; `qemu-install-system` drives the service
+execution on a regular-file disk; `native-install-system` drives the service
 itself as root in a guest, as both of its peers, onto a disposable disk it
 then boots (td-install-qemu-test/DESIGN.md), and `qemu-install-encrypted`
 drives it under an emulated TPM with a display and keyboard, typing the
@@ -2383,7 +2383,7 @@ configuration, owned writable state, component health, the compositor and
 terminal, application workspace placement and browser support. The check
 also requires clean shutdown and an offline Btrfs check. It does not
 request the physical-input or audio-capture oracles.
-Use `qemu-install-system` for the optical/USB installation matrix and
+Use `native-install-system` for the optical and raw-disk installation matrix and
 `qemu-boot-system` for the longer install, update and recovery sequence.
 
 ## Installer-oracle failure diagnostics

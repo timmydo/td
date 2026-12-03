@@ -754,10 +754,6 @@ const ORACLES: &[(&str, &[&str])] = &[
             "td-editor",
         ],
     ),
-    (
-        "qemu-install-system",
-        &["system-x86-64", "td-install-qemu-test"],
-    ),
 ];
 
 fn oracle_targets(name: &str) -> Result<&'static [&'static str], String> {
@@ -930,26 +926,6 @@ pub fn qemu_admin_update_cli(args: &[String]) -> Result<(), String> {
 }
 
 /// Install the production system from an ISO inside a disposable QEMU machine.
-pub fn qemu_install_system_cli(args: &[String]) -> Result<(), String> {
-    const STEM: &str = "system-x86-64";
-    if args.len() > 1 || args.first().is_some_and(|value| value != STEM) {
-        return Err("usage: qemu-install-system [system-x86-64]".into());
-    }
-    oracle_host(true)?;
-    let targets = oracle_targets("qemu-install-system")?;
-    ensure_targets_provenance(targets)?;
-    let root = env::current_dir().map_err(|error| format!("current dir: {error}"))?;
-    let name = scratch_name("qemu-install-system", &[STEM]);
-    let runner = RecipeCheckRunner::new(root, &name)?
-        .with_streamed_progress()
-        .with_allowed_builds(oracle_reach(targets)?);
-    // Warm before unattended builds too; recipe admission remains authoritative.
-    if let Err(error) = crate::warm::preflight(&runner, targets) {
-        eprintln!("   [warm] {error} — continuing; the build reports what it cannot resolve");
-    }
-    let _lock = lock_ladder_for_run(&runner)?;
-    crate::checks::qemu_boot::install::run_system(&runner)
-}
 
 /// Install the production system device-bound from an ISO under the pinned
 /// swtpm (td-install/ENCRYPTION.md increment 5). Outside the integration
@@ -1072,6 +1048,7 @@ pub fn qemu_boot_system_cli(args: &[String]) -> Result<(), String> {
 pub fn native_boot_cli(command: &str, args: &[String]) -> Result<(), String> {
     let legacy = match command {
         "qemu-boot-audio" => Some(("native-boot-audio", "system-x86-64")),
+        "qemu-install-system" => Some(("native-install-system", "system-x86-64")),
         "qemu-boot-live" => Some(("native-boot-live", "system-x86-64")),
         "qemu-deploy-rollback" => Some(("native-deploy-rollback", "system-x86-64")),
         "qemu-boot" => Some(("native-boot-kernel", "linux-x86-64")),
@@ -1119,6 +1096,17 @@ pub fn native_boot_cli(command: &str, args: &[String]) -> Result<(), String> {
             "native-boot-audio" => (
                 &["system-x86-64", "td-btrfs", "td-jail-seccomp-probe"],
                 crate::checks::qemu_boot::run_audio,
+            ),
+            "native-install-system" => (
+                &[
+                    "system-x86-64",
+                    "td-install-qemu-test",
+                    "td-btrfs",
+                    "ovmf-test-firmware",
+                    "td-net",
+                    "td-netd",
+                ],
+                crate::checks::qemu_boot::install::run_system,
             ),
             "native-boot-live" => (
                 &[
@@ -10135,7 +10123,6 @@ chmod 755 '{}'
         );
         for harness in [
             "qemu_kernel_cli",
-            "qemu_install_system_cli",
             "qemu_boot_system_cli",
             "native_boot_cli",
             "qemu_boot_session_cli",
@@ -11583,7 +11570,6 @@ chmod 755 '{}'
             "qemu_boot_audio_hotplug_cli",
             "qemu_install_cli",
             "qemu_install_encrypted_cli",
-            "qemu_install_system_cli",
             "qemu_secret_cli",
             "qemu_secret_system_cli",
             "qemu_login_system_cli",
@@ -11800,7 +11786,7 @@ chmod 755 '{}'
             }
             seen += 1;
         }
-        assert!(seen >= 13, "{seen} boot commands");
+        assert!(seen >= 12, "{seen} boot commands");
     }
 
     /// A host oracle keys on its name, its accelerator and everything its
@@ -11837,10 +11823,10 @@ chmod 755 '{}'
         ] {
             assert!(names.contains(&name), "{name}: {names:?}");
         }
-        let install = parts("qemu-install-system");
+        let install = parts("qemu-remote-desktop");
         assert_ne!(verdict_key_of(&system), verdict_key_of(&install));
         assert!(oracle_targets("qemu-boot-nothing").is_err());
-        let stem = oracle_memo_stem("qemu-install-system");
+        let stem = oracle_memo_stem("qemu-remote-desktop");
         let key = verdict_key_of(&install);
         assert!(!runner.check_verdict_memoized(&stem, 0, &key));
         runner

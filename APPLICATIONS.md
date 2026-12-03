@@ -12526,14 +12526,16 @@ feed answer that fails a rule is a refusal, not a reason to ask Flathub.
 The feed is trusted for freshness and availability, never integrity:
 whoever runs it can hold a store at any Flathub-signed commit at or
 above its floor, which on a fresh store is any such commit, so a feed
-belongs to the host that runs the guest. Each oracle boot whose line
-carries the autotest token, live ones aside, gets a private `td-feed
+belongs to the host that runs the guest. The installed-system oracle snapshots the declared refs into a private
+td-vmm feed guest. Its client reaches only that peer over a socketpair.
+Each QEMU oracle boot whose line carries the autotest token, live ones
+aside, gets a private `td-feed
 serve` of that feed for its lifetime, QEMU's user-mode NIC with no
 inbound forward, and `td.feed=http://10.0.2.2:PORT`; the boot's host
 ceiling and the greeter's horizon each grow by the 900-second fetch, and
 the fixture volumes by 4 GiB of cache. `./update`'s warm does not
 export, so a system update needs no Flathub. The cost is that oracles
-need the network at warm time, their guests have the NIC's public reach,
+need the network at warm time, QEMU user-mode guests have public reach,
 and the Firefox version they test floats with Flathub, which the oracle
 memo does not see.
 

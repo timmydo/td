@@ -1107,7 +1107,7 @@ assert equality against `/proc/self/status`.
   connection that failed offers nothing, so it cannot pass.
   `TD-SU-ABSENT` prints once a listing of `/bin` holds `sh` and no `su`,
   so a dangling link counts as present. Either failure fails the
-  deployment's health; `qemu-boot-system` and `qemu-install-system`
+  deployment's health; `qemu-boot-system` and `native-install-system`
   require both markers. A recipe unit test pins root's generated record
   and that only the primary's field is empty, and a host test pins that
   the fixture's private and public halves are one key with that

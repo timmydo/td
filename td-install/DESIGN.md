@@ -1281,7 +1281,7 @@ channel, so it runs once td-authd answers a review with consent. The kernel
 check binds the ESP to the approved manifest; the remaining payloads
 are td-boot's to verify as it publishes them. The execution's own path past
 the loop attach, which unprivileged tests cannot reach, is
-`qemu-install-system`'s: the guest drives the service as root and boots the
+`native-install-system`'s: the guest drives the service as root and boots the
 disk it installed.
 
 ### Full-system volume consumers
@@ -2260,49 +2260,40 @@ both media attachments. Each NVMe controller has one namespace; the
 second detached boot must move from nvme0n1p2 to nvme1n1p2. The kernel
 pins its PCI NVMe driver and core built-in, enables message-signaled
 interrupts and disables multipath. MSI/MSI-X is selected for the whole PCI
-profile; NVMe can also fall back to INTx. The virtio/AHCI desktop matrix
+profile; NVMe can also fall back to INTx. The native virtio desktop and the separate AHCI installer diagnostic
 therefore validates the kernel change as well. This tests SATA and NVMe paths
 under QEMU, not physical-device or ThinkPad compatibility.
 
-`td-recipe-eval qemu-install-system [system-x86-64]` uses the same live
-fixture to install the built system deployment and its verified selector.
-The same ISO installs through optical and USB media onto both virtio and
-AHCI targets with 512-byte sectors. Each of the four installations cold-
-boots twice with the ISO detached; the second boot places a blank disk
-on the same bus before the installed disk. Target and decoy retain their
-bus throughout; the host requires vda2/vdb2 for virtio and sda2/sdb2 for
-AHCI. Each boot must bind the planned UUID before selecting the exact
-deployment, reach the greeter, prove immutable root/configuration
-and writable owned state, complete compositor modesetting and page
-flips, and acknowledge deployment health. First-boot identity must
-become stable on the second boot, with the same SSH host-key
-fingerprint, while all four independently installed machines must have
-pairwise different fingerprints. Missing bookkeeping and exhausted
-attempts refuse. The host terminates QEMU immediately after the health
-marker, then starts a new firmware process for the next boot. This
-exercises durability before acknowledgement across abrupt termination;
-it does not exercise the installed session's orderly shutdown path.
+The `native-install-system` integration step uses the same live fixture
+to install the built system deployment and its verified selector. Pinned
+OVMF boots the same ISO once as optical media and once as a read-only
+raw disk. Each installation writes a fresh 512-byte-sector virtio disk.
+Each disk then boots twice with the installer detached, first as vda2 and
+then as vdb2 behind a blank disk. Each boot must bind its planned UUID
+before selecting the exact deployment, reach the greeter, prove immutable
+root and configuration and writable owned state, complete compositor
+modesetting and page flips, and acknowledge deployment health. The host
+terminates each cold boot after acknowledgement. The two boots must share
+a machine identity and SSH host key, and the two independent installations
+must have distinct identities.
 
-After both cold boots validate, remove that installation's private target
-and decoy; only bounded captured identity evidence remains for later
-comparisons. Removal errors fail the oracle. The shared ISO and source
-stay until the matrix ends, and the scratch guard also cleans up on error.
-
-All twelve boots run with 2 GiB RAM and networking disabled. Private target
-capacity is at least 6 GiB, or the payload size plus 2 GiB and partition
-headroom rounded up to the partition alignment, whichever is larger. This
-is diagnostic sizing, not admission of an operator-owned disk. The default
-per-boot deadline is 900 seconds. The host prints each installation and
-cold boot duration from its QEMU runner. A positive `TD_QEMU_BOOT_TIMEOUT_SECS`
-overrides it. The diagnostic accepts no destination operand and does not
-enter the shipped closure.
-It retains the stock system's account defaults: username/PIN selection,
-production consent and hardware support remain separate milestones.
+The raw-media installation also boots its selector directly with the autotest
+options on that same disk. Its private network connects to a second KVM
+guest serving the warmed application refs and objects through td-net.
+The oracle requires the installed time zone, application startup, root SSH
+refusal, the same machine identity, and guest-initiated clean shutdown.
+Installation and detached firmware boots run offline. The host removes
+each private target and decoy after use. Target capacity is at least
+6 GiB, or the payload plus 2 GiB and aligned partition headroom. A
+positive `TD_QEMU_BOOT_TIMEOUT_SECS` overrides the default 900-second
+installation and detached-boot deadline. The diagnostic takes no
+destination operand. Run it directly after warming the feed with
+`td-recipe-eval native-install-system /absolute/path/to/td-vmm`.
 
 `td-recipe-eval qemu-install-encrypted --tpm /absolute/path/to/swtpm` is
 "Device-bound formatting"'s oracle, outside the integration tier
 (ENCRYPTION.md "Acceptance evidence"); without `--tpm` it is an
-unprovisioned host gap (exit 69). It builds what `qemu-install-system`
+unprovisioned host gap (exit 69). It builds what `native-install-system`
 builds and boots the same live fixture through optical firmware media
 onto a fresh 512-byte virtio target, each
 leg from its own ISO and firmware variables, the emulated TPM a tpm-tis
