@@ -127,6 +127,7 @@ fn only_the_kvm_module_owns_raw_resources() {
             "block.rs",
             "boot.rs",
             "firmware.rs",
+            "keyboard.rs",
             "kvm.rs",
             "main.rs",
             "network.rs",

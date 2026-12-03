@@ -286,6 +286,7 @@ pub(super) fn execute(
     bus: crate::virtio::Bus,
     control: Option<&std::path::Path>,
     screen: Option<&std::path::Path>,
+    keyboard: Option<&std::path::Path>,
 ) -> io::Result<()> {
     let kvm = OpenOptions::new()
         .read(true)
@@ -343,16 +344,31 @@ pub(super) fn execute(
     if let Some(path) = screen {
         crate::screen::listen(path, ram.1.try_clone()?, crate::screen::base(ram.0.len)?)?;
     }
+    let key_socket = keyboard.map(crate::keyboard::endpoint).transpose()?;
     let receiver = bus.receiver()?;
     let firmware = matches!(boot, Boot::Ovmf(_))
         .then(|| crate::firmware::Platform::new(ram.0.len, bus.boot_order));
     let shared = SharedBus {
         bus: std::sync::Mutex::new(bus),
+        keyboard: key_socket
+            .as_ref()
+            .map(|_| crate::keyboard::Keyboard::default()),
         consumed: std::sync::Condvar::new(),
         stopped: std::sync::atomic::AtomicBool::new(false),
     };
     let mem = &ram.1;
     std::thread::scope(|scope| {
+        let _stop = StopReceivers(&shared);
+        if let (Some(keys), Some(socket)) = (&shared.keyboard, key_socket) {
+            std::thread::Builder::new().spawn_scoped(scope, || {
+                if let Err(e) = keys.listen(socket, &shared.stopped, |level| {
+                    set_irq(&vm, [1, u32::from(level)])
+                }) {
+                    eprintln!("td-vmm: keyboard receiver: {e}");
+                    std::process::exit(1);
+                }
+            })?;
+        }
         if let Some(socket) = receiver {
             std::thread::Builder::new().spawn_scoped(scope, || {
                 if let Err(e) = shared.listen(socket, &vm) {
@@ -361,17 +377,25 @@ pub(super) fn execute(
                 }
             })?;
         }
-        let result = run_cpu(&cpu, &vm, &mut run, mem, &shared, firmware);
-        let _guard = shared.lock()?;
-        shared
-            .stopped
-            .store(true, std::sync::atomic::Ordering::Release);
-        shared.consumed.notify_all();
-        result
+        run_cpu(&cpu, &vm, &mut run, mem, &shared, firmware)
     })
 }
 
+// Every exit from the scope body must release the threads it will join,
+// including failure to start a second receiver.
+struct StopReceivers<'a>(&'a SharedBus);
+impl Drop for StopReceivers<'_> {
+    fn drop(&mut self) {
+        let _guard = self.0.bus.lock().unwrap_or_else(|e| e.into_inner());
+        self.0
+            .stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.0.consumed.notify_all();
+    }
+}
+
 struct SharedBus {
+    keyboard: Option<crate::keyboard::Keyboard>,
     bus: std::sync::Mutex<crate::virtio::Bus>,
     consumed: std::sync::Condvar,
     stopped: std::sync::atomic::AtomicBool,
@@ -498,6 +522,13 @@ fn run_cpu(
                                     });
                             }
                             0x64 if direction == 1 && *value == 0xfe => return console.flush(),
+                            0x60 | 0x64 => {
+                                if let Some(keys) = &shared.keyboard {
+                                    keys.port(port, direction == 0, value, |level| {
+                                        set_irq(vm, [1, u32::from(level)])
+                                    })?;
+                                }
+                            }
                             _ => {}
                         }
                     }

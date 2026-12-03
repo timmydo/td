@@ -5,6 +5,7 @@ compile_error!("td-vmm requires x86-64 Linux");
 mod block;
 mod boot;
 mod firmware;
+mod keyboard;
 mod kvm;
 mod network;
 mod optical;
@@ -46,7 +47,7 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--net isolated|pair-server|pair-client] [--cloud azure|ec2] [--control SOCKET] [--screen SOCKET] [--memory-mib 256..2048]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--net isolated|pair-server|pair-client] [--cloud azure|ec2] [--control SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--memory-mib 256..2048]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -59,6 +60,7 @@ fn run() -> io::Result<()> {
     let mut cloud = None;
     let mut control = None;
     let mut screen = None;
+    let mut keyboard = None;
     let mut memory_mib = None;
     while let Some(flag) = args.next() {
         let path = args.next().ok_or_else(usage)?;
@@ -105,6 +107,8 @@ fn run() -> io::Result<()> {
                 Some("4096") => 4096,
                 _ => return Err(usage()),
             });
+        } else if flag == "--keyboard" && first != "--ovmf" && keyboard.is_none() {
+            keyboard = Some(path);
         } else if flag == "--screen" && first != "--ovmf" && screen.is_none() {
             screen = Some(path);
         } else if flag == "--control" && control.is_none() {
@@ -167,6 +171,7 @@ fn run() -> io::Result<()> {
         bus,
         control.as_deref().map(Path::new),
         screen.as_deref().map(Path::new),
+        keyboard.as_deref().map(Path::new),
     )
 }
 

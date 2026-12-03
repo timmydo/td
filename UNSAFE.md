@@ -4434,6 +4434,9 @@ memfd in slot one with KVM_MEM_READONLY, ending at 4 GiB. Its mapping
 outlives the VM. The VMX identity map is at 0xff7fc000 and the three
 TSS pages start at 0xff7fd000, below either supported ROM.
 The monitor drives COM1 IRQ 4 and the shared virtio disk and network interrupt on IRQ 11.
+The optional i8042 keyboard uses IRQ 1. Its receive thread can change
+that line under the same controller lock as the vCPU port handler.
+It receives neither a vCPU descriptor nor access to guest memory.
 The mapping and descriptor lifetimes and the guest interface are specified
 in `td-vmm/DESIGN.md`.
 
