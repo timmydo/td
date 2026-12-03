@@ -1,27 +1,16 @@
 //! A single untranslated AT keyboard on an i8042 controller.
-use crate::invalid;
+use crate::{invalid, INPUT_WAIT};
 use std::{
     io,
-    os::unix::{fs::PermissionsExt, net::UnixDatagram},
-    path::Path,
+    os::unix::net::UnixDatagram,
     sync::{
         atomic::{AtomicBool, Ordering},
         Condvar, Mutex, MutexGuard,
     },
-    time::Duration,
 };
 
-const WAIT: Duration = Duration::from_millis(100);
 const AUX_DISABLED: u8 = 0x20;
 const KBD_DISABLED: u8 = 0x10;
-
-pub(super) fn endpoint(path: &Path) -> io::Result<UnixDatagram> {
-    td_fs::check_private_socket_parent(path)?;
-    let socket = UnixDatagram::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    socket.set_read_timeout(Some(WAIT))?;
-    Ok(socket)
-}
 
 #[derive(Default)]
 pub(super) struct Keyboard {
@@ -65,23 +54,8 @@ impl Keyboard {
     ) -> io::Result<()> {
         let mut message = [0; 3];
         while !stopped.load(Ordering::Acquire) {
-            let (flags, code) = match socket.recv(&mut message) {
-                Ok(2) => {
-                    let [flags, code, _] = message;
-                    (flags, code)
-                }
-                Ok(_) => continue,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock
-                            | io::ErrorKind::TimedOut
-                            | io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    continue
-                }
-                Err(e) => return Err(e),
+            let &[flags, code] = crate::receive_input(&socket, &mut message)? else {
+                continue;
             };
             if flags > 3 || !(1..=0x83).contains(&code) {
                 continue;
@@ -100,7 +74,7 @@ impl Keyboard {
                 }
                 (state, _) = self
                     .space
-                    .wait_timeout(state, WAIT)
+                    .wait_timeout(state, INPUT_WAIT)
                     .map_err(|_| invalid("keyboard lock poisoned"))?;
             }
         }

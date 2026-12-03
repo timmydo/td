@@ -14,9 +14,39 @@ mod serial;
 mod virtio;
 
 use std::{
-    env, fs::File, io, os::fd::AsFd, os::unix::ffi::OsStrExt, os::unix::net::UnixDatagram,
-    path::Path, process::ExitCode,
+    env, fs::File, io, os::fd::AsFd, os::unix::ffi::OsStrExt, os::unix::fs::PermissionsExt,
+    os::unix::net::UnixDatagram, path::Path, process::ExitCode,
 };
+
+const INPUT_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+fn input_endpoint(path: &Path) -> io::Result<UnixDatagram> {
+    td_fs::check_private_socket_parent(path)?;
+    let socket = UnixDatagram::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    socket.set_read_timeout(Some(INPUT_WAIT))?;
+    Ok(socket)
+}
+
+/// Receive one input datagram with a spare byte to reject truncated records.
+/// Empty output lets the worker check for shutdown after a read timeout.
+fn receive_input<'a>(socket: &UnixDatagram, buffer: &'a mut [u8]) -> io::Result<&'a [u8]> {
+    match socket.recv(buffer) {
+        Ok(n) if n < buffer.len() => buffer
+            .get(..n)
+            .ok_or_else(|| invalid("input datagram length")),
+        Ok(_) => Ok(&[]),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            Ok(&[])
+        }
+        Err(e) => Err(e),
+    }
+}
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -47,7 +77,7 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--net isolated|pair-server|pair-client] [--cloud azure|ec2] [--control SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--memory-mib 256..2048]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--net isolated|pair-server|pair-client] [--cloud azure|ec2] [--control SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--serial-input SOCKET] [--memory-mib 256..2048]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -61,6 +91,7 @@ fn run() -> io::Result<()> {
     let mut control = None;
     let mut screen = None;
     let mut keyboard = None;
+    let mut serial_input = None;
     let mut memory_mib = None;
     while let Some(flag) = args.next() {
         let path = args.next().ok_or_else(usage)?;
@@ -107,6 +138,8 @@ fn run() -> io::Result<()> {
                 Some("4096") => 4096,
                 _ => return Err(usage()),
             });
+        } else if flag == "--serial-input" && serial_input.is_none() {
+            serial_input = Some(path);
         } else if flag == "--keyboard" && first != "--ovmf" && keyboard.is_none() {
             keyboard = Some(path);
         } else if flag == "--screen" && first != "--ovmf" && screen.is_none() {
@@ -172,6 +205,7 @@ fn run() -> io::Result<()> {
         control.as_deref().map(Path::new),
         screen.as_deref().map(Path::new),
         keyboard.as_deref().map(Path::new),
+        serial_input.as_deref().map(Path::new),
     )
 }
 

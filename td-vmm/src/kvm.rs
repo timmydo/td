@@ -1,5 +1,5 @@
 //! Linux x86-64 KVM ABI. One thread owns the vCPU and every mapping.
-use crate::{boot, invalid, serial::Uart};
+use crate::{boot, invalid};
 use std::{
     fs::{File, OpenOptions},
     io::{self, Write},
@@ -287,6 +287,7 @@ pub(super) fn execute(
     control: Option<&std::path::Path>,
     screen: Option<&std::path::Path>,
     keyboard: Option<&std::path::Path>,
+    serial_input: Option<&std::path::Path>,
 ) -> io::Result<()> {
     let kvm = OpenOptions::new()
         .read(true)
@@ -344,12 +345,14 @@ pub(super) fn execute(
     if let Some(path) = screen {
         crate::screen::listen(path, ram.1.try_clone()?, crate::screen::base(ram.0.len)?)?;
     }
-    let key_socket = keyboard.map(crate::keyboard::endpoint).transpose()?;
+    let key_socket = keyboard.map(crate::input_endpoint).transpose()?;
+    let serial_socket = serial_input.map(crate::input_endpoint).transpose()?;
     let receiver = bus.receiver()?;
     let firmware = matches!(boot, Boot::Ovmf(_))
         .then(|| crate::firmware::Platform::new(ram.0.len, bus.boot_order));
     let shared = SharedBus {
         bus: std::sync::Mutex::new(bus),
+        serial: crate::serial::Port::default(),
         keyboard: key_socket
             .as_ref()
             .map(|_| crate::keyboard::Keyboard::default()),
@@ -365,6 +368,16 @@ pub(super) fn execute(
                     set_irq(&vm, [1, u32::from(level)])
                 }) {
                     eprintln!("td-vmm: keyboard receiver: {e}");
+                    std::process::exit(1);
+                }
+            })?;
+        }
+        if let Some(socket) = serial_socket {
+            std::thread::Builder::new().spawn_scoped(scope, || {
+                if let Err(e) = shared.serial.listen(socket, &shared.stopped, |level| {
+                    set_irq(&vm, [4, u32::from(level)])
+                }) {
+                    eprintln!("td-vmm: serial receiver: {e}");
                     std::process::exit(1);
                 }
             })?;
@@ -395,6 +408,7 @@ impl Drop for StopReceivers<'_> {
 }
 
 struct SharedBus {
+    serial: crate::serial::Port,
     keyboard: Option<crate::keyboard::Keyboard>,
     bus: std::sync::Mutex<crate::virtio::Bus>,
     consumed: std::sync::Condvar,
@@ -455,7 +469,6 @@ fn run_cpu(
     shared: &SharedBus,
     mut firmware: Option<crate::firmware::Platform>,
 ) -> io::Result<()> {
-    let mut uart = Uart::default();
     let mut console = io::stdout().lock();
     let mut clock_select = 0u8;
     loop {
@@ -504,13 +517,13 @@ fn run_cpu(
                     if let [value] = word {
                         match port {
                             0x3f8..=0x3ff => {
-                                if direction == 0 {
-                                    *value = uart.read(port);
-                                } else {
-                                    uart.write(port, *value, &mut console)?;
-                                }
-                                let irq = [4u32, u32::from(uart.irq())];
-                                set_irq(vm, irq)?;
+                                shared.serial.port(
+                                    port,
+                                    direction == 0,
+                                    value,
+                                    &mut console,
+                                    |level| set_irq(vm, [4, u32::from(level)]),
+                                )?;
                             }
                             0x70 if direction == 1 => clock_select = *value & 0x7f,
                             0x71 if direction == 0 => {

@@ -56,6 +56,15 @@ typematic commands are acknowledged. The caller supplies repeated presses.
 The endpoint lifetime and directory requirements match the screen.
 The keyboard socket carries no pointer events or VM control commands.
 
+With `--serial-input SOCKET`, COM1 also receives the bytes of each
+datagram on a private mode-0600 Unix socket. A datagram can hold up to
+4096 bytes. Oversized datagrams are discarded whole. Linux reads the
+bytes in order from ttyS0. The receiver holds up to 16 bytes with the
+FIFO enabled and one otherwise. The socket worker waits for space.
+A nonempty FIFO below its programmed trigger reports the receive
+timeout interrupt immediately. Output still goes to standard output.
+Serial input works independently of the paired Ethernet link.
+
 ## UEFI boot
 
 With a sandbox KVM grant and the code, variables template and disk available
@@ -251,7 +260,7 @@ The guest has no access to this host endpoint.
 Only `src/kvm.rs` can enter the kernel through raw calls, adopt a newly
 created descriptor, or borrow a mapping as bytes. It opens the fixed
 `/dev/kvm` path without following its final link, verifies character
-device 10:232 and API 12, and passes only value-pinned requests. Only the vCPU thread enters the vCPU. The link and keyboard receivers can set their respective VM IRQ levels. The registered RAM mapping outlives
+device 10:232 and API 12, and passes only value-pinned requests. Only the vCPU thread enters the vCPU. The link, keyboard and serial receivers can set their respective VM IRQ levels. The registered RAM mapping outlives
 both descriptors. Userspace borrows RAM before registration and the
 vCPU run page between synchronous runs. All exit-data ranges are checked
 against the mapping. The optional disk is an explicitly named regular file. Virtio uses

@@ -4437,6 +4437,8 @@ The monitor drives COM1 IRQ 4 and the shared virtio disk and network interrupt o
 The optional i8042 keyboard uses IRQ 1. Its receive thread can change
 that line under the same controller lock as the vCPU port handler.
 It receives neither a vCPU descriptor nor access to guest memory.
+The optional COM1 receiver has the same limits and drives IRQ 4
+under the UART lock shared with the vCPU port handler.
 The mapping and descriptor lifetimes and the guest interface are specified
 in `td-vmm/DESIGN.md`.
 
