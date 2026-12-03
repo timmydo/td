@@ -22,8 +22,11 @@ the Linux boot parameters in ESI and the protected-mode payload at
 its preferred address (its linked address for a fixed kernel). The loader prepares a zeroed parameter page, a bounded command
 line, an E820 memory map and a page-aligned initramfs below the kernel's
 address limit in guest RAM. The default is 256 MiB. `--memory-mib N` accepts 256
-through 2048 MiB. The E820 map, initramfs placement, KVM memory slot and
-virtio address checks all use that machine's RAM size. Both input files
+through 4096 MiB for the live desktop and installed system fixtures.
+Up to 3 GiB is low RAM. Additional memory starts at guest address 4 GiB.
+E820 and the firmware CMOS registers describe the two ranges. KVM registers
+them separately, and virtio rejects rings or descriptors in the PCI hole.
+The initramfs stays in low memory. Both input files
 are read only. The guest can address only its own memory. KVM supplies the PIC,
 IOAPIC, local APIC and PIT. A read-only CMOS clock supplies UTC. COM1 provides transmit and its IRQ on line
 4. The machine terminates on a guest keyboard-controller reset. A KVM
@@ -32,7 +35,7 @@ shutdown exit, including a triple fault, is an error.
 The ABI follows the [Linux x86 boot protocol](https://docs.kernel.org/arch/x86/boot.html)
 and the [Linux KVM API](https://docs.kernel.org/virt/kvm/api.html).
 
-With direct boot, `--screen SOCKET` reserves the top 4 MiB of guest RAM
+With direct boot, `--screen SOCKET` reserves the top 4 MiB of low guest RAM
 for a 1280 × 800, 32-bit BGRX framebuffer. The Linux boot parameters
 describe its layout and E820 reservation. Linux can use simpledrm from
 the selector through kexec into the deployed kernel. A connection to

@@ -77,7 +77,7 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--net isolated|pair-server|pair-client] [--cloud azure|ec2] [--control SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--serial-input SOCKET] [--memory-mib 256..2048]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--net isolated|pair-server|pair-client] [--cloud azure|ec2] [--control SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--serial-input SOCKET] [--memory-mib 256..4096]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -150,7 +150,7 @@ fn run() -> io::Result<()> {
             let mib = path
                 .to_str()
                 .and_then(|v| v.parse::<usize>().ok())
-                .filter(|mib| (256..=2048).contains(mib))
+                .filter(|mib| (256..=4096).contains(mib))
                 .ok_or_else(usage)?;
             memory_mib = Some(mib);
         } else {
@@ -183,7 +183,12 @@ fn run() -> io::Result<()> {
     if ovmf {
         bus.enable_firmware_chipset();
     }
-    let mut memory = kvm::Ram::new(memory_mib.unwrap_or(256) << 20)?;
+    let bytes = memory_mib.unwrap_or(256) << 20;
+    let mut memory = kvm::Ram::new(if bytes > boot::LOW_LIMIT {
+        boot::HIGH_BASE + (bytes - boot::LOW_LIMIT)
+    } else {
+        bytes
+    })?;
     let boot = if ovmf {
         kvm::Boot::Ovmf(firmware::load(Path::new(&second), Path::new(&third))?)
     } else {

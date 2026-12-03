@@ -313,12 +313,29 @@ pub(super) fn execute(
         KVM_SET_IDENTITY_MAP_ADDR,
         input::<KVM_SET_IDENTITY_MAP_ADDR, _>(&identity),
     )?;
-    let region = [0u64, 0, ram.0.len as u64, ram.0.address.as_ptr() as u64];
-    ioctl(
-        &vm,
-        KVM_SET_USER_MEMORY_REGION,
-        input::<KVM_SET_USER_MEMORY_REGION, _>(&region),
-    )?;
+    let low_end = ram.0.len.min(crate::boot::LOW_LIMIT);
+    for (slot, start, length) in [
+        (0, 0, low_end),
+        (
+            2,
+            crate::boot::HIGH_BASE,
+            ram.0.len.saturating_sub(crate::boot::HIGH_BASE),
+        ),
+    ] {
+        if length != 0 {
+            let region = [
+                slot,
+                start as u64,
+                length as u64,
+                ram.0.address.as_ptr().wrapping_add(start) as u64,
+            ];
+            ioctl(
+                &vm,
+                KVM_SET_USER_MEMORY_REGION,
+                input::<KVM_SET_USER_MEMORY_REGION, _>(&region),
+            )?;
+        }
+    }
     if let Boot::Ovmf(rom) = &boot {
         // Second slot, KVM_MEM_READONLY, ending immediately below 4 GiB.
         let region = [
@@ -343,7 +360,7 @@ pub(super) fn execute(
         crate::listen_control(path)?;
     }
     if let Some(path) = screen {
-        crate::screen::listen(path, ram.1.try_clone()?, crate::screen::base(ram.0.len)?)?;
+        crate::screen::listen(path, ram.1.try_clone()?, crate::screen::base(low_end)?)?;
     }
     let key_socket = keyboard.map(crate::input_endpoint).transpose()?;
     let serial_socket = serial_input.map(crate::input_endpoint).transpose()?;

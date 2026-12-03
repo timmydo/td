@@ -93,23 +93,32 @@ pub(super) struct Platform {
     start: Instant,
     boot_order: Option<&'static BootOrder>,
     extended: [u8; 2],
+    above_4g: [u8; 4],
     selector: u16,
     cursor: usize,
 }
 impl Platform {
-    pub(super) fn new(ram_bytes: usize, boot_order: Option<&'static BootOrder>) -> Self {
+    pub(super) fn new(address_end: usize, boot_order: Option<&'static BootOrder>) -> Self {
         Self {
             start: Instant::now(),
             boot_order,
-            extended: ((ram_bytes.saturating_sub(16 << 20) >> 16) as u16).to_le_bytes(),
+            extended: ((address_end
+                .min(crate::boot::LOW_LIMIT)
+                .saturating_sub(16 << 20)
+                >> 16) as u16)
+                .to_le_bytes(),
+            above_4g: ((address_end.saturating_sub(crate::boot::HIGH_BASE) >> 16) as u32)
+                .to_le_bytes(),
             selector: 0,
             cursor: 0,
         }
     }
     pub(super) fn memory_cmos(&self, index: u8) -> Option<u8> {
-        self.extended
-            .get(usize::from(index.checked_sub(0x34)?))
-            .copied()
+        match index {
+            0x34..=0x35 => self.extended.get(usize::from(index - 0x34)).copied(),
+            0x5b..=0x5d => self.above_4g.get(usize::from(index - 0x5b)).copied(),
+            _ => None,
+        }
     }
 
     pub(super) fn port(&mut self, port: u16, word: &mut [u8], read: bool) {
@@ -209,6 +218,19 @@ mod tests {
             (Some(0), Some(0x7f))
         );
         assert_eq!(pc.memory_cmos(0x36), None);
+        let large = Platform::new(crate::boot::HIGH_BASE + (1 << 30), None);
+        assert_eq!(
+            (large.memory_cmos(0x34), large.memory_cmos(0x35)),
+            (Some(0), Some(0xbf))
+        );
+        assert_eq!(
+            (
+                large.memory_cmos(0x5b),
+                large.memory_cmos(0x5c),
+                large.memory_cmos(0x5d)
+            ),
+            (Some(0), Some(0x40), Some(0))
+        );
         for (selector, expected) in [
             (0u16, b"QEMU\0".as_slice()),
             (5, &[1, 0, 0]),

@@ -466,7 +466,10 @@ pub(super) struct Descriptor {
 }
 
 fn checked(ram_size: u64, addr: u64, n: usize) -> io::Result<()> {
-    if addr.checked_add(n as u64).is_none_or(|end| end > ram_size) {
+    if addr.checked_add(n as u64).is_none_or(|end| {
+        end > ram_size
+            || (end > crate::boot::LOW_LIMIT as u64 && addr < crate::boot::HIGH_BASE as u64)
+    }) {
         Err(invalid("virtio address outside guest RAM"))
     } else {
         Ok(())
@@ -500,6 +503,25 @@ fn value(b: &[u8]) -> io::Result<u32> {
 mod tests {
     use super::*;
     use std::fs;
+    #[test]
+    fn dma_accepts_each_ram_bank_and_rejects_the_aperture() {
+        let low = crate::boot::LOW_LIMIT as u64;
+        let high = crate::boot::HIGH_BASE as u64;
+        let end = high + (1 << 30);
+        for (address, count) in [(low - 1, 1), (high, 4096), (end - 4096, 4096)] {
+            assert!(checked(end, address, count).is_ok());
+        }
+        for (address, count) in [
+            (low - 1, 2),
+            (low, 1),
+            (high - 1, 2),
+            (end, 1),
+            (u64::MAX, 2),
+        ] {
+            assert!(checked(end, address, count).is_err());
+        }
+    }
+
     #[test]
     fn staged_frame_wakes_the_guest_then_dma_precedes_isr_acknowledgement() -> io::Result<()> {
         use std::os::unix::net::UnixDatagram;

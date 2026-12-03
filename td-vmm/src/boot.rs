@@ -9,6 +9,8 @@ pub(super) const PARAMS: usize = 0x7000;
 pub(super) const GDT: usize = 0x500;
 const CMDLINE: usize = 0x20000;
 const HIGH_RAM: usize = 0x100000;
+pub(super) const LOW_LIMIT: usize = 3 << 30;
+pub(super) const HIGH_BASE: usize = 4 << 30;
 
 fn region(bytes: &mut [u8], start: usize, size: usize) -> io::Result<&mut [u8]> {
     bytes
@@ -80,10 +82,12 @@ pub(super) fn load(
     }
     let footprint = u32::from_le_bytes(field(&header, 0x260)?) as usize;
     let initrd_max = u32::from_le_bytes(field(&header, 0x22c)?) as usize;
+    let high_bytes = ram.len().saturating_sub(HIGH_BASE);
+    let low_end = ram.len().min(LOW_LIMIT);
     let ram_len = if screen {
-        crate::screen::base(ram.len())?
+        crate::screen::base(low_end)?
     } else {
-        ram.len()
+        low_end
     };
     let initrd_addr = ram_len
         .min(initrd_max + 1)
@@ -130,7 +134,7 @@ pub(super) fn load(
         put(ram, PARAMS + 0x24, &((WIDTH * 4) as u16).to_le_bytes())?;
         put(ram, PARAMS + 0x26, &[8, 16, 8, 8, 8, 0, 8, 24])?;
     }
-    let entries = if screen { 4 } else { 3 };
+    let entries = 3 + u8::from(screen) + u8::from(high_bytes != 0);
     put(ram, PARAMS + 0x1e8, &[entries])?;
     for (i, (base, len, kind)) in [
         (0u64, 0x9fc00u64, 1u32),
@@ -142,10 +146,19 @@ pub(super) fn load(
                 .ok_or_else(|| invalid("missing high RAM"))? as u64,
             1,
         ),
-        (ram_len as u64, crate::screen::RESERVATION as u64, 2),
+        (
+            ram_len as u64,
+            if screen {
+                crate::screen::RESERVATION as u64
+            } else {
+                0
+            },
+            2,
+        ),
+        (HIGH_BASE as u64, high_bytes as u64, 1),
     ]
     .into_iter()
-    .take(usize::from(entries))
+    .filter(|(_, len, _)| *len != 0)
     .enumerate()
     {
         let p = PARAMS + 0x2d0 + i * 20;

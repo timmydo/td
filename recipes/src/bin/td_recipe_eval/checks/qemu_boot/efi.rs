@@ -27,11 +27,16 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
     let boot = |phase: &str, primary: &Path, access: &str, with_fallback: bool, marker: &str| {
         println!("   [native-boot-uefi] {phase}");
         let mut command = Command::new(vmm);
+        let memory = if marker == FALLBACK_MARKER {
+            "4096"
+        } else {
+            "512"
+        };
         command
             .arg("--ovmf")
             .arg(&code)
             .arg(&vars)
-            .args(["--memory-mib", "512", access])
+            .args(["--memory-mib", memory, access])
             .arg(primary);
         if with_fallback {
             command.arg("--seed-ro").arg(&fallback);
@@ -97,7 +102,13 @@ fn fallback_initramfs(source: &Path, destination: &Path) -> Result<(), String> {
     let length = usize::try_from(length)
         .map_err(|e| native_console::error("fallback initramfs length", e))?;
     let init = td_engine::allocation::format(format_args!(
-        "#!/bin/sh\necho {FALLBACK_MARKER}\nexec /bin/td-init reboot -f\n"
+        "#!/bin/sh\nset -e\n/bin/td-util mkdir -p /proc\n/bin/td-init mount -t proc proc /proc\n\
+         while read -r field value unit; do\n\
+           if [ \"$field\" = MemTotal: ] && [ \"$unit\" = kB ] && [ \"$value\" -gt 3670016 ]; then\n\
+             echo {FALLBACK_MARKER}\n\
+             break\n\
+           fi\n\
+         done < /proc/meminfo\nexec /bin/td-init reboot -f\n"
     ))
     .map_err(|_| String::new())?;
     let archive = cpio::build(&[Entry {
