@@ -1684,7 +1684,7 @@ pub(crate) fn validate_and_render(
     report: &SupportReport,
     sandboxes: &[ProcessSandbox],
 ) -> io::Result<String> {
-    validate_report(report, sandboxes)?;
+    validate_report(report, sandboxes, kernel_namespace_support()?)?;
     Ok(format!(
         "TD-FIREFOX-SUPPORT-OK protocol={} compositor={} adapter={} roles={} media={} remote={}",
         report.protocol,
@@ -1696,7 +1696,27 @@ pub(crate) fn validate_and_render(
     ))
 }
 
-fn validate_report(report: &SupportReport, sandboxes: &[ProcessSandbox]) -> io::Result<()> {
+// Firefox checks these procfs entries separately from its actual namespace
+// creation probe. A kernel can expose all four inside a confined process.
+fn kernel_namespace_support() -> io::Result<bool> {
+    for entry in [
+        "/proc/self/ns/user",
+        "/proc/self/ns/pid",
+        "/proc/self/ns/net",
+        "/proc/self/ns/ipc",
+    ] {
+        if !Path::new(entry).try_exists()? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn validate_report(
+    report: &SupportReport,
+    sandboxes: &[ProcessSandbox],
+    kernel_namespaces: bool,
+) -> io::Result<()> {
     if report.protocol != "wayland" {
         return Err(report_error(
             report,
@@ -1713,7 +1733,7 @@ fn validate_report(report: &SupportReport, sandboxes: &[ProcessSandbox]) -> io::
     }
     if !report.seccomp_bpf
         || !report.seccomp_tsync
-        || report.privileged_userns
+        || report.privileged_userns != kernel_namespaces
         || report.userns
         || !report.content_sandbox
         || !report.media_sandbox
@@ -2075,11 +2095,15 @@ mod tests {
 
     #[test]
     fn complete_protocol_transcript_is_exact_and_cleans_up() {
+        let good_report = GOOD_REPORT.replace(
+            "privileged_userns=false",
+            &format!("privileged_userns={}", kernel_namespace_support().unwrap()),
+        );
         let responses = [
             HELLO.to_string(),
             r#"[1,1,null,{"sessionId":"td","capabilities":{}}]"#.to_string(),
             r#"[1,2,null,{"value":null}]"#.to_string(),
-            format!("{EXECUTE_RESPONSE_PREFIX}{GOOD_REPORT}{EXECUTE_RESPONSE_SUFFIX}"),
+            format!("{EXECUTE_RESPONSE_PREFIX}{good_report}{EXECUTE_RESPONSE_SUFFIX}"),
             r#"[1,4,null,{"value":null}]"#.to_string(),
         ];
         let mut input = Vec::new();
@@ -3166,7 +3190,14 @@ mod tests {
     #[test]
     fn exact_support_report_requires_nested_filters_for_live_roles() {
         let report = parse_report(GOOD_REPORT).unwrap();
-        validate_report(&report, &good_sandboxes()).unwrap();
+        validate_report(&report, &good_sandboxes(), false).unwrap();
+        assert!(validate_report(&report, &good_sandboxes(), true).is_err());
+        let mut supported = report.clone();
+        supported.privileged_userns = true;
+        validate_report(&supported, &good_sandboxes(), true).unwrap();
+        assert!(validate_report(&supported, &good_sandboxes(), false).is_err());
+        supported.userns = true;
+        assert!(validate_report(&supported, &good_sandboxes(), true).is_err());
 
         for replacement in [
             ("protocol=wayland", "protocol=x11"),
@@ -3178,28 +3209,35 @@ mod tests {
             let altered = GOOD_REPORT.replace(replacement.0, replacement.1);
             let parsed = parse_report(&altered).unwrap();
             assert!(
-                validate_report(&parsed, &good_sandboxes()).is_err(),
+                validate_report(&parsed, &good_sandboxes(), false).is_err(),
                 "accepted {altered}"
             );
         }
 
         let mut weak = good_sandboxes();
         weak.get_mut(2).unwrap().filters = 1;
-        assert!(validate_report(&report, &weak).is_err());
+        assert!(validate_report(&report, &weak, false).is_err());
 
         let unrelated_utility = GOOD_REPORT.replace("rdd:14", "rdd:");
         assert!(validate_report(
             &parse_report(&unrelated_utility).unwrap(),
             &good_sandboxes(),
+            false,
         )
         .is_err());
 
         let media_utility = unrelated_utility.replace("media=none", "media=15");
-        validate_report(&parse_report(&media_utility).unwrap(), &good_sandboxes()).unwrap();
+        validate_report(
+            &parse_report(&media_utility).unwrap(),
+            &good_sandboxes(),
+            false,
+        )
+        .unwrap();
         assert!(parse_report(&media_utility.replace("media=15", "media=16")).is_ok());
         assert!(validate_report(
             &parse_report(&media_utility.replace("media=15", "media=16")).unwrap(),
             &good_sandboxes(),
+            false,
         )
         .is_err());
         for malformed in ["media=0", "media=15.15", "media="] {

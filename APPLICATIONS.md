@@ -1750,6 +1750,9 @@ script. The script calls the same `Troubleshoot.snapshot()` provider as
 `about:support`, and requires Wayland, Software WebRender, Seccomp-BPF and
 thread synchronization, the selected no-user-namespace fallback, content and
 media sandbox availability, and configured plus effective content level 6.
+Firefox's privileged namespace support flag must match the presence of
+the user, PID, network and IPC namespace entries in procfs. Its separate
+probe of whether it can create a user namespace must report false.
 It separately asks Firefox for the live child-process table. The td-owned
 client maps those namespace PIDs through each candidate's `NSpid` row,
 records the host PID's kernel start time, revalidates its namespace PID and
