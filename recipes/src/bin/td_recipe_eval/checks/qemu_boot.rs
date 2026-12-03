@@ -2923,9 +2923,6 @@ pub(crate) fn run_session(runner: &RecipeCheckRunner) -> Result<(), String> {
     Ok(())
 }
 
-/// Paths used by the QEMU hotplug machine.
-const SWITCH_HDA_WAV: &str = "hda.wav";
-const SWITCH_USB_WAV: &str = "usb.wav";
 /// How long `td-audio play` plays, and when the shell switches outputs.
 const SWITCH_TONE_MS: u64 = 4_000;
 const SWITCH_AFTER_SECS: u64 = 1;
@@ -2938,16 +2935,9 @@ const SWITCH_TOTAL_MS: (u64, u64) = (3_650, SWITCH_TONE_MS);
 /// device's `Audio`.
 const PRIMARY_PCM: &str = "soundcard-0";
 const SECONDARY_PCM: &str = "soundcard-1-0";
-const SWITCH_HDA_SINK: &str = "intel-0";
-const SWITCH_USB_SINK: &str = "audio-0";
 /// The serial shell's reports.
 const SWITCH_OUTPUTS_REPORT: &str = "TD-AUDIO-OUTPUTS";
 const SWITCH_PLAYED_REPORT: &str = "TD-AUDIO-SWITCHED";
-
-/// Where in `dir` the two outputs' captures go.
-fn switch_captures(dir: &Path) -> (PathBuf, PathBuf) {
-    (dir.join(SWITCH_HDA_WAV), dir.join(SWITCH_USB_WAV))
-}
 
 /// The primary account lists both devices, starts its ordinary playback
 /// client and switches the running stream from the first output to the second.
@@ -2962,7 +2952,7 @@ fn audio_switch_steps() -> Vec<serial_shell::ShellStep> {
             ),
             report: SWITCH_OUTPUTS_REPORT.into(),
             accepts: Box::new(|payload| switch_outputs_listed(payload).is_ok()),
-            qmp: None,
+            slot: None,
         },
         serial_shell::ShellStep {
             command: format!(
@@ -2974,7 +2964,7 @@ fn audio_switch_steps() -> Vec<serial_shell::ShellStep> {
             ),
             report: SWITCH_PLAYED_REPORT.into(),
             accepts: Box::new(|payload| switch_played(payload).is_ok()),
-            qmp: None,
+            slot: None,
         },
     ]
 }
@@ -3073,8 +3063,9 @@ pub(crate) fn run_audio(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), St
             physical_input: None,
             capture_firefox_audio: false,
             audio_switch: Some(AudioSwitch {
-                hda: &primary_wav,
-                usb: &secondary_wav,
+                primary: &primary_wav,
+                secondary: &secondary_wav,
+                hotplug: false,
             }),
             tpm_socket: None,
             side_channel: None,
@@ -3141,50 +3132,18 @@ pub(crate) fn run_audio(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), St
     Ok(())
 }
 
-/// `qemu-boot-audio-hotplug`'s USB audio device, plugged in and out over
-/// QMP on the switch machine's own xHCI bus, under the one id.
-macro_rules! hotplug_usb_id {
-    () => {
-        "hotplug-audio"
-    };
-}
-/// QMP's `device_add` of that device, on the switch machine's USB bus and
-/// capture, and its `device_del`.
-const HOTPLUG_ADD: &str = concat!(
-    r#"{"execute":"device_add","arguments":{"driver":"usb-audio","id":""#,
-    hotplug_usb_id!(),
-    r#"","bus":"audio-xhci.0","audiodev":"audio1"}}"#
-);
-const HOTPLUG_DEL: &str = concat!(
-    r#"{"execute":"device_del","arguments":{"id":""#,
-    hotplug_usb_id!(),
-    r#""}}"#
-);
-
-/// The level the human sets on the USB output before it is unplugged, and
-/// the amplitude it stands for: the cube of its fraction on the protocol's
-/// taper (td-audio's `mixer::gain`), times QEMU's USB audio device's own
-/// level, 240 of its linear 255 at reset, which it calls 0 dB. HDA plays
-/// at full level through no such stage, so the USB capture's peak must be
-/// the HDA capture's times that, within `HOTPLUG_GAIN_SLACK`: the level
-/// came back in the audio, not only in what `td-audio volume` says.
-/// Measured on QEMU 10.2.1: 4819 of 10000, 0.4819 for 0.4819. 80% keeps
-/// the USB tone above the tone checks' peak floor; 40%, the first choice,
-/// put it at 602 of their 1000.
+use serial_shell::SlotAction;
+/// td-audio applies the cubic volume taper to the returning output.
 const HOTPLUG_LEVEL: &str = "80%";
-const HOTPLUG_GAIN: f64 = 0.512 * 240.0 / 255.0;
+const HOTPLUG_GAIN: f64 = 0.512;
 const HOTPLUG_GAIN_SLACK: f64 = 0.03;
-/// The tone played on the HDA output once the USB one is gone, and on the
-/// USB one once it is back, and the span each capture must hold. A tone
-/// played whole on one output is never longer than the tone; measured on
-/// QEMU 10.2.1 each capture is 17 to 29 ms short of it, and the floors
-/// allow 150 ms.
+/// Allow a 150 ms margin around the captured fallback and return tones.
 const HOTPLUG_FALLBACK_TONE_MS: u64 = 1_500;
 const HOTPLUG_FALLBACK_MS: (u64, u64) = (1_350, HOTPLUG_FALLBACK_TONE_MS);
 const HOTPLUG_RETURN_TONE_MS: u64 = 2_000;
 const HOTPLUG_RETURN_MS: (u64, u64) = (1_850, HOTPLUG_RETURN_TONE_MS);
 /// How long a step waits, in tenths of a second, for the outputs to show
-/// the machine's change: the guest's USB enumeration, `td-seatd watch`
+/// the machine's change: the guest's PCIe enumeration, `td-seatd watch`
 /// handing the node to audio, and the daemon's rescan about a second
 /// later.
 const HOTPLUG_WAIT_TENTHS: u32 = 300;
@@ -3202,19 +3161,11 @@ const HOTPLUG_REMOVED_REPORT: &str = "TD-AUDIO-HOTPLUG-REMOVED";
 const HOTPLUG_RETURNED_REPORT: &str = "TD-AUDIO-HOTPLUG-RETURNED";
 const HOTPLUG_PLAYED_REPORT: &str = "TD-AUDIO-HOTPLUG-PLAYED";
 
-/// The guest's half of `qemu-boot-audio-hotplug`, typed on ttyS0 as the
-/// primary account, a controller. The machine boots with the HDA output
-/// alone. Plugged in, the USB output is listed and does not take over; the
-/// human chooses it and sets its level; unplugged, the daemon falls back to
-/// HDA, which plays a tone; plugged back in, it is listed under a new sink
-/// index and, as the human's latest choice, plays again at the level it
-/// left with, and plays a tone. Each wait polls `td-audio outputs` until
-/// the listing shows the change or `HOTPLUG_WAIT_TENTHS` runs out, and the
-/// report says what was listed either way. One line per command, as
-/// `audio_switch_steps`.
+/// The primary account observes each change via td-audio and exercises
+/// fallback, playback and the returning device's remembered volume.
 fn audio_hotplug_steps() -> Vec<serial_shell::ShellStep> {
     let dir = "/run/user/1000";
-    let usb = SWITCH_USB_SINK;
+    let secondary = SECONDARY_PCM;
     // Poll until the listing, newlines as `;`, matches `ready`'s case arm.
     let wait = |ready: std::fmt::Arguments| {
         format!(
@@ -3229,33 +3180,28 @@ fn audio_hotplug_steps() -> Vec<serial_shell::ShellStep> {
                 wait(format_args!("*) break"))
             ),
             report: HOTPLUG_BOOT_REPORT.into(),
-            accepts: Box::new(|payload| {
-                hotplug_listed(payload, &[("0", SWITCH_HDA_SINK, "active")])
-            }),
-            qmp: None,
+            accepts: Box::new(|payload| hotplug_listed(payload, &[("0", PRIMARY_PCM, "active")])),
+            slot: None,
         },
         serial_shell::ShellStep {
             command: format!(
                 "{}printf '\\n{HOTPLUG_ADDED_REPORT} %s\\n' \"$(tr '\\n' ';' <{dir}/outputs)\"",
-                wait(format_args!("*' {usb} '*) break"))
+                wait(format_args!("*' {secondary} '*) break"))
             ),
             report: HOTPLUG_ADDED_REPORT.into(),
             accepts: Box::new(|payload| {
                 hotplug_listed(
                     payload,
-                    &[
-                        ("0", SWITCH_HDA_SINK, "active"),
-                        ("1", SWITCH_USB_SINK, "-"),
-                    ],
+                    &[("0", PRIMARY_PCM, "active"), ("1", SECONDARY_PCM, "-")],
                 )
             }),
-            qmp: Some(HOTPLUG_ADD.into()),
+            slot: Some(SlotAction::Attach),
         },
         serial_shell::ShellStep {
             command: format!(
                 "for i in $(seq {HOTPLUG_CHOOSE_TENTHS}); do \
-                 td-audio output {usb} >/dev/null 2>&1 && break; sleep 0.1; done; \
-                 td-audio output {usb} >{dir}/chosen 2>&1; echo \"exit $?\" >>{dir}/chosen; \
+                 td-audio output {secondary} >/dev/null 2>&1 && break; sleep 0.1; done; \
+                 td-audio output {secondary} >{dir}/chosen 2>&1; echo \"exit $?\" >>{dir}/chosen; \
                  td-audio volume {HOTPLUG_LEVEL} >>{dir}/chosen 2>&1; \
                  echo \"exit $?\" >>{dir}/chosen; \
                  printf '\\n{HOTPLUG_CHOSEN_REPORT} %s\\n' \"$(tr '\\n' ' ' <{dir}/chosen)\""
@@ -3264,7 +3210,7 @@ fn audio_hotplug_steps() -> Vec<serial_shell::ShellStep> {
             accepts: Box::new(|payload| {
                 payload.split_whitespace().eq([
                     "output",
-                    SWITCH_USB_SINK,
+                    SECONDARY_PCM,
                     "exit",
                     "0",
                     "volume",
@@ -3273,7 +3219,7 @@ fn audio_hotplug_steps() -> Vec<serial_shell::ShellStep> {
                     "0",
                 ])
             }),
-            qmp: None,
+            slot: None,
         },
         serial_shell::ShellStep {
             command: format!(
@@ -3281,22 +3227,22 @@ fn audio_hotplug_steps() -> Vec<serial_shell::ShellStep> {
                  echo \"exit $?\" >>{dir}/play; \
                  printf '\\n{HOTPLUG_REMOVED_REPORT} %s| %s\\n' \
                  \"$(tr '\\n' ';' <{dir}/outputs)\" \"$(tr '\\n' ' ' <{dir}/play)\"",
-                wait(format_args!("*' {usb} '*) ;; *) break"))
+                wait(format_args!("*' {secondary} '*) ;; *) break"))
             ),
             report: HOTPLUG_REMOVED_REPORT.into(),
             accepts: Box::new(hotplug_fell_back),
-            qmp: Some(HOTPLUG_DEL.into()),
+            slot: Some(SlotAction::Detach),
         },
         serial_shell::ShellStep {
             command: format!(
                 "{}td-audio volume >{dir}/level 2>&1; echo \"exit $?\" >>{dir}/level; \
                  printf '\\n{HOTPLUG_RETURNED_REPORT} %s| %s\\n' \
                  \"$(tr '\\n' ';' <{dir}/outputs)\" \"$(tr '\\n' ' ' <{dir}/level)\"",
-                wait(format_args!("*' {usb} active '*) break"))
+                wait(format_args!("*' {secondary} active '*) break"))
             ),
             report: HOTPLUG_RETURNED_REPORT.into(),
             accepts: Box::new(hotplug_returned),
-            qmp: Some(HOTPLUG_ADD.into()),
+            slot: Some(SlotAction::Attach),
         },
         serial_shell::ShellStep {
             command: format!(
@@ -3306,7 +3252,7 @@ fn audio_hotplug_steps() -> Vec<serial_shell::ShellStep> {
             ),
             report: HOTPLUG_PLAYED_REPORT.into(),
             accepts: Box::new(|payload| played_whole(payload, HOTPLUG_RETURN_TONE_MS)),
-            qmp: None,
+            slot: None,
         },
     ]
 }
@@ -3325,88 +3271,71 @@ fn hotplug_listed(payload: &str, expected: &[(&str, &str, &str)]) -> bool {
     }) && lines.next().is_none()
 }
 
-/// Unplugged, the USB output is gone and HDA plays: it alone is listed,
+/// Unplugged, the returning output is gone and primary plays: it alone is listed,
 /// active, and it played the fallback tone whole.
 fn hotplug_fell_back(payload: &str) -> bool {
     payload.split_once("| ").is_some_and(|(listing, play)| {
-        hotplug_listed(listing, &[("0", SWITCH_HDA_SINK, "active")])
+        hotplug_listed(listing, &[("0", PRIMARY_PCM, "active")])
             && played_whole(play, HOTPLUG_FALLBACK_TONE_MS)
     })
 }
 
-/// Plugged back in, the USB output is offered under a sink index never
+/// Plugged back in, the returning output is offered under a sink index never
 /// used before and, as the human's latest choice, plays at the level it
 /// left with.
 fn hotplug_returned(payload: &str) -> bool {
     payload.split_once("| ").is_some_and(|(listing, level)| {
         hotplug_listed(
             listing,
-            &[
-                ("0", SWITCH_HDA_SINK, "-"),
-                ("2", SWITCH_USB_SINK, "active"),
-            ],
+            &[("0", PRIMARY_PCM, "-"), ("2", SECONDARY_PCM, "active")],
         ) && level
             .split_whitespace()
             .eq(["volume", HOTPLUG_LEVEL, "exit", "0"])
     })
 }
 
-/// The USB tone's peak is the HDA tone's at `HOTPLUG_GAIN`, give or take
+/// The secondary tone's peak is the primary tone's at `HOTPLUG_GAIN`, give or take
 /// `HOTPLUG_GAIN_SLACK` of it.
-fn hotplug_level_applied(hda_peak: i32, usb_peak: i32) -> Result<f64, String> {
-    let ratio = f64::from(usb_peak) / f64::from(hda_peak.max(1));
-    if hda_peak > 0 && (ratio / HOTPLUG_GAIN - 1.0).abs() <= HOTPLUG_GAIN_SLACK {
+fn hotplug_level_applied(primary_peak: i32, secondary_peak: i32) -> Result<f64, String> {
+    let ratio = f64::from(secondary_peak) / f64::from(primary_peak.max(1));
+    if primary_peak > 0 && (ratio / HOTPLUG_GAIN - 1.0).abs() <= HOTPLUG_GAIN_SLACK {
         Ok(ratio)
     } else {
         Err(format!(
-            "the returned USB output played at {ratio:.3} of the HDA output's peak \
-             ({usb_peak}/{hda_peak}), not the {HOTPLUG_GAIN:.4} its {HOTPLUG_LEVEL} stands for \
-             (or QEMU's usb-audio no longer resets its own level to 240 of 255)"
+            "the returned secondary output played at {ratio:.3} of the fixed output's peak \
+             ({secondary_peak}/{primary_peak}), not the {HOTPLUG_GAIN:.4} its {HOTPLUG_LEVEL} stands for"
         ))
     }
 }
 
-/// `qemu-boot-audio-hotplug`: td-audio follows a USB audio device plugged
-/// in, unplugged and plugged back in while the system runs (§K.4,
-/// "Hotplug"). The switch machine, its USB device left out at power-on and
-/// plugged over QMP between the serial shell's steps (`audio_hotplug_steps`).
-/// The HDA capture must hold the tone played after the unplug and the USB
-/// capture the tone played after the return, each passing the Firefox
-/// proof's tone checks with its own span, the USB one at its old level.
-pub(crate) fn run_audio_hotplug(runner: &RecipeCheckRunner) -> Result<(), String> {
-    let qemu = find_qemu()?;
+/// Boot the stock desktop with one fixed card and one initially empty PCIe slot.
+pub(crate) fn run_audio_hotplug(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
     let (bzimage, init_cpio, disk, _btrfs) = build_persistent_system(runner)?;
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let captures = Scratch {
-        dir: create_scratch_dir(runner.scratch_dir(), &SEQ)?,
-    };
-    let (hda_wav, usb_wav) = switch_captures(&captures.dir);
+    let captures =
+        release_delivery::fixture_temp::TempDir::new_in(runner.scratch_dir(), "native-hotplug")
+            .map_err(|e| native_console::error("create native hotplug captures", e))?;
+    let primary_wav = native_server::child(captures.path(), "boot.wav")?;
+    let secondary_wav = native_server::child(captures.path(), "removable.wav")?;
     let steps = audio_hotplug_steps();
-    println!(
-        "   [qemu-boot-audio-hotplug] {qemu} boots the system with the HDA output, plugs a USB \
-         audio device in, out and back in over QMP, and plays a tone after each move\n              \
-         kernel:        {}\n              initramfs:     {}\n              Btrfs volume:  {}",
-        bzimage.display(),
-        init_cpio.display(),
-        disk.display()
-    );
-    let result = boot(
-        &qemu,
-        &bzimage,
-        &init_cpio,
+    let result = native_live::Monitor::Native(vmm).boot(
+        BootSource::Direct {
+            kernel: &bzimage,
+            initramfs: &init_cpio,
+        },
         BootPlan {
             disk: Some(BootDisk::new(&disk, false)),
             mem: SYSTEM_GUEST_MEMORY_MIB,
             target_marker: GREETER_MARKER,
             kill_on_marker: true,
-            extra_append: "",
+            extra_append: "pcie_ports=native pci=assign-busses",
             user_net: false,
             audio: true,
             physical_input: None,
             capture_firefox_audio: false,
             audio_switch: Some(AudioSwitch {
-                hda: &hda_wav,
-                usb: &usb_wav,
+                primary: &primary_wav,
+                secondary: &secondary_wav,
+                hotplug: true,
             }),
             tpm_socket: None,
             side_channel: None,
@@ -3419,27 +3348,27 @@ pub(crate) fn run_audio_hotplug(runner: &RecipeCheckRunner) -> Result<(), String
             shell: Some(&steps),
         },
         runner.scratch_dir(),
+        boot_timeout(),
     )?;
     println!(
-        "   [qemu-boot-audio-hotplug] elapsed: {:.2}s",
+        "   [native-boot-audio-hotplug] elapsed: {:.2}s",
         result.elapsed.as_secs_f64()
     );
     for line in result.console.lines().filter(|line| {
         let line = line.trim_start();
         line.contains("audio: ") || line.starts_with("TD-AUDIO-HOTPLUG-")
     }) {
-        println!("   [qemu-boot-audio-hotplug] guest: {}", line.trim());
+        println!("   [native-boot-audio-hotplug] guest: {}", line.trim());
     }
-    // Killed at the marker, as `qemu-boot-audio`'s are.
     let ceiling = firefox_audio_capture_ceiling(boot_timeout())?;
-    let hda = verify_tone_capture(&hda_wav, ceiling, HOTPLUG_FALLBACK_MS, true)
-        .map_err(|error| format!("the HDA output, after the unplug: {error}"))?;
-    let usb = verify_tone_capture(&usb_wav, ceiling, HOTPLUG_RETURN_MS, true)
-        .map_err(|error| format!("the USB output, after its return: {error}"))?;
-    for (name, tone) in [("HDA", &hda), ("USB", &usb)] {
+    let primary = verify_tone_capture(&primary_wav, ceiling, HOTPLUG_FALLBACK_MS, false)
+        .map_err(|error| format!("the fixed output, after the unplug: {error}"))?;
+    let secondary = verify_tone_capture(&secondary_wav, ceiling, HOTPLUG_RETURN_MS, false)
+        .map_err(|error| format!("the returning output, after its return: {error}"))?;
+    for (name, tone) in [("primary", &primary), ("secondary", &secondary)] {
         let evidence = &tone.evidence;
         println!(
-            "   [qemu-boot-audio-hotplug] {name}: frames {}..={}, {} ms, peak {}, fitted {:.2} \
+            "   [native-boot-audio-hotplug] {name}: frames {}..={}, {} ms, peak {}, fitted {:.2} \
              Hz, AC RMS {:.1}/{:.1}, mean window correlations {:.4}/{:.4}",
             tone.first,
             tone.last,
@@ -3452,13 +3381,13 @@ pub(crate) fn run_audio_hotplug(runner: &RecipeCheckRunner) -> Result<(), String
             evidence.right_correlation
         );
     }
-    let ratio = hotplug_level_applied(hda.evidence.peak, usb.evidence.peak)?;
+    let ratio = hotplug_level_applied(primary.evidence.peak, secondary.evidence.peak)?;
     println!(
-        "PASS: td-audio followed a USB output plugged in, out and back in: it was listed and \
-         did not take over, the unplug fell back to HDA ({} ms of tone), and the return played \
-         again as the human's choice at its old level ({} ms of tone at {ratio:.3} of HDA's \
+        "PASS: td-audio followed a PCIe output plugged in, out and back in: it was listed and \
+         did not take over, the unplug fell back to primary ({} ms of tone), and the return played \
+         again as the human's choice at its old level ({} ms of tone at {ratio:.3} of primary's \
          peak)",
-        hda.evidence.active_ms, usb.evidence.active_ms
+        primary.evidence.active_ms, secondary.evidence.active_ms
     );
     Ok(())
 }
@@ -5061,7 +4990,7 @@ struct BootPlan<'a> {
     /// audit workload remains real physical input but uses the host-silent
     /// backend so audit scheduling cannot invalidate the HDA timing oracle.
     capture_firefox_audio: bool,
-    /// Two outputs QEMU captures system audio from (`AudioSwitch`).
+    /// Two native playback captures (`AudioSwitch`).
     audio_switch: Option<AudioSwitch<'a>>,
     /// Private swtpm control socket; never a host TPM passthrough.
     tpm_socket: Option<&'a Path>,
@@ -5461,22 +5390,7 @@ fn boot_source(
         .as_ref()
         .map(|_| firefox_audio_capture_ceiling(timeout))
         .transpose()?;
-    let switch_ceiling = plan
-        .audio_switch
-        .as_ref()
-        .map(|_| firefox_audio_capture_ceiling(timeout))
-        .transpose()?;
-    // Every capture QEMU writes, each under the one ceiling a boot's length
-    // bounds.
-    let captures = [
-        firefox_audio_path.as_deref().zip(firefox_audio_ceiling),
-        plan.audio_switch
-            .map(|switch| switch.hda)
-            .zip(switch_ceiling),
-        plan.audio_switch
-            .map(|switch| switch.usb)
-            .zip(switch_ceiling),
-    ];
+    let captures = [firefox_audio_path.as_deref().zip(firefox_audio_ceiling)];
     let diag =
         File::create(&diag_path).map_err(|e| format!("create {}: {e}", diag_path.display()))?;
     let diag_err = diag
@@ -5567,21 +5481,9 @@ fn boot_source(
     } else {
         None
     };
-    let shell_changes_machine = plan
-        .shell
-        .is_some_and(|steps| steps.iter().any(|step| step.qmp.is_some()));
-    if shell_changes_machine && (input || plan.screen.is_some() || vt_answers) {
-        return Err("a serial shell that changes the machine needs QMP to itself".into());
-    }
     let qmp_path = qmp_scratch
         .as_ref()
-        .filter(|_| {
-            input
-                || plan.screen.is_some()
-                || vt_answers
-                || plan.screens.is_some()
-                || shell_changes_machine
-        })
+        .filter(|_| input || plan.screen.is_some() || vt_answers || plan.screens.is_some())
         .map(|scratch| scratch.dir.join("qmp.sock"));
     let serial_path = qmp_scratch
         .as_ref()
@@ -5736,10 +5638,7 @@ fn boot_source(
         cmd.args(["-nic", "none"]);
     }
     if plan.audio {
-        match plan.audio_switch {
-            Some(switch) => attach_switch_audio(&mut cmd, switch),
-            None => attach_system_audio(&mut cmd, firefox_audio_path.as_deref()),
-        }
+        attach_system_audio(&mut cmd, firefox_audio_path.as_deref());
     }
     // Optional raw disk: if=none defines the backing store; the device selects
     // virtio or the installation fixture's AHCI transport.
@@ -5876,10 +5775,6 @@ fn boot_source(
         .zip(qmp_path.clone())
         .map(|(steps, path)| guest_screens::ScreenSteps::new(steps, path, CAP));
     let mut vt_typist = qmp_path.clone().filter(|_| vt_answers).map(VtTypist::new);
-    let mut shell_qmp = ShellQmp {
-        path: qmp_path.clone().filter(|_| shell_changes_machine),
-        qmp: None,
-    };
     let mut setup_input = match (source, qmp_path) {
         (BootSource::LiveSetup { script, .. }, Some(path)) => {
             let capture = path.with_file_name("attention.ppm");
@@ -5969,9 +5864,9 @@ fn boot_source(
             }
         }
         if let (Some(controller), Some(port)) = (shell.as_mut(), serial_port.as_mut()) {
-            let mut qmp = |command: &str| shell_qmp.send(command);
+            let mut slot = |_| Err("slot action requires the native PCIe port".into());
             if let Err(error) =
-                controller.poll(port, &mut qmp, evidence.target, evidence.greeter, &buf)
+                controller.poll(port, &mut slot, evidence.target, evidence.greeter, &buf)
             {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -6263,22 +6158,9 @@ fn attach_system_audio(command: &mut Command, capture: Option<&Path>) {
 /// Private WAV paths for the two playback outputs.
 #[derive(Clone, Copy)]
 struct AudioSwitch<'a> {
-    hda: &'a Path,
-    usb: &'a Path,
-}
-
-/// The system's HDA output and a USB audio output, each captured to its own
-/// WAV. The USB device has its own xHCI controller, so no other USB device
-/// shares its bus, and that bus is there for a device plugged in later.
-fn attach_switch_audio(command: &mut Command, switch: AudioSwitch) {
-    command
-        .arg("-audiodev")
-        .arg(wav_audiodev_arg("audio0", switch.hda))
-        .args(["-device", "intel-hda"])
-        .args(["-device", "hda-output,audiodev=audio0,mixer=off"])
-        .arg("-audiodev")
-        .arg(wav_audiodev_arg("audio1", switch.usb))
-        .args(["-device", "qemu-xhci,id=audio-xhci"]);
+    primary: &'a Path,
+    secondary: &'a Path,
+    hotplug: bool,
 }
 
 fn wav_audiodev_arg(id: &str, path: &Path) -> OsString {
@@ -9181,31 +9063,6 @@ struct VtTypist {
     qmp: Option<Qmp>,
 }
 
-/// QEMU's monitor for the serial shell's steps that change the machine,
-/// connected at the first.
-struct ShellQmp {
-    path: Option<PathBuf>,
-    qmp: Option<Qmp>,
-}
-
-impl ShellQmp {
-    fn send(&mut self, command: &str) -> Result<(), String> {
-        let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
-        if self.qmp.is_none() {
-            let path = self
-                .path
-                .as_deref()
-                .ok_or("the boot has no QMP socket for the shell's steps")?;
-            self.qmp = Some(Qmp::connect_until(path, deadline)?);
-        }
-        let qmp = self
-            .qmp
-            .as_mut()
-            .ok_or("QMP disappeared before the shell's step")?;
-        qmp.exchange_until(command, deadline)
-    }
-}
-
 /// The gap after each key a `VtTypist` or the wizard's key entry presses.
 const VT_KEY_PACE: Duration = Duration::from_millis(50);
 
@@ -10072,37 +9929,6 @@ mod tests {
         );
     }
 
-    /// The switch oracle's machine: the HDA output and a USB audio output
-    /// on its own xHCI controller, each captured to its own exact WAV.
-    #[test]
-    fn switch_audio_captures_hda_and_usb_apart() {
-        let mut command = Command::new("qemu-system-x86_64");
-        let switch = AudioSwitch {
-            hda: Path::new("/tmp/td,a/hda.wav"),
-            usb: Path::new("/tmp/td,a/usb.wav"),
-        };
-        attach_switch_audio(&mut command, switch);
-        let arguments = command
-            .get_args()
-            .map(|argument| argument.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            arguments,
-            [
-                "-audiodev",
-                "wav,id=audio0,path=/tmp/td,,a/hda.wav,out.frequency=48000,out.channels=2,out.format=s16",
-                "-device",
-                "intel-hda",
-                "-device",
-                "hda-output,audiodev=audio0,mixer=off",
-                "-audiodev",
-                "wav,id=audio1,path=/tmp/td,,a/usb.wav,out.frequency=48000,out.channels=2,out.format=s16",
-                "-device",
-                "qemu-xhci,id=audio-xhci",
-            ]
-        );
-    }
-
     /// The outputs step passes only two outputs, primary active first.
     #[test]
     fn the_switch_needs_both_outputs_primary_active_first() {
@@ -10151,7 +9977,7 @@ mod tests {
 
     /// The hot-plug steps: one line each, the machine changed before the
     /// adding, removing and returning steps alone, and QMP's device the
-    /// switch machine's USB bus and capture.
+    /// native PCIe slot and capture.
     #[test]
     fn the_hotplug_steps_plug_in_out_and_back_in() {
         let steps = audio_hotplug_steps();
@@ -10162,42 +9988,24 @@ mod tests {
         }
         let changes: Vec<_> = steps
             .iter()
-            .map(|step| (step.report.as_str(), step.qmp.as_deref()))
+            .map(|step| (step.report.as_str(), step.slot))
             .collect();
         assert_eq!(
             changes,
             [
                 (HOTPLUG_BOOT_REPORT, None),
-                (HOTPLUG_ADDED_REPORT, Some(HOTPLUG_ADD)),
+                (HOTPLUG_ADDED_REPORT, Some(SlotAction::Attach)),
                 (HOTPLUG_CHOSEN_REPORT, None),
-                (HOTPLUG_REMOVED_REPORT, Some(HOTPLUG_DEL)),
-                (HOTPLUG_RETURNED_REPORT, Some(HOTPLUG_ADD)),
+                (HOTPLUG_REMOVED_REPORT, Some(SlotAction::Detach)),
+                (HOTPLUG_RETURNED_REPORT, Some(SlotAction::Attach)),
                 (HOTPLUG_PLAYED_REPORT, None),
             ]
         );
-        // One device, by one id, in both.
-        assert_eq!(
-            HOTPLUG_ADD,
-            r#"{"execute":"device_add","arguments":{"driver":"usb-audio","id":"hotplug-audio","bus":"audio-xhci.0","audiodev":"audio1"}}"#
-        );
-        assert_eq!(
-            HOTPLUG_DEL,
-            r#"{"execute":"device_del","arguments":{"id":"hotplug-audio"}}"#
-        );
-        // The choice is tried until td-seatd watch's grant, then made once
-        // more for the report, whose status is the one judged.
-        assert!(steps[2].command.starts_with(&format!(
-            "for i in $(seq {HOTPLUG_CHOOSE_TENTHS}); do td-audio output {SWITCH_USB_SINK} \
-             >/dev/null 2>&1 && break; sleep 0.1; done; td-audio output {SWITCH_USB_SINK} \
-             >/run/user/1000/chosen 2>&1; echo \"exit $?\""
-        )));
-        // Each wait is bounded, and the removal waits for the USB output's
-        // absence, the return for it active.
         let removed = &steps[3].command;
-        assert!(removed.contains(&format!("*' {SWITCH_USB_SINK} '*) ;; *) break;;")));
+        assert!(removed.contains(&format!("*' {SECONDARY_PCM} '*) ;; *) break;;")));
         assert!(steps[4]
             .command
-            .contains(&format!("*' {SWITCH_USB_SINK} active '*) break;;")));
+            .contains(&format!("*' {SECONDARY_PCM} active '*) break;;")));
         assert!(steps
             .iter()
             .filter(|step| step.command.contains("do td-audio outputs "))
@@ -10214,30 +10022,31 @@ mod tests {
     fn the_hotplug_reports_hold_each_move_exact() {
         let steps = audio_hotplug_steps();
         let accepts = |at: usize, payload: &str| (steps[at].accepts)(payload);
-        let hda = "output 0 intel-0 active Generic Analog;";
+        let hda = "output 0 soundcard-0 active Generic Analog;";
         assert!(accepts(0, hda));
         assert!(!accepts(
             0,
-            "output 0 intel-0 active Generic Analog;output 1 audio-0 - USB;"
+            "output 0 soundcard-0 active Generic Analog;output 1 soundcard-1-0 - USB;"
         ));
         assert!(!accepts(
             0,
             "td-audio: connect: No such file or directory (os error 2);"
         ));
-        let added = "output 0 intel-0 active Generic Analog;output 1 audio-0 - USB Audio;";
+        let added =
+            "output 0 soundcard-0 active Generic Analog;output 1 soundcard-1-0 - USB Audio;";
         assert!(accepts(1, added));
         for refused in [
             hda,
-            "output 0 intel-0 - Generic Analog;output 1 audio-0 active USB Audio;",
-            "output 0 intel-0 active Generic Analog;output 1 audio-0 -;",
+            "output 0 soundcard-0 - Generic Analog;output 1 soundcard-1-0 active USB Audio;",
+            "output 0 soundcard-0 active Generic Analog;output 1 soundcard-1-0 -;",
         ] {
             assert!(!accepts(1, refused), "{refused:?}");
         }
-        assert!(accepts(2, "output audio-0 exit 0 volume 80% exit 0 "));
+        assert!(accepts(2, "output soundcard-1-0 exit 0 volume 80% exit 0 "));
         for refused in [
-            "output audio-0 exit 0 volume 81% exit 0",
-            "output intel-0 exit 0 volume 80% exit 0",
-            "output audio-0 exit 1 volume 80% exit 0",
+            "output soundcard-1-0 exit 0 volume 81% exit 0",
+            "output soundcard-0 exit 0 volume 80% exit 0",
+            "output soundcard-1-0 exit 1 volume 80% exit 0",
         ] {
             assert!(!accepts(2, refused), "{refused:?}");
         }
@@ -10245,20 +10054,20 @@ mod tests {
         assert!(accepts(3, &format!("{hda}| {fallback}")));
         for refused in [
             format!("{added}| {fallback}"),
-            format!("output 0 intel-0 - Generic Analog;| {fallback}"),
+            format!("output 0 soundcard-0 - Generic Analog;| {fallback}"),
             format!("{hda}| stream 2 frames 96000 started 1 underflows 0 overflows 0 exit 0"),
             format!("{hda}| stream 2 frames 72000 started 2 underflows 0 overflows 0 exit 0"),
             format!("{hda} {fallback}"),
         ] {
             assert!(!accepts(3, &refused), "{refused:?}");
         }
-        let back = "output 0 intel-0 - Generic Analog;output 2 audio-0 active USB Audio;";
+        let back = "output 0 soundcard-0 - Generic Analog;output 2 soundcard-1-0 active USB Audio;";
         assert!(accepts(4, &format!("{back}| volume 80% exit 0 ")));
         for refused in [
-            "output 0 intel-0 - Generic Analog;output 1 audio-0 active USB Audio;| volume 80% exit 0",
-            "output 0 intel-0 active Generic Analog;output 2 audio-0 - USB Audio;| volume 80% exit 0",
-            "output 0 intel-0 - Generic Analog;output 2 audio-0 active USB Audio;| volume 100% exit 0",
-            "output 0 intel-0 - Generic Analog;output 2 audio-0 active USB Audio; volume 80% exit 0",
+            "output 0 soundcard-0 - Generic Analog;output 1 soundcard-1-0 active USB Audio;| volume 80% exit 0",
+            "output 0 soundcard-0 active Generic Analog;output 2 soundcard-1-0 - USB Audio;| volume 80% exit 0",
+            "output 0 soundcard-0 - Generic Analog;output 2 soundcard-1-0 active USB Audio;| volume 100% exit 0",
+            "output 0 soundcard-0 - Generic Analog;output 2 soundcard-1-0 active USB Audio; volume 80% exit 0",
         ] {
             assert!(!accepts(4, refused), "{refused:?}");
         }
@@ -10269,18 +10078,17 @@ mod tests {
         assert!(!accepts(5, fallback));
     }
 
-    /// The level is the cube of its fraction, and the USB tone must carry
+    /// The level is the cube of its fraction, and the returning tone must carry
     /// it: full level, or the 40% that first failed the peak floor, fails.
     #[test]
     fn the_returned_level_is_heard_not_only_reported() {
         let percent: f64 = HOTPLUG_LEVEL.trim_end_matches('%').parse().unwrap();
-        assert!((f64::powi(percent / 100.0, 3) * 240.0 / 255.0 - HOTPLUG_GAIN).abs() < 1e-9);
-        // As measured; and the cube alone, QEMU's level forgotten, is not.
-        assert!(hotplug_level_applied(10_000, 4_819).is_ok());
+        assert!((f64::powi(percent / 100.0, 3) - HOTPLUG_GAIN).abs() < 1e-9);
+        assert!(hotplug_level_applied(10_000, 5_120).is_ok());
         for (hda, usb) in [
             (10_000, 10_000),
             (10_000, 9_412),
-            (10_000, 5_120),
+            (10_000, 4_819),
             (10_000, 602),
             (10_000, 4_500),
             (0, 0),

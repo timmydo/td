@@ -724,6 +724,9 @@ td-vmm from the checkout and runs the same local oracle. The separate
 operator command `qemu-admin-update --public` retains its public network.
 The `native-boot-audio` step switches a playing stream between two
 virtio outputs and checks the waveform in both captures.
+`native-boot-audio-hotplug` adds, removes and reinserts the second output
+through a PCIe slot. It checks fallback, device selection and the restored
+volume in both the daemon's reports and the captured waveforms.
 The `native-boot-live` step drives the graphical installer from the production
 optical medium and checks the detached system twice both before and after
 a preserving reinstall. Run it directly with
@@ -736,8 +739,7 @@ media. It checks two detached boots per disk and runs the jailed
 applications on the raw-installed disk using a private KVM guest as their feed.
 Run it after warming with
 `td-recipe-eval native-install-system /absolute/path/to/td-vmm`.
-The remaining steps are `qemu-boot-system`,
-`qemu-boot-audio-hotplug` and `qemu-remote-desktop`.
+The remaining steps are `qemu-boot-system` and `qemu-remote-desktop`.
 Each step has a banner saying what it proves, its
 outcome and wall time, recorded in the check history as
 `integration:STEP` (`td-recipe-eval check-history integration`). On its

@@ -8863,29 +8863,17 @@ S16 WAV. The 440 Hz tone must occupy 300–1600 ms on the first output and
 bounds allow queued frames on the old device to be discarded at the
 switch. Both WAV files must contain valid lengths at the final report.
 
-The host oracle `qemu-boot-audio-hotplug`, also an integration-tier
-step, proves Hotplug above on a QEMU machine with its USB device left
-out at power-on: the oracle plugs it in and out over QMP between the
-serial shell's steps, on the xHCI bus that stays, under one device id,
-each command sent once just before its step's line is typed and a
-refusal failing the step; no other QMP client may share the boot.
-Booted, the daemon lists `intel-0` alone, active. Plugged in, `audio-0`
-is listed as output 1 and does not take over. The primary account
-chooses it (`td-audio output audio-0`, tried again for up to 50 polls a
-tenth of a second apart while it is refused, then once for the report)
-and sets it to 80%. Unplugged, `intel-0` alone is listed, active, and
-plays a 1500 ms tone. Plugged back in, `audio-0` is listed as output 2,
-never 1 again, and plays as the human's latest choice, `td-audio volume`
-saying 80%; it plays a 2000 ms tone. Each wait polls the outputs, at
-most 300 times a tenth of a second apart, for the change it waits on and
-reports what it saw either way; each player must have sent and drained
-its whole tone with one `STARTED`, no `UNDERFLOW` and no overflow. The
-HDA capture must hold the first tone, 1350–1500 ms, and the USB capture
-the second, 1850–2000 ms, each passing the Firefox proof's tone checks,
-and the second's peak must be the first's times the level within 3%: 0.8
-cubed, times QEMU's USB device's own reset level of 240 in 255 (on QEMU
-10.2.1, 4819 of 10000, 0.4819 for 0.4819), so the level returned in the
-audio, not only in what the daemon says.
+The `native-boot-audio-hotplug` integration step starts the same desktop
+with only the fixed card visible. Attaching the second card through the
+PCIe slot must add output 1 without changing the active device. The primary
+account selects it and sets its volume to 80%. Removing it must leave the
+fixed card active and able to play all 72,000 frames of a 1500 ms tone.
+On reinsertion the daemon must give the returning card a fresh index (2),
+restore it as the user's choice at 80%, and play all 96,000 frames of a
+2000 ms tone. Both players must drain with one start and zero overflows
+and underflows. The fixed and returning captures must contain 1350–1500
+and 1850–2000 ms respectively of the 440 Hz tone. The returning peak must
+be within 3% of the fixed peak times the cubic volume gain (0.512).
 
 **OSS emulation is refused, and the reason matters.** It survives in
 `linux-7.3.1` (`CONFIG_SND_PCM_OSS`, `sound/core/oss/pcm_oss.c`,

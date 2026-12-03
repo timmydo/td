@@ -18,15 +18,18 @@ pub(super) const SHELL_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long QEMU may take to create the serial socket it waits on.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// One command line and the report it must print: `report`, a space and a
-/// payload `accepts` takes. `qmp`, when set, is a QMP command the oracle
-/// sends QEMU once, just before the line is typed: a change to the machine,
-/// such as a device plugged in, that the line then waits to see.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SlotAction {
+    Attach,
+    Detach,
+}
+
+/// Issue the optional slot event once, then type the line and verify its report.
 pub(super) struct ShellStep {
     pub(super) command: String,
     pub(super) report: String,
     pub(super) accepts: Box<dyn Fn(&str) -> bool>,
-    pub(super) qmp: Option<String>,
+    pub(super) slot: Option<SlotAction>,
 }
 
 /// The lines `console` has finished: a read can end inside a line whose
@@ -170,22 +173,28 @@ impl<'a> SerialShell<'a> {
     }
 
     /// The deadline starts at the marker; typing waits for the greeter. A
-    /// step's QMP command goes through `qmp` once, before its line.
+    /// step's slot action is sent once, before its line.
     pub(super) fn poll(
         &mut self,
         port: &mut SerialPort,
-        qmp: &mut dyn FnMut(&str) -> Result<(), String>,
+        change_slot: &mut dyn FnMut(SlotAction) -> Result<(), String>,
         target: bool,
         greeter: bool,
         console: &[u8],
     ) -> Result<(), String> {
-        self.poll_with(&mut |line| port.send(line), qmp, target, greeter, console)
+        self.poll_with(
+            &mut |line| port.send(line),
+            change_slot,
+            target,
+            greeter,
+            console,
+        )
     }
 
     pub(super) fn poll_with(
         &mut self,
         send: &mut dyn FnMut(&str) -> Result<(), String>,
-        qmp: &mut dyn FnMut(&str) -> Result<(), String>,
+        change_slot: &mut dyn FnMut(SlotAction) -> Result<(), String>,
         target: bool,
         greeter: bool,
         console: &[u8],
@@ -217,9 +226,9 @@ impl<'a> SerialShell<'a> {
             return Ok(());
         };
         if !self.sent {
-            if let Some(command) = step.qmp.as_deref() {
-                qmp(command).map_err(|error| {
-                    format!("QEMU refused the {} step's change: {error}", step.report)
+            if let Some(action) = step.slot {
+                change_slot(action).map_err(|error| {
+                    format!("could not apply the {} step's change: {error}", step.report)
                 })?;
             }
             send(&step.command)?;
@@ -434,7 +443,7 @@ mod tests {
             command: command.into(),
             report: report.into(),
             accepts: Box::new(move |seen| seen == payload),
-            qmp: None,
+            slot: None,
         }
     }
 
@@ -489,35 +498,37 @@ mod tests {
             }
         };
         let mut port = SerialPort::over(ours).unwrap();
-        let mut no_qmp = |_: &str| Err("no step here changes the machine".to_string());
+        let mut no_slot = |_| Err("no step here changes the machine".to_string());
         let steps = [step("one", "A-1", "x"), step("two", "A-2", "y")];
         let mut shell = SerialShell::new(&steps);
         shell
-            .poll(&mut port, &mut no_qmp, false, true, b"")
+            .poll(&mut port, &mut no_slot, false, true, b"")
             .unwrap();
         assert!(shell.until.is_none());
         shell
-            .poll(&mut port, &mut no_qmp, true, false, b"")
+            .poll(&mut port, &mut no_slot, true, false, b"")
             .unwrap();
         assert!(shell.until.is_some());
         assert_eq!(typed(&mut theirs), "");
-        shell.poll(&mut port, &mut no_qmp, true, true, b"").unwrap();
         shell
-            .poll(&mut port, &mut no_qmp, true, true, b"A-1 x")
+            .poll(&mut port, &mut no_slot, true, true, b"")
+            .unwrap();
+        shell
+            .poll(&mut port, &mut no_slot, true, true, b"A-1 x")
             .unwrap();
         assert_eq!(typed(&mut theirs), "one\n");
         assert_eq!(shell.awaiting(), Some("A-1"));
         shell
-            .poll(&mut port, &mut no_qmp, true, true, b"A-1 x\n")
+            .poll(&mut port, &mut no_slot, true, true, b"A-1 x\n")
             .unwrap();
         assert_eq!(shell.awaiting(), Some("A-2"));
         shell
-            .poll(&mut port, &mut no_qmp, true, true, b"A-1 x\nA-2 y")
+            .poll(&mut port, &mut no_slot, true, true, b"A-1 x\nA-2 y")
             .unwrap();
         assert_eq!(typed(&mut theirs), "two\n");
         assert!(!shell.done());
         shell
-            .poll(&mut port, &mut no_qmp, true, true, b"A-1 x\nA-2 y\n")
+            .poll(&mut port, &mut no_slot, true, true, b"A-1 x\nA-2 y\n")
             .unwrap();
         assert!(shell.done());
         assert_eq!(typed(&mut theirs), "");
@@ -529,27 +540,27 @@ mod tests {
         // is named.
         let mut waiting = SerialShell::new(&steps);
         waiting
-            .poll(&mut port, &mut no_qmp, true, false, b"")
+            .poll(&mut port, &mut no_slot, true, false, b"")
             .unwrap();
         waiting.until = Some(Instant::now());
         let error = waiting
-            .poll(&mut port, &mut no_qmp, true, false, b"")
+            .poll(&mut port, &mut no_slot, true, false, b"")
             .unwrap_err();
         assert!(error.contains("greeter"), "{error}");
         let mut silent = SerialShell::new(&steps);
         silent
-            .poll(&mut port, &mut no_qmp, true, true, b"")
+            .poll(&mut port, &mut no_slot, true, true, b"")
             .unwrap();
         silent.until = Some(Instant::now());
         let error = silent
-            .poll(&mut port, &mut no_qmp, true, true, b"")
+            .poll(&mut port, &mut no_slot, true, true, b"")
             .unwrap_err();
         assert!(error.contains("did not report A-1"), "{error}");
         port.finish();
     }
 
-    /// A step's QMP command is sent once, before its line is typed; one
-    /// QEMU refuses fails the step with nothing typed.
+    /// A step's slot action is sent once, before its line is typed; one
+    /// the monitor refuses fails the step with nothing typed.
     #[test]
     fn a_steps_machine_change_comes_first_and_once() {
         let (ours, mut theirs) = UnixStream::pair().unwrap();
@@ -563,32 +574,36 @@ mod tests {
         };
         let mut port = SerialPort::over(ours).unwrap();
         let mut plugged = step("one", "A-1", "x");
-        plugged.qmp = Some("plug".into());
+        plugged.slot = Some(SlotAction::Attach);
         let steps = [plugged, step("two", "A-2", "y")];
         let sent = std::cell::RefCell::new(Vec::new());
-        let mut qmp = |command: &str| {
-            sent.borrow_mut().push(command.to_string());
+        let mut slot = |action| {
+            sent.borrow_mut().push(action);
             Ok(())
         };
         let mut shell = SerialShell::new(&steps);
-        shell.poll(&mut port, &mut qmp, true, false, b"").unwrap();
+        shell.poll(&mut port, &mut slot, true, false, b"").unwrap();
         assert!(sent.borrow().is_empty(), "not before the greeter");
-        shell.poll(&mut port, &mut qmp, true, true, b"").unwrap();
-        assert_eq!(*sent.borrow(), ["plug"]);
+        shell.poll(&mut port, &mut slot, true, true, b"").unwrap();
+        assert_eq!(*sent.borrow(), [SlotAction::Attach]);
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(typed(&mut theirs), "one\n");
-        shell.poll(&mut port, &mut qmp, true, true, b"").unwrap();
+        shell.poll(&mut port, &mut slot, true, true, b"").unwrap();
         shell
-            .poll(&mut port, &mut qmp, true, true, b"A-1 x\n")
+            .poll(&mut port, &mut slot, true, true, b"A-1 x\n")
             .unwrap();
         shell
-            .poll(&mut port, &mut qmp, true, true, b"A-1 x\n")
+            .poll(&mut port, &mut slot, true, true, b"A-1 x\n")
             .unwrap();
-        assert_eq!(*sent.borrow(), ["plug"], "once, and not for a plain step");
+        assert_eq!(
+            *sent.borrow(),
+            [SlotAction::Attach],
+            "once, and not for a plain step"
+        );
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(typed(&mut theirs), "two\n");
         let mut refused = SerialShell::new(&steps);
-        let mut refusing = |_: &str| Err("no such bus".to_string());
+        let mut refusing = |_| Err("no such bus".to_string());
         let error = refused
             .poll(&mut port, &mut refusing, true, true, b"")
             .unwrap_err();

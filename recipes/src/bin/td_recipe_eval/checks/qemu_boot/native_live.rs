@@ -40,6 +40,7 @@ pub(super) fn boot(
     let screen = child(root, "screen")?;
     let keyboard = child(root, "keyboard")?;
     let serial = child(root, "serial")?;
+    let slot = child(root, "pci-slot")?;
     let mut setup = match source {
         BootSource::LiveSetup {
             code,
@@ -95,9 +96,12 @@ pub(super) fn boot(
             if let Some(audio) = &plan.audio_switch {
                 command
                     .arg("--sound")
-                    .arg(audio.hda)
+                    .arg(audio.primary)
                     .arg("--sound")
-                    .arg(audio.usb);
+                    .arg(audio.secondary);
+                if audio.hotplug {
+                    command.arg("--sound-hotplug").arg(&slot);
+                }
             } else {
                 command.args(["--sound", "silent"]);
             }
@@ -169,7 +173,15 @@ pub(super) fn boot(
         if let Some(shell) = &mut shell {
             shell.poll_with(
                 &mut |line| native_input::line(&tx, &serial, line, end),
-                &mut |_| Err(error("native shell", "unexpected QMP request")),
+                &mut |operation| {
+                    let record: &[u8] = match operation {
+                        SlotAction::Attach => b"attach",
+                        SlotAction::Detach => b"detach",
+                    };
+                    tx.send_to(record, &slot)
+                        .map_err(|e| error("signal PCIe slot", e))?;
+                    Ok(())
+                },
                 evidence.target,
                 evidence.greeter,
                 &bytes,

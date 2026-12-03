@@ -46,6 +46,7 @@ pub(super) struct Bus {
     incoming: [u8; network::MAX_PACKET],
     pending: usize,
     slots: [Option<Device>; 3],
+    pub(super) port_slot: Option<crate::pcie::Port>,
     pub(super) sound: [Option<crate::sound::Device>; 2],
 }
 
@@ -89,6 +90,7 @@ impl Bus {
         };
         Ok(Self {
             sound: [None, None],
+            port_slot: None,
             address: 0,
             firmware: false,
             boot_order,
@@ -178,6 +180,36 @@ impl Bus {
         Ok(())
     }
 
+    pub(super) fn sound_access(
+        &mut self,
+        addr: u64,
+        data: &mut [u8],
+        write: bool,
+        mem: &File,
+    ) -> io::Result<()> {
+        let [primary, secondary] = &mut self.sound;
+        if let Some(card) = primary {
+            card.access(addr, data, write, mem)?;
+        }
+        if self
+            .port_slot
+            .as_ref()
+            .is_none_or(|p| p.forwards(addr, data.len()))
+        {
+            if let Some(card) = secondary {
+                card.access(addr, data, write, mem)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn slot_irq(&self) -> [u32; 2] {
+        [
+            crate::pcie::IRQ,
+            u32::from(self.port_slot.as_ref().is_some_and(|port| port.interrupt())),
+        ]
+    }
+
     pub(super) fn irq(&self) -> [u32; 2] {
         let asserted = self.slots.iter().flatten().any(|d| {
             d.command & 0x400 == 0
@@ -226,6 +258,27 @@ impl Bus {
                     };
                     if let Some(Some(device)) = self.slots.get_mut(index) {
                         device.config(offset, word, read)?;
+                    }
+                }
+                0x80003800 if self.port_slot.is_some() => {
+                    if let Some(port) = &mut self.port_slot {
+                        let active = port.active();
+                        port.config(offset, word, read)?;
+                        if active && !port.active() {
+                            if let Some(Some(sound)) = self.sound.get_mut(1) {
+                                sound.detach();
+                            }
+                        }
+                    }
+                }
+                function
+                    if self
+                        .port_slot
+                        .as_ref()
+                        .is_some_and(|port| port.downstream(function)) =>
+                {
+                    if let Some(Some(sound)) = self.sound.get_mut(1) {
+                        sound.config(offset, word, read, mem)?;
                     }
                 }
                 slot @ (0x80003000 | 0x80003800) => {
@@ -574,6 +627,37 @@ pub(super) fn value(b: &[u8]) -> io::Result<u32> {
 mod tests {
     use super::*;
     use std::fs;
+    #[test]
+    fn downstream_mmio_requires_an_open_bridge_window() -> io::Result<()> {
+        let root = td_fs::TempDir::new("td-vmm-bridge-mmio")?;
+        let mem = File::create_new(root.path().join("ram"))?;
+        let mut bus = Bus::new(None, None, None)?;
+        let mut port = crate::pcie::Port::new();
+        port.set(true);
+        port.config(0x58, &mut [0, 0], false)?;
+        port.config(0x20, &mut [0, 0xe0, 0, 0xe0], false)?;
+        let mut card = crate::sound::Device::new(None, 0x10000000, 0xe0000000)?;
+        card.config(4, &mut [2, 0], false, &mem)?;
+        bus.port_slot = Some(port);
+        bus.sound = [None, Some(card)];
+        let sample = |bus: &mut Bus| -> io::Result<u8> {
+            let mut byte = [0xff];
+            bus.sound_access(0xe0000014, &mut byte, false, &mem)?;
+            Ok(byte[0])
+        };
+        assert_eq!(sample(&mut bus)?, 0xff);
+        bus.port(0xcf8, &mut 0x80003804u32.to_le_bytes(), false, &mem)?;
+        bus.port(0xcfc, &mut [2], false, &mem)?;
+        assert_eq!(sample(&mut bus)?, 0);
+        bus.port(0xcf8, &mut 0x80003820u32.to_le_bytes(), false, &mem)?;
+        bus.port(0xcfd, &mut [0xe1], false, &mem)?;
+        assert_eq!(sample(&mut bus)?, 0xff);
+        // A cycle crossing the bridge bus/window boundary cannot stop the guest.
+        bus.port(0xcf8, &mut 0x80003818u32.to_le_bytes(), false, &mem)?;
+        bus.port(0xcff, &mut [0; 4], false, &mem)?;
+        Ok(())
+    }
+
     #[test]
     fn interrupt_suppression_is_sampled_after_completion() -> io::Result<()> {
         let root = td_fs::TempDir::new("virtio-suppression")?;

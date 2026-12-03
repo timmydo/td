@@ -9,6 +9,7 @@ mod keyboard;
 mod kvm;
 mod network;
 mod optical;
+mod pcie;
 mod screen;
 mod serial;
 mod sound;
@@ -79,7 +80,7 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--net isolated|pair-server|pair-client|feed-guest|feed-server] [--cloud azure|ec2] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--screen SOCKET] [--keyboard SOCKET] [--serial-input SOCKET] [--memory-mib 256..4096]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--net isolated|pair-server|pair-client|feed-guest|feed-server] [--cloud azure|ec2] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--serial-input SOCKET] [--memory-mib 256..4096]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -93,6 +94,7 @@ fn run() -> io::Result<()> {
     let mut control = None;
     let mut screen = None;
     let mut sound = [None, None];
+    let mut hotplug = None;
     let mut keyboard = None;
     let mut serial_input = None;
     let mut memory_mib = None;
@@ -149,6 +151,8 @@ fn run() -> io::Result<()> {
             serial_input = Some(path);
         } else if flag == "--keyboard" && keyboard.is_none() {
             keyboard = Some(path);
+        } else if flag == "--sound-hotplug" && hotplug.is_none() {
+            hotplug = Some(path);
         } else if flag == "--sound" {
             let slot = sound.iter_mut().find(|s| s.is_none()).ok_or_else(usage)?;
             *slot = Some(path);
@@ -191,6 +195,12 @@ fn run() -> io::Result<()> {
     }
     let bytes = memory_mib.unwrap_or(256) << 20;
     let mut bus = virtio::Bus::new(medium, companion, nic)?;
+    if hotplug.is_some() {
+        if !sound.iter().all(Option::is_some) || ovmf {
+            return Err(usage());
+        }
+        bus.port_slot = Some(pcie::Port::new());
+    }
     for (slot, (dest, path)) in bus.sound.iter_mut().zip(sound).enumerate() {
         let Some(path) = path else { continue };
         *dest = Some(sound::Device::new(
@@ -235,6 +245,7 @@ fn run() -> io::Result<()> {
         screen.as_deref().map(Path::new),
         keyboard.as_deref().map(Path::new),
         serial_input.as_deref().map(Path::new),
+        hotplug.as_deref().map(Path::new),
     )
 }
 

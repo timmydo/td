@@ -6,8 +6,8 @@
 //! boot-path change (`affected::boot_path`) is named in its notes.
 
 use crate::native_tests::{
-    NATIVE_ADMIN, NATIVE_AUDIO, NATIVE_BOOTS, NATIVE_INSTALL, NATIVE_INSTALL_SYSTEM, NATIVE_LIVE,
-    NATIVE_MEDIA, NATIVE_ROLLBACK, NATIVE_SERVER, NATIVE_UEFI,
+    NATIVE_ADMIN, NATIVE_AUDIO, NATIVE_BOOTS, NATIVE_HOTPLUG, NATIVE_INSTALL,
+    NATIVE_INSTALL_SYSTEM, NATIVE_LIVE, NATIVE_MEDIA, NATIVE_ROLLBACK, NATIVE_SERVER, NATIVE_UEFI,
 };
 use std::path::Path;
 use std::process::Command;
@@ -91,6 +91,11 @@ const STEPS: &[Step] = &[
         proves: "the player drains all frames across a midstream output change and each virtio PCM capture contains its part of the tone",
     },
     Step {
+        name: NATIVE_HOTPLUG,
+        argv: &[],
+        proves: "the desktop discovers a hotplugged playback device, falls back on removal and restores its selected output and volume on return",
+    },
+    Step {
         name: "warm",
         argv: &["warm", "system-x86-64", "--flathub"],
         proves: "the system image's pinned inputs are present, and the host's feed holds the \
@@ -107,13 +112,6 @@ const STEPS: &[Step] = &[
         proves: "the system image boots to its services and session, installs Firefox \
                  through root's application-cache operation, and serves td-software's \
                  install and status requests from its control socket",
-    },
-    Step {
-        name: "qemu-boot-audio-hotplug",
-        argv: &["qemu-boot-audio-hotplug"],
-        proves: "td-audio follows a USB output plugged in, out and back in: listed without \
-                 taking over, the unplug falling back to HDA, and the return playing again as \
-                 the human's choice at its old level",
     },
     Step {
         name: "qemu-remote-desktop",
@@ -522,6 +520,7 @@ mod tests {
             (NATIVE_LIVE, Outcome::Pass, s(1)),
             (NATIVE_AUDIO, Outcome::Pass, s(1)),
             (NATIVE_INSTALL_SYSTEM, Outcome::Pass, s(1)),
+            (NATIVE_HOTPLUG, Outcome::Pass, s(1)),
             ("warm", Outcome::Pass, s(1)),
             ("qemu-boot-system", Outcome::Pass, s(600)),
             ("qemu-remote-desktop", gap, s(0)),
@@ -530,7 +529,7 @@ mod tests {
         assert_eq!(code, 0);
         assert!(
             line.contains(
-                "of 16 oracle(s), 13 passed (0 from the memo), 1 unprovisioned, 0 failed, 2 not run"
+                "of 16 oracle(s), 14 passed (0 from the memo), 1 unprovisioned, 0 failed, 1 not run"
             ),
             "{line}"
         );
@@ -550,6 +549,7 @@ mod tests {
             NATIVE_LIVE,
             NATIVE_AUDIO,
             NATIVE_INSTALL_SYSTEM,
+            NATIVE_HOTPLUG,
         ] {
             let available: Vec<_> = one_ran.iter().copied().filter(|r| r.0 != missing).collect();
             assert_ne!(verdict(&available).1, 0);
@@ -578,7 +578,7 @@ mod tests {
             (NATIVE_ADMIN, Outcome::Pass, s(1)),
             ("qemu-boot-system", Outcome::Memo, s(0)),
             (NATIVE_AUDIO, Outcome::Pass, s(0)),
-            ("qemu-boot-audio-hotplug", Outcome::Memo, s(0)),
+            (NATIVE_HOTPLUG, Outcome::Pass, s(0)),
             ("qemu-remote-desktop", Outcome::Memo, s(0)),
             (NATIVE_LIVE, Outcome::Pass, s(0)),
             (NATIVE_INSTALL_SYSTEM, Outcome::Pass, s(0)),
@@ -586,7 +586,7 @@ mod tests {
         let (line, code) = verdict(&all_memo);
         assert_eq!(code, 0);
         assert!(
-            line.contains("15 passed (3 from the memo), 0 unprovisioned"),
+            line.contains("15 passed (2 from the memo), 0 unprovisioned"),
             "{line}"
         );
         assert_eq!(Outcome::Memo.word(), "memo");
@@ -641,7 +641,7 @@ mod tests {
             VM_WORKSPACE,
             "qemu-boot-system",
             NATIVE_AUDIO,
-            "qemu-boot-audio-hotplug",
+            NATIVE_HOTPLUG,
             NATIVE_ROLLBACK,
             NATIVE_ADMIN,
             "qemu-remote-desktop",

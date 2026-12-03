@@ -326,6 +326,7 @@ pub(super) fn execute(
     screen: Option<&std::path::Path>,
     keyboard: Option<&std::path::Path>,
     serial_input: Option<&std::path::Path>,
+    hotplug: Option<&std::path::Path>,
 ) -> io::Result<()> {
     let kvm = OpenOptions::new()
         .read(true)
@@ -431,6 +432,7 @@ pub(super) fn execute(
     let key_socket = keyboard.map(crate::input_endpoint).transpose()?;
     let serial_socket = serial_input.map(crate::input_endpoint).transpose()?;
     let receiver = bus.receiver()?;
+    let slot_socket = hotplug.map(crate::input_endpoint).transpose()?;
     let has_sound = bus.sound.iter().any(Option::is_some);
     let firmware = match &mut boot {
         Boot::Ovmf(crate::firmware::Image { vars, .. }) => Some((
@@ -468,6 +470,14 @@ pub(super) fn execute(
                     set_irq(&vm, [4, u32::from(level)])
                 }) {
                     eprintln!("td-vmm: serial receiver: {e}");
+                    std::process::exit(1);
+                }
+            })?;
+        }
+        if let Some(socket) = slot_socket {
+            std::thread::Builder::new().spawn_scoped(scope, || {
+                if let Err(e) = shared.hotplug(socket, &vm) {
+                    eprintln!("td-vmm: PCIe hotplug: {e}");
                     std::process::exit(1);
                 }
             })?;
@@ -528,6 +538,26 @@ impl SharedBus {
             .lock()
             .map_err(|_| invalid("virtio bus lock poisoned"))
     }
+    fn hotplug(&self, socket: std::os::unix::net::UnixDatagram, vm: &File) -> io::Result<()> {
+        let mut buf = [0; 16];
+        while !self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            let present = match crate::receive_input(&socket, &mut buf)? {
+                b"attach" => true,
+                b"detach" => false,
+                _ => continue,
+            };
+            let mut bus = self.lock()?;
+            let before = bus.slot_irq();
+            if let Some(port) = &mut bus.port_slot {
+                port.set(present);
+            }
+            if before != bus.slot_irq() {
+                set_irq(vm, bus.slot_irq())?;
+            }
+        }
+        Ok(())
+    }
+
     fn sound_clock(&self, vm: &File, mem: &File) -> io::Result<()> {
         use std::{sync::atomic::Ordering, time::Instant};
         let mut bus = self.lock()?;
@@ -648,7 +678,11 @@ fn run_cpu(
                         let pending = bus.pending();
                         let before = bus.irq();
                         let deadline = bus.sound_deadline();
+                        let slot_irq = bus.slot_irq();
                         bus.port(port, word, direction == 0, mem)?;
+                        if slot_irq != bus.slot_irq() {
+                            set_irq(vm, bus.slot_irq())?;
+                        }
                         if deadline != bus.sound_deadline() {
                             shared.sound_changed.notify_one();
                         }
@@ -721,9 +755,7 @@ fn run_cpu(
                     let mut bus = shared.lock()?;
                     let before = bus.irq();
                     let deadline = bus.sound_deadline();
-                    for sound in bus.sound.iter_mut().flatten() {
-                        sound.access(addr, data, write != 0, mem)?;
-                    }
+                    bus.sound_access(addr, data, write != 0, mem)?;
                     if bus.sound_deadline() != deadline {
                         shared.sound_changed.notify_one();
                     }

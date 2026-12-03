@@ -171,6 +171,13 @@ the capture at 768 MiB. The monitor and guest never open a host audio device.
 
 The option can be supplied twice for two independently clocked cards in
 PCI slots 6 and 7. Each capture belongs to its card. Both share IRQ 11.
+For direct kernel boot, `--sound-hotplug SOCKET` places the second card
+behind a PCIe root port in slot 7. The card starts absent. The private
+datagram socket accepts `attach` and `detach`. The native Linux pciehp
+driver handles the slot's attention button and power controller. On
+removal the card remains accessible until the driver powers it off. Power
+loss clears its BAR, virtqueues, timer and interrupt. The port signals on
+IRQ 10 so driver teardown can synchronize the downstream device's IRQ 11.
 
 Each device has a 4 KiB memory BAR, four split queues and one shared INTx
 line. The driver supplies the descriptor, available and used ring addresses
@@ -228,7 +235,7 @@ existing step. Each step checks its own guest or management evidence.
 | VM lifecycle, workspace and enrollment | Independent instance disks, exclusive ownership across supervisor loss, live run state and isolated force-stop for two simultaneous machines. |
 | Headless server and admin update | Persistent block storage, guest-initiated reboot, cloud seed media and metadata, a network with the test feed and loopback SSH forwards, and real guest health/rollback evidence. |
 | System and deployment rollback | Selector and kexec handoffs, writable Btrfs media, physical input, captured display and serial channels, and evidence from the unmodified services and desktop. |
-| Audio routing and hotplug | HDA and USB audio devices with separately captured PCM streams, timed device insertion and removal, and the existing waveform checks. |
+| Audio routing and hotplug | Two virtio-sound cards with separate PCM captures. A PCIe slot inserts and removes the second card while the stock audio service runs. |
 | Live media and installation | Firmware boot from the produced media, writable EFI variables, the disk controllers and boot order of each scenario, then boot from the installed disk. |
 
 Each backend needs its own oracle memo identity, including the monitor
@@ -316,7 +323,7 @@ The guest has no access to this host endpoint.
 Only `src/kvm.rs` can enter the kernel through raw calls, adopt a newly
 created descriptor, or borrow a mapping as bytes. It opens the fixed
 `/dev/kvm` path without following its final link, verifies character
-device 10:232 and API 12, and passes only value-pinned requests. Only the vCPU thread enters the vCPU. The audio clock and the link, keyboard and serial receivers can set their respective VM IRQ levels. The registered RAM mapping outlives
+device 10:232 and API 12, and passes only value-pinned requests. Only the vCPU thread enters the vCPU. The audio clock and the link, PCIe slot, keyboard and serial receivers can set their respective VM IRQ levels. The registered RAM mapping outlives
 both descriptors. Userspace borrows RAM before registration and the
 vCPU run page between synchronous runs. All exit-data ranges are checked
 against the mapping. The optional disk is an explicitly named regular file. Virtio uses

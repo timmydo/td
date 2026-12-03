@@ -105,6 +105,24 @@ impl Device {
         })
     }
 
+    pub(super) fn detach(&mut self) {
+        self.reset();
+        self.command = 0;
+        self.status = 0;
+        self.proxy = [0; 16];
+        self.bar = 0;
+    }
+
+    fn reset(&mut self) {
+        self.negotiated = [0; 2];
+        self.feature_select = 0;
+        self.driver_select = 0;
+        self.queues = [Queue::default(); 4];
+        self.stream = Stream::default();
+        self.selected = 0;
+        self.irq = false;
+    }
+
     pub(super) fn interrupt(&self) -> bool {
         self.command & 0x400 == 0 && self.irq
     }
@@ -289,13 +307,7 @@ impl Device {
                 }
                 self.status = status;
                 if status == 0 {
-                    self.negotiated = [0; 2];
-                    self.feature_select = 0;
-                    self.driver_select = 0;
-                    self.queues = [Queue::default(); 4];
-                    self.stream = Stream::default();
-                    self.selected = 0;
-                    self.irq = false;
+                    self.reset();
                 }
             }
             (22, 2) => self.selected = value(data)? as u16,
