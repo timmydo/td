@@ -433,8 +433,8 @@ fn lock(guest: &mut Guest, work: &Path) -> Result<()> {
 }
 
 // mkfs maps the host seed owner to guest root. Set the primary home and
-// key owners on the disposable overlay before booting the stock selector.
-fn provision_home(options: &mut Options, overlay: &Path, deadline: Instant) -> Result<()> {
+// key owners on the private fixture disk before booting the stock selector.
+fn provision_home(options: &mut Options, drive: &std::ffi::OsStr, deadline: Instant) -> Result<()> {
     use td_engine::cpio::{self, Entry, Kind};
     let initial = child(&options.work, "fixture-initramfs.cpio")?;
     let length = fs::copy(&options.selector, &initial).map_err(error)?;
@@ -460,7 +460,7 @@ echo TD-DESKTOP-HOME-READY
         options,
         0,
         deadline,
-        overlay,
+        drive,
         // Filesystem info messages can split the serial success marker.
         "rdinit=/desktop-provision panic=1 quiet",
         "user,id=net0,restrict=on",
@@ -523,8 +523,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, installed_viewer: Option<&Path>) -
         None,
         None,
     )?;
-    let overlay = child(work, "disk.qcow2")?;
-    super::overlay(&disk, "raw", &overlay)?;
+    let drive = boot::drive_arg(&disk, false);
     let mut options = Options {
         kernel,
         selector,
@@ -536,13 +535,13 @@ pub(crate) fn run(runner: &RecipeCheckRunner, installed_viewer: Option<&Path>) -
         accel,
     };
     let deadline = Instant::now() + options.timeout;
-    provision_home(&mut options, &overlay, deadline)?;
+    provision_home(&mut options, &drive, deadline)?;
     drop(listener);
     let mut guest = Guest::spawn_network(
         &options,
         1,
         deadline,
-        &overlay,
+        &drive,
         "",
         &allocation::format(format_args!(
             "user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:{port}-:22"

@@ -287,7 +287,6 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner) -> Result<()>
         None,
         None,
     )?;
-    super::overlay(&volume, "raw", &work.join("disk.qcow2"))?;
     let options = Options {
         kernel,
         selector,
@@ -299,7 +298,7 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner) -> Result<()>
         accel,
     };
     let deadline = Instant::now() + options.timeout;
-    let disk = work.join("disk.qcow2");
+    let disk = super::super::drive_arg(&options.disk, false);
     let result = (|| {
         let mut guest = Guest::healthy(&options, 1, deadline, &disk, |_| Ok(()))?;
         guest.command("mkdir -p /var/home/tester/.td-admin-oracle && chmod 700 /var/home/tester/.td-admin-oracle && cp /run/td-volume/td/admin-fixture/client /var/home/tester/.td-admin-oracle/client && chmod 700 /var/home/tester/.td-admin-oracle/client")?;

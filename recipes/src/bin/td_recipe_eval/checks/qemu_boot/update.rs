@@ -1,6 +1,7 @@
 //! Host-only release update oracle over a disposable overlay of an installation,
 //! and `qemu-deploy-rollback`, which drives request `1d` on the system image.
 use super::{find_qemu, find_qemu_tool, qmp_deadline, qmp_json_path, Qmp, QMP_IO_TIMEOUT};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -175,13 +176,17 @@ fn serial_lines(
     }
 }
 
+fn overlay_drive(disk: &Path) -> OsString {
+    super::drive_arg_with_format(disk, false, crate::checks::vm_profile::DRIVE_ID, "qcow2")
+}
+
 impl Guest {
     fn start(options: &Options, pass: u64, deadline: Instant) -> Result<Self> {
         Self::healthy(
             options,
             pass,
             deadline,
-            &options.work.join("disk.qcow2"),
+            &overlay_drive(&options.work.join("disk.qcow2")),
             |_| Ok(()),
         )
     }
@@ -190,10 +195,10 @@ impl Guest {
         options: &Options,
         pass: u64,
         deadline: Instant,
-        disk: &Path,
+        drive: &OsStr,
         mut observe: impl FnMut(&str) -> Result<()>,
     ) -> Result<Self> {
-        let mut guest = Self::spawn(options, pass, deadline, disk, "")?;
+        let mut guest = Self::spawn(options, pass, deadline, drive, "")?;
         guest.until(Duration::from_secs(1800), |line| {
             observe(line)?;
             Ok(super::reports_marker(line, shared::SYSTEM_BOOT_SUCCESS_MARKER).then_some(()))
@@ -210,17 +215,17 @@ impl Guest {
         options: &Options,
         pass: u64,
         deadline: Instant,
-        disk: &Path,
+        drive: &OsStr,
         extra: &str,
     ) -> Result<Self> {
-        Self::spawn_network(options, pass, deadline, disk, extra, "user,id=net0")
+        Self::spawn_network(options, pass, deadline, drive, extra, "user,id=net0")
     }
 
     fn spawn_network(
         options: &Options,
         pass: u64,
         deadline: Instant,
-        disk: &Path,
+        drive: &OsStr,
         extra: &str,
         netdev: &str,
     ) -> Result<Self> {
@@ -282,10 +287,7 @@ impl Guest {
             .arg("-append")
             .arg(format!("console=ttyS0 rdinit=/init {extra}"))
             .arg("-drive")
-            .arg(format!(
-                "if=none,format=qcow2,id=disk0,file={}",
-                disk.display().to_string().replace(',', ",,")
-            ))
+            .arg(drive)
             .args(["-device", "virtio-blk-pci,drive=disk0"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1341,7 +1343,6 @@ pub(crate) fn run_deploy_rollback(runner: &crate::check_runner::RecipeCheckRunne
         .mode(0o700)
         .create(&work)
         .map_err(|e| format!("create oracle directory: {e}"))?;
-    overlay(&volume, "raw", &work.join("disk.qcow2"))?;
     let options = Options {
         kernel,
         selector: initramfs,
@@ -1355,7 +1356,7 @@ pub(crate) fn run_deploy_rollback(runner: &crate::check_runner::RecipeCheckRunne
     let deadline = Instant::now()
         .checked_add(options.timeout)
         .ok_or("oracle deadline overflow")?;
-    let disk = options.work.join("disk.qcow2");
+    let disk = super::drive_arg(&options.disk, false);
     let run = || -> Result<()> {
         let mut ready = None;
         let mut guest = Guest::healthy(&options, 1, deadline, &disk, |line| {
@@ -1658,7 +1659,7 @@ fn rollback(
     source: &str,
     token: &str,
 ) -> Result<()> {
-    let disk = options.work.join("rollback.qcow2");
+    let disk = overlay_drive(&options.work.join("rollback.qcow2"));
     for attempt in 0..td_boot_protocol::DEFAULT_BOOT_ATTEMPTS {
         let pass = u64::from(attempt) + 3;
         let guest = Guest::spawn(
@@ -2159,6 +2160,20 @@ pub(super) fn prompt_pixels_match(pixels: &[u8], id: &str) -> Result<bool> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn raw_fixtures_and_update_overlays_keep_their_format_and_path_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(OsStr::from_bytes(b"/private/disk,\xff"));
+        assert_eq!(
+            super::super::drive_arg(path, false).as_bytes(),
+            b"if=none,format=raw,id=disk0,file=/private/disk,,\xff"
+        );
+        assert_eq!(
+            overlay_drive(path).as_bytes(),
+            b"if=none,format=qcow2,id=disk0,file=/private/disk,,\xff"
+        );
+    }
 
     fn failure_lines(id: &str) -> Vec<String> {
         let mut lines: Vec<String> = FAILURE_MARKERS.iter().map(|m| m.to_string()).collect();

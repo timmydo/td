@@ -732,7 +732,8 @@ boot suite gives an unprovisioned result. Each system image boot also
 requires KVM. A td desktop gives its primary account read/write access at boot.
 Other hosts typically use membership in the `kvm` group, from a login started
 after joining it. An oracle never falls back to TCG, several times slower,
-and without KVM it is a host gap. A q35 firmware boot splits the
+and without KVM it is a host gap. The administration, deployment rollback and remote desktop tests use their
+own private writable raw volumes across guest restarts. A q35 firmware boot splits the
 irqchip under KVM (`checks/accel.rs`): with it in the host kernel, OVMF
 hung polling AHCI on QEMU 10.2.1.
 `TD_QEMU_ACCEL=tcg` emulates on purpose, keyed apart. It needs the

@@ -8758,7 +8758,11 @@ pub(crate) fn drive_arg(disk: &Path, read_only: bool) -> OsString {
 }
 
 fn drive_arg_with_id(disk: &Path, read_only: bool, id: &str) -> OsString {
-    let mut out = OsString::from(format!("if=none,format=raw,id={id}"));
+    drive_arg_with_format(disk, read_only, id, "raw")
+}
+
+fn drive_arg_with_format(disk: &Path, read_only: bool, id: &str, format: &str) -> OsString {
+    let mut out = OsString::from(format!("if=none,format={format},id={id}"));
     if read_only {
         out.push(",readonly=on");
     }

@@ -206,7 +206,6 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, options: &Pub
         None,
         None,
     )?;
-    super::super::overlay(&volume, "raw", &work.join("disk.qcow2"))?;
     let vm = Options {
         kernel,
         selector,
@@ -218,7 +217,7 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, options: &Pub
         accel,
     };
     let deadline = Instant::now() + vm.timeout;
-    let disk = work.join("disk.qcow2");
+    let disk = super::super::super::drive_arg(&vm.disk, false);
     let result = (|| {
         let mut guest = Guest::healthy(&vm, 1, deadline, &disk, |_| Ok(()))?;
         booted(&mut guest, &old)?;
