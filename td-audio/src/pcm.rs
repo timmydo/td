@@ -256,6 +256,8 @@ pub trait HwParamsExt {
     fn set_interval(&mut self, interval: Interval, value: u32) -> io::Result<()>;
     /// Read an interval back.
     fn interval(&self, interval: Interval) -> io::Result<Range>;
+    /// Whether playback advances in batches (SNDRV_PCM_INFO_BATCH).
+    fn batch(&self) -> io::Result<bool>;
     /// The `fifo_size` the kernel reported, in frames.
     fn fifo_size(&self) -> io::Result<u64>;
     /// Require an interval to have been resolved to one value, naming it if not.
@@ -336,6 +338,10 @@ impl HwParamsExt for HwParams {
             integer: flags & INTERVAL_INTEGER != 0,
             empty: flags & INTERVAL_EMPTY != 0,
         })
+    }
+
+    fn batch(&self) -> io::Result<bool> {
+        Ok(get_u32(&self.0, INFO_OFFSET)? & 0x10 != 0)
     }
 
     fn fifo_size(&self) -> io::Result<u64> {

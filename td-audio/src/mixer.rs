@@ -822,6 +822,23 @@ impl Mixer {
             let period = reported_period as usize;
             let plan = self.mix_plan(period, !device_running);
             if plan.frames == 0 {
+                let pad = self.drain_padding(sink);
+                if pad > 0 {
+                    // Padding exists only on the shared hardware timeline. No
+                    // client's queue, accepted endpoint or run includes it.
+                    let silence = [0; 4096];
+                    let frames = (pad as usize).min(silence.len() / self.spec.frame_bytes.max(1));
+                    let bytes = frames * self.spec.frame_bytes;
+                    let pcm = silence
+                        .get(..bytes)
+                        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+                    let count = sink.write(pcm)? as u64;
+                    self.out_frames_mixed = self.out_frames_mixed.saturating_add(count);
+                    self.out_frames_written = self.out_frames_written.saturating_add(count);
+                    self.device_delay = self.device_delay.saturating_add(count);
+                    pumped.frames_written = count;
+                    self.observe_playhead(sink)?;
+                }
                 return Ok(pumped);
             }
             self.mix(plan)?;
@@ -860,6 +877,28 @@ impl Mixer {
         self.settle_played_underflows();
         self.retire_played_runs();
         Ok(())
+    }
+
+    pub fn drain_padding<S: AudioSink>(&self, sink: &S) -> u64 {
+        let pad = sink.frames_to_period_end();
+        let period = sink.period_frames();
+        if pad == 0 || pad >= period {
+            return 0;
+        }
+        let partial = period - pad;
+        let complete = self
+            .out_frames_written
+            .saturating_sub(partial)
+            .max(self.frames_played());
+        if self
+            .streams
+            .iter()
+            .any(|s| s.draining && s.drain_mark.is_some_and(|mark| mark > complete))
+        {
+            pad
+        } else {
+            0
+        }
     }
 
     fn retire_played_runs(&mut self) {
@@ -1336,6 +1375,7 @@ impl Mixer {
         // than an explicit Pulse DRAIN may strand it.
         let pending_frame = self.pending_at / self.spec.frame_bytes.max(1);
         for stream in &mut self.streams {
+            stream.draining = true;
             stream.prebuffering = false;
             stream.short_start_released = true;
             if stream.priming_contributed {
@@ -1366,8 +1406,22 @@ impl Mixer {
                     // `poll` saying writable and the ring emptying before the
                     // write lands is an ordinary race on a busy machine, and
                     // treating it as fatal ends a shutdown that was working.
+                    let was_played = self.frames_played();
                     match self.pump(sink) {
-                        Ok(_) => {}
+                        Ok(pumped) => {
+                            if pumped.frames_written == 0
+                                && sink.is_running()
+                                && was_played == self.frames_played()
+                                && self.device_delay > 0
+                            {
+                                // A writable fd can stay ready until the final period plays.
+                                let micros = sink.period_frames().saturating_mul(1_000_000)
+                                    / u64::from(self.spec.rate.max(1));
+                                std::thread::sleep(std::time::Duration::from_micros(
+                                    micros.clamp(1, 20_000),
+                                ));
+                            }
+                        }
                         Err(error) if is_underrun(&error) => {
                             self.recover(sink)?;
                             continue;
@@ -1380,6 +1434,8 @@ impl Mixer {
                     // drain fills a stationary ring and spends every pass
                     // waiting for a device that was never told to play.
                     if !sink.is_running()
+                        && (self.device_delay >= sink.period_frames()
+                            || self.drain_padding(sink) == 0)
                         && self.ready_to_start(sink.buffer_frames(), sink.period_frames())
                     {
                         sink.start()?;
@@ -1401,6 +1457,29 @@ mod tests {
 
     fn pcm(samples: &[i16]) -> Vec<u8> {
         samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn batch_device_finishes_only_the_draining_clients_last_period() {
+        let mut sink = MemorySink::new(Spec::fixed(), 32, 4);
+        sink.batch = true;
+        let mut mixer = Mixer::new(Spec::fixed());
+        let id = mixer.open(1000).unwrap();
+        mixer.write(id, &pcm(&[1000; 6])).unwrap();
+        mixer.begin_drain(id, 0).unwrap();
+        assert_eq!(mixer.pump(&mut sink).unwrap().frames_written, 3);
+        sink.start().unwrap();
+        sink.advance(4);
+        mixer.observe_playhead(&mut sink).unwrap();
+        assert!(!mixer.is_drained(id).unwrap());
+        assert_eq!(mixer.pump(&mut sink).unwrap().frames_written, 1);
+        assert_eq!(mixer.pump(&mut sink).unwrap().frames_written, 0);
+        assert_eq!(sink.samples(), [1000, 1000, 1000, 1000, 1000, 1000, 0, 0]);
+        assert_eq!(mixer.find(id).unwrap().frames_mixed, 3);
+        sink.start().unwrap();
+        sink.advance(4);
+        mixer.observe_playhead(&mut sink).unwrap();
+        assert!(mixer.is_drained(id).unwrap());
     }
 
     #[test]

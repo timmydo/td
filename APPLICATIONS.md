@@ -8545,8 +8545,11 @@ frames already mixed into the shared ring rather than stranding every peer.
 Deletion or disconnect still discards that stream's private, unmixed queue, as
 Pulse stream teardown does; a client that needs its tail played must `DRAIN` or
 keep the stream alive through a bounded downstream-drain interval.
-The mixer neither advances its output clock nor writes a synthetic silent
-period while every stream is empty, corked or below that threshold. Once
+An idle mixer leaves the device clock alone. On an ALSA device advertising
+batch transfers, an explicit drain can end inside the last hardware period.
+When no real audio is runnable, the mixer completes just that partial period
+with silence so the device can consume the client's final frame. The padding
+advances the shared output position and carries no client's frames. Once
 real audio is runnable, the daemon fills every whole-period slot in the
 prepared ALSA ring before `START`. `TRIGGER`, `DRAIN`, bounded device shutdown,
 an explicit zero prebuffer, or crossing a non-zero prebuffer while the device

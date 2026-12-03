@@ -860,6 +860,7 @@ impl Session {
             if let Some(tag) = finish_drain {
                 self.reply(tag, |_| {});
                 if let Some(stream) = self.streams.get_mut(&channel) {
+                    let _ = mixer.finish_drain(stream.id);
                     stream.draining = None;
                 }
             }
@@ -3166,6 +3167,43 @@ mod tests {
             .position(|kind| *kind == command::STARTED)
             .unwrap();
         assert!(underflow < started);
+    }
+
+    #[test]
+    fn a_drain_after_flushing_the_queue_does_not_own_the_next_run() {
+        let (mut session, mut mixer) = fixture();
+        let channel = with_stream(&mut session, &mut mixer, false);
+        let id = session.streams.get(&channel).unwrap().id;
+        let mut sink = MemorySink::new(Spec::fixed(), 16, 4);
+        sink.batch = true;
+        mixer.write(id, &[8; 16]).unwrap();
+        mixer.set_prebuffer(id, 0, false).unwrap();
+        assert_eq!(mixer.pump(&mut sink).unwrap().frames_written, 4);
+        sink.start().unwrap();
+        for (tag, cmd) in [
+            (7, command::FLUSH_PLAYBACK_STREAM),
+            (8, command::DRAIN_PLAYBACK_STREAM),
+        ] {
+            session
+                .feed(
+                    &build(cmd, tag, |w| {
+                        w.u32(channel);
+                    }),
+                    &mut mixer,
+                )
+                .unwrap();
+        }
+        let _ = session.take_output();
+        sink.advance(4);
+        mixer.observe_playhead(&mut sink).unwrap();
+        session.service(&mut mixer);
+        assert!(packets(&mut session)
+            .iter()
+            .any(|p| wire::command_and_tag(p).ok() == Some((command::REPLY, 8))));
+        mixer.set_prebuffer(id, 0, false).unwrap();
+        mixer.write(id, &[8; 12]).unwrap();
+        assert_eq!(mixer.pump(&mut sink).unwrap().frames_written, 3);
+        assert_eq!(mixer.drain_padding(&sink), 0);
     }
 
     #[test]

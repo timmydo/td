@@ -116,6 +116,10 @@ pub trait AudioSink {
     /// The largest transfer the mixer prepares in one pass, in frames.
     /// Short real tails remain short rather than being padded to this size.
     fn period_frames(&self) -> u64;
+    /// Frames required to submit the current partial hardware period.
+    fn frames_to_period_end(&self) -> u64 {
+        0
+    }
 
     /// The descriptor to poll for writability, if this sink has one.
     ///
@@ -182,6 +186,8 @@ pub struct MemorySink {
     /// How many times the ring emptied while running.
     pub underruns: u32,
     gone: bool,
+    pub batch: bool,
+    period_offset: u64,
     write_limit: Option<usize>,
     delay_error: Option<i32>,
 }
@@ -199,6 +205,8 @@ impl MemorySink {
             underran: false,
             underruns: 0,
             gone: false,
+            batch: false,
+            period_offset: 0,
             write_limit: None,
             delay_error: None,
         }
@@ -215,6 +223,10 @@ impl MemorySink {
     /// stops, exactly as a real one does with `stop_threshold == buffer_size`.
     pub fn advance(&mut self, frames: u64) {
         if !self.running {
+            return;
+        }
+        if self.batch && self.period_offset > 0 {
+            self.queued -= frames.min(self.queued.saturating_sub(self.period_offset));
             return;
         }
         if frames > self.queued {
@@ -319,6 +331,7 @@ impl AudioSink for MemorySink {
         let taken = accepted.saturating_mul(frame_bytes);
         self.played
             .extend_from_slice(pcm.get(..taken).unwrap_or(pcm));
+        self.period_offset = (self.period_offset + accepted as u64) % self.period_frames.max(1);
         self.queued = self.queued.saturating_add(accepted as u64);
         Ok(accepted)
     }
@@ -330,11 +343,13 @@ impl AudioSink for MemorySink {
 
     fn stop(&mut self) -> io::Result<()> {
         self.running = false;
+        self.period_offset = 0;
         self.queued = 0;
         Ok(())
     }
 
     fn drain(&mut self) -> io::Result<()> {
+        self.period_offset = 0;
         self.queued = 0;
         self.running = false;
         Ok(())
@@ -342,6 +357,7 @@ impl AudioSink for MemorySink {
 
     fn recover(&mut self) -> io::Result<()> {
         self.underran = false;
+        self.period_offset = 0;
         self.queued = 0;
         self.running = false;
         Ok(())
@@ -351,6 +367,14 @@ impl AudioSink for MemorySink {
         self.buffer_frames
     }
 
+    fn frames_to_period_end(&self) -> u64 {
+        let partial = self.period_offset;
+        if self.batch && partial != 0 {
+            self.period_frames - partial
+        } else {
+            0
+        }
+    }
     fn period_frames(&self) -> u64 {
         self.period_frames
     }

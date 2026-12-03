@@ -719,6 +719,12 @@ impl<S: AudioSink> Server<S> {
         self.forget_orphaned_streams();
     }
 
+    fn has_device_work(&self) -> bool {
+        self.mixer
+            .has_device_work(self.sink.is_running(), self.sink.period_frames())
+            || self.mixer.drain_padding(&self.sink) > 0
+    }
+
     fn wait(&mut self) -> io::Result<()> {
         self.poll.clear();
         self.poll.push(self.listener.as_raw_fd(), Interest::READ)?;
@@ -730,10 +736,7 @@ impl<S: AudioSink> Server<S> {
             };
             self.poll.push(client.fd(), interest)?;
         }
-        if self
-            .mixer
-            .has_device_work(self.sink.is_running(), self.sink.period_frames())
-        {
+        if self.has_device_work() {
             if let Some(fd) = self.sink.raw_fd() {
                 self.poll.push(fd, Interest::WRITE)?;
             }
@@ -1570,6 +1573,9 @@ impl<S: AudioSink> Server<S> {
     /// starts that much late instead of never.
     fn may_start(&mut self) -> bool {
         let period = self.sink.period_frames();
+        if self.mixer.ring_frames() < period && self.mixer.drain_padding(&self.sink) > 0 {
+            return false;
+        }
         if self.mixer.ready_to_start(self.sink.buffer_frames(), period) {
             return true;
         }
@@ -2475,6 +2481,29 @@ pub(crate) mod tests {
         server.pass().unwrap();
         assert!(server.sink.is_running(), "and it never started at all");
         server.shutdown();
+    }
+
+    #[test]
+    fn a_quiet_draining_client_keeps_a_partial_batch_device_pollable() {
+        let root = td_fs::TempDir::new("audio-batch-drain").unwrap();
+        let mut sink = MemorySink::new(crate::sink::Spec::fixed(), 16, 4);
+        sink.batch = true;
+        let mut server =
+            Server::bind(&root.path().join("audio"), sink, Policy::for_uid(own_uid())).unwrap();
+        let id = server.mixer.open(32).unwrap();
+        server.mixer.write(id, &[17; 12]).unwrap();
+        server.mixer.begin_drain(id, 0).unwrap();
+        server.drive_device().unwrap();
+        assert!(!server.sink.is_running());
+        assert!(server.has_device_work());
+        server.drive_device().unwrap();
+        assert!(server.sink.is_running());
+        assert_eq!(server.sink.frames_written(), 4);
+        assert!(!server.has_device_work());
+        assert!(!server.mixer.is_drained(id).unwrap());
+        server.sink.advance(4);
+        server.observe_device().unwrap();
+        assert!(server.mixer.is_drained(id).unwrap());
     }
 
     /// Production starts a prepared PCM only after every whole-period slot is

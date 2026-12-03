@@ -74,6 +74,8 @@ pub struct AlsaSink {
     boundary: u64,
     fifo_frames: u64,
     started: bool,
+    batch: bool,
+    period_offset: u64,
     /// The frame size the DEVICE confirmed, not the one the spec repeats. This
     /// is what bounds every transfer.
     frame_bytes: sys::FrameBytes,
@@ -146,6 +148,8 @@ impl AlsaSink {
             boundary,
             fifo_frames: chosen.fifo_frames,
             started: false,
+            batch: chosen.batch,
+            period_offset: 0,
             frame_bytes: chosen.frame_bytes,
         })
     }
@@ -224,6 +228,7 @@ struct Chosen {
     period_frames: u64,
     buffer_frames: u64,
     fifo_frames: u64,
+    batch: bool,
 }
 
 /// Fill a parameter block with the constraints that are not negotiable.
@@ -461,6 +466,7 @@ fn readback(params: &HwParams, request: Request) -> io::Result<Chosen> {
         period_frames,
         buffer_frames,
         fifo_frames: params.fifo_size()?,
+        batch: params.batch()?,
     })
 }
 
@@ -547,6 +553,17 @@ fn wait_for_drain_bounded(
     ))
 }
 
+// After nonblocking DRAIN, SETUP makes DELAY return EBADFD. Confirm
+// SETUP with DROP: it succeeds there and refuses OPEN and DISCONNECTED.
+// XRUN and SUSPENDED have distinct DELAY errors which must be preserved.
+fn completed_drain(waited: io::Result<()>, dropped: io::Result<()>) -> io::Result<()> {
+    const EBADFD: i32 = 77;
+    match waited {
+        Err(e) if e.raw_os_error() == Some(EBADFD) => dropped,
+        other => other.and(dropped),
+    }
+}
+
 impl AudioSink for AlsaSink {
     fn spec(&self) -> Spec {
         self.spec
@@ -578,7 +595,10 @@ impl AudioSink for AlsaSink {
             return Ok(0);
         }
         match sys::writei(self.fd(), self.frame_bytes, pcm, frames) {
-            Ok(accepted) => Ok(accepted),
+            Ok(accepted) => {
+                self.period_offset = (self.period_offset + accepted as u64) % self.period_frames;
+                Ok(accepted)
+            }
             // A non-blocking transfer with a full ring is backpressure, not an
             // error: the caller keeps the frames and offers them again.
             Err(e) if e.raw_os_error() == Some(sys::EAGAIN) => Ok(0),
@@ -604,6 +624,7 @@ impl AudioSink for AlsaSink {
 
     fn stop(&mut self) -> io::Result<()> {
         sys::drop_pcm(self.fd())?;
+        self.period_offset = 0;
         self.started = false;
         Ok(())
     }
@@ -627,21 +648,31 @@ impl AudioSink for AlsaSink {
                 // DROP is cleanup, not success: a timeout still discards the
                 // wedged tail, but it remains a timeout to the caller.
                 let dropped = sys::drop_pcm(fd);
-                waited.and(dropped)?;
+                completed_drain(waited, dropped)?;
             }
         }
+        self.period_offset = 0;
         self.started = false;
         Ok(())
     }
 
     fn recover(&mut self) -> io::Result<()> {
         sys::prepare(self.fd())?;
+        self.period_offset = 0;
         self.started = false;
         Ok(())
     }
 
     fn buffer_frames(&self) -> u64 {
         self.buffer_frames
+    }
+
+    fn frames_to_period_end(&self) -> u64 {
+        if self.batch && self.period_offset > 0 {
+            self.period_frames - self.period_offset
+        } else {
+            0
+        }
     }
 
     fn period_frames(&self) -> u64 {
@@ -654,6 +685,14 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::pcm::HwParamsExt;
+
+    #[test]
+    fn setup_after_async_drain_requires_a_successful_drop() {
+        let bad_state = || io::Error::from_raw_os_error(77);
+        assert!(completed_drain(Err(bad_state()), Ok(())).is_ok());
+        assert!(completed_drain(Err(bad_state()), Err(bad_state())).is_err());
+        assert!(completed_drain(Err(io::Error::from_raw_os_error(sys::EPIPE)), Ok(())).is_err());
+    }
 
     #[test]
     fn a_negative_device_delay_is_zero_not_an_unsigned_latency() {
