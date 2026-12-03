@@ -1933,6 +1933,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
             let mut app_plan = target_plan(&target, GREETER_MARKER);
             app_plan.kill_on_marker = false;
             app_plan.mem = INSTALLED_SYSTEM_MEMORY_MIB;
+            app_plan.audio = true;
             println!("   [native-install-system] checking all four jailed applications with the installed timezone");
             let (_peer, link) = feed::native::start(runner, vmm, &mkfs, scratch)?;
             let tokens = feed::append(&tokens, feed::native::ENDPOINT);
