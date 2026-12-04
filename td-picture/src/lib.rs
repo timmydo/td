@@ -528,7 +528,11 @@ fn decode_plan(
     let decode_error = |why| Error::Decode(format, why);
     let (width, height, rgba) = match format {
         Format::Png => {
-            let image = td_png::decode(body).map_err(|e| decode_error(Cause::Png(e)))?;
+            let image = td_png::decode(admission, body).map_err(|e| match e {
+                td_png::Error::Allocation
+                | td_png::Error::Inflate(td_png::InflateError::Allocation) => Error::Resources,
+                other => decode_error(Cause::Png(other)),
+            })?;
             (image.width, image.height, image.data)
         }
         Format::Webp => {
@@ -1205,8 +1209,16 @@ mod tests {
     }
 
     #[test]
-    fn avif_reservations_follow_the_page_budget() {
-        let expected = decode(Format::Avif, AVIF).unwrap().into_fitted();
+    fn reservations_follow_the_page_budget() {
+        check_page_reservations(Format::Avif, AVIF);
+        check_page_reservations(
+            Format::Png,
+            include_bytes!("../../td-png/tests/fixtures/suite/p4-i.png"),
+        );
+    }
+
+    fn check_page_reservations(format: Format, bytes: &[u8]) {
+        let expected = decode(format, bytes).unwrap().into_fitted();
         for inline in [false, true] {
             let mut succeeded = false;
             for after in 0..1024 {
@@ -1214,7 +1226,7 @@ mod tests {
                 let base = term.used();
                 let result = if inline {
                     td_alloc::with_reservation_limit(0, || {
-                        decode_inline(Format::Avif, AVIF, &term, LIMITS)
+                        decode_inline(format, bytes, &term, LIMITS)
                     })
                     .map(|(kept, _)| {
                         assert_eq!(*kept, expected);
@@ -1223,7 +1235,7 @@ mod tests {
                     })
                 } else {
                     td_alloc::with_reservation_limit(0, || {
-                        decode_with_budget(Format::Avif, AVIF, &term, LIMITS)
+                        decode_with_budget(format, bytes, &term, LIMITS)
                     })
                     .map(|kept| {
                         assert_eq!(
@@ -1265,10 +1277,8 @@ mod tests {
 
     #[test]
     fn every_picture_reservation_can_fail_without_losing_later_decodes() {
-        let png = include_bytes!("../../td-png/tests/fixtures/suite/rgb8.png");
         let jpeg = include_bytes!("../../td-jpeg/tests/fixtures/progressive/420-prog.jpg");
         for (format, bytes) in [
-            (Format::Png, png.as_slice()),
             (Format::Jpeg, jpeg.as_slice()),
             (Format::Gif, GIF),
             (Format::Webp, WEBP),

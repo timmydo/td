@@ -14,7 +14,41 @@
 
 use std::path::Path;
 
-use td_png::{decode, header, Colour, Error, Rgba8, MAX_AXIS, MAX_CHUNKS};
+use td_png::{header, Colour, Error, Rgba8, MAX_AXIS, MAX_CHUNKS};
+
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
+fn decode(bytes: &[u8]) -> Result<Rgba8, Error> {
+    td_png::decode(&UNLIMITED, bytes)
+}
+
+#[test]
+fn reservations_distinguish_image_and_inflater_storage() {
+    for file in ["suite/p4-i.png", "shapes.png"] {
+        let bytes = fixture(file);
+        let expected = decode(&bytes).unwrap();
+        td_alloc::with_reservation_limit(0, || {
+            let mut image_refused = false;
+            let mut inflater_refused = false;
+            for attempts in 0..512 {
+                match td_png::decode(&td_alloc::Alloc::new(attempts), &bytes) {
+                    Err(Error::Allocation) => image_refused = true,
+                    Err(Error::Inflate(td_png::InflateError::Allocation)) => {
+                        inflater_refused = true
+                    }
+                    Ok(image) => {
+                        assert!(image_refused && inflater_refused);
+                        assert_eq!(image, expected);
+                        return;
+                    }
+                    Err(other) => panic!("unexpected PNG refusal: {other:?}"),
+                }
+            }
+            panic!("PNG did not decode within the reservation sweep");
+        });
+        assert_eq!(decode(&bytes).unwrap(), expected);
+    }
+}
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;

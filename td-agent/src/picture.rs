@@ -32,6 +32,7 @@ pub const SHRUNK_AXIS: usize = 2048;
 pub const SHRUNK_QUALITY: u8 = 85;
 /// The most threads a shrink's JPEG transform runs on.
 const SHRINK_THREADS: usize = 8;
+static IMAGE_RESERVATIONS: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 /// The longest label, `image 1` and its like.
 pub const MAX_LABEL: usize = 32;
 /// The state directory's staging directory, and a conversation's own.
@@ -174,8 +175,8 @@ fn sniff(bytes: &[u8]) -> Option<&'static str> {
 pub fn decode(mime: &str, bytes: &[u8], most: usize) -> Result<(usize, usize, Vec<u8>), String> {
     match mime {
         PNG => {
-            let image =
-                td_png::decode(bytes).map_err(|e| format!("not a PNG td-agent reads: {e}"))?;
+            let image = td_png::decode(&IMAGE_RESERVATIONS, bytes)
+                .map_err(|e| format!("not a PNG td-agent reads: {e}"))?;
             let (mut width, mut height, mut rgba) = (image.width, image.height, image.data);
             while width.max(height) > most.max(1) {
                 (width, height, rgba) = halve(width, height, &rgba)?;
@@ -505,7 +506,10 @@ pub fn check(bytes: &[u8], label: &str) -> Result<Reference, String> {
     // Decoded whole, so none is taken that cannot be shown; its pixels
     // are not kept.
     match mime {
-        PNG => drop(td_png::decode(bytes).map_err(|e| format!("not a PNG td-agent reads: {e}"))?),
+        PNG => drop(
+            td_png::decode(&IMAGE_RESERVATIONS, bytes)
+                .map_err(|e| format!("not a PNG td-agent reads: {e}"))?,
+        ),
         _ => drop(
             td_jpeg::decode(bytes, td_jpeg::Scale::Full)
                 .map_err(|e| format!("not a JPEG td-agent reads: {e}"))?,

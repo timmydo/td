@@ -173,6 +173,10 @@ svgz needs nothing here: a server that sends it declares
 `Content-Encoding: gzip`, which the fetch decodes (net/src/fetchd.rs),
 and a browser does not unzip a body that is not so declared.
 
+PNG decoding uses the page's reservation policy for the container, inflater,
+scanlines and returned pixel buffer. Allocation refusals at any of those
+stages return `Error::Resources`.
+
 For AVIF, td-picture passes the page budget's reservation policy through
 planning, container parsing, AV1 and final pixel allocation. Inline
 planning admits bounded metadata reservations before taking the byte

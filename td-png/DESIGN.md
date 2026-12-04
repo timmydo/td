@@ -23,7 +23,9 @@ applet's), mounted the same way; its gzip framing is unused here.
   it refuses everything `decode` would refuse from the header alone
   (axes, the pixel budget, the inflated budget), so a consumer budgets
   with it before it decodes.
-- `decode(bytes) -> Result<Rgba8, Error>`: the whole image.
+- `decode(admission, bytes) -> Result<Rgba8, Error>` returns the whole image.
+  The caller's reservation policy admits IDAT and palette storage, DEFLATE
+  tables and output, scanline scratch and the final RGBA buffer.
 - `Rgba8`: eight-bit RGBA, rows top to bottom, no padding, alpha
   straight (not premultiplied); its fields public, `pixel` checking them
   rather than trusting them.
@@ -77,8 +79,7 @@ libpng warns and decodes a stream that runs long or has bytes after its
 Adler-32; td-png refuses both, the one place it is stricter, since the
 extra is image data it cannot account for. Each refusal is a named
 `Error`; the inflater's own complaints arrive as `Error::Inflate` with
-its allocation-free `InflateError` value. The decoder passes the same
-thread-scoped reservation policy used for its own buffers to the inflater.
+its allocation-free `InflateError` value.
 
 Read as libpng reads it: an ancillary chunk whose CRC fails is skipped;
 a `tRNS` of the wrong length for its colour type, in an image with an

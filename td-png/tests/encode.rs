@@ -24,7 +24,8 @@ fn roundtrip(width: usize, height: usize, rgb: &[u8]) -> Vec<u8> {
     assert_eq!(header.depth, 8);
     assert_eq!(header.colour, td_png::Colour::Rgb);
     assert!(!header.interlaced);
-    let image = td_png::decode(&png).unwrap();
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let image = td_png::decode(&admission, &png).unwrap();
     assert_eq!((image.width, image.height), (width, height));
     let rgba: Vec<u8> = rgb
         .as_chunks::<3>()

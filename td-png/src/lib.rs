@@ -403,7 +403,7 @@ enum Transparency {
 }
 
 /// Decodes the stream to eight-bit RGBA.
-pub fn decode(data: &[u8]) -> Result<Rgba8, Error> {
+pub fn decode(admission: &impl td_alloc::Reservations, data: &[u8]) -> Result<Rgba8, Error> {
     let mut chunks = Chunks::new(data)?;
     let head = read_header(&chunks.next_chunk()?.checked()?)?;
     let expected = inflated_size(&head).ok_or(Error::Axis {
@@ -434,7 +434,8 @@ pub fn decode(data: &[u8]) -> Result<Rgba8, Error> {
             if image.len().saturating_add(chunk.data.len()) > budget {
                 return Err(Error::Budget);
             }
-            td_alloc::reserve(&mut image, chunk.data.len()).map_err(|_| Error::Allocation)?;
+            td_alloc::reserve_vec(admission, &mut image, chunk.data.len())
+                .map_err(|_| Error::Allocation)?;
             image.extend_from_slice(chunk.data);
             continue;
         }
@@ -465,7 +466,7 @@ pub fn decode(data: &[u8]) -> Result<Rgba8, Error> {
                 let (triples, _) = chunk.data.as_chunks::<3>();
                 let most = 1usize << head.depth;
                 let mut entries = Vec::new();
-                td_alloc::reserve_exact(&mut entries, triples.len().min(most))
+                td_alloc::reserve_vec_exact(admission, &mut entries, triples.len().min(most))
                     .map_err(|_| Error::Allocation)?;
                 entries.extend(triples.iter().take(most).map(|&[r, g, b]| [r, g, b, 255]));
                 palette = Some(entries);
@@ -489,9 +490,9 @@ pub fn decode(data: &[u8]) -> Result<Rgba8, Error> {
     if idat == 0 {
         return Err(Error::NoData);
     }
-    let raw = inflate(&image, expected)?;
+    let raw = inflate(admission, &image, expected)?;
     drop(image);
-    expand(&head, &raw, palette.as_deref(), &transparency)
+    expand(admission, &head, &raw, palette.as_deref(), &transparency)
 }
 
 /// What a `tRNS` chunk says for `head`'s colour type, a key's bits above
@@ -534,7 +535,11 @@ fn read_transparency(
 
 /// The zlib stream: header checked, DEFLATE inflated to exactly `expected`
 /// bytes, then the Adler-32 and nothing after it.
-fn inflate(stream: &[u8], expected: usize) -> Result<Vec<u8>, Error> {
+fn inflate(
+    admission: &impl td_alloc::Reservations,
+    stream: &[u8],
+    expected: usize,
+) -> Result<Vec<u8>, Error> {
     let cmf = *stream.first().ok_or(Error::Truncated)?;
     let flg = *stream.get(1).ok_or(Error::Truncated)?;
     if cmf & 0x0f != 8 || cmf >> 4 > 7 || (u16::from(cmf) * 256 + u16::from(flg)) % 31 != 0 {
@@ -547,9 +552,7 @@ fn inflate(stream: &[u8], expected: usize) -> Result<Vec<u8>, Error> {
     // The inflater refuses output past its bound, so a stream that runs
     // long is refused there, by name.
     let (raw, consumed) = gzip::decompress_raw_prefix_preallocated_checked(
-        &td_alloc::ScopedReservations,
-        body,
-        expected,
+        admission, body, expected,
     )
     .map_err(|why| {
         if matches!(why, gzip::RawError::OutputLimit(_)) {
@@ -664,6 +667,7 @@ fn to8(value: u16, depth: u8) -> u8 {
 
 /// Unfilters every pass and writes each pixel into the RGBA frame.
 fn expand(
+    admission: &impl td_alloc::Reservations,
     head: &Header,
     raw: &[u8],
     palette: Option<&[[u8; 4]]>,
@@ -678,7 +682,7 @@ fn expand(
             height: head.height,
         })?;
     let mut data = Vec::new();
-    td_alloc::reserve_exact(&mut data, size).map_err(|_| Error::Allocation)?;
+    td_alloc::reserve_vec_exact(admission, &mut data, size).map_err(|_| Error::Allocation)?;
     data.resize(size, 0);
     let mut out = Rgba8 {
         width: head.width,
@@ -696,9 +700,9 @@ fn expand(
         }
         let len = row_bytes(head, w).ok_or(Error::Length)?;
         prior.clear();
-        td_alloc::reserve_exact(&mut prior, len).map_err(|_| Error::Allocation)?;
+        td_alloc::reserve_vec_exact(admission, &mut prior, len).map_err(|_| Error::Allocation)?;
         row.clear();
-        td_alloc::reserve_exact(&mut row, len).map_err(|_| Error::Allocation)?;
+        td_alloc::reserve_vec_exact(admission, &mut row, len).map_err(|_| Error::Allocation)?;
         prior.resize(len, 0);
         for r in 0..h {
             let kind = *raw.get(at).ok_or(Error::Length)?;
