@@ -101,10 +101,13 @@ storage. Construction and layout can return memory errors. with_budget()
 and with_state_and_budget() use the caller's shared identity for navigation,
 computed candidates, style pooling and boxes. The default constructors
 create an independent budget of min(limits.bytes, MAX_PAGE_BYTES) plus
-WORKING_BYTES and budget metadata. That default does not impose an aggregate
+WORKING_BYTES and budget metadata, with unlimited reservation attempts.
+A supplied budget applies its own reservation policy and its ancestors' limits.
+That default does not impose an aggregate
 cap on separately owned documents or compiled sheets.
 
-layout() and wrap_text() use the styled document's budget. Their
+layout(), wrap_text() and text::fit use the styled document's budget.
+The layout and wrapping
 with_budget variants accept a selected child for output and scratch. Every
 retained array keeps its charge until storage is dropped, independently of
 retained_output_bytes. Overlapping results therefore count automatically

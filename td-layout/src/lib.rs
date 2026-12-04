@@ -948,8 +948,9 @@ pub(crate) enum Side {
     Right,
 }
 fn default_budget(limits: Limits<'_>) -> Result<Budget, Error> {
-    Ok(Budget::new(
+    Ok(Budget::with_reservation_limit(
         limits.bytes.min(MAX_PAGE_BYTES) + WORKING_BYTES + Budget::metadata_bytes(),
+        usize::MAX,
     )?)
 }
 fn keyword(style: &ComputedStyle, property: Property) -> &str {

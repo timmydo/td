@@ -364,17 +364,34 @@ mod tests {
         let html = "<body><div style='color:red'>alpha <b>beta gamma</b><img width=8 height=9><img width=7 height=6><i>tail</i></div><p>delta epsilon";
         let doc = td_html::document::parse(html).unwrap();
         let css = sheets("body{--space:2px}div{padding:var(--space)}");
-        let memory = Budget::new(8 * 1024 * 1024).unwrap();
+        let memory = Budget::with_reservation_limit(8 << 20, usize::MAX).unwrap();
         let base = memory.used();
         let mut constructed = false;
         for allowed in 0..4096 {
-            let result = with_reservation_limit(allowed, || {
-                StyledDocument::with_budget(&doc, &css, html.len(), Limits::default(), &memory)
+            let term = memory
+                .child_with_reservation_limit(memory.limit(), allowed)
+                .unwrap();
+            let result = with_reservation_limit(0, || {
+                StyledDocument::with_budget(&doc, &css, html.len(), Limits::default(), &term)
             });
+            if let Err(error) = &result {
+                use td_alloc::BudgetError::Allocation;
+                assert!(
+                    matches!(
+                        error,
+                        Error::Memory(Allocation)
+                            | Error::Tree(td_dom::Error::Memory(Allocation))
+                            | Error::Css(td_css::Error::Memory(Allocation))
+                    ),
+                    "{error:?}"
+                );
+            }
             constructed = result.is_ok();
             drop(result);
+            drop(term);
             assert_eq!(memory.used(), base, "style allocation {allowed}");
             if constructed {
+                assert!(allowed > 0);
                 break;
             }
         }
@@ -386,13 +403,26 @@ mod tests {
         for width in [40.0, 400.0] {
             let mut laid_out = false;
             for allowed in 0..4096 {
-                let result = with_reservation_limit(allowed, || {
-                    layout(&styled, &mut Metrics, &Request::new(width, 100.0))
+                let term = memory
+                    .child_with_reservation_limit(memory.limit(), allowed)
+                    .unwrap();
+                let result = with_reservation_limit(0, || {
+                    crate::block::layout_with_budget(
+                        &styled,
+                        &mut Metrics,
+                        &Request::new(width, 100.0),
+                        &term,
+                    )
                 });
+                if let Err(error) = &result {
+                    assert_eq!(*error, Error::Memory(td_alloc::BudgetError::Allocation));
+                }
                 laid_out = result.is_ok();
                 drop(result);
+                drop(term);
                 assert_eq!(memory.used(), retained, "layout allocation {allowed}");
                 if laid_out {
+                    assert!(allowed > 0);
                     break;
                 }
             }
@@ -400,6 +430,59 @@ mod tests {
         }
         drop(styled);
         assert_eq!(memory.used(), base);
+        with_reservation_limit(0, || {
+            let standalone =
+                StyledDocument::new(&doc, &css, html.len(), Limits::default()).unwrap();
+            layout(&standalone, &mut Metrics, &Request::new(40.0, 100.0)).unwrap();
+        });
+    }
+
+    #[test]
+    fn text_layout_entry_points_use_the_selected_budget() {
+        use crate::inline::{wrap_text, wrap_text_with_budget, TextRun};
+        use td_alloc::{Budget, BudgetError, Reservations};
+        let html = "<pre>test text</pre>";
+        let doc = td_html::document::parse(html).unwrap();
+        let css = sheets("pre{white-space:pre-wrap}");
+        let memory = Budget::with_reservation_limit(8 << 20, 4096).unwrap();
+        let output = Budget::with_reservation_limit(8 << 20, 128).unwrap();
+        td_alloc::with_reservation_limit(0, || {
+            let styled =
+                StyledDocument::with_budget(&doc, &css, html.len(), Limits::default(), &memory)
+                    .unwrap();
+            let text = styled
+                .boxes()
+                .iter()
+                .find(|b| b.kind == BoxKind::Text)
+                .unwrap();
+            let run = [TextRun {
+                node: text.node,
+                range: 0..9,
+                style: text.style,
+            }];
+            let request = Request::new(40.0, 100.0);
+            let retained = memory.used();
+            assert!(layout(&styled, &mut Metrics, &request).is_ok());
+            assert!(wrap_text(&styled, &mut Metrics, &run, 40, text.style).is_ok());
+            assert!(crate::text::fit(&styled, &mut Metrics, 40.0, 8, None).is_ok());
+            while memory.admit_allocation().is_ok() {}
+            let refusal = Some(Error::Memory(BudgetError::Allocation));
+            assert_eq!(layout(&styled, &mut Metrics, &request).err(), refusal);
+            assert_eq!(
+                wrap_text(&styled, &mut Metrics, &run, 40, text.style).err(),
+                refusal
+            );
+            assert_eq!(
+                crate::text::fit(&styled, &mut Metrics, 40.0, 8, None).err(),
+                refusal
+            );
+            assert!(
+                wrap_text_with_budget(&styled, &mut Metrics, &run, 40, text.style, &output).is_ok()
+            );
+            assert_eq!(memory.used(), retained);
+            assert_eq!(output.used(), Budget::metadata_bytes());
+        });
+        assert_eq!(memory.used(), Budget::metadata_bytes());
     }
 
     #[test]
