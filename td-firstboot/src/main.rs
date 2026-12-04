@@ -491,7 +491,7 @@ fn run_with_primary(
         Invocation::GrantTable(owner, kind, name, verb) => {
             let reply =
                 principal_store::grant_table(owner, kind, &name, &verb).map_err(Failure::Failed)?;
-            return emit(&grant_reply(&reply)?).map_err(Failure::Failed);
+            return emit_args(format_args!("{reply}")).map_err(Failure::Failed);
         }
         Invocation::Provision(config) => config,
     };
@@ -748,46 +748,35 @@ fn session_owner(owner: &str) -> Option<u32> {
         .filter(|uid| (1000..=65533).contains(uid) && uid.to_string() == *owner)
 }
 
-/// What `grant-table` prints for td-authd: a listing's count, a sandbox's
-/// network and the rows, or what a change did, one marker line. A refused
-/// allocation fails the process, as `allocate-workload`'s does.
-fn grant_reply(reply: &principal_store::GrantReply) -> Result<String, Failure> {
-    use principal_store::{GrantReply, NetworkChange};
-    use workload_grants::Change;
-    Ok(match reply {
-        GrantReply::List {
-            directories,
-            network,
-        } => {
-            // A sandbox's network rides the listing's first line.
-            let (tab, network) = match network {
-                Some(network) => ("\t", network.as_str()),
-                None => ("", ""),
-            };
-            let mut text = format!("{GRANTS_LISTED}\t{}{tab}{network}\n", directories.len());
-            for directory in directories {
-                text.push_str(&format!(
-                    "{}\t{}\n",
-                    directory.access.as_str(),
-                    directory.path
-                ));
+/// Wire reply printed by grant-table for td-authd.
+impl std::fmt::Display for principal_store::GrantReply {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use principal_store::{GrantReply, NetworkChange};
+        use workload_grants::Change;
+        match self {
+            GrantReply::List {
+                directories,
+                network,
+            } => {
+                write!(out, "{GRANTS_LISTED}\t{}", directories.len())?;
+                if let Some(network) = network {
+                    write!(out, "\t{}", network.as_str())?;
+                }
+                writeln!(out)?;
+                for directory in directories {
+                    writeln!(out, "{}\t{}", directory.access.as_str(), directory.path)?;
+                }
+                Ok(())
             }
-            text
+            GrantReply::Granted(Change::Added) => writeln!(out, "{GRANT_ADDED}"),
+            GrantReply::Granted(Change::Changed)
+            | GrantReply::Networked(NetworkChange::Changed) => writeln!(out, "{GRANT_CHANGED}"),
+            GrantReply::Granted(Change::Unchanged)
+            | GrantReply::Networked(NetworkChange::Unchanged) => writeln!(out, "{GRANT_UNCHANGED}"),
+            GrantReply::Revoked => writeln!(out, "{GRANT_REVOKED}"),
+            GrantReply::Cleared(count) => writeln!(out, "{GRANT_CLEARED}\t{count}"),
         }
-        GrantReply::Granted(Change::Added) => format!("{GRANT_ADDED}\n"),
-        GrantReply::Granted(Change::Changed) | GrantReply::Networked(NetworkChange::Changed) => {
-            format!("{GRANT_CHANGED}\n")
-        }
-        GrantReply::Granted(Change::Unchanged)
-        | GrantReply::Networked(NetworkChange::Unchanged) => {
-            format!("{GRANT_UNCHANGED}\n")
-        }
-        GrantReply::Revoked => format!("{GRANT_REVOKED}\n"),
-        GrantReply::Cleared(count) => {
-            allocation::format(format_args!("{GRANT_CLEARED}\t{count}\n"))
-                .map_err(|_| Failure::Failed(String::new()))?
-        }
-    })
+    }
 }
 
 fn parse(args: &[String]) -> Result<Invocation, Failure> {
@@ -2294,36 +2283,36 @@ mod tests {
             ]
         };
         assert_eq!(
-            grant_reply(&GrantReply::List {
+            GrantReply::List {
                 directories: rows(),
                 network: None
-            })
-            .unwrap(),
+            }
+            .to_string(),
             "TD-GRANTS\t2\nro\tMy Pictures\nrw\tDownloads\n"
         );
         assert_eq!(
-            grant_reply(&GrantReply::List {
+            GrantReply::List {
                 directories: Vec::new(),
                 network: None
-            })
-            .unwrap(),
+            }
+            .to_string(),
             "TD-GRANTS\t0\n"
         );
         // A sandbox's listing carries its network after the count.
         assert_eq!(
-            grant_reply(&GrantReply::List {
+            GrantReply::List {
                 directories: rows(),
                 network: Some(Network::Host)
-            })
-            .unwrap(),
+            }
+            .to_string(),
             "TD-GRANTS\t2\thost\nro\tMy Pictures\nrw\tDownloads\n"
         );
         assert_eq!(
-            grant_reply(&GrantReply::List {
+            GrantReply::List {
                 directories: Vec::new(),
                 network: Some(Network::Off)
-            })
-            .unwrap(),
+            }
+            .to_string(),
             "TD-GRANTS\t0\toff\n"
         );
         for (reply, line) in [
@@ -2345,14 +2334,27 @@ mod tests {
             (GrantReply::Cleared(3), "TD-GRANT-CLEARED\t3\n"),
             (GrantReply::Cleared(0), "TD-GRANT-CLEARED\t0\n"),
         ] {
-            assert_eq!(grant_reply(&reply).unwrap(), line);
+            assert_eq!(reply.to_string(), line);
         }
-        // A refused allocation fails the process rather than print an
-        // empty reply.
-        assert!(matches!(
-            allocation::with_reservation_limit(0, || grant_reply(&GrantReply::Cleared(3))),
-            Err(Failure::Failed(why)) if why.is_empty()
-        ));
+        let mut storage = [0; 32];
+        let mut sink = std::io::Cursor::new(storage.as_mut_slice());
+        allocation::with_reservation_limit(0, || write!(sink, "{}", GrantReply::Cleared(3)))
+            .unwrap();
+        let written = sink.position() as usize;
+        assert_eq!(&storage[..written], b"TD-GRANT-CLEARED\t3\n");
+        let listing = GrantReply::List {
+            directories: rows(),
+            network: Some(Network::Host),
+        };
+        let expected = b"TD-GRANTS\t2\thost\nro\tMy Pictures\nrw\tDownloads\n";
+        let mut storage = [0; 64];
+        let mut sink = std::io::Cursor::new(storage.as_mut_slice());
+        allocation::with_reservation_limit(0, || write!(sink, "{listing}")).unwrap();
+        let written = sink.position() as usize;
+        assert_eq!(&storage[..written], expected);
+        let mut partial = [0; 24];
+        assert!(write!(partial.as_mut_slice(), "{listing}").is_err());
+        assert_eq!(partial.as_slice(), &expected[..partial.len()]);
     }
 
     #[test]

@@ -1827,8 +1827,8 @@ td-firstboot/src/machineid.rs	allocation-macro	3
 td-firstboot/src/machineid.rs	unchecked-growth-or-clone	2
 td-firstboot/src/main.rs	allocating-constructor	1
 td-firstboot/src/main.rs	allocating-conversion	25
-td-firstboot/src/main.rs	allocation-macro	92
-td-firstboot/src/main.rs	unchecked-growth-or-clone	13
+td-firstboot/src/main.rs	allocation-macro	86
+td-firstboot/src/main.rs	unchecked-growth-or-clone	12
 td-firstboot/src/metadata.rs	allocating-constructor	2
 td-firstboot/src/metadata.rs	allocating-conversion	13
 td-firstboot/src/metadata.rs	allocation-macro	47
