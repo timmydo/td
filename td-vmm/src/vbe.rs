@@ -111,7 +111,7 @@ mod tests {
     fn aperture_and_mode_follow_the_pci_command_and_vbe_registers(
     ) -> Result<(), td_alloc::BudgetError> {
         let mode = Mode::new(
-            &td_alloc::Budget::new(1024)?,
+            &td_alloc::Budget::with_reservation_limit(1024, 1)?,
             std::sync::atomic::AtomicU32::new(0),
         )?;
         let mut card = Card::new(mode.try_clone()?, 3 << 30);

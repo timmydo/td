@@ -243,7 +243,7 @@ fn run() -> io::Result<()> {
         bytes
     })?;
     let boot = if ovmf {
-        let budget = td_alloc::Budget::new(4 << 20)
+        let budget = td_alloc::Budget::with_reservation_limit(4 << 20, usize::MAX)
             .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
         kvm::Boot::Ovmf(firmware::load(
             Path::new(&second),

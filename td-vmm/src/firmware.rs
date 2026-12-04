@@ -257,8 +257,19 @@ mod tests {
         v.write_all_at(b"vars", 0)?;
         c.write_all_at(b"code", 0)?;
         c.write_all_at(b"reset", (2 << 20) - 4096 - 16)?;
-        let budget = td_alloc::Budget::new(8192).map_err(|_| io::ErrorKind::OutOfMemory)?;
-        let small = td_alloc::Budget::new(4095).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        let policy = |bytes, attempts| {
+            td_alloc::Budget::with_reservation_limit(bytes, attempts)
+                .map_err(|_| io::ErrorKind::OutOfMemory)
+        };
+        let budget = policy(8192, 1)?;
+        let small = policy(4095, 1)?;
+        let refused = policy(8192, 0)?;
+        assert_eq!(
+            td_alloc::with_reservation_limit(0, || load(&code, &vars, &refused))
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::OutOfMemory)
+        );
         assert_eq!(
             load(&code, &vars, &small).err().map(|e| e.kind()),
             Some(io::ErrorKind::OutOfMemory)
@@ -266,7 +277,7 @@ mod tests {
         let Image {
             mut rom,
             vars: flash,
-        } = load(&code, &vars, &budget)?;
+        } = td_alloc::with_reservation_limit(0, || load(&code, &vars, &budget))?;
         assert_eq!(flash.bytes.get(..4), Some(b"vars".as_slice()));
         assert_eq!(rom.bytes().get(..4), Some(b"code".as_slice()));
         assert_eq!(
@@ -287,7 +298,11 @@ mod tests {
         let base = 0xffc0_0000;
         let mut flash = Flash {
             base,
-            bytes: td_alloc::Buffer::filled(&td_alloc::Budget::new(16384)?, 8192, 0xff)?,
+            bytes: td_alloc::Buffer::filled(
+                &td_alloc::Budget::with_reservation_limit(16384, 1)?,
+                8192,
+                0xff,
+            )?,
             mode: Mode::Array,
             status: 0,
         };

@@ -342,7 +342,7 @@ pub(super) fn execute(
     }
     let mut display = if matches!(boot, Boot::Ovmf(_)) && endpoints.screen.is_some() {
         let refused = |_| io::Error::from(io::ErrorKind::OutOfMemory);
-        let budget = td_alloc::Budget::new(1024).map_err(refused)?;
+        let budget = td_alloc::Budget::with_reservation_limit(1024, usize::MAX).map_err(refused)?;
         let mode = crate::screen::Mode::new(&budget, std::sync::atomic::AtomicU32::new(0))
             .map_err(refused)?;
         let vram = Ram::new(crate::screen::RESERVATION)?;

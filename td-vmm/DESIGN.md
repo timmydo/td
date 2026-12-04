@@ -52,7 +52,8 @@ The monitor opens the directory without following the final symlink,
 checks the identity, its own UID and mode 0700, and keeps the descriptor.
 In this mode each socket argument is a single filename. Both processes
 address those names through their respective directory descriptors in
-procfs. This works inside the check host's single-UID namespace, where
+procfs. The monitor formats the descriptor-relative pathname in fixed
+Unix socket address storage. This works inside the check host's single-UID namespace, where
 host-root-owned ancestors appear unmapped. Kernel, disk and capture file
 arguments retain their usual meaning.
 

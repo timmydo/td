@@ -20,13 +20,15 @@ use std::{
 /// A canonical Linux pathname socket address, owned without a heap allocation.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct SocketPath {
-    bytes: [u8; 107],
+    bytes: [u8; Self::MAX_LEN],
     length: u8,
 }
 impl SocketPath {
+    /// Maximum pathname bytes, leaving room for the terminating NUL.
+    pub const MAX_LEN: usize = 107;
     pub fn new(path: &Path) -> io::Result<Self> {
         let bytes = path.as_os_str().as_bytes();
-        if bytes.len() > 107
+        if bytes.len() > Self::MAX_LEN
             || bytes.first() != Some(&b'/')
             || bytes.contains(&0)
             || bytes
@@ -40,7 +42,7 @@ impl SocketPath {
             ));
         }
         let mut value = Self {
-            bytes: [0; 107],
+            bytes: [0; Self::MAX_LEN],
             length: u8::try_from(bytes.len()).map_err(|_| refused())?,
         };
         value

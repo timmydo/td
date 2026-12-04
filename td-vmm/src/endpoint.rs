@@ -3,10 +3,13 @@ use crate::invalid;
 use std::{
     ffi::OsStr,
     fs::{self, File, OpenOptions},
-    io,
+    io::{self, Write},
     os::{
         fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt},
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt},
+        },
     },
     path::Path,
 };
@@ -59,9 +62,13 @@ impl<'a> Endpoint<'a> {
             let leaf = name
                 .to_str()
                 .ok_or_else(|| invalid("non-UTF-8 endpoint name"))?;
-            let path = td_alloc::format(format_args!("/proc/self/fd/{}/{leaf}", dir.0.as_raw_fd()))
-                .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-            SocketPath::new(Path::new(&path))?
+            let mut bytes = [0; SocketPath::MAX_LEN];
+            let mut out = io::Cursor::new(bytes.as_mut_slice());
+            write!(out, "/proc/self/fd/{}/{leaf}", dir.0.as_raw_fd())
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            let used = out.position() as usize;
+            let bytes = bytes.get(..used).ok_or(io::ErrorKind::InvalidInput)?;
+            SocketPath::new(Path::new(OsStr::from_bytes(bytes)))?
         } else {
             SocketPath::new(name)?
         };
@@ -101,6 +108,21 @@ mod tests {
         fs::create_dir(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
         assert!(Directory::open(&path, id.dev(), id.ino()).is_err());
+        let prefix = format!("/proc/self/fd/{}/", pinned.0.as_raw_fd());
+        let longest = "a".repeat(SocketPath::MAX_LEN - prefix.len());
+        let expected = format!("{prefix}{longest}");
+        let over = format!("{longest}b");
+        td_alloc::with_reservation_limit(0, || -> io::Result<()> {
+            let endpoint = Endpoint::new(longest.as_ref(), Some(&pinned))?;
+            assert_eq!(endpoint.bind_path()?, Path::new(&expected));
+            assert_eq!(
+                Endpoint::new(over.as_ref(), Some(&pinned))
+                    .err()
+                    .map(|e| e.kind()),
+                Some(io::ErrorKind::InvalidInput)
+            );
+            Ok(())
+        })?;
         let sock = Endpoint::new("keyboard".as_ref(), Some(&pinned))?;
         let _bound = UnixDatagram::bind(sock.bind_path()?)?;
         assert!(moved.join("keyboard").exists());
