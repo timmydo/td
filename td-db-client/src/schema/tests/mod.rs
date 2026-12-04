@@ -12,7 +12,11 @@ const MTA: &str = include_str!("mta.tdb");
 
 /// Room for any schema's arenas.
 fn budget() -> Budget {
-    Budget::new(64 << 20).unwrap()
+    limited_budget(usize::MAX)
+}
+
+fn limited_budget(attempts: usize) -> Budget {
+    Budget::with_reservation_limit(64 << 20, attempts).unwrap()
 }
 
 fn ok(src: &str) -> Schema<'_> {
@@ -1165,11 +1169,12 @@ fn seeded_mutations_never_panic_and_work_is_linear() {
     for _ in 0..200 {
         let input = mutate(&mut rng, MTA.as_bytes());
         let admitted = rng.below(40);
-        let b = budget();
-        let alloc = td_alloc::with_reservation_limit(admitted, || {
+        let b = limited_budget(admitted);
+        let alloc = td_alloc::with_reservation_limit(0, || {
             probe_in(&input, &b);
             Schema::parse(&input, &b).err().map(|e| e.kind)
         });
+        assert_eq!(b.used(), Budget::metadata_bytes());
         refused_alloc += usize::from(alloc == Some(ErrorKind::Alloc));
     }
     assert!(refused_alloc > 0);
@@ -1199,27 +1204,35 @@ fn work_stays_linear_at_the_statement_limit() {
 fn parsing_allocates_only_at_setup() {
     for src in [EXAMPLE, MTA] {
         let tokens = prepare(src.as_bytes()).unwrap();
-        let b = budget();
-        let mut a = Arenas::new(tokens, &b).unwrap();
-        let mut pending = Pending::new(tokens, &b).unwrap();
-        let (r, _) = td_alloc::with_reservation_limit(0, || {
-            parse_into(src.as_bytes(), &mut a, &mut pending)
-        });
-        assert!(r.is_ok());
         let mut admitted = 0;
         loop {
-            match td_alloc::with_reservation_limit(admitted, || Schema::parse(src.as_bytes(), &b)) {
+            let b = limited_budget(admitted);
+            match td_alloc::with_reservation_limit(0, || Schema::parse(src.as_bytes(), &b)) {
                 Ok(_) => break,
                 Err(e) => {
                     assert_eq!(e.kind, ErrorKind::Alloc);
                     assert_eq!((e.offset, e.line, e.column), (0, 1, 1));
                 }
             }
+            assert_eq!(b.used(), Budget::metadata_bytes());
             admitted += 1;
             assert!(admitted < 64);
         }
         assert!(admitted > 0);
-        assert!(Schema::parse(src.as_bytes(), &b).is_ok());
+        let b = limited_budget(admitted);
+        let mut a = Arenas::new(tokens, &b).unwrap();
+        let mut pending = Pending::new(tokens, &b).unwrap();
+        assert_eq!(
+            td_alloc::Reservations::admit_allocation(&b),
+            Err(td_alloc::Error)
+        );
+        let (r, _) = td_alloc::with_reservation_limit(0, || {
+            parse_into(src.as_bytes(), &mut a, &mut pending)
+        });
+        assert!(r.is_ok());
+        drop((a, pending));
+        assert_eq!(b.used(), Budget::metadata_bytes());
+        assert!(Schema::parse(src.as_bytes(), &budget()).is_ok());
     }
 }
 
