@@ -10,6 +10,7 @@ description = "Bounded AVIF still-picture decoder"
 [dependencies]
 td-alloc = { path = "../td-alloc" }
 td-av1 = { path = "../td-av1" }
+td-std = { path = "../td-std" }
 
 [package.metadata.td-gate]
 clippy-all-targets = true

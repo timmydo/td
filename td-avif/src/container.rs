@@ -2,6 +2,7 @@ use crate::{
     dimensions, Colour, Error, Header, MAX_BOXES, MAX_EXTENTS, MAX_INPUT_BYTES, MAX_ITEMS,
     MAX_PROPERTIES,
 };
+use td_std::vec::Vec;
 
 struct Reader<'a> {
     bytes: &'a [u8],
@@ -401,7 +402,7 @@ fn locations<'a>(
     primary: usize,
     bytes: &'a [u8],
     idat: Option<BoxData<'a>>,
-    mdats: &[std::ops::Range<usize>],
+    mdats: &[core::ops::Range<usize>],
 ) -> Result<(Vec<&'a [u8]>, usize), Error> {
     let mut r = Reader::new(b.bytes);
     let version = r.full(&[0, 1, 2], 0)?;

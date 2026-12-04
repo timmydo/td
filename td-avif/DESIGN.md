@@ -1,6 +1,6 @@
 # td-avif
 
-This standalone, std-only crate reads AVIF image-item containers and
+This `no_std` crate reads AVIF image-item containers and
 decodes a bounded eight-bit still-picture subset through the sibling
 `td-av1` crate. It forbids unsafe code and performs no ambient I/O, thread
 creation or process execution. `header` returns the primary item's admitted
@@ -87,5 +87,5 @@ Pixel tests cover a libavif/libaom container, exact RGBA values derived
 from independently decoded YUV, metadata disagreement, unsupported codec
 tools, truncation, and full/limited-range matrix vectors.
 
-Allocation helpers use the sibling `td-alloc` implementation under its
+Heap types come from `td-std`. Allocation helpers use the sibling `td-alloc` implementation under its
 reservation and error contract (`td-alloc/DESIGN.md`).
