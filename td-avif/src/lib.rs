@@ -29,6 +29,7 @@ pub enum Error {
     Container,
     Axis,
     Limit,
+    Allocation,
     Unsupported,
     Bitstream,
 }
@@ -40,6 +41,7 @@ impl fmt::Display for Error {
             Self::Truncated => "AVIF data ends early",
             Self::Container => "malformed AVIF container",
             Self::Axis => "AVIF dimensions exceed the pixel budget",
+            Self::Allocation => "AVIF buffer allocation failed",
             Self::Limit => "AVIF parsing budget exceeded",
             Self::Unsupported => "unsupported AVIF feature",
             Self::Bitstream => "malformed AV1 image data",
@@ -98,7 +100,7 @@ pub fn header(bytes: &[u8]) -> Result<Header, Error> {
 pub fn primary_image(bytes: &[u8]) -> Result<ImageItem, Error> {
     let item = container::parse(bytes)?;
     let mut data = Vec::new();
-    td_alloc::reserve_exact(&mut data, item.length).map_err(|_| Error::Limit)?;
+    td_alloc::reserve_exact(&mut data, item.length).map_err(|_| Error::Allocation)?;
     for extent in item.extents {
         data.extend_from_slice(extent);
     }
@@ -115,6 +117,7 @@ fn codec_error(error: td_av1::Error) -> Error {
         td_av1::Error::Truncated => Error::Truncated,
         td_av1::Error::Bitstream => Error::Bitstream,
         td_av1::Error::Unsupported => Error::Unsupported,
+        td_av1::Error::Allocation => Error::Allocation,
         td_av1::Error::Limit => Error::Limit,
     }
 }
@@ -148,7 +151,7 @@ pub fn decode(bytes: &[u8]) -> Result<Rgba8, Error> {
     drop(item.data);
     let mut rgba = Vec::new();
     td_alloc::reserve_exact(&mut rgba, header.width * header.height * 4)
-        .map_err(|_| Error::Limit)?;
+        .map_err(|_| Error::Allocation)?;
     let [y, u, v] = &image.planes;
     let chroma_width = header.width.div_ceil(2);
     for row in 0..header.height {

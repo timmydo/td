@@ -161,7 +161,7 @@ impl Cause {
             ) | Self::Jpeg(td_jpeg::Error::Allocation)
                 | Self::Gif(td_gif::Error::Limit)
                 | Self::Webp(td_webp::Error::Limit)
-                | Self::Avif(td_avif::Error::Limit)
+                | Self::Avif(td_avif::Error::Allocation)
         )
     }
 }
@@ -317,7 +317,10 @@ pub fn plan(format: Format, body: &[u8], limits: Limits) -> Result<Plan, Error> 
             .map_err(|e| read_error(Cause::Webp(e)))?,
         Format::Avif => td_avif::header(body)
             .map(|h| (h.width, h.height, Shape::Other))
-            .map_err(|e| read_error(Cause::Avif(e)))?,
+            .map_err(|e| match e {
+                td_avif::Error::Allocation => Error::Resources,
+                other => read_error(Cause::Avif(other)),
+            })?,
         Format::Gif => td_gif::header(body)
             .map(|h| (h.width, h.height, Shape::Other))
             .map_err(|e| read_error(Cause::Gif(e)))?,
@@ -515,7 +518,10 @@ fn decode_plan(plan: Plan, body: &[u8]) -> Result<(Picture, usize), Error> {
             (image.width, image.height, image.data)
         }
         Format::Avif => {
-            let image = td_avif::decode(body).map_err(|e| decode_error(Cause::Avif(e)))?;
+            let image = td_avif::decode(body).map_err(|e| match e {
+                td_avif::Error::Allocation => Error::Resources,
+                other => decode_error(Cause::Avif(other)),
+            })?;
             (image.width, image.height, image.data)
         }
         Format::Gif => {
@@ -1173,6 +1179,20 @@ mod tests {
     }
 
     #[test]
+    fn avif_stream_limits_keep_the_read_error() {
+        let mut boxes = AVIF.to_vec();
+        for _ in 0..=td_avif::MAX_BOXES {
+            boxes.extend_from_slice(b"\0\0\0\x08free");
+        }
+        let err = plan(Format::Avif, &boxes, LIMITS).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Read(Format::Avif, Cause::Avif(td_avif::Error::Limit))
+        ));
+        assert!(!err.resources());
+    }
+
+    #[test]
     fn every_picture_reservation_can_fail_without_losing_later_decodes() {
         let png = include_bytes!("../../td-png/tests/fixtures/suite/rgb8.png");
         let jpeg = include_bytes!("../../td-jpeg/tests/fixtures/progressive/420-prog.jpg");
@@ -1187,10 +1207,18 @@ mod tests {
             let mut succeeded = false;
             for after in 0..1024 {
                 match td_alloc::with_reservation_limit(after, || decode(format, bytes)) {
-                    Err(error) => assert!(
-                        error.resources(),
-                        "{format:?}, reservation {after}: {error}"
-                    ),
+                    Err(error) => {
+                        assert!(
+                            error.resources(),
+                            "{format:?}, reservation {after}: {error}"
+                        );
+                        if format == Format::Avif {
+                            assert!(
+                                matches!(error, Error::Resources),
+                                "reservation {after}: {error}"
+                            );
+                        }
+                    }
                     Ok(actual) => {
                         assert!(after > 0);
                         assert_eq!(actual.fit(11, 9), expected.fit(11, 9));

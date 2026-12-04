@@ -100,7 +100,7 @@ fn push<T>(out: &mut Vec<T>, value: T, limit: usize) -> Result<(), Error> {
     if out.len() >= limit {
         return Err(Error::Limit);
     }
-    td_alloc::reserve(out, 1).map_err(|_| Error::Limit)?;
+    td_alloc::reserve(out, 1).map_err(|_| Error::Allocation)?;
     out.push(value);
     Ok(())
 }

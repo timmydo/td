@@ -12,6 +12,7 @@ pub enum DecodeError {
     Bitstream,
     Unsupported,
     Limit,
+    Allocation,
 }
 impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -19,11 +20,21 @@ impl fmt::Display for DecodeError {
             Self::Truncated => "AV1 data ends early",
             Self::Bitstream => "malformed AV1 stream",
             Self::Unsupported => "unsupported AV1 coding tool",
+            Self::Allocation => "AV1 buffer allocation failed",
             Self::Limit => "AV1 decode budget exceeded",
         })
     }
 }
 impl core::error::Error for DecodeError {}
+impl From<super::Error> for DecodeError {
+    fn from(error: super::Error) -> Self {
+        match error {
+            super::Error::Allocation => Self::Allocation,
+            super::Error::Axis { .. } => Self::Limit,
+            super::Error::Rows => Self::Bitstream,
+        }
+    }
+}
 type Result<T> = core::result::Result<T, DecodeError>;
 
 struct ReadBits<'a> {
@@ -343,7 +354,7 @@ fn frame_header(b: &mut ReadBits<'_>, s: &Sequence) -> Result<Frame> {
     while rows < max_rows && b.flag()? {
         rows += 1;
     }
-    let geometry = Geometry::tiled(width, height, cols, rows).map_err(|_| DecodeError::Limit)?;
+    let geometry = Geometry::tiled(width, height, cols, rows)?;
     if geometry.tile_cols_log2 != cols || geometry.tile_rows_log2 != rows {
         return Err(DecodeError::Bitstream);
     }
@@ -472,7 +483,7 @@ pub fn decode(data: &[u8]) -> Result<Decoded> {
 
 fn zeroes<T: Default + Clone>(len: usize) -> Result<Vec<T>> {
     let mut out = Vec::new();
-    crate::memory::reserve(&mut out, len).map_err(|_| DecodeError::Limit)?;
+    crate::memory::reserve(&mut out, len).map_err(|_| DecodeError::Allocation)?;
     out.resize(len, T::default());
     Ok(out)
 }
@@ -535,7 +546,7 @@ fn decode_frame(data: &[u8], frame: Frame, seq: &Sequence) -> Result<Decoded> {
                 end,
                 g,
                 frame.qindex,
-                TileBuffers::new(width).map_err(|_| DecodeError::Limit)?,
+                TileBuffers::new(width)?,
             );
             let mut symbols = Symbols::new(tile_data, &mut work, frame.adapt)?;
             for row in (start..end).step_by(SB_MI) {
@@ -565,11 +576,10 @@ fn decode_frame(data: &[u8], frame: Frame, seq: &Sequence) -> Result<Decoded> {
         }
     }
     // Share the identical deblocking/CDEF/crop reconstruction path with the encoder.
-    let mut encoder =
-        Encoder::<InOrder>::with_geometry(frame.geometry, 50, 1).map_err(|_| DecodeError::Limit)?;
+    let mut encoder = Encoder::<InOrder>::with_geometry(frame.geometry, 50, 1)?;
     encoder.levels = frame.levels;
     encoder.strengths = frame.strengths;
-    let image = encoder.reconstruct(kept).map_err(|_| DecodeError::Limit)?;
+    let image = encoder.reconstruct(kept)?;
     Ok(Decoded {
         header: seq.header,
         planes: image.planes,
@@ -1143,7 +1153,7 @@ fn filter_prediction(mode: usize, edges: &Edges, out: &mut [u8]) -> Result<()> {
 
 fn clear_buffer<T: Default + Clone>(buffer: &mut Vec<T>, len: usize) -> Result<()> {
     crate::memory::reserve(buffer, len.saturating_sub(buffer.len()))
-        .map_err(|_| DecodeError::Limit)?;
+        .map_err(|_| DecodeError::Allocation)?;
     buffer.resize(len, T::default());
     buffer.fill(T::default());
     Ok(())
@@ -1318,7 +1328,7 @@ mod tests {
             let mut succeeded = false;
             for after in 0..1024 {
                 match crate::memory::failing(after, || decode(bytes)) {
-                    Err(DecodeError::Limit) => {}
+                    Err(DecodeError::Allocation) => {}
                     Err(other) => panic!("reservation {after}: {other}"),
                     Ok(image) => {
                         assert_eq!(image.planes, expected.planes);

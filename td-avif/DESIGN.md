@@ -80,7 +80,8 @@ Pixel decoding first copies at most 64 MiB of coded extents. The native
 codec's live buffers remain below 80 MiB, excluding that copy and the
 caller's file. The coded copy is dropped before the at-most-64-MiB RGBA
 allocation; the returned YUV planes occupy at most 24 MiB. RGBA reserves
-fallibly. The native codec's bounded shared allocation behavior is stated
+fallibly. Allocation refusal anywhere in the container or codec returns
+`Error::Allocation`. `Error::Limit` denotes a bound on the input or work. The native codec's bounded shared allocation behavior is stated
 in its design document. Conversion visits each visible pixel once.
 
 Pixel tests cover a libavif/libaom container, exact RGBA values derived

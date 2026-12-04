@@ -173,6 +173,11 @@ svgz needs nothing here: a server that sends it declares
 `Content-Encoding: gzip`, which the fetch decodes (net/src/fetchd.rs),
 and a browser does not unzip a body that is not so declared.
 
+AVIF container and codec allocation refusals return `Error::Resources`
+from header reading and decoding. Stream and work bounds inside these
+readers retain their `Read` or `Decode` cause. Page charge refusals
+return `Error::Room`.
+
 ## Limits are the caller's, and bind
 
 `Limits::body` is the largest body read as a picture; `Limits::work` the

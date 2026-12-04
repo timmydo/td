@@ -267,7 +267,8 @@ Decoder bounds:
 
 Every decoder-owned buffer reserves fallibly, including tile contexts,
 geometry, reconstruction copies and crops. Allocation failure returns
-`DecodeError::Limit` without allocating an error message. The encoder also
+`DecodeError::Allocation` without allocating an error message. Stream and
+work limits return `DecodeError::Limit`. The encoder also
 propagates failures from these shared helpers as `intra::Error::Allocation`;
 its other allocations remain outside the decoder guarantee. The bounds
 limit simultaneously live codec buffers to less than 80 MiB at the largest
