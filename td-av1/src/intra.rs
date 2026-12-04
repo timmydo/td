@@ -23,6 +23,7 @@
 pub mod decode;
 
 use core::fmt;
+use td_alloc::{Reservations, ScopedReservations};
 use td_std::{vec, vec::Vec};
 
 mod runner;
@@ -755,6 +756,16 @@ impl Geometry {
         cols_log2: u32,
         rows_log2: u32,
     ) -> Result<Geometry, Error> {
+        Self::tiled_in(&ScopedReservations, width, height, cols_log2, rows_log2)
+    }
+
+    fn tiled_in(
+        admission: &impl Reservations,
+        width: usize,
+        height: usize,
+        cols_log2: u32,
+        rows_log2: u32,
+    ) -> Result<Geometry, Error> {
         if width == 0 || height == 0 || width > MAX_AXIS || height > MAX_AXIS {
             return Err(Error::Axis { width, height });
         }
@@ -772,8 +783,12 @@ impl Geometry {
         let tile_cols_log2 = min_log2_cols.max(cols_log2.min(max_log2_cols));
         let tile_width_sb = sb_cols.div_ceil(1 << tile_cols_log2);
         let mut tile_col_starts = Vec::new();
-        crate::memory::reserve(&mut tile_col_starts, sb_cols.div_ceil(tile_width_sb) + 1)
-            .map_err(|_| Error::Allocation)?;
+        td_alloc::reserve_vec_exact(
+            admission,
+            &mut tile_col_starts,
+            sb_cols.div_ceil(tile_width_sb) + 1,
+        )
+        .map_err(|_| Error::Allocation)?;
         tile_col_starts.extend((0..sb_cols).step_by(tile_width_sb));
         tile_col_starts.push(sb_cols);
         let min_log2_rows = min_log2_tiles.saturating_sub(tile_cols_log2);
@@ -788,8 +803,12 @@ impl Geometry {
         }
         let tile_height_sb = sb_rows.div_ceil(1 << tile_rows_log2);
         let mut tile_row_starts = Vec::new();
-        crate::memory::reserve(&mut tile_row_starts, sb_rows.div_ceil(tile_height_sb) + 1)
-            .map_err(|_| Error::Allocation)?;
+        td_alloc::reserve_vec_exact(
+            admission,
+            &mut tile_row_starts,
+            sb_rows.div_ceil(tile_height_sb) + 1,
+        )
+        .map_err(|_| Error::Allocation)?;
         tile_row_starts.extend((0..sb_rows).step_by(tile_height_sb));
         tile_row_starts.push(sb_rows);
         Ok(Geometry {
@@ -1061,11 +1080,12 @@ struct Band {
 }
 
 impl Band {
-    fn new(stride: usize, rows: usize) -> Result<Band, Error> {
+    fn new(admission: &impl Reservations, stride: usize, rows: usize) -> Result<Band, Error> {
         Ok(Band {
             stride,
             rows,
-            data: crate::memory::filled(stride * rows, 0).map_err(|_| Error::Allocation)?,
+            data: td_alloc::filled_vec(admission, stride * rows, 0)
+                .map_err(|_| Error::Allocation)?,
         })
     }
 
@@ -1115,9 +1135,9 @@ struct Contexts {
 const DECODED: usize = SB_MI + 3;
 
 impl Contexts {
-    fn new(mi_width: usize) -> Result<Contexts, Error> {
-        let cols = || crate::memory::filled(mi_width, 0u8).map_err(|_| Error::Allocation);
-        let rows = || crate::memory::filled(SB_MI, 0u8).map_err(|_| Error::Allocation);
+    fn new(admission: &impl Reservations, mi_width: usize) -> Result<Contexts, Error> {
+        let cols = || td_alloc::filled_vec(admission, mi_width, 0u8).map_err(|_| Error::Allocation);
+        let rows = || td_alloc::filled_vec(admission, SB_MI, 0u8).map_err(|_| Error::Allocation);
         Ok(Contexts {
             above_level: [cols()?, cols()?, cols()?],
             above_dc: [cols()?, cols()?, cols()?],
@@ -1748,7 +1768,7 @@ impl<R: Runner> Wave<R> {
             self.mi_row_end,
             geometry,
             qindex,
-            TileBuffers::new(self.width)?,
+            TileBuffers::new(&ScopedReservations, self.width)?,
         );
         let band_mi_row = sb_row * SB_MI;
         tile.band_mi_row = band_mi_row;
@@ -1840,22 +1860,22 @@ struct TileBuffers {
     skips: Vec<bool>,
 }
 impl TileBuffers {
-    fn new(width: usize) -> Result<Self, Error> {
+    fn new(admission: &impl Reservations, width: usize) -> Result<Self, Error> {
         Ok(Self {
             source: [
-                Band::new(width, SB)?,
-                Band::new(width / 2, SB / 2)?,
-                Band::new(width / 2, SB / 2)?,
+                Band::new(admission, width, SB)?,
+                Band::new(admission, width / 2, SB / 2)?,
+                Band::new(admission, width / 2, SB / 2)?,
             ],
             recon: [
-                Band::new(width, SB + 1)?,
-                Band::new(width / 2, SB / 2 + 1)?,
-                Band::new(width / 2, SB / 2 + 1)?,
+                Band::new(admission, width, SB + 1)?,
+                Band::new(admission, width / 2, SB / 2 + 1)?,
+                Band::new(admission, width / 2, SB / 2 + 1)?,
             ],
-            contexts: Contexts::new(width / MI)?,
-            sizes: crate::memory::filled(SB_MI * (width / MI), pack_size(3, 3))
+            contexts: Contexts::new(admission, width / MI)?,
+            sizes: td_alloc::filled_vec(admission, SB_MI * (width / MI), pack_size(3, 3))
                 .map_err(|_| Error::Allocation)?,
-            skips: crate::memory::filled(SB_MI * (width / MI), true)
+            skips: td_alloc::filled_vec(admission, SB_MI * (width / MI), true)
                 .map_err(|_| Error::Allocation)?,
         })
     }
@@ -4548,14 +4568,18 @@ impl<R: Runner> Encoder<R> {
         let reconstruction = self
             .kept
             .take()
-            .map(|kept| self.reconstruct(kept))
+            .map(|kept| self.reconstruct(&ScopedReservations, kept))
             .transpose()?;
         Ok((out, reconstruction))
     }
 
     /// The kept frame filtered as a decoder filters it, deblocking then
     /// CDEF, then cropped to the picture.
-    fn reconstruct(&self, kept: Kept) -> Result<Reconstruction, Error> {
+    fn reconstruct(
+        &self,
+        admission: &impl Reservations,
+        kept: Kept,
+    ) -> Result<Reconstruction, Error> {
         let Kept {
             mut planes,
             sizes,
@@ -4595,6 +4619,7 @@ impl<R: Runner> Encoder<R> {
         );
         let (mi_cols, mi_rows) = (self.geometry.mi_cols, self.geometry.mi_rows);
         cdef::filter(
+            admission,
             [
                 plane(y, stride, size, 0),
                 plane(u, stride, size, 1),
@@ -4614,7 +4639,8 @@ impl<R: Runner> Encoder<R> {
         let crop = |padded: &[u8], sub: usize| -> Result<Vec<u8>, Error> {
             let (w, h) = (width.div_ceil(1 << sub), height.div_ceil(1 << sub));
             let mut out = Vec::new();
-            crate::memory::reserve(&mut out, w * h).map_err(|_| Error::Allocation)?;
+            td_alloc::reserve_vec_exact(admission, &mut out, w * h)
+                .map_err(|_| Error::Allocation)?;
             out.extend(
                 padded
                     .chunks_exact(stride >> sub)
@@ -4643,9 +4669,9 @@ impl<R: Runner> Encoder<R> {
         let width = self.geometry.width;
         let stride = self.geometry.sb_cols * SB;
         let mut planes = [
-            Band::new(stride, SB)?,
-            Band::new(stride / 2, SB / 2)?,
-            Band::new(stride / 2, SB / 2)?,
+            Band::new(&ScopedReservations, stride, SB)?,
+            Band::new(&ScopedReservations, stride / 2, SB / 2)?,
+            Band::new(&ScopedReservations, stride / 2, SB / 2)?,
         ];
         let rgb_at = |x: usize, y: usize| -> (i32, i32, i32) {
             let x = x.min(width - 1);
@@ -4734,12 +4760,12 @@ impl<R: Runner> Encoder<R> {
             * SB_MI;
         let mi_row_end = mi_row_end.min(g.mi_rows);
         self.waves.clear();
-        crate::memory::reserve(&mut self.waves, g.tile_cols()).map_err(|_| Error::Allocation)?;
+        td_alloc::reserve_exact(&mut self.waves, g.tile_cols()).map_err(|_| Error::Allocation)?;
         for col in 0..g.tile_cols() {
             let start = g.tile_col_starts.get(col).copied().unwrap_or(0);
             let end = g.tile_col_starts.get(col + 1).copied().unwrap_or(g.sb_cols);
             let width = (end - start) * SB;
-            let buffers = TileBuffers::new(width)?;
+            let buffers = TileBuffers::new(&ScopedReservations, width)?;
             self.waves.push(Wave::new(
                 start * SB,
                 width,
@@ -5571,13 +5597,20 @@ mod tests {
                 (0, g.mi_rows),
                 &g,
                 120,
-                TileBuffers::new(64).unwrap(),
+                TileBuffers::new(&ScopedReservations, 64).unwrap(),
             );
             wave.begin(2);
             (0..2)
                 .map(|row| {
-                    let mut tile =
-                        Tile::new(0, 64, 0, g.mi_rows, &g, 120, TileBuffers::new(64).unwrap());
+                    let mut tile = Tile::new(
+                        0,
+                        64,
+                        0,
+                        g.mi_rows,
+                        &g,
+                        120,
+                        TileBuffers::new(&ScopedReservations, 64).unwrap(),
+                    );
                     tile.band_mi_row = row * SB_MI;
                     for (i, v) in tile.source[0].data.iter_mut().enumerate() {
                         *v = ((i % 64) * (row + 1) * 3 + i / 64) as u8;
@@ -5589,7 +5622,15 @@ mod tests {
         };
         let write = |order: [usize; 2]| {
             let mut coding = Coding {
-                tile: Tile::new(0, 64, 0, g.mi_rows, &g, 120, TileBuffers::new(64).unwrap()),
+                tile: Tile::new(
+                    0,
+                    64,
+                    0,
+                    g.mi_rows,
+                    &g,
+                    120,
+                    TileBuffers::new(&ScopedReservations, 64).unwrap(),
+                ),
                 next: 0,
                 ready: Vec::new(),
             };
@@ -5613,7 +5654,15 @@ mod tests {
         // a mode left over from the superblock row before is no
         // neighbour where the left edge is unavailable.
         let g = Geometry::new(64, 64).unwrap();
-        let mut tile = Tile::new(0, 64, 0, g.mi_rows, &g, 120, TileBuffers::new(64).unwrap());
+        let mut tile = Tile::new(
+            0,
+            64,
+            0,
+            g.mi_rows,
+            &g,
+            120,
+            TileBuffers::new(&ScopedReservations, 64).unwrap(),
+        );
         let region = At::square(2, 0, 3);
         for (own, past, want) in [(SMOOTH_PRED, DC_PRED, false), (DC_PRED, SMOOTH_PRED, true)] {
             tile.contexts.above_uv_mode[0] = own;
@@ -5637,7 +5686,15 @@ mod tests {
         // with the coefficient's sign, drops some, and returns the end of
         // block its levels have: nonzero before it, zero from it on.
         let g = Geometry::new(64, 64).unwrap();
-        let tile = Tile::new(0, 64, 0, g.mi_rows, &g, 120, TileBuffers::new(64).unwrap());
+        let tile = Tile::new(
+            0,
+            64,
+            0,
+            g.mi_rows,
+            &g,
+            120,
+            TileBuffers::new(&ScopedReservations, 64).unwrap(),
+        );
         let q = transform::ac_q(120);
         let mut rng = Lcg(11);
         let mut mags = Magnitudes::default();
@@ -5700,7 +5757,15 @@ mod tests {
         // counts for the block, over random levels of every size, both
         // plane types and levels past the Golomb threshold.
         let g = Geometry::new(64, 64).unwrap();
-        let mut tile = Tile::new(0, 64, 0, g.mi_rows, &g, 120, TileBuffers::new(64).unwrap());
+        let mut tile = Tile::new(
+            0,
+            64,
+            0,
+            g.mi_rows,
+            &g,
+            120,
+            TileBuffers::new(&ScopedReservations, 64).unwrap(),
+        );
         let mut rng = Lcg(7);
         for round in 0..400 {
             let (at, plane) = (LUMA_SHAPES[round % 10], round / 10 % 2);

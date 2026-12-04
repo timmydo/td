@@ -28,14 +28,14 @@ module names for its existing consumers.
 - `cdef` filters those planes under one strength set, reading the deblocked
   samples and the supplied skip map. Its source copies are bounded by the
   caller's admitted plane buffers. It covers one CDEF preset and eight-bit
-  4:2:0 geometry. It reserves all source copies before modifying any plane,
-  returning `TryReserveError` if a copy cannot be allocated.
+  4:2:0 geometry. It admits its source copies through the caller's `Reservations`
+  before modifying any plane. A refusal returns `td_alloc::Error`.
 
 Plane dimensions, strides and allocation extents must agree, be positive,
 and fit the caller's image budget. The photo caller admits at most 16384
 pixels per axis. The decoder establishes pixel/work budgets, geometry and coefficient bounds
-before calling the primitives. The primitive APIs themselves are not an
-allocation or malformed-stream boundary.
+before calling the primitives, which rely on the caller to validate their
+inputs.
 
 The arithmetic and unit tests are shared unchanged with the photo encoder.
 Its independent reconstruction hashes and optional dav1d oracle remain in
@@ -215,7 +215,7 @@ half again the time.
 
 `header(&[u8])` reads the first sequence header under the input/OBU budget
 and returns its dimensions, AV1 configuration record and CICP values.
-`decode(&[u8])` reads one complete picture and returns eight-bit Y, U and V
+`decode(&impl Reservations, &[u8])` reads one complete picture and returns eight-bit Y, U and V
 planes, chroma half-sized with odd dimensions rounded up. Both use typed
 errors; unsupported tools refuse. Container parsing, auxiliary alpha and
 YUV-to-RGB presentation belong to the caller. This is an initial AV1
@@ -265,6 +265,9 @@ Decoder bounds:
   at most 4096 samples. Golomb lengths and dequantization keep arithmetic
   bounded, including hostile coefficient magnitudes.
 
+The decoder takes its caller's reservation policy through geometry,
+per-tile and per-block scratch, reconstruction filters and plane crops.
+The encoder selects its own policy when it calls the shared routines.
 Every decoder-owned buffer reserves fallibly, including tile contexts,
 geometry, reconstruction copies and crops. Allocation failure returns
 `DecodeError::Allocation` without allocating an error message. Stream and

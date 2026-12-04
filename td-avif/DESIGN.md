@@ -70,6 +70,9 @@ no ICC, transfer-curve conversion or gamut mapping.
 - Extents across the whole location table: 256.
 - Associations: at most 255 per item, as the field permits, with 256 items.
 
+The caller supplies the reservation policy for header reading, image
+item extraction and decoding. The same policy reaches container metadata,
+the coded copy and every allocation in the AV1 decoder.
 Checked offsets precede every slice. Metadata vectors grow fallibly under
 their counts; the joined output reserves fallibly after all extents are
 validated. `header` allocates only bounded metadata, not a pixel buffer or

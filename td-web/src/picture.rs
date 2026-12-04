@@ -14,7 +14,8 @@ const LIMITS: td_picture::Limits = td_picture::Limits {
 
 #[cfg(test)]
 pub(crate) fn plan(format: Format, body: &[u8]) -> Result<Plan, Error> {
-    td_picture::plan(format, body, LIMITS)
+    let admission = td_alloc::Alloc::UNLIMITED;
+    td_picture::plan(&admission, format, body, LIMITS)
 }
 
 #[cfg(test)]

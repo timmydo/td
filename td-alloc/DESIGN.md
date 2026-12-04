@@ -94,7 +94,9 @@ explicit lineages skip the attempt-counter updates.
 
 `Budget::new` retains scoped admission. An explicit child's construction
 uses its parent's policy; its subsequent storage uses explicit admission.
-The two admission policies never count the same allocation.
+The two admission policies never count the same allocation. The
+`filled_vec` and `copy_vec` helpers take the caller's reservation policy
+before allocating their single exact-capacity backing store.
 
 For operations that still use a thread-scoped limit, `ScopedReservations`
 selects that policy explicitly when entering a converted helper.

@@ -96,11 +96,16 @@ fn unique<'a>(slot: &mut Option<BoxData<'a>>, value: BoxData<'a>) -> Result<(), 
         Ok(())
     }
 }
-fn push<T>(out: &mut Vec<T>, value: T, limit: usize) -> Result<(), Error> {
+fn push<T>(
+    admission: &impl td_alloc::Reservations,
+    out: &mut Vec<T>,
+    value: T,
+    limit: usize,
+) -> Result<(), Error> {
     if out.len() >= limit {
         return Err(Error::Limit);
     }
-    td_alloc::reserve(out, 1).map_err(|_| Error::Allocation)?;
+    td_alloc::reserve_vec(admission, out, 1).map_err(|_| Error::Allocation)?;
     out.push(value);
     Ok(())
 }
@@ -113,7 +118,10 @@ pub(super) struct Parsed<'a> {
     pub colour: Option<Colour>,
 }
 
-pub(super) fn parse(bytes: &[u8]) -> Result<Parsed<'_>, Error> {
+pub(super) fn parse<'a>(
+    admission: &impl td_alloc::Reservations,
+    bytes: &'a [u8],
+) -> Result<Parsed<'a>, Error> {
     if bytes.len() > MAX_INPUT_BYTES {
         return Err(Error::Limit);
     }
@@ -128,7 +136,12 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Parsed<'_>, Error> {
             b"ftyp" => return Err(Error::Container),
             b"moov" => return Err(Error::Unsupported),
             b"meta" => unique(&mut meta, b)?,
-            b"mdat" => push(&mut mdats, b.start..b.start + b.bytes.len(), MAX_BOXES)?,
+            b"mdat" => push(
+                admission,
+                &mut mdats,
+                b.start..b.start + b.bytes.len(),
+                MAX_BOXES,
+            )?,
             _ => {}
         }
     }
@@ -165,9 +178,26 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Parsed<'_>, Error> {
     if primary == 0 {
         return Err(Error::Container);
     }
-    item_type(iinf.ok_or(Error::Container)?, primary, &mut budget)?;
-    let (header, config, colour) = properties(iprp.ok_or(Error::Container)?, primary, &mut budget)?;
-    let (extents, length) = locations(iloc.ok_or(Error::Container)?, primary, bytes, idat, &mdats)?;
+    item_type(
+        admission,
+        iinf.ok_or(Error::Container)?,
+        primary,
+        &mut budget,
+    )?;
+    let (header, config, colour) = properties(
+        admission,
+        iprp.ok_or(Error::Container)?,
+        primary,
+        &mut budget,
+    )?;
+    let (extents, length) = locations(
+        admission,
+        iloc.ok_or(Error::Container)?,
+        primary,
+        bytes,
+        idat,
+        &mdats,
+    )?;
     Ok(Parsed {
         header,
         config,
@@ -198,7 +228,12 @@ fn references(b: BoxData<'_>, budget: &mut usize) -> Result<(), Error> {
     Ok(())
 }
 
-fn item_type(b: BoxData<'_>, primary: usize, budget: &mut usize) -> Result<(), Error> {
+fn item_type(
+    admission: &impl td_alloc::Reservations,
+    b: BoxData<'_>,
+    primary: usize,
+    budget: &mut usize,
+) -> Result<(), Error> {
     let mut r = Reader::new(b.bytes);
     let v = r.full(&[0, 1], 0)?;
     let n = r.number(if v == 0 { 2 } else { 4 })?;
@@ -220,7 +255,7 @@ fn item_type(b: BoxData<'_>, primary: usize, budget: &mut usize) -> Result<(), E
         if id == 0 || ids.contains(&id) {
             return Err(Error::Container);
         }
-        push(&mut ids, id, MAX_ITEMS)?;
+        push(admission, &mut ids, id, MAX_ITEMS)?;
         let protection = r.number(2)?;
         let kind = r.take(4)?;
         if !r.rest()?.contains(&0) {
@@ -240,6 +275,7 @@ fn item_type(b: BoxData<'_>, primary: usize, budget: &mut usize) -> Result<(), E
 }
 
 fn properties(
+    admission: &impl td_alloc::Reservations,
     b: BoxData<'_>,
     primary: usize,
     budget: &mut usize,
@@ -257,7 +293,7 @@ fn properties(
     let mut boxes = Boxes::new(ipco.bytes, ipco.start);
     let mut props = Vec::new();
     while let Some(child) = boxes.next(budget)? {
-        push(&mut props, child, MAX_PROPERTIES)?;
+        push(admission, &mut props, child, MAX_PROPERTIES)?;
     }
     let mut r = Reader::new(ipma.ok_or(Error::Container)?.bytes);
     let version = r.number(1)?;
@@ -276,7 +312,7 @@ fn properties(
         if id == 0 || ids.contains(&id) {
             return Err(Error::Container);
         }
-        push(&mut ids, id, MAX_ITEMS)?;
+        push(admission, &mut ids, id, MAX_ITEMS)?;
         let count = r.number(1)?;
         for _ in 0..count {
             let association = r.number(1 + flags)?;
@@ -297,6 +333,7 @@ fn properties(
                     return Err(Error::Container);
                 }
                 push(
+                    admission,
                     &mut selected,
                     (prop, association & essential_bit != 0),
                     MAX_PROPERTIES,
@@ -398,6 +435,7 @@ fn properties(
 }
 
 fn locations<'a>(
+    admission: &impl td_alloc::Reservations,
     b: BoxData<'_>,
     primary: usize,
     bytes: &'a [u8],
@@ -431,7 +469,7 @@ fn locations<'a>(
         if id == 0 || ids.contains(&id) {
             return Err(Error::Container);
         }
-        push(&mut ids, id, MAX_ITEMS)?;
+        push(admission, &mut ids, id, MAX_ITEMS)?;
         let method = if version == 0 { 0 } else { r.number(2)? };
         let reference = r.number(2)?;
         let base = r.number(base_size)?;
@@ -466,7 +504,7 @@ fn locations<'a>(
                 .checked_add(length)
                 .filter(|v| *v <= MAX_INPUT_BYTES)
                 .ok_or(Error::Limit)?;
-            push(&mut extents, extent, MAX_EXTENTS)?;
+            push(admission, &mut extents, extent, MAX_EXTENTS)?;
         }
     }
     r.done()?;

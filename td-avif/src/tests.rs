@@ -1,5 +1,8 @@
 #![allow(clippy::indexing_slicing, clippy::unwrap_used)]
 use super::*;
+use td_alloc::Alloc;
+
+static UNLIMITED: Alloc = Alloc::UNLIMITED;
 
 fn boxed(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
     let mut out = ((data.len() + 8) as u32).to_be_bytes().to_vec();
@@ -76,7 +79,7 @@ fn at(bytes: &[u8], kind: &[u8; 4]) -> usize {
 fn primary_item_extent_methods_and_properties() {
     for idat in [false, true] {
         let data = file(idat, None);
-        let item = primary_image(&data).unwrap();
+        let item = primary_image(&UNLIMITED, &data).unwrap();
         assert_eq!(
             item.header,
             Header {
@@ -84,21 +87,34 @@ fn primary_item_extent_methods_and_properties() {
                 height: 2
             }
         );
-        assert_eq!(header(&data).unwrap(), item.header);
+        assert_eq!(header(&UNLIMITED, &data).unwrap(), item.header);
         assert_eq!(
-            header_with_coded_len(&data).unwrap(),
+            header_with_coded_len(&UNLIMITED, &data).unwrap(),
             (item.header, item.data.len())
         );
         assert_eq!(item.av1_config, [0x81, 0, 0x0c, 0]);
         assert_eq!(item.data, b"ABC");
+        let passed = (0..64).find(|&n| {
+            match td_alloc::with_reservation_limit(0, || primary_image(&Alloc::new(n), &data)) {
+                Ok(primary) => {
+                    assert_eq!(primary.data, item.data);
+                    true
+                }
+                Err(error) => {
+                    assert_eq!(error, Error::Allocation, "reservation {n}");
+                    false
+                }
+            }
+        });
+        assert!(passed.is_some_and(|n| n > 0));
     }
-    assert!(primary_image(&file(false, Some((b"test", false)))).is_ok());
+    assert!(primary_image(&UNLIMITED, &file(false, Some((b"test", false)))).is_ok());
     assert!(matches!(
-        primary_image(&file(false, Some((b"test", true)))),
+        primary_image(&UNLIMITED, &file(false, Some((b"test", true)))),
         Err(Error::Unsupported)
     ));
     assert!(matches!(
-        primary_image(&file(false, Some((b"irot", false)))),
+        primary_image(&UNLIMITED, &file(false, Some((b"irot", false)))),
         Err(Error::Unsupported)
     ));
 }
@@ -106,7 +122,7 @@ fn primary_item_extent_methods_and_properties() {
 #[test]
 fn independent_libavif_container_extracts_its_primary_item() {
     let bytes = include_bytes!("../tests/fixtures/libavif.avif");
-    let item = primary_image(bytes).unwrap();
+    let item = primary_image(&UNLIMITED, bytes).unwrap();
     assert_eq!(
         item.header,
         Header {
@@ -120,8 +136,11 @@ fn independent_libavif_container_extracts_its_primary_item() {
 
 #[test]
 fn odd_conversion_uses_the_last_chroma_row_and_column() {
-    let mut decoded =
-        decode_planes(include_bytes!("../tests/fixtures/libaom-reduced.avif")).unwrap();
+    let mut decoded = decode_planes(
+        &UNLIMITED,
+        include_bytes!("../tests/fixtures/libaom-reduced.avif"),
+    )
+    .unwrap();
     decoded.image.header.width = 3;
     decoded.image.header.height = 3;
     let cb = [16, 80, 160, 240];
@@ -148,7 +167,7 @@ fn odd_conversion_uses_the_last_chroma_row_and_column() {
 #[test]
 fn admitted_avif_decodes_opaque_rgba_and_refuses_metadata_disagreement() {
     let bytes = include_bytes!("../tests/fixtures/libaom-reduced.avif");
-    let image = decode_planes(bytes).unwrap();
+    let image = decode_planes(&UNLIMITED, bytes).unwrap();
     assert_eq!(
         image.header(),
         Header {
@@ -172,19 +191,34 @@ fn admitted_avif_decodes_opaque_rgba_and_refuses_metadata_disagreement() {
     let mut wrong_size = bytes.to_vec();
     let ispe = at(&wrong_size, b"ispe");
     wrong_size[ispe + 4..ispe + 8].copy_from_slice(&7u32.to_be_bytes());
-    assert_eq!(decode_planes(&wrong_size).err(), Some(Error::Container));
+    assert_eq!(
+        decode_planes(&UNLIMITED, &wrong_size).err(),
+        Some(Error::Container)
+    );
     let mut wrong_config = bytes.to_vec();
     let config = at(&wrong_config, b"av1C");
     wrong_config[config + 1] = 4;
-    assert_eq!(decode_planes(&wrong_config).err(), Some(Error::Container));
+    assert_eq!(
+        decode_planes(&UNLIMITED, &wrong_config).err(),
+        Some(Error::Container)
+    );
     let mut wrong_colour = bytes.to_vec();
     let colour = at(&wrong_colour, b"nclx");
     wrong_colour[colour + 5] = 1;
-    assert_eq!(decode_planes(&wrong_colour).err(), Some(Error::Container));
+    assert_eq!(
+        decode_planes(&UNLIMITED, &wrong_colour).err(),
+        Some(Error::Container)
+    );
     let unsupported = include_bytes!("../tests/fixtures/libavif.avif");
-    assert_eq!(decode_planes(unsupported).err(), Some(Error::Unsupported));
+    assert_eq!(
+        decode_planes(&UNLIMITED, unsupported).err(),
+        Some(Error::Unsupported)
+    );
     for n in 0..bytes.len() {
-        assert!(decode_planes(&bytes[..n]).is_err(), "prefix {n}");
+        assert!(
+            decode_planes(&UNLIMITED, &bytes[..n]).is_err(),
+            "prefix {n}"
+        );
     }
 }
 
@@ -213,40 +247,40 @@ fn colour_conversion_handles_range_and_both_matrices() {
 fn sequence_signaling_does_not_fall_back_to_a_primary_still() {
     let mut branded = file(false, None);
     branded[8..12].copy_from_slice(b"avis");
-    assert_eq!(header(&branded), Err(Error::Unsupported));
+    assert_eq!(header(&UNLIMITED, &branded), Err(Error::Unsupported));
     let mut movie = file(false, None);
     movie.extend(boxed(b"moov", &[]));
-    assert_eq!(header(&movie), Err(Error::Unsupported));
+    assert_eq!(header(&UNLIMITED, &movie), Err(Error::Unsupported));
 }
 
 #[test]
 fn truncated_boxes_counts_dimensions_and_extents_refuse() {
     let data = file(false, None);
     for n in 0..data.len() {
-        assert!(header(&data[..n]).is_err(), "prefix {n}");
+        assert!(header(&UNLIMITED, &data[..n]).is_err(), "prefix {n}");
     }
     let mut large = data.clone();
     let ispe = at(&large, b"ispe");
     large[ispe + 4..ispe + 8].copy_from_slice(&16385u32.to_be_bytes());
-    assert_eq!(header(&large), Err(Error::Axis));
+    assert_eq!(header(&UNLIMITED, &large), Err(Error::Axis));
     let mut empty = data.clone();
     empty[ispe + 4..ispe + 8].fill(0);
-    assert_eq!(header(&empty), Err(Error::Axis));
+    assert_eq!(header(&UNLIMITED, &empty), Err(Error::Axis));
     let mut outside = data.clone();
     let iloc = at(&outside, b"iloc");
     outside[iloc + 14..iloc + 18].fill(0xff);
-    assert!(header(&outside).is_err());
+    assert!(header(&UNLIMITED, &outside).is_err());
     let mut box_size = data.clone();
     box_size[..4].copy_from_slice(&4u32.to_be_bytes());
-    assert!(header(&box_size).is_err());
+    assert!(header(&UNLIMITED, &box_size).is_err());
     let mut count = data.clone();
     count[iloc + 12..iloc + 14].copy_from_slice(&257u16.to_be_bytes());
-    assert_eq!(header(&count), Err(Error::Limit));
+    assert_eq!(header(&UNLIMITED, &count), Err(Error::Limit));
     let mut duplicate = data.clone();
     let start = at(&data, b"meta") - 8;
     let size = u32::from_be_bytes(data[start..start + 4].try_into().unwrap()) as usize;
     duplicate.extend_from_slice(&data[start..start + size]);
-    assert_eq!(header(&duplicate), Err(Error::Container));
+    assert_eq!(header(&UNLIMITED, &duplicate), Err(Error::Container));
 }
 
 #[test]
@@ -259,8 +293,8 @@ fn mutation_corpus_is_bounded_and_successful_extractions_agree() {
             let mut changed = data.clone();
             let n = (seed >> 16) as usize % changed.len();
             changed[n] ^= (seed >> 32) as u8;
-            if let Ok(item) = primary_image(&changed) {
-                assert_eq!(header(&changed).unwrap(), item.header);
+            if let Ok(item) = primary_image(&UNLIMITED, &changed) {
+                assert_eq!(header(&UNLIMITED, &changed).unwrap(), item.header);
                 assert!(item.data.len() <= MAX_INPUT_BYTES);
                 assert!(item.header.width * item.header.height <= MAX_IMAGE_PIXELS);
             }

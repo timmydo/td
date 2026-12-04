@@ -226,7 +226,7 @@ impl std::fmt::Display for Error {
 
 #[cfg(test)]
 fn decode(format: Format, body: &[u8]) -> Result<Picture, Error> {
-    decoded(format, body, tests::LIMITS).map(|(picture, _)| picture)
+    decoded(&tests::UNLIMITED, format, body, tests::LIMITS).map(|(picture, _)| picture)
 }
 
 pub fn decode_with_budget(
@@ -236,7 +236,7 @@ pub fn decode_with_budget(
     limits: Limits,
 ) -> Result<td_page::memory::Resident<Picture>, Error> {
     let charge = memory.charge(limits.work).map_err(|_| Error::Room)?;
-    let (picture, capacity) = decoded(format, body, limits)?;
+    let (picture, capacity) = decoded(memory, format, body, limits)?;
     resident(picture, charge, capacity)
 }
 
@@ -288,7 +288,12 @@ enum Shape {
 /// `body` read as `format` up to its pixels: refused past
 /// `limits.body`, for a header that does not read, or for a size td-ui
 /// cannot hold at any scale.
-pub fn plan(format: Format, body: &[u8], limits: Limits) -> Result<Plan, Error> {
+pub fn plan(
+    admission: &impl td_alloc::Reservations,
+    format: Format,
+    body: &[u8],
+    limits: Limits,
+) -> Result<Plan, Error> {
     if body.len() as u64 > limits.body {
         return Err(Error::Input(format));
     }
@@ -319,7 +324,7 @@ pub fn plan(format: Format, body: &[u8], limits: Limits) -> Result<Plan, Error> 
         Format::Webp => td_webp::header(body)
             .map(|h| (h.width, h.height, Shape::Webp))
             .map_err(|e| read_error(Cause::Webp(e)))?,
-        Format::Avif => td_avif::header_with_coded_len(body)
+        Format::Avif => td_avif::header_with_coded_len(admission, body)
             .map(|(h, coded)| (h.width, h.height, Shape::Avif { coded }))
             .map_err(|e| match e {
                 td_avif::Error::Allocation => Error::Resources,
@@ -477,8 +482,13 @@ fn reckoned(plan: &Plan, body: usize) -> usize {
     }
 }
 
-fn decoded(format: Format, body: &[u8], limits: Limits) -> Result<(Picture, usize), Error> {
-    decode_plan(plan(format, body, limits)?, body)
+fn decoded(
+    admission: &impl td_alloc::Reservations,
+    format: Format,
+    body: &[u8],
+    limits: Limits,
+) -> Result<(Picture, usize), Error> {
+    decode_plan(admission, plan(admission, format, body, limits)?, body)
 }
 
 /// An inline picture (td-web/DESIGN.md §10, "Subresources"): `body` decoded as
@@ -498,18 +508,22 @@ pub fn decode_inline(
     ),
     Error,
 > {
-    let plan = plan(format, body, limits)?;
+    let plan = plan(term, format, body, limits)?;
     let natural = (plan.width, plan.height);
     let charge = term
         .charge(work(&plan, body.len()))
         .map_err(|_| Error::Room)?;
-    let (picture, capacity) = decode_plan(plan, body)?;
+    let (picture, capacity) = decode_plan(term, plan, body)?;
     let kept = td_page::memory::Resident::new(picture.into_fitted(), charge, capacity)
         .map_err(|_| Error::Resources)?;
     Ok((kept, natural))
 }
 
-fn decode_plan(plan: Plan, body: &[u8]) -> Result<(Picture, usize), Error> {
+fn decode_plan(
+    admission: &impl td_alloc::Reservations,
+    plan: Plan,
+    body: &[u8],
+) -> Result<(Picture, usize), Error> {
     let Plan { format, scale, .. } = plan;
     let decode_error = |why| Error::Decode(format, why);
     let (width, height, rgba) = match format {
@@ -522,12 +536,13 @@ fn decode_plan(plan: Plan, body: &[u8]) -> Result<(Picture, usize), Error> {
             (image.width, image.height, image.data)
         }
         Format::Avif => {
-            let image = td_avif::decode_planes(body).map_err(|e| match e {
+            let image = td_avif::decode_planes(admission, body).map_err(|e| match e {
                 td_avif::Error::Allocation => Error::Resources,
                 other => decode_error(Cause::Avif(other)),
             })?;
             let header = image.header();
-            let mut rgba = td_alloc::filled(image.rgba_len(), 0).map_err(|_| Error::Resources)?;
+            let mut rgba = td_alloc::filled_vec(admission, image.rgba_len(), 0)
+                .map_err(|_| Error::Resources)?;
             image
                 .write_rgba(&mut rgba)
                 .map_err(|e| decode_error(Cause::Avif(e)))?;
@@ -1045,6 +1060,8 @@ fn last_refusal(
 mod tests {
     use super::*;
 
+    pub(super) static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
     /// Limits as td-web's were written (its `fetch::MAX_DOCUMENT` and
     /// `memory::PICTURE_WORK`), which these tests need only be generous.
     pub(super) const LIMITS: Limits = Limits {
@@ -1094,12 +1111,12 @@ mod tests {
     fn a_picture_costlier_than_the_callers_cap_is_refused() {
         let png = include_bytes!("../../td-png/tests/fixtures/suite/rgb8.png").as_slice();
         for (format, body) in [(Format::Gif, GIF), (Format::Png, png)] {
-            let peak = work(&plan(format, body, LIMITS).unwrap(), body.len());
+            let peak = work(&plan(&UNLIMITED, format, body, LIMITS).unwrap(), body.len());
             let under = Limits {
                 body: LIMITS.body,
                 work: peak - 1,
             };
-            let refused = plan(format, body, under).unwrap_err();
+            let refused = plan(&UNLIMITED, format, body, under).unwrap_err();
             assert!(matches!(refused, Error::Work(f, n) if f == format && n == peak));
             // A cap refusal is the picture's, not a want of room a retry
             // or another page's freeing relieves.
@@ -1117,7 +1134,7 @@ mod tests {
                 body: LIMITS.body,
                 work: peak,
             };
-            let admitted = plan(format, body, at).unwrap();
+            let admitted = plan(&UNLIMITED, format, body, at).unwrap();
             assert_eq!(work(&admitted, body.len()), peak);
             assert!(work(&admitted, usize::MAX) <= peak);
         }
@@ -1128,7 +1145,7 @@ mod tests {
     #[test]
     fn a_picture_not_kept_within_its_charge_is_out_of_resources() {
         let root = td_alloc::Budget::new(4096).unwrap();
-        let (picture, _) = decoded(Format::Gif, GIF, LIMITS).unwrap();
+        let (picture, _) = decoded(&UNLIMITED, Format::Gif, GIF, LIMITS).unwrap();
         let charge = root.charge(16).unwrap();
         let _full = root.charge(root.limit() - root.used()).unwrap();
         assert!(matches!(
@@ -1188,12 +1205,57 @@ mod tests {
     }
 
     #[test]
+    fn avif_reservations_follow_the_page_budget() {
+        let expected = decode(Format::Avif, AVIF).unwrap().into_fitted();
+        for inline in [false, true] {
+            let mut succeeded = false;
+            for after in 0..1024 {
+                let term = td_alloc::Budget::with_reservation_limit(512 * MIB, after).unwrap();
+                let base = term.used();
+                let result = if inline {
+                    td_alloc::with_reservation_limit(0, || {
+                        decode_inline(Format::Avif, AVIF, &term, LIMITS)
+                    })
+                    .map(|(kept, _)| {
+                        assert_eq!(*kept, expected);
+                        assert!(kept.budget().ptr_eq(&term));
+                        assert_eq!(term.used() - base, kept.bgra.capacity());
+                    })
+                } else {
+                    td_alloc::with_reservation_limit(0, || {
+                        decode_with_budget(Format::Avif, AVIF, &term, LIMITS)
+                    })
+                    .map(|kept| {
+                        assert_eq!(
+                            kept.fit(kept.width(), kept.height()).as_ref(),
+                            Some(&expected)
+                        );
+                        assert!(kept.budget().ptr_eq(&term));
+                        assert!(term.used() - base >= kept.bytes());
+                    })
+                };
+                assert_eq!(term.used(), base);
+                if result.is_ok() {
+                    assert!(after > 0);
+                    succeeded = true;
+                    break;
+                }
+                assert!(
+                    matches!(result, Err(Error::Resources)),
+                    "reservation {after}: {result:?}"
+                );
+            }
+            assert!(succeeded);
+        }
+    }
+
+    #[test]
     fn avif_stream_limits_keep_the_read_error() {
         let mut boxes = AVIF.to_vec();
         for _ in 0..=td_avif::MAX_BOXES {
             boxes.extend_from_slice(b"\0\0\0\x08free");
         }
-        let err = plan(Format::Avif, &boxes, LIMITS).unwrap_err();
+        let err = plan(&UNLIMITED, Format::Avif, &boxes, LIMITS).unwrap_err();
         assert!(matches!(
             err,
             Error::Read(Format::Avif, Cause::Avif(td_avif::Error::Limit))
@@ -1210,7 +1272,6 @@ mod tests {
             (Format::Jpeg, jpeg.as_slice()),
             (Format::Gif, GIF),
             (Format::Webp, WEBP),
-            (Format::Avif, AVIF),
         ] {
             let expected = decode(format, bytes).unwrap();
             let mut succeeded = false;
@@ -1221,12 +1282,6 @@ mod tests {
                             error.resources(),
                             "{format:?}, reservation {after}: {error}"
                         );
-                        if format == Format::Avif {
-                            assert!(
-                                matches!(error, Error::Resources),
-                                "reservation {after}: {error}"
-                            );
-                        }
                     }
                     Ok(actual) => {
                         assert!(after > 0);
@@ -1287,7 +1342,9 @@ mod tests {
     /// gives, so that any term of it changed shows.
     #[test]
     fn each_estimate_is_its_decoders_largest_phase() {
-        let estimate = |format, body: &[u8]| work(&plan(format, body, LIMITS).unwrap(), body.len());
+        let estimate = |format, body: &[u8]| {
+            work(&plan(&UNLIMITED, format, body, LIMITS).unwrap(), body.len())
+        };
         let up = |n: usize, step: usize| n.div_ceil(step) * step;
         // A baseline frame holds no coefficients: its planes beside RGB,
         // or RGB beside RGBA.
@@ -1345,7 +1402,7 @@ mod tests {
             estimate(Format::Webp, WEBP),
             (pixels * 8).max(blocks * 2 + pixels * 4) + pixels * 2 + 3 * MIB
         );
-        let avif = td_avif::header(AVIF).unwrap();
+        let avif = td_avif::header(&UNLIMITED, AVIF).unwrap();
         let (pixels, blocks) = (
             avif.width * avif.height,
             up(avif.width, 64) * up(avif.height, 64),
@@ -1375,9 +1432,12 @@ mod tests {
         body[first..first + 4].copy_from_slice(&start.to_be_bytes());
         let entry = body[first..first + 8].to_vec();
         body.splice(first..first + 8, entry.repeat(usize::from(count)));
-        let joined = td_avif::primary_image(&body).unwrap().data.len();
+        let joined = td_avif::primary_image(&UNLIMITED, &body)
+            .unwrap()
+            .data
+            .len();
         assert!(joined > body.len());
-        let admitted = plan(Format::Avif, &body, LIMITS).unwrap();
+        let admitted = plan(&UNLIMITED, Format::Avif, &body, LIMITS).unwrap();
         let peak = joined + up(admitted.width, 64) * up(admitted.height, 64) * AVIF_FRAME + 4 * MIB;
         assert_eq!(work(&admitted, body.len()), peak);
         let tight = Limits {
@@ -1385,13 +1445,13 @@ mod tests {
             ..LIMITS
         };
         assert!(
-            matches!(plan(Format::Avif, &body, tight), Err(Error::Work(Format::Avif, wanted)) if wanted == peak)
+            matches!(plan(&UNLIMITED, Format::Avif, &body, tight), Err(Error::Work(Format::Avif, wanted)) if wanted == peak)
         );
     }
 
     #[test]
     fn largest_supported_avif_peak_fits_the_browser_limit() {
-        let mut plan = plan(Format::Avif, AVIF, LIMITS).unwrap();
+        let mut plan = plan(&UNLIMITED, Format::Avif, AVIF, LIMITS).unwrap();
         (plan.width, plan.height) = (2113, 7939);
         plan.shape = Shape::Avif {
             coded: td_avif::MAX_INPUT_BYTES,
@@ -1502,7 +1562,7 @@ mod tests {
             assert_eq!(Format::sniff(body), None);
         }
         assert!(matches!(
-            plan(Format::Svg, b"<svg/>", LIMITS),
+            plan(&UNLIMITED, Format::Svg, b"<svg/>", LIMITS),
             Err(Error::Vector)
         ));
     }

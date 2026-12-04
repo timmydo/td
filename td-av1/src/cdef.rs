@@ -68,6 +68,7 @@ impl View<'_> {
 /// luma at that place in the grid had no coefficients: all four of its
 /// 4x4s' blocks skipped.
 pub fn filter(
+    admission: &impl td_alloc::Reservations,
     planes: [Plane<'_>; 3],
     strengths: Strengths,
     mi_rows: usize,
@@ -79,9 +80,9 @@ pub fn filter(
     }
     let [y, u, v] = &planes;
     let sources = [
-        crate::memory::copy(y.data)?,
-        crate::memory::copy(u.data)?,
-        crate::memory::copy(v.data)?,
+        td_alloc::copy_vec(admission, y.data)?,
+        td_alloc::copy_vec(admission, u.data)?,
+        td_alloc::copy_vec(admission, v.data)?,
     ];
     let [mut y, mut u, mut v] = planes;
     let view = |plane: usize, p: &Plane<'_>| View {

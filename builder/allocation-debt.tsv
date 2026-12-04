@@ -1236,7 +1236,7 @@ td-authd/src/workspace.rs	heap-owner	2
 td-av1/src/intra.rs	allocating-conversion	4
 td-av1/src/intra.rs	allocation-macro	6
 td-av1/src/intra.rs	unchecked-growth-or-clone	42
-td-av1/src/intra/decode.rs	unchecked-growth-or-clone	2
+td-av1/src/intra/decode.rs	unchecked-growth-or-clone	1
 td-avif/src/container.rs	allocating-conversion	1
 td-avif/src/container.rs	unchecked-growth-or-clone	1
 td-avif/src/lib.rs	unchecked-growth-or-clone	1

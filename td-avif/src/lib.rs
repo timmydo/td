@@ -94,20 +94,27 @@ pub fn is_avif(bytes: &[u8]) -> bool {
     container::is_avif(bytes)
 }
 
-pub fn header(bytes: &[u8]) -> Result<Header, Error> {
-    header_with_coded_len(bytes).map(|(header, _)| header)
+pub fn header(admission: &impl td_alloc::Reservations, bytes: &[u8]) -> Result<Header, Error> {
+    header_with_coded_len(admission, bytes).map(|(header, _)| header)
 }
 
 /// Dimensions and the total selected extent length, counting repeated ranges.
-pub fn header_with_coded_len(bytes: &[u8]) -> Result<(Header, usize), Error> {
-    let parsed = container::parse(bytes)?;
+pub fn header_with_coded_len(
+    admission: &impl td_alloc::Reservations,
+    bytes: &[u8],
+) -> Result<(Header, usize), Error> {
+    let parsed = container::parse(admission, bytes)?;
     Ok((parsed.header, parsed.length))
 }
 
-pub fn primary_image(bytes: &[u8]) -> Result<ImageItem, Error> {
-    let item = container::parse(bytes)?;
+pub fn primary_image(
+    admission: &impl td_alloc::Reservations,
+    bytes: &[u8],
+) -> Result<ImageItem, Error> {
+    let item = container::parse(admission, bytes)?;
     let mut data = Vec::new();
-    td_alloc::reserve_exact(&mut data, item.length).map_err(|_| Error::Allocation)?;
+    td_alloc::reserve_vec_exact(admission, &mut data, item.length)
+        .map_err(|_| Error::Allocation)?;
     for extent in item.extents {
         data.extend_from_slice(extent);
     }
@@ -131,8 +138,11 @@ fn codec_error(error: td_av1::Error) -> Error {
 
 /// Decode the supported eight-bit 4:2:0 still-picture subset. Other AV1
 /// tools, alpha, animation, transforms and HDR return `Unsupported`.
-pub fn decode_planes(bytes: &[u8]) -> Result<Decoded, Error> {
-    let item = primary_image(bytes)?;
+pub fn decode_planes(
+    admission: &impl td_alloc::Reservations,
+    bytes: &[u8],
+) -> Result<Decoded, Error> {
+    let item = primary_image(admission, bytes)?;
     let header = td_av1::header(&item.data).map_err(codec_error)?;
     if (header.width, header.height) != (item.header.width, item.header.height)
         || header.config != item.av1_config
@@ -154,7 +164,7 @@ pub fn decode_planes(bytes: &[u8]) -> Result<Decoded, Error> {
     {
         return Err(Error::Unsupported);
     }
-    let image = td_av1::decode(&item.data).map_err(codec_error)?;
+    let image = td_av1::decode(admission, &item.data).map_err(codec_error)?;
     Ok(Decoded { image, colour })
 }
 

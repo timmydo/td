@@ -884,8 +884,9 @@ pub(crate) mod tests {
         // A picture whose reckoned peak passes the term is refused before
         // its pixels: 3000 by 3000 is 36 MB of RGBA alone.
         let huge = header_only(3000, 3000);
+        let admission = td_alloc::Alloc::UNLIMITED;
         assert!(matches!(
-            td_picture::plan(td_picture::Format::Png, &huge, LIMITS),
+            td_picture::plan(&admission, td_picture::Format::Png, &huge, LIMITS),
             Err(td_picture::Error::Work(..))
         ));
         fresh.next_ask();

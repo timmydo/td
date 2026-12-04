@@ -329,7 +329,11 @@ struct Frame {
     tile_size_bytes: usize,
     adapt: bool,
 }
-fn frame_header(b: &mut ReadBits<'_>, s: &Sequence) -> Result<Frame> {
+fn frame_header(
+    admission: &impl Reservations,
+    b: &mut ReadBits<'_>,
+    s: &Sequence,
+) -> Result<Frame> {
     let adapt = !b.flag()?;
     b.off()?; // screen content tools
     if b.flag()? {
@@ -354,7 +358,7 @@ fn frame_header(b: &mut ReadBits<'_>, s: &Sequence) -> Result<Frame> {
     while rows < max_rows && b.flag()? {
         rows += 1;
     }
-    let geometry = Geometry::tiled(width, height, cols, rows)?;
+    let geometry = Geometry::tiled_in(admission, width, height, cols, rows)?;
     if geometry.tile_cols_log2 != cols || geometry.tile_rows_log2 != rows {
         return Err(DecodeError::Bitstream);
     }
@@ -456,7 +460,7 @@ pub struct Decoded {
     pub header: DecodeHeader,
     pub planes: [Vec<u8>; 3],
 }
-pub fn decode(data: &[u8]) -> Result<Decoded> {
+pub fn decode(admission: &impl Reservations, data: &[u8]) -> Result<Decoded> {
     let mut obus = Obus::new(data)?;
     let mut seq = None;
     let mut picture = None;
@@ -467,8 +471,9 @@ pub fn decode(data: &[u8]) -> Result<Decoded> {
             6 if picture.is_none() => {
                 let s = seq.as_ref().ok_or(DecodeError::Bitstream)?;
                 let mut b = ReadBits::new(data);
-                let frame = frame_header(&mut b, s)?;
+                let frame = frame_header(admission, &mut b, s)?;
                 picture = Some(decode_frame(
+                    admission,
                     data.get(b.bit / 8..).ok_or(DecodeError::Truncated)?,
                     frame,
                     s,
@@ -481,14 +486,16 @@ pub fn decode(data: &[u8]) -> Result<Decoded> {
     picture.ok_or(DecodeError::Truncated)
 }
 
-fn zeroes<T: Default + Clone>(len: usize) -> Result<Vec<T>> {
-    let mut out = Vec::new();
-    crate::memory::reserve(&mut out, len).map_err(|_| DecodeError::Allocation)?;
-    out.resize(len, T::default());
-    Ok(out)
+fn zeroes<T: Default + Copy>(admission: &impl Reservations, len: usize) -> Result<Vec<T>> {
+    td_alloc::filled_vec(admission, len, T::default()).map_err(|_| DecodeError::Allocation)
 }
 
-fn decode_frame(data: &[u8], frame: Frame, seq: &Sequence) -> Result<Decoded> {
+fn decode_frame(
+    admission: &impl Reservations,
+    data: &[u8],
+    frame: Frame,
+    seq: &Sequence,
+) -> Result<Decoded> {
     let g = &frame.geometry;
     let (stride, rows) = (g.sb_cols * SB, g.sb_rows * SB);
     let area = stride
@@ -496,9 +503,13 @@ fn decode_frame(data: &[u8], frame: Frame, seq: &Sequence) -> Result<Decoded> {
         .filter(|n| *n <= 20 << 20)
         .ok_or(DecodeError::Limit)?;
     let mut kept = Kept {
-        planes: [zeroes(area)?, zeroes(area / 4)?, zeroes(area / 4)?],
-        sizes: zeroes(area / 16)?,
-        skips: zeroes(area / 16)?,
+        planes: [
+            zeroes(admission, area)?,
+            zeroes(admission, area / 4)?,
+            zeroes(admission, area / 4)?,
+        ],
+        sizes: zeroes(admission, area / 16)?,
+        skips: zeroes(admission, area / 16)?,
     };
     let mut bits = ReadBits::new(data);
     let tiles = g.tile_cols() * g.tile_rows();
@@ -546,7 +557,7 @@ fn decode_frame(data: &[u8], frame: Frame, seq: &Sequence) -> Result<Decoded> {
                 end,
                 g,
                 frame.qindex,
-                TileBuffers::new(width)?,
+                TileBuffers::new(admission, width)?,
             );
             let mut symbols = Symbols::new(tile_data, &mut work, frame.adapt)?;
             for row in (start..end).step_by(SB_MI) {
@@ -556,7 +567,13 @@ fn decode_frame(data: &[u8], frame: Frame, seq: &Sequence) -> Result<Decoded> {
                     let col = sb * SB_MI;
                     tile.contexts
                         .clear_decoded(tile.mi_col_end.saturating_sub(col), end - row);
-                    decode_partition(&mut tile, &mut symbols, At::square(row, col, 6), seq)?;
+                    decode_partition(
+                        admission,
+                        &mut tile,
+                        &mut symbols,
+                        At::square(row, col, 6),
+                        seq,
+                    )?;
                 }
                 kept.take(&tile, g);
                 for band in &mut tile.recon {
@@ -579,7 +596,7 @@ fn decode_frame(data: &[u8], frame: Frame, seq: &Sequence) -> Result<Decoded> {
     let mut encoder = Encoder::<InOrder>::with_geometry(frame.geometry, 50, 1)?;
     encoder.levels = frame.levels;
     encoder.strengths = frame.strengths;
-    let image = encoder.reconstruct(kept)?;
+    let image = encoder.reconstruct(admission, kept)?;
     Ok(Decoded {
         header: seq.header,
         planes: image.planes,
@@ -587,6 +604,7 @@ fn decode_frame(data: &[u8], frame: Frame, seq: &Sequence) -> Result<Decoded> {
 }
 
 fn decode_partition(
+    admission: &impl Reservations,
     tile: &mut Tile,
     symbols: &mut Symbols<'_, '_>,
     at: At,
@@ -648,11 +666,11 @@ fn decode_partition(
         }
     };
     match part {
-        0 => decode_block(tile, symbols, at, seq),
+        0 => decode_block(admission, tile, symbols, at, seq),
         1 | 2 if at.w_log2 < 6 => {
             for block in at.halves(part == 2) {
                 if tile.edges(block).is_some() {
-                    decode_block(tile, symbols, block, seq)?;
+                    decode_block(admission, tile, symbols, block, seq)?;
                 }
             }
             Ok(())
@@ -660,7 +678,7 @@ fn decode_partition(
         3 => {
             let half = at.w_units() / 2;
             for (dr, dc) in [(0, 0), (0, half), (half, 0), (half, half)] {
-                decode_partition(tile, symbols, at.quarter(dr, dc), seq)?;
+                decode_partition(admission, tile, symbols, at.quarter(dr, dc), seq)?;
             }
             Ok(())
         }
@@ -682,6 +700,7 @@ fn delta(tile: &mut Tile, symbols: &mut Symbols<'_, '_>, at: At, mode: u8) -> Re
 }
 
 fn decode_block(
+    admission: &impl Reservations,
     tile: &mut Tile,
     symbols: &mut Symbols<'_, '_>,
     at: At,
@@ -832,7 +851,7 @@ fn decode_block(
         };
         let size = plane_size(pat, plane);
         let levels = leaf.levels.get_mut(plane).ok_or(DecodeError::Bitstream)?;
-        clear_buffer(levels, size.coded().area())?;
+        clear_buffer(admission, levels, size.coded().area())?;
         let (mut tx, mut eob) = (
             if plane == 0 {
                 TxType::DctDct
@@ -848,7 +867,7 @@ fn decode_block(
             leaf.tx_type = tx;
         }
         let pred = &mut scratch.preds;
-        clear_buffer(pred, size.area())?;
+        clear_buffer(admission, pred, size.area())?;
         let mode = if plane == 0 {
             y_mode
         } else if uv_mode == UV_CFL_PRED {
@@ -865,14 +884,14 @@ fn decode_block(
         }
         if plane != 0 && uv_mode == UV_CFL_PRED {
             let ac = &mut scratch.work.ac;
-            clear_buffer(ac, size.area())?;
+            clear_buffer(admission, ac, size.area())?;
             tile.cfl_ac(pat, ac);
             let cfl_pred = &mut scratch
                 .best
                 .first_mut()
                 .ok_or(DecodeError::Bitstream)?
                 .recon;
-            clear_buffer(cfl_pred, size.area())?;
+            clear_buffer(admission, cfl_pred, size.area())?;
             cfl_predict(
                 pred,
                 ac,
@@ -883,10 +902,10 @@ fn decode_block(
         }
         if eob != 0 {
             let dequant = &mut scratch.work.dequant;
-            clear_buffer(dequant, size.coded().area())?;
+            clear_buffer(admission, dequant, size.coded().area())?;
             tile.dequantize(size, levels, dequant);
             let residual = &mut scratch.work.residual;
-            clear_buffer(residual, size.area())?;
+            clear_buffer(admission, residual, size.area())?;
             transform::inverse(size, tx, dequant, residual);
             for (p, &r) in pred.iter_mut().zip(residual.iter()) {
                 *p = (i32::from(*p) + r).clamp(0, 255) as u8;
@@ -1151,8 +1170,12 @@ fn filter_prediction(mode: usize, edges: &Edges, out: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-fn clear_buffer<T: Default + Clone>(buffer: &mut Vec<T>, len: usize) -> Result<()> {
-    crate::memory::reserve(buffer, len.saturating_sub(buffer.len()))
+fn clear_buffer<T: Default + Clone>(
+    admission: &impl Reservations,
+    buffer: &mut Vec<T>,
+    len: usize,
+) -> Result<()> {
+    td_alloc::reserve_vec_exact(admission, buffer, len.saturating_sub(buffer.len()))
         .map_err(|_| DecodeError::Allocation)?;
     buffer.resize(len, T::default());
     buffer.fill(T::default());
@@ -1163,6 +1186,9 @@ fn clear_buffer<T: Default + Clone>(buffer: &mut Vec<T>, len: usize) -> Result<(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
     use super::*;
+    use td_alloc::Alloc;
+
+    static UNLIMITED: Alloc = Alloc::UNLIMITED;
 
     fn encoded(
         width: usize,
@@ -1210,7 +1236,7 @@ mod tests {
             (127, 1, 95, 3, (0, 0)),
         ] {
             let (bytes, expected) = encoded(width, height, quality, kind, tiles);
-            let result = decode(&bytes)
+            let result = decode(&UNLIMITED, &bytes)
                 .unwrap_or_else(|error| panic!("{width}x{height} q{quality}: {error:?}"));
             assert_eq!((result.header.width, result.header.height), (width, height));
             for (plane, (actual, expected)) in
@@ -1313,7 +1339,7 @@ mod tests {
                 include_bytes!("../../tests/fixtures/horizontal.yuv").as_slice(),
             ),
         ] {
-            let image = decode(bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let image = decode(&UNLIMITED, bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(image.planes.concat(), expected, "{name}");
         }
     }
@@ -1324,10 +1350,10 @@ mod tests {
             include_bytes!("../../tests/fixtures/noise.obu").as_slice(),
             include_bytes!("../../tests/fixtures/tiles.obu").as_slice(),
         ] {
-            let expected = decode(bytes).unwrap();
+            let expected = decode(&UNLIMITED, bytes).unwrap();
             let mut succeeded = false;
             for after in 0..1024 {
-                match crate::memory::failing(after, || decode(bytes)) {
+                match td_alloc::with_reservation_limit(0, || decode(&Alloc::new(after), bytes)) {
                     Err(DecodeError::Allocation) => {}
                     Err(other) => panic!("reservation {after}: {other}"),
                     Ok(image) => {
@@ -1339,7 +1365,7 @@ mod tests {
                 }
             }
             assert!(succeeded);
-            assert_eq!(decode(bytes).unwrap().planes, expected.planes);
+            assert_eq!(decode(&UNLIMITED, bytes).unwrap().planes, expected.planes);
         }
     }
 
@@ -1347,7 +1373,7 @@ mod tests {
     fn malformed_streams_and_work_admission_are_bounded() {
         let (bytes, _) = encoded(1, 1, 75, 0, (0, 0));
         for n in 0..bytes.len() {
-            assert!(decode(&bytes[..n]).is_err(), "prefix {n}");
+            assert!(decode(&UNLIMITED, &bytes[..n]).is_err(), "prefix {n}");
         }
         let mut seed = 191u64;
         for _ in 0..1500 {
@@ -1355,7 +1381,7 @@ mod tests {
             let mut mutated = bytes.clone();
             let at = (seed >> 17) as usize % mutated.len();
             mutated[at] ^= (seed >> 32) as u8;
-            if let Ok(image) = decode(&mutated) {
+            if let Ok(image) = decode(&UNLIMITED, &mutated) {
                 assert_eq!(
                     image.planes[0].len(),
                     image.header.width * image.header.height

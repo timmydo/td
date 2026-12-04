@@ -162,13 +162,27 @@ pub fn with_capacity<T>(capacity: usize) -> Result<Vec<T>, Error> {
 
 /// Copies values directly; never invokes a user-defined Clone implementation.
 pub fn filled<T: Copy>(len: usize, value: T) -> Result<Vec<T>, Error> {
-    let mut out = with_capacity(len)?;
+    filled_vec(&ScopedReservations, len, value)
+}
+
+pub fn filled_vec<T: Copy>(
+    admission: &impl Reservations,
+    len: usize,
+    value: T,
+) -> Result<Vec<T>, Error> {
+    let mut out = Vec::new();
+    reserve_vec_exact(admission, &mut out, len)?;
     out.resize_with(len, || value);
     Ok(out)
 }
 
 pub fn copy<T: Copy>(source: &[T]) -> Result<Vec<T>, Error> {
-    let mut out = with_capacity(source.len())?;
+    copy_vec(&ScopedReservations, source)
+}
+
+pub fn copy_vec<T: Copy>(admission: &impl Reservations, source: &[T]) -> Result<Vec<T>, Error> {
+    let mut out = Vec::new();
+    reserve_vec_exact(admission, &mut out, source.len())?;
     for &value in source {
         out.push(value);
     }
@@ -322,6 +336,11 @@ mod tests {
             let more = bytes.capacity() + 1;
             assert_eq!(reserve_vec_exact(&policy, &mut bytes, more), Err(Error));
             assert!(reserve_vec_exact(&Alloc::UNLIMITED, &mut bytes, more).is_ok());
+            let copies = Alloc::new(2);
+            assert_eq!(copy_vec(&copies, b"ab").unwrap(), b"ab");
+            assert_eq!(filled_vec(&copies, 2, 7).unwrap(), [7, 7]);
+            assert_eq!(copy_vec(&copies, b"a"), Err(Error));
+            assert_eq!(filled_vec(&copies, 1, 7), Err(Error));
             assert_eq!(filled(1, 0u8), Err(Error));
         });
         let overflow = Alloc::new(1);
