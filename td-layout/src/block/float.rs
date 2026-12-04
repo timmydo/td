@@ -23,7 +23,7 @@ struct Placed {
 /// a width measured to fit a room that is a difference of two x's is not
 /// refused for an ulp.
 pub(crate) fn units(px: f64) -> f64 {
-    (px * 64.0).round()
+    crate::rounding::nearest(px * 64.0)
 }
 
 /// Who asks for room: a context's lines (and its roots in flow, laid

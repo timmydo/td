@@ -4,8 +4,10 @@
 
 td-layout lays out td-html's immutable document with td-css computed values.
 It is a `no_std` library (`td-std/DESIGN.md`) with path dependencies on
-td-alloc, td-html, td-css and td-dom, with no external dependencies. It
-does not fetch, decode images, paint, run scripts, handle input, or
+td-alloc, td-html, td-css and td-dom, with no external dependencies.
+Whole-pixel and 1/64-pixel geometry uses core arithmetic for rounding.
+Rounding to nearest takes ties away from zero. The library does not
+fetch, decode images, paint, run scripts, handle input, or
 depend on td-ui. td-web consumes it (td-web/DESIGN.md §10). td-html's
 text and rich renderers, which td-mail and td-news keep, remain
 independent of it and byte-identical.

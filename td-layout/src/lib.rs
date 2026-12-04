@@ -4,6 +4,7 @@
 pub mod block;
 pub mod inline;
 pub mod list;
+mod rounding;
 pub mod text;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, Ordering};

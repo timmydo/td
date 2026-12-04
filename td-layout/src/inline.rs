@@ -2,6 +2,7 @@
 use crate::block::float::{units, Floats, Item, Kind, View};
 use crate::block::BoxGeometry;
 use crate::list::{MarkerFragment, MarkerKind};
+use crate::rounding::{floor, nearest};
 use crate::{
     cancelled, keyword, BoxId, Error, Limits, StyleId, StyledDocument, CANCEL_INTERVAL,
     MAX_COORDINATE,
@@ -683,7 +684,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         self.inset = band.left - area.edges.0;
         self.room = band.room();
         self.beside = band.below;
-        let width = (units(self.room) / 64.0).floor();
+        let width = floor(units(self.room) / 64.0);
         if !(0.0..=MAX_COORDINATE).contains(&width) || !coordinate(self.inset) {
             return Err(Error::Limit("MAX_COORDINATE"));
         }
@@ -892,7 +893,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         } = image;
         counters.step(1)?;
         let [top, right, bottom, left] = margin;
-        let advance = ((width + left + right) * 64.0).round() as i64;
+        let advance = nearest((width + left + right) * 64.0) as i64;
         let soft = !matches!(
             keyword(
                 self.styled.style(style).ok_or(Error::Invalid)?,
@@ -906,7 +907,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             }
             self.restart();
         }
-        let above = ((height + top + bottom) * 64.0).round() as i64;
+        let above = nearest((height + top + bottom) * 64.0) as i64;
         self.queue(
             Pending {
                 node,
@@ -974,7 +975,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         ];
         let slot = u32::try_from(index).map_err(|_| Error::Invalid)?;
         self.apart = true;
-        let advance = (item.width * 64.0).round() as i64;
+        let advance = nearest(item.width * 64.0) as i64;
         // Neither cut nor full once restarted, `queue` lays it.
         let full = self.cut.is_some() || self.pending.len() >= counters.limits.line_scalars;
         if full || (soft && !self.pending.is_empty() && self.over(self.pen, advance)) {
@@ -983,8 +984,8 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             }
             self.restart();
         }
-        let above = (baseline * 64.0).round() as i64;
-        let below = ((item.height - baseline) * 64.0).round() as i64;
+        let above = nearest(baseline * 64.0) as i64;
+        let below = nearest((item.height - baseline) * 64.0) as i64;
         self.queue(
             Pending {
                 node,
@@ -1602,10 +1603,10 @@ pub fn replay_until(
     let style = styled.style(fragment.style).ok_or(Error::Invalid)?;
     let spacing = letter_spacing(style);
     let units = fragment.width * f64::from(UNIT);
-    if !coordinate(fragment.width) || units.fract() != 0.0 {
+    let width = units as i64;
+    if !coordinate(fragment.width) || width as f64 != units {
         return Err(Error::Invalid);
     }
-    let width = units as i64;
     let shown = |scalar: char| match fragment.display {
         DisplayText::Source => scalar,
         DisplayText::Space => ' ',
@@ -1705,7 +1706,7 @@ pub(crate) fn shown(scalar: char, preserve: bool) -> (char, DisplayText) {
 /// letter-spacing in 1/64 CSS px.
 pub(crate) fn letter_spacing(style: &ComputedStyle) -> f64 {
     match style.get(Property::LetterSpacing) {
-        Some(ComputedValue::Length(Length::Px(n))) => (*n * f64::from(UNIT)).round(),
+        Some(ComputedValue::Length(Length::Px(n))) => nearest(*n * f64::from(UNIT)),
         _ => 0.0,
     }
 }
@@ -1752,7 +1753,7 @@ pub(crate) fn vertical(
     if !desired.is_finite() || !(0.0..=MAX_COORDINATE * 64.0).contains(&desired) {
         return Err(Error::Invalid);
     }
-    let height = desired.round() as i64;
+    let height = nearest(desired) as i64;
     let above = i64::from(font.baseline) + (height - i64::from(font.height)) / 2;
     Ok((above, height - above))
 }

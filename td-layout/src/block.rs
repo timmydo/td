@@ -4,6 +4,7 @@ use crate::inline::{
     LineEnd, LineSink, Marker, Pending, TextRun,
 };
 use crate::list::{MarkerFragment, MarkerKind};
+use crate::rounding::{ceil, floor};
 use crate::{
     float_side, inline_block, inline_picture, keyword, BoxId, BoxKind, BoxNode, Error, StyleId,
     StyledDocument, TableRole, MAX_PAGE_BYTES,
@@ -789,7 +790,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         let mut flow = Flow::new(
             self.styled,
             self.metrics,
-            container.width.floor() as u32,
+            container.width as u32,
             strut,
             run_y,
             self.memory,
@@ -2291,10 +2292,10 @@ fn include_bounds(
             return Err(Error::Limit("MAX_COORDINATE"));
         }
     }
-    *left = left.min((rect.x * 64.0).floor() / 64.0);
-    *top = top.min((rect.y * 64.0).floor() / 64.0);
-    *right = right.max(((rect.x + rect.width) * 64.0).ceil() / 64.0);
-    *bottom = bottom.max(((rect.y + rect.height) * 64.0).ceil() / 64.0);
+    *left = left.min(floor(rect.x * 64.0) / 64.0);
+    *top = top.min(floor(rect.y * 64.0) / 64.0);
+    *right = right.max(ceil((rect.x + rect.width) * 64.0) / 64.0);
+    *bottom = bottom.max(ceil((rect.y + rect.height) * 64.0) / 64.0);
     if !coordinate(*right - *left) || !coordinate(*bottom - *top) {
         return Err(Error::Limit("MAX_COORDINATE"));
     }

@@ -542,7 +542,7 @@ fn breadth(b: &Breadth, basis: Option<f64>) -> Sizing {
         Breadth::Flex(f) => Sizing {
             kind: Kind::Flex,
             value: if f.is_finite() && *f > 0.0 {
-                (f * ONE as f64).round().min((1u64 << 40) as f64) as i64
+                crate::rounding::nearest(f * ONE as f64).min((1u64 << 40) as f64) as i64
             } else {
                 0
             },

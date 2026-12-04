@@ -334,7 +334,7 @@ pub(super) fn index(at: usize) -> Result<u32, Error> {
 fn factor(style: &ComputedStyle, p: Property) -> i64 {
     match style.get(p) {
         Some(ComputedValue::Number(n)) if n.is_finite() && *n > 0.0 => {
-            (n * ONE as f64).round().min((1u64 << 40) as f64) as i64
+            crate::rounding::nearest(n * ONE as f64).min((1u64 << 40) as f64) as i64
         }
         _ => 0,
     }

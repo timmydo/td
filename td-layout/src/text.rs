@@ -77,7 +77,7 @@ pub fn fit(
     let flow = Flow::new(
         styled,
         metrics,
-        width.floor() as u32,
+        width as u32,
         strut,
         0.0,
         styled.budget(),
