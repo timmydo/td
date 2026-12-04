@@ -302,7 +302,7 @@ mod tests {
     fn roundtrip(data: &[u8], level: u8) -> usize {
         let gz = gzip(data, level);
         assert_eq!(
-            crate::gzip::decompress_bytes(&gz).unwrap(),
+            crate::gzip::decompress_bytes(&crate::allocation::Alloc::UNLIMITED, &gz).unwrap(),
             data,
             "level {level}"
         );

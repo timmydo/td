@@ -14,8 +14,12 @@ pub fn decompress_file(path: &Path) -> Result<Vec<u8>, String> {
 
 pub fn decompress_file_with_limit(path: &Path, max_output_bytes: usize) -> Result<Vec<u8>, String> {
     let input = read_bounded(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    decompress_bytes_with_limit(&input, max_output_bytes)
-        .map_err(|e| format!("decompress {}: {e}", path.display()))
+    decompress_bytes_with_limit(
+        &crate::allocation::Alloc::UNLIMITED,
+        &input,
+        max_output_bytes,
+    )
+    .map_err(|e| format!("decompress {}: {e}", path.display()))
 }
 
 /// The file whole, refused past `MAX_GZIP_INPUT_BYTES`. One byte past the

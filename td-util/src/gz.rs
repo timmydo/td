@@ -80,7 +80,7 @@ fn transform(data: &[u8], o: Opts) -> Result<Vec<u8>, String> {
         if !data.starts_with(&[0x1f, 0x8b]) {
             return Err("not in gzip format".to_string());
         }
-        crate::gzip::decompress_bytes(data)
+        crate::gzip::decompress_bytes(&crate::allocation::Alloc::UNLIMITED, data)
     } else if data.len() > crate::gzip::MAX_GZIP_OUTPUT_BYTES {
         // The inflater's own ceiling: past it gzip would write, and then
         // delete the original for, a file gunzip refuses to read back.

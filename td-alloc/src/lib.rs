@@ -30,7 +30,7 @@ thread_local! {
 /// Existing capacity costs nothing. Nested scopes cannot replenish an outer
 /// allowance; unwinding restores it with successful admissions charged.
 /// This is an operation budget and failure-injection seam, not a heap limit:
-/// it covers only this module's helpers, not other threads or std allocations.
+/// it counts only requests through this instance's scoped reservation policy.
 pub fn with_reservation_limit<T>(limit: usize, run: impl FnOnce() -> T) -> T {
     struct Restore(Option<Admission>);
     impl Drop for Restore {
@@ -67,24 +67,76 @@ pub(crate) fn admit() -> Result<(), Error> {
     })
 }
 
-/// Reserve using std's amortized growth strategy. Existing contents survive
-/// refusal. `additional` is relative to length, as in std.
-pub fn reserve<T>(out: &mut Vec<T>, additional: usize) -> Result<(), Error> {
+/// An operation's allowance of capacity-growing allocation attempts.
+pub struct Alloc(core::sync::atomic::AtomicUsize);
+
+impl Alloc {
+    pub const UNLIMITED: Self = Self::new(usize::MAX);
+
+    /// A finite allowance, or unlimited for `usize::MAX`.
+    pub const fn new(attempts: usize) -> Self {
+        Self(core::sync::atomic::AtomicUsize::new(attempts))
+    }
+}
+
+/// Admission before an allocator request. Spare capacity costs nothing.
+pub trait Reservations {
+    fn admit_allocation(&self) -> Result<(), Error>;
+}
+
+pub fn reserve_vec<T>(
+    admission: &impl Reservations,
+    out: &mut Vec<T>,
+    additional: usize,
+) -> Result<(), Error> {
     if additional > out.capacity().saturating_sub(out.len()) {
-        admit()?;
+        admission.admit_allocation()?;
         out.try_reserve(additional).map_err(|_| Error)?;
     }
     Ok(())
 }
 
-/// Reserve without requesting speculative capacity. Allocators may still
-/// provide more space; no promise is made about physical memory commitment.
-pub fn reserve_exact<T>(out: &mut Vec<T>, additional: usize) -> Result<(), Error> {
+pub fn reserve_vec_exact<T>(
+    admission: &impl Reservations,
+    out: &mut Vec<T>,
+    additional: usize,
+) -> Result<(), Error> {
     if additional > out.capacity().saturating_sub(out.len()) {
-        admit()?;
+        admission.admit_allocation()?;
         out.try_reserve_exact(additional).map_err(|_| Error)?;
     }
     Ok(())
+}
+
+impl Reservations for Alloc {
+    fn admit_allocation(&self) -> Result<(), Error> {
+        use core::sync::atomic::Ordering::Relaxed;
+        if self.0.load(Relaxed) == usize::MAX {
+            return Ok(());
+        }
+        self.0
+            .try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+            .map(|_| ())
+            .map_err(|_| Error)
+    }
+}
+
+/// Admission for callers that still own a thread-scoped reservation limit.
+pub struct ScopedReservations;
+
+impl Reservations for ScopedReservations {
+    fn admit_allocation(&self) -> Result<(), Error> {
+        admit()
+    }
+}
+
+/// Reserve using amortized growth. Existing contents survive refusal.
+pub fn reserve<T>(out: &mut Vec<T>, additional: usize) -> Result<(), Error> {
+    reserve_vec(&ScopedReservations, out, additional)
+}
+
+pub fn reserve_exact<T>(out: &mut Vec<T>, additional: usize) -> Result<(), Error> {
+    reserve_vec_exact(&ScopedReservations, out, additional)
 }
 
 pub fn with_capacity<T>(capacity: usize) -> Result<Vec<T>, Error> {
@@ -238,6 +290,32 @@ pub fn format(args: fmt::Arguments<'_>) -> Result<String, FormatError> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+
+    #[test]
+    fn explicit_attempts_are_shared_without_using_the_thread_scope() {
+        let policy = Alloc::new(1);
+        let mut bytes = Vec::<u8>::new();
+        with_reservation_limit(0, || {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| reserve_vec_exact(&policy, &mut bytes, 4))
+                    .join()
+                    .unwrap()
+                    .unwrap();
+            });
+            reserve_vec_exact(&policy, &mut bytes, 4).unwrap();
+            let more = bytes.capacity() + 1;
+            assert_eq!(reserve_vec_exact(&policy, &mut bytes, more), Err(Error));
+            assert!(reserve_vec_exact(&Alloc::UNLIMITED, &mut bytes, more).is_ok());
+            assert_eq!(filled(1, 0u8), Err(Error));
+        });
+        let overflow = Alloc::new(1);
+        assert_eq!(
+            reserve_vec(&overflow, &mut Vec::<u64>::new(), usize::MAX),
+            Err(Error)
+        );
+        assert_eq!(overflow.admit_allocation(), Err(Error));
+    }
 
     #[test]
     fn capacity_and_admission_failures_preserve_contents() {

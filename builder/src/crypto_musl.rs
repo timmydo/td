@@ -163,7 +163,7 @@ pub(crate) fn prepare(root: &Path, archive: &Path) -> Result<PathBuf> {
     let parent = root.join(".td-build-cache");
     let scratch = Scratch::new(&parent)?;
     let source = scratch.0.join("source");
-    let tar = crate::gzip::decompress_bytes(&bytes)?;
+    let tar = crate::gzip::decompress_bytes(&td_engine::allocation::Alloc::UNLIMITED, &bytes)?;
     crate::tar::extract_tar_reader(&mut Cursor::new(tar), "verified musl-1.2.5", &source)?;
     let expected = Files::from([
         (

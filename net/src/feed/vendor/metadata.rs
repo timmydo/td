@@ -39,7 +39,8 @@ pub(super) fn read_pinned(
     }
     // The shared decoder checks gzip CRC/length and bounds expanded bytes,
     // members and DEFLATE blocks before the tar reader sees any metadata.
-    let expanded = td_engine::gzip::decompress_bytes(&compressed)?;
+    let expanded =
+        td_engine::gzip::decompress_bytes(&td_engine::allocation::Alloc::UNLIMITED, &compressed)?;
     read_tar(&expanded, package)
 }
 

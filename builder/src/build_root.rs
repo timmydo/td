@@ -312,8 +312,11 @@ pub(crate) fn assemble(lock: &Lock, sources: &Path, work: &Path) -> Result<PathB
         let bytes = read_pin(sources, pin)?;
         match pin.kind {
             Kind::Layer => {
-                let tar_bytes = td_engine::gzip::decompress_bytes(&bytes)
-                    .map_err(|e| format!("{}: {e}", pin.file))?;
+                let tar_bytes = td_engine::gzip::decompress_bytes(
+                    &td_engine::allocation::Alloc::UNLIMITED,
+                    &bytes,
+                )
+                .map_err(|e| format!("{}: {e}", pin.file))?;
                 tar::extract_tar_reader(&mut tar_bytes.as_slice(), &pin.file, &root)?;
                 refuse_whiteouts(&root)?;
             }

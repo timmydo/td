@@ -73,8 +73,20 @@ allocation guard's ratchet still records what remains.
 
 ## Scoped admission and failure tests
 
+An operation may pass an `Alloc` by reference through its whole call
+stack. Its atomic allowance is shared by every borrower, including on
+other threads. `Alloc::new(n)` admits n attempts; `Alloc::UNLIMITED`
+uses the reserved value `usize::MAX` and makes no atomic update. A
+reservation that fits existing capacity costs nothing. An admitted
+allocator request spends one attempt even if the allocator refuses it.
+The safe-only mounted helpers and the owned crate share this API.
+
+For operations that still use a thread-scoped limit, `ScopedReservations`
+selects that policy explicitly when entering a converted helper.
+A vector reserve consults exactly the policy its caller supplied.
+
 `with_reservation_limit(n, f)` admits at most n capacity-growing reservation
-attempts through this instance's helpers, on the current thread, during f.
+attempts through this instance's scoped policy on the current thread during f.
 It needs no heap allocation. Existing capacity and zero-sized element
 storage cost no reservation. Nested scopes cannot increase an outer
 allowance; consumed admissions remain charged when the nested scope exits,

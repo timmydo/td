@@ -679,8 +679,13 @@ pub fn decode_archive_file_verified(
         REGULAR_TYPE => {
             let size = usize::try_from(header.size)
                 .map_err(|_| "archive file size does not fit usize".to_string())?;
-            let contents = gzip::decompress_raw_exact(body, size, MAX_ARCHIVE_FILE_BYTES)
-                .map_err(|error| format!("archive file payload: {error}"))?;
+            let contents = gzip::decompress_raw_exact(
+                &crate::allocation::Alloc::UNLIMITED,
+                body,
+                size,
+                MAX_ARCHIVE_FILE_BYTES,
+            )
+            .map_err(|error| format!("archive file payload: {error}"))?;
             verify_archive_content(expected, &header, &contents)?;
             ArchiveFileKind::Regular(contents)
         }

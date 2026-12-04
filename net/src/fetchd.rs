@@ -1127,8 +1127,16 @@ fn perform_with_pool(
         let decoded_limit = usize::try_from(limit)
             .map_err(|_| Fault::Refused("response limit does not fit usize".into()))?;
         body = match coding {
-            Coding::Gzip => td_inflate::decompress_bytes_with_limit(&body, decoded_limit),
-            Coding::Deflate => td_inflate::decompress_zlib_with_limit(&body, decoded_limit),
+            Coding::Gzip => td_inflate::decompress_bytes_with_limit(
+                &td_inflate::allocation::Alloc::UNLIMITED,
+                &body,
+                decoded_limit,
+            ),
+            Coding::Deflate => td_inflate::decompress_zlib_with_limit(
+                &td_inflate::allocation::Alloc::UNLIMITED,
+                &body,
+                decoded_limit,
+            ),
             Coding::Identity => Ok(body),
         }
         .map_err(|e| Fault::Refused(format!("content decoding: {e}")))?;

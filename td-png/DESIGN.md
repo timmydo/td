@@ -77,7 +77,8 @@ libpng warns and decodes a stream that runs long or has bytes after its
 Adler-32; td-png refuses both, the one place it is stricter, since the
 extra is image data it cannot account for. Each refusal is a named
 `Error`; the inflater's own complaints arrive as `Error::Inflate` with
-its allocation-free `InflateError` value.
+its allocation-free `InflateError` value. The decoder passes the same
+thread-scoped reservation policy used for its own buffers to the inflater.
 
 Read as libpng reads it: an ancillary chunk whose CRC fails is skipped;
 a `tRNS` of the wrong length for its colour type, in an image with an

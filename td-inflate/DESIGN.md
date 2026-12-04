@@ -22,7 +22,10 @@ bounds up to 16 MiB round up to a power of two so repeated decodes reuse
 common buffer sizes; larger bounds reserve exactly. It still refuses
 output past the original bound and returns the consumed input prefix.
 The ordinary raw entry point retains incremental growth.
-All raw-decoder buffers reserve fallibly before growth; fixed alphabets use
+The caller passes the reservation policy through each decoder, including
+gzip member aggregation, output growth and Huffman tables. Engine source
+extraction passes `Alloc::UNLIMITED`; PNG passes its scoped policy into
+the raw reader. All raw-decoder buffers reserve fallibly before growth; fixed alphabets use
 stack arrays. The older String-returning entry points adapt these errors
 for existing callers and are outside the allocation-free error guarantee.
 

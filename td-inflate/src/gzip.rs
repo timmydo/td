@@ -72,11 +72,15 @@ const CODE_LENGTH_ORDER: [usize; 19] = [
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
 ];
 
-pub fn decompress_bytes(input: &[u8]) -> Result<Vec<u8>, String> {
-    decompress_bytes_with_limit(input, MAX_GZIP_OUTPUT_BYTES)
+pub fn decompress_bytes(
+    admission: &impl allocation::Reservations,
+    input: &[u8],
+) -> Result<Vec<u8>, String> {
+    decompress_bytes_with_limit(admission, input, MAX_GZIP_OUTPUT_BYTES)
 }
 
 pub fn decompress_bytes_with_limit(
+    admission: &impl allocation::Reservations,
     input: &[u8],
     max_output_bytes: usize,
 ) -> Result<Vec<u8>, String> {
@@ -106,7 +110,7 @@ pub fn decompress_bytes_with_limit(
             .checked_sub(blocks)
             .ok_or_else(|| "DEFLATE block budget underflow".to_string())?;
         let (member, consumed, member_blocks) =
-            decompress_raw_prefix_bounded(payload, remaining, remaining_blocks)?;
+            decompress_raw_prefix_bounded(admission, payload, remaining, remaining_blocks)?;
         blocks = blocks
             .checked_add(member_blocks)
             .ok_or_else(|| "DEFLATE block count overflow".to_string())?;
@@ -136,6 +140,8 @@ pub fn decompress_bytes_with_limit(
         if new_len > max_output_bytes {
             return Err(format!("gzip output exceeds {max_output_bytes} byte limit"));
         }
+        allocation::reserve_vec(admission, &mut out, member.len())
+            .map_err(|_| RawError::Allocation)?;
         out.extend_from_slice(&member);
         pos = trailer_pos
             .checked_add(8)
@@ -146,7 +152,11 @@ pub fn decompress_bytes_with_limit(
 
 /// Decode the zlib framing used by HTTP's `deflate` content coding.
 /// Preset dictionaries, corrupt checksums and trailing bytes are refused.
-pub fn decompress_zlib_with_limit(input: &[u8], limit: usize) -> Result<Vec<u8>, String> {
+pub fn decompress_zlib_with_limit(
+    admission: &impl allocation::Reservations,
+    input: &[u8],
+    limit: usize,
+) -> Result<Vec<u8>, String> {
     require_input_size(input.len(), "zlib")?;
     let cmf = byte(input, 0)?;
     let flg = byte(input, 1)?;
@@ -157,7 +167,7 @@ pub fn decompress_zlib_with_limit(input: &[u8], limit: usize) -> Result<Vec<u8>,
         return Err("zlib preset dictionary is unsupported".into());
     }
     let body = range_from(input, 2)?;
-    let (out, consumed) = decompress_raw_prefix(body, limit)?;
+    let (out, consumed) = decompress_raw_prefix(admission, body, limit)?;
     let trailer = range_from(body, consumed)?;
     let bytes: [u8; 4] = trailer
         .try_into()
@@ -173,19 +183,21 @@ pub fn decompress_zlib_with_limit(input: &[u8], limit: usize) -> Result<Vec<u8>,
 /// The returned byte count stops after the byte containing the final block,
 /// allowing a framing format such as gzip to consume its own trailer.
 pub fn decompress_raw_prefix(
+    admission: &impl allocation::Reservations,
     input: &[u8],
     max_output_bytes: usize,
 ) -> Result<(Vec<u8>, usize), String> {
-    decompress_raw_prefix_checked(input, max_output_bytes).map_err(String::from)
+    decompress_raw_prefix_checked(admission, input, max_output_bytes).map_err(String::from)
 }
 
 /// Raw prefix decoding with allocation-free failures.
 pub fn decompress_raw_prefix_checked(
+    admission: &impl allocation::Reservations,
     input: &[u8],
     max_output_bytes: usize,
 ) -> Result<(Vec<u8>, usize), RawError> {
     let (output, consumed, _) =
-        decompress_raw_prefix_bounded(input, max_output_bytes, MAX_DEFLATE_BLOCKS)?;
+        decompress_raw_prefix_bounded(admission, input, max_output_bytes, MAX_DEFLATE_BLOCKS)?;
     Ok((output, consumed))
 }
 
@@ -194,22 +206,30 @@ pub fn decompress_raw_prefix_checked(
 /// larger bounds reserve exactly. Output still cannot exceed the given bound,
 /// and inflation never needs an overlapping replacement output buffer.
 pub fn decompress_raw_prefix_preallocated_checked(
+    admission: &impl allocation::Reservations,
     input: &[u8],
     max_output_bytes: usize,
 ) -> Result<(Vec<u8>, usize), RawError> {
-    let (output, consumed, _) =
-        decompress_raw_prefix_storage(input, max_output_bytes, MAX_DEFLATE_BLOCKS, true)?;
+    let (output, consumed, _) = decompress_raw_prefix_storage(
+        admission,
+        input,
+        max_output_bytes,
+        MAX_DEFLATE_BLOCKS,
+        true,
+    )?;
     Ok((output, consumed))
 }
 
 fn decompress_raw_prefix_bounded(
+    admission: &impl allocation::Reservations,
     input: &[u8],
     max_output_bytes: usize,
     max_blocks: usize,
 ) -> Result<(Vec<u8>, usize, usize), RawError> {
-    decompress_raw_prefix_storage(input, max_output_bytes, max_blocks, false)
+    decompress_raw_prefix_storage(admission, input, max_output_bytes, max_blocks, false)
 }
 fn decompress_raw_prefix_storage(
+    admission: &impl allocation::Reservations,
     input: &[u8],
     max_output_bytes: usize,
     max_blocks: usize,
@@ -228,14 +248,22 @@ fn decompress_raw_prefix_storage(
             .checked_next_power_of_two()
             .filter(|&bytes| max_output_bytes != 0 && bytes <= 16 << 20)
             .unwrap_or(max_output_bytes);
-        allocation::reserve_exact(&mut output, capacity).map_err(|_| RawError::Allocation)?;
+        allocation::reserve_vec_exact(admission, &mut output, capacity)
+            .map_err(|_| RawError::Allocation)?;
     }
-    let blocks = inflate(&mut bits, &mut output, max_output_bytes, max_blocks)?;
+    let blocks = inflate(
+        admission,
+        &mut bits,
+        &mut output,
+        max_output_bytes,
+        max_blocks,
+    )?;
     Ok((output, bits.byte_position(), blocks))
 }
 
 /// Inflate exactly one raw DEFLATE stream with one exact decoded size.
 pub fn decompress_raw_exact(
+    admission: &impl allocation::Reservations,
     input: &[u8],
     expected_output_bytes: usize,
     max_output_bytes: usize,
@@ -245,7 +273,7 @@ pub fn decompress_raw_exact(
             "raw DEFLATE output declares {expected_output_bytes} bytes; limit is {max_output_bytes}"
         ));
     }
-    let (output, consumed) = match decompress_raw_prefix(input, expected_output_bytes) {
+    let (output, consumed) = match decompress_raw_prefix(admission, input, expected_output_bytes) {
         Err(error) if error == output_limit_error(expected_output_bytes).to_string() => {
             return Err(format!(
                 "raw DEFLATE output exceeds declared {expected_output_bytes} bytes"
@@ -325,12 +353,13 @@ fn parse_gzip_header(input: &[u8], start: usize) -> Result<usize, String> {
 }
 
 fn inflate(
+    admission: &impl allocation::Reservations,
     bits: &mut BitReader<'_>,
     out: &mut Vec<u8>,
     max_output_bytes: usize,
     max_blocks: usize,
 ) -> Result<usize, RawError> {
-    let (fixed_lit, fixed_dist) = fixed_trees()?;
+    let (fixed_lit, fixed_dist) = fixed_trees(admission)?;
     let mut blocks = 0usize;
     loop {
         blocks = blocks
@@ -341,13 +370,20 @@ fn inflate(
         }
         let final_block = bits.read_bits(1)? != 0;
         match bits.read_bits(2)? {
-            0 => inflate_stored(bits, out, max_output_bytes)?,
+            0 => inflate_stored(admission, bits, out, max_output_bytes)?,
             1 => {
-                inflate_huffman(bits, out, &fixed_lit, &fixed_dist, max_output_bytes)?;
+                inflate_huffman(
+                    admission,
+                    bits,
+                    out,
+                    &fixed_lit,
+                    &fixed_dist,
+                    max_output_bytes,
+                )?;
             }
             2 => {
-                let (lit, dist) = dynamic_trees(bits)?;
-                inflate_huffman(bits, out, &lit, &dist, max_output_bytes)?;
+                let (lit, dist) = dynamic_trees(admission, bits)?;
+                inflate_huffman(admission, bits, out, &lit, &dist, max_output_bytes)?;
             }
             _ => return Err(RawError::Message("reserved DEFLATE block type")),
         }
@@ -359,6 +395,7 @@ fn inflate(
 }
 
 fn inflate_stored(
+    admission: &impl allocation::Reservations,
     bits: &mut BitReader<'_>,
     out: &mut Vec<u8>,
     max_output_bytes: usize,
@@ -373,12 +410,13 @@ fn inflate_stored(
     }
     for _ in 0..usize::from(len) {
         let b = bits.read_aligned_u8()?;
-        push_output(out, b, max_output_bytes)?;
+        push_output(admission, out, b, max_output_bytes)?;
     }
     Ok(())
 }
 
 fn inflate_huffman(
+    admission: &impl allocation::Reservations,
     bits: &mut BitReader<'_>,
     out: &mut Vec<u8>,
     lit: &Huffman,
@@ -391,14 +429,14 @@ fn inflate_huffman(
             0..=255 => {
                 let byte =
                     u8::try_from(sym).map_err(|_| RawError::Message("literal did not fit u8"))?;
-                push_output(out, byte, max_output_bytes)?;
+                push_output(admission, out, byte, max_output_bytes)?;
             }
             256 => break,
             257..=285 => {
                 let len = decode_length(sym, bits)?;
                 let dist_sym = dist.decode(bits)?;
                 let distance = decode_distance(dist_sym, bits)?;
-                copy_match(out, distance, len, max_output_bytes)?;
+                copy_match(admission, out, distance, len, max_output_bytes)?;
             }
             _ => {
                 return Err(RawError::Value(
@@ -411,7 +449,7 @@ fn inflate_huffman(
     Ok(())
 }
 
-fn fixed_trees() -> Result<(Huffman, Huffman), RawError> {
+fn fixed_trees(admission: &impl allocation::Reservations) -> Result<(Huffman, Huffman), RawError> {
     let mut lit_lengths = [0; 288];
     for (symbol, slot) in lit_lengths.iter_mut().enumerate() {
         let len = match symbol {
@@ -424,12 +462,15 @@ fn fixed_trees() -> Result<(Huffman, Huffman), RawError> {
     }
     let dist_lengths = [5u8; 32];
     Ok((
-        Huffman::from_lengths(&lit_lengths)?,
-        Huffman::from_lengths(&dist_lengths)?,
+        Huffman::from_lengths(admission, &lit_lengths)?,
+        Huffman::from_lengths(admission, &dist_lengths)?,
     ))
 }
 
-fn dynamic_trees(bits: &mut BitReader<'_>) -> Result<(Huffman, Huffman), RawError> {
+fn dynamic_trees(
+    admission: &impl allocation::Reservations,
+    bits: &mut BitReader<'_>,
+) -> Result<(Huffman, Huffman), RawError> {
     let hlit = usize::from(bits.read_bits(5)?)
         .checked_add(257)
         .ok_or(RawError::Message("HLIT overflow"))?;
@@ -455,12 +496,13 @@ fn dynamic_trees(bits: &mut BitReader<'_>) -> Result<(Huffman, Huffman), RawErro
             .ok_or(RawError::Message("code-length order index out of bounds"))?;
         *slot = len;
     }
-    let code_tree = Huffman::from_lengths(&code_lengths)?;
+    let code_tree = Huffman::from_lengths(admission, &code_lengths)?;
     let total = hlit
         .checked_add(hdist)
         .ok_or(RawError::Message("dynamic Huffman length count overflow"))?;
     let mut lengths = Vec::new();
-    allocation::reserve_exact(&mut lengths, total).map_err(|_| RawError::Allocation)?;
+    allocation::reserve_vec_exact(admission, &mut lengths, total)
+        .map_err(|_| RawError::Allocation)?;
     while lengths.len() < total {
         let sym = code_tree.decode(bits)?;
         match sym {
@@ -505,8 +547,8 @@ fn dynamic_trees(bits: &mut BitReader<'_>) -> Result<(Huffman, Huffman), RawErro
         .get(hlit..)
         .ok_or(RawError::Message("distance length slice out of bounds"))?;
     Ok((
-        Huffman::from_lengths(lit_lengths)?,
-        Huffman::from_lengths(dist_lengths)?,
+        Huffman::from_lengths(admission, lit_lengths)?,
+        Huffman::from_lengths(admission, dist_lengths)?,
     ))
 }
 
@@ -556,16 +598,22 @@ fn decode_distance(sym: u16, bits: &mut BitReader<'_>) -> Result<usize, RawError
     Ok(base + usize::from(bits.read_bits(extra)?))
 }
 
-fn push_output(out: &mut Vec<u8>, byte: u8, max_output_bytes: usize) -> Result<(), RawError> {
+fn push_output(
+    admission: &impl allocation::Reservations,
+    out: &mut Vec<u8>,
+    byte: u8,
+    max_output_bytes: usize,
+) -> Result<(), RawError> {
     if out.len() >= max_output_bytes {
         return Err(output_limit_error(max_output_bytes));
     }
-    allocation::reserve(out, 1).map_err(|_| RawError::Allocation)?;
+    allocation::reserve_vec(admission, out, 1).map_err(|_| RawError::Allocation)?;
     out.push(byte);
     Ok(())
 }
 
 fn copy_match(
+    admission: &impl allocation::Reservations,
     out: &mut Vec<u8>,
     distance: usize,
     len: usize,
@@ -581,7 +629,7 @@ fn copy_match(
     if new_len > max_output_bytes {
         return Err(output_limit_error(max_output_bytes));
     }
-    allocation::reserve(out, len).map_err(|_| RawError::Allocation)?;
+    allocation::reserve_vec(admission, out, len).map_err(|_| RawError::Allocation)?;
     for _ in 0..len {
         let src = out
             .len()
@@ -688,7 +736,10 @@ struct Huffman {
 }
 
 impl Huffman {
-    fn from_lengths(lengths: &[u8]) -> Result<Huffman, RawError> {
+    fn from_lengths(
+        admission: &impl allocation::Reservations,
+        lengths: &[u8],
+    ) -> Result<Huffman, RawError> {
         let mut counts = [0u16; MAX_BITS + 1];
         for len in lengths {
             if usize::from(*len) > MAX_BITS {
@@ -745,7 +796,8 @@ impl Huffman {
         }
 
         let mut symbols = Vec::new();
-        allocation::reserve_exact(&mut symbols, symbol_count).map_err(|_| RawError::Allocation)?;
+        allocation::reserve_vec_exact(admission, &mut symbols, symbol_count)
+            .map_err(|_| RawError::Allocation)?;
         symbols.resize(symbol_count, 0u16);
         for (symbol, len) in lengths.iter().enumerate() {
             if *len == 0 {
@@ -874,26 +926,33 @@ mod tests {
     #[test]
     fn preallocated_raw_output_has_bounded_capacity_and_fallible_admission() {
         let raw = [1, 3, 0, 252, 255, 1, 2, 3];
-        assert_eq!(
-            allocation::with_reservation_limit(0, || decompress_raw_prefix_preallocated_checked(
-                &raw, 3
-            )),
-            Err(RawError::Allocation)
-        );
         // One output reservation and the two fixed Huffman symbol arrays.
-        let (out, consumed) = allocation::with_reservation_limit(3, || {
-            decompress_raw_prefix_preallocated_checked(&raw, 3)
-        })
-        .unwrap();
+        for attempts in 0..3 {
+            assert_eq!(
+                decompress_raw_prefix_preallocated_checked(
+                    &allocation::Alloc::new(attempts),
+                    &raw,
+                    3
+                ),
+                Err(RawError::Allocation)
+            );
+        }
+        let (out, consumed) =
+            decompress_raw_prefix_preallocated_checked(&allocation::Alloc::new(3), &raw, 3)
+                .unwrap();
         assert_eq!(out, [1, 2, 3]);
         assert_eq!(out.capacity(), 4);
         assert_eq!(consumed, raw.len());
         assert!(matches!(
-            decompress_raw_prefix_preallocated_checked(&raw, 2),
+            decompress_raw_prefix_preallocated_checked(&allocation::Alloc::UNLIMITED, &raw, 2),
             Err(RawError::OutputLimit(2))
         ));
         assert_eq!(
-            decompress_raw_prefix_preallocated_checked(&raw, usize::MAX),
+            decompress_raw_prefix_preallocated_checked(
+                &allocation::Alloc::UNLIMITED,
+                &raw,
+                usize::MAX
+            ),
             Err(RawError::Allocation)
         );
         for (bound, capacity) in [
@@ -901,13 +960,20 @@ mod tests {
             (16 << 20, 16 << 20),
             ((16 << 20) + 1, (16 << 20) + 1),
         ] {
-            let (out, consumed) = decompress_raw_prefix_preallocated_checked(&raw, bound).unwrap();
+            let (out, consumed) = decompress_raw_prefix_preallocated_checked(
+                &allocation::Alloc::UNLIMITED,
+                &raw,
+                bound,
+            )
+            .unwrap();
             assert_eq!(out, [1, 2, 3]);
             assert_eq!(out.capacity(), capacity);
             assert_eq!(consumed, raw.len());
         }
         let empty = [1, 0, 0, 255, 255];
-        let (out, consumed) = decompress_raw_prefix_preallocated_checked(&empty, 0).unwrap();
+        let (out, consumed) =
+            decompress_raw_prefix_preallocated_checked(&allocation::Alloc::UNLIMITED, &empty, 0)
+                .unwrap();
         assert_eq!(out.capacity(), 0);
         assert_eq!(consumed, empty.len());
     }
@@ -916,29 +982,44 @@ mod tests {
     fn zlib_checks_framing_checksum_limits_and_every_truncated_prefix() {
         let bytes = hex_bytes("789ccb48cdc9c957c84027b90070be08bb");
         assert_eq!(
-            decompress_zlib_with_limit(&bytes, 24).unwrap(),
+            decompress_zlib_with_limit(&allocation::Alloc::UNLIMITED, &bytes, 24).unwrap(),
             b"hello hello hello hello\n"
         );
-        assert!(decompress_zlib_with_limit(&bytes, 23).is_err());
+        assert!(decompress_zlib_with_limit(&allocation::Alloc::UNLIMITED, &bytes, 23).is_err());
         for end in 0..bytes.len() {
-            assert!(decompress_zlib_with_limit(&bytes[..end], 24).is_err());
+            assert!(
+                decompress_zlib_with_limit(&allocation::Alloc::UNLIMITED, &bytes[..end], 24)
+                    .is_err()
+            );
         }
         for at in [0, 1, bytes.len() - 1] {
             let mut bad = bytes.clone();
             bad[at] ^= 1;
-            assert!(decompress_zlib_with_limit(&bad, 24).is_err());
+            assert!(decompress_zlib_with_limit(&allocation::Alloc::UNLIMITED, &bad, 24).is_err());
         }
         let mut trailing = bytes.clone();
         trailing.push(0);
-        assert!(decompress_zlib_with_limit(&trailing, 24).is_err());
+        assert!(decompress_zlib_with_limit(&allocation::Alloc::UNLIMITED, &trailing, 24).is_err());
         let mut dictionary = bytes;
         dictionary[1] = 0x20;
-        assert!(decompress_zlib_with_limit(&dictionary, 24)
-            .unwrap_err()
-            .contains("dictionary"));
-        assert!(decompress_zlib_with_limit(&hex_bytes("cb48cdc9c957c84027b900"), 24).is_err());
+        assert!(
+            decompress_zlib_with_limit(&allocation::Alloc::UNLIMITED, &dictionary, 24)
+                .unwrap_err()
+                .contains("dictionary")
+        );
+        assert!(decompress_zlib_with_limit(
+            &allocation::Alloc::UNLIMITED,
+            &hex_bytes("cb48cdc9c957c84027b900"),
+            24
+        )
+        .is_err());
         assert_eq!(
-            decompress_zlib_with_limit(&hex_bytes("789c030000000001"), 0).unwrap(),
+            decompress_zlib_with_limit(
+                &allocation::Alloc::UNLIMITED,
+                &hex_bytes("789c030000000001"),
+                0
+            )
+            .unwrap(),
             b""
         );
     }
@@ -950,13 +1031,33 @@ mod tests {
             0xff, b'h', b'e', b'l', b'l', b'o', b'\n', 0x20, 0x30, 0x3a, 0x36, 0x06, 0x00, 0x00,
             0x00,
         ];
-        assert_eq!(decompress_bytes(&gz).unwrap(), b"hello\n");
+        // Each member needs two Huffman arrays and one output allocation.
+        // The six-byte first member grows the aggregate once; the next
+        // six bytes need another grow on the pinned allocator.
+        let two = gz.repeat(2);
+        for (input, attempts) in [(&gz[..], 3), (&two[..], 4), (&two[..], 7)] {
+            assert_eq!(
+                decompress_bytes(&allocation::Alloc::new(attempts), input).unwrap_err(),
+                RawError::Allocation.to_string()
+            );
+        }
+        assert_eq!(
+            decompress_bytes(&allocation::Alloc::new(4), &gz).unwrap(),
+            b"hello\n"
+        );
+        assert_eq!(
+            decompress_bytes(&allocation::Alloc::new(8), &two).unwrap(),
+            b"hello\nhello\n"
+        );
     }
 
     #[test]
     fn decompresses_fixed_huffman_gzip_member() {
         let gz = hex_bytes("1f8b0800000000000203cb48cdc9c957c84027b9000088590b18000000");
-        assert_eq!(decompress_bytes(&gz).unwrap(), b"hello hello hello hello\n");
+        assert_eq!(
+            decompress_bytes(&allocation::Alloc::UNLIMITED, &gz).unwrap(),
+            b"hello hello hello hello\n"
+        );
     }
 
     #[test]
@@ -965,7 +1066,10 @@ mod tests {
             "1f8b0800000000000203edcac90182401000b0bf554c6b22878a32b0ec7a55af7d987752cf436ced729aa32bf95c62cc575cdb7ddd231f4389fae3dbf1f38e3ea743755dd7755dd7755dd7755dd7755dd7755dd7755dd7755dd775ffee7e01de757bf560220000",
         );
         let want = ("the quick brown fox jumps over the lazy dog\n").repeat(200);
-        assert_eq!(decompress_bytes(&gz).unwrap(), want.as_bytes());
+        assert_eq!(
+            decompress_bytes(&allocation::Alloc::UNLIMITED, &gz).unwrap(),
+            want.as_bytes()
+        );
     }
 
     #[test]
@@ -974,7 +1078,8 @@ mod tests {
         let mut framed = raw.clone();
         framed.extend_from_slice(b"trailer");
 
-        let (decoded, consumed) = decompress_raw_prefix(&framed, 64).unwrap();
+        let (decoded, consumed) =
+            decompress_raw_prefix(&allocation::Alloc::UNLIMITED, &framed, 64).unwrap();
 
         assert_eq!(decoded, b"hello hello hello hello\n");
         assert_eq!(consumed, raw.len());
@@ -984,28 +1089,32 @@ mod tests {
     fn exact_raw_stream_refuses_wrong_sizes_limits_and_trailing_bytes() {
         let raw = hex_bytes("cb48cdc9c957c84027b900");
         assert_eq!(
-            decompress_raw_exact(&raw, 24, 24).unwrap(),
+            decompress_raw_exact(&allocation::Alloc::UNLIMITED, &raw, 24, 24).unwrap(),
             b"hello hello hello hello\n"
         );
 
-        let under_declared = decompress_raw_exact(&raw, 23, 24).unwrap_err();
+        let under_declared =
+            decompress_raw_exact(&allocation::Alloc::UNLIMITED, &raw, 23, 24).unwrap_err();
         assert!(
             under_declared.contains("exceeds declared 23 bytes"),
             "got: {under_declared}"
         );
 
-        let over_declared = decompress_raw_exact(&raw, 25, 25).unwrap_err();
+        let over_declared =
+            decompress_raw_exact(&allocation::Alloc::UNLIMITED, &raw, 25, 25).unwrap_err();
         assert!(
             over_declared.contains("output is 24 bytes; expected 25"),
             "got: {over_declared}"
         );
 
-        let over_limit = decompress_raw_exact(&raw, 24, 23).unwrap_err();
+        let over_limit =
+            decompress_raw_exact(&allocation::Alloc::UNLIMITED, &raw, 24, 23).unwrap_err();
         assert!(over_limit.contains("limit is 23"), "got: {over_limit}");
 
         let mut trailing = raw;
         trailing.push(0);
-        let trailing_error = decompress_raw_exact(&trailing, 24, 24).unwrap_err();
+        let trailing_error =
+            decompress_raw_exact(&allocation::Alloc::UNLIMITED, &trailing, 24, 24).unwrap_err();
         assert!(
             trailing_error.contains("consumed 11 of 12"),
             "got: {trailing_error}"
@@ -1014,21 +1123,22 @@ mod tests {
 
     #[test]
     fn raw_stream_refuses_reserved_hlit_before_building_trees() {
-        let error = decompress_raw_exact(&[0xf5], 0, 0).unwrap_err();
+        let error = decompress_raw_exact(&allocation::Alloc::UNLIMITED, &[0xf5], 0, 0).unwrap_err();
 
         assert!(error.contains("reserved DEFLATE HLIT value 287"));
     }
 
     #[test]
     fn raw_stream_refuses_reserved_hdist_before_building_trees() {
-        let error = decompress_raw_exact(&[0x05, 0x1e], 0, 0).unwrap_err();
+        let error =
+            decompress_raw_exact(&allocation::Alloc::UNLIMITED, &[0x05, 0x1e], 0, 0).unwrap_err();
 
         assert!(error.contains("reserved DEFLATE HDIST value 31"));
     }
 
     #[test]
     fn wide_huffman_bucket_lookup_is_bounded_by_code_length() {
-        let tree = Huffman::from_lengths(&vec![8; 256]).unwrap();
+        let tree = Huffman::from_lengths(&allocation::Alloc::UNLIMITED, &vec![8; 256]).unwrap();
         let mut bits = BitReader::new(&[0xff]);
 
         let (symbol, steps) = tree.decode_with_steps(&mut bits).unwrap();
@@ -1048,7 +1158,7 @@ mod tests {
             push_test_bits(&mut raw, &mut bit_len, 0, 7);
         }
 
-        let error = decompress_raw_prefix(&raw, 0).unwrap_err();
+        let error = decompress_raw_prefix(&allocation::Alloc::UNLIMITED, &raw, 0).unwrap_err();
 
         assert!(error.contains("exceeds 1048576 block limit"));
     }
@@ -1061,7 +1171,7 @@ mod tests {
             gzip.extend_from_slice(&empty);
         }
 
-        let error = decompress_bytes(&gzip).unwrap_err();
+        let error = decompress_bytes(&allocation::Alloc::UNLIMITED, &gzip).unwrap_err();
 
         assert!(error.contains("exceeds 4096 member limit"));
     }
@@ -1078,7 +1188,7 @@ mod tests {
             gzip.extend_from_slice(&member);
         }
 
-        let error = decompress_bytes(&gzip).unwrap_err();
+        let error = decompress_bytes(&allocation::Alloc::UNLIMITED, &gzip).unwrap_err();
 
         assert!(error.contains("DEFLATE block count exceeds"));
     }
@@ -1101,7 +1211,7 @@ mod tests {
             0x00,
         ];
         gz[21] ^= 0xff;
-        let err = decompress_bytes(&gz).unwrap_err();
+        let err = decompress_bytes(&allocation::Alloc::UNLIMITED, &gz).unwrap_err();
         assert!(err.contains("CRC mismatch"), "got: {err}");
     }
 
@@ -1113,7 +1223,7 @@ mod tests {
             0x00,
         ];
 
-        let err = decompress_bytes_with_limit(&gz, 5).unwrap_err();
+        let err = decompress_bytes_with_limit(&allocation::Alloc::UNLIMITED, &gz, 5).unwrap_err();
 
         assert!(
             err.contains("DEFLATE output exceeds 5 byte limit"),
