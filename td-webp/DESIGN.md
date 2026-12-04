@@ -9,7 +9,7 @@ creates no threads and reads no ambient state.
 
 `header(&[u8])` reads the RIFF header and first image or extended header,
 returning bounded canvas dimensions. It requires the declared RIFF extent
-to exist, but does not validate compressed pixels. `decode(&[u8])` returns
+to exist, but does not validate compressed pixels. `decode(admission, bytes)` returns
 straight-alpha eight-bit RGBA, top-to-bottom rows without padding.
 
 Decoding covers VP8 key-frame (lossy) and VP8L (lossless) pictures,
@@ -63,7 +63,10 @@ compressed bits are ignored.
 - Color caches have at most 2048 entries; distances must reference already
   decoded pixels and lengths must fit the remaining output.
 
-All allocations are fallible. Dimensions bound every pixel allocation,
+The caller's reservation policy admits every allocation, including alpha,
+first-frame placement, VP8 reconstruction and VP8L auxiliary images.
+A refused allocation returns `Error::Allocation`. Input and work bounds
+retain their existing errors. Dimensions bound every pixel allocation,
 including auxiliary images. At most two full image buffers coexist during
 palette expansion, RGBA conversion or animation placement. Each predictor, color or entropy map has at most
 `ceil(width / 4) * ceil(height / 4)` pixels (including rounding at thin

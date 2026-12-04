@@ -10,9 +10,13 @@ fn put<T>(s: &mut [T], i: usize, v: T) -> Result<(), Error> {
     *s.get_mut(i).ok_or(Error::Bitstream)? = v;
     Ok(())
 }
-fn zeros<T: Clone>(n: usize, v: T) -> Result<Vec<T>, Error> {
+fn zeros<T: Clone>(
+    admission: &impl td_alloc::Reservations,
+    n: usize,
+    v: T,
+) -> Result<Vec<T>, Error> {
     let mut out = Vec::new();
-    td_alloc::reserve_exact(&mut out, n).map_err(|_| Error::Limit)?;
+    td_alloc::reserve_vec_exact(admission, &mut out, n).map_err(|_| Error::Allocation)?;
     out.resize(n, v);
     Ok(out)
 }
@@ -235,14 +239,15 @@ struct Macroblock {
     nonzero: bool,
 }
 fn modes(
+    admission: &impl td_alloc::Reservations,
     bits: &mut Bool<'_>,
     params: &Params,
     mw: usize,
     mh: usize,
 ) -> Result<Vec<Macroblock>, Error> {
-    let mut above = zeros(mw * 4, 0usize)?;
+    let mut above = zeros(admission, mw * 4, 0usize)?;
     let mut output = Vec::new();
-    td_alloc::reserve_exact(&mut output, mw * mh).map_err(|_| Error::Limit)?;
+    td_alloc::reserve_vec_exact(admission, &mut output, mw * mh).map_err(|_| Error::Allocation)?;
     for _y in 0..mh {
         let mut left = [0usize; 4];
         for x in 0..mw {
@@ -392,11 +397,15 @@ struct Plane {
     data: Vec<u8>,
 }
 impl Plane {
-    fn new(width: usize, height: usize) -> Result<Self, Error> {
+    fn new(
+        admission: &impl td_alloc::Reservations,
+        width: usize,
+        height: usize,
+    ) -> Result<Self, Error> {
         Ok(Self {
             width,
             height,
-            data: zeros(width * height, 0)?,
+            data: zeros(admission, width * height, 0)?,
         })
     }
     fn get(&self, x: isize, y: isize) -> Result<i32, Error> {
@@ -738,17 +747,22 @@ impl Plane {
         Ok(())
     }
 }
-fn reconstruct(data: &[u8], header: Header) -> Result<(Plane, Plane, Plane), Error> {
+fn reconstruct(
+    admission: &impl td_alloc::Reservations,
+    data: &[u8],
+    header: Header,
+) -> Result<(Plane, Plane, Plane), Error> {
     let tag = crate::le(crate::take(data, 0, 3)?);
     let first_size = tag >> 5;
     let mut first = Bool::new(crate::take(data, 10, first_size)?);
     let params = Params::read(&mut first)?;
     let (mw, mh) = (header.width.div_ceil(16), header.height.div_ceil(16));
-    let mut macroblocks = modes(&mut first, &params, mw, mh)?;
+    let mut macroblocks = modes(admission, &mut first, &params, mw, mh)?;
     let sizes_at = 10 + first_size;
     let mut pos = sizes_at + 3 * (params.partitions - 1);
     let mut partitions = Vec::new();
-    td_alloc::reserve_exact(&mut partitions, params.partitions).map_err(|_| Error::Limit)?;
+    td_alloc::reserve_vec_exact(admission, &mut partitions, params.partitions)
+        .map_err(|_| Error::Allocation)?;
     for i in 0..params.partitions {
         let n = if i + 1 == params.partitions {
             data.len().checked_sub(pos).ok_or(Error::Truncated)?
@@ -758,10 +772,10 @@ fn reconstruct(data: &[u8], header: Header) -> Result<(Plane, Plane, Plane), Err
         partitions.push(Bool::new(crate::take(data, pos, n)?));
         pos += n;
     }
-    let mut y = Plane::new(mw * 16, mh * 16)?;
-    let mut u = Plane::new(mw * 8, mh * 8)?;
-    let mut v = Plane::new(mw * 8, mh * 8)?;
-    let mut above = zeros(mw, [0u8; 9])?;
+    let mut y = Plane::new(admission, mw * 16, mh * 16)?;
+    let mut u = Plane::new(admission, mw * 8, mh * 8)?;
+    let mut v = Plane::new(admission, mw * 8, mh * 8)?;
+    let mut above = zeros(admission, mw, [0u8; 9])?;
     let mut work = first.work;
     for my in 0..mh {
         let mut left = [0u8; 9];
@@ -814,11 +828,15 @@ fn reconstruct(data: &[u8], header: Header) -> Result<(Plane, Plane, Plane), Err
     }
     Ok((y, u, v))
 }
-pub(super) fn decode(data: &[u8], header: Header) -> Result<Rgba8, Error> {
-    let (y, u, v) = reconstruct(data, header)?;
+pub(super) fn decode(
+    admission: &impl td_alloc::Reservations,
+    data: &[u8],
+    header: Header,
+) -> Result<Rgba8, Error> {
+    let (y, u, v) = reconstruct(admission, data, header)?;
     let mut rgba = Vec::new();
-    td_alloc::reserve_exact(&mut rgba, header.width * header.height * 4)
-        .map_err(|_| Error::Limit)?;
+    td_alloc::reserve_vec_exact(admission, &mut rgba, header.width * header.height * 4)
+        .map_err(|_| Error::Allocation)?;
     for py in 0..header.height {
         for px in 0..header.width {
             let l = y.get(px as isize, py as isize)? - 16;
@@ -842,6 +860,7 @@ pub(super) fn decode(data: &[u8], header: Header) -> Result<Rgba8, Error> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use super::*;
     #[test]
     fn independent_libwebp_planes() {
@@ -872,7 +891,7 @@ mod tests {
             ),
         ] {
             let header = crate::header(data).unwrap();
-            let (y, u, v) = reconstruct(&data[20..], header).unwrap();
+            let (y, u, v) = reconstruct(&UNLIMITED, &data[20..], header).unwrap();
             let mut actual = Vec::new();
             for (plane, w, h) in [
                 (y, header.width, header.height),
@@ -903,7 +922,7 @@ mod tests {
         let header = crate::header(data).unwrap();
         let body = &data[20..];
         for n in 0..body.len() {
-            let _ = decode(&body[..n], header);
+            let _ = decode(&UNLIMITED, &body[..n], header);
         }
         let mut seed = 0xb331c1a5u32;
         for _ in 0..3000 {
@@ -913,7 +932,7 @@ mod tests {
                 let at = seed as usize % bytes.len();
                 bytes[at] ^= (seed >> 16) as u8;
             }
-            if let Ok(image) = decode(&bytes, header) {
+            if let Ok(image) = decode(&UNLIMITED, &bytes, header) {
                 assert_eq!(image.data.len(), header.width * header.height * 4);
             }
         }

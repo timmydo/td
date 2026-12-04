@@ -33,6 +33,7 @@ pub enum Error {
     Container,
     Axis,
     Limit,
+    Allocation,
     Unsupported,
     Bitstream,
 }
@@ -44,6 +45,7 @@ impl fmt::Display for Error {
             Self::Container => "malformed WebP container",
             Self::Axis => "WebP dimensions exceed the pixel budget",
             Self::Limit => "WebP decode budget exceeded",
+            Self::Allocation => "WebP allocation refused",
             Self::Unsupported => "unsupported WebP encoding",
             Self::Bitstream => "malformed WebP bitstream",
         })
@@ -164,11 +166,16 @@ pub fn header(bytes: &[u8]) -> Result<Header, Error> {
         coded_header(id, data)
     }
 }
-pub fn decode(bytes: &[u8]) -> Result<Rgba8, Error> {
+pub fn decode(admission: &impl td_alloc::Reservations, bytes: &[u8]) -> Result<Rgba8, Error> {
     let expected = header(bytes)?;
-    decode_chunks(chunks(bytes)?, expected, true)
+    decode_chunks(admission, chunks(bytes)?, expected, true)
 }
-fn decode_chunks(mut chunks: Chunks<'_>, expected: Header, extended: bool) -> Result<Rgba8, Error> {
+fn decode_chunks(
+    admission: &impl td_alloc::Reservations,
+    mut chunks: Chunks<'_>,
+    expected: Header,
+    extended: bool,
+) -> Result<Rgba8, Error> {
     let mut animated = false;
     let mut animation_control = false;
     let mut output = None;
@@ -186,12 +193,14 @@ fn decode_chunks(mut chunks: Chunks<'_>, expected: Header, extended: bool) -> Re
                     return Err(Error::Container);
                 }
                 let pixels = lossless::decode(
+                    admission,
                     take(data, 5, data.len().saturating_sub(5))?,
                     expected.width,
                     expected.height,
                 )?;
                 let mut rgba = Vec::new();
-                td_alloc::reserve_exact(&mut rgba, pixels.len() * 4).map_err(|_| Error::Limit)?;
+                td_alloc::reserve_vec_exact(admission, &mut rgba, pixels.len() * 4)
+                    .map_err(|_| Error::Allocation)?;
                 for p in pixels {
                     rgba.extend_from_slice(&[
                         (p >> 16) as u8,
@@ -212,9 +221,9 @@ fn decode_chunks(mut chunks: Chunks<'_>, expected: Header, extended: bool) -> Re
                 }
                 let alpha = alpha
                     .take()
-                    .map(|data| decode_alpha(data, expected))
+                    .map(|data| decode_alpha(admission, data, expected))
                     .transpose()?;
-                let mut image = vp8::decode(data, expected)?;
+                let mut image = vp8::decode(admission, data, expected)?;
                 if let Some(alpha) = alpha {
                     for (pixel, a) in image.data.as_chunks_mut::<4>().0.iter_mut().zip(alpha) {
                         *pixel.get_mut(3).ok_or(Error::Bitstream)? = a;
@@ -240,6 +249,7 @@ fn decode_chunks(mut chunks: Chunks<'_>, expected: Header, extended: bool) -> Re
                 }
                 let flags = data.get(15).copied().ok_or(Error::Truncated)?;
                 let frame = decode_chunks(
+                    admission,
                     Chunks {
                         data: data.get(16..).ok_or(Error::Truncated)?,
                         pos: 0,
@@ -251,7 +261,8 @@ fn decode_chunks(mut chunks: Chunks<'_>, expected: Header, extended: bool) -> Re
                 )?;
                 let mut canvas = Vec::new();
                 let size = expected.width * expected.height * 4;
-                td_alloc::reserve_exact(&mut canvas, size).map_err(|_| Error::Limit)?;
+                td_alloc::reserve_vec_exact(admission, &mut canvas, size)
+                    .map_err(|_| Error::Allocation)?;
                 canvas.resize(size, 0);
                 for (row, source) in frame.data.chunks_exact(width * 4).enumerate() {
                     let start = ((y + row) * expected.width + x) * 4;
@@ -285,7 +296,11 @@ fn decode_chunks(mut chunks: Chunks<'_>, expected: Header, extended: bool) -> Re
     output.ok_or(Error::Container)
 }
 
-fn decode_alpha(data: &[u8], header: Header) -> Result<Vec<u8>, Error> {
+fn decode_alpha(
+    admission: &impl td_alloc::Reservations,
+    data: &[u8],
+    header: Header,
+) -> Result<Vec<u8>, Error> {
     let flags = data.first().copied().ok_or(Error::Truncated)?;
     if (flags >> 4) & 3 > 1 {
         return Err(Error::Unsupported);
@@ -298,12 +313,14 @@ fn decode_alpha(data: &[u8], header: Header) -> Result<Vec<u8>, Error> {
             if body.len() != count {
                 return Err(Error::Bitstream);
             }
-            td_alloc::reserve_exact(&mut alpha, count).map_err(|_| Error::Limit)?;
+            td_alloc::reserve_vec_exact(admission, &mut alpha, count)
+                .map_err(|_| Error::Allocation)?;
             alpha.extend_from_slice(body);
         }
         1 => {
-            let pixels = lossless::decode(body, header.width, header.height)?;
-            td_alloc::reserve_exact(&mut alpha, count).map_err(|_| Error::Limit)?;
+            let pixels = lossless::decode(admission, body, header.width, header.height)?;
+            td_alloc::reserve_vec_exact(admission, &mut alpha, count)
+                .map_err(|_| Error::Allocation)?;
             alpha.extend(pixels.into_iter().map(|p| (p >> 8) as u8));
         }
         _ => return Err(Error::Unsupported),

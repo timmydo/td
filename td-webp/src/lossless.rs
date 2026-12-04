@@ -34,9 +34,13 @@ impl Bits<'_> {
         Ok(())
     }
 }
-fn buffer<T: Clone>(n: usize, value: T) -> Result<Vec<T>, Error> {
+fn buffer<T: Clone>(
+    admission: &impl td_alloc::Reservations,
+    n: usize,
+    value: T,
+) -> Result<Vec<T>, Error> {
     let mut v = Vec::new();
-    td_alloc::reserve_exact(&mut v, n).map_err(|_| Error::Limit)?;
+    td_alloc::reserve_vec_exact(admission, &mut v, n).map_err(|_| Error::Allocation)?;
     v.resize(n, value);
     Ok(v)
 }
@@ -46,7 +50,7 @@ struct Huffman {
     symbols: Vec<u16>,
 }
 impl Huffman {
-    fn build(lengths: &[u8]) -> Result<Self, Error> {
+    fn build(admission: &impl td_alloc::Reservations, lengths: &[u8]) -> Result<Self, Error> {
         let mut counts = [0usize; 16];
         for &n in lengths {
             if n != 0 {
@@ -71,7 +75,8 @@ impl Huffman {
             return Err(Error::Bitstream);
         }
         let mut symbols = Vec::new();
-        td_alloc::reserve_exact(&mut symbols, used).map_err(|_| Error::Limit)?;
+        td_alloc::reserve_vec_exact(admission, &mut symbols, used)
+            .map_err(|_| Error::Allocation)?;
         for len in 1..16 {
             for (symbol, &n) in lengths.iter().enumerate() {
                 if usize::from(n) == len {
@@ -109,9 +114,13 @@ impl Huffman {
         }
         Err(Error::Bitstream)
     }
-    fn read(bits: &mut Bits<'_>, alphabet: usize) -> Result<Self, Error> {
+    fn read(
+        admission: &impl td_alloc::Reservations,
+        bits: &mut Bits<'_>,
+        alphabet: usize,
+    ) -> Result<Self, Error> {
         bits.charge(alphabet * 16)?;
-        let mut lengths = buffer(alphabet, 0u8)?;
+        let mut lengths = buffer(admission, alphabet, 0u8)?;
         if bits.read(1)? != 0 {
             let count = bits.read(1)? + 1;
             let n = 1 + 7 * bits.read(1)?;
@@ -130,7 +139,7 @@ impl Huffman {
             for &i in ORDER.iter().take(n) {
                 *code_lengths.get_mut(i).ok_or(Error::Bitstream)? = bits.read(3)? as u8;
             }
-            let tree = Self::build(&code_lengths)?;
+            let tree = Self::build(admission, &code_lengths)?;
             let max = if bits.read(1)? == 0 {
                 alphabet
             } else {
@@ -166,7 +175,7 @@ impl Huffman {
                 pos += count;
             }
         }
-        Self::build(&lengths)
+        Self::build(admission, &lengths)
     }
 }
 struct Group {
@@ -317,7 +326,13 @@ fn distance(code: usize, width: usize) -> Result<usize, Error> {
         .ok_or(Error::Bitstream)?;
     Ok((x + y * width as i32).max(1) as usize)
 }
-fn image(bits: &mut Bits<'_>, width: usize, height: usize, meta: bool) -> Result<Vec<u32>, Error> {
+fn image(
+    admission: &impl td_alloc::Reservations,
+    bits: &mut Bits<'_>,
+    width: usize,
+    height: usize,
+    meta: bool,
+) -> Result<Vec<u32>, Error> {
     let cache_bits = if bits.read(1)? == 0 {
         0
     } else {
@@ -327,7 +342,11 @@ fn image(bits: &mut Bits<'_>, width: usize, height: usize, meta: bool) -> Result
         }
         n
     };
-    let mut cache = buffer(if cache_bits == 0 { 0 } else { 1 << cache_bits }, 0u32)?;
+    let mut cache = buffer(
+        admission,
+        if cache_bits == 0 { 0 } else { 1 << cache_bits },
+        0u32,
+    )?;
     let mut entropy = Vec::new();
     let mut entropy_bits = 0;
     let mut entropy_width = 0;
@@ -336,6 +355,7 @@ fn image(bits: &mut Bits<'_>, width: usize, height: usize, meta: bool) -> Result
         entropy_bits = bits.read(3)? as usize + 2;
         entropy_width = width.div_ceil(1 << entropy_bits);
         entropy = image(
+            admission,
             bits,
             entropy_width,
             height.div_ceil(1 << entropy_bits),
@@ -352,19 +372,19 @@ fn image(bits: &mut Bits<'_>, width: usize, height: usize, meta: bool) -> Result
         return Err(Error::Limit);
     }
     let mut groups = Vec::new();
-    td_alloc::reserve_exact(&mut groups, count).map_err(|_| Error::Limit)?;
+    td_alloc::reserve_vec_exact(admission, &mut groups, count).map_err(|_| Error::Allocation)?;
     for _ in 0..count {
         groups.push(Group {
-            green: Huffman::read(bits, 280 + cache.len())?,
-            red: Huffman::read(bits, 256)?,
-            blue: Huffman::read(bits, 256)?,
-            alpha: Huffman::read(bits, 256)?,
-            distance: Huffman::read(bits, 40)?,
+            green: Huffman::read(admission, bits, 280 + cache.len())?,
+            red: Huffman::read(admission, bits, 256)?,
+            blue: Huffman::read(admission, bits, 256)?,
+            alpha: Huffman::read(admission, bits, 256)?,
+            distance: Huffman::read(admission, bits, 40)?,
         });
     }
     let size = width.checked_mul(height).ok_or(Error::Limit)?;
     let mut output = Vec::new();
-    td_alloc::reserve_exact(&mut output, size).map_err(|_| Error::Limit)?;
+    td_alloc::reserve_vec_exact(admission, &mut output, size).map_err(|_| Error::Allocation)?;
     while output.len() < size {
         let pos = output.len();
         let group = if entropy.is_empty() {
@@ -480,11 +500,16 @@ fn pixel(pixels: &[u32], pos: usize) -> Result<u32, Error> {
 fn delta(a: u8, b: u8) -> u8 {
     ((i32::from(a as i8) * i32::from(b as i8)) >> 5) as u8
 }
-fn inverse(transform: Transform, pixels: &mut Vec<u32>, height: usize) -> Result<(), Error> {
+fn inverse(
+    admission: &impl td_alloc::Reservations,
+    transform: Transform,
+    pixels: &mut Vec<u32>,
+    height: usize,
+) -> Result<(), Error> {
     let width = transform.width;
     if transform.kind == 3 {
         let packed_width = width.div_ceil(1 << transform.bits);
-        let mut output = buffer(width * height, 0u32)?;
+        let mut output = buffer(admission, width * height, 0u32)?;
         let n = 8 >> transform.bits;
         for (pos, p) in output.iter_mut().enumerate() {
             let (x, y) = (pos % width, pos / width);
@@ -551,14 +576,19 @@ fn inverse(transform: Transform, pixels: &mut Vec<u32>, height: usize) -> Result
     }
     Ok(())
 }
-pub(crate) fn decode(bytes: &[u8], width: usize, height: usize) -> Result<Vec<u32>, Error> {
+pub(crate) fn decode(
+    admission: &impl td_alloc::Reservations,
+    bytes: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<Vec<u32>, Error> {
     let mut bits = Bits {
         bytes,
         pos: 0,
         work: 0,
     };
     let mut transforms = Vec::new();
-    td_alloc::reserve_exact(&mut transforms, 4).map_err(|_| Error::Limit)?;
+    td_alloc::reserve_vec_exact(admission, &mut transforms, 4).map_err(|_| Error::Allocation)?;
     let mut seen = 0u32;
     let mut coded_width = width;
     while bits.read(1)? != 0 {
@@ -577,6 +607,7 @@ pub(crate) fn decode(bytes: &[u8], width: usize, height: usize) -> Result<Vec<u3
             0 | 1 => {
                 transform.bits = bits.read(3)? as usize + 2;
                 transform.data = image(
+                    admission,
                     &mut bits,
                     coded_width.div_ceil(1 << transform.bits),
                     height.div_ceil(1 << transform.bits),
@@ -585,7 +616,7 @@ pub(crate) fn decode(bytes: &[u8], width: usize, height: usize) -> Result<Vec<u3
             }
             3 => {
                 let n = bits.read(8)? as usize + 1;
-                transform.data = image(&mut bits, n, 1, false)?;
+                transform.data = image(admission, &mut bits, n, 1, false)?;
                 let mut previous = 0;
                 for p in &mut transform.data {
                     *p = add(*p, previous);
@@ -604,10 +635,10 @@ pub(crate) fn decode(bytes: &[u8], width: usize, height: usize) -> Result<Vec<u3
         }
         transforms.push(transform);
     }
-    let mut pixels = image(&mut bits, coded_width, height, true)?;
+    let mut pixels = image(admission, &mut bits, coded_width, height, true)?;
     for transform in transforms.into_iter().rev() {
         bits.charge(transform.width * height)?;
-        inverse(transform, &mut pixels, height)?;
+        inverse(admission, transform, &mut pixels, height)?;
     }
     Ok(pixels)
 }
@@ -615,15 +646,16 @@ pub(crate) fn decode(bytes: &[u8], width: usize, height: usize) -> Result<Vec<u3
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use super::*;
 
     #[test]
     fn truncated_and_mutated_entropy_stays_bounded() {
         let encoded = include_bytes!("../tests/fixtures/gradient.webp");
         let stream = &encoded[25..];
-        let expected = decode(stream, 65, 47).unwrap();
+        let expected = decode(&UNLIMITED, stream, 65, 47).unwrap();
         for n in 0..stream.len() {
-            if let Ok(pixels) = decode(&stream[..n], 65, 47) {
+            if let Ok(pixels) = decode(&UNLIMITED, &stream[..n], 65, 47) {
                 assert_eq!(pixels, expected);
             }
         }
@@ -635,7 +667,7 @@ mod tests {
                 let at = seed as usize % bytes.len();
                 bytes[at] ^= (seed >> 16) as u8;
             }
-            if let Ok(pixels) = decode(&bytes, 65, 47) {
+            if let Ok(pixels) = decode(&UNLIMITED, &bytes, 65, 47) {
                 assert_eq!(pixels.len(), 65 * 47);
             }
         }
@@ -643,12 +675,12 @@ mod tests {
 
     #[test]
     fn prefix_tree_and_work_admission() {
-        assert!(Huffman::build(&[]).is_err());
-        assert!(Huffman::build(&[1, 1, 1]).is_err());
-        assert!(Huffman::build(&[2, 2]).is_err());
-        assert!(Huffman::build(&[0, 2]).is_err());
-        assert!(Huffman::build(&[16]).is_err());
-        let singleton = Huffman::build(&[0, 1]).unwrap();
+        assert!(Huffman::build(&UNLIMITED, &[]).is_err());
+        assert!(Huffman::build(&UNLIMITED, &[1, 1, 1]).is_err());
+        assert!(Huffman::build(&UNLIMITED, &[2, 2]).is_err());
+        assert!(Huffman::build(&UNLIMITED, &[0, 2]).is_err());
+        assert!(Huffman::build(&UNLIMITED, &[16]).is_err());
+        let singleton = Huffman::build(&UNLIMITED, &[0, 1]).unwrap();
         let mut bits = Bits {
             bytes: &[],
             pos: 0,

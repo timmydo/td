@@ -160,7 +160,7 @@ impl Cause {
                     | td_png::Error::Inflate(td_png::InflateError::Allocation)
             ) | Self::Jpeg(td_jpeg::Error::Allocation)
                 | Self::Gif(td_gif::Error::Allocation)
-                | Self::Webp(td_webp::Error::Limit)
+                | Self::Webp(td_webp::Error::Allocation)
                 | Self::Avif(td_avif::Error::Allocation)
         )
     }
@@ -536,7 +536,10 @@ fn decode_plan(
             (image.width, image.height, image.data)
         }
         Format::Webp => {
-            let image = td_webp::decode(body).map_err(|e| decode_error(Cause::Webp(e)))?;
+            let image = td_webp::decode(admission, body).map_err(|e| match e {
+                td_webp::Error::Allocation => Error::Resources,
+                other => decode_error(Cause::Webp(other)),
+            })?;
             (image.width, image.height, image.data)
         }
         Format::Avif => {
@@ -1215,6 +1218,11 @@ mod tests {
     fn reservations_follow_the_page_budget() {
         check_page_reservations(Format::Avif, AVIF);
         check_page_reservations(Format::Gif, GIF);
+        check_page_reservations(Format::Webp, WEBP);
+        check_page_reservations(
+            Format::Webp,
+            include_bytes!("../../td-webp/tests/fixtures/gradient-alpha.webp"),
+        );
         check_page_reservations(
             Format::Png,
             include_bytes!("../../td-png/tests/fixtures/suite/p4-i.png"),
@@ -1282,7 +1290,7 @@ mod tests {
     #[test]
     fn every_picture_reservation_can_fail_without_losing_later_decodes() {
         let jpeg = include_bytes!("../../td-jpeg/tests/fixtures/progressive/420-prog.jpg");
-        for (format, bytes) in [(Format::Jpeg, jpeg.as_slice()), (Format::Webp, WEBP)] {
+        for (format, bytes) in [(Format::Jpeg, jpeg.as_slice())] {
             let expected = decode(format, bytes).unwrap();
             let mut succeeded = false;
             for after in 0..1024 {
@@ -1313,6 +1321,23 @@ mod tests {
     fn gif_stream_limits_and_allocation_have_distinct_causes() {
         assert!(!Error::Decode(Format::Gif, Cause::Gif(td_gif::Error::Limit)).resources());
         assert!(Error::Decode(Format::Gif, Cause::Gif(td_gif::Error::Allocation)).resources());
+    }
+
+    #[test]
+    fn webp_stream_limits_and_allocation_have_distinct_causes() {
+        let mut bytes = WEBP.to_vec();
+        for _ in 0..=td_webp::MAX_CHUNKS {
+            bytes.extend_from_slice(b"JUNK\0\0\0\0");
+        }
+        let len = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&len.to_le_bytes());
+        let error = decode(Format::Webp, &bytes).unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Decode(Format::Webp, Cause::Webp(td_webp::Error::Limit))
+        ));
+        assert!(!error.resources());
+        assert!(Error::Decode(Format::Webp, Cause::Webp(td_webp::Error::Allocation)).resources());
     }
 
     #[test]

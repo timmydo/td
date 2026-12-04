@@ -1,5 +1,10 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
-use td_webp::{decode, header};
+use td_webp::header;
+
+fn decode(bytes: &[u8]) -> Result<td_webp::Rgba8, td_webp::Error> {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    td_webp::decode(&admission, bytes)
+}
 
 #[test]
 fn libwebp_lossless_oracles() {
@@ -105,6 +110,35 @@ fn lossy_alpha_matches_libwebp() {
     }
 }
 
+fn check_reservations(bytes: &[u8], expected: &td_webp::Rgba8) {
+    td_alloc::with_reservation_limit(0, || {
+        let mut admitted = false;
+        for attempts in 0..512 {
+            match td_webp::decode(&td_alloc::Alloc::new(attempts), bytes) {
+                Err(error) => assert_eq!(error, td_webp::Error::Allocation),
+                Ok(image) => {
+                    assert!(attempts > 0);
+                    assert_eq!(&image, expected);
+                    admitted = true;
+                    break;
+                }
+            }
+        }
+        assert!(admitted, "WebP did not decode within the reservation sweep");
+    });
+}
+
+#[test]
+fn still_images_use_caller_reservations() {
+    for bytes in [
+        include_bytes!("fixtures/palette.webp").as_slice(),
+        include_bytes!("fixtures/gradient.webp").as_slice(),
+        include_bytes!("fixtures/gradient-alpha.webp").as_slice(),
+    ] {
+        check_reservations(bytes, &decode(bytes).unwrap());
+    }
+}
+
 fn riff(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
     let mut bytes = b"RIFF\0\0\0\0WEBP".to_vec();
     for &(name, data) in chunks {
@@ -134,6 +168,7 @@ fn first_animation_frame_uses_its_rectangle_and_ignores_later_frames() {
         (b"ANMF", b"invalid later frame"),
     ]);
     let actual = decode(&bytes).unwrap();
+    check_reservations(&bytes, &actual);
     assert_eq!((actual.width, actual.height), (40, 31));
     for y in 0..31 {
         for x in 0..40 {
@@ -194,6 +229,9 @@ fn raw_alpha_filters_reconstruct_edges_and_gradients() {
             ),
         ]);
         let image = decode(&bytes).unwrap();
+        if filter == 0 {
+            check_reservations(&bytes, &image);
+        }
         let actual: Vec<u8> = image.data.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
         assert_eq!(actual, alpha);
     }
