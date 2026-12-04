@@ -1733,10 +1733,11 @@ and quantisation of a band run across the pool as `jpeg::Bands`, a
 whatever the band or thread count, which `tests/jpeg.rs` pins against
 the encoder run on the caller's thread alone.
 
-The AVIF export uses the std-only `td-av1::intra` encoder through the
+The AVIF export uses the `no_std` `td-av1::intra` encoder through the
 `av1::Encoder` alias. `td-av1/DESIGN.md` owns its coding tools, geometry,
 threading contract and byte-level behavior. The photo `PhotoRunner` adapter
-runs its reverse-order wavefront queue through `develop::bands`, so all
+supplies the row mutexes and condition variable and runs its
+reverse-order wavefront queue through `develop::bands`, so all
 export work uses the photo tool's existing bounded worker pool. The public
 `td_photo::av1` names retain their previous signatures and constants.
 The stream and reconstruction oracle remains in `tests/av1.rs` here.

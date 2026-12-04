@@ -11,7 +11,7 @@
 //! `av1_fwd_txfm1d.c`, which `butterfly!` expands to straight code; the
 //! tests hold them to a floating-point reference.
 
-use std::convert::TryFrom;
+use core::convert::TryFrom;
 
 /// A transform's size, width by height: the squares, and the 2:1
 /// rectangles of 4 to 32 points.

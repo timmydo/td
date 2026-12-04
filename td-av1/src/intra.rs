@@ -22,8 +22,11 @@
 
 pub mod decode;
 
-use std::fmt;
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use core::fmt;
+use td_std::{vec, vec::Vec};
+
+mod runner;
+pub use runner::{InOrder, Job, Lock, Runner};
 
 use crate::cdef;
 use crate::cdf;
@@ -73,7 +76,7 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 // ------------------------------------------------------------ modes
 
@@ -171,7 +174,7 @@ fn mode_context(mode: u8) -> usize {
 
 /// The luma transform types a block below 32x32 may signal
 /// (`TX_SET_INTRA_2` without `IDTX`).
-const TX_TYPES: [TxType; 4] = [
+const TX_TYPES: &[TxType] = &[
     TxType::DctDct,
     TxType::AdstDct,
     TxType::DctAdst,
@@ -711,7 +714,7 @@ const fn level(
 }
 
 /// Levels 2.0 to 6.0, the ones a still picture is measured by.
-const LEVELS: [Level; 7] = [
+const LEVELS: &[Level] = &[
     level(0, 147456, 2048, 1152, 8, 4),
     level(1, 278784, 2816, 1584, 8, 4),
     level(4, 665856, 4352, 2448, 16, 6),
@@ -1609,15 +1612,15 @@ struct Above {
 /// superblock and from its probabilities after its second, and the
 /// tile's coder writes the rows' decisions in order. The rows come in
 /// batches, the row before a batch done.
-struct Wave {
+struct Wave<R: Runner> {
     x0: usize,
     width: usize,
     mi_row_start: usize,
     mi_row_end: usize,
-    above: Vec<Mutex<Above>>,
-    progress: Mutex<Progress>,
-    moved: Condvar,
-    coding: Mutex<Coding>,
+    above: Vec<R::Lock<Above>>,
+    progress: R::Lock<Progress>,
+    moved: R::Signal,
+    coding: R::Lock<Coding>,
 }
 
 /// The superblocks each row of the batch has searched, and the
@@ -1648,11 +1651,7 @@ impl Coding {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-impl Wave {
+impl<R: Runner> Wave<R> {
     fn new(
         x0: usize,
         width: usize,
@@ -1660,19 +1659,21 @@ impl Wave {
         geometry: &Geometry,
         qindex: u8,
         buffers: TileBuffers,
-    ) -> Wave {
+    ) -> Self {
         Wave {
             x0,
             width,
             mi_row_start,
             mi_row_end,
-            above: (0..width / SB).map(|_| Mutex::default()).collect(),
-            progress: Mutex::new(Progress {
+            above: (0..width / SB)
+                .map(|_| R::Lock::new(Above::default()))
+                .collect(),
+            progress: R::Lock::new(Progress {
                 done: Vec::new(),
                 seed: Cdfs::new(qindex),
             }),
-            moved: Condvar::new(),
-            coding: Mutex::new(Coding {
+            moved: R::Signal::default(),
+            coding: R::Lock::new(Coding {
                 tile: Tile::new(
                     x0,
                     width,
@@ -1690,35 +1691,25 @@ impl Wave {
 
     /// Starts a batch of `rows` superblock rows.
     fn begin(&mut self, rows: usize) {
-        let progress = self
-            .progress
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
+        let progress = self.progress.get_mut();
         progress.done.clear();
         progress.done.resize(rows, 0);
     }
 
     /// Waits until the row above the batch's `row` has searched `need`
     /// superblocks.
-    fn wait(&self, row: usize, need: usize) -> MutexGuard<'_, Progress> {
-        let mut progress = lock(&self.progress);
-        while row
-            .checked_sub(1)
-            .and_then(|above| progress.done.get(above))
-            .is_some_and(|&done| done < need)
-        {
-            progress = self
-                .moved
-                .wait(progress)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-        progress
+    fn wait(&self, row: usize, need: usize) -> <R::Lock<Progress> as Lock<Progress>>::Guard<'_> {
+        R::wait_while(&self.moved, &self.progress, |progress| {
+            row.checked_sub(1)
+                .and_then(|above| progress.done.get(above))
+                .is_some_and(|&done| done < need)
+        })
     }
 
     /// Records a row's searched superblocks, and the probabilities
     /// the row below starts from once it has them.
     fn advance(&self, row: usize, done: usize, seed: Option<Cdfs>) {
-        let mut progress = lock(&self.progress);
+        let mut progress = self.progress.lock();
         if let Some(seed) = seed {
             progress.seed = seed;
         }
@@ -1726,7 +1717,7 @@ impl Wave {
             *slot = done;
         }
         drop(progress);
-        self.moved.notify_all();
+        R::notify_all(&self.moved);
     }
 
     /// Searches the batch's `row`, superblock row `sb_row` of the
@@ -1739,12 +1730,12 @@ impl Wave {
         [y, u, v]: &[Band; 3],
         geometry: &Geometry,
         qindex: u8,
-        kept: &Mutex<Option<Kept>>,
+        kept: &R::Lock<Option<Kept>>,
     ) -> Result<(), Error> {
         // However the search ends, the rows below stop waiting on it, so
         // a panic ends the scope rather than hanging it.
-        struct Release<'a>(&'a Wave, usize);
-        impl Drop for Release<'_> {
+        struct Release<'a, R: Runner>(&'a Wave<R>, usize);
+        impl<R: Runner> Drop for Release<'_, R> {
             fn drop(&mut self) {
                 self.0.advance(self.1, usize::MAX, None);
             }
@@ -1764,10 +1755,10 @@ impl Wave {
         tile.take_source(y, u, v);
         tile.cdfs = self.wait(row, (self.width / SB).min(2)).seed.clone();
         let nodes = tile.search_row(self, row);
-        if let Some(kept) = lock(kept).as_mut() {
+        if let Some(kept) = kept.lock().as_mut() {
             kept.take(&tile, geometry);
         }
-        lock(&self.coding).add(sb_row, nodes);
+        self.coding.lock().add(sb_row, nodes);
         Ok(())
     }
 }
@@ -1927,7 +1918,7 @@ impl Tile {
     /// Searches the wave's superblock row `row` of the batch, each
     /// superblock once the row above has searched the one past it, and
     /// returns the decisions in coding order.
-    fn search_row(&mut self, wave: &Wave, row: usize) -> Vec<Node> {
+    fn search_row<R: Runner>(&mut self, wave: &Wave<R>, row: usize) -> Vec<Node> {
         let count = self.width / SB;
         let mut nodes = Vec::new();
         for sb in 0..count {
@@ -1937,7 +1928,7 @@ impl Tile {
             // superblock before's, before this row wrote its own there.
             drop(wave.wait(row, (sb + 2).min(count)));
             for (k, above) in wave.above.iter().enumerate().take(sb + 2).skip(sb) {
-                let above = lock(above);
+                let above = above.lock();
                 if k == sb {
                     self.take_contexts(sb, &above.contexts);
                 }
@@ -1963,7 +1954,7 @@ impl Tile {
                 &mut nodes.get(start..).unwrap_or(&[]).iter(),
             );
             if let Some(above) = wave.above.get(sb) {
-                let mut above = lock(above);
+                let mut above = above.lock();
                 let Above { contexts, floor } = &mut *above;
                 self.give_contexts(sb, contexts);
                 self.give_floor(sb, floor);
@@ -1978,7 +1969,7 @@ impl Tile {
     fn write_row(&mut self, band_mi_row: usize, nodes: &[Node]) {
         self.band_mi_row = band_mi_row;
         self.contexts.clear_left();
-        let mut coder = std::mem::replace(&mut self.coder, Coder::new());
+        let mut coder = core::mem::replace(&mut self.coder, Coder::new());
         let mut nodes = nodes.iter();
         for sb in 0..self.width / SB {
             let mi_col = sb * SB_MI;
@@ -2164,7 +2155,7 @@ impl Tile {
     fn keep_if_best(&mut self, at: At, cost: u64, nodes: &mut Vec<Node>, best: &mut Best) {
         if cost < best.cost {
             best.cost = cost;
-            std::mem::swap(nodes, &mut best.nodes);
+            core::mem::swap(nodes, &mut best.nodes);
             let state = self.save(at, true);
             if let Some(old) = best.state.replace(state) {
                 self.recycle(old);
@@ -2392,7 +2383,7 @@ impl Tile {
     /// The best-coded block at the position: modes chosen by
     /// rate-distortion cost, reconstruction and contexts applied.
     fn best_leaf(&mut self, at: At) -> (Leaf, u64) {
-        let mut scratch = std::mem::take(&mut self.scratch);
+        let mut scratch = core::mem::take(&mut self.scratch);
         let chosen = self.best_leaf_in(at, &mut scratch);
         self.scratch = scratch;
         chosen
@@ -2490,7 +2481,7 @@ impl Tile {
             self.y_mode_symbols(&mut counter, at, mode, delta);
             let score = trial_y.cost.saturating_add(self.rd(0, counter.0));
             if y_mode.is_none() || score < best_score {
-                std::mem::swap(trial_y, best_y);
+                core::mem::swap(trial_y, best_y);
                 y_mode = Some((mode, delta, k));
                 best_score = score;
             }
@@ -2504,13 +2495,13 @@ impl Tile {
         if !dct_only(size) && best_y.eob > 0 {
             let pred = luma.get(k * area..(k + 1) * area).unwrap_or(&[]);
             let coded = mode_tx_type(y_mode, size);
-            for tx in TX_TYPES {
+            for &tx in TX_TYPES {
                 if tx == coded {
                     continue;
                 }
                 self.code_plane(0, at, y_mode, tx, pred, work, trial_y);
                 if trial_y.cost < best_y.cost {
-                    std::mem::swap(trial_y, best_y);
+                    core::mem::swap(trial_y, best_y);
                 }
             }
         }
@@ -2519,7 +2510,7 @@ impl Tile {
         leaf.deltas[0] = y_delta;
         leaf.tx_type = best_y.tx;
         self.write_recon(0, at, &best_y.recon);
-        leaf.levels[0] = std::mem::take(&mut best_y.levels);
+        leaf.levels[0] = core::mem::take(&mut best_y.levels);
         leaf.eob[0] = best_y.eob;
         // Chroma, when the block carries it, over its chroma region: both
         // planes share a mode, each mode's u then v.
@@ -2636,8 +2627,8 @@ impl Tile {
                     .saturating_add(trial_v.cost)
                     .saturating_add(self.rd(0, counter.0));
                 if uv_mode.is_none() || score < best_score {
-                    std::mem::swap(trial_u, best_u);
-                    std::mem::swap(trial_v, best_v);
+                    core::mem::swap(trial_u, best_u);
+                    core::mem::swap(trial_v, best_v);
                     uv_mode = Some((mode, delta));
                     best_score = score;
                 }
@@ -2653,8 +2644,8 @@ impl Tile {
             }
             self.write_recon(1, uv_at, &best_u.recon);
             self.write_recon(2, uv_at, &best_v.recon);
-            leaf.levels[1] = std::mem::take(&mut best_u.levels);
-            leaf.levels[2] = std::mem::take(&mut best_v.levels);
+            leaf.levels[1] = core::mem::take(&mut best_u.levels);
+            leaf.levels[2] = core::mem::take(&mut best_v.levels);
             leaf.eob[1] = best_u.eob;
             leaf.eob[2] = best_v.eob;
             uv_cost
@@ -3423,7 +3414,7 @@ impl Tile {
         let scan = size.scan();
         let coded_w = coded.width();
         let (row_shift, col_mask) = (coded_w.ilog2(), coded_w - 1);
-        let mut mags = std::mem::take(&mut self.mags);
+        let mut mags = core::mem::take(&mut self.mags);
         mags.fill(levels, size);
         for c in (0..eob).rev() {
             let pos = usize::from(scan.get(c).copied().unwrap_or(0));
@@ -3735,9 +3726,9 @@ impl Magnitudes {
         let (w, h) = (size.coded().width(), size.coded().height());
         self.stride = w + 4;
         let shape = match size.width().cmp(&size.height()) {
-            std::cmp::Ordering::Equal => 0,
-            std::cmp::Ordering::Greater => 1,
-            std::cmp::Ordering::Less => 2,
+            core::cmp::Ordering::Equal => 0,
+            core::cmp::Ordering::Greater => 1,
+            core::cmp::Ordering::Less => 2,
         };
         self.offsets = BASE_CTX_OFFSETS.get(shape).copied().unwrap_or_default();
         self.v.clear();
@@ -4309,7 +4300,12 @@ fn predict_directional(mode: u8, delta: i8, edges: &Edges, filtered: bool, out: 
                 let y = ((i as i32) << 6) - (j as i32 + 1) * dy;
                 // One pixel reads one pair, whatever the edge's step.
                 let pair = from(left, lead_left, y >> (6 - ul));
-                blend(std::slice::from_mut(slot), pair, ((y << ul) & 0x3F) >> 1, 0);
+                blend(
+                    core::slice::from_mut(slot),
+                    pair,
+                    ((y << ul) & 0x3F) >> 1,
+                    0,
+                );
             }
         }
     } else {
@@ -4368,25 +4364,7 @@ pub struct Reconstruction {
 /// A streaming encoder: fed interleaved 8-bit RGB rows in any number at
 /// a time, it converts and codes a superblock row whenever one is
 /// complete, and `finish` returns the OBUs.
-/// Executes a wavefront job queue. Start jobs from the end of `items`:
-/// a job can wait on jobs after it. Run each exactly once and join all
-/// workers before returning. The encoder itself starts no threads.
-pub trait Runner {
-    fn run<T: Send>(items: Vec<T>, threads: usize, work: impl Fn(T) + Sync);
-}
-
-/// Runs the queue on the calling thread, in dependency order.
-pub struct InOrder;
-impl Runner for InOrder {
-    fn run<T: Send>(items: Vec<T>, _threads: usize, work: impl Fn(T) + Sync) {
-        for item in items.into_iter().rev() {
-            work(item);
-        }
-    }
-}
-
 pub struct Encoder<R: Runner = InOrder> {
-    runner: std::marker::PhantomData<R>,
     geometry: Geometry,
     qindex: u8,
     threads: usize,
@@ -4397,7 +4375,7 @@ pub struct Encoder<R: Runner = InOrder> {
     /// frame-wide padded, up to `WAVE_ROWS` a thread.
     batch: Vec<[Band; 3]>,
     /// The tiles of the current tile row, by column.
-    waves: Vec<Wave>,
+    waves: Vec<Wave<R>>,
     /// Coded tiles' bytes in tile order.
     coded: Vec<Vec<u8>>,
     /// The superblock rows converted.
@@ -4472,7 +4450,6 @@ impl<R: Runner> Encoder<R> {
     /// `new` over a grid `Geometry` chose for the caller.
     pub fn with_geometry(geometry: Geometry, quality: u8, threads: usize) -> Result<Self, Error> {
         Ok(Encoder {
-            runner: std::marker::PhantomData,
             geometry,
             qindex: qindex(quality),
             threads: threads.clamp(1, MAX_THREADS),
@@ -4519,7 +4496,7 @@ impl<R: Runner> Encoder<R> {
         self.pending.extend_from_slice(rows);
         // The whole bands go, and what is left of a band is copied once
         // per call, not once per band.
-        let pending = std::mem::take(&mut self.pending);
+        let pending = core::mem::take(&mut self.pending);
         let mut bands = pending.chunks_exact(row_bytes * SB);
         for band in &mut bands {
             self.code_band(band, SB)?;
@@ -4542,7 +4519,7 @@ impl<R: Runner> Encoder<R> {
         let row_bytes = self.geometry.width * 3;
         let rows = self.pending.len() / row_bytes;
         if rows > 0 {
-            let band = std::mem::take(&mut self.pending);
+            let band = core::mem::take(&mut self.pending);
             self.code_band(&band, rows)?;
         }
         self.flush()?;
@@ -4721,30 +4698,29 @@ impl<R: Runner> Encoder<R> {
     /// the tiles' rows over the threads in order, so the row a row
     /// waits for is always under way.
     fn flush(&mut self) -> Result<(), Error> {
-        let rows = std::mem::take(&mut self.batch);
+        let rows = core::mem::take(&mut self.batch);
         let first = self.sb_row - rows.len();
         for wave in &mut self.waves {
             wave.begin(rows.len());
         }
-        let kept = Mutex::new(self.kept.take());
-        let jobs: Vec<(usize, &Wave)> = (0..rows.len())
+        let kept = R::Lock::new(self.kept.take());
+        let failure = R::Lock::new(None);
+        let context = runner::Batch {
+            first,
+            rows: &rows,
+            geometry: &self.geometry,
+            qindex: self.qindex,
+            kept: &kept,
+            failure: &failure,
+        };
+        let jobs = (0..rows.len())
             .rev()
             .flat_map(|row| self.waves.iter().rev().map(move |wave| (row, wave)))
+            .map(|(row, wave)| Job::new(row, wave, &context))
             .collect();
-        let (geometry, qindex) = (&self.geometry, self.qindex);
-        let failure = Mutex::new(None);
-        R::run(jobs, self.threads, |(row, wave)| {
-            if let Some(planes) = rows.get(row) {
-                if let Err(error) = wave.search(row, first + row, planes, geometry, qindex, &kept) {
-                    *lock(&failure) = Some(error);
-                }
-            }
-        });
-        self.kept = kept.into_inner().unwrap_or_else(PoisonError::into_inner);
-        failure
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner)
-            .map_or(Ok(()), Err)
+        R::run(jobs, self.threads);
+        self.kept = kept.into_inner();
+        failure.into_inner().map_or(Ok(()), Err)
     }
 
     fn open_tile_row(&mut self, tile_row: usize) -> Result<(), Error> {
@@ -4778,10 +4754,7 @@ impl<R: Runner> Encoder<R> {
 
     fn close_tile_row(&mut self) {
         for wave in self.waves.drain(..) {
-            let coding = wave
-                .coding
-                .into_inner()
-                .unwrap_or_else(PoisonError::into_inner);
+            let coding = wave.coding.into_inner();
             self.coded.push(coding.tile.coder.finish());
         }
     }
@@ -5063,7 +5036,7 @@ mod tests {
     }
 
     /// Every transform shape a block reaches, width by height.
-    const SHAPES: [(usize, usize); 11] = [
+    const SHAPES: &[(usize, usize)] = &[
         (4, 4),
         (8, 8),
         (16, 16),
@@ -5347,7 +5320,7 @@ mod tests {
     fn the_directional_predictions_are_libaoms() {
         let mut rng = Lcg(7);
         let mut upsampled = 0;
-        for (w, h) in SHAPES {
+        for &(w, h) in SHAPES {
             for round in 0..24 {
                 let mut above = [0u8; EDGE];
                 let mut left = [0u8; EDGE];
@@ -5592,7 +5565,7 @@ mod tests {
         let g = Geometry::new(64, 128).unwrap();
         // Two rows of ramps, searched in order.
         let rows = || {
-            let mut wave = Wave::new(
+            let mut wave = Wave::<InOrder>::new(
                 0,
                 64,
                 (0, g.mi_rows),

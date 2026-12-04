@@ -23,8 +23,8 @@ impl fmt::Display for DecodeError {
         })
     }
 }
-impl std::error::Error for DecodeError {}
-type Result<T> = std::result::Result<T, DecodeError>;
+impl core::error::Error for DecodeError {}
+type Result<T> = core::result::Result<T, DecodeError>;
 
 struct ReadBits<'a> {
     data: &'a [u8],
@@ -801,7 +801,7 @@ fn decode_block(
     } else {
         y_mode
     };
-    let mut scratch = std::mem::take(&mut tile.scratch);
+    let mut scratch = core::mem::take(&mut tile.scratch);
     let mut leaf = Leaf {
         at,
         skip,
@@ -814,7 +814,7 @@ fn decode_block(
         eob: [0; 3],
     };
     for (levels, trial) in leaf.levels.iter_mut().zip(&mut scratch.trial) {
-        std::mem::swap(levels, &mut trial.levels);
+        core::mem::swap(levels, &mut trial.levels);
     }
     for plane in 0..3 {
         let Some(pat) = plane_at(at, plane) else {
@@ -869,7 +869,7 @@ fn decode_block(
                 *cfl.get(plane - 1).ok_or(DecodeError::Bitstream)?,
                 cfl_pred,
             );
-            std::mem::swap(pred, cfl_pred);
+            core::mem::swap(pred, cfl_pred);
         }
         if eob != 0 {
             let dequant = &mut scratch.work.dequant;
@@ -888,7 +888,7 @@ fn decode_block(
     tile.apply_contexts(&leaf);
     tile.record_block(at, skip);
     for (levels, trial) in leaf.levels.iter_mut().zip(&mut scratch.trial) {
-        std::mem::swap(levels, &mut trial.levels);
+        core::mem::swap(levels, &mut trial.levels);
     }
     tile.scratch = scratch;
     Ok(())
@@ -972,7 +972,7 @@ fn coefficients(
     if eob > coded.area() {
         return Err(DecodeError::Bitstream);
     }
-    let mut mags = std::mem::take(&mut tile.mags);
+    let mut mags = core::mem::take(&mut tile.mags);
     mags.fill(levels, size);
     for c in (0..eob).rev() {
         let pos = usize::from(*size.scan().get(c).ok_or(DecodeError::Bitstream)?);

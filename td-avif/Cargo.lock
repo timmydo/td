@@ -11,6 +11,7 @@ name = "td-av1"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
+ "td-std",
 ]
 
 [[package]]
@@ -20,3 +21,7 @@ dependencies = [
  "td-alloc",
  "td-av1",
 ]
+
+[[package]]
+name = "td-std"
+version = "0.1.0"

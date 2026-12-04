@@ -1,9 +1,9 @@
 # td-av1
 
-This standalone, std-only crate owns the AV1 arithmetic shared by td's
-picture codecs, a still-picture encoder and a bounded still-picture decoder. It forbids unsafe code and depends only on the sibling `td-alloc` crate. No module
-opens files, reads the environment, obtains time, starts threads itself or reaches
-network/process services.
+This `no_std` crate owns the AV1 arithmetic shared by td's picture
+codecs, a still-picture encoder and a bounded still-picture decoder.
+It forbids unsafe code. Heap types come from `td-std`, and fallible
+reservations use `td-alloc`. The codec has no ambient I/O or threads.
 
 ## Primitive contract
 
@@ -48,12 +48,18 @@ The caller chooses a `Runner` type. Its `run` starts jobs from the end of
 the supplied vector: a job can wait for jobs after it. It runs every job
 exactly once and joins them before returning. `InOrder` runs that order on
 the caller's thread; td-photo's `PhotoRunner` uses its existing bounded
-worker pool. The encoder caps concurrency at 16. Geometry and quality are
+worker pool. A job borrows its batch and consumes one tile row. The
+runner supplies exclusive guards for row state and a signal for rows
+waiting on predecessors. `InOrder` borrows cells on its own thread,
+where predecessors have already finished. Its encoder can move between
+threads and needs exclusive access for sharing across threads. The
+photo runner uses mutexes and a condition variable, rechecking progress
+under the lock on every wake. The encoder caps concurrency at 16. Geometry and quality are
 validated at construction; RGB rows are trusted caller-owned data, not an
 untrusted compressed stream. This API has the encoder's existing infallible
 buffer allocations and is separate from the decoder's hostile-input boundary.
 
-`intra::Encoder<R>` is a pure std still-picture encoder. Its coding
+`intra::Encoder<R>` is a still-picture encoder. Its coding
 contract is:
 a still picture (`still_picture` and `reduced_still_picture_header`
 set), main profile, 8-bit 4:2:0 at full range in BT.601 (`Y = (77R +

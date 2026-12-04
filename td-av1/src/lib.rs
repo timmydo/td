@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 //! Shared AV1 arithmetic used by td's picture codecs.
 //! The bounded decoder admits hostile still-picture streams; the encoder
@@ -26,6 +27,7 @@ mod tests {
             include_str!("cdf.rs"),
             include_str!("deblock.rs"),
             include_str!("intra.rs"),
+            include_str!("intra/runner.rs"),
             include_str!("intra/decode.rs"),
             include_str!("transform.rs"),
         ] {
