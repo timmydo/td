@@ -314,7 +314,10 @@ pub fn plan(
             (h.width, h.height, shape)
         }
         Format::Jpeg => {
-            let h = td_jpeg::header(body).map_err(|e| read_error(Cause::Jpeg(e)))?;
+            let h = td_jpeg::header(admission, body).map_err(|e| match e {
+                td_jpeg::Error::Allocation => Error::Resources,
+                other => read_error(Cause::Jpeg(other)),
+            })?;
             let shape = Shape::Jpeg {
                 components: usize::from(h.components),
                 progressive: h.progressive,
@@ -564,9 +567,12 @@ fn decode_plan(
         }
         Format::Svg => return Err(Error::Vector),
         Format::Jpeg => {
-            let image = td_jpeg::decode(body, scale).map_err(|e| decode_error(Cause::Jpeg(e)))?;
+            let image = td_jpeg::decode(admission, body, scale).map_err(|e| match e {
+                td_jpeg::Error::Allocation => Error::Resources,
+                other => decode_error(Cause::Jpeg(other)),
+            })?;
             let mut rgba = Vec::new();
-            td_alloc::reserve_exact(&mut rgba, image.data.len() / 3 * 4)
+            td_alloc::reserve_vec_exact(admission, &mut rgba, image.data.len() / 3 * 4)
                 .map_err(|_| Error::Resources)?;
             for pixel in image.data.as_chunks::<3>().0 {
                 rgba.extend_from_slice(pixel);
@@ -1170,8 +1176,6 @@ mod tests {
 
     #[test]
     fn decoded_pixels_keep_credit_and_all_refusals_return_scratch() {
-        let root = td_alloc::Budget::new(512 << 20).unwrap();
-        let base = root.used();
         for (format, bytes) in [
             (
                 Format::Png,
@@ -1187,17 +1191,18 @@ mod tests {
         ] {
             let mut succeeded = false;
             for after in 0..1024 {
-                let result = td_alloc::with_reservation_limit(after, || {
-                    decode_with_budget(format, bytes, &root, LIMITS)
-                });
+                let root = td_alloc::Budget::with_reservation_limit(512 << 20, after).unwrap();
+                let base = root.used();
+                let result = decode_with_budget(format, bytes, &root, LIMITS);
                 match result {
                     Ok(image) => {
                         assert!(root.used() >= base + image.bytes());
                         assert!(root.used() < base + LIMITS.work);
                         let blocked = root.charge(root.limit() - root.used()).unwrap();
-                        assert!(decode_with_budget(format, bytes, &root, LIMITS)
-                            .unwrap_err()
-                            .resources());
+                        assert!(matches!(
+                            decode_with_budget(format, bytes, &root, LIMITS),
+                            Err(Error::Room)
+                        ));
                         drop(blocked);
                         assert!(image.fit(11, 9).is_some());
                         drop(image);
@@ -1217,6 +1222,14 @@ mod tests {
     #[test]
     fn reservations_follow_the_page_budget() {
         check_page_reservations(Format::Avif, AVIF);
+        check_page_reservations(
+            Format::Jpeg,
+            include_bytes!("../../td-jpeg/tests/fixtures/progressive/420-prog.jpg"),
+        );
+        check_page_reservations(
+            Format::Jpeg,
+            include_bytes!("../../td-jpeg/tests/fixtures/progressive/420-base.jpg"),
+        );
         check_page_reservations(Format::Gif, GIF);
         check_page_reservations(Format::Webp, WEBP);
         check_page_reservations(
@@ -1274,6 +1287,20 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_marker_limit_keeps_its_read_error() {
+        let mut bytes = vec![0xff, 0xd8];
+        for _ in 0..=td_jpeg::MAX_SEGMENTS {
+            bytes.extend_from_slice(&[0xff, 0xfe, 0, 2]);
+        }
+        let error = plan(&UNLIMITED, Format::Jpeg, &bytes, LIMITS).unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Read(Format::Jpeg, Cause::Jpeg(td_jpeg::Error::Limit))
+        ));
+        assert!(!error.resources());
+    }
+
+    #[test]
     fn avif_stream_limits_keep_the_read_error() {
         let mut boxes = AVIF.to_vec();
         for _ in 0..=td_avif::MAX_BOXES {
@@ -1285,36 +1312,6 @@ mod tests {
             Error::Read(Format::Avif, Cause::Avif(td_avif::Error::Limit))
         ));
         assert!(!err.resources());
-    }
-
-    #[test]
-    fn every_picture_reservation_can_fail_without_losing_later_decodes() {
-        let jpeg = include_bytes!("../../td-jpeg/tests/fixtures/progressive/420-prog.jpg");
-        for (format, bytes) in [(Format::Jpeg, jpeg.as_slice())] {
-            let expected = decode(format, bytes).unwrap();
-            let mut succeeded = false;
-            for after in 0..1024 {
-                match td_alloc::with_reservation_limit(after, || decode(format, bytes)) {
-                    Err(error) => {
-                        assert!(
-                            error.resources(),
-                            "{format:?}, reservation {after}: {error}"
-                        );
-                    }
-                    Ok(actual) => {
-                        assert!(after > 0);
-                        assert_eq!(actual.fit(11, 9), expected.fit(11, 9));
-                        succeeded = true;
-                        break;
-                    }
-                }
-            }
-            assert!(succeeded, "{format:?}");
-            assert_eq!(
-                decode(format, bytes).unwrap().fit(11, 9),
-                expected.fit(11, 9)
-            );
-        }
     }
 
     #[test]
@@ -1401,7 +1398,7 @@ mod tests {
                 true,
             ),
         ] {
-            let h = td_jpeg::header(body).unwrap();
+            let h = td_jpeg::header(&UNLIMITED, body).unwrap();
             assert_eq!(h.progressive, progressive, "{name}");
             let pixels = h.width * h.height;
             let planes = up(h.width, 32) * up(h.height, 32) * 3;

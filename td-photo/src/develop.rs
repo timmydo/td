@@ -8,6 +8,7 @@
 //! per call under `image::MAX_AXIS` and `image::MAX_IMAGE_PIXELS`. Nothing
 //! here reads a file, the environment or a clock.
 
+use crate::image::IMAGE_RESERVATIONS;
 use std::fmt;
 use std::sync::Mutex;
 
@@ -1187,7 +1188,7 @@ pub fn shrink(image: Rgb8, width: usize, height: usize, threads: usize) -> Resul
     };
     let linear: Vec<f32> = image.data.iter().map(|v| f32::from(*v) / 255.0).collect();
     let small = resample(&linear, image.width, image.height, dw, dh, threads)?;
-    let mut out = Rgb8::new(dw, dh).ok_or(Error::Size)?;
+    let mut out = Rgb8::new(&IMAGE_RESERVATIONS, dw, dh).ok_or(Error::Size)?;
     for (dst, src) in out.data.iter_mut().zip(small) {
         *dst = (src * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8;
     }

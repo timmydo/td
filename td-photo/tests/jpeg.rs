@@ -12,6 +12,7 @@
 //! (`td-jpeg/tests`).
 
 use std::path::Path;
+use td_photo::image::IMAGE_RESERVATIONS;
 
 use td_jpeg::{self as decoder, Scale};
 use td_photo::image::Rgb8;
@@ -40,14 +41,21 @@ fn the_thumbnail_rule_picks_the_scale_and_resamples_to_the_edge() {
     // An edge the full frame does not exceed decodes at full scale, as is.
     let full = jpeg::thumbnail(&data, 400, 1).unwrap();
     assert_eq!((full.width, full.height), (160, 120));
-    assert_eq!(full.data, decoder::decode(&data, Scale::Full).unwrap().data);
+    assert_eq!(
+        full.data,
+        decoder::decode(&IMAGE_RESERVATIONS, &data, Scale::Full)
+            .unwrap()
+            .data
+    );
     assert_eq!(fnv1a64(&full.data), 0x15cf1df123ee575d);
     // An edge that a coarser scale meets exactly is that scale, untouched.
     let quarter = jpeg::thumbnail(&data, 40, 1).unwrap();
     assert_eq!((quarter.width, quarter.height), (40, 30));
     assert_eq!(
         quarter.data,
-        decoder::decode(&data, Scale::Quarter).unwrap().data
+        decoder::decode(&IMAGE_RESERVATIONS, &data, Scale::Quarter)
+            .unwrap()
+            .data
     );
     assert_eq!(fnv1a64(&quarter.data), 0x7c9a6f6b601504ab);
     // An edge between scales decodes at the coarsest covering scale and is
@@ -58,7 +66,7 @@ fn the_thumbnail_rule_picks_the_scale_and_resamples_to_the_edge() {
     let small = jpeg::thumbnail(&data, 16, 1).unwrap();
     assert_eq!((small.width, small.height), (16, 12));
     // The rule is decode-then-resample, so the half decode is the source.
-    let half = decoder::decode(&data, Scale::Half).unwrap();
+    let half = decoder::decode(&IMAGE_RESERVATIONS, &data, Scale::Half).unwrap();
     let mean = |img: &Rgb8| {
         img.data.iter().map(|v| u64::from(*v)).sum::<u64>() as f64 / img.data.len() as f64
     };
@@ -73,7 +81,7 @@ fn the_thumbnail_rule_picks_the_scale_and_resamples_to_the_edge() {
 #[test]
 fn ppm_round_trips_through_read_and_write_only_in_the_written_shape() {
     use td_photo::image::{read_ppm, write_ppm};
-    let image = decoder::decode(&thumb(), Scale::Eighth).unwrap();
+    let image = decoder::decode(&IMAGE_RESERVATIONS, &thumb(), Scale::Eighth).unwrap();
     let mut bytes = Vec::new();
     write_ppm(&image, &mut bytes).unwrap();
     assert!(bytes.starts_with(b"P6\n20 15\n255\n"));
@@ -106,7 +114,7 @@ fn ppm_round_trips_through_read_and_write_only_in_the_written_shape() {
 // ------------------------------------------------------------------ encoder
 
 fn ramp(width: usize, height: usize) -> Rgb8 {
-    let mut image = Rgb8::new(width, height).unwrap();
+    let mut image = Rgb8::new(&IMAGE_RESERVATIONS, width, height).unwrap();
     for y in 0..height {
         for x in 0..width {
             let i = (y * width + x) * 3;

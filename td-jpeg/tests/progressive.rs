@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
 use td_jpeg::{decode, decode_with, header, Error, Header, Scale};
 
 const PAIRS: &[(&[u8], &[u8], &[u8])] = &[
@@ -39,7 +41,10 @@ const PAIRS: &[(&[u8], &[u8], &[u8])] = &[
 fn libjpeg_progression_matches_baseline_at_every_scale_and_sampling() {
     for &(base, progressive, restart) in PAIRS {
         for stream in [progressive, restart] {
-            let (stream_head, base_head) = (header(stream).unwrap(), header(base).unwrap());
+            let (stream_head, base_head) = (
+                header(&UNLIMITED, stream).unwrap(),
+                header(&UNLIMITED, base).unwrap(),
+            );
             assert!(stream_head.progressive && !base_head.progressive);
             assert_eq!(
                 Header {
@@ -49,17 +54,23 @@ fn libjpeg_progression_matches_baseline_at_every_scale_and_sampling() {
                 base_head
             );
             for scale in [Scale::Full, Scale::Half, Scale::Quarter, Scale::Eighth] {
-                assert_eq!(decode(stream, scale).unwrap(), decode(base, scale).unwrap());
+                assert_eq!(
+                    decode(&UNLIMITED, stream, scale).unwrap(),
+                    decode(&UNLIMITED, base, scale).unwrap()
+                );
             }
         }
     }
     // No padded dummy blocks in 4:4:4: callback order and every coefficient
     // are exactly those of the independently encoded baseline stream.
     let mut expected = Vec::new();
-    decode_with(PAIRS[1].0, Scale::Full, &mut |b| expected.push(*b)).unwrap();
+    decode_with(&UNLIMITED, PAIRS[1].0, Scale::Full, &mut |b| {
+        expected.push(*b)
+    })
+    .unwrap();
     for stream in [PAIRS[1].1, PAIRS[1].2] {
         let mut actual = Vec::new();
-        decode_with(stream, Scale::Full, &mut |b| actual.push(*b)).unwrap();
+        decode_with(&UNLIMITED, stream, Scale::Full, &mut |b| actual.push(*b)).unwrap();
         assert_eq!(actual, expected);
     }
 }
@@ -70,7 +81,10 @@ fn every_truncation_is_an_error_and_entropy_mutations_never_panic() {
         for source in [stream, restart] {
             let stride = if fixture == 0 { 1 } else { 31 };
             for end in (0..source.len()).step_by(stride) {
-                assert!(decode(&source[..end], Scale::Eighth).is_err(), "cut {end}");
+                assert!(
+                    decode(&UNLIMITED, &source[..end], Scale::Eighth).is_err(),
+                    "cut {end}"
+                );
             }
             // Change entropy bytes only: retain small declared dimensions.
             let mut mutated = source.to_vec();
@@ -82,7 +96,7 @@ fn every_truncation_is_an_error_and_entropy_mutations_never_panic() {
                     continue;
                 }
                 mutated[pos] ^= 0x55;
-                if let Ok(image) = decode(&mutated, Scale::Eighth) {
+                if let Ok(image) = decode(&UNLIMITED, &mutated, Scale::Eighth) {
                     assert!(image.is_consistent());
                 }
                 mutated[pos] = source[pos];
@@ -123,7 +137,7 @@ fn ended(mut out: Vec<u8>) -> Vec<u8> {
 fn progression_validation_and_partial_spectral_images() {
     let mut dc = tiny();
     scan(&mut dc, 0, 0, 0, 0, 0x7f);
-    assert!(decode(&ended(dc.clone()), Scale::Full)
+    assert!(decode(&UNLIMITED, &ended(dc.clone()), Scale::Full)
         .unwrap()
         .data
         .iter()
@@ -139,18 +153,30 @@ fn progression_validation_and_partial_spectral_images() {
     ] {
         let mut out = dc.clone();
         scan(&mut out, ss, se, ah, al, 0x7f);
-        assert_eq!(decode(&ended(out), Scale::Full), Err(Error::Scan));
+        assert_eq!(
+            decode(&UNLIMITED, &ended(out), Scale::Full),
+            Err(Error::Scan)
+        );
     }
     let mut out = tiny();
     scan(&mut out, 1, 63, 0, 0, 0x7f);
-    assert_eq!(decode(&ended(out), Scale::Full), Err(Error::Scan));
+    assert_eq!(
+        decode(&UNLIMITED, &ended(out), Scale::Full),
+        Err(Error::Scan)
+    );
     let mut out = dc.clone();
     scan(&mut out, 1, 20, 0, 1, 0x7f);
     scan(&mut out, 10, 30, 0, 0, 0x7f);
-    assert_eq!(decode(&ended(out), Scale::Full), Err(Error::Scan));
+    assert_eq!(
+        decode(&UNLIMITED, &ended(out), Scale::Full),
+        Err(Error::Scan)
+    );
     // An unread whole byte must not be treated as padding.
     dc.extend([0, 0]);
-    assert_eq!(decode(&ended(dc), Scale::Full), Err(Error::Scan));
+    assert_eq!(
+        decode(&UNLIMITED, &ended(dc), Scale::Full),
+        Err(Error::Scan)
+    );
 }
 
 #[test]
@@ -165,13 +191,16 @@ fn scan_and_metadata_budgets_are_enforced() {
             scan(&mut out, k, k, ah, ah - 1, 0x7f);
         }
     }
-    assert_eq!(decode(&ended(out), Scale::Eighth), Err(Error::Limit));
+    assert_eq!(
+        decode(&UNLIMITED, &ended(out), Scale::Eighth),
+        Err(Error::Limit)
+    );
     let mut out = vec![0xff, 0xd8];
     for _ in 0..td_jpeg::MAX_SEGMENTS {
         segment(&mut out, 0xfe, &[]);
     }
     out.extend(&tiny()[2..]);
-    assert_eq!(header(&out), Err(Error::Limit));
+    assert_eq!(header(&UNLIMITED, &out), Err(Error::Limit));
 }
 
 fn ac_symbol(out: &mut Vec<u8>, symbol: u8) {
@@ -188,13 +217,19 @@ fn eob_runs_and_zrl_must_fit_the_scan() {
         scan(&mut out, 0, 0, 0, 0, 0x7f);
         ac_symbol(&mut out, symbol);
         scan(&mut out, 1, end, 0, 0, entropy);
-        assert_eq!(decode(&ended(out), Scale::Full), Err(Error::Run));
+        assert_eq!(
+            decode(&UNLIMITED, &ended(out), Scale::Full),
+            Err(Error::Run)
+        );
     }
     let source = PAIRS[2].2;
     let rst = source.windows(2).position(|w| w == [0xff, 0xd0]).unwrap();
     let mut broken = source.to_vec();
     broken[rst + 1] = 0xd1;
-    assert_eq!(decode(&broken, Scale::Full), Err(Error::Restart));
+    assert_eq!(
+        decode(&UNLIMITED, &broken, Scale::Full),
+        Err(Error::Restart)
+    );
 }
 
 #[test]
@@ -212,7 +247,10 @@ fn quantiser_is_latched_and_dc_refinement_uses_twos_complement() {
     quant.extend([127; 64]);
     segment(&mut out, 0xdb, &quant);
     let mut coefficients = Vec::new();
-    decode_with(&ended(out), Scale::Eighth, &mut |b| coefficients.push(*b)).unwrap();
+    decode_with(&UNLIMITED, &ended(out), Scale::Eighth, &mut |b| {
+        coefficients.push(*b)
+    })
+    .unwrap();
     assert_eq!(coefficients[0][0], -1);
 }
 
@@ -231,6 +269,6 @@ fn coefficient_budget_is_checked_before_allocating_large_planes() {
     out.extend(&prefix[tables..]);
     scan(&mut out, 0, 0, 0, 0, 0x7f);
     let out = ended(out);
-    assert!(header(&out).is_ok());
-    assert_eq!(decode(&out, Scale::Eighth), Err(Error::Limit));
+    assert!(header(&UNLIMITED, &out).is_ok());
+    assert_eq!(decode(&UNLIMITED, &out, Scale::Eighth), Err(Error::Limit));
 }

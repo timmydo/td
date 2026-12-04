@@ -19,6 +19,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
+use td_photo::image::IMAGE_RESERVATIONS;
 
 use td_ui::driven::{self, Binding, Input, Outcome};
 use td_ui::finder;
@@ -470,7 +471,7 @@ fn describe(nef: &Nef, data: &[u8], out: &mut impl Write) -> io::Result<()> {
     }
     for p in &nef.previews {
         match data.get(p.offset..p.offset.saturating_add(p.len)) {
-            Some(bytes) => match td_jpeg::header(bytes) {
+            Some(bytes) => match td_jpeg::header(&IMAGE_RESERVATIONS, bytes) {
                 Ok(h) => writeln!(
                     out,
                     "preview: {}+{} {}x{} {} component(s) sampling {}x{}",
@@ -550,7 +551,7 @@ fn probe(path: &Path, rest: &[OsString]) -> Result<(), String> {
                 continue;
             };
             let started = Instant::now();
-            match td_jpeg::decode(bytes, td_jpeg::Scale::Full) {
+            match td_jpeg::decode(&IMAGE_RESERVATIONS, bytes, td_jpeg::Scale::Full) {
                 Ok(image) => writeln!(
                     out,
                     "preview-decode: {index} {}x{} fnv1a64 {:#018x}, {} ms",
@@ -1942,7 +1943,7 @@ fn choose_preview<'a>(
         let Some(bytes) = data.get(p.offset..p.offset.saturating_add(p.len)) else {
             continue;
         };
-        let Ok(header) = td_jpeg::header(bytes) else {
+        let Ok(header) = td_jpeg::header(&IMAGE_RESERVATIONS, bytes) else {
             continue;
         };
         let long = header.width.max(header.height);

@@ -16,6 +16,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+use td_photo::image::IMAGE_RESERVATIONS;
 
 use td_test_compositor::{remaining, write_until, Directory};
 use td_ui::control::{frame, Decoder};
@@ -296,7 +297,12 @@ fn preview_develop_reflects_the_sidecar() {
         .map(|entry| entry.unwrap().path())
         .find(|path| path.extension().is_some_and(|e| e == "jpg"))
         .unwrap();
-    let image = td_jpeg::decode(&std::fs::read(exported).unwrap(), td_jpeg::Scale::Full).unwrap();
+    let image = td_jpeg::decode(
+        &IMAGE_RESERVATIONS,
+        &std::fs::read(exported).unwrap(),
+        td_jpeg::Scale::Full,
+    )
+    .unwrap();
     assert!(
         image
             .data

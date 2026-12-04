@@ -24,11 +24,17 @@ use td_std::prelude::*;
 
 mod progressive;
 
-fn buffer<T>(capacity: usize) -> Result<Vec<T>, Error> {
-    td_alloc::with_capacity(capacity).map_err(|_| Error::Allocation)
+fn buffer<T>(admission: &impl td_alloc::Reservations, capacity: usize) -> Result<Vec<T>, Error> {
+    let mut out = Vec::new();
+    td_alloc::reserve_vec_exact(admission, &mut out, capacity).map_err(|_| Error::Allocation)?;
+    Ok(out)
 }
-fn filled<T: Copy>(len: usize, value: T) -> Result<Vec<T>, Error> {
-    td_alloc::filled(len, value).map_err(|_| Error::Allocation)
+fn filled<T: Copy>(
+    admission: &impl td_alloc::Reservations,
+    len: usize,
+    value: T,
+) -> Result<Vec<T>, Error> {
+    td_alloc::filled_vec(admission, len, value).map_err(|_| Error::Allocation)
 }
 
 /// The longest axis any RGB buffer here may have.
@@ -50,7 +56,11 @@ pub struct Rgb8 {
 impl Rgb8 {
     /// A black image, or `None` for a zero axis, one past `MAX_AXIS`, or
     /// more than `MAX_IMAGE_PIXELS`, or unavailable buffer memory.
-    pub fn new(width: usize, height: usize) -> Option<Self> {
+    pub fn new(
+        admission: &impl td_alloc::Reservations,
+        width: usize,
+        height: usize,
+    ) -> Option<Self> {
         if width == 0
             || height == 0
             || width > MAX_AXIS
@@ -62,7 +72,7 @@ impl Rgb8 {
         Some(Self {
             width,
             height,
-            data: filled(width * height * 3, 0).ok()?,
+            data: filled(admission, width * height * 3, 0).ok()?,
         })
     }
 
@@ -218,8 +228,8 @@ pub struct Header {
 }
 
 /// Reads the frame header of a baseline or progressive stream.
-pub fn header(data: &[u8]) -> Result<Header, Error> {
-    let parsed = parse(data, true)?;
+pub fn header(admission: &impl td_alloc::Reservations, data: &[u8]) -> Result<Header, Error> {
+    let parsed = parse(admission, data, true)?;
     let frame = parsed.frame;
     let first = frame.components.first().ok_or(Error::Components(0))?;
     Ok(Header {
@@ -232,8 +242,12 @@ pub fn header(data: &[u8]) -> Result<Header, Error> {
 }
 
 /// Decodes the stream to RGB at `scale`.
-pub fn decode(data: &[u8], scale: Scale) -> Result<Rgb8, Error> {
-    decode_with(data, scale, &mut |_| {})
+pub fn decode(
+    admission: &impl td_alloc::Reservations,
+    data: &[u8],
+    scale: Scale,
+) -> Result<Rgb8, Error> {
+    decode_with(admission, data, scale, &mut |_| {})
 }
 
 // --------------------------------------------------------------- segments
@@ -289,7 +303,11 @@ fn u16_at(data: &[u8], at: usize) -> Result<u16, Error> {
 
 /// Walks the marker segments up to the frame header (`header_only`) or the
 /// start of scan.
-fn parse(data: &[u8], header_only: bool) -> Result<Parsed, Error> {
+fn parse(
+    admission: &impl td_alloc::Reservations,
+    data: &[u8],
+    header_only: bool,
+) -> Result<Parsed, Error> {
     if data.len() > MAX_INPUT_BYTES {
         return Err(Error::Limit);
     }
@@ -336,12 +354,12 @@ fn parse(data: &[u8], header_only: bool) -> Result<Parsed, Error> {
         let segment = data.get(pos + 2..end).ok_or(Error::Truncated)?;
         match marker {
             0xDB => parse_quant(segment, &mut tables, &mut definitions)?,
-            0xC4 => parse_huffman(segment, &mut tables, &mut definitions)?,
+            0xC4 => parse_huffman(admission, segment, &mut tables, &mut definitions)?,
             0xC0..=0xC2 => {
                 if frame.is_some() {
                     return Err(Error::Segment);
                 }
-                let mut parsed = parse_frame(segment)?;
+                let mut parsed = parse_frame(admission, segment)?;
                 parsed.progressive = marker == 0xC2;
                 if header_only {
                     return Ok(Parsed {
@@ -369,10 +387,10 @@ fn parse(data: &[u8], header_only: bool) -> Result<Parsed, Error> {
                 let (scan, progression) = if frame.progressive {
                     (
                         Vec::new(),
-                        Some(progressive::scan(segment, &frame, &tables)?),
+                        Some(progressive::scan(admission, segment, &frame, &tables)?),
                     )
                 } else {
-                    (parse_scan(segment, &frame, &tables)?, None)
+                    (parse_scan(admission, segment, &frame, &tables)?, None)
                 };
                 return Ok(Parsed {
                     frame,
@@ -434,6 +452,7 @@ fn parse_quant(segment: &[u8], tables: &mut Tables, definitions: &mut usize) -> 
 }
 
 fn parse_huffman(
+    admission: &impl td_alloc::Reservations,
     segment: &[u8],
     tables: &mut Tables,
     definitions: &mut usize,
@@ -452,7 +471,7 @@ fn parse_huffman(
             .get(at + 17..at + 17 + total)
             .ok_or(Error::Segment)?;
         at += 17 + total;
-        let lut = Lut::build(counts, symbols)?;
+        let lut = Lut::build(admission, counts, symbols)?;
         let slot = match class {
             0 => tables.dc.get_mut(id),
             1 => tables.ac.get_mut(id),
@@ -463,7 +482,7 @@ fn parse_huffman(
     Ok(())
 }
 
-fn parse_frame(segment: &[u8]) -> Result<Frame, Error> {
+fn parse_frame(admission: &impl td_alloc::Reservations, segment: &[u8]) -> Result<Frame, Error> {
     let precision = *segment.first().ok_or(Error::Segment)?;
     if precision != 8 {
         return Err(Error::Precision(precision));
@@ -487,7 +506,7 @@ fn parse_frame(segment: &[u8]) -> Result<Frame, Error> {
     {
         return Err(refused);
     }
-    let mut components = buffer(usize::from(count))?;
+    let mut components = buffer(admission, usize::from(count))?;
     for k in 0..usize::from(count) {
         let id = *segment.get(6 + 3 * k).ok_or(Error::Segment)?;
         let hv = *segment.get(7 + 3 * k).ok_or(Error::Segment)?;
@@ -559,12 +578,17 @@ impl Frame {
     }
 }
 
-fn parse_scan(segment: &[u8], frame: &Frame, tables: &Tables) -> Result<Vec<ScanComponent>, Error> {
+fn parse_scan(
+    admission: &impl td_alloc::Reservations,
+    segment: &[u8],
+    frame: &Frame,
+    tables: &Tables,
+) -> Result<Vec<ScanComponent>, Error> {
     let count = usize::from(*segment.first().ok_or(Error::Segment)?);
     if count != frame.components.len() {
         return Err(Error::Scan);
     }
-    let mut scan = buffer(count)?;
+    let mut scan = buffer(admission, count)?;
     for k in 0..count {
         let id = *segment.get(1 + 2 * k).ok_or(Error::Segment)?;
         let td_ta = *segment.get(2 + 2 * k).ok_or(Error::Segment)?;
@@ -605,8 +629,12 @@ struct Lut {
 }
 
 impl Lut {
-    fn build(counts: &[u8; 16], symbols: &[u8]) -> Result<Self, Error> {
-        let mut entries = filled(1 << 16, 0u16)?;
+    fn build(
+        admission: &impl td_alloc::Reservations,
+        counts: &[u8; 16],
+        symbols: &[u8],
+    ) -> Result<Self, Error> {
+        let mut entries = filled(admission, 1 << 16, 0u16)?;
         let mut code: u32 = 0;
         let mut next = 0usize;
         for (i, count) in counts.iter().enumerate() {
@@ -1069,20 +1097,21 @@ struct Plane<'t> {
 /// coefficients (natural order, decode order) to `sink` on the way; the
 /// oracle tests hash them.
 pub fn decode_with(
+    admission: &impl td_alloc::Reservations,
     data: &[u8],
     scale: Scale,
     sink: &mut dyn FnMut(&[i32; 64]),
 ) -> Result<Rgb8, Error> {
-    let parsed = parse(data, false)?;
+    let parsed = parse(admission, data, false)?;
     if parsed.frame.progressive {
-        return progressive::decode(data, parsed, scale, sink);
+        return progressive::decode(admission, data, parsed, scale, sink);
     }
     let frame = &parsed.frame;
     let n = scale.n();
     let single = frame.components.len() == 1;
     let (hmax, vmax) = frame.max_sampling();
     let (mcus_x, mcus_y) = frame.mcu_grid();
-    let mut planes: Vec<Plane<'_>> = buffer(parsed.scan.len())?;
+    let mut planes: Vec<Plane<'_>> = buffer(admission, parsed.scan.len())?;
     for sc in &parsed.scan {
         let comp = frame.components.get(sc.index).ok_or(Error::Scan)?;
         let (bh, bv) = frame.blocks(comp);
@@ -1104,7 +1133,7 @@ pub fn decode_with(
         planes.push(Plane {
             width,
             height,
-            samples: filled(width * height, 0u8)?,
+            samples: filled(admission, width * height, 0u8)?,
             bh,
             bv,
             xshift: if single {
@@ -1170,7 +1199,7 @@ pub fn decode_with(
         }
     }
     bits.finish()?;
-    render(frame, scale, &planes, |plane, x, y| {
+    render(admission, frame, scale, &planes, |plane, x, y| {
         let px = (x >> plane.xshift).min(plane.width.saturating_sub(1));
         let py = (y >> plane.yshift).min(plane.height.saturating_sub(1));
         plane
@@ -1182,6 +1211,7 @@ pub fn decode_with(
 }
 
 fn render<T>(
+    admission: &impl td_alloc::Reservations,
     frame: &Frame,
     scale: Scale,
     planes: &[T],
@@ -1191,7 +1221,7 @@ fn render<T>(
     let mut image = Rgb8 {
         width: ow,
         height: oh,
-        data: filled(ow * oh * 3, 0)?,
+        data: filled(admission, ow * oh * 3, 0)?,
     };
     match planes {
         [grey] => {
@@ -1811,11 +1841,12 @@ mod tests {
 
     #[test]
     fn buffer_capacity_failure_is_an_allocation_error() {
+        let admission = td_alloc::Alloc::UNLIMITED;
         assert_eq!(
-            super::buffer::<u8>(usize::MAX),
+            super::buffer::<u8>(&admission, usize::MAX),
             Err(super::Error::Allocation)
         );
-        assert_eq!(super::filled(3, 7u8).unwrap(), [7, 7, 7]);
+        assert_eq!(super::filled(&admission, 3, 7u8).unwrap(), [7, 7, 7]);
     }
 
     use super::*;

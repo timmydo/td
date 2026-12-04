@@ -9,6 +9,8 @@
 //! The baseline encoder: round trips through the decoder, the same stream
 //! however its pieces run, its refusals, and the headers by their bytes.
 
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
 use std::sync::Mutex;
 
 use td_jpeg::{
@@ -64,7 +66,7 @@ fn assert_close(decoded: &Rgb8, expected: &Rgb8, tolerance: i32, what: &str) {
 }
 
 fn ramp(width: usize, height: usize) -> Rgb8 {
-    let mut image = Rgb8::new(width, height).unwrap();
+    let mut image = Rgb8::new(&UNLIMITED, width, height).unwrap();
     for y in 0..height {
         for x in 0..width {
             let i = (y * width + x) * 3;
@@ -77,7 +79,7 @@ fn ramp(width: usize, height: usize) -> Rgb8 {
 }
 
 fn noise(width: usize, height: usize, seed: u64) -> Rgb8 {
-    let mut image = Rgb8::new(width, height).unwrap();
+    let mut image = Rgb8::new(&UNLIMITED, width, height).unwrap();
     let mut s = seed;
     for v in image.data.iter_mut() {
         *v = (lcg(&mut s) >> 8) as u8;
@@ -109,15 +111,15 @@ fn the_encoder_round_trips_through_the_decoder() {
     ] {
         let image = ramp(w, h);
         let bytes = encode(&image, QUALITY, 3);
-        let head = header(&bytes).unwrap();
+        let head = header(&UNLIMITED, &bytes).unwrap();
         assert_eq!((head.width, head.height), (w, h));
-        let decoded = decode(&bytes, Scale::Full).unwrap();
+        let decoded = decode(&UNLIMITED, &bytes, Scale::Full).unwrap();
         assert_close(&decoded, &image, 12, &format!("ramp {w}x{h}"));
         // At the top quality the tables are all ones and the round trip is
         // within the colour transform's rounding, noise included.
         let image = noise(w, h, 0x5eed + w as u64);
         let bytes = encode(&image, 100, 2);
-        let decoded = decode(&bytes, Scale::Full).unwrap();
+        let decoded = decode(&UNLIMITED, &bytes, Scale::Full).unwrap();
         assert_close(&decoded, &image, 4, &format!("noise {w}x{h}"));
     }
     // It compresses: a smooth frame at the export quality is a small
@@ -132,7 +134,7 @@ fn the_encoder_round_trips_through_the_decoder() {
     for px in grey.data.as_chunks_mut::<3>().0 {
         *px = [px[0]; 3];
     }
-    let decoded = decode(&encode(&grey, QUALITY, 1), Scale::Full).unwrap();
+    let decoded = decode(&UNLIMITED, &encode(&grey, QUALITY, 1), Scale::Full).unwrap();
     assert!(decoded
         .data
         .as_chunks::<3>()
@@ -145,8 +147,8 @@ fn the_encoder_round_trips_through_the_decoder() {
     // the decoder both, and the frame decodes to exactly black. (The
     // clamp itself is pinned by `forward`'s unit test; the transform lands
     // on -1024 here without it.)
-    let black = Rgb8::new(16, 16).unwrap();
-    let decoded = decode(&encode(&black, 100, 1), Scale::Full).unwrap();
+    let black = Rgb8::new(&UNLIMITED, 16, 16).unwrap();
+    let decoded = decode(&UNLIMITED, &encode(&black, 100, 1), Scale::Full).unwrap();
     assert_eq!(decoded, black);
 }
 
@@ -192,8 +194,8 @@ fn the_encoder_carries_exif_after_the_jfif_segment() {
     assert_eq!(&with[30..30 + tiff.len()], &tiff[..]);
     assert_eq!(&with[22 + app1_len..], &plain[20..]);
     assert_eq!(
-        decode(&with, Scale::Full).unwrap().data,
-        decode(&plain, Scale::Full).unwrap().data
+        decode(&UNLIMITED, &with, Scale::Full).unwrap().data,
+        decode(&UNLIMITED, &plain, Scale::Full).unwrap().data
     );
     assert_eq!(
         Encoder::with_exif(8, 8, QUALITY, &vec![0; MAX_EXIF + 1])

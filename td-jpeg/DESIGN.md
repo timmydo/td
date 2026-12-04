@@ -11,11 +11,11 @@ starts a thread.
 
 ## Public surface
 
-- `header(bytes) -> Result<Header, Error>`: the frame's width, height,
+- `header(admission, bytes) -> Result<Header, Error>`: the frame's width, height,
   components, luma sampling and whether it is progressive, read without
   decoding, so a consumer reckons its peak (only a progressive frame
   holds its coefficients whole).
-- `decode(bytes, Scale) -> Result<Rgb8, Error>`, and `decode_with`, which
+- `decode(admission, bytes, Scale) -> Result<Rgb8, Error>`, and `decode_with`, which
   also hands each block's coefficients to a sink for the oracle tests:
   the frame at `Scale::Full`, `Half`, `Quarter` or `Eighth`;
   `Scale::covering(width, height, long_edge)` and `scaled(axis, scale)`.
@@ -120,6 +120,8 @@ its admitted output is at most 16 Mi pixels, so samples plus RGB need at most
 has released its planes. The coefficient/plane phase is the larger bound,
 192 MiB, equal to the PNG decoding allowance. The four scales reduce sample
 storage; they do not reduce the progressive coefficient-storage requirement.
+The caller's reservation policy admits header metadata, Huffman tables,
+scan and coefficient storage, rendered pixels and `Rgb8::new` storage.
 Decoder buffers reserve fallibly; allocation failures return `Error::Allocation`
 (or `None` from `Rgb8::new`) without allocating diagnostics.
 There is no incremental rendering API and no file, thread or other ambient

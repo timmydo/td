@@ -22,6 +22,7 @@ use td_photo::develop::{
     Params, Region, Source, Viewport, Zoom, CENTRE_UNIT, HALF_ZOOM, LIGHTING_ANCHOR, ZOOM_STEPS,
 };
 use td_photo::image::Rgb8;
+use td_photo::image::IMAGE_RESERVATIONS;
 use td_photo::look::Look;
 use td_photo::nef::{Cfa, Crop, Decoded};
 
@@ -848,27 +849,27 @@ fn ppm_writer_emits_the_binary_header() {
         data: vec![0; 3],
     };
     assert!(td_photo::image::write_ppm(&broken, &mut Vec::new()).is_err());
-    assert!(Rgb8::new(usize::MAX, 2).is_none());
-    assert_eq!(Rgb8::new(2, 2).unwrap().data.len(), 12);
+    assert!(Rgb8::new(&IMAGE_RESERVATIONS, usize::MAX, 2).is_none());
+    assert_eq!(Rgb8::new(&IMAGE_RESERVATIONS, 2, 2).unwrap().data.len(), 12);
 }
 
 #[test]
 fn image_buffers_are_bounded_and_checked() {
     use td_photo::image::MAX_AXIS;
-    assert!(Rgb8::new(0, 1).is_none());
-    assert!(Rgb8::new(1, 0).is_none());
-    assert!(Rgb8::new(MAX_AXIS + 1, 1).is_none());
-    assert!(Rgb8::new(1, MAX_AXIS + 1).is_none());
+    assert!(Rgb8::new(&IMAGE_RESERVATIONS, 0, 1).is_none());
+    assert!(Rgb8::new(&IMAGE_RESERVATIONS, 1, 0).is_none());
+    assert!(Rgb8::new(&IMAGE_RESERVATIONS, MAX_AXIS + 1, 1).is_none());
+    assert!(Rgb8::new(&IMAGE_RESERVATIONS, 1, MAX_AXIS + 1).is_none());
     // Within the axis ceiling but past the pixel budget.
-    assert!(Rgb8::new(MAX_AXIS, MAX_AXIS).is_none());
-    assert!(Rgb8::new(MAX_AXIS, 4097).is_none());
+    assert!(Rgb8::new(&IMAGE_RESERVATIONS, MAX_AXIS, MAX_AXIS).is_none());
+    assert!(Rgb8::new(&IMAGE_RESERVATIONS, MAX_AXIS, 4097).is_none());
     assert!(!Rgb8 {
         width: MAX_AXIS,
         height: 4097,
         data: vec![],
     }
     .is_consistent());
-    let edge = Rgb8::new(MAX_AXIS, 1).unwrap();
+    let edge = Rgb8::new(&IMAGE_RESERVATIONS, MAX_AXIS, 1).unwrap();
     assert!(edge.is_consistent());
     assert_eq!(edge.data.len(), MAX_AXIS * 3);
     assert_eq!(edge.pixel(MAX_AXIS - 1, 0), Some([0, 0, 0]));
@@ -1401,7 +1402,8 @@ fn export_bands_concatenate_to_the_whole_at_every_orientation() {
                 );
             }
             for rows in [1usize, 3, 8, 64] {
-                let mut joined = Rgb8::new(export.width, export.height).unwrap();
+                let mut joined =
+                    Rgb8::new(&IMAGE_RESERVATIONS, export.width, export.height).unwrap();
                 joined.data.clear();
                 let mut first = 0;
                 while first < export.height {

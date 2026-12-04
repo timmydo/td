@@ -4,6 +4,8 @@
 
 use std::io::{self, Write};
 
+pub static IMAGE_RESERVATIONS: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
 pub use td_jpeg::{Rgb8, MAX_AXIS, MAX_IMAGE_PIXELS};
 
 /// Reads a binary `P6` PPM with a 255 maximum in the exact shape
@@ -25,7 +27,7 @@ pub fn read_ppm(bytes: &[u8]) -> Option<Rgb8> {
     if rest.len() != expected {
         return None;
     }
-    let mut image = Rgb8::new(width, height)?;
+    let mut image = Rgb8::new(&IMAGE_RESERVATIONS, width, height)?;
     image.data.copy_from_slice(rest);
     Some(image)
 }
@@ -113,7 +115,7 @@ impl Shrink {
         if out_width == 0 || out_height == 0 || out_width > width || out_height > height {
             return None;
         }
-        Rgb8::new(out_width, 1)?;
+        Rgb8::new(&IMAGE_RESERVATIONS, out_width, 1)?;
         (width as u64).checked_mul(height as u64)?;
         Some(Shrink {
             width,
@@ -208,7 +210,7 @@ impl Shrink {
         let height = out.len() / (self.out_width * 3);
         // The rows are counted done above, so a buffer refused here (none
         // is, under a band and a row of the ceiling) is a fault, not none.
-        let Some(mut rows) = Rgb8::new(self.out_width, height) else {
+        let Some(mut rows) = Rgb8::new(&IMAGE_RESERVATIONS, self.out_width, height) else {
             return Some(Err(()));
         };
         rows.data = out;
@@ -221,7 +223,7 @@ mod tests {
     use super::*;
 
     fn image(width: usize, height: usize, at: impl Fn(usize, usize) -> [u8; 3]) -> Rgb8 {
-        let mut image = Rgb8::new(width, height).unwrap();
+        let mut image = Rgb8::new(&IMAGE_RESERVATIONS, width, height).unwrap();
         for y in 0..height {
             for x in 0..width {
                 image.data[(y * width + x) * 3..][..3].copy_from_slice(&at(x, y));
@@ -272,7 +274,7 @@ mod tests {
             first += height;
         }
         assert_eq!(shrink.done(), out_height);
-        let mut out = Rgb8::new(out_width, out_height).unwrap();
+        let mut out = Rgb8::new(&IMAGE_RESERVATIONS, out_width, out_height).unwrap();
         out.data = data;
         assert!(out.is_consistent());
         out

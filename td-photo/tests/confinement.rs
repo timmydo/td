@@ -109,12 +109,12 @@ fn the_crate_forbids_unsafe_and_includes_nothing() {
 fn the_manifest_declares_the_calendar_the_decoder_and_the_toolkit_and_joins_the_gate() {
     let manifest = read("Cargo.toml");
     assert!(manifest.contains("[workspace]\n"), "own workspace root");
-    // The four siblings, in the one spelling the lock guard admits.
+    // The five siblings, in the one spelling the lock guard admits.
     assert!(
         manifest.contains(
-            "\n[dependencies]\ntd-av1 = { path = \"../td-av1\" }\ntd-civil = { path = \"../td-civil\" }\ntd-jpeg = { path = \"../td-jpeg\" }\ntd-ui = { path = \"../td-ui\" }\n"
+            "\n[dependencies]\ntd-alloc = { path = \"../td-alloc\" }\ntd-av1 = { path = \"../td-av1\" }\ntd-civil = { path = \"../td-civil\" }\ntd-jpeg = { path = \"../td-jpeg\" }\ntd-ui = { path = \"../td-ui\" }\n"
         ),
-        "the AV1 arithmetic, civil calendar, JPEG decoder and toolkit by path"
+        "the allocation policy, AV1 arithmetic, civil calendar, JPEG decoder and toolkit by path"
     );
     // And the file helpers and the native harness, for the tests alone.
     assert!(
@@ -123,7 +123,7 @@ fn the_manifest_declares_the_calendar_the_decoder_and_the_toolkit_and_joins_the_
         ),
         "the file helpers and the native harness by path, for the tests"
     );
-    assert_eq!(manifest.matches("path =").count(), 6, "six dependencies");
+    assert_eq!(manifest.matches("path =").count(), 7, "seven dependencies");
     assert_eq!(manifest.matches("[dependencies]").count(), 1);
     assert_eq!(manifest.matches("[dev-dependencies]").count(), 1);
     assert!(!manifest.contains("[build-dependencies]"));

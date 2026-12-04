@@ -11,7 +11,12 @@ pub(super) struct Scan {
     al: u8,
 }
 
-pub(super) fn scan(data: &[u8], frame: &Frame, tables: &Tables) -> Result<Scan, Error> {
+pub(super) fn scan(
+    admission: &impl td_alloc::Reservations,
+    data: &[u8],
+    frame: &Frame,
+    tables: &Tables,
+) -> Result<Scan, Error> {
     let count = usize::from(*data.first().ok_or(Error::Segment)?);
     if count == 0 || count > frame.components.len() || data.len() != 4 + 2 * count {
         return Err(Error::Scan);
@@ -31,7 +36,7 @@ pub(super) fn scan(data: &[u8], frame: &Frame, tables: &Tables) -> Result<Scan, 
     {
         return Err(Error::Scan);
     }
-    let mut components: Vec<ScanComponent> = buffer(count)?;
+    let mut components: Vec<ScanComponent> = buffer(admission, count)?;
     for k in 0..count {
         let id = *data.get(1 + 2 * k).ok_or(Error::Segment)?;
         let selectors = *data.get(2 + 2 * k).ok_or(Error::Segment)?;
@@ -82,7 +87,10 @@ struct ComponentData {
     samples: Vec<u8>,
 }
 
-fn planes(frame: &Frame) -> Result<Vec<ComponentData>, Error> {
+fn planes(
+    admission: &impl td_alloc::Reservations,
+    frame: &Frame,
+) -> Result<Vec<ComponentData>, Error> {
     let (mx, my) = frame.mcu_grid();
     let (hm, vm) = frame.max_sampling();
     let single = frame.components.len() == 1;
@@ -98,11 +106,11 @@ fn planes(frame: &Frame) -> Result<Vec<ComponentData>, Error> {
     if total > MAX_PROGRESSIVE_COEFFICIENTS {
         return Err(Error::Limit);
     }
-    let mut result = buffer(frame.components.len())?;
+    let mut result = buffer(admission, frame.components.len())?;
     for c in &frame.components {
         let (bh, bv) = frame.blocks(c);
         result.push(ComponentData {
-            blocks: filled(mx * my * bh * bv, [0; 64])?,
+            blocks: filled(admission, mx * my * bh * bv, [0; 64])?,
             stride: mx * bh,
             rows: my * bv,
             actual_width: if single {
@@ -129,12 +137,13 @@ fn planes(frame: &Frame) -> Result<Vec<ComponentData>, Error> {
 }
 
 pub(super) fn decode(
+    admission: &impl td_alloc::Reservations,
     data: &[u8],
     mut parsed: Parsed,
     scale: Scale,
     sink: &mut dyn FnMut(&[i32; 64]),
 ) -> Result<Rgb8, Error> {
-    let mut planes = planes(&parsed.frame)?;
+    let mut planes = planes(admission, &parsed.frame)?;
     let mut scans = 0usize;
     let mut work = 0usize;
     let mut current = parsed.progression.take().ok_or(Error::Scan)?;
@@ -199,7 +208,7 @@ pub(super) fn decode(
                 {
                     return Err(Error::Scan);
                 }
-                return finish(&parsed.frame, scale, planes, sink);
+                return finish(admission, &parsed.frame, scale, planes, sink);
             }
             if marker == 0 || marker == 0xd8 || (0xd0..=0xd7).contains(&marker) {
                 return Err(Error::Scan);
@@ -213,11 +222,16 @@ pub(super) fn decode(
             pos = end;
             match marker {
                 0xdb => parse_quant(segment, &mut parsed.tables, &mut parsed.definitions)?,
-                0xc4 => parse_huffman(segment, &mut parsed.tables, &mut parsed.definitions)?,
+                0xc4 => parse_huffman(
+                    admission,
+                    segment,
+                    &mut parsed.tables,
+                    &mut parsed.definitions,
+                )?,
                 0xdd if segment.len() == 2 => parsed.restart = usize::from(u16_at(segment, 0)?),
                 0xdd => return Err(Error::Segment),
                 0xda => {
-                    current = scan(segment, &parsed.frame, &parsed.tables)?;
+                    current = scan(admission, segment, &parsed.frame, &parsed.tables)?;
                     break;
                 }
                 0xc0..=0xcf | 0xde | 0xdf => return Err(Error::Unsupported(marker)),
@@ -452,6 +466,7 @@ fn ac_refine(
 }
 
 fn finish(
+    admission: &impl td_alloc::Reservations,
     frame: &Frame,
     scale: Scale,
     mut planes: Vec<ComponentData>,
@@ -459,7 +474,7 @@ fn finish(
 ) -> Result<Rgb8, Error> {
     let n = scale.n();
     for p in &mut planes {
-        p.samples = filled(p.stride * p.rows * n * n, 0)?;
+        p.samples = filled(admission, p.stride * p.rows * n * n, 0)?;
     }
     let (mx, my) = frame.mcu_grid();
     let mut block = [0i32; 64];
@@ -498,7 +513,7 @@ fn finish(
     for p in &mut planes {
         p.blocks = Vec::new();
     }
-    render(frame, scale, &planes, |p, x, y| {
+    render(admission, frame, scale, &planes, |p, x, y| {
         p.samples
             .get((y >> p.yshift) * p.stride * n + (x >> p.xshift))
             .copied()

@@ -91,7 +91,8 @@ unbounded read.
 
 Production code has no `unwrap`, `expect`, panics or panicking indexing;
 the crate root forbids `unsafe`, and its confinement tests pin that
-td-ui, td-civil (the calendar the EXIF date is checked against) and
+td-ui, td-civil (the calendar the EXIF date is checked against),
+td-alloc (the unlimited reservation policy for photo buffers),
 td-jpeg (the preview decoder and the export encoder), and td-av1 (shared
 AV1 coding and arithmetic) are its only
 dependencies and which files name which of td-ui's modules.
@@ -2390,13 +2391,13 @@ thumbnail is not ready paints a neutral placeholder and its name, never blocks.
 - The decoded sample of the 14-bit lossless tree is what dcraw decodes;
   the pinned real-frame fixture is the oracle and a change that moves it
   is a codec change.
-- No `unsafe`, no dependency other than td-ui, td-civil and td-jpeg, no
+- No `unsafe`, no dependency other than td-alloc, td-av1, td-ui, td-civil and td-jpeg, no
   `include!`, no build script.
 
 ## Test contract
 
 `tests/confinement.rs` pins the source inventory, that the crate root
-forbids `unsafe`, that the manifest declares td-ui, td-civil and td-jpeg
+forbids `unsafe`, that the manifest declares td-alloc, td-av1, td-ui, td-civil and td-jpeg
 as its only dependencies (and a pure module names only td-civil's month
 length), the native case and the trusted test root
 (the window binds its control socket under the harness's directory in

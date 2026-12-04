@@ -12,6 +12,7 @@
 //! and every refusal DESIGN.md names is exercised.
 
 use std::path::Path;
+use td_photo::image::IMAGE_RESERVATIONS;
 
 use td_photo::nef::{
     self, Cfa, Channel, Crop, Decoded, Error, HuffmanParams, COMPRESSION_NIKON, COMPRESSION_NONE,
@@ -2109,7 +2110,7 @@ fn the_command_line_exports_into_the_rolls_folder() {
     assert!(stdout.contains("DSC_0001.jpg"), "{stdout}");
     assert_eq!(listing(), ["DSC_0001.jpg"]);
     let first = std::fs::read(exported.join("DSC_0001.jpg")).unwrap();
-    let decoded = td_jpeg::decode(&first, td_jpeg::Scale::Full).unwrap();
+    let decoded = td_jpeg::decode(&IMAGE_RESERVATIONS, &first, td_jpeg::Scale::Full).unwrap();
     assert_eq!((decoded.width, decoded.height), (60, 28));
     // Against the in-process export of the same frame, whole, at the
     // camera's white balance and defaults: the verb is the pipeline the
@@ -2190,6 +2191,7 @@ fn the_command_line_exports_into_the_rolls_folder() {
     assert!(ok, "{stderr}");
     assert!(stdout.contains("DSC_0001-4.jpg"), "{stdout}");
     let brighter = td_jpeg::decode(
+        &IMAGE_RESERVATIONS,
         &std::fs::read(exported.join("DSC_0001-4.jpg")).unwrap(),
         td_jpeg::Scale::Full,
     )
@@ -2200,6 +2202,7 @@ fn the_command_line_exports_into_the_rolls_folder() {
     assert!(ok, "{stderr}");
     assert!(stdout.contains("DSC_0001-5.jpg"), "{stdout}");
     let mono = td_jpeg::decode(
+        &IMAGE_RESERVATIONS,
         &std::fs::read(exported.join("DSC_0001-5.jpg")).unwrap(),
         td_jpeg::Scale::Full,
     )
@@ -2211,6 +2214,7 @@ fn the_command_line_exports_into_the_rolls_folder() {
     assert!(ok, "{stderr}");
     assert!(stdout.contains("DSC_0001-6.jpg"), "{stdout}");
     let steep = td_jpeg::decode(
+        &IMAGE_RESERVATIONS,
         &std::fs::read(exported.join("DSC_0001-6.jpg")).unwrap(),
         td_jpeg::Scale::Full,
     )
@@ -2235,6 +2239,7 @@ fn the_command_line_exports_into_the_rolls_folder() {
     assert!(ok, "{stderr}");
     assert!(stdout.contains("DSC_0001-7.jpg"), "{stdout}");
     let lifted = td_jpeg::decode(
+        &IMAGE_RESERVATIONS,
         &std::fs::read(exported.join("DSC_0001-7.jpg")).unwrap(),
         td_jpeg::Scale::Full,
     )
@@ -2251,6 +2256,7 @@ fn the_command_line_exports_into_the_rolls_folder() {
     assert!(ok, "{stderr}");
     assert!(stdout.contains("DSC_0001-8.jpg"), "{stdout}");
     let clearer = td_jpeg::decode(
+        &IMAGE_RESERVATIONS,
         &std::fs::read(exported.join("DSC_0001-8.jpg")).unwrap(),
         td_jpeg::Scale::Full,
     )
@@ -2262,6 +2268,7 @@ fn the_command_line_exports_into_the_rolls_folder() {
     assert!(ok, "{stderr}");
     assert!(stdout.contains("DSC_0001-9.jpg"), "{stdout}");
     let lit = td_jpeg::decode(
+        &IMAGE_RESERVATIONS,
         &std::fs::read(exported.join("DSC_0001-9.jpg")).unwrap(),
         td_jpeg::Scale::Full,
     )
@@ -2618,8 +2625,10 @@ fn the_thumb_verb_and_the_cache_follow_the_rules() {
         stdout.contains("thumbnail 120x160 from preview 0 (160x120)"),
         "{stdout}"
     );
-    let expected =
-        td_photo::develop::orient(td_jpeg::decode(&jpeg, td_jpeg::Scale::Full).unwrap(), 6);
+    let expected = td_photo::develop::orient(
+        td_jpeg::decode(&IMAGE_RESERVATIONS, &jpeg, td_jpeg::Scale::Full).unwrap(),
+        6,
+    );
     let got = std::fs::read(&out6).unwrap();
     assert_eq!(&got["P6\n120 160\n255\n".len()..], &expected.data[..]);
 
@@ -2683,6 +2692,7 @@ fn the_command_line_exports_at_a_quality_and_a_long_edge_and_every_pick() {
     };
     let decode = |name: &str| {
         td_jpeg::decode(
+            &IMAGE_RESERVATIONS,
             &std::fs::read(exported.join(name)).unwrap(),
             td_jpeg::Scale::Full,
         )

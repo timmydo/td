@@ -12,6 +12,8 @@
 //! hashes an independent Python transcription of T.81 produced; and every
 //! refusal DESIGN.md names is exercised.
 
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
 use std::path::Path;
 
 use td_jpeg::{self as jpeg, Error, Rgb8, Scale, MAX_PREVIEW_SAMPLES};
@@ -21,6 +23,46 @@ const ZIGZAG: [usize; 64] = [
     13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
+
+#[test]
+fn header_and_pixels_use_the_callers_reservations() {
+    let mut with_table = grey(8, 8, 1);
+    with_table.prefix = segment(0xc4, &dht_payload(0, 1, &dc_table()));
+    let bytes = with_table.encode();
+    let header = jpeg::header(&UNLIMITED, &bytes).unwrap();
+    td_alloc::with_reservation_limit(0, || {
+        assert_eq!(
+            jpeg::header(&td_alloc::Alloc::new(0), &bytes),
+            Err(Error::Allocation)
+        );
+        assert_eq!(jpeg::header(&UNLIMITED, &bytes).unwrap(), header);
+        for bytes in [
+            include_bytes!("fixtures/progressive/420-base.jpg").as_slice(),
+            include_bytes!("fixtures/progressive/420-prog.jpg").as_slice(),
+        ] {
+            let expected = jpeg::decode(&UNLIMITED, bytes, Scale::Full).unwrap();
+            let mut admitted = false;
+            for attempts in 0..512 {
+                match jpeg::decode_with(
+                    &td_alloc::Alloc::new(attempts),
+                    bytes,
+                    Scale::Full,
+                    &mut |_| {},
+                ) {
+                    Err(Error::Allocation) => {}
+                    Ok(image) => {
+                        assert!(attempts > 0);
+                        assert_eq!(image, expected);
+                        admitted = true;
+                        break;
+                    }
+                    Err(other) => panic!("unexpected JPEG refusal: {other:?}"),
+                }
+            }
+            assert!(admitted);
+        }
+    });
+}
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -623,7 +665,7 @@ fn reference(synth: &Synth, scale: Scale) -> Rgb8 {
     }
     let ow = (usize::from(synth.width) * n).div_ceil(8);
     let oh = (usize::from(synth.height) * n).div_ceil(8);
-    let mut image = Rgb8::new(ow, oh).unwrap();
+    let mut image = Rgb8::new(&UNLIMITED, ow, oh).unwrap();
     let at = |p: &Plane, x: usize, y: usize| -> f64 {
         f64::from(p.px[(y >> p.ys).min(p.h - 1) * p.w + (x >> p.xs).min(p.w - 1)])
     };
@@ -672,7 +714,7 @@ fn chroma_finer_than_luma_round_trips_exactly() {
         let file = s.encode();
         for scale in SCALES {
             assert_close(
-                &jpeg::decode(&file, scale).unwrap(),
+                &jpeg::decode(&UNLIMITED, &file, scale).unwrap(),
                 &reference(&s, scale),
                 0,
                 &format!("chroma {chroma:?} {w}x{h} {scale:?}"),
@@ -712,7 +754,7 @@ fn a_flat_grey_block_decodes_to_its_level_at_every_scale() {
     }];
     let file = s.encode();
     for scale in SCALES {
-        let image = jpeg::decode(&file, scale).unwrap();
+        let image = jpeg::decode(&UNLIMITED, &file, scale).unwrap();
         let n = scale.n();
         assert_eq!((image.width, image.height), (n, n), "{scale:?}");
         assert!(
@@ -722,7 +764,7 @@ fn a_flat_grey_block_decodes_to_its_level_at_every_scale() {
         );
     }
     assert_eq!(
-        jpeg::header(&file).unwrap(),
+        jpeg::header(&UNLIMITED, &file).unwrap(),
         jpeg::Header {
             width: 8,
             height: 8,
@@ -739,7 +781,7 @@ fn grey_frames_with_partial_blocks_round_trip_at_every_scale() {
         let s = grey(w, h, seed);
         let file = s.encode();
         for scale in SCALES {
-            let decoded = jpeg::decode(&file, scale).unwrap();
+            let decoded = jpeg::decode(&UNLIMITED, &file, scale).unwrap();
             assert_close(
                 &decoded,
                 &reference(&s, scale),
@@ -768,7 +810,7 @@ fn colour_frames_of_every_sampling_round_trip_with_restarts() {
         }
         let file = s.encode();
         for scale in SCALES {
-            let decoded = jpeg::decode(&file, scale).unwrap();
+            let decoded = jpeg::decode(&UNLIMITED, &file, scale).unwrap();
             assert_close(
                 &decoded,
                 &reference(&s, scale),
@@ -776,7 +818,7 @@ fn colour_frames_of_every_sampling_round_trip_with_restarts() {
                 &format!("{sampling:?} {w}x{h} restart {restart} {scale:?}"),
             );
         }
-        let header = jpeg::header(&file).unwrap();
+        let header = jpeg::header(&UNLIMITED, &file).unwrap();
         assert_eq!(
             (header.width, header.height),
             (usize::from(w), usize::from(h))
@@ -797,7 +839,7 @@ fn fill_bytes_and_application_segments_are_skipped() {
     prefix.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x05, b'h', b'i', b'!']);
     s.prefix = prefix;
     let file = s.encode();
-    let decoded = jpeg::decode(&file, Scale::Full).unwrap();
+    let decoded = jpeg::decode(&UNLIMITED, &file, Scale::Full).unwrap();
     assert_close(&decoded, &reference(&s, Scale::Full), 0, "prefixed");
 }
 
@@ -813,7 +855,7 @@ fn the_z8_thumbnail_decodes_to_the_oracles_hashes() {
     let data = thumb();
     assert_eq!(data.len(), 13063);
     assert_eq!(
-        jpeg::header(&data).unwrap(),
+        jpeg::header(&UNLIMITED, &data).unwrap(),
         jpeg::Header {
             width: 160,
             height: 120,
@@ -825,7 +867,7 @@ fn the_z8_thumbnail_decodes_to_the_oracles_hashes() {
     // Every dequantised coefficient, integer-exact.
     let mut coefficients = Vec::new();
     let mut blocks = 0usize;
-    let image = jpeg::decode_with(&data, Scale::Full, &mut |block: &[i32; 64]| {
+    let image = jpeg::decode_with(&UNLIMITED, &data, Scale::Full, &mut |block: &[i32; 64]| {
         blocks += 1;
         for c in block {
             coefficients.extend_from_slice(&c.to_le_bytes());
@@ -842,7 +884,7 @@ fn the_z8_thumbnail_decodes_to_the_oracles_hashes() {
         (Scale::Quarter, (40, 30), 0x7c9a6f6b601504ab),
         (Scale::Eighth, (20, 15), 0x8e6c3e050993ae30),
     ] {
-        let image = jpeg::decode(&data, scale).unwrap();
+        let image = jpeg::decode(&UNLIMITED, &data, scale).unwrap();
         assert_eq!((image.width, image.height), size, "{scale:?}");
         assert_eq!(fnv1a64(&image.data), hash, "{scale:?}");
     }
@@ -879,50 +921,71 @@ fn scales_cover_the_asked_long_edge_from_the_coarsest() {
 fn every_named_refusal_is_reported() {
     let good = grey(16, 16, 30);
     let file = good.encode();
-    assert!(jpeg::decode(&file, Scale::Full).is_ok());
+    assert!(jpeg::decode(&UNLIMITED, &file, Scale::Full).is_ok());
 
-    assert_eq!(jpeg::header(b"").unwrap_err(), Error::NotJpeg);
+    assert_eq!(jpeg::header(&UNLIMITED, b"").unwrap_err(), Error::NotJpeg);
     assert_eq!(
-        jpeg::header(b"\xff\xd8\x12\x34").unwrap_err(),
+        jpeg::header(&UNLIMITED, b"\xff\xd8\x12\x34").unwrap_err(),
         Error::NotJpeg
     );
-    assert_eq!(jpeg::header(b"P6\n1 1\n255\n").unwrap_err(), Error::NotJpeg);
-    assert_eq!(jpeg::header(b"\xff\xd8\xff").unwrap_err(), Error::Truncated);
     assert_eq!(
-        jpeg::header(b"\xff\xd8\xff\xd9").unwrap_err(),
+        jpeg::header(&UNLIMITED, b"P6\n1 1\n255\n").unwrap_err(),
+        Error::NotJpeg
+    );
+    assert_eq!(
+        jpeg::header(&UNLIMITED, b"\xff\xd8\xff").unwrap_err(),
+        Error::Truncated
+    );
+    assert_eq!(
+        jpeg::header(&UNLIMITED, b"\xff\xd8\xff\xd9").unwrap_err(),
         Error::Segment
     );
     assert_eq!(
-        jpeg::header(b"\xff\xd8\xff\xdb\x00\x01").unwrap_err(),
+        jpeg::header(&UNLIMITED, b"\xff\xd8\xff\xdb\x00\x01").unwrap_err(),
         Error::Segment
     );
     assert_eq!(
-        jpeg::header(b"\xff\xd8\xff\xdb\x00\x10\x00").unwrap_err(),
+        jpeg::header(&UNLIMITED, b"\xff\xd8\xff\xdb\x00\x10\x00").unwrap_err(),
         Error::Truncated
     );
 
     let mut s = good.clone();
     s.sof = 0xC3;
     assert_eq!(
-        jpeg::header(&s.encode()).unwrap_err(),
+        jpeg::header(&UNLIMITED, &s.encode()).unwrap_err(),
         Error::Unsupported(0xC3)
     );
     let mut s = good.clone();
     s.precision = 12;
-    assert_eq!(jpeg::header(&s.encode()).unwrap_err(), Error::Precision(12));
+    assert_eq!(
+        jpeg::header(&UNLIMITED, &s.encode()).unwrap_err(),
+        Error::Precision(12)
+    );
     let mut s = colour(16, 16, (1, 1), 31);
     s.comps.pop();
     s.comps.truncate(2);
-    assert_eq!(jpeg::header(&s.encode()).unwrap_err(), Error::Components(2));
+    assert_eq!(
+        jpeg::header(&UNLIMITED, &s.encode()).unwrap_err(),
+        Error::Components(2)
+    );
     let mut s = colour(16, 16, (1, 1), 31);
     s.comps[2].id = 1;
-    assert_eq!(jpeg::header(&s.encode()).unwrap_err(), Error::Components(3));
+    assert_eq!(
+        jpeg::header(&UNLIMITED, &s.encode()).unwrap_err(),
+        Error::Components(3)
+    );
     let mut s = good.clone();
     s.comps[0].h = 3;
-    assert_eq!(jpeg::header(&s.encode()).unwrap_err(), Error::Sampling);
+    assert_eq!(
+        jpeg::header(&UNLIMITED, &s.encode()).unwrap_err(),
+        Error::Sampling
+    );
     let mut s = good.clone();
     s.comps[0].v = 0;
-    assert_eq!(jpeg::header(&s.encode()).unwrap_err(), Error::Sampling);
+    assert_eq!(
+        jpeg::header(&UNLIMITED, &s.encode()).unwrap_err(),
+        Error::Sampling
+    );
     for (w, h) in [(0u16, 8u16), (8, 0), (16385, 8), (8, 16385), (16384, 8193)] {
         let mut s = good.clone();
         s.width = w;
@@ -930,7 +993,7 @@ fn every_named_refusal_is_reported() {
         // The header is refused before any scan is read.
         s.raw_scan = Some(Vec::new());
         assert_eq!(
-            jpeg::header(&s.encode()).unwrap_err(),
+            jpeg::header(&UNLIMITED, &s.encode()).unwrap_err(),
             Error::Axis {
                 width: usize::from(w),
                 height: usize::from(h)
@@ -956,7 +1019,7 @@ fn every_named_refusal_is_reported() {
         s.height = h;
         s.raw_scan = Some(Vec::new());
         assert_eq!(
-            jpeg::header(&s.encode()).unwrap_err(),
+            jpeg::header(&UNLIMITED, &s.encode()).unwrap_err(),
             Error::Axis {
                 width: usize::from(w),
                 height: usize::from(h)
@@ -968,7 +1031,7 @@ fn every_named_refusal_is_reported() {
     s.height = 9000;
     s.raw_scan = Some(Vec::new());
     assert_eq!(
-        jpeg::header(&s.encode()).unwrap_err(),
+        jpeg::header(&UNLIMITED, &s.encode()).unwrap_err(),
         Error::Axis {
             width: 9000,
             height: 9000
@@ -978,7 +1041,7 @@ fn every_named_refusal_is_reported() {
     s.width = 8256;
     s.height = 5504;
     s.raw_scan = Some(Vec::new());
-    let head = jpeg::header(&s.encode()).unwrap();
+    let head = jpeg::header(&UNLIMITED, &s.encode()).unwrap();
     assert_eq!(
         (head.width, head.height, head.sampling),
         (8256, 5504, (2, 1))
@@ -988,25 +1051,25 @@ fn every_named_refusal_is_reported() {
     let mut s = good.clone();
     s.tables = false;
     assert_eq!(
-        jpeg::decode(&s.encode(), Scale::Full).unwrap_err(),
+        jpeg::decode(&UNLIMITED, &s.encode(), Scale::Full).unwrap_err(),
         Error::Table
     );
     let mut s = good.clone();
     s.bad_dht = true;
     assert_eq!(
-        jpeg::decode(&s.encode(), Scale::Full).unwrap_err(),
+        jpeg::decode(&UNLIMITED, &s.encode(), Scale::Full).unwrap_err(),
         Error::Table
     );
     let mut s = good.clone();
     s.comps[0].tq = 1;
     assert_eq!(
-        jpeg::decode(&s.encode(), Scale::Full).unwrap_err(),
+        jpeg::decode(&UNLIMITED, &s.encode(), Scale::Full).unwrap_err(),
         Error::Table
     );
     let mut s = good.clone();
     s.quant[0][10] = 0;
     assert_eq!(
-        jpeg::decode(&s.encode(), Scale::Full).unwrap_err(),
+        jpeg::decode(&UNLIMITED, &s.encode(), Scale::Full).unwrap_err(),
         Error::Table
     );
 
@@ -1014,7 +1077,7 @@ fn every_named_refusal_is_reported() {
     let mut s = colour(16, 16, (1, 1), 32);
     s.scan_count = Some(1);
     assert_eq!(
-        jpeg::decode(&s.encode(), Scale::Full).unwrap_err(),
+        jpeg::decode(&UNLIMITED, &s.encode(), Scale::Full).unwrap_err(),
         Error::Scan
     );
 
@@ -1024,7 +1087,7 @@ fn every_named_refusal_is_reported() {
     for cut in [scan_start + 1, scan_start + 7, file.len() - 3] {
         let short = &file[..cut];
         assert_eq!(
-            jpeg::decode(short, Scale::Full).unwrap_err(),
+            jpeg::decode(&UNLIMITED, short, Scale::Full).unwrap_err(),
             Error::Truncated,
             "cut at {cut}"
         );
@@ -1033,7 +1096,7 @@ fn every_named_refusal_is_reported() {
     let mut early = file[..scan_start + 5].to_vec();
     early.extend_from_slice(&[0xFF, 0xD9]);
     assert_eq!(
-        jpeg::decode(&early, Scale::Full).unwrap_err(),
+        jpeg::decode(&UNLIMITED, &early, Scale::Full).unwrap_err(),
         Error::Truncated
     );
 
@@ -1047,7 +1110,7 @@ fn every_named_refusal_is_reported() {
         .unwrap();
     file[rst + 1] = 0xD9;
     assert_eq!(
-        jpeg::decode(&file, Scale::Full).unwrap_err(),
+        jpeg::decode(&UNLIMITED, &file, Scale::Full).unwrap_err(),
         Error::Restart
     );
     let mut s = good.clone();
@@ -1056,7 +1119,7 @@ fn every_named_refusal_is_reported() {
     // Remove the first restart marker entirely.
     file.drain(rst..rst + 2);
     assert_eq!(
-        jpeg::decode(&file, Scale::Full).unwrap_err(),
+        jpeg::decode(&UNLIMITED, &file, Scale::Full).unwrap_err(),
         Error::Restart
     );
 
@@ -1064,7 +1127,7 @@ fn every_named_refusal_is_reported() {
     let mut s = good.clone();
     s.raw_scan = Some(vec![0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00]);
     assert_eq!(
-        jpeg::decode(&s.encode(), Scale::Full).unwrap_err(),
+        jpeg::decode(&UNLIMITED, &s.encode(), Scale::Full).unwrap_err(),
         Error::Huffman
     );
 
@@ -1085,7 +1148,7 @@ fn every_named_refusal_is_reported() {
     let mut s = grey(8, 8, 33);
     s.raw_scan = Some(w.out);
     assert_eq!(
-        jpeg::decode(&s.encode(), Scale::Full).unwrap_err(),
+        jpeg::decode(&UNLIMITED, &s.encode(), Scale::Full).unwrap_err(),
         Error::Run
     );
 
@@ -1101,7 +1164,7 @@ fn every_named_refusal_is_reported() {
     let mut s = grey(8, 8, 33);
     s.raw_scan = Some(w.out);
     assert_eq!(
-        jpeg::decode(&s.encode(), Scale::Full).unwrap_err(),
+        jpeg::decode(&UNLIMITED, &s.encode(), Scale::Full).unwrap_err(),
         Error::Run
     );
 
@@ -1119,7 +1182,7 @@ fn every_named_refusal_is_reported() {
     s.ac = Some(reserved);
     s.raw_scan = Some(w.out);
     assert_eq!(
-        jpeg::decode(&s.encode(), Scale::Full).unwrap_err(),
+        jpeg::decode(&UNLIMITED, &s.encode(), Scale::Full).unwrap_err(),
         Error::Huffman
     );
 
@@ -1136,7 +1199,7 @@ fn every_named_refusal_is_reported() {
         w.flush();
         let mut s = grey(8, 8 * blocks, 33);
         s.raw_scan = Some(w.out);
-        let decoded = jpeg::decode(&s.encode(), Scale::Full);
+        let decoded = jpeg::decode(&UNLIMITED, &s.encode(), Scale::Full);
         assert_eq!(decoded.is_ok(), ok, "{blocks} blocks");
         if !ok {
             assert_eq!(decoded.unwrap_err(), Error::Huffman);
@@ -1154,13 +1217,13 @@ fn every_named_refusal_is_reported() {
     let mut wrong = file.clone();
     wrong[rst + 1] = 0xD1;
     assert_eq!(
-        jpeg::decode(&wrong, Scale::Full).unwrap_err(),
+        jpeg::decode(&UNLIMITED, &wrong, Scale::Full).unwrap_err(),
         Error::Restart
     );
     let mut extra = file.clone();
     extra.insert(rst, 0x12);
     assert_eq!(
-        jpeg::decode(&extra, Scale::Full).unwrap_err(),
+        jpeg::decode(&UNLIMITED, &extra, Scale::Full).unwrap_err(),
         Error::Restart
     );
 
@@ -1170,24 +1233,30 @@ fn every_named_refusal_is_reported() {
     let mut cut = file.clone();
     cut.truncate(eoi);
     assert_eq!(
-        jpeg::decode(&cut, Scale::Full).unwrap_err(),
+        jpeg::decode(&UNLIMITED, &cut, Scale::Full).unwrap_err(),
         Error::Truncated
     );
     let mut extra = file.clone();
     extra.insert(eoi, 0x12);
-    assert_eq!(jpeg::decode(&extra, Scale::Full).unwrap_err(), Error::Scan);
+    assert_eq!(
+        jpeg::decode(&UNLIMITED, &extra, Scale::Full).unwrap_err(),
+        Error::Scan
+    );
     let mut second = file.clone();
     second.truncate(eoi);
     second.extend_from_slice(&segment(0xDA, &[1, 1, 0, 0, 63, 0]));
     second.extend_from_slice(&[0xFF, 0xD9]);
-    assert_eq!(jpeg::decode(&second, Scale::Full).unwrap_err(), Error::Scan);
+    assert_eq!(
+        jpeg::decode(&UNLIMITED, &second, Scale::Full).unwrap_err(),
+        Error::Scan
+    );
     // Fill bytes before EOI are allowed, and what follows EOI is not read.
     let mut filled = file.clone();
     filled.insert(eoi, 0xFF);
     filled.extend_from_slice(b"trailing bytes");
     assert_eq!(
-        jpeg::decode(&filled, Scale::Full).unwrap().data,
-        jpeg::decode(&file, Scale::Full).unwrap().data
+        jpeg::decode(&UNLIMITED, &filled, Scale::Full).unwrap().data,
+        jpeg::decode(&UNLIMITED, &file, Scale::Full).unwrap().data
     );
 
     // A table whose last code is all ones (two one-bit codes).
@@ -1197,7 +1266,7 @@ fn every_named_refusal_is_reported() {
     s.dc = Some(table(counts, vec![0, 1]));
     s.raw_scan = Some(Vec::new());
     assert_eq!(
-        jpeg::decode(&s.encode(), Scale::Full).unwrap_err(),
+        jpeg::decode(&UNLIMITED, &s.encode(), Scale::Full).unwrap_err(),
         Error::Table
     );
 
@@ -1207,14 +1276,14 @@ fn every_named_refusal_is_reported() {
         let mut s = good.clone();
         s.prefix = segment(marker, &[0, 0, 0, 0]);
         assert_eq!(
-            jpeg::header(&s.encode()).unwrap_err(),
+            jpeg::header(&UNLIMITED, &s.encode()).unwrap_err(),
             Error::Unsupported(marker)
         );
     }
     let mut s = good.clone();
     s.prefix = segment(0xC0, &[8, 0, 16, 0, 16, 1, 1, 0x11, 0]);
     assert_eq!(
-        jpeg::decode(&s.encode(), Scale::Full).unwrap_err(),
+        jpeg::decode(&UNLIMITED, &s.encode(), Scale::Full).unwrap_err(),
         Error::Segment
     );
     assert_eq!(jpeg::MAX_TABLE_DEFINITIONS, 32);
@@ -1222,7 +1291,7 @@ fn every_named_refusal_is_reported() {
     for (copies, ok) in [(room, true), (room + 1, false)] {
         let mut s = good.clone();
         s.prefix = segment(0xC4, &dht_payload(0, 1, &dc)).repeat(copies);
-        let decoded = jpeg::decode(&s.encode(), Scale::Full);
+        let decoded = jpeg::decode(&UNLIMITED, &s.encode(), Scale::Full);
         assert_eq!(decoded.is_ok(), ok, "{copies} extra tables");
         if !ok {
             assert_eq!(decoded.unwrap_err(), Error::Table);
@@ -1237,22 +1306,29 @@ fn every_named_refusal_is_reported() {
         .position(|w| w[0] == 0xFF && w[1] == 0xDA)
         .unwrap();
     file.swap(sos + 5, sos + 7);
-    assert_eq!(jpeg::decode(&file, Scale::Full).unwrap_err(), Error::Scan);
+    assert_eq!(
+        jpeg::decode(&UNLIMITED, &file, Scale::Full).unwrap_err(),
+        Error::Scan
+    );
 
     // Accepted as baseline: SOF1 at 8 bits, and a lone component whose
     // sampling factors are not 1x1 (one block per MCU all the same).
-    let plain = jpeg::decode(&good.encode(), Scale::Full).unwrap();
+    let plain = jpeg::decode(&UNLIMITED, &good.encode(), Scale::Full).unwrap();
     let mut s = good.clone();
     s.sof = 0xC1;
     assert_eq!(
-        jpeg::decode(&s.encode(), Scale::Full).unwrap().data,
+        jpeg::decode(&UNLIMITED, &s.encode(), Scale::Full)
+            .unwrap()
+            .data,
         plain.data
     );
     let mut s = good.clone();
     s.comps[0].h = 2;
     s.comps[0].v = 2;
     assert_eq!(
-        jpeg::decode(&s.encode(), Scale::Full).unwrap().data,
+        jpeg::decode(&UNLIMITED, &s.encode(), Scale::Full)
+            .unwrap()
+            .data,
         plain.data
     );
 

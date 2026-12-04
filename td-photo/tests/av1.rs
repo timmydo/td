@@ -17,6 +17,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;
+use td_photo::image::IMAGE_RESERVATIONS;
 
 use td_photo::av1::{qindex, Encoder, Geometry, Reconstruction};
 use td_photo::avif;
@@ -680,7 +681,7 @@ fn compare_with_jpeg() {
         "/../td-jpeg/tests/fixtures/z8-thumb.jpg"
     ))
     .unwrap();
-    let source = td_jpeg::decode(&data, td_jpeg::Scale::Full).unwrap();
+    let source = td_jpeg::decode(&IMAGE_RESERVATIONS, &data, td_jpeg::Scale::Full).unwrap();
     let (w, h) = (source.width, source.height);
     eprintln!("source {w}x{h}");
     for quality in [30, 50, 70, 85, 92, 97] {
@@ -692,7 +693,7 @@ fn compare_with_jpeg() {
         let mut je = td_jpeg::Encoder::new(w, h, quality).unwrap();
         je.encode_rows(&source.data, &td_jpeg::InOrder).unwrap();
         let jpg = je.finish(&td_jpeg::InOrder).unwrap();
-        let back = td_jpeg::decode(&jpg, td_jpeg::Scale::Full).unwrap();
+        let back = td_jpeg::decode(&IMAGE_RESERVATIONS, &jpg, td_jpeg::Scale::Full).unwrap();
         let mut sse = 0f64;
         for (a, b) in source
             .data

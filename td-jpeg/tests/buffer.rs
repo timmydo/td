@@ -4,20 +4,29 @@
 //! `Rgb8`, the buffer every decode returns, held to its bounds: its fields
 //! are public, so every accessor checks them rather than trusting them.
 
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
 use td_jpeg::{Rgb8, MAX_AXIS};
 
 #[test]
 fn buffers_are_bounded_and_checked() {
-    assert!(Rgb8::new(0, 1).is_none());
-    assert!(Rgb8::new(1, 0).is_none());
-    assert!(Rgb8::new(MAX_AXIS + 1, 1).is_none());
-    assert!(Rgb8::new(1, MAX_AXIS + 1).is_none());
-    assert!(Rgb8::new(usize::MAX, 2).is_none());
+    td_alloc::with_reservation_limit(0, || {
+        assert!(Rgb8::new(&td_alloc::Alloc::new(0), 2, 2).is_none());
+        assert_eq!(
+            Rgb8::new(&td_alloc::Alloc::new(1), 2, 2).unwrap().data,
+            [0; 12]
+        );
+    });
+    assert!(Rgb8::new(&UNLIMITED, 0, 1).is_none());
+    assert!(Rgb8::new(&UNLIMITED, 1, 0).is_none());
+    assert!(Rgb8::new(&UNLIMITED, MAX_AXIS + 1, 1).is_none());
+    assert!(Rgb8::new(&UNLIMITED, 1, MAX_AXIS + 1).is_none());
+    assert!(Rgb8::new(&UNLIMITED, usize::MAX, 2).is_none());
     // Within the axis ceiling but past the pixel budget.
-    assert!(Rgb8::new(MAX_AXIS, MAX_AXIS).is_none());
-    assert!(Rgb8::new(MAX_AXIS, 4097).is_none());
-    assert_eq!(Rgb8::new(2, 2).unwrap().data.len(), 12);
-    let edge = Rgb8::new(MAX_AXIS, 1).unwrap();
+    assert!(Rgb8::new(&UNLIMITED, MAX_AXIS, MAX_AXIS).is_none());
+    assert!(Rgb8::new(&UNLIMITED, MAX_AXIS, 4097).is_none());
+    assert_eq!(Rgb8::new(&UNLIMITED, 2, 2).unwrap().data.len(), 12);
+    let edge = Rgb8::new(&UNLIMITED, MAX_AXIS, 1).unwrap();
     assert!(edge.is_consistent());
     assert_eq!(edge.data.len(), MAX_AXIS * 3);
     assert_eq!(edge.pixel(MAX_AXIS - 1, 0), Some([0, 0, 0]));

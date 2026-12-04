@@ -184,8 +184,8 @@ pub fn decode(mime: &str, bytes: &[u8], most: usize) -> Result<(usize, usize, Ve
             Ok((width, height, rgba))
         }
         JPEG => {
-            let header =
-                td_jpeg::header(bytes).map_err(|e| format!("not a JPEG td-agent reads: {e}"))?;
+            let header = td_jpeg::header(&IMAGE_RESERVATIONS, bytes)
+                .map_err(|e| format!("not a JPEG td-agent reads: {e}"))?;
             let longest = header.width.max(header.height);
             let scale = [
                 td_jpeg::Scale::Full,
@@ -196,7 +196,7 @@ pub fn decode(mime: &str, bytes: &[u8], most: usize) -> Result<(usize, usize, Ve
             .into_iter()
             .find(|&scale| td_jpeg::scaled(longest, scale) <= most)
             .unwrap_or(td_jpeg::Scale::Eighth);
-            let image = td_jpeg::decode(bytes, scale)
+            let image = td_jpeg::decode(&IMAGE_RESERVATIONS, bytes, scale)
                 .map_err(|e| format!("not a JPEG td-agent reads: {e}"))?;
             let mut rgba = Vec::new();
             rgba.try_reserve_exact(image.data.len() / 3 * 4)
@@ -419,7 +419,7 @@ fn size(mime: &str, bytes: &[u8]) -> Result<(usize, usize), String> {
         PNG => td_png::header(bytes)
             .map(|h| (h.width, h.height))
             .map_err(|e| format!("not a PNG td-agent reads: {e}")),
-        JPEG => td_jpeg::header(bytes)
+        JPEG => td_jpeg::header(&IMAGE_RESERVATIONS, bytes)
             .map(|h| (h.width, h.height))
             .map_err(|e| format!("not a JPEG td-agent reads: {e}")),
         other => Err(format!("{other} is not a picture td-agent takes")),
@@ -511,7 +511,7 @@ pub fn check(bytes: &[u8], label: &str) -> Result<Reference, String> {
                 .map_err(|e| format!("not a PNG td-agent reads: {e}"))?,
         ),
         _ => drop(
-            td_jpeg::decode(bytes, td_jpeg::Scale::Full)
+            td_jpeg::decode(&IMAGE_RESERVATIONS, bytes, td_jpeg::Scale::Full)
                 .map_err(|e| format!("not a JPEG td-agent reads: {e}"))?,
         ),
     }

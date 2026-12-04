@@ -177,13 +177,14 @@ PNG decoding uses the page's reservation policy for the container, inflater,
 scanlines and returned pixel buffer. Allocation refusals at any of those
 stages return `Error::Resources`. GIF uses the same policy and refusal
 for its sole allocation, the output canvas. WebP passes the policy through
-container, alpha, lossless and lossy decoding.
+container, alpha, lossless and lossy decoding. JPEG uses it from header
+planning through baseline or progressive decoding and RGB-to-RGBA conversion.
 
 For AVIF, td-picture passes the page budget's reservation policy through
-planning, container parsing, AV1 and final pixel allocation. Inline
-planning admits bounded metadata reservations before taking the byte
-charge for decoding. Navigation takes its working charge before planning.
-It obtains the cropped planes before allocating the
+planning, container parsing, AV1 and final pixel allocation. For JPEG and
+AVIF, inline planning admits bounded metadata reservations before taking
+the byte charge for decoding. Navigation takes its working charge before
+planning. The AVIF decoder obtains the cropped planes before allocating the
 RGBA destination. It passes that destination to `write_rgba` and moves
 the filled pixels directly into `Picture`. Both the decoder peak and the
 retained vector capacity are covered by the caller's page charge.
