@@ -68,7 +68,7 @@ impl View<'_> {
 /// luma at that place in the grid had no coefficients: all four of its
 /// 4x4s' blocks skipped.
 pub fn filter(
-    admission: &impl td_alloc::Reservations,
+    admission: &(impl td_alloc::Reservations + ?Sized),
     planes: [Plane<'_>; 3],
     strengths: Strengths,
     mi_rows: usize,

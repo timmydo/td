@@ -37,6 +37,7 @@ pub trait Runner: Sized {
 }
 
 pub(super) struct Batch<'a, R: Runner> {
+    pub(super) admission: &'a (dyn td_alloc::Reservations + Sync),
     pub(super) first: usize,
     pub(super) rows: &'a [[Band; 3]],
     pub(super) geometry: &'a Geometry,
@@ -68,6 +69,7 @@ impl<'a, R: Runner> Job<'a, R> {
                 batch.geometry,
                 batch.qindex,
                 batch.kept,
+                batch.admission,
             ) {
                 *batch.failure.lock() = Some(error);
             }

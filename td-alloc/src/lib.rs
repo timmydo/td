@@ -97,7 +97,7 @@ pub fn reserve_vec<T>(
 }
 
 pub fn reserve_vec_exact<T>(
-    admission: &impl Reservations,
+    admission: &(impl Reservations + ?Sized),
     out: &mut Vec<T>,
     additional: usize,
 ) -> Result<(), Error> {
@@ -166,7 +166,7 @@ pub fn filled<T: Copy>(len: usize, value: T) -> Result<Vec<T>, Error> {
 }
 
 pub fn filled_vec<T: Copy>(
-    admission: &impl Reservations,
+    admission: &(impl Reservations + ?Sized),
     len: usize,
     value: T,
 ) -> Result<Vec<T>, Error> {
@@ -180,7 +180,10 @@ pub fn copy<T: Copy>(source: &[T]) -> Result<Vec<T>, Error> {
     copy_vec(&ScopedReservations, source)
 }
 
-pub fn copy_vec<T: Copy>(admission: &impl Reservations, source: &[T]) -> Result<Vec<T>, Error> {
+pub fn copy_vec<T: Copy>(
+    admission: &(impl Reservations + ?Sized),
+    source: &[T],
+) -> Result<Vec<T>, Error> {
     let mut out = Vec::new();
     reserve_vec_exact(admission, &mut out, source.len())?;
     for &value in source {

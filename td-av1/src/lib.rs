@@ -30,6 +30,15 @@ mod tests {
             include_str!("transform.rs"),
         ] {
             for name in [
+                "ScopedReservations",
+                "td_alloc::reserve(",
+                "td_alloc::reserve_exact(",
+                "td_alloc::with_capacity(",
+                "td_alloc::filled(",
+                "td_alloc::copy(",
+                "td_alloc::push(",
+                "td_alloc::extend_from_slice(",
+                "td_alloc::resize(",
                 "std::fs",
                 "std::env",
                 "std::time",

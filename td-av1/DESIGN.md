@@ -57,7 +57,10 @@ photo runner uses mutexes and a condition variable, rechecking progress
 under the lock on every wake. The encoder caps concurrency at 16. Geometry and quality are
 validated at construction; RGB rows are trusted caller-owned data, not an
 untrusted compressed stream. This API has the encoder's existing infallible
-buffer allocations and is separate from the decoder's hostile-input boundary.
+buffer allocations. Geometry, row feeding and finishing accept the caller's
+reservation policy for fallible storage. Each batch borrows that policy across
+all its workers. A failed row allocation ends that encoder and later calls
+return `Error::Allocation`. A fresh encoder can use a fresh allowance.
 
 `intra::Encoder<R>` is a still-picture encoder. Its coding
 contract is:
@@ -267,7 +270,6 @@ Decoder bounds:
 
 The decoder takes its caller's reservation policy through geometry,
 per-tile and per-block scratch, reconstruction filters and plane crops.
-The encoder selects its own policy when it calls the shared routines.
 Every decoder-owned buffer reserves fallibly, including tile contexts,
 geometry, reconstruction copies and crops. Allocation failure returns
 `DecodeError::Allocation` without allocating an error message. Stream and

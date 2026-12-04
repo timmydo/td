@@ -330,7 +330,7 @@ struct Frame {
     adapt: bool,
 }
 fn frame_header(
-    admission: &impl Reservations,
+    admission: &(impl Reservations + ?Sized),
     b: &mut ReadBits<'_>,
     s: &Sequence,
 ) -> Result<Frame> {
@@ -358,7 +358,7 @@ fn frame_header(
     while rows < max_rows && b.flag()? {
         rows += 1;
     }
-    let geometry = Geometry::tiled_in(admission, width, height, cols, rows)?;
+    let geometry = Geometry::tiled(admission, width, height, cols, rows)?;
     if geometry.tile_cols_log2 != cols || geometry.tile_rows_log2 != rows {
         return Err(DecodeError::Bitstream);
     }
@@ -460,7 +460,7 @@ pub struct Decoded {
     pub header: DecodeHeader,
     pub planes: [Vec<u8>; 3],
 }
-pub fn decode(admission: &impl Reservations, data: &[u8]) -> Result<Decoded> {
+pub fn decode(admission: &(impl Reservations + ?Sized), data: &[u8]) -> Result<Decoded> {
     let mut obus = Obus::new(data)?;
     let mut seq = None;
     let mut picture = None;
@@ -486,12 +486,15 @@ pub fn decode(admission: &impl Reservations, data: &[u8]) -> Result<Decoded> {
     picture.ok_or(DecodeError::Truncated)
 }
 
-fn zeroes<T: Default + Copy>(admission: &impl Reservations, len: usize) -> Result<Vec<T>> {
+fn zeroes<T: Default + Copy>(
+    admission: &(impl Reservations + ?Sized),
+    len: usize,
+) -> Result<Vec<T>> {
     td_alloc::filled_vec(admission, len, T::default()).map_err(|_| DecodeError::Allocation)
 }
 
 fn decode_frame(
-    admission: &impl Reservations,
+    admission: &(impl Reservations + ?Sized),
     data: &[u8],
     frame: Frame,
     seq: &Sequence,
@@ -604,7 +607,7 @@ fn decode_frame(
 }
 
 fn decode_partition(
-    admission: &impl Reservations,
+    admission: &(impl Reservations + ?Sized),
     tile: &mut Tile,
     symbols: &mut Symbols<'_, '_>,
     at: At,
@@ -700,7 +703,7 @@ fn delta(tile: &mut Tile, symbols: &mut Symbols<'_, '_>, at: At, mode: u8) -> Re
 }
 
 fn decode_block(
-    admission: &impl Reservations,
+    admission: &(impl Reservations + ?Sized),
     tile: &mut Tile,
     symbols: &mut Symbols<'_, '_>,
     at: At,
@@ -1171,7 +1174,7 @@ fn filter_prediction(mode: usize, edges: &Edges, out: &mut [u8]) -> Result<()> {
 }
 
 fn clear_buffer<T: Default + Clone>(
-    admission: &impl Reservations,
+    admission: &(impl Reservations + ?Sized),
     buffer: &mut Vec<T>,
     len: usize,
 ) -> Result<()> {
@@ -1215,11 +1218,11 @@ mod tests {
                 pixels.extend(rgb);
             }
         }
-        let g = Geometry::tiled(width, height, tiles.0, tiles.1).unwrap();
+        let g = Geometry::tiled(&UNLIMITED, width, height, tiles.0, tiles.1).unwrap();
         let mut e = Encoder::<InOrder>::with_geometry(g, quality, 1).unwrap();
         e.keep_reconstruction();
-        e.encode_rows(&pixels).unwrap();
-        let (bytes, image) = e.finish_with().unwrap();
+        e.encode_rows(&UNLIMITED, &pixels).unwrap();
+        let (bytes, image) = e.finish_with(&UNLIMITED).unwrap();
         (bytes, image.unwrap())
     }
 
@@ -1389,7 +1392,7 @@ mod tests {
                 assert!(image.planes[0].len() <= MAX_IMAGE_PIXELS);
             }
         }
-        let seq = sequence_header(&Geometry::new(16384, 16384).unwrap());
+        let seq = sequence_header(&Geometry::new(&UNLIMITED, 16384, 16384).unwrap());
         assert!(matches!(sequence(&seq), Err(DecodeError::Limit)));
         let mut budget = 0;
         let mut symbols = Symbols::new(&[0x80], &mut budget, true).unwrap();

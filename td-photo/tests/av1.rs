@@ -22,6 +22,111 @@ use td_photo::image::IMAGE_RESERVATIONS;
 use td_photo::av1::{qindex, Encoder, Geometry, Reconstruction};
 use td_photo::avif;
 
+#[test]
+fn worker_rows_share_the_callers_allowance() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use td_alloc::{Alloc, Reservations};
+
+    struct Count(AtomicUsize);
+    impl Reservations for Count {
+        fn admit_allocation(&self) -> Result<(), td_alloc::Error> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    fn encode(
+        threads: usize,
+        finish: &(impl Reservations + Sync),
+    ) -> Result<Vec<u8>, td_photo::av1::Error> {
+        let mut encoder = Encoder::new(&IMAGE_RESERVATIONS, 8, 128, 50, threads)?;
+        encoder.encode_rows(&IMAGE_RESERVATIONS, &[128; 8 * 128 * 3])?;
+        encoder.finish(finish)
+    }
+
+    let count = Count(AtomicUsize::new(0));
+    let expected = encode(1, &count).unwrap();
+    let attempts = count.0.load(Ordering::Relaxed);
+    assert!(attempts > 1);
+    td_alloc::with_reservation_limit(0, || {
+        assert!(matches!(
+            encode(2, &Alloc::new(attempts - 1)),
+            Err(td_photo::av1::Error::Allocation)
+        ));
+        assert_eq!(encode(2, &Alloc::new(attempts)).unwrap(), expected);
+    });
+
+    let mut encoder = Encoder::new(&IMAGE_RESERVATIONS, 8, 64, 50, 1).unwrap();
+    assert!(matches!(
+        encoder.encode_rows(&Alloc::new(0), &[0; 8 * 64 * 3]),
+        Err(td_photo::av1::Error::Allocation)
+    ));
+    assert!(matches!(
+        encoder.encode_rows(&IMAGE_RESERVATIONS, &[]),
+        Err(td_photo::av1::Error::Allocation)
+    ));
+    assert!(matches!(
+        encoder.finish(&IMAGE_RESERVATIONS),
+        Err(td_photo::av1::Error::Allocation)
+    ));
+}
+
+#[test]
+fn a_worker_refusal_during_row_feeding_ends_the_frame() {
+    use td_av1::intra::{Job, Runner};
+    use td_photo::av1::{Error, PhotoLock, PhotoRunner};
+
+    // Execute the batch on a different thread even when only one job is ready.
+    struct Worker;
+    impl Runner for Worker {
+        type Lock<T> = PhotoLock<T>;
+        type Signal = std::sync::Condvar;
+        fn wait_while<'a, T>(
+            signal: &Self::Signal,
+            progress: &'a PhotoLock<T>,
+            pending: impl Fn(&T) -> bool,
+        ) -> std::sync::MutexGuard<'a, T> {
+            PhotoRunner::wait_while(signal, progress, pending)
+        }
+        fn notify_all(signal: &Self::Signal) {
+            PhotoRunner::notify_all(signal);
+        }
+        fn run(jobs: Vec<Job<'_, Self>>, _: usize) {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(move || {
+                        for job in jobs.into_iter().rev() {
+                            job.run();
+                        }
+                    })
+                    .join()
+                    .unwrap();
+            });
+        }
+    }
+    struct CallerOnly(std::thread::ThreadId);
+    impl td_alloc::Reservations for CallerOnly {
+        fn admit_allocation(&self) -> Result<(), td_alloc::Error> {
+            if std::thread::current().id() == self.0 {
+                Ok(())
+            } else {
+                Err(td_alloc::Error)
+            }
+        }
+    }
+    let caller = CallerOnly(std::thread::current().id());
+    let mut encoder = td_av1::intra::Encoder::<Worker>::new(&caller, 8, 256, 50, 1).unwrap();
+    assert_eq!(
+        encoder.encode_rows(&caller, &[128; 8 * 256 * 3]),
+        Err(Error::Allocation)
+    );
+    assert_eq!(
+        encoder.encode_rows(&IMAGE_RESERVATIONS, &[]),
+        Err(Error::Allocation)
+    );
+    assert_eq!(encoder.finish(&IMAGE_RESERVATIONS), Err(Error::Allocation));
+}
+
 fn scratch(name: &str) -> std::path::PathBuf {
     // One directory to a stream, so a test removing its own never takes
     // one a parallel test is writing into.
@@ -122,7 +227,8 @@ fn encode_rgb(
     threads: usize,
     (cols_log2, rows_log2): (u32, u32),
 ) -> (Vec<u8>, Reconstruction) {
-    let geometry = Geometry::tiled(width, height, cols_log2, rows_log2).unwrap();
+    let geometry =
+        Geometry::tiled(&IMAGE_RESERVATIONS, width, height, cols_log2, rows_log2).unwrap();
     let mut encoder = Encoder::with_geometry(geometry, quality, threads).unwrap();
     encoder.keep_reconstruction();
     let row = width * 3;
@@ -130,11 +236,13 @@ fn encode_rgb(
     let mut piece = 7;
     while at < rgb.len() {
         let end = (at + piece * row).min(rgb.len());
-        encoder.encode_rows(&rgb[at..end]).unwrap();
+        encoder
+            .encode_rows(&IMAGE_RESERVATIONS, &rgb[at..end])
+            .unwrap();
         at = end;
         piece = piece * 3 % 61 + 1;
     }
-    let (obus, reconstruction) = encoder.finish_with().unwrap();
+    let (obus, reconstruction) = encoder.finish_with(&IMAGE_RESERVATIONS).unwrap();
     (obus, reconstruction.unwrap())
 }
 
@@ -215,18 +323,23 @@ fn luma_psnr(rgb: &[u8], reconstruction: &Reconstruction) -> f64 {
 #[test]
 fn the_geometry_tiles_as_the_level_rules_require() {
     // A frame up to 4096 wide and the tile area is one tile.
-    let g = Geometry::new(640, 480).unwrap();
+    let g = Geometry::new(&IMAGE_RESERVATIONS, 640, 480).unwrap();
     assert_eq!(g.mi_grid(), (160, 120));
     assert_eq!(g.sb_grid(), (10, 8));
     assert_eq!((g.tile_cols(), g.tile_rows()), (1, 1));
     assert_eq!(g.level(), 4);
-    assert_eq!(Geometry::new(640, 400).unwrap().level(), 1);
-    let g = Geometry::new(4096, 1024).unwrap();
+    assert_eq!(
+        Geometry::new(&IMAGE_RESERVATIONS, 640, 400)
+            .unwrap()
+            .level(),
+        1
+    );
+    let g = Geometry::new(&IMAGE_RESERVATIONS, 4096, 1024).unwrap();
     assert_eq!((g.tile_cols(), g.tile_rows()), (1, 1));
     assert_eq!(g.level(), 12);
     // Wider than 4096 needs two columns, of 47 superblocks here, and
     // the area rule then two rows.
-    let g = Geometry::new(6000, 4000).unwrap();
+    let g = Geometry::new(&IMAGE_RESERVATIONS, 6000, 4000).unwrap();
     assert_eq!(g.tile_col_starts(), [0, 47, 94]);
     assert_eq!(g.tile_row_starts(), [0, 32, 63]);
     assert_eq!(g.level(), 16);
@@ -234,36 +347,51 @@ fn the_geometry_tiles_as_the_level_rules_require() {
     // remainder; the area rule asks for one row, but the column's 33
     // rounded up past its share passes the tile area, so the rows
     // split again.
-    let g = Geometry::new(4160, 4480).unwrap();
+    let g = Geometry::new(&IMAGE_RESERVATIONS, 4160, 4480).unwrap();
     assert_eq!(g.tile_col_starts(), [0, 33, 65]);
     assert_eq!(g.tile_row_starts(), [0, 35, 70]);
-    let g = Geometry::new(4160, 8).unwrap();
+    let g = Geometry::new(&IMAGE_RESERVATIONS, 4160, 8).unwrap();
     assert_eq!(g.tile_col_starts(), [0, 33, 65]);
     assert_eq!(g.level(), 4);
     // Past level 6 the columns and rows both grow.
-    let g = Geometry::new(16384, 16384).unwrap();
+    let g = Geometry::new(&IMAGE_RESERVATIONS, 16384, 16384).unwrap();
     assert_eq!((g.tile_cols(), g.tile_rows()), (4, 8));
-    let g = Geometry::new(9217, 14721).unwrap();
+    let g = Geometry::new(&IMAGE_RESERVATIONS, 9217, 14721).unwrap();
     assert_eq!(g.sb_grid(), (145, 231));
     assert_eq!(g.tile_col_starts(), [0, 37, 74, 111, 145]);
     assert_eq!(g.tile_row_starts(), [0, 58, 116, 174, 231]);
     assert_eq!(g.level(), 31);
     // Tiles on request, no more than the superblocks allow, and the
     // level accounts for them.
-    let g = Geometry::tiled(300, 300, 0, 1).unwrap();
+    let g = Geometry::tiled(&IMAGE_RESERVATIONS, 300, 300, 0, 1).unwrap();
     assert_eq!((g.tile_cols(), g.tile_rows()), (1, 2));
     assert_eq!(g.tile_row_starts(), [0, 3, 5]);
-    let g = Geometry::tiled(300, 300, 4, 4).unwrap();
+    let g = Geometry::tiled(&IMAGE_RESERVATIONS, 300, 300, 4, 4).unwrap();
     assert_eq!(g.tile_col_starts(), [0, 1, 2, 3, 4, 5]);
     assert_eq!(g.tile_row_starts(), [0, 1, 2, 3, 4, 5]);
-    let g = Geometry::tiled(520, 64, 1, 0).unwrap();
+    let g = Geometry::tiled(&IMAGE_RESERVATIONS, 520, 64, 1, 0).unwrap();
     assert_eq!(g.tile_col_starts(), [0, 5, 9]);
-    assert_eq!(Geometry::tiled(300, 300, 0, 4).unwrap().level(), 0);
+    assert_eq!(
+        Geometry::tiled(&IMAGE_RESERVATIONS, 300, 300, 0, 4)
+            .unwrap()
+            .level(),
+        0
+    );
     // Twenty tiles are more than level 3 allows.
-    assert_eq!(Geometry::tiled(640, 640, 1, 4).unwrap().level(), 8);
-    assert_eq!(Geometry::new(16384, 16384).unwrap().level(), 31);
-    assert!(Geometry::new(0, 10).is_err());
-    assert!(Geometry::new(10, 16385).is_err());
+    assert_eq!(
+        Geometry::tiled(&IMAGE_RESERVATIONS, 640, 640, 1, 4)
+            .unwrap()
+            .level(),
+        8
+    );
+    assert_eq!(
+        Geometry::new(&IMAGE_RESERVATIONS, 16384, 16384)
+            .unwrap()
+            .level(),
+        31
+    );
+    assert!(Geometry::new(&IMAGE_RESERVATIONS, 0, 10).is_err());
+    assert!(Geometry::new(&IMAGE_RESERVATIONS, 10, 16385).is_err());
     assert_eq!(qindex(100), 1);
     assert_eq!(qindex(1), 255);
     assert_eq!(qindex(50), 129);
@@ -645,12 +773,18 @@ fn the_stream_opens_with_the_documented_headers() {
 
 #[test]
 fn the_encoder_refuses_rows_that_do_not_fit() {
-    let mut encoder = Encoder::new(8, 4, 50, 1).unwrap();
-    assert!(encoder.encode_rows(&[0; 8 * 3 + 1]).is_err());
-    assert!(encoder.encode_rows(&[0; 8 * 3 * 5]).is_err());
-    encoder.encode_rows(&[0; 8 * 3 * 3]).unwrap();
-    assert!(encoder.finish().is_err());
-    assert!(Encoder::new(0, 4, 50, 1).is_err());
+    let mut encoder = Encoder::new(&IMAGE_RESERVATIONS, 8, 4, 50, 1).unwrap();
+    assert!(encoder
+        .encode_rows(&IMAGE_RESERVATIONS, &[0; 8 * 3 + 1])
+        .is_err());
+    assert!(encoder
+        .encode_rows(&IMAGE_RESERVATIONS, &[0; 8 * 3 * 5])
+        .is_err());
+    encoder
+        .encode_rows(&IMAGE_RESERVATIONS, &[0; 8 * 3 * 3])
+        .unwrap();
+    assert!(encoder.finish(&IMAGE_RESERVATIONS).is_err());
+    assert!(Encoder::new(&IMAGE_RESERVATIONS, 0, 4, 50, 1).is_err());
 }
 
 #[test]
@@ -660,9 +794,9 @@ fn bench() {
     let rgb = picture(w, h);
     for threads in [1, 8] {
         let start = std::time::Instant::now();
-        let mut encoder = Encoder::new(w, h, 80, threads).unwrap();
-        encoder.encode_rows(&rgb).unwrap();
-        let obus = encoder.finish().unwrap();
+        let mut encoder = Encoder::new(&IMAGE_RESERVATIONS, w, h, 80, threads).unwrap();
+        encoder.encode_rows(&IMAGE_RESERVATIONS, &rgb).unwrap();
+        let obus = encoder.finish(&IMAGE_RESERVATIONS).unwrap();
         eprintln!(
             "{w}x{h} threads {threads}: {} bytes in {:?}",
             obus.len(),
@@ -685,10 +819,12 @@ fn compare_with_jpeg() {
     let (w, h) = (source.width, source.height);
     eprintln!("source {w}x{h}");
     for quality in [30, 50, 70, 85, 92, 97] {
-        let mut encoder = Encoder::new(w, h, quality, 1).unwrap();
+        let mut encoder = Encoder::new(&IMAGE_RESERVATIONS, w, h, quality, 1).unwrap();
         encoder.keep_reconstruction();
-        encoder.encode_rows(&source.data).unwrap();
-        let (obus, reconstruction) = encoder.finish_with().unwrap();
+        encoder
+            .encode_rows(&IMAGE_RESERVATIONS, &source.data)
+            .unwrap();
+        let (obus, reconstruction) = encoder.finish_with(&IMAGE_RESERVATIONS).unwrap();
         let avif_psnr = luma_psnr(&source.data, &reconstruction.unwrap());
         let mut je = td_jpeg::Encoder::new(w, h, quality).unwrap();
         je.encode_rows(&source.data, &td_jpeg::InOrder).unwrap();
@@ -771,7 +907,7 @@ fn the_streams_are_the_bytes_dav1d_decoded() {
 fn the_container_carries_the_stream_where_it_says() {
     let (width, height, quality) = (300, 200, 60);
     let (obus, reconstruction) = encode(width, height, quality, 2);
-    let geometry = Geometry::new(width, height).unwrap();
+    let geometry = Geometry::new(&IMAGE_RESERVATIONS, width, height).unwrap();
     let data = avif::file(&geometry, &obus, None);
     assert!(data.starts_with(b"\0\0\0\x20ftypavif"), "{:?}", &data[..16]);
     let at = data.windows(4).position(|w| w == b"iloc").unwrap();

@@ -226,7 +226,7 @@ mod tests {
 
     #[test]
     fn the_file_is_the_documented_boxes_around_the_obus() {
-        let geometry = Geometry::new(300, 70).unwrap();
+        let geometry = Geometry::new(&crate::image::IMAGE_RESERVATIONS, 300, 70).unwrap();
         let obus = b"OBUS!".to_vec();
         let data = file(&geometry, &obus, None);
         let top = boxes(&data);
@@ -283,7 +283,7 @@ mod tests {
     /// from it to the picture; the picture's boxes as without it.
     #[test]
     fn the_exif_is_an_item_describing_the_picture() {
-        let geometry = Geometry::new(300, 70).unwrap();
+        let geometry = Geometry::new(&crate::image::IMAGE_RESERVATIONS, 300, 70).unwrap();
         let obus = b"OBUS!".to_vec();
         let tiff = b"MM\0\x2a\0\0\0\x08TIFF".to_vec();
         let data = file(&geometry, &obus, Some(&tiff));
@@ -326,15 +326,23 @@ mod tests {
     fn the_level_and_size_follow_the_geometry() {
         // Level 6.0 is past the Baseline profile, as is level 31: no
         // profile brand then.
-        let geometry = Geometry::new(6000, 4000).unwrap();
+        let geometry = Geometry::new(&crate::image::IMAGE_RESERVATIONS, 6000, 4000).unwrap();
         let data = file(&geometry, &[], None);
         assert_eq!(&data[..28], b"\0\0\0\x1cftypavif\0\0\0\0avifmif1miaf");
         assert_eq!(
-            &file(&Geometry::new(16384, 16384).unwrap(), &[], None)[..28],
+            &file(
+                &Geometry::new(&crate::image::IMAGE_RESERVATIONS, 16384, 16384).unwrap(),
+                &[],
+                None
+            )[..28],
             b"\0\0\0\x1cftypavif\0\0\0\0avifmif1miaf"
         );
         assert_eq!(
-            &file(&Geometry::new(3840, 2160).unwrap(), &[], None)[..32],
+            &file(
+                &Geometry::new(&crate::image::IMAGE_RESERVATIONS, 3840, 2160).unwrap(),
+                &[],
+                None
+            )[..32],
             b"\0\0\0\x20ftypavif\0\0\0\0avifmif1miafMA1B"
         );
         let at = data.windows(4).position(|w| w == b"av1C").unwrap();

@@ -1463,8 +1463,14 @@ impl Output {
                 jpeg::Bands(threads),
             ),
             Format::Avif => Output::Avif(Box::new(
-                av1::Encoder::new(width, height, settings.quality, threads)
-                    .map_err(|e| e.to_string())?,
+                av1::Encoder::new(
+                    &IMAGE_RESERVATIONS,
+                    width,
+                    height,
+                    settings.quality,
+                    threads,
+                )
+                .map_err(|e| e.to_string())?,
             )),
         })
     }
@@ -1474,7 +1480,9 @@ impl Output {
             Output::Jpeg(encoder, bands) => {
                 encoder.encode_rows(rows, bands).map_err(|e| e.to_string())
             }
-            Output::Avif(encoder) => encoder.encode_rows(rows).map_err(|e| e.to_string()),
+            Output::Avif(encoder) => encoder
+                .encode_rows(&IMAGE_RESERVATIONS, rows)
+                .map_err(|e| e.to_string()),
         }
     }
 
@@ -1491,7 +1499,9 @@ impl Output {
             Output::Jpeg(encoder, bands) => encoder.finish(&bands).map_err(|e| e.to_string()),
             Output::Avif(encoder) => {
                 let geometry = encoder.geometry().clone();
-                let obus = encoder.finish().map_err(|e| e.to_string())?;
+                let obus = encoder
+                    .finish(&IMAGE_RESERVATIONS)
+                    .map_err(|e| e.to_string())?;
                 Ok(avif::file(&geometry, &obus, Some(exif)))
             }
         }

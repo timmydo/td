@@ -1739,8 +1739,8 @@ The AVIF export uses the `no_std` `td-av1::intra` encoder through the
 threading contract and byte-level behavior. The photo `PhotoRunner` adapter
 supplies the row mutexes and condition variable and runs its
 reverse-order wavefront queue through `develop::bands`, so all
-export work uses the photo tool's existing bounded worker pool. The public
-`td_photo::av1` names retain their previous signatures and constants.
+export work uses the photo tool's existing bounded worker pool. Export supplies the same unrestricted reservation policy for
+geometry, input bands, worker scratch and reconstruction.
 The stream and reconstruction oracle remains in `tests/av1.rs` here.
 
 The AVIF (`avif::file`) is the least HEIF file the format asks for and

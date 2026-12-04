@@ -23,7 +23,7 @@
 pub mod decode;
 
 use core::fmt;
-use td_alloc::{Reservations, ScopedReservations};
+use td_alloc::Reservations;
 use td_std::{vec, vec::Vec};
 
 mod runner;
@@ -743,24 +743,19 @@ impl Geometry {
     /// its area needs. The grid is the frame's alone, so the bytes are
     /// the same on any host; threads spread over a tile's superblock
     /// rows.
-    pub fn new(width: usize, height: usize) -> Result<Geometry, Error> {
-        Self::tiled(width, height, 0, 0)
+    pub fn new(
+        admission: &(impl Reservations + ?Sized),
+        width: usize,
+        height: usize,
+    ) -> Result<Geometry, Error> {
+        Self::tiled(admission, width, height, 0, 0)
     }
 
     /// `new`, with at least `cols_log2` tile columns and `rows_log2`
     /// tile rows where the limits allow them: the way to exercise
     /// tiles on a small frame.
     pub fn tiled(
-        width: usize,
-        height: usize,
-        cols_log2: u32,
-        rows_log2: u32,
-    ) -> Result<Geometry, Error> {
-        Self::tiled_in(&ScopedReservations, width, height, cols_log2, rows_log2)
-    }
-
-    fn tiled_in(
-        admission: &impl Reservations,
+        admission: &(impl Reservations + ?Sized),
         width: usize,
         height: usize,
         cols_log2: u32,
@@ -1080,7 +1075,11 @@ struct Band {
 }
 
 impl Band {
-    fn new(admission: &impl Reservations, stride: usize, rows: usize) -> Result<Band, Error> {
+    fn new(
+        admission: &(impl Reservations + ?Sized),
+        stride: usize,
+        rows: usize,
+    ) -> Result<Band, Error> {
         Ok(Band {
             stride,
             rows,
@@ -1135,7 +1134,7 @@ struct Contexts {
 const DECODED: usize = SB_MI + 3;
 
 impl Contexts {
-    fn new(admission: &impl Reservations, mi_width: usize) -> Result<Contexts, Error> {
+    fn new(admission: &(impl Reservations + ?Sized), mi_width: usize) -> Result<Contexts, Error> {
         let cols = || td_alloc::filled_vec(admission, mi_width, 0u8).map_err(|_| Error::Allocation);
         let rows = || td_alloc::filled_vec(admission, SB_MI, 0u8).map_err(|_| Error::Allocation);
         Ok(Contexts {
@@ -1751,6 +1750,7 @@ impl<R: Runner> Wave<R> {
         geometry: &Geometry,
         qindex: u8,
         kept: &R::Lock<Option<Kept>>,
+        admission: &dyn Reservations,
     ) -> Result<(), Error> {
         // However the search ends, the rows below stop waiting on it, so
         // a panic ends the scope rather than hanging it.
@@ -1768,7 +1768,7 @@ impl<R: Runner> Wave<R> {
             self.mi_row_end,
             geometry,
             qindex,
-            TileBuffers::new(&ScopedReservations, self.width)?,
+            TileBuffers::new(admission, self.width)?,
         );
         let band_mi_row = sb_row * SB_MI;
         tile.band_mi_row = band_mi_row;
@@ -1860,7 +1860,7 @@ struct TileBuffers {
     skips: Vec<bool>,
 }
 impl TileBuffers {
-    fn new(admission: &impl Reservations, width: usize) -> Result<Self, Error> {
+    fn new(admission: &(impl Reservations + ?Sized), width: usize) -> Result<Self, Error> {
         Ok(Self {
             source: [
                 Band::new(admission, width, SB)?,
@@ -4389,6 +4389,7 @@ pub struct Encoder<R: Runner = InOrder> {
     qindex: u8,
     threads: usize,
     taken: usize,
+    failed: bool,
     /// Rows received and not yet converted, at most a superblock row.
     pending: Vec<u8>,
     /// The converted planes of the superblock rows not yet coded,
@@ -4463,8 +4464,14 @@ impl Kept {
 
 impl<R: Runner> Encoder<R> {
     /// Begins a `width` by `height` frame at `quality` (1..=100).
-    pub fn new(width: usize, height: usize, quality: u8, threads: usize) -> Result<Self, Error> {
-        Self::with_geometry(Geometry::new(width, height)?, quality, threads)
+    pub fn new(
+        admission: &(impl Reservations + ?Sized),
+        width: usize,
+        height: usize,
+        quality: u8,
+        threads: usize,
+    ) -> Result<Self, Error> {
+        Self::with_geometry(Geometry::new(admission, width, height)?, quality, threads)
     }
 
     /// `new` over a grid `Geometry` chose for the caller.
@@ -4474,6 +4481,7 @@ impl<R: Runner> Encoder<R> {
             qindex: qindex(quality),
             threads: threads.clamp(1, MAX_THREADS),
             taken: 0,
+            failed: false,
             pending: Vec::new(),
             batch: Vec::new(),
             waves: Vec::new(),
@@ -4487,6 +4495,9 @@ impl<R: Runner> Encoder<R> {
 
     /// Asks for the reconstruction to be kept for `finish_with`.
     pub fn keep_reconstruction(&mut self) {
+        if self.failed {
+            return;
+        }
         let (w, h) = (self.geometry.sb_cols * SB, self.geometry.sb_rows * SB);
         let cells = self.geometry.sb_cols * SB_MI * self.geometry.sb_rows * SB_MI;
         self.kept = Some(Kept {
@@ -4503,7 +4514,14 @@ impl<R: Runner> Encoder<R> {
     /// Feeds whole rows of interleaved RGB: their length must be a
     /// multiple of the row's, and the rows so far must not pass the
     /// height.
-    pub fn encode_rows(&mut self, rows: &[u8]) -> Result<(), Error> {
+    pub fn encode_rows(
+        &mut self,
+        admission: &(dyn Reservations + Sync),
+        rows: &[u8],
+    ) -> Result<(), Error> {
+        if self.failed {
+            return Err(Error::Allocation);
+        }
         let row_bytes = self.geometry.width * 3;
         if row_bytes == 0 || !rows.len().is_multiple_of(row_bytes) {
             return Err(Error::Rows);
@@ -4519,7 +4537,14 @@ impl<R: Runner> Encoder<R> {
         let pending = core::mem::take(&mut self.pending);
         let mut bands = pending.chunks_exact(row_bytes * SB);
         for band in &mut bands {
-            self.code_band(band, SB)?;
+            if let Err(error) = self.code_band(admission, band, SB) {
+                self.failed = true;
+                self.batch = Vec::new();
+                self.waves = Vec::new();
+                self.coded = Vec::new();
+                self.kept = None;
+                return Err(error);
+            }
         }
         self.pending = bands.remainder().to_vec();
         Ok(())
@@ -4527,12 +4552,18 @@ impl<R: Runner> Encoder<R> {
 
     /// Codes the bottom rows and closes the stream: the sequence header
     /// OBU and the frame OBU.
-    pub fn finish(self) -> Result<Vec<u8>, Error> {
-        self.finish_with().map(|(obus, _)| obus)
+    pub fn finish(self, admission: &(dyn Reservations + Sync)) -> Result<Vec<u8>, Error> {
+        self.finish_with(admission).map(|(obus, _)| obus)
     }
 
     /// `finish`, with the reconstruction if it was kept.
-    pub fn finish_with(mut self) -> Result<(Vec<u8>, Option<Reconstruction>), Error> {
+    pub fn finish_with(
+        mut self,
+        admission: &(dyn Reservations + Sync),
+    ) -> Result<(Vec<u8>, Option<Reconstruction>), Error> {
+        if self.failed {
+            return Err(Error::Allocation);
+        }
         if self.taken != self.geometry.height {
             return Err(Error::Rows);
         }
@@ -4540,9 +4571,9 @@ impl<R: Runner> Encoder<R> {
         let rows = self.pending.len() / row_bytes;
         if rows > 0 {
             let band = core::mem::take(&mut self.pending);
-            self.code_band(&band, rows)?;
+            self.code_band(admission, &band, rows)?;
         }
-        self.flush()?;
+        self.flush(admission)?;
         self.close_tile_row();
         let mut out = Vec::new();
         obu(
@@ -4568,7 +4599,7 @@ impl<R: Runner> Encoder<R> {
         let reconstruction = self
             .kept
             .take()
-            .map(|kept| self.reconstruct(&ScopedReservations, kept))
+            .map(|kept| self.reconstruct(admission, kept))
             .transpose()?;
         Ok((out, reconstruction))
     }
@@ -4577,7 +4608,7 @@ impl<R: Runner> Encoder<R> {
     /// CDEF, then cropped to the picture.
     fn reconstruct(
         &self,
-        admission: &impl Reservations,
+        admission: &(impl Reservations + ?Sized),
         kept: Kept,
     ) -> Result<Reconstruction, Error> {
         let Kept {
@@ -4660,18 +4691,23 @@ impl<R: Runner> Encoder<R> {
     /// Converts a band of `rows` RGB rows into the planes, padded, as
     /// one superblock row of the batch, and codes the batch when it is
     /// full.
-    fn code_band(&mut self, band: &[u8], rows: usize) -> Result<(), Error> {
+    fn code_band(
+        &mut self,
+        admission: &(dyn Reservations + Sync),
+        band: &[u8],
+        rows: usize,
+    ) -> Result<(), Error> {
         if let Some(tile_row) = self.geometry.tile_row_starting(self.sb_row) {
-            self.flush()?;
+            self.flush(admission)?;
             self.close_tile_row();
-            self.open_tile_row(tile_row)?;
+            self.open_tile_row(admission, tile_row)?;
         }
         let width = self.geometry.width;
         let stride = self.geometry.sb_cols * SB;
         let mut planes = [
-            Band::new(&ScopedReservations, stride, SB)?,
-            Band::new(&ScopedReservations, stride / 2, SB / 2)?,
-            Band::new(&ScopedReservations, stride / 2, SB / 2)?,
+            Band::new(admission, stride, SB)?,
+            Band::new(admission, stride / 2, SB / 2)?,
+            Band::new(admission, stride / 2, SB / 2)?,
         ];
         let rgb_at = |x: usize, y: usize| -> (i32, i32, i32) {
             let x = x.min(width - 1);
@@ -4715,7 +4751,7 @@ impl<R: Runner> Encoder<R> {
         self.batch.push(planes);
         self.sb_row += 1;
         if self.batch.len() >= WAVE_ROWS * self.threads {
-            self.flush()?;
+            self.flush(admission)?;
         }
         Ok(())
     }
@@ -4723,7 +4759,7 @@ impl<R: Runner> Encoder<R> {
     /// Codes the batch: each tile's rows searched in a wavefront, all
     /// the tiles' rows over the threads in order, so the row a row
     /// waits for is always under way.
-    fn flush(&mut self) -> Result<(), Error> {
+    fn flush(&mut self, admission: &(dyn Reservations + Sync)) -> Result<(), Error> {
         let rows = core::mem::take(&mut self.batch);
         let first = self.sb_row - rows.len();
         for wave in &mut self.waves {
@@ -4732,6 +4768,7 @@ impl<R: Runner> Encoder<R> {
         let kept = R::Lock::new(self.kept.take());
         let failure = R::Lock::new(None);
         let context = runner::Batch {
+            admission,
             first,
             rows: &rows,
             geometry: &self.geometry,
@@ -4749,7 +4786,11 @@ impl<R: Runner> Encoder<R> {
         failure.into_inner().map_or(Ok(()), Err)
     }
 
-    fn open_tile_row(&mut self, tile_row: usize) -> Result<(), Error> {
+    fn open_tile_row(
+        &mut self,
+        admission: &(impl Reservations + ?Sized),
+        tile_row: usize,
+    ) -> Result<(), Error> {
         let g = &self.geometry;
         let mi_row_start = g.tile_row_starts.get(tile_row).copied().unwrap_or(0) * SB_MI;
         let mi_row_end = g
@@ -4760,12 +4801,13 @@ impl<R: Runner> Encoder<R> {
             * SB_MI;
         let mi_row_end = mi_row_end.min(g.mi_rows);
         self.waves.clear();
-        td_alloc::reserve_exact(&mut self.waves, g.tile_cols()).map_err(|_| Error::Allocation)?;
+        td_alloc::reserve_vec_exact(admission, &mut self.waves, g.tile_cols())
+            .map_err(|_| Error::Allocation)?;
         for col in 0..g.tile_cols() {
             let start = g.tile_col_starts.get(col).copied().unwrap_or(0);
             let end = g.tile_col_starts.get(col + 1).copied().unwrap_or(g.sb_cols);
             let width = (end - start) * SB;
-            let buffers = TileBuffers::new(&ScopedReservations, width)?;
+            let buffers = TileBuffers::new(admission, width)?;
             self.waves.push(Wave::new(
                 start * SB,
                 width,
@@ -4790,7 +4832,39 @@ impl<R: Runner> Encoder<R> {
 mod tests {
     #![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::panic)]
     use super::*;
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     type Encoder = super::Encoder<InOrder>;
+
+    #[test]
+    fn tiled_frame_and_reconstruction_step_every_fallible_allocation() {
+        fn encode(
+            policy: &(dyn Reservations + Sync),
+        ) -> Result<(Vec<u8>, Option<Reconstruction>), Error> {
+            let geometry = Geometry::tiled(policy, 8, 128, 0, 1)?;
+            assert_eq!(geometry.tile_rows(), 2);
+            let mut encoder = Encoder::with_geometry(geometry, 50, 1)?;
+            encoder.keep_reconstruction();
+            encoder.encode_rows(policy, &[128; 8 * 128 * 3])?;
+            encoder.finish_with(policy)
+        }
+        let expected = encode(&UNLIMITED).unwrap();
+        let mut succeeded = false;
+        td_alloc::with_reservation_limit(0, || {
+            for n in 0..512 {
+                match encode(&td_alloc::Alloc::new(n)) {
+                    Err(error) => assert_eq!(error, Error::Allocation),
+                    Ok(frame) => {
+                        assert!(n > 0);
+                        assert_eq!(frame, expected);
+                        succeeded = true;
+                        break;
+                    }
+                }
+            }
+        });
+        assert!(succeeded);
+        assert_eq!(encode(&UNLIMITED).unwrap(), expected);
+    }
 
     struct Lcg(u64);
 
@@ -5588,7 +5662,7 @@ mod tests {
 
     #[test]
     fn the_coder_writes_the_rows_in_order_whatever_order_they_finish() {
-        let g = Geometry::new(64, 128).unwrap();
+        let g = Geometry::new(&UNLIMITED, 64, 128).unwrap();
         // Two rows of ramps, searched in order.
         let rows = || {
             let mut wave = Wave::<InOrder>::new(
@@ -5597,7 +5671,7 @@ mod tests {
                 (0, g.mi_rows),
                 &g,
                 120,
-                TileBuffers::new(&ScopedReservations, 64).unwrap(),
+                TileBuffers::new(&UNLIMITED, 64).unwrap(),
             );
             wave.begin(2);
             (0..2)
@@ -5609,7 +5683,7 @@ mod tests {
                         g.mi_rows,
                         &g,
                         120,
-                        TileBuffers::new(&ScopedReservations, 64).unwrap(),
+                        TileBuffers::new(&UNLIMITED, 64).unwrap(),
                     );
                     tile.band_mi_row = row * SB_MI;
                     for (i, v) in tile.source[0].data.iter_mut().enumerate() {
@@ -5629,7 +5703,7 @@ mod tests {
                     g.mi_rows,
                     &g,
                     120,
-                    TileBuffers::new(&ScopedReservations, 64).unwrap(),
+                    TileBuffers::new(&UNLIMITED, 64).unwrap(),
                 ),
                 next: 0,
                 ready: Vec::new(),
@@ -5653,7 +5727,7 @@ mod tests {
         // 8x8's above-right corner, not the one above the corner itself;
         // a mode left over from the superblock row before is no
         // neighbour where the left edge is unavailable.
-        let g = Geometry::new(64, 64).unwrap();
+        let g = Geometry::new(&UNLIMITED, 64, 64).unwrap();
         let mut tile = Tile::new(
             0,
             64,
@@ -5661,7 +5735,7 @@ mod tests {
             g.mi_rows,
             &g,
             120,
-            TileBuffers::new(&ScopedReservations, 64).unwrap(),
+            TileBuffers::new(&UNLIMITED, 64).unwrap(),
         );
         let region = At::square(2, 0, 3);
         for (own, past, want) in [(SMOOTH_PRED, DC_PRED, false), (DC_PRED, SMOOTH_PRED, true)] {
@@ -5685,7 +5759,7 @@ mod tests {
         // the trellis leaves each level at the quantizer's or one below it
         // with the coefficient's sign, drops some, and returns the end of
         // block its levels have: nonzero before it, zero from it on.
-        let g = Geometry::new(64, 64).unwrap();
+        let g = Geometry::new(&UNLIMITED, 64, 64).unwrap();
         let tile = Tile::new(
             0,
             64,
@@ -5693,7 +5767,7 @@ mod tests {
             g.mi_rows,
             &g,
             120,
-            TileBuffers::new(&ScopedReservations, 64).unwrap(),
+            TileBuffers::new(&UNLIMITED, 64).unwrap(),
         );
         let q = transform::ac_q(120);
         let mut rng = Lcg(11);
@@ -5756,7 +5830,7 @@ mod tests {
         // block's and the block's own symbols, sums to what the coder
         // counts for the block, over random levels of every size, both
         // plane types and levels past the Golomb threshold.
-        let g = Geometry::new(64, 64).unwrap();
+        let g = Geometry::new(&UNLIMITED, 64, 64).unwrap();
         let mut tile = Tile::new(
             0,
             64,
@@ -5764,7 +5838,7 @@ mod tests {
             g.mi_rows,
             &g,
             120,
-            TileBuffers::new(&ScopedReservations, 64).unwrap(),
+            TileBuffers::new(&UNLIMITED, 64).unwrap(),
         );
         let mut rng = Lcg(7);
         for round in 0..400 {
@@ -5887,10 +5961,10 @@ mod tests {
             } else {
                 bands(width, height, 4)
             };
-            let mut encoder = Encoder::new(width, height, quality, 1).unwrap();
+            let mut encoder = Encoder::new(&UNLIMITED, width, height, quality, 1).unwrap();
             encoder.keep_reconstruction();
-            encoder.encode_rows(&rgb).unwrap();
-            encoder.flush().unwrap();
+            encoder.encode_rows(&UNLIMITED, &rgb).unwrap();
+            encoder.flush(&UNLIMITED).unwrap();
             let kept = encoder.kept.as_ref().unwrap();
             let (mut whole, mut coded) = (0, 0);
             for (&s, &skip) in kept.sizes.iter().zip(&kept.skips) {
@@ -5914,10 +5988,12 @@ mod tests {
         // 32x32 node at 96 halved still), whatever the search's tuning.
         for quality in [20, 40] {
             let (width, height) = (118, 128);
-            let mut encoder = Encoder::new(width, height, quality, 1).unwrap();
+            let mut encoder = Encoder::new(&UNLIMITED, width, height, quality, 1).unwrap();
             encoder.keep_reconstruction();
-            encoder.encode_rows(&bands(width, height, 16)).unwrap();
-            encoder.flush().unwrap();
+            encoder
+                .encode_rows(&UNLIMITED, &bands(width, height, 16))
+                .unwrap();
+            encoder.flush(&UNLIMITED).unwrap();
             let kept = encoder.kept.as_ref().unwrap();
             let (mi_cols, _) = encoder.geometry.mi_grid();
             let stride = encoder.geometry.sb_grid().0 * SB_MI;
@@ -5942,10 +6018,12 @@ mod tests {
         // at a high quality.
         let (width, height) = (128, 128);
         for band in [4, 8] {
-            let mut encoder = Encoder::new(width, height, 97, 1).unwrap();
+            let mut encoder = Encoder::new(&UNLIMITED, width, height, 97, 1).unwrap();
             encoder.keep_reconstruction();
-            encoder.encode_rows(&bands(width, height, band)).unwrap();
-            encoder.flush().unwrap();
+            encoder
+                .encode_rows(&UNLIMITED, &bands(width, height, band))
+                .unwrap();
+            encoder.flush(&UNLIMITED).unwrap();
             let kept = encoder.kept.as_ref().unwrap();
             let mut shapes = [0usize; 3];
             for &s in &kept.sizes {
@@ -5965,7 +6043,7 @@ mod tests {
 
     #[test]
     fn the_headers_are_the_documented_bits() {
-        let g = Geometry::new(64, 48).unwrap();
+        let g = Geometry::new(&UNLIMITED, 64, 48).unwrap();
         let seq = sequence_header(&g);
         assert_eq!(seq.len(), 12);
         let strengths = cdef_strengths(21);
