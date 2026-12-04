@@ -27,6 +27,7 @@ path = "src/main.rs"
 # The window toolkit, fallible branch snapshots, and atomic repository-list writes.
 [dependencies]
 td-alloc = { path = "../td-alloc" }
+td-alloc-std = { path = "../td-alloc-std" }
 td-fs = { path = "../td-fs" }
 td-ui = { path = "../td-ui" }
 

@@ -7,6 +7,7 @@
 //! the ordinary `?` operator carries it out to the right handler. A normal
 //! command just leaves its status in `Shell::status`.
 
+use crate::allocation::{Alloc, Reservations};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -757,6 +758,10 @@ impl Shell {
     }
 
     pub fn set_var(&mut self, name: &str, value: &str) -> R<()> {
+        self.store_var(name, std::borrow::Cow::Borrowed(value))
+    }
+
+    fn store_var(&mut self, name: &str, value: std::borrow::Cow<'_, str>) -> R<()> {
         // Assigning OPTIND at all -- even the value it already holds -- restarts
         // `getopts` at a word boundary. `getopts` itself re-establishes the
         // offset after publishing OPTIND.
@@ -765,7 +770,7 @@ impl Shell {
         // still lists the name readonly while an assignment to it reseeds
         // rather than failing.
         let dynamic = !self.readonly_refuses(name);
-        self.var_hook(name, value);
+        self.var_hook(name, &value);
         match self.vars.get_mut(name) {
             // dash reports this through sh_error, which ends a non-interactive
             // shell with status 2 -- not a status a script can test.
@@ -779,14 +784,14 @@ impl Shell {
                 if v.dynamic == Some(Dyn::Lineno) {
                     v.dynamic = None;
                 }
-                v.value = Some(value.to_string());
+                v.value = Some(value.into_owned());
                 v.exported |= self.opts.allexport;
             }
             None => {
                 self.vars.insert(
                     name.to_string(),
                     Var {
-                        value: Some(value.to_string()),
+                        value: Some(value.into_owned()),
                         // `set -a` is exactly this: every name an assignment
                         // touches is marked for export as it is written.
                         exported: self.opts.allexport,
@@ -1045,10 +1050,10 @@ impl Shell {
     /// The entry for `name`, made an array: created if absent, and keeping a
     /// scalar's value as its element 0. Every write ORs in `set -a`'s export,
     /// as `set_var` does, though an array never reaches the environment.
-    fn array_entry(&mut self, name: &str) -> R<&mut Var> {
+    fn array_entry(&mut self, admission: &impl Reservations, name: &str) -> R<&mut Var> {
         let allexport = self.opts.allexport;
         if !self.vars.contains_key(name) {
-            let key = crate::allocation::string(name).map_err(oom)?;
+            let key = crate::allocation::string_in(admission, name).map_err(oom)?;
             let var = Var {
                 value: None,
                 exported: false,
@@ -1057,7 +1062,7 @@ impl Shell {
                 dynamic: None,
                 array: None,
             };
-            crate::allocation::insert(&mut self.vars, key, var).map_err(oom)?;
+            crate::hash_map::insert(admission, &mut self.vars, key, var).map_err(oom)?;
         }
         let var = self.vars.get_mut(name).ok_or(Sig::Abort(1))?;
         var.exported |= allexport;
@@ -1075,47 +1080,67 @@ impl Shell {
     }
 
     /// `local -a name`: the name is an array from here on.
-    pub fn make_array(&mut self, name: &str) -> R<()> {
+    pub fn make_array(&mut self, admission: &impl Reservations, name: &str) -> R<()> {
         self.writable(name)?;
-        self.array_entry(name).map(|_| ())
+        self.array_entry(admission, name).map(|_| ())
     }
 
     /// `name[at]=value`. Element 0 goes through `set_var`, so the hooks a plain
     /// assignment fires (`OPTIND`, `RANDOM`) fire for it too.
-    pub fn set_element(&mut self, name: &str, at: usize, value: String) -> R<()> {
+    pub fn set_element(
+        &mut self,
+        admission: &impl Reservations,
+        name: &str,
+        at: usize,
+        value: String,
+    ) -> R<()> {
         self.writable(name)?;
         if at == 0 {
-            self.set_var(name, &value)?;
-            return self.array_entry(name).map(|_| ());
+            self.array_entry(admission, name)?;
+            return self.store_var(name, value.into());
         }
-        let var = self.array_entry(name)?;
-        let rest = var.array.as_mut().ok_or(Sig::Abort(1))?;
-        store_sorted(rest, at, value).map_err(oom)
+        if let Some(var) = self.vars.get_mut(name) {
+            if let Some(rest) = var.array.as_mut() {
+                store_sorted(admission, rest, at, value).map_err(oom)?;
+                var.exported |= self.opts.allexport;
+                return Ok(());
+            }
+        }
+        let mut rest = Vec::new();
+        store_sorted(admission, &mut rest, at, value).map_err(oom)?;
+        self.array_entry(admission, name)?.array = Some(rest);
+        Ok(())
     }
 
     /// `name=(…)`: the elements replaced by `list`, which is sorted by index
     /// with no index twice.
-    pub fn set_elements(&mut self, name: &str, list: Vec<(usize, String)>) -> R<()> {
+    pub fn set_elements(
+        &mut self,
+        admission: &impl Reservations,
+        name: &str,
+        list: Vec<(usize, String)>,
+    ) -> R<()> {
         self.writable(name)?;
-        let mut rest: Vec<(usize, String)> =
-            crate::allocation::with_capacity(list.len()).map_err(oom)?;
+        let mut rest = Vec::new();
+        crate::allocation::reserve_vec_exact(admission, &mut rest, list.len()).map_err(oom)?;
         let mut first = None;
         for (at, value) in list {
             if at == 0 {
                 first = Some(value);
             } else {
-                crate::allocation::push(&mut rest, (at, value)).map_err(oom)?;
+                crate::allocation::push_in(admission, &mut rest, (at, value)).map_err(oom)?;
             }
         }
+        self.array_entry(admission, name)?;
         match first {
-            Some(value) => self.set_var(name, &value)?,
+            Some(value) => self.store_var(name, value.into())?,
             None => {
                 if let Some(var) = self.vars.get_mut(name) {
                     var.value = None;
                 }
             }
         }
-        self.array_entry(name)?.array = Some(rest);
+        self.vars.get_mut(name).ok_or(Sig::Abort(1))?.array = Some(rest);
         Ok(())
     }
 
@@ -1937,6 +1962,7 @@ pub fn fatal_args(sh: &Shell, args: std::fmt::Arguments<'_>, status: i32) -> Sig
 /// there. A push and a rotation into place, so the growth goes through the
 /// shared admission path rather than an unchecked insert.
 pub fn store_sorted(
+    admission: &impl Reservations,
     list: &mut Vec<(usize, String)>,
     at: usize,
     value: String,
@@ -1948,7 +1974,7 @@ pub fn store_sorted(
             }
         }
         Err(pos) => {
-            crate::allocation::push(list, (at, value))?;
+            crate::allocation::push_in(admission, list, (at, value))?;
             if let Some(tail) = list.get_mut(pos..) {
                 tail.rotate_right(1);
             }
@@ -1984,6 +2010,7 @@ fn element_index(sh: &mut Shell, name: &str, index: &Word) -> R<usize> {
 /// index after the one before it. `name=(…)` starts from an empty array and
 /// index 0; `name+=(…)` keeps the elements and starts past the highest.
 pub fn store_compound(
+    admission: &impl Reservations,
     sh: &mut Shell,
     name: &str,
     append: bool,
@@ -1991,7 +2018,7 @@ pub fn store_compound(
 ) -> R<()> {
     let mut next = if append { sh.next_index(name) } else { 0 };
     if append {
-        sh.make_array(name)?;
+        sh.make_array(admission, name)?;
     }
     let mut list: Vec<(usize, String)> = Vec::new();
     for (at, value) in items {
@@ -2002,15 +2029,15 @@ pub fn store_compound(
         };
         next = at.saturating_add(1);
         if append {
-            sh.set_element(name, at, value)?;
+            sh.set_element(admission, name, at, value)?;
         } else {
-            store_sorted(&mut list, at, value).map_err(oom)?;
+            store_sorted(admission, &mut list, at, value).map_err(oom)?;
         }
     }
     if append {
         return Ok(());
     }
-    sh.set_elements(name, list)
+    sh.set_elements(admission, name, list)
 }
 
 /// What xtrace shows for a compound assignment: the words it stored.
@@ -2040,7 +2067,7 @@ pub fn assign(sh: &mut Shell, a: &crate::ast::Assign) -> R<String> {
     if let Some(elems) = a.elements() {
         let items = expand::expand_compound(sh, elems)?;
         let shown = show_compound(&a.name, a.append, &items)?;
-        store_compound(sh, &a.name, a.append, items)?;
+        store_compound(&Alloc::UNLIMITED, sh, &a.name, a.append, items)?;
         return Ok(shown);
     }
     let value = expand::expand_assign(sh, &a.value)?;
@@ -2053,7 +2080,7 @@ pub fn assign(sh: &mut Shell, a: &crate::ast::Assign) -> R<String> {
             true => appended(sh.element(&a.name, at), &value)?,
             false => value,
         };
-        sh.set_element(&a.name, at, value)?;
+        sh.set_element(&Alloc::UNLIMITED, &a.name, at, value)?;
         return Ok(shown);
     }
     let shown = crate::allocation::format(format_args!("{}{op}{value}", a.name))
@@ -2100,7 +2127,7 @@ fn bind_scalar(sh: &mut Shell, name: &str, value: &str) -> R<()> {
 /// Store a declaration builtin's compound operands.
 fn store_decls(sh: &mut Shell, list: Vec<expand::Compound>) -> R<()> {
     for c in list {
-        store_compound(sh, &c.name, c.append, c.items)?;
+        store_compound(&Alloc::UNLIMITED, sh, &c.name, c.append, c.items)?;
     }
     Ok(())
 }
@@ -3086,6 +3113,23 @@ mod tests {
         assert_eq!(status, 7);
     }
 
+    #[test]
+    fn refusing_the_first_sparse_element_preserves_the_variable() {
+        let mut sh = super::Shell::new_for_test();
+        sh.set_var("scalar", "original").unwrap();
+        for name in ["absent", "scalar"] {
+            assert!(sh
+                .set_element(&crate::allocation::Alloc::new(0), name, 4, "x".into())
+                .is_err());
+            assert!(!sh.is_array(name));
+        }
+        assert!(!sh.vars.contains_key("absent"));
+        assert_eq!(
+            sh.vars.get("scalar").unwrap().value.as_deref(),
+            Some("original")
+        );
+    }
+
     /// An array store grows only through td-alloc: under each smaller allowance
     /// it is refused with the silent `Abort(1)` and nothing else, and once the
     /// allowance covers it the store lands whole.
@@ -3101,10 +3145,17 @@ mod tests {
         let mut limit = 0;
         let stored = loop {
             let mut sh = super::Shell::new_for_test();
-            let r = crate::allocation::with_reservation_limit(limit, || {
-                super::store_compound(&mut sh, "a", false, items())?;
-                super::store_compound(&mut sh, "a", true, vec![(None, "w".to_string())])?;
-                sh.set_element("b", 3, "e".to_string())
+            let admission = crate::allocation::Alloc::new(limit);
+            let r = crate::allocation::with_reservation_limit(0, || {
+                super::store_compound(&admission, &mut sh, "a", false, items())?;
+                super::store_compound(
+                    &admission,
+                    &mut sh,
+                    "a",
+                    true,
+                    vec![(None, "w".to_string())],
+                )?;
+                sh.set_element(&admission, "b", 3, "e".to_string())
             });
             match r {
                 Ok(()) => break sh,

@@ -30,6 +30,13 @@ name = "td-alloc"
 version = "0.1.0"
 
 [[package]]
+name = "td-alloc-std"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+]
+
+[[package]]
 name = "td-civil"
 version = "0.1.0"
 
@@ -113,6 +120,7 @@ name = "td-sandbox"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
+ "td-alloc-std",
  "td-fs",
  "td-pty",
 ]

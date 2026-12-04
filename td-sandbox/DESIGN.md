@@ -14,7 +14,7 @@ workspace launch intake at `/run/td-authd/1000/workspace`
 human's peers alone. td-jail's workspace kind owns namespace, mount,
 identity, capability, seccomp and descendant confinement; APPLICATIONS.md
 section C is normative for that boundary. The frontend forbids unsafe code
-and depends only on td-alloc, td-fs and td-pty. Its executable is the workspace's
+and depends on td-alloc, td-alloc-std, td-fs and td-pty. Its executable is the workspace's
 immutable entry; the target recipe stages engine's Flathub declarations
 (`flathub_app.rs`) and the ledger's names (`workload_accounts.rs`) too.
 
@@ -184,7 +184,10 @@ failed allocation, so a creation is never dropped this way, and its
 refusal is printed at every run until it passes or the old profile is
 moved out of `~/.local/share/td-sandbox`. Each drop is printed and written
 to `~/.local/share/td-sandbox/import-report.txt` before the import goes
-on, each line once, the report at most 1 MiB and ending, when full, in a
+on, each line once. The report uses its caller’s policy to format a new
+line and reserve its map, list and output storage before replacing the file. A reservation
+refusal leaves the line eligible for retry. The report is at most 1 MiB
+and ends, when full, in a
 line that says so. The import looks at 4096 entries and imports at most
 1024 profiles in name order; it reports each profile past that, and that
 entries were left unread, so none is dropped silently. The marker

@@ -1572,8 +1572,8 @@ handler words are pinned by value and named in `sys.rs` alone, that the
 installed action is `handler` followed by three zeros, the whole `asm!`
 block including which register each argument lands in and that
 `options(nomem)` stays absent, that the crate names the unsafe lint
-only at the root denial, two scoped allows and shared allocation module
-forbid, that those four modules are the
+only at the root denial, two scoped allows and the forbids in the
+shared allocation and hash map modules, that those four modules are the
 wrappers' only callers, that no module aliases OR IMPORTS OUT OF the
 syscall module, that `syscall4` has exactly the admitted call sites
 and that each passes the NAMED number rather than a bare literal (the

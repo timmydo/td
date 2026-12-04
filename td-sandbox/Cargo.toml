@@ -12,6 +12,7 @@ doctest = false
 
 [dependencies]
 td-alloc = { path = "../td-alloc" }
+td-alloc-std = { path = "../td-alloc-std" }
 td-fs = { path = "../td-fs" }
 td-pty = { path = "../td-pty" }
 

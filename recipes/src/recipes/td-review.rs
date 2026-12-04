@@ -7,7 +7,13 @@ use crate::types::Recipe;
 pub fn recipe() -> Recipe {
     Recipe::rust("td-review", "0.1.0")
         .local_source("td-review")
-        .local_source_trees(&["td-fs", "td-alloc", "td-ui", "td-compositor"])
+        .local_source_trees(&[
+            "td-fs",
+            "td-alloc",
+            "td-alloc-std",
+            "td-ui",
+            "td-compositor",
+        ])
         .build_root()
         .native_inputs(&["rust-toolchain", "td-link", "glibc-x86-64"])
         .cargo_subdir("td-review")
@@ -29,6 +35,7 @@ mod tests {
             Some(vec![
                 "td-fs".into(),
                 "td-alloc".into(),
+                "td-alloc-std".into(),
                 "td-ui".into(),
                 "td-compositor".into()
             ])

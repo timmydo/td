@@ -2127,7 +2127,7 @@ fn local(sh: &mut Shell, argv: &[String]) -> R<()> {
         // After the value, which becomes element 0 -- and after the unset, so
         // a fresh `local -a x` is an empty array rather than an unset name.
         if array {
-            sh.make_array(name)?;
+            sh.make_array(&crate::allocation::Alloc::UNLIMITED, name)?;
         }
     }
     ok(sh)

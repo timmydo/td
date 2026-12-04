@@ -11,6 +11,8 @@ mod admission;
 #[path = "../../td-alloc/src/lib.rs"]
 #[allow(dead_code, reason = "td-authd formats and copies through it")]
 mod allocation;
+#[path = "../../td-alloc-std/src/hash_map.rs"]
+mod hash_map;
 // Application declarations joined with the workload account ledger: a
 // credential binds the ledger's uid.
 #[path = "../../td-busd/src/app_policy.rs"]

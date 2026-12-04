@@ -1719,6 +1719,11 @@ fn the_production_source_and_raw_boundary_are_closed() {
     // prepares an existing row for a launch, a slot's first instance and
     // a deletion, reaches the grant table only through grant_requests'
     // writer, and publishes a slot's views only from its plans.
+    assert_eq!(
+        fingerprint(include_str!("../../td-alloc-std/src/hash_map.rs")),
+        0xa9d77477abfdd664,
+        "workspace hash-map adapter changed"
+    );
     let workspace = include_str!("../src/workspace.rs")
         .split("#[cfg(test)]")
         .next()
@@ -1784,7 +1789,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     // launch, checks what the human can mend before its answer, and never
     // leaves its accept loop over a failed accept.
     assert!(workspace.contains(
-        "                let root = Root {\n                    instances: &active.instances,\n                };\n                handle(stream, id, &active, &root);\n"
+        "                let admission = allocation::Alloc::UNLIMITED;\n                let root = Root {\n                    admission: &admission,\n                    instances: &active.instances,\n                };\n                handle(&admission, stream, id, &active, &root);\n"
     ));
     assert_eq!(workspace.matches("handle(").count(), 2);
     let prepare = workspace
@@ -1812,8 +1817,11 @@ fn the_production_source_and_raw_boundary_are_closed() {
     assert!(
         at("account_uid(&accounts::load()?, Kind::Workspace, slot)?;")
             < at("require_runtime(Path::new(flathub_app::RUNTIME_STORE), instance.runtime)?;")
-            && at("require_runtime(") < at("self.instances.prepare_once(uid, ||")
-            && at("prepare_once(") < at("self.instances.hold(uid, id, &instance.plan)?;")
+            && at("require_runtime(") < at("self.instances.prepare_once(self.admission, uid, ||")
+            && at("prepare_once(")
+                < at(
+                    "self.instances\n            .hold(self.admission, uid, id, &instance.plan)?;"
+                )
             && at("hold(") < at("let hold = PlanHold {")
             && at("let hold = PlanHold {") < at("self.launch_instance(uid, instance, id)?;")
             && at("launch_instance(") < at("std::mem::forget(hold);")
@@ -1897,7 +1905,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
 const RAW_FINGERPRINT: u64 = 0xb64878d738ec4031;
 const GRANT_REQUESTS_FINGERPRINT: u64 = 0x5f7221258ec5d3d1;
 const GRANT_VIEWS_FINGERPRINT: u64 = 0x48b5bc7296ae3585;
-const WORKSPACE_FINGERPRINT: u64 = 0x2611b4e53d61bb74;
+const WORKSPACE_FINGERPRINT: u64 = 0x6c717ae289584cc6;
 const APPLICATION_FINGERPRINT: u64 = 0x5974d63997917e06;
 
 fn fingerprint(source: &str) -> u64 {
@@ -1913,7 +1921,7 @@ const SHARED_HOSTNAME_FINGERPRINT: u64 = 0x49026f28c1db76ec;
 const CACHE_FINGERPRINT: u64 = 0x1277edf9e370582f;
 const SOFTWARE_FINGERPRINT: u64 = 0x725c5011756b1eac;
 const LAUNCH_FINGERPRINT: u64 = 0xea0d45741a1c6f5c;
-const MAIN_FINGERPRINT: u64 = 0x33990d6b29df26af;
+const MAIN_FINGERPRINT: u64 = 0xfb2e781617f01e30;
 const STDERR_TAIL_FINGERPRINT: u64 = 0x3b8b113de258e6ee;
 const SESSION_FINGERPRINT: u64 = 0x0065a818b7d44dd0;
 

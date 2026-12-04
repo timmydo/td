@@ -38,6 +38,8 @@ mod exec;
 mod expand;
 mod fd_exec;
 mod funcs;
+#[path = "../../td-alloc-std/src/hash_map.rs"]
+mod hash_map;
 mod jobs;
 mod lexer;
 mod limits;
@@ -79,7 +81,7 @@ fn main() -> ExitCode {
     // guard that may sit above the end of a small stack beats a `/bin/sh` that
     // exits before reading the script.
     let mut fds = process::Fds::new();
-    if let Err(e) = fds.import_inherited() {
+    if let Err(e) = fds.import_inherited(&allocation::Alloc::UNLIMITED) {
         let _ = writeln!(std::io::stderr(), "td-sh: inherited descriptors: {e}");
         return ExitCode::from(2);
     }
@@ -627,6 +629,10 @@ mod confinement {
     const SOURCES: &[(&str, &str)] = &[
         ("main.rs", include_str!("main.rs")),
         ("allocation.rs", include_str!("../../td-alloc/src/lib.rs")),
+        (
+            "hash_map.rs",
+            include_str!("../../td-alloc-std/src/hash_map.rs"),
+        ),
         ("arith.rs", include_str!("arith.rs")),
         ("ast.rs", include_str!("ast.rs")),
         ("builtin.rs", include_str!("builtin.rs")),
@@ -982,11 +988,16 @@ mod confinement {
         assert_eq!(sys.matches(concat!("own_", "file(")).count(), 4);
         assert!(sys.contains(concat!("unsafe", "{std::fs::File::from_raw_fd(fd)}")));
         let main = source("main.rs").split("fn run(").next().unwrap();
-        let import = main.find(concat!("fds.import_", "inherited()")).unwrap();
+        let import = main
+            .find(concat!(
+                "fds.import_",
+                "inherited(&allocation::Alloc::UNLIMITED)"
+            ))
+            .unwrap();
         let evaluate = main.find(concat!("process::on_", "shell_stack(")).unwrap();
         assert!(import < evaluate);
         assert_eq!(count_code(concat!("::take_", "inherited(")), 1);
-        assert_eq!(count_code(concat!(".import_", "inherited()")), 1);
+        assert_eq!(count_code(concat!(".import_", "inherited(")), 1);
     }
 
     /// `sys.rs` carries no block comment at all. That used to be what made a
@@ -1013,7 +1024,12 @@ mod confinement {
 
     #[test]
     fn the_unsafe_lint_is_only_denied_forbidden_or_scoped_in_sys() {
-        assert_eq!(count_code(concat!("unsafe", "_code")), 4);
+        assert_eq!(count_code(concat!("unsafe", "_code")), 5);
+        assert!(code_only(source("hash_map.rs")).contains(concat!(
+            "#![forbid(",
+            "unsafe",
+            "_code)]"
+        )));
         assert!(code_only(source("allocation.rs")).contains(concat!(
             "#![forbid(",
             "unsafe",

@@ -10,7 +10,7 @@
 # local-source-roster > seed/local-source-roster.txt` when a recipe adds,
 # removes, or renames a `local_source'/`local_source_trees' declaration —
 # an ordinary edit inside a staged tree does not move a row.
-td-agent-source td-agent td-civil,td-editor,td-encoding,td-fetch-client,td-fs,td-html,td-jpeg,td-json,td-markdown,td-std,td-png,td-pty,td-remote,td-sandbox,td-toml,td-alloc,td-ui,td-url,td-util,td-compositor,engine,td-inflate,td-test-compositor
+td-agent-source td-agent td-civil,td-editor,td-encoding,td-fetch-client,td-fs,td-html,td-jpeg,td-json,td-markdown,td-std,td-png,td-pty,td-remote,td-sandbox,td-toml,td-alloc,td-alloc-std,td-ui,td-url,td-util,td-compositor,engine,td-inflate,td-test-compositor
 td-cloud-fixture-source td-cloud-fixture
 td-desktop-peer-source td-desktop-peer td-alloc
 td-desktop-source td-desktop td-alloc,td-desktop-protocol,td-fs,td-remote,td-ui,td-compositor
@@ -26,8 +26,8 @@ td-open-source td-open td-busd,td-secret
 td-pass-source td-pass td-secret,td-alloc,td-ui,td-compositor,td-authd,td-busd,td-firstboot,engine,td-tpm,td-fido,td-test-compositor,td-fs,td-civil,td-time,td-disks
 td-photo-source td-photo td-av1,td-civil,td-fs,td-jpeg,td-std,td-alloc,td-ui,td-compositor,td-test-compositor
 td-portal-source td-portal td-secret,td-busd,td-compositor,engine,td-alloc,td-ui,td-tpm,td-fido,td-test-compositor
-td-review-source td-review td-fs,td-alloc,td-ui,td-compositor
-td-sandbox-source td-sandbox td-fs,td-alloc,td-pty,engine
+td-review-source td-review td-fs,td-alloc,td-alloc-std,td-ui,td-compositor
+td-sandbox-source td-sandbox td-fs,td-alloc,td-alloc-std,td-pty,engine
 td-setup-source td-setup td-install,td-alloc,td-ui,td-compositor,td-protector,td-luks,td-encoding,td-tpm,td-fido,td-json,td-std,td-fat,engine,td-test-compositor
 td-software-source td-software td-civil,td-fs,td-alloc,td-ui,td-compositor,engine
 td-ssh-interop-source td-ssh-interop td-firstboot

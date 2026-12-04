@@ -1082,8 +1082,10 @@ td-agent/src/workspace.rs	allocating-conversion	89
 td-agent/src/workspace.rs	allocation-macro	86
 td-agent/src/workspace.rs	heap-owner	1
 td-agent/src/workspace.rs	unchecked-growth-or-clone	72
-td-alloc/src/lib.rs	direct-reservation	5
-td-alloc/src/lib.rs	unchecked-growth-or-clone	8
+td-alloc-std/src/hash_map.rs	direct-reservation	1
+td-alloc-std/src/hash_map.rs	unchecked-growth-or-clone	1
+td-alloc/src/lib.rs	direct-reservation	4
+td-alloc/src/lib.rs	unchecked-growth-or-clone	7
 td-alloc/src/raw.rs	raw-allocator	4
 td-alloc/src/storage.rs	allocating-constructor	8
 td-alloc/src/storage.rs	direct-reservation	4

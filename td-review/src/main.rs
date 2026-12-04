@@ -353,7 +353,7 @@ fn list_branches(git: &Git, base: &str) -> io::Result<()> {
 }
 
 fn cleanup_branches(git: &Git, base: &str, yes: bool) -> io::Result<ExitCode> {
-    let plan = cleanup::plan(git, base, now_unix())?;
+    let plan = cleanup::plan(&td_alloc::Alloc::UNLIMITED, git, base, now_unix())?;
     let mut out = io::stdout().lock();
     let mut code = ExitCode::SUCCESS;
     for warning in &plan.warnings {

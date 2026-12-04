@@ -46,6 +46,10 @@ const MAIN_RS: &str = include_str!("../../../td-sh/src/main.rs");
 
 // (module basename, source text). rustc resolves `mod NAME;` to `{src}/NAME.rs`.
 const MODULES: &[(&str, &str)] = &[
+    (
+        "hash_map",
+        include_str!("../../../td-alloc-std/src/hash_map.rs"),
+    ),
     ("allocation", include_str!("../../../td-alloc/src/lib.rs")),
     ("fd_exec", include_str!("../../../td-sh/src/fd_exec.rs")),
     ("arith", include_str!("../../../td-sh/src/arith.rs")),
@@ -119,6 +123,8 @@ pub fn recipe() -> Recipe {
         steps.push(Step::WriteFile {
             path: if *name == "allocation" {
                 "{src}/td-alloc/src/lib.rs".into()
+            } else if *name == "hash_map" {
+                "{src}/td-alloc-std/src/hash_map.rs".into()
             } else {
                 format!("{{src}}/td-sh/src/{name}.rs")
             },

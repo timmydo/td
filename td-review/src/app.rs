@@ -1729,7 +1729,12 @@ impl App {
         self.log_scroll = 0;
         self.note("Checking remote branches…", Style::dim());
         self.redraw(term)?;
-        let plan = match cleanup::plan(&self.git, &self.base, now_unix()) {
+        let plan = match cleanup::plan(
+            &td_alloc::Alloc::UNLIMITED,
+            &self.git,
+            &self.base,
+            now_unix(),
+        ) {
             Ok(plan) => plan,
             Err(e) => {
                 let msg = td_alloc::format(format_args!("Cleanup failed: {e}"))
@@ -2427,6 +2432,26 @@ mod tests {
         git_in(&work, &["checkout", "main"]);
         let old = git_in(&remote, &["rev-parse", "refs/heads/old"]);
         let mut app = app_on(&work);
+        let mut admitted = false;
+        for attempts in 0..128 {
+            let result = td_alloc::with_reservation_limit(0, || {
+                crate::cleanup::plan(&td_alloc::Alloc::new(attempts), app.git(), "main", i64::MAX)
+            });
+            assert_eq!(git_in(&remote, &["rev-parse", "refs/heads/old"]), old);
+            match result {
+                Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::OutOfMemory),
+                Ok(plan) => {
+                    assert!(attempts > 0);
+                    assert!(plan
+                        .candidates
+                        .iter()
+                        .any(|candidate| candidate.short == "old"));
+                    admitted = true;
+                    break;
+                }
+            }
+        }
+        assert!(admitted);
         let mut ui = FakeUi::new();
 
         app.handle(Key::Char('C'), &mut ui).unwrap();

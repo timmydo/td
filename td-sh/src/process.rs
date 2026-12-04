@@ -70,10 +70,13 @@ impl Fds {
         self.map.get(&fd)
     }
 
-    pub(super) fn import_inherited(&mut self) -> std::io::Result<()> {
+    pub(super) fn import_inherited(
+        &mut self,
+        admission: &impl crate::allocation::Reservations,
+    ) -> std::io::Result<()> {
         let mut import = |fd: i32| -> std::io::Result<()> {
             if let Some(file) = crate::sys::take_inherited(fd)? {
-                crate::allocation::insert(&mut self.map, fd as u32, file_entry(file))
+                crate::hash_map::insert(admission, &mut self.map, fd as u32, file_entry(file))
                     .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
             }
             Ok(())

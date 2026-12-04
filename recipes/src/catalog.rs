@@ -674,6 +674,7 @@ mod tests {
                 "net",
                 "td-agent",
                 "td-alloc",
+                "td-alloc-std",
                 "td-authd",
                 "td-av1",
                 "td-avif",

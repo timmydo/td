@@ -736,7 +736,12 @@ fn expand_param(
                 match element {
                     Some(e) => {
                         let stored = crate::allocation::string(&text).map_err(exec::oom)?;
-                        sh.set_element(&p.name, e.at, stored)?;
+                        sh.set_element(
+                            &crate::allocation::Alloc::UNLIMITED,
+                            &p.name,
+                            e.at,
+                            stored,
+                        )?;
                     }
                     None => {
                         if !crate::ast::is_name(&p.name) {

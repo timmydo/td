@@ -18,10 +18,13 @@ failure; constructing it and running its destructor remain the caller's
 responsibility. Copy and repeated-fill operations require `Copy`, so an
 element's `Clone` implementation cannot allocate behind the helper.
 
-`reserve_map` and `insert` provide fallible hash-map growth; `push_back`
-provides fallible deque growth. Hashing/equality and element destruction
-remain caller-owned code. Insertion reserves conservatively even when the
-key could already exist.
+The std-only sibling `td-alloc-std` supplies `hash_map::reserve` and
+`hash_map::insert` for standard hash maps. Each takes the caller's
+`Reservations` policy. Spare capacity is free. Insertion reserves for
+one key even on replacement, and refusal preserves the previous entry.
+Hashing, equality and element destruction remain caller-owned code.
+Direct-rustc programs mount the same adapter beside the safe helpers mounted as a
+module named `allocation`. The deque helper `push_back` remains in td-alloc.
 
 `string`, `push_str`, and `reserve_string` similarly preserve valid UTF-8
 and existing contents on refusal. `format(format_args!(...))` writes into
@@ -100,8 +103,8 @@ before allocating their single exact-capacity backing store.
 
 For operations that still use a thread-scoped limit, `ScopedReservations`
 selects that policy explicitly when entering a converted helper.
-The vector reserve helpers, `extend_from_slice_in`, `reserve_string_in`,
-`push_str_in` and `format_in` consult the caller's policy when capacity
+The vector reserve helpers, `push_in`, `extend_from_slice_in`,
+`string_in`, `reserve_string_in`, `push_str_in` and `format_in` consult the caller's policy when capacity
 must grow. A formatter that returns an error after a refused write keeps
 the allocation error.
 

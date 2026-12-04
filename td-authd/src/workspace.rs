@@ -1644,6 +1644,13 @@ struct Instances {
 /// Each account's running instances' plans, by launch id.
 type Plans = HashMap<u32, Vec<(u64, Vec<Entry>)>>;
 
+fn table_message(
+    admission: &dyn allocation::Reservations,
+    args: std::fmt::Arguments<'_>,
+) -> String {
+    allocation::format_in(admission, args).unwrap_or_default()
+}
+
 impl Instances {
     fn plans(&self) -> std::sync::MutexGuard<'_, Plans> {
         self.plans.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1659,6 +1666,7 @@ impl Instances {
     /// for two first launches at once, which is harmless.
     fn prepare_once(
         &self,
+        admission: &dyn allocation::Reservations,
         uid: u32,
         prepare: impl FnOnce() -> Result<u32, String>,
     ) -> Result<(), String> {
@@ -1666,9 +1674,12 @@ impl Instances {
             return Ok(());
         }
         if prepare()? != uid {
-            return Err("the workspace's account is not the ledger's".into());
+            return Err(table_message(
+                admission,
+                format_args!("the workspace's account is not the ledger's"),
+            ));
         }
-        allocation::insert(&mut self.prepared(), uid, ()).map_err(refused)?;
+        crate::hash_map::insert(admission, &mut self.prepared(), uid, ()).map_err(refused)?;
         Ok(())
     }
 
@@ -1684,14 +1695,21 @@ impl Instances {
     /// read-only hooks beside another's writable tree of them), or nested
     /// with one, or takes the account past `MAX_PLAN` views. Only one
     /// directory in one role is shared.
-    fn hold(&self, uid: u32, id: u64, plan: &[Entry]) -> Result<(), String> {
-        let mut directories = allocation::with_capacity(plan.len()).map_err(refused)?;
+    fn hold(
+        &self,
+        admission: &dyn allocation::Reservations,
+        uid: u32,
+        id: u64,
+        plan: &[Entry],
+    ) -> Result<(), String> {
+        let mut directories = Vec::new();
+        allocation::reserve_vec_exact(admission, &mut directories, plan.len()).map_err(refused)?;
         for entry in plan {
             let entry = Entry {
                 role: entry.role,
-                path: owned(&entry.path)?,
+                path: allocation::string_in(admission, &entry.path).map_err(refused)?,
             };
-            allocation::push(&mut directories, entry).map_err(refused)?;
+            allocation::push_in(admission, &mut directories, entry).map_err(refused)?;
         }
         let mut plans = self.plans();
         let held = plans.get(&uid).map_or(&[][..], Vec::as_slice);
@@ -1707,10 +1725,13 @@ impl Instances {
                 if other == directory {
                     shared = true;
                 } else if workload_grants::overlapping(&other.path, &directory.path) {
-                    return Err(message(format_args!(
-                        "a running instance of this workspace holds {} otherwise; end it first",
-                        other.path
-                    )));
+                    return Err(table_message(
+                        admission,
+                        format_args!(
+                            "a running instance of this workspace holds {} otherwise; end it first",
+                            other.path
+                        ),
+                    ));
                 }
             }
             if !shared {
@@ -1718,16 +1739,19 @@ impl Instances {
             }
         }
         if views > MAX_PLAN {
-            return Err(message(format_args!(
+            return Err(table_message(
+                admission,
+                format_args!(
                 "this workspace's running instances would hold more than {MAX_PLAN} directories"
-            )));
+            ),
+            ));
         }
         match plans.get_mut(&uid) {
-            Some(held) => allocation::push(held, (id, directories)).map_err(refused),
+            Some(held) => allocation::push_in(admission, held, (id, directories)).map_err(refused),
             None => {
-                let mut held = allocation::with_capacity(1).map_err(refused)?;
-                allocation::push(&mut held, (id, directories)).map_err(refused)?;
-                allocation::insert(&mut plans, uid, held).map_err(refused)?;
+                let mut held = Vec::new();
+                allocation::push_in(admission, &mut held, (id, directories)).map_err(refused)?;
+                crate::hash_map::insert(admission, &mut plans, uid, held).map_err(refused)?;
                 Ok(())
             }
         }
@@ -1769,6 +1793,7 @@ impl Instances {
 
 /// Root's own work, with what the service keeps of workspace accounts.
 struct Root<'a> {
+    admission: &'a dyn allocation::Reservations,
     instances: &'a Instances,
 }
 
@@ -1889,10 +1914,11 @@ impl Serve for Root<'_> {
     fn instance(&self, slot: &str, instance: &Instance, id: u64) -> Result<Prepared, String> {
         let uid = account_uid(&accounts::load()?, Kind::Workspace, slot)?;
         require_runtime(Path::new(flathub_app::RUNTIME_STORE), instance.runtime)?;
-        self.instances.prepare_once(uid, || {
+        self.instances.prepare_once(self.admission, uid, || {
             application::admit(&application::PREPARE_WORKSPACE, primary_account::UID, slot)
         })?;
-        self.instances.hold(uid, id, &instance.plan)?;
+        self.instances
+            .hold(self.admission, uid, id, &instance.plan)?;
         // Given back on any refusal, and on a panic, until it is prepared.
         let hold = PlanHold {
             root: self,
@@ -2260,16 +2286,24 @@ impl Active {
     /// while fewer than `MAX_LAUNCHES` run in all, and a slot's instance
     /// only while fewer than `MAX_INSTANCES` run in all and
     /// `MAX_SLOT_INSTANCES` in the slot.
-    fn claim(&self, kind: Kind, name: &str, verb: &Verb) -> Result<Claim<'_>, String> {
+    fn claim(
+        &self,
+        admission: &dyn allocation::Reservations,
+        kind: Kind,
+        name: &str,
+        verb: &Verb,
+    ) -> Result<Claim<'_>, String> {
         // The claim's own key first: past this point a hold is recorded,
         // and only the claim gives it back.
-        let key = text(format_args!("{} {name}", kind.as_str()))?;
+        let key = allocation::format_in(admission, format_args!("{} {name}", kind.as_str()))
+            .map_err(|_| String::new())?;
         let what = kind.as_str();
         let mut busy = self.busy();
         if busy.exclusive.contains_key(&key) {
-            return Err(message(format_args!(
-                "{what} {name} is being created or deleted"
-            )));
+            return Err(table_message(
+                admission,
+                format_args!("{what} {name} is being created or deleted"),
+            ));
         }
         let hold = match verb {
             Verb::Launch(_) => Hold::Launch,
@@ -2280,41 +2314,58 @@ impl Active {
         match hold {
             Hold::Exclusive => {
                 if busy.launches.contains_key(&key) {
-                    return Err(message(format_args!(
+                    return Err(table_message(
+                        admission,
+                        format_args!(
                         "a shell, command or instance of {what} {name} is running; end it first"
-                    )));
+                    ),
+                    ));
                 }
                 if busy.changes.contains_key(&key) {
-                    return Err(message(format_args!(
-                        "{what} {name}'s grants are being read or changed; try again"
-                    )));
+                    return Err(table_message(
+                        admission,
+                        format_args!("{what} {name}'s grants are being read or changed; try again"),
+                    ));
                 }
-                allocation::insert(&mut busy.exclusive, owned(&key)?, ()).map_err(refused)?;
+                crate::hash_map::insert(
+                    admission,
+                    &mut busy.exclusive,
+                    allocation::string_in(admission, &key).map_err(refused)?,
+                    (),
+                )
+                .map_err(refused)?;
             }
             Hold::Launch => {
                 if busy.running >= MAX_LAUNCHES {
-                    return Err("too many sandbox shells and commands are running".into());
+                    return Err(table_message(
+                        admission,
+                        format_args!("too many sandbox shells and commands are running"),
+                    ));
                 }
-                count_up(&mut busy.launches, &key)?;
+                count_up(admission, &mut busy.launches, &key)?;
                 busy.running = busy.running.saturating_add(1);
             }
             Hold::Instance => {
                 if busy.instances >= MAX_INSTANCES {
-                    return Err("too many workspace instances are running".into());
+                    return Err(table_message(
+                        admission,
+                        format_args!("too many workspace instances are running"),
+                    ));
                 }
                 if busy
                     .launches
                     .get(&key)
                     .is_some_and(|count| *count >= MAX_SLOT_INSTANCES)
                 {
-                    return Err(message(format_args!(
-                        "too many instances of workspace {name} are running"
-                    )));
+                    return Err(table_message(
+                        admission,
+                        format_args!("too many instances of workspace {name} are running"),
+                    ));
                 }
-                count_up(&mut busy.launches, &key)?;
+                count_up(admission, &mut busy.launches, &key)?;
                 busy.instances = busy.instances.saturating_add(1);
             }
-            Hold::Change => count_up(&mut busy.changes, &key)?,
+            Hold::Change => count_up(admission, &mut busy.changes, &key)?,
         }
         Ok(Claim {
             active: self,
@@ -2326,11 +2377,21 @@ impl Active {
 
 /// One more hold of `name` in `counts`, its first one added in fallibly
 /// grown storage.
-fn count_up(counts: &mut HashMap<String, usize>, name: &str) -> Result<(), String> {
+fn count_up(
+    admission: &dyn allocation::Reservations,
+    counts: &mut HashMap<String, usize>,
+    name: &str,
+) -> Result<(), String> {
     match counts.get_mut(name) {
         Some(count) => *count = count.saturating_add(1),
         None => {
-            allocation::insert(counts, owned(name)?, 1).map_err(refused)?;
+            crate::hash_map::insert(
+                admission,
+                counts,
+                allocation::string_in(admission, name).map_err(refused)?,
+                1,
+            )
+            .map_err(refused)?;
         }
     }
     Ok(())
@@ -2490,7 +2551,13 @@ fn grant_text(account: Option<u32>, written: &Written) -> Result<Cow<'static, st
 /// the log, and the requester sees the connection close. The spec goes
 /// either way, and a workspace instance's hold on its views once it has
 /// ended. Any other verb is answered once.
-fn handle(mut stream: UnixStream, id: u64, active: &Active, serve: &impl Serve) {
+fn handle(
+    admission: &dyn allocation::Reservations,
+    mut stream: UnixStream,
+    id: u64,
+    active: &Active,
+    serve: &impl Serve,
+) {
     let request = match read_request(&mut stream) {
         Ok(request) => request,
         Err(why) => {
@@ -2518,7 +2585,7 @@ fn handle(mut stream: UnixStream, id: u64, active: &Active, serve: &impl Serve) 
     } else {
         None
     };
-    let _claim = match active.claim(kind, name, &request.verb) {
+    let _claim = match active.claim(admission, kind, name, &request.verb) {
         Ok(claim) => claim,
         Err(why) => {
             log(format_args!("{why}"));
@@ -2676,10 +2743,12 @@ pub(crate) fn serve() -> Result<(), String> {
             .name("workspace".into())
             .spawn(move || {
                 let _slot = slot;
+                let admission = allocation::Alloc::UNLIMITED;
                 let root = Root {
+                    admission: &admission,
                     instances: &active.instances,
                 };
-                handle(stream, id, &active, &root);
+                handle(&admission, stream, id, &active, &root);
             });
         if let Err(e) = started {
             log(format_args!("start a workspace request: {e}"));

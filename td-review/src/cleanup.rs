@@ -29,12 +29,23 @@ pub struct Plan {
 }
 
 impl Plan {
-    fn warn(&mut self, message: std::fmt::Arguments<'_>) -> io::Result<()> {
-        let text = td_alloc::format(message).map_err(|_| io::ErrorKind::OutOfMemory)?;
-        td_alloc::push(&mut self.warnings, text).map_err(|_| io::ErrorKind::OutOfMemory.into())
+    fn warn(
+        &mut self,
+        admission: &impl td_alloc::Reservations,
+        message: std::fmt::Arguments<'_>,
+    ) -> io::Result<()> {
+        let text =
+            td_alloc::format_in(admission, message).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        td_alloc::push_in(admission, &mut self.warnings, text)
+            .map_err(|_| io::ErrorKind::OutOfMemory.into())
     }
 
-    fn check_endpoints(&mut self, git: &Git, remote: &str) -> io::Result<()> {
+    fn check_endpoints(
+        &mut self,
+        admission: &impl td_alloc::Reservations,
+        git: &Git,
+        remote: &str,
+    ) -> io::Result<()> {
         if !self.candidates.iter().any(|c| c.target.remote == remote) {
             return Ok(());
         }
@@ -43,9 +54,10 @@ impl Plan {
             Ok(urls) => urls,
             Err(_) => {
                 self.candidates.retain(|c| c.target.remote != remote);
-                return self.warn(format_args!(
-                    "Skipped {remote}: could not read its push URLs."
-                ));
+                return self.warn(
+                    admission,
+                    format_args!("Skipped {remote}: could not read its push URLs."),
+                );
             }
         };
         if urls.iter().any(|url| url == NO_PUSH) {
@@ -63,9 +75,10 @@ impl Plan {
             ])?;
             if !run.ok {
                 self.candidates.retain(|c| c.target.remote != remote);
-                return self.warn(format_args!(
-                    "Skipped {remote}: could not query its push endpoint."
-                ));
+                return self.warn(
+                    admission,
+                    format_args!("Skipped {remote}: could not query its push endpoint."),
+                );
             }
             // Compare exact refnames: a lossy decode can alias another branch.
             let lines = || {
@@ -77,7 +90,7 @@ impl Plan {
             for line in lines() {
                 if let Some((oid, name)) = line.split_once("\trefs/heads/") {
                     if !oid.starts_with("ref: ") {
-                        td_alloc::insert(&mut tips, name, oid)
+                        td_alloc_std::hash_map::insert(admission, &mut tips, name, oid)
                             .map_err(|_| io::ErrorKind::OutOfMemory)?;
                     }
                 }
@@ -91,10 +104,12 @@ impl Plan {
                 } else {
                     "branch is no longer advertised"
                 };
-                let message =
-                    td_alloc::format(format_args!("Skipped {remote}/{} ({reason}).", c.short))
-                        .map_err(|_| io::ErrorKind::OutOfMemory)?;
-                td_alloc::push(&mut self.warnings, message)
+                let message = td_alloc::format_in(
+                    admission,
+                    format_args!("Skipped {remote}/{} ({reason}).", c.short),
+                )
+                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                td_alloc::push_in(admission, &mut self.warnings, message)
                     .map_err(|_| io::ErrorKind::OutOfMemory)?;
             }
             self.candidates.retain(|c| {
@@ -112,15 +127,21 @@ impl Plan {
             });
         }
         if ambiguous {
-            self.warn(format_args!(
-                "Kept branches on {remote} whose default-branch status is unknown."
-            ))?;
+            self.warn(
+                admission,
+                format_args!("Kept branches on {remote} whose default-branch status is unknown."),
+            )?;
         }
         Ok(())
     }
 }
 
-pub fn plan(git: &Git, base: &str, now: i64) -> io::Result<Plan> {
+pub fn plan(
+    admission: &impl td_alloc::Reservations,
+    git: &Git,
+    base: &str,
+    now: i64,
+) -> io::Result<Plan> {
     let remotes = git.remote_names()?;
     // Read the immutable tip and its date together. Only structural fields
     // belong in a deletion plan, and a lossy refname could name another ref.
@@ -158,7 +179,8 @@ pub fn plan(git: &Git, base: &str, now: i64) -> io::Result<Plan> {
         if short == base || short == "HEAD" || PROTECTED.contains(&short) {
             continue;
         }
-        let owned = |s: &str| td_alloc::string(s).map_err(|_| io::ErrorKind::OutOfMemory);
+        let owned =
+            |s: &str| td_alloc::string_in(admission, s).map_err(|_| io::ErrorKind::OutOfMemory);
         let candidate = Candidate {
             short: owned(short)?,
             target: DeleteTarget {
@@ -166,15 +188,17 @@ pub fn plan(git: &Git, base: &str, now: i64) -> io::Result<Plan> {
                 oid: owned(oid)?,
             },
         };
-        td_alloc::push(&mut plan.candidates, candidate).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        td_alloc::push_in(admission, &mut plan.candidates, candidate)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
     }
     if unreadable > 0 {
-        plan.warn(format_args!(
-            "Skipped {unreadable} remote-tracking ref(s) with non-UTF-8 names."
-        ))?;
+        plan.warn(
+            admission,
+            format_args!("Skipped {unreadable} remote-tracking ref(s) with non-UTF-8 names."),
+        )?;
     }
     for name in &remotes {
-        plan.check_endpoints(git, name)?;
+        plan.check_endpoints(admission, git, name)?;
     }
     Ok(plan)
 }
@@ -182,6 +206,29 @@ pub fn plan(git: &Git, base: &str, now: i64) -> io::Result<Plan> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_warnings_leave_the_plan_unchanged() {
+        let mut plan = Plan::default();
+        for attempts in 0..16 {
+            let admission = td_alloc::Alloc::new(attempts);
+            let result = td_alloc::with_reservation_limit(0, || {
+                plan.warn(&admission, format_args!("Skipped remote {}.", "origin"))
+            });
+            match result {
+                Ok(()) => {
+                    assert!(attempts > 0);
+                    assert_eq!(plan.warnings, ["Skipped remote origin."]);
+                    return;
+                }
+                Err(error) => {
+                    assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+                    assert!(plan.warnings.is_empty());
+                }
+            }
+        }
+        assert!(!plan.warnings.is_empty(), "warning never admitted");
+    }
 
     #[test]
     fn cutoff_is_strict_to_the_second() {

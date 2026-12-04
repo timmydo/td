@@ -9,6 +9,69 @@ use super::*;
 use std::cell::{Cell, RefCell};
 use std::os::unix::process::ExitStatusExt;
 
+static UNLIMITED: allocation::Alloc = allocation::Alloc::UNLIMITED;
+
+/// Each refusal must leave the same table ready for the next attempt.
+fn sweep_table_allowance<T>(
+    mut operation: impl FnMut(&allocation::Alloc) -> Result<T, String>,
+) -> T {
+    allocation::with_reservation_limit(0, || {
+        for attempts in 0..32 {
+            match operation(&allocation::Alloc::new(attempts)) {
+                Ok(value) => {
+                    assert!(attempts > 0);
+                    return value;
+                }
+                Err(why) => assert!(why.is_empty()),
+            }
+        }
+        panic!("workspace table operation never admitted")
+    })
+}
+
+#[test]
+fn denied_workspace_tables_publish_no_claim_or_plan() {
+    let active = Active::default();
+    let instances = &active.instances;
+    sweep_table_allowance(|policy| {
+        assert!(instances.prepared().is_empty());
+        instances.prepare_once(policy, 42, || Ok(42))
+    });
+    let entries = [Entry {
+        role: Role::Read,
+        path: "src".into(),
+    }];
+    sweep_table_allowance(|policy| {
+        assert!(instances.plans().is_empty());
+        instances.hold(policy, 42, 1, &entries)
+    });
+    let capacity = instances.plans()[&42].capacity();
+    for id in 1..capacity {
+        instances
+            .hold(&UNLIMITED, 42, id as u64 + 1, &entries)
+            .unwrap();
+    }
+    sweep_table_allowance(|policy| {
+        assert_eq!(instances.plans()[&42].len(), capacity);
+        instances.hold(policy, 42, capacity as u64 + 1, &entries)
+    });
+    for verb in [Verb::Create, Verb::Status] {
+        let claim = sweep_table_allowance(|policy| {
+            assert!(active.busy().exclusive.is_empty());
+            assert!(active.busy().changes.is_empty());
+            active.claim(policy, Kind::Sandbox, "one", &verb)
+        });
+        let conflict = allocation::with_reservation_limit(0, || {
+            active
+                .claim(&UNLIMITED, Kind::Sandbox, "one", &Verb::Create)
+                .err()
+                .unwrap()
+        });
+        assert!(conflict.contains("one"));
+        drop(claim);
+    }
+}
+
 #[test]
 fn channel_lifetime_does_not_consume_bytes_and_sees_a_half_close() {
     let (mut client, server) = UnixStream::pair().unwrap();
@@ -626,21 +689,34 @@ fn launches_are_bounded_and_give_their_place_back() {
     let shells: Vec<Claim<'_>> = (0..MAX_LAUNCHES)
         .map(|index| {
             claims
-                .claim(Kind::Sandbox, &format!("s{index}"), &shell(None, "xterm"))
+                .claim(
+                    &UNLIMITED,
+                    Kind::Sandbox,
+                    &format!("s{index}"),
+                    &shell(None, "xterm"),
+                )
                 .unwrap()
         })
         .collect();
     let refused = claims
-        .claim(Kind::Sandbox, "other", &shell(None, "xterm"))
+        .claim(&UNLIMITED, Kind::Sandbox, "other", &shell(None, "xterm"))
         .err()
         .unwrap_or_default();
     assert!(refused.contains("too many"), "{refused}");
-    drop(claims.claim(Kind::Sandbox, "other", &Verb::Status).unwrap());
-    drop(claims.claim(Kind::Sandbox, "other", &Verb::Create).unwrap());
+    drop(
+        claims
+            .claim(&UNLIMITED, Kind::Sandbox, "other", &Verb::Status)
+            .unwrap(),
+    );
+    drop(
+        claims
+            .claim(&UNLIMITED, Kind::Sandbox, "other", &Verb::Create)
+            .unwrap(),
+    );
     drop(shells);
     drop(
         claims
-            .claim(Kind::Sandbox, "other", &shell(None, "xterm"))
+            .claim(&UNLIMITED, Kind::Sandbox, "other", &shell(None, "xterm"))
             .unwrap(),
     );
 }
@@ -908,7 +984,7 @@ impl Serve for Fake {
 fn exchange(request: &[u8], active: &Active, serve: &Fake) -> Vec<u8> {
     let (root, mut peer) = UnixStream::pair().unwrap();
     peer.write_all(request).unwrap();
-    handle(root, 9, active, serve);
+    handle(&UNLIMITED, root, 9, active, serve);
     let mut answer = Vec::new();
     peer.read_to_end(&mut answer).unwrap();
     answer
@@ -1052,23 +1128,31 @@ fn every_other_verb_is_answered_once() {
 fn a_deletion_and_a_launch_of_one_sandbox_exclude_each_other() {
     let active = Active::default();
     let launch = shell(None, "xterm");
-    let held = active.claim(Kind::Sandbox, "default", &launch).unwrap();
+    let held = active
+        .claim(&UNLIMITED, Kind::Sandbox, "default", &launch)
+        .unwrap();
     let refused = active
-        .claim(Kind::Sandbox, "default", &Verb::Delete)
+        .claim(&UNLIMITED, Kind::Sandbox, "default", &Verb::Delete)
         .err()
         .unwrap_or_default();
     assert!(refused.contains("is running"), "{refused}");
     // Another sandbox is untouched, and a second launch of this one may
     // run beside the first.
-    drop(active.claim(Kind::Sandbox, "tools", &Verb::Delete).unwrap());
-    let second = active.claim(Kind::Sandbox, "default", &launch).unwrap();
+    drop(
+        active
+            .claim(&UNLIMITED, Kind::Sandbox, "tools", &Verb::Delete)
+            .unwrap(),
+    );
+    let second = active
+        .claim(&UNLIMITED, Kind::Sandbox, "default", &launch)
+        .unwrap();
     drop(held);
     assert!(active
-        .claim(Kind::Sandbox, "default", &Verb::Delete)
+        .claim(&UNLIMITED, Kind::Sandbox, "default", &Verb::Delete)
         .is_err());
     drop(second);
     let deleting = active
-        .claim(Kind::Sandbox, "default", &Verb::Delete)
+        .claim(&UNLIMITED, Kind::Sandbox, "default", &Verb::Delete)
         .unwrap();
     let launch_again = || shell(None, "xterm");
     for verb in [
@@ -1079,7 +1163,7 @@ fn a_deletion_and_a_launch_of_one_sandbox_exclude_each_other() {
         Verb::Grants(grant_requests::Verb::Network(Network::Host)),
     ] {
         let refused = active
-            .claim(Kind::Sandbox, "default", &verb)
+            .claim(&UNLIMITED, Kind::Sandbox, "default", &verb)
             .err()
             .unwrap_or_default();
         assert!(
@@ -1088,35 +1172,39 @@ fn a_deletion_and_a_launch_of_one_sandbox_exclude_each_other() {
         );
     }
     // A creation runs alone as a deletion does.
-    let creating = active.claim(Kind::Sandbox, "tools", &Verb::Create).unwrap();
+    let creating = active
+        .claim(&UNLIMITED, Kind::Sandbox, "tools", &Verb::Create)
+        .unwrap();
     assert!(active
-        .claim(Kind::Sandbox, "tools", &launch_again())
+        .claim(&UNLIMITED, Kind::Sandbox, "tools", &launch_again())
         .is_err());
     drop(creating);
     drop(deleting);
     // A grant read or change holds its sandbox against a creation or a
     // deletion, beside its launches and other changes.
     let change = Verb::Grants(grant_requests::Verb::Network(Network::Off));
-    let changing = active.claim(Kind::Sandbox, "default", &change).unwrap();
+    let changing = active
+        .claim(&UNLIMITED, Kind::Sandbox, "default", &change)
+        .unwrap();
     let refused = active
-        .claim(Kind::Sandbox, "default", &Verb::Create)
+        .claim(&UNLIMITED, Kind::Sandbox, "default", &Verb::Create)
         .err()
         .unwrap_or_default();
     assert!(refused.contains("being read or changed"), "{refused}");
     drop(
         active
-            .claim(Kind::Sandbox, "default", &Verb::Status)
+            .claim(&UNLIMITED, Kind::Sandbox, "default", &Verb::Status)
             .unwrap(),
     );
     drop(
         active
-            .claim(Kind::Sandbox, "default", &launch_again())
+            .claim(&UNLIMITED, Kind::Sandbox, "default", &launch_again())
             .unwrap(),
     );
     drop(changing);
     drop(
         active
-            .claim(Kind::Sandbox, "default", &Verb::Delete)
+            .claim(&UNLIMITED, Kind::Sandbox, "default", &Verb::Delete)
             .unwrap(),
     );
     let busy = active.busy();
@@ -1127,7 +1215,7 @@ fn a_deletion_and_a_launch_of_one_sandbox_exclude_each_other() {
     // nothing is deleted.
     let fake = Fake::default();
     let running = active
-        .claim(Kind::Sandbox, "default", &shell(None, "xterm"))
+        .claim(&UNLIMITED, Kind::Sandbox, "default", &shell(None, "xterm"))
         .unwrap();
     assert_eq!(
         exchange(b"delete default\n", &active, &fake),
@@ -1958,17 +2046,18 @@ fn instance_plans_hold_views_while_any_running_instance_names_them() {
     let instances = Instances::default();
     instances
         .hold(
+            &UNLIMITED,
             98305,
             1,
             &[entry(Role::Worktree, "src"), entry(Role::Read, "doc")],
         )
         .unwrap();
     instances
-        .hold(98305, 2, &[entry(Role::Worktree, "src")])
+        .hold(&UNLIMITED, 98305, 2, &[entry(Role::Worktree, "src")])
         .unwrap();
     // Another account's are its own.
     instances
-        .hold(98306, 1, &[entry(Role::Write, "doc")])
+        .hold(&UNLIMITED, 98306, 1, &[entry(Role::Write, "doc")])
         .unwrap();
     assert_eq!(
         union(&instances),
@@ -1986,7 +2075,7 @@ fn instance_plans_hold_views_while_any_running_instance_names_them() {
         entry(Role::Write, "src"),
         entry(Role::Repository, "src"),
     ] {
-        let refused = instances.hold(98305, 3, &[wrong]).unwrap_err();
+        let refused = instances.hold(&UNLIMITED, 98305, 3, &[wrong]).unwrap_err();
         assert!(refused.contains("end it first"), "{refused}");
     }
     // Releasing the first keeps what the second still names.
@@ -1999,10 +2088,10 @@ fn instance_plans_hold_views_while_any_running_instance_names_them() {
     let many: Vec<Entry> = (0..MAX_PLAN)
         .map(|n| entry(Role::Read, &format!("d{n}")))
         .collect();
-    instances.hold(98305, 4, &many).unwrap();
-    instances.hold(98305, 5, &many[..1]).unwrap();
+    instances.hold(&UNLIMITED, 98305, 4, &many).unwrap();
+    instances.hold(&UNLIMITED, 98305, 5, &many[..1]).unwrap();
     let refused = instances
-        .hold(98305, 6, &[entry(Role::Read, "more")])
+        .hold(&UNLIMITED, 98305, 6, &[entry(Role::Read, "more")])
         .unwrap_err();
     assert!(refused.contains("more than"), "{refused}");
 }
@@ -2019,14 +2108,24 @@ fn an_account_is_prepared_once_until_created_or_deleted_again() {
         prepared.set(prepared.get() + 1);
         Ok(uid)
     };
-    instances.prepare_once(98305, || prepare(98305)).unwrap();
-    instances.prepare_once(98305, || prepare(98305)).unwrap();
+    instances
+        .prepare_once(&UNLIMITED, 98305, || prepare(98305))
+        .unwrap();
+    instances
+        .prepare_once(&UNLIMITED, 98305, || prepare(98305))
+        .unwrap();
     assert_eq!(prepared.get(), 1);
     instances.forget(98305);
-    instances.prepare_once(98305, || prepare(98305)).unwrap();
+    instances
+        .prepare_once(&UNLIMITED, 98305, || prepare(98305))
+        .unwrap();
     assert_eq!(prepared.get(), 2);
-    assert!(instances.prepare_once(98306, || prepare(98307)).is_err());
-    instances.prepare_once(98306, || prepare(98306)).unwrap();
+    assert!(instances
+        .prepare_once(&UNLIMITED, 98306, || prepare(98307))
+        .is_err());
+    instances
+        .prepare_once(&UNLIMITED, 98306, || prepare(98306))
+        .unwrap();
     assert_eq!(prepared.get(), 4);
     // Root's creation and deletion both forget the account, a deletion
     // before it ends the account's processes.
@@ -2045,6 +2144,7 @@ fn an_account_is_prepared_once_until_created_or_deleted_again() {
     // ended well does not. Its release republishes, which here fails and
     // is logged.
     let root = Root {
+        admission: &UNLIMITED,
         instances: &instances,
     };
     let instance = |held| Prepared {
@@ -2055,15 +2155,17 @@ fn an_account_is_prepared_once_until_created_or_deleted_again() {
         held,
         _kvm: None,
     };
-    instances.hold(98305, 7, &[]).unwrap();
+    instances.hold(&UNLIMITED, 98305, 7, &[]).unwrap();
     root.release(&instance(Some(7)), false);
     assert!(instances.prepared().contains_key(&98305));
-    instances.hold(98305, 8, &[]).unwrap();
+    instances.hold(&UNLIMITED, 98305, 8, &[]).unwrap();
     root.release(&instance(Some(8)), true);
     assert!(!instances.prepared().contains_key(&98305));
     assert!(!instances.plans().contains_key(&98305));
     // A sandbox's launch holds nothing and forgets nothing.
-    instances.prepare_once(98305, || prepare(98305)).unwrap();
+    instances
+        .prepare_once(&UNLIMITED, 98305, || prepare(98305))
+        .unwrap();
     root.release(&instance(None), true);
     assert!(instances.prepared().contains_key(&98305));
 }
@@ -2212,12 +2314,12 @@ fn workspace_instances_have_pools_of_their_own() {
     let one: Vec<Claim<'_>> = (0..MAX_SLOT_INSTANCES)
         .map(|_| {
             claims
-                .claim(Kind::Workspace, "agent-1", &instance())
+                .claim(&UNLIMITED, Kind::Workspace, "agent-1", &instance())
                 .unwrap()
         })
         .collect();
     let refused = claims
-        .claim(Kind::Workspace, "agent-1", &instance())
+        .claim(&UNLIMITED, Kind::Workspace, "agent-1", &instance())
         .err()
         .unwrap_or_default();
     assert!(
@@ -2225,21 +2327,25 @@ fn workspace_instances_have_pools_of_their_own() {
         "{refused}"
     );
     for verb in [Verb::Delete, Verb::Create] {
-        assert!(claims.claim(Kind::Workspace, "agent-1", &verb).is_err());
+        assert!(claims
+            .claim(&UNLIMITED, Kind::Workspace, "agent-1", &verb)
+            .is_err());
     }
     drop(
         claims
-            .claim(Kind::Sandbox, "agent-1", &Verb::Delete)
+            .claim(&UNLIMITED, Kind::Sandbox, "agent-1", &Verb::Delete)
             .unwrap(),
     );
     let rest: Vec<Claim<'_>> = (0..MAX_INSTANCES - MAX_SLOT_INSTANCES)
         .map(|n| {
             let slot = format!("agent-{}", 2 + n / MAX_SLOT_INSTANCES);
-            claims.claim(Kind::Workspace, &slot, &instance()).unwrap()
+            claims
+                .claim(&UNLIMITED, Kind::Workspace, &slot, &instance())
+                .unwrap()
         })
         .collect();
     let refused = claims
-        .claim(Kind::Workspace, "agent-900", &instance())
+        .claim(&UNLIMITED, Kind::Workspace, "agent-900", &instance())
         .err()
         .unwrap_or_default();
     assert!(
@@ -2250,7 +2356,12 @@ fn workspace_instances_have_pools_of_their_own() {
     let shells: Vec<Claim<'_>> = (0..MAX_LAUNCHES)
         .map(|n| {
             claims
-                .claim(Kind::Sandbox, &format!("s{n}"), &shell(None, "xterm"))
+                .claim(
+                    &UNLIMITED,
+                    Kind::Sandbox,
+                    &format!("s{n}"),
+                    &shell(None, "xterm"),
+                )
                 .unwrap()
         })
         .collect();
@@ -2281,7 +2392,7 @@ fn instance_eof_waits_for_view_release_and_the_active_claim() {
             release_gate: Some((entered_tx, resume_rx)),
             ..Fake::default()
         };
-        handle(root, 9, &running, &fake);
+        handle(&UNLIMITED, root, 9, &running, &fake);
     });
     let mut request = instance_request(
         &format!("agent-3 development native {}", word("tool-host")),

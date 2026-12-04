@@ -1673,6 +1673,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     // td-test-compositor, the native harness, is a dev-dependency only, but
     // cargo reads it to resolve the lock, so the same recipes stage it.
     const SHARED_LIBRARIES: &[&str] = &[
+        "td-alloc-std/",
         "td-charset/",
         "td-civil/",
         "td-desktop-protocol/",
@@ -2928,6 +2929,7 @@ fn run_self_test_over(root: &Path) -> Vec<String> {
     assert_no_preflight!("td-mail/README.md", "local-source-roster");
     assert_no_preflight!("td-mail/Cargo.lock", "local-source-roster");
     for path in [
+        "td-alloc-std/src/hash_map.rs",
         "td-charset/src/lib.rs",
         "td-civil/src/lib.rs",
         "td-encoding/src/lib.rs",

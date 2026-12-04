@@ -94,15 +94,16 @@ pub fn parse_policy(policy: &str) -> io::Result<Policy> {
 /// What the import reports, kept in `REPORT` below the old profiles:
 /// each line once, however often a crash makes the import run again, and
 /// the whole within `REPORT_BYTES`, a full report ending in `REPORT_FULL`.
-struct Report {
+struct Report<'a> {
+    admission: &'a dyn td_alloc::Reservations,
     path: PathBuf,
     lines: Vec<String>,
     /// Every line reported or read, as a set: only membership is asked.
     seen: HashMap<String, ()>,
 }
 
-impl Report {
-    fn open(base: &Path) -> io::Result<Self> {
+impl<'a> Report<'a> {
+    fn open(admission: &'a dyn td_alloc::Reservations, base: &Path) -> io::Result<Self> {
         let path = base.join(REPORT);
         let text = match td_fs::read_bounded_real_file(&path, "import report", REPORT_BYTES) {
             Ok(bytes) => String::from_utf8(bytes).map_err(io::Error::other)?,
@@ -115,10 +116,30 @@ impl Report {
             .lines()
             .filter(|line| REPORT_HEAD.strip_suffix('\n') != Some(*line))
         {
-            td_alloc::push(&mut lines, owned(line)?).map_err(refused)?;
-            td_alloc::insert(&mut seen, owned(line)?, ()).map_err(refused)?;
+            td_alloc::push_in(
+                admission,
+                &mut lines,
+                td_alloc::string_in(admission, line).map_err(refused)?,
+            )
+            .map_err(refused)?;
+            td_alloc_std::hash_map::insert(
+                admission,
+                &mut seen,
+                td_alloc::string_in(admission, line).map_err(refused)?,
+                (),
+            )
+            .map_err(refused)?;
         }
-        Ok(Self { path, lines, seen })
+        Ok(Self {
+            admission,
+            path,
+            lines,
+            seen,
+        })
+    }
+
+    fn record(&mut self, args: std::fmt::Arguments<'_>) -> io::Result<()> {
+        self.add(td_alloc::format_in(self.admission, args).map_err(refused)?)
     }
 
     fn size(&self) -> usize {
@@ -133,37 +154,59 @@ impl Report {
         if self.seen.contains_key(&line) {
             return Ok(());
         }
-        td_alloc::insert(&mut self.seen, owned(&line)?, ()).map_err(refused)?;
-        let _ = writeln!(io::stderr(), "td-sandbox: import: {line}");
+        let admission = self.admission;
+        td_alloc_std::hash_map::reserve(admission, &mut self.seen, 1).map_err(refused)?;
         if self.lines.last().is_some_and(|last| last == REPORT_FULL) {
+            let _ = writeln!(io::stderr(), "td-sandbox: import: {line}");
+            td_alloc_std::hash_map::insert(admission, &mut self.seen, line, ()).map_err(refused)?;
             return Ok(());
         }
+        let size = self.size();
         let room = (REPORT_BYTES as usize).saturating_sub(REPORT_FULL.len() + 1);
-        if self.size() + line.len() + 1 > room {
-            td_alloc::push(&mut self.lines, owned(REPORT_FULL)?).map_err(refused)?;
+        let (key, entry) = if size + line.len() + 1 > room {
+            (
+                line,
+                td_alloc::string_in(admission, REPORT_FULL).map_err(refused)?,
+            )
         } else {
-            td_alloc::push(&mut self.lines, line).map_err(refused)?;
-        }
-        // The whole report, its head included, reserved once.
+            (
+                td_alloc::string_in(admission, &line).map_err(refused)?,
+                line,
+            )
+        };
+        td_alloc::reserve_vec(admission, &mut self.lines, 1).map_err(refused)?;
         let mut whole = String::new();
-        td_alloc::reserve_string(&mut whole, self.size()).map_err(refused)?;
-        td_alloc::push_str(&mut whole, REPORT_HEAD).map_err(refused)?;
-        for line in &self.lines {
-            td_alloc::push_str(&mut whole, line).map_err(refused)?;
-            td_alloc::push_str(&mut whole, "\n").map_err(refused)?;
+        td_alloc::reserve_string_in(admission, &mut whole, size + entry.len() + 1)
+            .map_err(refused)?;
+        td_alloc::push_str_in(admission, &mut whole, REPORT_HEAD).map_err(refused)?;
+        for text in self.lines.iter().chain(std::iter::once(&entry)) {
+            td_alloc::push_str_in(admission, &mut whole, text).map_err(refused)?;
+            td_alloc::push_str_in(admission, &mut whole, "\n").map_err(refused)?;
         }
-        td_fs::replace(&self.path, whole.as_bytes(), 0o600)
+        td_fs::replace(&self.path, whole.as_bytes(), 0o600)?;
+        // Both collections already have room. A failed write can be retried.
+        let _ = writeln!(io::stderr(), "td-sandbox: import: {key}");
+        td_alloc_std::hash_map::insert(admission, &mut self.seen, key, ()).map_err(refused)?;
+        td_alloc::push_in(admission, &mut self.lines, entry).map_err(refused)
     }
 }
 
 /// The line for an old profile whose name a sandbox already has: its
 /// shares and network are not imported into a sandbox it did not make.
-fn exists_line(name: &str, old_home: &Path) -> io::Result<String> {
-    text(format_args!(
-        "profile {name}: a sandbox named {name} already exists; its old profile's shares and \
+fn exists_line(
+    admission: &dyn td_alloc::Reservations,
+    name: &str,
+    old_home: &Path,
+) -> io::Result<String> {
+    td_alloc::format_in(
+        admission,
+        format_args!(
+            "profile {name}: a sandbox named {name} already exists; its old profile's shares and \
          network were not imported. Its old home stays at {}",
-        old_home.display()
-    ))
+            old_home.display()
+        ),
+    )
+    .map_err(refused)
 }
 
 /// A refusal that may pass stops the import before its marker, the
@@ -204,31 +247,43 @@ fn old_profiles(base: &Path) -> io::Result<(Vec<String>, bool)> {
 /// next run completes; a sandbox of the name that the import did not
 /// make, held by root or recorded here, is never imported into.
 pub fn once(base: &Path, home: &Path, intake: &impl Intake) -> io::Result<()> {
-    once_within(base, home, intake, state::MAX_PROFILES)
+    once_within(
+        &td_alloc::Alloc::UNLIMITED,
+        base,
+        home,
+        intake,
+        state::MAX_PROFILES,
+    )
 }
 
-/// `once`, importing at most `limit` profiles.
-fn once_within(base: &Path, home: &Path, intake: &impl Intake, limit: usize) -> io::Result<()> {
+/// Import at most `limit` profiles. The report owns its formatting and storage allowance.
+fn once_within(
+    report_admission: &dyn td_alloc::Reservations,
+    base: &Path,
+    home: &Path,
+    intake: &impl Intake,
+    limit: usize,
+) -> io::Result<()> {
     if fs::symlink_metadata(base.join(MARKER)).is_ok() {
         return Ok(());
     }
     let profiles = state::profiles(base)?;
-    let mut report = Report::open(base)?;
+    let mut report = Report::open(report_admission, base)?;
     let (old, more) = old_profiles(base)?;
     if more {
-        report.add(text(format_args!(
+        report.record(format_args!(
             "the old profiles' directory {} holds more than {SCAN_ENTRIES} entries; those past \
              them were not looked at",
             base.display()
-        ))?)?;
+        ))?;
     }
     for name in old.iter().skip(limit) {
         // As `base.join(name).join("home").display()` shows it.
-        report.add(text(format_args!(
+        report.record(format_args!(
             "profile {name}: not imported, since the import takes at most {limit} profiles. \
              Its old home stays at {}/{name}/home",
             base.display()
-        ))?)?;
+        ))?;
     }
     let mut imported = false;
     for name in old.iter().take(limit) {
@@ -236,11 +291,11 @@ fn once_within(base: &Path, home: &Path, intake: &impl Intake, limit: usize) -> 
         let root = base.join(name);
         let old_home = root.join("home");
         if state::name(name).is_err() {
-            report.add(text(format_args!(
+            report.record(format_args!(
                 "profile {name}: its name cannot name a sandbox account (it begins with a \
                  digit or a hyphen); dropped. Its old home stays at {}",
                 old_home.display()
-            ))?)?;
+            ))?;
             continue;
         }
         let own = state::exists(&profiles, name)?;
@@ -249,7 +304,7 @@ fn once_within(base: &Path, home: &Path, intake: &impl Intake, limit: usize) -> 
                 record.old_home.as_deref() != Some(old_home.as_path())
             })
         {
-            report.add(exists_line(name, &old_home)?)?;
+            report.add(exists_line(report_admission, name, &old_home)?)?;
             continue;
         }
         let policy =
@@ -259,11 +314,11 @@ fn once_within(base: &Path, home: &Path, intake: &impl Intake, limit: usize) -> 
         let mut policy = match policy {
             Ok(policy) => policy,
             Err(e) => {
-                report.add(text(format_args!(
+                report.record(format_args!(
                     "profile {name}: its policy cannot be read ({e}); dropped. Its old home \
                      stays at {}",
                     old_home.display()
-                ))?)?;
+                ))?;
                 continue;
             }
         };
@@ -276,7 +331,7 @@ fn once_within(base: &Path, home: &Path, intake: &impl Intake, limit: usize) -> 
                 // Adopted as it is: a record naming no old home, so a
                 // later run reports it again rather than importing into it.
                 drop(state::Profile::create(&profiles, name, None, None)?);
-                report.add(exists_line(name, &old_home)?)?;
+                report.add(exists_line(report_admission, name, &old_home)?)?;
                 continue;
             }
             drop(state::Profile::create(
@@ -296,7 +351,7 @@ fn once_within(base: &Path, home: &Path, intake: &impl Intake, limit: usize) -> 
                     record.remove()?;
                 }
                 drop(state::Profile::create(&profiles, name, None, None)?);
-                report.add(exists_line(name, &old_home)?)?;
+                report.add(exists_line(report_admission, name, &old_home)?)?;
                 continue;
             }
             Answer::Refused(reason) => match intake::lasting(&reason) {
@@ -304,11 +359,11 @@ fn once_within(base: &Path, home: &Path, intake: &impl Intake, limit: usize) -> 
                     if let Some(record) = state::removal(&profiles, name)? {
                         record.remove()?;
                     }
-                    report.add(text(format_args!(
+                    report.record(format_args!(
                         "profile {name}: root refused its account ({reason}); dropped. Its old \
                          home stays at {}",
                         old_home.display()
-                    ))?)?;
+                    ))?;
                     continue;
                 }
                 None => return Err(again(name, "its account", &reason)),
@@ -317,11 +372,11 @@ fn once_within(base: &Path, home: &Path, intake: &impl Intake, limit: usize) -> 
         imported = true;
         for (path, write) in &policy.shares {
             let Some(relative) = intake::relative(home, path) else {
-                report.add(text(format_args!(
+                report.record(format_args!(
                     "profile {name}: its {} share {} lies outside your home; dropped",
                     if *write { "writable" } else { "read-only" },
                     path.display()
-                ))?)?;
+                ))?;
                 continue;
             };
             if let Answer::Refused(reason) = intake.ask(&intake::grant(name, *write, relative)?)? {
@@ -332,10 +387,10 @@ fn once_within(base: &Path, home: &Path, intake: &impl Intake, limit: usize) -> 
                         &reason,
                     ));
                 };
-                report.add(text(format_args!(
+                report.record(format_args!(
                     "profile {name}: root refused its share {} ({reason}); dropped",
                     path.display()
-                ))?)?;
+                ))?;
             }
         }
         if policy.host {
@@ -343,14 +398,14 @@ fn once_within(base: &Path, home: &Path, intake: &impl Intake, limit: usize) -> 
                 let Some(reason) = intake::lasting(&reason) else {
                     return Err(again(name, "its host network", &reason));
                 };
-                report.add(text(format_args!(
+                report.record(format_args!(
                     "profile {name}: root refused its host network ({reason}); dropped"
-                ))?)?;
+                ))?;
             }
         }
     }
     if imported {
-        report.add(owned(SHARES_MOVED)?)?;
+        report.record(format_args!("{SHARES_MOVED}"))?;
     }
     td_fs::replace(&base.join(MARKER), b"td-sandbox import done\n", 0o600)
 }
@@ -634,11 +689,77 @@ mod tests {
         assert_eq!((adopted.old_home, adopted.runtime), (None, None));
         let report = fs::read_to_string(base.join(REPORT))?;
         for name in ["default", "tools"] {
-            let line = exists_line(name, &base.join(name).join("home"))?;
+            let line = exists_line(
+                &td_alloc::Alloc::UNLIMITED,
+                name,
+                &base.join(name).join("home"),
+            )?;
             assert!(report.contains(&line), "{line}: {report}");
         }
         assert!(!report.contains(SHARES_MOVED));
         Ok(())
+    }
+
+    #[test]
+    fn report_refusal_keeps_disk_and_membership_in_sync() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("sandbox-report-admission")?;
+        for attempts in 0..16 {
+            let admission = td_alloc::Alloc::new(attempts);
+            let mut report = Report::open(&admission, dir.path())?;
+            let result = td_alloc::with_reservation_limit(0, || report.add("one".into()));
+            if let Err(error) = result {
+                assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+                assert!(report.seen.is_empty() && report.lines.is_empty());
+                assert!(!report.path.exists());
+                continue;
+            }
+            assert!(attempts > 0);
+            assert!(report.seen.contains_key("one"));
+            assert_eq!(report.lines, ["one"]);
+            assert_eq!(
+                fs::read_to_string(&report.path)?,
+                format!("{REPORT_HEAD}one\n")
+            );
+            report.add("one".into())?;
+            return Ok(());
+        }
+        Err(io::Error::other("report never admitted"))
+    }
+
+    #[test]
+    fn a_reopened_report_reaches_its_limit_under_its_own_policy() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("sandbox-full-report-admission")?;
+        let path = dir.path().join(REPORT);
+        let room = REPORT_BYTES as usize - REPORT_FULL.len() - 1;
+        let original = format!(
+            "{REPORT_HEAD}{}\n",
+            "x".repeat(room - REPORT_HEAD.len() - 1)
+        );
+        for attempts in 0..64 {
+            fs::write(&path, &original)?;
+            let policy = td_alloc::Alloc::new(attempts);
+            let result = td_alloc::with_reservation_limit(0, || -> io::Result<()> {
+                let mut report = Report::open(&policy, dir.path())?;
+                for line in ["one", "two", "three", "four"] {
+                    if let Err(error) = report.record(format_args!("{line}")) {
+                        assert!(!report.seen.contains_key(line));
+                        return Err(error);
+                    }
+                    assert!(report.seen.contains_key(line));
+                }
+                Ok(())
+            });
+            let disk = fs::read_to_string(&path)?;
+            if let Err(error) = result {
+                assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+                assert!(disk == original || disk == format!("{original}{REPORT_FULL}\n"));
+                continue;
+            }
+            assert!(attempts > 0);
+            assert_eq!(disk, format!("{original}{REPORT_FULL}\n"));
+            return Ok(());
+        }
+        Err(io::Error::other("full report never admitted"))
     }
 
     /// No old profile is dropped silently: those past the import's bound
@@ -653,7 +774,7 @@ mod tests {
             old(&base, name, "format=1\nnetwork=off\n")?;
         }
         let fake = Fake::default();
-        once_within(&base, &home, &fake, 2)?;
+        once_within(&td_alloc::Alloc::UNLIMITED, &base, &home, &fake, 2)?;
         let report = fs::read_to_string(base.join(REPORT))?;
         assert!(report.contains("profile c: not imported"), "{report}");
         assert!(!report.contains("profile b:"), "{report}");
@@ -662,14 +783,15 @@ mod tests {
             ["status a\n", "create a\n", "status b\n", "create b\n"]
         );
         assert!(base.join(MARKER).exists());
-        let mut report = Report::open(&base)?;
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut report = Report::open(&admission, &base)?;
         for index in 0..40 {
             report.add(format!("line {index:02} {}", "x".repeat(50_000)))?;
         }
         let text = fs::read_to_string(base.join(REPORT))?;
         assert!(text.len() as u64 <= REPORT_BYTES);
         assert!(text.ends_with(&format!("{REPORT_FULL}\n")));
-        assert!(Report::open(&base).is_ok());
+        assert!(Report::open(&admission, &base).is_ok());
         Ok(())
     }
 

@@ -307,6 +307,7 @@ pub fn recipe() -> Recipe {
         "{src}/td-civil/src",
         "{src}/td-busd/src",
         "{src}/td-alloc/src",
+        "{src}/td-alloc-std/src",
         "{src}/td-fido/src",
         "{src}/td-fido/shared",
     ] {
@@ -322,6 +323,10 @@ pub fn recipe() -> Recipe {
         (
             "{src}/td-fido/shared/security_key.rs",
             include_str!("../../../td-fido/shared/security_key.rs"),
+        ),
+        (
+            "{src}/td-alloc-std/src/hash_map.rs",
+            include_str!("../../../td-alloc-std/src/hash_map.rs"),
         ),
         // td-alloc's fallible growth, mounted by path.
         (

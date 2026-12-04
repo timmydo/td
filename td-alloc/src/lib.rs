@@ -195,7 +195,15 @@ pub fn copy_vec<T: Copy>(
 /// The supplied element is dropped on refusal; its destructor is the
 /// caller's responsibility, just as constructing the element is.
 pub fn push<T>(out: &mut Vec<T>, value: T) -> Result<(), Error> {
-    reserve(out, 1)?;
+    push_in(&ScopedReservations, out, value)
+}
+
+pub fn push_in<T>(
+    admission: &(impl Reservations + ?Sized),
+    out: &mut Vec<T>,
+    value: T,
+) -> Result<(), Error> {
+    reserve_vec(admission, out, 1)?;
     out.push(value);
     Ok(())
 }
@@ -220,36 +228,6 @@ pub fn resize<T: Copy>(out: &mut Vec<T>, len: usize, value: T) -> Result<(), Err
     reserve_exact(out, len.saturating_sub(out.len()))?;
     out.resize_with(len, || value);
     Ok(())
-}
-
-pub fn reserve_map<K, V, S>(
-    out: &mut std::collections::HashMap<K, V, S>,
-    additional: usize,
-) -> Result<(), Error>
-where
-    K: Eq + std::hash::Hash,
-    S: std::hash::BuildHasher,
-{
-    if additional > out.capacity().saturating_sub(out.len()) {
-        admit()?;
-        out.try_reserve(additional).map_err(|_| Error)?;
-    }
-    Ok(())
-}
-
-/// Reserves for an insertion even when it might replace an existing key.
-/// Hashing/equality and key/value destruction remain caller-owned code.
-pub fn insert<K, V, S>(
-    out: &mut std::collections::HashMap<K, V, S>,
-    key: K,
-    value: V,
-) -> Result<Option<V>, Error>
-where
-    K: Eq + std::hash::Hash,
-    S: std::hash::BuildHasher,
-{
-    reserve_map(out, 1)?;
-    Ok(out.insert(key, value))
 }
 
 pub fn push_back<T>(out: &mut std::collections::VecDeque<T>, value: T) -> Result<(), Error> {
@@ -292,8 +270,12 @@ pub fn push_str_in(
 }
 
 pub fn string(value: &str) -> Result<String, Error> {
+    string_in(&ScopedReservations, value)
+}
+
+pub fn string_in(admission: &(impl Reservations + ?Sized), value: &str) -> Result<String, Error> {
     let mut out = String::new();
-    push_str(&mut out, value)?;
+    push_str_in(admission, &mut out, value)?;
     Ok(out)
 }
 
@@ -356,6 +338,24 @@ pub fn format_in(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+
+    #[test]
+    fn caller_owned_push_and_string_charge_only_growth() {
+        with_reservation_limit(0, || {
+            let none = Alloc::new(0);
+            let one = Alloc::new(1);
+            let mut values = Vec::new();
+            assert_eq!(push_in(&none, &mut values, 1u8), Err(Error));
+            reserve_vec_exact(&one, &mut values, 2).unwrap();
+            push_in(&none, &mut values, 1u8).unwrap();
+            push_in(&none, &mut values, 2u8).unwrap();
+            assert_eq!(values, [1, 2]);
+            assert_eq!(push_in(&none, &mut Vec::new(), ()), Ok(()));
+            assert_eq!(string_in(&none, "").unwrap(), "");
+            assert_eq!(string_in(&none, "é"), Err(Error));
+            assert_eq!(string_in(&Alloc::new(1), "é").unwrap(), "é");
+        });
+    }
 
     #[test]
     fn explicit_string_growth_preserves_text_on_refusal() {
@@ -513,11 +513,9 @@ mod tests {
     }
 
     #[test]
-    fn maps_queues_and_thread_scopes_refuse_independently() {
-        let mut map = std::collections::HashMap::new();
+    fn queues_and_thread_scopes_refuse_independently() {
         let mut queue = std::collections::VecDeque::new();
         with_reservation_limit(0, || {
-            assert_eq!(insert(&mut map, 1, 2), Err(Error));
             assert_eq!(push_back(&mut queue, 3), Err(Error));
             assert!(std::thread::spawn(|| filled(1, 4u8))
                 .join()
@@ -525,9 +523,7 @@ mod tests {
                 .is_ok());
             assert_eq!(filled(1, 4u8), Err(Error));
         });
-        assert!(map.is_empty());
         assert!(queue.is_empty());
-        assert_eq!(insert(&mut map, 1, 2).unwrap(), None);
         push_back(&mut queue, 3).unwrap();
         assert_eq!(queue.pop_front(), Some(3));
     }
