@@ -1,4 +1,5 @@
 use crate::raw::Shared;
+use crate::{Alloc, Reservations, ScopedReservations};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -29,6 +30,8 @@ impl std::error::Error for BudgetError {}
 pub struct Budget(Shared<State>);
 struct State {
     parent: Option<Budget>,
+    attempts: Option<Alloc>,
+    limited_chain: bool,
     limit: usize,
     used: AtomicUsize,
     depth: usize,
@@ -46,10 +49,26 @@ impl Budget {
         Shared::<State>::bytes()
     }
 
+    /// A byte budget using the calling thread's scoped failure policy.
     pub fn new(limit: usize) -> Result<Self, BudgetError> {
-        Self::create(None, limit, 1)
+        Self::create(None, limit, 1, None, &ScopedReservations)
+    }
+    /// The root's own allowance starts after allocating its metadata.
+    pub fn with_reservation_limit(limit: usize, attempts: usize) -> Result<Self, BudgetError> {
+        Self::create(None, limit, 1, Some(attempts), &Alloc::UNLIMITED)
     }
     pub fn child(&self, limit: usize) -> Result<Self, BudgetError> {
+        self.make_child(limit, self.0.get().attempts.as_ref().map(|_| usize::MAX))
+    }
+    /// Child metadata spends one of the parent's allocation attempts.
+    pub fn child_with_reservation_limit(
+        &self,
+        limit: usize,
+        attempts: usize,
+    ) -> Result<Self, BudgetError> {
+        self.make_child(limit, Some(attempts))
+    }
+    fn make_child(&self, limit: usize, attempts: Option<usize>) -> Result<Self, BudgetError> {
         let depth = self
             .0
             .get()
@@ -59,24 +78,36 @@ impl Budget {
         if depth > Self::MAX_DEPTH {
             return Err(BudgetError::Limit);
         }
-        Self::create(Some(self.try_clone()?), limit, depth)
+        Self::create(Some(self.try_clone()?), limit, depth, attempts, self)
     }
-    fn create(parent: Option<Budget>, limit: usize, depth: usize) -> Result<Self, BudgetError> {
+    fn create(
+        parent: Option<Budget>,
+        limit: usize,
+        depth: usize,
+        attempts: Option<usize>,
+        metadata: &impl Reservations,
+    ) -> Result<Self, BudgetError> {
         let bytes = Self::metadata_bytes();
         if limit < bytes {
             return Err(BudgetError::Limit);
         }
+        let limited_chain = attempts.is_some_and(|n| n != usize::MAX)
+            || parent.as_ref().is_some_and(|p| p.0.get().limited_chain);
         if let Some(parent) = &parent {
             parent.acquire(bytes)?;
         }
-        // State's destructor returns the parent's metadata charge on allocation
-        // refusal too. No counter is replenished while an owner can still use it.
-        Ok(Self(Shared::new(State {
-            parent,
-            limit,
-            used: AtomicUsize::new(bytes),
-            depth,
-        })?))
+        // State's destructor returns the parent's metadata charge on failure.
+        Ok(Self(Shared::new(
+            metadata,
+            State {
+                parent,
+                attempts: attempts.map(Alloc::new),
+                limited_chain,
+                limit,
+                used: AtomicUsize::new(bytes),
+                depth,
+            },
+        )?))
     }
     pub fn try_clone(&self) -> Result<Self, BudgetError> {
         Ok(Self(self.0.try_clone()?))
@@ -137,6 +168,28 @@ impl Budget {
     }
 }
 
+/// Plain vector helpers spend attempts through this implementation. Use a
+/// `BudgetVec` to retain a byte charge for the allocated capacity as well.
+impl Reservations for Budget {
+    fn admit_allocation(&self) -> Result<(), crate::Error> {
+        let state = self.0.get();
+        let Some(local) = &state.attempts else {
+            return ScopedReservations.admit_allocation();
+        };
+        if !state.limited_chain {
+            return Ok(());
+        }
+        local.admit_with(|| {
+            if let Some(parent) = &state.parent {
+                if parent.0.get().limited_chain {
+                    return parent.admit_allocation();
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
 /// A non-cloneable reservation. Dropping it returns bytes to the entire chain.
 /// Reserve before acquiring an external resource and retain until after release.
 pub struct Charge {
@@ -149,7 +202,7 @@ impl Charge {
     pub(crate) fn replace_layout<T>(
         &mut self,
         bytes: usize,
-        replace: impl FnOnce() -> Result<T, BudgetError>,
+        replace: impl FnOnce(&Budget) -> Result<T, BudgetError>,
     ) -> Result<T, BudgetError> {
         struct Pending<'a> {
             budget: &'a Budget,
@@ -165,7 +218,7 @@ impl Charge {
             budget: &self.budget,
             bytes,
         };
-        let result = replace()?;
+        let result = replace(&self.budget)?;
         self.budget.release(self.bytes);
         self.bytes = bytes;
         pending.bytes = 0;
@@ -220,10 +273,20 @@ mod tests {
     }
 
     #[test]
+    fn an_ancestor_refusal_returns_the_unused_child_attempt() {
+        let root = Budget::with_reservation_limit(8192, 1).unwrap();
+        let child = root.child_with_reservation_limit(4096, 1).unwrap();
+        assert_eq!(child.admit_allocation(), Err(crate::Error));
+        let local = child.0.get().attempts.as_ref().unwrap();
+        assert_eq!(local.admit_allocation(), Ok(()));
+        assert_eq!(local.admit_allocation(), Err(crate::Error));
+    }
+
+    #[test]
     fn replacement_admission_survives_refusal_and_unwind() {
         let root = Budget::new(4096).unwrap();
         let mut charge = root.charge(8).unwrap();
-        let refused = charge.replace_layout(16, || {
+        let refused = charge.replace_layout(16, |_| {
             assert_eq!(root.used(), Budget::metadata_bytes() + 24);
             Err::<(), _>(BudgetError::Allocation)
         });
@@ -231,13 +294,13 @@ mod tests {
         assert_eq!(charge.bytes(), 8);
         assert_eq!(root.used(), Budget::metadata_bytes() + 8);
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = charge.replace_layout::<()>(16, || panic!("replacement interrupted"));
+            let _ = charge.replace_layout::<()>(16, |_| panic!("replacement interrupted"));
         }))
         .is_err());
         assert_eq!(charge.bytes(), 8);
         assert_eq!(root.used(), Budget::metadata_bytes() + 8);
         charge
-            .replace_layout(16, || {
+            .replace_layout(16, |_| {
                 assert_eq!(root.used(), Budget::metadata_bytes() + 24);
                 Ok(())
             })

@@ -36,7 +36,7 @@ impl<T> BudgetVec<T> {
     pub fn with_capacity(budget: &Budget, capacity: usize) -> Result<Self, BudgetError> {
         let layout = std::alloc::Layout::array::<T>(capacity).map_err(|_| BudgetError::Overflow)?;
         let charge = budget.charge(layout.size())?;
-        let values = raw::vector(capacity)?;
+        let values = raw::vector(budget, capacity)?;
         Ok(Self { values, charge })
     }
     pub fn as_slice(&self) -> &[T] {
@@ -59,8 +59,8 @@ impl<T> BudgetVec<T> {
         // Conservatively admit the full replacement even when realloc can
         // extend in place. On refusal the old allocation and charge survive.
         let layout = std::alloc::Layout::array::<T>(capacity).map_err(|_| BudgetError::Overflow)?;
-        self.charge.replace_layout(layout.size(), || {
-            raw::grow_vector(&mut self.values, capacity)
+        self.charge.replace_layout(layout.size(), |budget| {
+            raw::grow_vector(budget, &mut self.values, capacity)
         })
     }
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), BudgetError> {
@@ -455,13 +455,13 @@ impl BudgetString {
             .ok_or(BudgetError::Overflow)?;
         if needed > self.values.capacity() {
             let preferred = growth_capacity::<u8>(self.budget(), self.values.capacity(), needed);
-            match self
-                .charge
-                .replace_layout(preferred, || raw::grow_string(&mut self.values, preferred))
-            {
+            match self.charge.replace_layout(preferred, |budget| {
+                raw::grow_string(budget, &mut self.values, preferred)
+            }) {
                 Err(BudgetError::Limit | BudgetError::Overflow) if preferred != needed => {
-                    self.charge
-                        .replace_layout(needed, || raw::grow_string(&mut self.values, needed))?;
+                    self.charge.replace_layout(needed, |budget| {
+                        raw::grow_string(budget, &mut self.values, needed)
+                    })?;
                 }
                 result => result?,
             }
@@ -558,7 +558,10 @@ impl<T> BudgetShared<T> {
 
     pub fn new(budget: &Budget, value: T) -> Result<Self, BudgetError> {
         let charge = budget.charge(raw::Shared::<SharedValue<T>>::bytes())?;
-        Ok(Self(raw::Shared::new(SharedValue { value, charge })?))
+        Ok(Self(raw::Shared::new(
+            budget,
+            SharedValue { value, charge },
+        )?))
     }
     pub fn try_clone(&self) -> Result<Self, BudgetError> {
         Ok(Self(self.0.try_clone()?))

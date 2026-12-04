@@ -81,6 +81,21 @@ reservation that fits existing capacity costs nothing. An admitted
 allocator request spends one attempt even if the allocator refuses it.
 The safe-only mounted helpers and the owned crate share this API.
 
+A budget created by `Budget::with_reservation_limit(bytes, attempts)`
+carries its own allowance. Its metadata is allocated before the policy
+takes effect. Creating a child costs its parent one allocation attempt;
+`child_with_reservation_limit` starts the child's allowance after that.
+A normal child inherits its parent's policy with no tighter local limit.
+Every actual allocation spends one attempt on each finite ancestor and
+on the allocating budget if finite. An ancestor refusal restores any
+partial decrements; an allocator refusal consumes the admitted attempt.
+Sharing a budget across threads shares these counters. All-unlimited
+explicit lineages skip the attempt-counter updates.
+
+`Budget::new` retains scoped admission. An explicit child's construction
+uses its parent's policy; its subsequent storage uses explicit admission.
+The two admission policies never count the same allocation.
+
 For operations that still use a thread-scoped limit, `ScopedReservations`
 selects that policy explicitly when entering a converted helper.
 A vector reserve consults exactly the policy its caller supplied.
@@ -315,9 +330,8 @@ No raw heterogeneous bump allocator or unrun-destructor policy is implied.
 
 Budget exhaustion, size/reference-count overflow and allocator refusal are
 separate allocation-free errors. Callers use existing/static refusal paths
-and reserve completion capacity before durable effects. The operation-count
-failure-injection scope also covers raw allocations and reallocations in this boundary;
-it remains thread-local test admission, not byte accounting.
+and reserve completion capacity before durable effects. Raw allocations and reallocations use the owning budget's reservation
+policy after byte admission and before the allocator request.
 
 Every migrated application scenario needs before/after performance evidence
 under the same build profile and workload, covering representative latency,

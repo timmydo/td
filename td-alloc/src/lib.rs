@@ -108,16 +108,31 @@ pub fn reserve_vec_exact<T>(
     Ok(())
 }
 
-impl Reservations for Alloc {
-    fn admit_allocation(&self) -> Result<(), Error> {
+impl Alloc {
+    // An ancestor can refuse after this allowance admits. Restore this
+    // attempt only if the request never reached the allocator.
+    pub(super) fn admit_with(
+        &self,
+        ancestors: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
         use core::sync::atomic::Ordering::Relaxed;
         if self.0.load(Relaxed) == usize::MAX {
-            return Ok(());
+            return ancestors();
         }
         self.0
             .try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
-            .map(|_| ())
-            .map_err(|_| Error)
+            .map_err(|_| Error)?;
+        if let Err(error) = ancestors() {
+            self.0.fetch_add(1, Relaxed);
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+impl Reservations for Alloc {
+    fn admit_allocation(&self) -> Result<(), Error> {
+        self.admit_with(|| Ok(()))
     }
 }
 

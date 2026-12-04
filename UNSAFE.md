@@ -4080,8 +4080,8 @@ nine narrowly scoped allowances: seven functions (`vector`, `grow_vector`,
 `src/lib.rs` retains forbid and never imports this boundary, so the engine
 and direct-rustc helper consumers retain their existing safe-only contract.
 
-`vector` validates Layout::array, skips zero-sized layouts, admits the test
-reservation, calls std's global `alloc`, refuses null and transfers the exact
+`vector` validates Layout::array, skips zero-sized layouts, admits the owning
+budget's allocation attempt, calls std's global `alloc`, refuses null and transfers the exact
 pointer/layout once to Vec::from_raw_parts with zero initialized elements.
 Safe Vec operations and destruction then own initialization, moves and free.
 Budgeted growth never exposes the inner Vec and reserves before an operation
@@ -4099,7 +4099,7 @@ UTF-8. The allocator may extend in place; accounting still admits the full
 replacement beside the old layout before calling it.
 
 The private Shared block contains an atomic strong count and initialized T.
-Creation admits the test reservation, allocates the nonzero exact layout,
+Creation admits the metadata allocation through its caller's policy, allocates the nonzero exact layout,
 refuses null, and writes both fields before publishing. A live handle lends
 only shared references. Clone uses checked atomic increment capped at
 isize::MAX; there is no weak count, mutable access, or public raw conversion.

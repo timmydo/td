@@ -1,17 +1,20 @@
 //! The allocation boundary recorded in UNSAFE.md. No public raw pointers.
-use crate::BudgetError;
+use crate::{BudgetError, Reservations};
 use std::alloc::{alloc, dealloc, realloc, Layout};
 use std::ptr::NonNull;
 use std::sync::atomic::{fence, AtomicUsize, Ordering};
 
 /// Exact requested layout, with zero initialized elements. Vec owns destruction.
 #[allow(unsafe_code)]
-pub(super) fn vector<T>(capacity: usize) -> Result<Vec<T>, BudgetError> {
+pub(super) fn vector<T>(
+    admission: &impl Reservations,
+    capacity: usize,
+) -> Result<Vec<T>, BudgetError> {
     let layout = Layout::array::<T>(capacity).map_err(|_| BudgetError::Overflow)?;
     if layout.size() == 0 {
         return Ok(Vec::new());
     }
-    crate::helpers::admit()?;
+    admission.admit_allocation()?;
     // SAFETY: nonzero validated layout; null is returned as an error. The
     // allocation has exactly Vec's global allocator layout and no initialized
     // elements. Ownership transfers once, including the exact element capacity.
@@ -23,18 +26,22 @@ pub(super) fn vector<T>(capacity: usize) -> Result<Vec<T>, BudgetError> {
 
 /// Grow an exclusively owned Vec without moving its initialized values twice.
 #[allow(unsafe_code)]
-pub(super) fn grow_vector<T>(values: &mut Vec<T>, capacity: usize) -> Result<(), BudgetError> {
+pub(super) fn grow_vector<T>(
+    admission: &impl Reservations,
+    values: &mut Vec<T>,
+    capacity: usize,
+) -> Result<(), BudgetError> {
     if capacity <= values.capacity() {
         return Ok(());
     }
     let next = Layout::array::<T>(capacity).map_err(|_| BudgetError::Overflow)?;
     if values.capacity() == 0 {
-        *values = vector(capacity)?;
+        *values = vector(admission, capacity)?;
         return Ok(());
     }
     let old = Layout::array::<T>(values.capacity()).map_err(|_| BudgetError::Overflow)?;
     let len = values.len();
-    crate::helpers::admit()?;
+    admission.admit_allocation()?;
     // SAFETY: ZST Vec capacity is usize::MAX and returned above. Both layouts
     // are nonzero, validated arrays with identical alignment. The exclusive
     // Vec owns exactly the old global allocation. On null it remains valid.
@@ -51,10 +58,14 @@ pub(super) fn grow_vector<T>(values: &mut Vec<T>, capacity: usize) -> Result<(),
 }
 
 #[allow(unsafe_code)]
-pub(super) fn grow_string(values: &mut String, capacity: usize) -> Result<(), BudgetError> {
+pub(super) fn grow_string(
+    admission: &impl Reservations,
+    values: &mut String,
+    capacity: usize,
+) -> Result<(), BudgetError> {
     // SAFETY: grow_vector preserves the length and all initialized bytes on
     // success and failure. It cannot invalidate the String's UTF-8 invariant.
-    unsafe { grow_vector(values.as_mut_vec(), capacity) }
+    unsafe { grow_vector(admission, values.as_mut_vec(), capacity) }
 }
 
 /// Fixed UTF-8 storage, at most 255 bytes, with no heap allocation.
@@ -134,8 +145,8 @@ impl<T> Shared<T> {
     }
 
     #[allow(unsafe_code)]
-    pub(super) fn new(value: T) -> Result<Self, BudgetError> {
-        crate::helpers::admit()?;
+    pub(super) fn new(admission: &impl Reservations, value: T) -> Result<Self, BudgetError> {
+        admission.admit_allocation()?;
         // SAFETY: Inner includes an AtomicUsize and is nonzero sized. Initialize
         // exactly once before publishing; on null, value is dropped normally.
         unsafe {
@@ -209,12 +220,12 @@ mod tests {
             }
         }
         let before = DEALLOCATIONS.with(|count| count.get());
-        drop(Shared::new(Check(before)).unwrap());
+        drop(Shared::new(&crate::Alloc::UNLIMITED, Check(before)).unwrap());
     }
 
     #[test]
     fn reference_overflow_refuses_without_wrapping() {
-        let value = Shared::new(42).unwrap();
+        let value = Shared::new(&crate::Alloc::UNLIMITED, 42).unwrap();
         value
             .inner()
             .references
