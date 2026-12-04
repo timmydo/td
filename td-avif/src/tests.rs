@@ -85,6 +85,10 @@ fn primary_item_extent_methods_and_properties() {
             }
         );
         assert_eq!(header(&data).unwrap(), item.header);
+        assert_eq!(
+            header_with_coded_len(&data).unwrap(),
+            (item.header, item.data.len())
+        );
         assert_eq!(item.av1_config, [0x81, 0, 0x0c, 0]);
         assert_eq!(item.data, b"ABC");
     }
@@ -115,29 +119,72 @@ fn independent_libavif_container_extracts_its_primary_item() {
 }
 
 #[test]
+fn odd_conversion_uses_the_last_chroma_row_and_column() {
+    let mut decoded =
+        decode_planes(include_bytes!("../tests/fixtures/libaom-reduced.avif")).unwrap();
+    decoded.image.header.width = 3;
+    decoded.image.header.height = 3;
+    let cb = [16, 80, 160, 240];
+    let [y, u, v] = &mut decoded.image.planes;
+    y.truncate(9);
+    y.fill(128);
+    u.truncate(4);
+    u.copy_from_slice(&cb);
+    v.truncate(4);
+    v.fill(128);
+    let mut out = [0; 36];
+    decoded.write_rgba(&mut out).unwrap();
+    for (pixel, index) in out
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip([0, 0, 1, 0, 0, 1, 2, 2, 3])
+    {
+        let [r, g, b] = rgb([128, cb[index], 128], decoded.colour);
+        assert_eq!(*pixel, [r, g, b, 255]);
+    }
+}
+
+#[test]
 fn admitted_avif_decodes_opaque_rgba_and_refuses_metadata_disagreement() {
     let bytes = include_bytes!("../tests/fixtures/libaom-reduced.avif");
-    let image = decode(bytes).unwrap();
-    assert_eq!((image.width, image.height), (6, 4));
-    assert_eq!(image.data, [232, 134, 109, 255].repeat(24));
+    let image = decode_planes(bytes).unwrap();
+    assert_eq!(
+        image.header(),
+        Header {
+            width: 6,
+            height: 4
+        }
+    );
+    assert_eq!(image.rgba_len(), 96);
+    let mut storage = [17; 98];
+    assert_eq!(
+        image.write_rgba(&mut storage[..95]),
+        Err(Error::OutputLength)
+    );
+    assert_eq!(image.write_rgba(&mut storage), Err(Error::OutputLength));
+    assert_eq!(storage, [17; 98]);
+    td_alloc::with_reservation_limit(0, || image.write_rgba(&mut storage[1..97])).unwrap();
+    assert_eq!(&storage[1..97], [232, 134, 109, 255].repeat(24));
+    assert_eq!((storage[0], storage[97]), (17, 17));
     assert!(is_avif(bytes));
     assert!(!is_avif(b"not an AVIF"));
     let mut wrong_size = bytes.to_vec();
     let ispe = at(&wrong_size, b"ispe");
     wrong_size[ispe + 4..ispe + 8].copy_from_slice(&7u32.to_be_bytes());
-    assert_eq!(decode(&wrong_size), Err(Error::Container));
+    assert_eq!(decode_planes(&wrong_size).err(), Some(Error::Container));
     let mut wrong_config = bytes.to_vec();
     let config = at(&wrong_config, b"av1C");
     wrong_config[config + 1] = 4;
-    assert_eq!(decode(&wrong_config), Err(Error::Container));
+    assert_eq!(decode_planes(&wrong_config).err(), Some(Error::Container));
     let mut wrong_colour = bytes.to_vec();
     let colour = at(&wrong_colour, b"nclx");
     wrong_colour[colour + 5] = 1;
-    assert_eq!(decode(&wrong_colour), Err(Error::Container));
+    assert_eq!(decode_planes(&wrong_colour).err(), Some(Error::Container));
     let unsupported = include_bytes!("../tests/fixtures/libavif.avif");
-    assert_eq!(decode(unsupported), Err(Error::Unsupported));
+    assert_eq!(decode_planes(unsupported).err(), Some(Error::Unsupported));
     for n in 0..bytes.len() {
-        assert!(decode(&bytes[..n]).is_err(), "prefix {n}");
+        assert!(decode_planes(&bytes[..n]).is_err(), "prefix {n}");
     }
 }
 

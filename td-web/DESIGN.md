@@ -272,8 +272,9 @@ td-web's picture bounds, inflated rows plus RGBA and row scratch fit below
 200 MiB; compressed IDAT growth (at most three times the 16 MiB input
 while replacing a buffer) and IDAT capacity beside inflated rows are
 smaller. JPEG's coefficient/plane peak is at most 192 MiB plus bounded
-tables; WebP's working bound is below 145 MiB; AVIF's codec plus its at-most
-16 MiB coded copy is below 96 MiB, or 88 MiB for YUV plus RGBA. Thus the
+tables; WebP's working bound is below 145 MiB; AVIF joins at most 64 MiB of coded extents, including repeated ranges.
+That copy plus codec storage fits below 144 MiB. Conversion then holds
+cropped YUV and at most 64 MiB of RGBA. Thus the
 200 MiB allowance covers these decoder layouts, apart from allocator/RSS
 bookkeeping. A raw RGBA or fitted pixel allocation is at most 64 MiB.
 
@@ -1192,7 +1193,8 @@ planes, padded to whole MCUs, beside RGB, then RGB beside td-web's
 RGBA, a progressive frame's whole-size coefficients beside its planes
 before them (td-jpeg's `Header::progressive`; a baseline frame holds
 none); WebP's two 32-bit images or its macroblock planes beside RGBA;
-AVIF's coded copy beside the codec's frames, in 64-pixel superblocks,
+AVIF's joined extent length (at least the body length in the estimate)
+beside the codec's frames, in 64-pixel superblocks,
 so a picture one pixel tall is reckoned at 64, then its planes beside
 RGBA. The decoding's scratch is the pictures term's, not the window's
 working allowance: the term's ceiling, inside `PAGES`, bounds both. Over

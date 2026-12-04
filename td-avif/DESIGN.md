@@ -4,9 +4,11 @@ This `no_std` crate reads AVIF image-item containers and
 decodes a bounded eight-bit still-picture subset through the sibling
 `td-av1` crate. It forbids unsafe code and performs no ambient I/O, thread
 creation or process execution. `header` returns the primary item's admitted
-dimensions. `primary_image` returns those dimensions, the four-byte AV1
-configuration record and the joined coded-item extents. Neither function
-decodes AV1 pixels or claims that the item data is a valid AV1 stream.
+dimensions. `header_with_coded_len` also returns the sum of the primary
+item's extent lengths, counting repeated ranges, for peak-memory planning.
+`primary_image` returns the dimensions, four-byte AV1 configuration record
+and joined coded-item extents. These metadata operations do not decode AV1
+pixels or establish the validity of the coded stream.
 
 ## Container contract
 
@@ -39,7 +41,8 @@ transforms are unsupported and refuse instead of changing picture meaning.
 
 ## Pixel decoding
 
-`decode` returns straight-alpha RGBA with opaque alpha. It checks container
+`decode_planes` returns cropped YUV planes. `write_rgba` converts them
+to straight-alpha RGBA with opaque alpha. The decoder checks container
 size and AV1 configuration against the sequence header before allocating
 pixels. If an `nclx` property exists, all its CICP values must equal the
 sequence header's; conflicting metadata refuses. Duplicate colour properties
@@ -78,11 +81,14 @@ independently generated libavif container.
 
 Pixel decoding first copies at most 64 MiB of coded extents. The native
 codec's live buffers remain below 80 MiB, excluding that copy and the
-caller's file. The coded copy is dropped before the at-most-64-MiB RGBA
-allocation; the returned YUV planes occupy at most 24 MiB. RGBA reserves
-fallibly. Allocation refusal anywhere in the container or codec returns
-`Error::Allocation`. `Error::Limit` denotes a bound on the input or work. The native codec's bounded shared allocation behavior is stated
-in its design document. Conversion visits each visible pixel once.
+caller's file. The coded copy and codec scratch are released before
+`decode_planes` returns. The retained planes occupy
+`width * height + 2 * ceil(width / 2) * ceil(height / 2)` bytes.
+`Decoded::write_rgba` writes into an exact-length caller-owned slice of
+at most 64 MiB. Conversion visits each visible pixel once and allocates
+nothing. A length mismatch returns `OutputLength` before any write.
+Allocation refusal in the container or codec returns `Error::Allocation`.
+`Error::Limit` denotes a bound on the input or work.
 
 Pixel tests cover a libavif/libaom container, exact RGBA values derived
 from independently decoded YUV, metadata disagreement, unsupported codec

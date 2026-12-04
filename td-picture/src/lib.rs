@@ -278,7 +278,11 @@ enum Shape {
         components: usize,
         progressive: bool,
     },
-    Other,
+    Gif,
+    Webp,
+    Avif {
+        coded: usize,
+    },
 }
 
 /// `body` read as `format` up to its pixels: refused past
@@ -313,16 +317,16 @@ pub fn plan(format: Format, body: &[u8], limits: Limits) -> Result<Plan, Error> 
             (h.width, h.height, shape)
         }
         Format::Webp => td_webp::header(body)
-            .map(|h| (h.width, h.height, Shape::Other))
+            .map(|h| (h.width, h.height, Shape::Webp))
             .map_err(|e| read_error(Cause::Webp(e)))?,
-        Format::Avif => td_avif::header(body)
-            .map(|h| (h.width, h.height, Shape::Other))
+        Format::Avif => td_avif::header_with_coded_len(body)
+            .map(|(h, coded)| (h.width, h.height, Shape::Avif { coded }))
             .map_err(|e| match e {
                 td_avif::Error::Allocation => Error::Resources,
                 other => read_error(Cause::Avif(other)),
             })?,
         Format::Gif => td_gif::header(body)
-            .map(|h| (h.width, h.height, Shape::Other))
+            .map(|h| (h.width, h.height, Shape::Gif))
             .map_err(|e| read_error(Cause::Gif(e)))?,
         Format::Svg => return Err(Error::Vector),
     };
@@ -446,30 +450,30 @@ fn reckoned(plan: &Plan, body: usize) -> usize {
                 .max(converting)
                 .saturating_add(JPEG_TABLES)
         }
-        Shape::Other => match plan.format {
-            // Only the canvas, and the code tables.
-            Format::Gif => rgba.saturating_add(MIB),
-            // Two whole images in 32-bit pixels, or a lossy frame's
-            // planes in macroblocks beside RGBA; the quarter-size maps
-            // and the prefix tables.
-            Format::Webp => {
-                let blocks = up(width, 16).saturating_mul(up(height, 16));
-                pixels
-                    .saturating_mul(8)
-                    .max(blocks.saturating_mul(2).saturating_add(rgba))
-                    .saturating_add(pixels.saturating_mul(2))
-                    .saturating_add(3 * MIB)
-            }
-            // The coded copy beside the codec's frames, in 64-pixel
-            // superblocks; then its planes beside RGBA.
-            _ => {
-                let blocks = up(width, 64).saturating_mul(up(height, 64));
-                let frames = blocks.saturating_mul(AVIF_FRAME);
-                body.saturating_add(frames)
-                    .max(blocks.saturating_mul(3).saturating_add(rgba))
-                    .saturating_add(4 * MIB)
-            }
-        },
+        // Only the canvas, and the code tables.
+        Shape::Gif => rgba.saturating_add(MIB),
+        // Two whole images in 32-bit pixels, or a lossy frame's
+        // planes in macroblocks beside RGBA; the quarter-size maps
+        // and the prefix tables.
+        Shape::Webp => {
+            let blocks = up(width, 16).saturating_mul(up(height, 16));
+            pixels
+                .saturating_mul(8)
+                .max(blocks.saturating_mul(2).saturating_add(rgba))
+                .saturating_add(pixels.saturating_mul(2))
+                .saturating_add(3 * MIB)
+        }
+        // The coded copy beside the codec's frames, in 64-pixel
+        // superblocks; then its planes beside RGBA.
+        Shape::Avif { coded } => {
+            let blocks = up(width, 64).saturating_mul(up(height, 64));
+            // td-av1/DESIGN.md bounds all simultaneously live codec buffers.
+            let frames = blocks.saturating_mul(AVIF_FRAME).min(80 * MIB);
+            body.max(coded)
+                .saturating_add(frames)
+                .max(blocks.saturating_mul(3).saturating_add(rgba))
+                .saturating_add(4 * MIB)
+        }
     }
 }
 
@@ -518,11 +522,16 @@ fn decode_plan(plan: Plan, body: &[u8]) -> Result<(Picture, usize), Error> {
             (image.width, image.height, image.data)
         }
         Format::Avif => {
-            let image = td_avif::decode(body).map_err(|e| match e {
+            let image = td_avif::decode_planes(body).map_err(|e| match e {
                 td_avif::Error::Allocation => Error::Resources,
                 other => decode_error(Cause::Avif(other)),
             })?;
-            (image.width, image.height, image.data)
+            let header = image.header();
+            let mut rgba = td_alloc::filled(image.rgba_len(), 0).map_err(|_| Error::Resources)?;
+            image
+                .write_rgba(&mut rgba)
+                .map_err(|e| decode_error(Cause::Avif(e)))?;
+            (header.width, header.height, rgba)
         }
         Format::Gif => {
             let image = td_gif::decode(body).map_err(|e| decode_error(Cause::Gif(e)))?;
@@ -1345,6 +1354,50 @@ mod tests {
             estimate(Format::Avif, AVIF),
             (AVIF.len() + blocks * 8).max(blocks * 3 + pixels * 4) + 4 * MIB
         );
+    }
+
+    #[test]
+    fn avif_peak_includes_the_joined_coded_extent_length() {
+        // Repeat the fixture's single 32-bit offset/length entry sixteen times.
+        let mut body = AVIF.to_vec();
+        let tag = |kind: &[u8; 4]| AVIF.windows(4).position(|bytes| bytes == kind).unwrap();
+        let iloc = tag(b"iloc");
+        let first = iloc + 18;
+        let count = 16u16;
+        let extra = 8 * usize::from(count - 1);
+        for box_tag in [tag(b"meta"), iloc] {
+            let size = &mut body[box_tag - 4..box_tag];
+            let old = u32::from_be_bytes(size[..].try_into().unwrap());
+            size.copy_from_slice(&(old + extra as u32).to_be_bytes());
+        }
+        body[first - 2..first].copy_from_slice(&count.to_be_bytes());
+        let start = (tag(b"mdat") + 4 + extra) as u32;
+        body[first..first + 4].copy_from_slice(&start.to_be_bytes());
+        let entry = body[first..first + 8].to_vec();
+        body.splice(first..first + 8, entry.repeat(usize::from(count)));
+        let joined = td_avif::primary_image(&body).unwrap().data.len();
+        assert!(joined > body.len());
+        let admitted = plan(Format::Avif, &body, LIMITS).unwrap();
+        let peak = joined + up(admitted.width, 64) * up(admitted.height, 64) * AVIF_FRAME + 4 * MIB;
+        assert_eq!(work(&admitted, body.len()), peak);
+        let tight = Limits {
+            work: peak - 1,
+            ..LIMITS
+        };
+        assert!(
+            matches!(plan(Format::Avif, &body, tight), Err(Error::Work(Format::Avif, wanted)) if wanted == peak)
+        );
+    }
+
+    #[test]
+    fn largest_supported_avif_peak_fits_the_browser_limit() {
+        let mut plan = plan(Format::Avif, AVIF, LIMITS).unwrap();
+        (plan.width, plan.height) = (2113, 7939);
+        plan.shape = Shape::Avif {
+            coded: td_avif::MAX_INPUT_BYTES,
+        };
+        assert!(fits(plan.width, plan.height));
+        assert_eq!(reckoned(&plan, 16 * MIB), (64 + 80 + 4) * MIB);
     }
 
     /// What `painted` gives: the picture or the refusal, the term's use

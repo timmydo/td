@@ -30,6 +30,7 @@ pub enum Error {
     Axis,
     Limit,
     Allocation,
+    OutputLength,
     Unsupported,
     Bitstream,
 }
@@ -41,6 +42,7 @@ impl fmt::Display for Error {
             Self::Truncated => "AVIF data ends early",
             Self::Container => "malformed AVIF container",
             Self::Axis => "AVIF dimensions exceed the pixel budget",
+            Self::OutputLength => "RGBA destination has the wrong length",
             Self::Allocation => "AVIF buffer allocation failed",
             Self::Limit => "AVIF parsing budget exceeded",
             Self::Unsupported => "unsupported AVIF feature",
@@ -81,11 +83,10 @@ pub struct Colour {
     pub full_range: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Rgba8 {
-    pub width: usize,
-    pub height: usize,
-    pub data: Vec<u8>,
+/// Cropped AV1 planes ready for conversion into the caller's RGBA storage.
+pub struct Decoded {
+    image: td_av1::Yuv8,
+    colour: Colour,
 }
 
 /// Inspect only the first file-type box; this does not validate the image.
@@ -94,7 +95,13 @@ pub fn is_avif(bytes: &[u8]) -> bool {
 }
 
 pub fn header(bytes: &[u8]) -> Result<Header, Error> {
-    Ok(container::parse(bytes)?.header)
+    header_with_coded_len(bytes).map(|(header, _)| header)
+}
+
+/// Dimensions and the total selected extent length, counting repeated ranges.
+pub fn header_with_coded_len(bytes: &[u8]) -> Result<(Header, usize), Error> {
+    let parsed = container::parse(bytes)?;
+    Ok((parsed.header, parsed.length))
 }
 
 pub fn primary_image(bytes: &[u8]) -> Result<ImageItem, Error> {
@@ -124,7 +131,7 @@ fn codec_error(error: td_av1::Error) -> Error {
 
 /// Decode the supported eight-bit 4:2:0 still-picture subset. Other AV1
 /// tools, alpha, animation, transforms and HDR return `Unsupported`.
-pub fn decode(bytes: &[u8]) -> Result<Rgba8, Error> {
+pub fn decode_planes(bytes: &[u8]) -> Result<Decoded, Error> {
     let item = primary_image(bytes)?;
     let header = td_av1::header(&item.data).map_err(codec_error)?;
     if (header.width, header.height) != (item.header.width, item.header.height)
@@ -148,30 +155,46 @@ pub fn decode(bytes: &[u8]) -> Result<Rgba8, Error> {
         return Err(Error::Unsupported);
     }
     let image = td_av1::decode(&item.data).map_err(codec_error)?;
-    drop(item.data);
-    let mut rgba = Vec::new();
-    td_alloc::reserve_exact(&mut rgba, header.width * header.height * 4)
-        .map_err(|_| Error::Allocation)?;
-    let [y, u, v] = &image.planes;
-    let chroma_width = header.width.div_ceil(2);
-    for row in 0..header.height {
-        for col in 0..header.width {
-            let at = row * header.width + col;
-            let chroma = (row / 2) * chroma_width + col / 2;
-            let samples = [
-                *y.get(at).ok_or(Error::Bitstream)?,
-                *u.get(chroma).ok_or(Error::Bitstream)?,
-                *v.get(chroma).ok_or(Error::Bitstream)?,
-            ];
-            rgba.extend_from_slice(&rgb(samples, colour));
-            rgba.push(255);
+    Ok(Decoded { image, colour })
+}
+
+impl Decoded {
+    pub fn header(&self) -> Header {
+        Header {
+            width: self.image.header.width,
+            height: self.image.header.height,
         }
     }
-    Ok(Rgba8 {
-        width: header.width,
-        height: header.height,
-        data: rgba,
-    })
+
+    /// Exact destination length for these validated dimensions.
+    pub fn rgba_len(&self) -> usize {
+        self.image.header.width * self.image.header.height * 4
+    }
+
+    /// Convert into exactly four bytes per pixel. A length refusal leaves
+    /// the destination untouched. The conversion allocates no scratch.
+    pub fn write_rgba(&self, out: &mut [u8]) -> Result<(), Error> {
+        if out.len() != self.rgba_len() {
+            return Err(Error::OutputLength);
+        }
+        let width = self.image.header.width;
+        let [y, u, v] = &self.image.planes;
+        let chroma_width = width.div_ceil(2);
+        for (row, pixels) in out.chunks_exact_mut(width * 4).enumerate() {
+            for (col, dst) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let at = row * width + col;
+                let chroma = (row / 2) * chroma_width + col / 2;
+                let samples = [
+                    *y.get(at).ok_or(Error::Bitstream)?,
+                    *u.get(chroma).ok_or(Error::Bitstream)?,
+                    *v.get(chroma).ok_or(Error::Bitstream)?,
+                ];
+                let [r, g, b] = rgb(samples, self.colour);
+                *dst = [r, g, b, 255];
+            }
+        }
+        Ok(())
+    }
 }
 
 fn rgb([y, cb, cr]: [u8; 3], colour: Colour) -> [u8; 3] {

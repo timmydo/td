@@ -173,6 +173,11 @@ svgz needs nothing here: a server that sends it declares
 `Content-Encoding: gzip`, which the fetch decodes (net/src/fetchd.rs),
 and a browser does not unzip a body that is not so declared.
 
+For AVIF, td-picture obtains the cropped planes before allocating the
+RGBA destination. It passes that destination to `write_rgba` and moves
+the filled pixels directly into `Picture`. Both the decoder peak and the
+retained vector capacity are covered by the caller's page charge.
+
 AVIF container and codec allocation refusals return `Error::Resources`
 from header reading and decoding. Stream and work bounds inside these
 readers retain their `Read` or `Decode` cause. Page charge refusals
