@@ -3,7 +3,7 @@
 A `no_std` (`td-std/DESIGN.md`), safe Rust GIF87a/GIF89a first-image
 decoder for future inline web pictures. The byte-slice API follows
 td-png's shape: `header(bytes) -> Result<Header, Error>` reads
-logical-screen width and height; `decode(bytes) -> Result<Rgba8, Error>`
+logical-screen width and height; `decode(admission, bytes) -> Result<Rgba8, Error>`
 returns owned eight-bit straight-alpha RGBA, top-to-bottom rows with no
 padding. `Rgba8` has public `width`, `height` and `data` fields. No files,
 environment, clocks, network, threads, unsafe code or external crates. The
@@ -52,7 +52,8 @@ following it are not read or validated. A trailer before an image is
 
 The canvas has nonzero axes at most `MAX_AXIS` (16384) and at most
 `MAX_IMAGE_PIXELS` (16 Mi), checked before allocation; RGBA uses at most
-64 MiB. Only the output canvas is allocated. Compressed data is read across
+64 MiB. Only the output canvas is allocated, using the caller's reservation policy.
+A refused allocation returns `Error::Allocation`. Compressed data is read across
 sub-blocks directly, without concatenation or a separate index image.
 
 `MAX_INPUT_BYTES` (64 MiB) bounds bytes examined, including skipped metadata,

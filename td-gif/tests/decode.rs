@@ -1,6 +1,27 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
-use td_gif::{decode, header, Error};
+use td_gif::{header, Error, Rgba8};
+
+fn decode(bytes: &[u8]) -> Result<Rgba8, Error> {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    td_gif::decode(&admission, bytes)
+}
+
+#[test]
+fn canvas_uses_one_caller_reservation() {
+    let bytes = include_bytes!("fixtures/transparent.gif");
+    let expected = decode(bytes).unwrap();
+    td_alloc::with_reservation_limit(0, || {
+        assert_eq!(
+            td_gif::decode(&td_alloc::Alloc::new(0), bytes),
+            Err(Error::Allocation)
+        );
+        assert_eq!(
+            td_gif::decode(&td_alloc::Alloc::new(1), bytes).unwrap(),
+            expected
+        );
+    });
+}
 
 fn screen(w: u16, h: u16) -> Vec<u8> {
     let mut out = b"GIF89a".to_vec();

@@ -36,6 +36,7 @@ pub enum Error {
     Truncated,
     Axis,
     Limit,
+    Allocation,
     Block,
     Extension,
     PlainText,
@@ -52,6 +53,7 @@ impl fmt::Display for Error {
             Self::Truncated => "GIF data ends early",
             Self::Axis => "GIF canvas axes exceed the pixel budget",
             Self::Limit => "GIF decode budget exceeded",
+            Self::Allocation => "GIF canvas allocation refused",
             Self::Block => "GIF block malformed",
             Self::Extension => "GIF extension malformed",
             Self::PlainText => "GIF plain-text rendering unsupported",
@@ -169,7 +171,7 @@ fn colour(palette: &[u8], index: u8) -> Result<[u8; 4], Error> {
 /// Decode only the first image descriptor and its complete LZW data stream.
 /// Later frames and the trailer are not read or required. Transparency
 /// clears the canvas; otherwise the global background colour fills it.
-pub fn decode(bytes: &[u8]) -> Result<Rgba8, Error> {
+pub fn decode(admission: &impl td_alloc::Reservations, bytes: &[u8]) -> Result<Rgba8, Error> {
     let mut reader = Reader::new(bytes);
     let screen = screen(&mut reader)?;
     let global = palette(&mut reader, screen.flags)?;
@@ -206,13 +208,14 @@ pub fn decode(bytes: &[u8]) -> Result<Rgba8, Error> {
                 // Comments and unrecognised extension labels carry sub-blocks.
                 _ => reader.skip_sub_blocks()?,
             },
-            0x2c => return image(&mut reader, screen, global, transparent),
+            0x2c => return image(admission, &mut reader, screen, global, transparent),
             _ => return Err(Error::Block),
         }
     }
 }
 
 fn image(
+    admission: &impl td_alloc::Reservations,
     reader: &mut Reader<'_>,
     screen: Screen,
     global: &[u8],
@@ -253,8 +256,8 @@ fn image(
     let mut image = Rgba8 {
         width: screen.header.width,
         height: screen.header.height,
-        data: td_alloc::filled(screen.header.width * screen.header.height * 4, 0)
-            .map_err(|_| Error::Limit)?,
+        data: td_alloc::filled_vec(admission, screen.header.width * screen.header.height * 4, 0)
+            .map_err(|_| Error::Allocation)?,
     };
     for pixel in image.data.as_chunks_mut::<4>().0 {
         *pixel = background;

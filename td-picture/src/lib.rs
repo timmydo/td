@@ -159,7 +159,7 @@ impl Cause {
                 td_png::Error::Allocation
                     | td_png::Error::Inflate(td_png::InflateError::Allocation)
             ) | Self::Jpeg(td_jpeg::Error::Allocation)
-                | Self::Gif(td_gif::Error::Limit)
+                | Self::Gif(td_gif::Error::Allocation)
                 | Self::Webp(td_webp::Error::Limit)
                 | Self::Avif(td_avif::Error::Allocation)
         )
@@ -553,7 +553,10 @@ fn decode_plan(
             (header.width, header.height, rgba)
         }
         Format::Gif => {
-            let image = td_gif::decode(body).map_err(|e| decode_error(Cause::Gif(e)))?;
+            let image = td_gif::decode(admission, body).map_err(|e| match e {
+                td_gif::Error::Allocation => Error::Resources,
+                other => decode_error(Cause::Gif(other)),
+            })?;
             (image.width, image.height, image.data)
         }
         Format::Svg => return Err(Error::Vector),
@@ -1211,6 +1214,7 @@ mod tests {
     #[test]
     fn reservations_follow_the_page_budget() {
         check_page_reservations(Format::Avif, AVIF);
+        check_page_reservations(Format::Gif, GIF);
         check_page_reservations(
             Format::Png,
             include_bytes!("../../td-png/tests/fixtures/suite/p4-i.png"),
@@ -1278,11 +1282,7 @@ mod tests {
     #[test]
     fn every_picture_reservation_can_fail_without_losing_later_decodes() {
         let jpeg = include_bytes!("../../td-jpeg/tests/fixtures/progressive/420-prog.jpg");
-        for (format, bytes) in [
-            (Format::Jpeg, jpeg.as_slice()),
-            (Format::Gif, GIF),
-            (Format::Webp, WEBP),
-        ] {
+        for (format, bytes) in [(Format::Jpeg, jpeg.as_slice()), (Format::Webp, WEBP)] {
             let expected = decode(format, bytes).unwrap();
             let mut succeeded = false;
             for after in 0..1024 {
@@ -1307,6 +1307,12 @@ mod tests {
                 expected.fit(11, 9)
             );
         }
+    }
+
+    #[test]
+    fn gif_stream_limits_and_allocation_have_distinct_causes() {
+        assert!(!Error::Decode(Format::Gif, Cause::Gif(td_gif::Error::Limit)).resources());
+        assert!(Error::Decode(Format::Gif, Cause::Gif(td_gif::Error::Allocation)).resources());
     }
 
     #[test]
