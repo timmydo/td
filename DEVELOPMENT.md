@@ -1521,23 +1521,25 @@ and records results.
 
 # Code review
 
-Each commit gets one independent review at high effort by a frontier
-model: the newest available release of GPT Astra or Claude Fable. Any
-harness may carry it, whichever is performing the work; an agent short
-of one model's credit may use the other's harness. The usual routes:
+Each commit gets one independent review at high effort. Start a fresh
+`agy` session in the owning worktree. Use Gemini Neon for typical code
+reviews. Use Gemini Carbon for larger architectural reviews, such as a
+change to ownership across crates or to a system trust boundary. Choose by
+the decisions the reviewer needs to evaluate, regardless of line count.
 
-| Route | Reviewer | Recorded as |
-| --- | --- | --- |
-| Codex subagent | Fresh GPT Astra subagent | `subagent/gpt-6.2-astra` |
-| Claude Code subagent | Fresh Claude Fable subagent | `subagent/claude-fable-5-2` |
-| Codex CLI | `codex exec` with GPT Astra, read-only | `codex/gpt-6.2-astra` |
-| Claude CLI | `claude -p` with Claude Fable | `claude/claude-fable-5-2` |
-| td-agent | `td-agent review --commit COMMIT_ID --model fable-latest --effort high`, or a concrete GPT Astra id | `td-agent/anthropic/claude-fable-5.2`, `td-agent/openai/gpt-6.2-astra` |
+Set `commit` to the full commit ID. Inside the existing sandbox, run the
+command for the chosen model from the owning worktree:
 
-Give the reviewer the repository and full commit ID in a fresh context.
-Ask it to inspect the complete commit, relevant instructions and surrounding
-code read-only, and return prioritized findings with file locations.
-Keep the acting agent's conclusions out of the prompt. If the required
+```sh
+prompt="Independently review commit $commit in this repository. Inspect the complete commit, relevant instructions and surrounding code read-only. Return prioritized findings with file locations."
+agy --dangerously-skip-permissions --model gemini-4-neon-high --effort high -p "$prompt"
+agy --dangerously-skip-permissions --model gemini-4-carbon-high --effort high -p "$prompt"
+```
+
+The reviewer retrieves the commit with Git. `--dangerously-skip-permissions`
+automatically approves tool calls within the outer sandbox's permissions.
+The prompt directs the reviewer to inspect read-only. `agy models` lists
+the concrete IDs. Keep the acting agent's conclusions out of the prompt. If the required
 model is unavailable, report that to the user.
 
 The acting agent reconciles each finding, fixes valid issues and explains
@@ -1548,26 +1550,19 @@ by “Rebasing after ready”.
 
 Record the reviewed commit, findings, dispositions and any confirmation
 in the commit body. Close with the concrete model ID, effort and checks.
-For example, a Codex review records:
+For example, a typical agy review records:
 
 ```text
-Reviewed-by: subagent/gpt-6.2-astra
+Reviewed-by: agy/gemini-4-neon-high
 Review-effort: high
 Checks: <checks actually run>
 ```
 
-The first part names the route the table gives, the second the concrete
-model as that route spells it: the Codex and Claude CLIs name the bare
-model, `gpt-6.2-astra` or `claude-fable-5-2`, whichever CLI carried it;
-td-agent records the resolved provider ID, such as
-`anthropic/claude-fable-5.2` or `openai/gpt-6.2-astra`. A subagent
-record keeps its older spellings: an optional `openai/` or `anthropic/`
-prefix, and `fable-` for `claude-fable-`. A harness outside the table,
-an alias such as `fable-latest`, a CLI or td-agent record in another
-route's spelling, or a model other than Astra or Fable is refused by
-name. Both `ready` and `td-review`
-apply this rule to every commit awaiting landing, including commits on
-branches opened under the previous policy.
+For a larger architectural review record `agy/gemini-4-carbon-high`.
+Both `ready` and `td-review` accept those two agy identities. They also
+recognize existing GPT Astra and Claude Fable review records from the
+subagent, Codex CLI, Claude CLI and td-agent routes, so independently
+reviewed commits already awaiting landing retain their records.
 
 Keep disposable reports in the owning worktree's
 `.td-build-cache/agent-scratch/` and remove them after recording the

@@ -1,6 +1,48 @@
 # Shared review policy fixtures for td-builder and td-review.
 # case NAME ready|not-ready [paths=comma,separated]
 
+case agy-neon ready paths=src/a.rs
+subject
+
+Reviewed-by: agy/gemini-4-neon-high
+Review-effort: high
+Checks: green
+
+case agy-carbon ready paths=src/a.rs
+subject
+
+Reviewed-by: agy/gemini-4-carbon-high
+Review-effort: high
+Checks: green
+
+case agy-wrong-tier not-ready paths=src/a.rs
+subject
+
+Reviewed-by: agy/gemini-4-neon-xhigh
+Review-effort: high
+Checks: green
+
+case agy-alias not-ready paths=src/a.rs
+subject
+
+Reviewed-by: agy/neon
+Review-effort: high
+Checks: green
+
+case agy-wrong-route not-ready paths=src/a.rs
+subject
+
+Reviewed-by: codex/gemini-4-carbon-high
+Review-effort: high
+Checks: green
+
+case agy-wrong-effort not-ready paths=src/a.rs
+subject
+
+Reviewed-by: agy/gemini-4-carbon-high
+Review-effort: medium
+Checks: green
+
 case codex-astra ready paths=src/a.rs
 subject
 

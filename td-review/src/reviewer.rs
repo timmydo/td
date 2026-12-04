@@ -59,6 +59,7 @@ fn fable_release(release: &str) -> bool {
 /// the identity its own way, and a typo of either part is named.
 fn frontier_reviewer(tool: &str, model: &str) -> bool {
     match tool {
+        "agy" => matches!(model, "gemini-4-neon-high" | "gemini-4-carbon-high"),
         // The provider's concrete id.
         "td-agent" => {
             model
@@ -136,7 +137,7 @@ pub fn problems(message: &str, paths: &[String]) -> Vec<String> {
             out.push(format!("docs-only waiver touches {path}"));
         }
     } else if !record.frontier {
-        out.push("no frontier review (GPT Astra or Claude Fable)".into());
+        out.push("missing frontier review (see DEVELOPMENT.md, Code review)".into());
     } else if !record.high_effort {
         out.push("missing Review-effort: high".into());
     }
