@@ -30,3 +30,4 @@ unsafe_code = "forbid"
 td-alloc = { path = "../td-alloc" }
 td-css = { path = "../td-css" }
 td-html = { path = "../td-html" }
+td-math = { path = "../td-math" }

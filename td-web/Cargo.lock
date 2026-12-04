@@ -87,7 +87,12 @@ dependencies = [
  "td-css",
  "td-dom",
  "td-html",
+ "td-math",
 ]
+
+[[package]]
+name = "td-math"
+version = "0.1.0"
 
 [[package]]
 name = "td-page"
@@ -137,6 +142,7 @@ dependencies = [
  "td-alloc",
  "td-css",
  "td-html",
+ "td-math",
 ]
 
 [[package]]

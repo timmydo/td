@@ -2,7 +2,6 @@
 use crate::block::float::{units, Floats, Item, Kind, View};
 use crate::block::BoxGeometry;
 use crate::list::{MarkerFragment, MarkerKind};
-use crate::rounding::{floor, nearest};
 use crate::{
     cancelled, keyword, BoxId, Error, Limits, StyleId, StyledDocument, CANCEL_INTERVAL,
     MAX_COORDINATE,
@@ -14,6 +13,7 @@ use td_alloc::{Budget, BudgetVec};
 use td_css::values::Length;
 use td_css::{ComputedStyle, ComputedValue, Property};
 use td_html::document::NodeId;
+use td_math::f64::{floor, round};
 
 pub const UNIT: u32 = 64;
 /// Where white space is preserved, a tab advances to the next multiple of
@@ -893,7 +893,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         } = image;
         counters.step(1)?;
         let [top, right, bottom, left] = margin;
-        let advance = nearest((width + left + right) * 64.0) as i64;
+        let advance = round((width + left + right) * 64.0) as i64;
         let soft = !matches!(
             keyword(
                 self.styled.style(style).ok_or(Error::Invalid)?,
@@ -907,7 +907,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             }
             self.restart();
         }
-        let above = nearest((height + top + bottom) * 64.0) as i64;
+        let above = round((height + top + bottom) * 64.0) as i64;
         self.queue(
             Pending {
                 node,
@@ -975,7 +975,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         ];
         let slot = u32::try_from(index).map_err(|_| Error::Invalid)?;
         self.apart = true;
-        let advance = nearest(item.width * 64.0) as i64;
+        let advance = round(item.width * 64.0) as i64;
         // Neither cut nor full once restarted, `queue` lays it.
         let full = self.cut.is_some() || self.pending.len() >= counters.limits.line_scalars;
         if full || (soft && !self.pending.is_empty() && self.over(self.pen, advance)) {
@@ -984,8 +984,8 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             }
             self.restart();
         }
-        let above = nearest(baseline * 64.0) as i64;
-        let below = nearest((item.height - baseline) * 64.0) as i64;
+        let above = round(baseline * 64.0) as i64;
+        let below = round((item.height - baseline) * 64.0) as i64;
         self.queue(
             Pending {
                 node,
@@ -1706,7 +1706,7 @@ pub(crate) fn shown(scalar: char, preserve: bool) -> (char, DisplayText) {
 /// letter-spacing in 1/64 CSS px.
 pub(crate) fn letter_spacing(style: &ComputedStyle) -> f64 {
     match style.get(Property::LetterSpacing) {
-        Some(ComputedValue::Length(Length::Px(n))) => nearest(*n * f64::from(UNIT)),
+        Some(ComputedValue::Length(Length::Px(n))) => round(*n * f64::from(UNIT)),
         _ => 0.0,
     }
 }
@@ -1753,7 +1753,7 @@ pub(crate) fn vertical(
     if !desired.is_finite() || !(0.0..=MAX_COORDINATE * 64.0).contains(&desired) {
         return Err(Error::Invalid);
     }
-    let height = nearest(desired) as i64;
+    let height = round(desired) as i64;
     let above = i64::from(font.baseline) + (height - i64::from(font.height)) / 2;
     Ok((above, height - above))
 }

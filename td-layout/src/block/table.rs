@@ -292,17 +292,17 @@ impl Stop {
 }
 /// 1/64 px, nearest.
 pub(super) fn units(px: f64) -> i64 {
-    crate::rounding::nearest(px * 64.0).clamp(-MAX_COORDINATE * 64.0, MAX_COORDINATE * 64.0) as i64
+    td_math::f64::round(px * 64.0).clamp(-MAX_COORDINATE * 64.0, MAX_COORDINATE * 64.0) as i64
 }
 /// 1/64 px, rounded up: an edge an intrinsic width adds, so content laid
 /// at that width less the exact edge is never narrower than measured.
 pub(super) fn up(px: f64) -> i64 {
-    crate::rounding::ceil(px * 64.0).clamp(-MAX_COORDINATE * 64.0, MAX_COORDINATE * 64.0) as i64
+    td_math::f64::ceil(px * 64.0).clamp(-MAX_COORDINATE * 64.0, MAX_COORDINATE * 64.0) as i64
 }
 /// 1/64 px, rounded down: a width taken from the room a container
 /// leaves, so the columns never overflow it.
 pub(super) fn down(px: f64) -> i64 {
-    crate::rounding::floor(px * 64.0).clamp(-MAX_COORDINATE * 64.0, MAX_COORDINATE * 64.0) as i64
+    td_math::f64::floor(px * 64.0).clamp(-MAX_COORDINATE * 64.0, MAX_COORDINATE * 64.0) as i64
 }
 pub(super) fn px(units: i64) -> f64 {
     units as f64 / 64.0

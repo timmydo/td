@@ -299,17 +299,8 @@ fn arc(
     if !(start.is_finite() && delta.is_finite()) {
         return sink.add(Segment::Line(point(to.0, to.1)));
     }
-    // ceil() clamped to [1, 4], which core lacks yet; quarter is finite.
     let quarter = delta.abs() / core::f64::consts::FRAC_PI_2;
-    let pieces = if quarter <= 1.0 {
-        1.0
-    } else if quarter <= 2.0 {
-        2.0
-    } else if quarter <= 3.0 {
-        3.0
-    } else {
-        4.0
-    };
+    let pieces = td_math::f64::ceil(quarter).clamp(1.0, 4.0);
     let step = delta / pieces;
     let k = 4.0 / 3.0 * (step / 4.0).tan();
     let on = |theta: f64| {

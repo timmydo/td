@@ -1631,10 +1631,8 @@ impl<'d, 's> Builder<'d, 's> {
                 };
                 last = last.max(offset);
                 let mut color = style.resolve(style.stop_color);
-                // round(), which core lacks yet: the f64 sum is exact where
-                // it can reach a half, and the cast saturates as round()'s.
                 let alpha = f32::from(color.alpha) * style.stop_opacity;
-                color.alpha = (f64::from(alpha) + 0.5) as u8;
+                color.alpha = td_math::f64::round(f64::from(alpha)) as u8;
                 room(self.out.stops.try_push(Stop {
                     offset: last,
                     color,

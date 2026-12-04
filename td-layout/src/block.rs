@@ -4,7 +4,6 @@ use crate::inline::{
     LineEnd, LineSink, Marker, Pending, TextRun,
 };
 use crate::list::{MarkerFragment, MarkerKind};
-use crate::rounding::{ceil, floor};
 use crate::{
     float_side, inline_block, inline_picture, keyword, BoxId, BoxKind, BoxNode, Error, StyleId,
     StyledDocument, TableRole, MAX_PAGE_BYTES,
@@ -16,6 +15,7 @@ use td_alloc::{Budget, BudgetVec};
 use td_css::values::Length;
 use td_css::{ComputedStyle, ComputedValue, Property};
 use td_html::document::NodeId;
+use td_math::f64::{ceil, floor};
 
 #[cfg(test)]
 mod ends;

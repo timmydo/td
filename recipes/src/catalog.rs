@@ -708,6 +708,7 @@ mod tests {
                 "td-luks",
                 "td-mail",
                 "td-markdown",
+                "td-math",
                 "td-mixer",
                 "td-news",
                 "td-open",

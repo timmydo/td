@@ -4,8 +4,8 @@
 
 td-svg reads one SVG document into a `Drawing`: geometry in user units,
 paints, clips and layers, ready to rasterize. It is a `no_std` library
-(`td-std/DESIGN.md`) with path dependencies on td-alloc, td-css and
-td-html only, and no external dependency. It does not rasterize, decode
+(`td-std/DESIGN.md`) with path dependencies on td-alloc, td-css,
+td-html and td-math, and no external dependency. It does not rasterize, decode
 raster images, lay out text, run scripts, animate, or fetch anything.
 Rasterizing is td-ui's
 (`coverage::Rasterizer::fill`, td-ui/DESIGN.md, "Reader and coverage"),

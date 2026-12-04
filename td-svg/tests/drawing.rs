@@ -1582,10 +1582,10 @@ fn nothing_it_depends_on_fetches() {
         .filter(|line| line.contains("path"))
         .map(|line| line.split_whitespace().next().unwrap())
         .collect();
-    assert_eq!(names, ["td-alloc", "td-css", "td-html"]);
+    assert_eq!(names, ["td-alloc", "td-css", "td-html", "td-math"]);
     assert!(!manifest.contains("dev-dependencies"));
     let lock = include_str!("../Cargo.lock");
-    assert_eq!(lock.matches("[[package]]").count(), 5);
+    assert_eq!(lock.matches("[[package]]").count(), 6);
     for name in [
         "td-fetch-client",
         "td-url",
