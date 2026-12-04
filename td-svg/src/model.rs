@@ -60,7 +60,7 @@ impl Transform {
 
     /// By `degrees`, clockwise on screen (y down).
     pub fn rotate(degrees: f32) -> Self {
-        let (sin, cos) = degrees.to_radians().sin_cos();
+        let (sin, cos) = td_math::f32::sin_cos(degrees.to_radians());
         Self {
             a: cos,
             b: sin,
@@ -72,14 +72,14 @@ impl Transform {
 
     pub fn skew_x(degrees: f32) -> Self {
         Self {
-            c: degrees.to_radians().tan(),
+            c: td_math::f32::tan(degrees.to_radians()),
             ..Self::IDENTITY
         }
     }
 
     pub fn skew_y(degrees: f32) -> Self {
         Self {
-            b: degrees.to_radians().tan(),
+            b: td_math::f32::tan(degrees.to_radians()),
             ..Self::IDENTITY
         }
     }

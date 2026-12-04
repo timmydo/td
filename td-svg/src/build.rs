@@ -198,7 +198,7 @@ impl At {
     fn diagonal(&self) -> f32 {
         let (w, h) = self.viewport;
         let (w, h) = (f64::from(w), f64::from(h));
-        number::clamp(((w * w + h * h) / 2.0).sqrt()) as f32
+        number::clamp(td_math::f64::sqrt((w * w + h * h) / 2.0)) as f32
     }
 }
 

@@ -1,9 +1,19 @@
 //! Scalar arithmetic for td libraries on targets with core alone.
 #![no_std]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod f64;
 mod trig;
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+mod sse2;
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+use sse2 as roots;
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+mod soft;
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+use soft as roots;
 
 pub mod f32 {
     pub fn sin_cos(value: f32) -> (f32, f32) {
@@ -14,10 +24,8 @@ pub mod f32 {
         super::f64::tan(f64::from(value)) as f32
     }
     /// Correctly rounded binary32 square root.
+    #[inline]
     pub fn sqrt(value: f32) -> f32 {
-        // A binary32 rounding midpoint squared has at most 50 significant
-        // bits. Widening an input leaves enough precision to distinguish
-        // either side when narrowing its binary64 square root.
-        super::f64::sqrt(f64::from(value)) as f32
+        super::roots::sqrt32(value)
     }
 }

@@ -247,13 +247,13 @@ fn arc(
     if rx == 0.0 || ry == 0.0 {
         return sink.add(Segment::Line(point(to.0, to.1)));
     }
-    let (sin, cos) = rotation.to_radians().sin_cos();
+    let (sin, cos) = td_math::f64::sin_cos(rotation.to_radians());
     let (dx, dy) = ((from.0 - to.0) / 2.0, (from.1 - to.1) / 2.0);
     let x1 = cos * dx + sin * dy;
     let y1 = -sin * dx + cos * dy;
     let lambda = (x1 * x1) / (rx * rx) + (y1 * y1) / (ry * ry);
     if lambda > 1.0 {
-        let scale = lambda.sqrt();
+        let scale = td_math::f64::sqrt(lambda);
         rx *= scale;
         ry *= scale;
     }
@@ -266,7 +266,7 @@ fn arc(
     let mut root = if denominator == 0.0 {
         0.0
     } else {
-        (numerator / denominator).max(0.0).sqrt()
+        td_math::f64::sqrt((numerator / denominator).max(0.0))
     };
     if large == sweep {
         root = -root;
@@ -279,8 +279,8 @@ fn arc(
     );
     let angle = |ux: f64, uy: f64, vx: f64, vy: f64| {
         let dot = ux * vx + uy * vy;
-        let len = (ux * ux + uy * uy).sqrt() * (vx * vx + vy * vy).sqrt();
-        let mut a = (dot / len).clamp(-1.0, 1.0).acos();
+        let len = td_math::f64::sqrt(ux * ux + uy * uy) * td_math::f64::sqrt(vx * vx + vy * vy);
+        let mut a = td_math::f64::acos((dot / len).clamp(-1.0, 1.0));
         if ux * vy - uy * vx < 0.0 {
             a = -a;
         }
@@ -302,22 +302,19 @@ fn arc(
     let quarter = delta.abs() / core::f64::consts::FRAC_PI_2;
     let pieces = td_math::f64::ceil(quarter).clamp(1.0, 4.0);
     let step = delta / pieces;
-    let k = 4.0 / 3.0 * (step / 4.0).tan();
-    let on = |theta: f64| {
-        let (s, c) = theta.sin_cos();
+    let k = 4.0 / 3.0 * td_math::f64::tan(step / 4.0);
+    let sample = |theta: f64| {
+        let (s, c) = td_math::f64::sin_cos(theta);
         let (x, y) = (rx * c, ry * s);
-        (center.0 + cos * x - sin * y, center.1 + sin * x + cos * y)
-    };
-    let tangent = |theta: f64| {
-        let (s, c) = theta.sin_cos();
+        let p = (center.0 + cos * x - sin * y, center.1 + sin * x + cos * y);
         let (x, y) = (-rx * s, ry * c);
-        (cos * x - sin * y, sin * x + cos * y)
+        (p, (cos * x - sin * y, sin * x + cos * y))
     };
     let mut theta = start;
+    let (mut p0, mut t0) = sample(start);
     for piece in 0..pieces as usize {
         let next = theta + step;
-        let (p0, p3) = (on(theta), on(next));
-        let (t0, t3) = (tangent(theta), tangent(next));
+        let (p3, t3) = sample(next);
         let c1 = (p0.0 + k * t0.0, p0.1 + k * t0.1);
         let c2 = (p3.0 - k * t3.0, p3.1 - k * t3.1);
         // The last ends exactly where the arc does.
@@ -328,6 +325,7 @@ fn arc(
             point(end.0, end.1),
         ))?;
         theta = next;
+        (p0, t0) = (p3, t3);
     }
     Ok(())
 }
@@ -462,7 +460,7 @@ fn extrema(p: &[f32], mut keep: impl FnMut(f32)) {
             }
             let discriminant = b * b - 4.0 * a * c;
             if discriminant >= 0.0 {
-                let root = discriminant.sqrt();
+                let root = td_math::f32::sqrt(discriminant);
                 keep((-b + root) / (2.0 * a));
                 keep((-b - root) / (2.0 * a));
             }

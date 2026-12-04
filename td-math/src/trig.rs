@@ -1,4 +1,6 @@
 //! Trigonometry in radians with quarter-turn range reduction.
+#![forbid(unsafe_code)]
+
 use core::f64::consts::{FRAC_2_PI, FRAC_PI_2, FRAC_PI_4, PI};
 
 // floor(2/pi * 2^1280), least significant word first. At the binary64

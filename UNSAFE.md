@@ -13,11 +13,11 @@ in `builder/src/sys.rs` and the low-level conversions in `nar.rs` and
 `sandbox.rs`. Those three files carry `#![allow(unsafe_code)]` so builder
 can stay `libc`-free. Every other
 engine crate (the shared `engine` lib and
-`recipes`/`fetch`/`feed`/`subst`) `forbid`s `unsafe_code`. There are THIRTY
-numbered target-side exceptions, TWENTY-EIGHT of them live, each a standalone
+`recipes`/`fetch`/`feed`/`subst`) `forbid`s `unsafe_code`. There are THIRTY-ONE
+numbered target-side exceptions, TWENTY-NINE of them live, each a standalone
 crate OUTSIDE the `builder`/`recipes`/`engine` workspace with a scoped
-`#[allow]` around its recorded raw Linux boundary, or in the twenty-sixth's case
-its CPU instructions, or the twenty-eighth's checked storage (the crate itself
+`#[allow]` around its recorded raw Linux boundary, or the CPU instructions of §26
+and §31, or the twenty-eighth's checked storage (the crate itself
 `#![deny(unsafe_code)]`s); the seventeenth and eighteenth are retired and
 their crates forbid `unsafe` outright.
 The first nine confine that boundary to their syscall-instruction layer except
@@ -51,7 +51,7 @@ value-pinned requests, and `poll(2)` — recorded twice because the
 one-package locks the gate required of a root crate when the two were
 imported left no shared crate to put it in; both now draw in a td-ui
 window and forbid `unsafe` crate-wide, so §17 and §18 are retired and the
-roster counts twenty-eight live surfaces in thirty numbered entries. The
+roster counts twenty-nine live surfaces in thirty-one numbered entries. The
 twentieth, `td-taskmgr`, has one function-scoped instruction for
 process-directed signals through retained procfs directory descriptors.
 The twenty-first, `td-install`, has one function-scoped instruction for two
@@ -77,7 +77,8 @@ The twenty-ninth, `td-pty`, carries the PTY device, session and
 foreground-relay syscalls: one instruction, one adoption site for the
 slave and one pre-exec hook for a PTY child's session. The thirtieth,
 `td-db-server`, has one function-scoped instruction for three value-pinned
-calls that make and check a btrfs store file no-copy-on-write.
+calls that make and check a btrfs store file no-copy-on-write. The
+thirty-first, `td-math`, computes scalar square roots in SSE registers.
 
 The host-only `td-vm-registrar` binary in `td-vm` has one separately
 recorded account-authentication surface, H1 below. The existing `td-review`,
@@ -225,6 +226,7 @@ one.
 | 28 | `td-alloc` | none: checked global allocation, Vec ownership adoption, strong reference counting and fixed UTF-8 views; see §28 |
 | 29 | `td-pty` | `ioctl(2)` with five value-pinned PTY and two termios requests, `setsid(2)` for a PTY child, `rt_sigprocmask(2)` and `rt_sigtimedwait(2)` over one compiled relay signal set; plus one scoped adoption of the slave and one scoped pre-exec hook — see [§29](#29-td-pty--the-pty-device-its-childs-session-and-the-foreground-relay) |
 | 30 | `td-db-server` | `fstatfs(2)`, and `ioctl(2)` pinned to `FS_IOC_GETFLAGS` and to `FS_IOC_SETFLAGS` adding only `FS_NOCOW_FL`, each on a borrowed store `File` — see [§30](#30-td-db-server--the-btrfs-no-copy-on-write-flag) |
+| 31 | `td-math` | Scalar x86_64 SSE2 square roots (§31) |
 
 The control-plane exception (`builder/src/sys.rs`) is described under The
 rule above and is not part of this numbering. This is a program-role boundary,
@@ -4276,6 +4278,22 @@ that a new file takes the bit, that an open refuses a btrfs file
 without it, and that a file with bytes is refused. Another syscall,
 request, flag, caller or allowance amends this section and
 `td-db/DESIGN.md` §3 and §20 in the same landing.
+
+## 31. `td-math` — scalar square roots
+
+The library denies unsafe code. Two function-scoped allowances in
+`td-math/src/sse2.rs` load a scalar into a register, take its square
+root and extract its low lane. The module is compiled only under
+`all(target_arch = "x86_64", target_feature = "sse2")`. This guarantees
+both SSE and SSE2 for the binary32 and binary64 intrinsics. Every input
+bit pattern is valid. The functions take and return values and have no
+pointer, memory operand, assembly, foreign call or runtime dispatch.
+Other targets compile the safe integer-based implementation.
+
+The crate denies unsafe code in its manifest. The portable modules also
+forbid it. The confinement test pins the source roster, build predicate
+and two intrinsic wrappers. The root tests compare portable and selected
+results against the host square root across all exponent classes.
 
 ## H1. `td-vm-registrar` — host Git account enrollment
 

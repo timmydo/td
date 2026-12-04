@@ -13,6 +13,10 @@ and td-page's painter maps a drawing's ops onto it (td-page/DESIGN.md
 §5). A test pins its dependency list and lock, so it can never reach
 td-fetch-client, td-url, td-net or a crate that does.
 
+td-math supplies square roots, trigonometry and rounding for paths,
+bounds, transforms and viewport geometry. Arc conversion evaluates the
+point and tangent together at each cubic endpoint.
+
 Its references are [SVG 2][svg2] for the document structure, shapes, path
 data (§9), painting (§13), paint servers (§14), viewports (§8) and
 clipping ([CSS Masking 1][masking] §6), and [CSS Transforms 1][transforms]
