@@ -110,14 +110,37 @@ fn relay(
 }
 
 pub fn encode(request: Request<'_>) -> Result<Vec<u8>, String> {
-    let capacity = match request {
-        Request::WriteText { text, .. } => text.len().saturating_add(9),
-        _ => 17,
-    };
-    if capacity > MAX_REQUEST {
-        return Err(diagnostic("clipboard exceeds 64 KiB"));
+    request
+        .with_bytes(|fields| -> Result<_, td_alloc::Error> {
+            let size = fields.iter().map(|field| field.len()).sum();
+            let mut payload = td_alloc::with_capacity(size)?;
+            for field in fields {
+                td_alloc::extend_from_slice(&mut payload, field)?;
+            }
+            Ok(payload)
+        })
+        .map_err(|invalid| match request {
+            Request::WriteText { .. } => diagnostic("clipboard exceeds 64 KiB"),
+            _ => diagnostic(invalid),
+        })?
+        .map_err(|_| String::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encoding_a_request_needs_one_reservation() {
+        let request = Request::WriteText {
+            revision: 42,
+            text: "hello",
+        };
+        assert_eq!(
+            td_alloc::with_reservation_limit(0, || encode(request)),
+            Err(String::new())
+        );
+        let payload = td_alloc::with_reservation_limit(1, || encode(request));
+        assert_eq!(payload.as_deref(), Ok(&b"\x08\0\0\0\0\0\0\0\x2ahello"[..]));
     }
-    let mut payload = td_alloc::with_capacity(capacity).map_err(diagnostic)?;
-    request.write(&mut payload).map_err(diagnostic)?;
-    Ok(payload)
 }

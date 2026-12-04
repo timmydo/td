@@ -55,7 +55,7 @@ mod desktop_viewport;
 #[allow(dead_code)]
 #[cfg_attr(
     not(feature = "target-recipe"),
-    path = "../../td-desktop-protocol/src/lib.rs"
+    path = "../../td-desktop-protocol/src/wire.rs"
 )]
 mod desktop_wire;
 #[cfg(test)]
@@ -1290,7 +1290,7 @@ mod confinement {
         ("desktop_viewport.rs", include_str!("desktop_viewport.rs")),
         (
             "desktop_wire.rs",
-            include_str!("../../td-desktop-protocol/src/lib.rs"),
+            include_str!("../../td-desktop-protocol/src/wire.rs"),
         ),
         ("drm.rs", include_str!("drm.rs")),
         ("face.rs", include_str!("../../td-ui/src/face.rs")),

@@ -71,6 +71,9 @@ physical output. Detaching restores the native layout.
 `td-desktop --fit HOST` preserves the native desktop size and scales its
 picture to fit the window. Both modes start the same SSH helper,
 `/bin/td-desktop --serve`. Its hello identifies the desktop protocol.
+The `td-desktop-protocol` codec uses `core` alone. Its encoders lend the
+validated fields, including the original text or pixel slice, to the
+transport in wire order. The transport owns framing, allocation and I/O.
 Version 3 supports sized frames. With a version 2 helper the viewer fits
 the native image automatically, using the same SSH connection. Update the
 viewer first when upgrading from a version 2 installation. Window matching

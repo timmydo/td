@@ -45,8 +45,7 @@ fn input_transitions_and_clipboard_round_trip() {
             text: "",
         },
     ] {
-        let mut message = Vec::new();
-        request.write(&mut message).unwrap();
+        let mut message = request.with_bytes(|fields| fields.concat()).unwrap();
         assert_eq!(Request::decode(&message).unwrap(), request);
         if !matches!(request, Request::WriteText { .. }) {
             for length in 0..message.len() {
@@ -67,8 +66,12 @@ fn frame_extent_and_payload_must_agree_exactly() {
         height: 2,
         pixels: &pixels,
     };
-    let mut message = Vec::new();
-    frame.write(&mut message).unwrap();
+    let mut message = frame
+        .with_bytes(|fields| {
+            assert!(std::ptr::eq(*fields.last().unwrap(), pixels.as_slice()));
+            fields.concat()
+        })
+        .unwrap();
     assert_eq!(Reply::decode(&message).unwrap(), frame);
     for length in 0..message.len() {
         assert!(Reply::decode(message.get(..length).unwrap()).is_err());
@@ -82,14 +85,16 @@ fn frame_extent_and_payload_must_agree_exactly() {
             height,
             pixels: &pixels,
         };
-        let mut dst = Vec::new();
-        assert!(bad.write(&mut dst).is_err());
-        assert!(dst.is_empty());
+        let mut emitted = false;
+        assert!(bad.with_bytes(|_| emitted = true).is_err());
+        assert!(!emitted);
     }
     for (width, height) in [(0, 1), (1, 0), (u16::MAX, u16::MAX)] {
+        let mut emitted = false;
         assert!(Request::SizedFrame { width, height }
-            .write(&mut Vec::new())
+            .with_bytes(|_| emitted = true)
             .is_err());
+        assert!(!emitted);
         let [a, b] = width.to_be_bytes();
         let [c, d] = height.to_be_bytes();
         assert!(Request::decode(&[9, a, b, c, d]).is_err());
@@ -100,12 +105,14 @@ fn frame_extent_and_payload_must_agree_exactly() {
 #[test]
 fn text_limit_is_in_bytes_and_invalid_utf8_is_refused() {
     let mut text = "é".repeat(MAX_TEXT / 2);
-    let mut message = Vec::new();
-    (Request::WriteText {
+    let mut message = (Request::WriteText {
         revision: 77,
         text: &text,
     })
-    .write(&mut message)
+    .with_bytes(|fields| {
+        assert!(std::ptr::eq(*fields.last().unwrap(), text.as_bytes()));
+        fields.concat()
+    })
     .unwrap();
     assert_eq!(message.len(), MAX_REQUEST);
     assert_eq!(
@@ -118,15 +125,15 @@ fn text_limit_is_in_bytes_and_invalid_utf8_is_refused() {
     text.push('x');
     message.push(b'x');
     assert!(Request::decode(&message).is_err());
-    message.clear();
+    let mut emitted = false;
     assert!((Request::WriteText {
         revision: 77,
         text: &text
     })
-    .write(&mut message)
+    .with_bytes(|_| emitted = true)
     .is_err());
-    assert!(Reply::Text(&text).write(&mut message).is_err());
-    assert!(message.is_empty());
+    assert!(Reply::Text(&text).with_bytes(|_| emitted = true).is_err());
+    assert!(!emitted);
     assert!(Request::decode(&[7, 0xff]).is_err());
     assert!(Reply::decode(&[4, 0xff]).is_err());
 }
@@ -140,19 +147,18 @@ fn reply_status_text_and_unknown_discriminants() {
         Reply::StaleOutput,
         Reply::Text("plain\ntext"),
     ] {
-        let mut bytes = Vec::new();
-        reply.write(&mut bytes).unwrap();
+        let bytes = reply.with_bytes(|fields| fields.concat()).unwrap();
         assert_eq!(Reply::decode(&bytes).unwrap(), reply);
     }
     for bytes in [&[0u8][..], &[255], &[1, 0]] {
         assert!(Request::decode(bytes).is_err());
         assert!(Reply::decode(bytes).is_err());
     }
-    let mut message = Vec::new();
+    let mut emitted = false;
     assert!(Request::Pointer { at: AT, buttons: 8 }
-        .write(&mut message)
+        .with_bytes(|_| emitted = true)
         .is_err());
-    assert!(message.is_empty());
+    assert!(!emitted);
     assert!(Request::decode(&[2, 0, 42, 2]).is_err());
     assert!(Request::decode(&[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]).is_err());
 }

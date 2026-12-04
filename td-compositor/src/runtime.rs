@@ -18809,8 +18809,7 @@ mod tests {
                 let _ = crate::desktop::session(server, &rt);
             });
             let mut exchange = |request: Request<'_>| {
-                let mut encoded = Vec::new();
-                request.write(&mut encoded).unwrap();
+                let encoded = request.with_bytes(|fields| fields.concat()).unwrap();
                 client
                     .write_all(&(encoded.len() as u32).to_be_bytes())
                     .unwrap();

@@ -163,16 +163,18 @@ pub(crate) fn start(path: &Path, runtime: Arc<Mutex<Runtime>>) -> Result<(), Str
 }
 
 fn answer(stream: &mut UnixStream, reply: Reply<'_>) -> Result<(), String> {
-    let size = match reply {
-        Reply::Frame { pixels, .. } => 13 + pixels.len(),
-        Reply::Revision(_) => 9,
-        Reply::Text(s) => 1 + s.len(),
-        _ => 1,
-    };
-    stream
-        .write_all(&u32::try_from(size).map_err(error)?.to_be_bytes())
-        .map_err(error)?;
-    reply.write(stream).map_err(error)
+    reply
+        .with_bytes(|fields| {
+            let size: usize = fields.iter().map(|field| field.len()).sum();
+            stream
+                .write_all(&u32::try_from(size).map_err(error)?.to_be_bytes())
+                .map_err(error)?;
+            for field in fields {
+                stream.write_all(field).map_err(error)?;
+            }
+            Ok(())
+        })
+        .map_err(error)?
 }
 
 pub(crate) fn session(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Result<(), String> {
