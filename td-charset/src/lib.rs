@@ -61,7 +61,12 @@ impl core::error::Error for OutputLimit {}
 /// decoder preserves BOMs. To strip a detected BOM use sniff::Selection::body.
 /// On refusal no partial output is returned. Streaming consumers can avoid all
 /// allocations with Decoder instead.
-pub fn decode(encoding: Encoding, bytes: &[u8], max_output: usize) -> Result<Text, OutputLimit> {
+pub fn decode(
+    admission: &impl td_alloc::Reservations,
+    encoding: Encoding,
+    bytes: &[u8],
+    max_output: usize,
+) -> Result<Text, OutputLimit> {
     let mut decoder = Decoder::new(encoding);
     let mut result = Text {
         text: String::new(),
@@ -69,12 +74,22 @@ pub fn decode(encoding: Encoding, bytes: &[u8], max_output: usize) -> Result<Tex
     };
     for chunk in bytes.iter().map(|byte| decoder.push(*byte)) {
         // No finish occurs inside this loop, so push cannot be closed.
-        append(&mut result, chunk.map_err(|_| OutputLimit)?, max_output)?;
+        append(
+            admission,
+            &mut result,
+            chunk.map_err(|_| OutputLimit)?,
+            max_output,
+        )?;
     }
-    append(&mut result, decoder.finish(), max_output)?;
+    append(admission, &mut result, decoder.finish(), max_output)?;
     Ok(result)
 }
-fn append(out: &mut Text, decoded: Decoded, limit: usize) -> Result<(), OutputLimit> {
+fn append(
+    admission: &impl td_alloc::Reservations,
+    out: &mut Text,
+    decoded: Decoded,
+    limit: usize,
+) -> Result<(), OutputLimit> {
     for ch in decoded.chars() {
         let length = out
             .text
@@ -84,7 +99,8 @@ fn append(out: &mut Text, decoded: Decoded, limit: usize) -> Result<(), OutputLi
         if length > limit {
             return Err(OutputLimit);
         }
-        td_alloc::push_str(&mut out.text, ch.encode_utf8(&mut [0; 4])).map_err(|_| OutputLimit)?;
+        td_alloc::push_str_in(admission, &mut out.text, ch.encode_utf8(&mut [0; 4]))
+            .map_err(|_| OutputLimit)?;
     }
     out.had_errors |= decoded.had_errors;
     Ok(())

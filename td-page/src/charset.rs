@@ -163,6 +163,7 @@ fn quoted(byte: u8) -> bool {
 /// `most` bytes and the body dropped. Fails only when that string cannot
 /// be had.
 pub fn decode(
+    admission: &impl td_alloc::Reservations,
     body: Vec<u8>,
     declared: Option<&[u8]>,
     rules: Rules,
@@ -201,7 +202,13 @@ pub fn decode(
         }
         _ => body,
     };
-    decoded(body.get(bom..).unwrap_or_default(), encoding, most).map(|(text, read)| Text {
+    decoded(
+        admission,
+        body.get(bom..).unwrap_or_default(),
+        encoding,
+        most,
+    )
+    .map(|(text, read)| Text {
         text,
         encoding,
         read: bom.saturating_add(read),
@@ -257,13 +264,14 @@ fn utf8(bytes: &[u8], most: usize) -> Utf8 {
 /// is had once: a byte decodes to at most three bytes of UTF-8 (a scalar
 /// of four takes four), the end to one replacement more.
 fn decoded(
+    admission: &impl td_alloc::Reservations,
     bytes: &[u8],
     encoding: Encoding,
     most: usize,
 ) -> Result<(String, usize), td_alloc::Error> {
     let mut text = String::new();
     let room = bytes.len().saturating_add(1).saturating_mul(3).min(most);
-    td_alloc::reserve_string(&mut text, room)?;
+    td_alloc::reserve_string_in(admission, &mut text, room)?;
     let mut decoder = Decoder::new(encoding);
     let mut read = 0;
     for (at, &byte) in bytes.iter().enumerate() {
@@ -276,12 +284,12 @@ fn decoded(
         if !fits(&text, &scalars, most) {
             return Ok((text, read));
         }
-        append(&mut text, &scalars)?;
+        append(admission, &mut text, &scalars)?;
         read = (at + 1).saturating_sub(decoder.pending());
     }
     let last = decoder.finish();
     if fits(&text, &last, most) {
-        append(&mut text, &last)?;
+        append(admission, &mut text, &last)?;
         read = bytes.len();
     }
     Ok((text, read))
@@ -292,10 +300,14 @@ fn fits(text: &str, scalars: &td_charset::Decoded, most: usize) -> bool {
     text.len().saturating_add(more) <= most
 }
 
-fn append(text: &mut String, scalars: &td_charset::Decoded) -> Result<(), td_alloc::Error> {
+fn append(
+    admission: &impl td_alloc::Reservations,
+    text: &mut String,
+    scalars: &td_charset::Decoded,
+) -> Result<(), td_alloc::Error> {
     let mut utf8 = [0; 4];
     for scalar in scalars.chars() {
-        td_alloc::push_str(text, scalar.encode_utf8(&mut utf8))?;
+        td_alloc::push_str_in(admission, text, scalar.encode_utf8(&mut utf8))?;
     }
     Ok(())
 }
@@ -305,9 +317,27 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
 
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
+    #[test]
+    fn utf8_reuses_its_body_and_transcoding_spends_one_attempt() {
+        let none = td_alloc::Alloc::new(0);
+        assert_eq!(
+            decode(&none, b"hello".to_vec(), None, Rules::Text, 8)
+                .unwrap()
+                .text,
+            "hello"
+        );
+        let transcode = |policy: &td_alloc::Alloc| decode(policy, vec![0x80], None, Rules::Text, 8);
+        assert!(transcode(&none).is_err());
+        td_alloc::with_reservation_limit(0, || {
+            assert_eq!(transcode(&td_alloc::Alloc::new(1)).unwrap().text, "€");
+        });
+    }
+
     fn text(body: &[u8], declared: Option<&str>, rules: Rules) -> (String, &'static str) {
         let declared = declared.map(str::as_bytes);
-        let decoded = decode(body.to_vec(), declared, rules, 1 << 20).unwrap();
+        let decoded = decode(&UNLIMITED, body.to_vec(), declared, rules, 1 << 20).unwrap();
         assert_eq!(decoded.read, body.len());
         (decoded.text, decoded.encoding.name())
     }
@@ -414,16 +444,16 @@ mod tests {
         );
         // The bound cutting a character the bytes past it finish, or that
         // they show is not UTF-8.
-        let decoded = decode(b"caf\xc3\xa9!".to_vec(), None, Rules::Text, 4).unwrap();
+        let decoded = decode(&UNLIMITED, b"caf\xc3\xa9!".to_vec(), None, Rules::Text, 4).unwrap();
         assert_eq!(
             (decoded.text.as_str(), decoded.encoding),
             ("caf", Encoding::Utf8)
         );
-        let decoded = decode(b"caf\xc3!".to_vec(), None, Rules::Text, 4).unwrap();
+        let decoded = decode(&UNLIMITED, b"caf\xc3!".to_vec(), None, Rules::Text, 4).unwrap();
         assert_eq!(decoded.encoding, Encoding::Windows1252);
         // Within a bound the replacement does not fit: the sequence is
         // not shown and not counted.
-        let decoded = decode(body.to_vec(), None, Rules::Text, 11).unwrap();
+        let decoded = decode(&UNLIMITED, body.to_vec(), None, Rules::Text, 11).unwrap();
         assert_eq!((decoded.text.as_str(), decoded.read), ("naïve caf", 10));
     }
 
@@ -448,15 +478,35 @@ mod tests {
     fn the_text_is_bounded_in_utf8_however_the_bytes_expand() {
         let most = 3000;
         for (byte, label) in [(0x80, "windows-1252"), (0xb1, "shift_jis"), (0xff, "utf-8")] {
-            let decoded = decode(vec![byte; most], Some(label.as_bytes()), Rules::Text, most);
+            let decoded = decode(
+                &UNLIMITED,
+                vec![byte; most],
+                Some(label.as_bytes()),
+                Rules::Text,
+                most,
+            );
             let decoded = decoded.unwrap();
             assert_eq!(decoded.text.len(), most, "{label}");
             assert_eq!(decoded.read, most / 3, "{label}");
             assert!(decoded.text.capacity() <= most, "{label}");
         }
-        let decoded = decode(vec![0x80; 10], Some(b"windows-1252"), Rules::Text, most).unwrap();
+        let decoded = decode(
+            &UNLIMITED,
+            vec![0x80; 10],
+            Some(b"windows-1252"),
+            Rules::Text,
+            most,
+        )
+        .unwrap();
         assert_eq!((decoded.text.len(), decoded.read), (30, 10));
-        let decoded = decode("é".repeat(most).into_bytes(), None, Rules::Text, most + 1).unwrap();
+        let decoded = decode(
+            &UNLIMITED,
+            "é".repeat(most).into_bytes(),
+            None,
+            Rules::Text,
+            most + 1,
+        )
+        .unwrap();
         assert_eq!((decoded.text.len(), decoded.read), (most, most));
         assert_eq!(
             decoded.encoding,
@@ -465,7 +515,7 @@ mod tests {
         );
         let mut marked = b"\xef\xbb\xbf".to_vec();
         marked.extend(b"x".repeat(most));
-        let decoded = decode(marked, None, Rules::Text, 10).unwrap();
+        let decoded = decode(&UNLIMITED, marked, None, Rules::Text, 10).unwrap();
         assert_eq!((decoded.text.as_str(), decoded.read), ("xxxxxxxxxx", 13));
     }
 
@@ -491,7 +541,13 @@ mod tests {
             ("utf-8", b"\xc3\xc3\xa9", 3, "\u{fffd}", 1),
             ("replacement", b"abcd", 3, "\u{fffd}", 4),
         ] {
-            let decoded = decode(body.to_vec(), Some(label.as_bytes()), Rules::Text, most);
+            let decoded = decode(
+                &UNLIMITED,
+                body.to_vec(),
+                Some(label.as_bytes()),
+                Rules::Text,
+                most,
+            );
             let decoded = decoded.unwrap();
             assert_eq!(
                 (decoded.text.as_str(), decoded.read),

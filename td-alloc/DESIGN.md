@@ -100,7 +100,8 @@ before allocating their single exact-capacity backing store.
 
 For operations that still use a thread-scoped limit, `ScopedReservations`
 selects that policy explicitly when entering a converted helper.
-A vector reserve consults exactly the policy its caller supplied.
+The vector reserve helpers, `reserve_string_in` and `push_str_in` consult
+exactly the policy their caller supplies when capacity must grow.
 
 `with_reservation_limit(n, f)` admits at most n capacity-growing reservation
 attempts through this instance's scoped policy on the current thread during f.

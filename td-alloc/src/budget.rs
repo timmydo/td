@@ -168,8 +168,8 @@ impl Budget {
     }
 }
 
-/// Plain vector helpers spend attempts through this implementation. Use a
-/// `BudgetVec` to retain a byte charge for the allocated capacity as well.
+/// Plain vector and string helpers spend attempts through this budget.
+/// `BudgetVec` and `BudgetString` also retain byte charges for their storage.
 impl Reservations for Budget {
     fn admit_allocation(&self) -> Result<(), crate::Error> {
         let state = self.0.get();

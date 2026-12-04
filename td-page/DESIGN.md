@@ -10,7 +10,8 @@ show a styled page: td-mail's HTML mail is the second (§4).
 A page made, laid out and painted, and the places over it:
 
 - `tree`, `charset`, `gather`, `sheets`: td-html's tree under the page's
-  tree term, a page's style sheets gathered from its `style` elements
+  tree term, document text transcoded under the caller's reservation policy,
+  a page's style sheets gathered from its `style` elements
   and `<link rel=stylesheet>`s and decoded, and compiled with td-css's
   user-agent sheet and td-page's own (`page.css`) for an environment;
 - `pipeline`, `page`, `fonts`: parsed, cascaded and laid out by

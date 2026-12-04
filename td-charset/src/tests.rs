@@ -1,9 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 use super::*;
 
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
 fn check(encoding: Encoding, bytes: &[u8], expected: &str, errors: bool) {
     assert_eq!(
-        decode(encoding, bytes, expected.len()).unwrap(),
+        decode(&UNLIMITED, encoding, bytes, expected.len()).unwrap(),
         Text {
             text: expected.into(),
             had_errors: errors
@@ -182,12 +184,15 @@ fn utf16_and_bom_preservation() {
 }
 #[test]
 fn output_ceiling() {
-    assert_eq!(decode(Encoding::Windows1252, b"\x80", 2), Err(OutputLimit));
     assert_eq!(
-        decode(Encoding::Gbk, b"\x81\x30\x81\x22", 7),
+        decode(&UNLIMITED, Encoding::Windows1252, b"\x80", 2),
         Err(OutputLimit)
     );
-    assert_eq!(decode(Encoding::Utf8, b"", 0).unwrap().text, "");
+    assert_eq!(
+        decode(&UNLIMITED, Encoding::Gbk, b"\x81\x30\x81\x22", 7),
+        Err(OutputLimit)
+    );
+    assert_eq!(decode(&UNLIMITED, Encoding::Utf8, b"", 0).unwrap().text, "");
 }
 #[test]
 fn sniff_precedence_and_policy() {
@@ -203,7 +208,7 @@ fn sniff_precedence_and_policy() {
         (Encoding::Utf16Le, Source::Bom, 2)
     );
     assert_eq!(
-        decode(s.encoding, s.body(b"\xff\xfeA\0").unwrap(), 1)
+        decode(&UNLIMITED, s.encoding, s.body(b"\xff\xfeA\0").unwrap(), 1)
             .unwrap()
             .text,
         "A"
@@ -293,7 +298,7 @@ fn every_single_byte_and_multibyte_index_entry() {
                 } else {
                     entry(table, usize::from(byte - 128))
                 };
-                let decoded = decode(*encoding, &[byte], 4).unwrap();
+                let decoded = decode(&UNLIMITED, *encoding, &[byte], 4).unwrap();
                 assert_eq!(decoded.text, expected.unwrap_or('�').to_string());
                 assert_eq!(decoded.had_errors, expected.is_none());
             }
@@ -342,7 +347,7 @@ fn every_single_byte_and_multibyte_index_entry() {
                 expected.push(char::from(trail as u8));
             }
             assert_eq!(
-                decode(encoding, &[lead as u8, trail as u8], 8).unwrap(),
+                decode(&UNLIMITED, encoding, &[lead as u8, trail as u8], 8).unwrap(),
                 Text {
                     text: expected,
                     had_errors: value.is_none()
@@ -374,7 +379,7 @@ fn every_gb18030_four_byte_pointer() {
             (pointer / 10 % 126 + 0x81) as u8,
             (pointer % 10 + 0x30) as u8,
         ];
-        let decoded = decode(Encoding::Gbk, &bytes, 4).unwrap();
+        let decoded = decode(&UNLIMITED, Encoding::Gbk, &bytes, 4).unwrap();
         assert_eq!(
             decoded.text,
             value.unwrap_or('�').to_string(),
@@ -395,7 +400,7 @@ fn every_two_byte_input_is_bounded_and_finishes() {
     ] {
         for pair in 0..=u16::MAX {
             let bytes = pair.to_be_bytes();
-            let result = decode(encoding, &bytes, 8).unwrap();
+            let result = decode(&UNLIMITED, encoding, &bytes, 8).unwrap();
             assert!(result.text.chars().count() <= 2);
         }
     }
@@ -407,6 +412,17 @@ fn every_two_byte_input_is_bounded_and_finishes() {
 /// 0x80, the Euro sign, so appends are one and three UTF-8 bytes.
 #[test]
 fn decode_refuses_when_reservation_is_refused() {
+    td_alloc::with_reservation_limit(0, || {
+        let finish = |attempts| decode(&td_alloc::Alloc::new(attempts), Encoding::Utf8, b"\xc3", 3);
+        assert_eq!(finish(0), Err(OutputLimit));
+        assert_eq!(
+            finish(1).unwrap(),
+            Text {
+                text: "�".into(),
+                had_errors: true
+            }
+        );
+    });
     let bytes: Vec<u8> = (0..300u32)
         .map(|i| {
             if i % 3 == 0 {
@@ -417,7 +433,7 @@ fn decode_refuses_when_reservation_is_refused() {
         })
         .collect();
     let limit = bytes.len() * 3;
-    let expected = decode(Encoding::Windows1252, &bytes, limit).unwrap();
+    let expected = decode(&UNLIMITED, Encoding::Windows1252, &bytes, limit).unwrap();
     assert_eq!(
         expected.text.chars().filter(|&c| c == '\u{20ac}').count(),
         100
@@ -426,8 +442,13 @@ fn decode_refuses_when_reservation_is_refused() {
     let mut refused = 0;
     let mut admitted = None;
     for admissions in 0..64 {
-        let outcome = td_alloc::with_reservation_limit(admissions, || {
-            decode(Encoding::Windows1252, &bytes, limit)
+        let outcome = td_alloc::with_reservation_limit(0, || {
+            decode(
+                &td_alloc::Alloc::new(admissions),
+                Encoding::Windows1252,
+                &bytes,
+                limit,
+            )
         });
         match outcome {
             Err(OutputLimit) => refused += 1,
@@ -441,7 +462,7 @@ fn decode_refuses_when_reservation_is_refused() {
     assert!(refused > 0);
     assert!(admitted.is_some());
     assert_eq!(
-        decode(Encoding::Windows1252, &bytes, limit).unwrap(),
+        decode(&UNLIMITED, Encoding::Windows1252, &bytes, limit).unwrap(),
         expected
     );
 }

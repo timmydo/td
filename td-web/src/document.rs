@@ -261,7 +261,7 @@ impl Document {
                 };
                 let declared = content_type.and_then(charset::label);
                 let declared = declared.as_ref().map(charset::Label::as_bytes);
-                let Ok(decoded) = charset::decode(body, declared, rules, most) else {
+                let Ok(decoded) = charset::decode(&memory, body, declared, rules, most) else {
                     return Some(Ok(Self::resources(Some(url), status)));
                 };
                 let note = noted(decoded.encoding, decoded.read, size);
@@ -1411,6 +1411,36 @@ pub(crate) mod tests {
             Body::Picture(picture) => Some(picture),
             _ => None,
         }
+    }
+
+    #[test]
+    fn transcoded_text_uses_the_document_budget() {
+        let load = |root: &Budget| {
+            let url = base();
+            let bytes = b"caf\xe9".to_vec();
+            td_alloc::with_reservation_limit(0, || {
+                Document::from_reply_in(
+                    url,
+                    200,
+                    Some("text/plain; charset=windows-1252"),
+                    bytes,
+                    WANT,
+                    None,
+                    &AtomicBool::new(false),
+                    root,
+                )
+                .unwrap()
+            })
+        };
+        let tight = Budget::with_reservation_limit(memory::PAGES, 1).unwrap();
+        assert!(resources(&load(&tight)));
+        assert_eq!(tight.used(), Budget::metadata_bytes());
+
+        let ample = Budget::with_reservation_limit(memory::PAGES, usize::MAX).unwrap();
+        let doc = load(&ample);
+        assert_eq!(text_of(&doc), "café");
+        drop(doc);
+        assert_eq!(ample.used(), Budget::metadata_bytes());
     }
 
     fn resources(doc: &Document) -> bool {

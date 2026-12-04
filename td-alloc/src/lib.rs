@@ -251,15 +251,31 @@ pub fn push_back<T>(out: &mut std::collections::VecDeque<T>, value: T) -> Result
 }
 
 pub fn reserve_string(out: &mut String, additional: usize) -> Result<(), Error> {
+    reserve_string_in(&ScopedReservations, out, additional)
+}
+
+pub fn reserve_string_in(
+    admission: &impl Reservations,
+    out: &mut String,
+    additional: usize,
+) -> Result<(), Error> {
     if additional > out.capacity().saturating_sub(out.len()) {
-        admit()?;
+        admission.admit_allocation()?;
         out.try_reserve(additional).map_err(|_| Error)?;
     }
     Ok(())
 }
 
 pub fn push_str(out: &mut String, value: &str) -> Result<(), Error> {
-    reserve_string(out, value.len())?;
+    push_str_in(&ScopedReservations, out, value)
+}
+
+pub fn push_str_in(
+    admission: &impl Reservations,
+    out: &mut String,
+    value: &str,
+) -> Result<(), Error> {
+    reserve_string_in(admission, out, value.len())?;
     out.push_str(value);
     Ok(())
 }
@@ -319,6 +335,25 @@ pub fn format(args: fmt::Arguments<'_>) -> Result<String, FormatError> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+
+    #[test]
+    fn explicit_string_growth_preserves_text_on_refusal() {
+        with_reservation_limit(0, || {
+            let policy = Alloc::new(1);
+            let mut text = String::new();
+            reserve_string_in(&policy, &mut text, 8).unwrap();
+            push_str_in(&policy, &mut text, "abc").unwrap();
+            let more = text.capacity();
+            assert_eq!(reserve_string_in(&policy, &mut text, more), Err(Error));
+            let overflow = Alloc::new(1);
+            assert_eq!(
+                reserve_string_in(&overflow, &mut text, usize::MAX),
+                Err(Error)
+            );
+            assert_eq!(overflow.admit_allocation(), Err(Error));
+            assert_eq!(text, "abc");
+        });
+    }
 
     #[test]
     fn explicit_attempts_are_shared_without_using_the_thread_scope() {

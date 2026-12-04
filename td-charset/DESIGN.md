@@ -49,7 +49,8 @@ gap. Shift_JIS includes halfwidth Katakana, U+0080 and the EUDC private range;
 EUC-KR includes the Windows extensions in the WHATWG index.
 
 `decode` is a convenience whole-input wrapper with a caller-chosen maximum
-UTF-8 output length. It grows through td-alloc's fallible reservation
+UTF-8 output length and reservation policy. It grows through that policy
+using td-alloc's fallible string helpers
 (`td-alloc/DESIGN.md`), the dependency it has beside td-std, and returns
 OutputLimit for length, arithmetic or allocation refusal, publishing no
 partial string. The limit bounds string length, not allocator capacity or
