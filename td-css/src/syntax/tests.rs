@@ -368,6 +368,51 @@ fn deterministic_hostile_strings_terminate_without_panics() {
 }
 
 #[test]
+fn standalone_parsers_and_caller_budgets_select_their_own_policies() {
+    use crate::{conditions, selectors::SelectorList};
+    use td_alloc::{Budget, BudgetError, Reservations};
+    let denied = Budget::with_reservation_limit(1 << 20, 0).unwrap();
+    let owner = Budget::with_reservation_limit(1 << 20, 128).unwrap();
+    let env = conditions::Environment::default();
+    let refusal = Some(crate::Error::Memory(BudgetError::Allocation));
+    let sheet = "p {color:red}";
+    td_alloc::with_reservation_limit(0, || {
+        assert!(tokenize(sheet).is_ok());
+        assert!(parse_components(sheet).is_ok());
+        assert!(parse_declarations("color:red").is_ok());
+        let rules = parse_stylesheet(sheet).unwrap();
+        assert!(rules.value().first().unwrap().declarations().is_ok());
+        assert!(SelectorList::parse("p.hot").is_ok());
+        assert_eq!(conditions::media_matches("screen", &env), Ok(true));
+        assert_eq!(conditions::supports_matches("(color:red)"), Ok(true));
+
+        assert_eq!(tokenize_with_budget(sheet, &denied).err(), refusal);
+        assert_eq!(parse_components_with_budget(sheet, &denied).err(), refusal);
+        assert_eq!(
+            parse_declarations_with_budget("color:red", &denied).err(),
+            refusal
+        );
+        assert_eq!(parse_stylesheet_with_budget(sheet, &denied).err(), refusal);
+        assert_eq!(
+            SelectorList::parse_with_budget("p.hot", &denied).err(),
+            refusal
+        );
+        assert_eq!(
+            conditions::media_matches_with_budget("screen", &env, &denied).err(),
+            refusal
+        );
+        assert_eq!(
+            conditions::source_size("40px", &env, &denied).err(),
+            refusal
+        );
+        let rules = parse_stylesheet_with_budget(sheet, &owner).unwrap();
+        while owner.admit_allocation().is_ok() {}
+        assert_eq!(rules.value().first().unwrap().declarations().err(), refusal);
+    });
+    assert_eq!(owner.used(), Budget::metadata_bytes());
+}
+
+#[test]
 fn inline_and_shared_text_keep_utf8_order_and_hash_across_the_boundary() {
     use std::hash::{Hash, Hasher};
     let memory = crate::memory().unwrap();
@@ -380,9 +425,15 @@ fn inline_and_shared_text_keep_utf8_order_and_hash_across_the_boundary() {
         "語🌍aé",
         "é語🌍abcdef",
     ] {
-        let text = super::text(&memory, value).unwrap();
+        let text_memory = memory
+            .child_with_reservation_limit(memory.limit(), 8)
+            .unwrap();
+        let text = super::text(&text_memory, value).unwrap();
         assert_eq!(text.as_str(), value);
+        while td_alloc::Reservations::admit_allocation(&text_memory).is_ok() {}
+        let retained = text_memory.used();
         let copy = td_alloc::with_reservation_limit(0, || text.try_clone()).unwrap();
+        assert_eq!(text_memory.used(), retained);
         assert_eq!(copy, text);
         let heap = td_alloc::BudgetString::copy(&memory, value).unwrap();
         let shared = super::Text(super::TextStorage::Shared(
@@ -405,14 +456,20 @@ fn inline_and_shared_text_keep_utf8_order_and_hash_across_the_boundary() {
     }
     for len in [61, 62, 63, 64, 128] {
         let value = format!("{}é", "x".repeat(len - 2));
-        let text = super::text(&memory, &value).unwrap();
+        let text_memory = memory
+            .child_with_reservation_limit(memory.limit(), 8)
+            .unwrap();
+        let text = super::text(&text_memory, &value).unwrap();
         let mut builder = super::TextBuilder::new(&memory);
         for ch in value.chars() {
             builder.try_push(ch).unwrap();
         }
         assert_eq!(text, builder.finish().unwrap());
         assert_eq!(text.as_str(), value);
+        while td_alloc::Reservations::admit_allocation(&text_memory).is_ok() {}
+        let retained = text_memory.used();
         let copy = td_alloc::with_reservation_limit(0, || text.try_clone()).unwrap();
+        assert_eq!(text_memory.used(), retained);
         assert_eq!(text, copy);
     }
     assert_eq!(memory.used(), td_alloc::Budget::metadata_bytes());

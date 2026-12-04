@@ -64,11 +64,12 @@ pub struct StylePool {
 }
 impl StylePool {
     pub fn new(limits: PoolLimits) -> Result<Self, Error> {
-        let memory = Budget::new(
+        let memory = Budget::with_reservation_limit(
             limits
                 .bytes
                 .min(MAX_POOL_BYTES)
                 .saturating_add(Budget::metadata_bytes()),
+            usize::MAX,
         )?;
         Self::with_budget(limits, &memory)
     }
@@ -1383,50 +1384,77 @@ mod tests {
         let style = source
             .compute(&element, None, 16.0, "--x: red; color: var(--x); order: 2")
             .unwrap();
-        let memory = Budget::new(1024 * 1024).unwrap();
-        let mut completed = false;
-        for allowed in 0..128 {
-            let mut pool = StylePool::with_budget(PoolLimits::default(), &memory).unwrap();
-            let copy = style.try_clone().unwrap();
-            let result = with_reservation_limit(allowed, || pool.intern(copy));
-            for identity in pool.maps.keys() {
-                assert!(pool
-                    .custom
-                    .values()
-                    .flatten()
-                    .any(|v| std::ptr::from_ref(&*v.entries).addr() as u64 == identity));
+        // Attempt exhaustion lasts for the budget's lifetime. Byte pressure
+        // can be relieved, so a partially updated pool can retry in place.
+        for byte_pressure in [false, true] {
+            let mut completed = false;
+            for n in 0..1024 {
+                let attempts = if byte_pressure { usize::MAX } else { n };
+                let memory = Budget::with_reservation_limit(1 << 20, attempts).unwrap();
+                let mut pool = StylePool::with_budget(PoolLimits::default(), &memory).unwrap();
+                let pressure = byte_pressure.then(|| {
+                    memory
+                        .charge(memory.limit() - memory.used() - 64 * n)
+                        .unwrap()
+                });
+                let copy = style.try_clone().unwrap();
+                let result = with_reservation_limit(0, || pool.intern(copy));
+                for identity in pool.maps.keys() {
+                    assert!(pool
+                        .custom
+                        .values()
+                        .flatten()
+                        .any(|v| std::ptr::from_ref(&*v.entries).addr() as u64 == identity));
+                }
+                for identity in pool.tokens.keys() {
+                    assert!(pool.custom.values().flatten().any(|v| v
+                        .entries
+                        .values()
+                        .filter_map(|e| e.value.as_ref())
+                        .any(|t| t.as_ptr() as usize as u64 == identity)));
+                }
+                for id in pool.buckets.values().flatten() {
+                    assert!(pool.get(*id).is_some());
+                }
+                if let Some((known, _)) = &pool.known {
+                    assert!(pool
+                        .rare
+                        .values()
+                        .flatten()
+                        .any(|(g, _)| BudgetShared::ptr_eq(g, known)));
+                }
+
+                match result {
+                    Ok(id) => {
+                        assert!(n > 0);
+                        assert_eq!(pool.get(id).unwrap(), &style);
+                        completed = true;
+                    }
+                    Err(error) => {
+                        let expected = if byte_pressure {
+                            BudgetError::Limit
+                        } else {
+                            BudgetError::Allocation
+                        };
+                        assert_eq!(error, Error::Memory(expected));
+                    }
+                }
+                drop(pressure);
+                if byte_pressure {
+                    with_reservation_limit(0, || {
+                        let id = pool.intern(style.try_clone().unwrap()).unwrap();
+                        assert_eq!(pool.get(id).unwrap(), &style);
+                        assert_eq!(pool.intern(style.try_clone().unwrap()).unwrap(), id);
+                    });
+                }
+                drop(pool);
+                assert_eq!(memory.used(), Budget::metadata_bytes());
+                if completed {
+                    break;
+                }
             }
-            for identity in pool.tokens.keys() {
-                assert!(pool.custom.values().flatten().any(|v| v
-                    .entries
-                    .values()
-                    .filter_map(|e| e.value.as_ref())
-                    .any(|t| t.as_ptr() as usize as u64 == identity)));
-            }
-            for id in pool.buckets.values().flatten() {
-                assert!(pool.get(*id).is_some());
-            }
-            if let Some((known, _)) = &pool.known {
-                assert!(pool
-                    .rare
-                    .values()
-                    .flatten()
-                    .any(|(g, _)| BudgetShared::ptr_eq(g, known)));
-            }
-            match result {
-                Ok(_) => completed = true,
-                Err(error) => assert_eq!(error, Error::Memory(BudgetError::Allocation)),
-            }
-            let id = pool.intern(style.try_clone().unwrap()).unwrap();
-            assert_eq!(pool.get(id).unwrap(), &style);
-            assert_eq!(pool.intern(style.try_clone().unwrap()).unwrap(), id);
-            drop(pool);
-            assert_eq!(memory.used(), Budget::metadata_bytes());
-            if completed {
-                break;
-            }
+            assert!(completed);
         }
-        assert!(completed);
     }
 
     #[test]

@@ -1263,11 +1263,12 @@ fn inactive_conditional_trees_still_have_global_bounds() {
 #[test]
 fn every_compile_and_compute_allocation_refusal_releases_owned_storage() {
     use td_alloc::{with_reservation_limit, Budget, BudgetError};
-    let memory = Budget::new(16 * 1024 * 1024).unwrap();
+    let storage = |attempts| Budget::with_reservation_limit(16 << 20, attempts).unwrap();
     let source = "@media (min-width: 1px) { p.hot[data-x*='BETA' i] { --a-very-long-custom-name: 2px; --b: var(--a-very-long-custom-name); margin: var(--b); color: red; font-family: 'Test Face é語🌍 with a long name that crosses the fixed token storage boundary and spills to a heap string', serif } }";
     let mut complete = false;
     for allowed in 0..2048 {
-        let result = with_reservation_limit(allowed, || {
+        let memory = storage(allowed);
+        let result = with_reservation_limit(0, || {
             StyleSet::new_with_budget(&[(Origin::Author, source)], &memory)
         });
         match result {
@@ -1279,10 +1280,12 @@ fn every_compile_and_compute_allocation_refusal_releases_owned_storage() {
         }
         assert_eq!(memory.used(), Budget::metadata_bytes());
         if complete {
+            assert!(allowed > 0);
             break;
         }
     }
     assert!(complete);
+    let memory = storage(usize::MAX);
     let sheets = StyleSet::new_with_budget(&[(Origin::Author, source)], &memory).unwrap();
     let retained = memory.used();
     let nodes = crate::test_tree::tree();
@@ -1290,10 +1293,10 @@ fn every_compile_and_compute_allocation_refusal_releases_owned_storage() {
         nodes: &nodes,
         index: 3,
     };
-    let output = Budget::new(16 * 1024 * 1024).unwrap();
     complete = false;
     for allowed in 0..2048 {
-        let result = with_reservation_limit(allowed, || {
+        let output = storage(allowed);
+        let result = with_reservation_limit(0, || {
             sheets.compute_with_budget(
                 &element,
                 None,
@@ -1312,10 +1315,19 @@ fn every_compile_and_compute_allocation_refusal_releases_owned_storage() {
         assert_eq!(output.used(), Budget::metadata_bytes());
         assert_eq!(memory.used(), retained);
         if complete {
+            assert!(allowed > 0);
             break;
         }
     }
     assert!(complete);
+    with_reservation_limit(0, || {
+        let standalone = StyleSet::new(&[(Origin::Author, source)]).unwrap();
+        let computed = standalone.compute(&element, None, 16.0, "").unwrap();
+        let mut pool =
+            crate::sharing::StylePool::new(crate::sharing::PoolLimits::default()).unwrap();
+        pool.intern(computed).unwrap();
+    });
+    let output = storage(usize::MAX);
     let style = sheets
         .compute_with_budget(&element, None, 16.0, "", &output)
         .unwrap();

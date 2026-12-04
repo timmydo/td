@@ -928,8 +928,10 @@ caller-provided formatting/hashing remain outside this storage contract.
 The source guard rejects standard owners and recognized unchecked growth
 throughout production td-css, apart from the CSS token's String variant.
 
-Standalone syntax, selector and stylesheet constructors create a 256 MiB
-root plus its budget metadata. Their with_budget variants instead share
+Standalone syntax, selector and stylesheet constructors and the standalone
+media and support queries create a 256 MiB
+root plus its budget metadata and allow unlimited reservation attempts.
+Their with_budget variants share
 an explicit caller budget; all scratch and returned storage keep that
 identity. StyleSet::compute uses the stylesheet's budget by default;
 compute_with_budget and compute_with_stats_and_budget let a page choose a
@@ -1661,7 +1663,8 @@ metadata stays charged even when a failed insertion retained only a new
 custom map. A refusal never returns an ID for an incomplete style.
 The newly computed candidate and cascade scratch remain caller costs.
 
-StylePool::new is fallible; with_budget shares a page's chosen owner.
+StylePool::new applies its byte limit and allows unlimited reservation
+attempts. StylePool::with_budget shares the page's chosen owner.
 Exact owned allocations and the conservative PoolLimits admission model
 are separate constraints. A refused insertion may retain valid custom-map
 or empty-bucket cache entries, and consumes work/admission units already

@@ -743,7 +743,6 @@ fn media_conditions_keep_cascade_order_and_cannot_be_escaped() {
 #[test]
 fn media_conditions_release_storage_on_every_refusal() {
     use td_alloc::{with_reservation_limit, BudgetError};
-    let memory = Budget::new(16 * 1024 * 1024).unwrap();
     let deep = format!(
         ".x{{color:red}}{}p{{}}{}",
         "@media all{".repeat(MAX_GROUP_DEPTH + 1),
@@ -756,19 +755,31 @@ fn media_conditions_release_storage_on_every_refusal() {
     ];
     let mut complete = false;
     for allowed in 0..1024 {
-        let result = with_reservation_limit(allowed, || {
+        let memory = Budget::with_reservation_limit(16 << 20, allowed).unwrap();
+        let result = with_reservation_limit(0, || {
             StyleSet::from_sheets(&sheets, &Environment::default(), &memory)
         });
         match result {
             Ok((set, refused)) => {
                 assert_eq!(refused.len(), 1);
-                assert_eq!(color_of(&set), Some(red()));
+                let output = Budget::with_reservation_limit(16 << 20, usize::MAX).unwrap();
+                let nodes = tree();
+                let element = Handle {
+                    nodes: &nodes,
+                    index: 3,
+                };
+                let style = with_reservation_limit(0, || {
+                    set.compute_with_budget(&element, None, 16.0, "", &output)
+                })
+                .unwrap();
+                assert_eq!(style.get(Property::Color), Some(&red()));
                 complete = true;
             }
             Err(error) => assert_eq!(error, Error::Memory(BudgetError::Allocation)),
         }
         assert_eq!(memory.used(), Budget::metadata_bytes());
         if complete {
+            assert!(allowed > 0);
             break;
         }
     }

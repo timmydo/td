@@ -84,8 +84,9 @@ impl From<td_alloc::BudgetError> for Error {
 /// Standalone storage ceiling; page callers supply a shared budget instead.
 pub const MAX_ALLOCATION_BYTES: usize = 256 * 1024 * 1024;
 pub(crate) fn memory() -> Result<td_alloc::Budget, Error> {
-    Ok(td_alloc::Budget::new(
+    Ok(td_alloc::Budget::with_reservation_limit(
         MAX_ALLOCATION_BYTES + td_alloc::Budget::metadata_bytes(),
+        usize::MAX,
     )?)
 }
 
