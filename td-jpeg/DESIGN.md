@@ -57,6 +57,8 @@ literal constants, rows then columns, sums in ascending frequency; a
 sample is `floor(v + 128 + 0.5)` clamped to 0..=255; chroma is replicated
 to the luma grid, not interpolated; and the JFIF constants (1.402,
 0.344136, 0.714136, 1.772) are applied with `floor(x + 0.5)`.
+Adding the half before a saturating cast to `u8` implements this rule
+with core arithmetic.
 
 It is strict where leniency would hide corruption, and the oracle refuses
 the same streams: a Huffman table with an over-full tree or a code of all
@@ -139,7 +141,10 @@ the segment is never a bare identifier, which some readers call
 corrupt; the
 rest of the stream is as without it. The colour transform is the JFIF one
 the decoder inverts; the forward transform is the decoder's basis
-transposed, in `f32`, rows then columns; coefficients are held to the
+transposed, in `f32`, rows then columns. The quantised coefficients
+round to nearest with ties away from zero. The quotient widens from
+`f32` to `f64` before adding the signed half so the values just inside
+±0.5 still round to zero. Coefficients are held to the
 categories the tables carry (the DC to -1024..=1023, each AC to
 -1023..=1023), and a symbol no table carries would be refused rather
 than coded as a bare run of bits; the last byte is padded with ones. It

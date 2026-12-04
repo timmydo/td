@@ -1004,6 +1004,11 @@ const T2: [[f64; 2]; 2] = [
 ];
 const T1: [[f64; 1]; 1] = [[0.35355339059327373]];
 
+fn sample_byte(value: f64) -> u8 {
+    // A saturating unsigned cast floors positive values and clips both ends.
+    (value + 0.5) as u8
+}
+
 /// The N-point reduced inverse DCT of the block's first N x N
 /// coefficients into `out` (N * N samples, row-major).
 fn transform<const N: usize>(coef: &[i32; 64], table: &[[f64; N]; N], out: &mut [u8]) {
@@ -1026,9 +1031,8 @@ fn transform<const N: usize>(coef: &[i32; 64], table: &[[f64; N]; N], out: &mut 
             for (t, m) in ty.iter().zip(tmp_x.iter()) {
                 sum += t * m;
             }
-            let value = (sum + 128.0 + 0.5).floor().clamp(0.0, 255.0);
             if let Some(slot) = out.get_mut(y * N + x) {
-                *slot = value as u8;
+                *slot = sample_byte(sum + 128.0);
             }
         }
     }
@@ -1204,12 +1208,11 @@ fn render<T>(
                     let yy = f64::from(sample(py, x, y));
                     let cb = f64::from(sample(pb, x, y)) - 128.0;
                     let cr = f64::from(sample(pr, x, y)) - 128.0;
-                    let r = (yy + 1.402 * cr + 0.5).floor().clamp(0.0, 255.0);
-                    let g = (yy - 0.344136 * cb - 0.714136 * cr + 0.5)
-                        .floor()
-                        .clamp(0.0, 255.0);
-                    let b = (yy + 1.772 * cb + 0.5).floor().clamp(0.0, 255.0);
-                    *px = [r as u8, g as u8, b as u8];
+                    *px = [
+                        sample_byte(yy + 1.402 * cr),
+                        sample_byte(yy - 0.344136 * cb - 0.714136 * cr),
+                        sample_byte(yy + 1.772 * cb),
+                    ];
                 }
             }
         }
@@ -1762,6 +1765,13 @@ impl Encoder {
     }
 }
 
+fn quantized_level(value: f32, minimum: i16) -> i16 {
+    // In f32 the value just below 0.5 plus 0.5 rounds up to 1.
+    let wide = f64::from(value);
+    let rounded = (wide + 0.5_f64.copysign(wide)) as i16;
+    rounded.clamp(minimum, 1023)
+}
+
 /// The forward transform of one level-shifted block, quantised by `table`
 /// into `out` (64 coefficients, natural order): `basis` is `T8`, so
 /// `F[v][u] = sum_y T8[y][v] sum_x T8[x][u] f[y][x]`, the inverse of the
@@ -1787,10 +1797,9 @@ fn forward(basis: &[[f32; 8]; 8], samples: &[[f32; 8]; 8], table: &[u16; 64], ou
                 sum += tx.get(u).copied().unwrap_or(0.0) * value;
             }
             let q = f32::from(table.get(v * 8 + u).copied().unwrap_or(1));
-            let floor = if v == 0 && u == 0 { -1024.0 } else { -1023.0 };
-            let level = (sum / q).round().clamp(floor, 1023.0) as i16;
+            let minimum = if v == 0 && u == 0 { -1024 } else { -1023 };
             if let Some(slot) = out.get_mut(v * 8 + u) {
-                *slot = level;
+                *slot = quantized_level(sum / q, minimum);
             }
         }
     }
@@ -1810,6 +1819,19 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn quantized_levels_match_round_at_half_steps_and_their_neighbors() {
+        for minimum in [-1024, -1023] {
+            for integer in -1025i16..=1024 {
+                let half = f32::from(integer) + 0.5;
+                for value in [half.next_down(), half, half.next_up()] {
+                    let expected = value.round().clamp(f32::from(minimum), 1023.0) as i16;
+                    assert_eq!(quantized_level(value, minimum), expected, "{value}");
+                }
+            }
+        }
+    }
 
     /// Every baseline AC symbol once (EOB, ZRL and run 0..16 by size
     /// 1..=10), every DC category once, the counts summing to the values,
