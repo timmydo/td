@@ -379,7 +379,7 @@ impl Inline {
         *work = left;
         let fitted = self
             .picture
-            .fit_exact_until(width, height, &|| cancel.load(Ordering::SeqCst))?;
+            .fit_exact_until(term, width, height, &|| cancel.load(Ordering::SeqCst))?;
         drop(scratch);
         let capacity = fitted.bgra.capacity();
         Some(FitCopy {
@@ -569,6 +569,30 @@ pub(crate) mod tests {
         // A node with no picture laid: the document's own.
         let (bare, _) = tree.document().nodes().next().unwrap();
         assert!(set.get(bare).is_none());
+    }
+
+    #[test]
+    fn fit_admits_and_releases_both_buffers_through_its_term() {
+        let backing = Budget::with_reservation_limit(4096, usize::MAX).unwrap();
+        let image = Fitted {
+            width: 2,
+            height: 2,
+            bgra: vec![255; 16],
+        };
+        let inline = Inline::new(
+            Resident::new(image, backing.charge(16).unwrap(), 16).unwrap(),
+            (2, 2),
+            None,
+        );
+        for attempts in 0..=2 {
+            let term = Budget::with_reservation_limit(4096, attempts).unwrap();
+            let mut work = u64::MAX;
+            td_alloc::with_reservation_limit(0, || {
+                let fit = inline.fit(3, 3, &term, &mut work, &AtomicBool::new(false));
+                assert_eq!(fit.is_some(), attempts == 2);
+            });
+            assert_eq!(term.used(), Budget::metadata_bytes());
+        }
     }
 
     /// A witness is told what dropped: the picture and each copy fitted

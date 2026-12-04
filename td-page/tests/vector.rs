@@ -2838,6 +2838,39 @@ fn small_icons_are_pinned_byte_for_byte() {
     assert_eq!(made, pins, "pinned as made: {made:?}");
 }
 
+#[test]
+fn transparent_canvas_uses_the_paint_term() {
+    let drawing = read("<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'/>");
+    for attempts in 0..64 {
+        let term = Budget::with_reservation_limit(64 << 20, attempts).unwrap();
+        let mut work = WORK;
+        let success = td_alloc::with_reservation_limit(0, || {
+            let paint = td_page::vector::paint_onto(
+                &drawing,
+                (1, 1),
+                (1.0, 1.0),
+                &term,
+                &mut work,
+                &AtomicBool::new(false),
+            );
+            match paint {
+                Err(Error::Memory) => false,
+                Ok(image) => {
+                    assert!(attempts > 0);
+                    assert_eq!(image.bgra, [0; 4]);
+                    true
+                }
+                Err(other) => panic!("unexpected paint refusal: {other:?}"),
+            }
+        });
+        assert_eq!(term.used(), Budget::metadata_bytes());
+        if success {
+            return;
+        }
+    }
+    panic!("paint did not complete within the reservation sweep");
+}
+
 /// `paint_onto` fits the drawing to a fractional box and stretches the
 /// box onto whole pixels per axis, its viewBox mapped before the stretch:
 /// a box filled edge to edge fills every pixel, where `paint` at those

@@ -16,6 +16,8 @@ mod fonts;
 
 use std::sync::Arc;
 
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
 use td_ui::atlas::Style as FontStyle;
 use td_ui::chrome::{ROW, SELECTED_ROW};
 use td_ui::messages::{
@@ -1009,7 +1011,7 @@ impl Composition for Scene<'_> {
         self.list.emit(damage, sink)
     }
     fn picture(&self, id: u64, with: &mut dyn FnMut(&Fitted)) {
-        self.list.picture(id, with)
+        self.list.picture(&UNLIMITED, id, with)
     }
 }
 
@@ -3143,9 +3145,20 @@ fn each_picture_row_draws_its_slice_of_one_placement() {
         assert_eq!((placed.width, placed.height), (64, 40));
         // The list hands the picture fitted to that size.
         let mut seen = None;
-        list.picture(id, &mut |fitted| seen = Some((fitted.width, fitted.height)));
+        td_alloc::with_reservation_limit(0, || {
+            list.picture(&td_alloc::Alloc::new(0), id, &mut |_| {
+                panic!("no cached fit yet")
+            });
+            list.picture(&td_alloc::Alloc::new(1), id, &mut |fitted| {
+                seen = Some((fitted.width, fitted.height));
+            });
+            assert_eq!(seen.take(), Some((64, 40)));
+            list.picture(&td_alloc::Alloc::new(0), id, &mut |fitted| {
+                seen = Some((fitted.width, fitted.height));
+            });
+        });
         assert_eq!(seen, Some((64, 40)));
-        list.picture(id + 1, &mut |_| panic!("no such picture"));
+        list.picture(&UNLIMITED, id + 1, &mut |_| panic!("no such picture"));
     }
 }
 
@@ -3181,7 +3194,7 @@ fn a_painted_picture_lands_on_its_rows_and_refits_on_resize() {
         assert_eq!(narrow.width, 20 * CELL_WIDTH as u32 * s);
         assert!(narrow.width < placed.width);
         let mut seen = None;
-        list.picture(id, &mut |fitted| seen = Some(fitted.width));
+        list.picture(&UNLIMITED, id, &mut |fitted| seen = Some(fitted.width));
         assert_eq!(seen, Some(narrow.width as usize));
         let buffer = paint(&list);
         let right = narrow.x + i64::from(narrow.width);
@@ -3419,8 +3432,8 @@ fn a_lists_tag_names_its_pictures() {
     assert_eq!(id >> 48, 3);
     assert_eq!(id & ((1 << 48) - 1), untagged);
     let mut seen = 0;
-    list.picture(id, &mut |_| seen += 1);
-    list.picture(untagged, &mut |_| seen += 10);
+    list.picture(&UNLIMITED, id, &mut |_| seen += 1);
+    list.picture(&UNLIMITED, untagged, &mut |_| seen += 10);
     assert_eq!(seen, 1);
 }
 

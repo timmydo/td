@@ -5,7 +5,7 @@
 //! enlargement but by `Fitted::fit_exact`, into the raster's own byte
 //! order, so drawing it is a blend and nothing more.
 
-use td_alloc::Error as AllocError;
+use td_alloc::Reservations;
 
 /// The longest axis a picture may have.
 pub const MAX_PICTURE_AXIS: usize = 8192;
@@ -122,19 +122,15 @@ impl Picture {
     /// The picture area-averaged to `width` by `height` (at most its own
     /// size; a larger asks for its own), premultiplied, in the raster's
     /// byte order; none when its memory cannot be had.
-    pub fn fit(&self, width: usize, height: usize) -> Option<Fitted> {
-        self.fit_with(width, height, td_alloc::reserve_exact)
-    }
-
-    fn fit_with(
+    pub fn fit(
         &self,
+        admission: &impl Reservations,
         width: usize,
         height: usize,
-        reserve: impl FnOnce(&mut Vec<u8>, usize) -> Result<(), AllocError>,
     ) -> Option<Fitted> {
         let width = width.clamp(1, self.width);
         let height = height.clamp(1, self.height);
-        let mut bgra = zeroed(width * height * 4, reserve)?;
+        let mut bgra = td_alloc::filled_vec(admission, width * height * 4, 0u8).ok()?;
         let total = (self.width * self.height) as u64;
         for y in 0..height {
             for x in 0..width {
@@ -169,17 +165,6 @@ impl Picture {
     }
 }
 
-/// `len` zero bytes, reserved by `reserve` first; none when refused.
-fn zeroed(
-    len: usize,
-    reserve: impl FnOnce(&mut Vec<u8>, usize) -> Result<(), AllocError>,
-) -> Option<Vec<u8>> {
-    let mut bytes = Vec::new();
-    reserve(&mut bytes, len).ok()?;
-    bytes.resize(len, 0);
-    Some(bytes)
-}
-
 /// What a `Fitted::fit_exact` costs (`Fitted::fit_exact_cost`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FitCost {
@@ -192,16 +177,15 @@ pub struct FitCost {
 
 /// `bgra`, `width` by `rows`, averaged across to `out` wide.
 fn across(
+    admission: &impl Reservations,
     bgra: &[u8],
     width: usize,
     rows: usize,
     out: usize,
     stop: &dyn Fn() -> bool,
 ) -> Option<Vec<u8>> {
-    let mut to = zeroed(
-        out.checked_mul(rows)?.checked_mul(4)?,
-        td_alloc::reserve_exact,
-    )?;
+    let mut to =
+        td_alloc::filled_vec(admission, out.checked_mul(rows)?.checked_mul(4)?, 0u8).ok()?;
     let total = width as u64;
     for y in 0..rows {
         if stop() {
@@ -227,16 +211,15 @@ fn across(
 
 /// `bgra`, `width` by `rows`, averaged down to `out` rows.
 fn down(
+    admission: &impl Reservations,
     bgra: &[u8],
     width: usize,
     rows: usize,
     out: usize,
     stop: &dyn Fn() -> bool,
 ) -> Option<Vec<u8>> {
-    let mut to = zeroed(
-        width.checked_mul(out)?.checked_mul(4)?,
-        td_alloc::reserve_exact,
-    )?;
+    let mut to =
+        td_alloc::filled_vec(admission, width.checked_mul(out)?.checked_mul(4)?, 0u8).ok()?;
     let total = rows as u64;
     let line = width * 4;
     let mut sums = [0u64; 4];
@@ -284,7 +267,11 @@ impl Fitted {
     /// `width` by `height` transparent pixels, for a caller to draw into:
     /// none past `MAX_PICTURE_AXIS` or `MAX_PICTURE_PIXELS`, for no
     /// pixels, or when its memory cannot be had.
-    pub fn transparent(width: usize, height: usize) -> Option<Fitted> {
+    pub fn transparent(
+        admission: &impl Reservations,
+        width: usize,
+        height: usize,
+    ) -> Option<Fitted> {
         if width == 0
             || height == 0
             || width > MAX_PICTURE_AXIS
@@ -293,10 +280,8 @@ impl Fitted {
         {
             return None;
         }
-        let bgra = zeroed(
-            width.checked_mul(height)?.checked_mul(4)?,
-            td_alloc::reserve_exact,
-        )?;
+        let bgra = td_alloc::filled_vec(admission, width.checked_mul(height)?.checked_mul(4)?, 0u8)
+            .ok()?;
         Some(Fitted {
             width,
             height,
@@ -310,8 +295,13 @@ impl Fitted {
     /// with it, an axis at a time, so one that lies within a single pixel
     /// is that pixel. None past `MAX_PICTURE_AXIS` or `MAX_PICTURE_PIXELS`,
     /// for a fit with no pixels, or when its memory cannot be had.
-    pub fn fit_exact(&self, width: usize, height: usize) -> Option<Fitted> {
-        self.fit_exact_until(width, height, &|| false)
+    pub fn fit_exact(
+        &self,
+        admission: &impl Reservations,
+        width: usize,
+        height: usize,
+    ) -> Option<Fitted> {
+        self.fit_exact_until(admission, width, height, &|| false)
     }
 
     /// What `fit_exact` to `width` by `height` costs: the overlap steps
@@ -353,6 +343,7 @@ impl Fitted {
     /// `fit_exact`, given up between rows once `stop` says so.
     pub fn fit_exact_until(
         &self,
+        admission: &impl Reservations,
         width: usize,
         height: usize,
         stop: &dyn Fn() -> bool,
@@ -360,11 +351,11 @@ impl Fitted {
         let cost = self.fit_exact_cost(width, height)?;
         let (sw, sh) = (self.width, self.height);
         let out = if cost.across_first {
-            let between = across(&self.bgra, sw, sh, width, stop)?;
-            down(&between, width, sh, height, stop)?
+            let between = across(admission, &self.bgra, sw, sh, width, stop)?;
+            down(admission, &between, width, sh, height, stop)?
         } else {
-            let between = down(&self.bgra, sw, sh, height, stop)?;
-            across(&between, sw, height, width, stop)?
+            let between = down(admission, &self.bgra, sw, sh, height, stop)?;
+            across(admission, &between, sw, height, width, stop)?
         };
         Some(Fitted {
             width,
@@ -387,6 +378,7 @@ impl Fitted {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
     /// A picture at its own size is its fit at that size, in place; an
     /// exact fit of that enlarges by overlap, a pixel within one pixel
@@ -395,38 +387,61 @@ mod tests {
     fn a_picture_into_its_own_fit_and_an_exact_fit_of_that() {
         let rgba = vec![255, 0, 0, 255, 0, 0, 255, 255, 10, 200, 30, 100, 7, 7, 7, 0];
         let image = Picture::new(2, 2, rgba.clone()).unwrap();
-        let fit = image.fit(2, 2).unwrap();
+        let fit = image.fit(&UNLIMITED, 2, 2).unwrap();
         let own = Picture::new(2, 2, rgba).unwrap().into_fitted();
         assert_eq!(own, fit);
-        let double = own.fit_exact(4, 4).unwrap();
+        let double = own.fit_exact(&UNLIMITED, 4, 4).unwrap();
         for y in 0..4 {
             for x in 0..4 {
                 assert_eq!(double.pixel(x, y), own.pixel(x / 2, y / 2));
             }
         }
         // Three from two: the middle column half of each.
-        let wide = own.fit_exact(3, 2).unwrap();
+        let wide = own.fit_exact(&UNLIMITED, 3, 2).unwrap();
         assert_eq!(wide.pixel(1, 0), Some([128, 0, 128, 255]));
         let image = Picture::new(2, 2, vec![255; 16]).unwrap();
-        let one = image.fit(1, 1).unwrap().pixel(0, 0).unwrap();
+        let one = image.fit(&UNLIMITED, 1, 1).unwrap().pixel(0, 0).unwrap();
         let exact = image
             .into_fitted()
-            .fit_exact(1, 1)
+            .fit_exact(&UNLIMITED, 1, 1)
             .unwrap()
             .pixel(0, 0)
             .unwrap();
         assert_eq!(one, exact);
-        assert!(own.fit_exact(MAX_PICTURE_AXIS + 1, 1).is_none());
-        assert!(own.fit_exact(4096, 4097).is_none());
+        assert!(own.fit_exact(&UNLIMITED, MAX_PICTURE_AXIS + 1, 1).is_none());
+        assert!(own.fit_exact(&UNLIMITED, 4096, 4097).is_none());
+    }
+
+    #[test]
+    fn exact_resampling_uses_two_caller_reservations_in_either_pass_order() {
+        let original = Picture::new(2, 4, vec![255; 32]).unwrap().into_fitted();
+        td_alloc::with_reservation_limit(0, || {
+            for (width, height) in [(4, 1), (1, 4)] {
+                let expected = original.fit_exact(&UNLIMITED, width, height).unwrap();
+                for attempts in 0..2 {
+                    assert!(original
+                        .fit_exact(&td_alloc::Alloc::new(attempts), width, height)
+                        .is_none());
+                }
+                assert_eq!(
+                    original.fit_exact(&td_alloc::Alloc::new(2), width, height),
+                    Some(expected)
+                );
+            }
+            assert!(Fitted::transparent(&td_alloc::Alloc::new(0), 1, 1).is_none());
+            assert!(Fitted::transparent(&td_alloc::Alloc::new(1), 1, 1).is_some());
+        });
     }
 
     #[test]
     fn failed_fit_allocation_keeps_the_picture_usable() {
         let image = Picture::new(1, 1, vec![10, 20, 30, 255]).unwrap();
-        let refused = image.fit_with(1, 1, |out, _| td_alloc::reserve_exact(out, usize::MAX));
+        let refused = image.fit(&td_alloc::Alloc::new(0), 1, 1);
         assert!(refused.is_none());
         assert_eq!(
-            image.fit(1, 1).unwrap().pixel(0, 0),
+            td_alloc::with_reservation_limit(0, || image.fit(&td_alloc::Alloc::new(1), 1, 1))
+                .unwrap()
+                .pixel(0, 0),
             Some([30, 20, 10, 255])
         );
     }

@@ -3096,6 +3096,7 @@ pub fn run(start: Option<String>, control: Option<PathBuf>) -> Result<(), String
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use super::*;
 
     thread_local! {
@@ -3116,7 +3117,7 @@ mod tests {
         assert!(cache
             .get_or_fit(|| {
                 retried = true;
-                picture.fit(1, 1).and_then(|image| {
+                picture.fit(&UNLIMITED, 1, 1).and_then(|image| {
                     let budget = crate::memory::root().ok()?;
                     let bytes = image.bgra.capacity();
                     td_page::memory::Resident::new(image, budget.charge(bytes).ok()?, bytes).ok()
@@ -3126,7 +3127,7 @@ mod tests {
         assert!(!retried);
         cache = PictureFit::Empty;
         assert!(cache
-            .get_or_fit(|| picture.fit(1, 1).and_then(|image| {
+            .get_or_fit(|| picture.fit(&UNLIMITED, 1, 1).and_then(|image| {
                 let budget = crate::memory::root().ok()?;
                 let bytes = image.bgra.capacity();
                 td_page::memory::Resident::new(image, budget.charge(bytes).ok()?, bytes).ok()

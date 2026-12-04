@@ -3,6 +3,8 @@
 //! Pictures: their bounds, the size they are fitted to, the area average
 //! over premultiplied samples, and the raster's blend of a fitted one.
 
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
 use td_ui::picture::{Error, Fitted, Picture, MAX_PICTURE_AXIS, MAX_PICTURE_PIXELS};
 use td_ui::raster::{Raster, Rect, Scale, Surface};
 
@@ -56,7 +58,7 @@ fn a_fit_averages_premultiplied_samples_into_the_rasters_order() {
         0, 255, 0, 0, 255, 255, 255, 128,
     ];
     let picture = Picture::new(2, 2, rgba.to_vec()).unwrap();
-    let whole = picture.fit(2, 2).unwrap();
+    let whole = picture.fit(&UNLIMITED, 2, 2).unwrap();
     // Blue, green, red, alpha; premultiplied, so the transparent green is
     // black and the half white is half grey.
     assert_eq!(whole.pixel(0, 0), Some([0, 0, 255, 255]));
@@ -64,15 +66,15 @@ fn a_fit_averages_premultiplied_samples_into_the_rasters_order() {
     assert_eq!(whole.pixel(0, 1), Some([0, 0, 0, 0]));
     assert_eq!(whole.pixel(1, 1), Some([128, 128, 128, 128]));
     assert_eq!(whole.pixel(2, 0), None);
-    let one = picture.fit(1, 1).unwrap();
+    let one = picture.fit(&UNLIMITED, 1, 1).unwrap();
     // Sums over four: blue 255 + 128, green 128, red 255 + 128; alpha
     // 255 + 255 + 0 + 128.
     assert_eq!(one.pixel(0, 0), Some([96, 32, 96, 160]));
     // A larger ask is its own size.
     assert_eq!(
         (
-            picture.fit(9, 9).unwrap().width,
-            picture.fit(9, 9).unwrap().height
+            picture.fit(&UNLIMITED, 9, 9).unwrap().width,
+            picture.fit(&UNLIMITED, 9, 9).unwrap().height
         ),
         (2, 2)
     );
@@ -83,11 +85,17 @@ fn a_fractional_shrink_weights_each_pixel_by_its_overlap() {
     // Black, white, black into two: each output pixel a pixel and a half
     // of black and half a pixel of white.
     let rgba = [0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255].to_vec();
-    let fitted = Picture::new(3, 1, rgba.clone()).unwrap().fit(2, 1).unwrap();
+    let fitted = Picture::new(3, 1, rgba.clone())
+        .unwrap()
+        .fit(&UNLIMITED, 2, 1)
+        .unwrap();
     assert_eq!(fitted.pixel(0, 0), Some([85, 85, 85, 255]));
     assert_eq!(fitted.pixel(1, 0), Some([85, 85, 85, 255]));
     // The same down a column.
-    let fitted = Picture::new(1, 3, rgba).unwrap().fit(1, 2).unwrap();
+    let fitted = Picture::new(1, 3, rgba)
+        .unwrap()
+        .fit(&UNLIMITED, 1, 2)
+        .unwrap();
     assert_eq!(fitted.pixel(0, 0), Some([85, 85, 85, 255]));
     assert_eq!(fitted.pixel(0, 1), Some([85, 85, 85, 255]));
 }
@@ -95,7 +103,7 @@ fn a_fractional_shrink_weights_each_pixel_by_its_overlap() {
 #[test]
 fn shrinking_a_flat_picture_keeps_its_colour() {
     let picture = solid(37, 23, [10, 200, 30, 255]);
-    let fitted = picture.fit(5, 3).unwrap();
+    let fitted = picture.fit(&UNLIMITED, 5, 3).unwrap();
     assert_eq!((fitted.width, fitted.height), (5, 3));
     assert!(fitted
         .bgra
@@ -204,7 +212,7 @@ fn a_picture_drawn_scaled_is_its_exact_fit_drawn() {
         Raster::new(&mut scaled, &font, surface, 16 * 4)
             .unwrap()
             .image_scaled(clip, rect, &own, factor);
-        let fit = own.fit_exact(3 * factor, 2 * factor).unwrap();
+        let fit = own.fit_exact(&UNLIMITED, 3 * factor, 2 * factor).unwrap();
         Raster::new(&mut fitted, &font, surface, 16 * 4)
             .unwrap()
             .image(clip, rect, &fit);
@@ -224,7 +232,7 @@ fn an_exact_fit_costs_its_axes_in_turn() {
     let cost = tall.fit_exact_cost(8192, 1).unwrap();
     assert!(cost.steps <= 4 * 8192, "{cost:?}");
     assert_eq!(cost.scratch, 4);
-    let wide = tall.fit_exact(8192, 1).unwrap();
+    let wide = tall.fit_exact(&UNLIMITED, 8192, 1).unwrap();
     assert!(wide
         .bgra
         .as_chunks::<4>()
@@ -237,6 +245,8 @@ fn an_exact_fit_costs_its_axes_in_turn() {
         height: 0,
         bgra: Vec::new(),
     };
-    assert!(empty.fit_exact(2, 2).is_none());
-    assert!(tall.fit_exact_until(8192, 1, &|| true).is_none());
+    assert!(empty.fit_exact(&UNLIMITED, 2, 2).is_none());
+    assert!(tall
+        .fit_exact_until(&UNLIMITED, 8192, 1, &|| true)
+        .is_none());
 }

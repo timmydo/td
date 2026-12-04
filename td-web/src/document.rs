@@ -377,7 +377,7 @@ impl Document {
             .budget()
             .charge(td_ui::picture::MAX_PICTURE_PIXELS * 4)
             .ok()?;
-        let fitted = picture.fit(width, height)?;
+        let fitted = picture.fit(picture.budget(), width, height)?;
         let bytes = fitted.bgra.capacity();
         Resident::new(fitted, charge, bytes).ok()
     }
@@ -1265,6 +1265,7 @@ fn sniff(body: &[u8]) -> Kind {
     clippy::indexing_slicing
 )]
 pub(crate) mod tests {
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use super::*;
 
     /// Tells the name of the thread it is dropped on: a page gathering
@@ -1831,7 +1832,7 @@ pub(crate) mod tests {
                 Some("IMAGE/GIF; x=y"),
             ] {
                 let doc = reply(200, media, &gif);
-                let fitted = picture(&doc).unwrap().fit(2, 1).unwrap();
+                let fitted = picture(&doc).unwrap().fit(&UNLIMITED, 2, 1).unwrap();
                 assert_eq!(fitted.pixel(0, 0), Some([0, 0, 0, 0]));
                 assert_eq!(fitted.pixel(1, 0), Some([0, 0, 255, 255]));
             }
@@ -1853,7 +1854,10 @@ pub(crate) mod tests {
             Some("application/octet-stream"),
         ] {
             let doc = reply(200, mime, picture::tests::AVIF);
-            assert_eq!(picture(&doc).unwrap().fit(6, 4), expected.fit(6, 4));
+            assert_eq!(
+                picture(&doc).unwrap().fit(&UNLIMITED, 6, 4),
+                expected.fit(&UNLIMITED, 6, 4)
+            );
         }
         let doc = reply(200, Some("application/pdf"), picture::tests::AVIF);
         assert!(picture(&doc).is_none());
@@ -1881,7 +1885,10 @@ pub(crate) mod tests {
             Some("application/octet-stream"),
         ] {
             let doc = reply(200, mime, picture::tests::WEBP);
-            assert_eq!(picture(&doc).unwrap().fit(35, 27), expected.fit(35, 27));
+            assert_eq!(
+                picture(&doc).unwrap().fit(&UNLIMITED, 35, 27),
+                expected.fit(&UNLIMITED, 35, 27)
+            );
         }
         let doc = reply(200, Some("application/pdf"), picture::tests::WEBP);
         assert!(picture(&doc).is_none());
@@ -1891,30 +1898,40 @@ pub(crate) mod tests {
     fn fitted_pixels_outlive_their_document_and_refusals_release_credit() {
         // Decoding needs its working allowance and control blocks, not
         // an extra allowance for an error notice that success never uses.
-        let root = Budget::new(memory::PICTURE_WORK + 2 * Budget::metadata_bytes()).unwrap();
-        let baseline = root.used();
-        let doc = Document::from_reply_in(
-            base(),
-            200,
-            Some("image/gif"),
-            picture::tests::GIF.to_vec(),
-            WANT,
-            None,
-            &AtomicBool::new(false),
-            &root,
-        )
-        .unwrap();
-        let pixels = root.used();
-        assert!(td_alloc::with_reservation_limit(0, || doc.fit_picture(4, 4)).is_none());
-        assert_eq!(root.used(), pixels);
-        let fit = doc.fit_picture(4, 4).unwrap();
-        let bytes = fit.bgra.capacity();
-        assert_eq!(root.used(), pixels + bytes);
-        drop(doc);
-        assert_eq!(root.used(), baseline + Budget::metadata_bytes() + bytes);
-        assert!(!fit.bgra.is_empty());
-        drop(fit);
-        assert_eq!(root.used(), baseline);
+        let limit = memory::PICTURE_WORK + 2 * Budget::metadata_bytes();
+        // Child metadata and the GIF canvas spend the first two attempts.
+        for attempts in [2, 3] {
+            let root = Budget::with_reservation_limit(limit, attempts).unwrap();
+            let baseline = root.used();
+            let doc = Document::from_reply_in(
+                base(),
+                200,
+                Some("image/gif"),
+                picture::tests::GIF.to_vec(),
+                WANT,
+                None,
+                &AtomicBool::new(false),
+                &root,
+            )
+            .unwrap();
+            assert!(matches!(doc.body, Body::Picture(_)));
+            let pixels = root.used();
+            let fitted = td_alloc::with_reservation_limit(0, || doc.fit_picture(4, 4));
+            if attempts == 2 {
+                assert!(fitted.is_none());
+                assert_eq!(root.used(), pixels);
+                drop(doc);
+            } else {
+                let fit = fitted.unwrap();
+                let bytes = fit.bgra.capacity();
+                assert_eq!(root.used(), pixels + bytes);
+                drop(doc);
+                assert_eq!(root.used(), baseline + Budget::metadata_bytes() + bytes);
+                assert!(!fit.bgra.is_empty());
+                drop(fit);
+            }
+            assert_eq!(root.used(), baseline);
+        }
     }
 
     #[test]

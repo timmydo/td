@@ -147,7 +147,7 @@ pub fn paint_onto(
     }
     let charge = term.charge(pixels * 4)?;
     spend(work, pixels as u64 * PIXEL_WORK)?;
-    let mut picture = Fitted::transparent(width, height).ok_or(Error::Memory)?;
+    let mut picture = Fitted::transparent(term, width, height).ok_or(Error::Memory)?;
     let device = Region {
         left: 0,
         top: 0,

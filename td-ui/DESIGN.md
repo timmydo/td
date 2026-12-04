@@ -3896,7 +3896,8 @@ rows up as the slice is down, clipped to the row. A bubble is as wide as
 its picture needs. The list fits a picture on first draw, an area
 average over premultiplied samples, each source pixel weighted by its
 exact overlap with the output pixel, into the raster's byte order
-(`Picture::fit`), and keeps the fit until the size it is drawn at
+(`Picture::fit`). The list draws through `Controller::picture`, using the
+caller's reservation policy on a cache miss. It keeps the fit until the size it is drawn at
 changes, so a resize fits it again and a repaint does not; the raster
 blends the fit over what is drawn (`Raster::image`). A fit is never
 larger than its picture nor than the columns by `MAX_PICTURE_ROWS` rows,
@@ -3904,6 +3905,8 @@ so the fits a list keeps are bounded by its pictures' budget; a fit's
 pixels are reserved fallibly, with all overlap weights and sums computed
 on the stack; a picture whose fit cannot be had is not drawn. A fit walks every source pixel, so it costs the picture's size
 whatever it is shrunk to, paid on the first paint at a size.
+`Picture::fit`, `Fitted::transparent`, and both exact fit methods take
+the reservation policy of the caller for destination and intermediate storage.
 `Picture::into_fitted` makes a picture its own fit at its own size, in
 its buffer, with no allocation; `Fitted::fit_exact` area-averages a fit
 to exactly the size asked, enlarging an axis where that is larger, each

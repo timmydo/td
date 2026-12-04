@@ -32,7 +32,7 @@ pub const SHRUNK_AXIS: usize = 2048;
 pub const SHRUNK_QUALITY: u8 = 85;
 /// The most threads a shrink's JPEG transform runs on.
 const SHRINK_THREADS: usize = 8;
-static IMAGE_RESERVATIONS: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+pub(crate) static IMAGE_RESERVATIONS: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 /// The longest label, `image 1` and its like.
 pub const MAX_LABEL: usize = 32;
 /// The state directory's staging directory, and a conversation's own.

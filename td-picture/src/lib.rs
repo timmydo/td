@@ -785,7 +785,7 @@ fn empty(
     term: &td_alloc::Budget,
 ) -> Result<td_page::memory::Resident<td_ui::picture::Fitted>, Error> {
     let charge = term.charge(4).map_err(|_| Error::Room)?;
-    let picture = td_ui::picture::Fitted::transparent(1, 1).ok_or(Error::Resources)?;
+    let picture = td_ui::picture::Fitted::transparent(term, 1, 1).ok_or(Error::Resources)?;
     let capacity = picture.bgra.capacity();
     td_page::memory::Resident::new(picture, charge, capacity).map_err(|_| Error::Room)
 }
@@ -1204,7 +1204,7 @@ mod tests {
                             Err(Error::Room)
                         ));
                         drop(blocked);
-                        assert!(image.fit(11, 9).is_some());
+                        assert!(image.fit(&UNLIMITED, 11, 9).is_some());
                         drop(image);
                         succeeded = true;
                     }
@@ -1264,7 +1264,7 @@ mod tests {
                     })
                     .map(|kept| {
                         assert_eq!(
-                            kept.fit(kept.width(), kept.height()).as_ref(),
+                            kept.fit(&UNLIMITED, kept.width(), kept.height()).as_ref(),
                             Some(&expected)
                         );
                         assert!(kept.budget().ptr_eq(&term));
@@ -1372,7 +1372,10 @@ mod tests {
         let progressive = include_bytes!("../../td-jpeg/tests/fixtures/progressive/420-prog.jpg");
         let expected = decode(Format::Jpeg, baseline).unwrap();
         let actual = decode(Format::Jpeg, progressive).unwrap();
-        assert_eq!(actual.fit(35, 27), expected.fit(35, 27));
+        assert_eq!(
+            actual.fit(&UNLIMITED, 35, 27),
+            expected.fit(&UNLIMITED, 35, 27)
+        );
     }
 
     /// Each format's working peak is reckoned as its largest phase, not
@@ -1869,6 +1872,20 @@ mod tests {
     /// no work spent, a picture of one clear pixel held.
     #[test]
     fn an_svg_of_a_zero_side_is_painted_empty() {
+        for attempts in 0..=1 {
+            let term = td_alloc::Budget::with_reservation_limit(4096, attempts).unwrap();
+            td_alloc::with_reservation_limit(0, || match empty(&term) {
+                Ok(image) => {
+                    assert_eq!(attempts, 1);
+                    assert_eq!(image.bgra, [0; 4]);
+                }
+                Err(error) => {
+                    assert_eq!(attempts, 0);
+                    assert!(matches!(error, Error::Resources));
+                }
+            });
+            assert_eq!(term.used(), td_alloc::Budget::metadata_bytes());
+        }
         for (root, natural) in [
             ("width='0' height='10'", (0.0, 10.0)),
             ("height='0'", (300.0, 0.0)),

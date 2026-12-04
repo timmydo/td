@@ -7576,7 +7576,8 @@ impl Composition for App {
     }
 
     fn picture(&self, id: u64, with: &mut dyn FnMut(&td_ui::picture::Fitted)) {
-        self.transcript.picture(id, with)
+        self.transcript
+            .picture(&crate::picture::IMAGE_RESERVATIONS, id, with)
     }
 }
 

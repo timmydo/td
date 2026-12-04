@@ -3102,7 +3102,12 @@ impl Controller {
     /// Hands `with` the picture `id` names (`Primitive::Image`), fitted
     /// to the size the list draws it at: fitted on first use and kept
     /// until that size changes.
-    pub fn picture(&self, id: u64, with: &mut dyn FnMut(&Fitted)) {
+    pub fn picture(
+        &self,
+        admission: &impl td_alloc::Reservations,
+        id: u64,
+        with: &mut dyn FnMut(&Fitted),
+    ) {
         if id >> 48 != u64::from(self.picture_tag) {
             return;
         }
@@ -3130,7 +3135,7 @@ impl Controller {
             match slot.as_ref() {
                 Some(fitted) if (fitted.width, fitted.height) == (width, height) => fitted.clone(),
                 _ => {
-                    let Some(fitted) = framed.picture.fit(width, height) else {
+                    let Some(fitted) = framed.picture.fit(admission, width, height) else {
                         return;
                     };
                     let fitted = Arc::new(fitted);

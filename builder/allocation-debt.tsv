@@ -4108,7 +4108,6 @@ td-ui/src/open.rs	allocating-constructor	1
 td-ui/src/open.rs	allocating-conversion	3
 td-ui/src/open.rs	allocation-macro	6
 td-ui/src/open.rs	unchecked-growth-or-clone	5
-td-ui/src/picture.rs	unchecked-growth-or-clone	1
 td-ui/src/pinned_face.rs	allocating-conversion	2
 td-ui/src/pinned_face.rs	allocation-macro	3
 td-ui/src/pinned_face.rs	unchecked-growth-or-clone	1
