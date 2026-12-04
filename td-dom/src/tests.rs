@@ -258,20 +258,31 @@ fn index_budget_edges_and_dense_documents() {
 #[test]
 fn allocation_refusal_releases_partial_index() {
     let document = td_html::document::parse("<main><p>one</p><p>two</p></main>").unwrap();
-    let budget = document.budget();
-    let baseline = budget.used();
-    for attempts in 0..2 {
-        let result = td_alloc::with_reservation_limit(attempts, || HtmlTree::new(&document));
-        assert!(matches!(
-            result,
-            Err(Error::Memory(BudgetError::Allocation))
-        ));
-        assert_eq!(budget.used(), baseline);
+    let parent = document.budget();
+    let baseline = parent.used();
+    let index = td_alloc::with_reservation_limit(0, || HtmlTree::new(&document)).unwrap();
+    assert_eq!(parent.used(), baseline + index.index_bytes());
+    drop(index);
+    for attempts in 0..=2 {
+        let index = parent
+            .child_with_reservation_limit(parent.limit(), attempts)
+            .unwrap();
+        td_alloc::with_reservation_limit(0, || {
+            let result = HtmlTree::with_budget(&document, &index);
+            if attempts < 2 {
+                assert!(matches!(
+                    result,
+                    Err(Error::Memory(BudgetError::Allocation))
+                ));
+            } else {
+                let tree = result.unwrap();
+                assert_eq!(index.used(), Budget::metadata_bytes() + tree.index_bytes());
+            }
+        });
+        assert_eq!(index.used(), Budget::metadata_bytes());
+        drop(index);
+        assert_eq!(parent.used(), baseline);
     }
-    let tree = td_alloc::with_reservation_limit(2, || HtmlTree::new(&document)).unwrap();
-    assert_eq!(budget.used(), baseline + tree.index_bytes());
-    drop(tree);
-    assert_eq!(budget.used(), baseline);
 }
 
 #[test]

@@ -332,7 +332,9 @@ holding several documents to one work budget charges each what it
 cost; every node array, attribute array, string, parser stack and
 name-pool entry retains admission. `Document::budget` borrows that same
 identity. The convenience entry points create a root capped at
-MAX_TREE_BYTES plus budget metadata. ParseLimits.bytes remains the
+MAX_TREE_BYTES plus budget metadata, with unlimited reservation attempts.
+Standalone tokenization does the same. Budget-taking entry points use the
+caller budget's reservation policy. ParseLimits.bytes remains the
 separate cumulative work/storage admission below, even when lowered.
 The tree builder reuses one consumed tag's buffers and at most eight small
 attribute scratch pairs (each buffer at most 1024 bytes); cached capacity

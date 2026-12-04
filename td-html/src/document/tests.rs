@@ -652,33 +652,37 @@ fn integration_point_detection_does_not_rescan_attributes_per_character() {
 
 #[test]
 fn allocation_refusals_reclaim_the_whole_shared_parse_budget() {
-    use td_alloc::{with_reservation_limit, Budget};
+    use td_alloc::Budget;
     let input = "<!doctype html PUBLIC 'a' 'b'><body x=y><table>foster<tr><td><b a=b>one<i>two</b>three</i></table><template><svg><foreignObject><p title='&amp;'>four</p></foreignObject></svg></template><!--tail-->";
-    let root = Budget::new(1 << 20).unwrap();
-    let child = root.child(1 << 20).unwrap();
+    let root = Budget::with_reservation_limit(1 << 20, usize::MAX).unwrap();
     let baseline = root.used();
     let mut completed = false;
     for allowance in 0..512 {
-        let result = with_reservation_limit(allowance, || {
+        let child = root
+            .child_with_reservation_limit(1 << 20, allowance)
+            .unwrap();
+        let result = td_alloc::with_reservation_limit(0, || {
             parse_with_budget(input, ParseLimits::default(), &child)
         });
         match result {
             Err(ParseError::Allocation) => {}
             Ok(document) => {
                 invariants(&document);
-                assert!(root.used() > baseline);
+                assert!(allowance > 0);
+                assert!(root.used() > baseline + Budget::metadata_bytes());
                 drop(document);
                 completed = true;
             }
             other => panic!("unexpected parse result at {allowance}: {other:?}"),
         }
+        drop(child);
         assert_eq!(root.used(), baseline, "allowance {allowance}");
         if completed {
             break;
         }
     }
     assert!(completed);
-    let document = parse_with_budget(input, ParseLimits::default(), &child).unwrap();
+    let document = td_alloc::with_reservation_limit(0, || parse(input)).unwrap();
     invariants(&document);
     drop(document);
     assert_eq!(root.used(), baseline);

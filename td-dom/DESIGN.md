@@ -15,7 +15,8 @@ from the document root. `with_state` additionally borrows a `StateProvider`.
 Both allocate through the document's shared budget. `with_budget` and
 `with_state_and_budget` instead use a caller-selected budget, allowing a
 page to put its tree and index under separate children of the same root.
-The document's cumulative parser charge is not charged again. Each index
+The selected budget admits the two arrays' reservations. The document's
+cumulative parser charge is not charged again. Each index
 owns both array charges until it drops, including spare element capacity;
 multiple indexes overlap in their shared ancestors. Refusal returns no
 partial index and releases every partially acquired charge.

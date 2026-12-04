@@ -236,6 +236,24 @@ fn preprocessing_cdata_and_eof() {
     assert_eq!(t.next_token().unwrap(), None);
     assert_eq!(t.next_token().unwrap(), None);
 }
+#[test]
+fn tokenizer_uses_its_selected_reservation_policy() {
+    let input = "<p class='photo'>one</p>";
+    td_alloc::with_reservation_limit(0, || {
+        run(input, ParseLimits::default()).unwrap();
+        let parent = td_alloc::Budget::with_reservation_limit(1 << 20, usize::MAX).unwrap();
+        let child = parent.child_with_reservation_limit(1 << 20, 0).unwrap();
+        let baseline = parent.used();
+        let result = (|| {
+            let mut tokens = Tokenizer::with_budget(input, ParseLimits::default(), &child)?;
+            while tokens.next_token()?.is_some() {}
+            Ok(())
+        })();
+        assert_eq!(result, Err(ParseError::Allocation));
+        assert_eq!(parent.used(), baseline);
+    });
+}
+
 fn run(s: &str, limits: ParseLimits) -> Result<(), ParseError> {
     let mut t = Tokenizer::new(s, limits)?;
     while t.next_token()?.is_some() {}

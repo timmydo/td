@@ -207,8 +207,10 @@ pub fn parse_with_limits(input: &str, limits: ParseLimits) -> Result<Document, P
     if input.len() > limits.clamped().input {
         return Err(ParseError::Input);
     }
-    let memory =
-        td_alloc::Budget::new(crate::html5::MAX_TREE_BYTES + td_alloc::Budget::metadata_bytes())?;
+    let memory = td_alloc::Budget::with_reservation_limit(
+        crate::html5::MAX_TREE_BYTES + td_alloc::Budget::metadata_bytes(),
+        usize::MAX,
+    )?;
     parse_with_budget(input, limits, &memory)
 }
 /// Parse with a shared budget retained by every owned tree allocation.

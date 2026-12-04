@@ -59,8 +59,9 @@ impl<'a> Tokenizer<'a> {
         if input.len() > limits.clamped().input {
             return Err(ParseError::Input);
         }
-        let memory = td_alloc::Budget::new(
+        let memory = td_alloc::Budget::with_reservation_limit(
             crate::html5::MAX_TREE_BYTES + td_alloc::Budget::metadata_bytes(),
+            usize::MAX,
         )?;
         Self::with_budget(input, limits, &memory)
     }
