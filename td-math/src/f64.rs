@@ -1,3 +1,5 @@
+pub use crate::trig::{acos, sin_cos, tan};
+
 /// The correctly rounded binary64 square root.
 pub fn sqrt(value: f64) -> f64 {
     if value == 0.0 || value == f64::INFINITY {

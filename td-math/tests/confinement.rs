@@ -4,7 +4,11 @@ fn production_uses_only_core() {
     for attr in ["#![no_std]", "#![forbid(unsafe_code)]"] {
         assert!(root.lines().any(|line| line == attr), "{attr}");
     }
-    for body in [include_str!("../src/lib.rs"), include_str!("../src/f64.rs")] {
+    for body in [
+        include_str!("../src/lib.rs"),
+        include_str!("../src/f64.rs"),
+        include_str!("../src/trig.rs"),
+    ] {
         for line in body
             .lines()
             .map(str::trim_start)
@@ -19,7 +23,10 @@ fn production_uses_only_core() {
                     "{line}"
                 );
                 if token == "mod" {
-                    assert!(line == "pub mod f64;" || line == "pub mod f32 {", "{line}");
+                    assert!(
+                        line == "mod trig;" || line == "pub mod f64;" || line == "pub mod f32 {",
+                        "{line}"
+                    );
                 }
             }
         }
