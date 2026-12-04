@@ -51,7 +51,7 @@ fn connect(
         let inbox = link
             .take_inbox(channel)
             .ok_or_else(|| diagnostic("missing desktop stream"))?;
-        let updates = updates.try_clone().map_err(diagnostic)?;
+        let updates = updates.try_clone().map_err(|_| String::new())?;
         std::thread::Builder::new()
             .spawn(move || {
                 for command in commands {
@@ -186,8 +186,10 @@ struct Viewer {
 }
 
 pub fn run(host: Host, match_size: bool) -> Result<()> {
-    let title =
-        td_alloc::format(format_args!("td-desktop — {}", host.as_str())).map_err(diagnostic)?;
+    let budget = td_alloc::Budget::with_reservation_limit(256 * 1024, usize::MAX)
+        .map_err(|_| String::new())?;
+    let title = td_alloc::format_in(&budget, format_args!("td-desktop — {}", host.as_str()))
+        .map_err(|_| String::new())?;
     let endpoint = td_ui::wayland::endpoint(
         std::env::var_os("WAYLAND_SOCKET"),
         std::env::var_os("WAYLAND_DISPLAY"),
@@ -198,8 +200,7 @@ pub fn run(host: Host, match_size: bool) -> Result<()> {
     let (display, frames) = mpsc::sync_channel(1);
     let (control, commands) = mpsc::sync_channel(64);
     let (tx, updates) = mpsc::sync_channel(4);
-    let budget = td_alloc::Budget::new(256 * 1024).map_err(diagnostic)?;
-    let tx = td_alloc::BudgetShared::new(&budget, tx).map_err(diagnostic)?;
+    let tx = td_alloc::BudgetShared::new(&budget, tx).map_err(|_| String::new())?;
     std::thread::Builder::new()
         .spawn(move || {
             if let Err(error) = connect(host, &tx, frames, commands) {
@@ -330,7 +331,7 @@ impl Viewer {
         };
         sender
             .try_send(Command {
-                bytes: transport::encode(request)?,
+                bytes: transport::encode(&self.budget, request)?,
                 copy,
             })
             .map_err(|_| diagnostic("desktop connection cannot keep up with input"))?;
@@ -484,11 +485,11 @@ impl Viewer {
                         self.paused = paused;
                         if self.client.bound() {
                             if paused {
-                                let title = td_alloc::format(format_args!(
-                                    "{} — desktop unavailable",
-                                    self.title
-                                ))
-                                .map_err(diagnostic)?;
+                                let title = td_alloc::format_in(
+                                    &self.budget,
+                                    format_args!("{} — desktop unavailable", self.title),
+                                )
+                                .map_err(|_| String::new())?;
                                 self.client.set_title(&title)?;
                             } else {
                                 self.client.set_title(&self.title)?;

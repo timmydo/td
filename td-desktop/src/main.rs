@@ -7,8 +7,10 @@ use std::env;
 use std::process::ExitCode;
 use td_remote::Host;
 
+static PROCESS_RESERVATIONS: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
 fn diagnostic(why: impl std::fmt::Display) -> String {
-    td_alloc::format(format_args!("{why}")).unwrap_or_default()
+    td_alloc::format_in(&PROCESS_RESERVATIONS, format_args!("{why}")).unwrap_or_default()
 }
 
 fn run() -> Result<(), String> {

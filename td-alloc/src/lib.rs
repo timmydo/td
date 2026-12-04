@@ -85,7 +85,7 @@ pub trait Reservations {
 }
 
 pub fn reserve_vec<T>(
-    admission: &impl Reservations,
+    admission: &(impl Reservations + ?Sized),
     out: &mut Vec<T>,
     additional: usize,
 ) -> Result<(), Error> {
@@ -201,7 +201,15 @@ pub fn push<T>(out: &mut Vec<T>, value: T) -> Result<(), Error> {
 }
 
 pub fn extend_from_slice<T: Copy>(out: &mut Vec<T>, source: &[T]) -> Result<(), Error> {
-    reserve(out, source.len())?;
+    extend_from_slice_in(&ScopedReservations, out, source)
+}
+
+pub fn extend_from_slice_in<T: Copy>(
+    admission: &(impl Reservations + ?Sized),
+    out: &mut Vec<T>,
+    source: &[T],
+) -> Result<(), Error> {
+    reserve_vec(admission, out, source.len())?;
     for &value in source {
         out.push(value);
     }
@@ -258,7 +266,7 @@ pub fn reserve_string(out: &mut String, additional: usize) -> Result<(), Error> 
 }
 
 pub fn reserve_string_in(
-    admission: &impl Reservations,
+    admission: &(impl Reservations + ?Sized),
     out: &mut String,
     additional: usize,
 ) -> Result<(), Error> {
@@ -274,7 +282,7 @@ pub fn push_str(out: &mut String, value: &str) -> Result<(), Error> {
 }
 
 pub fn push_str_in(
-    admission: &impl Reservations,
+    admission: &(impl Reservations + ?Sized),
     out: &mut String,
     value: &str,
 ) -> Result<(), Error> {
@@ -307,13 +315,22 @@ impl std::error::Error for FormatError {}
 /// Formats into fallibly grown storage. Display implementations must themselves
 /// be allocation-free (as primitive values and td's small error enums are).
 pub fn format(args: fmt::Arguments<'_>) -> Result<String, FormatError> {
-    struct Writer {
+    format_in(&ScopedReservations, args)
+}
+
+pub fn format_in(
+    admission: &(impl Reservations + ?Sized),
+    args: fmt::Arguments<'_>,
+) -> Result<String, FormatError> {
+    struct Writer<'a, P: ?Sized> {
+        admission: &'a P,
         text: String,
         allocation_failed: bool,
     }
-    impl fmt::Write for Writer {
+    impl<P: Reservations + ?Sized> fmt::Write for Writer<'_, P> {
         fn write_str(&mut self, text: &str) -> fmt::Result {
-            if self.allocation_failed || push_str(&mut self.text, text).is_err() {
+            if self.allocation_failed || push_str_in(self.admission, &mut self.text, text).is_err()
+            {
                 self.allocation_failed = true;
                 return Err(fmt::Error);
             }
@@ -321,6 +338,7 @@ pub fn format(args: fmt::Arguments<'_>) -> Result<String, FormatError> {
         }
     }
     let mut writer = Writer {
+        admission,
         text: String::new(),
         allocation_failed: false,
     };
@@ -437,6 +455,33 @@ mod tests {
             assert_eq!(filled(1, 1u8), Err(Error));
         });
         assert_eq!(filled(1, 1u8).unwrap(), [1]);
+    }
+
+    #[test]
+    fn explicit_copy_and_format_spend_only_growth_attempts() {
+        struct Retry;
+        impl fmt::Display for Retry {
+            fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+                let _ = out.write_str("first");
+                let _ = out.write_str("retry");
+                Ok(())
+            }
+        }
+        let one = Alloc::new(1);
+        let policy: &dyn Reservations = &one;
+        with_reservation_limit(0, || {
+            let mut bytes = Vec::new();
+            reserve_vec_exact(policy, &mut bytes, 2).unwrap();
+            extend_from_slice_in(policy, &mut bytes, &[1, 2]).unwrap();
+            let full = vec![3; bytes.capacity()];
+            assert_eq!(extend_from_slice_in(policy, &mut bytes, &full), Err(Error));
+            assert_eq!(bytes, [1, 2]);
+            assert_eq!(
+                format_in(policy, format_args!("{Retry}")),
+                Err(FormatError::Allocation)
+            );
+            assert_eq!(format_in(&Alloc::new(1), format_args!("ok")).unwrap(), "ok");
+        });
     }
 
     #[test]
