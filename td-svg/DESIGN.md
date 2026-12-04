@@ -103,7 +103,9 @@ td-html type: td-html's refusals are wrapped in `Markup`.
 
 Everything reading holds is charged to `memory`. On return only the
 `Drawing` remains charged, and dropping it returns its charge. A budget
-short of room gives `Error::Memory`, never a partial drawing.
+that runs out of bytes or reservation attempts gives `Error::Memory`.
+On either refusal parsing releases all charges it acquired and returns
+only the error. Only a complete drawing can be returned.
 
 ## 3. The model
 

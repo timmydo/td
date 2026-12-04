@@ -3,7 +3,7 @@ use td_alloc::Budget;
 use td_svg::*;
 
 fn budget() -> Budget {
-    Budget::new(256 << 20).unwrap()
+    Budget::with_reservation_limit(256 << 20, usize::MAX).unwrap()
 }
 
 fn read(markup: &str) -> Drawing {
@@ -2600,7 +2600,7 @@ fn a_budget_without_the_room_refuses() {
     let markup = gradients(8);
     let mut refusals = 0;
     for limit in (0..128).map(|n| 2048 * (n + 1)) {
-        let memory = Budget::new(limit).unwrap();
+        let memory = Budget::with_reservation_limit(limit, usize::MAX).unwrap();
         let fresh = memory.used();
         match parse(&markup, &memory, Options::default()) {
             Err(Error::Memory) => refusals += 1,
@@ -2610,6 +2610,53 @@ fn a_budget_without_the_room_refuses() {
         assert_eq!(memory.used(), fresh, "{limit}");
     }
     assert!(refusals > 0);
+}
+
+#[test]
+fn every_drawing_reservation_belongs_to_the_caller() {
+    let markup = svg(
+        "<style media='screen and (min-width: 1px)'>path{fill:url(#g)}</style>\
+        <defs><linearGradient id='g'><stop stop-color='red'/><stop offset='1' stop-color='blue'/></linearGradient>\
+         <clipPath id='c' clipPathUnits='objectBoundingBox'><rect width='1' height='1'/></clipPath></defs>\
+         <g opacity='0.5' clip-path='url(#c)'><path d='M0 0 L9 0 L9 9 Z' style='stroke:black;stroke-dasharray:2 1'/></g>",
+    );
+    let reference = read(&markup);
+    assert_eq!(
+        reference.stops(reference.gradient(0).unwrap().stops).len(),
+        2
+    );
+    assert!(reference.clip(0).is_some());
+    assert!(matches!(reference.ops().first(), Some(Op::Push { .. })));
+    let shape = shapes(&reference)[0];
+    assert_eq!(reference.dashes(shape.stroke.unwrap().dashes), [2.0, 1.0]);
+    assert!(!reference.clip_uses(shape.clip).is_empty());
+    let expected = dump(&reference);
+    let parent = budget();
+    let baseline = parent.used();
+    for attempts in 0..1024 {
+        let term = parent
+            .child_with_reservation_limit(parent.limit(), attempts)
+            .unwrap();
+        let parsed =
+            td_alloc::with_reservation_limit(0, || parse(&markup, &term, Options::default()));
+        let success = match parsed {
+            Ok(drawing) => {
+                assert!(attempts > 0);
+                assert!(term.used() > Budget::metadata_bytes());
+                assert_eq!(dump(&drawing), expected);
+                true
+            }
+            Err(Error::Memory) => false,
+            Err(error) => panic!("attempt {attempts}: {error:?}"),
+        };
+        assert_eq!(term.used(), Budget::metadata_bytes());
+        drop(term);
+        assert_eq!(parent.used(), baseline);
+        if success {
+            return;
+        }
+    }
+    panic!("drawing exhausted the reservation sweep");
 }
 
 // Work: every attribute read is charged, once.
@@ -3003,7 +3050,7 @@ fn a_media_list_refused_never_matches() {
     let full = dump(&read(&markup));
     let mut refusals = 0;
     for limit in (256..2048).map(|n| 8 * n) {
-        let memory = Budget::new(limit).unwrap();
+        let memory = Budget::with_reservation_limit(limit, usize::MAX).unwrap();
         match parse(&markup, &memory, Options::default()) {
             Ok(drawing) => assert_eq!(dump(&drawing), full, "{limit}"),
             Err(Error::Memory) => refusals += 1,
