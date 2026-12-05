@@ -114,7 +114,9 @@ fn random_pins(groups: usize) -> Vec<u64> {
             let mut hash = FNV_START;
             for _ in 0..256 {
                 let (outline, scale) = random_outline(&mut seed);
-                let covered = rasterizer.rasterize(&outline, scale, &mut mask).is_ok();
+                let covered = rasterizer
+                    .rasterize(&UNLIMITED, &outline, scale, &mut mask)
+                    .is_ok();
                 pin(&mut hash, covered, &mask);
             }
             hash
@@ -200,7 +202,9 @@ fn font_pins() -> Vec<u64> {
             let mut hash = FNV_START;
             for size in 6..=256u16 {
                 let scale = f32::from(size) / f32::from(font.units_per_em());
-                let covered = rasterizer.rasterize(&outline, scale, &mut mask).is_ok();
+                let covered = rasterizer
+                    .rasterize(&UNLIMITED, &outline, scale, &mut mask)
+                    .is_ok();
                 pin(&mut hash, covered, &mask);
             }
             hash
@@ -256,3 +260,5 @@ fn the_suites_glyphs_cover_as_pinned() {
     let pins = font_pins();
     assert_eq!(pins, FONT_PINS, "{pins:#018x?}");
 }
+
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;

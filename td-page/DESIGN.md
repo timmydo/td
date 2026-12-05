@@ -245,6 +245,9 @@ nest `td_svg::MAX_LAYERS` deep. More, or a `Pop` with none open, or a
 layer open at the end, is `Error::Layers`; td-svg's drawings balance, so
 only a drawing td-svg did not make could meet it.
 
+Fill and stroke scratch spend reservation attempts through the caller's
+`term` budget whenever the rasterizer needs more capacity.
+
 **Memory.** Every byte is charged to `term` before it is had: the
 picture's 4 a pixel, which its `Resident` then holds; the rasterizer's
 scratch, `Rasterizer::scratch_bound(width)` at `MAX_EDGES`, while the

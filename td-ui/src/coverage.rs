@@ -315,6 +315,7 @@ impl Grid {
     /// so only an unfinished one's are cleared again, whatever the stride.
     fn begin(
         &mut self,
+        admission: &dyn crate::allocation::Reservations,
         columns: usize,
         rows: usize,
         band_rows: usize,
@@ -328,10 +329,10 @@ impl Grid {
             self.touched.fill(UNTOUCHED);
         }
         if self.cells.len() < band {
-            crate::allocation::resize(&mut self.cells, band, 0.0)?;
+            crate::allocation::resize_in(admission, &mut self.cells, band, 0.0)?;
         }
         if self.touched.len() < BAND_ROWS {
-            crate::allocation::resize(&mut self.touched, BAND_ROWS, UNTOUCHED)?;
+            crate::allocation::resize_in(admission, &mut self.touched, BAND_ROWS, UNTOUCHED)?;
         }
         self.stride = stride;
         self.rows = rows;
@@ -571,6 +572,7 @@ impl Rasterizer {
     /// before `mask` is touched.
     pub fn rasterize(
         &mut self,
+        admission: &dyn crate::allocation::Reservations,
         outline: &Outline,
         scale: f32,
         mask: &mut Mask,
@@ -617,12 +619,14 @@ impl Rasterizer {
         let (columns, rows) = (width * factor, height * factor);
         let refused = |_| Error::Limit("coverage");
         let short = (width * height).saturating_sub(mask.alpha.len());
-        crate::allocation::reserve(&mut mask.alpha, short).map_err(refused)?;
+        crate::allocation::reserve_vec(admission, &mut mask.alpha, short).map_err(refused)?;
         self.columns.clear();
-        crate::allocation::resize(&mut self.columns, width, 0.0).map_err(refused)?;
+        crate::allocation::resize_in(admission, &mut self.columns, width, 0.0).map_err(refused)?;
         // One band of the whole grid, at most 514 by 512: banding a glyph
         // gives the same bytes but costs a fifth more at text sizes.
-        self.grid.begin(columns, rows, rows).map_err(refused)?;
+        self.grid
+            .begin(admission, columns, rows, rows)
+            .map_err(refused)?;
         let (w, h, f) = (columns as f32, rows as f32, factor as f32);
         let place = |point: &Point| {
             (
@@ -634,7 +638,8 @@ impl Rasterizer {
             self.contour(contour, &place);
         }
         mask.clear();
-        crate::allocation::resize(&mut mask.alpha, width * height, 0).map_err(refused)?;
+        crate::allocation::resize_in(admission, &mut mask.alpha, width * height, 0)
+            .map_err(refused)?;
         mask.width = width;
         mask.height = height;
         mask.left = left as i32;
@@ -680,8 +685,10 @@ impl Rasterizer {
     /// A region of no area is nothing to fill. On `Err` part of the fill
     /// may have been reported, and the picture is refused whole. Room for
     /// more than `RETAINED_EDGES` edges is let go when the fill ends.
+    #[allow(clippy::too_many_arguments)]
     pub fn fill(
         &mut self,
+        admission: &dyn crate::allocation::Reservations,
         path: impl IntoIterator<Item = Segment>,
         map: &Affine,
         rule: Rule,
@@ -689,7 +696,7 @@ impl Rasterizer {
         work: &mut Work,
         out: &mut impl Spans,
     ) -> Result<(), FillError> {
-        self.fill_within(path, map, rule, region, None, work, out)
+        self.fill_within(admission, path, map, rule, region, None, work, out)
     }
 
     /// `fill`, and with `clip` only within it, exactly: lines are cut
@@ -700,6 +707,7 @@ impl Rasterizer {
     #[allow(clippy::too_many_arguments)]
     pub fn fill_within(
         &mut self,
+        admission: &dyn crate::allocation::Reservations,
         path: impl IntoIterator<Item = Segment>,
         map: &Affine,
         rule: Rule,
@@ -708,48 +716,57 @@ impl Rasterizer {
         work: &mut Work,
         out: &mut impl Spans,
     ) -> Result<(), FillError> {
-        self.cover(map, Cells::Whole(rule), region, clip, work, out, |flat| {
-            let mut start = flat.place(map, (0.0, 0.0));
-            let mut pen = start;
-            for segment in path {
-                flat.work.charge(1)?;
-                match segment {
-                    Segment::Move(to) => {
-                        flat.line(pen, start)?;
-                        start = flat.place(map, to);
-                        pen = start;
-                    }
-                    Segment::Line(to) => {
-                        let to = flat.place(map, to);
-                        flat.line(pen, to)?;
-                        pen = to;
-                    }
-                    Segment::Quad(control, to) => {
-                        let (control, to) = (flat.place(map, control), flat.place(map, to));
-                        // Raised to the cubic it is exactly.
-                        let lift = |end: (f64, f64)| {
-                            (
-                                end.0 + 2.0 / 3.0 * (control.0 - end.0),
-                                end.1 + 2.0 / 3.0 * (control.1 - end.1),
-                            )
-                        };
-                        flat.cubic([pen, lift(pen), lift(to), to], 0)?;
-                        pen = to;
-                    }
-                    Segment::Cubic(first, second, to) => {
-                        let (first, second) = (flat.place(map, first), flat.place(map, second));
-                        let to = flat.place(map, to);
-                        flat.cubic([pen, first, second, to], 0)?;
-                        pen = to;
-                    }
-                    Segment::Close => {
-                        flat.line(pen, start)?;
-                        pen = start;
+        self.cover(
+            admission,
+            map,
+            Cells::Whole(rule),
+            region,
+            clip,
+            work,
+            out,
+            |flat| {
+                let mut start = flat.place(map, (0.0, 0.0));
+                let mut pen = start;
+                for segment in path {
+                    flat.work.charge(1)?;
+                    match segment {
+                        Segment::Move(to) => {
+                            flat.line(pen, start)?;
+                            start = flat.place(map, to);
+                            pen = start;
+                        }
+                        Segment::Line(to) => {
+                            let to = flat.place(map, to);
+                            flat.line(pen, to)?;
+                            pen = to;
+                        }
+                        Segment::Quad(control, to) => {
+                            let (control, to) = (flat.place(map, control), flat.place(map, to));
+                            // Raised to the cubic it is exactly.
+                            let lift = |end: (f64, f64)| {
+                                (
+                                    end.0 + 2.0 / 3.0 * (control.0 - end.0),
+                                    end.1 + 2.0 / 3.0 * (control.1 - end.1),
+                                )
+                            };
+                            flat.cubic([pen, lift(pen), lift(to), to], 0)?;
+                            pen = to;
+                        }
+                        Segment::Cubic(first, second, to) => {
+                            let (first, second) = (flat.place(map, first), flat.place(map, second));
+                            let to = flat.place(map, to);
+                            flat.cubic([pen, first, second, to], 0)?;
+                            pen = to;
+                        }
+                        Segment::Close => {
+                            flat.line(pen, start)?;
+                            pen = start;
+                        }
                     }
                 }
-            }
-            flat.line(pen, start)
-        })
+                flat.line(pen, start)
+            },
+        )
     }
 
     /// The accumulator over the lines `draw` makes in `region` under
@@ -759,6 +776,7 @@ impl Rasterizer {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn cover(
         &mut self,
+        admission: &dyn crate::allocation::Reservations,
         map: &Affine,
         cells: Cells,
         region: Region,
@@ -767,7 +785,7 @@ impl Rasterizer {
         out: &mut impl Spans,
         draw: impl FnOnce(&mut Flattener<'_>) -> Result<(), FillError>,
     ) -> Result<(), FillError> {
-        let covered = self.cover_region(map, cells, region, clip, work, out, draw);
+        let covered = self.cover_region(admission, map, cells, region, clip, work, out, draw);
         let Bands { order, active, .. } = &mut self.bands;
         if self.edges.capacity() > RETAINED_EDGES {
             std::mem::take(&mut self.edges);
@@ -783,6 +801,7 @@ impl Rasterizer {
     #[allow(clippy::too_many_arguments)]
     fn cover_region(
         &mut self,
+        admission: &dyn crate::allocation::Reservations,
         map: &Affine,
         cells: Cells,
         region: Region,
@@ -806,12 +825,12 @@ impl Rasterizer {
         // Bounded above, so these conversions are exact.
         let (columns, rows) = (width as usize, height as usize);
         self.row.clear();
-        crate::allocation::resize(&mut self.row, columns, 0)?;
+        crate::allocation::resize_in(admission, &mut self.row, columns, 0)?;
         // Lines are made before the rows they reach are known.
         self.edges.clear();
         let rule = match cells {
             Cells::Whole(rule) => rule,
-            Cells::Fine => return self.cover_fine(region, clip, work, out, draw),
+            Cells::Fine => return self.cover_fine(admission, region, clip, work, out, draw),
         };
         let origin = (f64::from(region.left), f64::from(region.top));
         let size = (columns as f64, rows as f64);
@@ -820,10 +839,12 @@ impl Rasterizer {
         };
         if project {
             self.side.clear();
-            crate::allocation::resize(&mut self.side, rows, 0.0)?;
+            crate::allocation::resize_in(admission, &mut self.side, rows, 0.0)?;
         }
-        self.grid.begin(columns, rows, rows.min(BAND_ROWS))?;
+        self.grid
+            .begin(admission, columns, rows, rows.min(BAND_ROWS))?;
         let mut flat = Flattener {
+            admission,
             edges: &mut self.edges,
             limit: self.edge_limit,
             work,
@@ -929,6 +950,7 @@ impl Rasterizer {
             Ok::<(), FillError>(())
         };
         sweep(
+            admission,
             &mut self.grid,
             &self.edges,
             &mut self.bands,
@@ -944,6 +966,7 @@ impl Rasterizer {
     /// its own, and a pixel is the mean of its fine cells.
     fn cover_fine(
         &mut self,
+        admission: &dyn crate::allocation::Reservations,
         region: Region,
         clip: Option<ClipRect>,
         work: &mut Work,
@@ -958,7 +981,7 @@ impl Rasterizer {
         let (wide, tall) = (columns * fine, rows * fine);
         let band_rows = BAND_ROWS / fine;
         self.columns.clear();
-        crate::allocation::resize(&mut self.columns, columns, 0.0)?;
+        crate::allocation::resize_in(admission, &mut self.columns, columns, 0.0)?;
         let scale = fine as f64;
         let origin = (
             f64::from(region.left) * scale,
@@ -970,10 +993,12 @@ impl Rasterizer {
         };
         if project {
             self.side.clear();
-            crate::allocation::resize(&mut self.side, tall, 0.0)?;
+            crate::allocation::resize_in(admission, &mut self.side, tall, 0.0)?;
         }
-        self.grid.begin(wide, tall, tall.min(band_rows))?;
+        self.grid
+            .begin(admission, wide, tall, tall.min(band_rows))?;
         let mut flat = Flattener {
+            admission,
             edges: &mut self.edges,
             limit: self.edge_limit,
             work,
@@ -1128,6 +1153,7 @@ impl Rasterizer {
                 Ok::<(), FillError>(())
             };
             return sweep(
+                admission,
                 &mut self.grid,
                 &self.edges,
                 &mut self.bands,
@@ -1220,6 +1246,7 @@ impl Rasterizer {
             Ok::<(), FillError>(())
         };
         sweep(
+            admission,
             &mut self.grid,
             &self.edges,
             &mut self.bands,
@@ -1306,6 +1333,7 @@ impl Rasterizer {
 /// carried from the band above and those starting in it, are added to it
 /// and `resolve` reports it and leaves it zero.
 fn sweep(
+    admission: &dyn crate::allocation::Reservations,
     grid: &mut Grid,
     edges: &[Edge],
     bands: &mut Bands,
@@ -1321,7 +1349,7 @@ fn sweep(
         active,
     } = bands;
     starts.clear();
-    crate::allocation::resize(starts, count + 1, 0)?;
+    crate::allocation::resize_in(admission, starts, count + 1, 0)?;
     let live = |edge: &Edge| edge.first_row() < edge.end_row(rows);
     for edge in edges.iter().filter(|edge| live(edge)) {
         if let Some(start) = starts.get_mut(edge.first_row() / band_rows + 1) {
@@ -1334,7 +1362,7 @@ fn sweep(
         *start = total;
     }
     order.clear();
-    crate::allocation::resize(order, total, 0)?;
+    crate::allocation::resize_in(admission, order, total, 0)?;
     for (index, edge) in edges.iter().enumerate().filter(|(_, edge)| live(edge)) {
         if let Some(start) = starts.get_mut(edge.first_row() / band_rows) {
             if let Some(slot) = order.get_mut(*start) {
@@ -1347,7 +1375,7 @@ fn sweep(
     // Each band's bucket now ends where the next one's began. The bands
     // hold at most every live edge, room reserved for them exactly.
     active.clear();
-    crate::allocation::reserve_exact(active, total)?;
+    crate::allocation::reserve_vec_exact(admission, active, total)?;
     let mut begun = 0;
     for band in 0..count {
         let top = band * band_rows;
@@ -1360,7 +1388,7 @@ fn sweep(
                 .get(index as usize)
                 .is_some_and(|edge| edge.end_row(rows) > top)
         });
-        crate::allocation::extend_from_slice(active, fresh)?;
+        crate::allocation::extend_from_slice_in(admission, active, fresh)?;
         for edge in active.iter().filter_map(|&index| edges.get(index as usize)) {
             grid.accumulate::<true>(edge, top, end);
         }
@@ -1373,6 +1401,7 @@ fn sweep(
 /// A path's lines and cubics into clipped edges, in device pixels less
 /// the region's origin.
 pub(crate) struct Flattener<'a> {
+    pub(crate) admission: &'a dyn crate::allocation::Reservations,
     edges: &'a mut Vec<Edge>,
     /// Edges kept at most, at most `MAX_FILL_EDGES`.
     limit: usize,
@@ -1508,7 +1537,7 @@ impl Flattener<'_> {
                     if self.edges.len() >= self.limit {
                         return Err(FillError::Edges);
                     }
-                    crate::allocation::push(self.edges, edge)?;
+                    crate::allocation::push_in(self.admission, self.edges, edge)?;
                 }
             }
         }

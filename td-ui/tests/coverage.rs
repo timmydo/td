@@ -35,7 +35,7 @@ fn outline(contours: &[&[Point]]) -> Outline {
 fn cover(outline: &Outline, scale: f32) -> Mask {
     let mut mask = Mask::default();
     Rasterizer::new()
-        .rasterize(outline, scale, &mut mask)
+        .rasterize(&UNLIMITED, outline, scale, &mut mask)
         .unwrap();
     assert_eq!(mask.alpha.len(), mask.width * mask.height);
     mask
@@ -228,7 +228,7 @@ fn empty_and_degenerate_outlines_are_empty_masks() {
         alpha: vec![1, 2, 3],
     };
     Rasterizer::new()
-        .rasterize(&Outline::new(), 1.0, &mut mask)
+        .rasterize(&UNLIMITED, &Outline::new(), 1.0, &mut mask)
         .unwrap();
     assert_eq!(mask, Mask::default());
     let line = outline(&[&[on(0.0, 0.0), on(0.0, 500.0)]]);
@@ -245,7 +245,7 @@ fn refusals_leave_the_mask_untouched() {
     for scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {
         let mut mask = before.clone();
         assert_eq!(
-            rasterizer.rasterize(&square, scale, &mut mask),
+            rasterizer.rasterize(&UNLIMITED, &square, scale, &mut mask),
             Err(Error::Malformed("coverage scale"))
         );
         assert_eq!(mask, before);
@@ -253,7 +253,7 @@ fn refusals_leave_the_mask_untouched() {
     let axis = MAX_MASK_AXIS as f32;
     let mut mask = before.clone();
     assert_eq!(
-        rasterizer.rasterize(&square, (axis + 1.0) / 1000.0, &mut mask),
+        rasterizer.rasterize(&UNLIMITED, &square, (axis + 1.0) / 1000.0, &mut mask),
         Err(Error::Limit("coverage"))
     );
     assert_eq!(mask, before);
@@ -261,12 +261,12 @@ fn refusals_leave_the_mask_untouched() {
     assert_eq!((exact.width, exact.height), (MAX_MASK_AXIS, MAX_MASK_AXIS));
     let far = outline(&[&rectangle(1e30, 0.0, 1e30 + 1.0, 1.0)]);
     assert_eq!(
-        rasterizer.rasterize(&far, 1.0, &mut mask),
+        rasterizer.rasterize(&UNLIMITED, &far, 1.0, &mut mask),
         Err(Error::Limit("coverage"))
     );
     let overflow = outline(&[&rectangle(0.0, 0.0, f32::MAX, 1.0)]);
     assert_eq!(
-        rasterizer.rasterize(&overflow, 2.0, &mut mask),
+        rasterizer.rasterize(&UNLIMITED, &overflow, 2.0, &mut mask),
         Err(Error::Limit("coverage"))
     );
     assert_eq!(mask, before);
@@ -278,8 +278,12 @@ fn the_rasterizer_is_reusable_across_sizes() {
     let small = outline(&[&rectangle(0.0, 0.0, 250.0, 250.0)]);
     let mut rasterizer = Rasterizer::new();
     let mut mask = Mask::default();
-    rasterizer.rasterize(&big, 0.1, &mut mask).unwrap();
-    rasterizer.rasterize(&small, 0.01, &mut mask).unwrap();
+    rasterizer
+        .rasterize(&UNLIMITED, &big, 0.1, &mut mask)
+        .unwrap();
+    rasterizer
+        .rasterize(&UNLIMITED, &small, 0.01, &mut mask)
+        .unwrap();
     assert_eq!(mask, cover(&small, 0.01));
 }
 
@@ -430,6 +434,7 @@ fn fill_by(path: &[Segment], map: Affine, rule: Rule, area: Region) -> (Canvas, 
     let mut work = Work::new(DEFAULT_FILL_WORK);
     Rasterizer::new()
         .fill(
+            &UNLIMITED,
             path.iter().copied(),
             &map,
             rule,
@@ -730,6 +735,7 @@ fn fill_within_by(path: &[Segment], rule: Rule, area: Region, clip: ClipRect) ->
     let mut work = Work::new(DEFAULT_FILL_WORK);
     Rasterizer::new()
         .fill_within(
+            &UNLIMITED,
             path.iter().copied(),
             &Affine::IDENTITY,
             rule,
@@ -884,6 +890,7 @@ fn a_clip_of_no_area_fills_nothing_and_one_not_finite_is_refused() {
             let [left, top, right, bottom] = sides;
             let mut work = Work::new(DEFAULT_FILL_WORK);
             let refused = Rasterizer::new().fill_within(
+                &UNLIMITED,
                 square.iter().copied(),
                 &Affine::IDENTITY,
                 Rule::NonZero,
@@ -1130,6 +1137,7 @@ fn lines_right_of_a_clip_are_not_edges() {
     let mut work = Work::new(DEFAULT_FILL_WORK);
     let mut rasterizer = Rasterizer::new().with_edge_limit(1 << 16);
     let filled = rasterizer.fill_within(
+        &UNLIMITED,
         path.iter().copied(),
         &Affine::IDENTITY,
         Rule::NonZero,
@@ -1160,6 +1168,7 @@ fn lines_right_of_a_clip_are_not_edges() {
     let rule = Rule::NonZero;
     let map = Affine::IDENTITY;
     let whole = rasterizer.fill_within(
+        &UNLIMITED,
         square.iter().copied(),
         &map,
         rule,
@@ -1171,6 +1180,7 @@ fn lines_right_of_a_clip_are_not_edges() {
     assert_eq!(whole, Ok(()));
     let mut again = Canvas::new(area);
     let cut = rasterizer.fill_within(
+        &UNLIMITED,
         square.iter().copied(),
         &map,
         rule,
@@ -1262,6 +1272,7 @@ fn a_tall_fill_keeps_one_band_of_scratch() {
     let path = circle(50.0, 2048.0, 2000.0, true);
     rasterizer
         .fill(
+            &UNLIMITED,
             path,
             &Affine::IDENTITY,
             Rule::NonZero,
@@ -1303,6 +1314,7 @@ fn a_fill_spends_its_work_exactly_and_is_refused_past_it() {
     for (units, refused) in [(spent, false), (spent - 1, true)] {
         let mut work = Work::new(units);
         let filled = rasterizer.fill(
+            &UNLIMITED,
             path.iter().copied(),
             &Affine::IDENTITY,
             Rule::NonZero,
@@ -1317,6 +1329,7 @@ fn a_fill_spends_its_work_exactly_and_is_refused_past_it() {
     let mut work = Work::new(spent);
     rasterizer
         .fill(
+            &UNLIMITED,
             path,
             &Affine::IDENTITY,
             Rule::NonZero,
@@ -1363,6 +1376,7 @@ fn a_region_past_the_band_width_or_a_map_out_of_range_is_refused() {
     ] {
         let mut work = Work::new(DEFAULT_FILL_WORK);
         let filled = rasterizer.fill(
+            &UNLIMITED,
             path.iter().copied(),
             &map,
             Rule::NonZero,
@@ -1717,7 +1731,9 @@ fn refused_scratch_refuses_the_cover_untouched_and_a_retry_covers_alike() {
     for limit in 0..16 {
         let mut rasterizer = Rasterizer::new();
         let mut mask = garbage.clone();
-        match with_reservation_limit(limit, || rasterizer.rasterize(&glyph, scale, &mut mask)) {
+        match with_reservation_limit(0, || {
+            rasterizer.rasterize(&td_alloc::Alloc::new(limit), &glyph, scale, &mut mask)
+        }) {
             Ok(()) => {
                 assert_eq!(mask, expected);
                 break;
@@ -1726,7 +1742,9 @@ fn refused_scratch_refuses_the_cover_untouched_and_a_retry_covers_alike() {
                 assert_eq!(error, Error::Limit("coverage"));
                 assert_eq!(mask, garbage, "limit {limit}");
                 refused += 1;
-                rasterizer.rasterize(&glyph, scale, &mut mask).unwrap();
+                rasterizer
+                    .rasterize(&UNLIMITED, &glyph, scale, &mut mask)
+                    .unwrap();
                 assert_eq!(mask, expected);
             }
         }
@@ -1741,8 +1759,9 @@ fn refused_scratch_refuses_the_cover_untouched_and_a_retry_covers_alike() {
         let mut rasterizer = Rasterizer::new();
         let mut canvas = Canvas::new(area);
         let mut work = Work::new(DEFAULT_FILL_WORK);
-        let filled = with_reservation_limit(limit, || {
+        let filled = with_reservation_limit(0, || {
             rasterizer.fill(
+                &td_alloc::Alloc::new(limit),
                 path.iter().copied(),
                 &Affine::IDENTITY,
                 Rule::NonZero,
@@ -1763,6 +1782,7 @@ fn refused_scratch_refuses_the_cover_untouched_and_a_retry_covers_alike() {
                 let mut work = Work::new(DEFAULT_FILL_WORK);
                 rasterizer
                     .fill(
+                        &UNLIMITED,
                         path.iter().copied(),
                         &Affine::IDENTITY,
                         Rule::NonZero,
@@ -1803,6 +1823,7 @@ fn a_fill_leaves_the_scratch_clean_for_the_glyph_or_fill_after_it() {
         let mut canvas = Canvas::new(area);
         let mut work = Work::new(units);
         let filled = rasterizer.fill(
+            &UNLIMITED,
             path.iter().copied(),
             &Affine::IDENTITY,
             Rule::NonZero,
@@ -1814,7 +1835,9 @@ fn a_fill_leaves_the_scratch_clean_for_the_glyph_or_fill_after_it() {
     };
     let glyph_after = |rasterizer: &mut Rasterizer| {
         let mut mask = Mask::default();
-        rasterizer.rasterize(&glyph, scale, &mut mask).unwrap();
+        rasterizer
+            .rasterize(&UNLIMITED, &glyph, scale, &mut mask)
+            .unwrap();
         mask
     };
     // A fill, then a glyph; a fill, then a fill at another width.
@@ -1899,6 +1922,7 @@ fn a_point_past_f64s_range_refuses_the_fill() {
     for (path, map) in cases {
         let mut work = Work::new(DEFAULT_FILL_WORK);
         let filled = Rasterizer::new().fill(
+            &UNLIMITED,
             path.iter().copied(),
             map,
             Rule::NonZero,
@@ -1928,6 +1952,7 @@ fn a_fill_past_its_edge_bound_is_refused_and_lets_its_room_go() {
     let mut rasterizer = Rasterizer::new();
     let mut work = Work::new(DEFAULT_FILL_WORK);
     let filled = rasterizer.fill(
+        &UNLIMITED,
         path.iter().copied(),
         &Affine::IDENTITY,
         Rule::NonZero,
@@ -1945,6 +1970,7 @@ fn a_fill_past_its_edge_bound_is_refused_and_lets_its_room_go() {
         let mut work = Work::new(DEFAULT_FILL_WORK);
         rasterizer
             .fill(
+                &UNLIMITED,
                 rect(2.0, 2.0, 6.0, 6.0),
                 &Affine::IDENTITY,
                 Rule::NonZero,
@@ -1966,6 +1992,7 @@ fn a_point_past_two_to_the_hundred_refuses_the_fill_and_one_at_it_fills() {
         let mut canvas = Canvas::new(region(0, 0, 16, 16));
         let mut work = Work::new(DEFAULT_FILL_WORK);
         let filled = Rasterizer::new().fill(
+            &UNLIMITED,
             path.iter().copied(),
             map,
             Rule::NonZero,
@@ -2049,6 +2076,7 @@ fn fill_into(
 ) -> Result<(), FillError> {
     let mut work = Work::new(DEFAULT_FILL_WORK);
     rasterizer.fill(
+        &UNLIMITED,
         path,
         &Affine::IDENTITY,
         Rule::NonZero,
@@ -2139,3 +2167,5 @@ fn a_narrow_clips_row_is_one_report() {
     let row: Vec<u8> = (9..17).map(|x| canvas.get(x, 3)).collect();
     assert_eq!(row, [0, 128, 255, 255, 255, 255, 191, 0]);
 }
+
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;

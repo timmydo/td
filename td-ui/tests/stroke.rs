@@ -109,6 +109,7 @@ fn stroke_by(
     let mut canvas = Canvas::new(area);
     let mut work = Work::new(DEFAULT_FILL_WORK);
     let stroked = Rasterizer::new().stroke(
+        &UNLIMITED,
         path.iter().copied(),
         map,
         stroke,
@@ -137,7 +138,15 @@ fn filled(polygons: &[&[(f64, f64)]], rule: Rule, area: Region) -> Canvas {
     let mut canvas = Canvas::new(area);
     let mut work = Work::new(DEFAULT_FILL_WORK);
     Rasterizer::new()
-        .fill(path, &Affine::IDENTITY, rule, area, &mut work, &mut canvas)
+        .fill(
+            &UNLIMITED,
+            path,
+            &Affine::IDENTITY,
+            rule,
+            area,
+            &mut work,
+            &mut canvas,
+        )
         .unwrap();
     canvas
 }
@@ -205,6 +214,45 @@ fn round_caps_add_a_disc_and_square_caps_a_square() {
     let square = stroked(&path, &pen(4.0, Join::Miter, Cap::Square), area);
     let expected = filled(&[&rect(2.0, 6.0, 14.0, 10.0)], Rule::NonZero, area);
     assert_alike(&square, &expected, 0);
+}
+
+#[test]
+fn square_dot_scratch_uses_the_stroke_callers_allowance() {
+    let area = region(0, 0, 16, 16);
+    let path = [Segment::Move((8.0, 8.0)), Segment::Close];
+    let pen = pen(4.0, Join::Miter, Cap::Square);
+    let expected = stroked(&path, &pen, area);
+    for attempts in 0..64 {
+        let mut raster = Rasterizer::new();
+        let draw = |raster: &mut Rasterizer, admission: &td_alloc::Alloc| {
+            let mut canvas = Canvas::new(area);
+            let mut work = Work::new(DEFAULT_FILL_WORK);
+            td_alloc::with_reservation_limit(0, || {
+                raster.stroke(
+                    admission,
+                    path,
+                    &Affine::IDENTITY,
+                    &pen,
+                    area,
+                    &mut work,
+                    &mut canvas,
+                )
+            })?;
+            Ok::<_, FillError>(canvas.alpha)
+        };
+        match draw(&mut raster, &td_alloc::Alloc::new(attempts)) {
+            Ok(alpha) => {
+                assert!(attempts > 0);
+                assert_eq!(alpha, expected.alpha);
+                return;
+            }
+            Err(error) => {
+                assert_eq!(error, FillError::Alloc);
+                assert_eq!(draw(&mut raster, &UNLIMITED).unwrap(), expected.alpha);
+            }
+        }
+    }
+    panic!("stroke did not complete within the test allowance");
 }
 
 #[test]
@@ -514,6 +562,7 @@ fn a_hostile_dash_pattern_is_refused_for_its_work_and_skipped_off_the_region() {
     let area = region(0, 0, 16, 16);
     let mut work = Work::new(1 << 20);
     let stroked = Rasterizer::new().stroke(
+        &UNLIMITED,
         line((-1e6, 8.0), (1e6, 8.0)),
         &Affine::IDENTITY,
         &wide,
@@ -640,6 +689,7 @@ fn a_butt_line_spends_its_work_exactly() {
     // The butt line one unit short, refused.
     let mut work = Work::new(butt - 1);
     let refused = Rasterizer::new().stroke(
+        &UNLIMITED,
         line((2.0, 4.0), (10.0, 4.0)),
         &Affine::IDENTITY,
         &pen(2.0, Join::Miter, Cap::Butt),
@@ -668,6 +718,7 @@ fn strokes_refused_or_finished_leave_the_scratch_clean_between_fills() {
         let mut canvas = Canvas::new(area);
         let mut work = Work::new(budget);
         let result = rasterizer.stroke(
+            &UNLIMITED,
             path.iter().copied(),
             &Affine::IDENTITY,
             &round,
@@ -692,6 +743,7 @@ fn strokes_refused_or_finished_leave_the_scratch_clean_between_fills() {
         ];
         rasterizer
             .fill(
+                &UNLIMITED,
                 polygon,
                 &Affine::IDENTITY,
                 Rule::NonZero,
@@ -776,6 +828,7 @@ fn a_stroke_past_the_edge_bound_is_refused_and_lets_its_room_go() {
     let mut rasterizer = Rasterizer::new();
     let mut work = Work::new(DEFAULT_FILL_WORK);
     let stroked = rasterizer.stroke(
+        &UNLIMITED,
         path,
         &Affine::IDENTITY,
         &pen(0.1, Join::Bevel, Cap::Butt),
@@ -1845,6 +1898,7 @@ fn a_stroke_holds_eight_fine_rows_of_twice_the_regions_width() {
         let mut work = Work::new(DEFAULT_FILL_WORK);
         rasterizer
             .stroke(
+                &UNLIMITED,
                 line((2.0, 1.0), (90.0, 1.0)),
                 &Affine::IDENTITY,
                 &pen(2.0, Join::Miter, Cap::Butt),
@@ -1995,6 +2049,7 @@ fn square_dots_held_for_a_direction_are_bounded() {
     ] {
         let mut work = Work::new(DEFAULT_FILL_WORK);
         let result = Rasterizer::new().stroke(
+            &UNLIMITED,
             path(dots),
             &Affine::IDENTITY,
             &square,
@@ -2334,6 +2389,7 @@ fn a_rasterizer_keeps_at_most_the_edges_its_caller_sets() {
     for (limit, want) in [(1000, Ok(())), (999, Err(FillError::Edges))] {
         let mut work = Work::new(DEFAULT_FILL_WORK);
         let filled = Rasterizer::new().with_edge_limit(limit).fill(
+            &UNLIMITED,
             path.iter().copied(),
             &Affine::IDENTITY,
             Rule::NonZero,
@@ -2345,6 +2401,7 @@ fn a_rasterizer_keeps_at_most_the_edges_its_caller_sets() {
     }
     let mut work = Work::new(DEFAULT_FILL_WORK);
     let stroked = Rasterizer::new().with_edge_limit(1000).stroke(
+        &UNLIMITED,
         path.iter().copied(),
         &Affine::IDENTITY,
         &pen(0.5, Join::Bevel, Cap::Butt),
@@ -2362,6 +2419,7 @@ fn a_rasterizer_keeps_at_most_the_edges_its_caller_sets() {
     for (count, want) in [(250, Ok(())), (251, Err(FillError::Edges))] {
         let mut work = Work::new(DEFAULT_FILL_WORK);
         let result = Rasterizer::new().with_edge_limit(1000).stroke(
+            &UNLIMITED,
             dots(count),
             &Affine::IDENTITY,
             &pen(1.0, Join::Miter, Cap::Square),
@@ -2383,6 +2441,7 @@ fn a_rasterizers_scratch_stays_within_its_bound() {
         let area = region(0, 0, width, 64);
         let mut work = Work::new(DEFAULT_FILL_WORK);
         let filled = rasterizer.fill(
+            &UNLIMITED,
             path.iter().copied(),
             &Affine::IDENTITY,
             Rule::NonZero,
@@ -2395,6 +2454,7 @@ fn a_rasterizers_scratch_stays_within_its_bound() {
         assert!(rasterizer.held_bytes() <= bound, "{width}");
         let mut work = Work::new(DEFAULT_FILL_WORK);
         let _ = rasterizer.stroke(
+            &UNLIMITED,
             path.iter().copied(),
             &Affine::IDENTITY,
             &pen(0.5, Join::Bevel, Cap::Butt),
@@ -2429,6 +2489,7 @@ fn a_rasterizers_scratch_reaches_its_bound_exactly() {
         bottom: 8192.0,
     };
     let stroked = rasterizer.stroke_within(
+        &UNLIMITED,
         dots,
         &Affine::IDENTITY,
         &pen(1.0, Join::Miter, Cap::Square),
@@ -2450,6 +2511,7 @@ fn a_rasterizers_scratch_reaches_its_bound_exactly() {
     saw.push(Segment::Close);
     let mut work = Work::new(DEFAULT_FILL_WORK);
     let filled = rasterizer.fill(
+        &UNLIMITED,
         saw,
         &Affine::IDENTITY,
         Rule::NonZero,
@@ -2496,6 +2558,7 @@ fn a_rasterizer_keeps_room_for_4096_held_dots_and_lets_more_go() {
             .chain([Segment::Move((0.0, -80.0)), Segment::Line((9.0, -80.0))]);
         let mut work = Work::new(DEFAULT_FILL_WORK);
         let stroked = rasterizer.stroke(
+            &UNLIMITED,
             dots,
             &Affine::IDENTITY,
             &pen(1.0, Join::Miter, Cap::Square),
@@ -2515,6 +2578,7 @@ fn stroked_within(path: &[Segment], stroke: &Stroke<'_>, area: Region, clip: Cli
     let mut canvas = Canvas::new(area);
     let mut work = Work::new(DEFAULT_FILL_WORK);
     let stroked = Rasterizer::new().stroke_within(
+        &UNLIMITED,
         path.iter().copied(),
         &Affine::IDENTITY,
         stroke,
@@ -2770,6 +2834,7 @@ fn a_stroke_within_a_clip_holding_its_region_is_as_with_none() {
             let mut work = Work::new(DEFAULT_FILL_WORK);
             Rasterizer::new()
                 .stroke_within(
+                    &UNLIMITED,
                     path.iter().copied(),
                     &Affine::IDENTITY,
                     pen,
@@ -2811,6 +2876,7 @@ fn a_clipped_stroke_after_a_fill_whose_side_fell_on_a_whole_cell_is_as_from_new(
         let mut work = Work::new(DEFAULT_FILL_WORK);
         rasterizer
             .stroke_within(
+                &UNLIMITED,
                 path.iter().copied(),
                 &Affine::IDENTITY,
                 &pen,
@@ -2827,6 +2893,7 @@ fn a_clipped_stroke_after_a_fill_whose_side_fell_on_a_whole_cell_is_as_from_new(
     let mut work = Work::new(DEFAULT_FILL_WORK);
     shared
         .fill_within(
+            &UNLIMITED,
             square.iter().copied(),
             &Affine::IDENTITY,
             Rule::NonZero,
@@ -2851,6 +2918,7 @@ fn a_clipped_stroke_is_charged_its_fine_rows_and_its_cut_rows() {
         let mut work = Work::new(DEFAULT_FILL_WORK);
         Rasterizer::new()
             .stroke_within(
+                &UNLIMITED,
                 path.iter().copied(),
                 &Affine::IDENTITY,
                 &pen,
@@ -2921,6 +2989,7 @@ fn a_narrow_clips_stroked_row_is_one_report() {
     let mut work = Work::new(DEFAULT_FILL_WORK);
     Rasterizer::new()
         .stroke_within(
+            &UNLIMITED,
             line((-5.0, 4.0), (40.0, 4.0)),
             &Affine::IDENTITY,
             &pen(20.0, Join::Miter, Cap::Butt),
@@ -2940,3 +3009,5 @@ fn a_narrow_clips_stroked_row_is_one_report() {
     let row: Vec<u8> = (9..17).map(|x| canvas.get(x, 3)).collect();
     assert_eq!(row, [0, 128, 255, 255, 255, 255, 191, 0]);
 }
+
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;

@@ -1266,6 +1266,7 @@ fn a_mixed_span_masks_within_its_rectangle_alone() {
     let mut counted = Counted(0);
     Rasterizer::new()
         .fill_within(
+            &UNLIMITED,
             drawing.segments(shape.path).iter().map(td),
             &Affine::IDENTITY,
             td_ui::coverage::Rule::NonZero,
@@ -1645,6 +1646,7 @@ fn a_stroke_is_td_uis_under_the_fitted_map() {
     let mut work = Work::new(DEFAULT_FILL_WORK);
     Rasterizer::new()
         .stroke(
+            &UNLIMITED,
             path,
             &map,
             &stroke,
@@ -1702,6 +1704,7 @@ fn a_strokes_opacity_dashes_and_miters_are_td_uis_under_its_map() {
     let mut work = Work::new(DEFAULT_FILL_WORK);
     Rasterizer::new()
         .stroke(
+            &UNLIMITED,
             drawing.segments(first_shape(&drawing).path).iter().map(td),
             &map,
             &pen,
@@ -1949,6 +1952,7 @@ fn filled(drawing: &Drawing, span: td_svg::Span, evenodd: bool, within: Region) 
     };
     Rasterizer::new()
         .fill(
+            &UNLIMITED,
             drawing.segments(span).iter().map(td),
             &Affine::IDENTITY,
             rule,
@@ -2114,6 +2118,7 @@ fn a_stroke_spends_what_td_ui_charges_and_its_cells() {
     };
     Rasterizer::new()
         .stroke(
+            &UNLIMITED,
             drawing.segments(shape.path).iter().map(td),
             &Affine::IDENTITY,
             &pen,
@@ -2266,6 +2271,7 @@ fn boxed_work(
     let mut counted = Counted(0);
     Rasterizer::new()
         .fill_within(
+            &UNLIMITED,
             drawing.segments(shape.path).iter().map(td),
             &Affine::IDENTITY,
             td_ui::coverage::Rule::NonZero,
@@ -2871,6 +2877,46 @@ fn transparent_canvas_uses_the_paint_term() {
     panic!("paint did not complete within the reservation sweep");
 }
 
+#[test]
+fn clipped_fills_strokes_and_masks_spend_the_paint_term() {
+    let drawing = read(
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>
+          <defs>
+            <clipPath id='box'><rect x='2.5' y='3.5' width='17.75' height='16'/></clipPath>
+            <clipPath id='disc'><circle cx='12' cy='12' r='6.75'/></clipPath>
+          </defs>
+          <g clip-path='url(#box)'>
+            <path d='M0 0 L24 9 L0 24 Z' fill='red'/>
+            <path d='M0 20 L24 6 M8 8 L8 8' fill='none' stroke='blue'
+              stroke-width='2' stroke-linecap='square'/>
+          </g>
+          <path clip-path='url(#disc)' d='M7 7 L19 12 L8 18 Z' fill='green'/>
+        </svg>",
+    );
+    let expected = drawn(&drawing, 24, 24);
+    assert!(expected.bgra.iter().any(|&b| b != 0));
+    for attempts in 0..128 {
+        let term = Budget::with_reservation_limit(64 << 20, attempts).unwrap();
+        let mut work = WORK;
+        let finished = td_alloc::with_reservation_limit(0, || {
+            match paint(&drawing, 24, 24, &term, &mut work, &AtomicBool::new(false)) {
+                Ok(image) => {
+                    assert_eq!(image.bgra.as_slice(), expected.bgra.as_slice());
+                    true
+                }
+                Err(Error::Memory) => false,
+                Err(other) => panic!("unexpected paint refusal: {other:?}"),
+            }
+        });
+        assert_eq!(term.used(), Budget::metadata_bytes());
+        if finished {
+            assert!(attempts > 1);
+            return;
+        }
+    }
+    panic!("clipped drawing did not finish within the reservation sweep");
+}
+
 /// `paint_onto` fits the drawing to a fractional box and stretches the
 /// box onto whole pixels per axis, its viewBox mapped before the stretch:
 /// a box filled edge to edge fills every pixel, where `paint` at those
@@ -2921,3 +2967,5 @@ fn paint_onto_stretches_a_fractional_box_onto_whole_pixels() {
         assert!(fitted.iter().any(|a| *a < 255), "{markup}");
     }
 }
+
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;

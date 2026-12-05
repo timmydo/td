@@ -206,7 +206,7 @@ fn a_real_outline_rasterizes_through_the_font() {
     font.outline(2, &mut outline).unwrap();
     let mut mask = Mask::default();
     Rasterizer::new()
-        .rasterize(&outline, 0.01, &mut mask)
+        .rasterize(&UNLIMITED, &outline, 0.01, &mut mask)
         .unwrap();
     assert_eq!(
         (mask.width, mask.height, mask.left, mask.top),
@@ -635,3 +635,5 @@ fn the_component_budget_offsets_and_overlap_flags_are_exact() {
         assert_eq!(outline.points().len(), 4);
     }
 }
+
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;

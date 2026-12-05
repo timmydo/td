@@ -1782,8 +1782,9 @@ limit, at three widths, and every part at its most to the byte, the bound that a
 the most a part holds while it moves; room for exactly 16384 edges kept
 after a fill and more let go, also after one that finished across bands,
 and for exactly 4096 held dots after a stroke and more let go;
-scratch the allocator refuses at each reservation, for a glyph and a
-fill, refusing with the mask untouched and covering alike on a retry;
+scratch refused by the caller's reservation allowance at each growth for
+a glyph, fill or square-capped stroke, with an unchanged glyph mask on
+refusal and identical coverage on retry;
 and a fill, finished or refused, leaving the scratch clean for the glyph
 or fill after it. `tests/coverage_pins.rs` pins glyph coverage byte for
 byte (see "Reader and coverage"). `tests/stroke.rs` holds strokes to the
@@ -4236,6 +4237,9 @@ fits, scaled about the pen, so its ink stays inside what the outline
 spans at full scale, inside its advance where the outline is and inside
 `prose`'s reach (see "Sizes"). Both the rasterizer and the outline are
 reused, so a steady state allocates nothing.
+The coverage call takes the caller's reservation policy for the mask
+and all rasterizer scratch, including stroke dots. Spare capacity costs
+no attempt. The face and prose convenience paths use unlimited attempts.
 
 One accumulator serves glyphs and fills. A glyph is covered in one band
 of its whole grid, at most 514 by 512 cells, each edge added as it is

@@ -42,7 +42,7 @@ fn main() -> Result<()> {
             let start = Instant::now();
             for outline in &outlines {
                 // A refusal is timed as the work it did.
-                let _ = rasterizer.rasterize(outline, scale, &mut mask);
+                let _ = rasterizer.rasterize(&UNLIMITED, outline, scale, &mut mask);
                 std::hint::black_box(&mask);
             }
             start.elapsed()
@@ -108,3 +108,5 @@ fn seeded(count: usize) -> Result<Vec<Outline>> {
     }
     Ok(outlines)
 }
+
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;

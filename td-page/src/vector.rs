@@ -908,6 +908,7 @@ impl<'a> Painter<'a> {
                 let budget = (*self.work).min(DEFAULT_FILL_WORK);
                 let mut work = Work::new(budget);
                 let filled = self.rasterizer.fill_within(
+                    self.term,
                     segments.iter().map(td_segment),
                     &map,
                     rule(fill.rule),
@@ -974,6 +975,7 @@ impl<'a> Painter<'a> {
         let mut work = Work::new(budget);
         let segments = self.drawing.segments(shape.path);
         let stroked = self.rasterizer.stroke_within(
+            self.term,
             segments.iter().map(td_segment),
             map,
             &pen,
@@ -1116,6 +1118,7 @@ impl<'a> Painter<'a> {
                     rect,
                 };
                 let filled = self.rasterizer.fill(
+                    self.term,
                     self.drawing.segments(shape.path).iter().map(td_segment),
                     &map,
                     rule(shape.rule),

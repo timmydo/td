@@ -224,10 +224,7 @@ pub fn extend_from_slice_in<T: Copy>(
     Ok(())
 }
 
-pub fn resize<T: Copy>(out: &mut Vec<T>, len: usize, value: T) -> Result<(), Error> {
-    resize_in(&ScopedReservations, out, len, value)
-}
-
+/// Resize under the caller's allowance. Truncation and spare capacity are free.
 pub fn resize_in<T: Copy>(
     admission: &(impl Reservations + ?Sized),
     out: &mut Vec<T>,
@@ -466,8 +463,8 @@ mod tests {
         with_reservation_limit(0, || {
             push(&mut bytes, 1u8).unwrap();
             extend_from_slice(&mut bytes, &[2, 3]).unwrap();
-            resize(&mut bytes, 8, 4).unwrap();
-            resize(&mut bytes, 1, 0).unwrap();
+            resize_in(&Alloc::new(0), &mut bytes, 8, 4).unwrap();
+            resize_in(&Alloc::new(0), &mut bytes, 1, 0).unwrap();
             let mut zst = Vec::new();
             push(&mut zst, ()).unwrap();
             assert_eq!(zst.len(), 1);
@@ -543,7 +540,7 @@ mod tests {
             }
         }
         let mut values = filled(2, Value).unwrap();
-        resize(&mut values, 3, Value).unwrap();
+        resize_in(&Alloc::new(0), &mut values, 3, Value).unwrap();
         extend_from_slice(&mut values, &[Value]).unwrap();
         assert_eq!(copy(&values).unwrap().len(), 4);
     }

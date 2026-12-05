@@ -257,8 +257,10 @@ impl Rasterizer {
     /// A width, limit, offset or dash that is not finite, a negative
     /// width or dash, or a limit below 1 refuses the stroke,
     /// `FillError::Size`, as does a point that is not finite.
+    #[allow(clippy::too_many_arguments)]
     pub fn stroke(
         &mut self,
+        admission: &dyn crate::allocation::Reservations,
         path: impl IntoIterator<Item = Segment>,
         map: &Affine,
         stroke: &Stroke<'_>,
@@ -266,7 +268,7 @@ impl Rasterizer {
         work: &mut Work,
         out: &mut impl Spans,
     ) -> Result<(), FillError> {
-        self.stroke_within(path, map, stroke, region, None, work, out)
+        self.stroke_within(admission, path, map, stroke, region, None, work, out)
     }
 
     /// `stroke`, and with `clip` only within it, exactly, as
@@ -275,6 +277,7 @@ impl Rasterizer {
     #[allow(clippy::too_many_arguments)]
     pub fn stroke_within(
         &mut self,
+        admission: &dyn crate::allocation::Reservations,
         path: impl IntoIterator<Item = Segment>,
         map: &Affine,
         stroke: &Stroke<'_>,
@@ -384,6 +387,7 @@ impl Rasterizer {
         let covered = if scale < 1.0 {
             let mut scaled_out = Scaled { out, scale };
             self.cover(
+                admission,
                 &scaled,
                 Cells::Fine,
                 region,
@@ -393,7 +397,16 @@ impl Rasterizer {
                 draw,
             )
         } else {
-            self.cover(&scaled, Cells::Fine, region, clip, work, out, draw)
+            self.cover(
+                admission,
+                &scaled,
+                Cells::Fine,
+                region,
+                clip,
+                work,
+                out,
+                draw,
+            )
         };
         dots.clear();
         if dots.capacity() <= RETAINED_DOTS {
@@ -1282,7 +1295,11 @@ impl Walker<'_, '_, '_> {
                         if self.dots.len() >= self.pen.flat.edge_limit() / 4 {
                             return Err(FillError::Edges);
                         }
-                        crate::allocation::push(&mut self.dots, self.start)?;
+                        crate::allocation::push_in(
+                            self.pen.flat.admission,
+                            &mut self.dots,
+                            self.start,
+                        )?;
                     }
                 }
             }

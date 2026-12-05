@@ -11,7 +11,7 @@ reservation scope.
 
 `reserve` and `reserve_exact` take additional elements relative to the
 vector's length. They check existing capacity before reserving. `push`,
-`extend_from_slice`, `resize`, `filled`, `copy`, and `with_capacity` reserve
+`extend_from_slice`, `resize_in`, `filled`, `copy`, and `with_capacity` reserve
 before any operation that can grow storage. A failed reservation preserves
 the vector's existing elements. `push` consumes its argument even on
 failure; constructing it and running its destructor remain the caller's

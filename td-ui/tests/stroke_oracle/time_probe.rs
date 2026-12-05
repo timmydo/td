@@ -265,7 +265,15 @@ fn spend(
 ) -> (Result<(), FillError>, u64, f64) {
     let mut work = Work::new(budget);
     let started = Instant::now();
-    let result = Rasterizer::new().stroke(path, &map, &stroke, area, &mut work, &mut Nothing);
+    let result = Rasterizer::new().stroke(
+        &UNLIMITED,
+        path,
+        &map,
+        &stroke,
+        area,
+        &mut work,
+        &mut Nothing,
+    );
     (
         result,
         budget - work.left(),
@@ -553,3 +561,5 @@ fn ten_million_held_dots_are_bounded() {
         "{grown:.0} MiB held for dots awaiting a direction"
     );
 }
+
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;

@@ -193,6 +193,7 @@ pub fn stroke_by(
     let mut canvas = Canvas::new(area);
     let mut work = Work::new(DEFAULT_FILL_WORK);
     let stroked = Rasterizer::new().stroke(
+        &UNLIMITED,
         path.iter().copied(),
         map,
         stroke,
@@ -1155,3 +1156,5 @@ pub fn user_for(map: &Affine, d: P) -> (f32, f32) {
     let p = inverse(map)(d);
     (p.0 as f32, p.1 as f32)
 }
+
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;

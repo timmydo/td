@@ -76,6 +76,8 @@ fn next_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+static GLYPH_ADMISSION: crate::allocation::Alloc = crate::allocation::Alloc::UNLIMITED;
+
 impl Face {
     /// Parses each style and derives the cell from the regular one: the
     /// rounded advance of `0` (else `M`) wide, the rounded ascender to the
@@ -364,7 +366,7 @@ impl Face {
                         .and_then(|glyph| {
                             font.outline(glyph, outline).ok()?;
                             rasterizer
-                                .rasterize(outline, fitted(outline, *scale), mask)
+                                .rasterize(&GLYPH_ADMISSION, outline, fitted(outline, *scale), mask)
                                 .ok()
                         })
                         .is_some()
