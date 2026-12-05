@@ -59,6 +59,8 @@ const DEFAULT_COLS: u16 = 80;
 /// one page the whole file.
 const MIN_ROWS: u16 = 2;
 const MAX_ROWS: u16 = 1000;
+// One row is reserved for the prompt.
+const MAX_PAGE: usize = MAX_ROWS as usize - 1;
 
 /// Copy buffer for the non-terminal path. One page of memory, so the promise of
 /// constant memory holds for a file of any size.
@@ -286,7 +288,9 @@ impl Screen {
     /// Rows of text: one is kept for the prompt, and never zero however small the
     /// screen.
     fn page(self) -> usize {
-        usize::from(self.rows).saturating_sub(1).max(1)
+        usize::from(self.rows.min(MAX_ROWS))
+            .saturating_sub(1)
+            .max(1)
     }
 
     fn width(self) -> usize {
@@ -939,15 +943,28 @@ impl<R: Read> View<R> {
 
 /// Buffers reused by every page, so moving about allocates nothing once they
 /// have grown to fit.
-#[derive(Default)]
 struct Work {
     line: Vec<u8>,
     breaks: Vec<usize>,
-    ring: Vec<Pos>,
+    ring: [Pos; MAX_PAGE],
     matches: Vec<(usize, usize)>,
     plain: Vec<u8>,
     map: Vec<usize>,
     frame: Vec<u8>,
+}
+
+impl Default for Work {
+    fn default() -> Self {
+        Self {
+            line: Vec::new(),
+            breaks: Vec::new(),
+            ring: [Pos { line: 0, row: 0 }; MAX_PAGE],
+            matches: Vec::new(),
+            plain: Vec::new(),
+            map: Vec::new(),
+            frame: Vec::new(),
+        }
+    }
 }
 
 /// Read the line at `at` and lay it out. `None` at the end.
@@ -992,8 +1009,6 @@ fn settle<R: Read>(view: &mut View<R>, work: &mut Work, screen: Screen) -> io::R
 fn forward<R: Read>(view: &mut View<R>, work: &mut Work, n: u64, screen: Screen) -> io::Result<()> {
     let page = screen.page();
     let cols = screen.width();
-    work.ring.clear();
-    allocation::resize(&mut work.ring, page, view.top).map_err(out_of_memory)?;
     let need = n.saturating_add(page as u64);
     let mut seen = 0u64;
     let mut target = view.top;
@@ -1799,7 +1814,7 @@ fn page_files<R: Read, W: Write, C: BufRead>(
     }
     let mut line = Vec::new();
     put(&mut line, typed_ahead)?;
-    let session = Session {
+    let mut session = Session {
         files,
         current,
         out,
@@ -1824,7 +1839,7 @@ fn page_files<R: Read, W: Write, C: BufRead>(
 }
 
 impl<R: Read, W: Write, C: BufRead> Session<'_, R, W, C> {
-    fn run(mut self) -> io::Result<u8> {
+    fn run(&mut self) -> io::Result<u8> {
         let mut redraw = true;
         let mut count: Option<u64> = None;
         let result = loop {
@@ -3096,6 +3111,34 @@ mod tests {
         let mut line = Vec::new();
         line_at(&mut view.store, view.top.line, &mut line).unwrap();
         line
+    }
+
+    #[test]
+    fn the_largest_page_wraps_the_position_ring_and_a_smaller_page_reuses_it() {
+        let input = numbered(3000);
+        let mut view = View::new(Store::spool(fake(&input, false), 1));
+        let mut work = Work::default();
+        let screen = Screen {
+            rows: MAX_ROWS,
+            cols: 80,
+        };
+        assert_eq!(
+            Screen {
+                rows: u16::MAX,
+                ..screen
+            }
+            .page(),
+            MAX_PAGE
+        );
+        // Load the spool and warm the line buffers with a small viewport.
+        forward(&mut view, &mut work, 4000, SMALL).unwrap();
+        view.top = Pos { line: 0, row: 0 };
+        allocation::with_reservation_limit(0, || forward(&mut view, &mut work, 4000, screen))
+            .unwrap();
+        assert_eq!(top_line(&mut view), b"line2002\n");
+        allocation::with_reservation_limit(0, || forward(&mut view, &mut work, 4000, SMALL))
+            .unwrap();
+        assert_eq!(top_line(&mut view), b"line2996\n");
     }
 
     #[test]
