@@ -904,6 +904,12 @@ impl FreeSet {
         }
         let old_pages = self.pages.len() as u64;
         let pages = page_count(blocks);
+        self.dirty_pages
+            .make_room(&td_alloc::ScopedReservations, pages)?;
+        let extra = usize::try_from(pages)
+            .map_err(|_| Error::Alloc)?
+            .saturating_sub(self.pages.len());
+        td_alloc::reserve_exact(&mut self.pages, extra)?;
         let FreeSet {
             live,
             busy,
@@ -921,12 +927,13 @@ impl FreeSet {
             &mut *closed,
             &mut *group_bulk,
         ] {
-            bits.make_room(blocks)?;
+            bits.make_room(&td_alloc::ScopedReservations, blocks)?;
         }
         for bits in [live, busy, reserved, bulk, closed, group_bulk] {
             bits.set_len(blocks)?;
         }
-        td_alloc::resize(
+        td_alloc::resize_in(
+            &td_alloc::Alloc::new(0),
             &mut self.pages,
             usize::try_from(pages).map_err(|_| Error::Alloc)?,
             Pointer::NULL,
@@ -1350,6 +1357,21 @@ mod tests {
             FreeSet::load(&s, root, 4000, 10),
             Err(Error::Corrupt(_))
         ));
+    }
+
+    #[test]
+    fn a_detached_set_reserves_all_growth_before_publishing() {
+        for attempts in 0..8 {
+            let mut free = FreeSet::detached().unwrap();
+            assert_eq!(
+                td_alloc::with_reservation_limit(attempts, || free.grow(128)),
+                Err(Error::Alloc)
+            );
+            assert_eq!(free.blocks(), 0);
+            assert!(free.pages.is_empty() && free.live.words().is_empty());
+            free.grow(128).unwrap();
+            assert_eq!(free.blocks(), 128);
+        }
     }
 
     #[test]

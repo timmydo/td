@@ -104,7 +104,7 @@ before allocating their single exact-capacity backing store.
 
 For operations that still use a thread-scoped limit, `ScopedReservations`
 selects that policy explicitly when entering a converted helper.
-The vector reserve helpers, `push_in`, `extend_from_slice_in`,
+The vector reserve helpers, `resize_in`, `push_in`, `extend_from_slice_in`,
 `string_in`, `reserve_string_in`, `push_str_in` and `format_in` consult the caller's policy when capacity
 must grow. A formatter that returns an error after a refused write keeps
 the allocation error.

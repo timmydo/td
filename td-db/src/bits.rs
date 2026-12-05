@@ -1,6 +1,7 @@
 //! A bitmap whose storage is allocated up front and grown only on
 //! request, through td-alloc.
 
+#[derive(Default)]
 pub(crate) struct Bits {
     words: Vec<u64>,
     len: u64,
@@ -16,14 +17,18 @@ impl Bits {
 
     /// Reserve room to grow to `len` bits, so a later `set_len` to at most
     /// `len` cannot fail.
-    pub(crate) fn make_room(&mut self, len: u64) -> Result<(), td_alloc::Error> {
+    pub(crate) fn make_room(
+        &mut self,
+        admission: &(impl td_alloc::Reservations + ?Sized),
+        len: u64,
+    ) -> Result<(), td_alloc::Error> {
         let need = words(len)?.saturating_sub(self.words.len());
-        td_alloc::reserve_exact(&mut self.words, need)
+        td_alloc::reserve_vec_exact(admission, &mut self.words, need)
     }
 
-    /// Grow or truncate to `len` bits; new bits are clear.
+    /// Set the length within reserved storage; new bits are clear.
     pub(crate) fn set_len(&mut self, len: u64) -> Result<(), td_alloc::Error> {
-        td_alloc::resize(&mut self.words, words(len)?, 0)?;
+        td_alloc::resize_in(&td_alloc::Alloc::new(0), &mut self.words, words(len)?, 0)?;
         self.len = len;
         // Clear the bits past `len` in the last word.
         if let Some(last) = self.words.last_mut() {
@@ -219,6 +224,8 @@ mod tests {
         }
         b.set_len(66).unwrap();
         assert_eq!(b.count(), 66);
+        assert!(b.set_len(300).is_err());
+        b.make_room(&td_alloc::Alloc::new(1), 300).unwrap();
         b.set_len(300).unwrap();
         assert!(b.get(65) && !b.get(66));
         assert!(!b.get(250));

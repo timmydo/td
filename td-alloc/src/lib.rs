@@ -225,7 +225,16 @@ pub fn extend_from_slice_in<T: Copy>(
 }
 
 pub fn resize<T: Copy>(out: &mut Vec<T>, len: usize, value: T) -> Result<(), Error> {
-    reserve_exact(out, len.saturating_sub(out.len()))?;
+    resize_in(&ScopedReservations, out, len, value)
+}
+
+pub fn resize_in<T: Copy>(
+    admission: &(impl Reservations + ?Sized),
+    out: &mut Vec<T>,
+    len: usize,
+    value: T,
+) -> Result<(), Error> {
+    reserve_vec_exact(admission, out, len.saturating_sub(out.len()))?;
     out.resize_with(len, || value);
     Ok(())
 }
@@ -410,6 +419,28 @@ mod tests {
             Err(Error)
         );
         assert_eq!(overflow.admit_allocation(), Err(Error));
+    }
+
+    #[test]
+    fn resizing_uses_the_caller_only_for_new_capacity() {
+        with_reservation_limit(0, || {
+            let one = Alloc::new(1);
+            let policy: &dyn Reservations = &one;
+            let mut bytes = Vec::new();
+            resize_in(policy, &mut bytes, 8, 7u8).unwrap();
+            let too_many = bytes.capacity() + 1;
+            assert_eq!(resize_in(policy, &mut bytes, too_many, 0), Err(Error));
+            assert_eq!(bytes, [7; 8]);
+            resize_in(policy, &mut bytes, 3, 0).unwrap();
+            resize_in(policy, &mut bytes, 5, 1).unwrap();
+            assert_eq!(bytes, [7, 7, 7, 1, 1]);
+            resize_in(policy, &mut Vec::new(), 4, ()).unwrap();
+
+            let overflow = Alloc::new(1);
+            assert_eq!(resize_in(&overflow, &mut bytes, usize::MAX, 0), Err(Error));
+            assert_eq!(bytes, [7, 7, 7, 1, 1]);
+            assert_eq!(overflow.admit_allocation(), Err(Error));
+        });
     }
 
     #[test]

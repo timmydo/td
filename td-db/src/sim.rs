@@ -176,6 +176,7 @@ fn copy_unit(to: &mut [u8], from: &[u8], unit: u64) {
 }
 
 struct State {
+    admission: td_alloc::Alloc,
     durable: Vec<u8>,
     current: Vec<u8>,
     /// The size a crash leaves; `current` may be longer after an
@@ -293,15 +294,15 @@ impl State {
         walk_unsynced(&self.dirty, &self.doomed, &self.last_write, &mut f);
     }
 
-    /// Resize everything to `size`; `make_room` first if growing must not
-    /// fail part way.
+    /// Publish a size that already fits every buffer.
     fn set_size(&mut self, size: u64) -> Result<(), td_alloc::Error> {
         let bytes = usize::try_from(size).map_err(|_| td_alloc::Error)?;
         let unit_count = size.div_ceil(UNIT64);
         let units = usize::try_from(unit_count).map_err(|_| td_alloc::Error)?;
-        td_alloc::resize(&mut self.durable, bytes, 0)?;
-        td_alloc::resize(&mut self.current, bytes, 0)?;
-        td_alloc::resize(&mut self.last_write, units, 0)?;
+        let reserved = td_alloc::Alloc::new(0);
+        td_alloc::resize_in(&reserved, &mut self.durable, bytes, 0)?;
+        td_alloc::resize_in(&reserved, &mut self.current, bytes, 0)?;
+        td_alloc::resize_in(&reserved, &mut self.last_write, units, 0)?;
         for bits in [&mut self.dirty, &mut self.doomed, &mut self.bad] {
             bits.set_len(unit_count)?;
         }
@@ -314,11 +315,23 @@ impl State {
         let units = usize::try_from(unit_count).map_err(|_| td_alloc::Error)?;
         let (durable, current) = (self.durable.len(), self.current.len());
         let last_write = self.last_write.len();
-        td_alloc::reserve_exact(&mut self.durable, bytes.saturating_sub(durable))?;
-        td_alloc::reserve_exact(&mut self.current, bytes.saturating_sub(current))?;
-        td_alloc::reserve_exact(&mut self.last_write, units.saturating_sub(last_write))?;
+        td_alloc::reserve_vec_exact(
+            &self.admission,
+            &mut self.durable,
+            bytes.saturating_sub(durable),
+        )?;
+        td_alloc::reserve_vec_exact(
+            &self.admission,
+            &mut self.current,
+            bytes.saturating_sub(current),
+        )?;
+        td_alloc::reserve_vec_exact(
+            &self.admission,
+            &mut self.last_write,
+            units.saturating_sub(last_write),
+        )?;
         for bits in [&mut self.dirty, &mut self.doomed, &mut self.bad] {
-            bits.make_room(unit_count)?;
+            bits.make_room(&self.admission, unit_count)?;
         }
         Ok(())
     }
@@ -333,14 +346,25 @@ impl SimStorage {
     /// Zeroed, durable storage of `size` bytes that may extend to
     /// `capacity`. Allocation refusal is reported as `NoSpace`.
     pub fn new(size: u64, capacity: u64, seed: u64) -> Result<Self, IoError> {
+        Self::with_admission(size, capacity, seed, td_alloc::Alloc::UNLIMITED)
+    }
+
+    /// Use one reservation allowance for construction and every extension.
+    pub fn with_admission(
+        size: u64,
+        capacity: u64,
+        seed: u64,
+        admission: td_alloc::Alloc,
+    ) -> Result<Self, IoError> {
         let refused = |_| alloc_refused(IoOp::Extend);
         let mut st = State {
+            admission,
             durable: Vec::new(),
             current: Vec::new(),
             durable_size: size,
-            dirty: Bits::new(0).map_err(refused)?,
-            doomed: Bits::new(0).map_err(refused)?,
-            bad: Bits::new(0).map_err(refused)?,
+            dirty: Bits::default(),
+            doomed: Bits::default(),
+            bad: Bits::default(),
             last_write: Vec::new(),
             capacity: capacity.max(size),
             rng: Rng::new(seed),
@@ -352,6 +376,7 @@ impl SimStorage {
             off: false,
             stats: SimStats::default(),
         };
+        st.make_room(size).map_err(refused)?;
         st.set_size(size).map_err(refused)?;
         Ok(Self {
             state: Mutex::new(st),
@@ -929,20 +954,43 @@ mod tests {
 
     #[test]
     fn extend_refused_by_the_allocator_changes_nothing() {
-        for limit in 0..16 {
-            let s = SimStorage::new(1024, 1 << 20, 1).unwrap();
-            s.write_at(&[5; 4], 0).unwrap();
-            let r = td_alloc::with_reservation_limit(limit, || s.extend_to(1 << 20));
-            match r {
-                Ok(()) => assert_eq!(s.size().unwrap(), 1 << 20),
-                Err(e) => {
-                    assert_eq!(e.kind, IoKind::NoSpace);
-                    assert_eq!(s.size().unwrap(), 1024);
-                    assert_eq!(s.stats().unwrap().syncs, 0);
+        td_alloc::with_reservation_limit(0, || {
+            SimStorage::new(1024, 4096, 1)
+                .unwrap()
+                .extend_to(4096)
+                .unwrap();
+        });
+        // Two images, write order and three bitmaps grow once at each size.
+        for attempts in 0..=12 {
+            td_alloc::with_reservation_limit(0, || {
+                let disk =
+                    SimStorage::with_admission(1024, 1 << 20, 1, td_alloc::Alloc::new(attempts));
+                if attempts < 6 {
+                    assert!(matches!(disk, Err(e) if e.kind == IoKind::NoSpace));
+                    return;
                 }
-            }
-            s.crash_with(|_| Fate::Keep).unwrap();
-            assert_eq!(read(&s, 0, 4), vec![5; 4]);
+                let disk = disk.unwrap();
+                disk.write_at(&[5; 4], 0).unwrap();
+                disk.power_off_after(1).unwrap();
+                let result = std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| td_alloc::with_reservation_limit(0, || disk.extend_to(1 << 20)))
+                        .join()
+                        .unwrap()
+                });
+                if attempts == 12 {
+                    result.unwrap();
+                    assert_eq!(disk.size().unwrap(), 1 << 20);
+                    assert_eq!(disk.stats().unwrap().syncs, 1);
+                } else {
+                    assert_eq!(result.unwrap_err().kind, IoKind::NoSpace);
+                    assert_eq!(disk.size().unwrap(), 1024);
+                    assert_eq!(disk.stats().unwrap().syncs, 0);
+                    disk.write_at(&[9; 4], 512).unwrap();
+                }
+                disk.crash_with(|_| Fate::Keep).unwrap();
+                assert_eq!(read(&disk, 0, 4), vec![5; 4]);
+            });
         }
     }
 

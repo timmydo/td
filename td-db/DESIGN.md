@@ -3670,6 +3670,12 @@ real threads.
 
 ### Simulated storage
 
+A simulated disk owns its reservation allowance. `SimStorage::new`
+allows unlimited attempts, and `with_admission` accepts the caller's
+allowance for construction and all later extensions. Both byte images,
+the write order and the three bitmaps reserve before the disk changes
+size or spends a scheduled operation. Refusal reports `NoSpace`.
+
 `SimStorage` keeps, per 512-byte unit, the durable bytes and the
 latest unsynced write. Faults, all seeded or scheduled: at a crash each
 unsynced unit is independently kept, dropped or replaced by garbage,
