@@ -4051,9 +4051,13 @@ Preamble/epilogue stay in raw extents but never become children. An opening
 followed immediately by another delimiter yields an empty child, clamping
 the ending at its start. Missing closes end the last child at enclosing
 extent EOF with MISSING_CLOSE. Without any valid opening, or with an absent
-or protocol-invalid selected boundary, return NotParsable. Known base64/QP
-on multipart also returns NotParsable; no decoded structural locator stage
-is invented. Unknown transfer encodings use identity with UNKNOWN_ENCODING.
+or protocol-invalid selected boundary, return NotParsable. Unknown transfer
+encodings use identity with UNKNOWN_ENCODING. So does base64/QP on a
+multipart, which RFC 2045 section 6.4 forbids: its delimiters are read
+undecoded and no decoded structural locator stage is invented, so a body
+really encoded as base64 has no valid opening and returns NotParsable,
+while one really encoded as QP keeps literal delimiters and is read
+undecoded.
 
 Part cells report checked entity/body/type-field source extents, preorder
 ordinal, parent ordinal (zero for root), depth, coarse Media, Encoding,

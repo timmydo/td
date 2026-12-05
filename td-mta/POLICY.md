@@ -487,10 +487,12 @@ without leading zeros and stable for unchanged bytes under this parser
 version. Leaf size counts exact transfer-decoded octets; multipart size counts
 its identity body extent including its own delimiters and child headers,
 excluding an enclosing delimiter's preceding CRLF. Never substitute a sum of
-leaf sizes. Known base64/quoted-printable on a multipart container is invalid
-MIME and makes that structure notParsable; do not decode it into a new
-implicit locator stage. Unknown transfer tokens retain the identity rule with
-a diagnostic.
+leaf sizes. Unknown transfer tokens retain the identity rule with a
+diagnostic. So does base64/quoted-printable on a multipart container, which
+RFC 2045 section 6.4 forbids but some senders emit: never decode it into a
+new implicit locator stage. A body really encoded as base64 then has no
+opening delimiter and is notParsable; one really encoded as
+quoted-printable keeps literal delimiter lines and is read undecoded.
 
 Match a boundary prefix immediately after the leading -- at a line start, as
 RFC 2046 section 5.1.1 recommends. Suffix -- means close; otherwise the line

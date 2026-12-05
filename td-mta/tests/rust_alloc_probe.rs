@@ -4396,7 +4396,7 @@ fn resident_mime_traversal() {
     }
     for source in [
         b"Content-Type: multipart/mixed;boundary=x\n\n--x--".as_slice(),
-        b"Content-Type: multipart/mixed;boundary=x\nContent-Transfer-Encoding: base64\n\n",
+        b"Content-Type: multipart/mixed\n\n--x--",
         bad_nesting.as_bytes(),
     ] {
         let mut work = meter();

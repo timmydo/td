@@ -1,5 +1,5 @@
 //! Complete MIME entity-header interpretation over retained immutable input.
-use super::{classify, Encoding, Error, Media, Status, PARAMETER_PROBLEM};
+use super::{classify, Error, Media, Status, PARAMETER_PROBLEM};
 use crate::{
     decode_work,
     header_select::SourceEnd,
@@ -112,9 +112,6 @@ impl<'a> Core<'a> {
                     self.selection = Some(selection);
                     self.classified = Some(classified);
                     if classified.media == Media::Multipart {
-                        if classified.encoding != Encoding::Identity {
-                            return Err(Error::NotParsable);
-                        }
                         let raw = td_header::resident::slice(
                             self.source,
                             self.base,
@@ -285,7 +282,11 @@ const _: () = assert!(core::mem::size_of::<Cursor<'_, '_>>() <= 2048);
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::{time::Deadline, work::Stop};
+    use crate::{
+        structure::{Encoding, UNKNOWN_ENCODING},
+        time::Deadline,
+        work::Stop,
+    };
     fn meter(charge: Charge) -> Meter {
         Meter::new(Deadline::after(Tick(0), 100).unwrap(), charge)
     }
@@ -398,10 +399,34 @@ mod tests {
         }
     }
     #[test]
+    fn labelled_multipart_keeps_boundary_as_identity() {
+        for label in [&b"quoted-printable"[..], b"base64"] {
+            let mut headers = b"Content-Type: multipart/mixed; boundary=x\r\n".to_vec();
+            headers.extend_from_slice(b"Content-Transfer-Encoding: ");
+            headers.extend_from_slice(label);
+            headers.extend_from_slice(b"\r\n\r\n");
+            for source_end in [SourceEnd::Prefix, SourceEnd::Eof] {
+                let mut work = meter(allowance());
+                let mut budget = HeaderBudget::new();
+                let mut cursor = Cursor::new(
+                    input(&headers, 17, metadata::Context::Normal, source_end),
+                    &mut work,
+                    &mut budget,
+                )
+                .unwrap();
+                drain(&mut cursor).unwrap();
+                let (value, _, _) = cursor.finish(Tick(1)).unwrap();
+                assert_eq!(value.classified.media, Media::Multipart);
+                assert_eq!(value.classified.encoding, Encoding::Identity);
+                assert_eq!(value.classified.diagnostics, UNKNOWN_ENCODING);
+                assert_eq!(value.boundary(), Some(&b"x"[..]));
+            }
+        }
+    }
+    #[test]
     fn malformed_multipart_and_incomplete_headers_are_not_leaf_success() {
         for source in [
             b"Content-Type: multipart/mixed\n\n".as_slice(),
-            b"Content-Type: multipart/mixed;boundary=x\nContent-Transfer-Encoding: base64\n\n",
             b"Content-Type: multipart/mixed;boundary*=utf-8''bad%3B;boundary=good\n\n",
         ] {
             let mut work = meter(allowance());

@@ -1402,8 +1402,9 @@ fn exercise_queries(
     sql(fixture, &damage);
     check(client.ask(query("tailneedle")), 0, &[wire]);
 
-    // A malformed multipart container remains stored, but cannot be indexed.
-    let broken = b"Subject: Unsearchable fixture\r\nContent-Type: multipart/mixed; boundary=x\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nhidden text\r\n--x--\r\n";
+    // A multipart container with no opening delimiter remains stored, but
+    // cannot be indexed.
+    let broken = b"Subject: Unsearchable fixture\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\nhidden text\r\n--x--\r\n";
     let broken = postgres_receiving::prepare(
         binding,
         &postgres_receiving::Message {

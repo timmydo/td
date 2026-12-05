@@ -603,6 +603,7 @@ mod tests {
         for source in [
             b"Content-Type: multipart/mixed\n\nraw".as_slice(),
             b"Content-Type: multipart/mixed;boundary=x\n\n--x--",
+            // Read as identity, a body that really is base64 has no opening.
             b"Content-Type: multipart/mixed;boundary=x\nContent-Transfer-Encoding: base64\n\nLS14",
             b"Content-Type: multipart/mixed;boundary=ok;boundary*=utf-8''bad%3B\n\n--ok\n",
             // Outer 'a' wins over 'ab', leaving the inner container no opening.
@@ -629,6 +630,47 @@ mod tests {
         assert_eq!(headers, 42 + 4); // Delimiter-leading CRLF belongs to the delimiter.
         assert_eq!(parts[1].body_start, parts[1].entity_end);
         assert_eq!(parts[1].size, 0);
+    }
+    #[test]
+    fn labelled_multipart_is_traversed_as_identity() {
+        // A bank alert's shape: a quoted-printable label on the root container.
+        let alert = concat!(
+            "Content-Transfer-Encoding: quoted-printable\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"42cc74f8\"\r\n\r\n",
+            "--42cc74f8\r\n",
+            "Content-Type: text/html; charset=iso-8859-1\r\n",
+            "Content-Transfer-Encoding: quoted-printable\r\n\r\n",
+            "a=3Db\r\n",
+            "--42cc74f8--\r\n"
+        );
+        let (parts, _) = parse(alert.as_bytes()).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].media, Media::Multipart);
+        assert_eq!(parts[0].encoding, Encoding::Identity);
+        assert_eq!(parts[0].diagnostics, UNKNOWN_ENCODING);
+        assert_eq!(parts[1].media, Media::Other);
+        assert_eq!(parts[1].encoding, Encoding::QuotedPrintable);
+        assert_eq!(parts[1].diagnostics, 0);
+        assert_eq!(parts[1].size, 3);
+        // A nested container and a base64 label take the same reading.
+        let nested = concat!(
+            "Content-Type: multipart/mixed;boundary=a\n",
+            "Content-Transfer-Encoding: BASE64\n\n--a\n",
+            "Content-Type: multipart/alternative;boundary=b\n",
+            "Content-Transfer-Encoding: quoted-printable\n\n--b\n\n",
+            "plain\n--b--\n--a--"
+        );
+        let (parts, _) = parse(nested.as_bytes()).unwrap();
+        assert_eq!(parts.len(), 3);
+        for container in &parts[..2] {
+            assert_eq!(container.media, Media::Multipart);
+            assert_eq!(container.encoding, Encoding::Identity);
+            assert_eq!(container.diagnostics, UNKNOWN_ENCODING);
+        }
+        assert_eq!(parts[1].parent, 1);
+        assert_eq!(parts[2].parent, 2);
+        assert_eq!(parts[2].size, 5);
     }
     #[test]
     fn exact_transfer_sizes_ignore_charset_and_diagnose_unknown_or_malformed() {

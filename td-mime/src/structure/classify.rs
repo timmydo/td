@@ -136,6 +136,12 @@ fn classify_with(
             Encoding::Identity
         };
     }
+    // RFC 2045 6.4 forbids encoding a multipart, yet some senders label one;
+    // its delimiters are read as they stand, as with an unknown encoding.
+    if value.media == Media::Multipart && value.encoding != Encoding::Identity {
+        value.encoding = Encoding::Identity;
+        value.diagnostics |= UNKNOWN_ENCODING;
+    }
     Ok(value)
 }
 
@@ -184,8 +190,10 @@ mod tests {
             (b"Content-Type: message/RFC822\nContent-Transfer-Encoding: 7bit\n\n", metadata::Context::Normal, Media::MessageRfc822, Encoding::Identity, false, 0),
             (b"Content-Type: message/global\nContent-Transfer-Encoding: 8bit\n\n", metadata::Context::Normal, Media::Other, Encoding::Identity, false, 0),
             (b"Content-Type: application/octet-stream\nContent-Transfer-Encoding: unknown\n\n", metadata::Context::Normal, Media::Other, Encoding::Identity, false, UNKNOWN_ENCODING),
+            (b"Content-Type: multipart/mixed; boundary=x\nContent-Transfer-Encoding: quoted-printable\n\n", metadata::Context::Normal, Media::Multipart, Encoding::Identity, false, UNKNOWN_ENCODING),
+            (b"Content-Type: multipart/digest; boundary=x\nContent-Transfer-Encoding: Base64\n\n", metadata::Context::Normal, Media::Multipart, Encoding::Identity, true, UNKNOWN_ENCODING),
         ];
-        let costs = [0, 0, 0, 27, 9, 15, 20, 17, 21, 0];
+        let costs = [0, 0, 0, 27, 9, 15, 20, 17, 21, 0, 25, 21];
         assert_eq!(cases.len(), costs.len());
         for (&(source, context, media, encoding, digest, diagnostics), expected_cost) in
             cases.iter().zip(costs)

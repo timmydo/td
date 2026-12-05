@@ -554,8 +554,10 @@ shared by resident and fragmented input. Root headers count once; every
 child spends the remaining aggregate entity-header cap and the original
 email interpretation/job admission. Outer delimiters bound an entire child
 before its headers or inner delimiters are interpreted, so outermost active
-prefixes win. Missing closes diagnose their containers; an absent or
-invalid boundary, no opening delimiter or an encoded multipart refuses the
+prefixes win. Missing closes diagnose their containers, as a base64,
+quoted-printable or unknown encoding label on a multipart is diagnosed
+and read as identity; an absent or
+invalid boundary or no opening delimiter refuses the
 structure. Descriptors stay hidden until the entire parse succeeds and are
 passive source evidence; fresh handoff returns the original budgets, never
 blob IDs. Leaf sizing uses stable transfer decoding, without charset/NFC or
