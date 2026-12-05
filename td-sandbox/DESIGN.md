@@ -393,7 +393,10 @@ sessions receive neither hint from the relay. The workspace's generic
 and the relay entry have no controlling terminal.
 
 The duplex relay has a one-byte kind and little-endian u32 length, capped at
-8192 bytes, with bounded 128-frame queues per reader/writer. Inbound kinds are input, resize
+8192 bytes, with bounded 128-frame queues per reader/writer. A CLI session
+shares one reservation allowance among its launch and the workers producing
+owned frame payloads. The jailed entry supplies its own allowance for
+received frames. Empty frames require no reservation. Inbound kinds are input, resize
 (exactly four bytes, positive u16 rows/columns) and EOF (empty). Outbound kinds
 are stdout, stderr and exit (exactly one byte). Framing and payload shape are
 validated; no message chooses a host operation beyond terminal output. PTY
@@ -457,7 +460,7 @@ own connection; tool instances run concurrently and do not register for CLI `sto
 orders deletion against every running instance. Profile and grant edits
 affect new launches; an existing jail retains its views.
 
-The client owns its new name/share-vector and stderr growth through
+The client owns its new name/share-vector growth through
 `td-alloc`. Its profile-directory PathBuf join, filesystem canonicalization, derived snapshot Clone, account-home
 constructor, and std io::Error boxing remain specific adapter debt. The
 source inventory records the join; implicit/dependency allocations stay
@@ -467,7 +470,11 @@ policy. The CLI prepares its shell banner before dispatch. Registration
 reaps stale markers without collecting live IDs. Registration and cleanup
 format descriptor-relative paths in fixed storage. The pipes client reads
 the empty startup frame from its five-byte header before releasing the
-layout lock. The running relay owns its frame storage separately.
+layout lock. Before dispatch the pipes client reserves one 8192-byte receive
+buffer and a 4096-byte stderr tail under the launch allowance. It validates
+a complete frame before exposing stdout, reuses the receive buffer, and
+moves the tail into the error on failure. After a failed read, malformed
+frame, or nonzero exit, further nonempty reads keep returning an error.
 
 
 ## Validation

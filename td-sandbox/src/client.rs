@@ -1,6 +1,6 @@
 //! Named sandboxes used by another human-owned frontend. The profile reader,
 //! root intake and relay are shared with the command-line frontend.
-use crate::{failure, intake, owned, refused, state, wire, workload_accounts};
+use crate::{intake, owned, refused, state, wire, workload_accounts};
 use intake::Intake;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -94,7 +94,7 @@ impl Sandbox {
     /// Multiple agent tool instances may share the account; each has its own
     /// jail and channel. Dropping/shutting the channel ends that instance.
     /// Profile revalidation, request encoding and startup diagnostics share `admission`.
-    /// The running relay owns its frame storage.
+    /// The same allowance prepares reusable stdout and stderr storage before dispatch.
     pub fn launch(
         &self,
         admission: &impl td_alloc::Reservations,
@@ -128,6 +128,7 @@ impl Sandbox {
                 "sandbox profile changed; prepare the sandbox again",
             ));
         }
+        let buffers = RelayBuffers::new(admission)?;
         let mut channel = intake::Root::new().launch(
             admission,
             &intake::launch_request(admission, line, &layout, profile.kvm(admission)?)?,
@@ -145,12 +146,7 @@ impl Sandbox {
         drop(profile);
         channel.set_write_timeout(Some(Duration::from_millis(250)))?;
         let input = Input(channel.try_clone()?);
-        let output = Output {
-            channel: channel.try_clone()?,
-            pending: io::Cursor::new(Vec::new()),
-            diagnostic: Vec::new(),
-            ended: false,
-        };
+        let output = Output::new(channel.try_clone()?, buffers);
         Ok((output, input, channel))
     }
 }
@@ -177,52 +173,122 @@ impl Write for Input {
     }
 }
 
-/// Only stdout reaches the tool protocol. Stderr stays bounded and is included
-/// in a failed exit or malformed/closed relay diagnostic.
+const STDERR_LIMIT: usize = 4096;
+static NO_GROWTH: td_alloc::Alloc = td_alloc::Alloc::new(0);
+
+struct RelayBuffers {
+    frame: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+impl RelayBuffers {
+    fn new(admission: &impl td_alloc::Reservations) -> io::Result<Self> {
+        let frame = td_alloc::filled_vec(admission, wire::LIMIT, 0).map_err(refused)?;
+        let mut stderr = Vec::new();
+        td_alloc::reserve_vec_exact(admission, &mut stderr, STDERR_LIMIT).map_err(refused)?;
+        Ok(Self { frame, stderr })
+    }
+}
+
+#[derive(Debug)]
+enum RelayFailure {
+    Read(io::Error, Vec<u8>),
+    Exit(u8, Vec<u8>),
+}
+
+impl std::fmt::Display for RelayFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let stderr = |bytes| std::str::from_utf8(bytes).unwrap_or("non-UTF-8 stderr");
+        match self {
+            Self::Read(error, tail) => write!(
+                f,
+                "sandbox relay ended: {error}; {}; see {}",
+                stderr(tail),
+                intake::LOG
+            ),
+            Self::Exit(code, tail) => {
+                write!(f, "sandbox command exited Some({code}): {}", stderr(tail))
+            }
+        }
+    }
+}
+impl std::error::Error for RelayFailure {}
+
+/// Only stdout reaches the tool protocol. Errors carry the retained stderr tail.
 pub struct Output {
     channel: UnixStream,
-    pending: io::Cursor<Vec<u8>>,
-    diagnostic: Vec<u8>,
-    ended: bool,
+    buffers: RelayBuffers,
+    pending: std::ops::Range<usize>,
+    end: Option<Result<(), io::ErrorKind>>,
 }
+
+impl Output {
+    fn new(channel: UnixStream, buffers: RelayBuffers) -> Self {
+        Self {
+            channel,
+            buffers,
+            pending: 0..0,
+            end: None,
+        }
+    }
+
+    fn failed(&mut self, error: io::Error) -> io::Error {
+        let kind = error.kind();
+        self.end = Some(Err(kind));
+        io::Error::new(
+            kind,
+            RelayFailure::Read(error, std::mem::take(&mut self.buffers.stderr)),
+        )
+    }
+}
+
 impl Read for Output {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         if bytes.is_empty() {
             return Ok(0);
         }
         loop {
-            let count = self.pending.read(bytes)?;
-            if count != 0 || self.ended {
-                return Ok(count);
+            if !self.pending.is_empty() {
+                let mut pending = self
+                    .buffers
+                    .frame
+                    .get(self.pending.start..self.pending.end)
+                    .ok_or(io::ErrorKind::InvalidData)?;
+                let n = pending.read(bytes)?;
+                self.pending.start += n;
+                return Ok(n);
             }
-            let (kind, payload) = wire::read(&mut self.channel).map_err(|e| {
-                failure(format_args!(
-                    "sandbox relay ended: {e}; {}; see {}",
-                    std::str::from_utf8(&self.diagnostic).unwrap_or("non-UTF-8 stderr"),
-                    intake::LOG
-                ))
-            })?;
-            match kind {
-                wire::OUTPUT => self.pending = io::Cursor::new(payload),
-                wire::ERROR => {
+            if let Some(end) = self.end {
+                return end.map(|()| 0).map_err(io::Error::from);
+            }
+            match wire::read_into(&mut self.channel, &mut self.buffers.frame) {
+                Ok((wire::OUTPUT, payload)) => self.pending = 0..payload.len(),
+                Ok((wire::ERROR, payload)) => {
                     let kept = payload
-                        .get(payload.len().saturating_sub(4096)..)
+                        .get(payload.len().saturating_sub(STDERR_LIMIT)..)
                         .unwrap_or_default();
-                    let discard = (self.diagnostic.len() + kept.len()).saturating_sub(4096);
-                    self.diagnostic.drain(..discard);
-                    td_alloc::extend_from_slice(&mut self.diagnostic, kept).map_err(refused)?;
+                    let tail = &mut self.buffers.stderr;
+                    let discard = (tail.len() + kept.len()).saturating_sub(STDERR_LIMIT);
+                    tail.drain(..discard);
+                    td_alloc::extend_from_slice_in(&NO_GROWTH, tail, kept).map_err(refused)?;
                 }
-                wire::EXIT if payload.len() == 1 => {
-                    self.ended = true;
-                    if payload.first() != Some(&0) {
-                        return Err(failure(format_args!(
-                            "sandbox command exited {:?}: {}",
-                            payload.first(),
-                            std::str::from_utf8(&self.diagnostic).unwrap_or("non-UTF-8 stderr")
+                Ok((wire::EXIT, [code])) => {
+                    if *code != 0 {
+                        self.end = Some(Err(io::ErrorKind::Other));
+                        return Err(io::Error::other(RelayFailure::Exit(
+                            *code,
+                            std::mem::take(&mut self.buffers.stderr),
                         )));
                     }
+                    self.end = Some(Ok(()));
                 }
-                _ => return Err(io::Error::other("invalid sandbox output frame")),
+                Ok(_) => {
+                    return Err(self.failed(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid sandbox output frame",
+                    )))
+                }
+                Err(e) => return Err(self.failed(e)),
             }
         }
     }
@@ -231,29 +297,33 @@ impl Read for Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     #[test]
     fn relay_preserves_binary_streams_and_keeps_stderr_out() -> io::Result<()> {
         let (ours, mut theirs) = UnixStream::pair()?;
-        let mut output = Output {
-            channel: ours.try_clone()?,
-            pending: io::Cursor::new(Vec::new()),
-            diagnostic: Vec::new(),
-            ended: false,
-        };
+        let mut output = Output::new(ours.try_clone()?, RelayBuffers::new(&UNLIMITED)?);
         let mut input = Input(ours);
         input.write_all(b"\0hello\n")?;
         assert_eq!(
-            wire::read(&mut theirs)?,
+            wire::read(&UNLIMITED, &mut theirs)?,
             (wire::INPUT, b"\0hello\n".to_vec())
         );
         wire::send(&mut theirs, wire::OUTPUT, b"")?;
         wire::send(&mut theirs, wire::ERROR, b"diagnostic")?;
         wire::send(&mut theirs, wire::OUTPUT, b"\0reply")?;
+        wire::send(&mut theirs, wire::OUTPUT, b"next")?;
         wire::send(&mut theirs, wire::EXIT, &[0])?;
-        let mut bytes = Vec::new();
-        output.read_to_end(&mut bytes)?;
-        assert_eq!(bytes, b"\0reply");
-        assert_eq!(output.diagnostic, b"diagnostic");
+        td_alloc::with_reservation_limit(0, || -> io::Result<()> {
+            let mut bytes = [0; 3];
+            for expected in [&b"\0re"[..], b"ply", b"nex", b"t"] {
+                let count = output.read(&mut bytes)?;
+                assert_eq!(bytes.get(..count), Some(expected));
+            }
+            assert_eq!(output.read(&mut bytes)?, 0);
+            assert_eq!(output.read(&mut bytes)?, 0);
+            Ok(())
+        })?;
+        assert_eq!(output.buffers.stderr, b"diagnostic");
         Ok(())
     }
     #[test]
@@ -267,14 +337,12 @@ mod tests {
             wire::send(&mut theirs, wire::ERROR, &vec![b'x'; wire::LIMIT])?;
             wire::send(&mut theirs, frame.0, &frame.1)?;
             drop(theirs);
-            let mut output = Output {
-                channel: ours,
-                pending: io::Cursor::new(Vec::new()),
-                diagnostic: Vec::new(),
-                ended: false,
-            };
-            assert!(output.read_to_end(&mut Vec::new()).is_err());
-            assert_eq!(output.diagnostic.len(), 4096);
+            let mut output = Output::new(ours, RelayBuffers::new(&UNLIMITED)?);
+            let error = td_alloc::with_reservation_limit(0, || output.read_to_end(&mut Vec::new()))
+                .err()
+                .ok_or_else(|| io::Error::other("invalid frame or failed exit was accepted"))?;
+            assert!(error.to_string().contains(&"x".repeat(STDERR_LIMIT)));
+            assert!(output.read(&mut [0]).is_err());
         }
         let (ours, theirs) = UnixStream::pair()?;
         drop(theirs);
@@ -283,35 +351,48 @@ mod tests {
             input.write(b"call").err().map(|e| e.kind()),
             Some(io::ErrorKind::BrokenPipe)
         );
-        let mut output = Output {
-            channel: ours,
-            pending: io::Cursor::new(Vec::new()),
-            diagnostic: Vec::new(),
-            ended: false,
-        };
+        let mut output = Output::new(ours, RelayBuffers::new(&UNLIMITED)?);
         assert!(output.read(&mut [0]).is_err());
         Ok(())
     }
 
     #[test]
-    fn stderr_reservation_refusal_is_reported_without_growing() -> io::Result<()> {
+    fn failed_relay_keeps_the_last_stderr_bytes_across_frames() -> io::Result<()> {
         let (ours, mut theirs) = UnixStream::pair()?;
-        wire::send(&mut theirs, wire::ERROR, b"diagnostic")?;
-        let mut output = Output {
-            channel: ours,
-            pending: io::Cursor::new(Vec::new()),
-            diagnostic: Vec::new(),
-            ended: false,
-        };
-        let result = td_alloc::with_reservation_limit(0, || output.read(&mut [0]));
-        assert_eq!(
-            result.err().map(|e| e.kind()),
-            Some(io::ErrorKind::OutOfMemory)
-        );
-        assert!(output.diagnostic.is_empty());
-        wire::send(&mut theirs, wire::OUTPUT, b"next")?;
-        assert_eq!(output.read(&mut [0])?, 1);
+        let mut output = Output::new(ours, RelayBuffers::new(&UNLIMITED)?);
+        wire::send(&mut theirs, wire::ERROR, &[b'a'; wire::LIMIT])?;
+        wire::send(&mut theirs, wire::ERROR, b"end")?;
+        // A partial stdout payload is never published.
+        theirs.write_all(&[wire::OUTPUT, 2, 0, 0, 0, 99])?;
+        drop(theirs);
+        let mut byte = [0; 1];
+        let err = td_alloc::with_reservation_limit(0, || output.read(&mut byte))
+            .err()
+            .ok_or_else(|| io::Error::other("accepted partial stdout"))?;
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        let text = err.to_string();
+        assert!(text.contains(&format!("; {}end; see ", "a".repeat(STDERR_LIMIT - 3))));
+        assert_eq!(byte, [0]);
+        assert!(output.read(&mut byte).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn relay_preparation_admits_both_buffers_before_io() -> io::Result<()> {
+        td_alloc::with_reservation_limit(0, || -> io::Result<()> {
+            for attempts in 0..2 {
+                assert_eq!(
+                    RelayBuffers::new(&td_alloc::Alloc::new(attempts))
+                        .err()
+                        .map(|e| e.kind()),
+                    Some(io::ErrorKind::OutOfMemory)
+                );
+            }
+            let buffers = RelayBuffers::new(&td_alloc::Alloc::new(2))?;
+            assert_eq!(buffers.frame.len(), wire::LIMIT);
+            assert!(buffers.stderr.capacity() >= STDERR_LIMIT);
+            Ok(())
+        })
     }
 
     #[test]

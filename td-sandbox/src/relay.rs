@@ -37,7 +37,9 @@ fn exit_code(status: std::process::ExitStatus) -> u8 {
 /// one that ends later, that it ended without saying how. Root's log says
 /// why either way.
 pub fn outside(
+    admission: td_alloc::Budget,
     mut channel: UnixStream,
+    stdin: impl Read + AsFd + Send + 'static,
     marker: &File,
     terminal: bool,
     banner: Option<String>,
@@ -45,20 +47,14 @@ pub fn outside(
 ) -> io::Result<u8> {
     let mut terminal = if terminal {
         Some(RelayTerminal::enter(File::from(
-            io::stdin().as_fd().try_clone_to_owned()?,
+            stdin.as_fd().try_clone_to_owned()?,
         ))?)
     } else {
         None
     };
     let mut reader = channel.try_clone()?;
     let (tx, rx) = mpsc::sync_channel(128);
-    std::thread::spawn(move || loop {
-        let frame = wire::read(&mut reader);
-        let done = frame.is_err();
-        if tx.send(frame).is_err() || done {
-            break;
-        }
-    });
+    let reader_admission = admission.try_clone().map_err(crate::refused)?;
     let (input_tx, input_rx) = mpsc::sync_channel::<(u8, Vec<u8>)>(128);
     std::thread::spawn(move || {
         for (kind, bytes) in input_rx {
@@ -67,30 +63,25 @@ pub fn outside(
             }
         }
     });
-    if terminal.is_none() {
-        let tx = input_tx.clone();
+    let terminal_input = if terminal.is_none() {
+        let errors = tx.clone();
+        let stdin_admission = admission.try_clone().map_err(crate::refused)?;
         std::thread::spawn(move || {
-            let mut bytes = [0; wire::LIMIT];
-            let mut input = io::stdin();
-            loop {
-                match input.read(&mut bytes) {
-                    Ok(0) => {
-                        let _ = tx.send((wire::EOF, Vec::new()));
-                        break;
-                    }
-                    Ok(n) => {
-                        if tx
-                            .send((wire::INPUT, bytes.get(..n).unwrap_or_default().to_vec()))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
+            if let Err(error) = pipe_input(&stdin_admission, stdin, input_tx) {
+                let _ = errors.send(Err(error));
             }
         });
-    }
+        None
+    } else {
+        Some(input_tx)
+    };
+    std::thread::spawn(move || loop {
+        let frame = wire::read(&reader_admission, &mut reader);
+        let done = frame.is_err();
+        if tx.send(frame).is_err() || done {
+            break;
+        }
+    });
     let (output_tx, output_rx) = mpsc::sync_channel::<(u8, Vec<u8>)>(128);
     let (written_tx, written_rx) = mpsc::sync_channel(128);
     std::thread::spawn(move || {
@@ -139,14 +130,20 @@ pub fn outside(
                 if size != Some(now) {
                     let [a, b] = now.rows.to_le_bytes();
                     let [c, d] = now.columns.to_le_bytes();
-                    pending_input = Some((wire::SIZE, vec![a, b, c, d]));
+                    pending_input = Some((
+                        wire::SIZE,
+                        td_alloc::copy_vec(&admission, &[a, b, c, d]).map_err(crate::refused)?,
+                    ));
                     size = Some(now);
                 } else {
                     match terminal.read(&mut bytes) {
                         Ok(0) => {}
                         Ok(n) => {
-                            pending_input =
-                                Some((wire::INPUT, bytes.get(..n).unwrap_or_default().to_vec()))
+                            pending_input = Some((
+                                wire::INPUT,
+                                td_alloc::copy_vec(&admission, bytes.get(..n).unwrap_or_default())
+                                    .map_err(crate::refused)?,
+                            ))
                         }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                         Err(e) => return Err(e),
@@ -154,8 +151,8 @@ pub fn outside(
                 }
             }
         }
-        if let Some(frame) = pending_input.take() {
-            match input_tx.try_send(frame) {
+        if let (Some(frame), Some(sender)) = (pending_input.take(), &terminal_input) {
+            match sender.try_send(frame) {
                 Ok(()) => {}
                 Err(mpsc::TrySendError::Full(frame)) => pending_input = Some(frame),
                 Err(mpsc::TrySendError::Disconnected(_)) => {}
@@ -189,8 +186,9 @@ pub fn outside(
                 }
                 Ok(Ok((wire::EXIT, bytes))) if bytes.len() == 1 => exit = bytes.first().copied(),
                 Ok(Ok(_)) => return Err(err("unexpected jail relay frame")),
+                Ok(Err(e)) if e.kind() == io::ErrorKind::OutOfMemory => return Err(e),
                 Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
-                    return Err(ended(startup_lock.is_none()));
+                    return Err(ended(&admission, startup_lock.is_none()));
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
             }
@@ -199,15 +197,50 @@ pub fn outside(
     }
 }
 
+fn pipe_input(
+    admission: &impl td_alloc::Reservations,
+    mut input: impl Read,
+    to: mpsc::SyncSender<(u8, Vec<u8>)>,
+) -> io::Result<()> {
+    let mut bytes = [0; wire::LIMIT];
+    loop {
+        match input.read(&mut bytes) {
+            Ok(0) => {
+                let _ = to.send((wire::EOF, Vec::new()));
+                return Ok(());
+            }
+            Ok(n) => {
+                let payload = td_alloc::copy_vec(
+                    admission,
+                    bytes.get(..n).ok_or(io::ErrorKind::InvalidData)?,
+                )
+                .map_err(crate::refused)?;
+                if to.send((wire::INPUT, payload)).is_err() {
+                    return Ok(());
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            // The command may finish successfully even when host stdin closes with an error.
+            Err(_) => return Ok(()),
+        }
+    }
+}
+
 /// Why a channel ended without its exit frame.
-fn ended(started: bool) -> io::Error {
+fn ended(admission: &impl td_alloc::Reservations, started: bool) -> io::Error {
     let log = crate::intake::LOG;
     if started {
-        crate::failure(format_args!(
-            "the sandbox's relay ended without an exit status; {log} says why"
-        ))
+        crate::failure_in(
+            admission,
+            io::ErrorKind::UnexpectedEof,
+            format_args!("the sandbox's relay ended without an exit status; {log} says why"),
+        )
     } else {
-        crate::failure(format_args!("the sandbox did not start; {log} says why"))
+        crate::failure_in(
+            admission,
+            io::ErrorKind::UnexpectedEof,
+            format_args!("the sandbox did not start; {log} says why"),
+        )
     }
 }
 
@@ -345,20 +378,28 @@ fn drain<W>(to: &Output<W>, pumps: Vec<Pump>) -> io::Result<()> {
 }
 
 fn add_td_term_environment(
+    admission: &impl td_alloc::Reservations,
     environment: &mut Vec<(OsString, OsString)>,
     terminal: bool,
     term: &OsStr,
 ) -> io::Result<()> {
     if terminal && term == "td-term" {
         for (key, value) in [("COLORTERM", "truecolor"), ("TERMINFO", "/etc/terminfo")] {
-            let pair = (crate::owned(key)?.into(), crate::owned(value)?.into());
-            td_alloc::push(environment, pair).map_err(crate::refused)?;
+            let pair = (
+                td_alloc::string_in(admission, key)
+                    .map_err(crate::refused)?
+                    .into(),
+                td_alloc::string_in(admission, value)
+                    .map_err(crate::refused)?
+                    .into(),
+            );
+            td_alloc::push_in(admission, environment, pair).map_err(crate::refused)?;
         }
     }
     Ok(())
 }
 
-pub fn inside(arguments: Vec<OsString>) -> io::Result<u8> {
+pub fn inside(admission: td_alloc::Alloc, arguments: Vec<OsString>) -> io::Result<u8> {
     if std::env::current_exe()? != Path::new("/opt/workspace/bin/td-sandbox") {
         return Err(err("internal entry requires the workspace jail"));
     }
@@ -386,7 +427,7 @@ pub fn inside(arguments: Vec<OsString>) -> io::Result<u8> {
     path.push(std::env::var_os("PATH").unwrap_or_default());
     let mut environment: Vec<(OsString, OsString)> = std::env::vars_os().collect();
     environment.retain(|(k, _)| k != "PATH" && k != "TERM");
-    add_td_term_environment(&mut environment, terminal, &term)?;
+    add_td_term_environment(&admission, &mut environment, terminal, &term)?;
     environment.extend([("PATH".into(), path), ("TERM".into(), term)]);
     for ca in ["/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem"] {
         if Path::new(ca).is_file() {
@@ -471,7 +512,7 @@ pub fn inside(arguments: Vec<OsString>) -> io::Result<u8> {
     std::thread::spawn(move || {
         let mut input = io::stdin();
         loop {
-            let frame = wire::read(&mut input);
+            let frame = wire::read(&admission, &mut input);
             let done = frame.is_err();
             if tx.send(frame).is_err() || done {
                 break;
@@ -529,6 +570,7 @@ pub fn inside(arguments: Vec<OsString>) -> io::Result<u8> {
                 }
             }
             Ok(Ok((wire::EOF, bytes))) if bytes.is_empty() => pending_input = Some(None),
+            Ok(Err(e)) if e.kind() == io::ErrorKind::OutOfMemory => return Err(e),
             Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(err("relay channel closed or invalid"))
             }
@@ -553,9 +595,82 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
     use std::time::Instant;
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
+    #[test]
+    fn outside_returns_a_worker_refusal_and_preserves_eof_on_diagnostic_refusal() -> io::Result<()>
+    {
+        let (ours, mut peer) = UnixStream::pair()?;
+        wire::send(&mut peer, wire::OUTPUT, b"refused")?;
+        let root = td_fs::TempDir::new("sandbox-relay-refusal")?;
+        let marker = File::create(root.join("marker"))?;
+        let layout = File::create(root.join("layout"))?;
+        let zero =
+            td_alloc::Budget::with_reservation_limit(usize::MAX, 0).map_err(crate::refused)?;
+        for (started, expected) in [(false, "did not start"), (true, "without an exit status")] {
+            assert!(ended(&UNLIMITED, started).to_string().contains(expected));
+            assert_eq!(ended(&zero, started).kind(), io::ErrorKind::UnexpectedEof);
+        }
+        let failure = outside(
+            zero,
+            ours,
+            File::open("/dev/null")?,
+            &marker,
+            false,
+            None,
+            layout,
+        );
+        assert_eq!(
+            failure.err().map(|e| e.kind()),
+            Some(io::ErrorKind::OutOfMemory)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pipe_input_and_frame_reader_share_the_session_allowance() -> io::Result<()> {
+        let budget =
+            td_alloc::Budget::with_reservation_limit(usize::MAX, 1).map_err(crate::refused)?;
+        let producer = budget.try_clone().map_err(crate::refused)?;
+        let (tx, rx) = mpsc::sync_channel(2);
+        std::thread::spawn(move || {
+            td_alloc::with_reservation_limit(0, || pipe_input(&producer, &b"hello"[..], tx))
+        })
+        .join()
+        .unwrap()?;
+        assert_eq!(rx.recv().unwrap(), (wire::INPUT, b"hello".to_vec()));
+        assert_eq!(rx.recv().unwrap(), (wire::EOF, Vec::new()));
+        let mut frame = &[wire::INPUT, 1, 0, 0, 0, 7][..];
+        assert_eq!(
+            wire::read(&budget, &mut frame).err().map(|e| e.kind()),
+            Some(io::ErrorKind::OutOfMemory)
+        );
+        assert_eq!(frame, &[7]);
+        let (tx, rx) = mpsc::sync_channel(1);
+        assert_eq!(
+            pipe_input(&budget, &b"refused"[..], tx)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::OutOfMemory)
+        );
+        assert!(rx.recv().is_err());
+        Ok(())
+    }
 
     #[test]
     fn td_term_pty_advertises_color_and_its_terminfo_database() {
+        let mut refused_env = Vec::new();
+        let denied = add_td_term_environment(
+            &td_alloc::Alloc::new(0),
+            &mut refused_env,
+            true,
+            OsStr::new("td-term"),
+        );
+        assert_eq!(
+            denied.err().map(|e| e.kind()),
+            Some(io::ErrorKind::OutOfMemory)
+        );
+        assert!(refused_env.is_empty());
         for (pty, term) in [
             (true, "td-term"),
             (true, "xterm-256color"),
@@ -563,7 +678,10 @@ mod tests {
             (false, "dumb"),
         ] {
             let mut env = Vec::new();
-            add_td_term_environment(&mut env, pty, term.as_ref()).unwrap();
+            td_alloc::with_reservation_limit(0, || {
+                add_td_term_environment(&UNLIMITED, &mut env, pty, term.as_ref())
+            })
+            .unwrap();
             if pty && term == "td-term" {
                 assert_eq!(
                     env,
@@ -587,7 +705,7 @@ mod tests {
             std::thread::sleep(delay);
             let mut received = Vec::new();
             loop {
-                let (kind, bytes) = wire::read(&mut from).unwrap();
+                let (kind, bytes) = wire::read(&UNLIMITED, &mut from).unwrap();
                 match kind {
                     wire::OUTPUT => received.extend_from_slice(&bytes),
                     wire::EXIT => return received,
@@ -717,7 +835,7 @@ mod tests {
         std::thread::spawn(move || {
             let mut received = 0;
             loop {
-                let (kind, bytes) = wire::read(&mut from).unwrap();
+                let (kind, bytes) = wire::read(&UNLIMITED, &mut from).unwrap();
                 match kind {
                     wire::OUTPUT => received += bytes.len(),
                     wire::EXIT => return received,

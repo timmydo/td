@@ -36,9 +36,19 @@ pub fn startup(from: &mut impl Read) -> io::Result<()> {
     Ok(())
 }
 
-pub fn read(from: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
+pub fn read_into<'a>(from: &mut impl Read, storage: &'a mut [u8]) -> io::Result<(u8, &'a [u8])> {
     let (kind, len) = header(from)?;
-    let mut bytes = vec![0; len];
+    let payload = storage.get_mut(..len).ok_or(io::ErrorKind::InvalidInput)?;
+    from.read_exact(payload)?;
+    Ok((kind, payload))
+}
+
+pub fn read(
+    admission: &impl td_alloc::Reservations,
+    from: &mut impl Read,
+) -> io::Result<(u8, Vec<u8>)> {
+    let (kind, len) = header(from)?;
+    let mut bytes = td_alloc::filled_vec(admission, len, 0).map_err(crate::refused)?;
     from.read_exact(&mut bytes)?;
     Ok((kind, bytes))
 }
@@ -46,11 +56,13 @@ pub fn read(from: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     #[test]
     fn startup_reads_only_the_header() -> io::Result<()> {
         let mut stream = &[OUTPUT, 0, 0, 0, 0, EXIT, 1, 0, 0, 0, 42][..];
         startup(&mut stream)?;
-        assert_eq!(read(&mut stream)?, (EXIT, vec![42]));
+        assert_eq!(read(&UNLIMITED, &mut stream)?, (EXIT, vec![42]));
         for kind in [OUTPUT, ERROR, EXIT] {
             let bytes = [kind, 1, 0, 0, 0, 42];
             let mut stream = bytes.as_slice();
@@ -66,14 +78,26 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_frame_fits_the_supplied_storage_or_refuses_before_payload() -> io::Result<()> {
+        let mut from = &[EOF, 0, 0, 0, 0, OUTPUT, 2, 0, 0, 0, 11, 22][..];
+        assert_eq!(read_into(&mut from, &mut [])?, (EOF, &[][..]));
+        assert_eq!(
+            read_into(&mut from, &mut [0]).err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(from, &[11, 22]);
+        Ok(())
+    }
+
+    #[test]
     fn refuses_large_and_truncated_frames() {
         let mut bytes = Vec::new();
         assert!(send(&mut bytes, INPUT, &vec![0; LIMIT + 1]).is_err());
-        assert!(read(&mut &[INPUT, 255, 255, 255, 255][..]).is_err());
-        assert!(read(&mut &[INPUT, 1, 0, 0, 0][..]).is_err());
+        assert!(read(&UNLIMITED, &mut &[INPUT, 255, 255, 255, 255][..]).is_err());
+        assert!(read(&UNLIMITED, &mut &[INPUT, 1, 0, 0, 0][..]).is_err());
         assert!(send(&mut bytes, OUTPUT, b"hello").is_ok());
         assert_eq!(
-            read(&mut bytes.as_slice()).ok(),
+            read(&UNLIMITED, &mut bytes.as_slice()).ok(),
             Some((OUTPUT, b"hello".to_vec()))
         );
     }

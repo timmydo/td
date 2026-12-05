@@ -378,7 +378,7 @@ fn inspect(
 
 /// Each CLI launch holds its own stop marker and intake connection.
 fn session(
-    admission: &impl td_alloc::Reservations,
+    admission: td_alloc::Budget,
     profile: &state::Profile,
     name: &str,
     line: String,
@@ -386,7 +386,7 @@ fn session(
     shell: bool,
 ) -> io::Result<u8> {
     let session = sessions::Session::register(profile)?;
-    let (guard, layout) = profile.layout(admission)?;
+    let (guard, layout) = profile.layout(&admission)?;
     let banner = if shell {
         // The terminal relay disables output newline translation.
         let eol = if io::stderr().is_terminal() {
@@ -396,7 +396,7 @@ fn session(
         };
         Some(
             td_alloc::format_in(
-                admission,
+                &admission,
                 format_args!("Sandbox {name}, session {:016x}{eol}", session.id),
             )
             .map_err(refused)?,
@@ -406,15 +406,23 @@ fn session(
     };
     let channel = intake::Root::new()
         .launch(
-            admission,
-            &intake::launch_request(admission, line, &layout, profile.kvm(admission)?)?,
+            &admission,
+            &intake::launch_request(&admission, line, &layout, profile.kvm(&admission)?)?,
         )
         .map_err(|e| {
-            let e = explain_in(admission, name, e);
-            td_alloc::format_in(admission, format_args!("sandbox {name}: {e}"))
+            let e = explain_in(&admission, name, e);
+            td_alloc::format_in(&admission, format_args!("sandbox {name}: {e}"))
                 .map_or_else(|_| e, io::Error::other)
         })?;
-    relay::outside(channel, &session.marker, terminal, banner, guard)
+    relay::outside(
+        admission,
+        channel,
+        io::stdin(),
+        &session.marker,
+        terminal,
+        banner,
+        guard,
+    )
 }
 
 /// The compiled choices, not a claim that their payloads are installed.
@@ -467,7 +475,7 @@ fn run() -> io::Result<u8> {
     let mut args = std::env::args_os().skip(1).peekable();
     if args.peek().is_some_and(|v| v == "--inside") {
         args.next();
-        return relay::inside(args.collect());
+        return relay::inside(td_alloc::Alloc::UNLIMITED, args.collect());
     }
     let command = word(args.next())?;
     if matches!(command.as_str(), "help" | "--help" | "-h") {
@@ -707,6 +715,8 @@ fn run() -> io::Result<u8> {
             }
         }
         "shell" | "run" => {
+            let admission = td_alloc::Budget::with_reservation_limit(usize::MAX, usize::MAX)
+                .map_err(refused)?;
             let terminal = relay::is_terminal();
             let profile =
                 state::Profile::load(&admission, &profiles, &name, Some(state::Access::Session))?;
@@ -755,7 +765,7 @@ fn run() -> io::Result<u8> {
                 )?
             };
             return session(
-                &admission,
+                admission,
                 &profile,
                 &name,
                 line,
