@@ -61,6 +61,23 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+/// Read through short reads and interruptions, stopping at EOF or capacity.
+fn read_prefix(mut input: impl io::Read, storage: &mut [u8]) -> io::Result<&[u8]> {
+    let mut used = 0;
+    while let Some(room) = storage.get_mut(used..).filter(|s| !s.is_empty()) {
+        match input.read(room) {
+            Ok(0) => break,
+            Ok(n) if n <= room.len() => used += n,
+            Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    storage
+        .get(..used)
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
 fn main() -> ExitCode {
     let arguments: Vec<OsString> = env::args_os().skip(1).collect();
     if let Some((personality, rest)) = arguments.split_first() {
@@ -177,8 +194,8 @@ fn parse_probe(arguments: &[OsString]) -> io::Result<PathBuf> {
 fn serve_daemon(arguments: &[OsString]) -> io::Result<()> {
     let mut options = parse(arguments)?;
     let wanted = options.card.zip(options.device);
-    let mut outputs = device::outputs(&options.proc_pcm, wanted)?;
     let admission = allocation::Alloc::UNLIMITED;
+    let mut outputs = device::outputs(&admission, &options.proc_pcm, wanted)?;
     let saved = match state::load(&admission, &options.state) {
         Ok(saved) => saved.unwrap_or_default(),
         Err(error) => {
@@ -476,7 +493,8 @@ fn parse(arguments: &[OsString]) -> io::Result<Options> {
 
 fn devices(arguments: &[OsString]) -> io::Result<()> {
     let options = parse(arguments)?;
-    let found = device::read(&options.proc_pcm)?;
+    let admission = allocation::Alloc::UNLIMITED;
+    let found = device::read(&admission, &options.proc_pcm)?;
     let mut stdout = io::stdout();
     if found.is_empty() {
         writeln!(
@@ -637,9 +655,10 @@ fn verify_tone(arguments: &[OsString]) -> io::Result<()> {
 /// which is the point of playing more than one: a summation fault is inaudible
 /// in a single-stream fixture and obvious in a harmonic stack.
 fn play(options: &Options) -> io::Result<()> {
-    let found = device::read(&options.proc_pcm)?;
+    let admission = allocation::Alloc::UNLIMITED;
+    let found = device::read(&admission, &options.proc_pcm)?;
     let wanted = options.card.zip(options.device);
-    let playback = device::select(&found, wanted)?;
+    let playback = device::select(&admission, &found, wanted)?;
     let mut sink = AlsaSink::open(playback, Request::default())?;
     let spec = sink.spec();
     let identity = sink.identity().clone();
@@ -827,6 +846,30 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn bounded_read_retries_interruptions_and_stops_at_capacity() {
+        struct Short(usize);
+        impl io::Read for Short {
+            fn read(&mut self, room: &mut [u8]) -> io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => Err(io::ErrorKind::Interrupted.into()),
+                    2 | 3 => {
+                        *room.first_mut().unwrap() = self.0 as u8;
+                        Ok(1)
+                    }
+                    _ => Ok(room.len() + 1),
+                }
+            }
+        }
+        let mut reader = Short(0);
+        assert_eq!(read_prefix(&mut reader, &mut [0; 2]).unwrap(), [2, 3]);
+        assert_eq!(
+            read_prefix(reader, &mut [0; 1]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 
     /// The daemon starts on the first output that opens. One that will not
     /// is named on stderr and passed over; one the command line named must

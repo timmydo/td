@@ -1392,7 +1392,8 @@ impl<S: AudioSink> Server<S> {
         };
         rescan.last = Instant::now();
         let retry = rescan.retry.take();
-        let found = match crate::device::rescan(&rescan.pcm, rescan.wanted) {
+        let admission = crate::allocation::Alloc::UNLIMITED;
+        let found = match crate::device::rescan(&admission, &rescan.pcm, rescan.wanted) {
             Ok(found) => {
                 if std::mem::take(&mut rescan.failing) {
                     let _ = writeln!(io::stderr(), "td-audio: the outputs read again");
@@ -5456,7 +5457,7 @@ pub(crate) mod tests {
         let proc = td_fs::TempDir::new(name).unwrap();
         write_proc(proc.path(), cards);
         let pcm = proc.path().join("pcm");
-        let found = crate::device::outputs(&pcm, None).unwrap();
+        let found = crate::device::outputs(&crate::UNLIMITED, &pcm, None).unwrap();
         let (server, path) = server(name);
         let server = server
             .with_outputs(OutputSet::discovered(found, 0).unwrap(), memory_output)

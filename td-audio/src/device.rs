@@ -20,9 +20,10 @@
 //! guessed: guessing a device number is how a daemon ends up feeding audio to an
 //! HDMI port nobody plugged anything into while reporting success.
 
+use crate::allocation::{self, Reservations};
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Where the kernel publishes the PCM table.
@@ -73,29 +74,52 @@ impl fmt::Display for Playback {
 }
 
 /// Parse the whole table, refusing anything that is not the documented shape.
-pub fn parse(text: &str) -> io::Result<Vec<Playback>> {
+pub fn parse(admission: &impl Reservations, text: &str) -> io::Result<Vec<Playback>> {
     let mut found = Vec::new();
     for (number, line) in text.lines().enumerate() {
         let line = line.trim_end();
         if line.trim().is_empty() {
             continue;
         }
-        match parse_line(line) {
-            Ok(Some(playback)) => found.push(playback),
+        match parse_line(admission, line) {
+            Ok(Some(playback)) => {
+                allocation::push_in(admission, &mut found, playback).map_err(refused)?
+            }
             Ok(None) => {}
-            Err(what) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{PROC_ASOUND_PCM}:{}: {what}: {line:?}", number + 1),
-                ));
+            Err(LineError::Allocation) => return Err(io::ErrorKind::OutOfMemory.into()),
+            Err(LineError::Invalid(what)) => {
+                let message = allocation::format_in(
+                    admission,
+                    format_args!("{PROC_ASOUND_PCM}:{}: {what}: {line:?}", number + 1),
+                );
+                return Err(match message {
+                    Ok(text) => io::Error::new(io::ErrorKind::InvalidData, text),
+                    Err(_) => io::ErrorKind::InvalidData.into(),
+                });
             }
         }
     }
     Ok(found)
 }
 
+#[derive(Debug)]
+enum LineError {
+    Invalid(&'static str),
+    Allocation,
+}
+impl From<&'static str> for LineError {
+    fn from(why: &'static str) -> Self {
+        Self::Invalid(why)
+    }
+}
+impl From<allocation::Error> for LineError {
+    fn from(_: allocation::Error) -> Self {
+        Self::Allocation
+    }
+}
+
 /// One line. `Ok(None)` is a well-formed capture-only device.
-fn parse_line(line: &str) -> Result<Option<Playback>, &'static str> {
+fn parse_line(admission: &impl Reservations, line: &str) -> Result<Option<Playback>, LineError> {
     let (address, rest) = line.split_once(": ").ok_or("no 'CC-DD: ' prefix")?;
     let (card, device) = address.split_once('-').ok_or("no card-device address")?;
     let card: u32 = card.parse().map_err(|_| "card number is not a number")?;
@@ -138,13 +162,13 @@ fn parse_line(line: &str) -> Result<Option<Playback>, &'static str> {
         return Ok(None);
     };
     if subdevices == 0 {
-        return Err("a playback device with no subdevices");
+        return Err(LineError::Invalid("a playback device with no subdevices"));
     }
     Ok(Some(Playback {
         card,
         device,
-        id: sanitise(id),
-        name: sanitise(name),
+        id: sanitise(admission, id)?,
+        name: sanitise(admission, name)?,
         subdevices,
         capture_subdevices: capture.map(|(count, _)| count).unwrap_or(0),
     }))
@@ -169,16 +193,19 @@ fn terminal_field(rest: &str, marker: &str) -> Result<Option<(u32, usize)>, &'st
 
 /// Card-supplied text reaches diagnostics and, once the protocol lands, sink
 /// descriptions sent to clients. Sanitised here, at the boundary.
-fn sanitise(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c.is_ascii_graphic() || c == ' ' {
-                c
-            } else {
-                '?'
-            }
-        })
-        .collect()
+fn sanitise(admission: &impl Reservations, text: &str) -> Result<String, allocation::Error> {
+    let mut out = String::new();
+    allocation::reserve_string_in(admission, &mut out, text.len())?;
+    let mut encoded = [0; 4];
+    for c in text.chars() {
+        let c = if c.is_ascii_graphic() || c == ' ' {
+            c
+        } else {
+            '?'
+        };
+        allocation::push_str_in(admission, &mut out, c.encode_utf8(&mut encoded))?;
+    }
+    Ok(out)
 }
 
 /// One output: a playback PCM the daemon may drive, under a key that follows
@@ -202,8 +229,12 @@ pub struct Output {
 /// sink name an earlier output already took, which folding case and `_`
 /// can make, gains `.<card>`: no derived name holds a `.`, and a card's
 /// number is its own.
-pub fn outputs(pcm: &Path, wanted: Option<(u32, u32)>) -> io::Result<Vec<Output>> {
-    listed(read(pcm)?, pcm, wanted, false)
+pub fn outputs(
+    admission: &impl Reservations,
+    pcm: &Path,
+    wanted: Option<(u32, u32)>,
+) -> io::Result<Vec<Output>> {
+    listed(admission, read(admission, pcm)?, pcm, wanted, false)
 }
 
 /// Every output as a running daemon rescans them: as `outputs` finds them,
@@ -212,8 +243,12 @@ pub fn outputs(pcm: &Path, wanted: Option<(u32, u32)>) -> io::Result<Vec<Output>
 /// that cannot be read or parsed is an error, which the caller answers by
 /// keeping what it had, and so is a card id that cannot be read: keyed
 /// `card<N>` instead, a playing output would seem gone.
-pub fn rescan(pcm: &Path, wanted: Option<(u32, u32)>) -> io::Result<Vec<Output>> {
-    let devices = read(pcm)?;
+pub fn rescan(
+    admission: &impl Reservations,
+    pcm: &Path,
+    wanted: Option<(u32, u32)>,
+) -> io::Result<Vec<Output>> {
+    let devices = read(admission, pcm)?;
     let wanted = wanted.filter(|(card, device)| {
         devices
             .iter()
@@ -222,17 +257,18 @@ pub fn rescan(pcm: &Path, wanted: Option<(u32, u32)>) -> io::Result<Vec<Output>>
     if wanted.is_none() && !devices.iter().any(|playback| !is_test_loopback(playback)) {
         return Ok(Vec::new());
     }
-    listed(devices, pcm, wanted, true)
+    listed(admission, devices, pcm, wanted, true)
 }
 
 /// `strict`: a card id that cannot be read is an error, not `card<N>`.
 fn listed(
+    admission: &impl Reservations,
     mut devices: Vec<Playback>,
     pcm: &Path,
     wanted: Option<(u32, u32)>,
     strict: bool,
 ) -> io::Result<Vec<Output>> {
-    let first = select(&devices, wanted).map(|first| (first.card, first.device))?;
+    let first = select(admission, &devices, wanted).map(|first| (first.card, first.device))?;
     devices.sort_unstable_by_key(|playback| {
         (
             (playback.card, playback.device) != first,
@@ -241,23 +277,55 @@ fn listed(
         )
     });
     let root = pcm.parent().unwrap_or(Path::new("/"));
-    let mut found = crate::allocation::with_capacity(devices.len()).map_err(refused)?;
+    let mut found = Vec::new();
+    allocation::reserve_vec_exact(admission, &mut found, devices.len()).map_err(refused)?;
+    let mut file = String::new();
+    allocation::reserve_string_in(
+        admission,
+        &mut file,
+        root.as_os_str()
+            .len()
+            .saturating_add("/card4294967295/id".len()),
+    )
+    .map_err(refused)?;
+    let mut id_bytes = [0; CARD_ID_BYTES];
     for playback in devices {
         let chosen = (playback.card, playback.device) == first;
         if !chosen && is_test_loopback(&playback) {
             continue;
         }
-        let id = card_id(root, playback.card, strict)?;
-        let key =
-            crate::allocation::format(format_args!("{id}:{}", playback.device)).map_err(refused)?;
-        let mut name =
-            crate::allocation::format(format_args!("{}-{}", SinkId(&id), playback.device))
-                .map_err(refused)?;
+        file.clear();
+        allocation::write_fmt_in(
+            admission,
+            &mut file,
+            format_args!("{}/card{}/id", root.display(), playback.card),
+        )
+        .map_err(refused)?;
+        let id = card_id(admission, &file, playback.card, strict, &mut id_bytes)?;
+        // Both names carry the ID, a separator and a decimal device number.
+        let bytes = id.len() + 1 + 10;
+        let mut key = String::new();
+        allocation::reserve_string_in(admission, &mut key, bytes).map_err(refused)?;
+        allocation::write_fmt_in(
+            admission,
+            &mut key,
+            format_args!("{id}:{}", playback.device),
+        )
+        .map_err(refused)?;
+        let mut name = String::new();
+        allocation::reserve_string_in(admission, &mut name, bytes).map_err(refused)?;
+        allocation::write_fmt_in(
+            admission,
+            &mut name,
+            format_args!("{}-{}", SinkId(id), playback.device),
+        )
+        .map_err(refused)?;
         if found.iter().any(|earlier: &Output| earlier.name == name) {
-            name = crate::allocation::format(format_args!("{name}.{}", playback.card))
+            allocation::write_fmt_in(admission, &mut name, format_args!(".{}", playback.card))
                 .map_err(refused)?;
         }
-        crate::allocation::push(
+        allocation::push_in(
+            admission,
             &mut found,
             Output {
                 playback,
@@ -274,39 +342,39 @@ fn listed(
 /// unless `strict`, it cannot be read. Only `[A-Za-z0-9_-]`, the characters
 /// the kernel itself allows in an id, survive, so a key can carry nothing
 /// else.
-fn card_id(root: &Path, card: u32, strict: bool) -> io::Result<String> {
-    // One formatted path rather than a join: a root that is not UTF-8,
-    // which only a diagnostic `--proc` can give, finds no id and is keyed
-    // `card<N>`.
-    let file = crate::allocation::format(format_args!("{}/card{card}/id", root.display()))
-        .map_err(refused)?;
-    // The kernel's id is at most 15 bytes and a newline; a longer file is
-    // not one, and only its first bytes are read.
-    let mut text = [0u8; CARD_ID_BYTES];
-    let length =
-        match fs::File::open(&file).and_then(|mut opened| io::Read::read(&mut opened, &mut text)) {
-            Ok(length) => length,
-            Err(error) if strict => {
-                let what =
-                    crate::allocation::format(format_args!("{file}: {error}")).map_err(refused)?;
-                return Err(io::Error::new(error.kind(), what));
-            }
-            Err(_) => 0,
-        };
-    let mut id = String::new();
-    crate::allocation::reserve_string(&mut id, length).map_err(refused)?;
-    let mut encoded = [0u8; 4];
-    for byte in text.get(..length).unwrap_or_default() {
-        let character = char::from(*byte);
-        if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
-            crate::allocation::push_str(&mut id, character.encode_utf8(&mut encoded))
-                .map_err(refused)?;
+fn card_id<'a>(
+    admission: &impl Reservations,
+    path: &str,
+    card: u32,
+    strict: bool,
+    id: &'a mut [u8; CARD_ID_BYTES],
+) -> io::Result<&'a str> {
+    let mut raw = [0; CARD_ID_BYTES];
+    let raw = match fs::File::open(path).and_then(|file| crate::read_prefix(file, &mut raw)) {
+        Ok(bytes) => bytes,
+        Err(error) if strict => {
+            return Err(
+                match allocation::format_in(admission, format_args!("{path}: {error}")) {
+                    Ok(what) => io::Error::new(error.kind(), what),
+                    Err(_) => error,
+                },
+            );
         }
+        Err(_) => &[],
+    };
+    let mut dst = id.as_mut_slice();
+    for byte in raw
+        .iter()
+        .filter(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        dst.write_all(std::slice::from_ref(byte))?;
     }
-    if id.is_empty() {
-        return crate::allocation::format(format_args!("card{card}")).map_err(refused);
+    if dst.len() == CARD_ID_BYTES {
+        write!(dst, "card{card}")?;
     }
-    Ok(id)
+    let used = CARD_ID_BYTES - dst.len();
+    std::str::from_utf8(id.get(..used).unwrap_or_default())
+        .map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
 /// The most of `card<N>/id` that is read.
@@ -338,17 +406,36 @@ fn is_test_loopback(playback: &Playback) -> bool {
 }
 
 /// Read and parse the kernel's table.
-pub fn read(path: &Path) -> io::Result<Vec<Playback>> {
-    let text = fs::read_to_string(path).map_err(|e| {
-        io::Error::new(
-            e.kind(),
-            format!(
-                "{}: {e} — is CONFIG_SND enabled in the running kernel?",
-                path.display()
-            ),
-        )
-    })?;
-    parse(&text)
+pub fn read(admission: &impl Reservations, path: &Path) -> io::Result<Vec<Playback>> {
+    let describe = |e: io::Error| match allocation::format_in(
+        admission,
+        format_args!(
+            "{}: {e} — is CONFIG_SND enabled in the running kernel?",
+            path.display()
+        ),
+    ) {
+        Ok(message) => io::Error::new(e.kind(), message),
+        Err(_) => e,
+    };
+    let mut file = fs::File::open(path).map_err(describe)?;
+    let mut raw = Vec::new();
+    let mut chunk = [0; 4096];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => allocation::extend_from_slice_in(
+                admission,
+                &mut raw,
+                chunk.get(..n).unwrap_or_default(),
+            )
+            .map_err(refused)?,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(describe(e)),
+        }
+    }
+    let text =
+        std::str::from_utf8(&raw).map_err(|_| describe(io::ErrorKind::InvalidData.into()))?;
+    parse(admission, text)
 }
 
 /// The device this daemon will use when nobody named one.
@@ -358,15 +445,19 @@ pub fn read(path: &Path) -> io::Result<Vec<Playback>> {
 /// silently discard ordinary Firefox output instead of reaching HDA. An
 /// explicit card/device selection may still choose it. Deliberately not a
 /// guess when no ordinary playback PCM exists.
-pub fn select(devices: &[Playback], wanted: Option<(u32, u32)>) -> io::Result<&Playback> {
+pub fn select<'a>(
+    admission: &impl Reservations,
+    devices: &'a [Playback],
+    wanted: Option<(u32, u32)>,
+) -> io::Result<&'a Playback> {
     if let Some((card, device)) = wanted {
         return devices
             .iter()
             .find(|p| p.card == card && p.device == device)
             .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
+                not_found(
+                    admission,
+                    format_args!(
                         "card {card} device {device} is not a playback PCM in {PROC_ASOUND_PCM}"
                     ),
                 )
@@ -377,9 +468,9 @@ pub fn select(devices: &[Playback], wanted: Option<(u32, u32)>) -> io::Result<&P
         .filter(|playback| !is_test_loopback(playback))
         .min_by_key(|p| (p.card, p.device))
         .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
+            not_found(
+                admission,
+                format_args!(
                     "{PROC_ASOUND_PCM} lists no non-test playback device; select the loopback \
                      explicitly with --card and --device"
                 ),
@@ -387,10 +478,18 @@ pub fn select(devices: &[Playback], wanted: Option<(u32, u32)>) -> io::Result<&P
         })
 }
 
+fn not_found(admission: &impl Reservations, message: fmt::Arguments<'_>) -> io::Error {
+    match allocation::format_in(admission, message) {
+        Ok(message) => io::Error::new(io::ErrorKind::NotFound, message),
+        Err(_) => io::ErrorKind::NotFound.into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::UNLIMITED;
 
     /// Captured verbatim from a real multi-card x86-64 machine: an HD-audio
     /// controller whose only PCMs are two HDMI outputs, plus a codec card with
@@ -426,6 +525,88 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn discovery_charges_its_caller_and_uses_bounded_card_id_scratch() {
+        let dir = proc_tree("td-audio-discovery", REAL, &[(0, "CARD_0"), (1, "#%")]);
+        let pcm = dir.path().join("pcm");
+        let expected = outputs(&UNLIMITED, &pcm, None).unwrap();
+        let mut finished = false;
+        crate::allocation::with_reservation_limit(0, || {
+            for attempts in 0..128 {
+                match rescan(&allocation::Alloc::new(attempts), &pcm, None) {
+                    Err(e) => assert_eq!(e.kind(), io::ErrorKind::OutOfMemory),
+                    Ok(found) => {
+                        assert!(attempts > 0);
+                        assert_eq!(found, expected);
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+            let path = dir.join("card0/id");
+            fs::write(&path, "a".repeat(CARD_ID_BYTES + 20)).unwrap();
+            let mut scratch = [0; CARD_ID_BYTES];
+            let none = allocation::Alloc::new(0);
+            assert_eq!(
+                card_id(&none, path.to_str().unwrap(), 0, true, &mut scratch)
+                    .unwrap()
+                    .len(),
+                CARD_ID_BYTES
+            );
+            fs::write(&path, "#%").unwrap();
+            assert_eq!(
+                card_id(&none, path.to_str().unwrap(), u32::MAX, true, &mut scratch).unwrap(),
+                "card4294967295"
+            );
+        });
+        assert!(finished);
+    }
+
+    #[test]
+    fn refused_diagnostics_keep_the_underlying_error() {
+        let dir = td_fs::TempDir::new("td-discovery-errors").unwrap();
+        let path = dir.join("pcm");
+        let zero = allocation::Alloc::new(0);
+        assert_eq!(
+            read(&zero, &path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            card_id(
+                &zero,
+                path.to_str().unwrap(),
+                0,
+                true,
+                &mut [0; CARD_ID_BYTES]
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            select(&zero, &[], None).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            parse(&zero, "bad").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::write(&path, [0xff]).unwrap();
+        assert_eq!(
+            read(&allocation::Alloc::new(1), &path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::write(&path, format!("{}{REAL}", "\n".repeat(4096))).unwrap();
+        assert_eq!(
+            read(&allocation::Alloc::new(1), &path).unwrap_err().kind(),
+            io::ErrorKind::OutOfMemory
+        );
+        assert_eq!(
+            read(&UNLIMITED, &path).unwrap(),
+            parse(&UNLIMITED, REAL).unwrap()
+        );
+    }
+
     fn shown(outputs: &[Output]) -> Vec<(u32, u32, &str, &str)> {
         outputs
             .iter()
@@ -448,7 +629,7 @@ mod tests {
         let dir = proc_tree("outputs-real", REAL, &[(0, "HDMI\n"), (1, "PCH\n")]);
         let pcm = dir.path().join("pcm");
         assert_eq!(
-            shown(&outputs(&pcm, None).unwrap()),
+            shown(&outputs(&UNLIMITED, &pcm, None).unwrap()),
             [
                 (0, 3, "HDMI:3", "hdmi-3"),
                 (0, 7, "HDMI:7", "hdmi-7"),
@@ -457,7 +638,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            shown(&outputs(&pcm, Some((1, 0))).unwrap()),
+            shown(&outputs(&UNLIMITED, &pcm, Some((1, 0))).unwrap()),
             [
                 (1, 0, "PCH:0", "pch-0"),
                 (0, 3, "HDMI:3", "hdmi-3"),
@@ -465,7 +646,10 @@ mod tests {
                 (1, 1, "PCH:1", "pch-1"),
             ]
         );
-        assert!(outputs(&pcm, Some((1, 2))).is_err(), "capture-only");
+        assert!(
+            outputs(&UNLIMITED, &pcm, Some((1, 2))).is_err(),
+            "capture-only"
+        );
     }
 
     /// The test loopback is an output only when named; an id the kernel
@@ -493,7 +677,7 @@ mod tests {
         fs::create_dir_all(dir.path().join("card4/id")).unwrap();
         let pcm = dir.path().join("pcm");
         assert_eq!(
-            shown(&outputs(&pcm, None).unwrap()),
+            shown(&outputs(&UNLIMITED, &pcm, None).unwrap()),
             [
                 (1, 0, "Device:0", "device-0"),
                 (2, 0, "Device2J_1:0", "device2j-1-0"),
@@ -501,7 +685,7 @@ mod tests {
                 (4, 0, "card4:0", "card4-0"),
             ]
         );
-        let named = outputs(&pcm, Some((0, 1))).unwrap();
+        let named = outputs(&UNLIMITED, &pcm, Some((0, 1))).unwrap();
         assert_eq!(
             shown(&named).first(),
             Some(&(0, 1, "Loopback:1", "loopback-1")),
@@ -530,7 +714,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            shown(&outputs(&dir.path().join("pcm"), None).unwrap()),
+            shown(&outputs(&UNLIMITED, &dir.path().join("pcm"), None).unwrap()),
             [
                 (0, 0, "PCH:0", "pch-0"),
                 (1, 0, "pch:0", "pch-0.1"),
@@ -542,7 +726,7 @@ mod tests {
 
     #[test]
     fn a_real_table_yields_only_the_playback_devices() {
-        let devices = parse(REAL).unwrap();
+        let devices = parse(&UNLIMITED, REAL).unwrap();
         assert_eq!(devices.len(), 4, "the capture-only device must not appear");
         assert!(!devices.iter().any(|p| p.card == 1 && p.device == 2));
         let analog = devices
@@ -563,7 +747,7 @@ mod tests {
     /// nothing at all, because card 0's devices are 3 and 7.
     #[test]
     fn the_device_number_is_not_zero_on_a_real_card() {
-        let devices = parse(REAL).unwrap();
+        let devices = parse(&UNLIMITED, REAL).unwrap();
         let card0: Vec<u32> = devices
             .iter()
             .filter(|p| p.card == 0)
@@ -575,14 +759,14 @@ mod tests {
 
     #[test]
     fn selection_is_the_lowest_card_then_the_lowest_device() {
-        let devices = parse(REAL).unwrap();
-        let chosen = select(&devices, None).unwrap();
+        let devices = parse(&UNLIMITED, REAL).unwrap();
+        let chosen = select(&UNLIMITED, &devices, None).unwrap();
         assert_eq!((chosen.card, chosen.device), (0, 3));
-        let named = select(&devices, Some((1, 1))).unwrap();
+        let named = select(&UNLIMITED, &devices, Some((1, 1))).unwrap();
         assert_eq!(named.name, "ALC1220 Digital");
         // A capture-only device cannot be selected even by name, because it is
         // not in the list at all.
-        let err = select(&devices, Some((1, 2))).unwrap_err();
+        let err = select(&UNLIMITED, &devices, Some((1, 2))).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         assert!(err.to_string().contains("card 1 device 2"));
     }
@@ -590,36 +774,40 @@ mod tests {
     #[test]
     fn qemu_hda_wins_over_the_lower_numbered_test_loopback() {
         let devices = parse(
+            &UNLIMITED,
             "00-00: Loopback PCM : Loopback PCM : playback 8 : capture 8\n\
              00-01: Loopback PCM : Loopback PCM : playback 8 : capture 8\n\
              01-00: Generic : Generic Analog : playback 1\n",
         )
         .unwrap();
-        let chosen = select(&devices, None).unwrap();
+        let chosen = select(&UNLIMITED, &devices, None).unwrap();
         assert_eq!((chosen.card, chosen.device), (1, 0));
         assert_eq!(chosen.name, "Generic Analog");
 
-        let explicit = select(&devices, Some((0, 0))).unwrap();
+        let explicit = select(&UNLIMITED, &devices, Some((0, 0))).unwrap();
         assert_eq!(explicit.name, TEST_LOOPBACK_PCM);
     }
 
     #[test]
     fn a_test_loopback_only_machine_needs_an_explicit_selection() {
-        let devices = parse(ALOOP).unwrap();
-        let error = select(&devices, None).unwrap_err();
+        let devices = parse(&UNLIMITED, ALOOP).unwrap();
+        let error = select(&UNLIMITED, &devices, None).unwrap_err();
         assert!(error.to_string().contains("no non-test playback device"));
-        assert_eq!(select(&devices, Some((0, 1))).unwrap().device, 1);
+        assert_eq!(
+            select(&UNLIMITED, &devices, Some((0, 1))).unwrap().device,
+            1
+        );
     }
 
     #[test]
     fn the_qemu_and_loopback_fixtures_parse() {
-        let hda = parse(QEMU_HDA).unwrap();
+        let hda = parse(&UNLIMITED, QEMU_HDA).unwrap();
         assert_eq!(hda.len(), 1);
         assert_eq!(
             hda.first().unwrap().node().to_string_lossy(),
             "/dev/snd/pcmC0D0p"
         );
-        let loop_devices = parse(ALOOP).unwrap();
+        let loop_devices = parse(&UNLIMITED, ALOOP).unwrap();
         assert_eq!(loop_devices.len(), 2);
         assert_eq!(loop_devices.first().unwrap().subdevices, 8);
     }
@@ -630,29 +818,33 @@ mod tests {
     #[test]
     fn the_test_loopback_is_not_the_default_sink() {
         let devices = parse(
+            &UNLIMITED,
             "00-00: Loopback PCM : Loopback PCM : playback 8 : capture 8\n\
              00-01: Loopback PCM : Loopback PCM : playback 8 : capture 8\n\
              01-00: ALC262 Analog : ALC262 Analog : playback 1 : capture 1\n",
         )
         .unwrap();
-        let default = select(&devices, None).unwrap();
+        let default = select(&UNLIMITED, &devices, None).unwrap();
         assert_eq!((default.card, default.device), (1, 0));
-        let oracle = select(&devices, Some((0, 0))).unwrap();
+        let oracle = select(&UNLIMITED, &devices, Some((0, 0))).unwrap();
         assert_eq!(oracle.id, "Loopback PCM");
     }
 
     #[test]
     fn a_loopback_only_machine_requires_explicit_selection() {
-        let devices = parse(ALOOP).unwrap();
-        let error = select(&devices, None).unwrap_err();
+        let devices = parse(&UNLIMITED, ALOOP).unwrap();
+        let error = select(&UNLIMITED, &devices, None).unwrap_err();
         assert!(error.to_string().contains("no non-test playback device"));
-        assert_eq!(select(&devices, Some((0, 1))).unwrap().device, 1);
+        assert_eq!(
+            select(&UNLIMITED, &devices, Some((0, 1))).unwrap().device,
+            1
+        );
     }
 
     #[test]
     fn an_empty_table_refuses_rather_than_inventing_a_device() {
-        assert!(parse("").unwrap().is_empty());
-        let err = select(&[], None).unwrap_err();
+        assert!(parse(&UNLIMITED, "").unwrap().is_empty());
+        let err = select(&UNLIMITED, &[], None).unwrap_err();
         assert!(err
             .to_string()
             .contains("lists no non-test playback device"));
@@ -682,7 +874,7 @@ mod tests {
             ),
             ("garbage", "no 'CC-DD: ' prefix"),
         ] {
-            let err = parse(bad).unwrap_err();
+            let err = parse(&UNLIMITED, bad).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
             assert!(err.to_string().contains(why), "{bad:?} -> {err}");
             assert!(
@@ -704,12 +896,18 @@ mod tests {
     fn a_card_named_like_a_playback_field_is_not_one() {
         // Capture-only: the only occurrence of the marker is inside the name.
         let line = "01-00: USBmic : Cheap USB : playback 3 monitor : capture 1";
-        assert_eq!(parse_line(line).unwrap(), None, "it plays nothing");
+        assert_eq!(
+            parse_line(&UNLIMITED, line).unwrap(),
+            None,
+            "it plays nothing"
+        );
 
         // And the same name on a card that DOES have a playback field keeps
         // both the real count and the whole name.
         let line = "01-00: USBmic : Cheap USB : playback 3 monitor : playback 2 : capture 1";
-        let found = parse_line(line).unwrap().expect("a playback device");
+        let found = parse_line(&UNLIMITED, line)
+            .unwrap()
+            .expect("a playback device");
         assert_eq!(found.subdevices, 2, "the real field wins");
         assert_eq!(found.capture_subdevices, 1);
         assert!(
@@ -722,14 +920,14 @@ mod tests {
     #[test]
     fn a_digit_field_inside_capture_only_card_text_is_not_playback() {
         let line = "01-00: USBmic : Cheap : playback 3 : monitor : capture 1";
-        assert!(parse(line).unwrap().is_empty());
+        assert!(parse(&UNLIMITED, line).unwrap().is_empty());
     }
 
     /// A card name containing the field separator does not shift the counts:
     /// they are found from the end.
     #[test]
     fn a_colon_in_a_card_name_does_not_move_the_stream_counts() {
-        let devices = parse("00-00: A : B : C : playback 2 : capture 1\n").unwrap();
+        let devices = parse(&UNLIMITED, "00-00: A : B : C : playback 2 : capture 1\n").unwrap();
         let only = devices.first().unwrap();
         assert_eq!(only.subdevices, 2);
         assert_eq!(only.capture_subdevices, 1);
@@ -739,7 +937,7 @@ mod tests {
 
     #[test]
     fn card_supplied_text_is_sanitised() {
-        let devices = parse("00-00: x\u{1b}[2J : y\u{7f}z : playback 1\n").unwrap();
+        let devices = parse(&UNLIMITED, "00-00: x\u{1b}[2J : y\u{7f}z : playback 1\n").unwrap();
         let only = devices.first().unwrap();
         assert!(!only.id.contains('\u{1b}'));
         assert!(!only.name.contains('\u{7f}'));
@@ -757,7 +955,7 @@ mod tests {
         if !path.exists() {
             return;
         }
-        let devices = read(path).unwrap();
+        let devices = read(&UNLIMITED, path).unwrap();
         for playback in &devices {
             assert!(playback.subdevices >= 1);
             assert!(playback.node().starts_with("/dev/snd/"));
@@ -771,37 +969,40 @@ mod tests {
     fn a_rescan_reads_no_pcm_as_no_outputs() {
         let dir = proc_tree("rescan", REAL, &[(0, "HDMI\n"), (1, "PCH\n")]);
         let pcm = dir.path().join("pcm");
-        assert_eq!(rescan(&pcm, None).unwrap(), outputs(&pcm, None).unwrap());
         assert_eq!(
-            rescan(&pcm, Some((1, 1))).unwrap(),
-            outputs(&pcm, Some((1, 1))).unwrap()
+            rescan(&UNLIMITED, &pcm, None).unwrap(),
+            outputs(&UNLIMITED, &pcm, None).unwrap()
         );
         assert_eq!(
-            rescan(&pcm, Some((5, 0))).unwrap(),
-            outputs(&pcm, None).unwrap(),
+            rescan(&UNLIMITED, &pcm, Some((1, 1))).unwrap(),
+            outputs(&UNLIMITED, &pcm, Some((1, 1))).unwrap()
+        );
+        assert_eq!(
+            rescan(&UNLIMITED, &pcm, Some((5, 0))).unwrap(),
+            outputs(&UNLIMITED, &pcm, None).unwrap(),
             "a named PCM gone leads no longer"
         );
         fs::write(&pcm, ALOOP).unwrap();
-        assert!(outputs(&pcm, None).is_err());
-        assert!(rescan(&pcm, None).unwrap().is_empty());
+        assert!(outputs(&UNLIMITED, &pcm, None).is_err());
+        assert!(rescan(&UNLIMITED, &pcm, None).unwrap().is_empty());
         assert_eq!(
-            rescan(&pcm, Some((0, 1))).unwrap().len(),
+            rescan(&UNLIMITED, &pcm, Some((0, 1))).unwrap().len(),
             1,
             "the named loopback"
         );
         fs::write(&pcm, "").unwrap();
-        assert!(rescan(&pcm, None).unwrap().is_empty());
+        assert!(rescan(&UNLIMITED, &pcm, None).unwrap().is_empty());
         fs::write(&pcm, "garbage\n").unwrap();
-        assert!(rescan(&pcm, None).is_err());
+        assert!(rescan(&UNLIMITED, &pcm, None).is_err());
         // A card id that cannot be read keys the card `card<N>` at start,
         // but fails a rescan, which keeps the outputs it had.
         fs::write(&pcm, REAL).unwrap();
         fs::remove_dir_all(dir.path().join("card1")).unwrap();
-        assert!(outputs(&pcm, None)
+        assert!(outputs(&UNLIMITED, &pcm, None)
             .unwrap()
             .iter()
             .any(|o| o.key == "card1:0"));
-        let refused = rescan(&pcm, None).unwrap_err();
+        let refused = rescan(&UNLIMITED, &pcm, None).unwrap_err();
         assert!(refused.to_string().contains("card1/id"), "{refused}");
     }
 }

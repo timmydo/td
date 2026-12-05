@@ -22,7 +22,7 @@ use crate::allocation::{self, Reservations};
 use crate::mixer::VOLUME_MAX;
 use crate::output::MAX_OUTPUTS;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
@@ -79,7 +79,7 @@ pub fn load(admission: &impl Reservations, path: &Path) -> io::Result<Option<Sav
     let not_plain = || io::Error::new(io::ErrorKind::InvalidData, "it is not a plain file");
     // Opened without following a symlink or waiting on a FIFO, then
     // checked as opened.
-    let mut file = match fs::OpenOptions::new()
+    let file = match fs::OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(path)
@@ -93,20 +93,11 @@ pub fn load(admission: &impl Reservations, path: &Path) -> io::Result<Option<Sav
         return Err(not_plain());
     }
     let mut bytes = [0; MAX_STATE_BYTES + 1];
-    let mut used = 0;
-    while let Some(space) = bytes.get_mut(used..) {
-        match file.read(space) {
-            Ok(0) => break,
-            Ok(n) => used += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-        if used > MAX_STATE_BYTES {
-            return Err(invalid("it is longer than any this daemon writes"));
-        }
+    let bytes = crate::read_prefix(file, &mut bytes)?;
+    if bytes.len() > MAX_STATE_BYTES {
+        return Err(invalid("it is longer than any this daemon writes"));
     }
-    let text = std::str::from_utf8(bytes.get(..used).unwrap_or_default())
-        .map_err(|_| invalid("state is not valid UTF-8"))?;
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid("state is not valid UTF-8"))?;
     parse(admission, text)
         .map(Some)
         .map_err(|error| match error {

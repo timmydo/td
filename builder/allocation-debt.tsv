@@ -1091,9 +1091,7 @@ td-alloc/src/storage.rs	allocating-constructor	8
 td-alloc/src/storage.rs	direct-reservation	4
 td-alloc/src/storage.rs	unchecked-growth-or-clone	7
 td-audio/src/alsa.rs	allocation-macro	22
-td-audio/src/device.rs	allocating-conversion	1
-td-audio/src/device.rs	allocation-macro	5
-td-audio/src/device.rs	unchecked-growth-or-clone	1
+td-audio/src/device.rs	allocation-macro	1
 td-audio/src/main.rs	allocating-constructor	1
 td-audio/src/main.rs	allocating-conversion	3
 td-audio/src/main.rs	allocation-macro	19
