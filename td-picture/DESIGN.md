@@ -18,8 +18,9 @@ and its own `Limits`, and gets a td-ui picture or a refusal.
 2. **Plan.** The header read before any pixel (`plan`): refused for a
    body past `Limits::body`, a header that does not read, or a size
    td-ui cannot hold at any scale (`td_ui::picture`'s axis and pixel
-   bounds); a JPEG too large at its own size is planned at the largest
-   of td-jpeg's scales that fits.
+   bounds); a JPEG too large at its own size, for those bounds or for
+   the caller's `Limits::work`, is planned at the largest of td-jpeg's
+   scales within both.
 3. **Work.** The plan's reckoned working peak (`work`): each decoder's
    largest phase, from its stated layout, the pixels it keeps and the
    tables it keeps whatever the size. td-web/DESIGN.md §10, "Memory",
@@ -197,8 +198,12 @@ return `Error::Room`.
 ## Limits are the caller's, and bind
 
 `Limits::body` is the largest body read as a picture; `Limits::work` the
-most one decoding may hold. A picture whose reckoned peak passes `work`
-is refused at its plan (`Error::Work`), before any pixel, so a caller
+most one decoding may hold. A JPEG whose reckoned peak passes `work` at
+its own size is planned at the largest of td-jpeg's scales whose peak
+does not, keeping its frame's size as its natural size. A picture whose
+reckoned peak passes `work` at every scale it may be decoded at is
+refused at its plan (`Error::Work`, the least scale's peak), before any
+pixel, so a caller
 that charges what `work` returns, as `decode_inline` does, has admitted
 everything the decoder will hold. A caller's `work` need not cover every
 picture its `body` admits: the pictures past it are refused rather than

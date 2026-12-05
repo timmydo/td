@@ -108,9 +108,10 @@ fn fits(width: usize, height: usize) -> bool {
 }
 
 /// What a caller admits: the largest body read as a picture, and the most
-/// one decoding may hold at its peak. A picture whose reckoned peak
-/// (`work()`) passes `Limits::work` is refused at its plan, before any
-/// pixel, so a
+/// one decoding may hold at its peak. A JPEG past it at its own size is
+/// planned at a smaller td-jpeg scale within it; a picture whose
+/// reckoned peak (`work()`) passes `Limits::work` at every scale it may
+/// be decoded at is refused at its plan, before any pixel, so a
 /// caller that charges `work` first has admitted all the decoder holds;
 /// the reckoning is an upper bound measured against each decoder
 /// (td-web/DESIGN.md §10, "Memory").
@@ -128,7 +129,8 @@ pub enum Error {
     Room,
     Input(Format),
     Size(Format, usize, usize),
-    /// Its reckoned peak, more than the caller's `Limits::work`.
+    /// Its reckoned peak at the least scale it may be decoded at, more
+    /// than the caller's `Limits::work`.
     Work(Format, usize),
     Read(Format, Cause),
     Decode(Format, Cause),
@@ -252,7 +254,8 @@ fn resident(
 
 /// What a picture is decoded as, read from its header before any of its
 /// pixels: its size as stored, and the scale it is decoded at, the
-/// largest of td-jpeg's that fits td-ui's bounds (a JPEG's), else whole.
+/// largest of td-jpeg's within td-ui's bounds and the caller's
+/// `Limits::work` (a JPEG's), else whole.
 #[derive(Clone, Copy, Debug)]
 pub struct Plan {
     format: Format,
@@ -286,8 +289,10 @@ enum Shape {
 }
 
 /// `body` read as `format` up to its pixels: refused past
-/// `limits.body`, for a header that does not read, or for a size td-ui
-/// cannot hold at any scale.
+/// `limits.body`, for a header that does not read, for a size td-ui
+/// cannot hold at any scale, or for a reckoned peak past `limits.work`
+/// at every scale td-ui holds. A JPEG is planned at the largest of
+/// td-jpeg's scales within both.
 pub fn plan(
     admission: &impl td_alloc::Reservations,
     format: Format,
@@ -338,37 +343,50 @@ pub fn plan(
             .map_err(|e| read_error(Cause::Gif(e)))?,
         Format::Svg => return Err(Error::Vector),
     };
-    let scale = if format == Format::Jpeg {
-        [
+    let scales: &[td_jpeg::Scale] = if format == Format::Jpeg {
+        &[
             td_jpeg::Scale::Full,
             td_jpeg::Scale::Half,
             td_jpeg::Scale::Quarter,
             td_jpeg::Scale::Eighth,
         ]
-        .into_iter()
-        .find(|&scale| {
-            fits(
+    } else {
+        &[td_jpeg::Scale::Full]
+    };
+    // The largest scale td-ui holds whose reckoned peak is within the
+    // caller's cap; past it at every such scale, the least one's peak.
+    let mut least = None;
+    for &scale in scales {
+        // Only a JPEG is scaled: td-jpeg's own axis bound is no other's.
+        let sized = if format == Format::Jpeg {
+            (
                 td_jpeg::scaled(width, scale),
                 td_jpeg::scaled(height, scale),
             )
-        })
-    } else {
-        fits(width, height).then_some(td_jpeg::Scale::Full)
+        } else {
+            (width, height)
+        };
+        if !fits(sized.0, sized.1) {
+            continue;
+        }
+        let plan = Plan {
+            format,
+            width,
+            height,
+            scale,
+            shape,
+            limits,
+        };
+        let peak = reckoned(&plan, body.len());
+        if peak <= limits.work {
+            return Ok(plan);
+        }
+        least = Some(peak);
     }
-    .ok_or(Error::Size(format, width, height))?;
-    let plan = Plan {
-        format,
-        width,
-        height,
-        scale,
-        shape,
-        limits,
-    };
-    let peak = reckoned(&plan, body.len());
-    if peak > limits.work {
-        return Err(Error::Work(format, peak));
-    }
-    Ok(plan)
+    Err(match least {
+        Some(peak) => Error::Work(format, peak),
+        None => Error::Size(format, width, height),
+    })
 }
 
 const MIB: usize = 1 << 20;
@@ -1116,6 +1134,79 @@ mod tests {
         let (picture, natural) = decode_inline(Format::Jpeg, &body, &term, LIMITS).unwrap();
         assert_eq!((picture.width, picture.height), (8192, 8));
         assert_eq!(natural, (16384, 16));
+    }
+
+    /// A JPEG past the caller's cap at its own size is planned at the
+    /// largest of td-jpeg's scales within it, keeping its frame's size
+    /// as its intrinsic size; past it at every scale, it is refused with
+    /// the least scale's peak.
+    #[test]
+    fn a_jpeg_past_the_cap_is_planned_at_a_scale_within_it() {
+        let body = include_bytes!("../../td-jpeg/tests/fixtures/progressive/420-base.jpg");
+        let whole = plan(&UNLIMITED, Format::Jpeg, body, LIMITS).unwrap();
+        assert!(matches!(whole.scale, td_jpeg::Scale::Full));
+        let peak = work(&whole, body.len());
+        let under = Limits {
+            body: LIMITS.body,
+            work: peak - 1,
+        };
+        let reduced = plan(&UNLIMITED, Format::Jpeg, body, under).unwrap();
+        assert!(matches!(reduced.scale, td_jpeg::Scale::Half));
+        assert!(work(&reduced, body.len()) < peak);
+        let term = td_alloc::Budget::new(64 << 20).unwrap();
+        let (picture, natural) = decode_inline(Format::Jpeg, body, &term, under).unwrap();
+        assert_eq!(natural, (whole.width, whole.height));
+        assert_eq!(
+            (picture.width, picture.height),
+            (
+                td_jpeg::scaled(whole.width, td_jpeg::Scale::Half),
+                td_jpeg::scaled(whole.height, td_jpeg::Scale::Half)
+            )
+        );
+        let eighth = plan(
+            &UNLIMITED,
+            Format::Jpeg,
+            body,
+            Limits {
+                body: LIMITS.body,
+                work: usize::MAX,
+            },
+        )
+        .map(|mut eighth| {
+            eighth.scale = td_jpeg::Scale::Eighth;
+            work(&eighth, body.len())
+        })
+        .unwrap();
+        let least = Limits {
+            body: LIMITS.body,
+            work: eighth,
+        };
+        let at_least = plan(&UNLIMITED, Format::Jpeg, body, least).unwrap();
+        assert!(matches!(at_least.scale, td_jpeg::Scale::Eighth));
+        let none = Limits {
+            body: LIMITS.body,
+            work: eighth - 1,
+        };
+        assert!(matches!(
+            plan(&UNLIMITED, Format::Jpeg, body, none),
+            Err(Error::Work(Format::Jpeg, n)) if n == eighth
+        ));
+
+        // Past td-ui's bounds at its own size and the cap at half, a JPEG
+        // is planned at a quarter.
+        let wide = wide_jpeg();
+        let unbounded = Limits {
+            body: LIMITS.body,
+            work: usize::MAX,
+        };
+        let half = plan(&UNLIMITED, Format::Jpeg, &wide, unbounded).unwrap();
+        assert!(matches!(half.scale, td_jpeg::Scale::Half));
+        let below = Limits {
+            body: LIMITS.body,
+            work: work(&half, wide.len()) - 1,
+        };
+        let quarter = plan(&UNLIMITED, Format::Jpeg, &wide, below).unwrap();
+        assert!(matches!(quarter.scale, td_jpeg::Scale::Quarter));
     }
 
     const GIF: &[u8] = b"GIF89a\x02\0\x01\0\x80\0\0\0\0\0\xff\0\0\x21\xf9\x04\x01\0\0\0\0\x2c\0\0\0\0\x02\0\x01\0\0\x02\x02\x44\x0a\0\x3b";

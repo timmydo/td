@@ -69,8 +69,12 @@ type td-picture reads
 (PNG, JPEG, GIF, WebP, AVIF or SVG) of at most 2 MiB, an SVG of at
 most the 1 MiB td-svg reads. The message's
 pictures share one 24 MiB term, which each decoding's reckoned peak
-(td-picture/DESIGN.md) must fit beside those already kept: a large
-picture, or one past what the others left, is not shown. One that does
+(td-picture/DESIGN.md) must fit beside those already kept: a JPEG
+whose peak at its own size is past the term is decoded at the largest
+of td-jpeg's half, quarter or eighth scales within it, and drawn soft
+at its own size; a JPEG past the term at every scale (a large
+progressive one keeps its coefficients whole), another picture past
+it, or one past what the others left, is not shown. One that does
 not come, as when offline, or does not decode, leaves its place as the
 page lays an `img` without one; it is not asked for again while the
 message is open. A picture that comes lays the page out again where it
