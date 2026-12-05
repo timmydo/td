@@ -32,7 +32,7 @@ impl Sandbox {
         let human = std::fs::canonicalize(human)?;
         let profiles = human.join(".local/share/td-sandbox/.profiles");
         let profile = state::Profile::read(&profiles, name)?;
-        let (_guard, layout) = profile.layout()?;
+        let (_guard, layout) = profile.layout(&td_alloc::ScopedReservations)?;
         let grants = intake::Root::new()
             .ask(&intake::simple("grants", name)?)?
             .accepted()
@@ -93,19 +93,19 @@ impl Sandbox {
     /// Run a command through the existing sandbox relay in pipes mode.
     /// Multiple agent tool instances may share the account; each has its own
     /// jail and channel. Dropping/shutting the channel ends that instance.
-    /// `request_admission` pays for encoding the intake request and for socket diagnostics.
-    /// Profile loading and the relay have separate storage.
+    /// Profile revalidation, request encoding and startup diagnostics share `admission`.
+    /// The running relay owns its frame storage.
     pub fn launch(
         &self,
-        request_admission: &impl td_alloc::Reservations,
+        admission: &impl td_alloc::Reservations,
         command: &[String],
     ) -> io::Result<(Output, Input, UnixStream)> {
         state::name(&self.name)?;
         if let Some(runtime) = &self.runtime {
-            state::runtime(runtime)?;
+            state::runtime(admission, runtime)?;
         }
         let line = intake::run(
-            request_admission,
+            admission,
             &self.name,
             self.runtime.as_deref(),
             false,
@@ -113,8 +113,13 @@ impl Sandbox {
             command,
             self.personal_home_path,
         )?;
-        let profile = state::Profile::open(&self.profiles, &self.name, state::Access::Session)?;
-        let (guard, layout) = profile.layout()?;
+        let profile = state::Profile::load(
+            admission,
+            &self.profiles,
+            &self.name,
+            Some(state::Access::Session),
+        )?;
+        let (guard, layout) = profile.layout(admission)?;
         if profile.personal_home_path != self.personal_home_path
             || profile.runtime != self.runtime
             || layout != self.mount_layout
@@ -124,19 +129,17 @@ impl Sandbox {
             ));
         }
         let mut channel = intake::Root::new().launch(
-            request_admission,
-            &intake::launch_request(request_admission, line, &layout, profile.kvm()?)?,
+            admission,
+            &intake::launch_request(admission, line, &layout, profile.kvm(admission)?)?,
         )?;
         channel.set_read_timeout(Some(crate::workspace_intake::LAUNCH_PATIENCE))?;
-        let (kind, payload) = wire::read(&mut channel).map_err(|e| {
-            failure(format_args!(
-                "sandbox relay failed to start: {e}; see {}",
-                intake::LOG
-            ))
+        wire::startup(&mut channel).map_err(|e| {
+            td_alloc::format_in(
+                admission,
+                format_args!("sandbox relay failed to start: {e}; see {}", intake::LOG),
+            )
+            .map_or_else(|_| e, io::Error::other)
         })?;
-        if kind != wire::OUTPUT || !payload.is_empty() {
-            return Err(io::Error::other("missing sandbox startup frame"));
-        }
         channel.set_read_timeout(None)?;
         drop(guard);
         drop(profile);

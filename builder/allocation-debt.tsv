@@ -3527,12 +3527,12 @@ td-review/src/worktrees.rs	unchecked-growth-or-clone	5
 td-sandbox/src/client.rs	allocating-conversion	1
 td-sandbox/src/import.rs	allocating-conversion	6
 td-sandbox/src/import.rs	unchecked-growth-or-clone	1
-td-sandbox/src/lib.rs	allocating-conversion	6
+td-sandbox/src/lib.rs	allocating-conversion	5
 td-sandbox/src/relay.rs	allocating-conversion	7
 td-sandbox/src/relay.rs	allocation-macro	1
 td-sandbox/src/relay.rs	heap-owner	3
 td-sandbox/src/relay.rs	unchecked-growth-or-clone	15
-td-sandbox/src/state.rs	allocating-conversion	12
+td-sandbox/src/state.rs	allocating-conversion	9
 td-sandbox/src/wire.rs	allocation-macro	1
 td-seatd/src/main.rs	allocating-conversion	32
 td-seatd/src/main.rs	allocation-macro	58

@@ -4,9 +4,12 @@
 //! ledger and grant table), never kept here.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+
+use td_alloc::{Reservations, ScopedReservations};
 
 /// A record's first line.
 const RECORD_FORMAT: &str = "td-sandbox-profile-v1";
@@ -34,13 +37,19 @@ pub struct Profile {
 }
 
 /// `native-glibc`, or a declared runtime's td name.
-pub fn runtime(name: &str) -> io::Result<&'static str> {
+pub fn runtime(admission: &impl Reservations, name: &str) -> io::Result<&'static str> {
     if name == crate::flathub_app::NATIVE_GLIBC {
         return Ok(crate::flathub_app::NATIVE_GLIBC);
     }
     crate::flathub_app::flathub_runtime(name)
         .map(|runtime| runtime.name)
-        .ok_or_else(|| crate::failure(format_args!("{name} is no declared runtime")))
+        .ok_or_else(|| {
+            crate::failure_in(
+                admission,
+                io::ErrorKind::InvalidInput,
+                format_args!("{name} is no declared runtime"),
+            )
+        })
 }
 
 /// A sandbox's name: the ledger's grammar, since root's account is kept
@@ -152,6 +161,70 @@ pub fn removal(profiles: &Path, name_: &str) -> io::Result<Option<Removal>> {
     Ok(Some(Removal { root, _lock: lock }))
 }
 
+// Each child is a validated profile name or a fixed metadata file name.
+fn child_path(admission: &impl Reservations, base: &Path, child: &str) -> io::Result<PathBuf> {
+    let base = base.as_os_str().as_bytes();
+    let slash = !base.is_empty() && !base.ends_with(b"/");
+    let mut path = Vec::new();
+    td_alloc::reserve_vec_exact(
+        admission,
+        &mut path,
+        base.len()
+            .saturating_add(usize::from(slash))
+            .saturating_add(child.len()),
+    )
+    .map_err(crate::refused)?;
+    td_alloc::extend_from_slice_in(admission, &mut path, base).map_err(crate::refused)?;
+    if slash {
+        td_alloc::push_in(admission, &mut path, b'/').map_err(crate::refused)?;
+    }
+    td_alloc::extend_from_slice_in(admission, &mut path, child.as_bytes())
+        .map_err(crate::refused)?;
+    Ok(std::ffi::OsString::from_vec(path).into())
+}
+
+// Pin the opened file through td-fs. Its size is a reservation hint;
+// growth while reading must still fit the format's limit.
+fn read_metadata(
+    admission: &impl Reservations,
+    path: &Path,
+    label: &str,
+    limit: usize,
+) -> io::Result<Vec<u8>> {
+    let (file, meta) = td_fs::open_real_file(path, label)?;
+    let mut file = file.take((limit as u64).saturating_add(1));
+    let oversized = || match td_alloc::format_in(
+        admission,
+        format_args!("{label} exceeds {limit} bytes: {}", path.display()),
+    ) {
+        Ok(message) => io::Error::new(io::ErrorKind::InvalidData, message),
+        Err(_) => io::ErrorKind::InvalidData.into(),
+    };
+    if meta.len() > limit as u64 {
+        return Err(oversized());
+    }
+    let mut bytes = Vec::new();
+    td_alloc::reserve_vec_exact(admission, &mut bytes, meta.len() as usize)
+        .map_err(crate::refused)?;
+    let mut scratch = [0; 4096];
+    loop {
+        let n = match file.read(&mut scratch) {
+            Ok(0) => return Ok(bytes),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            other => other?,
+        };
+        if n > limit - bytes.len() {
+            return Err(oversized());
+        }
+        td_alloc::extend_from_slice_in(
+            admission,
+            &mut bytes,
+            scratch.get(..n).ok_or(io::ErrorKind::InvalidData)?,
+        )
+        .map_err(crate::refused)?;
+    }
+}
+
 impl Profile {
     /// A new record, refused when one exists: a crash before it is
     /// complete may leave an incomplete record for the human to delete.
@@ -205,32 +278,51 @@ impl Profile {
     }
 
     pub fn open(profiles: &Path, name_: &str, access: Access) -> io::Result<Self> {
-        Self::load(profiles, name_, Some(access))
+        Self::load(&ScopedReservations, profiles, name_, Some(access))
     }
 
     /// The record of `name`, unlocked, to show.
     pub fn read(profiles: &Path, name_: &str) -> io::Result<Self> {
-        Self::load(profiles, name_, None)
+        Self::load(&ScopedReservations, profiles, name_, None)
     }
 
-    fn load(profiles: &Path, name_: &str, access: Option<Access>) -> io::Result<Self> {
+    pub(super) fn load(
+        admission: &impl Reservations,
+        profiles: &Path,
+        name_: &str,
+        access: Option<Access>,
+    ) -> io::Result<Self> {
         name(name_)?;
-        let root = profiles.join(name_);
+        let root = child_path(admission, profiles, name_)?;
         td_fs::check_private_dir(&root).map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => crate::failure(format_args!("no sandbox named {name_}")),
+            io::ErrorKind::NotFound => {
+                match td_alloc::format_in(admission, format_args!("no sandbox named {name_}")) {
+                    Ok(message) => io::Error::new(e.kind(), message),
+                    Err(_) => e,
+                }
+            }
             _ => e,
         })?;
-        let record_path = root.join("record");
+        let record_path = child_path(admission, &root, "record")?;
         let lock = if let Some(access) = access {
             // Creation takes the exclusive lock before publishing the record.
             // An opener must not contend with it until the record exists.
             fs::symlink_metadata(&record_path)?;
-            let lock = open_private(&root.join("lock"), false)?;
+            let lock = open_private(&child_path(admission, &root, "lock")?, false)?;
             match access {
                 Access::Session => lock.try_lock_shared(),
                 Access::Change => lock.try_lock(),
             }
-            .map_err(|e| crate::failure(format_args!("sandbox is active or being changed: {e}")))?;
+            .map_err(|e| {
+                let e = io::Error::from(e);
+                match td_alloc::format_in(
+                    admission,
+                    format_args!("sandbox is active or being changed: {e}"),
+                ) {
+                    Ok(message) => io::Error::new(e.kind(), message),
+                    Err(_) => e,
+                }
+            })?;
             if lock.metadata()?.nlink() == 0 {
                 return Err(io::Error::other("sandbox record was removed"));
             }
@@ -238,9 +330,9 @@ impl Profile {
         } else {
             None
         };
-        let record = td_fs::read_bounded_real_file(&record_path, "sandbox record", 8192)?;
+        let record = read_metadata(admission, &record_path, "sandbox record", 8192)?;
         let record = String::from_utf8(record).map_err(io::Error::other)?;
-        let (runtime, old_home, personal_home_path) = parse(&record)?;
+        let (runtime, old_home, personal_home_path) = parse(admission, &record)?;
         Ok(Self {
             root,
             runtime,
@@ -254,17 +346,20 @@ impl Profile {
         td_fs::replace(&self.root.join("record"), self.render()?.as_bytes(), 0o600)
     }
 
-    fn layout_file(&self, name: &str) -> io::Result<PathBuf> {
-        Ok(PathBuf::from(crate::text(format_args!(
-            "{}/{name}",
-            text(&self.root)?
-        ))?))
+    fn layout_file(&self, admission: &impl Reservations, name: &str) -> io::Result<PathBuf> {
+        text(&self.root)?;
+        child_path(admission, &self.root, name)
     }
 
-    pub fn kvm(&self) -> io::Result<bool> {
-        let lock = open_private(&self.layout_file("kvm.lock")?, true)?;
+    pub fn kvm(&self, admission: &impl Reservations) -> io::Result<bool> {
+        let lock = open_private(&self.layout_file(admission, "kvm.lock")?, true)?;
         lock.lock_shared()?;
-        match td_fs::read_bounded_real_file(&self.layout_file("kvm")?, "KVM setting", 4) {
+        match read_metadata(
+            admission,
+            &self.layout_file(admission, "kvm")?,
+            "KVM setting",
+            4,
+        ) {
             Ok(bytes) if bytes == b"on\n" => Ok(true),
             Ok(bytes) if bytes == b"off\n" => Ok(false),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -274,18 +369,20 @@ impl Profile {
     }
 
     pub fn set_kvm(&self, enabled: bool) -> io::Result<()> {
-        let lock = open_private(&self.layout_file("kvm.lock")?, true)?;
+        let admission = &ScopedReservations;
+        let lock = open_private(&self.layout_file(admission, "kvm.lock")?, true)?;
         lock.lock()?;
         td_fs::replace(
-            &self.layout_file("kvm")?,
+            &self.layout_file(admission, "kvm")?,
             if enabled { b"on\n" } else { b"off\n" },
             0o600,
         )
     }
 
-    fn pending_mount(&self) -> io::Result<Option<String>> {
-        match td_fs::read_bounded_real_file(
-            &self.layout_file("mounts.pending")?,
+    fn pending_mount(&self, admission: &impl Reservations) -> io::Result<Option<String>> {
+        match read_metadata(
+            admission,
+            &self.layout_file(admission, "mounts.pending")?,
             "pending share edit",
             1024,
         ) {
@@ -296,31 +393,40 @@ impl Profile {
         }
     }
 
-    pub fn layout(&self) -> io::Result<(File, crate::sandbox_layout::Layout)> {
-        let lock = open_private(&self.layout_file("mounts.lock")?, true)?;
+    pub fn layout(
+        &self,
+        admission: &impl Reservations,
+    ) -> io::Result<(File, crate::sandbox_layout::Layout)> {
+        let lock = open_private(&self.layout_file(admission, "mounts.lock")?, true)?;
         lock.lock_shared()?;
-        if let Some(source) = self.pending_mount()? {
-            return Err(crate::failure(format_args!(
-                "interrupted share edit: repeat share or unshare for ~/{source}"
-            )));
+        if let Some(source) = self.pending_mount(admission)? {
+            return Err(crate::failure_in(
+                admission,
+                io::ErrorKind::InvalidData,
+                format_args!("interrupted share edit: repeat share or unshare for ~/{source}"),
+            ));
         }
-        Ok((lock, self.read_layout()?))
+        Ok((lock, self.read_layout(admission)?))
     }
 
-    fn read_layout(&self) -> io::Result<crate::sandbox_layout::Layout> {
-        let path = self.layout_file("mounts")?;
+    fn read_layout(
+        &self,
+        admission: &impl Reservations,
+    ) -> io::Result<crate::sandbox_layout::Layout> {
+        let path = self.layout_file(admission, "mounts")?;
         let mut layout = crate::sandbox_layout::Layout::default();
-        let bytes = match td_fs::read_bounded_real_file(
+        let bytes = match read_metadata(
+            admission,
             &path,
             "sandbox mount destinations",
-            crate::sandbox_layout::MAX_BYTES as u64,
+            crate::sandbox_layout::MAX_BYTES,
         ) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(layout),
             other => other?,
         };
         let rows = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
         for row in rows.lines() {
-            layout.row(row)?;
+            layout.row_in(admission, row)?;
         }
         Ok(layout)
     }
@@ -333,15 +439,16 @@ impl Profile {
         edit: impl FnOnce(&mut crate::sandbox_layout::Layout) -> io::Result<()>,
         change: impl FnOnce(bool) -> io::Result<crate::intake::Answer>,
     ) -> io::Result<()> {
-        let lock = open_private(&self.layout_file("mounts.lock")?, true)?;
+        let admission = &ScopedReservations;
+        let lock = open_private(&self.layout_file(admission, "mounts.lock")?, true)?;
         lock.lock()?;
-        let pending = self.pending_mount()?;
+        let pending = self.pending_mount(admission)?;
         if let Some(other) = pending.as_deref().filter(|other| *other != source) {
             return Err(crate::failure(format_args!(
                 "finish the interrupted share edit for ~/{other} first"
             )));
         }
-        let mut layout = self.read_layout()?;
+        let mut layout = self.read_layout(admission)?;
         let previous = layout.encode("")?;
         edit(&mut layout)?;
         let next = layout.encode("")?;
@@ -351,13 +458,17 @@ impl Profile {
         }
         // A lost reply can mean the authority committed. Keep launches
         // closed until an edit of this source has a definite result.
-        let marker = self.layout_file("mounts.pending")?;
+        let marker = self.layout_file(admission, "mounts.pending")?;
         if !retry {
             td_fs::replace(&marker, source.as_bytes(), 0o600)?;
         }
         // Even a writer error can arrive after its table was replaced.
         change(retry)?.accepted()?;
-        td_fs::replace(&self.layout_file("mounts")?, next.as_bytes(), 0o600)?;
+        td_fs::replace(
+            &self.layout_file(admission, "mounts")?,
+            next.as_bytes(),
+            0o600,
+        )?;
         td_fs::replace(&marker, b"", 0o600)
     }
 
@@ -388,7 +499,10 @@ impl Profile {
 }
 
 /// Optional runtime, personal home location and imported home follow the format line.
-fn parse(record: &str) -> io::Result<(Option<String>, Option<PathBuf>, bool)> {
+fn parse(
+    admission: &impl Reservations,
+    record: &str,
+) -> io::Result<(Option<String>, Option<PathBuf>, bool)> {
     let invalid = || io::Error::other("invalid sandbox record");
     let mut lines = record.lines().peekable();
     if lines.next() != Some(RECORD_FORMAT) {
@@ -396,7 +510,7 @@ fn parse(record: &str) -> io::Result<(Option<String>, Option<PathBuf>, bool)> {
     }
     let runtime = match lines.peek().and_then(|line| line.strip_prefix("runtime=")) {
         Some(runtime) if crate::flathub_app::valid_name(runtime) => {
-            let runtime = crate::owned(runtime)?;
+            let runtime = td_alloc::string_in(admission, runtime).map_err(crate::refused)?;
             lines.next();
             Some(runtime)
         }
@@ -405,7 +519,9 @@ fn parse(record: &str) -> io::Result<(Option<String>, Option<PathBuf>, bool)> {
     };
     let personal_home_path = lines.next_if_eq(&"home=personal-path").is_some();
     let old_home = match lines.next().map(|line| line.strip_prefix("old-home=")) {
-        Some(Some(path)) if Path::new(path).is_absolute() => Some(PathBuf::from(path)),
+        Some(Some(path)) if Path::new(path).is_absolute() => Some(PathBuf::from(
+            td_alloc::string_in(admission, path).map_err(crate::refused)?,
+        )),
         Some(_) => return Err(invalid()),
         None => None,
     };
@@ -419,18 +535,20 @@ fn parse(record: &str) -> io::Result<(Option<String>, Option<PathBuf>, bool)> {
 mod tests {
     use super::*;
 
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
     #[test]
     fn kvm_is_opt_in_and_updates_for_the_next_session() -> io::Result<()> {
         let base = td_fs::TempDir::new("sandbox-kvm-setting")?;
         let profiles = profiles(&base)?;
         let created = Profile::create(&profiles, "tools", None, None)?;
-        assert!(!created.kvm()?);
+        assert!(!created.kvm(&UNLIMITED)?);
         created.set_kvm(true)?;
-        assert!(Profile::read(&profiles, "tools")?.kvm()?);
+        assert!(Profile::read(&profiles, "tools")?.kvm(&UNLIMITED)?);
         created.set_kvm(false)?;
-        assert!(!Profile::read(&profiles, "tools")?.kvm()?);
-        fs::write(created.layout_file("kvm")?, b"yes\n")?;
-        assert!(created.kvm().is_err());
+        assert!(!Profile::read(&profiles, "tools")?.kvm(&UNLIMITED)?);
+        fs::write(created.layout_file(&ScopedReservations, "kvm")?, b"yes\n")?;
+        assert!(created.kvm(&UNLIMITED).is_err());
         Ok(())
     }
 
@@ -447,7 +565,7 @@ mod tests {
             (profile.runtime.as_deref(), profile.old_home.as_deref()),
             (None, None)
         );
-        profile.runtime = Some(runtime("freedesktop-sdk-25-08")?.to_string());
+        profile.runtime = Some(runtime(&ScopedReservations, "freedesktop-sdk-25-08")?.to_string());
         profile.save()?;
         drop(profile);
         assert_eq!(
@@ -501,13 +619,13 @@ mod tests {
         let active = Profile::open(&profiles, "dev", Access::Session)?;
         let editor = Profile::open(&profiles, "dev", Access::Session)?;
         use crate::intake::Answer;
-        assert_eq!(active.layout()?.1.mounts().count(), 0);
+        assert_eq!(active.layout(&UNLIMITED)?.1.mounts().count(), 0);
         editor.change_mount(
             "src/td",
             |m| m.add("src/td", "/work/td"),
             |_| Ok(Answer::Ok(String::new())),
         )?;
-        assert_eq!(active.layout()?.1.get("src/td"), Some("/work/td"));
+        assert_eq!(active.layout(&UNLIMITED)?.1.get("src/td"), Some("/work/td"));
         let clear = |m: &mut crate::sandbox_layout::Layout| {
             m.retain(|_| false);
             Ok(())
@@ -517,11 +635,11 @@ mod tests {
                 "writer failed".into()
             )))
             .is_err());
-        assert!(active.layout().is_err());
+        assert!(active.layout(&UNLIMITED).is_err());
         assert!(editor
             .change_mount("src/td", clear, |_| Err(io::Error::other("reply lost")))
             .is_err());
-        assert!(active.layout().is_err());
+        assert!(active.layout(&UNLIMITED).is_err());
         assert!(editor
             .change_mount("other", clear, |_| Ok(Answer::Ok(String::new())))
             .is_err());
@@ -529,7 +647,7 @@ mod tests {
             assert!(retry);
             Ok(Answer::Ok(String::new()))
         })?;
-        assert_eq!(active.layout()?.1.mounts().count(), 0);
+        assert_eq!(active.layout(&UNLIMITED)?.1.mounts().count(), 0);
         Ok(())
     }
 
@@ -564,7 +682,7 @@ mod tests {
             b"td-sandbox-profile-v1\nruntime=freedesktop-platform-24-08\n",
             0o600,
         )?;
-        assert!(runtime("freedesktop-platform-24-08").is_err());
+        assert!(runtime(&ScopedReservations, "freedesktop-platform-24-08").is_err());
         let mut profile = Profile::open(&profiles, "tools", Access::Change)?;
         assert_eq!(
             profile.runtime.as_deref(),
@@ -590,7 +708,7 @@ mod tests {
             "td-sandbox-profile-v1\nold-home=/a\nold-home=/b\n",
             "td-sandbox-profile-v1\nwrite=/w\n",
         ] {
-            assert!(parse(bad).is_err(), "{bad:?}");
+            assert!(parse(&ScopedReservations, bad).is_err(), "{bad:?}");
         }
         for good in ["tools", "a", "my.box_1-2", &"a".repeat(64)] {
             assert!(name(good).is_ok(), "{good}");
@@ -606,5 +724,106 @@ mod tests {
         ] {
             assert!(name(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn failed_profile_checks_keep_their_error_when_the_diagnostic_is_refused() -> io::Result<()> {
+        let root = td_fs::TempDir::new("sandbox-profile-refusal")?;
+        let profiles = profiles(&root)?;
+        let open = |attempts| {
+            Profile::load(
+                &td_alloc::Alloc::new(attempts),
+                &profiles,
+                "tools",
+                Some(Access::Session),
+            )
+        };
+        assert_eq!(
+            open(1).err().map(|e| e.kind()),
+            Some(io::ErrorKind::NotFound)
+        );
+        let _exclusive = Profile::create(&profiles, "tools", None, None)?;
+        assert_eq!(
+            open(3).err().map(|e| e.kind()),
+            Some(io::ErrorKind::WouldBlock)
+        );
+        assert_eq!(
+            runtime(&td_alloc::Alloc::new(0), "unknown")
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_enforces_the_bound_before_and_during_read() -> io::Result<()> {
+        let root = td_fs::TempDir::new("sandbox-metadata-bound")?;
+        let path = root.join("setting");
+        fs::write(&path, b"on\n")?;
+        assert_eq!(read_metadata(&UNLIMITED, &path, "setting", 3)?, b"on\n");
+        let zero = td_alloc::Alloc::new(0);
+        assert_eq!(
+            read_metadata(&zero, &path, "setting", 2)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+        // procfs advertises zero bytes but returns a nonempty status record.
+        let path = Path::new("/proc/self/status");
+        assert_eq!(fs::metadata(path)?.len(), 0);
+        assert_eq!(
+            read_metadata(&zero, path, "status", 1)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn launch_reads_profile_with_caller_admission_and_releases_markers_on_refusal() -> io::Result<()>
+    {
+        let root = td_fs::TempDir::new("sandbox-launch-storage")?;
+        let profiles = profiles(&root)?;
+        let profile = Profile::create(
+            &profiles,
+            "tools",
+            Some("native-glibc".into()),
+            Some("/old/home".into()),
+        )?;
+        profile.set_kvm(true)?;
+        fs::write(
+            profile.root.join("mounts"),
+            b"project\tbuild\nnotes\t/readme\n",
+        )?;
+        drop(profile);
+        for attempts in 0..128 {
+            let result = td_alloc::with_reservation_limit(0, || -> io::Result<()> {
+                let admission = td_alloc::Alloc::new(attempts);
+                let profile = Profile::load(&admission, &profiles, "tools", Some(Access::Session))?;
+                assert_eq!(profile.runtime.as_deref(), Some("native-glibc"));
+                assert_eq!(profile.old_home.as_deref(), Some(Path::new("/old/home")));
+                let _marker = crate::sessions::Session::register(&profile)?;
+                let (_guard, layout) = profile.layout(&admission)?;
+                assert_eq!(layout.get("project"), Some("build"));
+                assert_eq!(layout.get("notes"), Some("/readme"));
+                assert!(profile.kvm(&admission)?);
+                Ok(())
+            });
+            // Check disk before the next registration gets a chance to reap.
+            for entry in fs::read_dir(profiles.join("tools"))? {
+                assert!(!entry?.file_name().as_bytes().starts_with(b"session-"));
+            }
+            let _exclusive = Profile::open(&profiles, "tools", Access::Change)?;
+            match result {
+                Ok(()) => {
+                    assert!(attempts > 0);
+                    return Ok(());
+                }
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::OutOfMemory),
+            }
+        }
+        Err(io::Error::other("launch never admitted the profile"))
     }
 }

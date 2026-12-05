@@ -114,20 +114,35 @@ impl Layout {
         self.0.retain(|(src, _)| keep(src));
     }
     pub fn add(&mut self, source: &str, target: &str) -> io::Result<()> {
+        self.add_in(&crate::allocation::ScopedReservations, source, target)
+    }
+    fn add_in(
+        &mut self,
+        admission: &impl crate::allocation::Reservations,
+        source: &str,
+        target: &str,
+    ) -> io::Result<()> {
         let target = destination(target)?;
         if !relative(source) || self.0.len() >= MAX_MOUNTS || self.get(source).is_some() {
             return Err(invalid());
         }
         let oom = |_| io::Error::from(io::ErrorKind::OutOfMemory);
         let row = (
-            crate::allocation::string(source).map_err(oom)?,
-            crate::allocation::string(target).map_err(oom)?,
+            crate::allocation::string_in(admission, source).map_err(oom)?,
+            crate::allocation::string_in(admission, target).map_err(oom)?,
         );
-        crate::allocation::push(&mut self.0, row).map_err(oom)
+        crate::allocation::push_in(admission, &mut self.0, row).map_err(oom)
     }
     pub fn row(&mut self, line: &str) -> io::Result<()> {
+        self.row_in(&crate::allocation::ScopedReservations, line)
+    }
+    pub fn row_in(
+        &mut self,
+        admission: &impl crate::allocation::Reservations,
+        line: &str,
+    ) -> io::Result<()> {
         let (source, target) = line.split_once('\t').ok_or_else(invalid)?;
-        self.add(source, target)
+        self.add_in(admission, source, target)
     }
     pub fn encode(&self, prefix: &str) -> io::Result<String> {
         let mut out = String::new();

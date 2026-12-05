@@ -461,10 +461,13 @@ The client owns its new name/share-vector and stderr growth through
 `td-alloc`. Its profile-directory PathBuf join, filesystem canonicalization, derived snapshot Clone, account-home
 constructor, and std io::Error boxing remain specific adapter debt. The
 source inventory records the join; implicit/dependency allocations stay
-outside its proof. It calls the existing record/intake/frame readers,
-whose legacy debt is unchanged. Moving the CLI into lib.rs transfers its
-inventory entries without increasing them. Bootstrap and relay adoption
-make no whole-operation allocation guarantee.
+outside its proof. During launch, profile paths, record bytes, parsed
+mount rows, request text and diagnostics use the caller's reservation
+policy. The CLI prepares its shell banner before dispatch. Registration
+reaps stale markers without collecting live IDs. Registration and cleanup
+format descriptor-relative paths in fixed storage. The pipes client reads
+the empty startup frame from its five-byte header before releasing the
+layout lock. The running relay owns its frame storage separately.
 
 
 ## Validation

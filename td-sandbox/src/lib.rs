@@ -95,6 +95,17 @@ pub(crate) fn owned(value: &str) -> io::Result<String> {
 pub(crate) fn failure(args: fmt::Arguments<'_>) -> io::Error {
     text(args).map_or_else(|refusal| refusal, io::Error::other)
 }
+
+fn failure_in(
+    admission: &impl td_alloc::Reservations,
+    kind: io::ErrorKind,
+    args: fmt::Arguments<'_>,
+) -> io::Error {
+    match td_alloc::format_in(admission, args) {
+        Ok(message) => io::Error::new(kind, message),
+        Err(_) => kind.into(),
+    }
+}
 fn word(arg: Option<OsString>) -> io::Result<String> {
     arg.and_then(|v| v.into_string().ok())
         .ok_or_else(|| error(HELP))
@@ -162,18 +173,36 @@ fn ask_create(name: &str, intake: &impl Intake) -> io::Result<Created> {
 
 /// Root's refusals by their words, told as what the human can do.
 fn explain(name: &str, e: io::Error) -> io::Error {
-    match e.to_string().as_str() {
-        intake::EXISTS => failure(format_args!(
-            "root already holds a sandbox named {name}, with files or grants: \
+    explain_in(&td_alloc::ScopedReservations, name, e)
+}
+
+fn explain_in(admission: &impl td_alloc::Reservations, name: &str, e: io::Error) -> io::Error {
+    // The intake's two refusal words fit in eight bytes.
+    let mut word = [0; 8];
+    let mut sink = io::Cursor::new(word.as_mut_slice());
+    if write!(sink, "{e}").is_err() {
+        return e;
+    }
+    let len = sink.position() as usize;
+    let message = match word.get(..len).and_then(|b| std::str::from_utf8(b).ok()) {
+        Some(intake::EXISTS) => td_alloc::format_in(
+            admission,
+            format_args!(
+                "root already holds a sandbox named {name}, with files or grants: \
              `td-sandbox adopt {name}` records it here, `td-sandbox delete {name}` discards it"
-        )),
-        intake::DELETED => failure(format_args!(
-            "sandbox {name} was deleted: `td-sandbox create {name}` makes it again. Should \
+            ),
+        ),
+        Some(intake::DELETED) => td_alloc::format_in(
+            admission,
+            format_args!(
+                "sandbox {name} was deleted: `td-sandbox create {name}` makes it again. Should \
              root refuse that as existing, a grant was made while it was being deleted, and \
              `td-sandbox delete {name}` clears it, and its record here"
-        )),
-        _ => e,
-    }
+            ),
+        ),
+        _ => return e,
+    };
+    message.map_or_else(|_| e, io::Error::other)
 }
 
 /// Creates `name` through root, its record first, which holds the name
@@ -334,7 +363,7 @@ fn inspect(
         }
         td_alloc::push_str(&mut shown, &line).map_err(refused)?;
     }
-    if profile.kvm()? {
+    if profile.kvm(&td_alloc::ScopedReservations)? {
         td_alloc::push_str(&mut shown, "KVM: on\n").map_err(refused)?;
     }
     if let Some(old) = &profile.old_home {
@@ -349,7 +378,7 @@ fn inspect(
 
 /// Each CLI launch holds its own stop marker and intake connection.
 fn session(
-    request_admission: &impl td_alloc::Reservations,
+    admission: &impl td_alloc::Reservations,
     profile: &state::Profile,
     name: &str,
     line: String,
@@ -357,13 +386,7 @@ fn session(
     shell: bool,
 ) -> io::Result<u8> {
     let session = sessions::Session::register(profile)?;
-    let (guard, layout) = profile.layout()?;
-    let channel = intake::Root::new()
-        .launch(
-            request_admission,
-            &intake::launch_request(request_admission, line, &layout, profile.kvm()?)?,
-        )
-        .map_err(|e| failure(format_args!("sandbox {name}: {}", explain(name, e))))?;
+    let (guard, layout) = profile.layout(admission)?;
     let banner = if shell {
         // The terminal relay disables output newline translation.
         let eol = if io::stderr().is_terminal() {
@@ -371,13 +394,26 @@ fn session(
         } else {
             "\n"
         };
-        Some(text(format_args!(
-            "Sandbox {name}, session {:016x}{eol}",
-            session.id
-        ))?)
+        Some(
+            td_alloc::format_in(
+                admission,
+                format_args!("Sandbox {name}, session {:016x}{eol}", session.id),
+            )
+            .map_err(refused)?,
+        )
     } else {
         None
     };
+    let channel = intake::Root::new()
+        .launch(
+            admission,
+            &intake::launch_request(admission, line, &layout, profile.kvm(admission)?)?,
+        )
+        .map_err(|e| {
+            let e = explain_in(admission, name, e);
+            td_alloc::format_in(admission, format_args!("sandbox {name}: {e}"))
+                .map_or_else(|_| e, io::Error::other)
+        })?;
     relay::outside(channel, &session.marker, terminal, banner, guard)
 }
 
@@ -482,11 +518,13 @@ fn run() -> io::Result<u8> {
     }
     let name = word(args.next())?;
     state::name(&name)?;
+    let admission = td_alloc::Alloc::UNLIMITED;
     match command.as_str() {
         "sessions" => {
             end(&mut args)?;
-            let profile = state::Profile::open(&profiles, &name, state::Access::Session)?;
-            let ids = profile.sessions()?.active()?;
+            let profile =
+                state::Profile::load(&admission, &profiles, &name, Some(state::Access::Session))?;
+            let ids = profile.sessions()?.active(&admission)?;
             let mut out = io::stdout().lock();
             for id in ids {
                 writeln!(out, "{id:016x}")?;
@@ -495,8 +533,9 @@ fn run() -> io::Result<u8> {
         "stop" => {
             let id = args.next().map(|value| word(Some(value))).transpose()?;
             end(&mut args)?;
-            let profile = state::Profile::open(&profiles, &name, state::Access::Session)?;
-            profile.sessions()?.stop(&name, id.as_deref())?;
+            let profile =
+                state::Profile::load(&admission, &profiles, &name, Some(state::Access::Session))?;
+            profile.sessions()?.stop(&admission, &name, id.as_deref())?;
         }
         "create" => {
             end(&mut args)?;
@@ -517,7 +556,7 @@ fn run() -> io::Result<u8> {
         "inspect" => {
             end(&mut args)?;
             let profile = state::Profile::read(&profiles, &name)?;
-            let (_guard, layout) = profile.layout()?;
+            let (_guard, layout) = profile.layout(&td_alloc::ScopedReservations)?;
             print!(
                 "{}",
                 inspect(&profile, &layout, &grants(&root, &name)?, &canonical)?
@@ -562,7 +601,7 @@ fn run() -> io::Result<u8> {
                 }
             };
             let mut profile = state::Profile::open(&profiles, &name, state::Access::Change)?;
-            let (_lock, layout) = profile.layout()?;
+            let (_lock, layout) = profile.layout(&td_alloc::ScopedReservations)?;
             if layout.mounts().next().is_some() {
                 validate_mounts(None, &layout, &grants(&root, &name)?, &canonical, personal)?;
             }
@@ -575,7 +614,10 @@ fn run() -> io::Result<u8> {
             let mut profile = state::Profile::open(&profiles, &name, state::Access::Change)?;
             profile.runtime = match choice.as_str() {
                 "native" => None,
-                runtime => Some(owned(state::runtime(runtime)?)?),
+                runtime => Some(owned(state::runtime(
+                    &td_alloc::ScopedReservations,
+                    runtime,
+                )?)?),
             };
             profile.save()?;
         }
@@ -665,9 +707,9 @@ fn run() -> io::Result<u8> {
             }
         }
         "shell" | "run" => {
-            let admission = td_alloc::Alloc::UNLIMITED;
             let terminal = relay::is_terminal();
-            let profile = state::Profile::open(&profiles, &name, state::Access::Session)?;
+            let profile =
+                state::Profile::load(&admission, &profiles, &name, Some(state::Access::Session))?;
             let runtime = profile.runtime.as_deref();
             let term = if terminal {
                 std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into())
@@ -739,6 +781,17 @@ pub fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifying_a_launch_error_spends_no_attempt_on_an_unknown_word() {
+        let one = td_alloc::Alloc::new(1);
+        let error = explain_in(&one, "tools", io::Error::from_raw_os_error(13));
+        assert_eq!(error.raw_os_error(), Some(13));
+        assert!(td_alloc::string_in(&one, "context").is_ok());
+        let zero = td_alloc::Alloc::new(0);
+        let deleted = explain_in(&zero, "tools", io::Error::other(intake::DELETED));
+        assert_eq!(deleted.to_string(), intake::DELETED);
+    }
     use std::cell::RefCell;
 
     #[test]
@@ -784,8 +837,8 @@ mod tests {
         let listing = String::from_utf8(output).map_err(error)?;
         assert!(listing.contains("native\ttd (no download)\n"));
         assert!(listing.contains("\nnative-glibc\ttd, with td's glibc at /lib and /lib64"));
-        assert!(state::runtime("native-glibc").is_ok());
-        assert!(state::runtime("native").is_err());
+        assert!(state::runtime(&td_alloc::ScopedReservations, "native-glibc").is_ok());
+        assert!(state::runtime(&td_alloc::ScopedReservations, "native").is_err());
         for runtime in flathub_app::FLATHUB_RUNTIMES {
             assert!(listing.contains(&format!("{}\t{}\n", runtime.name, runtime.exact_ref)));
         }
