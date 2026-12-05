@@ -1429,7 +1429,6 @@ td-compositor/src/drm.rs	allocation-macro	30
 td-compositor/src/drm.rs	direct-reservation	1
 td-compositor/src/drm.rs	heap-owner	1
 td-compositor/src/drm.rs	unchecked-growth-or-clone	4
-td-compositor/src/filter.rs	unchecked-growth-or-clone	1
 td-compositor/src/font.rs	allocating-constructor	1
 td-compositor/src/font.rs	allocating-conversion	14
 td-compositor/src/font.rs	allocation-macro	13
@@ -1451,7 +1450,6 @@ td-compositor/src/input.rs	unchecked-growth-or-clone	63
 td-compositor/src/keyboard.rs	allocating-constructor	1
 td-compositor/src/keyboard.rs	allocating-conversion	4
 td-compositor/src/keyboard.rs	unchecked-growth-or-clone	4
-td-compositor/src/launcher.rs	allocating-constructor	1
 td-compositor/src/launcher.rs	allocating-conversion	12
 td-compositor/src/launcher.rs	allocation-macro	14
 td-compositor/src/launcher.rs	unchecked-growth-or-clone	14
@@ -4090,7 +4088,7 @@ td-ui/src/face.rs	unchecked-growth-or-clone	4
 td-ui/src/face_file.rs	allocating-conversion	12
 td-ui/src/face_file.rs	allocation-macro	7
 td-ui/src/face_file.rs	unchecked-growth-or-clone	5
-td-ui/src/finder.rs	direct-reservation	5
+td-ui/src/finder.rs	direct-reservation	4
 td-ui/src/finder.rs	unchecked-growth-or-clone	3
 td-ui/src/keyboard.rs	allocating-constructor	1
 td-ui/src/keyboard.rs	allocating-conversion	8

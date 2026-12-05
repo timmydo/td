@@ -8401,6 +8401,8 @@ the output layout before admitting another viewer.
 
 A free left press on the bar's launcher button or F8 opens the viewer's
 application launcher. `REMOTE-DESKTOP.md` specifies its ordinary program
-allowlist and workspace controls. Its card belongs to the remote input
+allowlist and workspace controls. Opening the card reserves its match list
+before releasing desktop input. Its filter holds 64 ASCII bytes inline.
+The card belongs to the remote input
 seat and is drawn into remote frames. Physical scanout and secure attention
 continue through the local presentation path.

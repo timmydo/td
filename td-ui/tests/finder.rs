@@ -13,7 +13,7 @@
 //! through four keeping every draw inside the finder's rectangle.
 
 use td_ui::chrome::{ROW, SELECTED_ROW};
-use td_ui::filter::insert;
+use td_ui::filter::{insert, Query};
 use td_ui::finder::{
     matches, Choice, Choose, Controller, Entry, Error, Event, Key, Kind, Listing, Outcome, ENTRIES,
     LISTING_BYTES, META_BYTES, NAME_BYTES, NOTE_BYTES, PATH_BYTES, QUERY_BYTES,
@@ -209,18 +209,18 @@ fn a_listing_and_its_entries_are_bounded_and_control_free() {
 
 #[test]
 fn the_filter_rule_folds_ascii_refuses_the_rest_and_matches_every_term() {
-    let mut query = String::new();
+    let mut query = Query::default();
     assert!(insert(&mut query, 'R'));
     assert!(insert(&mut query, ' '));
     assert!(insert(&mut query, 'o'));
     assert!(!insert(&mut query, 'é'));
     assert!(!insert(&mut query, '\n'));
-    assert_eq!(query, "r o");
-    for _ in query.len()..QUERY_BYTES {
+    assert_eq!(query.as_str(), "r o");
+    for _ in query.as_str().len()..QUERY_BYTES {
         assert!(insert(&mut query, 'x'));
     }
     assert!(!insert(&mut query, 'y'));
-    assert_eq!(query.len(), QUERY_BYTES);
+    assert_eq!(query.as_str().len(), QUERY_BYTES);
     assert!(matches("2026-01-Rome", "rome"));
     assert!(matches("2026-01-Rome", "ROME 2026"));
     assert!(matches("2026-01-Rome", ""));
@@ -239,13 +239,13 @@ fn the_filter_rule_folds_ascii_refuses_the_rest_and_matches_every_term() {
         ("DSC_0001.NEF", "dsc nef"),
         ("a b", "a  b"),
     ] {
-        let mut folded = String::new();
+        let mut folded = Query::default();
         for c in query.chars() {
             insert(&mut folded, c);
         }
         assert_eq!(
-            matches(name, &folded),
-            td_ui::filter::matches(&name.to_ascii_lowercase(), &folded),
+            matches(name, folded.as_str()),
+            td_ui::filter::matches(&name.to_ascii_lowercase(), folded.as_str()),
             "{name} / {query}"
         );
     }

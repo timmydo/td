@@ -278,7 +278,7 @@ pub struct Controller {
     rect: Rect,
     filter: TextEntry,
     list: List,
-    query: String,
+    query: filter::Query,
     shown: Vec<usize>,
     selected: usize,
     first: usize,
@@ -301,10 +301,6 @@ impl Controller {
         select: Option<&str>,
     ) -> Result<Self, Error> {
         let (filter, list) = Self::layout(surface, rect)?;
-        let mut query = String::new();
-        query
-            .try_reserve_exact(QUERY_BYTES)
-            .map_err(|_| Error::Allocation)?;
         let mut note = String::new();
         note.try_reserve_exact(NOTE_BYTES)
             .map_err(|_| Error::Allocation)?;
@@ -319,7 +315,7 @@ impl Controller {
             rect,
             filter,
             list,
-            query,
+            query: filter::Query::default(),
             shown,
             selected: 0,
             first: 0,
@@ -401,7 +397,7 @@ impl Controller {
         &self.listing
     }
     pub fn query(&self) -> &str {
-        &self.query
+        self.query.as_str()
     }
     pub fn note(&self) -> &str {
         &self.note
@@ -421,12 +417,11 @@ impl Controller {
     pub fn selected_entry(&self) -> Option<&Entry> {
         self.listing.entries.get(self.selected()?)
     }
-    /// Retained listing, query, note and index capacities, excluding
+    /// Controller (including its inline query), listing, note and indices, excluding
     /// allocator bookkeeping.
     pub fn storage_bytes(&self) -> usize {
         std::mem::size_of::<Self>() - std::mem::size_of::<Listing>()
             + self.listing.storage_bytes()
-            + self.query.capacity()
             + self.note.capacity()
             + self.shown.capacity() * std::mem::size_of::<usize>()
     }
@@ -468,8 +463,7 @@ impl Controller {
             return Err(Error::InvalidText);
         }
         // Within the `NOTE_BYTES` reserved at construction, which nothing
-        // shrinks, so the push allocates nothing; the query's `insert`
-        // holds to `QUERY_BYTES` the same way.
+        // shrinks, so the push allocates nothing.
         self.note.clear();
         self.note.push_str(note);
         Ok(())
@@ -481,8 +475,9 @@ impl Controller {
         // Within the room `new` or `set_listing` reserved for every entry,
         // so the pushes allocate nothing.
         self.shown.clear();
+        let query = self.query.as_str();
         for (index, entry) in self.listing.entries.iter().enumerate() {
-            if matches(&entry.name, &self.query) {
+            if matches(&entry.name, query) {
                 self.shown.push(index);
             }
         }
@@ -588,7 +583,7 @@ impl Controller {
                 Key::Home => self.select(0),
                 Key::End => self.select(usize::MAX),
                 Key::Backspace => {
-                    if self.query.pop().is_some() {
+                    if self.query.backspace() {
                         self.refresh(None);
                         Outcome::Changed
                     } else if repeated {
@@ -743,10 +738,11 @@ impl Controller {
                 sink,
             );
         }
-        let caret = self.query.chars().count();
+        let query = self.query.as_str();
+        let caret = query.len();
         self.filter.emit(
             Field {
-                text: &self.query,
+                text: query,
                 placeholder: "Filter",
                 caret,
                 anchor: None,
@@ -828,7 +824,7 @@ impl Controller {
             } else {
                 ""
             };
-            if self.query.is_empty() {
+            if query.is_empty() {
                 let word = if total == 1 { " entry" } else { " entries" };
                 text_run(
                     scale,

@@ -295,11 +295,11 @@ of its own files may name each module.
   `/proc/<pid>/status` `Uid:` line, mounted from
   `td-compositor/src/proc_status.rs` unchanged; td-term's account lookup
   and the compositor's terminal-authority probe read it through one parser.
-- `filter`: `MAX_QUERY_BYTES`, `insert` and `matches`, the compositor's
-  bounded ASCII query rule shared by the launcher and td-portal's chooser,
-  mounted from `td-compositor/src/filter.rs` unchanged; the finder takes
-  its `insert` and bound and repeats its match rule with the name folded
-  at the comparison.
+- `filter` supplies `Query`, `insert`, `matches` and `MAX_QUERY_BYTES`
+  from `td-compositor/src/filter.rs`. Each controller holds its folded
+  ASCII query inline. `insert` appends an accepted character, `backspace`
+  removes the last one, `clear` empties the query and `as_str` borrows
+  the active text. The finder folds each name at comparison time.
 - `keyboard`: `Keymap::parse` over an XKB text-v1 map, `Modifiers`,
   `Stroke` (its chord, whether it repeats, and `text`, the printable
   character resolved before a Control or Alt chord lowercased it),

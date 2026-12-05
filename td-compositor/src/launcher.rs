@@ -290,7 +290,7 @@ pub struct Launcher {
     /// The selected match, and the first match the window of rows shows.
     selected: usize,
     scroll: usize,
-    query: String,
+    query: filter::Query,
     matches: Vec<Item>,
     /// The launcher table's applications, by display name.
     applications: Vec<Application>,
@@ -421,18 +421,17 @@ impl LaunchOptions {
 
 impl Launcher {
     pub fn new() -> Launcher {
-        let mut launcher =
-            Self::with_storage(String::with_capacity(filter::MAX_QUERY_BYTES), Vec::new());
+        let mut launcher = Self::with_storage(Vec::new());
         launcher.refresh_matches();
         launcher
     }
 
-    fn with_storage(query: String, matches: Vec<Item>) -> Self {
+    fn with_storage(matches: Vec<Item>) -> Self {
         Self {
             visible: false,
             selected: 0,
             scroll: 0,
-            query,
+            query: filter::Query::default(),
             matches,
             applications: Vec::new(),
             sandbox_listing: None,
@@ -442,11 +441,12 @@ impl Launcher {
         }
     }
 
-    pub(crate) fn remote() -> Result<Self, crate::allocation::Error> {
-        let mut query = String::new();
-        crate::allocation::reserve_string(&mut query, filter::MAX_QUERY_BYTES)?;
-        let matches = crate::allocation::with_capacity(fixed_count(true))?;
-        let mut launcher = Self::with_storage(query, matches);
+    pub(crate) fn remote(
+        admission: &impl crate::allocation::Reservations,
+    ) -> Result<Self, crate::allocation::Error> {
+        let mut matches = Vec::new();
+        crate::allocation::reserve_vec_exact(admission, &mut matches, fixed_count(true))?;
+        let mut launcher = Self::with_storage(matches);
         launcher.remote = true;
         launcher.authority = true;
         launcher.apply(LauncherAction::Open);
@@ -585,8 +585,7 @@ impl Launcher {
             {
                 self.refresh_matches();
             }
-            LauncherAction::Backspace if self.visible && !self.query.is_empty() => {
-                self.query.pop();
+            LauncherAction::Backspace if self.visible && self.query.backspace() => {
                 self.refresh_matches();
             }
             LauncherAction::Next
@@ -708,8 +707,9 @@ impl Launcher {
     }
 
     fn visible_query(&self, columns: usize) -> &str {
-        let start = self.query.len().saturating_sub(columns);
-        self.query.get(start..).unwrap_or_default()
+        let query = self.query.as_str();
+        let start = query.len().saturating_sub(columns);
+        query.get(start..).unwrap_or_default()
     }
 
     /// What a press at `(x, y)` asks of the open overlay. A row's highlight
@@ -842,7 +842,7 @@ impl Launcher {
 
     #[cfg(test)]
     pub(crate) fn query(&self) -> &str {
-        &self.query
+        self.query.as_str()
     }
 
     #[cfg(test)]
@@ -1856,7 +1856,11 @@ mod authority_entry_tests {
 
     #[test]
     fn remote_card_lists_only_ordinary_programs() {
-        let mut card = Launcher::remote().unwrap();
+        let none = crate::allocation::Alloc::new(0);
+        assert!(Launcher::remote(&none).is_err());
+        let one = crate::allocation::Alloc::new(1);
+        let mut card =
+            crate::allocation::with_reservation_limit(0, || Launcher::remote(&one)).unwrap();
         assert_eq!(
             card.matched_labels(),
             [
@@ -1867,9 +1871,12 @@ mod authority_entry_tests {
                 "CLOSE LAUNCHER"
             ]
         );
-        for c in "editor".chars() {
+        let capacity = card.matches.capacity();
+        for c in "editorx".chars() {
             card.apply(LauncherAction::Insert(c));
         }
+        card.apply(LauncherAction::Backspace);
+        assert_eq!(card.matches.capacity(), capacity);
         assert_eq!(
             card.apply(LauncherAction::Activate),
             Some(LaunchRequest::Editor)

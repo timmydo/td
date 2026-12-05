@@ -5070,13 +5070,16 @@ impl Runtime {
         Reply::Applied
     }
 
-    fn open_desktop_menu(&mut self) -> Result<(), String> {
+    fn open_desktop_menu(
+        &mut self,
+        admission: &impl crate::allocation::Reservations,
+    ) -> Result<(), String> {
         let buttons = self.desktop.buttons | self.desktop.menu_buttons;
+        let launcher = crate::launcher::Launcher::remote(admission).map_err(|_| String::new())?;
         self.release_desktop_input()?;
         self.desktop.menu_buttons = buttons;
         self.bump_vm_revision()?;
-        self.desktop.launcher =
-            Some(crate::launcher::Launcher::remote().map_err(|_| String::new())?);
+        self.desktop.launcher = Some(launcher);
         Ok(())
     }
 
@@ -5096,7 +5099,8 @@ impl Runtime {
             return Ok(None);
         }
         if self.desktop.launcher.is_none() {
-            self.open_desktop_menu()?;
+            let admission = crate::allocation::Alloc::UNLIMITED;
+            self.open_desktop_menu(&admission)?;
         } else {
             Seat::set(&mut self.desktop.menu_keys, key, true);
             match code {
@@ -5339,7 +5343,8 @@ impl Runtime {
                     _ => return Ok(Reply::Unavailable),
                 };
                 if self.desktop_pointer_buttons(buttons, scroll)? && self.scene.launcher_pressed() {
-                    self.open_desktop_menu()?;
+                    let admission = crate::allocation::Alloc::UNLIMITED;
+                    self.open_desktop_menu(&admission)?;
                 }
                 self.settle_cursor();
                 if !self.scene.locked() {
@@ -18458,6 +18463,34 @@ mod tests {
         rt.detach_desktop().unwrap();
         let lock = lock_surface(Some(&enrolled));
         assert!(frames.lock().unwrap().iter().all(|frame| frame == &lock));
+    }
+
+    #[test]
+    fn remote_launcher_refusal_preserves_held_input_and_revision() {
+        let (mut rt, _) = recorded(true);
+        rt.desktop_key(30, true).unwrap();
+        rt.desktop_pointer_buttons(1, PointerScroll::default())
+            .unwrap();
+        let keys = rt.desktop.remote_keys;
+        let revision = rt.vm_revision;
+        assert!(crate::allocation::with_reservation_limit(0, || rt
+            .open_desktop_menu(&crate::allocation::Alloc::new(0)))
+        .is_err());
+        assert_eq!(rt.desktop.remote_keys, keys);
+        assert_eq!(rt.desktop.buttons, 1);
+        assert_eq!(rt.desktop.menu_buttons, 0);
+        assert!(rt.desktop.launcher.is_none());
+        assert_eq!(rt.vm_revision, revision);
+
+        crate::allocation::with_reservation_limit(0, || {
+            rt.open_desktop_menu(&crate::allocation::Alloc::new(1))
+        })
+        .unwrap();
+        assert!(rt.desktop.launcher.is_some());
+        assert_eq!(rt.desktop.remote_keys, [0; 4]);
+        assert_eq!(rt.desktop.buttons, 0);
+        assert_eq!(rt.desktop.menu_buttons, 1);
+        assert_eq!(rt.vm_revision, revision + 1);
     }
 
     #[test]
