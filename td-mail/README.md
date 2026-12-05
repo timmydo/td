@@ -926,8 +926,8 @@ Use a separate configured account name/cache for a local replica.
 
 ## Memory
 
-td's jail lets td-mail grow to 320 MiB before it throttles it
-(`memory-high`) and to 384 MiB before it ends it
+td's jail lets td-mail grow to 352 MiB before it throttles it
+(`memory-high`) and to 416 MiB before it ends it
 (`recipes/src/recipes/mail.rs`), room for the mailbox and the message
 beside a rendering's and a page's terms.
 td-mail renders a message's HTML as text, for the message view and for a
@@ -956,7 +956,7 @@ marks then carrying the target: it peaks 74 MB above the test's 2 MiB
 input. The window's prose faces hold, besides their bytes, an atlas page
 with its keys and shelves for each of three faces at the raster's size
 and td-ui's `prose::ATLAS` for every other size a page draws, 21.5 MB
-at most, so 148 to 193 MB in all, under 320 MiB (335 MB) at either
+at most, so 148 to 193 MB in all, under 352 MiB (369 MB) at either
 size, which leaves the rest, after a page's terms below, for the mailbox
 and the message itself. A test holds
 `HTML_LIMITS` to td-html's rule (100 bytes a byte of input, 1.25 a byte
@@ -1002,8 +1002,8 @@ a `cid:` part's is 2 MiB), the one fetch asked at a
 time, moved to the page thread to decode, not copied; a job let go may
 still be decoding its body when the next message's comes, so the same
 rule counts two (`compose` test `the_html_limits_fit_the_jail`): it
-then leaves 20.05 MB under the jail for what the terms leave out, of
-the 20 MB it holds there. The attachments' own page is
+then leaves 53.6 MB under the jail for what the terms leave out, of
+which it holds 20 MB. The attachments' own page is
 made within the page's 32 MiB budget beside the message's.
 An SVG part's drawing, the painter's scratch and its pixels are all
 charged to the 24 MiB, so it adds nothing to the rule; so are an

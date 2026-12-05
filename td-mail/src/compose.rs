@@ -416,7 +416,7 @@ fn html_to_plain(html: &str) -> String {
 
 /// What one rendering of a message's HTML may read and build, here and in
 /// the message view: the view's and a reply's renderings, with the view's
-/// text kept, some 74 MB at their worst, under the 320 MiB jail beside
+/// text kept, some 74 MB at their worst, under the 352 MiB jail beside
 /// td-mail's own 52-97 MB, its prose faces' glyphs and a page (README.md,
 /// "Memory"). A message's page reads the same input.
 pub(crate) const HTML_LIMITS: td_html::Limits = td_html::Limits {
@@ -1077,7 +1077,7 @@ mod tests {
     fn the_html_limits_fit_the_jail() {
         use td_ui::atlas::{MAX_KEYS, PAGE_HEIGHT, PAGE_WIDTH};
         const BASELINE: usize = 97_000_000;
-        const MEMORY_HIGH: usize = 320 << 20;
+        const MEMORY_HIGH: usize = 352 << 20;
         // What a page's layout holds beyond its budget, uncharged: measured
         // within what a rendering's term exceeds the budget by.
         const LAYOUT: usize = 25_000_000;

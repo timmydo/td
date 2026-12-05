@@ -54,9 +54,10 @@ pub fn recipe() -> Recipe {
         .and_then(|permissions| permissions.with_socket(PermissionSocket::Fetch))
         // A message's pages are made on a thread of their own, whose
         // allocator arena keeps its peak beside the window's renderings
-        // (td-mail/README.md, "Memory").
-        .and_then(|permissions| permissions.with_memory_high(320 * 1024 * 1024))
-        .and_then(|permissions| permissions.with_memory_max(384 * 1024 * 1024))
+        // (td-mail/README.md, "Memory"); two attachments' bodies of 8 MiB
+        // may be held at once beside it, and the rule keeps room over them.
+        .and_then(|permissions| permissions.with_memory_high(352 * 1024 * 1024))
+        .and_then(|permissions| permissions.with_memory_max(416 * 1024 * 1024))
         // Tasks, threads included: the client keeps a backend thread per
         // configured account, the page thread, and one connector beside
         // the window's, and
@@ -179,7 +180,7 @@ mod tests {
         assert_eq!(permissions.session_bus().count(), 0);
         assert_eq!(
             permissions.to_keyfile(),
-            "format=2\n\n[Context]\nsockets=wayland;fetch\n\n[Resources]\nmemory-high=335544320\nmemory-max=402653184\npids-max=32\ncpu-max=50000 100000\n"
+            "format=2\n\n[Context]\nsockets=wayland;fetch\n\n[Resources]\nmemory-high=369098752\nmemory-max=436207616\npids-max=32\ncpu-max=50000 100000\n"
         );
         let steps = recipe.steps.as_ref().expect("steps");
         assert!(steps.iter().any(|step| matches!(
