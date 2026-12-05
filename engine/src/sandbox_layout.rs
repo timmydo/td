@@ -85,14 +85,23 @@ impl Layout {
         home: &Path,
         human: &Path,
     ) -> io::Result<(PathBuf, Option<PathBuf>)> {
+        self.targets_in(&crate::allocation::ScopedReservations, source, home, human)
+    }
+    pub fn targets_in(
+        &self,
+        admission: &impl crate::allocation::Reservations,
+        source: &str,
+        home: &Path,
+        human: &Path,
+    ) -> io::Result<(PathBuf, Option<PathBuf>)> {
         if !relative(source) {
             return Err(invalid());
         }
         let join = |base: &Path, path: &str| {
             let joined = if path.starts_with('/') {
-                crate::allocation::format(format_args!("{path}"))
+                crate::allocation::format_in(admission, format_args!("{path}"))
             } else {
-                crate::allocation::format(format_args!("{}/{path}", base.display()))
+                crate::allocation::format_in(admission, format_args!("{}/{path}", base.display()))
             };
             joined
                 .map(PathBuf::from)

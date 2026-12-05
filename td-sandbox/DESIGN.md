@@ -460,11 +460,12 @@ own connection; tool instances run concurrently and do not register for CLI `sto
 orders deletion against every running instance. Profile and grant edits
 affect new launches; an existing jail retains its views.
 
-The client owns its new name/share-vector growth through
-`td-alloc`. Its profile-directory PathBuf join, filesystem canonicalization, derived snapshot Clone, account-home
-constructor, and std io::Error boxing remain specific adapter debt. The
-source inventory records the join; implicit/dependency allocations stay
-outside its proof. During launch, profile paths, record bytes, parsed
+Template validation and tool preparation supply a reservation policy for
+discovery. It covers profile reads, the grants request and bounded reply,
+and the snapshot's name, home and share paths. The parser borrows grant
+rows from the reply and sizes the share list from the verified row count.
+Filesystem canonicalization, derived snapshot Clone and std io::Error
+boxing remain adapter debt. During launch, profile paths, record bytes, parsed
 mount rows, request text and diagnostics use the caller's reservation
 policy. The CLI prepares its shell banner before dispatch. Registration
 reaps stale markers without collecting live IDs. Registration and cleanup

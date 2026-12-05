@@ -269,7 +269,12 @@ impl Kind {
     /// The private home of this kind's account `uid`, the one path root
     /// prepares it at and a launch binds.
     pub fn home(self, uid: u32) -> std::path::PathBuf {
-        std::path::PathBuf::from(format!("{DIRECTORY}/{}/{uid}", self.homes()))
+        self.format_home(uid, |args| format!("{args}")).into()
+    }
+
+    /// Format the same ledger path using the caller's storage policy.
+    pub fn format_home<T>(self, uid: u32, format: impl FnOnce(std::fmt::Arguments<'_>) -> T) -> T {
+        format(format_args!("{DIRECTORY}/{}/{uid}", self.homes()))
     }
 
     /// The on-disk directories this kind mounts in its development jail.

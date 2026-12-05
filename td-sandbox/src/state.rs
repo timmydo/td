@@ -161,8 +161,12 @@ pub fn removal(profiles: &Path, name_: &str) -> io::Result<Option<Removal>> {
     Ok(Some(Removal { root, _lock: lock }))
 }
 
-// Each child is a validated profile name or a fixed metadata file name.
-fn child_path(admission: &impl Reservations, base: &Path, child: &str) -> io::Result<PathBuf> {
+// Each child is a validated profile name or a fixed metadata path.
+pub(super) fn child_path(
+    admission: &impl Reservations,
+    base: &Path,
+    child: &str,
+) -> io::Result<PathBuf> {
     let base = base.as_os_str().as_bytes();
     let slash = !base.is_empty() && !base.ends_with(b"/");
     let mut path = Vec::new();

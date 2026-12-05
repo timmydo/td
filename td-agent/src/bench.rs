@@ -61,6 +61,15 @@ pub fn fresh(call: &Call) -> bool {
     )
 }
 
+pub(crate) fn load_sandbox(name: &str) -> Result<td_sandbox::client::Sandbox, String> {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let home = std::env::var_os("HOME").ok_or_else(|| {
+        td_alloc::string_in(&admission, "no human home for sandbox profiles").unwrap_or_default()
+    })?;
+    td_sandbox::client::Sandbox::load(&admission, Path::new(&home), name)
+        .map_err(|e| td_alloc::format_in(&admission, format_args!("{e}")).unwrap_or_default())
+}
+
 impl Bench {
     pub fn set_sandbox(&mut self, name: Option<&str>) {
         self.sandbox = name.map(str::to_string);
@@ -84,8 +93,7 @@ impl Bench {
             if self.unconfined || !matches!(workspace, Workspace::Template(_)) || runtime.is_some() {
                 return Err(crate::workspace_slot::error("a named sandbox needs a confined template without repositories or a runtime override"));
             }
-            let home = std::env::var_os("HOME").ok_or("no human home for sandbox profiles")?;
-            td_sandbox::client::Sandbox::load(Path::new(&home), name).map_err(crate::workspace_slot::error)
+            load_sandbox(name)
         }).transpose()?;
         if self.unconfined {
             // Only a jail binds one (DESIGN.md §8, Runtime); `take` refuses

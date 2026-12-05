@@ -229,15 +229,20 @@ impl<const MAX_REQUEST: usize> Root<'_, MAX_REQUEST> {
             }),
         }
     }
-}
 
-impl<const MAX_REQUEST: usize> Intake for Root<'_, MAX_REQUEST> {
-    fn ask(&self, line: &str) -> io::Result<Answer> {
-        let mut stream = self.connect(&td_alloc::ScopedReservations)?;
+    /// Read a whole reply into reusable storage. Borrow only a validated reply.
+    pub(crate) fn ask_into<'a>(
+        &self,
+        admission: &impl td_alloc::Reservations,
+        line: &str,
+        answer: &'a mut Vec<u8>,
+    ) -> io::Result<Answer<&'a str>> {
+        let additional = (MAX_ANSWER + 1).saturating_sub(answer.len());
+        td_alloc::reserve_vec_exact(admission, answer, additional).map_err(refused)?;
+        let mut stream = self.connect(admission)?;
         send::<MAX_REQUEST>(&mut stream, line)?;
+        answer.clear();
         let deadline = Instant::now() + ANSWER_PATIENCE;
-        // Reserved whole, so reading to the bound never grows it.
-        let mut answer = td_alloc::with_capacity(MAX_ANSWER + 1).map_err(refused)?;
         let mut chunk = [0u8; 4096];
         while answer.len() <= MAX_ANSWER {
             stream.set_read_timeout(Some(remaining(deadline)?))?;
@@ -247,8 +252,9 @@ impl<const MAX_REQUEST: usize> Intake for Root<'_, MAX_REQUEST> {
                 .ok_or_else(|| io::Error::other("answer bound"))?;
             match stream.read(buffer) {
                 Ok(0) => break,
-                Ok(n) => td_alloc::extend_from_slice(
-                    &mut answer,
+                Ok(n) => td_alloc::extend_from_slice_in(
+                    admission,
+                    answer,
                     buffer
                         .get(..n)
                         .ok_or_else(|| io::Error::other("answer read"))?,
@@ -263,7 +269,7 @@ impl<const MAX_REQUEST: usize> Intake for Root<'_, MAX_REQUEST> {
                 "root's workspace intake answered too much",
             ));
         }
-        parse(&answer)
+        fields(answer)
     }
 }
 
@@ -278,12 +284,13 @@ fn send<const MAX_REQUEST: usize>(stream: &mut UnixStream, line: &str) -> io::Re
     stream.set_write_timeout(None)
 }
 
-/// `ok`, alone or with a space and more, or `refused` and a reason, one
-/// line or, for `ok`, more.
-pub fn parse(answer: &[u8]) -> io::Result<Answer> {
-    match fields(answer)? {
-        Answer::Ok(rest) => Ok(Answer::Ok(owned(rest)?)),
-        Answer::Refused(reason) => Ok(Answer::Refused(owned(reason)?)),
+impl<const MAX_REQUEST: usize> Intake for Root<'_, MAX_REQUEST> {
+    fn ask(&self, line: &str) -> io::Result<Answer> {
+        let mut storage = Vec::new();
+        match self.ask_into(&td_alloc::ScopedReservations, line, &mut storage)? {
+            Answer::Ok(rest) => Ok(Answer::Ok(owned(rest)?)),
+            Answer::Refused(reason) => Ok(Answer::Refused(owned(reason)?)),
+        }
     }
 }
 
@@ -291,7 +298,7 @@ fn amiss() -> io::Error {
     io::Error::other("root's workspace intake answered amiss")
 }
 
-fn fields(answer: &[u8]) -> io::Result<Answer<&str>> {
+pub(crate) fn fields(answer: &[u8]) -> io::Result<Answer<&str>> {
     let text = std::str::from_utf8(answer).map_err(|_| amiss())?;
     if let Some(reason) = text
         .strip_prefix("refused ")
@@ -323,6 +330,80 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn refused_query_capacity_preserves_the_buffer_and_never_connects() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("workspace-query-refusal")?;
+        let socket = dir.join("socket");
+        let listener = UnixListener::bind(&socket)?;
+        listener.set_nonblocking(true)?;
+        let root = Root::<8192> {
+            socket: &socket,
+            patience: Duration::ZERO,
+        };
+        let mut storage = b"previous reply".to_vec();
+        assert_eq!(
+            root.ask_into(&td_alloc::Alloc::new(0), "x\n", &mut storage)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::OutOfMemory)
+        );
+        assert_eq!(storage, b"previous reply");
+        assert_eq!(
+            listener.accept().err().map(|e| e.kind()),
+            Some(io::ErrorKind::WouldBlock)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn query_reuses_storage_and_checks_the_byte_after_the_bound() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("workspace-query")?;
+        let path = dir.join("socket");
+        let listener = UnixListener::bind(&path)?;
+        let root = Root::<8192> {
+            socket: &path,
+            patience: Duration::ZERO,
+        };
+        let server = std::thread::spawn(move || -> io::Result<()> {
+            for len in [MAX_ANSWER, MAX_ANSWER + 1, 3] {
+                let (mut stream, _) = listener.accept()?;
+                let mut request = [0; 2];
+                stream.read_exact(&mut request)?;
+                assert_eq!(&request, b"x\n");
+                let mut answer = b"ok".to_vec();
+                if len > 3 {
+                    answer.push(b' ');
+                    answer.resize(len - 1, b'x');
+                }
+                answer.push(b'\n');
+                stream.write_all(&answer)?;
+            }
+            Ok(())
+        });
+        let once = td_alloc::Alloc::new(1);
+        let mut storage = Vec::new();
+        td_alloc::with_reservation_limit(0, || -> io::Result<()> {
+            let Answer::Ok(rest) = root.ask_into(&once, "x\n", &mut storage)? else {
+                return Err(amiss());
+            };
+            assert_eq!(rest.len(), MAX_ANSWER - 3);
+            let error = root
+                .ask_into(&once, "x\n", &mut storage)
+                .err()
+                .ok_or_else(amiss)?;
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+            assert_eq!(
+                error.to_string(),
+                "root's workspace intake answered too much"
+            );
+            assert_eq!(root.ask_into(&once, "x\n", &mut storage)?, Answer::Ok(""));
+            Ok(())
+        })?;
+        server
+            .join()
+            .map_err(|_| io::Error::other("query server panicked"))?
+    }
 
     #[test]
     fn launch_refuses_malformed_long_and_missing_answers() -> io::Result<()> {

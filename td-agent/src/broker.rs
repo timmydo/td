@@ -1023,9 +1023,7 @@ impl Session {
     ) -> Result<String, String> {
         template.check_sandbox()?;
         if let Some(name) = &template.sandbox {
-            let home = std::env::var_os("HOME").ok_or("no human home for sandbox profiles")?;
-            td_sandbox::client::Sandbox::load(Path::new(&home), name)
-                .map_err(crate::workspace_slot::error)?;
+            crate::bench::load_sandbox(name)?;
         }
         let saved = self.saved.as_ref().map_err(Clone::clone)?;
         let next = with_template(&self.configured, saved, template.clone(), replacing)?;

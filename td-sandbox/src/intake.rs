@@ -20,7 +20,7 @@ pub type Root<'a> = crate::workspace_intake::Root<
 >;
 const MAX_REQUEST: usize = 8192;
 #[cfg(test)]
-use crate::workspace_intake::parse;
+use crate::workspace_intake::fields as parse;
 
 /// `start NAME RUNTIME TERM`: td's shell on a PTY.
 pub fn start(
@@ -105,7 +105,15 @@ pub fn launch_request(
 
 /// `create NAME`, `delete NAME`, `status NAME` or `grants NAME`.
 pub fn simple(verb: &str, name: &str) -> io::Result<String> {
-    text(format_args!("{verb} {name}\n"))
+    simple_in(&td_alloc::ScopedReservations, verb, name)
+}
+
+pub fn simple_in(
+    admission: &impl td_alloc::Reservations,
+    verb: &str,
+    name: &str,
+) -> io::Result<String> {
+    td_alloc::format_in(admission, format_args!("{verb} {name}\n")).map_err(refused)
 }
 
 /// `grant NAME ro|rw PATH`, PATH relative to the human's home.
@@ -182,8 +190,25 @@ pub struct Grants {
     pub directories: Vec<(String, bool)>,
 }
 
+pub struct GrantRows<'a> {
+    pub uid: u32,
+    pub host: bool,
+    rows: &'a str,
+    count: usize,
+}
+
+fn grant_row(row: &str) -> io::Result<(&str, bool)> {
+    let amiss = || io::Error::other("root's workspace intake answered amiss");
+    let (access, path) = row.split_once('\t').ok_or_else(amiss)?;
+    match access {
+        "rw" => Ok((path, true)),
+        "ro" => Ok((path, false)),
+        _ => Err(amiss()),
+    }
+}
+
 /// `ok UID NETWORK COUNT` and COUNT `ACCESS<TAB>PATH` lines.
-pub fn grants(rest: &str) -> io::Result<Grants> {
+pub fn grant_rows(rest: &str) -> io::Result<GrantRows<'_>> {
     let amiss = || io::Error::other("root's workspace intake answered amiss");
     let (head, rows) = rest.split_once('\n').ok_or_else(amiss)?;
     let mut words = head.split(' ');
@@ -199,23 +224,45 @@ pub fn grants(rest: &str) -> io::Result<Grants> {
         _ => return Err(amiss()),
     };
     let count = count.parse::<usize>().map_err(|_| amiss())?;
-    let mut directories = Vec::new();
+    let mut actual = 0;
     for row in rows.split_terminator('\n') {
-        let (access, path) = row.split_once('\t').ok_or_else(amiss)?;
-        let write = match access {
-            "rw" => true,
-            "ro" => false,
-            _ => return Err(amiss()),
-        };
-        td_alloc::push(&mut directories, (owned(path)?, write)).map_err(refused)?;
+        grant_row(row)?;
+        actual += 1;
     }
-    if directories.len() != count || !(rows.is_empty() || rows.ends_with('\n')) {
+    if !(rows.is_empty() || rows.ends_with('\n')) || actual != count {
         return Err(amiss());
     }
-    Ok(Grants {
+    Ok(GrantRows {
         uid,
         host,
-        directories,
+        rows,
+        count,
+    })
+}
+
+impl GrantRows<'_> {
+    pub fn directories<T>(
+        &self,
+        admission: &impl td_alloc::Reservations,
+        mut resolve: impl FnMut(&str) -> io::Result<T>,
+    ) -> io::Result<Vec<(T, bool)>> {
+        let mut directories = Vec::new();
+        td_alloc::reserve_vec_exact(admission, &mut directories, self.count).map_err(refused)?;
+        for row in self.rows.split_terminator('\n') {
+            let (path, write) = grant_row(row)?;
+            td_alloc::push_in(admission, &mut directories, (resolve(path)?, write))
+                .map_err(refused)?;
+        }
+        Ok(directories)
+    }
+}
+
+pub fn grants(rest: &str) -> io::Result<Grants> {
+    let rows = grant_rows(rest)?;
+    Ok(Grants {
+        uid: rows.uid,
+        host: rows.host,
+        directories: rows.directories(&td_alloc::ScopedReservations, owned)?,
     })
 }
 
@@ -420,11 +467,11 @@ mod tests {
 
     #[test]
     fn answers_are_ok_or_a_refusal_and_nothing_else() -> io::Result<()> {
-        assert_eq!(parse(b"ok\n")?, Answer::Ok(String::new()));
-        assert_eq!(parse(b"ok 98304\n")?, Answer::Ok("98304\n".into()));
+        assert_eq!(parse(b"ok\n")?, Answer::Ok(""));
+        assert_eq!(parse(b"ok 98304\n")?, Answer::Ok("98304\n"));
         assert_eq!(
             parse(b"refused sandbox x has no account\n")?,
-            Answer::Refused("sandbox x has no account".into())
+            Answer::Refused("sandbox x has no account")
         );
         for amiss in [
             &b""[..],
@@ -465,8 +512,15 @@ mod tests {
                 directories: vec![],
             }
         );
+        assert_eq!(
+            td_alloc::with_reservation_limit(0, || grants("98304 host 2\nro\ta\nrx\tb\n"))
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::Other)
+        );
         for amiss in [
             "98304 host 1\n",
+            "98304 host 18446744073709551615\nro\ta\n",
             "98304 host 1\nrx\ta\n",
             "98304 on 0\n",
             "98304 host\n",

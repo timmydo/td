@@ -1,7 +1,6 @@
 //! Named sandboxes used by another human-owned frontend. The profile reader,
 //! root intake and relay are shared with the command-line frontend.
-use crate::{intake, owned, refused, state, wire, workload_accounts};
-use intake::Intake;
+use crate::{intake, refused, state, wire, workload_accounts};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -28,64 +27,63 @@ pub fn valid_name(name: &str) -> bool {
 impl Sandbox {
     /// Read an existing profile and ask root for its account and grants.
     /// This creates no profile, account, directory or grant.
-    pub fn load(human: &Path, name: &str) -> io::Result<Self> {
-        let human = std::fs::canonicalize(human)?;
-        let profiles = human.join(".local/share/td-sandbox/.profiles");
-        let profile = state::Profile::read(&profiles, name)?;
-        let (_guard, layout) = profile.layout(&td_alloc::ScopedReservations)?;
-        let grants = intake::Root::new()
-            .ask(&intake::simple("grants", name)?)?
-            .accepted()
-            .and_then(|answer| intake::grants(&answer))?;
-
-        Self::from_grants(
-            name,
-            profile.runtime,
-            &human,
-            grants,
-            profile.personal_home_path,
-            profiles,
-            layout,
-        )
+    pub fn load(
+        admission: &impl td_alloc::Reservations,
+        human: &Path,
+        name: &str,
+    ) -> io::Result<Self> {
+        Self::load_from(admission, human, name, &intake::Root::new())
     }
 
-    fn from_grants(
-        name: &str,
-        runtime: Option<String>,
+    fn load_from(
+        admission: &impl td_alloc::Reservations,
         human: &Path,
-        grants: intake::Grants,
-        personal_home_path: bool,
-        profiles: PathBuf,
-        mount_layout: crate::sandbox_layout::Layout,
+        name: &str,
+        root: &intake::Root<'_>,
     ) -> io::Result<Self> {
-        if !workload_accounts::WORKLOAD_UIDS.contains(&grants.uid) {
+        let human = std::fs::canonicalize(human)?;
+        let profiles = state::child_path(admission, &human, ".local/share/td-sandbox/.profiles")?;
+        let profile = state::Profile::load(admission, &profiles, name, None)?;
+        let (_guard, layout) = profile.layout(admission)?;
+        let mut reply = Vec::new();
+        let request = intake::simple_in(admission, "grants", name)?;
+        let rows = match root.ask_into(admission, &request, &mut reply)? {
+            intake::Answer::Ok(rest) => intake::grant_rows(rest)?,
+            intake::Answer::Refused(reason) => {
+                return Err(td_alloc::string_in(admission, intake::shown(reason))
+                    .map_or_else(|_| io::ErrorKind::Other.into(), io::Error::other));
+            }
+        };
+        if !workload_accounts::WORKLOAD_UIDS.contains(&rows.uid) {
             return Err(io::Error::other("sandbox has no workload account"));
         }
-        let home = if personal_home_path {
-            PathBuf::from(owned(state::text(human)?)?)
+        let home = if profile.personal_home_path {
+            PathBuf::from(td_alloc::string_in(admission, state::text(&human)?).map_err(refused)?)
         } else {
-            workload_accounts::Kind::Sandbox.home(grants.uid)
+            workload_accounts::Kind::Sandbox
+                .format_home(rows.uid, |args| td_alloc::format_in(admission, args))
+                .map(PathBuf::from)
+                .map_err(refused)?
         };
-        let mut shares = Vec::new();
-        for (path, write) in grants.directories {
+        let shares = rows.directories(admission, |path| {
             if path.is_empty()
-                || Path::new(&path)
+                || Path::new(path)
                     .components()
                     .any(|part| !matches!(part, std::path::Component::Normal(_)))
             {
                 return Err(io::Error::other("sandbox grant is not home-relative"));
             }
-            let (target, original) = mount_layout.targets(&path, &home, human)?;
-            td_alloc::push(&mut shares, (original.unwrap_or(target), write)).map_err(refused)?;
-        }
+            let (target, original) = layout.targets_in(admission, path, &home, &human)?;
+            Ok(original.unwrap_or(target))
+        })?;
         Ok(Self {
-            name: owned(name)?,
-            runtime,
+            name: td_alloc::string_in(admission, name).map_err(refused)?,
+            runtime: profile.runtime,
             home,
             profiles,
-            mount_layout,
-            personal_home_path,
-            host_network: grants.host,
+            mount_layout: layout,
+            personal_home_path: profile.personal_home_path,
+            host_network: rows.host,
             shares,
         })
     }
@@ -398,33 +396,124 @@ mod tests {
     #[test]
     fn a_missing_profile_is_not_created() -> io::Result<()> {
         let home = td_fs::TempDir::new("sandbox-client-missing")?;
-        assert!(Sandbox::load(&home, "absent").is_err());
+        assert!(Sandbox::load(&UNLIMITED, &home, "absent").is_err());
         assert!(!home.join(".local").exists());
-        assert!(Sandbox::load(&home, "../outside").is_err());
+        assert!(Sandbox::load(&UNLIMITED, &home, "../outside").is_err());
         Ok(())
     }
 
+    fn discover(
+        human: &Path,
+        admission: &impl td_alloc::Reservations,
+        reply: &[u8],
+    ) -> io::Result<Sandbox> {
+        use std::io::BufRead;
+        let dir = td_fs::TempDir::new("sandbox-discovery-intake")?;
+        let socket = dir.join("intake");
+        let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+        let root = intake::Root {
+            socket: &socket,
+            patience: Duration::ZERO,
+        };
+        std::thread::scope(|scope| {
+            let server = scope.spawn(|| -> io::Result<()> {
+                let (mut stream, _) = listener.accept()?;
+                let mut request = String::new();
+                if io::BufReader::new(&stream).read_line(&mut request)? != 0 {
+                    assert_eq!(request, "grants dev\n");
+                    stream.write_all(reply)?;
+                }
+                Ok(())
+            });
+            let result = td_alloc::with_reservation_limit(0, || {
+                Sandbox::load_from(admission, human, "dev", &root)
+            });
+            // A profile reservation can fail before discovery connects.
+            drop(UnixStream::connect(&socket)?);
+            server
+                .join()
+                .map_err(|_| io::Error::other("grant server panicked"))??;
+            result
+        })
+    }
+
     #[test]
-    fn account_home_and_shares_come_from_root() -> io::Result<()> {
-        let grants = intake::grants("98304 off 2\nro\tPictures\nrw\tsandbox\n")?;
-        let sandbox = Sandbox::from_grants(
-            "default",
-            Some("freedesktop-platform-25-08".into()),
-            Path::new("/home/person"),
-            grants,
-            false,
-            Default::default(),
-            Default::default(),
+    fn discovery_uses_the_callers_allowance_and_publishes_only_a_complete_snapshot(
+    ) -> io::Result<()> {
+        let human = td_fs::TempDir::new("sandbox-discovery")?;
+        let profiles = state::profiles(&state::base(&human)?)?;
+        drop(state::Profile::create(
+            &profiles,
+            "dev",
+            Some("native-glibc".into()),
+            None,
+        )?);
+        std::fs::write(
+            profiles.join("dev/mounts"),
+            b"project\tbuild\nbooks\t/data\n",
         )?;
-        assert_eq!(sandbox.home, Path::new("/var/lib/td/workloads/98304"));
+        let answer = b"ok 98304 host 3\nrw\tproject\nro\tbooks\nro\tMy Pictures\n";
+        let mut attempts = 0;
+        let snapshot = loop {
+            match discover(&human, &td_alloc::Alloc::new(attempts), answer) {
+                Ok(snapshot) => break snapshot,
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::OutOfMemory),
+            }
+            attempts += 1;
+            assert!(attempts < 128, "discovery never completed");
+        };
+        assert!(attempts > 0);
+        assert!(snapshot.host_network);
+        assert_eq!(snapshot.name, "dev");
+        assert_eq!(snapshot.runtime.as_deref(), Some("native-glibc"));
+        assert_eq!(snapshot.home, Path::new("/var/lib/td/workloads/98304"));
         assert_eq!(
-            sandbox.shares,
+            snapshot.shares,
             [
-                (PathBuf::from("/home/person/Pictures"), false),
-                (PathBuf::from("/home/person/sandbox"), true)
+                (snapshot.home.join("build"), true),
+                (PathBuf::from("/data"), false),
+                (std::fs::canonicalize(&*human)?.join("My Pictures"), false)
             ]
         );
-        assert!(!sandbox.host_network);
+        // A refusal or a bad final row cannot yield a partial share list.
+        let refusal = discover(&human, &UNLIMITED, b"refused final: unavailable\n")
+            .err()
+            .ok_or_else(|| io::Error::other("accepted a refused query"))?;
+        assert_eq!(refusal.to_string(), "unavailable");
+        // Find the first budget that reaches the refusal. Its last attempt
+        // paid for reply storage, leaving none to copy the diagnostic.
+        let mut fallback = None;
+        for limit in 0..=attempts {
+            let error = discover(
+                &human,
+                &td_alloc::Alloc::new(limit),
+                b"refused final: unavailable\n",
+            )
+            .err()
+            .ok_or_else(|| io::Error::other("accepted a refused query"))?;
+            if error.kind() != io::ErrorKind::OutOfMemory {
+                fallback = Some(error);
+                break;
+            }
+        }
+        let fallback = fallback.ok_or_else(|| io::Error::other("missing refusal"))?;
+        assert_eq!(fallback.kind(), io::ErrorKind::Other);
+        assert!(fallback.get_ref().is_none());
+        assert!(discover(
+            &human,
+            &UNLIMITED,
+            b"ok 98304 off 2\nro\tbooks\nrw\t../outside\n"
+        )
+        .is_err());
+        assert!(discover(&human, &UNLIMITED, b"ok 0 off 0\n").is_err());
+        let mut profile = state::Profile::open(&profiles, "dev", state::Access::Change)?;
+        profile.personal_home_path = true;
+        profile.save()?;
+        drop(profile);
+        let snapshot = discover(&human, &UNLIMITED, b"ok 98304 off 1\nro\tproject\n")?;
+        assert!(snapshot.personal_home_path && !snapshot.host_network);
+        assert_eq!(snapshot.home, std::fs::canonicalize(&*human)?);
+        assert_eq!(snapshot.shares, [(snapshot.home.join("build"), false)]);
         Ok(())
     }
 }
