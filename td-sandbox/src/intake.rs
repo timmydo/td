@@ -529,17 +529,21 @@ mod tests {
             }
             Ok(seen)
         });
-        let mut relay = root.launch("start default native xterm\n")?;
+        let mut relay = td_alloc::with_reservation_limit(0, || {
+            root.launch(&td_alloc::Alloc::new(0), "start default native xterm\n")
+        })?;
         let mut first = [0u8; 1];
         relay.read_exact(&mut first)?;
         assert_eq!(first, [4]);
-        let refused = root.launch("start default native xterm\n").err();
+        let refused = root
+            .launch(&UNLIMITED, "start default native xterm\n")
+            .err();
         assert_eq!(
             refused.map(|e| e.to_string()).as_deref(),
             Some("no such sandbox")
         );
         let closed = root
-            .launch("start default native xterm\n")
+            .launch(&UNLIMITED, "start default native xterm\n")
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();

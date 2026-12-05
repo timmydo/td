@@ -349,7 +349,7 @@ fn inspect(
 
 /// Each CLI launch holds its own stop marker and intake connection.
 fn session(
-    admission: &impl td_alloc::Reservations,
+    request_admission: &impl td_alloc::Reservations,
     profile: &state::Profile,
     name: &str,
     line: String,
@@ -359,12 +359,10 @@ fn session(
     let session = sessions::Session::register(profile)?;
     let (guard, layout) = profile.layout()?;
     let channel = intake::Root::new()
-        .launch(&intake::launch_request(
-            admission,
-            line,
-            &layout,
-            profile.kvm()?,
-        )?)
+        .launch(
+            request_admission,
+            &intake::launch_request(request_admission, line, &layout, profile.kvm()?)?,
+        )
         .map_err(|e| failure(format_args!("sandbox {name}: {}", explain(name, e))))?;
     let banner = if shell {
         // The terminal relay disables output newline translation.

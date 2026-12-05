@@ -107,8 +107,10 @@ impl Root<'_> {
         policy: &Policy,
         arguments: &[String],
     ) -> io::Result<UnixStream> {
-        self.transport
-            .launch(&launch_request(admission, slot, home, policy, arguments)?)
+        self.transport.launch(
+            admission,
+            &launch_request(admission, slot, home, policy, arguments)?,
+        )
     }
 }
 
@@ -447,13 +449,15 @@ mod tests {
         assert_eq!(root.create(slot)?, Created::Held);
         assert_eq!(root.status(slot)?, Status::Held(98304));
         root.delete(slot)?;
-        let mut host = root.launch(
-            &UNLIMITED,
-            slot,
-            Path::new("/home/test"),
-            &policy(),
-            &["tool-host".into()],
-        )?;
+        let mut host = td_alloc::with_reservation_limit(0, || {
+            root.launch(
+                &td_alloc::Alloc::new(1),
+                slot,
+                Path::new("/home/test"),
+                &policy(),
+                &["tool-host".into()],
+            )
+        })?;
         let mut first = [0; 2];
         host.read_exact(&mut first)?;
         assert_eq!(first, [4, 0]);

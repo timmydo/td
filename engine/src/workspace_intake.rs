@@ -9,14 +9,8 @@ use std::time::{Duration, Instant};
 fn refused<E>(_: E) -> io::Error {
     io::ErrorKind::OutOfMemory.into()
 }
-fn text(args: std::fmt::Arguments<'_>) -> io::Result<String> {
-    td_alloc::format(args).map_err(refused)
-}
 fn owned(value: &str) -> io::Result<String> {
     td_alloc::string(value).map_err(refused)
-}
-fn failure(args: std::fmt::Arguments<'_>) -> io::Error {
-    text(args).map_or_else(|e| e, io::Error::other)
 }
 
 /// Encode a launch command line, reserving room within the same wire limit for its trailer.
@@ -99,9 +93,9 @@ pub fn shown(reason: &str) -> &str {
 
 /// An answer: `ok` and what follows it, or the reason root refused.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Answer {
-    Ok(String),
-    Refused(String),
+pub enum Answer<T = String> {
+    Ok(T),
+    Refused(T),
 }
 
 impl Answer {
@@ -113,6 +107,29 @@ impl Answer {
         }
     }
 }
+
+/// Known launch diagnostics need no owned text.
+#[derive(Debug)]
+enum LaunchError {
+    Closed,
+    Deleted,
+    Exists,
+}
+
+impl std::fmt::Display for LaunchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => write!(
+                f,
+                "root's workspace intake closed without an answer; {LOG} says why"
+            ),
+            Self::Deleted => f.write_str(DELETED),
+            Self::Exists => f.write_str(EXISTS),
+        }
+    }
+}
+
+impl std::error::Error for LaunchError {}
 
 /// Root's intake as td-sandbox asks it, or a stand-in in the tests.
 pub trait Intake {
@@ -136,7 +153,7 @@ impl<const MAX_REQUEST: usize> Root<'_, MAX_REQUEST> {
         }
     }
 
-    fn connect(&self) -> io::Result<UnixStream> {
+    fn connect(&self, admission: &impl td_alloc::Reservations) -> io::Result<UnixStream> {
         let deadline = Instant::now() + self.patience;
         loop {
             match td_fs::unix_connect_until(self.socket, Instant::now() + Duration::from_secs(2)) {
@@ -150,12 +167,19 @@ impl<const MAX_REQUEST: usize> Root<'_, MAX_REQUEST> {
                     std::thread::sleep(Duration::from_millis(250));
                 }
                 Err(e) => {
-                    let message = text(format_args!(
-                        "root's workspace intake at {} cannot be reached ({e}); \
+                    return Err(
+                        match td_alloc::format_in(
+                            admission,
+                            format_args!(
+                                "root's workspace intake at {} cannot be reached ({e}); \
                          workloads need td's workspace-intake service",
-                        self.socket.display()
-                    ))?;
-                    return Err(io::Error::new(e.kind(), message));
+                                self.socket.display()
+                            ),
+                        ) {
+                            Ok(message) => io::Error::new(e.kind(), message),
+                            Err(_) => e,
+                        },
+                    );
                 }
             }
         }
@@ -163,40 +187,53 @@ impl<const MAX_REQUEST: usize> Root<'_, MAX_REQUEST> {
 
     /// Sends a launch request and reads its one answer line: on `ok` the
     /// connection, which is now the relay's.
-    pub fn launch(&self, line: &str) -> io::Result<UnixStream> {
-        let mut stream = self.connect()?;
+    pub fn launch(
+        &self,
+        admission: &impl td_alloc::Reservations,
+        line: &str,
+    ) -> io::Result<UnixStream> {
+        let mut stream = self.connect(admission)?;
         send::<MAX_REQUEST>(&mut stream, line)?;
         let deadline = Instant::now() + LAUNCH_PATIENCE;
-        let mut answer = td_alloc::with_capacity(MAX_LINE).map_err(refused)?;
-        let mut byte = [0u8; 1];
-        while answer.last() != Some(&b'\n') {
-            if answer.len() >= MAX_LINE {
-                return Err(io::Error::other("root's workspace intake answered amiss"));
-            }
+        let mut answer = [0; MAX_LINE];
+        let mut used = 0;
+        loop {
+            let byte = answer.get_mut(used).ok_or_else(amiss)?;
             stream.set_read_timeout(Some(remaining(deadline)?))?;
-            match stream.read(&mut byte) {
+            match stream.read(std::slice::from_mut(byte)) {
                 Ok(0) => {
-                    return Err(failure(format_args!(
-                        "root's workspace intake closed without an answer; {LOG} says why"
-                    )))
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        LaunchError::Closed,
+                    ))
                 }
-                Ok(_) => td_alloc::extend_from_slice(&mut answer, &byte).map_err(refused)?,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
+                Ok(_) => {
+                    used += 1;
+                    if *byte == b'\n' {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
             }
         }
         stream.set_read_timeout(None)?;
-        match parse(&answer)? {
-            Answer::Ok(rest) if rest.is_empty() => Ok(stream),
-            Answer::Ok(_) => Err(io::Error::other("root's workspace intake answered amiss")),
-            Answer::Refused(reason) => Err(io::Error::other(shown(&reason))),
+        match fields(answer.get(..used).ok_or_else(amiss)?)? {
+            Answer::Ok("") => Ok(stream),
+            Answer::Ok(_) => Err(amiss()),
+            Answer::Refused(reason) => Err(match shown(reason) {
+                DELETED => io::Error::other(LaunchError::Deleted),
+                EXISTS => io::Error::other(LaunchError::Exists),
+                other => td_alloc::string_in(admission, other)
+                    .map_or_else(|_| io::ErrorKind::Other.into(), io::Error::other),
+            }),
         }
     }
 }
 
 impl<const MAX_REQUEST: usize> Intake for Root<'_, MAX_REQUEST> {
     fn ask(&self, line: &str) -> io::Result<Answer> {
-        let mut stream = self.connect()?;
+        let mut stream = self.connect(&td_alloc::ScopedReservations)?;
         send::<MAX_REQUEST>(&mut stream, line)?;
         let deadline = Instant::now() + ANSWER_PATIENCE;
         // Reserved whole, so reading to the bound never grows it.
@@ -244,7 +281,17 @@ fn send<const MAX_REQUEST: usize>(stream: &mut UnixStream, line: &str) -> io::Re
 /// `ok`, alone or with a space and more, or `refused` and a reason, one
 /// line or, for `ok`, more.
 pub fn parse(answer: &[u8]) -> io::Result<Answer> {
-    let amiss = || io::Error::other("root's workspace intake answered amiss");
+    match fields(answer)? {
+        Answer::Ok(rest) => Ok(Answer::Ok(owned(rest)?)),
+        Answer::Refused(reason) => Ok(Answer::Refused(owned(reason)?)),
+    }
+}
+
+fn amiss() -> io::Error {
+    io::Error::other("root's workspace intake answered amiss")
+}
+
+fn fields(answer: &[u8]) -> io::Result<Answer<&str>> {
     let text = std::str::from_utf8(answer).map_err(|_| amiss())?;
     if let Some(reason) = text
         .strip_prefix("refused ")
@@ -253,12 +300,12 @@ pub fn parse(answer: &[u8]) -> io::Result<Answer> {
         if reason.is_empty() || reason.contains('\n') {
             return Err(amiss());
         }
-        return Ok(Answer::Refused(owned(reason)?));
+        return Ok(Answer::Refused(reason));
     }
     match text.strip_prefix("ok") {
-        Some("\n") => Ok(Answer::Ok(String::new())),
+        Some("\n") => Ok(Answer::Ok("")),
         Some(rest) => match rest.strip_prefix(' ').filter(|rest| rest.ends_with('\n')) {
-            Some(rest) => Ok(Answer::Ok(owned(rest)?)),
+            Some(rest) => Ok(Answer::Ok(rest)),
             None => Err(amiss()),
         },
         None => Err(amiss()),
@@ -293,6 +340,11 @@ mod tests {
                 b"ok \xff\n".to_vec(),
                 vec![],
                 b"refused final: bad plan\n".to_vec(),
+                format!("refused {}\n", "a".repeat(MAX_LINE - "refused \n".len())).into_bytes(),
+                b"refused final: bad plan\n".to_vec(),
+                b"refused final: deleted\n".to_vec(),
+                b"refused exists\n".to_vec(),
+                b"ok\nA".to_vec(),
             ] {
                 let (mut stream, _) = listener.accept()?;
                 let mut request = [0; 2];
@@ -302,22 +354,58 @@ mod tests {
             }
             Ok(())
         });
+        let admission = td_alloc::Alloc::UNLIMITED;
         for _ in 0..3 {
-            assert!(root.launch("x\n").is_err());
+            assert!(root.launch(&admission, "x\n").is_err());
         }
         let missing = root
-            .launch("x\n")
+            .launch(&td_alloc::Alloc::new(0), "x\n")
             .err()
             .ok_or_else(|| io::Error::other("accepted EOF"))?;
+        assert_eq!(missing.kind(), io::ErrorKind::UnexpectedEof);
         assert!(missing.to_string().contains(LOG));
         let refused = root
-            .launch("x\n")
+            .launch(&admission, "x\n")
             .err()
             .ok_or_else(|| io::Error::other("accepted refusal"))?;
         assert_eq!(refused.to_string(), "bad plan");
+        td_alloc::with_reservation_limit(0, || -> io::Result<()> {
+            let zero = td_alloc::Alloc::new(0);
+            let full = root
+                .launch(&td_alloc::Alloc::new(1), "x\n")
+                .err()
+                .ok_or_else(amiss)?;
+            assert_eq!(full.to_string(), "a".repeat(MAX_LINE - "refused \n".len()));
+            let refused = root.launch(&zero, "x\n").err().ok_or_else(amiss)?;
+            assert_eq!(refused.kind(), io::ErrorKind::Other);
+            assert!(refused.get_ref().is_none());
+            for reason in [DELETED, EXISTS] {
+                assert_eq!(
+                    root.launch(&zero, "x\n")
+                        .err()
+                        .ok_or_else(amiss)?
+                        .to_string(),
+                    reason
+                );
+            }
+            let mut first = [0];
+            root.launch(&zero, "x\n")?.read_exact(&mut first)?;
+            assert_eq!(first, *b"A");
+            Ok(())
+        })?;
         server
             .join()
             .map_err(|_| io::Error::other("server panicked"))??;
+        let absent = dir.join("absent");
+        let missing = Root::<8192> {
+            socket: &absent,
+            patience: Duration::ZERO,
+        }
+        .launch(&td_alloc::Alloc::new(0), "x\n")
+        .err()
+        .ok_or_else(amiss)?;
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        assert!(missing.raw_os_error().is_some());
         Ok(())
     }
 

@@ -93,9 +93,11 @@ impl Sandbox {
     /// Run a command through the existing sandbox relay in pipes mode.
     /// Multiple agent tool instances may share the account; each has its own
     /// jail and channel. Dropping/shutting the channel ends that instance.
+    /// `request_admission` pays for encoding the intake request and for socket diagnostics.
+    /// Profile loading and the relay have separate storage.
     pub fn launch(
         &self,
-        admission: &impl td_alloc::Reservations,
+        request_admission: &impl td_alloc::Reservations,
         command: &[String],
     ) -> io::Result<(Output, Input, UnixStream)> {
         state::name(&self.name)?;
@@ -103,7 +105,7 @@ impl Sandbox {
             state::runtime(runtime)?;
         }
         let line = intake::run(
-            admission,
+            request_admission,
             &self.name,
             self.runtime.as_deref(),
             false,
@@ -121,12 +123,10 @@ impl Sandbox {
                 "sandbox profile changed; prepare the sandbox again",
             ));
         }
-        let mut channel = intake::Root::new().launch(&intake::launch_request(
-            admission,
-            line,
-            &layout,
-            profile.kvm()?,
-        )?)?;
+        let mut channel = intake::Root::new().launch(
+            request_admission,
+            &intake::launch_request(request_admission, line, &layout, profile.kvm()?)?,
+        )?;
         channel.set_read_timeout(Some(crate::workspace_intake::LAUNCH_PATIENCE))?;
         let (kind, payload) = wire::read(&mut channel).map_err(|e| {
             failure(format_args!(
