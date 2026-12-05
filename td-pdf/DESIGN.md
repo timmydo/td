@@ -427,14 +427,12 @@ tables (a TrueType cmap and `post` names, a CFF charset and encoding),
 and placing an unembedded font without `/Widths` needs a face's
 advances, both inside the interpreter; drawing needs the outlines, in
 the viewer. This crate cannot depend on td-ui, which is std-linked, so
-both sides read programs through one `no_std` crate of their own,
-td-font: sfnt tables and CFF read over `&[u8]` without allocating,
-giving cmaps, names, advances and outlines into a caller's sink. Whether
-td-ui's `sfnt` later moves onto it is td-font's own design's question:
-td-ui depends on td-alloc alone, and its `sfnt.rs` is also mounted by
-file into the control-plane evaluator, which can take no roster crate
-(the compositor's direct-rustc build already compiles roster crates to
-libraries, and could). td-font lands before the interpreter needs it.
+both sides read programs through td-font, the `no_std` reader td-ui's
+TrueType reader moved into (td-font/DESIGN.md), which td-ui re-exports
+and the compositor and the recipe evaluator mount by file. It gains what
+a PDF needs before the interpreter does: fonts by glyph id with no
+Unicode cmap, the other cmaps and `post` names, CFF, and outlines into a
+caller's sink without allocating (td-font/DESIGN.md §4).
 
 **Fonts.**
 
@@ -677,8 +675,9 @@ needs is known:
 
 Each a reviewed commit that passes on its own:
 
-1. td-font (§8.2), with its own design; td-math's functions §8.1 needs;
-   td-jpeg's untransformed output; each in its own crate's increment.
+1. td-font's PDF needs (td-font/DESIGN.md §4; the shared reader itself
+   is built); td-math's functions §8.1 needs; td-jpeg's untransformed
+   output; each in its own crate's increment.
 2. Interpreter, colour, images, TrueType text, standard-font
    substitution; the device trait and golden-image tests of a reference
    painter.
@@ -721,10 +720,6 @@ the part they concern:
   standalone AES that crate keeps out on purpose: an exception there, as
   `bcrypt_pbkdf` has, or another home; a change to td-primitives also
   amends `builder/src/crypto_policy.rs`.
-- **td-font and td-ui.** td-ui depends on td-alloc alone, and its
-  `sfnt.rs` is mounted by file into the control-plane evaluator, which
-  cannot take a roster crate; td-font's own design decides how they
-  share code, if at all.
 - **Amendments on td.** Beyond §8.5's list: td-authd/DESIGN.md's portal
   handoff, UNSAFE.md's td-portal and td-authd sections if either gains
   authority, APPLICATIONS.md §A.0 and §W.6, and td-web/DESIGN.md §1, §3,

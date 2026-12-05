@@ -241,7 +241,7 @@ transitively), so a uutils bump re-keys only the check that builds
 uutils. A recipe file the evaluator's own code reads stays in the
 fingerprint and re-keys every check, as fixtures and probes do. The boot
 harnesses — `checks/qemu_boot` and the host-command modules beside it,
-and the td-ui and td-compositor font files only the screen oracles mount
+and the td-ui, td-font and td-compositor font files only the screen oracles mount
 (`HOST_CHECK_SOURCES` in `recipes/build.rs`) — are not in it: no recipe
 check runs them, which a test holds by name, so an edit there re-keys the
 integration oracles, whose key holds them as `host-evaluator`, and no

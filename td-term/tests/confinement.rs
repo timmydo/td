@@ -141,7 +141,9 @@ fn the_manifest_declares_the_toolkit_td_pty_and_td_fs_and_joins_the_gate() {
         assert!(manifest.contains(&format!("{lint} = \"deny\"")), "{lint}");
     }
     let lock = read("Cargo.lock");
-    assert_eq!(lock.matches("[[package]]").count(), 5);
+    assert_eq!(lock.matches("[[package]]").count(), 7);
+    assert!(lock.contains("name = \"td-font\""));
+    assert!(lock.contains("name = \"td-std\""));
     assert!(lock.contains("name = \"td-alloc\""));
     assert!(lock.contains("name = \"td-fs\""));
     assert!(lock.contains("name = \"td-pty\""));

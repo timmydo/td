@@ -11,7 +11,8 @@ use crate::types::Recipe;
 /// td-term: the td-photo shape. td-fs, whose atomic replace installs the
 /// runtime terminfo entry and whose bounded read takes the status and
 /// passwd files, is staged too. Its lock lists only itself, td-alloc,
-/// td-fs, td-pty and td-ui, so the closure is std and the vendor set is
+/// td-fs, td-pty and td-ui with td-ui's td-font and td-std, so the
+/// closure is std and the vendor set is
 /// empty; the binary
 /// is linked fully static, as every td-owned program in the system tree is. The compiled
 /// terminfo entry is data this binary writes, so `td-term-terminfo` produces
@@ -19,7 +20,15 @@ use crate::types::Recipe;
 pub fn recipe() -> Recipe {
     Recipe::rust("td-term", "0.1.0")
         .local_source("td-term")
-        .local_source_trees(&["td-fs", "td-alloc", "td-pty", "td-ui", "td-compositor"])
+        .local_source_trees(&[
+            "td-fs",
+            "td-alloc",
+            "td-pty",
+            "td-ui",
+            "td-font",
+            "td-std",
+            "td-compositor",
+        ])
         .build_root()
         .native_inputs(&["rust-toolchain", "td-link", "glibc-x86-64"])
         .cargo_subdir("td-term")
@@ -45,6 +54,8 @@ mod tests {
                 "td-alloc".into(),
                 "td-pty".into(),
                 "td-ui".into(),
+                "td-font".into(),
+                "td-std".into(),
                 "td-compositor".into()
             ])
         );

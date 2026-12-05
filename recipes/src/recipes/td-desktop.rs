@@ -11,6 +11,8 @@ pub fn recipe() -> Recipe {
             "td-fs",
             "td-remote",
             "td-ui",
+            "td-font",
+            "td-std",
             "td-compositor",
         ])
         .build_root()

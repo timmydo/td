@@ -1319,10 +1319,11 @@ caller filled toward the ink, as td-ui's raster blends, never from a read of
 the frame. Characters are not case-folded: a title shows as its client
 wrote it.
 
-The compositor mounts td-ui's `sfnt`, `coverage`, `atlas`, `face` and
-`face_file` sources by path, as td-ui mounts this crate's `font` and `wire`,
-and the target recipe stages them flat like any module. They use only `std`
-and td-alloc, carry no `unsafe` and name only each other, this crate's
+The compositor mounts td-font's `sfnt` and td-ui's `coverage`, `atlas`,
+`face` and `face_file` sources by path, as td-ui mounts this crate's `font`
+and `wire`, and the target recipe stages them flat like any module. They
+use only `std`, td-alloc and (`sfnt`, which is `no_std`) `core` and
+td-std's `vec`, carry no `unsafe` and name only each other, this crate's
 `allocation` (its mount of td-alloc) and its `font` (whose `stand_in` the face
 draws for a symbol it lacks), which the compositor's build holds them to; a
 change to them selects the compositor's checks. The recipe's session-tests

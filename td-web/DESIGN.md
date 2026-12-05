@@ -3183,7 +3183,8 @@ order; each is its own design amendment when it starts:
   pages in a legacy encoding, which windows-1252 misreads.
 - **More faces.** Kerning from `GPOS`, then Noto's CJK (CFF
   collections), colour emoji and variable fonts, each waiting for
-  td-ui's reader to take that form (`td-ui/src/sfnt.rs`).
+  td-font's reader, which td-ui's faces use, to take that form
+  (td-font/DESIGN.md §4).
 - **Layout beyond normal flow**, as td-layout gains it: inline-block's
   `vertical-align`, find across an inline-block's edge (a browser's
   text runs on into it), a copy ending where a line starts with an

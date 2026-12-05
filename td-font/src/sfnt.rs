@@ -7,6 +7,8 @@
 //! reads the environment, a clock, a descriptor or the filesystem: a
 //! consumer hands over the font's bytes.
 
+use td_std::vec::Vec;
+
 pub const MAX_FONT_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_TABLES: usize = 64;
 /// Points and contours in one glyph's outline, components included.
@@ -28,8 +30,8 @@ pub enum Error {
     Limit(&'static str),
 }
 
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let (kind, item) = match self {
             Self::Truncated(item) => ("truncated", item),
             Self::Missing(item) => ("missing", item),
@@ -41,7 +43,7 @@ impl std::fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 /// An outline point in font units, y up, on or off the curve.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -523,7 +525,7 @@ fn simple(
             if out.flags.len() + repeat > points {
                 return Err(Error::Malformed("flag repeat"));
             }
-            out.flags.extend(std::iter::repeat_n(flag, repeat));
+            out.flags.extend(core::iter::repeat_n(flag, repeat));
         }
     }
     let mut x = 0i32;

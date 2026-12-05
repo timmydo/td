@@ -6,7 +6,8 @@ use crate::types::Recipe;
 /// td-ui mounts the compositor's font reader, its pinned Unifont face and
 /// its Wayland wire codec by relative `#[path]` and embeds the licence
 /// notices under `td-compositor/assets`, so that tree is staged beside
-/// them. Its lock lists only itself and those three, so the closure is std
+/// them. Its lock lists only itself, those three and td-ui's td-font and
+/// td-std, so the closure is std
 /// and the vendor set is empty; the binary is linked fully static. The
 /// image copies the complete output, debug companion included, and links
 /// `/bin/td-mixer` to it; the launcher's SOUND entry starts it through
@@ -14,7 +15,14 @@ use crate::types::Recipe;
 pub fn recipe() -> Recipe {
     Recipe::rust("td-mixer", "0.1.0")
         .local_source("td-mixer")
-        .local_source_trees(&["td-alloc", "td-pulse", "td-ui", "td-compositor"])
+        .local_source_trees(&[
+            "td-alloc",
+            "td-pulse",
+            "td-ui",
+            "td-font",
+            "td-std",
+            "td-compositor",
+        ])
         .build_root()
         .native_inputs(&["rust-toolchain", "td-link", "glibc-x86-64"])
         .cargo_subdir("td-mixer")
@@ -35,9 +43,16 @@ mod tests {
         assert_eq!(
             r.local_source_trees,
             Some(
-                ["td-alloc", "td-pulse", "td-ui", "td-compositor"]
-                    .map(String::from)
-                    .to_vec()
+                [
+                    "td-alloc",
+                    "td-pulse",
+                    "td-ui",
+                    "td-font",
+                    "td-std",
+                    "td-compositor"
+                ]
+                .map(String::from)
+                .to_vec()
             )
         );
         assert_eq!(r.cargo_subdir.as_deref(), Some("td-mixer"));

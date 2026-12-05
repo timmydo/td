@@ -20,6 +20,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-font"
+version = "0.1.0"
+dependencies = [
+ "td-std",
+]
+
+[[package]]
 name = "td-json"
 version = "0.1.0"
 dependencies = [
@@ -36,4 +43,5 @@ name = "td-ui"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
+ "td-font",
 ]

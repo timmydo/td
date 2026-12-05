@@ -87,7 +87,10 @@ but `format`, `string` and `vec`, as td-inflate's test pins.
 td-png is a fourth: td-compositor mounts its `encode.rs`, and with it
 td-util's DEFLATE encoder `deflate.rs`, which td-png mounts too, so
 td-png's `no_std` build holds that td-util file to no std, and
-td-compositor and td-util depend on td-std.
+td-compositor and td-util depend on td-std. td-font is a fifth: the
+compositor mounts its `sfnt.rs` with td-std linked, and the evaluator
+names `alloc` as `td_std` for it, which holds while the file names
+nothing of td-std but `vec`, as td-font's test pins.
 
 ## Exports
 

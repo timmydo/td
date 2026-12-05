@@ -94,7 +94,8 @@ use td_recipe::catalog;
 // checks/provisioned_account.rs mounts td-encoding, which names its heap
 // types as td-std's `string` and `vec`: those are alloc's modules, and this
 // workspace takes no crate beyond its own, so alloc stands in under that
-// name. td-encoding's tests hold it to those two.
+// name. td-encoding's tests hold it to those two; td-font's sfnt.rs,
+// mounted below, names only `vec`, as its own test holds.
 extern crate alloc as td_std;
 
 #[path = "td_recipe_eval/check_runner.rs"]
@@ -138,7 +139,7 @@ mod font;
 #[path = "../../../td-compositor/src/font_data.rs"]
 mod font_data;
 #[allow(dead_code, reason = "shared td-ui outline face")]
-#[path = "../../../td-ui/src/sfnt.rs"]
+#[path = "../../../td-font/src/sfnt.rs"]
 mod sfnt;
 /// td-ui's test encoder: real sfnt bytes for the screen oracles' tests.
 #[cfg(test)]

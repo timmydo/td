@@ -22,6 +22,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-font"
+version = "0.1.0"
+dependencies = [
+ "td-std",
+]
+
+[[package]]
 name = "td-fs"
 version = "0.1.0"
 
@@ -33,6 +40,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-std"
+version = "0.1.0"
+
+[[package]]
 name = "td-test-compositor"
 version = "0.1.0"
 
@@ -41,4 +52,5 @@ name = "td-ui"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
+ "td-font",
 ]

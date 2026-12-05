@@ -23,8 +23,9 @@ target-recipe = []
 [dependencies]
 td-backlight = { path = "../td-backlight" }
 td-pulse = { path = "../td-pulse" }
-# The heap facade the mounted td-util DEFLATE encoder, td-png PNG encoder
-# and (in tests) td-inflate inflater name their types through.
+# The heap facade the mounted td-util DEFLATE encoder, td-png PNG encoder,
+# td-font sfnt reader and (in tests) td-inflate inflater name their types
+# through.
 td-std = { path = "../td-std" }
 
 [workspace]

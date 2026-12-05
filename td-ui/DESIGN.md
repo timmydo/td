@@ -251,13 +251,15 @@ it, as a Cargo path dependency resolved offline from the checkout. It is not
 a runtime library, a plugin host or a general Wayland toolkit, and it does
 not claim third-party toolkit compatibility. Its themes are palettes
 compiled in, chosen by name; a user cannot define one. It carries
-no foreign payload and no external crate; its lock lists exactly its own
-package, and its confinement tests pin that its manifest declares no
-dependency at all.
+no foreign payload and no external crate; its manifest names two td
+siblings, td-alloc and td-font, and its lock lists exactly its own
+package, those two and td-font's td-std, which its confinement tests
+pin.
 
 A consumer names it as `td-ui = { path = "../td-ui" }`. That is the one
 sibling-dependency spelling `builder/src/affected.rs` admits, and the
-consumer's lock then lists exactly its own package, td-ui, and any other
+consumer's lock then lists exactly its own package, td-ui and td-ui's
+own siblings (td-alloc, td-font, td-std), and any other
 td crate it names the same way (td-news, td-mail and td-agent also name
 td's shared library crates, td-json, td-toml and td-fetch-client among
 them). A program
@@ -266,10 +268,12 @@ trees (`local_source_trees`, the td-net shape); a flat-staged direct-rustc
 recipe cannot link a second crate. td-portal, td-taskmgr, td-editor,
 td-news, td-mail, td-review, td-agent, td-setup, td-mixer and td-term are
 built that way:
-each stages `td-ui`, and `td-compositor` because td-ui mounts the font
+each stages `td-ui`, `td-font` and `td-std` (td-ui's TrueType reader and
+its heap facade), and `td-compositor` because td-ui mounts the font
 and wire modules from it, beside its own tree. td-portal, td-setup and
 td-agent stage further siblings of their own. In the other direction the compositor's
-flat recipe stages td-ui's five outline-face modules beside its own, since
+flat recipe stages td-ui's four outline-face modules and td-font's
+`sfnt.rs` beside its own, since
 its chrome mounts them, and `tests/fonts/mod.rs` as `tests/fonts.rs` for its
 session-tests build, so an edit to that test encoder changes the
 compositor recipe too. A toolkit edit changes each consumer's
@@ -385,17 +389,9 @@ of its own files may name each module.
   scrollbar proportions and drag rounding) is the one td-editor/DESIGN.md
   records under "Implemented reference-renderer contract"; that text moves here
   with the documentation increment.
-- `sfnt`: `Font` (`parse` over a caller's bytes, `units_per_em`,
-  `ascender`, `descender`, `line_gap`, `y_min` and `y_max` (the
-  `head` bounds of every glyph), `glyph_count`, `glyph` for a scalar,
-  `advance` and `outline`), `Outline` (`new`, `clear`,
-  `is_empty`, `points`, `contours`, `push_contour`, and `overlap` with
-  `set_overlap` for the font's overlap flags), `Point` in font
-  units with its on-curve bit, `Error` (`Truncated`, `Missing`,
-  `Unsupported`, `Malformed`, `Limit`, each naming its item) and the
-  budgets `MAX_FONT_BYTES`, `MAX_TABLES`, `MAX_POINTS`, `MAX_CONTOURS`,
-  `MAX_COMPONENTS` and `MAX_DEPTH`; the bounded TrueType reader under
-  "Outline faces and the glyph atlas".
+- `sfnt`: td-font's TrueType reader, re-exported (`pub use
+  td_font::sfnt`), its surface and contract td-font/DESIGN.md §1's. td-ui
+  depends on td-font for it, and on td-alloc; nothing else.
 - `coverage`: `Rasterizer` (`new`, `rasterize` an outline at a scale in
   pixels per font unit, `fill` a path and `fill_within` a clip
   rectangle too, `band_cells`, the accumulator's
@@ -4190,32 +4186,10 @@ Unifont texts once it reads the face (increment 21).
 
 ### Reader and coverage
 
-`sfnt` is a bounded reader, and it is pure. It accepts a TrueType
-table directory and refuses collections and CFF outlines by name. It
-checks each table's range and refuses duplicate tables. From the tables it
-reads:
-
-- `head`: the magic, 16 to 16384 units per em, and the loca format;
-- `maxp`: the glyph count;
-- `hhea`: the ascender, descender, line gap and long-metric count;
-- `hmtx`: advances; glyphs past the long metrics share the last one;
-- `loca`: each glyph's range, with the start no later than the end and
-  the range inside `glyf`;
-- `cmap`: format 12 is preferred over format 4, and Windows full repertoire
-  over Unicode platform over Windows BMP. A malformed subtable is passed
-  over; the font is refused, with its error, only when no Unicode
-  subtable is usable.
-
-A non-empty glyph has at least its ten-byte header. Simple glyphs decode
-every flag and coordinate form. Composite glyphs
-decode offsets, the scale forms (uniform, x and y, and two-by-two), scaled
-and unscaled offsets, and point matching. Composites are held to a depth of
-8 and 256 components per glyph at every depth together, so a fan-out
-cannot multiply through the depth bound. The whole outline is held to 8192
-points and 1024 contours. Every refusal names its item, and a refused glyph
-leaves an empty outline behind. The outline carries the font's overlap
-flags (`OVERLAP_SIMPLE` on a simple glyph's first flag, `OVERLAP_COMPOUND`
-on a component).
+`sfnt` is td-font's bounded, pure TrueType reader (td-font/DESIGN.md
+§1), shared with td-pdf; td-ui re-exports it, and its behaviour is still
+tested here, by `tests/sfnt.rs` through that re-export, where the
+encoded fixture fonts and the rasterizer they are drawn by live.
 
 `coverage` is also pure, and it turns an outline into an alpha mask. For
 each pixel it accumulates the exact signed area of the outline's edges per
@@ -4797,11 +4771,13 @@ raster's.
 The terminal reports no pixel size through `TIOCSWINSZ`: its pixel
 fields are zero (td-pty's `grid_size`), whatever the cell.
 The compositor's chrome fits the outline face to the same cell, through
-`sfnt`, `coverage`, `atlas`, `face` and `face_file` mounted by path
-(td-compositor/DESIGN.md, "Chrome text"); those five modules name only
-each other, `font` (the compositor's own, which td-ui mounts),
-`allocation` and `std`. `allocation` is td-alloc at the crate root: td-ui
-names it so, the compositor mounts it so, and td-recipe-eval takes
+`sfnt` (td-font's `src/sfnt.rs`), `coverage`, `atlas`, `face` and
+`face_file` mounted by path (td-compositor/DESIGN.md, "Chrome text");
+those five modules name only each other, `font` (the compositor's own,
+which td-ui mounts), `allocation`, `std` and, for `sfnt`, `core` and
+`td_std`'s `vec` (td-font/DESIGN.md §2). `allocation` is td-alloc at the
+crate root: td-ui names it so, the compositor mounts it so, and
+td-recipe-eval takes
 td-engine's mount of it. `coverage` states its region bound itself
 rather than reading `picture`, and a test holds the two equal.
 td-recipe-eval mounts them as well, to draw the status bar text its

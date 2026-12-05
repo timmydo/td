@@ -152,7 +152,7 @@ const MODULES: &[(&str, &str)] = &[
         "session",
         include_str!("../../../td-compositor/src/session.rs"),
     ),
-    ("sfnt", include_str!("../../../td-ui/src/sfnt.rs")),
+    ("sfnt", include_str!("../../../td-font/src/sfnt.rs")),
     (
         "socket",
         include_str!("../../../td-compositor/src/socket.rs"),
@@ -263,7 +263,8 @@ const PULSE: &[(&str, &str)] = &[
     ),
 ];
 
-/// td-std, the heap facade the mounted DEFLATE and PNG encoders (and,
+/// td-std, the heap facade the mounted DEFLATE and PNG encoders, td-font's
+/// sfnt reader (and,
 /// in the session tests, td-inflate's gzip.rs) name their types through:
 /// compiled to an rlib both builds link, as td-pulse's is.
 const STD: &[(&str, &str)] = &[(
@@ -649,7 +650,8 @@ mod tests {
             .any(|pair| pair == ["-o", "{root}/session-tests"]));
     }
 
-    /// The mounted encoders, and gzip.rs in the session tests, name
+    /// The mounted encoders, td-font's sfnt.rs, and gzip.rs in the session
+    /// tests, name
     /// td-std: both builds link its rlib, and what is staged is td-std's
     /// file.
     #[test]

@@ -1860,6 +1860,8 @@ td-firstboot/src/ssh_policy.rs	allocation-macro	5
 td-firstboot/src/ssh_render.rs	allocating-conversion	5
 td-firstboot/src/ssh_render.rs	allocation-macro	5
 td-firstboot/src/ssh_render.rs	unchecked-growth-or-clone	1
+td-font/src/sfnt.rs	allocating-constructor	1
+td-font/src/sfnt.rs	unchecked-growth-or-clone	13
 td-fs/src/bounded.rs	allocation-macro	3
 td-fs/src/on_path.rs	allocating-conversion	1
 td-fs/src/private_dir.rs	allocation-macro	4
@@ -4118,8 +4120,6 @@ td-ui/src/repeat.rs	unchecked-growth-or-clone	2
 td-ui/src/replay.rs	allocation-macro	1
 td-ui/src/rich.rs	direct-reservation	2
 td-ui/src/rich.rs	unchecked-growth-or-clone	13
-td-ui/src/sfnt.rs	allocating-constructor	1
-td-ui/src/sfnt.rs	unchecked-growth-or-clone	13
 td-ui/src/sys.rs	unchecked-growth-or-clone	1
 td-ui/src/text.rs	allocating-conversion	2
 td-ui/src/text.rs	allocation-macro	1

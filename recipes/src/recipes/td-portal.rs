@@ -17,7 +17,8 @@ const MAIN_RS: &str = include_str!("../../../td-portal/src/main.rs");
 /// codecs and HMAC-SHA256 are td-fido's files, by path. Those sibling
 /// trees are staged beside td-portal so cargo compiles exactly what the crate
 /// names. td-portal's dependencies are the roster siblings `td-ui` and
-/// `td-tpm`, so its lock lists only those, td-tpm's td-fido and itself
+/// `td-tpm`, so its lock lists only those, td-tpm's td-fido, td-ui's
+/// td-alloc, td-font and td-std, and itself
 /// (with its test-only compositor harness); the binary is linked
 /// fully static, as every td-owned program on the image, so the system tree's
 /// `/bin/td-portal` needs no loader.
@@ -40,6 +41,8 @@ pub fn recipe() -> Recipe {
             "engine",
             "td-alloc",
             "td-ui",
+            "td-font",
+            "td-std",
             "td-tpm",
             "td-fido",
             "td-test-compositor",
@@ -74,6 +77,8 @@ mod tests {
                 "engine".to_string(),
                 "td-alloc".to_string(),
                 "td-ui".to_string(),
+                "td-font".to_string(),
+                "td-std".to_string(),
                 "td-tpm".to_string(),
                 "td-fido".to_string(),
                 "td-test-compositor".to_string(),

@@ -64,7 +64,6 @@ const PURE: &[&str] = &[
     "raster.rs",
     "repeat.rs",
     "rich.rs",
-    "sfnt.rs",
     "split.rs",
     "stroke.rs",
     "text.rs",
@@ -878,7 +877,7 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
 }
 
 #[test]
-fn the_crate_depends_only_on_allocation_helpers_and_declares_its_gate() {
+fn the_crate_depends_only_on_allocation_helpers_and_the_font_reader_and_declares_its_gate() {
     let manifest =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap();
     let code: String = manifest
@@ -889,6 +888,10 @@ fn the_crate_depends_only_on_allocation_helpers_and_declares_its_gate() {
     assert!(
         code.contains("td-alloc = { path = \"../td-alloc\" }"),
         "the toolkit uses the shared allocation helpers"
+    );
+    assert!(
+        code.contains("td-font = { path = \"../td-font\" }"),
+        "the toolkit reads fonts through the shared reader"
     );
     assert!(code.contains("[workspace]"), "own workspace root");
     assert!(code.contains("[package.metadata.td-gate]"));
@@ -913,8 +916,8 @@ fn the_crate_depends_only_on_allocation_helpers_and_declares_its_gate() {
         lock.lines()
             .filter(|line| line.trim() == "[[package]]")
             .count(),
-        2,
-        "the toolkit lock lists itself and td-alloc"
+        4,
+        "the toolkit lock lists itself, td-alloc, td-font and td-std"
     );
     assert!(!lock.contains("source ="));
 }

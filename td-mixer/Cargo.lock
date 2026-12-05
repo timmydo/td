@@ -7,6 +7,13 @@ name = "td-alloc"
 version = "0.1.0"
 
 [[package]]
+name = "td-font"
+version = "0.1.0"
+dependencies = [
+ "td-std",
+]
+
+[[package]]
 name = "td-mixer"
 version = "0.1.0"
 dependencies = [
@@ -20,8 +27,13 @@ name = "td-pulse"
 version = "0.1.0"
 
 [[package]]
+name = "td-std"
+version = "0.1.0"
+
+[[package]]
 name = "td-ui"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
+ "td-font",
 ]

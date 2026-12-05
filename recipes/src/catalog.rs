@@ -696,6 +696,7 @@ mod tests {
                 "td-fetch-client",
                 "td-fido",
                 "td-firstboot",
+                "td-font",
                 "td-fs",
                 "td-gif",
                 "td-html",

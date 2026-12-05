@@ -22,7 +22,7 @@ mod face;
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-ui/src/face_file.rs")]
 mod face_file;
 #[allow(dead_code, reason = "shared td-ui outline face")]
-#[cfg_attr(not(feature = "target-recipe"), path = "../../td-ui/src/sfnt.rs")]
+#[cfg_attr(not(feature = "target-recipe"), path = "../../td-font/src/sfnt.rs")]
 mod sfnt;
 
 // td-png's encoder for Print's picture, over td-util's DEFLATE encoder and
@@ -1326,7 +1326,7 @@ mod confinement {
         ("server.rs", include_str!("server.rs")),
         ("session.rs", include_str!("session.rs")),
         ("scm.rs", SCM),
-        ("sfnt.rs", include_str!("../../td-ui/src/sfnt.rs")),
+        ("sfnt.rs", include_str!("../../td-font/src/sfnt.rs")),
         ("socket.rs", include_str!("socket.rs")),
         ("temp_dir.rs", include_str!("../../td-fs/src/temp_dir.rs")),
         ("text.rs", include_str!("text.rs")),
