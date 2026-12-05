@@ -4,8 +4,7 @@
 //! launch's `ok` hands the connection on to the relay.
 
 use crate::workload_accounts::KVM_REQUEST_PREFIX;
-use crate::{failure, owned, refused, text};
-use std::fmt::Write as _;
+use crate::{owned, refused, text};
 use std::io;
 #[cfg(test)]
 use std::io::{Read, Write};
@@ -24,17 +23,31 @@ const MAX_REQUEST: usize = 8192;
 use crate::workspace_intake::parse;
 
 /// `start NAME RUNTIME TERM`: td's shell on a PTY.
-pub fn start(name: &str, runtime: Option<&str>, term: &str, personal: bool) -> io::Result<String> {
-    text(format_args!(
-        "{} {name} {} {term}\n",
-        if personal { "start-home" } else { "start" },
-        runtime.unwrap_or("native")
-    ))
+pub fn start(
+    admission: &impl td_alloc::Reservations,
+    name: &str,
+    runtime: Option<&str>,
+    term: &str,
+    personal: bool,
+) -> io::Result<String> {
+    crate::workspace_intake::command_line(
+        admission,
+        &[
+            if personal { "start-home" } else { "start" },
+            name,
+            runtime.unwrap_or("native"),
+            term,
+        ],
+        &[],
+        MAX_REQUEST,
+        "the shell launch is too long for root's intake",
+    )
 }
 
 /// `run NAME RUNTIME pty|pipes TERM WORD...`, each word `x` and its
 /// argument's bytes in lowercase hex, so any argument is one word.
 pub fn run(
+    admission: &impl td_alloc::Reservations,
     name: &str,
     runtime: Option<&str>,
     terminal: bool,
@@ -42,44 +55,50 @@ pub fn run(
     command: &[String],
     personal: bool,
 ) -> io::Result<String> {
-    let mut line = text(format_args!(
-        "{} {name} {} {} {term}",
-        if personal { "run-home" } else { "run" },
-        runtime.unwrap_or("native"),
-        if terminal { "pty" } else { "pipes" }
-    ))?;
-    for argument in command {
-        td_alloc::push_str(&mut line, " x").map_err(refused)?;
-        // Reserved first, so writing the digits never grows the line.
-        td_alloc::reserve_string(&mut line, argument.len().saturating_mul(2)).map_err(refused)?;
-        for byte in argument.bytes() {
-            write!(line, "{byte:02x}").map_err(refused)?;
-        }
-    }
-    td_alloc::push_str(&mut line, "\n").map_err(refused)?;
-    if line.len() > MAX_REQUEST {
-        return Err(failure(format_args!(
-            "the command is too long: root's intake takes {MAX_REQUEST} bytes, \
-             each argument byte as two"
-        )));
-    }
-    Ok(line)
+    crate::workspace_intake::command_line(
+        admission,
+        &[
+            if personal { "run-home" } else { "run" },
+            name,
+            runtime.unwrap_or("native"),
+            if terminal { "pty" } else { "pipes" },
+            term,
+        ],
+        command,
+        MAX_REQUEST,
+        "the command is too long: root's intake takes 8192 bytes, each argument byte as two",
+    )
 }
 
 pub fn launch_request(
-    line: &str,
+    admission: &impl td_alloc::Reservations,
+    line: String,
     layout: &crate::sandbox_layout::Layout,
     kvm: bool,
 ) -> io::Result<String> {
     let device = if kvm { KVM_REQUEST_PREFIX } else { "" };
     let count = layout.mounts().count();
-    if count == 0 {
-        return text(format_args!("{device}{line}"));
+    if count == 0 && !kvm {
+        return Ok(line);
     }
-    text(format_args!(
-        "mounts {count}\n{}{device}{line}",
-        layout.encode("")?
-    ))
+    let mut request = String::new();
+    let header = count
+        .checked_ilog10()
+        .map_or(0, |power| "mounts \n".len() + power as usize + 1);
+    let bytes = header
+        .saturating_add(layout.encoded_len(""))
+        .saturating_add(device.len())
+        .saturating_add(line.len());
+    td_alloc::reserve_string_in(admission, &mut request, bytes).map_err(refused)?;
+    if count != 0 {
+        td_alloc::write_fmt_in(admission, &mut request, format_args!("mounts {count}\n"))
+            .map_err(refused)?;
+        layout.encode_into(admission, "", &mut request)?;
+    }
+    for part in [device, &line] {
+        td_alloc::push_str_in(admission, &mut request, part).map_err(refused)?;
+    }
+    Ok(request)
 }
 
 /// `create NAME`, `delete NAME`, `status NAME` or `grants NAME`.
@@ -209,21 +228,29 @@ pub fn relative<'a>(home: &Path, path: &'a Path) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
     /// Each request is the exact line td-authd's intake parses (its own
     /// tests hold the same lines).
     #[test]
     fn requests_are_the_lines_the_intake_parses() -> io::Result<()> {
         assert_eq!(
-            start("default", None, "xterm-256color", false)?,
+            start(&UNLIMITED, "default", None, "xterm-256color", false)?,
             "start default native xterm-256color\n"
         );
         assert_eq!(
-            start("tools", Some("freedesktop-sdk-25-08"), "linux", true)?,
+            start(
+                &UNLIMITED,
+                "tools",
+                Some("freedesktop-sdk-25-08"),
+                "linux",
+                true
+            )?,
             "start-home tools freedesktop-sdk-25-08 linux\n"
         );
         assert_eq!(
             run(
+                &UNLIMITED,
                 "oracle",
                 None,
                 false,
@@ -241,6 +268,7 @@ mod tests {
         );
         assert_eq!(
             run(
+                &UNLIMITED,
                 "tools",
                 Some("freedesktop-sdk-25-08"),
                 true,
@@ -250,7 +278,16 @@ mod tests {
             )?,
             "run-home tools freedesktop-sdk-25-08 pty xterm x6c73\n"
         );
-        assert!(run("x", None, false, "dumb", &["a".repeat(MAX_REQUEST)], false).is_err());
+        assert!(run(
+            &UNLIMITED,
+            "x",
+            None,
+            false,
+            "dumb",
+            &["a".repeat(MAX_REQUEST)],
+            false
+        )
+        .is_err());
         assert_eq!(simple("create", "default")?, "create default\n");
         assert_eq!(simple("delete", "default")?, "delete default\n");
         assert_eq!(simple("grants", "default")?, "grants default\n");
@@ -266,14 +303,114 @@ mod tests {
     }
 
     #[test]
+    fn bounded_launch_uses_the_callers_allowance() -> io::Result<()> {
+        let args = ["λ x\n".into(), String::new()];
+        let mut layout = crate::sandbox_layout::Layout::default();
+        layout.row("src\t/work")?;
+        let encode = |a: &td_alloc::Alloc| run(a, "tools", None, false, "dumb", &args, false);
+        td_alloc::with_reservation_limit(0, || -> io::Result<()> {
+            let zero = td_alloc::Alloc::new(0);
+            assert_eq!(
+                encode(&zero).err().map(|e| e.kind()),
+                Some(io::ErrorKind::OutOfMemory)
+            );
+            let line = encode(&td_alloc::Alloc::new(1))?;
+            let original = line.as_ptr();
+            let plain = launch_request(&zero, line, &Default::default(), false)?;
+            assert_eq!(plain.as_ptr(), original);
+            let expected = "mounts 1\nsrc\t/work\nkvm run tools native pipes dumb xcebb20780a x\n";
+            let one = td_alloc::Alloc::new(1);
+            assert_eq!(
+                encode(&one)
+                    .and_then(|line| launch_request(&one, line, &layout, true))
+                    .err()
+                    .map(|e| e.kind()),
+                Some(io::ErrorKind::OutOfMemory)
+            );
+            let two = td_alloc::Alloc::new(2);
+            assert_eq!(
+                launch_request(&two, encode(&two)?, &layout, true)?,
+                expected
+            );
+            let mut prior = String::from("prefix");
+            assert!(layout.encode_into(&zero, "mount=", &mut prior).is_err());
+            assert_eq!(prior, "prefix");
+            assert!(start(&zero, "tools", None, "dumb", false).is_err());
+            assert_eq!(
+                start(&td_alloc::Alloc::new(1), "tools", None, "dumb", false)?,
+                "start tools native dumb\n"
+            );
+            let limit = "x".repeat(MAX_REQUEST + 1 - "start tools native \n".len());
+            let error = start(&zero, "tools", None, &limit, false)
+                .err()
+                .ok_or_else(|| io::Error::other("accepted oversized shell line"))?;
+            assert!(error.to_string().contains("too long"));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn line_limit_counts_header_spaces_empty_words_and_newline() -> io::Result<()> {
+        let prefix = run(
+            &UNLIMITED,
+            "x",
+            None,
+            false,
+            "dumb",
+            &[String::new()],
+            false,
+        )?;
+        let word = "a".repeat((MAX_REQUEST - prefix.len()) / 2);
+        let fill = if (MAX_REQUEST - prefix.len()) % 2 == 1 {
+            "xx"
+        } else {
+            "x"
+        };
+        let args = [word];
+        assert_eq!(
+            run(
+                &td_alloc::Alloc::new(1),
+                fill,
+                None,
+                false,
+                "dumb",
+                &args,
+                false
+            )?
+            .len(),
+            MAX_REQUEST
+        );
+        let over = format!("{fill}x");
+        let error = run(
+            &td_alloc::Alloc::new(0),
+            &over,
+            None,
+            false,
+            "dumb",
+            &args,
+            false,
+        )
+        .err()
+        .ok_or_else(|| io::Error::other("accepted oversized request"))?;
+        assert!(error.to_string().contains("too long"));
+        Ok(())
+    }
+
+    #[test]
     fn kvm_launch_request_preserves_the_mount_prelude() -> io::Result<()> {
         let line = "start tools native linux\n";
         let mut layout = crate::sandbox_layout::Layout::default();
-        assert_eq!(launch_request(line, &layout, false)?, line);
-        assert_eq!(launch_request(line, &layout, true)?, format!("kvm {line}"));
+        assert_eq!(
+            launch_request(&UNLIMITED, line.into(), &layout, false)?,
+            line
+        );
+        assert_eq!(
+            launch_request(&UNLIMITED, line.into(), &layout, true)?,
+            format!("kvm {line}")
+        );
         layout.row("src\t/work")?;
         assert_eq!(
-            launch_request(line, &layout, true)?,
+            launch_request(&UNLIMITED, line.into(), &layout, true)?,
             format!("mounts 1\nsrc\t/work\nkvm {line}")
         );
         Ok(())

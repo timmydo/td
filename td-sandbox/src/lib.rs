@@ -349,16 +349,22 @@ fn inspect(
 
 /// Each CLI launch holds its own stop marker and intake connection.
 fn session(
+    admission: &impl td_alloc::Reservations,
     profile: &state::Profile,
     name: &str,
-    line: &str,
+    line: String,
     terminal: bool,
     shell: bool,
 ) -> io::Result<u8> {
     let session = sessions::Session::register(profile)?;
     let (guard, layout) = profile.layout()?;
     let channel = intake::Root::new()
-        .launch(&intake::launch_request(line, &layout, profile.kvm()?)?)
+        .launch(&intake::launch_request(
+            admission,
+            line,
+            &layout,
+            profile.kvm()?,
+        )?)
         .map_err(|e| failure(format_args!("sandbox {name}: {}", explain(name, e))))?;
     let banner = if shell {
         // The terminal relay disables output newline translation.
@@ -661,6 +667,7 @@ fn run() -> io::Result<u8> {
             }
         }
         "shell" | "run" => {
+            let admission = td_alloc::Alloc::UNLIMITED;
             let terminal = relay::is_terminal();
             let profile = state::Profile::open(&profiles, &name, state::Access::Session)?;
             let runtime = profile.runtime.as_deref();
@@ -675,22 +682,30 @@ fn run() -> io::Result<u8> {
                         "shell requires an interactive terminal; use run for pipes",
                     ));
                 }
-                intake::start(&name, runtime, &term, profile.personal_home_path)?
+                intake::start(
+                    &admission,
+                    &name,
+                    runtime,
+                    &term,
+                    profile.personal_home_path,
+                )?
             } else {
                 if args.next().as_deref() != Some(std::ffi::OsStr::new("--")) {
                     return Err(error(HELP));
                 }
-                let argv = args
-                    .map(|argument| {
-                        argument
-                            .into_string()
-                            .map_err(|_| error("a command's arguments must be UTF-8"))
-                    })
-                    .collect::<io::Result<Vec<_>>>()?;
+                let mut argv = Vec::new();
+                td_alloc::reserve_vec_exact(&admission, &mut argv, args.len()).map_err(refused)?;
+                for argument in args {
+                    let word = argument
+                        .into_string()
+                        .map_err(|_| error("a command's arguments must be UTF-8"))?;
+                    td_alloc::push_in(&admission, &mut argv, word).map_err(refused)?;
+                }
                 if argv.is_empty() {
                     return Err(error(HELP));
                 }
                 intake::run(
+                    &admission,
                     &name,
                     runtime,
                     terminal,
@@ -699,7 +714,14 @@ fn run() -> io::Result<u8> {
                     profile.personal_home_path,
                 )?
             };
-            return session(&profile, &name, &line, terminal, command == "shell");
+            return session(
+                &admission,
+                &profile,
+                &name,
+                line,
+                terminal,
+                command == "shell",
+            );
         }
         _ => return Err(error(HELP)),
     }

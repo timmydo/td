@@ -131,12 +131,34 @@ impl Layout {
     }
     pub fn encode(&self, prefix: &str) -> io::Result<String> {
         let mut out = String::new();
+        self.encode_into(&crate::allocation::ScopedReservations, prefix, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn encoded_len(&self, prefix: &str) -> usize {
+        self.mounts().fold(0usize, |bytes, (source, target)| {
+            bytes
+                .saturating_add(prefix.len())
+                .saturating_add(source.len())
+                .saturating_add(target.len())
+                .saturating_add(2)
+        })
+    }
+
+    pub fn encode_into(
+        &self,
+        admission: &impl crate::allocation::Reservations,
+        prefix: &str,
+        out: &mut String,
+    ) -> io::Result<()> {
+        crate::allocation::reserve_string_in(admission, out, self.encoded_len(prefix))
+            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
         for (source, target) in self.mounts() {
-            for s in [prefix, source, "\t", target, "\n"] {
-                crate::allocation::push_str(&mut out, s)
+            for part in [prefix, source, "\t", target, "\n"] {
+                crate::allocation::push_str_in(admission, out, part)
                     .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
             }
         }
-        Ok(out)
+        Ok(())
     }
 }

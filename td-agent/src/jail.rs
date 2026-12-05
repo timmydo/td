@@ -429,11 +429,13 @@ pub fn launch_linked(
         // Keep root's bounded run request independent of the number and
         // length of grants. The unprivileged tool host receives its path
         // guidance over stdin; root alone decides which grants are mounted.
-        let arguments = ["/bin/td-agent", "sandbox-tool-host"]
-            .map(|word| td_alloc::string(word).map_err(crate::workspace_slot::error));
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let arguments = ["/bin/td-agent", "sandbox-tool-host"].map(|word| {
+            td_alloc::string_in(&admission, word).map_err(crate::workspace_slot::error)
+        });
         let [program, personality] = arguments;
         let (reader, mut writer, shutdown) = sandbox
-            .launch(&[program?, personality?])
+            .launch(&admission, &[program?, personality?])
             .map_err(crate::workspace_slot::error)?;
         if let Err(error) = crate::toolhost::write_sandbox_roots(
             &mut writer,

@@ -19,6 +19,48 @@ fn failure(args: std::fmt::Arguments<'_>) -> io::Error {
     text(args).map_or_else(|e| e, io::Error::other)
 }
 
+/// Encode one launch command line, including its terminating newline.
+pub(crate) fn command_line(
+    admission: &impl td_alloc::Reservations,
+    fields: &[&str],
+    argv: &[String],
+    limit: usize,
+    too_long: &'static str,
+) -> io::Result<String> {
+    let mut bytes = fields.len().saturating_sub(1) + 1;
+    for field in fields {
+        bytes = bytes.saturating_add(field.len());
+    }
+    for word in argv {
+        bytes = bytes
+            .saturating_add(2)
+            .saturating_add(word.len().saturating_mul(2));
+    }
+    if bytes > limit {
+        return Err(io::Error::other(too_long));
+    }
+    let mut line = String::new();
+    td_alloc::reserve_string_in(admission, &mut line, bytes).map_err(refused)?;
+    let mut append =
+        |part: &str| td_alloc::push_str_in(admission, &mut line, part).map_err(refused);
+    for (index, field) in fields.iter().enumerate() {
+        if index != 0 {
+            append(" ")?;
+        }
+        append(field)?;
+    }
+    let digit = |n: u8| if n < 10 { b'0' + n } else { b'a' + (n - 10) };
+    for word in argv {
+        append(" x")?;
+        for byte in word.bytes() {
+            let pair = [digit(byte >> 4), digit(byte & 15)];
+            append(std::str::from_utf8(&pair).map_err(io::Error::other)?)?;
+        }
+    }
+    append("\n")?;
+    Ok(line)
+}
+
 /// Where root's intake listens; the primary human alone may connect.
 pub const SOCKET: &str = crate::workload_accounts::WORKSPACE_INTAKE;
 /// Where root reports what happens after a launch's answer, and why one
