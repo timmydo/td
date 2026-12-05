@@ -819,9 +819,11 @@ fn notifications(server: &Server) {
     let mut listener = connect_unix(
         &server.socket(),
         &config("td"),
-        td_postgres::StartupOptions {
+        td_postgres::ConnectionOptions {
             limits: limits(),
             notification_admission: td_alloc::Alloc::new(4),
+            receive_buffer: Vec::with_capacity(1024),
+            receive_admission: td_alloc::Alloc::new(0),
         },
         soon(),
     )

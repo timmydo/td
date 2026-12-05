@@ -63,8 +63,9 @@ enforced by td-mta's stream-level filter before the client reads.
 ## Surface
 
 - `connect_unix(path, config, options, deadline)` opens a session.
-  Connection entry points accept `Limits` or `StartupOptions` with an
-  explicit notification allowance;
+  Connection entry points accept `Limits`, `StartupOptions` with an
+  explicit notification allowance, or `ConnectionOptions` with receive
+  scratch and its growth allowance;
   `connect_unix_through(path, wrap, ...)` runs it over the `Stream` that
   `wrap` makes of the connected `Socket`, so a caller's own filter sees
   the startup and login too; `startup(stream, ...)` starts one over any
@@ -168,7 +169,13 @@ or PANIC breaks it.
   128 KiB frame cap, which counts the length, is a `message_bytes` four
   less). A length past it is refused from the five-byte header, before
   any body is buffered; the read buffer grows to fit a message and no
-  further.
+  further. A caller can transfer a `Vec<u8>` and an independent
+  reservation allowance through `ConnectionOptions`. The connection
+  discards any existing contents and reuses the capacity for startup,
+  queries and idle reads, including across changes to `Limits`. A zero
+  allowance fixes the buffer at the supplied capacity. A header needs five
+  bytes, and a maximum-size frame needs `message_bytes + 5`. The other startup
+  forms use an empty buffer with unlimited growth attempts.
 - `request_bytes`: the largest request written; a larger one is refused
   before anything is sent.
 - `messages`: the backend messages one operation, the startup or one
@@ -248,8 +255,9 @@ known.
 
 NotificationResponse, NoticeResponse and ParameterStatus may arrive
 between any two messages; each is handled where it arrives and counted.
-All three connection entry points accept `StartupOptions` to set one
-owned reservation allowance for notification strings and FIFO growth.
+All three connection entry points accept a notification allowance in either
+`StartupOptions` or `ConnectionOptions`. It governs the notification strings
+and FIFO growth.
 Passing `Limits` gives that allowance unlimited attempts. It applies
 from authentication onward, across queries and idle reads. Taking a
 notification frees its slot, and changing protocol limits preserves the

@@ -493,14 +493,24 @@ impl<'a> Reader<'a> {
 /// The read buffer. Bytes past a returned message stay buffered, and a
 /// read that times out keeps what it had, so an idle wait can stop
 /// mid-message and resume.
-#[derive(Debug, Default)]
 pub(crate) struct Inbox {
+    admission: td_alloc::Alloc,
     buffer: Vec<u8>,
     start: usize,
     end: usize,
 }
 
 impl Inbox {
+    pub(crate) fn new(mut buffer: Vec<u8>, admission: td_alloc::Alloc) -> Self {
+        buffer.clear();
+        Self {
+            admission,
+            buffer,
+            start: 0,
+            end: 0,
+        }
+    }
+
     /// The next whole message's tag and body bounds, for `body`. `None`
     /// when the deadline passed first: without `poll`, a passed deadline
     /// reads nothing more; with it, what is ready is still read.
@@ -567,8 +577,12 @@ impl Inbox {
         }
         if need > self.buffer.len() {
             let ceiling = limit.checked_add(5).ok_or(Error::Limit)?;
-            let size = need.max(FIRST_BUFFER.min(ceiling));
-            td_alloc::resize(&mut self.buffer, size, 0)?;
+            let mut size = need.max(FIRST_BUFFER.min(ceiling));
+            // Use even a small caller buffer before buying more read-ahead.
+            if need <= self.buffer.capacity() {
+                size = size.min(self.buffer.capacity());
+            }
+            td_alloc::resize_in(&self.admission, &mut self.buffer, size, 0)?;
         }
         Ok(())
     }
@@ -647,7 +661,7 @@ pub(crate) mod tests {
 
     fn read_all(input: Vec<u8>, chunk: usize, limit: usize) -> Result<Vec<(u8, Vec<u8>)>, Error> {
         let mut stream = Script::new(input, chunk);
-        let mut inbox = Inbox::default();
+        let mut inbox = Inbox::new(Vec::new(), td_alloc::Alloc::UNLIMITED);
         let mut out = Vec::new();
         loop {
             match inbox.next(&mut stream, limit, later(), false) {
@@ -685,7 +699,7 @@ pub(crate) mod tests {
         let mut bytes = vec![b'D'];
         bytes.extend_from_slice(&(1024u32 + 5).to_be_bytes());
         assert_eq!(read_all(bytes, 64, 1024), Err(Error::Limit));
-        let mut inbox = Inbox::default();
+        let mut inbox = Inbox::new(Vec::new(), td_alloc::Alloc::UNLIMITED);
         let mut stream = Script::new(frame(b'D', &[0; 1024]), 4096);
         assert!(inbox
             .next(&mut stream, 1024, later(), false)
@@ -695,11 +709,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn fixed_receive_capacity_bounds_the_header_and_large_frames() {
+        let none = td_alloc::Alloc::new(0);
+        let mut short = Inbox::new(Vec::with_capacity(4), none);
+        let mut stream = Script::new(frame(b'Z', b"I"), 128);
+        assert_eq!(
+            short.next(&mut stream, 256, later(), false),
+            Err(Error::Allocation)
+        );
+        assert_eq!(stream.at, 0);
+
+        let body = vec![7; FIRST_BUFFER + 32];
+        let bytes = frame(b'D', &body);
+        let mut inbox = Inbox::new(Vec::with_capacity(bytes.len()), td_alloc::Alloc::new(0));
+        let mut stream = Script::new(bytes, 1000);
+        let (_, start, end) = inbox
+            .next(&mut stream, 16384, later(), false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(inbox.body(start, end), body);
+    }
+
+    #[test]
     fn a_stalled_read_keeps_its_partial_message() {
         let bytes = frame(b'C', b"COMMIT\0");
         let mut stream = Script::new(bytes[..6].to_vec(), 100);
         stream.stall = true;
-        let mut inbox = Inbox::default();
+        let mut inbox = Inbox::new(Vec::new(), td_alloc::Alloc::UNLIMITED);
         assert_eq!(inbox.next(&mut stream, 1024, later(), true), Ok(None));
         stream.input.extend_from_slice(&bytes[6..]);
         let (tag, start, end) = inbox

@@ -7,7 +7,7 @@ use crate::stream::{remaining, Socket, Stream, StreamError};
 use crate::types::Encode;
 use crate::wire::{self, Authentication, Backend, Inbox};
 use crate::{
-    CommitError, Config, DbError, Error, Limits, Severity, StartupOptions, TransactionStatus,
+    CommitError, Config, ConnectionOptions, DbError, Error, Limits, Severity, TransactionStatus,
 };
 use std::collections::VecDeque;
 use std::path::Path;
@@ -110,7 +110,7 @@ enum Keep<'a> {
 pub fn connect_unix(
     path: &Path,
     config: &Config<'_>,
-    options: impl Into<StartupOptions>,
+    options: impl Into<ConnectionOptions>,
     deadline: Instant,
 ) -> Result<Client<Socket>, Error> {
     connect_unix_through(path, |socket| socket, config, options, deadline)
@@ -123,7 +123,7 @@ pub fn connect_unix_through<W: Stream>(
     path: &Path,
     wrap: impl FnOnce(Socket) -> W,
     config: &Config<'_>,
-    options: impl Into<StartupOptions>,
+    options: impl Into<ConnectionOptions>,
     deadline: Instant,
 ) -> Result<Client<W>, Error> {
     let options = options.into();
@@ -139,7 +139,7 @@ pub fn connect_unix_through<W: Stream>(
 pub fn startup<S: Stream>(
     stream: S,
     config: &Config<'_>,
-    options: impl Into<StartupOptions>,
+    options: impl Into<ConnectionOptions>,
     deadline: Instant,
 ) -> Result<Client<S>, Error> {
     let options = options.into();
@@ -221,13 +221,13 @@ impl<S: Stream> Client<S> {
     fn start(
         stream: S,
         config: &Config<'_>,
-        options: StartupOptions,
+        options: ConnectionOptions,
         deadline: Instant,
         exchange: &mut Exchange<'_>,
     ) -> Result<Self, Error> {
         let mut client = Self {
             stream,
-            inbox: Inbox::default(),
+            inbox: Inbox::new(options.receive_buffer, options.receive_admission),
             out: Vec::new(),
             limits: options.limits,
             status: TransactionStatus::Idle,
@@ -835,7 +835,7 @@ impl<S: Stream> Drop for Client<S> {
 mod tests {
     use super::*;
     use crate::wire::tests::{frame, Script};
-    use crate::{oid, Array, DbError, SqlState};
+    use crate::{oid, Array, DbError, SqlState, StartupOptions};
 
     const NONCE: &[u8] = b"rOprNGfwEbeRWgbNEkqO";
     const SERVER_FIRST: &[u8] =
@@ -897,7 +897,7 @@ mod tests {
 
     fn connect_with(
         server: Vec<u8>,
-        options: impl Into<StartupOptions>,
+        options: impl Into<ConnectionOptions>,
     ) -> Result<Client<Script>, Error> {
         let mut exchange = Exchange::with_nonce(b"", b"pencil", NONCE)?;
         let stream = Script::new(server, 7);
@@ -1606,6 +1606,76 @@ mod tests {
     }
 
     #[test]
+    fn the_connection_reuses_receive_scratch_and_spends_only_on_growth() {
+        let prior = StartupOptions {
+            limits: limits(),
+            notification_admission: td_alloc::Alloc::new(0),
+        };
+        assert_eq!(
+            startup(Script::new(Vec::new(), 512), &config(), prior, later()).err(),
+            Some(Error::Closed)
+        );
+        let options = |buffer, attempts| ConnectionOptions {
+            limits: Limits {
+                message_bytes: 256,
+                ..limits()
+            },
+            notification_admission: td_alloc::Alloc::UNLIMITED,
+            receive_buffer: buffer,
+            receive_admission: td_alloc::Alloc::new(attempts),
+        };
+        assert!(matches!(
+            connect_with(handshake(), options(Vec::new(), 0)),
+            Err(Error::Allocation)
+        ));
+        for attempts in 0..=1 {
+            // The handshake fits in 512 bytes, below the default read-ahead.
+            let mut client = connect_with(handshake(), options(vec![0xff; 512], attempts)).unwrap();
+            client.set_limits(limits()).unwrap();
+            let large = parameter("custom", &"x".repeat(12_000));
+            for _ in 0..2 {
+                client.stream.input.extend_from_slice(&large);
+                client.stream.input.extend(notify("relay", ""));
+                let got = td_alloc::with_reservation_limit(0, || client.wait(later()));
+                if attempts == 0 {
+                    assert_eq!(got, Err(Error::Allocation));
+                    assert!(client.is_broken());
+                    break;
+                }
+                assert_eq!(got, Ok(()));
+                assert_eq!(client.take_notification().unwrap().channel(), "relay");
+            }
+        }
+    }
+
+    #[test]
+    fn a_query_breaks_the_connection_if_its_reply_outgrows_fixed_scratch() {
+        for capacity in [512, 16_384] {
+            let options = ConnectionOptions {
+                limits: limits(),
+                notification_admission: td_alloc::Alloc::UNLIMITED,
+                receive_buffer: Vec::with_capacity(capacity),
+                receive_admission: td_alloc::Alloc::new(0),
+            };
+            let mut client = connect_with(handshake(), options).unwrap();
+            client
+                .stream
+                .input
+                .extend(parameter("custom", &"x".repeat(12_000)));
+            client.stream.input.extend(complete("SET"));
+            client.stream.input.extend(ready(b'I'));
+            let result = client.batch("SET application_name = 'td'", later());
+            if capacity == 512 {
+                assert_eq!(result, Err(Error::Allocation));
+                assert!(client.is_broken());
+            } else {
+                assert_eq!(result, Ok(()));
+                assert!(!client.is_broken());
+            }
+        }
+    }
+
+    #[test]
     fn a_refused_allocation_breaks_only_what_was_written() {
         let answer = select(&[&[Some(&7i64.to_be_bytes()), Some(b"ab")]]);
         let parameter = vec![b'x'; 600];
@@ -1757,9 +1827,11 @@ mod tests {
                     budget,
                 },
                 &config(),
-                StartupOptions {
+                ConnectionOptions {
                     limits: limits(),
-                    notification_admission: td_alloc::Alloc::new(0),
+                    notification_admission: td_alloc::Alloc::UNLIMITED,
+                    receive_buffer: Vec::with_capacity(512),
+                    receive_admission: td_alloc::Alloc::new(0),
                 },
                 later(),
             );

@@ -211,6 +211,33 @@ pub struct StartupOptions {
     pub notification_admission: td_alloc::Alloc,
 }
 
+/// Startup policy and caller-supplied scratch for reading backend messages.
+pub struct ConnectionOptions {
+    pub limits: Limits,
+    /// Covers copies retained in the notification FIFO.
+    pub notification_admission: td_alloc::Alloc,
+    /// Capacity is reused from the first read. Existing contents are discarded.
+    /// A complete frame needs five bytes plus the message body.
+    pub receive_buffer: Vec<u8>,
+    /// Spent only when the read buffer needs more capacity.
+    pub receive_admission: td_alloc::Alloc,
+}
+
+impl<T: Into<StartupOptions>> From<T> for ConnectionOptions {
+    fn from(options: T) -> Self {
+        let StartupOptions {
+            limits,
+            notification_admission,
+        } = options.into();
+        Self {
+            limits,
+            notification_admission,
+            receive_buffer: Vec::new(),
+            receive_admission: td_alloc::Alloc::UNLIMITED,
+        }
+    }
+}
+
 impl From<Limits> for StartupOptions {
     fn from(limits: Limits) -> Self {
         Self {
