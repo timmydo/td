@@ -1523,6 +1523,14 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         return;
     }
 
+    // td-pdf has no recipe and no reader yet (td-pdf/DESIGN.md §9): its
+    // cargo-test preflight is everything that compiles it. The recipe-free
+    // test below fails once either names it, so the arm is revisited then.
+    if p.starts_with("td-pdf/") && !p.contains("..") {
+        sel.add_preflight("cargo-test");
+        return;
+    }
+
     // td-source-scan is the confinement tests' shared source reader and only
     // ever a dev-dependency: no target artifact compiles it, as the recipes
     // compile its consumers' src/ with a direct rustc and no `--test` (td-svc's
@@ -11918,8 +11926,11 @@ mod tests {
             })
             .collect();
         // td-header, td-mime and td-nfc share the recipe-free routing arm until packaging gains
-        // a consumer. Any such admission must revisit that arm too.
-        for name in names.into_iter().chain(["td-header", "td-mime", "td-nfc"]) {
+        // a consumer, and td-pdf has its own. Any such admission must revisit that arm too.
+        for name in names
+            .into_iter()
+            .chain(["td-header", "td-mime", "td-nfc", "td-pdf"])
+        {
             for (path, text) in &texts {
                 assert!(
                     !text.contains(name),
@@ -11969,6 +11980,17 @@ mod tests {
                 ["td-mta"],
                 "td-mime gained a reader; revisit its affected-check mapping"
             );
+            if roster.iter().any(|krate| krate.name == "td-pdf") {
+                let consumers = readers
+                    .iter()
+                    .find(|(name, _)| name == "td-pdf")
+                    .map(|(_, consumers)| consumers.as_slice())
+                    .unwrap_or_default();
+                assert!(
+                    consumers.is_empty(),
+                    "td-pdf gained a reader {consumers:?}; revisit its affected-check mapping"
+                );
+            }
         } else {
             eprintln!("SKIP: builder-only sandbox has no mail sources");
         }

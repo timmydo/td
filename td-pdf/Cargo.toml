@@ -1,0 +1,28 @@
+[package]
+name = "td-pdf"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Bounded no_std PDF reader: objects, cross-reference, filters and pages"
+
+[workspace]
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+
+[dependencies]
+td-alloc = { path = "../td-alloc" }
+td-inflate = { path = "../td-inflate" }
+td-std = { path = "../td-std" }
