@@ -145,7 +145,7 @@ pub(crate) fn start(path: &Path, runtime: Arc<Mutex<Runtime>>) -> Result<(), Str
                 let active = Arc::clone(&runtime);
                 if std::thread::Builder::new()
                     .spawn(move || {
-                        let _ = session(stream, &active);
+                        let _ = session(stream, &active, &mut [0; MAX_REQUEST]);
                         if let Ok(mut rt) = active.lock() {
                             let _ = rt.detach_desktop();
                         }
@@ -177,11 +177,14 @@ fn answer(stream: &mut UnixStream, reply: Reply<'_>) -> Result<(), String> {
         .map_err(error)?
 }
 
-pub(crate) fn session(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Result<(), String> {
+pub(crate) fn session(
+    mut stream: UnixStream,
+    runtime: &Mutex<Runtime>,
+    scratch: &mut [u8; MAX_REQUEST],
+) -> Result<(), String> {
     stream
         .set_write_timeout(Some(Duration::from_secs(10)))
         .map_err(error)?;
-    let mut body = Vec::new();
     let mut previous: Option<Image> = None;
     loop {
         let mut head = [0; 4];
@@ -195,12 +198,12 @@ pub(crate) fn session(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
             .map_err(error)?;
         stream.read_exact(rest).map_err(error)?;
         let size = usize::try_from(u32::from_be_bytes(head)).map_err(error)?;
-        if !(1..=MAX_REQUEST).contains(&size) {
-            return Err(error("invalid desktop request length"));
-        }
-        crate::allocation::resize(&mut body, size, 0).map_err(error)?;
-        stream.read_exact(&mut body).map_err(error)?;
-        let request = Request::decode(&body).map_err(error)?;
+        let body = scratch
+            .get_mut(..size)
+            .filter(|bytes| !bytes.is_empty())
+            .ok_or_else(|| error("invalid desktop request length"))?;
+        stream.read_exact(body).map_err(error)?;
+        let request = Request::decode(body).map_err(error)?;
         match request {
             Request::Frame | Request::SizedFrame { .. } => {
                 let image = runtime

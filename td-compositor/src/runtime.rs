@@ -18806,7 +18806,11 @@ mod tests {
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
             threads.spawn(|| {
-                let _ = crate::desktop::session(server, &rt);
+                let _ = crate::desktop::session(
+                    server,
+                    &rt,
+                    &mut [0; crate::desktop_wire::MAX_REQUEST],
+                );
             });
             let mut exchange = |request: Request<'_>| {
                 let encoded = request.with_bytes(|fields| fields.concat()).unwrap();
@@ -18846,7 +18850,7 @@ mod tests {
             assert_eq!(
                 Reply::decode(&exchange(Request::WriteText {
                     revision: revision.wrapping_add(1),
-                    text: "stale"
+                    text: &"x".repeat(crate::desktop_wire::MAX_TEXT),
                 })),
                 Ok(Reply::Unavailable)
             );
