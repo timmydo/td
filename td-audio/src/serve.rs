@@ -662,14 +662,15 @@ impl<S: AudioSink> Server<S> {
         if gone {
             self.finish_device_gone();
         }
-        self.keep_state();
+        let admission = crate::allocation::Alloc::UNLIMITED;
+        self.keep_state(&admission);
         Ok(gone)
     }
 
     /// Hand the writer the state once the last change is `SAVE_AFTER` old,
     /// or the first unwritten one `SAVE_AT_MOST`; while it is still writing
     /// the last, offer the same snapshot again next pass.
-    fn keep_state(&mut self) {
+    fn keep_state(&mut self, admission: &impl crate::allocation::Reservations) {
         let generation = self.mixer.outputs().generation();
         let Some(keeping) = self.state.as_mut() else {
             return;
@@ -689,7 +690,7 @@ impl<S: AudioSink> Server<S> {
         }
         let text = match keeping.pending.take() {
             Some((of, text)) if of == generation => text,
-            _ => match self.mixer.outputs().state_text() {
+            _ => match self.mixer.outputs().state_text(admission) {
                 Ok(text) => text,
                 Err(_) => {
                     // Tried again after another pause.
@@ -1780,7 +1781,10 @@ impl<S: AudioSink> Server<S> {
             let text = match keeping.pending.take() {
                 Some((of, text)) if unsaved && of == generation => Some(text),
                 _ => unsaved
-                    .then(|| self.mixer.outputs().state_text().ok())
+                    .then(|| {
+                        let admission = crate::allocation::Alloc::UNLIMITED;
+                        self.mixer.outputs().state_text(&admission).ok()
+                    })
                     .flatten(),
             };
             keeping.saver.finish(text);
@@ -5704,7 +5708,7 @@ pub(crate) mod tests {
             "keeping",
             &[(0, "pch-0", "ALC892 Analog"), (1, "device-0", "USB Audio")],
         );
-        let saver = crate::state::Saver::spawn(path.clone()).unwrap();
+        let saver = crate::state::Saver::spawn(&crate::UNLIMITED, path.clone()).unwrap();
         let mut server = server.keeping_state(saver);
         let unsaved = |server: &Server<MemorySink>| server.state.as_ref().unwrap().unsaved;
         let age = |server: &mut Server<MemorySink>, first: Duration, last: Duration| {
@@ -5721,6 +5725,10 @@ pub(crate) mod tests {
         assert!(unsaved(&server).is_some());
         std::thread::sleep(Duration::from_millis(50));
         assert!(!path.exists(), "not before the pause");
+        age(&mut server, Duration::ZERO, crate::state::SAVE_AFTER);
+        server.keep_state(&crate::allocation::Alloc::new(0));
+        assert!(unsaved(&server).is_some());
+        assert!(!path.exists());
         // Another change restarts the pause, but not the clock on the first.
         let (first, last) = unsaved(&server).unwrap();
         server.mixer.outputs_mut().set_muted(1, true);
@@ -5747,16 +5755,28 @@ pub(crate) mod tests {
                     .is_some_and(|(of, _)| *of == generation),
             "taken or held"
         );
-        let written = server.mixer.outputs().state_text().unwrap();
+        let written = server
+            .mixer
+            .outputs()
+            .state_text(&crate::UNLIMITED)
+            .unwrap();
         // The next change, inside its pause, waits for the end.
         server.mixer.outputs_mut().set_volume(0, 7);
         passes(&mut server, 1);
-        let last = server.mixer.outputs().state_text().unwrap();
+        let last = server
+            .mixer
+            .outputs()
+            .state_text(&crate::UNLIMITED)
+            .unwrap();
         assert_ne!(last, written);
         server.shutdown();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), last);
         assert_eq!(
-            crate::state::load(&path).unwrap().unwrap().levels.len(),
+            crate::state::load(&crate::UNLIMITED, &path)
+                .unwrap()
+                .unwrap()
+                .levels
+                .len(),
             2,
             "both outputs' levels"
         );

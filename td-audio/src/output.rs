@@ -323,7 +323,10 @@ impl OutputSet {
     /// What is kept across restarts, as the state file's text: the
     /// preference list, then each output's level by key, those present
     /// first, at most `MAX_OUTPUTS` and each key once.
-    pub fn state_text(&self) -> Result<String, crate::allocation::Error> {
+    pub fn state_text(
+        &self,
+        admission: &impl crate::allocation::Reservations,
+    ) -> Result<String, crate::allocation::Error> {
         let present = self
             .discovered
             .iter()
@@ -348,6 +351,7 @@ impl OutputSet {
             .map(|(_, level)| level)
             .take(MAX_OUTPUTS);
         crate::state::render(
+            admission,
             self.preference.iter().map(String::as_str).take(MAX_OUTPUTS),
             levels,
         )
@@ -852,7 +856,7 @@ mod tests {
         // Gone, its level is still kept, after those present.
         set.rescan(vec![output(0, 0, "PCH:0", "pch-0", "a")])
             .unwrap();
-        let text = set.state_text().unwrap();
+        let text = set.state_text(&crate::UNLIMITED).unwrap();
         assert_eq!(
             text,
             "td-audio-state 1\nprefer\tPCH:0\nprefer\tDevice:0\n\
@@ -863,7 +867,7 @@ mod tests {
         // to write.
         let mut fresh = pair();
         let generation = fresh.generation();
-        fresh.restore(crate::state::parse(&text).unwrap());
+        fresh.restore(crate::state::parse(&crate::UNLIMITED, &text).unwrap());
         assert_eq!(fresh.generation(), generation);
         assert_eq!(
             levels(&fresh),
@@ -873,11 +877,11 @@ mod tests {
             ]
         );
         assert_eq!(fresh.preferred(0), Some(0));
-        assert_eq!(fresh.state_text().unwrap(), text);
+        assert_eq!(fresh.state_text(&crate::UNLIMITED).unwrap(), text);
         // Without Device, its level waits for it.
         let mut alone =
             OutputSet::discovered(vec![output(0, 0, "PCH:0", "pch-0", "a")], 0).unwrap();
-        alone.restore(crate::state::parse(&text).unwrap());
+        alone.restore(crate::state::parse(&crate::UNLIMITED, &text).unwrap());
         let change = alone
             .rescan(vec![
                 output(0, 0, "PCH:0", "pch-0", "a"),
@@ -888,8 +892,11 @@ mod tests {
         assert_eq!(levels(&alone)[1], (1, "device-0", VOLUME_NORM / 2, false));
         // The stand-in keeps nothing.
         let mut stand_in = OutputSet::default();
-        stand_in.restore(crate::state::parse(&text).unwrap());
+        stand_in.restore(crate::state::parse(&crate::UNLIMITED, &text).unwrap());
         assert_eq!(stand_in.preferred(0), Some(0));
-        assert_eq!(stand_in.state_text().unwrap(), "td-audio-state 1\n");
+        assert_eq!(
+            stand_in.state_text(&crate::UNLIMITED).unwrap(),
+            "td-audio-state 1\n"
+        );
     }
 }

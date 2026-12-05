@@ -18,6 +18,7 @@
 //! level<TAB>PCH:0<TAB>65536<TAB>0     a level and a mute, by key
 //! ```
 
+use crate::allocation::{self, Reservations};
 use crate::mixer::VOLUME_MAX;
 use crate::output::MAX_OUTPUTS;
 use std::fs;
@@ -37,7 +38,7 @@ const VERSION_LINE: &str = "td-audio-state 1";
 
 /// The most of the file read: 64 preferences and 64 levels at their longest
 /// fit well within it.
-const MAX_STATE_BYTES: u64 = 16 * 1024;
+const MAX_STATE_BYTES: usize = 16 * 1024;
 
 /// The longest key discovery can make: a card id as long as it reads, `:`,
 /// and a device number, so the daemon reads back whatever it wrote.
@@ -74,11 +75,11 @@ pub struct Saved {
 
 /// The kept state, `None` when there is none yet. A file that cannot be
 /// read, or is not exactly this version's shape, is an error.
-pub fn load(path: &Path) -> io::Result<Option<Saved>> {
+pub fn load(admission: &impl Reservations, path: &Path) -> io::Result<Option<Saved>> {
     let not_plain = || io::Error::new(io::ErrorKind::InvalidData, "it is not a plain file");
     // Opened without following a symlink or waiting on a FIFO, then
     // checked as opened.
-    let file = match fs::OpenOptions::new()
+    let mut file = match fs::OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(path)
@@ -91,75 +92,94 @@ pub fn load(path: &Path) -> io::Result<Option<Saved>> {
     if !file.metadata()?.file_type().is_file() {
         return Err(not_plain());
     }
-    let mut text = String::new();
-    let refused = |_| io::Error::from(io::ErrorKind::OutOfMemory);
-    crate::allocation::reserve_string(&mut text, 4096).map_err(refused)?;
-    let read = file.take(MAX_STATE_BYTES + 1).read_to_string(&mut text)?;
-    if u64::try_from(read).map_or(true, |read| read > MAX_STATE_BYTES) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "it is longer than any this daemon writes",
-        ));
+    let mut bytes = [0; MAX_STATE_BYTES + 1];
+    let mut used = 0;
+    while let Some(space) = bytes.get_mut(used..) {
+        match file.read(space) {
+            Ok(0) => break,
+            Ok(n) => used += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+        if used > MAX_STATE_BYTES {
+            return Err(invalid("it is longer than any this daemon writes"));
+        }
     }
-    parse(&text)
+    let text = std::str::from_utf8(bytes.get(..used).unwrap_or_default())
+        .map_err(|_| invalid("state is not valid UTF-8"))?;
+    parse(admission, text)
         .map(Some)
-        .map_err(|what| io::Error::new(io::ErrorKind::InvalidData, what))
+        .map_err(|error| match error {
+            ParseError::Invalid(why) => invalid(why),
+            ParseError::Memory => io::Error::from(io::ErrorKind::OutOfMemory),
+        })
+}
+
+fn invalid(why: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, why)
+}
+
+#[derive(Debug)]
+pub enum ParseError {
+    Invalid(&'static str),
+    Memory,
 }
 
 /// The file's text, refused whole for anything but this version's exact
 /// shape.
-pub fn parse(text: &str) -> Result<Saved, &'static str> {
+pub fn parse(admission: &impl Reservations, text: &str) -> Result<Saved, ParseError> {
     let mut lines = text.split_terminator('\n');
     if lines.next() != Some(VERSION_LINE) {
-        return Err("it is not a td-audio-state 1 file");
+        return Err(ParseError::Invalid("it is not a td-audio-state 1 file"));
     }
-    let refused = |_| "no memory to read it";
-    let mut saved = Saved {
-        preference: crate::allocation::with_capacity(MAX_OUTPUTS).map_err(refused)?,
-        levels: crate::allocation::with_capacity(MAX_OUTPUTS).map_err(refused)?,
-    };
+    if !text.ends_with('\n') {
+        return Err(ParseError::Invalid("it ends mid-line"));
+    }
+    let refused = |_| ParseError::Memory;
+    let mut saved = Saved::default();
     for line in lines {
         let mut fields = line.split('\t');
         match (fields.next(), fields.next(), fields.next(), fields.next()) {
             (Some("prefer"), Some(key), None, None) => {
-                let key = valid_key(key)?;
+                let key = valid_key(key).map_err(ParseError::Invalid)?;
                 if saved.preference.len() >= MAX_OUTPUTS {
-                    return Err("it prefers more outputs than are kept");
+                    return Err(ParseError::Invalid("it prefers more outputs than are kept"));
                 }
                 if saved.preference.iter().any(|known| known == key) {
-                    return Err("it prefers an output twice");
+                    return Err(ParseError::Invalid("it prefers an output twice"));
                 }
-                let key = crate::allocation::string(key).map_err(refused)?;
-                crate::allocation::push(&mut saved.preference, key).map_err(refused)?;
+                let key = allocation::string_in(admission, key).map_err(refused)?;
+                allocation::push_in(admission, &mut saved.preference, key).map_err(refused)?;
             }
             (Some("level"), Some(key), Some(volume), Some(muted)) => {
                 if fields.next().is_some() {
-                    return Err("a level line has more fields");
+                    return Err(ParseError::Invalid("a level line has more fields"));
                 }
-                let key = valid_key(key)?;
+                let key = valid_key(key).map_err(ParseError::Invalid)?;
                 if saved.levels.len() >= MAX_OUTPUTS {
-                    return Err("it holds more levels than are kept");
+                    return Err(ParseError::Invalid("it holds more levels than are kept"));
                 }
                 if saved.levels.iter().any(|known| known.key == key) {
-                    return Err("it holds an output's level twice");
+                    return Err(ParseError::Invalid("it holds an output's level twice"));
                 }
                 let volume = plain_number(volume)
                     .filter(|volume| *volume <= VOLUME_MAX)
-                    .ok_or("a level is not a volume")?;
+                    .ok_or(ParseError::Invalid("a level is not a volume"))?;
                 let muted = match muted {
                     "0" => false,
                     "1" => true,
-                    _ => return Err("a mute is neither 0 nor 1"),
+                    _ => return Err(ParseError::Invalid("a mute is neither 0 nor 1")),
                 };
-                let key = crate::allocation::string(key).map_err(refused)?;
-                crate::allocation::push(&mut saved.levels, Level { key, volume, muted })
+                let key = allocation::string_in(admission, key).map_err(refused)?;
+                allocation::push_in(admission, &mut saved.levels, Level { key, volume, muted })
                     .map_err(refused)?;
             }
-            _ => return Err("a line is neither a preference nor a level"),
+            _ => {
+                return Err(ParseError::Invalid(
+                    "a line is neither a preference nor a level",
+                ))
+            }
         }
-    }
-    if !text.ends_with('\n') {
-        return Err("it ends mid-line");
     }
     Ok(saved)
 }
@@ -192,16 +212,17 @@ fn plain_number(text: &str) -> Option<u32> {
 /// The file's text for `preference` and `levels`, which the caller keeps
 /// within the caps and free of a key twice.
 pub fn render<'a>(
+    admission: &impl Reservations,
     preference: impl Iterator<Item = &'a str>,
     levels: impl Iterator<Item = (&'a str, u32, bool)>,
 ) -> Result<String, crate::allocation::Error> {
     let mut text = String::new();
-    crate::allocation::reserve_string(&mut text, 4096)?;
-    crate::allocation::push_str(&mut text, VERSION_LINE)?;
-    crate::allocation::push_str(&mut text, "\n")?;
+    allocation::reserve_string_in(admission, &mut text, 4096)?;
+    allocation::push_str_in(admission, &mut text, VERSION_LINE)?;
+    allocation::push_str_in(admission, &mut text, "\n")?;
     for key in preference {
         for part in ["prefer\t", key, "\n"] {
-            crate::allocation::push_str(&mut text, part)?;
+            allocation::push_str_in(admission, &mut text, part)?;
         }
     }
     let mut digits = [0u8; 10];
@@ -209,7 +230,7 @@ pub fn render<'a>(
         let volume = decimal(volume, &mut digits);
         let muted = if muted { "1" } else { "0" };
         for part in ["level\t", key, "\t", volume, "\t", muted, "\n"] {
-            crate::allocation::push_str(&mut text, part)?;
+            allocation::push_str_in(admission, &mut text, part)?;
         }
     }
     Ok(text)
@@ -246,7 +267,7 @@ impl Saver {
     /// Start the writer for `path`, which writes through `path` with the
     /// extension `new` (`state.new` for the default), so `path` cannot be
     /// that name itself.
-    pub fn spawn(path: PathBuf) -> io::Result<Self> {
+    pub fn spawn(admission: &impl Reservations, path: PathBuf) -> io::Result<Self> {
         let temporary = path.with_extension("new");
         if temporary == path {
             return Err(io::Error::new(
@@ -254,9 +275,9 @@ impl Saver {
                 "the state cannot be kept under its own temporary name",
             ));
         }
-        let (sender, receiver) = mpsc::sync_channel::<String>(1);
-        let name = crate::allocation::string("td-audio-state")
+        let name = crate::allocation::string_in(admission, "td-audio-state")
             .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        let (sender, receiver) = mpsc::sync_channel::<String>(1);
         let thread = std::thread::Builder::new().name(name).spawn(move || {
             let mut failing = false;
             for text in receiver {
@@ -343,6 +364,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
     use crate::mixer::VOLUME_NORM;
+    use crate::UNLIMITED;
 
     fn level(key: &str, volume: u32, muted: bool) -> Level {
         Level {
@@ -357,6 +379,7 @@ mod tests {
     #[test]
     fn the_state_renders_and_parses_back() {
         let text = render(
+            &UNLIMITED,
             ["Device:0", "PCH:0"].into_iter(),
             [("PCH:0", VOLUME_NORM, false), ("Device_1:3", 0, true)].into_iter(),
         )
@@ -367,7 +390,7 @@ mod tests {
              level\tPCH:0\t65536\t0\nlevel\tDevice_1:3\t0\t1\n"
         );
         assert_eq!(
-            parse(&text).unwrap(),
+            parse(&UNLIMITED, &text).unwrap(),
             Saved {
                 preference: vec!["Device:0".into(), "PCH:0".into()],
                 levels: vec![
@@ -376,31 +399,109 @@ mod tests {
                 ],
             }
         );
-        assert_eq!(parse("td-audio-state 1\n").unwrap(), Saved::default());
+        assert_eq!(
+            parse(&UNLIMITED, "td-audio-state 1\n").unwrap(),
+            Saved::default()
+        );
         for value in [0, 7, 10, 65536, u32::MAX] {
             assert_eq!(decimal(value, &mut [0; 10]), value.to_string());
         }
         // The longest key discovery can make reads back.
         let longest = format!("{}:{}", "A".repeat(crate::device::CARD_ID_BYTES), u32::MAX);
         let text = render(
+            &UNLIMITED,
             [longest.as_str()].into_iter(),
             [(longest.as_str(), 1, false)].into_iter(),
         )
         .unwrap();
         assert_eq!(
-            parse(&text).unwrap().preference,
+            parse(&UNLIMITED, &text).unwrap().preference,
             std::slice::from_ref(&longest)
         );
-        assert!(parse(&format!("td-audio-state 1\nprefer\tA{longest}\n")).is_err());
+        assert!(parse(
+            &UNLIMITED,
+            &format!("td-audio-state 1\nprefer\tA{longest}\n")
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn state_refusals_follow_the_callers_allowance() {
+        let dir = td_fs::TempDir::new("td-state-admission").unwrap();
+        let path = dir.join("state");
+        let key = "PCH:0";
+        allocation::with_reservation_limit(0, || {
+            let zero = allocation::Alloc::new(0);
+            assert!(
+                matches!(Saver::spawn(&zero, path.clone()), Err(e) if e.kind() == io::ErrorKind::OutOfMemory)
+            );
+            assert!(matches!(
+                parse(&zero, "td-audio-state 1\nprefer\tPCH:0"),
+                Err(ParseError::Invalid(_))
+            ));
+            assert_eq!(
+                parse(&zero, "td-audio-state 1\n").unwrap(),
+                Saved::default()
+            );
+            let keys: Vec<_> = (0..MAX_OUTPUTS)
+                .map(|n| format!("{}:{n}", "A".repeat(crate::device::CARD_ID_BYTES)))
+                .collect();
+            let large = |admission: &allocation::Alloc| {
+                render(
+                    admission,
+                    keys.iter().map(String::as_str),
+                    keys.iter().map(|key| (key.as_str(), 5, true)),
+                )
+            };
+            assert_eq!(large(&allocation::Alloc::new(1)), Err(allocation::Error));
+            assert_eq!(
+                parse(&UNLIMITED, &large(&UNLIMITED).unwrap())
+                    .unwrap()
+                    .preference,
+                keys
+            );
+            let snapshot = |attempts| {
+                render(
+                    &allocation::Alloc::new(attempts),
+                    [key].into_iter(),
+                    [(key, 5, true)].into_iter(),
+                )
+            };
+            assert_eq!(snapshot(0), Err(allocation::Error));
+            fs::write(&path, snapshot(1).unwrap()).unwrap();
+            let mut complete = false;
+            for n in 0..=8 {
+                match load(&allocation::Alloc::new(n), &path) {
+                    Err(e) => assert_eq!(e.kind(), io::ErrorKind::OutOfMemory),
+                    Ok(Some(state)) => {
+                        assert!(n > 0);
+                        assert_eq!(state.preference, [key]);
+                        assert_eq!(state.levels, [level(key, 5, true)]);
+                        complete = true;
+                        break;
+                    }
+                    Ok(None) => break,
+                }
+            }
+            assert!(complete);
+        });
+        fs::write(&path, [0xff]).unwrap();
+        assert_eq!(
+            load(&UNLIMITED, &path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     /// Anything but this version's exact shape is refused whole.
     #[test]
     fn a_state_not_exactly_this_shape_is_refused() {
-        let at = |body: &str| parse(&format!("td-audio-state 1\n{body}"));
-        assert!(parse("").is_err());
-        assert!(parse("td-audio-state 2\n").is_err(), "a later version");
-        assert!(parse("td-audio-state 1").is_err(), "no newline");
+        let at = |body: &str| parse(&UNLIMITED, &format!("td-audio-state 1\n{body}"));
+        assert!(parse(&UNLIMITED, "").is_err());
+        assert!(
+            parse(&UNLIMITED, "td-audio-state 2\n").is_err(),
+            "a later version"
+        );
+        assert!(parse(&UNLIMITED, "td-audio-state 1").is_err(), "no newline");
         for body in [
             "prefer\tPCH:0",
             "prefer\tPCH:0\nprefer\tPCH:0\n",
@@ -441,42 +542,52 @@ mod tests {
     fn the_state_is_written_whole_and_read_back() {
         let dir = td_fs::TempDir::new("td-audio-state").unwrap();
         let path = dir.path().join("state");
-        assert_eq!(load(&path).unwrap(), None);
-        let text = render(["PCH:0"].into_iter(), [("PCH:0", 5, true)].into_iter()).unwrap();
-        let mut saver = Saver::spawn(path.clone()).unwrap();
+        assert_eq!(load(&UNLIMITED, &path).unwrap(), None);
+        let text = render(
+            &UNLIMITED,
+            ["PCH:0"].into_iter(),
+            [("PCH:0", 5, true)].into_iter(),
+        )
+        .unwrap();
+        let mut saver = Saver::spawn(&UNLIMITED, path.clone()).unwrap();
         assert_eq!(saver.offer(text.clone()), None);
         saver.finish(None);
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
         assert!(!dir.path().join("state.new").exists());
         assert_eq!(
-            load(&path).unwrap().unwrap().levels,
+            load(&UNLIMITED, &path).unwrap().unwrap().levels,
             [level("PCH:0", 5, true)]
         );
         // A final state handed over as it stops is written before it does.
-        let mut saver = Saver::spawn(path.clone()).unwrap();
+        let mut saver = Saver::spawn(&UNLIMITED, path.clone()).unwrap();
         saver.finish(Some(String::from("td-audio-state 1\n")));
-        assert_eq!(load(&path).unwrap(), Some(Saved::default()));
+        assert_eq!(load(&UNLIMITED, &path).unwrap(), Some(Saved::default()));
         // Refused for its length before it is parsed, so no file costs more
         // than the cap to read.
-        fs::write(&path, "x".repeat(MAX_STATE_BYTES as usize + 1)).unwrap();
-        let refused = load(&path).unwrap_err().to_string();
+        fs::write(&path, "x".repeat(MAX_STATE_BYTES)).unwrap();
+        assert!(load(&UNLIMITED, &path)
+            .unwrap_err()
+            .to_string()
+            .contains("not a td-audio-state"));
+        fs::write(&path, "x".repeat(MAX_STATE_BYTES + 1)).unwrap();
+        let refused = load(&UNLIMITED, &path).unwrap_err().to_string();
         assert!(refused.contains("longer than any"), "{refused}");
         fs::remove_file(&path).unwrap();
         // A symlink, even to a good file, is not the daemon's own file.
         fs::write(dir.path().join("elsewhere"), "td-audio-state 1\n").unwrap();
         std::os::unix::fs::symlink(dir.path().join("elsewhere"), &path).unwrap();
-        assert!(load(&path).is_err());
+        assert!(load(&UNLIMITED, &path).is_err());
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
-        assert!(load(&path).is_err());
+        assert!(load(&UNLIMITED, &path).is_err());
         fs::remove_dir(&path).unwrap();
         // A FIFO is refused, not waited on.
         let made = std::process::Command::new("mkfifo").arg(&path).status();
         if made.is_ok_and(|status| status.success()) {
-            assert!(load(&path).is_err());
+            assert!(load(&UNLIMITED, &path).is_err());
         }
         // A state named like its own temporary file is refused.
-        assert!(Saver::spawn(dir.path().join("state.new")).is_err());
+        assert!(Saver::spawn(&UNLIMITED, dir.path().join("state.new")).is_err());
     }
 
     /// While the writer is busy, what it could not take comes back.

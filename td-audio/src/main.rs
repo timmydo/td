@@ -27,6 +27,9 @@ mod workload_accounts;
 #[path = "../../td-alloc/src/lib.rs"]
 mod allocation;
 
+#[cfg(test)]
+static UNLIMITED: allocation::Alloc = allocation::Alloc::UNLIMITED;
+
 mod alsa;
 mod control;
 mod device;
@@ -175,7 +178,8 @@ fn serve_daemon(arguments: &[OsString]) -> io::Result<()> {
     let mut options = parse(arguments)?;
     let wanted = options.card.zip(options.device);
     let mut outputs = device::outputs(&options.proc_pcm, wanted)?;
-    let saved = match state::load(&options.state) {
+    let admission = allocation::Alloc::UNLIMITED;
+    let saved = match state::load(&admission, &options.state) {
         Ok(saved) => saved.unwrap_or_default(),
         Err(error) => {
             let _ = writeln!(
@@ -222,7 +226,7 @@ fn serve_daemon(arguments: &[OsString]) -> io::Result<()> {
             options.state.display()
         );
     }
-    match state::Saver::spawn(std::mem::take(&mut options.state)) {
+    match state::Saver::spawn(&admission, std::mem::take(&mut options.state)) {
         Ok(saver) => server = server.keeping_state(saver),
         Err(error) => {
             let _ = writeln!(io::stderr(), "td-audio: nothing set is kept: {error}");
