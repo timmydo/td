@@ -30,7 +30,9 @@ reservation policy. Reusing a slot after a pop costs no admission.
 `string`, `push_str`, and `reserve_string` similarly preserve valid UTF-8
 and existing contents on refusal. `format(format_args!(...))` writes into
 fallibly grown storage and distinguishes a storage failure from a Display
-failure. A Display implementation is arbitrary code: its own allocations
+failure. `write_fmt_in` appends into a caller's String under its reservation
+allowance. A storage failure, Display failure or unwind restores the original text and
+retains the available capacity. A Display implementation is arbitrary code: its own allocations
 are outside the guarantee. Use primitives and allocation-free error types
 when formatting on an error path. Formatting a result with ordinary
 `format!` or `to_string` outside this API reintroduces an allocation.
@@ -105,8 +107,8 @@ before allocating their single exact-capacity backing store.
 For operations that still use a thread-scoped limit, `ScopedReservations`
 selects that policy explicitly when entering a converted helper.
 The vector reserve helpers, `resize_in`, `push_in`, `extend_from_slice_in`,
-`string_in`, `reserve_string_in`, `push_str_in` and `format_in` consult the caller's policy when capacity
-must grow. A formatter that returns an error after a refused write keeps
+`string_in`, `reserve_string_in`, `push_str_in`, `format_in` and `write_fmt_in`
+consult the caller's policy when capacity must grow. A formatter that returns an error after a refused write keeps
 the allocation error.
 
 `with_reservation_limit(n, f)` admits at most n capacity-growing reservation

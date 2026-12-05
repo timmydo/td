@@ -315,24 +315,42 @@ pub fn format_in(
     admission: &(impl Reservations + ?Sized),
     args: fmt::Arguments<'_>,
 ) -> Result<String, FormatError> {
+    let mut text = String::new();
+    write_fmt_in(admission, &mut text, args)?;
+    Ok(text)
+}
+
+/// Append formatted text to caller storage, retaining capacity and restoring
+/// the original contents if formatting fails or unwinds.
+pub fn write_fmt_in(
+    admission: &(impl Reservations + ?Sized),
+    text: &mut String,
+    args: fmt::Arguments<'_>,
+) -> Result<(), FormatError> {
     struct Writer<'a, P: ?Sized> {
         admission: &'a P,
-        text: String,
+        text: &'a mut String,
+        keep: usize,
         allocation_failed: bool,
     }
     impl<P: Reservations + ?Sized> fmt::Write for Writer<'_, P> {
         fn write_str(&mut self, text: &str) -> fmt::Result {
-            if self.allocation_failed || push_str_in(self.admission, &mut self.text, text).is_err()
-            {
+            if self.allocation_failed || push_str_in(self.admission, self.text, text).is_err() {
                 self.allocation_failed = true;
                 return Err(fmt::Error);
             }
             Ok(())
         }
     }
+    impl<P: ?Sized> Drop for Writer<'_, P> {
+        fn drop(&mut self) {
+            self.text.truncate(self.keep);
+        }
+    }
     let mut writer = Writer {
         admission,
-        text: String::new(),
+        keep: text.len(),
+        text,
         allocation_failed: false,
     };
     let formatted = fmt::write(&mut writer, args);
@@ -341,7 +359,8 @@ pub fn format_in(
     } else if formatted.is_err() {
         Err(FormatError::Display)
     } else {
-        Ok(writer.text)
+        writer.keep = writer.text.len();
+        Ok(())
     }
 }
 
@@ -515,6 +534,68 @@ mod tests {
             );
             assert_eq!(format_in(&Alloc::new(1), format_args!("ok")).unwrap(), "ok");
         });
+    }
+
+    #[test]
+    fn formatting_into_reserved_storage_rolls_back_partial_appends() {
+        struct Pieces(&'static str);
+        impl fmt::Display for Pieces {
+            fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+                out.write_str("λ")?;
+                match self.0 {
+                    "refuse" => {
+                        let _ = out.write_str("too large for the remaining capacity");
+                        Ok(())
+                    }
+                    "error" => Err(fmt::Error),
+                    "unwind" => panic!("interrupted Display"),
+                    _ => Ok(()),
+                }
+            }
+        }
+        let none = Alloc::new(0);
+        let mut out = String::from("pré");
+        out.reserve_exact(2);
+        let capacity = out.capacity();
+        for (why, error) in [
+            ("refuse", FormatError::Allocation),
+            ("error", FormatError::Display),
+        ] {
+            assert_eq!(
+                write_fmt_in(&none, &mut out, format_args!("{}", Pieces(why))),
+                Err(error)
+            );
+            assert_eq!(out, "pré");
+        }
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = write_fmt_in(&none, &mut out, format_args!("{}", Pieces("unwind")));
+        }))
+        .is_err());
+        assert_eq!(out, "pré");
+        with_reservation_limit(0, || {
+            write_fmt_in(&none, &mut out, format_args!("{}", Pieces("ok")))
+        })
+        .unwrap();
+        assert_eq!(out, "préλ");
+        assert_eq!(out.capacity(), capacity);
+
+        let mut full = "x".repeat(capacity);
+        while full.len() < full.capacity() {
+            full.push('x');
+        }
+        let prefix = full.clone();
+        let one = Alloc::new(1);
+        with_reservation_limit(0, || {
+            assert_eq!(
+                write_fmt_in(&one, &mut full, format_args!("{}", Pieces("error"))),
+                Err(FormatError::Display)
+            );
+            assert_eq!(full, prefix);
+            assert!(full.capacity() >= prefix.len() + "λ".len());
+            assert_eq!(one.admit_allocation(), Err(Error));
+            write_fmt_in(&none, &mut full, format_args!("{}", Pieces("ok"))).unwrap();
+        });
+        assert_eq!(full, format!("{prefix}λ"));
     }
 
     #[test]
