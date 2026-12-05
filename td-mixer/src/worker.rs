@@ -12,6 +12,7 @@
 //!   reconnects with backoff while the daemon is away.
 
 use crate::model::{self, Job, Snapshot};
+use std::borrow::Cow;
 use std::fmt;
 use std::io;
 use std::path::Path;
@@ -56,12 +57,12 @@ pub enum Reply {
     Snapshot { snapshot: Snapshot, answered: usize },
     /// The daemon refused an action, said in full; the snapshot after it
     /// follows.
-    Refused(String),
+    Refused(Cow<'static, str>),
     /// The daemon is not there, did not answer in time, or refused to say
     /// what it has, which `why` then says.
     Unavailable {
         answered: usize,
-        why: Option<String>,
+        why: Option<Cow<'static, str>>,
     },
 }
 
@@ -81,11 +82,18 @@ impl Worker {
     pub fn start(socket: &'static Path) -> io::Result<Self> {
         let (messages, queued) = mpsc::sync_channel(QUEUE);
         let (replies, received) = mpsc::sync_channel(QUEUE);
-        spawn("td-mixer-control", move || {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let name = |text| {
+            td_alloc::string_in(&admission, text)
+                .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))
+        };
+        let control_name = name("td-mixer-control")?;
+        let watch_name = name("td-mixer-watch")?;
+        spawn(control_name, move || {
             control_loop(socket, &queued, &replies)
         })?;
         let changed = SyncSender::clone(&messages);
-        spawn("td-mixer-watch", move || watch_loop(socket, &changed))?;
+        spawn(watch_name, move || watch_loop(socket, &changed))?;
         Ok(Self {
             messages,
             replies: received,
@@ -124,8 +132,7 @@ impl fmt::Display for Gone {
     }
 }
 
-fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> io::Result<()> {
-    let name = td_alloc::string(name).map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+fn spawn(name: String, run: impl FnOnce() + Send + 'static) -> io::Result<()> {
     thread::Builder::new().name(name).spawn(run).map(|_| ())
 }
 
@@ -145,29 +152,47 @@ fn action(job: &Job) -> &'static str {
     }
 }
 
-fn refused(action: &str, code: u32) -> String {
-    td_alloc::format(format_args!("Refused {action}: {}", model::refusal(code))).unwrap_or_default()
+fn refused(admission: &impl td_alloc::Reservations, action: &str, code: u32) -> Cow<'static, str> {
+    let why = model::refusal(code);
+    let mut message = String::new();
+    let bytes = "Refused ".len() + action.len() + ": ".len() + why.len();
+    if td_alloc::reserve_string_in(admission, &mut message, bytes).is_ok()
+        && td_alloc::write_fmt_in(
+            admission,
+            &mut message,
+            format_args!("Refused {action}: {why}"),
+        )
+        .is_ok()
+    {
+        Cow::Owned(message)
+    } else {
+        Cow::Borrowed(why)
+    }
 }
 
 /// The actions of `batch` in order, then one read, on the kept connection
 /// or a fresh one from `connect`, each request armed by `arm`; `answered`
-/// is how many actions the batch ends, those dropped included. Every
+/// is how many actions the batch ends, including any left unapplied. Every
 /// action sets a level, a mute or the output outright, so a batch that
 /// failed on a kept connection, which a daemon restarted since leaves
 /// broken at first use, is run once more on a fresh one and lands the
 /// same. A refused action keeps the connection, the rest still run, and
 /// each refusal is said before the read; a refused read is the panel's
 /// `Unavailable`, saying why.
-fn run<T: Transport>(
+fn run<T: Transport, const N: usize>(
+    admission: &impl td_alloc::Reservations,
     connection: &mut Option<Client<T>>,
     mut connect: impl FnMut() -> Option<Client<T>>,
     arm: impl Fn(&mut T),
-    batch: &[Job],
-    answered: usize,
+    batch: &[Option<Job>; N],
     report: &mut dyn FnMut(Reply) -> bool,
 ) -> bool {
+    let answered = batch.iter().flatten().count();
+    let memory = || Reply::Unavailable {
+        answered,
+        why: Some(Cow::Borrowed("Not enough memory to update the audio panel")),
+    };
     let mut retry = connection.is_some();
-    let mut refusals = Vec::new();
     loop {
         if connection.is_none() {
             *connection = connect();
@@ -179,26 +204,25 @@ fn run<T: Transport>(
             });
         };
         arm(client.transport_mut());
-        refusals.clear();
+        let mut refusals = [None; N];
         let mut failed = false;
-        for job in batch {
-            match model::apply(client, job) {
+        for (job, refusal) in batch.iter().flatten().zip(&mut refusals) {
+            match model::apply(admission, client, job) {
                 Ok(()) => {}
                 Err(model::Error::Daemon(client::Error::Refused(code))) => {
-                    // A refusal that cannot be held goes unsaid; the read
-                    // still shows what the daemon has.
-                    let _ = td_alloc::push(&mut refusals, (action(job), code));
+                    *refusal = Some((action(job), code));
                 }
+                Err(model::Error::Memory) => return report(memory()),
                 Err(_) => {
                     failed = true;
                     break;
                 }
             }
         }
-        match (!failed).then(|| model::read(client)) {
+        match (!failed).then(|| model::read(admission, client)) {
             Some(Ok(snapshot)) => {
-                for (action, code) in refusals.iter().copied() {
-                    if !report(Reply::Refused(refused(action, code))) {
+                for (action, code) in refusals.into_iter().flatten() {
+                    if !report(Reply::Refused(refused(admission, action, code))) {
                         return false;
                     }
                 }
@@ -207,9 +231,10 @@ fn run<T: Transport>(
             Some(Err(model::Error::Daemon(client::Error::Refused(code)))) => {
                 return report(Reply::Unavailable {
                     answered,
-                    why: Some(refused("listing outputs", code)),
+                    why: Some(refused(admission, "listing outputs", code)),
                 });
             }
+            Some(Err(model::Error::Memory)) => return report(memory()),
             Some(Err(_)) | None => {}
         }
         *connection = None;
@@ -224,21 +249,14 @@ fn run<T: Transport>(
     }
 }
 
-/// The messages waiting after `first`, its jobs in order, and how many
-/// jobs it took, those it could not hold included.
-fn batch(first: Message, queued: &Receiver<Message>) -> (Vec<Job>, usize) {
-    let mut jobs = td_alloc::with_capacity(QUEUE).unwrap_or_default();
-    let mut taken = 0;
-    let mut message = Some(first);
-    while let Some(next) = message {
-        if let Message::Job(job) = next {
-            taken += 1;
-            // A job that cannot be held is answered unapplied.
-            let _ = td_alloc::push(&mut jobs, job);
-        }
-        message = queued.try_recv().ok();
-    }
-    (jobs, taken)
+/// Read one queue's worth of arrivals after the first message. Leave later
+/// arrivals for the next snapshot, even when producers keep the queue full.
+fn batch(first: Message, queued: &Receiver<Message>) -> [Option<Job>; QUEUE + 1] {
+    let mut arrivals = std::iter::once(first).chain(queued.try_iter()).fuse();
+    std::array::from_fn(|_| match arrivals.next() {
+        Some(Message::Job(job)) => Some(job),
+        _ => None,
+    })
 }
 
 /// The next message; while the daemon was last unavailable, a read asked
@@ -258,17 +276,18 @@ fn control_loop(socket: &Path, queued: &Receiver<Message>, replies: &SyncSender<
     let mut connection = None;
     let mut unavailable = false;
     while let Some(first) = next(queued, unavailable, RETRY) {
-        let (jobs, answered) = batch(first, queued);
+        let jobs = batch(first, queued);
+        let admission = td_alloc::Alloc::UNLIMITED;
         // One deadline for the whole batch, retry and reconnect included.
         let now = Instant::now();
         let until = now.checked_add(REQUEST_DEADLINE).unwrap_or(now);
         let left = || until.saturating_duration_since(Instant::now());
         let open = run(
+            &admission,
             &mut connection,
             || connect(socket, left()),
             |transport: &mut UnixSocket| transport.deadline_in(left()),
             &jobs,
-            answered,
             &mut |reply| {
                 match reply {
                     Reply::Unavailable { .. } => unavailable = true,
@@ -593,7 +612,10 @@ mod tests {
     #[test]
     fn a_snapshot_reads_outputs_the_level_and_each_application() {
         let mut client = connected(&snapshot_replies(2, 45, 30));
-        assert_eq!(model::read(&mut client).unwrap(), expected(45, 30));
+        assert_eq!(
+            model::read(&crate::UNLIMITED, &mut client).unwrap(),
+            expected(45, 30)
+        );
         assert_eq!(
             commands(&mut client),
             [
@@ -602,6 +624,146 @@ mod tests {
                 command::GET_SINK_INPUT_INFO_LIST
             ]
         );
+    }
+
+    #[test]
+    fn snapshot_refusal_uses_the_batch_allowance_and_keeps_the_connection() {
+        let mut script = vec![reply(2, |_| {})];
+        script.extend(snapshot_replies(3, 45, 30).into_iter().take(2));
+        script.extend(snapshot_replies(5, 45, 30));
+        let mut connection = Some(connected(&script));
+        let mut replies = Vec::new();
+        assert!(run(
+            &td_alloc::Alloc::new(0),
+            &mut connection,
+            || panic!("a local refusal must keep the connection"),
+            |_| {},
+            &[Some(Job::Choose("audio-0".into()))],
+            &mut |reply| {
+                replies.push(reply);
+                true
+            }
+        ));
+        assert!(matches!(
+            replies.as_slice(),
+            [Reply::Unavailable {
+                answered: 1,
+                why: Some(Cow::Borrowed(_))
+            }]
+        ));
+        assert_eq!(
+            commands(connection.as_mut().unwrap()),
+            [
+                command::SET_DEFAULT_SINK,
+                command::GET_SERVER_INFO,
+                command::GET_SINK_INFO_LIST
+            ]
+        );
+        td_alloc::with_reservation_limit(0, || {
+            assert!(run(
+                &crate::UNLIMITED,
+                &mut connection,
+                || panic!("reuse the connection"),
+                |_| {},
+                &[],
+                &mut |reply| {
+                    assert_eq!(reply, snapshot(expected(45, 30), 0));
+                    true
+                }
+            ));
+            let mut script = snapshot_replies(2, 45, 30);
+            script[2] = reply(4, |writer| {
+                input_entry(writer, 4, 9, "", volume_of(30), false)
+            });
+            let mut named_by_client = expected(45, 30);
+            named_by_client.apps[0].name = "client-9".into();
+            named_by_client.apps[0].label = "client-9".into();
+            for limit in 0..64 {
+                let mut client = connected(&script);
+                match model::read(&td_alloc::Alloc::new(limit), &mut client) {
+                    Err(model::Error::Memory) => continue,
+                    result => {
+                        assert_eq!(result.unwrap(), named_by_client);
+                        return;
+                    }
+                }
+            }
+            panic!("the caller could not admit a complete snapshot");
+        });
+    }
+
+    #[test]
+    fn a_busy_queue_leaves_excess_jobs_for_the_next_batch() {
+        let (send, queued) = mpsc::sync_channel(QUEUE + 2);
+        for n in 0..=QUEUE {
+            send.try_send(Message::Job(Job::Level(Target::Master, n as u32)))
+                .unwrap();
+        }
+        let jobs: Vec<_> = batch(Message::Changed, &queued)
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(jobs.len(), QUEUE);
+        assert!(
+            matches!(queued.try_recv(), Ok(Message::Job(Job::Level(Target::Master, n))) if n == QUEUE as u32)
+        );
+    }
+
+    #[test]
+    fn a_refused_stream_list_sends_no_app_writes_and_can_retry() {
+        let listing = |tag| {
+            reply(tag, |writer| {
+                input_entry(writer, 4, 9, "Firefox", volume_of(20), false);
+            })
+        };
+        let mut unrelated = connected(&[listing(2)]);
+        model::apply(
+            &td_alloc::Alloc::new(0),
+            &mut unrelated,
+            &Job::Mute(Target::App("mpv".into()), true),
+        )
+        .unwrap();
+        assert_eq!(
+            commands(&mut unrelated),
+            [command::GET_SINK_INPUT_INFO_LIST]
+        );
+        let mut connection = Some(connected(&[listing(2), listing(3), reply(4, |_| {})]));
+        let job = Job::Mute(Target::App("Firefox".into()), true);
+        assert!(run(
+            &td_alloc::Alloc::new(0),
+            &mut connection,
+            || panic!("local refusal"),
+            |_| {},
+            &[Some(job.clone())],
+            &mut |reply| {
+                assert!(matches!(
+                    reply,
+                    Reply::Unavailable {
+                        answered: 1,
+                        why: Some(Cow::Borrowed(_))
+                    }
+                ));
+                true
+            }
+        ));
+        let mut client = connection.unwrap();
+        assert_eq!(commands(&mut client), [command::GET_SINK_INPUT_INFO_LIST]);
+        td_alloc::with_reservation_limit(0, || {
+            model::apply(&td_alloc::Alloc::new(1), &mut client, &job)
+        })
+        .unwrap();
+        assert_eq!(
+            commands(&mut client),
+            [
+                command::GET_SINK_INPUT_INFO_LIST,
+                command::GET_SINK_INPUT_INFO_LIST,
+                command::SET_SINK_INPUT_MUTE
+            ]
+        );
+        assert!(matches!(
+            refused(&td_alloc::Alloc::new(0), "muting", error::ACCESS),
+            Cow::Borrowed("no access")
+        ));
     }
 
     /// The batch's actions in order, then one read; nothing reconnects.
@@ -618,14 +780,14 @@ mod tests {
         let mut connection = Some(connected(&script));
         let mut replies = Vec::new();
         let open = run(
+            &crate::UNLIMITED,
             &mut connection,
             || panic!("the kept connection served"),
             |_| {},
             &[
-                Job::Choose("audio-0".into()),
-                Job::Level(Target::Master, 70),
+                Some(Job::Choose("audio-0".into())),
+                Some(Job::Level(Target::Master, 70)),
             ],
-            2,
             &mut |reply| {
                 replies.push(reply);
                 true
@@ -666,11 +828,11 @@ mod tests {
         let mut connection = Some(connected(&script));
         let mut replies = Vec::new();
         run(
+            &crate::UNLIMITED,
             &mut connection,
             || panic!("the kept connection served"),
             |_| {},
-            &[Job::Choose("audio-0".into())],
-            1,
+            &[Some(Job::Choose("audio-0".into()))],
             &mut |reply| {
                 replies.push(reply);
                 true
@@ -694,11 +856,11 @@ mod tests {
         let mut fresh = Some(connected(&snapshot_replies(2, 45, 30)));
         let mut replies = Vec::new();
         run(
+            &crate::UNLIMITED,
             &mut connection,
             || fresh.take(),
             |_| {},
             &[],
-            0,
             &mut |reply| {
                 replies.push(reply);
                 true
@@ -707,10 +869,17 @@ mod tests {
         assert_eq!(replies, [snapshot(expected(45, 30), 0)]);
         replies.clear();
         let mut none: Option<Client<Scripted>> = Some(connected(&[]));
-        run(&mut none, || None, |_| {}, &[], 0, &mut |reply| {
-            replies.push(reply);
-            true
-        });
+        run(
+            &crate::UNLIMITED,
+            &mut none,
+            || None,
+            |_| {},
+            &[],
+            &mut |reply| {
+                replies.push(reply);
+                true
+            },
+        );
         assert_eq!(
             replies,
             [Reply::Unavailable {
@@ -724,14 +893,14 @@ mod tests {
         let mut connects = 0;
         let mut broken = Some(connected(&[]));
         run(
+            &crate::UNLIMITED,
             &mut broken,
             || {
                 connects += 1;
                 Some(connected(&[]))
             },
             |_| {},
-            &[Job::Mute(Target::Master, true)],
-            1,
+            &[Some(Job::Mute(Target::Master, true))],
             &mut |reply| {
                 replies.push(reply);
                 true
@@ -795,10 +964,17 @@ mod tests {
         let mut connection = Some(connected(&script));
         let mut shown = Vec::new();
         for _ in 0..asked.get() {
-            run(&mut connection, || None, |_| {}, &[], 0, &mut |reply| {
-                shown.push(reply);
-                true
-            });
+            run(
+                &crate::UNLIMITED,
+                &mut connection,
+                || None,
+                |_| {},
+                &[],
+                &mut |reply| {
+                    shown.push(reply);
+                    true
+                },
+            );
         }
         assert_eq!(
             shown,
@@ -822,7 +998,7 @@ mod tests {
                 input_entry(writer, 6, 9, "Firefox", volume_of(70), false);
             }),
         ]);
-        let snapshot = model::read(&mut client).unwrap();
+        let snapshot = model::read(&crate::UNLIMITED, &mut client).unwrap();
         assert_eq!(snapshot.outputs[0].label, "intel-0", "no description");
         let apps: Vec<_> = snapshot
             .apps
@@ -866,7 +1042,12 @@ mod tests {
             refusal(3, error::NOENTITY),
             reply(4, |_| {}),
         ]);
-        model::apply(&mut client, &Job::Level(Target::App("Firefox".into()), 40)).unwrap();
+        model::apply(
+            &crate::UNLIMITED,
+            &mut client,
+            &Job::Level(Target::App("Firefox".into()), 40),
+        )
+        .unwrap();
         let mut decoder = Decoder::new();
         decoder.push(&client.transport_mut().sent);
         let mut written = Vec::new();
@@ -896,17 +1077,22 @@ mod tests {
         script.extend(snapshot_replies(4, 45, 30));
         let mut connection = Some(connected(&script));
         let mut replies = Vec::new();
-        run(
-            &mut connection,
-            || None,
-            |_| {},
-            &[Job::Choose("gone".into()), Job::Choose("audio-0".into())],
-            2,
-            &mut |reply| {
-                replies.push(reply);
-                true
-            },
-        );
+        td_alloc::with_reservation_limit(0, || {
+            run(
+                &crate::UNLIMITED,
+                &mut connection,
+                || None,
+                |_| {},
+                &[
+                    Some(Job::Choose("gone".into())),
+                    Some(Job::Choose("audio-0".into())),
+                ],
+                &mut |reply| {
+                    replies.push(reply);
+                    true
+                },
+            )
+        });
         assert_eq!(
             replies,
             [
@@ -916,19 +1102,32 @@ mod tests {
             ]
         );
         replies.clear();
-        let mut connection = Some(connected(&[refusal(2, error::NOTIMPLEMENTED)]));
-        run(&mut connection, || None, |_| {}, &[], 0, &mut |reply| {
-            replies.push(reply);
-            true
-        });
-        assert_eq!(
-            replies,
-            [Reply::Unavailable {
-                answered: 0,
-                why: Some("Refused listing outputs: not for this account".into())
-            }]
-        );
-        assert!(connection.is_some(), "a refusal keeps the connection");
+        for (attempts, why) in [
+            (0, "not for this account"),
+            (1, "Refused listing outputs: not for this account"),
+        ] {
+            replies.clear();
+            let mut connection = Some(connected(&[refusal(2, error::NOTIMPLEMENTED)]));
+            run(
+                &td_alloc::Alloc::new(attempts),
+                &mut connection,
+                || None,
+                |_| {},
+                &[],
+                &mut |reply| {
+                    replies.push(reply);
+                    true
+                },
+            );
+            assert_eq!(
+                replies,
+                [Reply::Unavailable {
+                    answered: 0,
+                    why: Some(why.into())
+                }]
+            );
+            assert!(connection.is_some(), "a refusal keeps the connection");
+        }
     }
 
     /// The daemon offers at most 64 outputs; a snapshot keeps no more.
@@ -944,7 +1143,7 @@ mod tests {
             }),
             reply(4, |_| {}),
         ]);
-        let snapshot = model::read(&mut client).unwrap();
+        let snapshot = model::read(&crate::UNLIMITED, &mut client).unwrap();
         assert_eq!(snapshot.outputs.len(), MAX_OUTPUTS);
         assert!(snapshot.outputs[0].playing);
     }
@@ -972,8 +1171,10 @@ mod tests {
         send.try_send(Message::Changed).unwrap();
         send.try_send(Message::Job(Job::Mute(Target::Master, true)))
             .unwrap();
-        let (jobs, taken) = batch(Message::Changed, &queued);
-        assert_eq!(taken, 2);
+        let jobs: Vec<_> = batch(Message::Changed, &queued)
+            .into_iter()
+            .flatten()
+            .collect();
         assert_eq!(
             jobs,
             [

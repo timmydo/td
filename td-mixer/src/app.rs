@@ -8,6 +8,7 @@
 
 use crate::model::{self, AppLevel, Job, Level, Output, Snapshot, Target};
 use crate::worker::Reply;
+use std::borrow::Cow;
 use td_pulse::client::MAX_PERCENT;
 use td_ui::chrome::{Item, List, Slider, Status as StatusRow, ROW};
 use td_ui::keys::{self, Section};
@@ -117,7 +118,7 @@ pub struct App {
     /// Where the focused row was, for the row in its place when it goes.
     at: usize,
     first: usize,
-    message: String,
+    message: Cow<'static, str>,
     /// Actions not yet handed to the worker, oldest first.
     waiting: Vec<Job>,
     /// Actions handed to the worker and not yet answered, oldest first.
@@ -138,7 +139,7 @@ impl App {
             focus: Key::Master,
             at: 0,
             first: 0,
-            message: String::new(),
+            message: Cow::Borrowed(""),
             waiting: Vec::new(),
             flight: Vec::new(),
             dragging: None,
@@ -239,11 +240,11 @@ impl App {
                 }
                 if self.daemon != Daemon::Live {
                     self.daemon = Daemon::Live;
-                    self.message.clear();
+                    self.message = Cow::Borrowed("");
                 }
                 self.refocus();
             }
-            Reply::Refused(said) => self.say(&said),
+            Reply::Refused(said) => self.message = said,
             Reply::Unavailable { answered, why } => {
                 self.answered(answered);
                 // The rows go, and with them what was asked of them.
@@ -254,19 +255,10 @@ impl App {
                 self.focus = Key::Master;
                 self.at = 0;
                 self.first = 0;
-                self.say(
-                    why.as_deref()
-                        .unwrap_or("td-audio is not running; trying again"),
-                );
+                self.message =
+                    why.unwrap_or(Cow::Borrowed("td-audio is not running; trying again"));
             }
         }
-        self.redraw = true;
-    }
-
-    fn say(&mut self, text: &str) {
-        self.message.clear();
-        // A message that cannot be held is not shown.
-        let _ = td_alloc::push_str(&mut self.message, text);
         self.redraw = true;
     }
 
@@ -398,7 +390,7 @@ impl App {
     fn send(&mut self, job: Job) {
         show(&mut self.snapshot, &job);
         if self.daemon == Daemon::Live {
-            self.message.clear();
+            self.message = Cow::Borrowed("");
         }
         queue(&mut self.waiting, job);
         self.redraw = true;
@@ -526,7 +518,7 @@ impl App {
         let shown = if self.message.is_empty() {
             "Left/Right: level  m: mute  Return: choose output"
         } else {
-            self.message.as_str()
+            self.message.as_ref()
         };
         td_alloc::format(format_args!("{}: keys  {shown}", keys::CHORD)).unwrap_or_default()
     }

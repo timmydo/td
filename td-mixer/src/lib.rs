@@ -11,3 +11,6 @@ pub mod worker;
 
 /// td-audio's socket (`td_engine::permissions::TD_AUDIO_SOCKET_PATH`).
 pub const SOCKET: &str = "/run/td-audio/native";
+
+#[cfg(test)]
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;

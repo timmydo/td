@@ -285,9 +285,11 @@ fn an_older_answer_does_not_undo_a_newer_action() {
 #[test]
 fn a_refusal_and_an_absent_daemon_are_said_and_cleared() {
     let mut app = live(45, 30);
-    app.reply(Reply::Refused(
-        "Refused switching output: that output would not open".into(),
-    ));
+    td_alloc::with_reservation_limit(0, || {
+        app.reply(Reply::Refused(
+            String::from("Refused switching output: that output would not open").into(),
+        ));
+    });
     assert!(text(&app).contains("would not open"));
     answer(&mut app, snapshot(45, 30), 0);
     assert!(

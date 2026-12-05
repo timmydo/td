@@ -114,16 +114,19 @@ pub fn refusal(code: u32) -> &'static str {
 
 /// `text` as a row shows it: what `shown` refuses dropped, at most
 /// `MAX_LABEL_CHARS` characters.
-pub fn label(text: &str) -> Result<String, td_alloc::Error> {
+pub fn label(
+    admission: &impl td_alloc::Reservations,
+    text: &str,
+) -> Result<String, td_alloc::Error> {
     let mut out = String::new();
-    td_alloc::reserve_string(&mut out, text.len().min(MAX_LABEL_CHARS * 4))?;
+    td_alloc::reserve_string_in(admission, &mut out, text.len().min(MAX_LABEL_CHARS * 4))?;
     let mut buffer = [0; 4];
     for character in text
         .chars()
         .filter(|character| shown(*character))
         .take(MAX_LABEL_CHARS)
     {
-        td_alloc::push_str(&mut out, character.encode_utf8(&mut buffer))?;
+        td_alloc::push_str_in(admission, &mut out, character.encode_utf8(&mut buffer))?;
     }
     Ok(out)
 }
@@ -140,7 +143,10 @@ fn entries<T, E>(
 }
 
 /// One snapshot: the server's default, its outputs, its streams.
-pub fn read<T: Transport>(client: &mut Client<T>) -> Result<Snapshot, Error<T::Error>> {
+pub fn read<T: Transport>(
+    admission: &impl td_alloc::Reservations,
+    client: &mut Client<T>,
+) -> Result<Snapshot, Error<T::Error>> {
     let server = client.server_info()?;
     let sinks = client.sinks()?;
     let mut snapshot = Snapshot::default();
@@ -153,14 +159,16 @@ pub fn read<T: Transport>(client: &mut Client<T>) -> Result<Snapshot, Error<T::E
             });
         }
         if snapshot.outputs.len() < MAX_OUTPUTS {
-            let name = td_alloc::string(sink.name.as_deref().unwrap_or(""))?;
+            let name = sink.name.unwrap_or_default();
             let label = label(
+                admission,
                 sink.description
                     .as_deref()
                     .filter(|text| text.chars().any(shown))
                     .unwrap_or(&name),
             )?;
-            td_alloc::push(
+            td_alloc::push_in(
+                admission,
                 &mut snapshot.outputs,
                 Output {
                     name,
@@ -173,7 +181,9 @@ pub fn read<T: Transport>(client: &mut Client<T>) -> Result<Snapshot, Error<T::E
     })?;
     let listing = client.sink_inputs()?;
     let mut streams = Vec::new();
-    entries(&listing, |stream| Ok(td_alloc::push(&mut streams, stream)?))?;
+    entries(&listing, |stream| {
+        Ok(td_alloc::push_in(admission, &mut streams, stream)?)
+    })?;
     for (at, stream) in streams.iter().enumerate() {
         let app = App::of(stream);
         let seen = streams
@@ -185,13 +195,14 @@ pub fn read<T: Transport>(client: &mut Client<T>) -> Result<Snapshot, Error<T::E
         }
         let summary = apps::summary(&streams, |other| App::of(other).same(app));
         let label = match app {
-            App::Named(name) => label(name)?,
-            App::Client(_) => td_alloc::format(format_args!("{app}"))?,
+            App::Named(name) => label(admission, name)?,
+            App::Client(_) => td_alloc::format_in(admission, format_args!("{app}"))?,
         };
-        td_alloc::push(
+        td_alloc::push_in(
+            admission,
             &mut snapshot.apps,
             AppLevel {
-                name: td_alloc::format(format_args!("{app}"))?,
+                name: td_alloc::format_in(admission, format_args!("{app}"))?,
                 label,
                 level: Level {
                     percent: percent(summary.volume),
@@ -206,7 +217,11 @@ pub fn read<T: Transport>(client: &mut Client<T>) -> Result<Snapshot, Error<T::E
 /// Ask the daemon for `job`. A stream that ended between the list and its
 /// write is passed over; an application with none left is no error, the
 /// read that follows shows it gone.
-pub fn apply<T: Transport>(client: &mut Client<T>, job: &Job) -> Result<(), Error<T::Error>> {
+pub fn apply<T: Transport>(
+    admission: &impl td_alloc::Reservations,
+    client: &mut Client<T>,
+    job: &Job,
+) -> Result<(), Error<T::Error>> {
     let mut levels = [0; tag::CHANNELS_MAX];
     match job {
         Job::Choose(name) => client.set_default_sink(name)?,
@@ -220,13 +235,13 @@ pub fn apply<T: Transport>(client: &mut Client<T>, job: &Job) -> Result<(), Erro
             client.set_sink_mute(sink.index, *muted)?;
         }
         Job::Level(Target::App(name), wanted) => {
-            each_stream(client, name, |client, stream| {
+            each_stream(admission, client, name, |client, stream| {
                 let levels = levels_like(&mut levels, &stream.volume, volume_of(*wanted));
                 client.set_sink_input_volume(stream.index, levels)
             })?;
         }
         Job::Mute(Target::App(name), muted) => {
-            each_stream(client, name, |client, stream| {
+            each_stream(admission, client, name, |client, stream| {
                 client.set_sink_input_mute(stream.index, *muted)
             })?;
         }
@@ -235,14 +250,20 @@ pub fn apply<T: Transport>(client: &mut Client<T>, job: &Job) -> Result<(), Erro
 }
 
 fn each_stream<T: Transport>(
+    admission: &impl td_alloc::Reservations,
     client: &mut Client<T>,
     name: &str,
     mut write: impl FnMut(&mut Client<T>, &client::SinkInput) -> client::Result<(), T::Error>,
 ) -> Result<(), Error<T::Error>> {
     let listing = client.sink_inputs()?;
     let mut streams = Vec::new();
-    entries(&listing, |stream| Ok(td_alloc::push(&mut streams, stream)?))?;
-    for stream in streams.iter().filter(|stream| App::of(stream).is(name)) {
+    entries(&listing, |stream| {
+        if App::of(&stream).is(name) {
+            td_alloc::push_in(admission, &mut streams, stream)?;
+        }
+        Ok(())
+    })?;
+    for stream in &streams {
         match write(client, stream) {
             Ok(()) | Err(client::Error::Refused(error::NOENTITY)) => {}
             Err(other) => return Err(other.into()),
@@ -274,11 +295,11 @@ mod tests {
     #[test]
     fn a_label_drops_what_a_display_acts_on_and_is_bounded() {
         assert_eq!(
-            label("Built-in\u{202e} Audio\u{1b}").unwrap(),
+            label(&crate::UNLIMITED, "Built-in\u{202e} Audio\u{1b}").unwrap(),
             "Built-in Audio"
         );
         assert_eq!(
-            label(&"é".repeat(MAX_LABEL_CHARS + 5))
+            label(&crate::UNLIMITED, &"é".repeat(MAX_LABEL_CHARS + 5))
                 .unwrap()
                 .chars()
                 .count(),
