@@ -1088,7 +1088,7 @@ mod tests {
         let page = crate::ui::page::BUDGET;
         let pictures = crate::ui::pictures::TERM
             + crate::ui::pictures::FITTED
-            + 2 * crate::ui::pictures::MAX_BODY as usize;
+            + 2 * crate::ui::pictures::MAX_ATTACHMENT_BODY as usize;
         let total = BASELINE + glyphs + kept + rendering + page + LAYOUT + pictures;
         assert!(total < MEMORY_HIGH, "{total}");
         // At least 20 MB of room for what the terms leave out.

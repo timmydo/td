@@ -3,7 +3,7 @@ use crate::compose;
 use crate::jmap::types::{Email, Mailbox};
 use crate::rules;
 use crate::ui::input::Key;
-use crate::ui::page::{Held, Paged};
+use crate::ui::page::{Content, Held, Paged};
 use crate::ui::pictures::{Answered, Pictures};
 use crate::ui::views::{
     strip_newlines, text_scroll, wrap_text, Body, Row, Scene, Scroll, View, ViewAction,
@@ -166,6 +166,9 @@ pub struct EmailView {
     prefer_html: bool,
     /// A message whose body is HTML alone shown as its text, not its page.
     page_as_text: bool,
+    /// The attachments that are pictures shown below the message, which
+    /// makes a page of its text (README.md, "Attachment pictures").
+    show_pictures: bool,
     /// Where the head ends in `text`: the headers and attachments a page
     /// is shown below.
     head_end: usize,
@@ -174,8 +177,9 @@ pub struct EmailView {
     /// The message as its pages, while the body is one: let go before
     /// any text of it is rendered (README.md, "Memory").
     page: Held,
-    /// The pictures the message's HTML names among its own parts, asked
-    /// for once a message, and those come.
+    /// The pictures the message's HTML names among its own parts and
+    /// its attachments that are pictures, asked for once a message, and
+    /// those come.
     pictures: Option<Pictures>,
     /// The scale the page was last laid out at: an SVG picture is painted
     /// at it.
@@ -231,6 +235,7 @@ impl EmailView {
             move_cursor: 0,
             prefer_html: false,
             page_as_text: false,
+            show_pictures: true,
             head_end: 0,
             html_at: None,
             page: Held::default(),
@@ -442,6 +447,27 @@ impl EmailView {
         Self::html_in(self.email.as_ref()?, self.html_at?)
     }
 
+    /// Whether the shown message has attachments that are pictures.
+    fn has_attached(&self) -> bool {
+        self.pictures
+            .as_ref()
+            .is_some_and(|pictures| pictures.of_email(&self.email_id) && pictures.any_attached())
+    }
+
+    /// Whether its attachments' pictures are shown below it: a message
+    /// shown as its text is then a page of that text.
+    fn pictured(&self) -> bool {
+        self.show_pictures && self.has_attached()
+    }
+
+    /// The text a page shows of a message shown as its text: the body
+    /// below the head, which ends at `head_end` in `text`.
+    fn page_text(text: &str, head_end: usize) -> &str {
+        text.get(head_end..)
+            .unwrap_or_default()
+            .trim_start_matches('\n')
+    }
+
     fn extract_body(email: &Email, prefer_html: bool) -> String {
         if email.is_unreadable() {
             let blob = email
@@ -525,24 +551,36 @@ impl EmailView {
         }
     }
 
-    /// Asks the account's server for the pictures the shown message's HTML
-    /// (as far as it is laid) names by `cid:` URL among its parts, once a
-    /// message, one at a time: another message's are let go.
+    /// Asks the account's server for the shown message's pictures, one
+    /// at a time and each once a message: those its HTML names by `cid:`
+    /// URL among its parts (as far as its page lays it) while that page
+    /// is shown, and its attachments that are pictures. Another message's
+    /// are let go.
     fn ask_pictures(&mut self) {
+        let shown = self.page_html().is_some();
         let Some(email) = self.email.as_ref() else {
             return;
         };
-        if self
+        if !self
             .pictures
             .as_ref()
             .is_some_and(|pictures| pictures.of_email(&email.id))
         {
-            return;
+            // The HTML its page lays, shown now or not: shown with h, its
+            // `cid:` parts are asked for then.
+            let at = self.html_at.or_else(|| Self::html_at(email, true));
+            let html = at.and_then(|at| Self::html_in(email, at));
+            let html = html.map(|html| crate::compose::HTML_LIMITS.read(html));
+            self.pictures = Pictures::of(email, html);
         }
-        let html = self.html_at.and_then(|at| Self::html_in(email, at));
-        let html = html.map(|html| crate::compose::HTML_LIMITS.read(html));
-        self.pictures = html.and_then(|html| Pictures::of(email, html));
-        self.ask_next_picture();
+        let Some(pictures) = self.pictures.as_mut() else {
+            return;
+        };
+        pictures.show_html(shown);
+        // One awaited or decoding asks for the next when it is done.
+        if pictures.idle() {
+            self.ask_next_picture();
+        }
     }
 
     /// Asks for the next of the message's pictures, if one is left.
@@ -784,11 +822,13 @@ impl EmailView {
     /// reloads exactly when the text differs.
     fn text_key(&self) -> String {
         format!(
-            "email:{}:{}:{}{}",
+            "email:{}:{}:{}{}{}{}",
             self.email_id,
             self.text_generation,
             if self.show_all_headers { 'v' } else { '-' },
-            if self.prefer_html { 'h' } else { '-' }
+            if self.prefer_html { 'h' } else { '-' },
+            if self.page_as_text { 't' } else { '-' },
+            if self.pictured() { 'i' } else { '-' }
         )
     }
 
@@ -856,7 +896,7 @@ impl EmailView {
                 }),
             };
         }
-        if self.page_html().is_some() {
+        if self.page_html().is_some() || self.pictured() {
             return Body::Page;
         }
         Body::Text {
@@ -906,9 +946,14 @@ impl EmailView {
             } else {
                 ""
             };
+            let picture_hint = if self.has_attached() {
+                " i:pictures"
+            } else {
+                ""
+            };
             format!(
-                "q:back n/p:unread j/k:scroll r:reply R:reply-all F:forward h:html{}{}{}{} a:archive d:delete m:move J:spam H:ham S:score ?:help",
-                page_hint, att_hint, expire_hint, url_hint
+                "q:back n/p:unread j/k:scroll r:reply R:reply-all F:forward h:html{}{}{}{}{} a:archive d:delete m:move J:spam H:ham S:score ?:help",
+                page_hint, att_hint, picture_hint, expire_hint, url_hint
             )
         };
         match self.status_message {
@@ -1263,6 +1308,22 @@ impl View for EmailView {
                 self.ask_pictures();
                 ViewAction::Continue
             }
+            Key::Char('i') => {
+                if self.has_attached() {
+                    self.show_pictures = !self.show_pictures;
+                    self.page.clear();
+                    self.status_message = td_alloc::string(if self.show_pictures {
+                        "Showing the attachments' pictures"
+                    } else {
+                        "Hiding the attachments' pictures"
+                    })
+                    .ok();
+                } else {
+                    self.status_message =
+                        td_alloc::string("No pictures among the attachments").ok();
+                }
+                ViewAction::Continue
+            }
             Key::Char('b') => {
                 if self.urls.is_empty() {
                     self.status_message = Some("No URLs in this message".to_string());
@@ -1367,12 +1428,26 @@ impl View for EmailView {
                 .zip(self.html_at)
                 .and_then(|(email, at)| Self::html_in(email, at))
         };
-        match (rect, html) {
-            (Some(rect), Some(html)) => {
+        let pictured = self.pictured();
+        let content = match html {
+            Some(html) => Some(Content::Html(html)),
+            None if pictured => Some(Content::Text(Self::page_text(&self.text, self.head_end))),
+            None => None,
+        };
+        match (rect, content) {
+            (Some(rect), Some(content)) => {
                 let key = self.text_key();
                 let head = self.text.get(..self.head_end).unwrap_or_default();
-                self.page
-                    .show(&key, head, html, rect, scale, faces, self.pictures.as_ref());
+                self.page.show(
+                    &key,
+                    head,
+                    content,
+                    rect,
+                    scale,
+                    faces,
+                    self.pictures.as_ref(),
+                    pictured,
+                );
             }
             _ => self.page.clear(),
         }
@@ -1401,9 +1476,11 @@ impl View for EmailView {
                         if let Some(idx) = self.nav_entries.iter().position(|e| e.id == email.id) {
                             self.nav_cursor = idx;
                         }
-                        // Another message is shown as its page again.
+                        // Another message is shown as its page again,
+                        // with its pictures.
                         if self.email.as_ref().is_none_or(|shown| shown.id != email.id) {
                             self.page_as_text = false;
+                            self.show_pictures = true;
                         }
                         self.email = Some(email.clone());
                         self.rerender_text();
@@ -1711,12 +1788,12 @@ mod tests {
             .collect()
     }
 
+    /// The picture `blob` asked for in message `e1`: each of `cid_view`'s
+    /// parts is attached, so fetched for an attachment's bound whichever
+    /// entry asks.
     fn asked(blob: &str) -> Vec<(String, String, u64)> {
-        vec![(
-            "e1".to_string(),
-            blob.to_string(),
-            crate::ui::pictures::MAX_BODY,
-        )]
+        let limit = crate::ui::pictures::MAX_ATTACHMENT_BODY;
+        vec![("e1".to_string(), blob.to_string(), limit)]
     }
 
     /// `asked`, for an SVG part: fetched for no more than td-svg reads.
@@ -1726,7 +1803,7 @@ mod tests {
     }
 
     /// A message whose HTML names its own image parts by `cid:` asks the
-    /// account for them one at a time, each within `MAX_BODY`, though its
+    /// account for them one at a time, each within its bound, though its
     /// body comes twice (the cache's, then the server's): the next on the
     /// answer for the one awaited, a picture or not. The picture come is
     /// kept and redraws; an answer for another message, or one that does
@@ -1752,8 +1829,10 @@ mod tests {
         assert!(!view.poll_work());
         assert_eq!(asked_pictures(&cmd_rx), asked("blob-4"));
         assert!(came(&mut view, "e1", "blob-4", &png));
-        assert!(asked_pictures(&cmd_rx).is_empty());
-        assert_eq!(view.pictures.as_ref().map(Pictures::count), Some(1));
+        // Then the attachment no URL names, to be shown below the page.
+        assert_eq!(asked_pictures(&cmd_rx), asked("blob-3"));
+        // Kept for its Content-ID and as an attachment.
+        assert_eq!(view.pictures.as_ref().map(Pictures::count), Some(2));
         let mut other = make_email("e1b", "Other", "preview");
         other.html_body = email.html_body.clone();
         other.body_values = email.body_values.clone();
@@ -1789,12 +1868,96 @@ mod tests {
         });
         assert!(asked_pictures(&cmd_rx).is_empty());
         assert!(came(&mut view, "blob-4"));
-        assert_eq!(view.pictures.as_ref().map(Pictures::count), Some(2));
+        // Each kept for its Content-ID and as an attachment.
+        assert_eq!(view.pictures.as_ref().map(Pictures::count), Some(4));
+    }
+
+    /// A plain message with a photo attached is shown as a page of its
+    /// text with the photo below it, asked for within
+    /// `MAX_ATTACHMENT_BODY`; i shows it as its text in the pane again,
+    /// and back. A message with no picture attached is its text, and i
+    /// says so.
+    #[test]
+    fn a_plain_messages_attached_photo_is_shown_below_it() {
+        let (mut view, cmd_rx, mut email) = cid_view(true);
+        email.html_body = None;
+        email.attachments = Some(vec![BodyPart {
+            part_id: "9".to_string(),
+            blob_id: Some("blob-9".to_string()),
+            r#type: Some("image/jpeg".to_string()),
+            name: Some("photo.jpg".to_string()),
+            size: Some(5 << 20),
+            cid: None,
+        }]);
+        let plain = email.clone();
+        view.on_response(&BackendResponse::EmailBody {
+            id: "e1".to_string(),
+            result: Box::new(Ok(email)),
+        });
+        assert_eq!(asked_pictures(&cmd_rx), asked("blob-9"));
+        assert!(matches!(view.scene().body, Body::Page));
+        assert!(view.status().contains("i:pictures"), "{}", view.status());
+        let key = view.text_key();
+        view.handle_key(Key::Char('i'), 10);
+        assert!(matches!(view.scene().body, Body::Text { .. }));
+        assert_ne!(view.text_key(), key);
+        view.handle_key(Key::Char('i'), 10);
+        assert!(matches!(view.scene().body, Body::Page));
+        assert_eq!(view.text_key(), key);
+
+        let mut bare = plain;
+        bare.id = "e2".to_string();
+        bare.attachments = None;
+        view.email_id = "e2".to_string();
+        view.on_response(&BackendResponse::EmailBody {
+            id: "e2".to_string(),
+            result: Box::new(Ok(bare)),
+        });
+        assert!(matches!(view.scene().body, Body::Text { .. }));
+        assert!(!view.status().contains("i:pictures"));
+        view.handle_key(Key::Char('i'), 10);
+        assert!(matches!(view.scene().body, Body::Text { .. }));
+        assert_eq!(
+            view.status_message.as_deref(),
+            Some("No pictures among the attachments")
+        );
+    }
+
+    /// Over a message's HTML page, i hides only the attachments below it:
+    /// the page stays, made again without them, and i shows them again.
+    /// Another message opens with its pictures shown.
+    #[test]
+    fn i_over_an_html_page_hides_only_its_attachments() {
+        let (mut view, _cmd_rx, email) = cid_view(false);
+        view.on_response(&BackendResponse::EmailBody {
+            id: "e1".to_string(),
+            result: Box::new(Ok(email.clone())),
+        });
+        assert!(view.page_html().is_some());
+        assert!(view.pictured());
+        let key = view.text_key();
+        view.handle_key(Key::Char('i'), 10);
+        assert!(matches!(view.scene().body, Body::Page));
+        assert!(!view.pictured());
+        assert_ne!(view.text_key(), key);
+        view.handle_key(Key::Char('i'), 10);
+        assert!(view.pictured());
+        assert_eq!(view.text_key(), key);
+        view.handle_key(Key::Char('i'), 10);
+        let mut other = email;
+        other.id = "e2".to_string();
+        view.email_id = "e2".to_string();
+        view.on_response(&BackendResponse::EmailBody {
+            id: "e2".to_string(),
+            result: Box::new(Ok(other)),
+        });
+        assert!(view.pictured());
     }
 
     /// Only the HTML the page lays is read for `cid:` URLs: a picture
     /// named past td-mail's input limit, where the page is cut, is not
-    /// asked for.
+    /// asked for by its Content-ID; it is an attachment shown below the
+    /// page, as the others are.
     #[test]
     fn a_picture_named_past_the_cut_is_not_asked_for() {
         let (mut view, cmd_rx, mut email) = cid_view(false);
@@ -1805,13 +1968,16 @@ mod tests {
             id: "e1".to_string(),
             result: Box::new(Ok(email)),
         });
-        assert!(asked_pictures(&cmd_rx).is_empty());
-        assert!(view.pictures.is_none());
+        assert_eq!(asked_pictures(&cmd_rx), asked("blob-2"));
+        let below = view.pictures.as_ref().and_then(Pictures::attachments);
+        assert_eq!(below.map(|below| below.len()), Some(3));
     }
 
     /// A message with a plain part and an HTML part shows the plain one
-    /// and asks for nothing; its HTML shown with h asks for its pictures,
-    /// once; and a failed answer asks for the next.
+    /// and asks for its attachments' pictures, those its HTML names
+    /// among them; its HTML shown with h asks for its `cid:` pictures
+    /// once the one awaited is answered, a blob already asked for not
+    /// again, however often h is pressed.
     #[test]
     fn an_alternative_messages_pictures_are_asked_for_when_its_html_is_shown() {
         let (mut view, cmd_rx, email) = cid_view(true);
@@ -1820,15 +1986,18 @@ mod tests {
             result: Box::new(Ok(email)),
         });
         assert!(view.page_html().is_none());
-        assert!(asked_pictures(&cmd_rx).is_empty());
+        assert_eq!(asked_pictures(&cmd_rx), asked("blob-2"));
         view.handle_key(Key::Char('h'), 10);
         assert!(view.page_html().is_some());
-        assert_eq!(asked_pictures(&cmd_rx), asked("blob-2"));
         view.handle_key(Key::Char('h'), 10);
         view.handle_key(Key::Char('h'), 10);
         assert!(asked_pictures(&cmd_rx).is_empty());
         view.on_picture("e1", "blob-2", &mut Some(Err("offline".to_string())));
         assert_eq!(asked_pictures(&cmd_rx), asked("blob-4"));
+        view.on_picture("e1", "blob-4", &mut Some(Err("offline".to_string())));
+        assert_eq!(asked_pictures(&cmd_rx), asked("blob-3"));
+        view.on_picture("e1", "blob-3", &mut Some(Err("offline".to_string())));
+        assert!(asked_pictures(&cmd_rx).is_empty());
     }
 
     /// The HTML a scene shows as a page and the head above it, or none.
@@ -1903,7 +2072,11 @@ mod tests {
         assert!(picture_came(&mut view, "e1", "blob-2", &named));
         assert_eq!(asked_pictures(&cmd_rx), asked_svg("blob-4"));
         assert!(picture_came(&mut view, "e1", "blob-4", &named));
-        assert_eq!(view.pictures.as_ref().map(Pictures::count), Some(2));
+        // Each kept for its Content-ID and as an attachment.
+        assert_eq!(view.pictures.as_ref().map(Pictures::count), Some(4));
+        // The attachment no URL names, its own part, and nothing else.
+        assert_eq!(asked_pictures(&cmd_rx), asked_svg("blob-3"));
+        assert!(picture_came(&mut view, "e1", "blob-3", &named));
         let after: Vec<BackendCommand> = cmd_rx.try_iter().collect();
         assert!(after.is_empty(), "{}", after.len());
     }

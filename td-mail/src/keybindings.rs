@@ -165,6 +165,11 @@ pub const EMAIL_VIEW: Table = Table {
             "attachment",
             "Choose an attachment to download or open",
         ),
+        (
+            "i",
+            "toggle_pictures",
+            "Show or hide the attachments' pictures below the message",
+        ),
         ("b", "browse_urls", "Browse URLs found in message body"),
         (
             "1..9",

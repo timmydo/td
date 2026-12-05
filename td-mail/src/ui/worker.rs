@@ -17,9 +17,9 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use td_alloc::{Budget, BudgetShared};
-use td_page::pipeline::{Page, Refusal};
+use td_page::pipeline::Refusal;
 
-use super::page::{LayJob, MakeJob, Paged};
+use super::page::{LayJob, MakeJob, Paged, Relaid};
 use super::pictures::{Decode, Decoded};
 
 /// What the jobs' slots are charged to: a slot and its lock each, about
@@ -29,7 +29,7 @@ const SLOTS: usize = 1 << 20;
 /// A job queued: the thread's end of its slot.
 pub enum Job {
     Make(Answering<MakeJob, Option<Paged>>),
-    Lay(Answering<LayJob, Result<Page, Refusal>>),
+    Lay(Answering<LayJob, Result<Relaid, Refusal>>),
     Decode(Answering<Decode, Decoded>),
     #[cfg(test)]
     Test(Answering<tests::Probe, tests::Answer>),

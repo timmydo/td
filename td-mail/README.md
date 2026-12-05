@@ -48,7 +48,48 @@ j/k or n/p), the mouse wheel, PageUp/PageDown, or Home/End to select any
 attachment, including attachments numbered 10 and above. Enter or Open
 downloads the selected attachment through the existing open/save flow;
 clicking a row does the same. Escape, q or Cancel returns to the message.
-Number keys do not open attachments.
+Number keys do not open attachments. Attachments that are pictures are
+also shown in the message itself ("Attachment pictures").
+
+## Attachment pictures
+
+A message's attachments that are pictures are shown below it, each
+under its name, without downloading them: fetched from your account's
+own server when the message is opened, one at a time, as its `cid:`
+pictures are ("HTML mail"), and laid by td-mail's own page under a
+second rule below the message, which the message's HTML and styles
+cannot name, restyle or draw over. Each is drawn within the body's
+width and 20 em high, a larger one fitted down, so a photo is seen whole
+and several share the message's terms.
+
+An attachment is one of the types td-picture reads (PNG, JPEG, GIF,
+WebP, AVIF or SVG) of at most 8 MiB, an SVG of at most the 1 MiB td-svg
+reads; a blob attached twice is shown once. A JPEG is decoded within
+8 MiB of working memory, at the largest of td-jpeg's half, quarter or
+eighth scales that fits it when its own size does not, so a 12 MP phone
+photo is decoded at a quarter of its size; another format is held to
+the message's 24 MiB term, so a 1920x1080 PNG screenshot is shown and a
+2560x1440 one is not. At most 16 are asked for, after the `cid:` ones
+and counted apart from them, those the HTML names not counted, so
+inline images crowd out no photo; they share the message's 24 MiB term
+with the `cid:` ones: one that does not come, as
+when offline, or does not decode or fit, leaves its name over an empty
+place. A is still how an attachment is downloaded or opened.
+
+A message shown as its HTML page shows below it the attachments its
+HTML does not show itself. A message shown as its text (a plain part,
+or HTML shown as text with h) shows them all, the ones its HTML names
+by `cid:` included, and is then itself laid as a page: td-mail's text
+page of the same text, above the attachments, scrolled with them by the
+reading keys, the page keys and the wheel. That page has no selection;
+i hides the pictures and shows the message as its text in the pane
+again, where it can be selected and copied, and i shows them again;
+over an HTML page, i hides only the pictures below it. Another message
+opens with its pictures shown. The status row offers i when a message
+has pictures to show. A text page shows the first 512 KiB of the text,
+as an HTML page does of its HTML, and the status row says when the rest
+is not shown.
+
 
 ## HTML mail
 
@@ -66,8 +107,10 @@ so a part that an inline `<svg>`'s `<image>`, a `url()`, a link or the
 text names is fetched from that server too and takes a place, though
 nothing shows it. At most 16 are asked for, each an image part of a
 type td-picture reads
-(PNG, JPEG, GIF, WebP, AVIF or SVG) of at most 2 MiB, an SVG of at
-most the 1 MiB td-svg reads. The message's
+(PNG, JPEG, GIF, WebP, AVIF or SVG) of at most 2 MiB, 8 MiB for one
+among the attachments, which is fetched and decoded as an attachment
+is ("Attachment pictures"), an SVG of at most the 1 MiB td-svg reads.
+The message's
 pictures share one 24 MiB term, which each decoding's reckoned peak
 (td-picture/DESIGN.md) must fit beside those already kept: a JPEG
 whose peak at its own size is past the term is decoded at the largest
@@ -917,10 +960,14 @@ and the jail's CPU share of half a core may double that, on the page
 thread, the window meanwhile showing the status row's note. A message's
 pictures are held beside its page: 24 MiB for those decoded, each
 decoding's peak charged there before it begins, 16 MiB for the copies
-fitted to their boxes, and a 2 MiB body, the one fetch asked at a
+fitted to their boxes, and a body of at most 8 MiB (an attachment's;
+a `cid:` part's is 2 MiB), the one fetch asked at a
 time, moved to the page thread to decode, not copied; a job let go may
 still be decoding its body when the next message's comes, so the same
-rule counts two (`compose` test `the_html_limits_fit_the_jail`).
+rule counts two (`compose` test `the_html_limits_fit_the_jail`): it
+then leaves 20.05 MB under the jail for what the terms leave out, of
+the 20 MB it holds there. The attachments' own page is
+made within the page's 32 MiB budget beside the message's.
 An SVG part's drawing, the painter's scratch and its pixels are all
 charged to the 24 MiB, so it adds nothing to the rule. A message's SVG
 parts cost the page thread their reading and their painting. Reading

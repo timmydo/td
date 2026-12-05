@@ -9,6 +9,14 @@
 //! no other document, so nothing it names is fetched. A picture that does
 //! not come, or does not decode, paint or fit, leaves its `img` as the
 //! page lays one without a picture.
+//!
+//! Beside them, the message's attachments that are pictures (README
+//! "Attachment pictures"), after the `cid:` ones, at most `MAX_PICTURES`
+//! more, within the same terms: each no larger than
+//! `MAX_ATTACHMENT_BODY`, a JPEG decoded within `ATTACHMENT_JPEG_WORK`
+//! and another within `TERM`, kept by their place among them for td-mail's
+//! own markup below the message to name (`attachment_src`), never for
+//! the message's HTML.
 
 use std::sync::atomic::AtomicBool;
 
@@ -63,6 +71,18 @@ const LIMITS: td_picture::Limits = td_picture::Limits {
     body: MAX_BODY,
     work: TERM,
 };
+/// The largest attachment fetched to be shown below its message: a
+/// phone's photo, most of them.
+pub const MAX_ATTACHMENT_BODY: u64 = 8 << 20;
+/// The most an attached JPEG's decoding may hold, which td-picture
+/// reaches by decoding it smaller: a 12 MP photo at a quarter of its
+/// size (about 6.5 MB at its peak, 3 MB kept), so several share `TERM`.
+/// Another format, which has no smaller size, may hold `TERM`, as a
+/// `cid:` picture may: a 1920x1080 PNG, about 18 MB.
+pub const ATTACHMENT_JPEG_WORK: usize = 8 << 20;
+/// The scheme td-mail's own markup names an attachment's picture by,
+/// with its place among them; the message's HTML names none so.
+const ATTACHMENT_SCHEME: &str = "td-attachment:";
 /// The part types td-picture decodes, as mailers name them: another is
 /// not fetched.
 const DECODED: &[&str] = &[
@@ -76,22 +96,56 @@ const DECODED: &[&str] = &[
     "image/svg+xml",
 ];
 
-/// One part a message's HTML names by its Content-ID.
+/// One part a message's HTML names by its Content-ID, or one of its
+/// attachments that are pictures.
 pub struct Wanted {
     pub blob_id: String,
+    /// Empty for an attachment.
     pub cid: String,
     pub content_type: String,
     /// The size the message gives the part, if it does.
     pub size: Option<u64>,
+    pub attached: Option<Attached>,
+    /// Fetched, or passed over for good: so is every entry of its blob.
+    tried: bool,
+}
+
+/// An attachment that is a picture: its place among them, which
+/// td-mail's own markup names it by, its name, and whether the HTML
+/// names its blob too, so its page shows it.
+pub struct Attached {
+    pub at: usize,
+    pub name: String,
+    pub in_html: bool,
+}
+
+/// What a raster of `format` is decoded within: an attachment's
+/// `MAX_ATTACHMENT_BODY`, an attached JPEG's peak `ATTACHMENT_JPEG_WORK`;
+/// a `cid:` part's within `LIMITS`.
+fn limits(attached: bool, format: td_picture::Format) -> td_picture::Limits {
+    match (attached, format) {
+        (false, _) => LIMITS,
+        (true, td_picture::Format::Jpeg) => td_picture::Limits {
+            body: MAX_ATTACHMENT_BODY,
+            work: ATTACHMENT_JPEG_WORK,
+        },
+        (true, _) => td_picture::Limits {
+            body: MAX_ATTACHMENT_BODY,
+            work: TERM,
+        },
+    }
 }
 
 /// A message's pictures: the parts asked for, the one awaited, and those
 /// come and decoded.
 pub struct Pictures {
     email: String,
+    /// Whether the message's HTML page is shown: its `cid:` parts are
+    /// fetched only then, and the attachments it shows are then not
+    /// shown below it.
+    html_shown: bool,
     asked: Vec<Wanted>,
-    /// The next of `asked` to fetch, and the one fetched and not answered.
-    next: usize,
+    /// The one of `asked` fetched and not answered.
     waiting: Option<usize>,
     shown: Vec<(usize, BudgetShared<Inline>)>,
     /// The body come for `asked`'s entry, decoding on the page thread.
@@ -130,6 +184,7 @@ pub enum Answered {
 pub struct Decode {
     body: Vec<u8>,
     content_type: String,
+    attached: bool,
     term: Budget,
     scale: f64,
     work: u64,
@@ -192,8 +247,13 @@ impl Decode {
                 .ok()?
                 .into_inline(None)
         } else {
-            let (picture, natural) =
-                td_picture::decode_inline(format, &self.body, &self.term, LIMITS).ok()?;
+            let (picture, natural) = td_picture::decode_inline(
+                format,
+                &self.body,
+                &self.term,
+                limits(self.attached, format),
+            )
+            .ok()?;
             Inline::new(picture, natural, None)
         };
         BudgetShared::new(&self.term, inline).ok()
@@ -203,13 +263,29 @@ impl Decode {
 /// The pictures come, as a page laid on the page thread names them.
 pub struct Come {
     named: Vec<(String, BudgetShared<Inline>)>,
+    /// The attachments' pictures, by their place among those shown.
+    attached: Vec<(usize, BudgetShared<Inline>)>,
     fitted: Budget,
+}
+
+/// Which pictures an `img`'s `src` may name: the message's HTML names a
+/// part by its `cid:` URL, td-mail's own markup an attachment by its
+/// place (`attachment_src`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Names {
+    Cid,
+    Attached,
+}
+
+/// The `src` td-mail's own markup names the `at`th attachment shown by.
+pub fn attachment_src(at: usize) -> Option<String> {
+    td_alloc::format(format_args!("{ATTACHMENT_SCHEME}{at}")).ok()
 }
 
 impl Come {
     /// How many have come.
     pub fn count(&self) -> usize {
-        self.named.len()
+        self.named.len() + self.attached.len()
     }
 
     /// The picture an `img`'s `src` names, if it has come.
@@ -219,6 +295,23 @@ impl Come {
             .find_map(|(cid, inline)| names(src, cid).then_some(inline))
     }
 
+    /// The attachment's picture td-mail's own `src` names, if it has
+    /// come.
+    pub fn attached(&self, src: &str) -> Option<&BudgetShared<Inline>> {
+        let at: usize = src.strip_prefix(ATTACHMENT_SCHEME)?.parse().ok()?;
+        self.attached
+            .iter()
+            .find_map(|(place, inline)| (*place == at).then_some(inline))
+    }
+
+    /// The picture `src` names among `names`'.
+    pub fn of(&self, names: Names, src: &str) -> Option<&BudgetShared<Inline>> {
+        match names {
+            Names::Cid => self.named(src),
+            Names::Attached => self.attached(src),
+        }
+    }
+
     /// The term a layout's fitted copies are charged to.
     pub fn fitted(&self) -> &Budget {
         &self.fitted
@@ -226,35 +319,79 @@ impl Come {
 }
 
 impl Pictures {
-    /// The pictures `email`'s `html` names by `cid:` URL among its parts,
-    /// at most `MAX_PICTURES`, to be asked for; none when it names none,
+    /// The pictures `email`'s `html`, as far as its page lays it, names
+    /// by `cid:` URL among its parts, then its attachments that are
+    /// pictures, at most `MAX_PICTURES` of each, to be asked for, its
+    /// HTML page not yet shown (`show_html`); none when there are none,
     /// or when td-alloc refuses the terms.
-    pub fn of(email: &Email, html: &str) -> Option<Self> {
-        let urls = cid_urls(html)?;
-        if urls.is_empty() {
-            return None;
-        }
-        let mut asked = Vec::new();
-        let parts = [email.html_body.as_deref(), email.attachments.as_deref()];
-        for part in parts.into_iter().flatten().flatten().take(MAX_PARTS) {
-            if asked.len() >= MAX_PICTURES {
-                break;
+    pub fn of(email: &Email, html: Option<&str>) -> Option<Self> {
+        let urls = match html {
+            Some(html) => cid_urls(html)?,
+            None => Vec::new(),
+        };
+        let mut asked: Vec<Wanted> = Vec::new();
+        // A part among the attachments is fetched as an attachment is.
+        let parts = [
+            (email.html_body.as_deref(), MAX_BODY),
+            (email.attachments.as_deref(), MAX_ATTACHMENT_BODY),
+        ];
+        let listed = parts
+            .into_iter()
+            .flat_map(|(list, most)| list.into_iter().flatten().map(move |part| (part, most)));
+        if !urls.is_empty() {
+            for (part, most) in listed.take(MAX_PARTS) {
+                if asked.len() >= MAX_PICTURES {
+                    break;
+                }
+                let Some(wanted) = wanted(part, &urls, most) else {
+                    continue;
+                };
+                if asked.iter().any(|had| had.cid == wanted.cid) {
+                    continue;
+                }
+                td_alloc::push(&mut asked, wanted).ok()?;
             }
-            let Some(wanted) = wanted(part, &urls) else {
+        }
+        // Counted apart from the `cid:` parts, those the HTML names not at
+        // all: each is one of them, which bound them, so inline images
+        // crowd out no photo. Their places run on whole.
+        let mut at = 0;
+        let mut own = 0;
+        for part in email.attachments.iter().flatten().take(MAX_PARTS) {
+            let Some(mut wanted) = attachment(part, at) else {
                 continue;
             };
-            if asked.iter().any(|had: &Wanted| had.cid == wanted.cid) {
+            let blob = wanted.blob_id.as_str();
+            if asked
+                .iter()
+                .any(|had| had.attached.is_some() && had.blob_id == blob)
+            {
                 continue;
             }
+            let in_html = asked
+                .iter()
+                .any(|had| had.attached.is_none() && had.blob_id == blob);
+            // Past the count, one the HTML names is still its blob's
+            // attachment entry, wherever it is listed.
+            if !in_html && own >= MAX_PICTURES {
+                continue;
+            }
+            if let Some(attached) = wanted.attached.as_mut() {
+                attached.in_html = in_html;
+            }
             td_alloc::push(&mut asked, wanted).ok()?;
+            at += 1;
+            if !in_html {
+                own += 1;
+            }
         }
         if asked.is_empty() {
             return None;
         }
         Some(Self {
             email: td_alloc::string(&email.id).ok()?,
+            html_shown: false,
             asked,
-            next: 0,
             waiting: None,
             shown: Vec::new(),
             decoding: None,
@@ -277,53 +414,107 @@ impl Pictures {
         &self.email
     }
 
-    /// The next part to fetch, now awaited: each blob once, though several
-    /// Content-IDs name it; none when all have been. An SVG part is not
-    /// fetched once the message's paint work or `MESSAGE_SVG_WORK` is
-    /// spent, as it could not be painted or read, nor when its size is
-    /// past what is left of `MESSAGE_SVG_READ`, as it would not be read.
+    /// The message's HTML page shown, or not: its `cid:` parts are then
+    /// fetched, and the attachments it shows are no longer below it.
+    pub fn show_html(&mut self, shown: bool) {
+        self.html_shown = shown;
+    }
+
+    /// Whether `part` is fetched as the page is shown: a `cid:` part
+    /// with the HTML page, an attachment unless that page shows it.
+    fn wanted_now(&self, part: &Wanted) -> bool {
+        match part.attached.as_ref() {
+            Some(attached) => !(self.html_shown && attached.in_html),
+            None => self.html_shown,
+        }
+    }
+
+    /// The attachments shown below the message, by their places and
+    /// names: those the HTML page, when shown, does not show. None when
+    /// td-alloc refuses the copy.
+    pub fn attachments(&self) -> Option<Vec<(usize, String)>> {
+        let mut names = Vec::new();
+        for part in self.asked.iter().filter(|part| self.wanted_now(part)) {
+            if let Some(attached) = part.attached.as_ref() {
+                let name = td_alloc::string(&attached.name).ok()?;
+                td_alloc::push(&mut names, (attached.at, name)).ok()?;
+            }
+        }
+        Some(names)
+    }
+
+    /// Whether any attachment is shown below the message.
+    pub fn any_attached(&self) -> bool {
+        self.asked
+            .iter()
+            .any(|part| part.attached.is_some() && self.wanted_now(part))
+    }
+
+    /// Whether none is awaited or decoding: the next may be asked for.
+    pub fn idle(&self) -> bool {
+        self.waiting.is_none() && self.decoding.is_none()
+    }
+
+    /// The next part to fetch as the page is shown, now awaited: each
+    /// blob once, though several Content-IDs or an attachment name it;
+    /// none when all have been. An SVG part is not fetched once the
+    /// message's paint work or `MESSAGE_SVG_WORK` is spent, as it could
+    /// not be painted or read, nor when its size is past what is left of
+    /// `MESSAGE_SVG_READ`, as it would not be read.
     pub fn next_ask(&mut self) -> Option<&Wanted> {
         self.waiting = None;
-        while self.next < self.asked.len() {
-            let at = self.next;
-            self.next += 1;
-            let part = self.asked.get(at);
-            let blob = part.map(|part| part.blob_id.as_str());
-            let fetched = self.asked.get(..at).is_some_and(|before| {
-                before
-                    .iter()
-                    .any(|part| Some(part.blob_id.as_str()) == blob)
-            });
-            let unread = part.is_some_and(|part| {
-                is_svg(part)
-                    && (self.paint_left == 0
-                        || self.reading_left == 0
-                        || self.read_left == 0
-                        || part.size.is_some_and(|size| size > self.read_left))
-            });
-            if !fetched && !unread {
+        loop {
+            let at = self
+                .asked
+                .iter()
+                .position(|part| !part.tried && self.wanted_now(part))?;
+            let (before, rest) = self.asked.split_at_mut(at);
+            let (part, after) = rest.split_first_mut()?;
+            part.tried = true;
+            for other in before.iter_mut().chain(after.iter_mut()) {
+                if other.blob_id == part.blob_id {
+                    other.tried = true;
+                }
+            }
+            let unread = is_svg(part)
+                && (self.paint_left == 0
+                    || self.reading_left == 0
+                    || self.read_left == 0
+                    || part.size.is_some_and(|size| size > self.read_left));
+            if !unread {
                 self.waiting = Some(at);
                 return self.asked.get(at);
             }
         }
-        None
     }
 
     /// The most bytes the part awaited is fetched for: `MAX_BODY`, an
-    /// SVG's no more than td-svg reads nor what is left of
-    /// `MESSAGE_SVG_READ`, whatever size the message gives it.
+    /// attachment's blob's `MAX_ATTACHMENT_BODY` whichever entry asks
+    /// for it, an SVG's no more than td-svg
+    /// reads nor what is left of `MESSAGE_SVG_READ`, whatever size the
+    /// message gives it.
     pub fn limit(&self) -> u64 {
-        let svg = self
-            .waiting
-            .and_then(|at| self.asked.get(at))
-            .is_some_and(is_svg);
-        if svg {
+        let Some(part) = self.waiting.and_then(|at| self.asked.get(at)) else {
+            return MAX_BODY;
+        };
+        if is_svg(part) {
             MAX_BODY
                 .min(td_picture::MAX_SVG_BODY as u64)
                 .min(self.read_left)
+        } else if self.attached_blob(part) {
+            MAX_ATTACHMENT_BODY
         } else {
             MAX_BODY
         }
+    }
+
+    /// Whether `part`'s blob is an attachment's: fetched and decoded as
+    /// one by whichever entry asks, so the HTML page and the text show
+    /// it alike.
+    fn attached_blob(&self, part: &Wanted) -> bool {
+        self.asked
+            .iter()
+            .any(|other| other.attached.is_some() && other.blob_id == part.blob_id)
     }
 
     /// Whether part `blob_id` is the one awaited.
@@ -367,6 +558,7 @@ impl Pictures {
         let job = Decode {
             body,
             content_type: td_alloc::string(&part.content_type).ok()?,
+            attached: self.attached_blob(part),
             term: self.term.try_clone().ok()?,
             scale,
             work: self.paint_left,
@@ -420,7 +612,7 @@ impl Pictures {
 
     fn keep(&mut self, at: usize, inline: BudgetShared<Inline>) -> bool {
         let mut kept = false;
-        for (index, part) in self.asked.iter().enumerate().skip(at) {
+        for (index, part) in self.asked.iter().enumerate() {
             if part.blob_id != blob_of(&self.asked, at) {
                 continue;
             }
@@ -444,12 +636,21 @@ impl Pictures {
     /// td-alloc refuses the copy.
     pub fn come(&self) -> Option<Come> {
         let mut named = Vec::new();
+        let mut attached = Vec::new();
         for (at, inline) in &self.shown {
-            let cid = td_alloc::string(&self.asked.get(*at)?.cid).ok()?;
-            td_alloc::push(&mut named, (cid, inline.try_clone().ok()?)).ok()?;
+            let part = self.asked.get(*at)?;
+            let inline = inline.try_clone().ok()?;
+            match part.attached.as_ref() {
+                Some(Attached { at, .. }) => td_alloc::push(&mut attached, (*at, inline)).ok()?,
+                None => {
+                    let cid = td_alloc::string(&part.cid).ok()?;
+                    td_alloc::push(&mut named, (cid, inline)).ok()?;
+                }
+            }
         }
         Some(Come {
             named,
+            attached,
             fitted: self.fitted.try_clone().ok()?,
         })
     }
@@ -471,9 +672,10 @@ fn blob_of(asked: &[Wanted], at: usize) -> &str {
 
 /// `part` as a picture one of `urls` names: one with a blob, a
 /// Content-ID (without the angle brackets a server may leave on it), a
-/// type td-picture reads and a size within `MAX_BODY`, an SVG's within
+/// type td-picture reads and a size within `raster` (`MAX_BODY`, an
+/// attachment's `MAX_ATTACHMENT_BODY`), an SVG's within `MAX_BODY` and
 /// what td-svg reads (`td_picture::MAX_SVG_BODY`).
-fn wanted(part: &BodyPart, urls: &[&str]) -> Option<Wanted> {
+fn wanted(part: &BodyPart, urls: &[&str], raster: u64) -> Option<Wanted> {
     let blob_id = part.blob_id.as_deref()?;
     let cid = part.cid.as_deref()?;
     let cid = cid
@@ -487,7 +689,7 @@ fn wanted(part: &BodyPart, urls: &[&str]) -> Option<Wanted> {
     let most = if svg_type(content_type) {
         MAX_BODY.min(td_picture::MAX_SVG_BODY as u64)
     } else {
-        MAX_BODY
+        raster
     };
     if cid.is_empty()
         || !decoded
@@ -501,6 +703,40 @@ fn wanted(part: &BodyPart, urls: &[&str]) -> Option<Wanted> {
         cid: td_alloc::string(cid).ok()?,
         content_type: td_alloc::string(content_type).ok()?,
         size: part.size,
+        attached: None,
+        tried: false,
+    })
+}
+
+/// The attachment `part` as the `at`th picture shown below its message:
+/// one with a blob, a type td-picture reads and a size within
+/// `MAX_ATTACHMENT_BODY`, an SVG's within what td-svg reads.
+fn attachment(part: &BodyPart, at: usize) -> Option<Wanted> {
+    let blob_id = part.blob_id.as_deref()?;
+    let content_type = part.r#type.as_deref()?;
+    let decoded = DECODED
+        .iter()
+        .any(|kind| kind.eq_ignore_ascii_case(content_type));
+    let most = if svg_type(content_type) {
+        MAX_BODY.min(td_picture::MAX_SVG_BODY as u64)
+    } else {
+        MAX_ATTACHMENT_BODY
+    };
+    if !decoded || part.size.is_some_and(|size| size > most) {
+        return None;
+    }
+    let name = part.name.as_deref().unwrap_or("unnamed");
+    Some(Wanted {
+        blob_id: td_alloc::string(blob_id).ok()?,
+        cid: String::new(),
+        content_type: td_alloc::string(content_type).ok()?,
+        size: part.size,
+        attached: Some(Attached {
+            at,
+            name: td_alloc::string(name).ok()?,
+            in_html: false,
+        }),
+        tried: false,
     })
 }
 
@@ -616,6 +852,15 @@ pub(crate) mod tests {
         png
     }
 
+    /// The pictures `email`'s shown `html` names by `cid:` URL alone,
+    /// its attachments shown below it left out.
+    fn of_html(email: &Email, html: &str) -> Option<Pictures> {
+        let mut pictures = Pictures::of(email, Some(html))?;
+        pictures.asked.retain(|part| part.attached.is_none());
+        pictures.show_html(true);
+        (!pictures.asked.is_empty()).then_some(pictures)
+    }
+
     /// Message `e1`'s pictures asked for: each `(blob, cid)`, a PNG.
     fn asking(parts: &[(&str, &str)]) -> Pictures {
         asking_as(parts, "image/png")
@@ -626,6 +871,7 @@ pub(crate) mod tests {
     fn asking_as(parts: &[(&str, &str)], kind: &str) -> Pictures {
         Pictures {
             email: "e1".to_string(),
+            html_shown: true,
             asked: parts
                 .iter()
                 .map(|(blob, cid)| Wanted {
@@ -633,9 +879,10 @@ pub(crate) mod tests {
                     cid: cid.to_string(),
                     content_type: kind.to_string(),
                     size: None,
+                    attached: None,
+                    tried: false,
                 })
                 .collect(),
-            next: 0,
             waiting: None,
             shown: Vec::new(),
             decoding: None,
@@ -677,6 +924,53 @@ pub(crate) mod tests {
     /// Message `e1`'s pictures with one come: `cid`'s, `body` decoded.
     pub(crate) fn come(cid: &str, body: &[u8]) -> Pictures {
         come_as(cid, body, "image/png")
+    }
+
+    /// Message `e1`'s attachments, each `(name, body)` a PNG come and
+    /// decoded, in their places, its HTML page not shown.
+    pub(crate) fn attached_come(parts: &[(&str, &[u8])]) -> Pictures {
+        let names: Vec<&str> = parts.iter().map(|(name, _)| *name).collect();
+        let mut pictures = attached_asking(&names);
+        for (at, (_, body)) in parts.iter().enumerate() {
+            let blob = format!("a{at}");
+            assert_eq!(pictures.next_ask().unwrap().blob_id, blob);
+            assert_eq!(answer(&mut pictures, &blob, Some(body)), Some(true));
+        }
+        pictures
+    }
+
+    /// Message `e1`'s attachments `names`, PNGs `a0`, `a1` and on, asked
+    /// for in their places, none come, its HTML page not shown.
+    pub(crate) fn attached_asking(names: &[&str]) -> Pictures {
+        let mut pictures = asking(&[]);
+        pictures.html_shown = false;
+        attaching(pictures, names)
+    }
+
+    /// Message `e1`'s `cid:` part `cid`, a PNG `b1`, and its attachments
+    /// `names`, none come, its HTML page shown.
+    pub(crate) fn cid_and_attached(cid: &str, names: &[&str]) -> Pictures {
+        attaching(asking(&[("b1", cid)]), names)
+    }
+
+    /// `pictures` with the attachments `names` asked for after its own,
+    /// PNGs `a0`, `a1` and on in their places, none named by its HTML.
+    pub(crate) fn attaching(mut pictures: Pictures, names: &[&str]) -> Pictures {
+        for (at, name) in names.iter().enumerate() {
+            pictures.asked.push(Wanted {
+                blob_id: format!("a{at}"),
+                cid: String::new(),
+                content_type: "image/png".to_string(),
+                size: None,
+                attached: Some(Attached {
+                    at,
+                    name: name.to_string(),
+                    in_html: false,
+                }),
+                tried: false,
+            });
+        }
+        pictures
     }
 
     /// `come`, the part declared `kind`.
@@ -736,6 +1030,176 @@ pub(crate) mod tests {
         }
     }
 
+    /// A message's attachments that are pictures are each asked for once,
+    /// within `MAX_ATTACHMENT_BODY`: one of a type td-picture reads and a
+    /// size within it, an SVG within what td-svg reads, a blob twice
+    /// attached once. Its text shown, all are below it; its HTML page
+    /// shown, those its HTML names are its, fetched as its `cid:` parts
+    /// first, and the others below it; a blob fetched either way is not
+    /// fetched again.
+    #[test]
+    fn a_messages_attachments_that_are_pictures_are_asked_for() {
+        let named = |blob: &str, kind: &str, cid: Option<&str>, size: u64, name: &str| BodyPart {
+            name: Some(name.to_string()),
+            ..part(blob, kind, cid, Some(size))
+        };
+        let message = email(vec![
+            named("b-a", "image/png", Some("a@x"), 100, "logo.png"),
+            named("b-photo", "image/jpeg", None, 5 << 20, "photo.jpg"),
+            named("b-photo", "image/jpeg", None, 5 << 20, "again.jpg"),
+            named(
+                "b-huge",
+                "image/png",
+                None,
+                MAX_ATTACHMENT_BODY + 1,
+                "huge.png",
+            ),
+            named("b-doc", "application/pdf", None, 100, "doc.pdf"),
+            named("b-svg", "image/svg+xml", None, 2 << 20, "big.svg"),
+            part("b-anon", "image/gif", None, None),
+        ]);
+        let html = Some("<img src=cid:a@x>");
+        let below = |pictures: &Pictures| pictures.attachments().unwrap();
+        let place = |at: usize, name: &str| (at, name.to_string());
+        let mut text = Pictures::of(&message, html).unwrap();
+        assert_eq!(
+            below(&text),
+            [
+                place(0, "logo.png"),
+                place(1, "photo.jpg"),
+                place(2, "unnamed")
+            ]
+        );
+        let mut asked = Vec::new();
+        while let Some(blob) = text.next_ask().map(|part| part.blob_id.clone()) {
+            assert_eq!(text.limit(), MAX_ATTACHMENT_BODY);
+            assert_eq!(text.answered(&blob, None, 1.0), Answered::Next);
+            asked.push(blob);
+        }
+        assert_eq!(asked, ["b-a", "b-photo", "b-anon"]);
+        // Shown, the HTML page asks for nothing fetched already.
+        text.show_html(true);
+        assert_eq!(below(&text), [place(1, "photo.jpg"), place(2, "unnamed")]);
+        assert!(text.next_ask().is_none());
+
+        let mut page = Pictures::of(&message, html).unwrap();
+        page.show_html(true);
+        assert_eq!(page.next_ask().unwrap().blob_id, "b-a");
+        // Attached too, so fetched as an attachment whichever entry asks.
+        assert_eq!(page.limit(), MAX_ATTACHMENT_BODY);
+        assert_eq!(page.answered("b-a", None, 1.0), Answered::Next);
+        assert_eq!(page.next_ask().unwrap().blob_id, "b-photo");
+        assert_eq!(page.limit(), MAX_ATTACHMENT_BODY);
+        // The `cid:` parts and the attachments are counted apart: the
+        // HTML's sixteen icons crowd out no photo, and attachments its
+        // HTML names count once among the attachments.
+        let icons: Vec<BodyPart> = (0..MAX_PICTURES)
+            .map(|n| part(&format!("i{n}"), "image/gif", Some(&format!("i{n}")), None))
+            .collect();
+        let html: String = (0..MAX_PICTURES)
+            .map(|n| format!("<img src=cid:i{n}>"))
+            .collect();
+        let mut busy = email(icons.clone());
+        busy.html_body = Some(icons);
+        busy.attachments = Some(vec![named("b-photo", "image/jpeg", None, 100, "photo.jpg")]);
+        let crowded = Pictures::of(&busy, Some(&html)).unwrap();
+        assert_eq!(below(&crowded), [place(0, "photo.jpg")]);
+        let mut inline: Vec<BodyPart> = (0..8)
+            .map(|n| part(&format!("i{n}"), "image/gif", Some(&format!("i{n}")), None))
+            .collect();
+        inline.extend((0..4).map(|n| part(&format!("p{n}"), "image/jpeg", None, None)));
+        let mixed = Pictures::of(&email(inline), Some(&html)).unwrap();
+        assert_eq!(below(&mixed).len(), 12);
+        // Sixteen inline images among the attachments, as JMAP lists a
+        // related part's, crowd out no photo after them either.
+        let mut related: Vec<BodyPart> = (0..MAX_PICTURES)
+            .map(|n| part(&format!("i{n}"), "image/gif", Some(&format!("i{n}")), None))
+            .collect();
+        related.push(named("b-photo", "image/jpeg", None, 100, "photo.jpg"));
+        let mut inline = Pictures::of(&email(related), Some(&html)).unwrap();
+        inline.show_html(true);
+        assert_eq!(below(&inline), [place(MAX_PICTURES, "photo.jpg")]);
+        inline.show_html(false);
+        assert_eq!(below(&inline).len(), MAX_PICTURES + 1);
+        // Nor do sixteen photos before an inline image past MAX_BODY drop
+        // it: it is its blob's attachment still, fetched as one.
+        let mut photos: Vec<BodyPart> = (0..MAX_PICTURES)
+            .map(|n| part(&format!("p{n}"), "image/jpeg", None, None))
+            .collect();
+        photos.push(part(
+            "b-wide",
+            "image/png",
+            Some("wide"),
+            Some(MAX_BODY + 1),
+        ));
+        photos.push(part("b-17th", "image/jpeg", None, None));
+        let mut late = Pictures::of(&email(photos), Some("<img src=cid:wide>")).unwrap();
+        late.show_html(false);
+        let shown = below(&late);
+        assert_eq!(shown.len(), MAX_PICTURES + 1);
+        assert_eq!(shown.last(), Some(&place(MAX_PICTURES, "unnamed")));
+        late.show_html(true);
+        assert_eq!(late.next_ask().unwrap().blob_id, "b-wide");
+        assert_eq!(late.limit(), MAX_ATTACHMENT_BODY);
+        // No attachment that is a picture, no HTML naming one: none.
+        let none = email(vec![part("b-doc", "application/pdf", None, None)]);
+        assert!(Pictures::of(&none, None).is_none());
+    }
+
+    /// An attachment is decoded within its own limits: a PNG past a
+    /// `cid:` part's `MAX_BODY` is shown below the message, as the same
+    /// body named by `cid:` is not.
+    #[test]
+    fn an_attachment_is_decoded_within_its_own_limits() {
+        // Noise does not compress: its PNG is past 2 MiB.
+        let mut seed = 1u32;
+        let noise: Vec<u8> = (0..900 * 900 * 3)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (seed >> 16) as u8
+            })
+            .collect();
+        let big = td_png::encode_rgb8(900, 900, &noise).unwrap();
+        assert!(big.len() as u64 > MAX_BODY, "{}", big.len());
+        let below = attached_come(&[("noise.png", &big)]);
+        assert_eq!(below.count(), 1);
+        let mut named = asking(&[("b1", "n@x")]);
+        assert_eq!(named.next_ask().unwrap().blob_id, "b1");
+        assert_eq!(answer(&mut named, "b1", Some(&big)), Some(false));
+        // An attached JPEG is held to `ATTACHMENT_JPEG_WORK`, another
+        // format to the term.
+        let jpeg = limits(true, td_picture::Format::Jpeg);
+        assert_eq!(
+            (jpeg.body, jpeg.work),
+            (MAX_ATTACHMENT_BODY, ATTACHMENT_JPEG_WORK)
+        );
+        assert_eq!(limits(true, td_picture::Format::Png).work, TERM);
+        assert_eq!(limits(false, td_picture::Format::Jpeg), LIMITS);
+    }
+
+    /// An attachment's picture is named only by td-mail's own `src` for
+    /// its place, and a `cid:` picture only by its URL: the message's
+    /// HTML cannot name an attachment's.
+    #[test]
+    fn an_attachments_picture_is_named_by_its_place_alone() {
+        let png = png(4, 4);
+        let come = attached_come(&[("a.png", &png), ("b.png", &png)])
+            .come()
+            .unwrap();
+        let src = attachment_src(1).unwrap();
+        assert!(come.attached(&src).is_some());
+        assert!(come.of(Names::Attached, &src).is_some());
+        assert!(come.of(Names::Cid, &src).is_none());
+        assert!(come.attached(&attachment_src(2).unwrap()).is_none());
+        assert!(come.attached("cid:b.png").is_none());
+        let cid = super::tests::come("a@x", &png).come().unwrap();
+        assert!(cid.of(Names::Cid, "cid:a@x").is_some());
+        assert!(cid.of(Names::Attached, "cid:a@x").is_none());
+        assert!(cid
+            .of(Names::Attached, &attachment_src(0).unwrap())
+            .is_none());
+    }
+
     /// A `cid:` URL names a Content-ID by its scheme in any case and its
     /// rest percent-decoded, byte for byte.
     #[test]
@@ -752,14 +1216,17 @@ pub(crate) mod tests {
     }
 
     /// Only a part with a blob, a Content-ID, a type td-picture reads
-    /// and a size within the bound, named by a `cid:` URL in the HTML, is
-    /// asked for, once each Content-ID, at most `MAX_PICTURES`, from the
-    /// HTML body's parts and the attachments; a Content-ID left in angle
-    /// brackets is matched without them; HTML naming none asks for none.
+    /// and a size within the bound (an HTML body part's `MAX_BODY`, an
+    /// attachment's `MAX_ATTACHMENT_BODY`), named by a `cid:` URL in the
+    /// HTML, is asked for, once each Content-ID, at most `MAX_PICTURES`,
+    /// from the HTML body's parts and the attachments; a Content-ID left
+    /// in angle brackets is matched without them; HTML naming none asks
+    /// for none.
     #[test]
     fn only_the_pictures_the_html_names_are_asked_for() {
         let html = "<img src='cid:a%40x'><img src=\"CID:big\"><IMG src=cid:text>\
-                    <img src=cid:tiff><img src=cid:jpg><img src=cid:inline>";
+                    <img src=cid:tiff><img src=cid:jpg><img src=cid:inline>\
+                    <img src=cid:mid><img src=cid:bigin>";
         let mut email = email(vec![
             part("b-a", "image/png", Some("a@x"), Some(100)),
             part("b-a-again", "image/png", Some("a@x"), None),
@@ -767,11 +1234,20 @@ pub(crate) mod tests {
             part("b-text", "text/plain", Some("text"), None),
             part("b-tiff", "image/tiff", Some("tiff"), None),
             part("b-jpg", "IMAGE/JPG", Some("<jpg>"), None),
-            part("b-big", "image/png", Some("big"), Some(MAX_BODY + 1)),
+            part("b-mid", "image/png", Some("mid"), Some(MAX_BODY + 1)),
+            part(
+                "b-big",
+                "image/png",
+                Some("big"),
+                Some(MAX_ATTACHMENT_BODY + 1),
+            ),
             part("b-none", "image/png", None, None),
         ]);
-        email.html_body = Some(vec![part("b-inline", "image/gif", Some("inline"), None)]);
-        let pictures = Pictures::of(&email, html).unwrap();
+        email.html_body = Some(vec![
+            part("b-inline", "image/gif", Some("inline"), None),
+            part("b-bigin", "image/gif", Some("bigin"), Some(MAX_BODY + 1)),
+        ]);
+        let pictures = of_html(&email, html).unwrap();
         let asked: Vec<(&str, &str)> = pictures
             .asked
             .iter()
@@ -779,16 +1255,21 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(
             asked,
-            [("b-inline", "inline"), ("b-a", "a@x"), ("b-jpg", "jpg")]
+            [
+                ("b-inline", "inline"),
+                ("b-a", "a@x"),
+                ("b-jpg", "jpg"),
+                ("b-mid", "mid")
+            ]
         );
         assert!(pictures.of_email("e1") && !pictures.of_email("e2"));
-        assert!(Pictures::of(&email, "<img src='https://e.example/a'>").is_none());
+        assert!(of_html(&email, "<img src='https://e.example/a'>").is_none());
         // A `srcset` elsewhere asks for nothing.
-        assert!(Pictures::of(&email, "<img srcset='https://e.example/a 2x'>").is_none());
+        assert!(of_html(&email, "<img srcset='https://e.example/a 2x'>").is_none());
         // Nor does a `picture`'s source: its `img`'s `cid:` part alone.
         let picture = "<picture><source srcset='https://e.example/a 2x'>\
                        <img src='cid:a%40x'></picture>";
-        let asked: Vec<String> = Pictures::of(&email, picture)
+        let asked: Vec<String> = of_html(&email, picture)
             .unwrap()
             .asked
             .iter()
@@ -801,7 +1282,7 @@ pub(crate) mod tests {
         let html: String = (0..MAX_PICTURES + 4)
             .map(|n| format!("<img src=cid:p{n}>"))
             .collect();
-        let pictures = Pictures::of(&super::tests::email(many), &html).unwrap();
+        let pictures = of_html(&super::tests::email(many), &html).unwrap();
         assert_eq!(pictures.asked.len(), MAX_PICTURES);
     }
 
@@ -819,9 +1300,9 @@ pub(crate) mod tests {
             .collect();
         let email = email(parts);
         let started = std::time::Instant::now();
-        assert!(Pictures::of(&email, &hostile).is_none());
+        assert!(of_html(&email, &hostile).is_none());
         let many = "<img src=cid:c1 >".repeat(32 << 10);
-        assert_eq!(Pictures::of(&email, &many).unwrap().asked.len(), 1);
+        assert_eq!(of_html(&email, &many).unwrap().asked.len(), 1);
         // Quadratic, these took minutes; read once, well under a second
         // in a debug build.
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
@@ -915,7 +1396,7 @@ pub(crate) mod tests {
         let html = "<img src=cid:logo><img src=cid:mark>";
         let mut email = email(vec![part("b-logo", "image/svg+xml", Some("logo"), None)]);
         email.html_body = Some(vec![part("b-mark", "Image/SVG+XML", Some("mark"), None)]);
-        let mut pictures = Pictures::of(&email, html).unwrap();
+        let mut pictures = of_html(&email, html).unwrap();
         let asked: Vec<&str> = pictures.asked.iter().map(|p| p.cid.as_str()).collect();
         assert_eq!(asked, ["mark", "logo"]);
         for (blob, scale) in [("b-mark", 1.0), ("b-logo", 2.0)] {
@@ -945,6 +1426,7 @@ pub(crate) mod tests {
         let job = || Decode {
             body: svg(""),
             content_type: "image/svg+xml".to_string(),
+            attached: false,
             term: Budget::new(TERM).unwrap(),
             scale: 1.0,
             work: MESSAGE_PAINT_WORK,
@@ -964,6 +1446,7 @@ pub(crate) mod tests {
         let job = |reading| Decode {
             body: svg(""),
             content_type: "image/svg+xml".to_string(),
+            attached: false,
             term: Budget::new(TERM).unwrap(),
             scale: 1.0,
             work: MESSAGE_PAINT_WORK,
@@ -982,7 +1465,7 @@ pub(crate) mod tests {
             part("b-a", "image/svg+xml", Some("a"), None),
             part("b-b", "image/png", Some("b"), None),
         ]);
-        let mut pictures = Pictures::of(&message, html).unwrap();
+        let mut pictures = of_html(&message, html).unwrap();
         pictures.reading_left = 0;
         assert_eq!(pictures.next_ask().unwrap().blob_id, "b-b");
         assert!(pictures.next_ask().is_none());
@@ -1103,6 +1586,7 @@ pub(crate) mod tests {
         let job = |work| Decode {
             body: empty.to_vec(),
             content_type: "image/svg+xml".to_string(),
+            attached: false,
             term: Budget::new(TERM).unwrap(),
             scale: 1.0,
             work,
@@ -1117,11 +1601,11 @@ pub(crate) mod tests {
             part("b-b", "image/png", Some("b"), None),
             part("b-c", "image/svg+xml", Some("c"), None),
         ]);
-        let mut pictures = Pictures::of(&message, html).unwrap();
+        let mut pictures = of_html(&message, html).unwrap();
         pictures.paint_left = 0;
         assert_eq!(pictures.next_ask().unwrap().blob_id, "b-b");
         assert!(pictures.next_ask().is_none());
-        let mut pictures = Pictures::of(&message, html).unwrap();
+        let mut pictures = of_html(&message, html).unwrap();
         assert_eq!(pictures.next_ask().unwrap().blob_id, "b-a");
     }
 
@@ -1141,7 +1625,7 @@ pub(crate) mod tests {
             .iter()
             .map(|cid| part(&format!("b-{cid}"), "image/svg+xml", Some(cid), Some(mib)))
             .collect();
-        let mut pictures = Pictures::of(&email(parts), &html).unwrap();
+        let mut pictures = of_html(&email(parts), &html).unwrap();
         // No drawing: read and refused at once.
         let body = vec![b' '; mib as usize - 1024];
         let mut asked = Vec::new();
@@ -1181,7 +1665,7 @@ pub(crate) mod tests {
             part("b-b", "image/svg+xml", Some("b"), Some(most)),
             part("b-c", "image/png", Some("c"), Some(most + 1)),
         ]);
-        let pictures = Pictures::of(&message, html).unwrap();
+        let pictures = of_html(&message, html).unwrap();
         let asked: Vec<&str> = pictures.asked.iter().map(|p| p.blob_id.as_str()).collect();
         assert_eq!(asked, ["b-b", "b-c"]);
     }
@@ -1490,6 +1974,7 @@ pub(crate) mod tests {
                 let job = Decode {
                     body: body.clone().into_bytes(),
                     content_type: "image/svg+xml".to_string(),
+                    attached: false,
                     term: Budget::new(TERM).unwrap(),
                     scale: 1.0,
                     work: 1,

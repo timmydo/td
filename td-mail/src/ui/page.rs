@@ -4,18 +4,23 @@
 //! own parts (`pictures`), never a sheet or picture it names elsewhere;
 //! and above it td-mail's own text of the headers and the
 //! attachments, a page of its own the message's styles cannot reach,
-//! under a rule td-mail draws. The two scroll as one document. Both are
-//! made on td-mail's page thread (`ui::worker`) within one budget, made
-//! again when the body's size changes, laid out again there for the
-//! pictures that come while shown, and let go, or their making
-//! cancelled, by the view before it renders a text.
+//! under a rule td-mail draws. A message shown as its text with
+//! pictures to show is instead td-page's text page of that text
+//! (README.md, "Attachment pictures"). Below either, under a second
+//! rule, td-mail's own page of the attachments that are pictures (the
+//! band), which names them by place, never by the message's markup. All
+//! scroll as one document. They are made on td-mail's page thread
+//! (`ui::worker`) within one budget, made again when the body's size
+//! changes, laid out again there for the pictures that come while
+//! shown, and let go, or their making cancelled, by the view before it
+//! renders a text.
 
 use std::cell::RefCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use crate::ui::pictures::{self, Come, Pictures};
+use crate::ui::pictures::{self, Come, Names, Pictures};
 use crate::ui::worker::{self, Job, Pending, Taken};
 use td_alloc::{Budget, BudgetShared, BudgetString, BudgetVec};
 use td_page::fonts::Measure;
@@ -28,13 +33,13 @@ use td_page::view::{Pane, View};
 use td_ui::prose::{Faces, Metrics};
 use td_ui::raster::{Draw, Primitive, Rect, Scale, TextFamily, BORDER, PAPER};
 
-/// The pictures come that `tree`'s `img`s name by their `cid:` URLs, by
-/// node, charged to the page's `budget`, and how many: none when none is
-/// named or td-alloc refuses.
-fn set_of(tree: &Tree, budget: &Budget, pictures: &Come) -> Option<(Set, u32)> {
+/// The pictures come that `tree`'s `img`s name among `names`', by node,
+/// charged to the page's `budget`, and how many: none when none is named
+/// or td-alloc refuses.
+fn set_of(tree: &Tree, budget: &Budget, pictures: &Come, names: Names) -> Option<(Set, u32)> {
     let mut shown = BudgetVec::new(budget).ok()?;
     for &node in tree.pictures() {
-        let Some(inline) = tree.src(node).and_then(|src| pictures.named(src)) else {
+        let Some(inline) = tree.src(node).and_then(|src| pictures.of(names, src)) else {
             continue;
         };
         shown
@@ -49,12 +54,14 @@ fn set_of(tree: &Tree, budget: &Budget, pictures: &Come) -> Option<(Set, u32)> {
     ))
 }
 
-/// `page` laid again with the pictures come for its `img`s' `cid:` URLs;
-/// as it was when none is named. Refused with them, it is laid again
-/// without them at its rung; refused so, it steps down td-page's ladder.
+/// `page` laid again with the pictures come that its `img`s name among
+/// `names`'; as it was when none is named. Refused with them, it is laid
+/// again without them at its rung; refused so, it steps down td-page's
+/// ladder.
 fn with_pictures(
     page: Page,
     pictures: Option<&Come>,
+    names: Names,
     want: Want,
     measure: &mut Measure,
     cancel: &AtomicBool,
@@ -62,7 +69,7 @@ fn with_pictures(
     let Some(pictures) = pictures.filter(|pictures| pictures.count() > 0) else {
         return Ok(page);
     };
-    let Some((set, laid)) = set_of(&page.tree, &page.budget, pictures) else {
+    let Some((set, laid)) = set_of(&page.tree, &page.budget, pictures, names) else {
         return Ok(page);
     };
     let Page {
@@ -104,17 +111,87 @@ fn with_pictures(
     }
 }
 
+/// What a message's page shows, as the view hands it: its HTML, or its
+/// text, which td-mail lays as its own text page.
+#[derive(Clone, Copy, Debug)]
+pub enum Content<'a> {
+    Html(&'a str),
+    Text(&'a str),
+}
+
+/// `Content` as the page thread makes it: the HTML as far as td-mail
+/// reads it, or the text to the same limit, and whether either was cut
+/// there.
+enum Source {
+    Html { markup: String, cut: bool },
+    Text { text: String, cut: bool },
+}
+
+impl Source {
+    /// `content`'s copy for the page thread: none when td-alloc refuses.
+    fn of(content: Content) -> Option<Self> {
+        Some(match content {
+            Content::Html(html) => {
+                let markup = crate::compose::HTML_LIMITS.read(html);
+                Source::Html {
+                    markup: td_alloc::string(markup).ok()?,
+                    cut: markup.len() < html.len(),
+                }
+            }
+            Content::Text(text) => {
+                // Of the same bound as the HTML, so a text of HTML, as
+                // long as td-html renders it, is not copied whole.
+                let shown = crate::compose::HTML_LIMITS.read(text);
+                Source::Text {
+                    text: td_alloc::string(shown).ok()?,
+                    cut: shown.len() < text.len(),
+                }
+            }
+        })
+    }
+}
+
+/// The style of td-mail's own markup below a message: each attachment's
+/// name, then its picture within the body's width and 20 em, so a photo
+/// is seen whole and several share the fitted copies' term.
+const BAND_STYLE: &str = "<!doctype html><style>p{margin:1em 0 0.25em}\
+                          img{display:block;max-width:100%;max-height:20em}</style><body>";
+
+/// td-mail's own markup for the attachments `names`, in their places:
+/// each name escaped, then an `img` naming its picture
+/// (`pictures::attachment_src`), within `budget`.
+fn band_markup(names: &[(usize, String)], budget: &Budget) -> Option<BudgetString> {
+    let mut out = td_alloc::BudgetString::with_capacity(budget, BAND_STYLE.len()).ok()?;
+    out.try_push_str(BAND_STYLE).ok()?;
+    for (at, name) in names {
+        out.try_push_str("<p>").ok()?;
+        for c in name.chars() {
+            match c {
+                '&' => out.try_push_str("&amp;").ok()?,
+                '<' => out.try_push_str("&lt;").ok()?,
+                '>' => out.try_push_str("&gt;").ok()?,
+                c if c.is_control() => out.try_push(' ').ok()?,
+                c => out.try_push(c).ok()?,
+            }
+        }
+        out.try_push_str("</p><img alt=\"\" src=\"").ok()?;
+        out.try_push_str(&pictures::attachment_src(*at)?).ok()?;
+        out.try_push_str("\">").ok()?;
+    }
+    Some(out)
+}
+
 /// A message's pages to make on the page thread (`Paged::build`).
 pub struct MakeJob {
     key: String,
     head: String,
-    /// The HTML as far as td-mail reads it, and whether it was cut there.
-    markup: String,
-    cut: bool,
+    source: Source,
     rect: Rect,
     scale: Scale,
     faces: Option<Faces>,
     limit: usize,
+    /// The attachments shown below the message, by name in their places.
+    band: Vec<(usize, String)>,
     pictures: Option<Come>,
 }
 
@@ -123,41 +200,67 @@ impl MakeJob {
         Paged::build(
             &self.key,
             &self.head,
-            &self.markup,
-            self.cut,
+            &self.source,
             self.rect,
             self.scale,
             self.faces.as_ref(),
             self.limit,
+            &self.band,
             self.pictures.as_ref(),
             cancel,
         )
     }
 }
 
-/// A shown page to lay out again with the pictures come since, on the
-/// page thread, its old layout kept beside the new within the page's
-/// budget while the window paints it; refused so, the refusal.
+/// A shown message's HTML page, its band of attachments, or both, to lay
+/// out again with the pictures come since, on the page thread, their old
+/// layouts kept beside the new within the pages' budget while the window
+/// paints them; refused so, the refusal.
 pub struct LayJob {
-    again: Again,
+    page: Option<Again>,
+    band: Option<Again>,
     pictures: Come,
     faces: Option<Faces>,
     scale: Scale,
 }
 
+/// What a `LayJob` laid again: the HTML page, the band, or both.
+pub struct Relaid {
+    page: Option<Page>,
+    band: Option<Page>,
+}
+
+/// `again` laid with the pictures come that it names among `names`'.
+fn lay_again(
+    mut again: Again,
+    pictures: &Come,
+    names: Names,
+    measure: &mut Measure,
+    cancel: &AtomicBool,
+) -> Result<Page, Refusal> {
+    let (set, laid) =
+        set_of(&again.tree, &again.budget, pictures, names).ok_or(Refusal::Limit("memory"))?;
+    again.pictures = Some(set);
+    again.want = Want {
+        pictures: laid,
+        ..again.want
+    };
+    pipeline::again(again, measure, cancel)
+}
+
 impl LayJob {
-    pub fn run(self, cancel: &AtomicBool) -> Result<Page, Refusal> {
+    pub fn run(self, cancel: &AtomicBool) -> Result<Relaid, Refusal> {
         let metrics = Metrics::new(self.faces.as_ref(), self.scale);
         let mut measure = Measure::new(metrics, TextFamily::Sans);
-        let mut again = self.again;
-        let (set, laid) =
-            set_of(&again.tree, &again.budget, &self.pictures).ok_or(Refusal::Limit("memory"))?;
-        again.pictures = Some(set);
-        again.want = Want {
-            pictures: laid,
-            ..again.want
-        };
-        pipeline::again(again, &mut measure, cancel)
+        let page = self
+            .page
+            .map(|again| lay_again(again, &self.pictures, Names::Cid, &mut measure, cancel))
+            .transpose()?;
+        let band = self
+            .band
+            .map(|again| lay_again(again, &self.pictures, Names::Attached, &mut measure, cancel))
+            .transpose()?;
+        Ok(Relaid { page, band })
     }
 }
 
@@ -244,7 +347,8 @@ fn band(rect: Rect, top: i64, end: i64) -> Option<Rect> {
     })
 }
 
-/// A message shown as its pages: the head, a rule, then the page, laid
+/// A message shown as its pages: the head, a rule, then the page, and
+/// below it the band of its attachments' pictures when it has one, laid
 /// out for the body they fill and scrolled through it together.
 pub struct Paged {
     key: BudgetString,
@@ -254,6 +358,10 @@ pub struct Paged {
     line: i64,
     head: Page,
     page: Page,
+    /// td-mail's own page of the attachments' pictures, below the page.
+    band: Option<Page>,
+    /// The page is the message's text, not its HTML.
+    text: bool,
     /// The head's height, and the page's top, below the body's top in
     /// device pixels when scrolled to the top.
     head_height: i64,
@@ -272,13 +380,14 @@ pub struct Paged {
     /// A press named the link under it: its button held, td-ui reports no
     /// pointer, and the link stays named until the pointer is seen again.
     named: bool,
-    /// The HTML was longer than td-mail's input limit and cut at it.
+    /// The HTML, or the text, was longer than td-mail's input limit and
+    /// cut at it.
     cut: bool,
     /// How many of the message's pictures had come when it was made: one
     /// more come, it is made again.
     pictures: usize,
-    /// The limit the message's HTML was refused by at every rung, when it
-    /// was: td-mail's notice is shown in its place.
+    /// The limit the message's HTML was refused by at every rung, or its
+    /// text page by, when it was: td-mail's notice is shown in its place.
     pub refused: Option<&'static str>,
     measure: RefCell<Measure>,
     scratch: RefCell<Scratch>,
@@ -302,8 +411,38 @@ fn want(rect: Rect, scale: i64) -> Option<Want> {
 }
 
 impl Paged {
-    /// `build`'s pages for `html`, as far as td-mail reads it, on this
-    /// thread: the tests'.
+    /// `build`'s pages for `content`, as far as td-mail reads it, with
+    /// the attachments `band` below, on this thread: the tests'.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn make_with(
+        key: &str,
+        head: &str,
+        content: Content,
+        rect: Rect,
+        scale: Scale,
+        faces: Option<&Faces>,
+        limit: usize,
+        band: &[(usize, String)],
+        pictures: Option<&Pictures>,
+    ) -> Option<Self> {
+        let come = pictures.and_then(Pictures::come);
+        let cancel = AtomicBool::new(false);
+        Self::build(
+            key,
+            head,
+            &Source::of(content)?,
+            rect,
+            scale,
+            faces,
+            limit,
+            band,
+            come.as_ref(),
+            &cancel,
+        )
+    }
+
+    /// `make_with` for `html` and no attachments shown.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn make(
@@ -316,25 +455,22 @@ impl Paged {
         limit: usize,
         pictures: Option<&Pictures>,
     ) -> Option<Self> {
-        let markup = crate::compose::HTML_LIMITS.read(html);
-        let come = pictures.and_then(Pictures::come);
-        let cancel = AtomicBool::new(false);
-        Self::build(
+        Self::make_with(
             key,
             head,
-            markup,
-            markup.len() < html.len(),
+            Content::Html(html),
             rect,
             scale,
             faces,
             limit,
-            come.as_ref(),
-            &cancel,
+            &[],
+            pictures,
         )
     }
 
     /// The message whose view names it `key`: `head` as td-mail's text,
-    /// `markup` as its page (`cut` at td-mail's input limit), laid out for
+    /// `source` as its page (HTML cut at td-mail's input limit, or its
+    /// text), and the attachments `band` names below it, laid out for
     /// `rect` at `scale` over `faces` within a budget of `limit` bytes,
     /// with the `pictures` come. None when td-alloc refuses even the
     /// head's, or when `cancel` is raised.
@@ -342,12 +478,12 @@ impl Paged {
     fn build(
         key: &str,
         head: &str,
-        markup: &str,
-        cut: bool,
+        source: &Source,
         rect: Rect,
         scale: Scale,
         faces: Option<&Faces>,
         limit: usize,
+        band: &[(usize, String)],
         pictures: Option<&Come>,
         cancel: &AtomicBool,
     ) -> Option<Self> {
@@ -359,23 +495,51 @@ impl Paged {
         let mut measure = Measure::new(metrics, TextFamily::Sans);
         let head_page = pipeline::text_page(head, want, &mut measure, cancel, &budget).ok()?;
         let head_height = head_page.laid.as_deref().map_or(0, |laid| bottom(laid, s));
-        let page = BudgetString::copy(&budget, markup)
-            .ok()
-            .and_then(|markup| BudgetShared::new(&budget, markup).ok());
-        let made = match page {
-            Some(markup) => pipeline::markup_page(markup, want, &mut measure, cancel, &budget)
-                .and_then(|page| with_pictures(page, pictures, want, &mut measure, cancel)),
-            None => Err(Refusal::Limit("memory")),
+        let (made, cut, text) = match source {
+            Source::Html { markup, cut } => {
+                let page = BudgetString::copy(&budget, markup)
+                    .ok()
+                    .and_then(|markup| BudgetShared::new(&budget, markup).ok());
+                let made = match page {
+                    Some(markup) => pipeline::markup_page(
+                        markup,
+                        want,
+                        &mut measure,
+                        cancel,
+                        &budget,
+                    )
+                    .and_then(|page| {
+                        with_pictures(page, pictures, Names::Cid, want, &mut measure, cancel)
+                    }),
+                    None => Err(Refusal::Limit("memory")),
+                };
+                (made, *cut, false)
+            }
+            Source::Text { text, cut } => (
+                pipeline::text_page(text, want, &mut measure, cancel, &budget),
+                *cut,
+                true,
+            ),
         };
         let (page, refused) = match made {
             Ok(made) => (made, None),
             Err(Refusal::Limit(name)) => {
-                let notice = "This message's HTML is past what td-mail lays out; \
-                              h shows it as text.";
+                let notice = if text {
+                    "This message is past what td-mail lays out; \
+                     i shows it as text."
+                } else {
+                    "This message's HTML is past what td-mail lays out; \
+                     h shows it as text."
+                };
                 let own = pipeline::own_page(notice, want, &mut measure, cancel, &budget).ok()?;
                 (own, Some(name))
             }
             Err(Refusal::Cancelled) => return None,
+        };
+        // The band refused, the message is shown without it.
+        let band = match Self::band(band, want, &mut measure, pictures, cancel, &budget) {
+            Err(Refusal::Cancelled) => return None,
+            made => made.ok().flatten(),
         };
         Some(Self {
             key: BudgetString::copy(&budget, key).ok()?,
@@ -384,6 +548,8 @@ impl Paged {
             line,
             head: head_page,
             page,
+            band,
+            text,
             head_height,
             page_top: head_height + (2 * GAP + RULE) * s,
             y: 0,
@@ -403,6 +569,25 @@ impl Paged {
         })
     }
 
+    /// td-mail's own page of the attachments `names`, with their
+    /// `pictures` come: none when there are none.
+    fn band(
+        names: &[(usize, String)],
+        want: Want,
+        measure: &mut Measure,
+        pictures: Option<&Come>,
+        cancel: &AtomicBool,
+        budget: &Budget,
+    ) -> Result<Option<Page>, Refusal> {
+        if names.is_empty() {
+            return Ok(None);
+        }
+        let markup = band_markup(names, budget).ok_or(Refusal::Limit("memory"))?;
+        let markup = BudgetShared::new(budget, markup)?;
+        let page = pipeline::markup_page(markup, want, measure, cancel, budget)?;
+        with_pictures(page, pictures, Names::Attached, want, measure, cancel).map(Some)
+    }
+
     /// Whether it is the message `key` laid out for `rect` at `scale`.
     pub fn is(&self, key: &str, rect: Rect, scale: Scale) -> bool {
         self.key.as_str() == key
@@ -420,6 +605,23 @@ impl Paged {
     /// made whole: its styles left out, laid out as its text, refused, or
     /// its HTML cut at the input limit.
     pub fn note(&self) -> Option<String> {
+        if self.text {
+            let cut = crate::compose::HTML_LIMITS.input >> 10;
+            // td-page's cut of the text, when it cut it, is the earlier.
+            return match (self.refused, self.page.notes.shown.is_some(), self.cut) {
+                (Some(limit), _, _) => td_alloc::format(format_args!(
+                    "Message past td-mail's limits ({limit}); i: text"
+                ))
+                .ok(),
+                (None, true, _) => {
+                    td_alloc::string("Message cut where td-page lays text; i: text").ok()
+                }
+                (None, false, true) => {
+                    td_alloc::format(format_args!("Message past {cut} KiB not shown; i: text")).ok()
+                }
+                (None, false, false) => None,
+            };
+        }
         let notes = self.page.notes;
         let rung = if let Some(limit) = self.refused {
             Some(("HTML past td-mail's limits", limit))
@@ -451,14 +653,44 @@ impl Paged {
             .max(1)
     }
 
-    /// How far it scrolls: the head and the page, less the body.
+    /// How far it scrolls: the head, the page and the band, less the
+    /// body.
     fn most(&self) -> i64 {
+        let end = match self.band_laid() {
+            Some(band) => self.band_top() + bottom(band, self.scale),
+            None => self.band_top(),
+        };
+        (end - i64::from(self.rect.height)).max(0)
+    }
+
+    /// The band's top below the body's top when scrolled to the top, in
+    /// device pixels: below the page, a rule between.
+    fn band_top(&self) -> i64 {
         let page = self
             .page
             .laid
             .as_deref()
             .map_or(0, |laid| bottom(laid, self.scale));
-        (self.page_top + page - i64::from(self.rect.height)).max(0)
+        let below = self.page_top + page;
+        if self.band.is_some() {
+            below + (2 * GAP + RULE) * self.scale
+        } else {
+            below
+        }
+    }
+
+    fn band_laid(&self) -> Option<&Laid> {
+        self.band.as_ref()?.laid.as_deref()
+    }
+
+    /// Where the page's part of the window ends, as scrolled: at its own
+    /// end with the band below it, else with the body.
+    fn page_end(&self) -> i64 {
+        if self.band.is_some() {
+            self.rect.y - self.y + self.band_top() - (2 * GAP + RULE) * self.scale
+        } else {
+            i64::MAX
+        }
     }
 
     /// Scrolled by `lines` body lines; whether it moved.
@@ -493,7 +725,7 @@ impl Paged {
     /// The link under a window point, by its index among the page's
     /// links: on the page below the rule alone.
     pub fn link_at(&self, x: i64, y: i64) -> Option<usize> {
-        band(self.rect, self.page_y(), i64::MAX).filter(|page| page.contains(x, y))?;
+        band(self.rect, self.page_y(), self.page_end()).filter(|page| page.contains(x, y))?;
         let laid = self.page.laid.as_deref()?;
         // td-page's view of the page alone, scrolled so its frame is the
         // one `emit` paints it in.
@@ -666,9 +898,10 @@ impl Paged {
         }
     }
 
-    /// The body painted: paper, the head, the rule, then the page, each
-    /// clipped to its own band, so nothing the message lays out, wherever
-    /// it places it, reaches the head or the rule.
+    /// The body painted: paper, the head, the rule, the page, and below
+    /// a second rule the band of attachments, each clipped to its own
+    /// band, so nothing the message lays out, wherever it places it,
+    /// reaches the head, the band or either rule.
     pub fn emit(&self, damage: Rect, sink: &mut dyn FnMut(Draw)) {
         let Some(damage) = damage.intersection(self.rect) else {
             return;
@@ -683,7 +916,12 @@ impl Paged {
         let top = self.rect.y - self.y;
         let rule = top + self.head_height + GAP * self.scale;
         let inset = INSET * self.scale;
-        if let Some(line) = band(self.rect, rule, rule + RULE * self.scale) {
+        let band_top = self.band.as_ref().map(|_| top + self.band_top());
+        let band_rule = band_top.map(|band_top| band_top - (GAP + RULE) * self.scale);
+        for at in std::iter::once(rule).chain(band_rule) {
+            let Some(line) = band(self.rect, at, at + RULE * self.scale) else {
+                continue;
+            };
             let line = Rect {
                 x: line.x + inset,
                 width: u32::try_from(i64::from(line.width) - 2 * inset).unwrap_or(0),
@@ -704,16 +942,21 @@ impl Paged {
         else {
             return;
         };
+        let page_end = self.page_end();
         let parts = [
-            (&self.head, top, band(self.rect, top, rule)),
-            (
+            Some((&self.head, top, band(self.rect, top, rule))),
+            Some((
                 &self.page,
                 top + self.page_top,
-                band(self.rect, top + self.page_top, i64::MAX),
-            ),
+                band(self.rect, top + self.page_top, page_end),
+            )),
+            self.band
+                .as_ref()
+                .zip(band_top)
+                .map(|(page, at)| (page, at, band(self.rect, at, i64::MAX))),
         ];
         let link = self.shown_link();
-        for (index, (page, y, clip)) in parts.into_iter().enumerate() {
+        for (index, (page, y, clip)) in parts.into_iter().flatten().enumerate() {
             let (Some(laid), Some(clip)) = (page.laid.as_deref(), clip) else {
                 continue;
             };
@@ -764,6 +1007,8 @@ pub struct Held {
     beside: Option<Tried>,
     /// How long a frame waits for the pages it asks (`IN_FRAME`).
     in_frame: Duration,
+    /// The page shown last is the message's text, not its HTML.
+    text: bool,
 }
 
 impl Default for Held {
@@ -774,6 +1019,7 @@ impl Default for Held {
             asked: None,
             beside: None,
             in_frame: IN_FRAME,
+            text: false,
         }
     }
 }
@@ -807,7 +1053,7 @@ enum Asking {
     /// when they are the same frame's.
     Make(Pending<MakeJob, Option<Paged>>, Option<Place>),
     /// The shown page laid out again with `come` pictures.
-    Lay(Pending<LayJob, Result<Page, Refusal>>, usize),
+    Lay(Pending<LayJob, Result<Relaid, Refusal>>, usize),
 }
 
 fn frame(key: &str, rect: Rect, scale: Scale) -> Tried {
@@ -816,11 +1062,53 @@ fn frame(key: &str, rect: Rect, scale: Scale) -> Tried {
     (hasher.finish(), rect, scale.value())
 }
 
-/// Whether an `img` in `tree` names one of the pictures come.
-fn names_any(tree: &Tree, come: &Come) -> bool {
+/// How many of `tree`'s `img`s name one of the pictures come among
+/// `names`'.
+fn named(tree: &Tree, come: &Come, names: Names) -> usize {
     tree.pictures()
         .iter()
-        .any(|&node| tree.src(node).is_some_and(|src| come.named(src).is_some()))
+        .filter(|&&node| {
+            tree.src(node)
+                .is_some_and(|src| come.of(names, src).is_some())
+        })
+        .count()
+}
+
+/// Whether the pictures come name more of `page`'s `img`s among
+/// `names`' than its layout lays: only then is it laid again, so a
+/// picture for the band does not lay the message's page again, nor
+/// one for the page the band.
+fn wants_more(page: &Page, come: &Come, names: Names) -> bool {
+    let laid = page.laid.as_deref().map_or(0, |laid| laid.want.pictures);
+    u32::try_from(named(&page.tree, come, names)).map_or(true, |named| named > laid)
+}
+
+/// A shown page's parts to lay again, its old layout kept beside.
+fn again_of(page: &Page) -> Option<Again> {
+    let old = page.laid.as_ref()?.try_clone().ok()?;
+    let want = old.want;
+    Some(Again {
+        tree: page.tree.try_clone().ok()?,
+        markup: page
+            .markup
+            .as_ref()
+            .map(BudgetShared::try_clone)
+            .transpose()
+            .ok()?,
+        sheets: page
+            .sheets
+            .as_ref()
+            .map(BudgetShared::try_clone)
+            .transpose()
+            .ok()?,
+        rung: page.rung,
+        notes: page.notes,
+        budget: page.budget.try_clone().ok()?,
+        old: Some(old),
+        keep: true,
+        want,
+        pictures: None,
+    })
 }
 
 impl Held {
@@ -849,20 +1137,24 @@ impl Held {
     /// Asks the page thread for the pages for `key` at `rect` and `scale`,
     /// unless it holds them, has asked for them, or they were refused
     /// there. Pages for another frame are made whole, the old let go
-    /// first; for pictures come since, the shown page is laid out again,
-    /// shown meanwhile.
+    /// first; for pictures come since, the shown page or band is laid
+    /// out again, shown meanwhile. With `band`, the attachments among
+    /// `pictures` are shown below the page; the key names whether.
     #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         key: &str,
         head: &str,
-        html: &str,
+        content: Content,
         rect: Rect,
         scale: Scale,
         faces: Option<&Faces>,
         pictures: Option<&Pictures>,
+        band: bool,
     ) {
-        self.show_within(key, head, html, rect, scale, faces, BUDGET, pictures);
+        self.show_within(
+            key, head, content, rect, scale, faces, BUDGET, pictures, band,
+        );
     }
 
     /// `show` within a budget of `limit` bytes.
@@ -871,13 +1163,15 @@ impl Held {
         &mut self,
         key: &str,
         head: &str,
-        html: &str,
+        content: Content,
         rect: Rect,
         scale: Scale,
         faces: Option<&Faces>,
         limit: usize,
         pictures: Option<&Pictures>,
+        band: bool,
     ) {
+        self.text = matches!(content, Content::Text(_));
         let count = pictures.map_or(0, Pictures::count);
         let same = self.get().filter(|paged| paged.is(key, rect, scale));
         if same.is_some_and(|paged| paged.pictures == count) {
@@ -907,12 +1201,16 @@ impl Held {
         self.asked = None;
         let mut come = pictures.and_then(Pictures::come);
         if let Some(paged) = self.paged.as_mut().filter(|_| laid) {
-            // Pictures come that no `img` of the shown page names (a
-            // background's, a link's, or the page stepped down to its
-            // text) change nothing it lays.
-            let named = come
-                .as_ref()
-                .is_some_and(|come| names_any(&paged.page.tree, come));
+            // Pictures come that no `img` of the shown page or band names
+            // beyond those it lays (a background's, a link's, or the page
+            // stepped down to its text) change nothing it lays.
+            let named = come.as_ref().is_some_and(|come| {
+                wants_more(&paged.page, come, Names::Cid)
+                    || paged
+                        .band
+                        .as_ref()
+                        .is_some_and(|band| wants_more(band, come, Names::Attached))
+            });
             if !named {
                 paged.pictures = count;
                 return;
@@ -934,17 +1232,20 @@ impl Held {
             }
         }
         self.paged = None;
-        let markup = crate::compose::HTML_LIMITS.read(html);
         let job = (|| {
+            let band = match pictures.filter(|_| band) {
+                Some(pictures) => pictures.attachments()?,
+                None => Vec::new(),
+            };
             Some(MakeJob {
                 key: td_alloc::string(key).ok()?,
                 head: td_alloc::string(head).ok()?,
-                markup: td_alloc::string(markup).ok()?,
-                cut: markup.len() < html.len(),
+                source: Source::of(content)?,
                 rect,
                 scale,
                 faces: faces.cloned(),
                 limit,
+                band,
                 pictures: come.or_else(|| pictures.and_then(Pictures::come)),
             })
         })();
@@ -975,41 +1276,27 @@ impl Held {
         self.poll();
     }
 
-    /// Asks for the shown page laid out again with the pictures `come`.
+    /// Asks for the shown page, its band, or both, laid out again with
+    /// the pictures `come`: each that names one of them among its own.
     fn lay(
         &self,
         come: Come,
         faces: Option<&Faces>,
         scale: Scale,
-    ) -> Option<Pending<LayJob, Result<Page, Refusal>>> {
+    ) -> Option<Pending<LayJob, Result<Relaid, Refusal>>> {
         let paged = self.paged.as_ref()?;
-        let page = &paged.page;
-        let old = page.laid.as_ref()?.try_clone().ok()?;
-        let want = old.want;
-        let again = Again {
-            tree: page.tree.try_clone().ok()?,
-            markup: page
-                .markup
-                .as_ref()
-                .map(BudgetShared::try_clone)
-                .transpose()
-                .ok()?,
-            sheets: page
-                .sheets
-                .as_ref()
-                .map(BudgetShared::try_clone)
-                .transpose()
-                .ok()?,
-            rung: page.rung,
-            notes: page.notes,
-            budget: page.budget.try_clone().ok()?,
-            old: Some(old),
-            keep: true,
-            want,
-            pictures: None,
+        let page = if wants_more(&paged.page, &come, Names::Cid) {
+            Some(again_of(&paged.page)?)
+        } else {
+            None
+        };
+        let band = match paged.band.as_ref() {
+            Some(band) if wants_more(band, &come, Names::Attached) => Some(again_of(band)?),
+            _ => None,
         };
         let job = LayJob {
-            again,
+            page,
+            band,
             pictures: come,
             faces: faces.cloned(),
             scale,
@@ -1059,13 +1346,27 @@ impl Held {
                     Taken::Lost => Err(Refusal::Limit("lost")),
                 };
                 self.asked = None;
+                // Laid again from the pages still shown: each part's tree
+                // the shown one's.
+                let same = |new: &Option<Page>, old: Option<&Page>| match (new, old) {
+                    (None, _) => true,
+                    (Some(new), Some(old)) => BudgetShared::ptr_eq(&new.tree, &old.tree),
+                    (Some(_), None) => false,
+                };
                 let shown = self.paged.as_mut().filter(|paged| {
-                    laid.as_ref()
-                        .is_ok_and(|page| BudgetShared::ptr_eq(&page.tree, &paged.page.tree))
+                    laid.as_ref().is_ok_and(|relaid| {
+                        same(&relaid.page, Some(&paged.page))
+                            && same(&relaid.band, paged.band.as_ref())
+                    })
                 });
                 match (shown, laid) {
-                    (Some(paged), Ok(page)) => {
-                        paged.page = page;
+                    (Some(paged), Ok(relaid)) => {
+                        if let Some(page) = relaid.page {
+                            paged.page = page;
+                        }
+                        if let Some(band) = relaid.band {
+                            paged.band = Some(band);
+                        }
                         paged.pictures = come;
                         paged.y = paged.y.clamp(0, paged.most());
                     }
@@ -1077,6 +1378,58 @@ impl Held {
                 true
             }
         }
+    }
+
+    /// `show` for `html`, no attachments shown: the tests'.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_html(
+        &mut self,
+        key: &str,
+        head: &str,
+        html: &str,
+        rect: Rect,
+        scale: Scale,
+        faces: Option<&Faces>,
+        pictures: Option<&Pictures>,
+    ) {
+        self.show(
+            key,
+            head,
+            Content::Html(html),
+            rect,
+            scale,
+            faces,
+            pictures,
+            false,
+        );
+    }
+
+    /// `show_within` for `html`, no attachments shown: the tests'.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn show_html_within(
+        &mut self,
+        key: &str,
+        head: &str,
+        html: &str,
+        rect: Rect,
+        scale: Scale,
+        faces: Option<&Faces>,
+        limit: usize,
+        pictures: Option<&Pictures>,
+    ) {
+        self.show_within(
+            key,
+            head,
+            Content::Html(html),
+            rect,
+            scale,
+            faces,
+            limit,
+            pictures,
+            false,
+        );
     }
 
     /// Waits until the job asked, if one is, has answered, taking nothing.
@@ -1105,7 +1458,13 @@ impl Held {
     pub fn note(&self) -> Option<String> {
         match &self.paged {
             Some(paged) => paged.note(),
+            None if self.asked.is_some() && self.text => {
+                td_alloc::string("Laying out the message").ok()
+            }
             None if self.asked.is_some() => td_alloc::string("Laying out the HTML").ok(),
+            None if self.refused.is_some() && self.text => {
+                td_alloc::string("Message could not be laid out; i: text").ok()
+            }
             None if self.refused.is_some() => {
                 td_alloc::format(format_args!("HTML could not be laid out; h: text")).ok()
             }
@@ -1197,6 +1556,339 @@ mod tests {
         assert_eq!(rule.y, BODY.y + paged.head_height + GAP);
         assert_eq!(rule.height, RULE as u32);
         assert!(lowest_page_draw > rule.y, "{lowest_page_draw}");
+    }
+
+    /// A message's attachments are laid below its page, under a second
+    /// rule, as td-mail's own page: each named, its picture within the
+    /// body's width and 20 em, whether the page is the message's HTML or
+    /// its text. The message's HTML names none of them, and draws nothing
+    /// past its own end over them.
+    #[test]
+    fn a_messages_attachments_are_laid_below_its_page() {
+        use crate::ui::pictures::tests::{attached_come, png};
+        let one = Scale::default();
+        let come = attached_come(&[("tall.png", &png(40, 3000)), ("wide.png", &png(3000, 40))]);
+        let band = come.attachments().expect("names");
+        let make = |content, band: &[(usize, String)], pictures| {
+            Paged::make_with(
+                "m",
+                "Subject: Hi",
+                content,
+                BODY,
+                one,
+                None,
+                BUDGET,
+                band,
+                pictures,
+            )
+            .expect("made")
+        };
+        let texted = make(Content::Text("hello\nworld"), &band, Some(&come));
+        assert!(texted.text);
+        let height = |paged: &Paged| paged.band_laid().map(|laid| bottom(laid, 1));
+        let laid = height(&texted).expect("a band");
+        // The tall picture 320 CSS px high, the wide one the body's width.
+        assert!((320..600).contains(&laid), "{laid}");
+        let bare = height(&make(Content::Text("hello\nworld"), &band, None)).expect("a band");
+        assert!(bare + 300 < laid, "{bare} {laid}");
+        assert!(make(Content::Text("hello"), &[], Some(&come))
+            .band
+            .is_none());
+        let shown = text(&texted);
+        assert!(shown.contains("hello"), "{shown}");
+        assert!(shown.contains("tall.png"), "{shown}");
+        let mut rules = Vec::new();
+        texted.emit(BODY, &mut |draw| {
+            if let Primitive::Fill { rect, color } = draw.primitive {
+                if color == BORDER {
+                    rules.push(rect);
+                }
+            }
+        });
+        assert_eq!(rules.len(), 2, "{rules:?}");
+        assert_eq!(
+            rules.get(1).map(|rule| rule.y),
+            Some(BODY.y + texted.band_top() - GAP - RULE)
+        );
+
+        // HTML naming td-mail's own `src` lays no picture for it.
+        let src = crate::ui::pictures::attachment_src(0).expect("src");
+        let html = format!("<p>a<img src='{src}'>");
+        let page_end = |paged: &Paged| paged.band_top();
+        assert_eq!(
+            page_end(&make(Content::Html(&html), &band, Some(&come))),
+            page_end(&make(Content::Html(&html), &band, None))
+        );
+        // What the HTML lays past its own box is above the band, which
+        // begins below the page's overflow.
+        let over = "<div style='height:4px'><p style='margin-top:40px'>past its box</p></div>";
+        let paged = make(Content::Html(over), &band, Some(&come));
+        let shown = text(&paged);
+        assert!(shown.contains("past its box"), "{shown}");
+        assert!(shown.contains("tall.png"), "{shown}");
+        assert!(
+            paged.band_top() - paged.page_top > 40 + 2 * GAP + RULE,
+            "{} {}",
+            paged.band_top(),
+            paged.page_top
+        );
+    }
+
+    /// An attachment's name is td-mail's text: markup in it is escaped
+    /// and laid as text, a control character a space, so a name cannot
+    /// name a picture or add markup.
+    #[test]
+    fn an_attachments_name_is_escaped() {
+        let budget = Budget::new(1 << 20).expect("budget");
+        let hostile = "</p><img src=\"cid:a@x\">&amp;\u{7}.png".to_string();
+        let markup = band_markup(&[(0, hostile)], &budget).expect("markup");
+        let markup = markup.as_str();
+        let names = markup.strip_prefix(BAND_STYLE).expect("the style first");
+        assert_eq!(
+            names,
+            "<p>&lt;/p&gt;&lt;img src=\"cid:a@x\"&gt;&amp;amp; .png</p>\
+             <img alt=\"\" src=\"td-attachment:0\">"
+        );
+    }
+
+    /// The page's links are found on the page alone: none under the
+    /// band, though the page's last line is a link.
+    #[test]
+    fn no_page_link_is_found_over_the_band() {
+        use crate::ui::pictures::tests::{attached_come, png};
+        let come = attached_come(&[("a.png", &png(40, 40))]);
+        let band = come.attachments().expect("names");
+        let html = "<p><a href='https://e.example/1'>one</a>";
+        let paged = Paged::make_with(
+            "m",
+            "Subject: Hi",
+            Content::Html(html),
+            BODY,
+            Scale::default(),
+            None,
+            BUDGET,
+            &band,
+            Some(&come),
+        )
+        .expect("made");
+        assert!(point_on(&paged, 0).is_some());
+        let top = BODY.y + paged.band_top();
+        let bottom = BODY.y + i64::from(BODY.height);
+        for y in (top..bottom).step_by(2) {
+            for x in (BODY.x..BODY.x + i64::from(BODY.width)).step_by(4) {
+                assert_eq!(paged.link_at(x, y), None, "{x} {y}");
+            }
+        }
+    }
+
+    /// A picture for the band lays the band again, not the message's
+    /// HTML page; one for the page lays the page again, not the band.
+    #[test]
+    fn a_picture_lays_again_only_what_names_it() {
+        use crate::ui::pictures::tests::{answer, attaching, come, png};
+        let one = Scale::default();
+        // The page's `cid:` picture has come and is laid.
+        let mut pictures = attaching(come("logo@x", &png(40, 40)), &["a.png"]);
+        let html = "<p>see <img src='cid:logo@x'></p>";
+        let laid_of = |held: &Held| {
+            let paged = held.get().expect("shown");
+            (
+                paged.page.laid.as_deref().map(|laid| laid as *const Laid),
+                paged.band_laid().map(|laid| laid as *const Laid),
+            )
+        };
+        let mut held = Held::default();
+        let content = Content::Html(html);
+        held.show(
+            "m",
+            "Subject: Hi",
+            content,
+            BODY,
+            one,
+            None,
+            Some(&pictures),
+            true,
+        );
+        held.settle();
+        let (page, band) = laid_of(&held);
+        let blob = pictures.next_ask().expect("asked").blob_id.clone();
+        assert_eq!(
+            answer(&mut pictures, &blob, Some(&png(40, 200))),
+            Some(true)
+        );
+        held.show(
+            "m",
+            "Subject: Hi",
+            content,
+            BODY,
+            one,
+            None,
+            Some(&pictures),
+            true,
+        );
+        held.settle();
+        let (page_again, band_again) = laid_of(&held);
+        assert_eq!(page_again, page);
+        assert_ne!(band_again, band);
+        assert!(!wants_more(
+            &held.get().expect("shown").page,
+            &pictures.come().expect("come"),
+            Names::Cid
+        ));
+    }
+
+    /// A `cid:` picture that comes after the band's lays the message's
+    /// page again, not the band.
+    #[test]
+    fn a_cid_picture_lays_the_page_and_not_the_band_again() {
+        use crate::ui::pictures::tests::{answer, cid_and_attached, png};
+        let one = Scale::default();
+        let mut pictures = cid_and_attached("logo@x", &["a.png"]);
+        let content = Content::Html("<p>see <img src='cid:logo@x'></p>");
+        let laid_of = |held: &Held| {
+            let paged = held.get().expect("shown");
+            (
+                paged.page.laid.as_deref().map(|laid| laid as *const Laid),
+                paged.band_laid().map(|laid| laid as *const Laid),
+            )
+        };
+        // The attachment first, with the page not shown; then the page's.
+        pictures.show_html(false);
+        let blob = pictures.next_ask().expect("asked").blob_id.clone();
+        assert_eq!(
+            answer(&mut pictures, &blob, Some(&png(40, 200))),
+            Some(true)
+        );
+        pictures.show_html(true);
+        let mut held = Held::default();
+        held.show(
+            "m",
+            "Subject: Hi",
+            content,
+            BODY,
+            one,
+            None,
+            Some(&pictures),
+            true,
+        );
+        held.settle();
+        let (page, band) = laid_of(&held);
+        let blob = pictures.next_ask().expect("asked").blob_id.clone();
+        assert_eq!(blob, "b1");
+        assert_eq!(answer(&mut pictures, &blob, Some(&png(40, 40))), Some(true));
+        held.show(
+            "m",
+            "Subject: Hi",
+            content,
+            BODY,
+            one,
+            None,
+            Some(&pictures),
+            true,
+        );
+        held.settle();
+        let (page_again, band_again) = laid_of(&held);
+        assert_ne!(page_again, page);
+        assert_eq!(band_again, band);
+    }
+
+    /// A text page says when its text was cut at td-mail's input limit,
+    /// and that i shows it whole; one shown whole says nothing; one being
+    /// made says it is the message's, not HTML.
+    #[test]
+    fn a_text_page_says_when_its_text_is_cut() {
+        let one = Scale::default();
+        let make = |text| {
+            Paged::make_with(
+                "m",
+                "Subject: Hi",
+                Content::Text(text),
+                BODY,
+                one,
+                None,
+                BUDGET,
+                &[],
+                None,
+            )
+            .expect("made")
+        };
+        let long = "words of a long message ".repeat(30_000);
+        assert!(long.len() > crate::compose::HTML_LIMITS.input);
+        assert_eq!(
+            make(&long).note().as_deref(),
+            Some("Message past 512 KiB not shown; i: text")
+        );
+        // Lines past td-page's within 512 KiB pass the page's budget
+        // before td-page cuts them: refused, the text is in the pane.
+        let lines = "\n".repeat(2 * td_page::pipeline::MAX_TEXT_LINES + 2);
+        assert!(lines.len() > crate::compose::HTML_LIMITS.input);
+        assert_eq!(
+            make(&lines).note().as_deref(),
+            Some("Message past td-mail's limits (memory); i: text")
+        );
+        assert_eq!(make("short").note(), None);
+        let mut held = Held::default();
+        held.show(
+            "m",
+            "Subject: Hi",
+            Content::Text("short"),
+            BODY,
+            one,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(held.note().as_deref(), Some("Laying out the message"));
+        held.settle();
+        assert_eq!(held.note(), None);
+    }
+
+    /// Attachments' pictures that come while the band is shown lay the
+    /// band out again, the pages and their place kept.
+    #[test]
+    fn attachments_come_lay_the_band_again() {
+        use crate::ui::pictures::tests::{answer, attached_asking, png};
+        let one = Scale::default();
+        let mut pictures = attached_asking(&["a.png", "b.png"]);
+        let content = Content::Text("hello\nworld");
+        let mut held = Held::default();
+        held.show(
+            "m",
+            "Subject: Hi",
+            content,
+            BODY,
+            one,
+            None,
+            Some(&pictures),
+            true,
+        );
+        held.settle();
+        let first: *const Paged = held.get().expect("made");
+        let bare = held
+            .get()
+            .and_then(Paged::band_laid)
+            .map(|laid| bottom(laid, 1));
+        let blob = pictures.next_ask().expect("asked").blob_id.clone();
+        assert_eq!(
+            answer(&mut pictures, &blob, Some(&png(40, 200))),
+            Some(true)
+        );
+        held.show(
+            "m",
+            "Subject: Hi",
+            content,
+            BODY,
+            one,
+            None,
+            Some(&pictures),
+            true,
+        );
+        held.settle();
+        let paged = held.get().expect("laid again");
+        assert_eq!(paged as *const Paged, first);
+        assert_eq!(paged.pictures, 1);
+        let laid = paged.band_laid().map(|laid| bottom(laid, 1));
+        assert!(laid > bare, "{laid:?} {bare:?}");
     }
 
     /// A head of any length scrolls away with the page, so all of it can
@@ -1344,13 +2036,13 @@ mod tests {
         assert_eq!(make(Some(&elsewhere)).most(), bare.most());
 
         let mut held = Held::default();
-        held.show("m", "Subject: Hi", &html, BODY, one, None, None);
+        held.show_html("m", "Subject: Hi", &html, BODY, one, None, None);
         held.settle();
         assert!(held.get_mut().expect("made").step_link(true));
         assert!(held.get_mut().expect("made").scroll_lines(-1));
         let y = held.get().expect("made").y;
         assert!(y > 0);
-        held.show("m", "Subject: Hi", &html, BODY, one, None, Some(&tall));
+        held.show_html("m", "Subject: Hi", &html, BODY, one, None, Some(&tall));
         held.settle();
         let first: *const Paged = held.get().expect("made again");
         assert_eq!(
@@ -1358,7 +2050,7 @@ mod tests {
             Some((y, 1))
         );
         assert_eq!(held.get().and_then(Paged::shown_link), Some(0));
-        held.show("m", "Subject: Hi", &html, BODY, one, None, Some(&tall));
+        held.show_html("m", "Subject: Hi", &html, BODY, one, None, Some(&tall));
         held.settle();
         assert_eq!(held.get().map(|p| p as *const Paged), Some(first));
 
@@ -1371,7 +2063,7 @@ mod tests {
         assert_eq!(paged.shown_link(), Some(2));
         let both =
             crate::ui::pictures::tests::all_come(&[("a@x", &png(40, 3000)), ("b@x", &png(4, 4))]);
-        held.show("m", "Subject: Hi", &html, BODY, one, None, Some(&both));
+        held.show_html("m", "Subject: Hi", &html, BODY, one, None, Some(&both));
         held.settle();
         let paged = held.get_mut().expect("made again");
         assert_eq!(paged.pictures, 2);
@@ -1444,7 +2136,7 @@ mod tests {
     fn pages_are_made_on_the_page_thread_and_let_go_unseen() {
         let one = Scale::default();
         let mut held = Held::default();
-        held.show("m", "Subject: Hi", "<p>a", BODY, one, None, None);
+        held.show_html("m", "Subject: Hi", "<p>a", BODY, one, None, None);
         assert!(held.get().is_none());
         assert!(held.working());
         assert_eq!(held.note().as_deref(), Some("Laying out the HTML"));
@@ -1458,14 +2150,14 @@ mod tests {
         assert_eq!(held.note(), None);
 
         held.clear();
-        held.show("n", "Subject: Hi", "<p>b", BODY, one, None, None);
+        held.show_html("n", "Subject: Hi", "<p>b", BODY, one, None, None);
         held.clear();
         assert!(!held.working());
         assert!(!held.poll());
         assert!(held.get().is_none());
 
-        held.show("n", "Subject: Hi", "<p>b", BODY, one, None, None);
-        held.show("o", "Subject: Hi", "<p>c", BODY, one, None, None);
+        held.show_html("n", "Subject: Hi", "<p>b", BODY, one, None, None);
+        held.show_html("o", "Subject: Hi", "<p>c", BODY, one, None, None);
         held.settle();
         assert!(held.get().is_some_and(|paged| paged.is("o", BODY, one)));
     }
@@ -1485,10 +2177,10 @@ mod tests {
         );
         let tall = come("a@x", &png(40, 3000));
         let mut held = Held::default();
-        held.show("m", "Subject: Hi", &html, BODY, one, None, None);
+        held.show_html("m", "Subject: Hi", &html, BODY, one, None, None);
         held.settle();
         let bare = held.get().expect("made").most();
-        held.show("m", "Subject: Hi", &html, BODY, one, None, Some(&tall));
+        held.show_html("m", "Subject: Hi", &html, BODY, one, None, Some(&tall));
         assert!(held.working());
         assert_eq!(held.get().map(|paged| paged.pictures), Some(0));
         held.settle();
@@ -1512,7 +2204,7 @@ mod tests {
             }
         }
         let show = |held: &mut Held, pictures: Option<&Pictures>| {
-            held.show_within("m", "Subject: Hi", &html, BODY, one, None, high, pictures);
+            held.show_html_within("m", "Subject: Hi", &html, BODY, one, None, high, pictures);
         };
         let mut held = Held::default();
         show(&mut held, None);
@@ -1605,8 +2297,8 @@ mod tests {
         let laid = make(Some(&tall));
         assert_eq!(laid.most(), bare.most());
         let come = tall.come().expect("come");
-        assert!(!names_any(&laid.page.tree, &come));
-        assert!(set_of(&laid.page.tree, &laid.page.budget, &come).is_none());
+        assert_eq!(named(&laid.page.tree, &come, Names::Cid), 0);
+        assert!(set_of(&laid.page.tree, &laid.page.budget, &come, Names::Cid).is_none());
     }
 
     /// A `picture`'s sources are not td-mail's: one naming a remote
@@ -1626,7 +2318,7 @@ mod tests {
         // A 3000 px tall picture laid makes the page scroll.
         assert!(laid.most() > bare.most());
         let come = tall.come().expect("come");
-        assert!(names_any(&laid.page.tree, &come));
+        assert_eq!(named(&laid.page.tree, &come, Names::Cid), 1);
     }
 
     /// td-page's `MAX_PICTURES` counts an `img` with only a `srcset`, so
@@ -1678,13 +2370,13 @@ mod tests {
             "<p>words</p>".repeat(300)
         );
         let mut held = Held::default();
-        held.show("m", "Subject: Hi", &html, BODY, one, None, None);
+        held.show_html("m", "Subject: Hi", &html, BODY, one, None, None);
         held.settle();
         assert!(held.get_mut().expect("made").scroll_lines(5));
         let shown: *const Paged = held.get().expect("made");
         let y = held.get().expect("made").y;
         let background = come("a@x", &png(4, 4));
-        held.show(
+        held.show_html(
             "m",
             "Subject: Hi",
             &html,
@@ -1710,7 +2402,7 @@ mod tests {
             in_frame: Duration::from_secs(60),
             ..Held::default()
         };
-        held.show("m", "Subject: Hi", "<p>a", BODY, one, None, None);
+        held.show_html("m", "Subject: Hi", "<p>a", BODY, one, None, None);
         assert!(!held.working());
         assert!(held.get().is_some_and(|paged| paged.is("m", BODY, one)));
     }
@@ -1722,20 +2414,20 @@ mod tests {
     fn held_pages_are_kept_remade_refused_and_let_go() {
         let one = Scale::default();
         let mut held = Held::default();
-        held.show("m", "Subject: Hi", "<p>a", BODY, one, None, None);
+        held.show_html("m", "Subject: Hi", "<p>a", BODY, one, None, None);
         held.settle();
         let first: *const Paged = held.get().expect("made");
-        held.show("m", "Subject: Hi", "<p>a", BODY, one, None, None);
+        held.show_html("m", "Subject: Hi", "<p>a", BODY, one, None, None);
         held.settle();
         assert_eq!(held.get().map(|p| p as *const Paged), Some(first));
         let wider = Rect { width: 600, ..BODY };
-        held.show("m", "Subject: Hi", "<p>a", wider, one, None, None);
+        held.show_html("m", "Subject: Hi", "<p>a", wider, one, None, None);
         held.settle();
         assert!(held.get().is_some_and(|paged| paged.is("m", wider, one)));
         held.clear();
         assert!(held.get().is_none());
         assert_eq!(held.note(), None);
-        held.show_within("m", "Subject: Hi", "<p>a", BODY, one, None, 1024, None);
+        held.show_html_within("m", "Subject: Hi", "<p>a", BODY, one, None, 1024, None);
         held.settle();
         assert!(held.get().is_none());
         assert_eq!(
@@ -1743,10 +2435,10 @@ mod tests {
             Some("HTML could not be laid out; h: text")
         );
         // The same frame is not tried again, even with the room for it.
-        held.show("m", "Subject: Hi", "<p>a", BODY, one, None, None);
+        held.show_html("m", "Subject: Hi", "<p>a", BODY, one, None, None);
         held.settle();
         assert!(held.get().is_none());
-        held.show("m", "Subject: Hi", "<p>a", wider, one, None, None);
+        held.show_html("m", "Subject: Hi", "<p>a", wider, one, None, None);
         held.settle();
         assert!(held.get().is_some());
         assert_eq!(held.note(), None);
