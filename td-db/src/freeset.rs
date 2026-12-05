@@ -22,7 +22,6 @@ use crate::bytes::{put, u64_at};
 use crate::error::{Error, BUSY_GROUP_ALLOCS, BUSY_RELEASES};
 use crate::io::Storage;
 use crate::layout::{read_block, seal, write_block, Block, Header, Kind, Pointer, BLOCK};
-use std::collections::VecDeque;
 
 /// Blocks one bitmap page describes: 65,152.
 pub const BITS_PER_PAGE: u64 = ((BLOCK - Header::LEN) * 8) as u64;
@@ -88,7 +87,7 @@ pub struct FreeSet {
     dirty_pages: Bits,
     pages: Vec<Pointer>,
     index: Pointer,
-    releases: VecDeque<Release>,
+    releases: Vec<Release>,
     /// No grid block below this is clear in `busy`.
     low: u64,
     /// While a writer group is marked: every block `alloc_low` gave it.
@@ -160,7 +159,7 @@ impl FreeSet {
             dirty_pages: Bits::new(0)?,
             pages: Vec::new(),
             index: Pointer::NULL,
-            releases: VecDeque::new(),
+            releases: Vec::new(),
             low: 0,
             allocs: Vec::new(),
             marked: None,
@@ -205,7 +204,7 @@ impl FreeSet {
             dirty_pages,
             pages: pointers,
             index: Pointer::NULL,
-            releases: td_alloc::with_capacity(RELEASE_RUNS)?.into(),
+            releases: td_alloc::with_capacity(RELEASE_RUNS)?,
             low: grid_first,
             allocs: td_alloc::with_capacity(GROUP_ALLOCS)?,
             marked: None,
@@ -448,7 +447,7 @@ impl FreeSet {
             return Err(Error::Invalid("free set mark"));
         }
         while self.releases.len() > mark.releases {
-            let Some(r) = self.releases.pop_back() else {
+            let Some(r) = self.releases.pop() else {
                 break;
             };
             for b in r.start..r.start + u64::from(r.blocks) {
@@ -637,7 +636,9 @@ impl FreeSet {
         if self.releases.len() >= self.release_cap {
             return Err(Error::Busy(BUSY_RELEASES));
         }
-        td_alloc::push_back(
+        // The free set reserves every release slot when the store opens.
+        td_alloc::push_in(
+            &td_alloc::Alloc::new(0),
             &mut self.releases,
             Release {
                 start,
@@ -1216,16 +1217,25 @@ mod tests {
     #[test]
     fn release_queue_is_bounded() {
         let mut f = FreeSet::new(RELEASE_RUNS as u64 + 100, 10).unwrap();
-        for _ in 0..RELEASE_RUNS {
-            let b = f.alloc_low().unwrap();
-            f.release(b, 1, 1, 1).unwrap();
-        }
+        let slots = (f.releases.as_ptr(), f.releases.capacity());
+        td_alloc::with_reservation_limit(0, || {
+            for _ in 0..RELEASE_RUNS {
+                let b = f.alloc_low().unwrap();
+                f.release(b, 1, 1, 1).unwrap();
+            }
+        });
+        assert_eq!((f.releases.as_ptr(), f.releases.capacity()), slots);
         let b = f.alloc_low().unwrap();
         assert_eq!(
             f.release(b, 1, 1, 1),
             Err(Error::Busy("release queue full"))
         );
         assert!(f.is_live(b));
+        td_alloc::with_reservation_limit(0, || {
+            assert_eq!(f.reclaim(1, 1, u64::MAX), RELEASE_RUNS as u64);
+            f.release(b, 1, 2, 2).unwrap();
+        });
+        assert_eq!((f.releases.as_ptr(), f.releases.capacity()), slots);
     }
 
     #[test]
