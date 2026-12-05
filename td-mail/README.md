@@ -1048,13 +1048,19 @@ cargo clippy
 cargo fmt -- --check
 ```
 
-The window's one native case, `tests/control_process.rs`, launches
-td-mail offline under the real headless td-compositor with its home,
-state and configuration in a private directory, composes with `c`,
+The window's native cases, `tests/control_process.rs`, launch td-mail
+under the real headless td-compositor with its home, state and
+configuration in a private directory. One, offline, composes with `c`,
 attaches with C-S-a, a filter and Return in the finder, saves
 with C-s, and reads the draft, its tag and the sidecar's copy back
 from disk; td-mail has no control socket, so the files are the oracle.
-It is `#[ignore]`d for plain `cargo test`; `ready` runs it, and so does:
+The other connects to the CLI tests' mock JMAP server through a mock
+fetch service, opens the inbox and its newest message with Return, and
+reads the window back from the compositor's capture: the message's
+attached PNG must cover its own size in its colour, so a picture laid
+but not drawn fails it. Set `TD_MAIL_TEST_SHOTS` to a directory to keep
+what it captured as PNGs. They are `#[ignore]`d for plain
+`cargo test`; `ready` runs them, and so does:
 
 ```bash
 target/release/td-builder gate-crates native-compositor --manifest-path td-mail/Cargo.toml

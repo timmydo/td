@@ -2222,7 +2222,7 @@ td-mail/src/submit.rs	unchecked-growth-or-clone	30
 td-mail/src/testing.rs	allocating-conversion	1
 td-mail/src/testing.rs	allocation-macro	1
 td-mail/src/ui/frame.rs	allocating-constructor	1
-td-mail/src/ui/frame.rs	allocating-conversion	10
+td-mail/src/ui/frame.rs	allocating-conversion	9
 td-mail/src/ui/frame.rs	allocation-macro	2
 td-mail/src/ui/frame.rs	unchecked-growth-or-clone	7
 td-mail/src/ui/mod.rs	allocating-conversion	29

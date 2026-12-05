@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2021"
 description = "td's JMAP mail client in a td-ui window: mailbox/thread reading, triage rules, retention, spam scoring, and an NDJSON CLI"
 license = "MIT"
-# `tests/mock_jmap.rs` and `tests/mock_fetch.rs` are helper modules of the one
-# integration test, not test binaries of their own.
+# `tests/mock_jmap.rs` and `tests/mock_fetch.rs` are helper modules of the
+# integration and native tests, not test binaries of their own.
 autotests = false
 
 [[bin]]
@@ -24,8 +24,9 @@ path = "tests/control_process.rs"
 
 [package.metadata.td-gate]
 clippy-all-targets = true
-# td-mail is a live Wayland client; its native case launches it offline
-# under the real headless td-compositor (tests/control_process.rs). This
+# td-mail is a live Wayland client; its native cases launch it, offline
+# or against the mock JMAP server, under the real headless td-compositor
+# (tests/control_process.rs). This
 # opt-in builds that binary for the gate and adds it as a test-only reader
 # dependency.
 native-compositor-tests = true

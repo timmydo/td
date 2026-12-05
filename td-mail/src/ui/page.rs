@@ -30,6 +30,7 @@ use td_page::paint::{self, Frame, Marks, Scratch};
 use td_page::pipeline::{self, Again, Page, Refusal};
 use td_page::tree::Tree;
 use td_page::view::{Pane, View};
+use td_ui::picture::Fitted;
 use td_ui::prose::{Faces, Metrics};
 use td_ui::raster::{Draw, Primitive, Rect, Scale, TextFamily, BORDER, PAPER};
 
@@ -726,6 +727,12 @@ impl Paged {
         self.band.as_ref()?.laid.as_deref()
     }
 
+    /// How many pictures the band lays, when it has one: the tests'.
+    #[cfg(test)]
+    pub fn band_pictures(&self) -> Option<u32> {
+        self.band_laid().map(|laid| laid.want.pictures)
+    }
+
     /// Where the page's part of the window ends, as scrolled: at its own
     /// end with the band below it, else with the body.
     fn page_end(&self) -> i64 {
@@ -999,7 +1006,11 @@ impl Paged {
                 .map(|(page, at)| (page, at, band(self.rect, at, i64::MAX))),
         ];
         let link = self.shown_link();
-        for (index, (page, y, clip)) in parts.into_iter().flatten().enumerate() {
+        // Each part by its place, which tags its pictures (`picture_scaled`).
+        for (index, part) in parts.into_iter().enumerate() {
+            let Some((page, y, clip)) = part else {
+                continue;
+            };
             let (Some(laid), Some(clip)) = (page.laid.as_deref(), clip) else {
                 continue;
             };
@@ -1024,6 +1035,22 @@ impl Paged {
                 y,
                 scale: self.scale,
             };
+            // Each part's pictures are named by its own layout's ids:
+            // tagged with the part, so `picture` finds them in it.
+            let mut tagged = |draw: Draw| match draw.primitive {
+                Primitive::Image { id, rect } => {
+                    let tagged = id
+                        .checked_mul(PARTS)
+                        .and_then(|id| id.checked_add(index as u64));
+                    if let Some(id) = tagged {
+                        sink(Draw {
+                            primitive: Primitive::Image { id, rect },
+                            ..draw
+                        });
+                    }
+                }
+                _ => sink(draw),
+            };
             paint::paint(
                 laid,
                 &mut measure,
@@ -1031,11 +1058,38 @@ impl Paged {
                 damage,
                 &marks,
                 &mut scratch,
-                sink,
+                &mut tagged,
             );
         }
     }
+
+    /// Hands `with` the fitted picture an `Image` draw `emit` emitted
+    /// names, from the head, the page or the band as its id is tagged,
+    /// and the whole multiple of its size it is drawn at, each of its
+    /// pixels that many device pixels across.
+    pub fn picture_scaled(&self, id: u64, with: &mut dyn FnMut(&Fitted, usize)) {
+        let laid = match id % PARTS {
+            0 => self.head.laid.as_deref(),
+            1 => self.page.laid.as_deref(),
+            2 => self.band_laid(),
+            _ => None,
+        };
+        if let Some((fitted, factor)) = laid.and_then(|laid| laid.fitted_by(id / PARTS)) {
+            with(fitted, factor);
+        }
+    }
+
+    /// `picture_scaled` at its fitted size, as td-ui's composition draws
+    /// one: the tests'.
+    #[cfg(test)]
+    pub fn picture(&self, id: u64, with: &mut dyn FnMut(&Fitted)) {
+        self.picture_scaled(id, &mut |fitted, _| with(fitted));
+    }
 }
+
+/// The parts `Paged::emit` paints, head, page and band, by which it
+/// tags each picture's id.
+const PARTS: u64 = 3;
 
 /// A view's pages while its body is one, the pages asked of the page
 /// thread, and the frame they were last refused for, which is not tried
@@ -1590,6 +1644,9 @@ mod tests {
         fn emit(&self, damage: Rect, sink: &mut dyn FnMut(Draw)) {
             self.0.emit(damage, sink);
         }
+        fn picture(&self, id: u64, with: &mut dyn FnMut(&Fitted)) {
+            self.0.picture(id, with);
+        }
     }
 
     fn text(paged: &Paged) -> String {
@@ -1726,6 +1783,106 @@ mod tests {
             paged.band_top(),
             paged.page_top
         );
+    }
+
+    /// How many pixels of a painted `paged` are the test PNG's colour.
+    fn painted_picture(paged: &Paged) -> usize {
+        let frame = td_ui::driven::paint(&Shown(paged)).expect("painted");
+        frame
+            .rgb
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .filter(|pixel| **pixel == [40, 90, 160])
+            .count()
+    }
+
+    /// The band's pictures are painted, as a `cid:` picture on the page
+    /// is.
+    #[test]
+    fn the_bands_pictures_are_painted() {
+        use crate::ui::pictures::tests::{attached_come, come, png};
+        let one = Scale::default();
+        let cid = Paged::make(
+            "m",
+            "Subject: Hi",
+            "<p>see <img src='cid:a@x'>",
+            BODY,
+            one,
+            None,
+            BUDGET,
+            Some(&come("a@x", &png(160, 120))),
+        )
+        .expect("made");
+        assert!(
+            painted_picture(&cid) > 160 * 100,
+            "{}",
+            painted_picture(&cid)
+        );
+        let pictures = attached_come(&[("photo.png", &png(160, 120))]);
+        let band = pictures.attachments().expect("names");
+        let paged = Paged::make_with(
+            "m",
+            "Subject: Hi",
+            Content::Text("A photo from the trip."),
+            BODY,
+            one,
+            None,
+            BUDGET,
+            &band,
+            Some(&pictures),
+        )
+        .expect("made");
+        assert_eq!(paged.band_pictures(), Some(1));
+        assert!(
+            painted_picture(&paged) > 160 * 100,
+            "{}",
+            painted_picture(&paged)
+        );
+    }
+
+    /// At a scale of 2 a picture laid at twice its pixels is drawn so,
+    /// filling its box, as the window draws it (`frame::paint`): more
+    /// than its own pixels' worth of the window is its colour.
+    #[test]
+    fn a_picture_is_drawn_at_the_multiple_it_is_laid_at() {
+        use crate::ui::pictures::tests::{attached_come, png};
+        use td_ui::raster::Raster;
+        let two = Scale::new(2).expect("scale");
+        let pictures = attached_come(&[("photo.png", &png(160, 120))]);
+        let band = pictures.attachments().expect("names");
+        let paged = Paged::make_with(
+            "m",
+            "Subject: Hi",
+            Content::Text("hi"),
+            BODY,
+            two,
+            None,
+            BUDGET,
+            &band,
+            Some(&pictures),
+        )
+        .expect("made");
+        let surface = Surface::new(640, 480, two).expect("surface");
+        let font = td_ui::font::pinned().expect("face");
+        let stride = 640 * 4;
+        let mut pixels = vec![0u8; stride * 480];
+        let mut raster = Raster::new(&mut pixels, &font, surface, stride).expect("raster");
+        paged.emit(surface.bounds(), &mut |draw| match draw.primitive {
+            Primitive::Image { id, rect } => paged.picture_scaled(id, &mut |fitted, factor| {
+                raster.image_scaled(draw.clip, rect, fitted, factor)
+            }),
+            _ => raster.draw(draw),
+        });
+        drop(raster);
+        let rgb = td_ui::raster::rgb(&pixels, surface, stride).expect("rgb");
+        let drawn = rgb
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .filter(|pixel| **pixel == [40, 90, 160])
+            .count();
+        assert!(drawn > 2 * 160 * 120, "{drawn}");
     }
 
     /// An attachment's name is td-mail's text: markup in it is escaped

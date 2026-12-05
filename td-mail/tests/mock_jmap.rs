@@ -106,6 +106,8 @@ struct MockState {
     lost: Vec<String>,
     /// The reply to the request being served is to be lost.
     lose_answer: bool,
+    /// Blobs served as they are: each id and its bytes.
+    pictures: Vec<(String, Vec<u8>)>,
 }
 
 impl MockState {
@@ -267,6 +269,7 @@ impl MockState {
             creation_refs: HashMap::new(),
             lost: Vec::new(),
             lose_answer: false,
+            pictures: Vec::new(),
         }
     }
 
@@ -790,6 +793,48 @@ impl MockJmapServer {
         }
     }
 
+    /// A plain message, the inbox's newest and unread, from Carol with
+    /// `subject`, whose one attachment, `name`, is the PNG `png`, served
+    /// at its blob as it is, and counted in the inbox. There is one such
+    /// message: seeded again, it is replaced.
+    #[allow(dead_code)]
+    pub fn seed_picture(&self, subject: &str, name: &str, png: Vec<u8>) {
+        let mut state = self.state.lock().unwrap();
+        let record = EmailRecord {
+            id: "email-pic".to_string(),
+            thread_id: "thread-pic".to_string(),
+            from_name: Some("Carol".to_string()),
+            from_email: "carol@example.com".to_string(),
+            subject: subject.to_string(),
+            body: "A photo from the trip.".to_string(),
+            received_at: "2026-01-01T09:00:00Z".to_string(),
+            mailbox_id: "mbox-inbox".to_string(),
+            is_read: false,
+            is_draft: false,
+            attachments: vec![json!({
+                "partId": "2",
+                "blobId": "blob-pic",
+                "type": "image/png",
+                "name": name,
+                "size": png.len()
+            })],
+            message_id: None,
+        };
+        let new = state.emails.insert(record.id.clone(), record).is_none();
+        state.pictures.retain(|(id, _)| id != "blob-pic");
+        state.pictures.push(("blob-pic".to_string(), png));
+        let inbox = state
+            .mailboxes
+            .iter_mut()
+            .find(|mailbox| mailbox.get("id").and_then(Value::as_str) == Some("mbox-inbox"));
+        if let Some(inbox) = inbox.filter(|_| new) {
+            for key in ["totalEmails", "unreadEmails"] {
+                let count = inbox.get(key).and_then(Value::as_u64).unwrap_or(0);
+                inbox.insert(key, json!(count + 1));
+            }
+        }
+    }
+
     #[allow(dead_code)]
     pub fn read_only(&self) {
         self.state.lock().unwrap().read_only = true;
@@ -1113,7 +1158,16 @@ impl MockJmapServer {
         let segments: Vec<&str> = path_no_query.split('/').collect();
         // segments: ["", "download", accountId, blobId, name]
         let blob_id = segments.get(3).copied().unwrap_or("");
-        if blob_id == "blob-att-001" {
+        let picture = state
+            .lock()
+            .unwrap()
+            .pictures
+            .iter()
+            .find(|(id, _)| id == blob_id)
+            .map(|(_, bytes)| bytes.clone());
+        if let Some(bytes) = picture {
+            ("200 OK".to_string(), bytes)
+        } else if blob_id == "blob-att-001" {
             let fake_pdf_content = b"%PDF-1.4 fake test content for blob-att-001";
             ("200 OK".to_string(), fake_pdf_content.to_vec())
         } else if let Some(email_id) = blob_id.strip_prefix("blob-raw-") {

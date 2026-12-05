@@ -2232,6 +2232,38 @@ mod tests {
         assert_eq!(asked_pictures(&cmd_rx), asked("blob-4"));
     }
 
+    /// A plain message's photo, come after its page is shown, is laid in
+    /// the band below it, as the window lays the view each frame.
+    #[test]
+    fn a_photo_come_after_the_page_is_laid_in_the_band() {
+        let (mut view, cmd_rx, mut email) = cid_view(true);
+        email.html_body = None;
+        email.attachments = Some(vec![BodyPart {
+            part_id: "9".to_string(),
+            blob_id: Some("blob-9".to_string()),
+            r#type: Some("image/png".to_string()),
+            name: Some("photo.png".to_string()),
+            size: Some(641),
+            cid: None,
+        }]);
+        view.on_response(&BackendResponse::EmailBody {
+            id: "e1".to_string(),
+            result: Box::new(Ok(email)),
+        });
+        assert_eq!(asked_pictures(&cmd_rx), asked("blob-9"));
+        assert!(held(&mut view));
+        let band = |view: &EmailView| {
+            view.page()
+                .and_then(Held::get)
+                .and_then(Paged::band_pictures)
+        };
+        assert_eq!(band(&view), Some(0));
+        let png = crate::ui::pictures::tests::png(160, 120);
+        assert!(picture_came(&mut view, "e1", "blob-9", &png));
+        assert!(held(&mut view));
+        assert_eq!(band(&view), Some(1));
+    }
+
     /// The view's pages, laid out for `RECT` as the session lays them.
     fn held(view: &mut EmailView) -> bool {
         view.lay_out_page(Some(RECT), Scale::default(), None);

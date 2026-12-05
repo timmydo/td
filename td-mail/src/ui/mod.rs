@@ -2690,7 +2690,7 @@ impl Handler for Session {
                 chooser: self.chooser.as_ref().map(|chooser| &chooser.finder),
                 menu: self.menu.as_ref(),
             };
-            frame::paint(raster, &frame)?;
+            frame::paint(raster, &frame);
         }
         self.dirty = false;
         Ok(())
@@ -4286,6 +4286,76 @@ mod frame_tests {
             })
             .unwrap();
         session.poll(0);
+    }
+
+    /// The window draws a message's pictures, as `Handler::paint` paints
+    /// it: a `cid:` picture on its page and an attached photo in the band
+    /// below, each in its own colour, so neither is taken for the other,
+    /// and at a scale of 2 each covers its box, twice its pixels a side.
+    #[test]
+    fn the_window_draws_a_messages_pictures_at_their_multiple() {
+        const LOGO: [u8; 3] = [210, 40, 30];
+        const PHOTO: [u8; 3] = [30, 160, 60];
+        let (mut session, cmd_rx, resp_tx) = session(false);
+        let part = |id: &str, name: &str, cid: Option<&str>| crate::jmap::types::BodyPart {
+            part_id: id.to_string(),
+            blob_id: Some(format!("blob-{id}")),
+            r#type: Some("image/png".to_string()),
+            name: Some(name.to_string()),
+            size: Some(100),
+            cid: cid.map(str::to_string),
+        };
+        show_html_with(
+            &mut session,
+            &resp_tx,
+            "<p>see <img src='cid:logo@x'>",
+            Some(vec![
+                part("2", "logo.png", Some("logo@x")),
+                part("3", "photo.png", None),
+            ]),
+        );
+        let logo = td_png::encode_rgb8(40, 30, &LOGO.repeat(40 * 30)).unwrap();
+        let photo = td_png::encode_rgb8(80, 60, &PHOTO.repeat(80 * 60)).unwrap();
+        // Each picture asked is answered, the next asked once it decodes.
+        let mut answered = Vec::new();
+        for _ in 0..8 {
+            session.settle_work();
+            session.poll(0);
+            for command in cmd_rx.try_iter() {
+                if let BackendCommand::FetchPicture {
+                    email_id, blob_id, ..
+                } = command
+                {
+                    let body = if blob_id == "blob-2" { &logo } else { &photo };
+                    answered.push(blob_id.clone());
+                    resp_tx
+                        .send(BackendResponse::PictureFetched {
+                            email_id,
+                            blob_id,
+                            result: Ok(body.clone()),
+                        })
+                        .unwrap();
+                }
+            }
+        }
+        assert_eq!(answered, ["blob-2", "blob-3"]);
+        let two = td_ui::raster::Scale::new(2).unwrap();
+        let surface = Surface::new(800, 1200, two).unwrap();
+        let font = td_ui::font::pinned().unwrap();
+        let stride = 800 * 4;
+        let mut pixels = vec![0u8; stride * 1200];
+        // The first paint asks for the pages at this scale; the second
+        // draws them.
+        for _ in 0..2 {
+            let mut raster = Raster::new(&mut pixels, &font, surface, stride).unwrap();
+            session.paint(&mut raster, surface).unwrap();
+            session.settle_work();
+        }
+        let rgb = td_ui::raster::rgb(&pixels, surface, stride).unwrap();
+        let (rgb, _) = rgb.as_chunks::<3>();
+        let covered = |colour: [u8; 3]| rgb.iter().filter(|pixel| **pixel == colour).count();
+        assert_eq!(covered(LOGO), 4 * 40 * 30);
+        assert_eq!(covered(PHOTO), 4 * 80 * 60);
     }
 
     /// An HTML message is its page in the window, below td-mail's head:

@@ -1,11 +1,13 @@
 //! The real headless `td-compositor` driving the td-mail window. td's
 //! shared native harness (`td-test-compositor`) launches the compositor
 //! from the `TD_TEST_COMPOSITOR` binary and injects keys through its seat,
-//! and `MailProcess` launches td-mail offline against its Wayland socket
-//! with every directory it reads or writes inside the test's own. The one
-//! case proves what the in-process session tests cannot: the chords reach
-//! td-mail through a real keyboard, the finder opens over the draft, and
-//! the file chosen lands in the draft's sidecar with its tag in the draft.
+//! and `MailProcess` launches td-mail against its Wayland socket with
+//! every directory it reads or writes inside the test's own, offline or
+//! connected to the mock JMAP server. The cases prove what the in-process
+//! session tests cannot: the chords reach td-mail through a real
+//! keyboard, the finder opens over the draft and the file chosen lands in
+//! the draft's sidecar with its tag in the draft; and a message's attached
+//! photo is drawn on the output, not only laid.
 
 use super::*;
 
@@ -32,21 +34,45 @@ struct MailProcess {
 }
 impl MailProcess {
     fn start(directory: &Directory, display: &Path) -> Self {
-        let home = directory.0.join("home");
-        let config = directory.0.join("config.toml");
-        let state = home.join(".local/state");
-        std::fs::create_dir(&home).unwrap();
-        std::fs::write(
-            &config,
+        Self::launch(
+            directory,
+            display,
             "[account.test]\n\
              well_known_url = \"https://mail.invalid/.well-known/jmap\"\n\
              username = \"me@mail.invalid\"\n\
              password_command = \"false\"\n",
+            true,
         )
-        .unwrap();
+    }
+
+    /// td-mail connected to `server` through the fetch service's socket
+    /// in `directory`, which the caller serves (`MockFetchSocket`).
+    fn online(directory: &Directory, display: &Path, server: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let password = directory.0.join("mail.password");
+        std::fs::write(&password, "test\n").unwrap();
+        std::fs::set_permissions(&password, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let config = format!(
+            "[account.test]\n\
+             well_known_url = \"{server}/.well-known/jmap\"\n\
+             username = \"test@example.com\"\n\
+             password_file = \"mail.password\"\n"
+        );
+        Self::launch(directory, display, &config, false)
+    }
+
+    fn launch(directory: &Directory, display: &Path, account: &str, offline: bool) -> Self {
+        let home = directory.0.join("home");
+        let config = directory.0.join("config.toml");
+        let state = home.join(".local/state");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(&config, account).unwrap();
         let log = directory.0.join("stderr");
-        let child = Command::new(env!("CARGO_BIN_EXE_td-mail"))
-            .arg("--offline")
+        let mut command = Command::new(env!("CARGO_BIN_EXE_td-mail"));
+        if offline {
+            command.arg("--offline");
+        }
+        let child = command
             .arg(format!("--config={}", config.display()))
             .env_clear()
             .env("WAYLAND_DISPLAY", display)
@@ -189,5 +215,80 @@ fn a_file_chosen_in_the_finder_is_attached_to_the_draft() {
     assert_eq!(saved, format!("{template}{tag}"));
 
     drop(mail);
+    compositor.stop();
+}
+
+/// td-mail's window as the output shows it now, its RGB rows;
+/// written as a PNG to `TD_MAIL_TEST_SHOTS/name` when that is set, to
+/// look at what a case saw.
+fn shot(compositor: &Compositor, name: &str) -> Vec<u8> {
+    let place = compositor.placement("td-mail").expect("td-mail is placed");
+    let rgb = compositor.tile(&place);
+    if let Ok(dir) = std::env::var("TD_MAIL_TEST_SHOTS") {
+        let png = td_png::encode_rgb8(place.width, place.height, &rgb).unwrap();
+        std::fs::write(Path::new(&dir).join(name), png).unwrap();
+    }
+    rgb
+}
+
+/// A message's attached photo is shown in its window: the message opened
+/// from the inbox through the keyboard, the picture fetched from the
+/// account's own server through the fetch service, decoded and drawn
+/// below the message, where the output shows its colour.
+#[test]
+#[ignore = "ready supplies the disposable native compositor"]
+fn an_attached_photo_is_shown_below_its_message() {
+    const PHOTO: [u8; 3] = [200, 30, 160];
+    let server = mock_jmap::MockJmapServer::start();
+    let png = td_png::encode_rgb8(160, 120, &PHOTO.repeat(160 * 120)).unwrap();
+    server.seed_picture("Trip photo", "photo.png", png);
+    let compositor_directory = Directory::new("td-mail-process");
+    let controls = Controls {
+        capture: true,
+        clipboard: false,
+    };
+    let mut compositor = Compositor::start(&compositor_directory.0, controls);
+    let client_directory = Directory::new("td-mail-process");
+    let fetch = mock_fetch::MockFetchSocket::start(&client_directory.0);
+    let mail = MailProcess::online(&client_directory, &compositor.display(), &server.url());
+    wait(&mail, "the td-mail window maps with the keyboard", || {
+        compositor.focused("td-mail").then_some(())
+    });
+
+    // Return opens the inbox, then its newest message, the photo's. Each
+    // is pressed until what it does reaches the log: a Return on a list
+    // still loading does nothing, so a single press could be lost on a
+    // slow host.
+    let logged = |after: &str, what: &str| {
+        let said = mail.said();
+        let from = said.find(after)?;
+        said.get(from..)?.contains(what).then_some(())
+    };
+    let mut press_until = |what: &str, after: &str, done: &str| {
+        wait(&mail, what, || {
+            compositor.chord(&[], KEY_ENTER);
+            std::thread::sleep(Duration::from_millis(150));
+            logged(after, done)
+        });
+    };
+    press_until("the inbox opens", "", "Call methods=Email/query");
+    press_until(
+        "the photo's message opens",
+        "Call methods=Email/query",
+        "Downloading blob from:",
+    );
+
+    // The photo is drawn whole at its own size: its colour covers it.
+    let drawn = wait(&mail, "the attached photo is drawn", || {
+        let rgb = shot(&compositor, "message.png");
+        let (pixels, _) = rgb.as_chunks::<3>();
+        let covered = pixels.iter().filter(|pixel| **pixel == PHOTO).count();
+        (covered >= 160 * 120).then_some(covered)
+    });
+    assert!(drawn <= 160 * 120 * 2, "{drawn}");
+    assert!(mail.said().contains("Downloading blob from:"));
+
+    drop(mail);
+    drop(fetch);
     compositor.stop();
 }
