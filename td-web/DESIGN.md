@@ -461,6 +461,13 @@ bytes of HOST/PATH in Downloads as NAME`, its URL without the scheme and
 cut to 60 characters so a save that ends during a navigation is not
 read as the new page's, or why not.
 
+The save carries one reservation allowance from opening Downloads on the
+window thread to the worker's filename, numbered candidates, descriptor
+path and completion message. Candidates and paths reuse their buffers
+across collisions. A refused reservation before file creation leaves the
+directory untouched. If the detailed completion message cannot grow after
+a write, the status row still reports the save and any directory sync failure.
+
 A save fetching its body is stopped by `Escape` on the page when no
 navigation is in flight (§8): it is let go at once, so a server that
 stalls holds no later save back, and writes nothing, its worker keeping

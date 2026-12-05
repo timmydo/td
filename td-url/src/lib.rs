@@ -277,6 +277,33 @@ impl Url {
         &self.origin
     }
 
+    /// The normalized request path and optional query, including the leading slash.
+    pub fn path_and_query(&self) -> &str {
+        &self.path
+    }
+
+    /// Copy into caller-supplied string storage. Each buffer must have at
+    /// least the requested capacity. Its previous contents are discarded.
+    pub fn copy_with(&self, mut buffer: impl FnMut(usize) -> Option<String>) -> Option<Self> {
+        let mut copy = |part: &str| {
+            let mut out = buffer(part.len())?;
+            if out.capacity() < part.len() {
+                return None;
+            }
+            out.replace_range(.., part);
+            Some(out)
+        };
+        Some(Self {
+            https: self.https,
+            destination: Destination {
+                host: copy(&self.destination.host)?,
+                port: self.destination.port,
+            },
+            origin: copy(&self.origin)?,
+            path: copy(&self.path)?,
+        })
+    }
+
     /// Whether `other` names the same host, whatever its scheme or port:
     /// a device's `http` page moving to its own `https` is still that
     /// device.
@@ -483,6 +510,49 @@ fn encode(reference: &str) -> Result<String, String> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+
+    #[test]
+    fn copying_reuses_supplied_capacity_for_every_part() {
+        let url = Url::parse("https://[::1]:8443/a?q=1").unwrap();
+        assert_eq!(url.path_and_query(), "/a?q=1");
+        for refused in 0..3 {
+            for absent in [false, true] {
+                let mut at = 0;
+                assert!(url
+                    .copy_with(|len| {
+                        let current = at;
+                        at += 1;
+                        if current != refused {
+                            Some(String::with_capacity(len))
+                        } else if absent {
+                            None
+                        } else {
+                            Some(String::new())
+                        }
+                    })
+                    .is_none());
+                assert_eq!(at, refused + 1);
+            }
+        }
+        let mut pointers = Vec::new();
+        let copy = url
+            .copy_with(|len| {
+                let mut out = String::with_capacity(len);
+                out.push('x');
+                pointers.push(out.as_ptr());
+                Some(out)
+            })
+            .unwrap();
+        assert_eq!(copy, url);
+        assert_eq!(
+            pointers,
+            [
+                copy.destination.host.as_ptr(),
+                copy.origin().as_ptr(),
+                copy.path_and_query().as_ptr()
+            ]
+        );
+    }
 
     #[test]
     fn a_url_is_taken_only_in_a_form_every_parser_reads_alike() {
