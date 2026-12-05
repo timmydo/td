@@ -6,7 +6,9 @@ use crate::scram::{self, Exchange};
 use crate::stream::{remaining, Socket, Stream, StreamError};
 use crate::types::Encode;
 use crate::wire::{self, Authentication, Backend, Inbox};
-use crate::{CommitError, Config, DbError, Error, Limits, Severity, TransactionStatus};
+use crate::{
+    CommitError, Config, DbError, Error, Limits, Severity, StartupOptions, TransactionStatus,
+};
 use std::collections::VecDeque;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -62,6 +64,7 @@ pub struct Client<S: Stream> {
     /// arrive between the login's own messages.
     authenticated: bool,
     notifications: VecDeque<Notification>,
+    notification_admission: td_alloc::Alloc,
     dropped: u64,
 }
 
@@ -107,10 +110,10 @@ enum Keep<'a> {
 pub fn connect_unix(
     path: &Path,
     config: &Config<'_>,
-    limits: Limits,
+    options: impl Into<StartupOptions>,
     deadline: Instant,
 ) -> Result<Client<Socket>, Error> {
-    connect_unix_through(path, |socket| socket, config, limits, deadline)
+    connect_unix_through(path, |socket| socket, config, options, deadline)
 }
 
 /// `connect_unix`, with the session run over the stream `wrap` makes of
@@ -120,13 +123,14 @@ pub fn connect_unix_through<W: Stream>(
     path: &Path,
     wrap: impl FnOnce(Socket) -> W,
     config: &Config<'_>,
-    limits: Limits,
+    options: impl Into<StartupOptions>,
     deadline: Instant,
 ) -> Result<Client<W>, Error> {
-    check(config, &limits)?;
+    let options = options.into();
+    check(config, &options.limits)?;
     remaining(deadline).ok_or(Error::Deadline)?;
     let socket = td_fs::unix_connect_until(path, deadline).map_err(io)?;
-    startup(wrap(Socket::new(socket)), config, limits, deadline)
+    startup(wrap(Socket::new(socket)), config, options, deadline)
 }
 
 /// Start a session over a stream the caller connected: the startup
@@ -135,12 +139,13 @@ pub fn connect_unix_through<W: Stream>(
 pub fn startup<S: Stream>(
     stream: S,
     config: &Config<'_>,
-    limits: Limits,
+    options: impl Into<StartupOptions>,
     deadline: Instant,
 ) -> Result<Client<S>, Error> {
-    check(config, &limits)?;
+    let options = options.into();
+    check(config, &options.limits)?;
     let mut exchange = Exchange::new(b"", config.password)?;
-    Client::start(stream, config, limits, deadline, &mut exchange)
+    Client::start(stream, config, options, deadline, &mut exchange)
 }
 
 fn io(error: std::io::Error) -> Error {
@@ -216,7 +221,7 @@ impl<S: Stream> Client<S> {
     fn start(
         stream: S,
         config: &Config<'_>,
-        limits: Limits,
+        options: StartupOptions,
         deadline: Instant,
         exchange: &mut Exchange<'_>,
     ) -> Result<Self, Error> {
@@ -224,13 +229,14 @@ impl<S: Stream> Client<S> {
             stream,
             inbox: Inbox::default(),
             out: Vec::new(),
-            limits,
+            limits: options.limits,
             status: TransactionStatus::Idle,
             pending: true,
             broken: false,
             utf8: false,
             authenticated: false,
             notifications: VecDeque::new(),
+            notification_admission: options.notification_admission,
             dropped: 0,
         };
         let result = client.authenticate(config, deadline, exchange);
@@ -421,15 +427,16 @@ impl<S: Stream> Client<S> {
                     return Ok(true);
                 }
                 // A refused copy drops the hint; the protocol is intact.
-                let kept = td_alloc::string(notice.channel).and_then(|channel| {
+                let admission = &self.notification_admission;
+                let kept = td_alloc::string_in(admission, notice.channel).and_then(|channel| {
                     Ok(Notification {
                         process_id: notice.process_id,
                         channel,
-                        payload: td_alloc::string(notice.payload)?,
+                        payload: td_alloc::string_in(admission, notice.payload)?,
                     })
                 });
-                let pushed =
-                    kept.and_then(|kept| td_alloc::push_back(&mut self.notifications, kept));
+                let pushed = kept
+                    .and_then(|kept| td_alloc::push_back(admission, &mut self.notifications, kept));
                 if pushed.is_err() {
                     self.dropped = self.dropped.saturating_add(1);
                 }
@@ -888,10 +895,13 @@ mod tests {
         connect_with(server, limits())
     }
 
-    fn connect_with(server: Vec<u8>, limits: Limits) -> Result<Client<Script>, Error> {
+    fn connect_with(
+        server: Vec<u8>,
+        options: impl Into<StartupOptions>,
+    ) -> Result<Client<Script>, Error> {
         let mut exchange = Exchange::with_nonce(b"", b"pencil", NONCE)?;
         let stream = Script::new(server, 7);
-        Client::start(stream, &config(), limits, later(), &mut exchange)
+        Client::start(stream, &config(), options.into(), later(), &mut exchange)
     }
 
     fn later() -> Instant {
@@ -1625,16 +1635,60 @@ mod tests {
             }
         }
         assert!(refusals >= 2, "{refusals}");
+    }
 
-        // A notification whose copy is refused is dropped, and counted.
-        let mut client = session(&[notify("td_mta_relay", "")]);
-        client.stream.stall = true;
-        let until = Instant::now() + Duration::from_millis(20);
-        let waited = td_alloc::with_reservation_limit(0, || client.wait(until));
-        assert_eq!(waited, Ok(()));
-        assert!(client.take_notification().is_none());
-        assert_eq!(client.dropped_notifications(), 1);
-        assert!(!client.is_broken());
+    #[test]
+    fn notification_admission_is_shared_across_startup_and_idle_reads() {
+        let mut server = handshake();
+        let ready = server.split_off(server.len() - ready(b'I').len());
+        server.extend(notify("startup", "one"));
+        server.extend(ready);
+        for attempts in 0..=7 {
+            let options = StartupOptions {
+                limits: limits(),
+                notification_admission: td_alloc::Alloc::new(attempts),
+            };
+            let mut client = connect_with(server.clone(), options).unwrap();
+            let startup = client.take_notification();
+            assert_eq!(
+                startup.as_ref().map(Notification::channel),
+                (attempts >= 3).then_some("startup")
+            );
+
+            // Taking a notification releases its FIFO slot. Updating the
+            // protocol bounds does not replenish the allocation allowance.
+            client.set_limits(limits()).unwrap();
+            client.stream.input.extend(notify("idle", "two"));
+            client.stream.stall = true;
+            let until = Instant::now() + Duration::from_millis(20);
+            assert_eq!(
+                td_alloc::with_reservation_limit(0, || client.wait(until)),
+                Ok(())
+            );
+            let idle = client.take_notification();
+            assert_eq!(
+                idle.as_ref().map(Notification::payload),
+                (attempts >= 5).then_some("two")
+            );
+            client.stream.input.extend(notify("query", "three"));
+            client.stream.input.extend(select(&[]).concat());
+            assert_eq!(
+                client.query("SELECT", &[], later()).map(|rows| rows.len()),
+                Ok(0)
+            );
+            let query = client.take_notification();
+            assert_eq!(
+                query.as_ref().map(Notification::payload),
+                (attempts == 7).then_some("three")
+            );
+            assert_eq!(
+                client.dropped_notifications(),
+                u64::from(startup.is_none())
+                    + u64::from(idle.is_none())
+                    + u64::from(query.is_none())
+            );
+            assert!(!client.is_broken());
+        }
     }
 
     /// Counts what passes through it, and refuses reads past a budget.
@@ -1703,7 +1757,10 @@ mod tests {
                     budget,
                 },
                 &config(),
-                limits(),
+                StartupOptions {
+                    limits: limits(),
+                    notification_admission: td_alloc::Alloc::new(0),
+                },
                 later(),
             );
             assert_eq!(result.err(), Some(expected));

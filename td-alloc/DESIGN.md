@@ -24,7 +24,8 @@ The std-only sibling `td-alloc-std` supplies `hash_map::reserve` and
 one key even on replacement, and refusal preserves the previous entry.
 Hashing, equality and element destruction remain caller-owned code.
 Direct-rustc programs mount the same adapter beside the safe helpers mounted as a
-module named `allocation`. The deque helper `push_back` remains in td-alloc.
+module named `allocation`. The deque helper `push_back` takes the caller's
+reservation policy. Reusing a slot after a pop costs no admission.
 
 `string`, `push_str`, and `reserve_string` similarly preserve valid UTF-8
 and existing contents on refusal. `format(format_args!(...))` writes into

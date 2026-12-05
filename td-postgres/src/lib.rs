@@ -204,6 +204,22 @@ pub struct Limits {
     pub scram_iterations: u32,
 }
 
+/// Connection bounds and the connection's allowance for retaining notifications.
+pub struct StartupOptions {
+    pub limits: Limits,
+    /// Covers owned channel and payload strings and growth of their FIFO.
+    pub notification_admission: td_alloc::Alloc,
+}
+
+impl From<Limits> for StartupOptions {
+    fn from(limits: Limits) -> Self {
+        Self {
+            limits,
+            notification_admission: td_alloc::Alloc::UNLIMITED,
+        }
+    }
+}
+
 impl Limits {
     pub(crate) fn check(&self) -> Result<(), Error> {
         let valid = self.message_bytes >= 256

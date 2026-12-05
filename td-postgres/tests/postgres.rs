@@ -816,7 +816,16 @@ fn unknown_commits(server: &Server) {
 }
 
 fn notifications(server: &Server) {
-    let mut listener = server.client();
+    let mut listener = connect_unix(
+        &server.socket(),
+        &config("td"),
+        td_postgres::StartupOptions {
+            limits: limits(),
+            notification_admission: td_alloc::Alloc::new(4),
+        },
+        soon(),
+    )
+    .unwrap();
     let mut notifier = server.client();
     listener.batch("LISTEN td_mta_relay", soon()).unwrap();
     // Nothing yet: the wait times out quietly and the session stays.
@@ -855,12 +864,18 @@ fn notifications(server: &Server) {
         "the wait was not woken"
     );
     assert_eq!(listener.take_notification().unwrap().payload(), "payload ✓");
+    listener
+        .batch("NOTIFY td_mta_relay, 'third'", soon())
+        .unwrap();
     assert_eq!(
         listener
             .query("SELECT 1", &[], soon())
             .map(|rows| rows.len()),
         Ok(1)
     );
+
+    assert_eq!(listener.dropped_notifications(), 1);
+    assert!(listener.take_notification().is_none());
 
     // A server that ends an idle session is found by a poll.
     let pid: i32 = listener

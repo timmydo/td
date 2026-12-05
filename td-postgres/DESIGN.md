@@ -62,7 +62,9 @@ enforced by td-mta's stream-level filter before the client reads.
 
 ## Surface
 
-- `connect_unix(path, config, limits, deadline)` opens a session;
+- `connect_unix(path, config, options, deadline)` opens a session.
+  Connection entry points accept `Limits` or `StartupOptions` with an
+  explicit notification allowance;
   `connect_unix_through(path, wrap, ...)` runs it over the `Stream` that
   `wrap` makes of the connected `Socket`, so a caller's own filter sees
   the startup and login too; `startup(stream, ...)` starts one over any
@@ -246,6 +248,12 @@ known.
 
 NotificationResponse, NoticeResponse and ParameterStatus may arrive
 between any two messages; each is handled where it arrives and counted.
+All three connection entry points accept `StartupOptions` to set one
+owned reservation allowance for notification strings and FIFO growth.
+Passing `Limits` gives that allowance unlimited attempts. It applies
+from authentication onward, across queries and idle reads. Taking a
+notification frees its slot, and changing protocol limits preserves the
+remaining allowance. A refused retention counts one dropped hint.
 `wait(until)` reads only these, returning once a notification is held or
 `until` passes; with `until` already past it reads what is ready and
 does not wait, which is how a caller finds a connection the server

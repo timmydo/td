@@ -230,9 +230,14 @@ pub fn resize<T: Copy>(out: &mut Vec<T>, len: usize, value: T) -> Result<(), Err
     Ok(())
 }
 
-pub fn push_back<T>(out: &mut std::collections::VecDeque<T>, value: T) -> Result<(), Error> {
+/// Append to the queue, consulting the caller only when it needs to grow.
+pub fn push_back<T>(
+    admission: &(impl Reservations + ?Sized),
+    out: &mut std::collections::VecDeque<T>,
+    value: T,
+) -> Result<(), Error> {
     if out.len() == out.capacity() {
-        admit()?;
+        admission.admit_allocation()?;
         out.try_reserve(1).map_err(|_| Error)?;
     }
     out.push_back(value);
@@ -515,16 +520,28 @@ mod tests {
     #[test]
     fn queues_and_thread_scopes_refuse_independently() {
         let mut queue = std::collections::VecDeque::new();
+        let none = Alloc::new(0);
+        let one = Alloc::new(1);
         with_reservation_limit(0, || {
-            assert_eq!(push_back(&mut queue, 3), Err(Error));
+            assert_eq!(push_back(&none, &mut queue, 3), Err(Error));
+            push_back(&one, &mut queue, 3).unwrap();
+            let slots = queue.capacity();
+            for i in 1..slots {
+                push_back(&none, &mut queue, i).unwrap();
+            }
+            assert_eq!(push_back(&one, &mut queue, 42), Err(Error));
+            assert_eq!(queue.pop_front(), Some(3));
+            push_back(&none, &mut queue, 42).unwrap();
+            assert!(queue.into_iter().eq((1..slots).chain([42])));
+            assert_eq!(
+                push_back(&none, &mut std::collections::VecDeque::new(), ()),
+                Ok(())
+            );
             assert!(std::thread::spawn(|| filled(1, 4u8))
                 .join()
                 .unwrap()
                 .is_ok());
             assert_eq!(filled(1, 4u8), Err(Error));
         });
-        assert!(queue.is_empty());
-        push_back(&mut queue, 3).unwrap();
-        assert_eq!(queue.pop_front(), Some(3));
     }
 }
