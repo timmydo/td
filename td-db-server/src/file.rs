@@ -285,7 +285,8 @@ pub fn grow(path: &Path, size: u64) -> Result<(), FileError> {
     }
     let (mut store, mut free, _) = Store::open(&storage)?;
     let next = Checkpoint::of(store.superblock());
-    store.grow(&mut free, size, &next, td_db::db::Pins::NONE)?;
+    let admission = td_alloc::Alloc::UNLIMITED;
+    store.grow(&admission, &mut free, size, &next, td_db::db::Pins::NONE)?;
     Ok(())
 }
 
@@ -469,7 +470,8 @@ fn restore_into(
         }
         let (mut store, mut free, _) = Store::open(&storage)?;
         let next = Checkpoint::of(store.superblock());
-        store.grow(&mut free, n, &next, td_db::db::Pins::NONE)?;
+        let admission = td_alloc::Alloc::UNLIMITED;
+        store.grow(&admission, &mut free, n, &next, td_db::db::Pins::NONE)?;
     }
     let v = verify_storage(&storage, line)?;
     if v.findings > 0 {

@@ -249,8 +249,10 @@ impl<S: Storage> Store<S> {
     /// Grow the file to `size` bytes and publish the new block count in
     /// a checkpoint carrying `next`. A crash before the checkpoint
     /// leaves a longer file under the old count; growing again is safe.
+    /// If bitmap admission refuses, the file and published geometry stay intact.
     pub fn grow(
         &mut self,
+        admission: &(impl td_alloc::Reservations + ?Sized),
         free: &mut FreeSet,
         size: u64,
         next: &Checkpoint,
@@ -261,6 +263,7 @@ impl<S: Storage> Store<S> {
         if size > MAX_STORE || blocks > MAX_BLOCKS || blocks <= self.superblock.block_count {
             return Err(Error::Invalid("store size"));
         }
+        let growth = free.reserve_growth(admission, blocks)?;
         self.guarded(|store| {
             // A tail an earlier, crashed grow wrote is taken as it is:
             // its blocks are free and every block is written before it
@@ -268,7 +271,7 @@ impl<S: Storage> Store<S> {
             if store.storage.size()? < size {
                 store.storage.extend_to(size)?;
             }
-            free.grow(blocks)
+            growth.publish()
         })?;
         self.checkpoint(free, next, pins).map(drop)
     }
@@ -277,6 +280,7 @@ impl<S: Storage> Store<S> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use super::*;
     use crate::sim::{Fate, SimStorage};
 
@@ -477,6 +481,44 @@ mod tests {
     }
 
     #[test]
+    fn bitmap_refusal_precedes_file_extension_and_allows_retry() {
+        for attempts in 0..6 {
+            let disk = sim();
+            let (mut store, mut free) = Store::create(&disk, &options()).unwrap();
+            let next = Checkpoint::of(store.superblock());
+            let blocks = free.blocks();
+            let stats = disk.stats().unwrap();
+            td_alloc::with_reservation_limit(0, || {
+                assert_eq!(
+                    store.grow(
+                        &td_alloc::Alloc::new(attempts),
+                        &mut free,
+                        SIZE * 2,
+                        &next,
+                        Pins::NONE
+                    ),
+                    Err(Error::Alloc)
+                );
+                assert_eq!(free.blocks(), blocks);
+                assert_eq!(disk.size().unwrap(), SIZE);
+                assert_eq!(store.superblock().block_count, blocks);
+                assert_eq!(disk.stats().unwrap(), stats);
+                store
+                    .grow(
+                        &td_alloc::Alloc::new(6 - attempts),
+                        &mut free,
+                        SIZE * 2,
+                        &next,
+                        Pins::NONE,
+                    )
+                    .unwrap();
+            });
+            assert_eq!(disk.size().unwrap(), SIZE * 2);
+            assert_eq!(Store::open(&disk).unwrap().1.blocks(), 2 * blocks);
+        }
+    }
+
+    #[test]
     fn grow_refuses_a_bad_checkpoint_before_extending() {
         let s = sim();
         let (mut store, mut free) = Store::create(&s, &options()).unwrap();
@@ -491,7 +533,7 @@ mod tests {
             },
         ] {
             assert_eq!(
-                store.grow(&mut free, SIZE * 2, &bad, Pins::NONE),
+                store.grow(&UNLIMITED, &mut free, SIZE * 2, &bad, Pins::NONE),
                 Err(Error::Invalid("checkpoint"))
             );
             assert_eq!(s.size().unwrap(), SIZE);
@@ -504,7 +546,9 @@ mod tests {
         let s = sim();
         let (mut store, mut free) = Store::create(&s, &options()).unwrap();
         let next = Checkpoint::of(store.superblock());
-        store.grow(&mut free, SIZE * 2, &next, Pins::NONE).unwrap();
+        store
+            .grow(&UNLIMITED, &mut free, SIZE * 2, &next, Pins::NONE)
+            .unwrap();
         assert_eq!(store.superblock().block_count, 1024);
         let b = free.alloc_low().unwrap();
         assert!(b < 1024);
@@ -518,13 +562,19 @@ mod tests {
         let (mut store, mut free) = Store::create(&s, &options()).unwrap();
         let next = Checkpoint::of(store.superblock());
         s.power_off_after(1).unwrap();
-        assert!(store.grow(&mut free, SIZE * 2, &next, Pins::NONE).is_err());
+        assert!(store
+            .grow(&UNLIMITED, &mut free, SIZE * 2, &next, Pins::NONE)
+            .is_err());
         s.crash_with(|_| Fate::Keep).unwrap();
         let (mut store, mut free, _) = Store::open(&s).unwrap();
         assert_eq!(store.superblock().block_count, 512);
-        store.grow(&mut free, SIZE * 2, &next, Pins::NONE).unwrap();
+        store
+            .grow(&UNLIMITED, &mut free, SIZE * 2, &next, Pins::NONE)
+            .unwrap();
         assert_eq!(store.superblock().block_count, 1024);
-        assert!(store.grow(&mut free, SIZE, &next, Pins::NONE).is_err());
+        assert!(store
+            .grow(&UNLIMITED, &mut free, SIZE, &next, Pins::NONE)
+            .is_err());
     }
 
     #[test]

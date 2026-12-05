@@ -129,6 +129,36 @@ fn page_of(block: u64) -> u64 {
     block / BITS_PER_PAGE
 }
 
+/// Exclusive access to the free set at the block count just reserved.
+pub(crate) struct Growth<'a> {
+    free: &'a mut FreeSet,
+    blocks: u64,
+}
+
+impl Growth<'_> {
+    pub(crate) fn publish(self) -> Result<(), Error> {
+        let Growth { free, blocks } = self;
+        let old_pages = free.pages.len() as u64;
+        let pages = page_count(blocks);
+        for bits in free.block_maps() {
+            bits.set_len(blocks)?;
+        }
+        td_alloc::resize_in(
+            &td_alloc::Alloc::new(0),
+            &mut free.pages,
+            usize::try_from(pages).map_err(|_| Error::Alloc)?,
+            Pointer::NULL,
+        )?;
+        free.dirty_pages.set_len(pages)?;
+        // The old last page now describes more blocks.
+        for p in old_pages.saturating_sub(1)..pages {
+            free.dirty_pages.set(p, true);
+        }
+        free.blocks = blocks;
+        Ok(())
+    }
+}
+
 impl FreeSet {
     /// An empty free set for a new store: everything below `grid_first`
     /// is live, the grid is free, and every bitmap page needs writing.
@@ -186,7 +216,8 @@ impl FreeSet {
         }
         let pages = page_count(blocks);
         let mut pointers = td_alloc::with_capacity(INDEX_SLOTS)?;
-        td_alloc::resize(
+        td_alloc::resize_in(
+            &td_alloc::Alloc::new(0),
             &mut pointers,
             usize::try_from(pages).map_err(|_| Error::Alloc)?,
             Pointer::NULL,
@@ -895,56 +926,46 @@ impl FreeSet {
     }
 
     /// Grow to `blocks`; the new blocks are free and their pages dirty.
-    pub fn grow(&mut self, blocks: u64) -> Result<(), Error> {
+    pub fn grow(
+        &mut self,
+        admission: &(impl td_alloc::Reservations + ?Sized),
+        blocks: u64,
+    ) -> Result<(), Error> {
+        self.reserve_growth(admission, blocks)?.publish()
+    }
+
+    fn block_maps(&mut self) -> [&mut Bits; 6] {
+        [
+            &mut self.live,
+            &mut self.busy,
+            &mut self.reserved,
+            &mut self.bulk,
+            &mut self.closed,
+            &mut self.group_bulk,
+        ]
+    }
+
+    pub(crate) fn reserve_growth(
+        &mut self,
+        admission: &(impl td_alloc::Reservations + ?Sized),
+        blocks: u64,
+    ) -> Result<Growth<'_>, Error> {
         if self.marked.is_some() {
             return Err(Error::Invalid("free set marked"));
         }
         if blocks < self.blocks || blocks > MAX_BLOCKS {
             return Err(Error::Invalid("free set growth"));
         }
-        let old_pages = self.pages.len() as u64;
+        for bits in self.block_maps() {
+            bits.make_room(admission, blocks)?;
+        }
         let pages = page_count(blocks);
-        self.dirty_pages
-            .make_room(&td_alloc::ScopedReservations, pages)?;
-        let extra = usize::try_from(pages)
+        self.dirty_pages.make_room(admission, pages)?;
+        let need = usize::try_from(pages)
             .map_err(|_| Error::Alloc)?
             .saturating_sub(self.pages.len());
-        td_alloc::reserve_exact(&mut self.pages, extra)?;
-        let FreeSet {
-            live,
-            busy,
-            reserved,
-            bulk,
-            closed,
-            group_bulk,
-            ..
-        } = self;
-        for bits in [
-            &mut *live,
-            &mut *busy,
-            &mut *reserved,
-            &mut *bulk,
-            &mut *closed,
-            &mut *group_bulk,
-        ] {
-            bits.make_room(&td_alloc::ScopedReservations, blocks)?;
-        }
-        for bits in [live, busy, reserved, bulk, closed, group_bulk] {
-            bits.set_len(blocks)?;
-        }
-        td_alloc::resize_in(
-            &td_alloc::Alloc::new(0),
-            &mut self.pages,
-            usize::try_from(pages).map_err(|_| Error::Alloc)?,
-            Pointer::NULL,
-        )?;
-        self.dirty_pages.set_len(pages)?;
-        // The old last page now describes more blocks.
-        for p in old_pages.saturating_sub(1)..pages {
-            self.dirty_pages.set(p, true);
-        }
-        self.blocks = blocks;
-        Ok(())
+        td_alloc::reserve_vec_exact(admission, &mut self.pages, need)?;
+        Ok(Growth { free: self, blocks })
     }
 
     /// Whether `live` equals the reachable set `reachable` computed by
@@ -958,6 +979,7 @@ impl FreeSet {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use super::*;
     use crate::layout::BLOCK64;
     use crate::sim::SimStorage;
@@ -1200,7 +1222,7 @@ mod tests {
         // Marked: no persistence, growth or reclaim.
         let s = store(200);
         assert!(f.persist(&s, 1, 1).is_err());
-        assert!(f.grow(120).is_err());
+        assert!(f.grow(&UNLIMITED, 120).is_err());
         f.reclaim(9, 9, u64::MAX);
         assert_eq!(f.pending_releases(), 2);
         let mut freed = Vec::new();
@@ -1364,12 +1386,16 @@ mod tests {
         for attempts in 0..8 {
             let mut free = FreeSet::detached().unwrap();
             assert_eq!(
-                td_alloc::with_reservation_limit(attempts, || free.grow(128)),
+                td_alloc::with_reservation_limit(0, || free
+                    .grow(&td_alloc::Alloc::new(attempts), 128)),
                 Err(Error::Alloc)
             );
             assert_eq!(free.blocks(), 0);
             assert!(free.pages.is_empty() && free.live.words().is_empty());
-            free.grow(128).unwrap();
+            td_alloc::with_reservation_limit(0, || {
+                free.grow(&td_alloc::Alloc::new(8 - attempts), 128)
+            })
+            .unwrap();
             assert_eq!(free.blocks(), 128);
         }
     }
@@ -1380,10 +1406,15 @@ mod tests {
         let s = store(400);
         let mut f = FreeSet::new(blocks, 10).unwrap();
         f.persist(&s, 1, 1).unwrap();
-        f.grow(2 * BITS_PER_PAGE + 5).unwrap();
+        let larger = 2 * BITS_PER_PAGE + 5;
+        td_alloc::with_reservation_limit(0, || {
+            assert_eq!(f.grow(&td_alloc::Alloc::new(3), larger), Err(Error::Alloc));
+            assert_eq!(f.blocks(), blocks);
+            f.grow(&td_alloc::Alloc::new(3), larger).unwrap();
+        });
         let root = f.persist(&s, 2, 2).unwrap();
         let g = FreeSet::load(&s, root, 2 * BITS_PER_PAGE + 5, 10).unwrap();
         assert!(g.live_equals(&f.live));
-        assert!(f.grow(10).is_err());
+        assert!(f.grow(&UNLIMITED, 10).is_err());
     }
 }

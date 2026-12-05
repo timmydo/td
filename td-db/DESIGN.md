@@ -413,6 +413,10 @@ never postpone a closed generation, which frees once every snapshot
 older than its newest drop has ended. A group's bulk additions are kept
 apart until it ends and are live again if it is discarded.
 
+Offline growth reserves the larger free-set bitmaps against the caller's
+allowance before extending the file. Refusal leaves the old block count
+and file size intact. A retry can use the capacity already reserved.
+
 The persisted free set is the live bitmap as of the checkpoint, in
 bitmap pages of 65,152 bits behind one index page of pointers. Only
 changed bitmap pages are rewritten. The index page bounds the file at
