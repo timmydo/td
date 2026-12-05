@@ -416,8 +416,11 @@ impl Workspace {
         visible.extend(self.borrowed.iter().cloned());
         journal.outside(&visible)?;
         if let Some(account) = &self.account {
+            let admission = td_alloc::Alloc::UNLIMITED;
+            let arguments = jail::host_arguments(&admission, &policy, false)
+                .map_err(crate::workspace_slot::error)?;
             let plan = account
-                .describe(&policy, &jail::host_arguments(&policy, false)?)
+                .describe(&admission, &policy, &arguments)
                 .map_err(crate::workspace_slot::error)?;
             journal.text("workspace_launch_request", &plan)
         } else {

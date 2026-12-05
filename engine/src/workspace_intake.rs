@@ -19,11 +19,12 @@ fn failure(args: std::fmt::Arguments<'_>) -> io::Error {
     text(args).map_or_else(|e| e, io::Error::other)
 }
 
-/// Encode one launch command line, including its terminating newline.
+/// Encode a launch command line, reserving room within the same wire limit for its trailer.
 pub(crate) fn command_line(
     admission: &impl td_alloc::Reservations,
     fields: &[&str],
     argv: &[String],
+    trailer_bytes: usize,
     limit: usize,
     too_long: &'static str,
 ) -> io::Result<String> {
@@ -36,6 +37,7 @@ pub(crate) fn command_line(
             .saturating_add(2)
             .saturating_add(word.len().saturating_mul(2));
     }
+    bytes = bytes.saturating_add(trailer_bytes);
     if bytes > limit {
         return Err(io::Error::other(too_long));
     }

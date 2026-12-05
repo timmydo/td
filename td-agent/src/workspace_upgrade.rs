@@ -192,8 +192,13 @@ pub(crate) fn prepare(account: &Account, human_home: &Path, legacy: &Path) -> io
         development: true,
         ..Default::default()
     };
-    td_alloc::push(&mut policy.read, fs::canonicalize(stage.path())?)
-        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+    let admission = td_alloc::Alloc::UNLIMITED;
+    td_alloc::push_in(
+        &admission,
+        &mut policy.read,
+        fs::canonicalize(stage.path())?,
+    )
+    .map_err(|_| io::ErrorKind::OutOfMemory)?;
     let mut args = Vec::new();
     for text in [
         "workspace-import",
@@ -202,13 +207,14 @@ pub(crate) fn prepare(account: &Account, human_home: &Path, legacy: &Path) -> io
             .to_str()
             .ok_or_else(|| io::Error::other("import path is not UTF-8"))?,
     ] {
-        td_alloc::push(
+        td_alloc::push_in(
+            &admission,
             &mut args,
-            td_alloc::string(text).map_err(|_| io::ErrorKind::OutOfMemory)?,
+            td_alloc::string_in(&admission, text).map_err(|_| io::ErrorKind::OutOfMemory)?,
         )
         .map_err(|_| io::ErrorKind::OutOfMemory)?;
     }
-    let mut stream = account.launch(&policy, &args)?;
+    let mut stream = account.launch(&admission, &policy, &args)?;
     stream.set_read_timeout(Some(Duration::from_secs(600)))?;
     let mut answer = [0; RECEIPT.len() + 1];
     // Read exactly the receipt and EOF; a short stream or an extra byte

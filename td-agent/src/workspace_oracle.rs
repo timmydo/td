@@ -219,8 +219,10 @@ fn review_probe(
         .read
         .get(1)
         .ok_or_else(|| error("review lacks repository"))?;
+    let admission = td_alloc::Alloc::UNLIMITED;
     let mut stream = account
         .launch(
+            &admission,
             &policy,
             &words(&[
                 "workspace-probe",
@@ -313,8 +315,9 @@ fn exercise(
 
     // An entry which ignores its channel must end when that channel is
     // closed, independently of the tool host's cooperative cancellation.
+    let admission = td_alloc::Alloc::UNLIMITED;
     let mut held = aa
-        .launch(&pa, &words(&["workspace-probe", "hold"])?)
+        .launch(&admission, &pa, &words(&["workspace-probe", "hold"])?)
         .map_err(error)?;
     held.set_read_timeout(Some(Duration::from_secs(10)))
         .map_err(error)?;

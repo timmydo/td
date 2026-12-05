@@ -1,7 +1,6 @@
 //! The client for root's workspace slots and instance launches. Root owns
 //! accounts and specs; this client sends only a slot, argv and directory plan.
 
-use std::fmt::Write as _;
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -102,13 +101,14 @@ impl Root<'_> {
     /// the intake answer; `ok` alone is not evidence the tool host started.
     pub fn launch(
         &self,
+        admission: &impl td_alloc::Reservations,
         slot: Slot<'_>,
         home: &Path,
         policy: &Policy,
         arguments: &[String],
     ) -> io::Result<UnixStream> {
         self.transport
-            .launch(&launch_request(slot, home, policy, arguments)?)
+            .launch(&launch_request(admission, slot, home, policy, arguments)?)
     }
 }
 
@@ -137,14 +137,8 @@ fn status(text: &str) -> io::Result<Status> {
     }
 }
 
-fn append(request: &mut String, text: &str) -> io::Result<()> {
-    if text.len() > MAX_REQUEST.saturating_sub(request.len()) {
-        return Err(io::Error::other("workspace launch exceeds 64 KiB"));
-    }
-    td_alloc::push_str(request, text).map_err(allocation)
-}
-
 pub(crate) fn launch_request(
+    admission: &impl td_alloc::Reservations,
     slot: Slot<'_>,
     home: &Path,
     policy: &Policy,
@@ -163,33 +157,12 @@ pub(crate) fn launch_request(
     {
         return Err(io::Error::other("invalid workspace entry arguments"));
     }
-    let mut request = td_alloc::format(format_args!(
-        "workspace launch {} {} {runtime}",
-        slot.name(),
-        if policy.development {
-            "development"
-        } else {
-            "isolated"
-        }
-    ))
-    .map_err(allocation)?;
-    for word in arguments {
-        append(&mut request, " x")?;
-        let bytes = word.len().checked_mul(2).ok_or_else(allocation_overflow)?;
-        if bytes > MAX_REQUEST.saturating_sub(request.len()) {
-            return Err(io::Error::other("workspace launch exceeds 64 KiB"));
-        }
-        td_alloc::reserve_string(&mut request, bytes).map_err(allocation)?;
-        for byte in word.bytes() {
-            write!(&mut request, "{byte:02x}").map_err(allocation)?;
-        }
-    }
-    append(&mut request, "\n")?;
     let home = home
         .to_str()
         .filter(|home| home.starts_with('/') && *home != "/" && !home.ends_with('/'))
         .ok_or_else(|| io::Error::other("workspace needs the human's canonical home"))?;
-    let mut entries: Vec<(Role, &str)> = Vec::new();
+    let mut entries: [Option<(Role, &str)>; grants::MAX_DIRECTORIES] =
+        [None; grants::MAX_DIRECTORIES];
     for (role, paths) in [
         (Role::Worktree, &policy.worktrees),
         (Role::Checkout, &policy.checkouts),
@@ -207,28 +180,51 @@ pub(crate) fn launch_request(
                     io::Error::other("workspace directory is outside the human's home")
                 })?;
             grants::validate_role(role, relative.as_bytes()).map_err(io::Error::other)?;
-            if entries.len() == grants::MAX_DIRECTORIES
-                || entries
-                    .iter()
-                    .any(|(_, other)| grants::overlapping(other, relative))
+            let invalid = || io::Error::other("workspace directories overlap or exceed 32");
+            if entries
+                .iter()
+                .flatten()
+                .any(|(_, other)| grants::overlapping(other, relative))
             {
-                return Err(io::Error::other(
-                    "workspace directories overlap or exceed 32",
-                ));
+                return Err(invalid());
             }
-            td_alloc::push(&mut entries, (role, relative)).map_err(allocation)?;
-            append(&mut request, role.as_str())?;
-            append(&mut request, " ")?;
-            append(&mut request, relative)?;
-            append(&mut request, "\n")?;
+            let slot = entries
+                .iter_mut()
+                .find(|slot| slot.is_none())
+                .ok_or_else(invalid)?;
+            *slot = Some((role, relative));
         }
     }
-    append(&mut request, "end\n")?;
+    let trailer = || {
+        entries
+            .iter()
+            .flatten()
+            .flat_map(|(role, path)| [role.as_str(), " ", *path, "\n"])
+            .chain(["end\n"])
+    };
+    let trailer_bytes = trailer().fold(0usize, |n, part| n.saturating_add(part.len()));
+    let mut request = crate::workspace_intake::command_line(
+        admission,
+        &[
+            "workspace",
+            "launch",
+            slot.name(),
+            if policy.development {
+                "development"
+            } else {
+                "isolated"
+            },
+            runtime,
+        ],
+        arguments,
+        trailer_bytes,
+        MAX_REQUEST,
+        "workspace launch exceeds 64 KiB",
+    )?;
+    for part in trailer() {
+        td_alloc::push_str_in(admission, &mut request, part).map_err(allocation)?;
+    }
     Ok(request)
-}
-
-fn allocation_overflow() -> io::Error {
-    io::ErrorKind::OutOfMemory.into()
 }
 
 #[cfg(test)]
@@ -256,8 +252,11 @@ mod tests {
         }
     }
 
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
     fn request(policy: &Policy, args: &[String]) -> io::Result<String> {
         launch_request(
+            &UNLIMITED,
             Slot::parse("agent-1")?,
             Path::new("/home/test"),
             policy,
@@ -366,18 +365,40 @@ mod tests {
     fn allocation_refusals_are_recoverable() -> io::Result<()> {
         let p = policy();
         let args = vec!["tool-host".into()];
-        let mut passed = false;
-        for budget in 0..64 {
-            match td_alloc::with_reservation_limit(budget, || request(&p, &args)) {
-                Ok(_) => {
-                    passed = true;
-                    break;
-                }
-                Err(e) => assert_eq!(e.kind(), io::ErrorKind::OutOfMemory),
-            }
-        }
-        assert!(passed);
-        request(&p, &args)?;
+        let encode = |a: &td_alloc::Alloc, args: &[String]| {
+            launch_request(
+                a,
+                Slot::parse("agent-1")?,
+                Path::new("/home/test"),
+                &p,
+                args,
+            )
+        };
+        td_alloc::with_reservation_limit(0, || -> io::Result<()> {
+            assert_eq!(
+                encode(&td_alloc::Alloc::new(0), &args)
+                    .err()
+                    .map(|e| e.kind()),
+                Some(io::ErrorKind::OutOfMemory)
+            );
+            let one = td_alloc::Alloc::new(1);
+            assert_eq!(encode(&one, &args)?, "workspace launch agent-1 development native x746f6f6c2d686f7374\nworktree src/my project\nend\n");
+            let length = encode(&UNLIMITED, &args)?.len();
+            let mut args = args;
+            args.push("a".repeat((MAX_REQUEST - length - 2) / 2));
+            assert_eq!(encode(&td_alloc::Alloc::new(1), &args)?.len(), MAX_REQUEST);
+            let error = launch_request(
+                &td_alloc::Alloc::new(0),
+                Slot::parse("agent-10")?,
+                Path::new("/home/test"),
+                &p,
+                &args,
+            )
+            .err()
+            .ok_or_else(|| io::Error::other("accepted oversized request"))?;
+            assert!(error.to_string().contains("exceeds 64 KiB"));
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -410,11 +431,24 @@ mod tests {
             Ok(())
         });
         let slot = Slot::parse("agent-1")?;
+        assert_eq!(
+            root.launch(
+                &td_alloc::Alloc::new(0),
+                slot,
+                Path::new("/home/test"),
+                &policy(),
+                &["tool-host".into()]
+            )
+            .err()
+            .map(|e| e.kind()),
+            Some(io::ErrorKind::OutOfMemory)
+        );
         assert_eq!(root.create(slot)?, Created::Ready(98304));
         assert_eq!(root.create(slot)?, Created::Held);
         assert_eq!(root.status(slot)?, Status::Held(98304));
         root.delete(slot)?;
         let mut host = root.launch(
+            &UNLIMITED,
             slot,
             Path::new("/home/test"),
             &policy(),

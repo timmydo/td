@@ -448,9 +448,11 @@ pub fn launch_linked(
         return Ok(Client::over(reader, writer).owning_root(shutdown));
     }
     if let Some(account) = &policy.account {
-        let arguments = host_arguments(policy, linked.is_some())?;
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let arguments = host_arguments(&admission, policy, linked.is_some())
+            .map_err(crate::workspace_slot::error)?;
         let stream = account
-            .launch(policy, &arguments)
+            .launch(&admission, policy, &arguments)
             .map_err(crate::workspace_slot::error)?;
         let reader = stream.try_clone().map_err(crate::workspace_slot::error)?;
         let shutdown = stream.try_clone().map_err(crate::workspace_slot::error)?;
@@ -471,11 +473,16 @@ pub fn launch_linked(
     launched
 }
 
-pub(crate) fn host_arguments(policy: &Policy, linked: bool) -> Result<Vec<String>, String> {
+pub(crate) fn host_arguments(
+    admission: &impl td_alloc::Reservations,
+    policy: &Policy,
+    linked: bool,
+) -> io::Result<Vec<String>> {
     let mut words = Vec::new();
-    let mut add = |word: &str| -> Result<(), String> {
-        let word = td_alloc::string(word).map_err(crate::workspace_slot::error)?;
-        td_alloc::push(&mut words, word).map_err(crate::workspace_slot::error)
+    let oom = |_| io::Error::from(io::ErrorKind::OutOfMemory);
+    let mut add = |word: &str| -> io::Result<()> {
+        let word = td_alloc::string_in(admission, word).map_err(oom)?;
+        td_alloc::push_in(admission, &mut words, word).map_err(oom)
     };
     add("tool-host")?;
     add("--txt")?;
@@ -487,7 +494,7 @@ pub(crate) fn host_arguments(policy: &Policy, linked: bool) -> Result<Vec<String
         add("--directory")?;
         add(dir
             .to_str()
-            .ok_or_else(|| crate::workspace_slot::error("workspace path is not UTF-8"))?)?;
+            .ok_or_else(|| io::Error::other("workspace path is not UTF-8"))?)?;
     }
     for path in policy
         .worktrees
@@ -499,7 +506,7 @@ pub(crate) fn host_arguments(policy: &Policy, linked: bool) -> Result<Vec<String
         add("--root")?;
         add(path
             .to_str()
-            .ok_or_else(|| crate::workspace_slot::error("workspace path is not UTF-8"))?)?;
+            .ok_or_else(|| io::Error::other("workspace path is not UTF-8"))?)?;
     }
     Ok(words)
 }
@@ -919,14 +926,17 @@ fn root_maintenance(
     time: Duration,
     read: &mut Reader,
 ) -> Result<String, String> {
+    let admission = td_alloc::Alloc::UNLIMITED;
     let mut args = Vec::new();
-    td_alloc::push(
+    td_alloc::push_in(
+        &admission,
         &mut args,
-        td_alloc::string(repo::MAINTAIN).map_err(crate::workspace_slot::error)?,
+        td_alloc::string_in(&admission, repo::MAINTAIN).map_err(crate::workspace_slot::error)?,
     )
     .map_err(crate::workspace_slot::error)?;
     for arg in task.args() {
-        td_alloc::push(
+        td_alloc::push_in(
+            &admission,
             &mut args,
             arg.into_string()
                 .map_err(|_| crate::workspace_slot::error("maintenance argument is not UTF-8"))?,
@@ -934,7 +944,7 @@ fn root_maintenance(
         .map_err(crate::workspace_slot::error)?;
     }
     let mut stream = account
-        .launch(policy, &args)
+        .launch(&admission, policy, &args)
         .map_err(crate::workspace_slot::error)?;
     let deadline = Instant::now()
         .checked_add(time)
@@ -1079,6 +1089,40 @@ impl Tail {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn host_arguments_charge_the_callers_allowance() -> io::Result<()> {
+        let policy = Policy {
+            directory: Some("/src".into()),
+            read: vec!["/read".into()],
+            ..Default::default()
+        };
+        td_alloc::with_reservation_limit(0, || {
+            for attempts in 0..32 {
+                match host_arguments(&td_alloc::Alloc::new(attempts), &policy, true) {
+                    Ok(words) => {
+                        assert!(attempts > 0);
+                        assert_eq!(
+                            words,
+                            [
+                                "tool-host",
+                                "--txt",
+                                "/opt/workspace/bin/td-txt",
+                                "--proxy",
+                                "--directory",
+                                "/src",
+                                "--root",
+                                "/read"
+                            ]
+                        );
+                        return Ok(());
+                    }
+                    Err(error) => assert_eq!(error.kind(), io::ErrorKind::OutOfMemory),
+                }
+            }
+            Err(io::Error::other("host arguments did not fit"))
+        })
+    }
 
     #[test]
     fn path_aliases_preserve_first_matches_without_importing_private_tools() {

@@ -67,17 +67,31 @@ impl Account {
 
     pub(crate) fn describe(
         &self,
+        admission: &impl td_alloc::Reservations,
         policy: &crate::jail::Policy,
         argv: &[String],
     ) -> io::Result<String> {
-        crate::intake::launch_request(Slot::parse(&self.name)?, &self.home, policy, argv)
+        crate::intake::launch_request(
+            admission,
+            Slot::parse(&self.name)?,
+            &self.home,
+            policy,
+            argv,
+        )
     }
     pub fn launch(
         &self,
+        admission: &impl td_alloc::Reservations,
         policy: &crate::jail::Policy,
         argv: &[String],
     ) -> io::Result<std::os::unix::net::UnixStream> {
-        Root::default().launch(Slot::parse(&self.name)?, &self.home, policy, argv)
+        Root::default().launch(
+            admission,
+            Slot::parse(&self.name)?,
+            &self.home,
+            policy,
+            argv,
+        )
     }
 }
 
