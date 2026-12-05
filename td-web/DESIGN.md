@@ -628,8 +628,9 @@ one; the window opens it as a typed address, which td-url encodes or
 refuses further, replacing the page shown, which stays in history
 behind it. At most four links wait for the window, and a fifth is
 refused as busy; up to four calls that arrive while the intake asks the
-bus something wait to be answered after, and a fifth is refused as
-busy. A frame larger than 64 KiB, which no portal call is, is read past
+bus something wait in four inline slots and are answered in arrival
+order. A fifth is refused as busy. The worker owns the reservation allowance
+for its frame buffers, bus names and accepted links. A frame larger than 64 KiB, which no portal call is, is read past
 and dropped; a failure stops the intake, said once on stderr, and
 td-web runs on. While the intake runs an idle window looks for links
 every quarter second. A burst of traffic or a slow bus while the intake

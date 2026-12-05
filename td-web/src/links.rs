@@ -14,13 +14,12 @@
 use crate::bus_client;
 use crate::message::{self, Builder, Message, MessageType};
 use crate::wire::{Endian, Value};
-use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
@@ -67,22 +66,32 @@ const LATE: Error = "the session bus did not answer in time";
 /// unix-path bus: the window's end of the links taken, else none. A bus
 /// that cannot be reached or refuses every name is said on stderr; td-web
 /// runs on without links.
-pub fn start(setting: Option<&OsStr>, address: Option<&str>) -> Option<Receiver<String>> {
+pub fn start(
+    admission: td_alloc::Alloc,
+    setting: Option<&OsStr>,
+    address: Option<&str>,
+) -> Option<Receiver<String>> {
     if setting != Some(OsStr::new(FROM_PORTAL)) {
         return None;
     }
-    let Some(path) = address.and_then(bus_client::unix_path).map(PathBuf::from) else {
+    let Some(path) = address.and_then(bus_client::unix_path) else {
         eprintln!("td-web: links: no unix-path session bus");
         return None;
     };
+    let Ok(path) = td_alloc::string_in(&admission, path) else {
+        eprintln!("td-web: links: no memory for the bus path");
+        return None;
+    };
+    let Ok(name) = td_alloc::string_in(&admission, "td-web-links") else {
+        eprintln!("td-web: links: no memory for the worker name");
+        return None;
+    };
     let (links, window) = mpsc::sync_channel(WAITING);
-    let spawned = std::thread::Builder::new()
-        .name(td_alloc::string("td-web-links").ok()?)
-        .spawn(move || {
-            if let Err(why) = serve(&path, std::process::id(), &links) {
-                eprintln!("td-web: links: {why}");
-            }
-        });
+    let spawned = std::thread::Builder::new().name(name).spawn(move || {
+        if let Err(why) = serve(admission, Path::new(&path), std::process::id(), &links) {
+            eprintln!("td-web: links: {why}");
+        }
+    });
     match spawned {
         Ok(_) => Some(window),
         Err(why) => {
@@ -93,41 +102,58 @@ pub fn start(setting: Option<&OsStr>, address: Option<&str>) -> Option<Receiver<
 }
 
 /// Connects and serves until the bus or the window goes.
-fn serve(path: &Path, pid: u32, links: &SyncSender<String>) -> Result<(), Error> {
+fn serve(
+    admission: td_alloc::Alloc,
+    path: &Path,
+    pid: u32,
+    links: &SyncSender<String>,
+) -> Result<(), Error> {
     let stream = bus_client::connect_within(path, EXCHANGE, "td-web-links-connect")
         .map_err(|_| "the session bus could not be reached")?;
     let uid = std::fs::metadata("/proc/self")
         .map_err(|_| "td-web's own uid could not be read")?
         .uid();
-    run(stream, uid, pid, links)
+    run(admission, stream, uid, pid, links)
 }
 
 /// Authenticates as `uid`, takes a name and answers calls until the bus
 /// or the window goes.
-fn run(stream: UnixStream, uid: u32, pid: u32, links: &SyncSender<String>) -> Result<(), Error> {
+fn run(
+    admission: td_alloc::Alloc,
+    stream: UnixStream,
+    uid: u32,
+    pid: u32,
+    links: &SyncSender<String>,
+) -> Result<(), Error> {
     let mut bus = Bus {
+        admission,
         stream,
         serial: 0,
-        waiting: VecDeque::new(),
+        waiting: [const { None }; WAITING],
     };
     let unique = bus.open(uid)?;
     // The pid first, then the connection's unique name, which the bus
     // never gives twice: a same-uid process holding one name does not keep
     // td-web from the other, though one holding both, foreseen, would.
-    let by_pid = td_alloc::format(format_args!("{NAME_BASE}.p{pid}"))
+    let by_pid = td_alloc::format_in(&bus.admission, format_args!("{NAME_BASE}.p{pid}"))
         .map_err(|_| "no memory for the bus name")?;
-    let by_unique = td_alloc::format(format_args!("{NAME_BASE}.u{}", Suffix(&unique)))
-        .map_err(|_| "no memory for the bus name")?;
+    let by_unique = td_alloc::format_in(
+        &bus.admission,
+        format_args!("{NAME_BASE}.u{}", Suffix(&unique)),
+    )
+    .map_err(|_| "no memory for the bus name")?;
     if !bus.take(&by_pid)? && !bus.take(&by_unique)? {
         return Err("the bus gave td-web none of its names");
     }
     loop {
-        let frame = match bus.waiting.pop_front() {
-            Some(frame) => frame,
-            None => match bus.frame(None)? {
+        let frame = if let Some(frame) = bus.waiting.first_mut().and_then(Option::take) {
+            bus.waiting.rotate_left(1);
+            frame
+        } else {
+            match bus.frame(None)? {
                 Frame::Whole(frame) => frame,
                 Frame::Dropped | Frame::Late => continue,
-            },
+            }
         };
         let (call, _) = message::decode(&frame, 0).map_err(|_| UNDECODED)?;
         if call.kind == MessageType::MethodCall && !bus.answer(&call, links)? {
@@ -158,9 +184,10 @@ impl fmt::Display for Suffix<'_> {
 /// td-web's connection to the session bus, and the calls to td-web that
 /// arrived while it asked the bus something.
 struct Bus {
+    admission: td_alloc::Alloc,
     stream: UnixStream,
     serial: u32,
-    waiting: VecDeque<Vec<u8>>,
+    waiting: [Option<Vec<u8>>; WAITING],
 }
 
 /// The bus's answer to one of td-web's calls: its return, a refusal, or
@@ -289,7 +316,8 @@ impl Bus {
         let (reply, _) = message::decode(&reply, 0).map_err(|_| UNDECODED)?;
         match reply.args() {
             [Value::Str(unique)] if crate::name::valid_unique_name(unique) => {
-                td_alloc::string(unique).map_err(|_| "no memory for the unique name")
+                td_alloc::string_in(&self.admission, unique)
+                    .map_err(|_| "no memory for the unique name")
             }
             _ => Err("the session bus gave td-web no unique name"),
         }
@@ -370,7 +398,8 @@ impl Bus {
             }
             return Ok(Frame::Dropped);
         }
-        let mut bytes = td_alloc::filled(total, 0u8).map_err(|_| "no memory for a bus frame")?;
+        let mut bytes = td_alloc::filled_vec(&self.admission, total, 0u8)
+            .map_err(|_| "no memory for a bus frame")?;
         if let Some(start) = bytes.get_mut(..message::HEADER_LEN) {
             start.copy_from_slice(&head);
         }
@@ -400,9 +429,8 @@ impl Bus {
             };
             let (reply, _) = message::decode(&frame, 0).map_err(|_| UNDECODED)?;
             if reply.kind == MessageType::MethodCall {
-                if self.waiting.len() < WAITING {
-                    td_alloc::push_back(&mut self.waiting, frame)
-                        .map_err(|_| "no memory for a waiting call")?;
+                if let Some(slot) = self.waiting.iter_mut().find(|slot| slot.is_none()) {
+                    *slot = Some(frame);
                 } else {
                     self.refuse(&reply, LIMITS, "td-web is busy: ask again")?;
                 }
@@ -439,7 +467,8 @@ impl Bus {
             let text = "td-web takes links from the desktop portal alone";
             return self.refuse(call, ACCESS_DENIED, text).map(|()| true);
         }
-        let taken = td_alloc::string(url).map_err(|_| "no memory for a link")?;
+        let taken =
+            td_alloc::string_in(&self.admission, url).map_err(|_| "no memory for a link")?;
         match links.try_send(taken) {
             Ok(()) => self.reply(call).map(|()| true),
             Err(TrySendError::Full(_)) => {
@@ -574,7 +603,12 @@ mod tests {
             let (call, _) = message::decode(&frame, 0).unwrap();
             assert_eq!(call.fields.member, Some("RequestName"));
             assert_eq!(call.args()[1].as_u32(), Some(DO_NOT_QUEUE));
-            let reply = Builder::method_return(Endian::Little, call.serial)
+            self.grant_name(call.serial, code);
+            call.args()[0].as_str().unwrap().to_string()
+        }
+
+        fn grant_name(&mut self, serial: u32, code: u32) {
+            let reply = Builder::method_return(Endian::Little, serial)
                 .sender(BUS)
                 .destination(WEB_UNIQUE)
                 .body("u", |writer| {
@@ -583,7 +617,6 @@ mod tests {
                 })
                 .unwrap();
             self.send(reply);
-            call.args()[0].as_str().unwrap().to_string()
         }
 
         /// The handshake and Hello, as a broker gives them.
@@ -632,7 +665,11 @@ mod tests {
     ) {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let (links, window) = mpsc::sync_channel(WAITING);
-        let worker = thread::spawn(move || run(theirs, 1000, 42, &links));
+        let worker = thread::spawn(move || {
+            td_alloc::with_reservation_limit(0, || {
+                run(td_alloc::Alloc::UNLIMITED, theirs, 1000, 42, &links)
+            })
+        });
         let broker = Broker {
             stream: ours,
             serial: 0,
@@ -734,6 +771,81 @@ mod tests {
         assert_eq!(kind_and_error(&broker.frame()).0, MessageType::MethodReturn);
         assert_eq!(window.try_recv().unwrap(), "https://e.example/1");
         assert_eq!(window.try_recv().unwrap(), "https://e.example/2");
+    }
+
+    #[test]
+    fn link_intake_spends_its_own_allowance() {
+        let url = "https://e.example/link";
+        for attempts in 0..64 {
+            let (stream, peer) = UnixStream::pair().unwrap();
+            let mut broker = Broker {
+                stream: peer,
+                serial: 0,
+            };
+            broker.stream.write_all(b"OK test\r\n").unwrap();
+            broker.reply_to(1, Some(WEB_UNIQUE));
+            broker.grant_name(2, PRIMARY_OWNER);
+            broker.send(Broker::call(PORTAL_UNIQUE, url));
+            broker.reply_to(3, Some(PORTAL_UNIQUE));
+            broker.stream.shutdown(std::net::Shutdown::Write).unwrap();
+            let (links, window) = mpsc::sync_channel(WAITING);
+            let result = td_alloc::with_reservation_limit(0, || {
+                run(td_alloc::Alloc::new(attempts), stream, 1000, 42, &links)
+            });
+            if let Ok(link) = window.try_recv() {
+                assert!(attempts > 0);
+                assert_eq!(link, url);
+                assert_eq!(result, Err("the session bus closed"));
+                return;
+            }
+            assert!(
+                matches!(
+                    result,
+                    Err("no memory for a bus frame"
+                        | "no memory for the unique name"
+                        | "no memory for the bus name"
+                        | "no memory for a link")
+                ),
+                "{result:?}"
+            );
+        }
+        panic!("link never admitted");
+    }
+
+    #[test]
+    fn a_full_waiting_queue_refuses_the_fifth_then_drains_in_order() {
+        let (mut broker, window, _worker) = started();
+        broker.open();
+        broker.send(Broker::call(PORTAL_UNIQUE, "https://e.example/first"));
+        let asked = broker.frame();
+        let (asked, _) = message::decode(&asked, 0).unwrap();
+        broker.send(Broker::call(PORTAL_UNIQUE, "https://e.example/second"));
+        for _ in 1..=WAITING {
+            broker.send(Broker::call(PORTAL_UNIQUE, "invalid"));
+        }
+        let last = broker.serial;
+        let busy = broker.frame();
+        let (reply, _) = message::decode(&busy, 0).unwrap();
+        assert_eq!(reply.fields.reply_serial, Some(last));
+        assert_eq!(reply.fields.error_name, Some(LIMITS));
+        broker.reply_to(asked.serial, Some(PORTAL_UNIQUE));
+        assert_eq!(kind_and_error(&broker.frame()).0, MessageType::MethodReturn);
+        assert_eq!(window.recv().unwrap(), "https://e.example/first");
+        // Checking the first queued caller opens one slot for a newer call.
+        let owner = broker.frame();
+        let (owner, _) = message::decode(&owner, 0).unwrap();
+        assert_eq!(owner.fields.member, Some("GetNameOwner"));
+        broker.send(Broker::call(PORTAL_UNIQUE, "invalid"));
+        let newest = broker.serial;
+        broker.reply_to(owner.serial, Some(PORTAL_UNIQUE));
+        assert_eq!(kind_and_error(&broker.frame()).0, MessageType::MethodReturn);
+        assert_eq!(window.recv().unwrap(), "https://e.example/second");
+        for serial in (last - WAITING as u32 + 1..last).chain([newest]) {
+            let frame = broker.frame();
+            let (reply, _) = message::decode(&frame, 0).unwrap();
+            assert_eq!(reply.fields.reply_serial, Some(serial));
+            assert_eq!(reply.fields.error_name, Some(INVALID_ARGS));
+        }
     }
 
     /// A burst of frames during td-web's question about the portal leaves
@@ -842,9 +954,37 @@ mod tests {
     /// Off unless the setting asks, and only with a unix-path bus.
     #[test]
     fn the_intake_is_off_unless_asked() {
-        assert!(start(None, Some("unix:path=/nonexistent/bus")).is_none());
-        assert!(start(Some(OsStr::new("yes")), Some("unix:path=/nonexistent/bus")).is_none());
-        assert!(start(Some(OsStr::new(FROM_PORTAL)), Some("tcp:host=e.example")).is_none());
-        assert!(start(Some(OsStr::new(FROM_PORTAL)), None).is_none());
+        for attempts in 0..2 {
+            assert!(td_alloc::with_reservation_limit(0, || start(
+                td_alloc::Alloc::new(attempts),
+                Some(OsStr::new(FROM_PORTAL)),
+                Some("unix:path=/nonexistent/bus")
+            ))
+            .is_none());
+        }
+        assert!(start(
+            td_alloc::Alloc::UNLIMITED,
+            None,
+            Some("unix:path=/nonexistent/bus")
+        )
+        .is_none());
+        assert!(start(
+            td_alloc::Alloc::UNLIMITED,
+            Some(OsStr::new("yes")),
+            Some("unix:path=/nonexistent/bus")
+        )
+        .is_none());
+        assert!(start(
+            td_alloc::Alloc::UNLIMITED,
+            Some(OsStr::new(FROM_PORTAL)),
+            Some("tcp:host=e.example")
+        )
+        .is_none());
+        assert!(start(
+            td_alloc::Alloc::UNLIMITED,
+            Some(OsStr::new(FROM_PORTAL)),
+            None
+        )
+        .is_none());
     }
 }

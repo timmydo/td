@@ -3080,6 +3080,7 @@ pub fn run(start: Option<String>, control: Option<PathBuf>) -> Result<(), String
     app.home = std::env::var_os("HOME").map(PathBuf::from);
     app.control = control;
     app.links = crate::links::start(
+        td_alloc::Alloc::UNLIMITED,
         std::env::var_os(crate::links::SETTING).as_deref(),
         std::env::var("DBUS_SESSION_BUS_ADDRESS").ok().as_deref(),
     );
