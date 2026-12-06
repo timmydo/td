@@ -675,6 +675,9 @@ Retained traces are separate from these disposable trees. Neither a key,
 a staging parent, the slot locks nor retained traces enter a review jail.
 Trace creation refuses both product pools and the host's disposable parent
 before creating files, so slot reuse and cleanup cannot remove a trace.
+Trace setup uses the caller's reservation allowance for its paths,
+resolved system aliases, session name and serialized start record.
+It finishes these reservations before creating the private trace file.
 
 **One process per conversation.** The broker, `td-agent serve`, is the one
 that stays while conversations run; a window starts it when none answers. It

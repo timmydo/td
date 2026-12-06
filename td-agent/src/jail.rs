@@ -252,13 +252,15 @@ impl Policy {
     /// checkouts and the shared directories, never the home, a
     /// repository or the store.
     pub fn roots(&self) -> Vec<PathBuf> {
+        self.root_paths().cloned().collect()
+    }
+
+    pub(crate) fn root_paths(&self) -> impl Iterator<Item = &PathBuf> {
         self.worktrees
             .iter()
             .chain(&self.checkouts)
             .chain(&self.read)
             .chain(&self.write)
-            .cloned()
-            .collect()
     }
 }
 

@@ -494,9 +494,10 @@ of its own files may name each module.
 - `xdg`: `Base`, the per-user base directories; `dir`, the one rule
   (the variable when its value is absolute, else the fallback under an
   absolute `HOME`, else none: never a relative or shared directory),
-  pure; and `from_env`, that rule over the process's environment.
+  pure; `parts` borrows the selected root and fallback suffix for
+  callers supplying storage. `from_env` reads the process environment.
   `theme::path`, td-mail's draft directory and td-agent's configuration
-  file and state directory are built on `dir`; td-mail finds its
+  file and state directory use this selection; td-mail finds its
   configuration, cache, state and data, td-news its configuration and
   cache, td-photo its configuration and cache, td-review its
   configuration and td-agent its data through `from_env`. `face_file::places`

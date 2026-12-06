@@ -115,11 +115,38 @@ impl std::fmt::Display for Id {
 
 /// `bytes` random bytes from `/dev/urandom`, in hexadecimal.
 pub fn random_hex(bytes: usize) -> Result<String, String> {
-    let mut raw = vec![0u8; bytes];
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let mut raw = td_alloc::filled_vec(&admission, bytes, 0).map_err(|_| String::new())?;
+    random_hex_in(&admission, &mut raw).map_err(|e| crate::workspace_slot::io_error(&admission, e))
+}
+
+pub(crate) fn random_hex_in(
+    admission: &impl td_alloc::Reservations,
+    raw: &mut [u8],
+) -> std::io::Result<String> {
     File::open("/dev/urandom")
-        .and_then(|mut source| source.read_exact(&mut raw))
-        .map_err(|e| format!("/dev/urandom: {e}"))?;
-    Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
+        .and_then(|mut source| source.read_exact(raw))
+        .map_err(
+            |e| match td_alloc::format_in(admission, format_args!("/dev/urandom: {e}")) {
+                Ok(message) => std::io::Error::new(e.kind(), message),
+                Err(_) => e,
+            },
+        )?;
+    hex_in(admission, raw)
+}
+
+pub(crate) fn hex_in(
+    admission: &impl td_alloc::Reservations,
+    bytes: &[u8],
+) -> std::io::Result<String> {
+    let mut text = String::new();
+    td_alloc::reserve_string_in(admission, &mut text, bytes.len().saturating_mul(2))
+        .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+    for byte in bytes {
+        td_alloc::write_fmt_in(admission, &mut text, format_args!("{byte:02x}"))
+            .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+    }
+    Ok(text)
 }
 
 /// Seconds since the epoch, for the records' times.

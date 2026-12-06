@@ -272,9 +272,8 @@ pub(crate) fn review<'a>(
     Ok((root, held, Account { name, home }))
 }
 
-pub(crate) fn review_storage() -> io::Result<[PathBuf; 2]> {
-    let admission = td_alloc::Alloc::UNLIMITED;
-    review_storage_in(&admission, &home()?)
+pub(crate) fn review_storage(admission: &impl td_alloc::Reservations) -> io::Result<[PathBuf; 2]> {
+    review_storage_in(admission, &home()?)
 }
 
 fn review_storage_in(

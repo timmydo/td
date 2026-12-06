@@ -275,11 +275,14 @@ pub fn run(
     key: &key::Secret,
     key_path: &Path,
 ) -> Result<(), String> {
+    let admission = td_alloc::Alloc::UNLIMITED;
     let mut journal = crate::review_log::Journal::create(
+        &admission,
         options,
         options.model.as_deref().unwrap_or(&client.model),
         key_path,
-    )?;
+    )
+    .map_err(|e| crate::workspace_slot::io_error(&admission, e))?;
     journal.billing_key(key)?;
     let result = run_logged(options, client, key, key_path, &mut journal);
     let logged = journal.end(&result);

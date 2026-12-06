@@ -973,9 +973,9 @@ td-agent/src/review_instructions.rs	unchecked-growth-or-clone	3
 td-agent/src/review_inventory.rs	allocating-conversion	15
 td-agent/src/review_inventory.rs	allocation-macro	5
 td-agent/src/review_inventory.rs	unchecked-growth-or-clone	9
-td-agent/src/review_log.rs	allocating-conversion	14
-td-agent/src/review_log.rs	allocation-macro	27
-td-agent/src/review_log.rs	unchecked-growth-or-clone	10
+td-agent/src/review_log.rs	allocating-conversion	1
+td-agent/src/review_log.rs	allocation-macro	5
+td-agent/src/review_log.rs	unchecked-growth-or-clone	1
 td-agent/src/review_metrics.rs	allocating-conversion	7
 td-agent/src/review_metrics.rs	allocation-macro	3
 td-agent/src/review_metrics.rs	unchecked-growth-or-clone	6
@@ -992,7 +992,7 @@ td-agent/src/review_session.rs	allocation-macro	60
 td-agent/src/review_session.rs	unchecked-growth-or-clone	39
 td-agent/src/review_workspace.rs	allocating-conversion	60
 td-agent/src/review_workspace.rs	allocation-macro	24
-td-agent/src/review_workspace.rs	unchecked-growth-or-clone	27
+td-agent/src/review_workspace.rs	unchecked-growth-or-clone	21
 td-agent/src/reviewing.rs	allocating-conversion	14
 td-agent/src/reviewing.rs	allocation-macro	19
 td-agent/src/reviewing.rs	unchecked-growth-or-clone	12
@@ -1023,8 +1023,8 @@ td-agent/src/skills.rs	allocation-macro	17
 td-agent/src/skills.rs	heap-owner	1
 td-agent/src/skills.rs	unchecked-growth-or-clone	23
 td-agent/src/sse.rs	unchecked-growth-or-clone	3
-td-agent/src/store.rs	allocating-conversion	106
-td-agent/src/store.rs	allocation-macro	107
+td-agent/src/store.rs	allocating-conversion	105
+td-agent/src/store.rs	allocation-macro	104
 td-agent/src/store.rs	unchecked-growth-or-clone	136
 td-agent/src/subagent.rs	allocating-conversion	6
 td-agent/src/subagent.rs	allocation-macro	22

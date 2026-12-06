@@ -153,14 +153,15 @@ fn reviews(
         first.call("read_file", &read)?.contains("review fixture"),
         "review tool did not read its checkout",
     )?;
-    for tree in crate::workspace_slot::review_storage().map_err(error)? {
+    let trace_admission = td_alloc::Alloc::UNLIMITED;
+    for tree in crate::workspace_slot::review_storage(&trace_admission).map_err(error)? {
         let log = joined(&tree, "forbidden-trace")?;
         let options = crate::review::Options {
             log_dir: Some(PathBuf::from(path(&log)?)),
             ..Default::default()
         };
         need(
-            crate::review_log::Journal::create(&options, "oracle", &key).is_err(),
+            crate::review_log::Journal::create(&trace_admission, &options, "oracle", &key).is_err(),
             "trace admitted disposable review storage",
         )?;
         need(

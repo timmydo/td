@@ -237,7 +237,12 @@ pub fn hex_digest(bytes: &[u8]) -> String {
 }
 
 /// SHA-256 (lowercase hex) of a reader's bytes, streamed in 64 KiB chunks.
-pub fn sha256_reader(mut reader: impl std::io::Read) -> std::io::Result<String> {
+pub fn sha256_reader(reader: impl std::io::Read) -> std::io::Result<String> {
+    Ok(to_base16(&reader_digest(reader)?))
+}
+
+/// Stream a reader into a fixed-size digest without allocating hex text.
+pub fn reader_digest(mut reader: impl std::io::Read) -> std::io::Result<[u8; 32]> {
     let mut h = Sha256::new();
     let mut buf = [0u8; 65536];
     loop {
@@ -247,7 +252,7 @@ pub fn sha256_reader(mut reader: impl std::io::Read) -> std::io::Result<String> 
         }
         h.update(buf.get(..n).unwrap_or(&[]));
     }
-    Ok(to_base16(&h.finalize()))
+    Ok(h.finalize())
 }
 
 /// sha256 of a file's bytes. Bootstrap artifacts and warmed crates run

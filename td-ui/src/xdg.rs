@@ -63,12 +63,25 @@ impl Base {
 /// The directory `base` names, given the values of its variable and of
 /// `HOME`.
 pub fn dir(base: Base, value: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
+    let (root, suffix) = parts(base, value, home)?;
+    Some(match suffix {
+        Some(name) => root.join(name),
+        None => root.to_path_buf(),
+    })
+}
+
+/// Borrow the absolute root and optional fallback suffix so the caller can own storage.
+pub fn parts<'a>(
+    base: Base,
+    value: Option<&'a OsStr>,
+    home: Option<&'a OsStr>,
+) -> Option<(&'a Path, Option<&'static str>)> {
     fn absolute(value: Option<&OsStr>) -> Option<&Path> {
         value.map(Path::new).filter(|path| path.is_absolute())
     }
     match absolute(value) {
-        Some(path) => Some(path.to_path_buf()),
-        None => Some(absolute(home)?.join(base.fallback())),
+        Some(path) => Some((path, None)),
+        None => Some((absolute(home)?, Some(base.fallback()))),
     }
 }
 

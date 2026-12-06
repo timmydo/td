@@ -671,11 +671,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if options.repository.is_some() {
         return crate::review_session::run(&options, &config.client, &key, &key_path);
     }
+    let admission = td_alloc::Alloc::UNLIMITED;
     let mut journal = crate::review_log::Journal::create(
+        &admission,
         &options,
         options.model.as_deref().unwrap_or(&config.client.model),
         &key_path,
-    )?;
+    )
+    .map_err(|e| crate::workspace_slot::io_error(&admission, e))?;
     journal.billing_key(&key)?;
     let result = run_diff(&options, &mut config.client, &key, &mut journal);
     let logged = journal.end(&result);

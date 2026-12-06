@@ -228,7 +228,10 @@ fn owned_root(key_path: &Path) -> Result<(PathBuf, File), String> {
 }
 
 // Keep Unix path bytes intact, including paths that cannot be displayed as UTF-8.
-fn copy_path(admission: &impl td_alloc::Reservations, path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn copy_path(
+    admission: &impl td_alloc::Reservations,
+    path: &Path,
+) -> io::Result<PathBuf> {
     let source = path.as_os_str().as_bytes();
     let mut bytes =
         td_alloc::filled_vec(admission, source.len(), 0).map_err(|_| io::ErrorKind::OutOfMemory)?;
@@ -236,7 +239,7 @@ fn copy_path(admission: &impl td_alloc::Reservations, path: &Path) -> io::Result
     Ok(std::ffi::OsString::from_vec(bytes).into())
 }
 
-fn joined_path(
+pub(crate) fn joined_path(
     admission: &impl td_alloc::Reservations,
     base: &Path,
     name: &Path,
@@ -475,15 +478,17 @@ impl Workspace {
         let policy = self
             .policy(&admission)
             .map_err(|e| crate::workspace_slot::io_error(&admission, e))?;
-        let mut visible = policy.roots();
-        visible.extend(policy.repositories.iter().chain(&policy.objects).cloned());
-        visible.extend(
-            [policy.home.clone(), self.root.clone(), self.objects.clone()]
-                .into_iter()
-                .filter(|path| !path.as_os_str().is_empty()),
-        );
-        visible.extend(self.borrowed.iter().cloned());
-        journal.outside(&visible)?;
+        let visible = policy
+            .root_paths()
+            .chain(&policy.repositories)
+            .chain(&policy.objects)
+            .chain(
+                [&policy.home, &self.root, &self.objects]
+                    .into_iter()
+                    .filter(|path| !path.as_os_str().is_empty()),
+            )
+            .chain(&self.borrowed);
+        journal.outside(&admission, visible.map(PathBuf::as_path))?;
         if let Some(account) = &self.account {
             let arguments = jail::host_arguments(&admission, &policy, false)
                 .map_err(|e| crate::workspace_slot::io_error(&admission, e))?;
