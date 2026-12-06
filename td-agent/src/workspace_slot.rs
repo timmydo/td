@@ -1,6 +1,7 @@
 //! Persistent conversation-to-account reservations. One private pool in the
 //! canonical human home is shared by all state directories and processes.
 
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
@@ -16,17 +17,36 @@ const POOL: &str = ".local/state/td-agent/workspace-slots";
 const O_NOFOLLOW: i32 = 0x20000;
 const O_NONBLOCK: i32 = 0x800;
 
-pub(crate) fn error(e: impl std::fmt::Display) -> String {
-    td_alloc::format(format_args!("{e}")).unwrap_or_default()
+pub(crate) fn error(e: impl fmt::Display) -> String {
+    error_in(&td_alloc::ScopedReservations, e)
+}
+
+fn error_in(admission: &impl td_alloc::Reservations, e: impl fmt::Display) -> String {
+    td_alloc::format_in(admission, format_args!("{e}")).unwrap_or_default()
+}
+
+fn refused<E>(_: E) -> io::Error {
+    io::ErrorKind::OutOfMemory.into()
+}
+
+fn path_text(path: &Path) -> io::Result<&str> {
+    path.to_str()
+        .ok_or_else(|| io::Error::other("workspace state path is not UTF-8"))
 }
 
 pub(crate) fn joined(base: &Path, name: &str) -> io::Result<PathBuf> {
-    let base = base
-        .to_str()
-        .ok_or_else(|| io::Error::other("workspace state path is not UTF-8"))?;
-    td_alloc::format(format_args!("{base}/{name}"))
+    joined_in(&td_alloc::ScopedReservations, base, name)
+}
+
+fn joined_in(
+    admission: &impl td_alloc::Reservations,
+    base: &Path,
+    name: impl fmt::Display,
+) -> io::Result<PathBuf> {
+    let base = path_text(base)?;
+    td_alloc::format_in(admission, format_args!("{base}/{name}"))
         .map(PathBuf::from)
-        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))
+        .map_err(refused)
 }
 
 pub fn product() -> io::Result<bool> {
@@ -153,13 +173,47 @@ impl Service for Root<'_> {
     }
 }
 
-fn name(n: u16) -> io::Result<String> {
-    td_alloc::format(format_args!("agent-{n}")).map_err(|_| io::ErrorKind::OutOfMemory.into())
+/// One pathname for the entire scan. Only the decimal slot number changes.
+struct ClaimPath {
+    text: String,
+    name_start: usize,
 }
 
-fn lock(pool: &Path) -> io::Result<File> {
+impl ClaimPath {
+    fn new(admission: &impl td_alloc::Reservations, pool: &Path) -> io::Result<Self> {
+        let base = path_text(pool)?;
+        let mut text = String::new();
+        td_alloc::reserve_string_in(
+            admission,
+            &mut text,
+            base.len().saturating_add("/agent-65535".len()),
+        )
+        .map_err(refused)?;
+        td_alloc::write_fmt_in(admission, &mut text, format_args!("{base}/")).map_err(refused)?;
+        let name_start = text.len();
+        Ok(Self { text, name_start })
+    }
+
+    fn select(
+        &mut self,
+        admission: &impl td_alloc::Reservations,
+        n: u16,
+    ) -> io::Result<(&Path, &str)> {
+        self.text.truncate(self.name_start);
+        td_alloc::write_fmt_in(admission, &mut self.text, format_args!("agent-{n}"))
+            .map_err(refused)?;
+        let name = self
+            .text
+            .get(self.name_start..)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        Ok((Path::new(&self.text), name))
+    }
+}
+
+fn lock(admission: &impl td_alloc::Reservations, pool: &Path) -> io::Result<File> {
+    let lock = joined_in(admission, pool, "lock")?;
     td_fs::private_dir(pool)?;
-    let file = lock_file(&joined(pool, "lock")?)?;
+    let file = lock_file(&lock)?;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         match file.try_lock() {
@@ -201,21 +255,26 @@ fn lock_file(path: &Path) -> io::Result<File> {
 pub(crate) fn review<'a>(
     protected: impl IntoIterator<Item = &'a Path>,
 ) -> Result<(PathBuf, File, Account), String> {
-    let home = home().map_err(error)?;
     let admission = td_alloc::Alloc::UNLIMITED;
+    let failed = |e| error_in(&admission, e);
+    let home = home().map_err(failed)?;
     let (root, held, name) =
-        review_in(&admission, &home, &Root::default(), protected).map_err(error)?;
+        review_in(&admission, &home, &Root::default(), protected).map_err(failed)?;
     Ok((root, held, Account { name, home }))
 }
 
 pub(crate) fn review_storage() -> io::Result<[PathBuf; 2]> {
-    review_storage_in(&home()?)
+    let admission = td_alloc::Alloc::UNLIMITED;
+    review_storage_in(&admission, &home()?)
 }
 
-fn review_storage_in(home: &Path) -> io::Result<[PathBuf; 2]> {
+fn review_storage_in(
+    admission: &impl td_alloc::Reservations,
+    home: &Path,
+) -> io::Result<[PathBuf; 2]> {
     Ok([
-        joined(home, ".local/state/td-agent/review-slots")?,
-        joined(home, ".local/state/td-agent/review-runs")?,
+        joined_in(admission, home, ".local/state/td-agent/review-slots")?,
+        joined_in(admission, home, ".local/state/td-agent/review-runs")?,
     ])
 }
 
@@ -225,7 +284,7 @@ fn review_in<'a>(
     service: &impl Service,
     protected: impl IntoIterator<Item = &'a Path>,
 ) -> io::Result<(PathBuf, File, String)> {
-    let [pool, runs] = review_storage_in(home)?;
+    let [pool, runs] = review_storage_in(admission, home)?;
     if protected
         .into_iter()
         .any(|path| path.starts_with(&pool) || path.starts_with(&runs))
@@ -243,15 +302,14 @@ fn review_in<'a>(
     }
     let mut reply = Vec::new();
     for n in 1..=crate::workload_accounts::REVIEW_SLOTS {
-        let name =
-            td_alloc::format(format_args!("review-{n}")).map_err(|_| io::ErrorKind::OutOfMemory)?;
-        let held = lock_file(&joined(&pool, &name)?)?;
+        let name = td_alloc::format_in(admission, format_args!("review-{n}")).map_err(refused)?;
+        let held = lock_file(&joined_in(admission, &pool, &name)?)?;
         match held.try_lock() {
             Ok(()) => {}
             Err(fs::TryLockError::WouldBlock) => continue,
             Err(fs::TryLockError::Error(e)) => return Err(e),
         }
-        let root = joined(&runs, &name)?;
+        let root = joined_in(admission, &runs, &name)?;
         let slot = Slot::parse(&name)?;
         service.delete(admission, slot, &mut reply)?;
         crate::workspace::remove_tree(&root)?;
@@ -302,10 +360,15 @@ fn claim(path: &Path, owner: &Path) -> io::Result<Option<bool>> {
     Ok(Some(bytes == owner.as_os_str().as_bytes()))
 }
 
-fn owner(state: &StateDir, id: &Id) -> io::Result<PathBuf> {
-    joined(
-        &joined(&fs::canonicalize(state.root())?, "conversations")?,
-        id.as_str(),
+fn owner(
+    admission: &impl td_alloc::Reservations,
+    state: &StateDir,
+    id: &Id,
+) -> io::Result<PathBuf> {
+    joined_in(
+        admission,
+        &fs::canonicalize(state.root())?,
+        format_args!("conversations/{}", id.as_str()),
     )
 }
 
@@ -319,22 +382,25 @@ fn acquire(
     if bytes.len() > 4096 {
         return Err(io::Error::other("workspace owner path exceeds 4096 bytes"));
     }
-    let _lock = lock(pool)?;
+    let mut path = ClaimPath::new(admission, pool)?;
+    let _lock = lock(admission, pool)?;
     let mut reply = Vec::new();
     // Find an existing reservation before considering any free slot.
     let mut ours = None;
     for n in 1..=COUNT {
-        let name = name(n)?;
-        if claim(&joined(pool, &name)?, owner)? == Some(true) {
+        let (entry, _) = path.select(admission, n)?;
+        if claim(entry, owner)? == Some(true) {
             if ours.is_some() {
                 return Err(io::Error::other(
                     "conversation has duplicate workspace slots",
                 ));
             }
-            ours = Some(name);
+            ours = Some(n);
         }
     }
-    if let Some(name) = ours {
+    if let Some(n) = ours {
+        let (_, name) = path.select(admission, n)?;
+        let name = td_alloc::string_in(admission, name).map_err(refused)?;
         let slot = Slot::parse(&name)?;
         match service.status(admission, slot, &mut reply)? {
             Status::Held(_) => {} // Its own persistent home and scratch.
@@ -345,12 +411,11 @@ fn acquire(
         return Ok(name);
     }
     for n in 1..=COUNT {
-        let name = name(n)?;
-        let path = joined(pool, &name)?;
-        if claim(&path, owner)?.is_some() {
+        let (entry, name) = path.select(admission, n)?;
+        if claim(entry, owner)?.is_some() {
             continue;
         }
-        let slot = Slot::parse(&name)?;
+        let slot = Slot::parse(name)?;
         if matches!(
             service.status(admission, slot, &mut reply)?,
             Status::Held(_)
@@ -360,9 +425,10 @@ fn acquire(
         // Reserve durably BEFORE root creates anything. A crash resumes
         // this owner; neither another state directory nor a new process
         // can take its still-empty account between creation and launch.
-        td_fs::replace(&path, bytes, 0o600)?;
+        let owned = td_alloc::string_in(admission, name).map_err(refused)?;
+        td_fs::replace(entry, bytes, 0o600)?;
         match service.create(admission, slot, &mut reply)? {
-            Created::Ready(_) => return Ok(name),
+            Created::Ready(_) => return Ok(owned),
             Created::Held => {
                 return Err(io::Error::other(
                     "workspace slot changed while it was reserved",
@@ -376,15 +442,16 @@ fn acquire(
 }
 
 pub fn ensure(state: &StateDir, id: &Id) -> Result<Option<Account>, String> {
-    if !product().map_err(error)? {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let failed = |e| error_in(&admission, e);
+    if !product().map_err(failed)? {
         return Ok(None);
     }
-    let home = home().map_err(error)?;
-    let pool = joined(&home, POOL).map_err(error)?;
-    let owner = owner(state, id).map_err(error)?;
+    let home = home().map_err(failed)?;
+    let pool = joined_in(&admission, &home, POOL).map_err(failed)?;
+    let owner = owner(&admission, state, id).map_err(failed)?;
     let service = Root::default();
-    let admission = td_alloc::Alloc::UNLIMITED;
-    let name = acquire(&admission, &pool, &owner, &service).map_err(error)?;
+    let name = acquire(&admission, &pool, &owner, &service).map_err(failed)?;
     let account = Account { name, home };
     initialize(
         &admission,
@@ -401,15 +468,12 @@ pub fn ensure(state: &StateDir, id: &Id) -> Result<Option<Account>, String> {
         },
         || crate::workspace_upgrade::finish(&crate::workspace::jail_dir(state, id)),
     )
-    .map_err(error)?;
+    .map_err(failed)?;
     Ok(Some(account))
 }
 
-fn ready(pool: &Path, name: &str) -> io::Result<PathBuf> {
-    joined(
-        pool,
-        &td_alloc::format(format_args!("ready-{name}")).map_err(|_| io::ErrorKind::OutOfMemory)?,
-    )
+fn ready(admission: &impl td_alloc::Reservations, pool: &Path, name: &str) -> io::Result<PathBuf> {
+    joined_in(admission, pool, format_args!("ready-{name}"))
 }
 
 fn initialize(
@@ -421,13 +485,13 @@ fn initialize(
     import: impl FnOnce() -> io::Result<()>,
     finish: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    let _lock = lock(pool)?;
-    if claim(&joined(pool, name)?, owner)? != Some(true) {
+    let _lock = lock(admission, pool)?;
+    if claim(&joined_in(admission, pool, name)?, owner)? != Some(true) {
         return Err(io::Error::other(
             "workspace reservation changed before initialization",
         ));
     }
-    let ready = ready(pool, name)?;
+    let ready = ready(admission, pool, name)?;
     if claim(&ready, owner)? == Some(true) {
         return finish();
     }
@@ -455,21 +519,22 @@ fn release(
     if !pool.try_exists()? {
         return Ok(());
     }
-    let _lock = lock(pool)?;
+    let mut path = ClaimPath::new(admission, pool)?;
+    let _lock = lock(admission, pool)?;
     let mut reply = Vec::new();
     for n in 1..=COUNT {
-        let name = name(n)?;
-        let path = joined(pool, &name)?;
-        if claim(&path, owner)? == Some(true) {
+        let (entry, name) = path.select(admission, n)?;
+        if claim(entry, owner)? == Some(true) {
             // Retain the reservation on refusal or a crash. A deleted
             // conversation's tombstone retries this before removing it.
-            service.delete(admission, Slot::parse(&name)?, &mut reply)?;
-            match fs::remove_file(ready(pool, &name)?) {
+            let receipt = ready(admission, pool, name)?;
+            service.delete(admission, Slot::parse(name)?, &mut reply)?;
+            match fs::remove_file(receipt) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
-            fs::remove_file(&path)?;
+            fs::remove_file(entry)?;
             File::open(pool)?.sync_all()?;
         }
     }
@@ -477,17 +542,18 @@ fn release(
 }
 
 pub fn delete(state: &StateDir, id: &Id) -> Result<(), String> {
-    if !product().map_err(error)? {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let failed = |e| error_in(&admission, e);
+    if !product().map_err(failed)? {
         return Ok(());
     }
-    let admission = td_alloc::Alloc::UNLIMITED;
     release(
         &admission,
-        &joined(&home().map_err(error)?, POOL).map_err(error)?,
-        &owner(state, id).map_err(error)?,
+        &joined_in(&admission, &home().map_err(failed)?, POOL).map_err(failed)?,
+        &owner(&admission, state, id).map_err(failed)?,
         &Root::default(),
     )
-    .map_err(error)
+    .map_err(failed)
 }
 
 #[cfg(test)]
@@ -505,10 +571,11 @@ mod tests {
     impl Service for Fake {
         fn status(
             &self,
-            _: &impl td_alloc::Reservations,
+            admission: &impl td_alloc::Reservations,
             slot: Slot<'_>,
-            _: &mut Vec<u8>,
+            reply: &mut Vec<u8>,
         ) -> io::Result<Status> {
+            crate::workspace_intake::reserve_reply(admission, reply)?;
             Ok(if self.held.borrow().iter().any(|n| n == slot.name()) {
                 Status::Held(98304)
             } else {
@@ -517,10 +584,11 @@ mod tests {
         }
         fn create(
             &self,
-            _: &impl td_alloc::Reservations,
+            admission: &impl td_alloc::Reservations,
             slot: Slot<'_>,
-            _: &mut Vec<u8>,
+            reply: &mut Vec<u8>,
         ) -> io::Result<Created> {
+            crate::workspace_intake::reserve_reply(admission, reply)?;
             if self.fail.get() {
                 return Err(io::Error::other("root unavailable"));
             }
@@ -529,10 +597,11 @@ mod tests {
         }
         fn delete(
             &self,
-            _: &impl td_alloc::Reservations,
+            admission: &impl td_alloc::Reservations,
             slot: Slot<'_>,
-            _: &mut Vec<u8>,
+            reply: &mut Vec<u8>,
         ) -> io::Result<()> {
+            crate::workspace_intake::reserve_reply(admission, reply)?;
             if self.fail.get() {
                 return Err(io::Error::other("still running"));
             }
@@ -541,6 +610,91 @@ mod tests {
             Ok(())
         }
     }
+    #[test]
+    fn pool_operations_reuse_scan_storage_and_retry_with_the_same_owner() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("agent-pool-admission")?;
+        let pool = dir.join("pool");
+        let owner = Path::new("/state/conversations/one");
+        let service = Fake::default();
+        td_fs::private_dir(&pool)?;
+        // The owned claim is at the end of the pool.
+        let claim_path = pool.join("agent-960");
+        let receipt = pool.join("ready-agent-960");
+        td_fs::replace(&claim_path, owner.as_os_str().as_bytes(), 0o600)?;
+        td_alloc::with_reservation_limit(0, || -> io::Result<()> {
+            let name = acquire(&td_alloc::Alloc::new(16), &pool, owner, &service)?;
+            assert_eq!(name, "agent-960");
+            initialize(
+                &td_alloc::Alloc::new(24),
+                &pool,
+                owner,
+                &name,
+                &service,
+                || Ok(()),
+                || Ok(()),
+            )?;
+            service.deleted.borrow_mut().clear();
+            for attempts in 0..24 {
+                match release(&td_alloc::Alloc::new(attempts), &pool, owner, &service) {
+                    Ok(()) => {
+                        assert_eq!(*service.deleted.borrow(), ["agent-960"]);
+                        assert!(!receipt.exists() && !claim_path.exists());
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        assert_eq!(e.kind(), io::ErrorKind::OutOfMemory);
+                        assert!(service.deleted.borrow().is_empty());
+                        assert_eq!(claim(&claim_path, owner)?, Some(true));
+                        assert_eq!(claim(&receipt, owner)?, Some(true));
+                    }
+                }
+            }
+            Err(io::Error::other("release never admitted"))
+        })
+    }
+
+    #[test]
+    fn fresh_claim_survives_a_refused_creation_and_review_staging_retries() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("agent-new-slot-admission")?;
+        let pool = dir.join("pool");
+        let owner = Path::new("/state/conversations/new");
+        let service = Fake::default();
+        td_alloc::with_reservation_limit(0, || -> io::Result<()> {
+            service.fail.set(true);
+            let claim_path = pool.join("agent-1");
+            for attempts in 0..32 {
+                match acquire(&td_alloc::Alloc::new(attempts), &pool, owner, &service) {
+                    Err(e) if e.kind() == io::ErrorKind::OutOfMemory => {
+                        assert!(!claim_path.exists());
+                        assert!(service.held.borrow().is_empty());
+                    }
+                    Err(e) => {
+                        assert_eq!(e.to_string(), "root unavailable");
+                        assert_eq!(claim(&claim_path, owner)?, Some(true));
+                        break;
+                    }
+                    Ok(_) => return Err(io::Error::other("accepted refused creation")),
+                }
+            }
+            assert_eq!(claim(&claim_path, owner)?, Some(true));
+            service.fail.set(false);
+            let name = acquire(&td_alloc::Alloc::new(16), &pool, owner, &service)?;
+            assert_eq!(name, "agent-1");
+            assert_eq!(*service.held.borrow(), ["agent-1"]);
+            for attempts in 0..64 {
+                match review_in(&td_alloc::Alloc::new(attempts), &dir, &service, []) {
+                    Ok((root, _lock, name)) => {
+                        assert_eq!(name, "review-1");
+                        assert!(root.is_dir());
+                        return Ok(());
+                    }
+                    Err(e) => assert_eq!(e.kind(), io::ErrorKind::OutOfMemory),
+                }
+            }
+            Err(io::Error::other("review slot never admitted"))
+        })
+    }
+
     #[test]
     fn review_leases_exclude_live_runs_and_reset_abandoned_state_before_reuse() {
         let home = td_fs::TempDir::new("review-slots").unwrap();
@@ -658,7 +812,7 @@ mod tests {
         .unwrap();
         assert_eq!(service.deleted.borrow().len(), 2);
         release(&UNLIMITED, &pool, owner, &service).unwrap();
-        assert!(!ready(&pool, &name).unwrap().exists());
+        assert!(!ready(&UNLIMITED, &pool, &name).unwrap().exists());
     }
     #[test]
     fn reservations_survive_failures_and_separate_state_directories() {

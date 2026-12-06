@@ -4464,6 +4464,12 @@ on failure so a retry resumes it. A restarted conversation reuses its own
 held account. Unclaimed held accounts are never inherited or emptied. Pool
 exhaustion refuses; no directory's absence silently frees a reservation.
 
+The pool uses its operation's allocation policy for names, lock paths,
+owner paths and receipts. A scan reuses one pathname for all 960 claims.
+Acquisition prepares the returned slot name before writing a fresh claim.
+Release prepares the receipt path before asking root to delete the account.
+Review-slot selection uses its operation's policy for the staging paths.
+
 Conversation and review operations supply the allocation policy for their
 slot intake requests. A name-only request fits in fixed storage. The
 transport reserves the bounded reply before dispatch. Each pool scan or
