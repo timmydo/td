@@ -126,7 +126,11 @@ sandbox, so a lost record never costs a sandbox its files or grants.
 - `list` prints each record's name, account and network; `inspect` the
   account, its home, network, runtime, each grant as `Read: ~/PATH` or
   `Write: ~/PATH`, the enabled KVM setting, and an imported sandbox's old
-  home.
+  home. Both commands borrow validated grant rows from the intake reply.
+  The request fits in a stack buffer sized for the longest account name.
+  Listing reuses reply storage across profiles, stops on allocation failure,
+  and displays other query errors beside the profile. Inspection checks the KVM setting
+  before writing the report. Neither command needs an owned list of paths.
 
 Grants change what the next launch publishes; a running session keeps its
 views until it ends. Root's grant verbs, `status`, launches, creation and

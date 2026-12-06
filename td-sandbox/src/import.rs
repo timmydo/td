@@ -547,7 +547,8 @@ mod tests {
             ]
         );
         let profiles = state::profiles(&base)?;
-        assert_eq!(state::list(&profiles)?, ["default", "tools"]);
+        let admission = td_alloc::Alloc::UNLIMITED;
+        assert_eq!(state::list(&admission, &profiles)?, ["default", "tools"]);
         let default = state::Profile::read(&profiles, "default")?;
         assert_eq!(default.old_home, Some(base.join("default/home")));
         assert_eq!(default.runtime, None);

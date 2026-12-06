@@ -277,12 +277,27 @@ fn init_default(home: &Path, intake: &impl Intake) -> io::Result<()> {
     Ok(())
 }
 
-/// One sandbox's grants, as root lists them.
-fn grants(intake: &impl Intake, name: &str) -> io::Result<intake::Grants> {
-    intake
-        .ask(&intake::simple("grants", name)?)
-        .and_then(intake::Answer::accepted)
-        .and_then(|rest| intake::grants(&rest))
+fn list(
+    admission: &impl td_alloc::Reservations,
+    profiles: &Path,
+    root: &intake::Root<'_>,
+    output: &mut impl Write,
+) -> io::Result<()> {
+    let mut reply = Vec::new();
+    for name in state::list(admission, profiles)? {
+        match intake::query_grants(admission, root, &name, &mut reply) {
+            Ok(rows) => writeln!(
+                output,
+                "{name}\t{}{}\tnetwork {}",
+                workload_accounts::WORKLOAD_ACCOUNT_PREFIX,
+                rows.uid,
+                if rows.host { "host" } else { "off" }
+            )?,
+            Err(e) if e.kind() == io::ErrorKind::OutOfMemory => return Err(e),
+            Err(e) => writeln!(output, "{name}\t-\t{e}")?,
+        }
+    }
+    Ok(())
 }
 
 fn network_text(host: bool) -> &'static str {
@@ -296,7 +311,7 @@ fn network_text(host: bool) -> &'static str {
 fn validate_mounts(
     added: Option<&str>,
     layout: &sandbox_layout::Layout,
-    grants: &intake::Grants,
+    grants: &intake::GrantRows<'_>,
     human: &Path,
     personal: bool,
 ) -> io::Result<()> {
@@ -304,9 +319,8 @@ fn validate_mounts(
     let home = if personal { human } else { &account_home };
     let mut targets = Vec::new();
     for path in grants
-        .directories
         .iter()
-        .map(|(p, _)| p.as_str())
+        .map(|(p, _)| p)
         .filter(|p| Some(*p) != added)
         .chain(added)
     {
@@ -328,52 +342,52 @@ fn validate_mounts(
 }
 
 fn inspect(
+    admission: &impl td_alloc::Reservations,
     profile: &state::Profile,
     layout: &sandbox_layout::Layout,
-    grants: &intake::Grants,
+    grants: &intake::GrantRows<'_>,
     human: &Path,
-) -> io::Result<String> {
-    let account_home = workload_accounts::Kind::Sandbox.home(grants.uid);
-    let home = if profile.personal_home_path {
-        human
-    } else {
-        &account_home
-    };
-    let mut shown = text(format_args!(
-        "Account: {}{}\nHome: {}\nNetwork: {}\nRuntime: {}\n",
+    output: &mut impl Write,
+) -> io::Result<()> {
+    let kvm = profile.kvm(admission)?;
+    writeln!(
+        output,
+        "Account: {}{}",
         workload_accounts::WORKLOAD_ACCOUNT_PREFIX,
-        grants.uid,
-        home.display(),
-        network_text(grants.host),
+        grants.uid
+    )?;
+    if profile.personal_home_path {
+        writeln!(output, "Home: {}", human.display())?;
+    } else {
+        workload_accounts::Kind::Sandbox
+            .format_home(grants.uid, |home| writeln!(output, "Home: {home}"))?;
+    }
+    writeln!(output, "Network: {}", network_text(grants.host))?;
+    writeln!(
+        output,
+        "Runtime: {}",
         profile.runtime.as_deref().unwrap_or("native")
-    ))?;
-    for (path, write) in &grants.directories {
-        let line = text(format_args!(
-            "{}: ~/{path}\n",
-            if *write { "Write" } else { "Read" }
-        ))?;
+    )?;
+    for (path, write) in grants.iter() {
+        let access = if write { "Write" } else { "Read" };
         if let Some(target) = layout.get(path) {
             let prefix = if target.starts_with('/') { "" } else { "~/" };
-            let mapped = text(format_args!(
-                "{} -> {prefix}{target}\n",
-                line.trim_end_matches('\n')
-            ))?;
-            td_alloc::push_str(&mut shown, &mapped).map_err(refused)?;
-            continue;
+            writeln!(output, "{access}: ~/{path} -> {prefix}{target}")?;
+        } else {
+            writeln!(output, "{access}: ~/{path}")?;
         }
-        td_alloc::push_str(&mut shown, &line).map_err(refused)?;
     }
-    if profile.kvm(&td_alloc::ScopedReservations)? {
-        td_alloc::push_str(&mut shown, "KVM: on\n").map_err(refused)?;
+    if kvm {
+        writeln!(output, "KVM: on")?;
     }
     if let Some(old) = &profile.old_home {
-        let line = text(format_args!(
-            "Old home: {} (from before sandbox accounts; left as it was)\n",
+        writeln!(
+            output,
+            "Old home: {} (from before sandbox accounts; left as it was)",
             old.display()
-        ))?;
-        td_alloc::push_str(&mut shown, &line).map_err(refused)?;
+        )?;
     }
-    Ok(shown)
+    Ok(())
 }
 
 /// Each CLI launch holds its own stop marker and intake connection.
@@ -459,7 +473,7 @@ fn launcher_ids(
         }
     }
     let ledger = ledger().map_err(io::Error::other)?;
-    for name in state::list(&profiles)? {
+    for name in state::list(&td_alloc::ScopedReservations, &profiles)? {
         if let Some(uid) = ledger.uid_of(workload_accounts::Kind::Sandbox, &name) {
             if state::Profile::read(&profiles, &name).is_ok() {
                 let offset = u16::try_from(uid - workload_accounts::WORKLOAD_UIDS.start())
@@ -509,24 +523,15 @@ fn run() -> io::Result<u8> {
     }
     let base = state::base(&home)?;
     let profiles = state::profiles(&base)?;
+    let admission = td_alloc::Alloc::UNLIMITED;
     if command == "list" {
         end(&mut args)?;
-        for name in state::list(&profiles)? {
-            match grants(&root, &name) {
-                Ok(grants) => println!(
-                    "{name}\t{}{}\tnetwork {}",
-                    workload_accounts::WORKLOAD_ACCOUNT_PREFIX,
-                    grants.uid,
-                    if grants.host { "host" } else { "off" }
-                ),
-                Err(e) => println!("{name}\t-\t{e}"),
-            }
-        }
+        list(&admission, &profiles, &root, &mut io::stdout().lock())?;
         return Ok(0);
     }
     let name = word(args.next())?;
     state::name(&name)?;
-    let admission = td_alloc::Alloc::UNLIMITED;
+    let mut reply = Vec::new();
     match command.as_str() {
         "sessions" => {
             end(&mut args)?;
@@ -563,12 +568,17 @@ fn run() -> io::Result<u8> {
         }
         "inspect" => {
             end(&mut args)?;
-            let profile = state::Profile::read(&profiles, &name)?;
-            let (_guard, layout) = profile.layout(&td_alloc::ScopedReservations)?;
-            print!(
-                "{}",
-                inspect(&profile, &layout, &grants(&root, &name)?, &canonical)?
-            );
+            let profile = state::Profile::load(&admission, &profiles, &name, None)?;
+            let (_guard, layout) = profile.layout(&admission)?;
+            let grants = intake::query_grants(&admission, &root, &name, &mut reply)?;
+            inspect(
+                &admission,
+                &profile,
+                &layout,
+                &grants,
+                &canonical,
+                &mut io::stdout().lock(),
+            )?;
         }
         "network" => {
             let host = match word(args.next())?.as_str() {
@@ -611,7 +621,13 @@ fn run() -> io::Result<u8> {
             let mut profile = state::Profile::open(&profiles, &name, state::Access::Change)?;
             let (_lock, layout) = profile.layout(&td_alloc::ScopedReservations)?;
             if layout.mounts().next().is_some() {
-                validate_mounts(None, &layout, &grants(&root, &name)?, &canonical, personal)?;
+                validate_mounts(
+                    None,
+                    &layout,
+                    &intake::query_grants(&admission, &root, &name, &mut reply)?,
+                    &canonical,
+                    personal,
+                )?;
             }
             profile.personal_home_path = personal;
             profile.save()?;
@@ -652,10 +668,9 @@ fn run() -> io::Result<u8> {
                 .change_mount(
                     &relative,
                     |layout| {
-                        let current = grants(&root, &name)?;
+                        let current = intake::query_grants(&admission, &root, &name, &mut reply)?;
                         layout.retain(|src| {
-                            src != relative
-                                && current.directories.iter().any(|(path, _)| path == src)
+                            src != relative && current.iter().any(|(path, _)| path == src)
                         });
                         if let Some(target) = target {
                             layout.add(&relative, target)?;
@@ -687,10 +702,9 @@ fn run() -> io::Result<u8> {
                     },
                     |retry| {
                         if retry
-                            && !grants(&root, &name)?
-                                .directories
+                            && !intake::query_grants(&admission, &root, &name, &mut reply)?
                                 .iter()
-                                .any(|(source, _)| source == &relative)
+                                .any(|(source, _)| source == relative)
                         {
                             return Ok(intake::Answer::Ok(String::new()));
                         }
@@ -807,7 +821,7 @@ mod tests {
     #[test]
     fn changed_home_and_absolute_mounts_must_leave_separate_destinations() -> io::Result<()> {
         let human = Path::new("/var/home/alice");
-        let grants = intake::grants("98304 off 2\nrw\tsrc/td\nro\tbooks\n")?;
+        let grants = intake::grant_rows("98304 off 2\nrw\tsrc/td\nro\tbooks\n")?;
         let mut layout = sandbox_layout::Layout::default();
         layout.add("books", "/var/home/alice")?;
         assert!(validate_mounts(None, &layout, &grants, human, true).is_err());
@@ -1042,6 +1056,62 @@ mod tests {
     }
 
     #[test]
+    fn list_reuses_one_query_and_continues_after_a_bad_grant_row() -> io::Result<()> {
+        use std::io::BufRead;
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let dir = td_fs::TempDir::new("sandbox-list")?;
+        let profiles = state::profiles(&dir)?;
+        let longest = "c".repeat(workload_accounts::MAX_NAME_BYTES);
+        for name in [longest.as_str(), "a", "bb"] {
+            drop(state::Profile::create(&profiles, name, None, None)?);
+        }
+        let socket = dir.join("intake");
+        let root = intake::Root {
+            socket: &socket,
+            patience: Duration::ZERO,
+        };
+        let mut out = Vec::new();
+        for attempts in 0..2 {
+            let error = list(&td_alloc::Alloc::new(attempts), &profiles, &root, &mut out).err();
+            assert_eq!(error.map(|e| e.kind()), Some(io::ErrorKind::OutOfMemory));
+            assert!(out.is_empty());
+        }
+        let listener = UnixListener::bind(&socket)?;
+        let last_request = format!("grants {longest}\n");
+        std::thread::scope(|scope| -> io::Result<()> {
+            let server = scope.spawn(|| -> io::Result<()> {
+                for stream in listener.incoming() {
+                    let mut stream = stream?;
+                    let mut line = String::new();
+                    if io::BufReader::new(&stream).read_line(&mut line)? == 0 {
+                        break;
+                    }
+                    let answer = match line.as_str() {
+                        "grants a\n" => "ok 98304 off 2\nro\ta\nrw\tb\n",
+                        "grants bb\n" => "ok 98305 host 2\nro\ta\nrx\tb\n",
+                        s if s == last_request => "ok 98306 host 0\n",
+                        _ => "refused unexpected request\n",
+                    };
+                    stream.write_all(answer.as_bytes())?;
+                }
+                Ok(())
+            });
+            // One growth each for the name vector and the reply.
+            let result = td_alloc::with_reservation_limit(0, || {
+                list(&td_alloc::Alloc::new(2), &profiles, &root, &mut out)
+            });
+            drop(UnixStream::connect(&socket)?);
+            server
+                .join()
+                .map_err(|_| io::Error::other("list server panicked"))??;
+            result
+        })?;
+        assert_eq!(out, format!("a\ttdw98304\tnetwork off\nbb\t-\troot's workspace intake answered amiss\n{longest}\ttdw98306\tnetwork host\n").as_bytes());
+        Ok(())
+    }
+
+    #[test]
     fn inspect_names_the_account_its_grants_and_the_old_home() -> io::Result<()> {
         let base = td_fs::TempDir::new("sandbox-inspect")?;
         let profiles = state::profiles(&base)?;
@@ -1052,16 +1122,38 @@ mod tests {
             Some(PathBuf::from("/h/.local/share/td-sandbox/default/home")),
         )?);
         let profile = state::Profile::read(&profiles, "default")?;
-        let grants = intake::grants("98304 off 2\nro\tMy Pictures\nrw\tsandbox\n")?;
+        let grants = intake::grant_rows("98304 off 3\nro\tMy Pictures\nrw\tsandbox\nro\tbooks\n")?;
+        let mut layout = sandbox_layout::Layout::default();
+        layout.add("My Pictures", "/pictures")?;
+        layout.add("books", "shelf")?;
+        profile.set_kvm(true)?;
+        let mut output = Vec::new();
+        let human = Path::new("/var/home/alice");
+        for attempts in 0..3 {
+            let result = td_alloc::with_reservation_limit(0, || {
+                inspect(
+                    &td_alloc::Alloc::new(attempts),
+                    &profile,
+                    &layout,
+                    &grants,
+                    human,
+                    &mut output,
+                )
+            });
+            assert_eq!(
+                result.err().map(|e| e.kind()),
+                Some(io::ErrorKind::OutOfMemory)
+            );
+            assert!(output.is_empty());
+        }
+        let admission = td_alloc::Alloc::new(3);
+        td_alloc::with_reservation_limit(0, || {
+            inspect(&admission, &profile, &layout, &grants, human, &mut output)
+        })?;
         assert_eq!(
-            inspect(
-                &profile,
-                &Default::default(),
-                &grants,
-                Path::new("/var/home/alice")
-            )?,
-            "Account: tdw98304\nHome: /var/lib/td/workloads/98304\nNetwork: off\n\
-             Runtime: native\nRead: ~/My Pictures\nWrite: ~/sandbox\n\
+            output,
+            b"Account: tdw98304\nHome: /var/lib/td/workloads/98304\nNetwork: off\n\
+             Runtime: native\nRead: ~/My Pictures -> /pictures\nWrite: ~/sandbox\nRead: ~/books -> ~/shelf\nKVM: on\n\
              Old home: /h/.local/share/td-sandbox/default/home (from before sandbox \
              accounts; left as it was)\n"
         );

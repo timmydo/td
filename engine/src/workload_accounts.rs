@@ -302,6 +302,8 @@ pub struct Ledger {
     rows: BTreeMap<(Kind, String), u32>,
 }
 
+pub const MAX_NAME_BYTES: usize = 64;
+
 /// The principal table's application name grammar (td-authd/DESIGN.md,
 /// "Principal registry prerequisite"), copied: td-firstboot compiles both
 /// files, but the ledger's coming readers do not compile `principals.rs`.
@@ -309,7 +311,7 @@ pub struct Ledger {
 /// rows by the same names.
 pub fn valid_name(value: &str) -> bool {
     !value.is_empty()
-        && value.len() <= 64
+        && value.len() <= MAX_NAME_BYTES
         && value.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
         && value.bytes().all(|byte| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._-".contains(&byte)

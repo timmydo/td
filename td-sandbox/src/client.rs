@@ -46,14 +46,7 @@ impl Sandbox {
         let profile = state::Profile::load(admission, &profiles, name, None)?;
         let (_guard, layout) = profile.layout(admission)?;
         let mut reply = Vec::new();
-        let request = intake::simple_in(admission, "grants", name)?;
-        let rows = match root.ask_into(admission, &request, &mut reply)? {
-            intake::Answer::Ok(rest) => intake::grant_rows(rest)?,
-            intake::Answer::Refused(reason) => {
-                return Err(td_alloc::string_in(admission, intake::shown(reason))
-                    .map_or_else(|_| io::ErrorKind::Other.into(), io::Error::other));
-            }
-        };
+        let rows = intake::query_grants(admission, root, name, &mut reply)?;
         if !workload_accounts::WORKLOAD_UIDS.contains(&rows.uid) {
             return Err(io::Error::other("sandbox has no workload account"));
         }

@@ -4,10 +4,10 @@
 //! launch's `ok` hands the connection on to the relay.
 
 use crate::workload_accounts::KVM_REQUEST_PREFIX;
-use crate::{owned, refused, text};
-use std::io;
+use crate::{refused, text};
 #[cfg(test)]
-use std::io::{Read, Write};
+use std::io::Read;
+use std::io::{self, Write};
 
 use std::path::Path;
 #[cfg(test)]
@@ -103,17 +103,9 @@ pub fn launch_request(
     Ok(request)
 }
 
-/// `create NAME`, `delete NAME`, `status NAME` or `grants NAME`.
+/// `create NAME`, `delete NAME` or `status NAME`.
 pub fn simple(verb: &str, name: &str) -> io::Result<String> {
-    simple_in(&td_alloc::ScopedReservations, verb, name)
-}
-
-pub fn simple_in(
-    admission: &impl td_alloc::Reservations,
-    verb: &str,
-    name: &str,
-) -> io::Result<String> {
-    td_alloc::format_in(admission, format_args!("{verb} {name}\n")).map_err(refused)
+    text(format_args!("{verb} {name}\n"))
 }
 
 /// `grant NAME ro|rw PATH`, PATH relative to the human's home.
@@ -180,14 +172,24 @@ pub fn status(rest: &str) -> io::Result<Status> {
     }
 }
 
-/// A sandbox's grants as a listing gives them.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Grants {
-    pub uid: u32,
-    pub host: bool,
-    /// Each row's path relative to the human's home, and whether it is
-    /// writable.
-    pub directories: Vec<(String, bool)>,
+/// Borrow validated grant rows from the caller's reusable reply.
+pub fn query_grants<'a>(
+    admission: &impl td_alloc::Reservations,
+    root: &Root<'_>,
+    name: &str,
+    reply: &'a mut Vec<u8>,
+) -> io::Result<GrantRows<'a>> {
+    let mut buffer = [0; "grants \n".len() + crate::workload_accounts::MAX_NAME_BYTES];
+    let mut line = io::Cursor::new(buffer.as_mut_slice());
+    writeln!(line, "grants {name}")?;
+    let len = line.position() as usize;
+    let bytes = buffer.get(..len).ok_or(io::ErrorKind::InvalidData)?;
+    let request = std::str::from_utf8(bytes).map_err(io::Error::other)?;
+    match root.ask_into(admission, request, reply)? {
+        Answer::Ok(rest) => grant_rows(rest),
+        Answer::Refused(reason) => Err(td_alloc::string_in(admission, shown(reason))
+            .map_or_else(|_| io::ErrorKind::Other.into(), io::Error::other)),
+    }
 }
 
 pub struct GrantRows<'a> {
@@ -197,13 +199,12 @@ pub struct GrantRows<'a> {
     count: usize,
 }
 
-fn grant_row(row: &str) -> io::Result<(&str, bool)> {
-    let amiss = || io::Error::other("root's workspace intake answered amiss");
-    let (access, path) = row.split_once('\t').ok_or_else(amiss)?;
+fn grant_row(row: &str) -> Option<(&str, bool)> {
+    let (access, path) = row.split_once('\t')?;
     match access {
-        "rw" => Ok((path, true)),
-        "ro" => Ok((path, false)),
-        _ => Err(amiss()),
+        "rw" => Some((path, true)),
+        "ro" => Some((path, false)),
+        _ => None,
     }
 }
 
@@ -226,7 +227,7 @@ pub fn grant_rows(rest: &str) -> io::Result<GrantRows<'_>> {
     let count = count.parse::<usize>().map_err(|_| amiss())?;
     let mut actual = 0;
     for row in rows.split_terminator('\n') {
-        grant_row(row)?;
+        grant_row(row).ok_or_else(amiss)?;
         actual += 1;
     }
     if !(rows.is_empty() || rows.ends_with('\n')) || actual != count {
@@ -241,6 +242,11 @@ pub fn grant_rows(rest: &str) -> io::Result<GrantRows<'_>> {
 }
 
 impl GrantRows<'_> {
+    pub fn iter(&self) -> impl Iterator<Item = (&str, bool)> {
+        // Construction checked every row with this parser.
+        self.rows.split_terminator('\n').filter_map(grant_row)
+    }
+
     pub fn directories<T>(
         &self,
         admission: &impl td_alloc::Reservations,
@@ -248,22 +254,12 @@ impl GrantRows<'_> {
     ) -> io::Result<Vec<(T, bool)>> {
         let mut directories = Vec::new();
         td_alloc::reserve_vec_exact(admission, &mut directories, self.count).map_err(refused)?;
-        for row in self.rows.split_terminator('\n') {
-            let (path, write) = grant_row(row)?;
+        for (path, write) in self.iter() {
             td_alloc::push_in(admission, &mut directories, (resolve(path)?, write))
                 .map_err(refused)?;
         }
         Ok(directories)
     }
-}
-
-pub fn grants(rest: &str) -> io::Result<Grants> {
-    let rows = grant_rows(rest)?;
-    Ok(Grants {
-        uid: rows.uid,
-        host: rows.host,
-        directories: rows.directories(&td_alloc::ScopedReservations, owned)?,
-    })
 }
 
 /// `path`, an absolute directory of the human's, relative to the human's
@@ -339,7 +335,6 @@ mod tests {
         .is_err());
         assert_eq!(simple("create", "default")?, "create default\n");
         assert_eq!(simple("delete", "default")?, "delete default\n");
-        assert_eq!(simple("grants", "default")?, "grants default\n");
         assert_eq!(
             grant("default", true, "src/my project")?,
             "grant default rw src/my project\n"
@@ -496,24 +491,14 @@ mod tests {
         for amiss in ["98304", "098304\n", "x\n", "\n"] {
             assert!(created(amiss).is_err(), "{amiss:?}");
         }
+        let rows = grant_rows("98304 host 2\nro\tMy Pictures\nrw\tsrc/td\n")?;
+        assert_eq!((rows.uid, rows.host), (98304, true));
+        assert!(rows.iter().eq([("My Pictures", false), ("src/td", true)]));
+        let rows = grant_rows("98305 off 0\n")?;
+        assert_eq!((rows.uid, rows.host), (98305, false));
+        assert_eq!(rows.iter().next(), None);
         assert_eq!(
-            grants("98304 host 2\nro\tMy Pictures\nrw\tsrc/td\n")?,
-            Grants {
-                uid: 98304,
-                host: true,
-                directories: vec![("My Pictures".into(), false), ("src/td".into(), true)],
-            }
-        );
-        assert_eq!(
-            grants("98305 off 0\n")?,
-            Grants {
-                uid: 98305,
-                host: false,
-                directories: vec![],
-            }
-        );
-        assert_eq!(
-            td_alloc::with_reservation_limit(0, || grants("98304 host 2\nro\ta\nrx\tb\n"))
+            grant_rows("98304 host 2\nro\ta\nrx\tb\n")
                 .err()
                 .map(|e| e.kind()),
             Some(io::ErrorKind::Other)
@@ -527,7 +512,7 @@ mod tests {
             "98304 off 1\nro\ta",
             "x off 0\n",
         ] {
-            assert!(grants(amiss).is_err(), "{amiss:?}");
+            assert!(grant_rows(amiss).is_err(), "{amiss:?}");
         }
         Ok(())
     }

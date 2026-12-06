@@ -107,13 +107,15 @@ pub(super) fn open_private(path: &Path, create: bool) -> io::Result<File> {
 }
 
 /// The names of the records below `profiles`, sorted.
-pub fn list(profiles: &Path) -> io::Result<Vec<String>> {
+pub fn list(admission: &impl Reservations, profiles: &Path) -> io::Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in fs::read_dir(profiles)?.take(MAX_PROFILES) {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
-            if let Some(n) = entry.file_name().to_str().filter(|n| name(n).is_ok()) {
-                td_alloc::push(&mut names, crate::owned(n)?).map_err(crate::refused)?;
+            if let Ok(n) = entry.file_name().into_string() {
+                if name(&n).is_ok() {
+                    td_alloc::push_in(admission, &mut names, n).map_err(crate::refused)?;
+                }
             }
         }
     }
@@ -605,11 +607,11 @@ mod tests {
         profile.save()?;
         assert!(!Profile::read(&profiles, "default")?.personal_home_path);
         drop(profile);
-        assert_eq!(list(&profiles)?, ["default", "tools"]);
+        assert_eq!(list(&ScopedReservations, &profiles)?, ["default", "tools"]);
         let again = Profile::create(&profiles, "default", None, None).err();
         assert!(again.is_some_and(|e| e.to_string().contains("already exists")));
         Profile::open(&profiles, "tools", Access::Change)?.remove()?;
-        assert_eq!(list(&profiles)?, ["default"]);
+        assert_eq!(list(&ScopedReservations, &profiles)?, ["default"]);
         assert!(!exists(&profiles, "tools")?);
         assert!(Profile::read(&profiles, "tools").is_err());
         Ok(())
