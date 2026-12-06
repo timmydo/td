@@ -1,9 +1,10 @@
-//! `openssh-key-v1` Ed25519 private keys and one-line public keys: existing
+//! `openssh-key-v1` Ed25519 and composite private keys and one-line public keys: existing
 //! files, host keys above all, stay valid across the move from OpenSSH.
 
 use crate::error::{Error, Result};
 use crate::kex::Secret32;
-use crate::kex::{ed25519_public_blob, parse_ed25519_public, HOST_KEY_ALGORITHM};
+use crate::kex::{ed25519_signature_blob, HOST_KEY_ALGORITHM};
+use crate::signature::{self, Material, HYBRID};
 use crate::wire::{Reader, Wiped, Writer};
 use td_encoding::{base64, from_base64};
 use td_primitives::aes256_ctr::Aes256Ctr;
@@ -25,10 +26,9 @@ const NONE_BLOCK: usize = 8;
 /// A work factor beyond this is treated as hostile: it would pin a CPU for
 /// hours decoding a file someone else handed over.
 const MAX_ROUNDS: u32 = 1024;
-/// Far above any Ed25519 key file; refuses absurd input before decoding it.
+/// Bounds armored Ed25519 and composite files before decoding.
 pub const MAX_PRIVATE_KEY_FILE: usize = 16 * 1024;
 
-/// Overwrites key-file text, which for an unencrypted key is the key.
 /// The secret section without its comment and padding: two check words, then the
 /// algorithm, public key and both halves of the private one, each length-prefixed.
 const SECRET_SECTION_FIXED: usize = 8 + (4 + HOST_KEY_ALGORITHM.len()) + (4 + 32) + (4 + 64) + 4;
@@ -42,6 +42,7 @@ fn secret_section_size(comment: usize, block: usize) -> usize {
         .saturating_add(block)
 }
 
+/// Clear the owned armored key text.
 pub fn wipe_text(text: String) {
     drop(Wiped(text.into_bytes()));
 }
@@ -52,10 +53,10 @@ pub fn fingerprint_of_blob(blob: &[u8]) -> String {
     format!("SHA256:{}", encoded.trim_end_matches('='))
 }
 
-/// One plain `ssh-ed25519 BASE64 [comment]` public key.
+/// One plain `algorithm BASE64 [comment]` public key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicKey {
-    pub key: [u8; 32],
+    pub key: Material,
     pub comment: String,
 }
 
@@ -63,59 +64,50 @@ impl PublicKey {
     pub fn parse_line(line: &str) -> Result<Self> {
         let line = line.trim();
         let mut parts = line.splitn(3, [' ', '\t']);
-        if parts.next() != Some(HOST_KEY_ALGORITHM) {
-            return Err(Error::refused("not an ssh-ed25519 public key"));
-        }
+        let algorithm = parts.next().unwrap_or_default();
         let encoded = parts
             .next()
             .ok_or_else(|| Error::refused("public key has no key data"))?;
         let comment = parts.next().unwrap_or("").trim().to_string();
         let blob =
             from_base64(encoded).ok_or_else(|| Error::refused("public key is not base64"))?;
-        let key = parse_ed25519_public(&blob)
-            .map_err(|_| Error::refused("public key data does not hold a plain ssh-ed25519 key"))?;
+        let key =
+            Material::parse(&blob).map_err(|e| key_error(e, "public key data is malformed"))?;
+        if key.algorithm() != algorithm {
+            return Err(Error::refused("public key algorithm mismatch"));
+        }
         Ok(Self { key, comment })
     }
 
-    pub fn blob(&self) -> Vec<u8> {
-        ed25519_public_blob(&self.key)
+    pub fn blob(&self) -> Result<Vec<u8>> {
+        self.key.blob()
     }
 
-    pub fn to_line(&self) -> String {
-        let encoded = base64(&self.blob());
-        if self.comment.is_empty() {
-            format!("{HOST_KEY_ALGORITHM} {encoded}\n")
+    pub fn to_line(&self) -> Result<String> {
+        let encoded = base64(&self.blob()?);
+        let algorithm = self.key.algorithm();
+        Ok(if self.comment.is_empty() {
+            format!("{algorithm} {encoded}\n")
         } else {
-            format!("{HOST_KEY_ALGORITHM} {encoded} {}\n", self.comment)
-        }
+            format!("{algorithm} {encoded} {}\n", self.comment)
+        })
     }
 
-    pub fn fingerprint(&self) -> String {
-        fingerprint_of_blob(&self.blob())
+    pub fn fingerprint(&self) -> Result<String> {
+        Ok(fingerprint_of_blob(&self.blob()?))
     }
 }
 
 /// An `openssh-key-v1` file as read, before any passphrase is known.
 pub struct PrivateKeyFile {
-    public: [u8; 32],
+    public: Material,
     cipher: String,
     salt: Vec<u8>,
     rounds: u32,
-    secret_section: Vec<u8>,
-}
-
-impl Drop for PrivateKeyFile {
-    fn drop(&mut self) {
-        self.wipe();
-    }
+    secret_section: Wiped,
 }
 
 impl PrivateKeyFile {
-    /// In a file with no passphrase this section is the key in the clear.
-    fn wipe(&mut self) {
-        td_primitives::ct::zero(&mut self.secret_section);
-    }
-
     /// `parse` of a file's bytes, which are wiped however it goes.
     pub fn parse_owned(bytes: Vec<u8>) -> Result<Self> {
         let bytes = Wiped(bytes);
@@ -170,7 +162,10 @@ impl PrivateKeyFile {
             return Err(Error::refused("private key file holds more than one key"));
         }
         let public_blob = reader.string().map_err(bad)?;
-        let secret_section = reader.string().map_err(bad)?.to_vec();
+        let secret_section = Wiped(
+            td_alloc::copy(reader.string().map_err(bad)?)
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?,
+        );
         let (salt, rounds) = match kdf.as_str() {
             KDF_NONE => {
                 if !kdf_options.is_empty() {
@@ -202,8 +197,8 @@ impl PrivateKeyFile {
                 )))
             }
         }
-        let public = parse_ed25519_public(public_blob)
-            .map_err(|_| Error::refused("td-ssh only supports Ed25519 private keys"))?;
+        let public = Material::parse(public_blob)
+            .map_err(|e| key_error(e, "private key public data is malformed"))?;
         Ok(Self {
             public,
             cipher,
@@ -213,18 +208,27 @@ impl PrivateKeyFile {
         })
     }
 
+    pub(crate) fn into_public(self) -> PublicKey {
+        PublicKey {
+            key: self.public,
+            comment: String::new(),
+        }
+    }
     pub fn is_encrypted(&self) -> bool {
         self.cipher != CIPHER_NONE
     }
 
-    pub fn public(&self) -> [u8; 32] {
-        self.public
+    pub fn public(&self) -> &Material {
+        &self.public
     }
 
     /// The decrypted key. `None` passphrase on an encrypted file, or a wrong
     /// one, reports the same refusal.
     pub fn decrypt(&self, passphrase: Option<&[u8]>) -> Result<PrivateKey> {
-        let mut section = Wiped(self.secret_section.clone());
+        let mut section = Wiped(
+            td_alloc::copy(&self.secret_section)
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?,
+        );
         let block = if self.is_encrypted() {
             let passphrase = passphrase
                 .filter(|p| !p.is_empty())
@@ -234,7 +238,17 @@ impl PrivateKeyFile {
         } else {
             NONE_BLOCK
         };
-        parse_secret_section(&section.0, block, &self.public)
+        parse_secret_section(&section.0, block, &self.public).map_err(|error| match error {
+            Error::Refused(_) | Error::Protocol(_) if self.is_encrypted() => wrong_passphrase(),
+            other => key_error(other, "private key contents are malformed"),
+        })
+    }
+}
+
+fn key_error(error: Error, message: &str) -> Error {
+    match error {
+        Error::Protocol(_) => Error::refused(message),
+        other => other,
     }
 }
 
@@ -257,22 +271,24 @@ fn apply_key_cipher(pass: &[u8], salt: &[u8], rounds: u32, data: &mut [u8]) -> R
     result
 }
 
-fn parse_secret_section(section: &[u8], block: usize, public: &[u8; 32]) -> Result<PrivateKey> {
+fn parse_secret_section(section: &[u8], block: usize, public: &Material) -> Result<PrivateKey> {
+    let invalid = || Error::refused("private key contents are malformed");
     if section.is_empty() || !section.len().is_multiple_of(block) {
-        return Err(wrong_passphrase());
+        return Err(invalid());
     }
     let mut reader = Reader::new(section);
-    let check_a = reader.u32().map_err(|_| wrong_passphrase())?;
-    let check_b = reader.u32().map_err(|_| wrong_passphrase())?;
+    let check_a = reader.u32().map_err(|_| invalid())?;
+    let check_b = reader.u32().map_err(|_| invalid())?;
     // The check ints are how a wrong passphrase shows; nothing else is read.
     if check_a != check_b {
-        return Err(wrong_passphrase());
+        return Err(invalid());
     }
     let bad = |_| Error::refused("private key contents are malformed");
-    if reader.str().map_err(bad)? != HOST_KEY_ALGORITHM {
-        return Err(Error::refused("td-ssh only supports Ed25519 private keys"));
+    if reader.str().map_err(bad)? != public.algorithm()
+        || reader.string().map_err(bad)? != public.raw()
+    {
+        return Err(Error::refused("private key does not match its public half"));
     }
-    let stated_public = reader.array::<32>().map_err(bad)?;
     // Borrowed from the section, which the caller wipes: no copy of the seed.
     let combined = reader.string().map_err(bad)?;
     let comment = String::from_utf8_lossy(reader.string().map_err(bad)?).into_owned();
@@ -282,16 +298,29 @@ fn parse_secret_section(section: &[u8], block: usize, public: &[u8; 32]) -> Resu
             return Err(Error::refused("private key padding is malformed"));
         }
     }
-    if combined.len() != 64 {
-        return Err(Error::refused("private key contents are malformed"));
-    }
-    let (seed, second_half) = combined.split_at(32);
-    let seed: &[u8; 32] = seed.try_into().map_err(bad_length)?;
-    let key = PrivateKey::from_seed(seed, &comment)?;
-    if key.signing.public_key() != stated_public
-        || stated_public != *public
-        || second_half != stated_public.as_slice()
-    {
+    let key = match public {
+        Material::Ed25519(key) => {
+            let (seed, copy) = combined.split_at_checked(32).ok_or_else(invalid)?;
+            if copy != key {
+                return Err(invalid());
+            }
+            PrivateKey::from_seed(seed.try_into().map_err(bad_length)?, &comment)?
+        }
+        Material::Composite(_) => {
+            let mut parts = Reader::new(combined);
+            let seed = parts.bytes(32)?.try_into().map_err(bad_length)?;
+            let integer = signature::positive(parts.string()?)?;
+            parts.finish()?;
+            let mut scalar = Scalar([0; 48]);
+            scalar
+                .0
+                .get_mut(48 - integer.len()..)
+                .ok_or_else(invalid)?
+                .copy_from_slice(integer);
+            PrivateKey::composite(seed, scalar, &comment)?
+        }
+    };
+    if key.public.key != *public {
         return Err(Error::refused("private key does not match its public half"));
     }
     Ok(key)
@@ -301,74 +330,155 @@ fn bad_length(_: std::array::TryFromSliceError) -> Error {
     Error::refused("private key contents are malformed")
 }
 
-/// The signing key cannot give its seed back, and the signer hand-off and key
-/// writing need it, so the seed is kept beside it, wiped with it.
+struct Scalar([u8; 48]);
+impl Drop for Scalar {
+    fn drop(&mut self) {
+        td_primitives::ct::zero(&mut self.0);
+    }
+}
+enum Signing {
+    Ed25519(ed25519::SigningKey),
+    Composite(Scalar),
+}
+
 pub struct PrivateKey {
-    signing: ed25519::SigningKey,
+    signing: Signing,
+    pub(crate) public: PublicKey,
     seed: Secret32,
-    pub comment: String,
 }
 
 impl PrivateKey {
     pub fn from_seed(seed: &[u8; 32], comment: &str) -> Result<Self> {
+        let ed = ed25519::SigningKey::from_seed(seed)
+            .map_err(|_| Error::refused("invalid Ed25519 secret"))?;
         Ok(Self {
-            signing: ed25519::SigningKey::from_seed(seed)
-                .map_err(|_| Error::refused("private key contents are malformed"))?,
+            public: PublicKey {
+                key: Material::Ed25519(ed.public_key()),
+                comment: td_alloc::string(comment)
+                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?,
+            },
+            signing: Signing::Ed25519(ed),
             seed: Secret32(*seed),
-            comment: comment.to_string(),
         })
     }
 
-    /// The private seed, for the one hand-off to the signer stage. The caller
-    /// wipes its copy.
-    pub fn seed(&self) -> [u8; 32] {
-        self.seed.0
+    fn composite(seed: &[u8; 32], scalar: Scalar, comment: &str) -> Result<Self> {
+        let material = signature::composite_public(seed, &scalar.0)?;
+        Ok(Self {
+            seed: Secret32(*seed),
+            signing: Signing::Composite(scalar),
+            public: PublicKey {
+                key: material,
+                comment: td_alloc::string(comment)
+                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?,
+            },
+        })
     }
-
-    pub fn public(&self) -> PublicKey {
-        PublicKey {
-            key: self.signing.public_key(),
-            comment: self.comment.clone(),
+    pub(crate) fn generate_composite(
+        seed: &[u8; 32],
+        comment: &str,
+        mut random: impl FnMut(&mut [u8]) -> Result<()>,
+    ) -> Result<Self> {
+        let mut scalar = Scalar([0; 48]);
+        loop {
+            random(&mut scalar.0)?;
+            if td_primitives::ec::p384::SecretKey::from_bytes(&scalar.0).is_ok() {
+                break;
+            }
+        }
+        Self::composite(seed, scalar, comment)
+    }
+    pub(crate) fn write_signer(&self, mut out: impl std::io::Write) -> Result<()> {
+        out.write_all(&[u8::from(matches!(self.signing, Signing::Composite(_)))])?;
+        out.write_all(&self.seed.0)?;
+        if let Signing::Composite(scalar) = &self.signing {
+            out.write_all(&scalar.0)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn read_signer(mut input: impl std::io::Read) -> Result<Self> {
+        let mut tag = [0];
+        input.read_exact(&mut tag)?;
+        let mut seed = Secret32([0; 32]);
+        input.read_exact(&mut seed.0)?;
+        match tag {
+            [0] => Self::from_seed(&seed.0, ""),
+            [1] => {
+                let mut scalar = Scalar([0; 48]);
+                input.read_exact(&mut scalar.0)?;
+                Self::composite(&seed.0, scalar, "")
+            }
+            _ => Err(Error::protocol("unknown signer key type")),
         }
     }
-
-    pub fn sign(&self, message: &[u8]) -> Result<[u8; 64]> {
-        self.signing
-            .sign(message)
-            .map_err(|_| Error::refused("Ed25519 signing was refused"))
+    pub fn public(&self) -> &PublicKey {
+        &self.public
+    }
+    pub fn sign_blob(&self, message: &[u8]) -> Result<Vec<u8>> {
+        match &self.signing {
+            Signing::Ed25519(ed) => ed25519_signature_blob(
+                &ed.sign(message)
+                    .map_err(|_| Error::refused("Ed25519 signing was refused"))?,
+            ),
+            Signing::Composite(scalar) => {
+                signature::composite_sign(&self.seed.0, &scalar.0, message)
+            }
+        }
     }
 
     /// The part that holds the seed, written once into room for all of it, so that
     /// no earlier and shorter copy is left behind on the heap.
-    fn secret_section(&self, public: &[u8; 32], check: u32) -> Writer {
-        let mut secret = Writer::with_capacity(secret_section_size(self.comment.len(), NONE_BLOCK));
+    fn secret_section(&self, check: u32) -> Result<Writer> {
+        let mut secret = Writer::reserved(
+            secret_section_size(self.public.comment.len(), NONE_BLOCK) + self.extra_room(),
+        )?;
         secret.u32(check).u32(check);
-        secret.str(HOST_KEY_ALGORITHM).string(public);
-        let mut combined = [0u8; 64];
-        let (head, tail) = combined.split_at_mut(32);
-        head.copy_from_slice(&self.seed.0);
-        tail.copy_from_slice(public);
-        secret.string(&combined);
-        td_primitives::ct::zero(&mut combined);
-        secret.str(&self.comment);
+        secret
+            .str(self.public.key.algorithm())
+            .string(self.public.key.raw());
+        match &self.signing {
+            Signing::Ed25519(_) => {
+                secret.u32(64).raw(&self.seed.0).raw(self.public.key.raw());
+            }
+            Signing::Composite(scalar) => {
+                secret.nested(|fields| {
+                    fields.raw(&self.seed.0).mpint(&scalar.0);
+                });
+            }
+        }
+        secret.str(&self.public.comment);
         let mut pad = 1u8;
         while !secret.as_slice().len().is_multiple_of(NONE_BLOCK) {
             secret.u8(pad);
             pad = pad.wrapping_add(1);
         }
-        secret
+        Ok(secret)
+    }
+
+    fn extra_room(&self) -> usize {
+        if self.public.key.algorithm() == HYBRID {
+            self.public.key.raw().len() + 128
+        } else {
+            0
+        }
     }
 
     /// Writes `openssh-key-v1` in the clear, as every form of this text is the key.
     /// `check` comes from the caller's entropy.
-    pub fn to_file(&self, check: u32) -> String {
-        let public = self.signing.public_key();
-        let section = Wiped(self.secret_section(&public, check).into_vec());
+    pub fn to_file(&self, check: u32) -> Result<String> {
+        let public = self.public.key.blob()?;
+        let section = Wiped(self.secret_section(check)?.into_vec());
 
-        let mut writer = Writer::with_capacity(section.0.len().saturating_add(OUTER_ROOM));
+        let mut writer = Writer::reserved(
+            section
+                .0
+                .len()
+                .saturating_add(OUTER_ROOM)
+                .saturating_add(public.len()),
+        )?;
         writer.raw(MAGIC);
         writer.str(CIPHER_NONE).str(KDF_NONE).string(&[]);
-        writer.u32(1).string(&ed25519_public_blob(&public));
+        writer.u32(1).string(&public);
         writer.string(&section.0);
         drop(section);
 
@@ -383,7 +493,7 @@ impl PrivateKey {
         }
         out.push_str(END);
         out.push('\n');
-        out
+        Ok(out)
     }
 }
 
@@ -404,12 +514,15 @@ mod tests {
             "c",
             "a rather longer comment than most people would write",
         ] {
-            let key = PrivateKey::from_seed(&[5; 32], comment).unwrap();
-            let public = key.signing.public_key();
-            let section = key.secret_section(&public, 7);
-            let size = secret_section_size(comment.len(), NONE_BLOCK);
-            assert_eq!(section.capacity(), size, "grew past its room");
-            assert!(section.as_slice().len() <= size);
+            for key in [
+                PrivateKey::from_seed(&[5; 32], comment).unwrap(),
+                PrivateKey::composite(&[5; 32], Scalar([0x81; 48]), comment).unwrap(),
+            ] {
+                let section = key.secret_section(7).unwrap();
+                let size = secret_section_size(comment.len(), NONE_BLOCK) + key.extra_room();
+                assert_eq!(section.capacity(), size, "grew past its room");
+                assert!(section.as_slice().len() <= size);
+            }
         }
     }
 
@@ -437,24 +550,28 @@ mod tests {
 
     #[test]
     fn a_parsed_key_file_wipes_its_secret_section() {
-        let mut parsed =
-            PrivateKeyFile::parse(&PrivateKey::from_seed(&[4; 32], "").unwrap().to_file(1))
-                .unwrap();
+        let mut parsed = PrivateKeyFile::parse(
+            &PrivateKey::from_seed(&[4; 32], "")
+                .unwrap()
+                .to_file(1)
+                .unwrap(),
+        )
+        .unwrap();
         assert!(parsed.secret_section.iter().any(|byte| *byte != 0));
-        parsed.wipe();
+        parsed.secret_section.wipe();
         assert!(parsed.secret_section.iter().all(|byte| *byte == 0));
     }
 
     #[test]
     fn unencrypted_files_round_trip() {
         let key = PrivateKey::from_seed(&[5; 32], "alice@host").unwrap();
-        let file = key.to_file(0x1234_5678);
+        let file = key.to_file(0x1234_5678).unwrap();
         let parsed = PrivateKeyFile::parse(&file).unwrap();
         assert!(!parsed.is_encrypted());
-        assert_eq!(parsed.public(), key.signing.public_key());
+        assert_eq!(parsed.public(), &key.public.key);
         let back = parsed.decrypt(None).unwrap();
-        assert_eq!(back.comment, "alice@host");
-        assert_eq!(back.seed(), [5; 32]);
+        assert_eq!(back.public.comment, "alice@host");
+        assert_eq!(back.seed.0, [5; 32]);
     }
 
     #[test]
@@ -462,8 +579,8 @@ mod tests {
         let parsed = PrivateKeyFile::parse(ENCRYPTED_FIXTURE).unwrap();
         assert!(parsed.is_encrypted());
         let key = parsed.decrypt(Some(b"hunter2")).unwrap();
-        assert_eq!(parsed.public(), key.signing.public_key());
-        assert_eq!(key.comment, "td-ssh fixture");
+        assert_eq!(parsed.public(), &key.public.key);
+        assert_eq!(key.public.comment, "td-ssh fixture");
         for wrong in [Some(&b"wrong"[..]), Some(&b""[..]), None] {
             let error = parsed.decrypt(wrong).err().unwrap().to_string();
             assert!(error.contains("incorrect passphrase"), "{error}");
@@ -481,7 +598,7 @@ mod tests {
         while !section.as_slice().len().is_multiple_of(8) {
             section.u8(u8::try_from(section.as_slice().len() % 8).unwrap());
         }
-        let result = parse_secret_section(section.as_slice(), 8, &key.signing.public_key());
+        let result = parse_secret_section(section.as_slice(), 8, &key.public.key);
         assert!(result.is_err());
     }
 
@@ -491,7 +608,10 @@ mod tests {
         assert!(PrivateKeyFile::parse("hello\n").is_err());
         assert!(PrivateKeyFile::parse(&format!("{BEGIN}\nZm9v\n")).is_err());
         assert!(PrivateKeyFile::parse(&format!("{BEGIN}\nZm9v\n{END}\n")).is_err());
-        let good = PrivateKey::from_seed(&[8; 32], "c").unwrap().to_file(1);
+        let good = PrivateKey::from_seed(&[8; 32], "c")
+            .unwrap()
+            .to_file(1)
+            .unwrap();
         let body: String = good
             .lines()
             .filter(|line| !line.starts_with("-----"))
@@ -515,7 +635,9 @@ mod tests {
             .str(CIPHER_AES)
             .str(KDF_BCRYPT)
             .string(options.as_slice());
-        writer.u32(1).string(&ed25519_public_blob(&[1; 32]));
+        writer
+            .u32(1)
+            .string(&crate::kex::ed25519_public_blob(&[1; 32]));
         writer.string(&[0; 16]);
         let text = format!("{BEGIN}\n{}\n{END}\n", base64(writer.as_slice()));
         let error = PrivateKeyFile::parse(&text).err().unwrap().to_string();
@@ -525,13 +647,13 @@ mod tests {
     #[test]
     fn public_lines_round_trip_and_refuse_other_key_types() {
         let public = PublicKey {
-            key: [3; 32],
+            key: Material::Ed25519([3; 32]),
             comment: "a comment with spaces".into(),
         };
-        let line = public.to_line();
+        let line = public.to_line().unwrap();
         assert_eq!(PublicKey::parse_line(&line).unwrap(), public);
-        assert!(public.fingerprint().starts_with("SHA256:"));
-        assert!(!public.fingerprint().ends_with('='));
+        assert!(public.fingerprint().unwrap().starts_with("SHA256:"));
+        assert!(!public.fingerprint().unwrap().ends_with('='));
         assert!(PublicKey::parse_line("ssh-rsa AAAA x").is_err());
         assert!(PublicKey::parse_line("ssh-ed25519").is_err());
         assert!(PublicKey::parse_line("ssh-ed25519 !!!").is_err());
@@ -543,10 +665,11 @@ mod tests {
         let mut identity = [0u8; 32];
         identity[0] = 1;
         let line = PublicKey {
-            key: identity,
+            key: Material::Ed25519(identity),
             comment: String::new(),
         }
-        .to_line();
+        .to_line()
+        .unwrap();
         assert!(PublicKey::parse_line(&line).is_err());
     }
 }

@@ -258,10 +258,10 @@ fn edit_line<R: Read>(input: &mut R) -> Result<Vec<u8>> {
 }
 
 /// The host-key question, whose shape td-pinentry recognizes to show the answer.
-pub fn host_key_question(host: &str, address: &str, fingerprint: &str) -> String {
+pub fn host_key_question(host: &str, address: &str, key_type: &str, fingerprint: &str) -> String {
     format!(
         "The authenticity of host '{host} ({address})' can't be established.\n\
-         ED25519 key fingerprint is {fingerprint}.\n\
+         {key_type} key fingerprint is {fingerprint}.\n\
          Are you sure you want to continue connecting (yes/no/[fingerprint])? "
     )
 }
@@ -273,7 +273,7 @@ mod tests {
 
     #[test]
     fn the_question_has_the_shape_td_pinentry_recognizes() {
-        let question = host_key_question("h", "10.0.0.1", "SHA256:abc");
+        let question = host_key_question("h", "10.0.0.1", "ED25519", "SHA256:abc");
         assert!(question.starts_with("The authenticity of host "));
         assert!(question.ends_with("(yes/no/[fingerprint])? "));
     }

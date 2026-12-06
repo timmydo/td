@@ -22,6 +22,7 @@ pub mod keccak;
 mod leakage;
 #[cfg(test)]
 mod leakage_tests;
+pub mod mldsa87;
 pub mod mlkem768;
 pub mod random;
 pub mod rsa;

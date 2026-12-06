@@ -43,11 +43,19 @@ There is exactly one algorithm suite, compiled in:
 | Slot | Names |
 |---|---|
 | KEX | `mlkem768x25519-sha256`, `sntrup761x25519-sha512`, its `@openssh.com` alias, then `curve25519-sha256` |
-| Host and user keys | `ssh-ed25519` |
+| Host and user keys | `ssh-ed25519`, `ssh-mldsa87-p384` |
 | Cipher | `chacha20-poly1305@openssh.com` |
 | MAC | never used; see below |
 | Compression | `none` |
 | Strict KEX | `kex-strict-{c,s}-v00@openssh.com`, **mandatory** |
+
+The server offers the algorithm of its configured host key on every exchange.
+The client requires the returned key to match the negotiated algorithm.
+`ssh-mldsa87-p384` follows draft-ietf-sshm-composite-sigs-01. The ML-DSA-87
+signature and the ECDSA P-384 signature must both verify over the specified
+SHA-512 message representative. The peer supplies an uncompressed P-384 point
+and the signature carries two canonical positive SSH integers. Ed25519 remains
+the first client preference and the default generated identity.
 
 `mlkem768x25519-sha256` follows RFC 10042: the shared
 secret is SHA-256 of the ML-KEM secret then the X25519 secret, carried as an SSH
@@ -139,18 +147,18 @@ Explicitly **not** claimed:
 - that account existence cannot be inferred from timing;
 - protection of a user's session from that same user's own processes, beyond
   what the kernel's non-dumpable state provides;
-- post-quantum protection for `curve25519-sha256` connections or for any host
-  and user authentication, which remain Ed25519. Hybrid KEX protects recorded
-  traffic only;
+- post-quantum confidentiality with `curve25519-sha256`, or post-quantum
+  authentication for a host or user that signs with Ed25519 alone. Each
+  authentication uses the algorithm of that identity's key; KEX is independent;
 - that a compromised pre-auth worker cannot use its one host-key signature to
   impersonate the host to a client it is simultaneously intercepting (§4);
 - that a client's signature "over this session" (§4) binds to a session td-sshd
   chose. It binds to the session ID the worker named: a compromised worker can relay
   a signature a client made for a hostile server's session, as with OpenSSH's
   monitor;
-- that a recorded key in another type pins a host. td-ssh can compare only
-  Ed25519, so a host recorded under nothing else is unknown (§6): it warns, then
-  `yes` refuses, `ask` asks, and `accept-new` and `no` take the Ed25519 key beside
+- that a recorded key in another type pins a host. td-ssh compares plain Ed25519 and
+  ML-DSA-87/P-384 keys, so a host recorded only under other types is unknown (§6): it warns, then
+  `yes` refuses, `ask` asks, and `accept-new` and `no` take the presented key beside
   the other. A first connection to such a host trusts what it is shown;
 - that a fatal signal leaves the terminal as it found it. td-ssh has no signal
   surface (§6);
@@ -162,7 +170,7 @@ Explicitly **not** claimed:
 **Keys of small order are refused where td-ssh takes key material.** Ed25519
 verification here is cofactorless and takes such a key, and `(R = identity, S = 0)`
 verifies under one on every message, so an entry holding one would be a universal
-key. The one parser of a public key blob, `kex::parse_ed25519_public`, refuses all
+key. The parser of an Ed25519 public key blob, `kex::parse_ed25519_public`, refuses all
 fourteen encodings. In `authorized_keys` and an allowed-signers file that line is
 unusable, as any other unusable line is, and the rest of the file stands. `known_hosts`
 compares pins as text, so it decodes only to ask this: the line is skipped, standing
@@ -237,7 +245,7 @@ has no such watcher: no root process remains to see how it ended.
 |---|---|
 | `HostKeySign{hash}` | Once only. Signs and records the initial exchange hash as the session ID. SHA-512 requests carry the transcript as described under Signer. |
 | `KeyAcceptable{user, key}` | Evaluates account and key policy (§5); a boolean, identical for unknown users. A false answer counts against `MaxAuthTries`, so it is no unbounded enumeration oracle; reaching it answers `TOO_MANY` and ends the connection. |
-| `Authenticate{user, key, signature}` | Rebuilds the RFC 4252 signed data itself from the recorded session ID, verifies Ed25519, re-evaluates policy; a failure counts against `MaxAuthTries` likewise. |
+| `Authenticate{user, key, signature}` | Rebuilds the RFC 4252 signed data itself from the recorded session ID, verifies the key's signature, re-evaluates policy; a failure counts against `MaxAuthTries` likewise. |
 | `Authenticated{transport state}` | Accepted only after a successful `Authenticate`; must carry the recorded session ID. |
 
 The monitor never accepts signed data or a verdict from the worker. A compromised
@@ -364,8 +372,9 @@ all its names on its one line.
 The rest of today's rendered policy becomes compiled behaviour, so it cannot be
 misconfigured: publickey only, root refused for every account with uid 0, no
 forwarding, no user environment or rc, no DNS, strict modes. `-T [-C
-user=,host=,addr=]` parses the file and prints the effective policy, reading no key;
-`-t` also validates the host key. There is no daemon mode: it stays in the
+user=,host=,addr=]` parses the file and prints the effective policy, reading no key.
+Its host algorithm list describes policy. The listener advertises the one
+algorithm of the loaded host key. `-t` also validates that key. There is no daemon mode: it stays in the
 foreground, logging to stderr for td-svc's capture.
 
 **Admission**, in the monitor, is: account exists in `/etc/passwd`; uid nonzero;
@@ -413,7 +422,7 @@ filter on its way out, U+0085, U+2028 and U+2029 included, so nothing a peer or 
 account supplied (a KEXINIT name-list, a symlink target) can begin a line of its own. No
 stage's log write can panic it. A compromised stage is another matter (§3).
 
-**`authorized_keys`** accepts plain `ssh-ed25519` lines with options `restrict`,
+**`authorized_keys`** accepts plain `ssh-ed25519` and `ssh-mldsa87-p384` lines with options `restrict`,
 `from=`, `command=`, `no-pty`, `no-port-forwarding`, `no-agent-forwarding`,
 `no-X11-forwarding`, `no-user-rc`. An unknown option or other key type makes the
 line unusable, never unrestricted, and so does a repeated option: last-wins would let
@@ -543,7 +552,7 @@ until the write limit below. These
 diagnostics stay byte-compatible, since td-agent, td-pinentry and health probes
 match them: `Permission denied (publickey).`, `Host key verification failed.`,
 `read_passphrase: ` (when a prompt cannot be asked), and at `-v`, `debug1: Offering
-public key: PATH ED25519 SHA256:FP`. So does the question beginning `The
+public key: PATH TYPE SHA256:FP`. So does the question beginning `The
 authenticity of host ` and ending `(yes/no/[fingerprint])? `, which also goes to
 `SSH_ASKPASS` under `SSH_ASKPASS_REQUIRE=force`; td-pinentry recognizes that exact
 shape to show the answer unmasked. A wrong answer re-asks at most three times,
@@ -641,7 +650,10 @@ no other is read: a copied configuration may need editing.
 - *Algorithm lists* (`KexAlgorithms`, `HostKeyAlgorithms`, `PubkeyAcceptedAlgorithms`,
   `Ciphers`), which the boot probes and tests pin: `+` and `^` forms keep the compiled
   set; `-` subtracts; a plain list intersects. An empty result is a hard error. Unknown
-  names are not errors, so a `+ssh-rsa` line is harmless.
+  names are not errors, so a `+ssh-rsa` line is harmless. For host and user keys a
+  plain list or `^` also orders the enabled algorithms. Without an explicit host
+  algorithm policy the client prefers a recorded key type. Rekeys offer only the
+  original host key type and require the original key.
 - *Stated, each only at the one value saying what td-ssh already does:*
   `ClearAllForwardings yes`, `RemoteCommand none`, `ControlPath none`, which `td-remote`
   passes because it also runs over a stock `ssh` on a host, with a person's configuration
@@ -676,7 +688,7 @@ other than asked: `AddressFamily`, `BindAddress`, `BindInterface`, `CertificateF
 **No agent.** `SSH_AUTH_SOCK` is ignored. A key held only in an agent elsewhere
 does not authenticate through td-ssh.
 
-**Identities.** `-i` and `IdentityFile`, else `~/.ssh/id_ed25519`. A private key
+**Identities.** `-i` and `IdentityFile`, else `~/.ssh/id_ed25519` then `~/.ssh/id_mldsa87_p384`. A private key
 file must be owned by the caller and not group or other accessible. That is stricter
 than OpenSSH, which checks the mode only of a key the caller owns.
 Encrypted `openssh-key-v1` with `bcrypt` and `aes256-ctr` is read, never written (§7), with the
@@ -695,7 +707,7 @@ skipped alone, and a file that cannot be read fails the connection, since it may
 any pin. `UserKnownHostsFile none` and `GlobalKnownHostsFile none` mean no file, so a
 new host is recorded nowhere, while `/dev/null` stays an ordinary empty file. The
 modes are `yes`, `accept-new`, `ask` (default, prompting)
-and `no`, as OpenSSH, and a mismatch with a recorded Ed25519 key is a hard failure
+and `no`, as OpenSSH, and a mismatch with a recorded supported key is a hard failure
 in every mode. A line naming the host whose key does not decode fails the same way, but
 says that line of that file is corrupt: only a key that does decode and differs is
 reported as the host's identity having changed. A host recorded only in other key types prints OpenSSH's warning with
@@ -707,19 +719,19 @@ activating it. An interrupted append can leave whitespace or a comment.
 Concurrent appenders keep their own bytes, including writers outside td. Failure to record an accepted key is reported. If hashing cannot
 get its salt nothing is recorded: a line in the clear is what `HashKnownHosts` refuses.
 
-**`td-ssh-keygen`.** Only what callers use: `-t ed25519` (and no other type) with
+**`td-ssh-keygen`.** Generates `-t ed25519` or `-t mldsa87-p384` with
 `-q -N '' -C -f`, refusing before it makes a secret if either file of the pair exists,
 writing private then public and removing the private half if the public cannot be
 written, with `~/.ssh` made 0700 for the default path, as OpenSSH does; `-y [-P pass] -f`,
 asking for the passphrase of a protected key without `-P`, which td-firstboot (every boot)
 and td-vm-guest pass as `-P ''`, so a protected key fails rather than prompting on a
 closed stdin, and which nothing else takes; `-l [-E sha256] -f`, printing
-exactly one line `256 SHA256:B64 COMMENT (ED25519)`, its comment through the filter
+one fingerprint line with OpenSSH's size and short name (256/ED25519 or 640/MLDSA87-P384), its comment through the filter
 above; `-q -Y sign -n -f` (a signature is synced in a private staging directory
 and renamed into place exclusively through td-fs’s descriptor-bound
 `RENAME_NOREPLACE` wrapper (UNSAFE.md §14)); `-q -Y
 verify -n -I -f -s`. SSHSIG uses SHA-512 with allowed-signers files of plain
-`principal[,principal] ssh-ed25519 KEY` lines, with no options. It writes no protected
+`principal[,principal] ALGORITHM KEY` lines, with no options. It writes no protected
 key: every td caller makes an unprotected one, so any other `-N`, or none, refuses, rather
 than a tool that prompts handing back a key in the clear. A protected key made elsewhere
 is read (§7). Existing `openssh-key-v1` files, host keys above all, remain valid; a
@@ -753,7 +765,12 @@ before 5.6, `/dev/random` would block on an entropy estimate again and again, an
 td-ssh does not support it. The wait is short where the kernel can make jitter
 entropy, and a connection that arrives before it ends meets LoginGraceTime.
 
-**The seed.** `SigningKey` cannot give its seed back, and the signer hand-off and key
+**Private keys.** Composite keys store the 32-byte ML-DSA seed and an independent
+P-384 scalar. The private key reader derives both public halves and compares them
+with the inner and outer copies. The monitor hands the signer the algorithm tag,
+seed and, for the composite key, the scalar over the private pipe.
+
+`SigningKey` cannot give its seed back, and the signer hand-off and key
 writing need it, so `keyfile::PrivateKey` keeps a copy beside the signing key, wiped
 with it. A protected key file's cipher and KDF run only on a user's own machine, on
 that user's own file, where no network peer can reach or time them: the transport uses
@@ -803,6 +820,10 @@ seccomp allowlist's numbers, the credential order and that only `td-sshd`'s stag
 reach the jail.
 
 ## 9. Tests
+
+OpenSSH portable's composite private-key and SSHSIG fixtures exercise the
+wire format in keygen. A td client and server exercise composite host and
+user authentication, host-key pinning, algorithm restrictions and rekeying.
 
 - Unit: every parser against malformed and boundary input, the packet and strict
   KEX state machines against hostile sequences, policy tables.

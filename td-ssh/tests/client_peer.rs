@@ -66,7 +66,7 @@ impl KexEnvironment for Env {
         hash: &td_ssh::kex::ExchangeHash,
         _transcript: &td_ssh::kex::Transcript<'_>,
     ) -> td_ssh::error::Result<Vec<u8>> {
-        Ok(kex::ed25519_signature_blob(&self.0.sign(hash).unwrap()))
+        kex::ed25519_signature_blob(&self.0.sign(hash).unwrap())
     }
 
     fn check_host_key(&mut self, _blob: &[u8]) -> td_ssh::error::Result<()> {

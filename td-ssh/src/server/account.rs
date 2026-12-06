@@ -122,7 +122,7 @@ pub fn resolve(
 pub fn find_key(
     account: &Account,
     effective: &Effective,
-    key: &[u8; 32],
+    key: &crate::signature::Material,
     peer: &str,
     single_user: bool,
     deadline: Instant,

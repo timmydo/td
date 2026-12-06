@@ -4,7 +4,7 @@
 //! connect some other way.
 
 use crate::error::{Error, Result};
-use crate::kex::{CIPHER, DEFAULT_KEX, HOST_KEY_ALGORITHM};
+use crate::kex::{CIPHER, DEFAULT_KEX};
 use crate::pattern::glob;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
@@ -72,9 +72,9 @@ pub struct Options {
     /// Algorithm keywords that came up empty, reported once validated: the
     /// first obtained value decides, as it does for everything else.
     empty_algorithms: Vec<&'static str>,
-    host_key_set: bool,
+    pub host_algorithms: Option<&'static [&'static str]>,
     cipher_set: bool,
-    pubkey_set: bool,
+    pub pubkey_algorithms: Option<&'static [&'static str]>,
 }
 
 /// Keywords td's callers write only to state what td-ssh already does, and the one
@@ -384,16 +384,28 @@ impl Options {
                 }
                 Ok(())
             }
-            "hostkeyalgorithms" => {
-                self.one_algorithm(&word, HOST_KEY_ALGORITHM, "HostKeyAlgorithms", |o| {
-                    &mut o.host_key_set
-                });
-                Ok(())
-            }
-            "pubkeyacceptedalgorithms" => {
-                self.one_algorithm(&word, HOST_KEY_ALGORITHM, "PubkeyAcceptedAlgorithms", |o| {
-                    &mut o.pubkey_set
-                });
+            "hostkeyalgorithms" | "pubkeyacceptedalgorithms" => {
+                let (slot, name) = if keyword == "hostkeyalgorithms" {
+                    (&mut self.host_algorithms, "HostKeyAlgorithms")
+                } else {
+                    (&mut self.pubkey_algorithms, "PubkeyAcceptedAlgorithms")
+                };
+                if slot.is_none() {
+                    let mut kept = filter_algorithms(&word, crate::signature::ALGORITHMS);
+                    if !word.starts_with(['+', '-']) {
+                        let list = word.trim_start_matches('^');
+                        kept.sort_unstable_by_key(|name| {
+                            list.split(',')
+                                .position(|pattern| glob(pattern, name))
+                                .unwrap_or(usize::MAX)
+                        });
+                    }
+                    if kept.is_empty() {
+                        td_alloc::push(&mut self.empty_algorithms, name)
+                            .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
+                    }
+                    *slot = Some(crate::signature::supported(&kept));
+                }
                 Ok(())
             }
             "ciphers" => {
@@ -626,6 +638,7 @@ pub fn expand_path(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::kex::HOST_KEY_ALGORITHM;
 
     #[test]
     fn rekey_limit_takes_bytes_and_refuses_a_time() {
@@ -986,6 +999,21 @@ mod tests {
 
     #[test]
     fn algorithm_lists_filter_and_empty_refuses() {
+        for value in ["ssh-mldsa87-p384,ssh-ed25519", "^ssh-mldsa87-p384"] {
+            let mut options = Options::default();
+            options.apply_keyword("hostkeyalgorithms", value).unwrap();
+            options
+                .apply_keyword("pubkeyacceptedalgorithms", value)
+                .unwrap();
+            assert_eq!(
+                options.host_algorithms,
+                Some(crate::signature::HYBRID_FIRST)
+            );
+            assert_eq!(
+                options.pubkey_algorithms,
+                Some(crate::signature::HYBRID_FIRST)
+            );
+        }
         assert_eq!(
             filter_algorithms("+ssh-rsa", &[HOST_KEY_ALGORITHM]),
             [HOST_KEY_ALGORITHM]

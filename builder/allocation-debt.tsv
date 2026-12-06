@@ -3782,7 +3782,7 @@ td-ssh/src/client.rs	allocating-constructor	2
 td-ssh/src/client.rs	allocating-conversion	35
 td-ssh/src/client.rs	allocation-macro	50
 td-ssh/src/client.rs	heap-owner	6
-td-ssh/src/client.rs	unchecked-growth-or-clone	34
+td-ssh/src/client.rs	unchecked-growth-or-clone	33
 td-ssh/src/client_config.rs	allocating-constructor	1
 td-ssh/src/client_config.rs	allocating-conversion	10
 td-ssh/src/client_config.rs	allocation-macro	25
@@ -3801,10 +3801,10 @@ td-ssh/src/kex.rs	allocating-constructor	1
 td-ssh/src/kex.rs	allocating-conversion	6
 td-ssh/src/kex.rs	allocation-macro	6
 td-ssh/src/kex.rs	unchecked-growth-or-clone	7
-td-ssh/src/keyfile.rs	allocating-constructor	4
-td-ssh/src/keyfile.rs	allocating-conversion	7
+td-ssh/src/keyfile.rs	allocating-constructor	2
+td-ssh/src/keyfile.rs	allocating-conversion	5
 td-ssh/src/keyfile.rs	allocation-macro	5
-td-ssh/src/keyfile.rs	unchecked-growth-or-clone	9
+td-ssh/src/keyfile.rs	unchecked-growth-or-clone	7
 td-ssh/src/keygen.rs	allocating-constructor	1
 td-ssh/src/keygen.rs	allocating-conversion	3
 td-ssh/src/keygen.rs	allocation-macro	25

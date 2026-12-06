@@ -13,6 +13,7 @@ Wycheproof's verdict (valid, invalid or acceptable). "K" rows name the key the
 counts are the coverage statement.
 """
 
+import hashlib
 import json
 import os
 import sys
@@ -147,9 +148,26 @@ def ec_points(directory, _name):
     )
 
 
+def mldsa87(directory):
+    selected = {1, 3, 4, 5, 6, 34, 37, 38, 39, 40, 41, 42, 43, 44}
+    rows = []
+    for group in load(directory, "mldsa_87_sign_seed")["testGroups"]:
+        for test in group["tests"]:
+            if test["tcId"] not in selected:
+                continue
+            assert group["privateSeed"] == "2a" * 32
+            expected = test["result"]
+            if expected == "valid":
+                expected = hashlib.sha256(bytes.fromhex(test["sig"])).hexdigest()
+            rows.append(f"{test['tcId']} {field(test['msg'])} {field(test.get('ctx'))} {expected}")
+    assert len(rows) == len(selected)
+    write("wycheproof/mldsa87.txt", rows)
+
+
 def main():
     directory = sys.argv[1]
     os.makedirs("wycheproof", exist_ok=True)
+    mldsa87(directory)
     outputs = [
         ("wycheproof/aes_gcm.txt", [("aes_gcm", aead, ((128, 256),))]),
         ("wycheproof/chacha20_poly1305.txt", [("chacha20_poly1305", aead, ((256,),))]),

@@ -31,7 +31,7 @@ pub struct Grant {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Line {
-    key: Option<[u8; 32]>,
+    key: Option<crate::signature::Material>,
     grant: Grant,
     from: Option<String>,
 }
@@ -88,7 +88,11 @@ fn parse_line(raw: &str) -> Option<Line> {
         return None;
     }
     let mut parsed = Line::default();
-    let key_text = if line.starts_with("ssh-ed25519 ") || line.starts_with("ssh-ed25519\t") {
+    let key_text = if line
+        .split_ascii_whitespace()
+        .next()
+        .is_some_and(|k| crate::signature::ALGORITHMS.contains(&k))
+    {
         line
     } else {
         let end = options_end(line)?;
@@ -184,7 +188,7 @@ fn from_allows(pattern: &str, peer: &str) -> bool {
 /// `from=` refuses this peer does not end the search, and a later unrestricted
 /// line for the same key grants as written, as in OpenSSH. A line that is not
 /// UTF-8 is one bad line, not a bad file.
-pub fn find(text: impl AsRef<[u8]>, key: &[u8; 32], peer: &str) -> Option<Grant> {
+pub fn find(text: impl AsRef<[u8]>, key: &crate::signature::Material, peer: &str) -> Option<Grant> {
     text.as_ref()
         .split(|byte| *byte == b'\n')
         .filter_map(|raw| std::str::from_utf8(raw).ok())
@@ -284,16 +288,18 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
 
-    fn key_line(key: &[u8; 32]) -> String {
+    use crate::signature::Material;
+    fn key_line(key: &Material) -> String {
         PublicKey {
-            key: *key,
+            key: key.clone(),
             comment: "c".into(),
         }
         .to_line()
+        .unwrap()
     }
 
-    const KEY: [u8; 32] = [4; 32];
-    const OTHER: [u8; 32] = [5; 32];
+    const KEY: Material = Material::Ed25519([4; 32]);
+    const OTHER: Material = Material::Ed25519([5; 32]);
 
     #[test]
     fn plain_lines_grant_and_other_keys_do_not() {
@@ -406,6 +412,7 @@ mod tests {
     fn a_key_of_small_order_makes_the_line_unusable_and_costs_that_line_alone() {
         let mut identity = [0u8; 32];
         identity[0] = 1;
+        let identity = Material::Ed25519(identity);
         let plain = key_line(&identity);
         assert_eq!(find(&plain, &identity, "x"), None);
         let with_option = format!("no-pty {plain}");

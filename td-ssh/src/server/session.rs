@@ -130,12 +130,13 @@ fn run(single_user: bool) -> Result<()> {
     let reader_half = socket;
     let packet_reader = PacketReader::resume(reader_half, state.rx_key, state.rx);
     let packet_writer = PacketWriter::resume(writer_half, state.tx_key, state.tx);
-    let kex_engine = Kex::resume(
+    let mut kex_engine = Kex::resume(
         Role::Server,
         &state.client_version,
         IDENTIFICATION,
         state.session_id,
     );
+    kex_engine.use_server_key(&host_blob)?;
     let env = SessionEnv {
         random,
         signer,

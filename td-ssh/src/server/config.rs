@@ -2,7 +2,7 @@
 //! refuses the whole file, since a policy half-understood is the wrong failure
 //! for the program that decides who logs in (DESIGN.md section 5).
 
-use crate::kex::{CIPHER, DEFAULT_KEX, HOST_KEY_ALGORITHM};
+use crate::kex::{CIPHER, DEFAULT_KEX};
 use std::net::IpAddr;
 use std::path::PathBuf;
 
@@ -307,8 +307,9 @@ impl ServerConfig {
             "authorizedkeysfile {}\n",
             effective.authorized_keys.join(" ")
         ));
+        let keys = crate::signature::list_name(crate::signature::ALGORITHMS);
         out.push_str(&format!(
-            "kexalgorithms {}\nhostkeyalgorithms {HOST_KEY_ALGORITHM}\npubkeyacceptedalgorithms {HOST_KEY_ALGORITHM}\nciphers {CIPHER}\n",
+            "kexalgorithms {}\nhostkeyalgorithms {keys}\npubkeyacceptedalgorithms {keys}\nciphers {CIPHER}\n",
             DEFAULT_KEX.join(",")
         ));
         out.push_str(

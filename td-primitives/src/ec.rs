@@ -4,14 +4,12 @@
 //! Scalar multiplication takes fixed four-bit windows, reading every table entry
 //! and selecting with masks, whether or not its scalars are secret: one routine
 //! is less to audit than a fast public path beside a careful secret one. P-256
-//! holds long-lived keys and signs; P-384 verifies certificate chains and holds
-//! only ephemeral ECDH keys; P-521 only verifies. Each prime is 3 mod 4, so a
+//! and P-384 support ECDH and ECDSA signing and verification. P-521 only verifies. Each prime is 3 mod 4, so a
 //! compressed point's y is one exponentiation away.
 
 use std::sync::OnceLock;
 
 use crate::bignum::{from_be, less_mask, select, to_be, zero_mask, Modulus};
-use crate::hmac::Hmac;
 use crate::sha::{Digest, Sha256};
 use crate::{ct, der, random, Refused};
 
@@ -442,8 +440,18 @@ impl<const N: usize> Curve<N> {
         if digest.len() < MIN_DIGEST_LEN {
             return Err(Refused);
         }
+        let (r, s) = der::two_integers(der_signature)?;
+        self.verify_components(public, digest, r, s)
+    }
+
+    fn verify_components(
+        &self,
+        public: &[u8],
+        digest: &[u8],
+        r_bytes: &[u8],
+        s_bytes: &[u8],
+    ) -> Result<(), Refused> {
         let key = self.decode_point(public)?;
-        let (r_bytes, s_bytes) = der::two_integers(der_signature)?;
         let r = self.signature_scalar(r_bytes)?;
         let s = self.signature_scalar(s_bytes)?;
         let e = self.n.enter(&self.digest_scalar(digest)?);
@@ -555,10 +563,98 @@ fn p521_curve() -> &'static Curve<9> {
     CURVE.get_or_init(|| Curve::new(P521_P, P521_N, P521_B, P521_GX, P521_GY))
 }
 
+/// RFC 6979 for a curve whose order and digest occupy the same byte width.
+struct Rfc6979<const B: usize> {
+    k: [u8; B],
+    v: [u8; B],
+}
+
+impl<const B: usize> Rfc6979<B> {
+    fn new<D: Digest<Output = [u8; B]>>(secret: &[u8; B], digest: &[u8; B]) -> Self {
+        let mut state = Self {
+            k: [0; B],
+            v: [1; B],
+        };
+        state.k = crate::hmac::mac::<D>(&state.k, &[&state.v, &[0], secret, digest]);
+        state.v = crate::hmac::mac::<D>(&state.k, &[&state.v]);
+        state.k = crate::hmac::mac::<D>(&state.k, &[&state.v, &[1], secret, digest]);
+        state.v = crate::hmac::mac::<D>(&state.k, &[&state.v]);
+        state
+    }
+
+    fn next_block<D: Digest<Output = [u8; B]>>(&mut self) -> [u8; B] {
+        self.v = crate::hmac::mac::<D>(&self.k, &[&self.v]);
+        let out = self.v;
+        self.k = crate::hmac::mac::<D>(&self.k, &[&self.v, &[0]]);
+        self.v = crate::hmac::mac::<D>(&self.k, &[&self.v]);
+        out
+    }
+}
+
+impl<const B: usize> Drop for Rfc6979<B> {
+    fn drop(&mut self) {
+        ct::zero(&mut self.k);
+        ct::zero(&mut self.v);
+    }
+}
+
+fn sign_digest<const N: usize, const B: usize, D: Digest<Output = [u8; B]>>(
+    curve: &Curve<N>,
+    scalar: &[u64; N],
+    digest: &[u8; B],
+    replace: impl Fn(usize, [u8; B]) -> [u8; B],
+) -> Result<([u8; B], [u8; B]), Refused> {
+    let e = curve.digest_scalar(digest)?;
+    let mut secret_bytes = [0u8; B];
+    Curve::encode_coordinate(scalar, &mut secret_bytes);
+    let mut e_bytes = [0u8; B];
+    Curve::encode_coordinate(&e, &mut e_bytes);
+    let mut nonces = Rfc6979::new::<D>(&secret_bytes, &e_bytes);
+    ct::zero(&mut secret_bytes);
+    for attempt in 0..64 {
+        let mut candidate = replace(attempt, nonces.next_block::<D>());
+        let Some(mut k) = from_be::<N>(&candidate) else {
+            continue;
+        };
+        if zero_mask(&k) != 0 || less_mask(&k, &curve.n.m) == 0 {
+            continue;
+        }
+        let (x, _) = curve.affine(&curve.multiply(&k, &curve.g))?;
+        let r = curve.n.leave(&curve.n.enter(&x));
+        if zero_mask(&r) != 0 {
+            continue;
+        }
+        // s = k^-1 (e + r d)
+        let entered_r = curve.n.enter(&r);
+        let mut entered_d = curve.n.enter(scalar);
+        let entered_e = curve.n.enter(&e);
+        let mut sum = curve
+            .n
+            .add(&entered_e, &curve.n.mul(&entered_r, &entered_d));
+        let mut inverse = curve.n.invert(&curve.n.enter(&k));
+        let s = curve.n.leave(&curve.n.mul(&inverse, &sum));
+        // k and a signature give the key, so these go as Ed25519's nonce
+        // does, best effort.
+        ct::zero_words(&mut k);
+        ct::zero_words(&mut entered_d);
+        ct::zero_words(&mut sum);
+        ct::zero_words(&mut inverse);
+        ct::zero(&mut candidate);
+        if zero_mask(&s) != 0 {
+            continue;
+        }
+        let (mut r_bytes, mut s_bytes) = ([0u8; B], [0u8; B]);
+        Curve::encode_coordinate(&r, &mut r_bytes);
+        Curve::encode_coordinate(&s, &mut s_bytes);
+        return Ok((r_bytes, s_bytes));
+    }
+    Err(Refused)
+}
+
 pub mod p256 {
-    use super::{
-        ct, der, from_be, less_mask, p256_curve, zero_mask, Curve, Digest, Hmac, Refused, Sha256,
-    };
+    #[cfg(test)]
+    use super::Rfc6979;
+    use super::{der, p256_curve, sign_digest, Digest, Refused, Sha256};
 
     pub const SECRET_LEN: usize = 32;
     pub const PUBLIC_LEN: usize = 65;
@@ -623,51 +719,8 @@ pub mod p256 {
         ) -> Result<Vec<u8>, Refused> {
             let curve = p256_curve();
             let digest = Sha256::digest(message);
-            let e = curve.digest_scalar(&digest)?;
-            let mut secret_bytes = [0u8; SECRET_LEN];
-            Curve::encode_coordinate(&self.scalar, &mut secret_bytes);
-            let mut e_bytes = [0u8; SECRET_LEN];
-            Curve::encode_coordinate(&e, &mut e_bytes);
-            let mut nonces = Rfc6979::new(&secret_bytes, &e_bytes);
-            ct::zero(&mut secret_bytes);
-            for attempt in 0..64 {
-                let mut candidate = replace(attempt, nonces.next_block());
-                let Some(mut k) = from_be::<4>(&candidate) else {
-                    continue;
-                };
-                if zero_mask(&k) != 0 || less_mask(&k, &curve.n.m) == 0 {
-                    continue;
-                }
-                let (x, _) = curve.affine(&curve.multiply(&k, &curve.g))?;
-                let r = curve.n.leave(&curve.n.enter(&x));
-                if zero_mask(&r) != 0 {
-                    continue;
-                }
-                // s = k^-1 (e + r d)
-                let entered_r = curve.n.enter(&r);
-                let mut entered_d = curve.n.enter(&self.scalar);
-                let entered_e = curve.n.enter(&e);
-                let mut sum = curve
-                    .n
-                    .add(&entered_e, &curve.n.mul(&entered_r, &entered_d));
-                let mut inverse = curve.n.invert(&curve.n.enter(&k));
-                let s = curve.n.leave(&curve.n.mul(&inverse, &sum));
-                // k and a signature give the key, so these go as Ed25519's nonce
-                // does, best effort.
-                ct::zero_words(&mut k);
-                ct::zero_words(&mut entered_d);
-                ct::zero_words(&mut sum);
-                ct::zero_words(&mut inverse);
-                ct::zero(&mut candidate);
-                if zero_mask(&s) != 0 {
-                    continue;
-                }
-                let (mut r_bytes, mut s_bytes) = ([0u8; 32], [0u8; 32]);
-                Curve::encode_coordinate(&r, &mut r_bytes);
-                Curve::encode_coordinate(&s, &mut s_bytes);
-                return der::encode_two_integers(&r_bytes, &s_bytes);
-            }
-            Err(Refused)
+            let (r, s) = sign_digest::<4, 32, Sha256>(curve, &self.scalar, &digest, replace)?;
+            der::encode_two_integers(&r, &s)
         }
     }
 
@@ -675,51 +728,6 @@ pub mod p256 {
         fn drop(&mut self) {
             self.scalar.fill(0);
             std::hint::black_box(&self.scalar);
-        }
-    }
-
-    /// RFC 6979 3.2 for SHA-256 and a 256-bit order. bits2int is then the identity
-    /// on 32 bytes, and bits2octets is a reduction mod q, so the caller passes `e`
-    /// already reduced.
-    struct Rfc6979 {
-        k: [u8; 32],
-        v: [u8; 32],
-    }
-
-    impl Rfc6979 {
-        fn hmac(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
-            let mut mac = Hmac::<Sha256>::new(key);
-            for part in parts {
-                mac.update(part);
-            }
-            mac.finalize()
-        }
-
-        fn new(secret: &[u8; 32], digest: &[u8; 32]) -> Self {
-            let mut state = Self {
-                k: [0; 32],
-                v: [1; 32],
-            };
-            state.k = Self::hmac(&state.k, &[&state.v, &[0], secret, digest]);
-            state.v = Self::hmac(&state.k, &[&state.v]);
-            state.k = Self::hmac(&state.k, &[&state.v, &[1], secret, digest]);
-            state.v = Self::hmac(&state.k, &[&state.v]);
-            state
-        }
-
-        fn next_block(&mut self) -> [u8; 32] {
-            self.v = Self::hmac(&self.k, &[&self.v]);
-            let out = self.v;
-            self.k = Self::hmac(&self.k, &[&self.v, &[0]]);
-            self.v = Self::hmac(&self.k, &[&self.v]);
-            out
-        }
-    }
-
-    impl Drop for Rfc6979 {
-        fn drop(&mut self) {
-            ct::zero(&mut self.k);
-            ct::zero(&mut self.v);
         }
     }
 
@@ -738,24 +746,27 @@ pub mod p256 {
 
     #[cfg(test)]
     pub(super) fn deterministic_nonce(secret: &[u8; 32], digest: &[u8; 32]) -> [u8; 32] {
-        Rfc6979::new(secret, digest).next_block()
+        Rfc6979::new::<Sha256>(secret, digest).next_block::<Sha256>()
     }
 
     /// The third block, past the retries a rejected candidate takes.
     #[cfg(test)]
     pub(super) fn third_nonce(secret: &[u8; 32], digest: &[u8; 32]) -> [u8; 32] {
-        let mut nonces = Rfc6979::new(secret, digest);
-        nonces.next_block();
-        nonces.next_block();
-        nonces.next_block()
+        let mut nonces = Rfc6979::new::<Sha256>(secret, digest);
+        nonces.next_block::<Sha256>();
+        nonces.next_block::<Sha256>();
+        nonces.next_block::<Sha256>()
     }
 }
 
-/// P-384 signs nothing here: certificates are verified, never made. It does
-/// agree, because a TLS 1.2 server holding a P-384 certificate refuses a client
-/// that does not list the group, whichever group they then negotiate.
+/// P-384 ECDH and ECDSA.
 pub mod p384 {
-    use super::{p384_curve, Refused};
+    use super::{p384_curve, sign_digest, Digest, Refused};
+    use crate::sha::Sha384;
+
+    pub fn verify_sha384(public: &[u8], message: &[u8], r: &[u8], s: &[u8]) -> Result<(), Refused> {
+        p384_curve().verify_components(public, &Sha384::digest(message), r, s)
+    }
 
     pub const SECRET_LEN: usize = 48;
     pub const PUBLIC_LEN: usize = 97;
@@ -778,6 +789,15 @@ pub mod p384 {
     }
 
     impl SecretKey {
+        pub fn sign_sha384(&self, message: &[u8]) -> Result<([u8; 48], [u8; 48]), Refused> {
+            sign_digest::<6, 48, Sha384>(
+                p384_curve(),
+                &self.scalar,
+                &Sha384::digest(message),
+                |_, k| k,
+            )
+        }
+
         pub fn generate() -> Result<Self, Refused> {
             Ok(Self {
                 scalar: p384_curve().generate_scalar()?,
@@ -1099,7 +1119,20 @@ mod tests {
         addition_handles_every_case(p521_curve());
     }
 
-    // RFC 6979 A.2.5: P-256, SHA-256, message "sample".
+    // RFC 6979 A.2.6: P-384, SHA-384, message "sample".
+    #[test]
+    fn p384_rfc6979_sha384_sample() {
+        let x = hex("6B9D3DAD2E1B8C1C05B19875B6659F4DE23C3B667BF297BA9AA47740787137D896D5724E4C70A825F872C9EA60D2EDF5");
+        let key = p384::SecretKey::from_bytes(x.as_slice().try_into().unwrap()).unwrap();
+        let (r, s) = key.sign_sha384(b"sample").unwrap();
+        let public = key.public_key().unwrap();
+        assert!(p384::verify_sha384(&public, b"sample", &r, &s).is_ok());
+        assert!(p384::verify_sha384(&public, b"sample!", &r, &s).is_err());
+        assert!(p384::verify_sha384(&public, b"sample", &[0; 48], &s).is_err());
+        assert_eq!(r.as_slice(), hex("94EDBB92A5ECB8AAD4736E56C691916B3F88140666CE9FA73D64C4EA95AD133C81A648152E44ACF96E36DD1E80FABE46"));
+        assert_eq!(s.as_slice(), hex("99EF4AEB15F178CEA1FE40DB2603138F130E740A19624526203B6351D0A3A94FA329C145786E679E7B82C71A38628AC8"));
+    }
+
     #[test]
     fn rfc_6979_sample() {
         let secret: [u8; 32] =

@@ -7,16 +7,16 @@ use td_encoding::{base64, from_base64};
 use td_primitives::curve25519::ed25519;
 use td_primitives::hmac;
 
-const ALGORITHM: &str = "ssh-ed25519";
+use crate::signature::{Material, ALGORITHMS};
 const HASH_MAGIC: &str = "|1|";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Lookup {
-    /// A recorded Ed25519 key matched.
+    /// A recorded host key matched.
     Match,
     /// `@revoked` names this key. Refused in every mode.
     Revoked,
-    /// A different Ed25519 key is recorded. Refused in every mode.
+    /// A different supported key is recorded. Refused in every mode.
     Mismatch,
     /// Nothing recorded for this host, in a key type td-ssh can compare.
     Unknown,
@@ -51,7 +51,7 @@ fn text_lines(bytes: &[u8]) -> impl Iterator<Item = (usize, &str)> {
 
 /// Checks `key_blob_b64` against one file's bytes. Any revocation wins, then a
 /// match, then a mismatch, so a stale line cannot mask a revocation.
-pub fn lookup(text: impl AsRef<[u8]>, name: &str, key_b64: &str) -> Lookup {
+pub fn lookup(text: impl AsRef<[u8]>, name: &str, algorithm: &str, key_b64: &str) -> Lookup {
     let mut matched = false;
     let mut mismatched = false;
     for (_, raw) in text_lines(text.as_ref()) {
@@ -62,12 +62,12 @@ pub fn lookup(text: impl AsRef<[u8]>, name: &str, key_b64: &str) -> Lookup {
             continue;
         }
         if entry.revoked {
-            if entry.key == key_b64 {
+            if entry.algorithm == algorithm && entry.key == key_b64 {
                 return Lookup::Revoked;
             }
             continue;
         }
-        if entry.key == key_b64 {
+        if entry.algorithm == algorithm && entry.key == key_b64 {
             matched = true;
         } else {
             mismatched = true;
@@ -82,21 +82,42 @@ pub fn lookup(text: impl AsRef<[u8]>, name: &str, key_b64: &str) -> Lookup {
     }
 }
 
+pub(crate) fn has_pin(text: &[u8], name: &str, algorithm: &str) -> bool {
+    text_lines(text)
+        .filter_map(|(_, line)| Entry::parse(line))
+        .any(|entry| {
+            !entry.revoked
+                && entry.algorithm == algorithm
+                && entry.names_host(name)
+                && from_base64(entry.key).is_some_and(|blob| {
+                    Material::parse(&blob).is_ok_and(|key| key.algorithm() == algorithm)
+                })
+        })
+}
+
 /// Where a `Mismatch` is no key at all: the first line naming this host with a
 /// differing key, if no such line holds one that decodes. It is refused the same,
 /// but "the key changed" would send a reader looking for the wrong thing.
-pub fn corrupt_pin(text: impl AsRef<[u8]>, name: &str, key_b64: &str) -> Option<usize> {
+pub fn corrupt_pin(
+    text: impl AsRef<[u8]>,
+    name: &str,
+    algorithm: &str,
+    key_b64: &str,
+) -> Option<usize> {
     let mut first = None;
     for (line, raw) in text_lines(text.as_ref()) {
         let Some(entry) = Entry::parse(raw) else {
             continue;
         };
-        if !entry.names_host(name) || entry.revoked || entry.key == key_b64 {
+        if !entry.names_host(name)
+            || entry.revoked
+            || (entry.algorithm == algorithm && entry.key == key_b64)
+        {
             continue;
         }
-        let holds_a_key = from_base64(entry.key)
-            .and_then(|blob| ed25519_blob_key(&blob).ok())
-            .is_some();
+        let holds_a_key = from_base64(entry.key).is_some_and(|blob| {
+            Material::parse(&blob).is_ok_and(|key| key.algorithm() == entry.algorithm)
+        });
         if holds_a_key {
             return None;
         }
@@ -128,7 +149,7 @@ pub fn other_keys(text: impl AsRef<[u8]>, name: &str) -> Vec<OtherKey> {
         else {
             continue;
         };
-        if algorithm != ALGORITHM && names_host(hosts, name) {
+        if !ALGORITHMS.contains(&algorithm) && names_host(hosts, name) {
             found.push(OtherKey {
                 line,
                 algorithm: algorithm.to_string(),
@@ -141,6 +162,7 @@ pub fn other_keys(text: impl AsRef<[u8]>, name: &str) -> Vec<OtherKey> {
 
 struct Entry<'a> {
     revoked: bool,
+    algorithm: &'a str,
     hosts: &'a str,
     key: &'a str,
 }
@@ -162,7 +184,8 @@ impl<'a> Entry<'a> {
             }
             first = fields.next()?;
         }
-        if fields.next()? != ALGORITHM {
+        let algorithm = fields.next()?;
+        if !ALGORITHMS.contains(&algorithm) {
             return None;
         }
         let key = fields.next()?;
@@ -171,6 +194,7 @@ impl<'a> Entry<'a> {
         }
         Some(Self {
             revoked,
+            algorithm,
             hosts: first,
             key,
         })
@@ -212,17 +236,17 @@ fn hashed_matches(field: &str, name: &str) -> bool {
 }
 
 /// The line to append for a newly accepted key.
-pub fn new_line(name: &str, key_b64: &str, hash: Option<&[u8; 20]>) -> String {
+pub fn new_line(name: &str, algorithm: &str, key_b64: &str, hash: Option<&[u8; 20]>) -> String {
     match hash {
         Some(salt) => {
             let digest = hmac::hmac_sha1(salt, name.as_bytes());
             format!(
-                "{HASH_MAGIC}{}|{} {ALGORITHM} {key_b64}\n",
+                "{HASH_MAGIC}{}|{} {algorithm} {key_b64}\n",
                 base64(salt),
                 base64(&digest)
             )
         }
-        None => format!("{name} {ALGORITHM} {key_b64}\n"),
+        None => format!("{name} {algorithm} {key_b64}\n"),
     }
 }
 
@@ -230,6 +254,7 @@ pub fn new_line(name: &str, key_b64: &str, hash: Option<&[u8; 20]>) -> String {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::kex::HOST_KEY_ALGORITHM as ALGORITHM;
 
     const KEY: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIGood";
     const OTHER: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIBad0";
@@ -237,21 +262,39 @@ mod tests {
     #[test]
     fn plain_patterns_and_ports() {
         let text = format!("host.example,10.0.0.1 ssh-ed25519 {KEY}\n*.wild.example,!no.wild.example ssh-ed25519 {KEY}\n[alt.example]:2222 ssh-ed25519 {KEY}\n");
-        assert_eq!(lookup(&text, "host.example", KEY), Lookup::Match);
-        assert_eq!(lookup(&text, "10.0.0.1", KEY), Lookup::Match);
-        assert_eq!(lookup(&text, "a.wild.example", KEY), Lookup::Match);
-        assert_eq!(lookup(&text, "no.wild.example", KEY), Lookup::Unknown);
-        assert_eq!(lookup(&text, "elsewhere", KEY), Lookup::Unknown);
-        assert_eq!(lookup(&text, "[alt.example]:2222", KEY), Lookup::Match);
-        assert_eq!(lookup(&text, "alt.example", KEY), Lookup::Unknown);
+        assert_eq!(
+            lookup(&text, "host.example", "ssh-ed25519", KEY),
+            Lookup::Match
+        );
+        assert_eq!(lookup(&text, "10.0.0.1", "ssh-ed25519", KEY), Lookup::Match);
+        assert_eq!(
+            lookup(&text, "a.wild.example", "ssh-ed25519", KEY),
+            Lookup::Match
+        );
+        assert_eq!(
+            lookup(&text, "no.wild.example", "ssh-ed25519", KEY),
+            Lookup::Unknown
+        );
+        assert_eq!(
+            lookup(&text, "elsewhere", "ssh-ed25519", KEY),
+            Lookup::Unknown
+        );
+        assert_eq!(
+            lookup(&text, "[alt.example]:2222", "ssh-ed25519", KEY),
+            Lookup::Match
+        );
+        assert_eq!(
+            lookup(&text, "alt.example", "ssh-ed25519", KEY),
+            Lookup::Unknown
+        );
     }
 
     #[test]
     fn a_changed_key_is_a_mismatch_and_any_match_wins_over_it() {
         let text = format!("h ssh-ed25519 {OTHER}\n");
-        assert_eq!(lookup(&text, "h", KEY), Lookup::Mismatch);
+        assert_eq!(lookup(&text, "h", "ssh-ed25519", KEY), Lookup::Mismatch);
         let both = format!("h ssh-ed25519 {OTHER}\nh ssh-ed25519 {KEY}\n");
-        assert_eq!(lookup(&both, "h", KEY), Lookup::Match);
+        assert_eq!(lookup(&both, "h", "ssh-ed25519", KEY), Lookup::Match);
     }
 
     #[test]
@@ -259,14 +302,19 @@ mod tests {
         let real = base64(&crate::kex::ed25519_public_blob(&[7; 32]));
         let other = base64(&crate::kex::ed25519_public_blob(&[8; 32]));
         let corrupt = "# a comment\nh ssh-ed25519 AAAAbroken\n";
-        assert_eq!(lookup(corrupt, "h", &real), Lookup::Mismatch);
-        assert_eq!(corrupt_pin(corrupt, "h", &real), Some(2));
-        assert_eq!(corrupt_pin(corrupt, "elsewhere", &real), None);
+        assert_eq!(lookup(corrupt, "h", "ssh-ed25519", &real), Lookup::Mismatch);
+        assert_eq!(corrupt_pin(corrupt, "h", "ssh-ed25519", &real), Some(2));
+        assert_eq!(
+            corrupt_pin(corrupt, "elsewhere", "ssh-ed25519", &real),
+            None
+        );
         // A key that really differs is the serious reading, whatever is beside it.
         let changed = format!("h ssh-ed25519 AAAAbroken\nh ssh-ed25519 {other}\n");
-        assert_eq!(corrupt_pin(&changed, "h", &real), None);
+        assert_eq!(corrupt_pin(&changed, "h", "ssh-ed25519", &real), None);
+        let mislabeled = format!("h ssh-mldsa87-p384 {real}\n");
+        assert_eq!(corrupt_pin(mislabeled, "h", "ssh-ed25519", &real), Some(1));
         let changed = format!("h ssh-ed25519 {other}\n");
-        assert_eq!(corrupt_pin(&changed, "h", &real), None);
+        assert_eq!(corrupt_pin(&changed, "h", "ssh-ed25519", &real), None);
     }
 
     #[test]
@@ -275,11 +323,11 @@ mod tests {
             format!("h ssh-ed25519 {KEY}\n@revoked h ssh-ed25519 {KEY}\n"),
             format!("@revoked h ssh-ed25519 {KEY}\nh ssh-ed25519 {KEY}\n"),
         ] {
-            assert_eq!(lookup(&text, "h", KEY), Lookup::Revoked);
+            assert_eq!(lookup(&text, "h", "ssh-ed25519", KEY), Lookup::Revoked);
         }
         // Revoking some other key does not touch this one.
         let text = format!("@revoked h ssh-ed25519 {OTHER}\nh ssh-ed25519 {KEY}\n");
-        assert_eq!(lookup(&text, "h", KEY), Lookup::Match);
+        assert_eq!(lookup(&text, "h", "ssh-ed25519", KEY), Lookup::Match);
     }
 
     #[test]
@@ -287,32 +335,51 @@ mod tests {
         let text = format!(
             "# comment\n\n@cert-authority h ssh-ed25519 {KEY}\nh ssh-rsa {OTHER}\nh\nh ssh-ed25519\n"
         );
-        assert_eq!(lookup(&text, "h", KEY), Lookup::Unknown);
+        assert_eq!(lookup(&text, "h", "ssh-ed25519", KEY), Lookup::Unknown);
     }
 
     #[test]
     fn hashed_entries_round_trip_and_match_only_their_name() {
-        let line = new_line("h.example", KEY, Some(&[7; 20]));
+        let line = new_line("h.example", "ssh-ed25519", KEY, Some(&[7; 20]));
         assert!(line.starts_with("|1|"));
-        assert_eq!(lookup(&line, "h.example", KEY), Lookup::Match);
-        assert_eq!(lookup(&line, "other.example", KEY), Lookup::Unknown);
-        assert_eq!(lookup(&line, "h.example", OTHER), Lookup::Mismatch);
-        assert_eq!(new_line("h", KEY, None), format!("h ssh-ed25519 {KEY}\n"));
+        assert_eq!(
+            lookup(&line, "h.example", "ssh-ed25519", KEY),
+            Lookup::Match
+        );
+        assert_eq!(
+            lookup(&line, "other.example", "ssh-ed25519", KEY),
+            Lookup::Unknown
+        );
+        assert_eq!(
+            lookup(&line, "h.example", "ssh-ed25519", OTHER),
+            Lookup::Mismatch
+        );
+        assert_eq!(
+            new_line("h", "ssh-ed25519", KEY, None),
+            format!("h ssh-ed25519 {KEY}\n")
+        );
     }
 
     #[test]
     fn a_known_hashed_line_from_ssh_keygen_format_matches() {
         // |1|salt|hash for "github.com" from HMAC-SHA1(salt, name), salt 20 x 0x01.
-        let line = new_line("github.com", KEY, Some(&[1; 20]));
+        let line = new_line("github.com", "ssh-ed25519", KEY, Some(&[1; 20]));
         assert!(line.starts_with("|1|AQEBAQEBAQEBAQEBAQEBAQEBAQE=|"));
-        assert_eq!(lookup(&line, "github.com", KEY), Lookup::Match);
+        assert_eq!(
+            lookup(&line, "github.com", "ssh-ed25519", KEY),
+            Lookup::Match
+        );
     }
 
     #[test]
     fn malformed_hashes_do_not_match_or_panic() {
         for hosts in ["|1|", "|1|x", "|1|!!|!!", "|1|Zm9v|Zm9v", "|2|a|b"] {
             let text = format!("{hosts} ssh-ed25519 {KEY}\n");
-            assert_eq!(lookup(&text, "h", KEY), Lookup::Unknown, "{hosts}");
+            assert_eq!(
+                lookup(&text, "h", "ssh-ed25519", KEY),
+                Lookup::Unknown,
+                "{hosts}"
+            );
         }
     }
 
@@ -329,7 +396,7 @@ mod tests {
         assert_eq!(host_key_name(None, "h", 2222), "[h]:2222");
         let text = format!("td-host ssh-ed25519 {KEY}\n");
         let name = host_key_name(Some("td-host"), "10.0.0.1", 2222);
-        assert_eq!(lookup(&text, &name, KEY), Lookup::Match);
+        assert_eq!(lookup(&text, &name, "ssh-ed25519", KEY), Lookup::Match);
     }
 
     #[test]
@@ -337,8 +404,8 @@ mod tests {
         let mut bytes = b"\xff\xfe not text\n".to_vec();
         bytes.extend_from_slice(format!("h ssh-ed25519 {OTHER}\n").as_bytes());
         bytes.extend_from_slice(b"h ssh-ed25519 \xff\n");
-        assert_eq!(lookup(&bytes, "h", KEY), Lookup::Mismatch);
-        assert_eq!(lookup(&bytes, "h", OTHER), Lookup::Match);
+        assert_eq!(lookup(&bytes, "h", "ssh-ed25519", KEY), Lookup::Mismatch);
+        assert_eq!(lookup(&bytes, "h", "ssh-ed25519", OTHER), Lookup::Match);
     }
 
     #[test]
@@ -349,19 +416,26 @@ mod tests {
         let ordinary = base64(&crate::kex::ed25519_public_blob(&[3; 32]));
         // It neither matches nor stands as a pin another key would mismatch.
         let text = format!("h ssh-ed25519 {small}\n");
-        assert_eq!(lookup(&text, "h", &small), Lookup::Unknown);
-        assert_eq!(lookup(&text, "h", &ordinary), Lookup::Unknown);
+        assert_eq!(lookup(&text, "h", "ssh-ed25519", &small), Lookup::Unknown);
+        assert_eq!(
+            lookup(&text, "h", "ssh-ed25519", &ordinary),
+            Lookup::Unknown
+        );
         // The lines around it still hold.
         let both = format!("h ssh-ed25519 {small}\nh ssh-ed25519 {ordinary}\n");
-        assert_eq!(lookup(&both, "h", &ordinary), Lookup::Match);
-        assert_eq!(lookup(&both, "h", KEY), Lookup::Mismatch);
+        assert_eq!(lookup(&both, "h", "ssh-ed25519", &ordinary), Lookup::Match);
+        assert_eq!(lookup(&both, "h", "ssh-ed25519", KEY), Lookup::Mismatch);
         let revoked = format!("@revoked h ssh-ed25519 {small}\n");
-        assert_eq!(lookup(&revoked, "h", &small), Lookup::Unknown);
+        assert_eq!(
+            lookup(&revoked, "h", "ssh-ed25519", &small),
+            Lookup::Unknown
+        );
     }
 
     #[test]
     fn other_key_types_are_found_with_their_line() {
-        let hashed = new_line("h", KEY, Some(&[3; 20])).replace(ALGORITHM, "ssh-rsa");
+        let hashed =
+            new_line("h", "ssh-ed25519", KEY, Some(&[3; 20])).replace(ALGORITHM, "ssh-rsa");
         let text = format!(
             "# c\nh ssh-ed25519 {KEY}\nh,i ecdsa-sha2-nistp256 AAAA\nj ssh-rsa BBBB\n@revoked h ssh-rsa CCCC\n{hashed}"
         );

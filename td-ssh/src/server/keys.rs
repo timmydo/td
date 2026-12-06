@@ -67,7 +67,7 @@ mod tests {
         let path = dir.path().join("key");
         let uid = fs::metadata("/proc/self").unwrap().uid();
         let key = PrivateKey::from_seed(&[1; 32], "").unwrap();
-        fs::write(&path, key.to_file(1)).unwrap();
+        fs::write(&path, key.to_file(1).unwrap()).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(load_host_key(&path, Some(&single(uid))).is_ok());
         assert!(load_host_key(&path, Some(&single(uid.wrapping_add(1)))).is_err());

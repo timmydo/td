@@ -2,9 +2,9 @@
 //! reporting, and SSHSIG signatures (DESIGN.md section 6).
 
 use crate::error::{diagnostic, peer_text, primary_output, Error, Result};
-use crate::kex::{ed25519_public_blob, parse_ed25519_public, HOST_KEY_ALGORITHM};
 use crate::keyfile::{wipe_text, PrivateKey, PrivateKeyFile, PublicKey};
 use crate::prompt::Prompter;
+use crate::signature::Material;
 use crate::wire::{Reader, Writer};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
@@ -13,7 +13,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use td_encoding::{base64, from_base64};
-use td_primitives::curve25519::ed25519;
 use td_primitives::sha::{Digest, Sha512};
 
 const SIG_MAGIC: &[u8] = b"SSHSIG";
@@ -22,7 +21,7 @@ const SIG_HASH: &str = "sha512";
 const SIG_BEGIN: &str = "-----BEGIN SSH SIGNATURE-----";
 const SIG_END: &str = "-----END SSH SIGNATURE-----";
 const MAX_FILE: u64 = 64 * 1024;
-const USAGE: &str = "usage: ssh-keygen [-q] -t ed25519 -N '' [-C comment] [-f file]\n       ssh-keygen -y [-P pass] -f file\n       ssh-keygen -l [-E sha256] -f file\n       ssh-keygen -Y sign -n namespace -f key [file]\n       ssh-keygen -Y verify -n namespace -I identity -f allowed -s signature";
+const USAGE: &str = "usage: ssh-keygen [-q] -t ed25519|mldsa87-p384 -N '' [-C comment] [-f file]\n       ssh-keygen -y [-P pass] -f file\n       ssh-keygen -l [-E sha256] -f file\n       ssh-keygen -Y sign -n namespace -f key [file]\n       ssh-keygen -Y verify -n namespace -I identity -f allowed -s signature";
 
 #[derive(Default, Debug)]
 struct Arguments {
@@ -169,15 +168,15 @@ fn generate(arguments: &Arguments) -> Result<i32> {
         ));
     }
     let key_type = arguments.generate_type.as_deref().unwrap_or("ed25519");
-    if key_type != "ed25519" {
+    if !matches!(key_type, "ed25519" | "mldsa87-p384") {
         return Err(Error::refused(format!(
-            "unknown key type {key_type}: td-ssh-keygen only generates ed25519"
+            "unknown key type {key_type}: td-ssh-keygen generates ed25519 or mldsa87-p384"
         )));
     }
     let path = match &arguments.file {
         Some(path) => path.clone(),
         None => {
-            let path = default_key_path()?;
+            let path = default_key_path(key_type)?;
             if let Some(created) = create_default_directory(&path)? {
                 if !arguments.quiet {
                     primary_output(&format!("Created directory '{}'.\n", created.display()))?;
@@ -201,12 +200,17 @@ fn generate(arguments: &Arguments) -> Result<i32> {
     let mut check = [0u8; 4];
     random(&mut check)?;
     let comment = arguments.comment.clone().unwrap_or_else(default_comment);
-    let key = PrivateKey::from_seed(&seed, &comment);
+    let key = if key_type == "mldsa87-p384" {
+        PrivateKey::generate_composite(&seed, &comment, random)
+    } else {
+        PrivateKey::from_seed(&seed, &comment)
+    };
     td_primitives::ct::zero(&mut seed);
     let key = key?;
-    let text = key.to_file(u32::from_be_bytes(check));
     let public = key.public();
-    let written = write_pair(&path, &text, &public_path, &public.to_line());
+    let line = public.to_line()?;
+    let text = key.to_file(u32::from_be_bytes(check))?;
+    let written = write_pair(&path, &text, &public_path, &line);
     wipe_text(text);
     written?;
     if !arguments.quiet {
@@ -214,17 +218,21 @@ fn generate(arguments: &Arguments) -> Result<i32> {
             "Your identification has been saved in {}\nYour public key has been saved in {}\nThe key fingerprint is:\n{} {comment}\n",
             path.display(),
             public_path.display(),
-            public.fingerprint()
+            public.fingerprint()?
         ))?;
     }
     Ok(0)
 }
 
-fn default_key_path() -> Result<PathBuf> {
+fn default_key_path(key_type: &str) -> Result<PathBuf> {
     let home = std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .ok_or_else(|| Error::refused("no HOME for the default key path; use -f"))?;
-    Ok(PathBuf::from(home).join(".ssh/id_ed25519"))
+    Ok(PathBuf::from(home).join(if key_type == "ed25519" {
+        ".ssh/id_ed25519"
+    } else {
+        ".ssh/id_mldsa87_p384"
+    }))
 }
 
 /// A key at the default path has `~/.ssh` made for it, private, as OpenSSH does.
@@ -280,7 +288,7 @@ fn print_public(arguments: &Arguments) -> Result<i32> {
         arguments.old_passphrase.as_deref(),
         false,
     )?;
-    primary_output(&key.public().to_line())?;
+    primary_output(&key.public().to_line()?)?;
     Ok(0)
 }
 
@@ -298,19 +306,26 @@ fn fingerprint(arguments: &Arguments) -> Result<i32> {
     let key = public_half(&text, path);
     wipe_text(text);
     let key = key?;
-    primary_output(&fingerprint_line(&key))?;
+    primary_output(&fingerprint_line(&key)?)?;
     Ok(0)
 }
 
 /// A key file's comment came from whoever made the file, so it goes through the
 /// filter on its way to a terminal.
-fn fingerprint_line(key: &PublicKey) -> String {
+fn fingerprint_line(key: &PublicKey) -> Result<String> {
     let comment = if key.comment.is_empty() {
         "no comment".to_string()
     } else {
         peer_text(key.comment.as_bytes())
     };
-    format!("256 {} {comment} (ED25519)\n", key.fingerprint())
+    let (bits, name) = match key.key {
+        Material::Ed25519(_) => (256, "ED25519"),
+        Material::Composite(_) => (640, "MLDSA87-P384"),
+    };
+    Ok(format!(
+        "{bits} {} {comment} ({name})\n",
+        key.fingerprint()?
+    ))
 }
 
 fn public_half(text: &str, path: &Path) -> Result<PublicKey> {
@@ -319,15 +334,10 @@ fn public_half(text: &str, path: &Path) -> Result<PublicKey> {
     }
     let file = PrivateKeyFile::parse(text)
         .map_err(|_| Error::refused(format!("{} is not a key file.", path.display())))?;
-    let comment = if file.is_encrypted() {
-        String::new()
-    } else {
-        file.decrypt(None)?.comment
-    };
-    Ok(PublicKey {
-        key: file.public(),
-        comment,
-    })
+    if !file.is_encrypted() {
+        return Ok(file.decrypt(None)?.public);
+    }
+    Ok(file.into_public())
 }
 
 /// The bytes an SSHSIG signature covers (PROTOCOL.sshsig).
@@ -341,15 +351,13 @@ fn signed_blob(namespace: &str, message_hash: &[u8; 64]) -> Vec<u8> {
 
 pub fn sign_message(key: &PrivateKey, namespace: &str, message: &[u8]) -> Result<String> {
     let hash = Sha512::digest(message);
-    let signature = key.sign(&signed_blob(namespace, &hash))?;
-    let mut signature_blob = Writer::new();
-    signature_blob.str(HOST_KEY_ALGORITHM).string(&signature);
+    let signature_blob = key.sign_blob(&signed_blob(namespace, &hash))?;
     let mut blob = Writer::new();
     blob.raw(SIG_MAGIC);
     blob.u32(SIG_VERSION);
-    blob.string(&ed25519_public_blob(&key.public().key));
+    blob.string(&key.public().blob()?);
     blob.str(namespace).str("").str(SIG_HASH);
-    blob.string(signature_blob.as_slice());
+    blob.string(&signature_blob);
     Ok(armor(blob.as_slice()))
 }
 
@@ -368,7 +376,7 @@ fn armor(blob: &[u8]) -> String {
 }
 
 /// Verifies armored SSHSIG text and returns the signer's key.
-pub fn verify_signature(armored: &str, namespace: &str, message: &[u8]) -> Result<[u8; 32]> {
+pub fn verify_signature(armored: &str, namespace: &str, message: &[u8]) -> Result<Material> {
     let invalid = || Error::refused("Signature verification failed: invalid format");
     let mut lines = armored.lines().map(str::trim);
     if lines.next() != Some(SIG_BEGIN) {
@@ -408,20 +416,19 @@ pub fn verify_signature(armored: &str, namespace: &str, message: &[u8]) -> Resul
             "Signature verification failed: unsupported hash {hash_name}"
         )));
     }
-    let public = parse_ed25519_public(public_blob)
-        .map_err(|_| Error::refused("Signature verification failed: not an Ed25519 key"))?;
-    let signature = crate::kex::parse_ed25519_signature(signature_blob).map_err(|_| invalid())?;
-    let hash = Sha512::digest(message);
-    if ed25519::verify(&public, &signed_blob(namespace, &hash), &signature).is_err() {
-        return Err(Error::refused(
-            "Signature verification failed: bad signature",
-        ));
-    }
+    let public = Material::parse(public_blob)
+        .map_err(|_| Error::refused("Signature verification failed: invalid public key"))?;
+    public
+        .verify(
+            &signed_blob(namespace, &Sha512::digest(message)),
+            signature_blob,
+        )
+        .map_err(|_| Error::refused("Signature verification failed: bad signature"))?;
     Ok(public)
 }
 
-/// `principal[,principal] ssh-ed25519 KEY [comment]` lines: no options.
-pub fn signer_allowed(allowed: &str, identity: &str, key: &[u8; 32]) -> bool {
+/// `principal[,principal] ALGORITHM KEY [comment]` lines: no options.
+pub fn signer_allowed(allowed: &str, identity: &str, key: &Material) -> bool {
     for line in allowed.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -606,6 +613,7 @@ pub fn run(args: &[OsString]) -> Result<i32> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::kex::{ed25519_public_blob, HOST_KEY_ALGORITHM};
     use std::os::unix::ffi::OsStringExt;
 
     fn os_args(args: &[&str]) -> Vec<OsString> {
@@ -638,6 +646,34 @@ mod tests {
     }
 
     #[test]
+    fn openssh_composite_key_and_sshsig() {
+        const MESSAGE: &[u8] = b"This is a test, this is only a test";
+        let file = PrivateKeyFile::parse(include_str!("../tests/fixtures/mldsa87-p384")).unwrap();
+        let key = file.decrypt(None).unwrap();
+        let upstream = include_str!("../tests/fixtures/mldsa87-p384.sig");
+        assert_eq!(
+            verify_signature(upstream, "unittest", MESSAGE).unwrap(),
+            key.public().key
+        );
+        // Both components must authenticate the same bytes, independently.
+        let signed_blob = key.sign_blob(MESSAGE).unwrap();
+        let mut wire = Reader::new(&signed_blob);
+        assert_eq!(wire.str().unwrap(), crate::signature::HYBRID);
+        let offset = signed_blob.len() - wire.string().unwrap().len();
+        for index in [offset, signed_blob.len() - 1] {
+            let mut altered = signed_blob.clone();
+            *altered.get_mut(index).unwrap() ^= 1;
+            assert!(key.public().key.verify(MESSAGE, &altered).is_err());
+        }
+        let signed = sign_message(&key, "unittest", MESSAGE).unwrap();
+        assert_eq!(
+            verify_signature(&signed, "unittest", MESSAGE).unwrap(),
+            key.public().key
+        );
+        assert!(verify_signature(&signed, "unittest", b"other").is_err());
+    }
+
+    #[test]
     fn signatures_verify_and_bind_namespace_message_and_key() {
         let key = PrivateKey::from_seed(&[11; 32], "").unwrap();
         let armored = sign_message(&key, "git", b"hello").unwrap();
@@ -654,15 +690,15 @@ mod tests {
 
     #[test]
     fn allowed_signers_require_the_identity_and_the_key_together() {
-        let key = PrivateKey::from_seed(&[12; 32], "").unwrap().public();
-        let other = PrivateKey::from_seed(&[13; 32], "").unwrap().public();
-        let allowed = format!("# comment\n\nalice,bob {}", key.to_line());
+        let key = PrivateKey::from_seed(&[12; 32], "").unwrap().public;
+        let other = PrivateKey::from_seed(&[13; 32], "").unwrap().public;
+        let allowed = format!("# comment\n\nalice,bob {}", key.to_line().unwrap());
         assert!(signer_allowed(&allowed, "alice", &key.key));
         assert!(signer_allowed(&allowed, "bob", &key.key));
         assert!(!signer_allowed(&allowed, "carol", &key.key));
         assert!(!signer_allowed(&allowed, "alice", &other.key));
         // An option is not a form this reads: the line admits no one.
-        let with_option = format!("alice namespaces=\"git\" {}", key.to_line());
+        let with_option = format!("alice namespaces=\"git\" {}", key.to_line().unwrap());
         assert!(!signer_allowed(&with_option, "alice", &key.key));
     }
 
@@ -672,7 +708,11 @@ mod tests {
         identity[0] = 1;
         let blob = ed25519_public_blob(&identity);
         let allowed = format!("alice {HOST_KEY_ALGORITHM} {}\n", base64(&blob));
-        assert!(!signer_allowed(&allowed, "alice", &identity));
+        assert!(!signer_allowed(
+            &allowed,
+            "alice",
+            &Material::Ed25519(identity)
+        ));
 
         // The universal signature, over any message at all.
         let mut universal = [0u8; 64];
@@ -690,7 +730,7 @@ mod tests {
             .err()
             .unwrap()
             .to_string();
-        assert!(error.contains("not an Ed25519 key"), "{error}");
+        assert!(error.contains("invalid public key"), "{error}");
     }
 
     #[test]
@@ -792,7 +832,7 @@ mod tests {
         let public = fs::read_to_string(public_path_of(&path)).unwrap();
         assert_eq!(PublicKey::parse_line(&public).unwrap().comment, "c");
         let hostile = PublicKey::parse_line(&format!("{} a\x1b[2Jb", public.trim())).unwrap();
-        let line = fingerprint_line(&hostile);
+        let line = fingerprint_line(&hostile).unwrap();
         assert!(!line.contains('\x1b'), "{line:?}");
         assert!(line.contains("a?[2Jb"), "{line:?}");
         use std::os::unix::fs::MetadataExt;

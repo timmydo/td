@@ -1260,7 +1260,7 @@ mod tests {
             ) -> Result<Vec<u8>> {
                 let key =
                     td_primitives::curve25519::ed25519::SigningKey::from_seed(&[42; 32]).unwrap();
-                Ok(crate::kex::ed25519_signature_blob(&key.sign(hash).unwrap()))
+                crate::kex::ed25519_signature_blob(&key.sign(hash).unwrap())
             }
             fn check_host_key(&mut self, _blob: &[u8]) -> Result<()> {
                 Ok(())

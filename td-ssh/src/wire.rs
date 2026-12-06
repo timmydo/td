@@ -107,6 +107,13 @@ impl Writer {
         Self::default()
     }
 
+    pub(crate) fn reserved(capacity: usize) -> Result<Self> {
+        Ok(Self {
+            buf: td_alloc::with_capacity(capacity)
+                .map_err(|_| Error::Io(std::io::ErrorKind::OutOfMemory.into()))?,
+        })
+    }
+
     /// For what holds a secret: growing would leave the old copies behind, unwiped.
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
@@ -151,6 +158,17 @@ impl Writer {
         self.raw(bytes)
     }
 
+    /// Writes a nested string directly into its parent's storage.
+    pub fn nested(&mut self, write: impl FnOnce(&mut Self)) {
+        let start = self.buf.len();
+        self.u32(0);
+        write(self);
+        let len = self.buf.len() - start - 4;
+        if let Some(header) = self.buf.get_mut(start..start + 4) {
+            header.copy_from_slice(&u32::try_from(len).unwrap_or(u32::MAX).to_be_bytes());
+        }
+    }
+
     pub fn str(&mut self, text: &str) -> &mut Self {
         self.string(text.as_bytes())
     }
@@ -193,9 +211,15 @@ impl Writer {
 /// first (`Writer::with_capacity`).
 pub struct Wiped(pub(crate) Vec<u8>);
 
+impl Wiped {
+    pub(crate) fn wipe(&mut self) {
+        td_primitives::ct::zero(&mut self.0);
+    }
+}
+
 impl Drop for Wiped {
     fn drop(&mut self) {
-        td_primitives::ct::zero(&mut self.0);
+        self.wipe();
     }
 }
 

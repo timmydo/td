@@ -11,7 +11,7 @@ use super::jail;
 use super::log;
 use crate::conn;
 use crate::error::{Error, Result};
-use crate::kex::{self, Kex, KexEnvironment, RandomSource, Role, DEFAULT_KEX, HOST_KEY_ALGORITHM};
+use crate::kex::{Kex, KexEnvironment, RandomSource, Role, DEFAULT_KEX};
 use crate::msg;
 use crate::packet::{exchange_versions, PacketReader, PacketWriter, IDENTIFICATION};
 use crate::wire::{Reader, Writer};
@@ -103,6 +103,7 @@ fn setup_and_run(drop_identity: bool) -> Result<()> {
         IDENTIFICATION,
         DEFAULT_KEX.to_vec(),
     );
+    kex_engine.use_server_key(&env.host_key)?;
     let mut packet_reader = PacketReader::new(&*socket);
     let mut packet_writer = PacketWriter::new(&*socket_writer);
     let session_id = conn::initial_kex(
@@ -197,7 +198,9 @@ fn userauth(
                 let has_signature = message.bool()?;
                 let algorithm = message.str()?;
                 let key = message.string()?;
-                if algorithm != HOST_KEY_ALGORITHM || kex::parse_ed25519_public(key).is_err() {
+                if !crate::signature::Material::parse(key)
+                    .is_ok_and(|material| material.algorithm() == algorithm)
+                {
                     failure(writer)?;
                     continue;
                 }

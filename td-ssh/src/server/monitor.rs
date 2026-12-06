@@ -10,8 +10,8 @@ use super::keys;
 use super::log;
 use crate::client::signed_auth_data;
 use crate::error::{Error, Result};
-use crate::kex;
 use crate::keyfile::{fingerprint_of_blob, PrivateKey};
+use crate::signature::Material;
 use crate::wire::{Reader, Writer};
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
@@ -20,7 +20,6 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
-use td_primitives::curve25519::ed25519;
 
 /// A hard cap on all questions, on top of `MaxAuthTries` counting the failed
 /// ones, since a true answer costs the monitor file reads too.
@@ -97,7 +96,7 @@ fn run(args: &MonitorArgs<'_>) -> Result<()> {
         worker_end,
     )?;
 
-    let host_blob = kex::ed25519_public_blob(&host_key.public().key);
+    let host_blob = host_key.public().blob()?;
     let mut init = Writer::message(ipc::MONITOR_INIT);
     init.string(&host_blob);
     ipc::write_frame(&mut worker_stream, init.as_slice())?;
@@ -139,10 +138,11 @@ fn run(args: &MonitorArgs<'_>) -> Result<()> {
     let status = wait_exit(&mut worker);
     report_death(status, peer);
     log::line(format_args!(
-        "Accepted publickey for {} from {} port {} ssh2: ED25519 {}",
+        "Accepted publickey for {} from {} port {} ssh2: {} {}",
         account_info.name,
         peer.ip(),
         peer.port(),
+        crate::signature::name(Reader::new(&grant.key_blob).str()?),
         fingerprint_of_blob(&grant.key_blob)
     ));
     // Tells the listener this connection no longer counts as unauthenticated.
@@ -196,9 +196,7 @@ fn become_signer(
     single_user: Option<&SingleUser>,
 ) -> Result<()> {
     let (key_reader, mut key_writer) = std::io::pipe()?;
-    let mut seed = host_key.seed();
-    key_writer.write_all(&seed)?;
-    td_primitives::ct::zero(&mut seed);
+    host_key.write_signer(&mut key_writer)?;
     drop(key_writer);
     let mut command = exe_command();
     command.arg("--signer");
@@ -234,7 +232,7 @@ struct Decisions<'a> {
 fn evaluate(
     decisions: &Decisions<'_>,
     user: &str,
-    key: &[u8; 32],
+    key: &Material,
 ) -> Option<(Account, super::authkeys::Grant)> {
     let account = match account::resolve(user, decisions.config, decisions.single_user) {
         Ok(account) => account,
@@ -278,7 +276,7 @@ impl Decisions<'_> {
         let user = reader.str()?;
         let blob = reader.string()?;
         reader.finish()?;
-        let key = kex::parse_ed25519_public(blob)?;
+        let key = Material::parse(blob)?;
         let ok = evaluate(self, user, &key).is_some();
         Ok(self.answer(ok))
     }
@@ -291,12 +289,11 @@ impl Decisions<'_> {
         let session_id = self
             .session_id
             .ok_or_else(|| Error::protocol("authentication before key exchange"))?;
-        let key = kex::parse_ed25519_public(blob)?;
-        let signature = kex::parse_ed25519_signature(signature)?;
+        let key = Material::parse(blob)?;
         // The signed bytes are rebuilt here: the worker supplies none of them
         // but the fields the signature must then cover.
-        let signed = signed_auth_data(&session_id, user, blob);
-        if ed25519::verify(&key, &signed, &signature).is_err() {
+        let signed = signed_auth_data(&session_id, user, key.algorithm(), blob)?;
+        if key.verify(&signed, signature).is_err() {
             log::line(format_args!(
                 "td-sshd: bad signature for {user:?} from {}",
                 self.peer.ip()
@@ -341,10 +338,10 @@ fn serve_worker(
                 if decisions.session_id.is_some() {
                     return Err(Error::protocol("a second signature request"));
                 }
-                let host_blob = decisions.host_key.public().blob();
+                let host_blob = decisions.host_key.public().blob()?;
                 let hash = ipc::read_sign_hash(&mut reader, &mut bounded, &host_blob)?;
                 decisions.session_id = Some(hash);
-                let signature = kex::ed25519_signature_blob(&decisions.host_key.sign(&hash)?);
+                let signature = decisions.host_key.sign_blob(&hash)?;
                 let mut reply = Writer::message(ipc::MONITOR_SIGNATURE);
                 reply.string(&signature);
                 reply.into_vec()
@@ -445,6 +442,7 @@ fn report_death(status: Option<ExitStatus>, peer: SocketAddr) {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+    use crate::kex;
     use crate::keyfile::PublicKey;
 
     #[test]
@@ -501,10 +499,11 @@ mod tests {
         let client = PrivateKey::from_seed(&[7; 32], "").unwrap();
         let keys = dir.path().join("keys");
         let line = PublicKey {
-            key: client.public().key,
+            key: client.public().key.clone(),
             comment: "c".into(),
         }
-        .to_line();
+        .to_line()
+        .unwrap();
         std::fs::write(&keys, line).unwrap();
         std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o600)).unwrap();
         let uid = std::fs::metadata("/proc/self").unwrap().uid();
@@ -556,16 +555,13 @@ mod tests {
     }
 
     fn signed(fixture: &Fixture, session_id: &[u8]) -> Writer {
-        let blob = kex::ed25519_public_blob(&fixture.client.public().key);
+        let blob = fixture.client.public().blob().unwrap();
         let signature = fixture
             .client
-            .sign(&signed_auth_data(session_id, USER, &blob))
+            .sign_blob(&signed_auth_data(session_id, USER, kex::HOST_KEY_ALGORITHM, &blob).unwrap())
             .unwrap();
         let mut request = Writer::message(ipc::WORKER_AUTHENTICATE);
-        request
-            .str(USER)
-            .string(&blob)
-            .string(&kex::ed25519_signature_blob(&signature));
+        request.str(USER).string(&blob).string(&signature);
         request
     }
 

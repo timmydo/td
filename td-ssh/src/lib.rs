@@ -14,6 +14,7 @@ pub mod packet;
 pub mod pattern;
 pub mod prompt;
 pub mod server;
+pub mod signature;
 pub mod sys;
 pub mod wire;
 // The workload account ledger reader td-login's account tables include: they

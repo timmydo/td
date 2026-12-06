@@ -7,11 +7,9 @@ use super::ipc;
 use super::jail;
 use super::log;
 use crate::error::{Error, Result};
-use crate::kex;
 use crate::keyfile::PrivateKey;
 use crate::wire::{Reader, Writer};
 use std::fs::File;
-use std::io::Read;
 use std::mem::ManuallyDrop;
 use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
@@ -35,15 +33,11 @@ fn run(drop_identity: bool) -> Result<()> {
     let mut session =
         ManuallyDrop::new(File::from(std::io::stdout().as_fd().try_clone_to_owned()?));
     let status = credentials::open_status()?;
-    let mut seed = [0u8; 32];
-    key_pipe.read_exact(&mut seed)?;
-    let key = PrivateKey::from_seed(&seed, "");
-    td_primitives::ct::zero(&mut seed);
-    let key = key?;
+    let key = PrivateKey::read_signer(&mut key_pipe)?;
     drop(key_pipe);
     jail::enter(status, drop_identity).map_err(Error::refused)?;
 
-    let host_blob = key.public().blob();
+    let host_blob = key.public().blob()?;
     let mut last: Option<Instant> = None;
     loop {
         let frame = ipc::read_frame(&mut *session)?;
@@ -53,7 +47,7 @@ fn run(drop_identity: bool) -> Result<()> {
             std::thread::sleep(wait);
         }
         last = Some(Instant::now());
-        let signature = kex::ed25519_signature_blob(&key.sign(&hash)?);
+        let signature = key.sign_blob(&hash)?;
         let mut reply = Writer::new();
         reply.string(&signature);
         ipc::write_frame(&mut *session, reply.as_slice())?;

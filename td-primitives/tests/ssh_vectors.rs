@@ -778,3 +778,86 @@ fn aes256_ctr_agrees_with_openssl_across_counter_wraps() {
     }
     assert_eq!(count, 60);
 }
+
+#[test]
+fn mldsa87_seed_and_deterministic_signatures_match_wycheproof() {
+    use td_primitives::{
+        mldsa87,
+        sha::{Digest, Sha256},
+    };
+    let seed = [0x2a; 32];
+    let mut public = [0; mldsa87::PUBLIC_LEN];
+    mldsa87::public_key(&seed, &mut public).unwrap();
+    assert_eq!(
+        Sha256::digest(&public),
+        array("d43128fa8a8c785c1d44c9e7db538dbf9dd88fe6c8ad911a344bcec1017c6d54")
+    );
+    let mut count = 0;
+    for row in rows(include_str!("wycheproof/mldsa87.txt")) {
+        let [id, message, context, expected] = row[..] else {
+            panic!("bad row")
+        };
+        let mut signature = [0; mldsa87::SIGNATURE_LEN];
+        let message = hex(message);
+        let context = hex(context);
+        let result = mldsa87::sign(&seed, &context, &message, &mut signature);
+        if expected == "invalid" {
+            assert_eq!(result, Err(Refused), "{id}");
+        } else {
+            result.unwrap();
+            assert_eq!(Sha256::digest(&signature), array(expected), "{id}");
+            assert_eq!(
+                mldsa87::verify(&public, &context, &message, &signature),
+                Ok(()),
+                "{id}"
+            );
+        }
+        count += 1;
+    }
+    assert_eq!(count, 14);
+}
+
+#[test]
+fn mldsa87_refuses_malformed_signatures_and_changed_inputs() {
+    use td_primitives::mldsa87::{public_key, sign, verify, PUBLIC_LEN, SIGNATURE_LEN};
+    let seed = [0x2a; 32];
+    let mut public = [0; PUBLIC_LEN];
+    public_key(&seed, &mut public).unwrap();
+    let mut sig = [0; SIGNATURE_LEN];
+    sign(&seed, b"context", b"message", &mut sig).unwrap();
+    let hint = 64 + 7 * 640;
+    let end = hint + 75;
+    for mutation in 0..7 {
+        let mut changed = sig;
+        match mutation {
+            0 => changed[0] ^= 1,
+            1 => changed[64..67].fill(0),
+            2 => changed[end] = 76,
+            3 => {
+                changed[end] = 1;
+                changed[end + 1] = 0;
+            }
+            4 => {
+                changed[end] = 2;
+                changed[hint..hint + 2].fill(7);
+            }
+            5 => {
+                changed[end] = 2;
+                changed[hint..hint + 2].copy_from_slice(&[9, 8]);
+            }
+            _ => {
+                changed[end..].fill(0);
+                changed[hint + 74] = 1;
+            }
+        }
+        assert_eq!(
+            verify(&public, b"context", b"message", &changed),
+            Err(Refused),
+            "mutation {mutation}"
+        );
+    }
+    assert!(verify(&public, &[0; 256], b"message", &sig).is_err());
+    assert!(verify(&public, b"context", b"other", &sig).is_err());
+    public[32] ^= 1;
+    assert!(verify(&public, b"context", b"message", &sig).is_err());
+}

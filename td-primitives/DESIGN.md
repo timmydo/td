@@ -41,11 +41,12 @@ check found.
 | `chacha20_poly1305` | `OpenSshAead`: `chacha20-poly1305@openssh.com` (OpenSSH's PROTOCOL.chacha20poly1305) | td-ssh's packets, its one cipher |
 | `aes256_ctr` | AES-256-CTR with a 128-bit big-endian counter, on `aes_gcm`'s AES | td-ssh's reading and writing of `aes256-ctr` key files |
 | `bcrypt_pbkdf` | OpenBSD's `bcrypt_pbkdf` over Blowfish, up to 1024 bytes of output | td-ssh's passphrases on key files. It has no cap on rounds, as a key file asks for those: the caller reading the file sets one |
+| `mldsa87` | ML-DSA-87 (FIPS 204), seed-based public key derivation, deterministic signing and verification with context | td-ssh composite host and user keys and SSHSIG |
 | `mlkem768` | ML-KEM-768 (FIPS 203): key generation, encapsulation, decapsulation, each deterministic in the random bytes the caller passes | td-ssh's `mlkem768x25519-sha256` exchange |
 | `sntrup761` | Streamlined NTRU Prime (round 3), p=761, q=4591, weight 286. Key generation and encapsulation expand independent caller-supplied 32-byte seeds with SHAKE256. Decapsulation implicitly rejects invalid ciphertexts. | td-ssh’s RFC 9941 key exchange |
 | `aes_gcm` | AES-128-GCM and AES-256-GCM (SP 800-38D), 96-bit nonce, 128-bit tag | TLS records, where a server may offer nothing else |
 | `curve25519` | X25519 (RFC 7748); Ed25519 (RFC 8032), with `ed25519::is_small_order` | TLS key exchange; TLS and certificate signatures; td-subst's signing keys; td-ssh's exchange, host and user keys; DKIM verification with DNS-supplied keys |
-| `ec` | P-256: ECDH, ECDSA signing (RFC 6979 nonces), verification. P-384: ECDH and verification | TLS key exchange and signatures; td-test-https's identities. A TLS 1.2 server holding a P-384 certificate refuses a client that does not list that group, whichever it then negotiates |
+| `ec` | P-256: ECDH, ECDSA signing (RFC 6979 nonces), verification. P-384: ECDH, ECDSA signing (RFC 6979) and verification | SSH composite signatures, TLS key exchange and signatures; td-test-https's identities. A TLS 1.2 server holding a P-384 certificate refuses a client that does not list that group, whichever it then negotiates |
 | `ec` | P-521: ECDSA verification. On all three curves, `uncompressed`: a SEC 1 point in either form, validated and uncompressed | td-crypto's certificate and handshake policy, which admits P-521 signatures and compressed certificate keys and which td-mta/IMPLEMENTATION.md F04 moves onto this crate |
 | `rsa` | RSASSA-PKCS1-v1_5 and RSASSA-PSS verification, 2048 to 8192 bits. PSS salt the length of the hash. DKIM PKCS#1 SHA-256, 1024 to 4096 bits | TLS and certificate signatures; OpenPGP v4 signatures on Flathub commits; DKIM verification |
 | `random` | The system's random bytes, from `/dev/random` | Keys, nonces and TLS randoms |
@@ -53,7 +54,7 @@ check found.
 
 AES-192, other GCM nonce and tag sizes, a standalone Poly1305, a standalone
 AES block API, a standalone Blowfish, other ML-KEM sizes, RSA signing and decryption,
-compressed points anywhere but `uncompressed`, P-384 signing, P-521 signing and
+compressed points anywhere but `uncompressed`, P-521 signing and
 exchange, and any other curve are absent on purpose. Private `bignum` and `der`
 serve the modules above and are not an API. td-net is the consumer the TLS
 algorithms exist for, in place of `ring`:
@@ -89,7 +90,7 @@ public-key algorithms are plain Rust on every CPU. `-C target-cpu` is not used, 
 
 ## What is claimed about side channels
 
-The source claim is narrow and exact: **in the code above, `bcrypt_pbkdf` apart,
+The source claim is narrow and exact: **in the code above, `bcrypt_pbkdf` and ML-DSA apart,
 no branch and no memory address depends on a secret**, only on public lengths, on the
 result of a final authentication check and on whether a candidate scalar or nonce is
 in range, where a rejected value is thrown away and tells nothing of the kept one.
@@ -124,6 +125,15 @@ finite-field premaster with its zeros stripped; td negotiates no such group.
   below; a file the size of a key meets that branch once in 2^28 or so IVs.
 - SHA-1 and SHA-2 are fixed sequences for a given input length, by the SHA
   extensions or not. So is Keccak's permutation, with no table.
+- ML-DSA-87 uses fixed butterfly schedules and coefficient-width reductions.
+  Secret-vector expansion compacts a full block of candidate nibbles by
+  masks. It draws another block only if the block yielded too few.
+  Signing uses FIPS 204's deterministic variant and retries rejected masks.
+  Challenge sampling has data-dependent accesses and rejection counts.
+  The signer checks each vector's full set of coefficient bounds before
+  branching on its rejection. Hint positions are written by index only
+  for an accepted signature. No constant-time or measured timing claim
+  covers the whole signer.
 - ML-KEM-768 reduces with multiply-and-shift and compresses by a fixed reciprocal, so
   no division sees a secret. Its centered binomial sampling is by mask and addition.
   Decapsulation's comparison folds every byte and selects the key by mask, so a
@@ -323,7 +333,7 @@ a change to any of these reds:
   mixed-order keys, and need not: without the discrete log of the prime-order
   part nobody forges for one, and cofactorless verification only fails some of
   its own holder's signatures.
-- ECDSA takes strict DER only, with r and s in 1 to n - 1, and a digest of at
+- ECDSA's digest verifiers take strict DER, with r and s in 1 to n - 1, and a digest of at
   least 32 bytes. At e = 0 anyone can forge for any key. The empty digest,
   which is refused, is e = 0 outright; a digest of 32 bytes or more reaches it
   only by a 2^-256 hash event, its leftmost bits a multiple of n. Signatures are not normalised to low s:
@@ -333,6 +343,7 @@ a change to any of these reds:
   the order keeps as many leftmost bits as the order has, as FIPS 186-5 says;
   on P-521 that cuts inside a byte, though only a digest of 66 bytes or more,
   which no hash here makes, is long enough to be cut.
+- P-384's SSH interface signs and verifies a message with SHA-384 and separate unsigned signature integers. Each integer must be in 1 to n - 1.
 - PKCS#1 builds the one encoding the hash allows and compares it, which is what
   defeats the 2006 forgery; so it refuses a DigestInfo missing its NULL.
 - PSS takes only a salt the length of the hash, as TLS requires.
@@ -447,6 +458,7 @@ inventory and the vendor's instruction documentation.
 | `tests/ssh/ed25519_edges.txt` | RFC 8032 5.1.7 answers from a Python reference, with what OpenSSL 3.5.7 said beside them, 28 rows, the eight torsion points among them. Kept beyond Wycheproof for those, and for non-canonical spellings of A | none: copied |
 | `tests/ssh/openssh_ed25519_{a2,a16,chachapoly}.txt` | OpenSSH 10.3's `ssh-keygen`: real files, the only second implementation of `bcrypt_pbkdf` to be had here. Throwaway keys, passphrases in their headers | `ssh-keygen -t ed25519` with the `-a` and `-Z` each header names |
 | `tests/bignum_vectors.txt` | Python big integers in `bignum_vectors.py`: `bignum`'s Montgomery multiplication, addition, subtraction, entry, exit, inversion and exponentiation, as raw limbs, modulo P-256's, P-384's and P-521's field primes and orders at 4, 6 and 9 limbs, over 0, 1, 2, m - 1, m - 2, the halves of m, a value a limb below m and two drawn values, every pair for the binary operations, and entry of m, m + 1 and all ones. 2,298 rows; the curves' own moduli are checked equal to the file's | `python3 -I bignum_vectors.py > bignum_vectors.txt`, from `tests/` |
+| `tests/wycheproof/mldsa87.txt` | Selected deterministic ML-DSA-87 seed vectors from the pinned Wycheproof corpus. The 14 cases cover contexts, nonce retries and rejection boundaries. | `mldsa_87_sign_seed_test.json`, retaining the test ID, message, context and SHA-256 of the signature or the invalid verdict |
 | `tests/ecdsa_retry.txt` | Python's `hmac` and big integers in `ecdsa_retry.py`: P-256 signatures after the first nonce candidates are replaced by ones out of range, zero, or making s zero, so the signature comes from RFC 6979's later blocks. The script first reproduces RFC 6979 A.2.5's k and r | `python3 -I ecdsa_retry.py > ecdsa_retry.txt`, from `tests/` |
 | Inline | FIPS 180, FIPS 197, RFC 4231, RFC 5903, RFC 6979, RFC 7748, RFC 7914 11's PBKDF2-HMAC-SHA256 pair, RFC 8032, RFC 8439 including A.3's reduction edges, a few values from Python big integers, and PBKDF2 outputs from Python's `hashlib.pbkdf2_hmac` ending inside a block and at one, empty passwords and salts among them, each marked where it stands | none |
 

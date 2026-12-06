@@ -93,9 +93,9 @@ fn warden_of(daemon: u32) -> (Child, PipeWriter) {
     (warden, writer)
 }
 
-fn keygen(path: &Path) {
+fn keygen(path: &Path, algorithm: &str) {
     let output = test_command(KEYGEN)
-        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .args(["-q", "-t", algorithm, "-N", "", "-f"])
         .arg(path)
         .output()
         .unwrap();
@@ -132,15 +132,19 @@ fn start_with_grace(login_grace: u32) -> Server {
 }
 
 fn start_with(options: &Options<'_>) -> Server {
+    start_with_keys(options, "ed25519")
+}
+
+fn start_with_keys(options: &Options<'_>, algorithm: &str) -> Server {
     let dir = TempDir::new("td-sshd-it").unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     let home = root.join("home");
     let ssh_dir = home.join(".ssh");
     fs::create_dir_all(&ssh_dir).unwrap();
-    keygen(&root.join("host"));
-    keygen(&root.join("client"));
-    keygen(&root.join("stranger"));
+    keygen(&root.join("host"), algorithm);
+    keygen(&root.join("client"), algorithm);
+    keygen(&root.join("stranger"), "ed25519");
     fs::copy(root.join("client.pub"), ssh_dir.join("authorized_keys")).unwrap();
     fs::set_permissions(
         ssh_dir.join("authorized_keys"),
@@ -346,6 +350,70 @@ fn stdin_reaches_the_child_and_eof_is_delivered() {
     child.stdin.take().unwrap().write_all(b"a\nb\n").unwrap();
     let output = child.wait_with_output().unwrap();
     assert_eq!(stdout(&output), "got a\ngot b\ndone\n");
+}
+
+#[test]
+fn composite_host_and_user_authenticate_and_rekey() {
+    let server = start_with_keys(
+        &Options {
+            listen: "127.0.0.1",
+            umask_zero: false,
+            extra: "",
+            login_grace: 30,
+        },
+        "mldsa87-p384",
+    );
+    let output = server
+        .ssh("client")
+        .args([
+            "-o",
+            "HostKeyAlgorithms=ssh-mldsa87-p384",
+            "-o",
+            "PubkeyAcceptedAlgorithms=ssh-mldsa87-p384",
+        ])
+        .arg(format!("{USER}@127.0.0.1"))
+        .arg("echo composite")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        stderr(&output),
+        server.log()
+    );
+    assert_eq!(output.stdout, b"composite\n");
+    // Request the second exchange while the authenticated session is idle.
+    let mut client = RawClient::connect(server.port);
+    client.login(&load_key(&server.root.join("client")));
+    let mut rekey = Kex::resume(
+        Role::Client,
+        IDENTIFICATION,
+        &client.server_version,
+        client.session_id,
+    );
+    let mut env = ClientEnv(RandomSource(fs::File::open("/dev/urandom").unwrap()));
+    assert_eq!(
+        conn::initial_kex(&mut client.reader, &mut client.writer, &mut rekey, &mut env).unwrap(),
+        client.session_id
+    );
+    client.open_session(u32::MAX);
+    let pin = fs::read_to_string(server.root.join("known_hosts")).unwrap();
+    assert_eq!(pin.split_whitespace().nth(1), Some("ssh-mldsa87-p384"));
+    assert!(server.run("echo pinned").status.success());
+    for restriction in [
+        "HostKeyAlgorithms=ssh-ed25519",
+        "PubkeyAcceptedAlgorithms=ssh-ed25519",
+    ] {
+        let output = server
+            .ssh("client")
+            .args(["-o", restriction])
+            .arg(format!("{USER}@127.0.0.1"))
+            .arg("echo unexpected")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{restriction}");
+    }
 }
 
 /// Rekeys many times in a transfer through the client's byte limit, with data
@@ -883,14 +951,14 @@ impl RawClient {
     }
 
     fn offer(&mut self, key: &PrivateKey) -> Vec<u8> {
-        let blob = kex::ed25519_public_blob(&key.public().key);
+        let blob = key.public().blob().unwrap();
         let mut request = Writer::message(msg::USERAUTH_REQUEST);
         request
             .str(USER)
             .str("ssh-connection")
             .str("publickey")
             .bool(false)
-            .str("ssh-ed25519")
+            .str(key.public().key.algorithm())
             .string(&blob);
         self.send(&request);
         self.receive()
@@ -898,9 +966,12 @@ impl RawClient {
 
     fn login(&mut self, key: &PrivateKey) {
         self.start_auth();
-        let blob = kex::ed25519_public_blob(&key.public().key);
+        let blob = key.public().blob().unwrap();
         let signature = key
-            .sign(&signed_auth_data(&self.session_id, USER, &blob))
+            .sign_blob(
+                &signed_auth_data(&self.session_id, USER, key.public().key.algorithm(), &blob)
+                    .unwrap(),
+            )
             .unwrap();
         let mut request = Writer::message(msg::USERAUTH_REQUEST);
         request
@@ -908,9 +979,9 @@ impl RawClient {
             .str("ssh-connection")
             .str("publickey")
             .bool(true)
-            .str("ssh-ed25519")
+            .str(key.public().key.algorithm())
             .string(&blob)
-            .string(&kex::ed25519_signature_blob(&signature));
+            .string(&signature);
         self.send(&request);
         assert_eq!(self.receive()[0], msg::USERAUTH_SUCCESS);
     }
@@ -1498,10 +1569,14 @@ fn a_small_order_key_in_authorized_keys_admits_no_one() {
     let mut identity = [0u8; 32];
     identity[0] = 1;
     let public = PublicKey {
-        key: identity,
+        key: td_ssh::signature::Material::Ed25519(identity),
         comment: String::new(),
     };
-    fs::write(server.home.join(".ssh/authorized_keys"), public.to_line()).unwrap();
+    fs::write(
+        server.home.join(".ssh/authorized_keys"),
+        public.to_line().unwrap(),
+    )
+    .unwrap();
     let mut universal = [0u8; 64];
     universal[0] = 1;
     let mut client = RawClient::connect(server.port);
@@ -1513,8 +1588,8 @@ fn a_small_order_key_in_authorized_keys_admits_no_one() {
         .str("publickey")
         .bool(true)
         .str("ssh-ed25519")
-        .string(&public.blob())
-        .string(&kex::ed25519_signature_blob(&universal));
+        .string(&public.blob().unwrap())
+        .string(&kex::ed25519_signature_blob(&universal).unwrap());
     client.send(&request);
     assert_eq!(client.receive()[0], msg::USERAUTH_FAILURE);
 }

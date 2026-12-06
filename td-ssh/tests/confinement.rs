@@ -315,6 +315,7 @@ const CLIENT_SOURCES: &[&str] = &[
     "packet.rs",
     "pattern.rs",
     "prompt.rs",
+    "signature.rs",
     "sys.rs",
     "wire.rs",
 ];
@@ -357,7 +358,9 @@ fn secrets_are_wiped_and_identities_dropped_after_authentication() {
         assert!(kex.contains(&format!("impl Drop for {owner}")), "{owner}");
     }
     let keyfile = strip_comments(&source(&tree.rs, "keyfile.rs"));
-    assert!(keyfile.contains("impl Drop for PrivateKeyFile"));
+    assert!(squeeze(&keyfile).contains("secret_section:Wiped,"));
+    assert!(squeeze(&keyfile)
+        .contains("implDropforScalar{fndrop(&mutself){td_primitives::ct::zero(&mutself.0);}}"));
     let wire = strip_comments(&source(&tree.rs, "wire.rs"));
     assert!(wire.contains("impl Drop for Wiped"));
     let packet = strip_comments(&source(&tree.rs, "packet.rs"));
@@ -370,6 +373,7 @@ fn secrets_are_wiped_and_identities_dropped_after_authentication() {
         "conn.rs",
         "packet.rs",
         "client.rs",
+        "signature.rs",
         "server/ipc.rs",
         "server/preauth.rs",
         "server/monitor.rs",
@@ -430,8 +434,8 @@ fn secrets_are_wiped_and_identities_dropped_after_authentication() {
     assert!(packet.contains(
         "implDropforTransportKey{fndrop(&mutself){td_primitives::ct::zero(self.0.as_mut_slice());}}"
     ));
-    assert!(squeeze(&wire)
-        .contains("implDropforWiped{fndrop(&mutself){td_primitives::ct::zero(&mutself.0);}}"));
+    assert!(squeeze(&wire).contains("implDropforWiped{fndrop(&mutself){self.wipe();}}"));
+    assert!(squeeze(&wire).contains("fnwipe(&mutself){td_primitives::ct::zero(&mutself.0);}"));
     for name in ["server/preauth.rs", "server/monitor.rs"] {
         let text = squeeze(production(&strip_comments(&source(&tree.rs, name))));
         let encoded = text.split("state.encode(&mutframe);").count() - 1;

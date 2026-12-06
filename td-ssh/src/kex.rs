@@ -104,7 +104,7 @@ pub trait KexEnvironment {
     fn random(&mut self, out: &mut [u8]) -> Result<()>;
     /// Server: the public host key blob.
     fn host_key_blob(&mut self) -> Result<Vec<u8>>;
-    /// Server: an `ssh-ed25519` signature blob over the exchange hash.
+    /// Server: the negotiated signature blob over the exchange hash.
     fn sign(
         &mut self,
         hash: &crate::kex::ExchangeHash,
@@ -204,6 +204,8 @@ pub struct Kex {
     client_version: Vec<u8>,
     server_version: Vec<u8>,
     algorithms: Vec<&'static str>,
+    pub(crate) host_algorithms: &'static [&'static str],
+    host_algorithm: Option<&'static str>,
     state: State,
     negotiated: Option<&'static str>,
     local_init: Vec<u8>,
@@ -225,6 +227,11 @@ impl Kex {
             client_version: client_version.as_bytes().to_vec(),
             server_version: server_version.as_bytes().to_vec(),
             algorithms,
+            host_algorithms: match role {
+                Role::Client => crate::signature::ALGORITHMS,
+                Role::Server => &[HOST_KEY_ALGORITHM],
+            },
+            host_algorithm: None,
             state: State::Idle,
             negotiated: None,
             local_init: Vec::new(),
@@ -245,6 +252,14 @@ impl Kex {
         let mut kex = Self::new(role, client_version, server_version, DEFAULT_KEX.to_vec());
         kex.session_id = Some(session_id);
         kex
+    }
+
+    pub(crate) fn use_server_key(&mut self, blob: &[u8]) -> Result<()> {
+        self.host_algorithms = crate::signature::supported(&[Reader::new(blob).str()?]);
+        if self.host_algorithms.is_empty() {
+            return Err(Error::protocol("unsupported server host key"));
+        }
+        Ok(())
     }
 
     pub fn session_id(&self) -> Option<ExchangeHash> {
@@ -288,7 +303,7 @@ impl Kex {
         let mut writer = Writer::message(msg::KEXINIT);
         writer.raw(&cookie);
         writer.name_list(&kex_names);
-        writer.str(HOST_KEY_ALGORITHM);
+        writer.name_list(self.host_algorithms);
         writer.str(CIPHER).str(CIPHER);
         writer.str(MAC_PLACEHOLDER).str(MAC_PLACEHOLDER);
         writer.str(COMPRESSION).str(COMPRESSION);
@@ -351,7 +366,12 @@ impl Kex {
         }
         let algorithm = self.negotiate(&peer)?;
         self.negotiated = Some(algorithm);
-        if !peer.host_key.contains(&HOST_KEY_ALGORITHM) {
+        self.host_algorithm = self
+            .host_algorithms
+            .iter()
+            .copied()
+            .find(|name| peer.host_key.contains(name));
+        if self.host_algorithm.is_none() {
             return Err(Error::refused(format!(
                 "no matching host key type: peer offers {}",
                 offered(&peer.host_key)
@@ -372,7 +392,7 @@ impl Kex {
         // agree in both lists, whatever negotiation then settled on.
         self.skip_next = peer.first_follows
             && (peer.kex.first().copied() != self.algorithms.first().copied()
-                || peer.host_key.first() != Some(&HOST_KEY_ALGORITHM));
+                || peer.host_key.first() != self.host_algorithms.first());
         match self.role {
             Role::Client => {
                 let ephemeral = make_ephemeral(algorithm, env)?;
@@ -464,9 +484,13 @@ impl Kex {
         let server_public = reader.string()?;
         let signature = reader.string()?;
         reader.finish()?;
+        let public_key = crate::signature::Material::parse(host_key)?;
+        if Some(public_key.algorithm()) != self.host_algorithm {
+            return Err(Error::protocol(
+                "host key differs from negotiated algorithm",
+            ));
+        }
         env.check_host_key(host_key)?;
-        let public_key = parse_ed25519_public(host_key)?;
-        let signature = parse_ed25519_signature(signature)?;
         let client_public: &[u8] = match &ephemeral {
             Ephemeral::Curve { public, .. } => public,
             Ephemeral::Hybrid { public, .. } => public,
@@ -475,9 +499,10 @@ impl Kex {
         let hash = self
             .transcript(host_key, client_public, server_public, &secret)
             .hash(algorithm);
-        if ed25519::verify(&public_key, &hash, &signature).is_err() {
+        if public_key.verify(&hash, signature).is_err() {
             return Err(Error::protocol("host key signature is invalid"));
         }
+        self.host_algorithms = crate::signature::supported(&[public_key.algorithm()]);
         env.host_key_verified();
         let session_id = *self.session_id.get_or_insert(hash);
         let keys = derive_keys(&secret, &hash, &session_id);
@@ -855,10 +880,10 @@ pub fn ed25519_public_blob(key: &[u8; 32]) -> Vec<u8> {
     writer.into_vec()
 }
 
-pub fn ed25519_signature_blob(signature: &[u8; 64]) -> Vec<u8> {
-    let mut writer = Writer::new();
+pub fn ed25519_signature_blob(signature: &[u8; 64]) -> Result<Vec<u8>> {
+    let mut writer = Writer::reserved(8 + HOST_KEY_ALGORITHM.len() + signature.len())?;
     writer.str(HOST_KEY_ALGORITHM).string(signature);
-    writer.into_vec()
+    Ok(writer.into_vec())
 }
 
 #[cfg(test)]
@@ -900,7 +925,7 @@ mod tests {
             hash: &crate::kex::ExchangeHash,
             _transcript: &crate::kex::Transcript<'_>,
         ) -> Result<Vec<u8>> {
-            Ok(ed25519_signature_blob(&self.signing.sign(hash).unwrap()))
+            ed25519_signature_blob(&self.signing.sign(hash).unwrap())
         }
         fn check_host_key(&mut self, _blob: &[u8]) -> Result<()> {
             if self.host_key_refused {
@@ -1078,7 +1103,7 @@ mod tests {
             _hash: &crate::kex::ExchangeHash,
             _transcript: &crate::kex::Transcript<'_>,
         ) -> Result<Vec<u8>> {
-            Ok(ed25519_signature_blob(&UNIVERSAL_SIGNATURE))
+            ed25519_signature_blob(&UNIVERSAL_SIGNATURE)
         }
         fn check_host_key(&mut self, _blob: &[u8]) -> Result<()> {
             Ok(())
@@ -1159,6 +1184,7 @@ mod tests {
             .on_message(&client_tx.send[0], &mut server_env)
             .unwrap();
         assert!(client_rx.finished && server_rx.finished);
+        assert_eq!(client.host_algorithms, &[HOST_KEY_ALGORITHM]);
         assert_eq!(client.session_id(), server.session_id());
         (
             *client_tx.tx_key.unwrap().bytes(),

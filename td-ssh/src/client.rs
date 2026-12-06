@@ -11,10 +11,7 @@ use crate::conn::{
 use crate::error::{
     diagnostic, peer_text, primary_output, set_terminal_raw, Error, Patient, Result,
 };
-use crate::kex::{
-    self, ed25519_signature_blob, parse_ed25519_public, Kex, KexEnvironment, RandomSource, Role,
-    CIPHER, DEFAULT_KEX, HOST_KEY_ALGORITHM,
-};
+use crate::kex::{Kex, KexEnvironment, RandomSource, Role, CIPHER, DEFAULT_KEX};
 use crate::keyfile::{fingerprint_of_blob, PrivateKey, PrivateKeyFile};
 use crate::known_hosts::{self, Lookup};
 use crate::msg;
@@ -371,7 +368,7 @@ struct HostCheck {
     batch: bool,
     logger: Logger,
     /// A key accepted as new, waiting for its signature over this exchange.
-    accepted: Option<String>,
+    accepted: Option<(&'static str, String)>,
     /// Time at the question does not count against the setup's deadline.
     clock: SetupClock,
 }
@@ -401,21 +398,37 @@ fn other_key_warning(path: &Path, name: &str, other: &known_hosts::OtherKey) -> 
 }
 
 impl HostCheck {
+    fn preferred_host_algorithms(&self) -> Result<&'static [&'static str]> {
+        let mut composite = false;
+        for path in self.user_files.iter().chain(&self.global_files) {
+            let bytes = read_known_hosts(path)?;
+            if known_hosts::has_pin(&bytes, &self.name, crate::kex::HOST_KEY_ALGORITHM) {
+                return Ok(crate::signature::ALGORITHMS);
+            }
+            composite |= known_hosts::has_pin(&bytes, &self.name, crate::signature::HYBRID);
+        }
+        Ok(if composite {
+            crate::signature::HYBRID_FIRST
+        } else {
+            crate::signature::ALGORITHMS
+        })
+    }
+
     /// The verdict across every file, and a warning for each pin in a key type
     /// td-ssh cannot compare, which matter only if the verdict is `Unknown`. A
     /// corrupt line says where it is in the verdict's own text.
-    fn read_files(&self, key_b64: &str) -> Result<(Verdict, Vec<String>)> {
+    fn read_files(&self, algorithm: &str, key_b64: &str) -> Result<(Verdict, Vec<String>)> {
         let mut result = Verdict::Unknown;
         let mut warnings = Vec::new();
         for path in self.user_files.iter().chain(&self.global_files) {
             let bytes = read_known_hosts(path)?;
-            match known_hosts::lookup(&bytes, &self.name, key_b64) {
+            match known_hosts::lookup(&bytes, &self.name, algorithm, key_b64) {
                 Lookup::Revoked => return Ok((Verdict::Revoked, warnings)),
                 Lookup::Match => {
                     result = Verdict::Match;
                 }
                 Lookup::Mismatch if result != Verdict::Match => {
-                    match known_hosts::corrupt_pin(&bytes, &self.name, key_b64) {
+                    match known_hosts::corrupt_pin(&bytes, &self.name, algorithm, key_b64) {
                         Some(line) if !matches!(result, Verdict::Mismatch) => {
                             result = Verdict::Corrupt(format!("{}:{line}", path.display()));
                         }
@@ -433,13 +446,13 @@ impl HostCheck {
     }
 
     fn check(&mut self, blob: &[u8]) -> Result<()> {
-        // Refuses anything but a plain Ed25519 key before any lookup.
-        parse_ed25519_public(blob)?;
+        let algorithm = crate::signature::Material::parse(blob)?.algorithm();
+        let name = crate::signature::name(algorithm);
         let key_b64 = base64(blob);
         let fingerprint = fingerprint_of_blob(blob);
         self.logger
-            .debug(&format!("Server host key: ssh-ed25519 {fingerprint}"));
-        let (verdict, warnings) = self.read_files(&key_b64)?;
+            .debug(&format!("Server host key: {algorithm} {fingerprint}"));
+        let (verdict, warnings) = self.read_files(algorithm, &key_b64)?;
         match verdict {
             Verdict::Match => Ok(()),
             Verdict::Revoked => {
@@ -449,7 +462,7 @@ impl HostCheck {
             }
             Verdict::Corrupt(place) => {
                 self.logger.error(&format!(
-                    "The ED25519 line for {} at {place} is corrupt: it holds no key.\n\
+                    "The known_hosts line for {} at {place} is corrupt: it holds no key.\n\
                      Fix or remove that line of known_hosts to go on.",
                     self.name
                 ));
@@ -460,8 +473,8 @@ impl HostCheck {
                     "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
                      @    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n\
                      @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
-                     The ED25519 host key for {} is now {fingerprint},\n\
-                     which differs from the one recorded in known_hosts.",
+                     The {name} host key for {} is now {fingerprint},\n\
+                     which differs from the keys recorded in known_hosts.",
                     self.name
                 ));
                 Err(verification_failed())
@@ -474,33 +487,35 @@ impl HostCheck {
                     self.logger
                         .info("Keys of a different type are already known for this host.");
                 }
-                self.unknown(&key_b64, &fingerprint)
+                self.unknown(algorithm, &key_b64, &fingerprint)
             }
         }
     }
 
-    fn unknown(&mut self, key_b64: &str, fingerprint: &str) -> Result<()> {
+    fn unknown(&mut self, algorithm: &'static str, key_b64: &str, fingerprint: &str) -> Result<()> {
+        let name = crate::signature::name(algorithm);
         match self.strict {
             Strict::Yes => {
                 self.logger.error(&format!(
-                    "No ED25519 host key is known for {} and you have requested strict checking.",
+                    "No {name} host key is known for {} and you have requested strict checking.",
                     self.name
                 ));
                 Err(verification_failed())
             }
             Strict::AcceptNew | Strict::No => {
-                self.accepted = Some(key_b64.to_string());
+                self.accepted = Some((algorithm, key_b64.to_string()));
                 Ok(())
             }
             Strict::Ask => {
-                let question = host_key_question(&self.display_host, &self.address, fingerprint);
+                let question =
+                    host_key_question(&self.display_host, &self.address, name, fingerprint);
                 let prompter = Prompter::new(self.batch);
                 let asked = Instant::now();
                 let answer =
                     confirm_host_key(|| prompter.question(&question), fingerprint, &self.logger);
                 self.clock.extend(asked.elapsed());
                 answer?;
-                self.accepted = Some(key_b64.to_string());
+                self.accepted = Some((algorithm, key_b64.to_string()));
                 Ok(())
             }
         }
@@ -508,19 +523,19 @@ impl HostCheck {
 
     /// The signature held, so what was accepted may be remembered.
     fn record_accepted(&mut self) {
-        if let Some(key_b64) = self.accepted.take() {
-            self.record(&key_b64);
+        if let Some((algorithm, key_b64)) = self.accepted.take() {
+            self.record(algorithm, &key_b64);
         }
     }
 
-    fn record(&self, key_b64: &str) {
+    fn record(&self, algorithm: &str, key_b64: &str) {
         let Some(path) = self.user_files.first() else {
             return;
         };
         let random = |salt: &mut [u8; 20]| -> io::Result<()> {
             File::open("/dev/random").and_then(|mut file| file.read_exact(salt))
         };
-        let line = match line_to_record(&self.name, key_b64, self.hash, random) {
+        let line = match line_to_record(&self.name, algorithm, key_b64, self.hash, random) {
             Ok(line) => line,
             Err(error) => {
                 self.logger.error(&format!(
@@ -539,8 +554,9 @@ impl HostCheck {
         }
         match append_known_host(path, &line) {
             Ok(()) => self.logger.info(&format!(
-                "Warning: Permanently added '{}' (ED25519) to the list of known hosts.",
-                self.name
+                "Warning: Permanently added '{}' ({}) to the list of known hosts.",
+                self.name,
+                crate::signature::name(algorithm)
             )),
             Err(error) => self.logger.error(&format!(
                 "Failed to add the host to the list of known hosts ({}): {error}",
@@ -554,16 +570,17 @@ impl HostCheck {
 /// reader of the file the very name hashing was to keep from it.
 fn line_to_record(
     name: &str,
+    algorithm: &str,
     key_b64: &str,
     hash: bool,
     random: impl FnOnce(&mut [u8; 20]) -> io::Result<()>,
 ) -> io::Result<String> {
     if !hash {
-        return Ok(known_hosts::new_line(name, key_b64, None));
+        return Ok(known_hosts::new_line(name, algorithm, key_b64, None));
     }
     let mut salt = [0u8; 20];
     random(&mut salt)?;
-    Ok(known_hosts::new_line(name, key_b64, Some(&salt)))
+    Ok(known_hosts::new_line(name, algorithm, key_b64, Some(&salt)))
 }
 
 /// Appends a whole line, ending the file's last one first if it lacks a newline:
@@ -1000,15 +1017,26 @@ fn auth_request(user: &str, method: &str) -> Writer {
 }
 
 /// RFC 4252 section 7's signed data, which server and client must build alike.
-pub fn signed_auth_data(session_id: &[u8], user: &str, blob: &[u8]) -> Vec<u8> {
-    let mut data = Writer::new();
+pub fn signed_auth_data(
+    session_id: &[u8],
+    user: &str,
+    algorithm: &str,
+    blob: &[u8],
+) -> Result<Vec<u8>> {
+    let capacity = [session_id.len(), user.len(), algorithm.len(), blob.len()]
+        .into_iter()
+        .fold(
+            6 * 4 + 2 + "ssh-connection".len() + "publickey".len(),
+            usize::saturating_add,
+        );
+    let mut data = Writer::reserved(capacity)?;
     data.string(session_id);
     data.u8(msg::USERAUTH_REQUEST);
     data.str(user).str("ssh-connection").str("publickey");
     data.bool(true);
-    data.str(HOST_KEY_ALGORITHM);
+    data.str(algorithm);
     data.string(blob);
-    data.into_vec()
+    Ok(data.into_vec())
 }
 
 /// Who to log in as, and with what.
@@ -1032,14 +1060,16 @@ fn authenticate<R: Read, W: Write, E: KexEnvironment>(
     }
     for identity in login.identities {
         let public = identity.file.public();
-        let blob = kex::ed25519_public_blob(&public);
+        let blob = public.blob()?;
+        let algorithm = public.algorithm();
+        let key_type = crate::signature::name(algorithm);
         logger.debug(&format!(
-            "Offering public key: {} ED25519 {}",
+            "Offering public key: {} {key_type} {}",
             identity.path.display(),
             fingerprint_of_blob(&blob)
         ));
         let mut query = auth_request(user, "publickey");
-        query.bool(false).str(HOST_KEY_ALGORITHM).string(&blob);
+        query.bool(false).str(algorithm).string(&blob);
         link.send(query.as_slice())?;
         match await_auth_reply(link, logger)? {
             AuthReply::Failure => continue,
@@ -1057,13 +1087,13 @@ fn authenticate<R: Read, W: Write, E: KexEnvironment>(
                 continue;
             }
         };
-        let signature = key.sign(&signed_auth_data(session_id, user, &blob))?;
+        let signature = key.sign_blob(&signed_auth_data(session_id, user, algorithm, &blob)?)?;
         let mut request = auth_request(user, "publickey");
         request
             .bool(true)
-            .str(HOST_KEY_ALGORITHM)
+            .str(algorithm)
             .string(&blob)
-            .string(&ed25519_signature_blob(&signature));
+            .string(&signature);
         link.send(request.as_slice())?;
         match await_auth_reply(link, logger)? {
             AuthReply::Success => return Ok(()),
@@ -1811,6 +1841,7 @@ fn establish(
     mut env: ClientEnv,
     algorithms: Vec<&'static str>,
     login: &Login<'_>,
+    host_algorithms: &'static [&'static str],
     limits: SetupLimits,
 ) -> Result<Established> {
     let write_half = stream.try_clone()?;
@@ -1823,6 +1854,7 @@ fn establish(
         .logger
         .debug(&format!("Remote protocol version: {server_version}"));
     let mut kex = Kex::new(Role::Client, IDENTIFICATION, &server_version, algorithms);
+    kex.host_algorithms = host_algorithms;
     let mut reader = PacketReader::new(stream);
     let mut writer = PacketWriter::new(write_half);
     let session_id = conn::initial_kex(&mut reader, &mut writer, &mut kex, &mut env)?;
@@ -1945,11 +1977,28 @@ pub fn run(mut invocation: Invocation) -> Result<i32> {
             .iter()
             .any(|value| value.eq_ignore_ascii_case("none"));
     if !explicit_identities {
-        identity_paths.push(home.join(".ssh/id_ed25519"));
+        for &algorithm in options
+            .pubkey_algorithms
+            .unwrap_or(crate::signature::ALGORITHMS)
+        {
+            let path = if algorithm == crate::signature::HYBRID {
+                ".ssh/id_mldsa87_p384"
+            } else {
+                ".ssh/id_ed25519"
+            };
+            td_alloc::push(&mut identity_paths, home.join(path))
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
+        }
     }
     let identities: Vec<Identity> = identity_paths
         .iter()
         .filter_map(|path| load_identity(path, &logger))
+        .filter(|id| {
+            options
+                .pubkey_algorithms
+                .unwrap_or(crate::signature::ALGORITHMS)
+                .contains(&id.file.public().algorithm())
+        })
         .collect();
 
     let timeout = options
@@ -1981,6 +2030,10 @@ pub fn run(mut invocation: Invocation) -> Result<i32> {
         accepted: None,
         clock: clock.clone(),
     };
+    let host_algorithms = match options.host_algorithms {
+        Some(configured) => configured,
+        None => check.preferred_host_algorithms()?,
+    };
     let env = ClientEnv {
         random: RandomSource(File::open("/dev/random")?),
         check,
@@ -1999,12 +2052,16 @@ pub fn run(mut invocation: Invocation) -> Result<i32> {
         auth_read: auth_read_limit(&options),
     };
     let established =
-        establish(stream, env, algorithms, &login, limits).map_err(|error| match error {
-            Error::Refused(text) if text.starts_with("Permission denied") => {
-                Error::Refused(format!("{user}@{host}: {text}"))
+        establish(stream, env, algorithms, &login, host_algorithms, limits).map_err(|error| {
+            match error {
+                Error::Refused(text) if text.starts_with("Permission denied") => {
+                    Error::Refused(format!("{user}@{host}: {text}"))
+                }
+                error if is_timeout(&error) => {
+                    Error::Refused(timeout_message(&invocation.destination))
+                }
+                other => other,
             }
-            error if is_timeout(&error) => Error::Refused(timeout_message(&invocation.destination)),
-            other => other,
         })?;
     logger.debug("Authenticated.");
     // The private keys have done all they will this connection.
@@ -2020,7 +2077,17 @@ fn dump_config(options: &Options, host: &str, user: &str, port: u16) -> i32 {
         out.push_str(&format!("kexalgorithms {name}\n"));
     }
     out.push_str(&format!(
-        "ciphers {CIPHER}\nhostkeyalgorithms {HOST_KEY_ALGORITHM}\n"
+        "ciphers {CIPHER}\nhostkeyalgorithms {}\npubkeyacceptedalgorithms {}\n",
+        crate::signature::list_name(
+            options
+                .host_algorithms
+                .unwrap_or(crate::signature::ALGORITHMS)
+        ),
+        crate::signature::list_name(
+            options
+                .pubkey_algorithms
+                .unwrap_or(crate::signature::ALGORITHMS)
+        )
     ));
     match primary_output(&out) {
         Ok(()) => 0,
@@ -2500,6 +2567,7 @@ mod tests {
         clippy::indexing_slicing
     )]
     use super::*;
+    use crate::kex::{self, ed25519_signature_blob, HOST_KEY_ALGORITHM};
     use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::mpsc;
@@ -2712,8 +2780,11 @@ mod tests {
         // Only the host folds: an account name is case-sensitive.
         assert_eq!(user.as_deref(), Some("MixedUser"));
         assert_eq!(host, "host.example");
-        let line = known_hosts::new_line("host.example", "KEY", Some(&[7; 20]));
-        assert_eq!(known_hosts::lookup(&line, &host, "KEY"), Lookup::Match);
+        let line = known_hosts::new_line("host.example", HOST_KEY_ALGORITHM, "KEY", Some(&[7; 20]));
+        assert_eq!(
+            known_hosts::lookup(&line, &host, HOST_KEY_ALGORITHM, "KEY"),
+            Lookup::Match
+        );
         // A HostName reaches the lookup too.
         let mut options = Options::default();
         options.apply_option("HostName %h.Other.EXAMPLE").unwrap();
@@ -2818,7 +2889,7 @@ mod tests {
 
     #[test]
     fn signed_data_is_rfc4252_shaped() {
-        let data = signed_auth_data(&[1; 32], "u", b"KEY");
+        let data = signed_auth_data(&[1; 32], "u", HOST_KEY_ALGORITHM, b"KEY").unwrap();
         let mut reader = Reader::new(&data);
         assert_eq!(reader.string().unwrap(), [1u8; 32]);
         assert_eq!(reader.u8().unwrap(), msg::USERAUTH_REQUEST);
@@ -2899,6 +2970,30 @@ mod tests {
             assert!(matches!(error, Error::Protocol(_)), "{mode:?}: {error}");
             assert!(check.accepted.is_none(), "{mode:?}");
         }
+    }
+
+    #[test]
+    fn a_composite_pin_controls_default_host_key_preference() {
+        let dir = td_fs::TempDir::new("td-ssh-host-order").unwrap();
+        let path = dir.path().join("known_hosts");
+        let check = check_for(Strict::Yes, vec![path.clone()]);
+        let key = PrivateKeyFile::parse(include_str!("../tests/fixtures/mldsa87-p384")).unwrap();
+        let line = known_hosts::new_line(
+            "h",
+            key.public().algorithm(),
+            &base64(&key.public().blob().unwrap()),
+            Some(&[7; 20]),
+        );
+        fs::write(&path, &line).unwrap();
+        assert_eq!(
+            check.preferred_host_algorithms().unwrap(),
+            crate::signature::HYBRID_FIRST
+        );
+        fs::write(&path, format!("@revoked {line}")).unwrap();
+        assert_eq!(
+            check.preferred_host_algorithms().unwrap(),
+            crate::signature::ALGORITHMS
+        );
     }
 
     #[test]
@@ -3036,7 +3131,9 @@ mod tests {
         fs::write(&file, format!("h ssh-rsa {rsa}\n")).unwrap();
         let blob = kex::ed25519_public_blob(&[1; 32]);
         let mut check = check_for(Strict::Yes, vec![file.clone()]);
-        let (verdict, warnings) = check.read_files(&base64(&blob)).unwrap();
+        let (verdict, warnings) = check
+            .read_files(HOST_KEY_ALGORITHM, &base64(&blob))
+            .unwrap();
         assert_eq!(verdict, Verdict::Unknown);
         assert_eq!(warnings.len(), 1);
         assert_eq!(
@@ -3103,7 +3200,10 @@ mod tests {
     fn a_key_file_loads_only_when_private() {
         let dir = td_fs::TempDir::new("td-ssh-identity").unwrap();
         let path = dir.path().join("k");
-        let text = PrivateKey::from_seed(&[3; 32], "").unwrap().to_file(1);
+        let text = PrivateKey::from_seed(&[3; 32], "")
+            .unwrap()
+            .to_file(1)
+            .unwrap();
         fs::write(&path, text).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(load_identity(&path, &quiet()).is_none());
@@ -3738,7 +3838,7 @@ mod tests {
             hash: &crate::kex::ExchangeHash,
             _transcript: &crate::kex::Transcript<'_>,
         ) -> Result<Vec<u8>> {
-            Ok(ed25519_signature_blob(&self.signing.sign(hash).unwrap()))
+            ed25519_signature_blob(&self.signing.sign(hash).unwrap())
         }
         fn check_host_key(&mut self, _blob: &[u8]) -> Result<()> {
             Ok(())
@@ -3950,9 +4050,16 @@ mod tests {
                 clock: SetupClock::until(Some(Duration::from_secs(1))),
                 auth_read: Some(Duration::from_secs(1)),
             };
-            establish(stream, client_env(), DEFAULT_KEX.to_vec(), &login, limits)
-                .err()
-                .unwrap()
+            establish(
+                stream,
+                client_env(),
+                DEFAULT_KEX.to_vec(),
+                &login,
+                crate::signature::ALGORITHMS,
+                limits,
+            )
+            .err()
+            .unwrap()
         });
         assert!(is_timeout(&error), "{error}");
         assert!(start.elapsed() < Duration::from_secs(4));
@@ -4048,7 +4155,15 @@ mod tests {
             clock: SetupClock::default(),
             auth_read: Some(LIMIT),
         };
-        establish(stream, client_env(), DEFAULT_KEX.to_vec(), &login, limits).unwrap();
+        establish(
+            stream,
+            client_env(),
+            DEFAULT_KEX.to_vec(),
+            &login,
+            crate::signature::ALGORITHMS,
+            limits,
+        )
+        .unwrap();
         server.join().unwrap();
     }
 
@@ -4217,15 +4332,21 @@ mod tests {
     #[test]
     fn hashing_that_cannot_get_randomness_records_nothing_in_the_clear() {
         let fails = |_: &mut [u8; 20]| Err(io::ErrorKind::NotFound.into());
-        assert!(line_to_record("h", "KEY", true, fails).is_err());
-        let line = line_to_record("h", "KEY", true, |salt: &mut [u8; 20]| {
-            salt.fill(1);
-            Ok(())
-        })
+        assert!(line_to_record("h", HOST_KEY_ALGORITHM, "KEY", true, fails).is_err());
+        let line = line_to_record(
+            "h",
+            HOST_KEY_ALGORITHM,
+            "KEY",
+            true,
+            |salt: &mut [u8; 20]| {
+                salt.fill(1);
+                Ok(())
+            },
+        )
         .unwrap();
         assert!(line.starts_with("|1|"), "{line}");
         // Not asked for, nothing is needed from it.
-        let line = line_to_record("h", "KEY", false, fails).unwrap();
+        let line = line_to_record("h", HOST_KEY_ALGORITHM, "KEY", false, fails).unwrap();
         assert_eq!(line, "h ssh-ed25519 KEY\n");
     }
 
@@ -4237,7 +4358,7 @@ mod tests {
         let real = base64(&kex::ed25519_public_blob(&[1; 32]));
         fs::write(&file, "h ssh-ed25519 AAAAbroken\n").unwrap();
         let check = check_for(Strict::No, vec![file.clone()]);
-        let (verdict, _) = check.read_files(&real).unwrap();
+        let (verdict, _) = check.read_files(HOST_KEY_ALGORITHM, &real).unwrap();
         assert_eq!(verdict, Verdict::Corrupt(format!("{}:1", file.display())));
         let mut check = check_for(Strict::No, vec![file.clone()]);
         let text = check
@@ -4254,7 +4375,10 @@ mod tests {
         )
         .unwrap();
         let check = check_for(Strict::No, vec![file]);
-        assert_eq!(check.read_files(&real).unwrap().0, Verdict::Mismatch);
+        assert_eq!(
+            check.read_files(HOST_KEY_ALGORITHM, &real).unwrap().0,
+            Verdict::Mismatch
+        );
     }
 
     /// A refused terminal is told once and stdin still starts, cooked.
@@ -4345,7 +4469,10 @@ mod tests {
     }
 
     fn test_identity() -> Vec<Identity> {
-        let text = PrivateKey::from_seed(&[5; 32], "").unwrap().to_file(1);
+        let text = PrivateKey::from_seed(&[5; 32], "")
+            .unwrap()
+            .to_file(1)
+            .unwrap();
         vec![Identity {
             path: PathBuf::from("/test/key"),
             file: PrivateKeyFile::parse(&text).unwrap(),
@@ -4392,8 +4519,15 @@ mod tests {
             clock: SetupClock::default(),
             auth_read: Some(LIMIT),
         };
-        let established =
-            establish(stream, client_env(), DEFAULT_KEX.to_vec(), &login, limits).unwrap();
+        let established = establish(
+            stream,
+            client_env(),
+            DEFAULT_KEX.to_vec(),
+            &login,
+            crate::signature::ALGORITHMS,
+            limits,
+        )
+        .unwrap();
         assert_eq!(server.join().unwrap(), established.kex.session_id());
     }
 
@@ -4455,7 +4589,14 @@ mod tests {
                 clock: SetupClock::default(),
                 auth_read: Some(LIMIT),
             };
-            let result = establish(stream, client_env(), DEFAULT_KEX.to_vec(), &login, limits);
+            let result = establish(
+                stream,
+                client_env(),
+                DEFAULT_KEX.to_vec(),
+                &login,
+                crate::signature::ALGORITHMS,
+                limits,
+            );
             server.join().unwrap();
             match result {
                 Ok(_) => assert!(!refused, "EXT_INFO mid-exchange was taken"),
@@ -4504,9 +4645,16 @@ mod tests {
                     clock: SetupClock::default(),
                     auth_read: Some(Duration::from_secs(1)),
                 };
-                establish(stream, client_env(), DEFAULT_KEX.to_vec(), &login, limits)
-                    .err()
-                    .unwrap()
+                establish(
+                    stream,
+                    client_env(),
+                    DEFAULT_KEX.to_vec(),
+                    &login,
+                    crate::signature::ALGORITHMS,
+                    limits,
+                )
+                .err()
+                .unwrap()
             });
             assert!(is_timeout(&error), "{error}");
             drop(done);
