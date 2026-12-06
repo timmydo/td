@@ -12887,11 +12887,11 @@ unsafe surface available for free.
 ### X.7 An unjailed installed launch
 
 `./install-apps` at the repository root (`td-builder install-apps`)
-installs host builds of the checkout's desktop programs for the caller,
+installs host builds of the checkout's programs for the caller,
 and they are not §X.1's host mode: no jail, no materialized package, no
 td-busd, no confinement of any kind. A program runs as the caller, with
-the caller's whole privilege, under the caller's Wayland session. The
-entry script, in `./start`'s shape, builds the Cargo runner into the
+the caller's whole privilege. Graphical programs use the caller's Wayland
+session. The entry script, in `./start`'s shape, builds the Cargo runner into the
 checkout's own target directory, the linker the host has named for rustc
 when `cc` is not on PATH (`TD_CC_HOME`'s, else `gcc`, as the seed
 provisioning resolves it), and execs the verb, whose whole logic is
@@ -12907,7 +12907,8 @@ and td-txt, the companions `td-net launch --companions` prints, go
 there too, linked nowhere; td-net is built first so the verb can ask
 it both lists. The native desktop viewer installs in `~/.local/bin`.
 Run `td-desktop [user@]host` to connect over SSH from the host Wayland
-session (REMOTE-DESKTOP.md).
+session (REMOTE-DESKTOP.md). The SSH client `td-ssh` and key tool
+`td-ssh-keygen` install directly in `~/.local/bin` for terminal use.
 
 Run by one of those names, td-net is `td-net launch` of the program of
 that name beside the binary the link resolves to, refusing one that is

@@ -67,6 +67,10 @@ cd td
 
 Applications are installed into `~/.local/bin`; add it to your `PATH` if
 needed, then run `td-editor`, `td-term` or another installed program.
+The `td-ssh` client and `td-ssh-keygen` key tool run in a terminal on
+x86-64 Linux. Connect with `td-ssh user@host`. If your OpenSSH config
+uses directives such as `Include` or `Match`, use `td-ssh -F FILE user@host`
+with a td-compatible config, or `td-ssh -F none user@host` to skip config files.
 Run `./install-apps` again after pulling updates. These host builds run
 as your user; td-agent's tools additionally require unprivileged user
 namespaces. See [applications and confinement](APPLICATIONS.md) for

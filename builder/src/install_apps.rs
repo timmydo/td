@@ -1,10 +1,10 @@
-//! `td-builder install-apps` — the checkout's desktop programs built in
+//! `td-builder install-apps` — the checkout's host programs built in
 //! release mode with the host's cargo and installed for this host's user.
 //! The repository-root `./install-apps` entry script execs this.
 //!
 //! td-desktop, td-dua, td-editor, td-pass, td-photo, td-pinentry, td-review,
-//! td-taskmgr and td-term are installed in `~/.local/bin`. td-news,
-//! td-mail, td-web and td-agent fetch only through td's fetch service, which a host
+//! td-ssh, td-ssh-keygen, td-taskmgr and td-term are installed in `~/.local/bin`.
+//! td-news, td-mail, td-web and td-agent fetch only through td's fetch service, which a host
 //! session does not run, so they are installed with td-net in
 //! `~/.local/lib/td`, and their names in `~/.local/bin` are links to
 //! td-net, whose `launch` applet serves a fetch service of their own and
@@ -28,22 +28,23 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
-/// The programs installed, each its crate's directory and its binary's
-/// name.
-const APPS: &[&str] = &[
-    "td-agent",
-    "td-desktop",
-    "td-dua",
-    "td-editor",
-    "td-mail",
-    "td-news",
-    "td-pass",
-    "td-photo",
-    "td-pinentry",
-    "td-review",
-    "td-taskmgr",
-    "td-term",
-    "td-web",
+/// Each installed program's crate directory and Cargo binary target.
+const APPS: &[(&str, &str)] = &[
+    ("td-agent", "td-agent"),
+    ("td-desktop", "td-desktop"),
+    ("td-dua", "td-dua"),
+    ("td-editor", "td-editor"),
+    ("td-mail", "td-mail"),
+    ("td-news", "td-news"),
+    ("td-pass", "td-pass"),
+    ("td-photo", "td-photo"),
+    ("td-pinentry", "td-pinentry"),
+    ("td-review", "td-review"),
+    ("td-ssh", "td-ssh"),
+    ("td-ssh", "td-ssh-keygen"),
+    ("td-taskmgr", "td-taskmgr"),
+    ("td-term", "td-term"),
+    ("td-web", "td-web"),
 ];
 /// The fetch service and launcher, the checkout's `net` crate.
 const TD_NET: &str = "td-net";
@@ -301,7 +302,7 @@ fn companion_name(name: &str) -> Result<&str, String> {
 }
 
 fn install_apps(root: &Path) -> Result<PathBuf, String> {
-    for dir in APPS.iter().chain(&["net"]) {
+    for dir in APPS.iter().map(|&(dir, _)| dir).chain(["net"]) {
         checkout_crate(root, dir)?;
     }
     let local = local_dir(std::env::var_os("HOME").as_deref())?;
@@ -312,7 +313,7 @@ fn install_apps(root: &Path) -> Result<PathBuf, String> {
     let launched = listed_by(&td_net, "--names")?;
     let companions = listed_by(&td_net, "--companions")?;
     for (at, companion) in companions.iter().enumerate() {
-        let elsewhere = APPS.contains(&companion.as_str())
+        let elsewhere = APPS.iter().any(|&(_, bin)| bin == companion)
             || companion == TD_NET
             || launched.contains(companion)
             || companions
@@ -328,8 +329,7 @@ fn install_apps(root: &Path) -> Result<PathBuf, String> {
     let crates: Vec<(&str, &str)> = APPS
         .iter()
         .copied()
-        .chain(companions.iter().map(String::as_str))
-        .map(|app| (app, app))
+        .chain(companions.iter().map(|name| (name.as_str(), name.as_str())))
         .collect();
     let mut built = build_all(&crates, &mut |dir, bin| {
         crate::host_run::build(root, &tools, dir, bin)
@@ -553,6 +553,27 @@ mod tests {
         );
         assert_eq!(names(&dest), ["td-a"]);
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_ssh_crate_supplies_the_two_client_tools() {
+        let unique: std::collections::BTreeSet<_> = APPS.iter().map(|(_, bin)| bin).collect();
+        assert_eq!(unique.len(), APPS.len());
+        let ssh: Vec<_> = APPS
+            .iter()
+            .copied()
+            .filter(|(dir, _)| *dir == "td-ssh")
+            .collect();
+        let built = build_all(&ssh, &mut |dir, bin| Ok(Path::new(dir).join(bin))).unwrap();
+        let local = Path::new("/h/.local");
+        let bin = local.join("bin");
+        assert_eq!(
+            plan(&built, &[], &[], local).unwrap(),
+            [
+                file(&bin, "td-ssh", Path::new("td-ssh/td-ssh")),
+                file(&bin, "td-ssh-keygen", Path::new("td-ssh/td-ssh-keygen")),
+            ]
+        );
     }
 
     #[test]

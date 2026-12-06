@@ -47,13 +47,8 @@ pub(crate) fn tools(root: &Path) -> Result<Tools, String> {
     })
 }
 
-/// `cargo build --release --locked` for one checkout crate, the C compiler
-/// pinned as compiler and linker (a host without `cc` on PATH, Guix among
-/// them, has `gcc`) and rustc as found; the binary where cargo reports it,
-/// which a configured target or target directory may have moved.
-pub(crate) fn build(root: &Path, tools: &Tools, dir: &str, bin: &str) -> Result<PathBuf, String> {
-    eprintln!("td-builder: building {dir}");
-    let mut command = Command::new(&tools.cargo);
+fn cargo_build(cargo: &Path, manifest: &Path, bin: &str) -> Command {
+    let mut command = Command::new(cargo);
     command
         .args([
             "build",
@@ -62,8 +57,18 @@ pub(crate) fn build(root: &Path, tools: &Tools, dir: &str, bin: &str) -> Result<
             "--quiet",
             "--message-format=json-render-diagnostics",
         ])
+        .args(["--bin", bin])
         .arg("--manifest-path")
-        .arg(root.join(dir).join("Cargo.toml"))
+        .arg(manifest);
+    command
+}
+
+/// Builds one named binary with the host compiler and linker. Cargo's
+/// artifact report locates the executable even with a custom target directory.
+pub(crate) fn build(root: &Path, tools: &Tools, dir: &str, bin: &str) -> Result<PathBuf, String> {
+    eprintln!("td-builder: building {bin}");
+    let mut command = cargo_build(&tools.cargo, &root.join(dir).join("Cargo.toml"), bin);
+    command
         .env("CC", &tools.cc)
         .env("HOST_CC", &tools.cc)
         .env(&tools.linker_var, &tools.cc)
@@ -77,15 +82,15 @@ pub(crate) fn build(root: &Path, tools: &Tools, dir: &str, bin: &str) -> Result<
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .output()
-        .map_err(|e| format!("cannot run cargo for {dir}: {e}"))?;
+        .map_err(|e| format!("cannot run cargo for {bin}: {e}"))?;
     if !output.status.success() {
-        return Err(format!("cargo build for {dir} failed ({})", output.status));
+        return Err(format!("cargo build for {bin} failed ({})", output.status));
     }
     let path = executable(&String::from_utf8_lossy(&output.stdout), bin)
         .ok_or_else(|| format!("cargo built {dir} but reported no executable named {bin}"))?;
     if !path.is_file() {
         return Err(format!(
-            "cargo built {dir} but {} is not there",
+            "cargo built {bin} but {} is not there",
             path.display()
         ));
     }
@@ -142,6 +147,19 @@ fn json_string_after(line: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cargo_selects_one_binary_from_its_crate() {
+        let manifest = Path::new("/src/td-ssh/Cargo.toml");
+        let command = cargo_build(Path::new("cargo"), manifest, "td-ssh-keygen");
+        let args: Vec<_> = command.get_args().collect();
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--bin", "td-ssh-keygen"]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--manifest-path".as_ref(), manifest.as_os_str()]));
+    }
 
     #[test]
     fn the_executable_is_the_named_binarys_from_cargos_report() {

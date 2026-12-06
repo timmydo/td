@@ -1,7 +1,7 @@
 #!/bin/sh
-# ./install-apps — build the checkout's desktop programs (td-agent, td-desktop, td-dua,
+# ./install-apps — build the checkout's host programs (td-agent, td-desktop, td-dua,
 # td-editor, td-mail, td-news, td-pass, td-photo, td-pinentry, td-review,
-# td-taskmgr, td-term, td-web) in release mode with the host's cargo and
+# td-ssh, td-ssh-keygen, td-taskmgr, td-term, td-web) in release mode with the host's cargo and
 # install them to run from ~/.local/bin, td-news, td-mail, td-web and
 # td-agent as links to td-net's launcher in ~/.local/lib/td
 # (td-builder install-apps, builder/src/install_apps.rs). Not ./start's preflight: that provisions
