@@ -303,6 +303,7 @@ impl Profile {
         }
     }
 
+    #[cfg(test)]
     pub fn open(profiles: &Path, name_: &str, access: Access) -> io::Result<Self> {
         Self::load(&ScopedReservations, profiles, name_, Some(access))
     }
@@ -389,15 +390,11 @@ impl Profile {
         }
     }
 
-    pub fn set_kvm(&self, enabled: bool) -> io::Result<()> {
-        let admission = &ScopedReservations;
+    pub fn set_kvm(&self, admission: &impl Reservations, enabled: bool) -> io::Result<()> {
+        let setting = self.layout_file(admission, "kvm")?;
         let lock = open_private(&self.layout_file(admission, "kvm.lock")?, true)?;
         lock.lock()?;
-        td_fs::replace(
-            &self.layout_file(admission, "kvm")?,
-            if enabled { b"on\n" } else { b"off\n" },
-            0o600,
-        )
+        td_fs::replace(&setting, if enabled { b"on\n" } else { b"off\n" }, 0o600)
     }
 
     fn pending_mount(&self, admission: &impl Reservations) -> io::Result<Option<String>> {
@@ -570,9 +567,9 @@ mod tests {
         let profiles = profiles(&UNLIMITED, &base)?;
         let created = Profile::create(&UNLIMITED, &profiles, "tools", None, None)?;
         assert!(!created.kvm(&UNLIMITED)?);
-        created.set_kvm(true)?;
+        created.set_kvm(&UNLIMITED, true)?;
         assert!(Profile::read(&profiles, "tools")?.kvm(&UNLIMITED)?);
-        created.set_kvm(false)?;
+        created.set_kvm(&UNLIMITED, false)?;
         assert!(!Profile::read(&profiles, "tools")?.kvm(&UNLIMITED)?);
         fs::write(created.layout_file(&ScopedReservations, "kvm")?, b"yes\n")?;
         assert!(created.kvm(&UNLIMITED).is_err());
@@ -838,7 +835,7 @@ mod tests {
             Some("native-glibc".into()),
             Some("/old/home".into()),
         )?;
-        profile.set_kvm(true)?;
+        profile.set_kvm(&UNLIMITED, true)?;
         fs::write(
             profile.root.join("mounts"),
             b"project\tbuild\nnotes\t/readme\n",

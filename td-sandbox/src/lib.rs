@@ -85,11 +85,6 @@ pub(crate) fn text(args: fmt::Arguments<'_>) -> io::Result<String> {
     td_alloc::format(args).map_err(refused)
 }
 
-/// `value` copied into fallibly grown storage.
-pub(crate) fn owned(value: &str) -> io::Result<String> {
-    td_alloc::string(value).map_err(refused)
-}
-
 /// An error saying what `args` formats, or, its text refused, the
 /// refusal.
 fn failure_with(admission: &impl td_alloc::Reservations, args: fmt::Arguments<'_>) -> io::Error {
@@ -591,6 +586,22 @@ fn session(
     )
 }
 
+fn set_runtime(
+    admission: &impl td_alloc::Reservations,
+    profiles: &Path,
+    name: &str,
+    choice: String,
+) -> io::Result<()> {
+    let mut profile = state::Profile::load(admission, profiles, name, Some(state::Access::Change))?;
+    profile.runtime = if choice == "native" {
+        None
+    } else {
+        state::runtime(admission, &choice)?;
+        Some(choice)
+    };
+    profile.save(admission)
+}
+
 /// The compiled choices, not a claim that their payloads are installed.
 fn runtime_catalog(output: &mut impl Write) -> io::Result<()> {
     writeln!(output, "NAME\tSOURCE\nnative\ttd (no download)")?;
@@ -754,8 +765,9 @@ fn run() -> io::Result<u8> {
                 _ => return Err(error(HELP)),
             };
             end(&mut args)?;
-            let profile = state::Profile::open(&profiles, &name, state::Access::Session)?;
-            profile.set_kvm(enabled)?;
+            let profile =
+                state::Profile::load(&admission, &profiles, &name, Some(state::Access::Session))?;
+            profile.set_kvm(&admission, enabled)?;
         }
         "home" => {
             let choice = word(args.next())?;
@@ -789,15 +801,7 @@ fn run() -> io::Result<u8> {
         "runtime" => {
             let choice = word(args.next())?;
             end(&mut args)?;
-            let mut profile = state::Profile::open(&profiles, &name, state::Access::Change)?;
-            profile.runtime = match choice.as_str() {
-                "native" => None,
-                runtime => Some(owned(state::runtime(
-                    &td_alloc::ScopedReservations,
-                    runtime,
-                )?)?),
-            };
-            profile.save(&admission)?;
+            set_runtime(&admission, &profiles, &name, choice)?;
         }
         "share" => {
             let path = PathBuf::from(args.next().ok_or_else(|| error(HELP))?);
@@ -1177,6 +1181,69 @@ mod tests {
         assert_eq!(answer, [0, 6]);
         fs::set_permissions(&profiles, fs::Permissions::from_mode(0o755))?;
         assert!(launcher_ids(&home, ledger, &mut Vec::new()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_and_device_edits_preserve_settings_on_refusal() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("sandbox-settings-admission")?;
+        let profiles = state::profiles(&UNLIMITED, &dir)?;
+        let imported = dir.join("old-home");
+        let profile = state::Profile::create(
+            &UNLIMITED,
+            &profiles,
+            "dev",
+            Some("retired-runtime".into()),
+            Some(imported.clone()),
+        )?;
+        profile.set_kvm(&UNLIMITED, false)?;
+        drop(profile);
+        for runtime in [true, false] {
+            let mut attempts = 0;
+            loop {
+                let budget = td_alloc::Alloc::new(attempts);
+                let result = td_alloc::with_reservation_limit(0, || {
+                    if runtime {
+                        set_runtime(&budget, &profiles, "dev", "native-glibc".into())
+                    } else {
+                        state::Profile::load(
+                            &budget,
+                            &profiles,
+                            "dev",
+                            Some(state::Access::Session),
+                        )?
+                        .set_kvm(&budget, true)
+                    }
+                });
+                let record = state::Profile::read(&profiles, "dev")?;
+                assert_eq!(record.old_home.as_ref(), Some(&imported));
+                assert_eq!(
+                    record.runtime.as_deref(),
+                    Some(if runtime && result.is_err() {
+                        "retired-runtime"
+                    } else {
+                        "native-glibc"
+                    })
+                );
+                assert_eq!(record.kvm(&UNLIMITED)?, !runtime && result.is_ok());
+                match result {
+                    Ok(()) => break,
+                    Err(e) if attempts < 64 && e.kind() == io::ErrorKind::OutOfMemory => {
+                        attempts += 1
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        let result = set_runtime(&UNLIMITED, &profiles, "dev", "unknown".into());
+        assert_eq!(
+            result.err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(
+            state::Profile::read(&profiles, "dev")?.runtime.as_deref(),
+            Some("native-glibc")
+        );
         Ok(())
     }
 
@@ -1615,7 +1682,7 @@ mod tests {
         let mut layout = sandbox_layout::Layout::default();
         layout.add("My Pictures", "/pictures")?;
         layout.add("books", "shelf")?;
-        profile.set_kvm(true)?;
+        profile.set_kvm(&UNLIMITED, true)?;
         let mut output = Vec::new();
         let human = Path::new("/var/home/alice");
         for attempts in 0..3 {

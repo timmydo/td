@@ -76,6 +76,8 @@ A profile without destination rows uses default mounts. Running sessions keep
 their existing views. Removing a record discards its destination overrides.
 The optional private `kvm` file holds one line, `on` or `off`. Without
 that file KVM is off. Reads and atomic replacements use `kvm.lock`.
+Device and runtime edits use the command’s reservation policy to open
+and update the profile. A refused reservation preserves the saved value.
 
 A sandbox is **held** when its account's home or temporary directories hold files or
 the grant table holds a row of its name; root answers `status NAME` with `absent`
