@@ -3540,11 +3540,13 @@ mod tests {
 
     #[test]
     fn a_stopped_step_leaves_the_history_as_it_was() {
-        let (release, held) = mpsc::channel();
-        let mut app = app_over(Arc::new(Held {
-            table: site(),
-            release: Mutex::new(held),
-        }));
+        let pages = [
+            "https://example.org/a",
+            "https://example.org/b",
+            "https://example.org/c",
+        ];
+        let (gate, release) = gate(site(), &pages);
+        let mut app = app_over(gate.clone());
         for page in ["example.org/a", "example.org/b", "example.org/c"] {
             type_address(&mut app, page);
             release.send(()).unwrap();
@@ -3553,6 +3555,8 @@ mod tests {
         let before = history(&app);
         assert_eq!(before.0.len(), 2);
         key(&mut app, "M-Left");
+        // Stopped once its request is out, as a slow server holds it.
+        wait(&mut app, |_| out(&gate) == 4);
         key(&mut app, "Escape");
         assert!(app.loading.is_none());
         assert_eq!(app.status_text(), "stopped");
@@ -3567,6 +3571,7 @@ mod tests {
         // Two quick steps back go one page back, as the second overtakes
         // the first, which never arrives.
         key(&mut app, "M-Left");
+        wait(&mut app, |_| out(&gate) == 5);
         key(&mut app, "M-Left");
         release.send(()).unwrap();
         release.send(()).unwrap();
@@ -3585,11 +3590,9 @@ mod tests {
     /// `Escape` stops a navigation and leaves the page shown as it was.
     #[test]
     fn escape_stops_a_navigation_and_leaves_the_page() {
-        let (release, held) = mpsc::channel();
-        let mut app = app_over(Arc::new(Held {
-            table: site(),
-            release: Mutex::new(held),
-        }));
+        let pages = ["https://example.org/a", "https://example.org/b"];
+        let (gate, release) = gate(site(), &pages);
+        let mut app = app_over(gate.clone());
         type_address(&mut app, "example.org/a");
         release.send(()).unwrap();
         settle(&mut app);
@@ -3597,6 +3600,7 @@ mod tests {
         type_address(&mut app, "example.org/b");
         assert_eq!(app.status_text(), "loading https://example.org/b");
         assert_eq!(app.address.text(), "https://example.org/b");
+        wait(&mut app, |_| out(&gate) == 2);
         key(&mut app, "Escape");
         assert!(app.loading.is_none());
         assert_eq!(app.status_text(), "stopped");
@@ -3616,13 +3620,13 @@ mod tests {
 
     #[test]
     fn past_the_workers_a_navigation_is_refused_and_the_history_kept() {
-        let (release, held) = mpsc::channel();
-        let mut app = app_over(Arc::new(Held {
-            table: site(),
-            release: Mutex::new(held),
-        }));
-        for _ in 0..MAX_WORKERS {
+        let (gate, release) = gate(site(), &["https://example.org/a"]);
+        let mut app = app_over(gate.clone());
+        // Each out before the next overtakes it: one stopped before it
+        // asks would end, and free its worker, at once.
+        for started in 1..=MAX_WORKERS {
             type_address(&mut app, "example.org/a");
+            wait(&mut app, |_| out(&gate) == started);
         }
         assert_eq!(app.workers.load(Ordering::SeqCst), MAX_WORKERS);
         type_address(&mut app, "example.org/b");
@@ -4228,17 +4232,20 @@ mod tests {
     #[test]
     fn escape_stops_a_save_still_fetching() {
         let temp = home();
-        let (release, held) = mpsc::channel();
-        let mut app = app_over(Arc::new(Held {
-            table: downloads_site(),
-            release: Mutex::new(held),
-        }));
+        let notes = "https://example.org/notes.txt";
+        let (gate, release) = gate(downloads_site(), &[notes]);
+        let mut app = app_over(gate.clone());
         app.home = Some(temp.to_path_buf());
         type_address(&mut app, "example.org/notes.txt");
         release.send(()).unwrap();
         settle(&mut app);
+        // The navigation's worker gone too, before workers are counted.
+        idle(&app);
         key(&mut app, "C-s");
         assert!(app.saving.is_some());
+        // Its fetch out, as a stalled server holds it: a save stopped
+        // before it asks asks nothing, and its worker ends at once.
+        wait(&mut app, |_| out(&gate) == 2);
         key(&mut app, "Escape");
         assert!(app.saving.is_none());
         assert_eq!(app.status_text(), "save stopped: nothing was written");
@@ -4266,16 +4273,19 @@ mod tests {
     #[test]
     fn closing_waits_for_a_write_not_for_a_fetch() {
         let temp = home();
-        let (release, held) = mpsc::channel();
-        let mut app = app_over(Arc::new(Held {
-            table: downloads_site(),
-            release: Mutex::new(held),
-        }));
+        let pages = [
+            "https://example.org/notes.txt",
+            "https://example.org/report",
+        ];
+        let (gate, release) = gate(downloads_site(), &pages);
+        let mut app = app_over(gate.clone());
         app.home = Some(temp.to_path_buf());
         type_address(&mut app, "example.org/notes.txt");
         release.send(()).unwrap();
         settle(&mut app);
         key(&mut app, "C-s");
+        // Dropped while its request is out.
+        wait(&mut app, |_| out(&gate) == 2);
         app.finish_saving();
         assert!(app.saving.is_none());
         release.send(()).unwrap();
@@ -6969,6 +6979,11 @@ mod tests {
     fn gate(table: Table, held: &[&str]) -> (Arc<Gate>, mpsc::Sender<()>) {
         let (gate, release, _) = gate_apart(table, held, &[]);
         (gate, release)
+    }
+
+    /// How many requests `gate` has seen start.
+    fn out(gate: &Gate) -> usize {
+        gate.started.lock().unwrap().len()
     }
 
     /// `gate`, with each of `apart` held until its own sender releases
