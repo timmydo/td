@@ -134,7 +134,20 @@ impl std::error::Error for LaunchError {}
 /// Root's intake as td-sandbox asks it, or a stand-in in the tests.
 pub trait Intake {
     /// One request that root answers whole and closes.
-    fn ask(&self, line: &str) -> io::Result<Answer>;
+    fn ask_into<'a>(
+        &self,
+        admission: &impl td_alloc::Reservations,
+        line: &str,
+        answer: &'a mut Vec<u8>,
+    ) -> io::Result<Answer<&'a str>>;
+
+    fn ask(&self, line: &str) -> io::Result<Answer> {
+        let mut storage = Vec::new();
+        match self.ask_into(&td_alloc::ScopedReservations, line, &mut storage)? {
+            Answer::Ok(rest) => Ok(Answer::Ok(owned(rest)?)),
+            Answer::Refused(reason) => Ok(Answer::Refused(owned(reason)?)),
+        }
+    }
 }
 
 /// The intake at a socket path.
@@ -229,9 +242,31 @@ impl<const MAX_REQUEST: usize> Root<'_, MAX_REQUEST> {
             }),
         }
     }
+}
 
+/// Admit capacity for a complete query reply and its oversize sentinel.
+pub(crate) fn reserve_reply(
+    admission: &impl td_alloc::Reservations,
+    answer: &mut Vec<u8>,
+) -> io::Result<()> {
+    let additional = (MAX_ANSWER + 1).saturating_sub(answer.len());
+    td_alloc::reserve_vec_exact(admission, answer, additional).map_err(refused)
+}
+
+fn send<const MAX_REQUEST: usize>(stream: &mut UnixStream, line: &str) -> io::Result<()> {
+    if line.len() > MAX_REQUEST || !line.ends_with('\n') {
+        return Err(io::Error::other(
+            "the request is too long for root's intake",
+        ));
+    }
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    stream.write_all(line.as_bytes())?;
+    stream.set_write_timeout(None)
+}
+
+impl<const MAX_REQUEST: usize> Intake for Root<'_, MAX_REQUEST> {
     /// Read a whole reply into reusable storage. Borrow only a validated reply.
-    pub(crate) fn ask_into<'a>(
+    fn ask_into<'a>(
         &self,
         admission: &impl td_alloc::Reservations,
         line: &str,
@@ -269,36 +304,6 @@ impl<const MAX_REQUEST: usize> Root<'_, MAX_REQUEST> {
             ));
         }
         fields(answer)
-    }
-}
-
-/// Admit capacity for a complete query reply and its oversize sentinel.
-pub(crate) fn reserve_reply(
-    admission: &impl td_alloc::Reservations,
-    answer: &mut Vec<u8>,
-) -> io::Result<()> {
-    let additional = (MAX_ANSWER + 1).saturating_sub(answer.len());
-    td_alloc::reserve_vec_exact(admission, answer, additional).map_err(refused)
-}
-
-fn send<const MAX_REQUEST: usize>(stream: &mut UnixStream, line: &str) -> io::Result<()> {
-    if line.len() > MAX_REQUEST || !line.ends_with('\n') {
-        return Err(io::Error::other(
-            "the request is too long for root's intake",
-        ));
-    }
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-    stream.write_all(line.as_bytes())?;
-    stream.set_write_timeout(None)
-}
-
-impl<const MAX_REQUEST: usize> Intake for Root<'_, MAX_REQUEST> {
-    fn ask(&self, line: &str) -> io::Result<Answer> {
-        let mut storage = Vec::new();
-        match self.ask_into(&td_alloc::ScopedReservations, line, &mut storage)? {
-            Answer::Ok(rest) => Ok(Answer::Ok(owned(rest)?)),
-            Answer::Refused(reason) => Ok(Answer::Refused(owned(reason)?)),
-        }
     }
 }
 

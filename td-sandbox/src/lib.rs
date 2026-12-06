@@ -92,10 +92,6 @@ pub(crate) fn owned(value: &str) -> io::Result<String> {
 
 /// An error saying what `args` formats, or, its text refused, the
 /// refusal.
-pub(crate) fn failure(args: fmt::Arguments<'_>) -> io::Error {
-    failure_with(&td_alloc::ScopedReservations, args)
-}
-
 fn failure_with(admission: &impl td_alloc::Reservations, args: fmt::Arguments<'_>) -> io::Error {
     td_alloc::format_in(admission, args).map_or_else(refused, io::Error::other)
 }
@@ -181,11 +177,16 @@ enum Created {
     Exists,
 }
 
-fn ask_create(name: &str, intake: &impl Intake) -> io::Result<Created> {
-    match intake.ask(&intake::simple("create", name)?)? {
-        intake::Answer::Ok(rest) => intake::created(&rest).map(Created::New),
+fn ask_create(
+    admission: &impl td_alloc::Reservations,
+    name: &str,
+    intake: &impl Intake,
+    reply: &mut Vec<u8>,
+) -> io::Result<Created> {
+    match intake::query_name(admission, intake, "create", name, reply)? {
         intake::Answer::Refused(reason) if reason == intake::EXISTS => Ok(Created::Exists),
-        intake::Answer::Refused(reason) => Err(error(intake::shown(&reason))),
+        answer => intake::accepted(admission, answer)
+            .and_then(|rest| intake::created(rest).map(Created::New)),
     }
 }
 
@@ -227,16 +228,28 @@ fn explain_in(admission: &impl td_alloc::Reservations, name: &str, e: io::Error)
 /// while root works and is removed again when root refuses. A sandbox
 /// root already holds is never created over: the human adopts or deletes
 /// it.
-fn create(profiles: &Path, name: &str, intake: &impl Intake) -> io::Result<(state::Profile, u32)> {
-    let profile = state::Profile::create(profiles, name, None, None)?;
-    match ask_create(name, intake) {
+fn create(
+    admission: &impl td_alloc::Reservations,
+    profiles: &Path,
+    name: &str,
+    intake: &impl Intake,
+) -> io::Result<(state::Profile, u32)> {
+    state::name(name)?;
+    let mut reply = Vec::new();
+    crate::workspace_intake::reserve_reply(admission, &mut reply)?;
+    let profile = state::Profile::create(admission, profiles, name, None, None)?;
+    match ask_create(admission, name, intake, &mut reply) {
         Ok(Created::New(uid)) => Ok((profile, uid)),
         Ok(Created::Exists) => {
-            let _ = profile.remove();
-            Err(explain(name, error(intake::EXISTS)))
+            profile.remove()?;
+            Err(explain_in(
+                admission,
+                name,
+                io::Error::other(intake::EXISTS),
+            ))
         }
         Err(e) => {
-            let _ = profile.remove();
+            profile.remove()?;
             Err(e)
         }
     }
@@ -244,21 +257,38 @@ fn create(profiles: &Path, name: &str, intake: &impl Intake) -> io::Result<(stat
 
 /// Records the sandbox `name` that root holds with files or grants and
 /// that has no record here: one whose record was lost or never written.
-fn adopt(profiles: &Path, name: &str, intake: &impl Intake) -> io::Result<u32> {
-    let status = intake
-        .ask(&intake::simple("status", name)?)?
-        .accepted()
-        .and_then(|rest| intake::status(&rest))?;
+fn adopt(
+    admission: &impl td_alloc::Reservations,
+    profiles: &Path,
+    name: &str,
+    intake: &impl Intake,
+) -> io::Result<u32> {
+    state::name(name)?;
+    let mut reply = Vec::new();
+    let status = intake::status(intake::accepted(
+        admission,
+        intake::query_name(admission, intake, "status", name, &mut reply)?,
+    )?)?;
     match status {
         intake::Status::Held(uid) => {
-            drop(state::Profile::create(profiles, name, None, None)?);
+            drop(state::Profile::create(
+                admission, profiles, name, None, None,
+            )?);
             Ok(uid)
         }
-        intake::Status::Free(_) => Err(failure(format_args!(
-            "sandbox {name} holds no file and no grant, so there is nothing to adopt: \
+        intake::Status::Free(_) => Err(failure_in(
+            admission,
+            io::ErrorKind::Other,
+            format_args!(
+                "sandbox {name} holds no file and no grant, so there is nothing to adopt: \
              `td-sandbox create {name}` makes it"
-        ))),
-        intake::Status::Absent => Err(failure(format_args!("root holds no sandbox named {name}"))),
+            ),
+        )),
+        intake::Status::Absent => Err(failure_in(
+            admission,
+            io::ErrorKind::Other,
+            format_args!("root holds no sandbox named {name}"),
+        )),
     }
 }
 
@@ -267,36 +297,45 @@ fn adopt(profiles: &Path, name: &str, intake: &impl Intake) -> io::Result<u32> {
 /// new default is granted a private `~/sandbox` writable, its record
 /// written last, so a run cut short is completed by the next; one root
 /// already holds is adopted as it is, its grants its own.
-fn init_default(home: &Path, intake: &impl Intake) -> io::Result<()> {
+fn init_default(
+    admission: &impl td_alloc::Reservations,
+    home: &Path,
+    intake: &impl Intake,
+) -> io::Result<()> {
     let canonical = fs::canonicalize(home)?;
-    let base = state::base(home)?;
-    import::once(&base, &canonical, intake)?;
-    let profiles = state::profiles(&base)?;
-    if state::Profile::read(&profiles, "default").is_ok() {
-        return Ok(());
+    let base = state::base(admission, home)?;
+    import::once(admission, &base, &canonical, intake)?;
+    let profiles = state::profiles(admission, &base)?;
+    match state::Profile::load(admission, &profiles, "default", None) {
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::OutOfMemory => return Err(e),
+        Err(_) => {}
     }
-    if let Some(broken) = state::removal(&profiles, "default")? {
+    if let Some(broken) = state::removal(admission, &profiles, "default")? {
         broken.remove()?;
     }
-    let shared = home.join("sandbox");
+    let shared = state::child_path(admission, home, "sandbox")?;
+    let canonical_shared = state::child_path(admission, &canonical, "sandbox")?;
+    let grant = intake::grant(admission, "default", true, "sandbox")?;
+    let mut reply = Vec::new();
+    workspace_intake::reserve_reply(admission, &mut reply)?;
     td_fs::private_dir(&shared)?;
-    if fs::canonicalize(&shared)? != canonical.join("sandbox") {
-        return Err(failure(format_args!(
-            "{} must be a private directory of your home, not reached through a link",
-            shared.display()
-        )));
+    if fs::canonicalize(&shared)? != canonical_shared {
+        return Err(failure_in(
+            admission,
+            io::ErrorKind::Other,
+            format_args!(
+                "{} must be a private directory of your home, not reached through a link",
+                shared.display()
+            ),
+        ));
     }
-    if let Created::New(_) = ask_create("default", intake)? {
-        intake
-            .ask(&intake::grant(
-                &td_alloc::ScopedReservations,
-                "default",
-                true,
-                "sandbox",
-            )?)?
-            .accepted()?;
+    if let Created::New(_) = ask_create(admission, "default", intake, &mut reply)? {
+        intake::accepted(admission, intake.ask_into(admission, &grant, &mut reply)?)?;
     }
-    drop(state::Profile::create(&profiles, "default", None, None)?);
+    drop(state::Profile::create(
+        admission, &profiles, "default", None, None,
+    )?);
     Ok(())
 }
 
@@ -614,6 +653,7 @@ fn run() -> io::Result<u8> {
         runtime_catalog(&mut io::stdout().lock())?;
         return Ok(0);
     }
+    let admission = td_alloc::Alloc::UNLIMITED;
     let (home, canonical) = homes()?;
     let root = intake::Root::new();
     if command == "init-default" {
@@ -622,7 +662,7 @@ fn run() -> io::Result<u8> {
             patience: BOOT_PATIENCE,
             ..intake::Root::new()
         };
-        init_default(&home, &patient)?;
+        init_default(&admission, &home, &patient)?;
         return Ok(0);
     }
     if command == "launcher-ids" {
@@ -634,9 +674,8 @@ fn run() -> io::Result<u8> {
         )?;
         return Ok(0);
     }
-    let base = state::base(&home)?;
-    let profiles = state::profiles(&base)?;
-    let admission = td_alloc::Alloc::UNLIMITED;
+    let base = state::base(&admission, &home)?;
+    let profiles = state::profiles(&admission, &base)?;
     if command == "list" {
         end(&mut args)?;
         list(&admission, &profiles, &root, &mut io::stdout().lock())?;
@@ -665,7 +704,7 @@ fn run() -> io::Result<u8> {
         }
         "create" => {
             end(&mut args)?;
-            let (_, uid) = create(&profiles, &name, &root)?;
+            let (_, uid) = create(&admission, &profiles, &name, &root)?;
             println!(
                 "Created {name} as {}{uid}; network off",
                 workload_accounts::WORKLOAD_ACCOUNT_PREFIX
@@ -673,7 +712,7 @@ fn run() -> io::Result<u8> {
         }
         "adopt" => {
             end(&mut args)?;
-            let uid = adopt(&profiles, &name, &root)?;
+            let uid = adopt(&admission, &profiles, &name, &root)?;
             println!(
                 "Adopted {name} as {}{uid}",
                 workload_accounts::WORKLOAD_ACCOUNT_PREFIX
@@ -701,7 +740,7 @@ fn run() -> io::Result<u8> {
             };
             end(&mut args)?;
             state::Profile::read(&profiles, &name)?;
-            root.ask(&intake::network(&name, host)?)?
+            root.ask(&intake::network(&admission, &name, host)?)?
                 .accepted()
                 .map_err(|e| explain(&name, e))?;
         }
@@ -810,7 +849,7 @@ fn run() -> io::Result<u8> {
             end(&mut args)?;
             // Readable or not, or absent, as for a sandbox root holds
             // whose record was lost: root deletes it all the same.
-            let record = state::removal(&profiles, &name)?;
+            let record = state::removal(&admission, &profiles, &name)?;
             root.ask(&intake::simple("delete", &name)?)?.accepted()?;
             if let Some(record) = record {
                 record.remove()?;
@@ -892,6 +931,7 @@ pub fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use super::*;
 
     #[test]
@@ -938,8 +978,8 @@ mod tests {
     #[test]
     fn mount_preparation_refuses_before_the_marker_or_writer() -> io::Result<()> {
         let dir = td_fs::TempDir::new("sandbox-mount-admission")?;
-        let profiles = state::profiles(&dir)?;
-        let profile = state::Profile::create(&profiles, "dev", None, None)?;
+        let profiles = state::profiles(&UNLIMITED, &dir)?;
+        let profile = state::Profile::create(&UNLIMITED, &profiles, "dev", None, None)?;
         let mounts = profiles.join("dev/mounts");
         let marker = profiles.join("dev/mounts.pending");
         fs::write(&mounts, b"books\tshelf\n")?;
@@ -989,8 +1029,8 @@ mod tests {
         use std::os::unix::net::{UnixListener, UnixStream};
 
         let home = td_fs::TempDir::new("sandbox-grant-writer")?;
-        let profiles = state::profiles(&home)?;
-        let profile = state::Profile::create(&profiles, "dev", None, None)?;
+        let profiles = state::profiles(&UNLIMITED, &home)?;
+        let profile = state::Profile::create(&UNLIMITED, &profiles, "dev", None, None)?;
         let mounts = profiles.join("dev/mounts");
         let marker = profiles.join("dev/mounts.pending");
         let socket = home.join("intake");
@@ -1128,9 +1168,11 @@ mod tests {
         let mut answer = Vec::new();
         launcher_ids(&home, ledger, &mut answer)?;
         assert!(answer.is_empty());
-        let base = state::base(&home)?;
-        let profiles = state::profiles(&base)?;
-        drop(state::Profile::create(&profiles, "dev", None, None)?);
+        let base = state::base(&UNLIMITED, &home)?;
+        let profiles = state::profiles(&UNLIMITED, &base)?;
+        drop(state::Profile::create(
+            &UNLIMITED, &profiles, "dev", None, None,
+        )?);
         launcher_ids(&home, ledger, &mut answer)?;
         assert_eq!(answer, [0, 6]);
         fs::set_permissions(&profiles, fs::Permissions::from_mode(0o755))?;
@@ -1165,27 +1207,181 @@ mod tests {
     }
 
     impl Intake for Fake {
-        fn ask(&self, line: &str) -> io::Result<intake::Answer> {
+        fn ask_into<'a>(
+            &self,
+            admission: &impl td_alloc::Reservations,
+            line: &str,
+            reply: &'a mut Vec<u8>,
+        ) -> io::Result<intake::Answer<&'a str>> {
+            crate::workspace_intake::reserve_reply(admission, reply)?;
             self.asked.borrow_mut().push(line.to_string());
             if self.refuse.is_some_and(|verb| line.starts_with(verb)) {
-                return Ok(intake::Answer::Refused("refused here".into()));
+                return Ok(intake::Answer::Refused("refused here"));
             }
             if self.held && line.starts_with("create ") {
-                return Ok(intake::Answer::Refused(intake::EXISTS.into()));
+                return Ok(intake::Answer::Refused(intake::EXISTS));
             }
             Ok(intake::Answer::Ok(if line.starts_with("create ") {
-                "98304\n".into()
+                "98304\n"
             } else if line.starts_with("status ") {
                 if self.held {
                     "held 98304\n"
                 } else {
                     "free 98304\n"
                 }
-                .into()
             } else {
-                "added\n".into()
+                "added\n"
             }))
         }
+    }
+
+    #[test]
+    fn profile_publication_uses_the_operation_allowance() -> io::Result<()> {
+        let home = td_fs::TempDir::new("sandbox-profile-admission")?;
+        let base = state::base(&UNLIMITED, &home)?;
+        let profiles = state::profiles(&UNLIMITED, &base)?;
+        for (name, held) in [("new", false), ("existing", true)] {
+            let fake = Fake {
+                held,
+                ..Fake::default()
+            };
+            for attempts in 0..64 {
+                let admission = td_alloc::Alloc::new(attempts);
+                let result = td_alloc::with_reservation_limit(0, || {
+                    if held {
+                        adopt(&admission, &profiles, name, &fake)
+                    } else {
+                        create(&admission, &profiles, name, &fake).map(|(_, uid)| uid)
+                    }
+                });
+                match result {
+                    Ok(uid) => {
+                        assert_eq!(uid, 98304);
+                        break;
+                    }
+                    Err(e) => assert_eq!(e.kind(), io::ErrorKind::OutOfMemory),
+                }
+                assert!(!profiles.join(name).exists());
+                assert!(fake
+                    .asked
+                    .borrow()
+                    .iter()
+                    .all(|line| line == "status existing\n"));
+            }
+            state::Profile::read(&profiles, name)?;
+            if !held {
+                assert_eq!(*fake.asked.borrow(), ["create new\n"]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resource_limits_preserve_profile_and_root_refusals() -> io::Result<()> {
+        let home = td_fs::TempDir::new("sandbox-profile-refusals")?;
+        let profiles = state::profiles(&UNLIMITED, &home)?;
+        let _held = state::Profile::create(&UNLIMITED, &profiles, "tools", None, None)?;
+        let without_message =
+            |action: &dyn Fn(&td_alloc::Alloc) -> Option<io::Error>, kind| -> io::Result<()> {
+                for attempts in 0..32 {
+                    let policy = td_alloc::Alloc::new(attempts);
+                    let error = td_alloc::with_reservation_limit(0, || action(&policy))
+                        .ok_or_else(|| io::Error::other("unexpected success"))?;
+                    if error.kind() != io::ErrorKind::OutOfMemory {
+                        assert_eq!(error.kind(), kind);
+                        assert!(error.get_ref().is_none(), "{error:?}");
+                        return Ok(());
+                    }
+                }
+                Err(io::Error::other("refusal never reached"))
+            };
+        without_message(
+            &|policy| state::Profile::create(policy, &profiles, "tools", None, None).err(),
+            io::ErrorKind::AlreadyExists,
+        )?;
+        without_message(
+            &|policy| state::removal(policy, &profiles, "tools").err(),
+            io::ErrorKind::WouldBlock,
+        )?;
+        without_message(
+            &|policy| adopt(policy, &profiles, "free", &Fake::default()).err(),
+            io::ErrorKind::Other,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_seed_reserves_the_share_and_intake_before_publication() -> io::Result<()> {
+        for attempts in 0..96 {
+            let home = td_fs::TempDir::new("sandbox-fresh-seed")?;
+            let base = state::base(&UNLIMITED, &home)?;
+            fs::write(base.join(import::MARKER), "done\n")?;
+            let budget = td_alloc::Alloc::new(attempts);
+            let root = Fake::default();
+            let result =
+                td_alloc::with_reservation_limit(0, || init_default(&budget, &home, &root));
+            if let Err(e) = result {
+                assert_eq!(e.kind(), io::ErrorKind::OutOfMemory);
+                assert!(!base.join(".profiles/default").exists());
+                let seeded = !root.asked.borrow().is_empty();
+                assert_eq!(home.join("sandbox").exists(), seeded);
+                if seeded {
+                    assert_eq!(
+                        *root.asked.borrow(),
+                        ["create default\n", "grant default rw sandbox\n"]
+                    );
+                }
+                let retry = Fake {
+                    held: seeded,
+                    ..Fake::default()
+                };
+                td_alloc::with_reservation_limit(0, || init_default(&UNLIMITED, &home, &retry))?;
+                if seeded {
+                    assert_eq!(*retry.asked.borrow(), ["create default\n"]);
+                }
+            } else {
+                assert_eq!(
+                    *root.asked.borrow(),
+                    ["create default\n", "grant default rw sandbox\n"]
+                );
+                return Ok(());
+            }
+        }
+        Err(io::Error::other("seed never admitted"))
+    }
+
+    #[test]
+    fn refusing_to_read_default_preserves_its_settings() -> io::Result<()> {
+        let home = td_fs::TempDir::new("sandbox-seed-admission")?;
+        let base = state::base(&UNLIMITED, &home)?;
+        fs::write(base.join(import::MARKER), "done\n")?;
+        let profiles = state::profiles(&UNLIMITED, &base)?;
+        let old_home = home.join("original-home");
+        drop(state::Profile::create(
+            &UNLIMITED,
+            &profiles,
+            "default",
+            None,
+            Some(old_home.clone()),
+        )?);
+        let fake = Fake::default();
+        for attempts in 0..64 {
+            let policy = td_alloc::Alloc::new(attempts);
+            let result =
+                td_alloc::with_reservation_limit(0, || init_default(&policy, &home, &fake));
+            assert_eq!(
+                state::Profile::read(&profiles, "default")?
+                    .old_home
+                    .as_ref(),
+                Some(&old_home)
+            );
+            assert!(fake.asked.borrow().is_empty());
+            match result {
+                Ok(()) => return Ok(()),
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::OutOfMemory),
+            }
+        }
+        Err(io::Error::other("default never admitted"))
     }
 
     /// init-default imports first, then creates default through root with
@@ -1194,22 +1390,22 @@ mod tests {
     fn init_default_imports_then_seeds_default_through_root() -> io::Result<()> {
         let home = td_fs::TempDir::new("sandbox-init-default")?;
         let fake = Fake::default();
-        init_default(&home, &fake)?;
+        init_default(&UNLIMITED, &home, &fake)?;
         assert_eq!(
             *fake.asked.borrow(),
             ["create default\n", "grant default rw sandbox\n"]
         );
-        let base = state::base(&home)?;
+        let base = state::base(&UNLIMITED, &home)?;
         assert!(base.join(import::MARKER).exists());
-        let profiles = state::profiles(&base)?;
-        assert!(state::exists(&profiles, "default")?);
+        let profiles = state::profiles(&UNLIMITED, &base)?;
+        assert!(state::entry_exists(&profiles.join("default"))?);
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
             fs::metadata(home.join("sandbox"))?.permissions().mode() & 0o777,
             0o700
         );
         let again = Fake::default();
-        init_default(&home, &again)?;
+        init_default(&UNLIMITED, &home, &again)?;
         assert!(again.asked.borrow().is_empty());
         Ok(())
     }
@@ -1224,29 +1420,29 @@ mod tests {
             refuse: Some("grant "),
             ..Fake::default()
         };
-        assert!(init_default(&home, &fake).is_err());
+        assert!(init_default(&UNLIMITED, &home, &fake).is_err());
         assert_eq!(
             *fake.asked.borrow(),
             ["create default\n", "grant default rw sandbox\n"]
         );
-        let profiles = state::profiles(&state::base(&home)?)?;
-        assert!(!state::exists(&profiles, "default")?);
+        let profiles = state::profiles(&UNLIMITED, &state::base(&UNLIMITED, &home)?)?;
+        assert!(!state::entry_exists(&profiles.join("default"))?);
         let again = Fake::default();
-        init_default(&home, &again)?;
+        init_default(&UNLIMITED, &home, &again)?;
         assert_eq!(
             *again.asked.borrow(),
             ["create default\n", "grant default rw sandbox\n"]
         );
-        assert!(state::exists(&profiles, "default")?);
+        assert!(state::entry_exists(&profiles.join("default"))?);
         let refused = Fake {
             refuse: Some("create "),
             ..Fake::default()
         };
-        assert!(create(&profiles, "tools", &refused).is_err());
-        assert!(!state::exists(&profiles, "tools")?);
-        let (_, uid) = create(&profiles, "tools", &Fake::default())?;
+        assert!(create(&UNLIMITED, &profiles, "tools", &refused).is_err());
+        assert!(!state::entry_exists(&profiles.join("tools"))?);
+        let (_, uid) = create(&UNLIMITED, &profiles, "tools", &Fake::default())?;
         assert_eq!(uid, 98304);
-        assert!(state::exists(&profiles, "tools")?);
+        assert!(state::entry_exists(&profiles.join("tools"))?);
         Ok(())
     }
 
@@ -1257,21 +1453,21 @@ mod tests {
     #[test]
     fn a_held_sandbox_is_adopted_never_created_over() -> io::Result<()> {
         let home = td_fs::TempDir::new("sandbox-held")?;
-        let profiles = state::profiles(&state::base(&home)?)?;
+        let profiles = state::profiles(&UNLIMITED, &state::base(&UNLIMITED, &home)?)?;
         let held = Fake {
             held: true,
             ..Fake::default()
         };
-        let refused = create(&profiles, "tools", &held).err();
+        let refused = create(&UNLIMITED, &profiles, "tools", &held).err();
         let refused = refused.map(|e| e.to_string()).unwrap_or_default();
         assert!(refused.contains("td-sandbox adopt tools"), "{refused}");
-        assert!(!state::exists(&profiles, "tools")?);
-        assert_eq!(adopt(&profiles, "tools", &held)?, 98304);
+        assert!(!state::entry_exists(&profiles.join("tools"))?);
+        assert_eq!(adopt(&UNLIMITED, &profiles, "tools", &held)?, 98304);
         assert!(state::Profile::read(&profiles, "tools").is_ok());
-        assert!(adopt(&profiles, "tools", &held).is_err());
-        assert!(adopt(&profiles, "other", &Fake::default()).is_err());
-        assert!(!state::exists(&profiles, "other")?);
-        init_default(&home, &held)?;
+        assert!(adopt(&UNLIMITED, &profiles, "tools", &held).is_err());
+        assert!(adopt(&UNLIMITED, &profiles, "other", &Fake::default()).is_err());
+        assert!(!state::entry_exists(&profiles.join("other"))?);
+        init_default(&UNLIMITED, &home, &held)?;
         assert_eq!(
             *held.asked.borrow(),
             [
@@ -1288,7 +1484,7 @@ mod tests {
             held: true,
             ..Fake::default()
         };
-        init_default(&home, &again)?;
+        init_default(&UNLIMITED, &home, &again)?;
         assert_eq!(*again.asked.borrow(), ["create default\n"]);
         assert!(state::Profile::read(&profiles, "default").is_ok());
         Ok(())
@@ -1303,12 +1499,12 @@ mod tests {
         let elsewhere = td_fs::TempDir::new("sandbox-init-elsewhere")?;
         std::os::unix::fs::symlink(elsewhere.path(), home.join("sandbox"))?;
         let fake = Fake::default();
-        assert!(init_default(&home, &fake).is_err());
+        assert!(init_default(&UNLIMITED, &home, &fake).is_err());
         assert!(fake.asked.borrow().is_empty());
         fs::remove_file(home.join("sandbox"))?;
         fs::create_dir(home.join("inner"))?;
         std::os::unix::fs::symlink(home.join("inner"), home.join("sandbox"))?;
-        assert!(init_default(&home, &fake).is_err());
+        assert!(init_default(&UNLIMITED, &home, &fake).is_err());
         assert!(fake.asked.borrow().is_empty());
         Ok(())
     }
@@ -1351,10 +1547,12 @@ mod tests {
         use std::os::unix::net::{UnixListener, UnixStream};
 
         let dir = td_fs::TempDir::new("sandbox-list")?;
-        let profiles = state::profiles(&dir)?;
+        let profiles = state::profiles(&UNLIMITED, &dir)?;
         let longest = "c".repeat(workload_accounts::MAX_NAME_BYTES);
         for name in [longest.as_str(), "a", "bb"] {
-            drop(state::Profile::create(&profiles, name, None, None)?);
+            drop(state::Profile::create(
+                &UNLIMITED, &profiles, name, None, None,
+            )?);
         }
         let socket = dir.join("intake");
         let root = intake::Root {
@@ -1404,8 +1602,9 @@ mod tests {
     #[test]
     fn inspect_names_the_account_its_grants_and_the_old_home() -> io::Result<()> {
         let base = td_fs::TempDir::new("sandbox-inspect")?;
-        let profiles = state::profiles(&base)?;
+        let profiles = state::profiles(&UNLIMITED, &base)?;
         drop(state::Profile::create(
+            &UNLIMITED,
             &profiles,
             "default",
             None,

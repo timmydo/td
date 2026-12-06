@@ -431,8 +431,9 @@ mod tests {
     fn discovery_uses_the_callers_allowance_and_publishes_only_a_complete_snapshot(
     ) -> io::Result<()> {
         let human = td_fs::TempDir::new("sandbox-discovery")?;
-        let profiles = state::profiles(&state::base(&human)?)?;
+        let profiles = state::profiles(&UNLIMITED, &state::base(&UNLIMITED, &human)?)?;
         drop(state::Profile::create(
+            &UNLIMITED,
             &profiles,
             "dev",
             Some("native-glibc".into()),

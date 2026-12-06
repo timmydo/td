@@ -132,11 +132,16 @@ pub fn revoke(
 }
 
 /// `network NAME off|host`.
-pub fn network(name: &str, host: bool) -> io::Result<String> {
-    text(format_args!(
-        "network {name} {}\n",
-        if host { "host" } else { "off" }
-    ))
+pub fn network(
+    admission: &impl td_alloc::Reservations,
+    name: &str,
+    host: bool,
+) -> io::Result<String> {
+    td_alloc::format_in(
+        admission,
+        format_args!("network {name} {}\n", if host { "host" } else { "off" }),
+    )
+    .map_err(refused)
 }
 
 /// A created sandbox's account uid, from `ok UID`.
@@ -189,16 +194,30 @@ pub fn query_grants<'a>(
     name: &str,
     reply: &'a mut Vec<u8>,
 ) -> io::Result<GrantRows<'a>> {
-    let mut buffer = [0; "grants \n".len() + crate::workload_accounts::MAX_NAME_BYTES];
-    let mut line = io::Cursor::new(buffer.as_mut_slice());
-    writeln!(line, "grants {name}")?;
-    let len = line.position() as usize;
-    let bytes = buffer.get(..len).ok_or(io::ErrorKind::InvalidData)?;
-    let request = std::str::from_utf8(bytes).map_err(io::Error::other)?;
     grant_rows(accepted(
         admission,
-        root.ask_into(admission, request, reply)?,
+        query_name(admission, root, "grants", name, reply)?,
     )?)
+}
+
+/// Named create, status and grants queries all fit the same six-byte verb slot.
+pub fn query_name<'a>(
+    admission: &impl td_alloc::Reservations,
+    intake: &impl Intake,
+    verb: &str,
+    name: &str,
+    reply: &'a mut Vec<u8>,
+) -> io::Result<Answer<&'a str>> {
+    let mut buffer = [0; "grants \n".len() + crate::workload_accounts::MAX_NAME_BYTES];
+    let mut line = io::Cursor::new(buffer.as_mut_slice());
+    writeln!(line, "{verb} {name}")?;
+    let len = line.position() as usize;
+    let bytes = buffer.get(..len).ok_or(io::ErrorKind::InvalidData)?;
+    intake.ask_into(
+        admission,
+        std::str::from_utf8(bytes).map_err(io::Error::other)?,
+        reply,
+    )
 }
 
 pub fn accepted<'a>(
@@ -367,8 +386,14 @@ mod tests {
             revoke(&UNLIMITED, "default", "src")?,
             "revoke default src\n"
         );
-        assert_eq!(network("default", true)?, "network default host\n");
-        assert_eq!(network("default", false)?, "network default off\n");
+        assert_eq!(
+            network(&UNLIMITED, "default", true)?,
+            "network default host\n"
+        );
+        assert_eq!(
+            network(&UNLIMITED, "default", false)?,
+            "network default off\n"
+        );
         Ok(())
     }
 

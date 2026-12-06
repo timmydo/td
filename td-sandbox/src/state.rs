@@ -65,16 +65,16 @@ pub fn name(name: &str) -> io::Result<()> {
 }
 
 /// `~/.local/share/td-sandbox`, private, canonical.
-pub fn base(home: &Path) -> io::Result<PathBuf> {
-    let root = home.join(".local/share/td-sandbox");
+pub fn base(admission: &impl Reservations, home: &Path) -> io::Result<PathBuf> {
+    let root = child_path(admission, home, ".local/share/td-sandbox")?;
     td_fs::private_dir(&root)?;
     fs::canonicalize(root)
 }
 
 /// Where the records lie below `base`: a name no profile from before
 /// sandbox accounts could have taken, since theirs held no `.`.
-pub fn profiles(base: &Path) -> io::Result<PathBuf> {
-    let profiles = base.join(".profiles");
+pub fn profiles(admission: &impl Reservations, base: &Path) -> io::Result<PathBuf> {
+    let profiles = child_path(admission, base, ".profiles")?;
     td_fs::private_dir(&profiles)?;
     Ok(profiles)
 }
@@ -125,10 +125,9 @@ pub fn list(admission: &impl Reservations, profiles: &Path) -> io::Result<Vec<St
     Ok(names)
 }
 
-/// Whether a record for `name` exists below `profiles`.
-pub fn exists(profiles: &Path, name_: &str) -> io::Result<bool> {
-    name(name_)?;
-    match fs::symlink_metadata(profiles.join(name_)) {
+/// Whether the entry exists, including a dangling symbolic link.
+pub fn entry_exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
@@ -148,18 +147,33 @@ impl Removal {
     }
 }
 
+fn lock_error(admission: &impl Reservations, error: fs::TryLockError) -> io::Error {
+    let error = io::Error::from(error);
+    match td_alloc::format_in(
+        admission,
+        format_args!("sandbox is active or being changed: {error}"),
+    ) {
+        Ok(message) => io::Error::new(error.kind(), message),
+        Err(_) => error,
+    }
+}
+
 /// The record of `name` held for removal, none when there is none. An
 /// incomplete or unreadable record is held all the same, so it can be
 /// deleted.
-pub fn removal(profiles: &Path, name_: &str) -> io::Result<Option<Removal>> {
-    if !exists(profiles, name_)? {
+pub fn removal(
+    admission: &impl Reservations,
+    profiles: &Path,
+    name_: &str,
+) -> io::Result<Option<Removal>> {
+    name(name_)?;
+    let root = child_path(admission, profiles, name_)?;
+    if !entry_exists(&root)? {
         return Ok(None);
     }
-    let root = profiles.join(name_);
     td_fs::check_private_dir(&root)?;
-    let lock = open_private(&root.join("lock"), true)?;
-    lock.try_lock()
-        .map_err(|e| crate::failure(format_args!("sandbox is active or being changed: {e}")))?;
+    let lock = open_private(&child_path(admission, &root, "lock")?, true)?;
+    lock.try_lock().map_err(|e| lock_error(admission, e))?;
     Ok(Some(Removal { root, _lock: lock }))
 }
 
@@ -191,7 +205,7 @@ pub(super) fn child_path(
 
 // Pin the opened file through td-fs. Its size is a reservation hint;
 // growth while reading must still fit the format's limit.
-fn read_metadata(
+pub(super) fn read_metadata(
     admission: &impl Reservations,
     path: &Path,
     label: &str,
@@ -235,26 +249,16 @@ impl Profile {
     /// A new record, refused when one exists: a crash before it is
     /// complete may leave an incomplete record for the human to delete.
     pub fn create(
+        admission: &impl Reservations,
         profiles: &Path,
         name_: &str,
         runtime: Option<String>,
         old_home: Option<PathBuf>,
     ) -> io::Result<Self> {
         name(name_)?;
-        let root = profiles.join(name_);
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&root)
-            .map_err(|e| match e.kind() {
-                io::ErrorKind::AlreadyExists => match crate::text(format_args!(
-                    "a sandbox named {name_} already exists here: `td-sandbox inspect \
-                     {name_}` shows it, `td-sandbox delete {name_}` deletes it"
-                )) {
-                    Ok(message) => io::Error::new(e.kind(), message),
-                    Err(refusal) => refusal,
-                },
-                _ => e,
-            })?;
+        let root = child_path(admission, profiles, name_)?;
+        let lock_path = child_path(admission, &root, "lock")?;
+        let record_path = child_path(admission, &root, "record")?;
         let profile = Self {
             root,
             runtime,
@@ -262,12 +266,28 @@ impl Profile {
             personal_home_path: false,
             _lock: None,
         };
+        let bytes = profile.render(admission)?;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&profile.root)
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::AlreadyExists => match td_alloc::format_in(
+                    admission,
+                    format_args!(
+                        "a sandbox named {name_} already exists here: `td-sandbox inspect \
+                     {name_}` shows it, `td-sandbox delete {name_}` deletes it"
+                    ),
+                ) {
+                    Ok(message) => io::Error::new(e.kind(), message),
+                    Err(_) => e,
+                },
+                _ => e,
+            })?;
         let written = (|| {
-            let lock = open_private(&profile.root.join("lock"), true)?;
-            lock.try_lock()
-                .map_err(|e| crate::failure(format_args!("sandbox is being changed: {e}")))?;
-            let mut record = open_private(&profile.root.join("record"), true)?;
-            record.write_all(profile.render(&ScopedReservations)?.as_bytes())?;
+            let lock = open_private(&lock_path, true)?;
+            lock.try_lock().map_err(|e| lock_error(admission, e))?;
+            let mut record = open_private(&record_path, true)?;
+            record.write_all(bytes.as_bytes())?;
             record.sync_all()?;
             Ok(lock)
         })();
@@ -319,16 +339,7 @@ impl Profile {
                 Access::Session => lock.try_lock_shared(),
                 Access::Change => lock.try_lock(),
             }
-            .map_err(|e| {
-                let e = io::Error::from(e);
-                match td_alloc::format_in(
-                    admission,
-                    format_args!("sandbox is active or being changed: {e}"),
-                ) {
-                    Ok(message) => io::Error::new(e.kind(), message),
-                    Err(_) => e,
-                }
-            })?;
+            .map_err(|e| lock_error(admission, e))?;
             if lock.metadata()?.nlink() == 0 {
                 return Err(io::Error::other("sandbox record was removed"));
             }
@@ -556,8 +567,8 @@ mod tests {
     #[test]
     fn kvm_is_opt_in_and_updates_for_the_next_session() -> io::Result<()> {
         let base = td_fs::TempDir::new("sandbox-kvm-setting")?;
-        let profiles = profiles(&base)?;
-        let created = Profile::create(&profiles, "tools", None, None)?;
+        let profiles = profiles(&UNLIMITED, &base)?;
+        let created = Profile::create(&UNLIMITED, &profiles, "tools", None, None)?;
         assert!(!created.kvm(&UNLIMITED)?);
         created.set_kvm(true)?;
         assert!(Profile::read(&profiles, "tools")?.kvm(&UNLIMITED)?);
@@ -571,10 +582,10 @@ mod tests {
     #[test]
     fn a_record_is_private_locked_and_round_trips() -> io::Result<()> {
         let base = td_fs::TempDir::new("sandbox-record")?;
-        let profiles = profiles(&base)?;
-        let created = Profile::create(&profiles, "tools", None, None)?;
+        let profiles = profiles(&UNLIMITED, &base)?;
+        let created = Profile::create(&UNLIMITED, &profiles, "tools", None, None)?;
         assert!(Profile::open(&profiles, "tools", Access::Change).is_err());
-        assert!(Profile::create(&profiles, "tools", None, None).is_err());
+        assert!(Profile::create(&UNLIMITED, &profiles, "tools", None, None).is_err());
         drop(created);
         let mut profile = Profile::open(&profiles, "tools", Access::Change)?;
         assert_eq!(
@@ -596,6 +607,7 @@ mod tests {
         );
         drop(session);
         let imported = Profile::create(
+            &UNLIMITED,
             &profiles,
             "default",
             None,
@@ -633,11 +645,11 @@ mod tests {
         assert!(!Profile::read(&profiles, "default")?.personal_home_path);
         drop(profile);
         assert_eq!(list(&ScopedReservations, &profiles)?, ["default", "tools"]);
-        let again = Profile::create(&profiles, "default", None, None).err();
+        let again = Profile::create(&UNLIMITED, &profiles, "default", None, None).err();
         assert!(again.is_some_and(|e| e.to_string().contains("already exists")));
         Profile::open(&profiles, "tools", Access::Change)?.remove()?;
         assert_eq!(list(&ScopedReservations, &profiles)?, ["default"]);
-        assert!(!exists(&profiles, "tools")?);
+        assert!(!entry_exists(&profiles.join("tools"))?);
         assert!(Profile::read(&profiles, "tools").is_err());
         Ok(())
     }
@@ -645,8 +657,8 @@ mod tests {
     #[test]
     fn mount_edits_keep_uncertain_writer_outcomes_closed_until_retried() -> io::Result<()> {
         let base = td_fs::TempDir::new("sandbox-mount-layout")?;
-        let profiles = profiles(&base)?;
-        drop(Profile::create(&profiles, "dev", None, None)?);
+        let profiles = profiles(&UNLIMITED, &base)?;
+        drop(Profile::create(&UNLIMITED, &profiles, "dev", None, None)?);
         let active = Profile::open(&profiles, "dev", Access::Session)?;
         let editor = Profile::open(&profiles, "dev", Access::Session)?;
         assert_eq!(active.layout(&UNLIMITED)?.1.mounts().count(), 0);
@@ -689,17 +701,17 @@ mod tests {
     #[test]
     fn an_unreadable_record_is_still_removed() -> io::Result<()> {
         let base = td_fs::TempDir::new("sandbox-record-broken")?;
-        let profiles = profiles(&base)?;
-        assert!(removal(&profiles, "tools")?.is_none());
-        drop(Profile::create(&profiles, "tools", None, None)?);
+        let profiles = profiles(&UNLIMITED, &base)?;
+        assert!(removal(&UNLIMITED, &profiles, "tools")?.is_none());
+        drop(Profile::create(&UNLIMITED, &profiles, "tools", None, None)?);
         fs::remove_file(profiles.join("tools/record"))?;
         assert!(Profile::read(&profiles, "tools").is_err());
-        let session = removal(&profiles, "tools")?;
-        assert!(removal(&profiles, "tools").is_err());
+        let session = removal(&UNLIMITED, &profiles, "tools")?;
+        assert!(removal(&UNLIMITED, &profiles, "tools").is_err());
         session
             .ok_or_else(|| io::Error::other("no removal"))?
             .remove()?;
-        assert!(!exists(&profiles, "tools")?);
+        assert!(!entry_exists(&profiles.join("tools"))?);
         Ok(())
     }
 
@@ -708,8 +720,8 @@ mod tests {
     #[test]
     fn a_retired_runtime_still_opens_and_clears() -> io::Result<()> {
         let base = td_fs::TempDir::new("sandbox-retired-runtime")?;
-        let profiles = profiles(&base)?;
-        drop(Profile::create(&profiles, "tools", None, None)?);
+        let profiles = profiles(&UNLIMITED, &base)?;
+        drop(Profile::create(&UNLIMITED, &profiles, "tools", None, None)?);
         td_fs::replace(
             &profiles.join("tools/record"),
             b"td-sandbox-profile-v1\nruntime=freedesktop-platform-24-08\n",
@@ -762,7 +774,7 @@ mod tests {
     #[test]
     fn failed_profile_checks_keep_their_error_when_the_diagnostic_is_refused() -> io::Result<()> {
         let root = td_fs::TempDir::new("sandbox-profile-refusal")?;
-        let profiles = profiles(&root)?;
+        let profiles = profiles(&UNLIMITED, &root)?;
         let open = |attempts| {
             Profile::load(
                 &td_alloc::Alloc::new(attempts),
@@ -775,7 +787,7 @@ mod tests {
             open(1).err().map(|e| e.kind()),
             Some(io::ErrorKind::NotFound)
         );
-        let _exclusive = Profile::create(&profiles, "tools", None, None)?;
+        let _exclusive = Profile::create(&UNLIMITED, &profiles, "tools", None, None)?;
         assert_eq!(
             open(3).err().map(|e| e.kind()),
             Some(io::ErrorKind::WouldBlock)
@@ -818,8 +830,9 @@ mod tests {
     fn launch_reads_profile_with_caller_admission_and_releases_markers_on_refusal() -> io::Result<()>
     {
         let root = td_fs::TempDir::new("sandbox-launch-storage")?;
-        let profiles = profiles(&root)?;
+        let profiles = profiles(&UNLIMITED, &root)?;
         let profile = Profile::create(
+            &UNLIMITED,
             &profiles,
             "tools",
             Some("native-glibc".into()),

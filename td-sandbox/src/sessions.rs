@@ -168,14 +168,15 @@ impl Drop for Session<'_> {
 
 #[cfg(test)]
 mod tests {
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use super::*;
     use crate::state::{profiles, removal, Access};
 
     #[test]
     fn stop_selects_one_live_session_and_exits_release_the_profile() -> io::Result<()> {
         let root = td_fs::TempDir::new("sandbox-sessions")?;
-        let profiles = profiles(&root)?;
-        let create = Profile::create(&profiles, "tools", None, None)?;
+        let profiles = profiles(&UNLIMITED, &root)?;
+        let create = Profile::create(&UNLIMITED, &profiles, "tools", None, None)?;
         let open = || Profile::open(&profiles, "tools", Access::Session);
         assert!(open().is_err());
         drop(create);
@@ -208,7 +209,7 @@ mod tests {
         assert!(registry.stop(&admission, "tools", Some("../lock")).is_err());
         assert_eq!(a.marker.metadata()?.nlink(), 1);
         assert_eq!(b.marker.metadata()?.nlink(), 1);
-        assert!(removal(&profiles, "tools").is_err());
+        assert!(removal(&UNLIMITED, &profiles, "tools").is_err());
         assert!(Profile::open(&profiles, "tools", Access::Change).is_err());
         td_alloc::with_reservation_limit(0, || registry.stop(&admission, "tools", Some(&a_id)))?;
         assert_eq!(a.marker.metadata()?.nlink(), 0);
@@ -221,7 +222,7 @@ mod tests {
         drop(registry);
         drop(a);
         drop(first);
-        assert!(removal(&profiles, "tools").is_err());
+        assert!(removal(&UNLIMITED, &profiles, "tools").is_err());
         second.sessions()?.stop(&admission, "tools", None)?;
         assert_eq!(b.marker.metadata()?.nlink(), 0);
         drop(b);
@@ -240,7 +241,7 @@ mod tests {
         td_alloc::with_reservation_limit(0, || drop(c));
         assert!(!dir.join(format!("session-{id:016x}")).exists());
         drop(second);
-        removal(&profiles, "tools")?
+        removal(&UNLIMITED, &profiles, "tools")?
             .ok_or_else(|| io::Error::other("lost sandbox record"))?
             .remove()?;
         assert!(open().is_err());

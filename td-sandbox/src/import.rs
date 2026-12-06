@@ -11,7 +11,7 @@
 
 use crate::intake::{self, Answer, Intake, Status};
 use crate::state;
-use crate::{failure, owned, refused, text};
+use crate::{failure_in, refused};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
@@ -21,12 +21,12 @@ use std::path::{Path, PathBuf};
 pub const MARKER: &str = ".imported";
 pub const REPORT: &str = "import-report.txt";
 /// The old policy's bound, and its shares'.
-const POLICY_BYTES: u64 = 65536;
+const POLICY_BYTES: usize = 65536;
 const MAX_SHARES: usize = 30;
 /// The most entries of the old profiles' directory looked at.
 const SCAN_ENTRIES: usize = 4 * state::MAX_PROFILES;
 /// The report's bound, read and written.
-const REPORT_BYTES: u64 = 1024 * 1024;
+const REPORT_BYTES: usize = 1024 * 1024;
 const REPORT_HEAD: &str = "td-sandbox: what the import of profiles from before sandbox accounts did not carry over, and what changed (td-sandbox/DESIGN.md, \"Import\")\n";
 const REPORT_FULL: &str = "the report is full; later lines were printed only";
 const SHARES_MOVED: &str = "shared directories are mounted below the sandbox’s own home and at their original absolute paths";
@@ -51,8 +51,14 @@ fn old_name(name: &str) -> bool {
 
 /// The old policy: `format=1`, `network=off|host`, an optional
 /// `runtime=`, then at most 30 `read=` or `write=` absolute paths.
-pub fn parse_policy(policy: &str) -> io::Result<Policy> {
-    let invalid = |what: &str| failure(format_args!("invalid old {what}"));
+pub fn parse_policy(admission: &impl td_alloc::Reservations, policy: &str) -> io::Result<Policy> {
+    let invalid = |what: &str| {
+        failure_in(
+            admission,
+            io::ErrorKind::Other,
+            format_args!("invalid old {what}"),
+        )
+    };
     let mut lines = policy.lines().peekable();
     if lines.next() != Some("format=1") {
         return Err(invalid("policy format"));
@@ -64,7 +70,7 @@ pub fn parse_policy(policy: &str) -> io::Result<Policy> {
     };
     let runtime = match lines.peek().and_then(|line| line.strip_prefix("runtime=")) {
         Some(name) if crate::flathub_app::valid_name(name) => {
-            let name = owned(name)?;
+            let name = td_alloc::string_in(admission, name).map_err(refused)?;
             lines.next();
             Some(name)
         }
@@ -81,8 +87,15 @@ pub fn parse_policy(policy: &str) -> io::Result<Policy> {
             return Err(invalid("share"));
         }
         state::text(Path::new(path))?;
-        td_alloc::push(&mut shares, (PathBuf::from(owned(path)?), key == "write"))
-            .map_err(refused)?;
+        td_alloc::push_in(
+            admission,
+            &mut shares,
+            (
+                PathBuf::from(td_alloc::string_in(admission, path).map_err(refused)?),
+                key == "write",
+            ),
+        )
+        .map_err(refused)?;
     }
     Ok(Policy {
         host,
@@ -103,9 +116,9 @@ struct Report<'a> {
 }
 
 impl<'a> Report<'a> {
-    fn open(admission: &'a dyn td_alloc::Reservations, base: &Path) -> io::Result<Self> {
-        let path = base.join(REPORT);
-        let text = match td_fs::read_bounded_real_file(&path, "import report", REPORT_BYTES) {
+    fn open(admission: &'a impl td_alloc::Reservations, base: &Path) -> io::Result<Self> {
+        let path = state::child_path(admission, base, REPORT)?;
+        let text = match state::read_metadata(admission, &path, "import report", REPORT_BYTES) {
             Ok(bytes) => String::from_utf8(bytes).map_err(io::Error::other)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e),
@@ -162,7 +175,7 @@ impl<'a> Report<'a> {
             return Ok(());
         }
         let size = self.size();
-        let room = (REPORT_BYTES as usize).saturating_sub(REPORT_FULL.len() + 1);
+        let room = REPORT_BYTES.saturating_sub(REPORT_FULL.len() + 1);
         let (key, entry) = if size + line.len() + 1 > room {
             (
                 line,
@@ -196,14 +209,14 @@ impl<'a> Report<'a> {
 fn exists_line(
     admission: &dyn td_alloc::Reservations,
     name: &str,
-    old_home: &Path,
+    old_root: &Path,
 ) -> io::Result<String> {
     td_alloc::format_in(
         admission,
         format_args!(
             "profile {name}: a sandbox named {name} already exists; its old profile's shares and \
-         network were not imported. Its old home stays at {}",
-            old_home.display()
+         network were not imported. Its old home stays at {}/home",
+            old_root.display()
         ),
     )
     .map_err(refused)
@@ -211,16 +224,28 @@ fn exists_line(
 
 /// A refusal that may pass stops the import before its marker, the
 /// profile's record kept, so the next run asks again what this one did.
-fn again(name: &str, what: &str, reason: &str) -> io::Error {
-    failure(format_args!(
-        "import: profile {name}: root refused {what} for now ({reason}); the import runs \
+fn again(
+    admission: &impl td_alloc::Reservations,
+    name: &str,
+    what: std::fmt::Arguments<'_>,
+    reason: &str,
+) -> io::Error {
+    failure_in(
+        admission,
+        io::ErrorKind::Other,
+        format_args!(
+            "import: profile {name}: root refused {what} for now ({reason}); the import runs \
          again next time"
-    ))
+        ),
+    )
 }
 
 /// The names of the old profiles below `base`, sorted, from at most
 /// `SCAN_ENTRIES` entries, and whether there were more.
-fn old_profiles(base: &Path) -> io::Result<(Vec<String>, bool)> {
+fn old_profiles(
+    admission: &impl td_alloc::Reservations,
+    base: &Path,
+) -> io::Result<(Vec<String>, bool)> {
     let mut names = Vec::new();
     let mut entries = fs::read_dir(base)?;
     for entry in entries.by_ref().take(SCAN_ENTRIES) {
@@ -229,7 +254,7 @@ fn old_profiles(base: &Path) -> io::Result<(Vec<String>, bool)> {
             continue;
         };
         if old_name(&name) && entry.file_type()?.is_dir() {
-            td_alloc::push(&mut names, name).map_err(refused)?;
+            td_alloc::push_in(admission, &mut names, name).map_err(refused)?;
         }
     }
     // Directory entries' names are distinct, so no order among equals is
@@ -246,30 +271,36 @@ fn old_profiles(base: &Path) -> io::Result<(Vec<String>, bool)> {
 /// root is asked anything for it, so a run cut short leaves a record the
 /// next run completes; a sandbox of the name that the import did not
 /// make, held by root or recorded here, is never imported into.
-pub fn once(base: &Path, home: &Path, intake: &impl Intake) -> io::Result<()> {
-    once_within(
-        &td_alloc::Alloc::UNLIMITED,
-        base,
-        home,
-        intake,
-        state::MAX_PROFILES,
-    )
+pub fn once(
+    admission: &impl td_alloc::Reservations,
+    base: &Path,
+    home: &Path,
+    intake: &impl Intake,
+) -> io::Result<()> {
+    once_within(admission, base, home, intake, state::MAX_PROFILES)
 }
 
-/// Import at most `limit` profiles. The report owns its formatting and storage allowance.
+/// Import at most `limit` profiles under one operation allowance.
 fn once_within(
-    report_admission: &dyn td_alloc::Reservations,
+    admission: &impl td_alloc::Reservations,
     base: &Path,
     home: &Path,
     intake: &impl Intake,
     limit: usize,
 ) -> io::Result<()> {
-    if fs::symlink_metadata(base.join(MARKER)).is_ok() {
+    let marker = state::child_path(admission, base, MARKER)?;
+    if state::entry_exists(&marker)? {
         return Ok(());
     }
-    let profiles = state::profiles(base)?;
-    let mut report = Report::open(report_admission, base)?;
-    let (old, more) = old_profiles(base)?;
+    // Serialize the ownership decision and report replacement across importers.
+    let directory = fs::File::open(base)?;
+    directory.lock()?;
+    if state::entry_exists(&marker)? {
+        return Ok(());
+    }
+    let profiles = state::profiles(admission, base)?;
+    let mut report = Report::open(admission, base)?;
+    let (old, more) = old_profiles(admission, base)?;
     if more {
         report.record(format_args!(
             "the old profiles' directory {} holds more than {SCAN_ENTRIES} entries; those past \
@@ -285,11 +316,12 @@ fn once_within(
             base.display()
         ))?;
     }
+    let mut reply = Vec::new();
     let mut imported = false;
     for name in old.iter().take(limit) {
         let name = name.as_str();
-        let root = base.join(name);
-        let old_home = root.join("home");
+        let root = state::child_path(admission, base, name)?;
+        let old_home = state::child_path(admission, &root, "home")?;
         if state::name(name).is_err() {
             report.record(format_args!(
                 "profile {name}: its name cannot name a sandbox account (it begins with a \
@@ -298,21 +330,24 @@ fn once_within(
             ))?;
             continue;
         }
-        let own = state::exists(&profiles, name)?;
-        if own
-            && state::Profile::read(&profiles, name).map_or(true, |record| {
-                record.old_home.as_deref() != Some(old_home.as_path())
-            })
-        {
-            report.add(exists_line(report_admission, name, &old_home)?)?;
-            continue;
+        let own = state::entry_exists(&state::child_path(admission, &profiles, name)?)?;
+        if own {
+            match state::Profile::load(admission, &profiles, name, None) {
+                Ok(record) if record.old_home.as_deref() == Some(&old_home) => {}
+                Err(e) if e.kind() == io::ErrorKind::OutOfMemory => return Err(e),
+                _ => {
+                    report.add(exists_line(admission, name, &root)?)?;
+                    continue;
+                }
+            }
         }
-        let policy =
-            td_fs::read_bounded_real_file(&root.join("policy"), "old policy", POLICY_BYTES)
-                .and_then(|bytes| String::from_utf8(bytes).map_err(io::Error::other))
-                .and_then(|text| parse_policy(&text));
+        let policy_path = state::child_path(admission, &root, "policy")?;
+        let policy = state::read_metadata(admission, &policy_path, "old policy", POLICY_BYTES)
+            .and_then(|bytes| String::from_utf8(bytes).map_err(io::Error::other))
+            .and_then(|text| parse_policy(admission, &text));
         let mut policy = match policy {
             Ok(policy) => policy,
+            Err(e) if e.kind() == io::ErrorKind::OutOfMemory => return Err(e),
             Err(e) => {
                 report.record(format_args!(
                     "profile {name}: its policy cannot be read ({e}); dropped. Its old home \
@@ -322,53 +357,63 @@ fn once_within(
                 continue;
             }
         };
-        if !own {
-            let status = intake
-                .ask(&intake::simple("status", name)?)?
-                .accepted()
-                .and_then(|rest| intake::status(&rest))?;
+        let mut created = if !own {
+            let status = intake::status(intake::accepted(
+                admission,
+                intake::query_name(admission, intake, "status", name, &mut reply)?,
+            )?)?;
             if let Status::Held(_) = status {
                 // Adopted as it is: a record naming no old home, so a
                 // later run reports it again rather than importing into it.
-                drop(state::Profile::create(&profiles, name, None, None)?);
-                report.add(exists_line(report_admission, name, &old_home)?)?;
+                drop(state::Profile::create(
+                    admission, &profiles, name, None, None,
+                )?);
+                report.add(exists_line(admission, name, &root)?)?;
                 continue;
             }
-            drop(state::Profile::create(
+            Some(state::Profile::create(
+                admission,
                 &profiles,
                 name,
                 policy.runtime.take(),
-                Some(old_home.clone()),
-            )?);
-        }
-        match intake.ask(&intake::simple("create", name)?)? {
+                Some(old_home),
+            )?)
+        } else {
+            None
+        };
+        match intake::query_name(admission, intake, "create", name, &mut reply)? {
             Answer::Ok(_) => {}
             // This import's own record: its earlier run made the sandbox.
             Answer::Refused(reason) if own && reason == intake::EXISTS => {}
             // Made since root's status said otherwise: adopted as it is.
             Answer::Refused(reason) if reason == intake::EXISTS => {
-                if let Some(record) = state::removal(&profiles, name)? {
+                if let Some(record) = created.take() {
                     record.remove()?;
                 }
-                drop(state::Profile::create(&profiles, name, None, None)?);
-                report.add(exists_line(report_admission, name, &old_home)?)?;
+                drop(state::Profile::create(
+                    admission, &profiles, name, None, None,
+                )?);
+                report.add(exists_line(admission, name, &root)?)?;
                 continue;
             }
-            Answer::Refused(reason) => match intake::lasting(&reason) {
+            Answer::Refused(reason) => match intake::lasting(reason) {
                 Some(reason) => {
-                    if let Some(record) = state::removal(&profiles, name)? {
+                    if let Some(record) = created.take() {
+                        record.remove()?;
+                    } else if let Some(record) = state::removal(admission, &profiles, name)? {
                         record.remove()?;
                     }
                     report.record(format_args!(
                         "profile {name}: root refused its account ({reason}); dropped. Its old \
-                         home stays at {}",
-                        old_home.display()
+                         home stays at {}/home",
+                        root.display()
                     ))?;
                     continue;
                 }
-                None => return Err(again(name, "its account", &reason)),
+                None => return Err(again(admission, name, format_args!("its account"), reason)),
             },
         }
+        drop(created);
         imported = true;
         for (path, write) in &policy.shares {
             let Some(relative) = intake::relative(home, path) else {
@@ -379,17 +424,17 @@ fn once_within(
                 ))?;
                 continue;
             };
-            if let Answer::Refused(reason) = intake.ask(&intake::grant(
-                &td_alloc::ScopedReservations,
-                name,
-                *write,
-                relative,
-            )?)? {
-                let Some(reason) = intake::lasting(&reason) else {
+            if let Answer::Refused(reason) = intake.ask_into(
+                admission,
+                &intake::grant(admission, name, *write, relative)?,
+                &mut reply,
+            )? {
+                let Some(reason) = intake::lasting(reason) else {
                     return Err(again(
+                        admission,
                         name,
-                        &text(format_args!("its share {}", path.display()))?,
-                        &reason,
+                        format_args!("its share {}", path.display()),
+                        reason,
                     ));
                 };
                 report.record(format_args!(
@@ -399,9 +444,18 @@ fn once_within(
             }
         }
         if policy.host {
-            if let Answer::Refused(reason) = intake.ask(&intake::network(name, true)?)? {
-                let Some(reason) = intake::lasting(&reason) else {
-                    return Err(again(name, "its host network", &reason));
+            if let Answer::Refused(reason) = intake.ask_into(
+                admission,
+                &intake::network(admission, name, true)?,
+                &mut reply,
+            )? {
+                let Some(reason) = intake::lasting(reason) else {
+                    return Err(again(
+                        admission,
+                        name,
+                        format_args!("its host network"),
+                        reason,
+                    ));
                 };
                 report.record(format_args!(
                     "profile {name}: root refused its host network ({reason}); dropped"
@@ -412,11 +466,12 @@ fn once_within(
     if imported {
         report.record(format_args!("{SHARES_MOVED}"))?;
     }
-    td_fs::replace(&base.join(MARKER), b"td-sandbox import done\n", 0o600)
+    td_fs::replace(&marker, b"td-sandbox import done\n", 0o600)
 }
 
 #[cfg(test)]
 mod tests {
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use super::*;
     use std::cell::RefCell;
 
@@ -433,17 +488,23 @@ mod tests {
     }
 
     impl Intake for Fake {
-        fn ask(&self, line: &str) -> io::Result<Answer> {
+        fn ask_into<'a>(
+            &self,
+            admission: &impl td_alloc::Reservations,
+            line: &str,
+            reply: &'a mut Vec<u8>,
+        ) -> io::Result<Answer<&'a str>> {
+            crate::workspace_intake::reserve_reply(admission, reply)?;
             if self.lost.borrow().is_some_and(|lost| line == lost) {
                 self.lost.replace(None);
                 return Err(io::Error::other("the intake went away"));
             }
             self.asked.borrow_mut().push(line.to_string());
             if self.refuse.contains(&line) {
-                return Ok(Answer::Refused("final: refused here".into()));
+                return Ok(Answer::Refused("final: refused here"));
             }
             if self.busy.contains(&line) {
-                return Ok(Answer::Refused("busy; try again".into()));
+                return Ok(Answer::Refused("busy; try again"));
             }
             let named = |verb: &str| {
                 line.strip_prefix(verb)
@@ -451,15 +512,15 @@ mod tests {
                     .is_some_and(|name| self.held.contains(&name))
             };
             Ok(Answer::Ok(if named("status ") {
-                "held 98304\n".into()
+                "held 98304\n"
             } else if line.starts_with("status ") {
-                "absent\n".into()
+                "absent\n"
             } else if named("create ") {
-                return Ok(Answer::Refused(intake::EXISTS.into()));
+                return Ok(Answer::Refused(intake::EXISTS));
             } else if line.starts_with("create ") {
-                "98304\n".into()
+                "98304\n"
             } else {
-                "added\n".into()
+                "added\n"
             }))
         }
     }
@@ -477,6 +538,7 @@ mod tests {
     fn the_old_policy_is_read_exactly() -> io::Result<()> {
         assert_eq!(
             parse_policy(
+                &UNLIMITED,
                 "format=1\nnetwork=host\nruntime=freedesktop-platform-25-08\nread=/r\nwrite=/w\n"
             )?,
             Policy {
@@ -493,10 +555,19 @@ mod tests {
             "format=2\nnetwork=off\n",
             "format=1\nnetwork=host\nentry=/bin/sh\n",
         ] {
-            assert!(parse_policy(bad).is_err(), "{bad:?}");
+            assert!(parse_policy(&UNLIMITED, bad).is_err(), "{bad:?}");
+        }
+        let denied = td_alloc::Alloc::new(0);
+        for error in [
+            parse_policy(&denied, "format=0\n").err(),
+            Some(again(&denied, "dev", format_args!("its account"), "busy")),
+        ] {
+            let error = error.ok_or_else(|| io::Error::other("unexpected valid policy"))?;
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+            assert!(error.get_ref().is_none());
         }
         let many: String = (0..31).map(|n| format!("read=/r{n}\n")).collect();
-        assert!(parse_policy(&format!("format=1\nnetwork=off\n{many}")).is_err());
+        assert!(parse_policy(&UNLIMITED, &format!("format=1\nnetwork=off\n{many}")).is_err());
         for (name, old) in [
             ("default", true),
             ("1box", true),
@@ -518,7 +589,7 @@ mod tests {
     fn the_import_creates_grants_reports_and_drops() -> io::Result<()> {
         let home = td_fs::TempDir::new("sandbox-import")?;
         let home = fs::canonicalize(home.path())?;
-        let base = state::base(&home)?;
+        let base = state::base(&UNLIMITED, &home)?;
         let h = home.display();
         old(
             &base,
@@ -537,7 +608,7 @@ mod tests {
             refuse: vec!["grant default ro .ssh\n"],
             ..Fake::default()
         };
-        once(&base, &home, &fake)?;
+        once(&UNLIMITED, &base, &home, &fake)?;
         assert_eq!(
             *fake.asked.borrow(),
             [
@@ -551,7 +622,7 @@ mod tests {
                 "create tools\n",
             ]
         );
-        let profiles = state::profiles(&base)?;
+        let profiles = state::profiles(&UNLIMITED, &base)?;
         let admission = td_alloc::Alloc::UNLIMITED;
         assert_eq!(state::list(&admission, &profiles)?, ["default", "tools"]);
         let default = state::Profile::read(&profiles, "default")?;
@@ -587,7 +658,7 @@ mod tests {
         );
         // Done: nothing is asked again.
         let again = Fake::default();
-        once(&base, &home, &again)?;
+        once(&UNLIMITED, &base, &home, &again)?;
         assert!(again.asked.borrow().is_empty());
         assert_eq!(fs::read_to_string(base.join(REPORT))?, report);
         Ok(())
@@ -602,7 +673,7 @@ mod tests {
     fn an_interrupted_import_converges() -> io::Result<()> {
         let home = td_fs::TempDir::new("sandbox-import-again")?;
         let home = fs::canonicalize(home.path())?;
-        let base = state::base(&home)?;
+        let base = state::base(&UNLIMITED, &home)?;
         let h = home.display();
         old(
             &base,
@@ -614,9 +685,9 @@ mod tests {
             lost: RefCell::new(Some("grant default ro b\n")),
             ..Fake::default()
         };
-        assert!(once(&base, &home, &lost).is_err());
+        assert!(once(&UNLIMITED, &base, &home, &lost).is_err());
         assert!(!base.join(MARKER).exists());
-        let profiles = state::profiles(&base)?;
+        let profiles = state::profiles(&UNLIMITED, &base)?;
         assert_eq!(
             state::Profile::read(&profiles, "default")?.old_home,
             Some(base.join("default/home"))
@@ -628,7 +699,7 @@ mod tests {
             held: vec!["default"],
             ..Fake::default()
         };
-        once(&base, &home, &resumed)?;
+        once(&UNLIMITED, &base, &home, &resumed)?;
         assert_eq!(
             *resumed.asked.borrow(),
             [
@@ -655,51 +726,99 @@ mod tests {
     fn a_held_or_recorded_name_is_adopted_or_left_never_imported_into() -> io::Result<()> {
         let home = td_fs::TempDir::new("sandbox-import-held")?;
         let home = fs::canonicalize(home.path())?;
-        let base = state::base(&home)?;
+        let base = state::base(&UNLIMITED, &home)?;
         let h = home.display();
         let policy = format!("format=1\nnetwork=host\nwrite={h}/src\n");
         old(&base, "default", &policy)?;
         old(&base, "tools", &policy)?;
-        let profiles = state::profiles(&base)?;
-        drop(state::Profile::create(&profiles, "tools", None, None)?);
+        let profiles = state::profiles(&UNLIMITED, &base)?;
+        drop(state::Profile::create(
+            &UNLIMITED, &profiles, "tools", None, None,
+        )?);
         let fake = Fake {
             held: vec!["default"],
             ..Fake::default()
         };
-        once(&base, &home, &fake)?;
+        once(&UNLIMITED, &base, &home, &fake)?;
         assert_eq!(*fake.asked.borrow(), ["status default\n"]);
         // One made between root's status and the creation is adopted too.
-        let raced = td_fs::TempDir::new("sandbox-import-raced")?;
-        let raced = fs::canonicalize(raced.path())?;
-        let raced_base = state::base(&raced)?;
-        old(&raced_base, "default", &policy)?;
-        struct Raced(Fake);
-        impl Intake for Raced {
-            fn ask(&self, line: &str) -> io::Result<Answer> {
+        struct Raced<'a>(Fake, &'a Path);
+        impl Intake for Raced<'_> {
+            fn ask_into<'a>(
+                &self,
+                _admission: &impl td_alloc::Reservations,
+                line: &str,
+                _reply: &'a mut Vec<u8>,
+            ) -> io::Result<Answer<&'a str>> {
                 if line == "create default\n" {
+                    assert!(matches!(
+                        fs::File::open(self.1)?.try_lock(),
+                        Err(std::fs::TryLockError::WouldBlock)
+                    ));
                     self.0.asked.borrow_mut().push(line.to_string());
-                    return Ok(Answer::Refused(intake::EXISTS.into()));
+                    return Ok(Answer::Refused(intake::EXISTS));
                 }
-                self.0.ask(line)
+                self.0.ask_into(_admission, line, _reply)
             }
         }
-        let creation = Raced(Fake::default());
-        once(&raced_base, &raced, &creation)?;
-        assert_eq!(
-            *creation.0.asked.borrow(),
-            ["status default\n", "create default\n"]
-        );
-        let adopted = state::Profile::read(&state::profiles(&raced_base)?, "default")?;
-        assert_eq!(adopted.old_home, None);
+        let mut refused_after_create = false;
+        for attempts in 0..128 {
+            let dir = td_fs::TempDir::new("sandbox-import-raced")?;
+            let raced = fs::canonicalize(dir.path())?;
+            let raced_base = state::base(&UNLIMITED, &raced)?;
+            old(
+                &raced_base,
+                "default",
+                &format!("format=1\nnetwork=host\nwrite={}/a\n", raced.display()),
+            )?;
+            let creation = Raced(Fake::default(), &raced_base);
+            let budget = td_alloc::Alloc::new(attempts);
+            let result = td_alloc::with_reservation_limit(0, || {
+                once(&budget, &raced_base, &raced, &creation)
+            });
+            let profiles = state::profiles(&UNLIMITED, &raced_base)?;
+            if let Err(error) = &result {
+                assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+                assert!(!raced_base.join(MARKER).exists());
+                if !creation
+                    .0
+                    .asked
+                    .borrow()
+                    .iter()
+                    .any(|line| line == "create default\n")
+                {
+                    continue;
+                }
+                refused_after_create = true;
+                let held = Fake {
+                    held: vec!["default"],
+                    ..Fake::default()
+                };
+                td_alloc::with_reservation_limit(0, || {
+                    once(&UNLIMITED, &raced_base, &raced, &held)
+                })?;
+                assert!(held
+                    .asked
+                    .borrow()
+                    .iter()
+                    .all(|line| line == "status default\n"));
+            }
+            assert_eq!(
+                *creation.0.asked.borrow(),
+                ["status default\n", "create default\n"]
+            );
+            assert_eq!(state::Profile::read(&profiles, "default")?.old_home, None);
+            if result.is_ok() {
+                break;
+            }
+            assert!(attempts < 127, "raced import never admitted");
+        }
+        assert!(refused_after_create);
         let adopted = state::Profile::read(&profiles, "default")?;
         assert_eq!((adopted.old_home, adopted.runtime), (None, None));
         let report = fs::read_to_string(base.join(REPORT))?;
         for name in ["default", "tools"] {
-            let line = exists_line(
-                &td_alloc::Alloc::UNLIMITED,
-                name,
-                &base.join(name).join("home"),
-            )?;
+            let line = exists_line(&UNLIMITED, name, &base.join(name))?;
             assert!(report.contains(&line), "{line}: {report}");
         }
         assert!(!report.contains(SHARES_MOVED));
@@ -711,7 +830,11 @@ mod tests {
         let dir = td_fs::TempDir::new("sandbox-report-admission")?;
         for attempts in 0..16 {
             let admission = td_alloc::Alloc::new(attempts);
-            let mut report = Report::open(&admission, dir.path())?;
+            let mut report = match Report::open(&admission, dir.path()) {
+                Ok(report) => report,
+                Err(e) if e.kind() == io::ErrorKind::OutOfMemory => continue,
+                Err(e) => return Err(e),
+            };
             let result = td_alloc::with_reservation_limit(0, || report.add("one".into()));
             if let Err(error) = result {
                 assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
@@ -736,7 +859,7 @@ mod tests {
     fn a_reopened_report_reaches_its_limit_under_its_own_policy() -> io::Result<()> {
         let dir = td_fs::TempDir::new("sandbox-full-report-admission")?;
         let path = dir.path().join(REPORT);
-        let room = REPORT_BYTES as usize - REPORT_FULL.len() - 1;
+        let room = REPORT_BYTES - REPORT_FULL.len() - 1;
         let original = format!(
             "{REPORT_HEAD}{}\n",
             "x".repeat(room - REPORT_HEAD.len() - 1)
@@ -775,12 +898,12 @@ mod tests {
     fn profiles_past_the_bound_are_reported_and_the_report_is_bounded() -> io::Result<()> {
         let home = td_fs::TempDir::new("sandbox-import-bound")?;
         let home = fs::canonicalize(home.path())?;
-        let base = state::base(&home)?;
+        let base = state::base(&UNLIMITED, &home)?;
         for name in ["a", "b", "c"] {
             old(&base, name, "format=1\nnetwork=off\n")?;
         }
         let fake = Fake::default();
-        once_within(&td_alloc::Alloc::UNLIMITED, &base, &home, &fake, 2)?;
+        once_within(&UNLIMITED, &base, &home, &fake, 2)?;
         let report = fs::read_to_string(base.join(REPORT))?;
         assert!(report.contains("profile c: not imported"), "{report}");
         assert!(!report.contains("profile b:"), "{report}");
@@ -795,7 +918,7 @@ mod tests {
             report.add(format!("line {index:02} {}", "x".repeat(50_000)))?;
         }
         let text = fs::read_to_string(base.join(REPORT))?;
-        assert!(text.len() as u64 <= REPORT_BYTES);
+        assert!(text.len() <= REPORT_BYTES);
         assert!(text.ends_with(&format!("{REPORT_FULL}\n")));
         assert!(Report::open(&admission, &base).is_ok());
         Ok(())
@@ -809,7 +932,7 @@ mod tests {
     fn a_refusal_that_may_pass_stops_the_import_and_drops_nothing() -> io::Result<()> {
         let home = td_fs::TempDir::new("sandbox-import-busy")?;
         let home = fs::canonicalize(home.path())?;
-        let base = state::base(&home)?;
+        let base = state::base(&UNLIMITED, &home)?;
         let h = home.display();
         old(
             &base,
@@ -817,7 +940,7 @@ mod tests {
             &format!("format=1\nnetwork=host\nwrite={h}/a\n"),
         )?;
         old(&base, "tools", "format=1\nnetwork=off\n")?;
-        let profiles = state::profiles(&base)?;
+        let profiles = state::profiles(&UNLIMITED, &base)?;
         for (busy, asked) in [
             (
                 "create default\n",
@@ -847,7 +970,9 @@ mod tests {
                 held,
                 ..Fake::default()
             };
-            let stopped = once(&base, &home, &fake).err().map(|e| e.to_string());
+            let stopped = once(&UNLIMITED, &base, &home, &fake)
+                .err()
+                .map(|e| e.to_string());
             assert!(
                 stopped.as_deref().is_some_and(|e| e.contains("runs again")),
                 "{stopped:?}"
@@ -858,7 +983,7 @@ mod tests {
                 state::Profile::read(&profiles, "default")?.old_home,
                 Some(base.join("default/home"))
             );
-            assert!(!state::exists(&profiles, "tools")?);
+            assert!(!state::entry_exists(&profiles.join("tools"))?);
             let report = fs::read_to_string(base.join(REPORT)).unwrap_or_default();
             assert!(!report.contains("dropped"), "{report}");
         }
@@ -866,7 +991,7 @@ mod tests {
             held: vec!["default"],
             ..Fake::default()
         };
-        once(&base, &home, &resumed)?;
+        once(&UNLIMITED, &base, &home, &resumed)?;
         assert_eq!(
             *resumed.asked.borrow(),
             [
@@ -881,14 +1006,73 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn import_reservation_refusals_leave_policies_eligible_for_retry() -> io::Result<()> {
+        for attempts in 0..160 {
+            let dir = td_fs::TempDir::new("sandbox-import-admission")?;
+            let home = fs::canonicalize(dir.path())?;
+            let base = state::base(&UNLIMITED, &home)?;
+            let profiles = state::profiles(&UNLIMITED, &base)?;
+            let policy = format!(
+                "format=1\nnetwork=host\nruntime=freedesktop-platform-25-08\nwrite={}/src\n",
+                home.display()
+            );
+            old(&base, "dev", &policy)?;
+            let first = Fake::default();
+            let budget = td_alloc::Alloc::new(attempts);
+            let result =
+                td_alloc::with_reservation_limit(0, || once(&budget, &base, &home, &first));
+            if let Err(error) = &result {
+                assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+                assert!(!base.join(MARKER).exists());
+                let mut resume = Fake::default();
+                if first
+                    .asked
+                    .borrow()
+                    .iter()
+                    .any(|line| line == "create dev\n")
+                {
+                    resume.held.push("dev");
+                }
+                td_alloc::with_reservation_limit(0, || once(&UNLIMITED, &base, &home, &resume))?;
+                assert!(resume
+                    .asked
+                    .borrow()
+                    .iter()
+                    .any(|line| line == "grant dev rw src\n"));
+                assert!(resume
+                    .asked
+                    .borrow()
+                    .iter()
+                    .any(|line| line == "network dev host\n"));
+            }
+            let record = state::Profile::read(&profiles, "dev")?;
+            assert_eq!(record.old_home, Some(base.join("dev/home")));
+            assert_eq!(
+                record.runtime.as_deref(),
+                Some("freedesktop-platform-25-08")
+            );
+            assert_eq!(fs::read_to_string(base.join("dev/home/kept"))?, "kept");
+            assert_eq!(
+                fs::read_to_string(base.join(REPORT))?,
+                format!("{REPORT_HEAD}{SHARES_MOVED}\n")
+            );
+            assert!(base.join(MARKER).exists());
+            if result.is_ok() {
+                return Ok(());
+            }
+        }
+        Err(io::Error::other("import never admitted"))
+    }
+
     /// With no old profile, the import only leaves its marker.
     #[test]
     fn nothing_to_import_leaves_only_the_marker() -> io::Result<()> {
         let home = td_fs::TempDir::new("sandbox-import-none")?;
         let home = fs::canonicalize(home.path())?;
-        let base = state::base(&home)?;
+        let base = state::base(&UNLIMITED, &home)?;
         let fake = Fake::default();
-        once(&base, &home, &fake)?;
+        once(&UNLIMITED, &base, &home, &fake)?;
         assert!(fake.asked.borrow().is_empty());
         assert!(base.join(MARKER).exists());
         assert!(!base.join(REPORT).exists());

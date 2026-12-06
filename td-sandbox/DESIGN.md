@@ -178,6 +178,18 @@ mounted: a sandbox starts with an empty home of its account's, and
 `inspect` names where the old one lies. A sandbox sees its shares at
 both their default paths. The import report describes the new mounts.
 
+Profile creation and adoption use the caller's reservation policy for
+record paths, serialized settings and the bounded intake reply. Creation
+prepares these buffers before publishing the record or contacting root.
+The import uses one policy across the directory scan, report, policy and
+record reads, and root requests. A reservation refusal while reading
+settings leaves the import eligible for retry and preserves an existing
+default profile. If another creator claims a name between status and
+creation, the import removes its provisional record before reserving
+space to adopt the account. Concurrent imports lock the old profiles’
+directory and recheck the marker before deciding ownership or writing
+the report.
+
 An old profile whose name a sandbox already has is never imported into:
 one root holds is adopted as it is, its record naming no old home, and
 one with a record here that names another old home, or none, is left. A
