@@ -195,6 +195,8 @@ impl<'h, 'd> Archiver<'h, 'd> {
     /// clear `running`, so that the archive holds everything its store
     /// committed.
     pub(crate) fn drain(mut self) -> Result<(), FileError> {
+        #[cfg(test)]
+        crate::archive::draining(&self.dir);
         while self.step(true)? {}
         let running = At::of(self.dir.path(), RUNNING, b"").ok_or(FileError::Archive("a path"))?;
         // A mark not removed would refuse every prune: the stop fails.
@@ -217,7 +219,7 @@ impl<'h, 'd> Archiver<'h, 'd> {
             return Err(FileError::Archive("the store's engine changed"));
         }
         #[cfg(test)]
-        if PAUSE.load(Ordering::SeqCst) {
+        if crate::archive::watched(&self.dir) && PAUSE.load(Ordering::SeqCst) {
             return Err(FileError::Archive("paused"));
         }
         if self.unsynced.is_some() {
@@ -304,7 +306,7 @@ impl<'h, 'd> Archiver<'h, 'd> {
             return Ok(());
         };
         #[cfg(test)]
-        if FAIL_SEGMENT_SYNC.swap(false, Ordering::SeqCst) {
+        if crate::archive::watched(&self.dir) && FAIL_SEGMENT_SYNC.swap(false, Ordering::SeqCst) {
             return Err(FileError::Archive("an injected directory sync failure"));
         }
         sync_dir(self.dir.path())?;

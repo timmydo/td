@@ -271,7 +271,7 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
     fn finish(self, e: End) -> End {
         self.hub.end_generation();
         #[cfg(test)]
-        if e == End::Failed && FAIL_GENERATION.swap(false, Ordering::SeqCst) {
+        if e == End::Failed && self.hub.watched() && FAIL_GENERATION.swap(false, Ordering::SeqCst) {
             std::thread::sleep(super::TICK * 4);
         }
         let mut idx = [0u16; GROUP];
@@ -413,7 +413,7 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                 return Step::End(End::Failed);
             }
             #[cfg(test)]
-            if FAIL_GENERATION.load(Ordering::SeqCst) {
+            if self.hub.watched() && FAIL_GENERATION.load(Ordering::SeqCst) {
                 return Step::End(End::Failed);
             }
             if self.hub.stopping() {

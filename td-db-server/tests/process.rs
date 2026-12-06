@@ -2506,6 +2506,15 @@ fn an_archive_recovers_a_backup_to_a_commit_a_time_and_its_end() {
     // Restarts go on where the archive ends.
     let child = f.start();
     puts(&f, 3000, 10, 7);
+    // A blob of this run's own: the segment linking it is the one the
+    // damage below is done to, so a count of its links is seen.
+    let linked: Vec<u8> = (0..20_000u32).map(|i| (i % 241) as u8 ^ 0x3c).collect();
+    {
+        let mut app = connect(&f, "app", &s, &b);
+        let e = app.hello(&dg, "app").unwrap().store_epoch;
+        put_blob(&mut app, e, 3100, &linked);
+    }
+    let linked_commit: u64 = digests(&verify_online(&f)).2.parse().unwrap();
     assert!(f.stop(child).success());
     let child = f.start();
     puts(&f, 3010, 10, 7);
@@ -2594,7 +2603,19 @@ fn an_archive_recovers_a_backup_to_a_commit_a_time_and_its_end() {
     // damaged is after the backup and before the archive's last.
     let segs = named(&archive, "seg-");
     assert!(segs.len() >= 3, "{segs:?}");
-    let first_seg = segs[segs.len() - 2].clone();
+    // The segment holding the commit that links `linked`: never the
+    // last, which the run after it writes.
+    let (_, whole) = verify_archive(&archive);
+    let first_seg = whole
+        .lines()
+        .find_map(|l| {
+            let (name, rest) = l.strip_prefix("segment ")?.split_once(": ")?;
+            let (a, z) = rest.split(", commits ").nth(1)?.split_once(" to ")?;
+            let (a, z): (u64, u64) = (a.parse().ok()?, z.parse().ok()?);
+            (a < linked_commit && linked_commit <= z).then(|| name.to_string())
+        })
+        .unwrap();
+    assert_ne!(Some(&first_seg), segs.last(), "{whole}");
     let small_blob = named(&archive, "blob-")
         .into_iter()
         .find(|n| std::fs::metadata(archive.join(n)).unwrap().len() == 70_000)
@@ -2659,11 +2680,21 @@ fn an_archive_recovers_a_backup_to_a_commit_a_time_and_its_end() {
             }),
         ),
     ];
+    // The summary's entries and links: a segment that does not read
+    // whole counts none of its own, as one missing counts none.
+    let counted = |out: &str| {
+        let summary = out.lines().rfind(|l| l.starts_with("segments ")).unwrap();
+        let from = summary.find("entries ").unwrap();
+        let to = summary.find(", to LSN").unwrap();
+        summary[from..to].to_string()
+    };
+    let mut counts = Vec::new();
     for (what, damage) in &damages {
         let (_p, copy) = copy_archive(&archive);
         damage(&copy);
         let (st, out) = verify_archive(&copy);
         assert!(!st.success(), "{what}: {out}");
+        counts.push((*what, counted(&out)));
         if what.starts_with("another") {
             // Found at its header, its entries and links unread, and
             // the archive's next segment not held to its end.
@@ -2678,6 +2709,47 @@ fn an_archive_recovers_a_backup_to_a_commit_a_time_and_its_end() {
             "{what}: a file left"
         );
     }
+    // A segment missing after the backup, replayed to the end: said as
+    // missing, before the next one's entries are tried on the store.
+    let (_p, copy) = copy_archive(&archive);
+    std::fs::remove_file(copy.join(&first_seg)).unwrap();
+    let o = cli(&[
+        os("recover"),
+        os("--backup"),
+        base.as_os_str(),
+        os("--archive"),
+        copy.as_os_str(),
+        os("--store"),
+        store.as_os_str(),
+    ]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{err}");
+    assert!(err.contains("a segment missing"), "{err}");
+    assert!(!store.exists());
+    let of = |what: &str| counts.iter().find(|c| c.0 == what).unwrap().1.clone();
+    assert_ne!(of("a missing segment"), counted(&whole));
+    for what in ["a truncated segment", "a segment without its seal"] {
+        assert_eq!(of(what), of("a missing segment"), "{what}");
+    }
+    // A segment without its seal whose linked blob is gone too: the
+    // blob's finding, said before the segment broke, counts with the
+    // segment's own.
+    let (_p, copy) = copy_archive(&archive);
+    let linked_id: [u8; 32] = digest(&linked);
+    let linked_name = String::from_utf8(td_db::archive::blob_name(&linked_id).to_vec()).unwrap();
+    std::fs::remove_file(copy.join(&linked_name)).unwrap();
+    let p = copy.join(&first_seg);
+    let n = std::fs::metadata(&p).unwrap().len();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_len(n - 4096)
+        .unwrap();
+    let (st, out) = verify_archive(&copy);
+    assert!(!st.success(), "{out}");
+    let summary = out.lines().rfind(|l| l.starts_with("segments ")).unwrap();
+    assert!(summary.ends_with(", findings 2"), "{out}");
     // The last segment another store's: a recovery that stops before
     // it goes on, and names no end of the archive's from it.
     let (_p, copy) = copy_archive(&archive);

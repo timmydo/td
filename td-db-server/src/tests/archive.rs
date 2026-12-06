@@ -66,9 +66,7 @@ fn names(dir: &std::path::Path) -> Vec<String> {
 /// the server is never refused for the copy changing.
 #[test]
 fn an_uploads_copy_is_its_blob_once_finished_and_nothing_else() {
-    let _serial = super::ARCHIVE_HOOKS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _serial = super::hooks();
     let d = private();
     let dir = At::of(d.path(), b"", b"").unwrap();
     let data: Vec<u8> = (0..200_000u32).map(|i| (i % 253) as u8).collect();
@@ -177,9 +175,7 @@ fn a_crash_leaves_temporaries_the_next_start_removes() {
 /// the header's name), leave no temporary: nothing a crash would not.
 #[test]
 fn a_failed_publication_leaves_no_temporary() {
-    let _serial = super::ARCHIVE_HOOKS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _serial = super::hooks();
     let d = private();
     let dir = At::of(d.path(), b"", b"").unwrap();
     let data = b"some bytes";
@@ -391,6 +387,36 @@ fn the_history_lock_is_a_file_of_this_users() {
         matches!(r, Err(FileError::Archive(m)) if m == not_own),
         "{r:?}"
     );
+}
+
+/// A prune's look for the `running` mark, and a recovery's for a header
+/// in the directory it is given, say a failure other than absence as
+/// the I/O error it is, not as nothing there: here a private directory
+/// they may read but not search.
+#[test]
+fn a_failure_to_look_is_not_absence() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = private();
+    let mode = |m: u32| {
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    mode(0o600);
+    let pruned =
+        crate::archive::prune_archive(d.path(), std::path::Path::new("/nonexistent"), &mut |_| {
+            true
+        })
+        .map(|_| ());
+    let found = crate::recover::archive_of(d.path(), &[1; 16], &[2; 16]).map(|_| ());
+    mode(0o700);
+    let denied = |r: &Result<_, FileError>, what: &str| {
+        matches!(r, Err(FileError::Io(w, e))
+            if *w == what && e.kind() == std::io::ErrorKind::PermissionDenied)
+    };
+    assert!(
+        denied(&pruned, "look at the archive's running mark"),
+        "{pruned:?}"
+    );
+    assert!(denied(&found, "look at the archive's header"), "{found:?}");
 }
 
 /// A blob id unlike any other in a test.

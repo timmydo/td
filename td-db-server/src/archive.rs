@@ -299,6 +299,16 @@ pub(crate) fn remove_own(path: &Path) -> Result<bool, FileError> {
     }
 }
 
+/// Whether anything is at `path`, not following a link: `NotFound` is
+/// nothing there, and any other failure to look an I/O error, `what`.
+pub(crate) fn present(path: &Path, what: &'static str) -> Result<bool, FileError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(FileError::Io(what, e)),
+    }
+}
+
 /// Open `path` read-only, a regular file and not a link.
 pub(crate) fn open_real(path: &Path, what: &'static str) -> Result<(File, u64), FileError> {
     let (f, m) = td_fs::open_real_file(path, what).map_err(|e| FileError::Io(what, e))?;
@@ -415,26 +425,33 @@ pub(crate) fn read_segment(
     (h, lsn): (&ArchiveHeader, u64),
     f: &mut EachEntry<'_>,
 ) -> Result<Segment, FileError> {
-    read_segment_inner(path, buf, (h, lsn), None, f)
+    read_segment_inner(path, buf, (h, lsn, None), None, f)
 }
+
+/// What a segment that does not begin where the one before it ends is
+/// refused as, by a reader given that end.
+pub(crate) const MISSING: &str =
+    "a segment missing: one does not begin where the one before it ends";
 
 /// [`read_segment`] checking a backup's place: `place` is given the
 /// segment's header and then each entry before `f` is, and once it
-/// finds the place not held, `f` is given no more.
+/// finds the place not held, `f` is given no more. Given `follows`,
+/// where the segment before it ended, a segment that does not begin
+/// there is refused ([`MISSING`]) before any entry is given.
 pub(crate) fn read_segment_placed(
     path: &Path,
     buf: &mut [u8],
-    (h, lsn): (&ArchiveHeader, u64),
+    (h, lsn, follows): (&ArchiveHeader, u64, Option<Place>),
     place: &mut PlaceCheck,
     f: &mut EachEntry<'_>,
 ) -> Result<Segment, FileError> {
-    read_segment_inner(path, buf, (h, lsn), Some(place), f)
+    read_segment_inner(path, buf, (h, lsn, follows), Some(place), f)
 }
 
 fn read_segment_inner(
     path: &Path,
     buf: &mut [u8],
-    (h, lsn): (&ArchiveHeader, u64),
+    (h, lsn, follows): (&ArchiveHeader, u64, Option<Place>),
     mut place: Option<&mut PlaceCheck>,
     f: &mut EachEntry<'_>,
 ) -> Result<Segment, FileError> {
@@ -442,6 +459,9 @@ fn read_segment_inner(
     let mut r = Reader::open(file, buf).map_err(FileError::Segment)?;
     let header = *r.header();
     owned(&header, h, lsn)?;
+    if follows.is_some_and(|b| b != header.first) {
+        return Err(FileError::Archive(MISSING));
+    }
     if let Some(p) = place.as_deref_mut() {
         p.segment(&header);
     }
@@ -671,7 +691,7 @@ impl Tee {
             .take()
             .ok_or(FileError::Archive("an upload's copy ended"))?;
         #[cfg(test)]
-        if FAIL_TEE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        if watched(&self.dir) && FAIL_TEE.swap(false, std::sync::atomic::Ordering::SeqCst) {
             return Err(FileError::Archive("an injected sync failure"));
         }
         f.sync_data()
@@ -757,18 +777,46 @@ pub(crate) static TEE_DROPS: [std::sync::atomic::AtomicUsize; 2] = [
     std::sync::atomic::AtomicUsize::new(0),
 ];
 
+/// Set once the watched directory's archiver begins its drain at a
+/// stop; an unfinished copy dropped after it counts in `TEE_LATE`.
 #[cfg(test)]
-fn tee_watched(dir: &At) {
-    let watched = TEE_WATCH
+pub(crate) static TEE_DRAINED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// Unfinished copies in the watched directory dropped once its drain
+/// has begun: from `drain`'s start, before the last segment, the
+/// `running` mark's removal and the directory's sync.
+#[cfg(test)]
+pub(crate) static TEE_LATE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether `dir` is the epoch directory a test watches: the failure
+/// hooks act there only, so a server another test runs never sees them.
+#[cfg(test)]
+pub(crate) fn watched(dir: &At) -> bool {
+    TEE_WATCH
         .lock()
         .ok()
         .and_then(|w| *w)
-        .is_some_and(|w| w.path() == dir.path());
-    if watched {
+        .is_some_and(|w| w.path() == dir.path())
+}
+
+/// The archiver at `dir` begins its drain.
+#[cfg(test)]
+pub(crate) fn draining(dir: &At) {
+    if watched(dir) {
+        TEE_DRAINED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+fn tee_watched(dir: &At) {
+    if watched(dir) {
         // A lock of its own taken is one no server held.
         let held = usize::from(lock_dir(dir.path()).is_err());
         if let Some(n) = TEE_DROPS.get(held) {
             n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        if TEE_DRAINED.load(std::sync::atomic::Ordering::SeqCst) {
+            TEE_LATE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 }
@@ -879,13 +927,17 @@ pub fn verify_archive(
             })?;
             Ok(())
         });
-        r.links += links;
+        // A blob finding said is counted whatever the segment; its
+        // entries and links only once it reads whole.
         r.findings += bad_blobs;
-        r.entries += entries;
         // A segment that does not read whole, or is not this archive's,
         // is a finding; what follows it is not held to its end.
         let seg = match read {
-            Ok(s) => s,
+            Ok(s) => {
+                r.links += links;
+                r.entries += entries;
+                s
+            }
             Err(
                 e @ (FileError::Segment(_)
                 | FileError::Io(..)
@@ -1145,7 +1197,10 @@ pub fn prune_archive(
 ) -> Result<Pruned, FileError> {
     check_epoch_dir(dir)?;
     let _lock = lock_dir(dir)?;
-    if std::fs::symlink_metadata(at(dir, RUNNING, b"")?.path()).is_ok() {
+    if present(
+        at(dir, RUNNING, b"")?.path(),
+        "look at the archive's running mark",
+    )? {
         return Err(FileError::Archive(
             "its server stopped without draining it: start and stop the server first",
         ));
@@ -1209,10 +1264,13 @@ pub fn prune_archive(
         Some(i) => {
             let lsn = *kept.get(i).ok_or_else(unheld)?;
             let path = segment_at(dir, lsn)?;
-            let seg =
-                read_segment_placed(path.path(), &mut buf, (&h, lsn), &mut place, &mut |_, _| {
-                    Ok(())
-                })?;
+            let seg = read_segment_placed(
+                path.path(),
+                &mut buf,
+                (&h, lsn, None),
+                &mut place,
+                &mut |_, _| Ok(()),
+            )?;
             let rest = kept.get(i + 1..).unwrap_or_default();
             if seg.seal.end.pos == pos {
                 // It ends at the place: the next begins there, or the
@@ -1234,7 +1292,7 @@ pub fn prune_archive(
         let seg = read_segment_placed(
             path.path(),
             &mut buf,
-            (&h, lsn),
+            (&h, lsn, None),
             &mut place,
             &mut |eh, entry| {
                 archive::each_link(entry, eh, |l| links.add(l.id))?;

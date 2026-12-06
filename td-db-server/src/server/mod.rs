@@ -27,6 +27,8 @@ pub(crate) use archiver::FAIL_SEGMENT_SYNC;
 #[cfg(test)]
 pub(crate) use archiver::{ARCHIVER_BYTES, PAUSE};
 #[cfg(test)]
+pub(crate) use conn::{PAUSED_FLAGS, PAUSE_FLAGS};
+#[cfg(test)]
 pub(crate) use serve::{budget_limit, AUDIT_BYTES};
 pub use serve::{serve, Exit, Fail, Options, Where};
 pub(crate) use writer::EXEC_BYTES;
@@ -465,6 +467,16 @@ impl Hub<'_> {
         self.roles_in.wake();
         self.admin_in.wake();
         self.wake.poke();
+    }
+
+    /// Whether this server's archive is the one a test watches: its
+    /// failure hooks act on that server alone.
+    #[cfg(test)]
+    pub(crate) fn watched(&self) -> bool {
+        self.archive
+            .dir
+            .as_ref()
+            .is_some_and(crate::archive::watched)
     }
 
     pub(crate) fn writer_done(&self) -> bool {

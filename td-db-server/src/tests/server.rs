@@ -267,6 +267,8 @@ fn stop_quietly(run: &Path, done: impl Fn() -> bool) {
 /// store then serves again.
 #[test]
 fn a_failed_assertion_while_served_stops_the_server() {
+    // A server of the process's: none runs beside a test's hooks.
+    let _serial = super::hooks();
     let dir = td_fs::TempDir::new_in(&short_root().unwrap(), "tdsf").unwrap();
     let store = dir.path().join("store");
     let run = dir.path().join("run");
@@ -293,6 +295,9 @@ fn a_failed_assertion_while_served_stops_the_server() {
 
 #[test]
 fn a_failed_builder_cancels_its_begin_and_a_cancel_reads_the_store() {
+    // `FAIL_BUILDER` has no archive to be scoped to: no other server
+    // runs while it may be armed.
+    let _serial = super::hooks();
     // Short and private: `TMPDIR` may be neither under a check run.
     let dir = td_fs::TempDir::new_in(&short_root().unwrap(), "tdsv").unwrap();
     let store = dir.path().join("store");
@@ -396,6 +401,73 @@ fn link(c: &mut Client<'_, Sock>, epoch: [u8; 16], row: u32, id: &[u8; 32]) -> b
     )
 }
 
+/// The failure hooks act on the archive a test watches alone: armed,
+/// every one, while another directory is watched, a server of its own
+/// archive uploads into it, copies its log and stops as if none were.
+#[test]
+fn hooks_armed_for_another_archive_are_not_seen() {
+    let dir = td_fs::TempDir::new_in(&short_root().unwrap(), "tdho").unwrap();
+    let (store, run) = (dir.path().join("s"), dir.path().join("r"));
+    let parent = dir.path().join("a");
+    std::fs::create_dir(&run).unwrap();
+    td_fs::private_dir(&parent).unwrap();
+    file::create(
+        &store,
+        &NewStore {
+            size: 64 << 20,
+            log_bytes: 1 << 20,
+            schema: Some(VB.as_bytes()),
+        },
+    )
+    .unwrap();
+    let on = crate::archive::enable(&store, &parent).unwrap();
+    let extra = format!("archive {}\n", parent.display());
+    let _serial = super::hooks();
+    let other = crate::archive::At::of(&dir.path().join("elsewhere"), b"", b"").unwrap();
+    let _watch = Watch::on(other);
+    let _hooks = [
+        &crate::archive::FAIL_TEE,
+        &crate::server::FAIL_GENERATION,
+        &crate::server::FAIL_SEGMENT_SYNC,
+        &crate::server::PAUSE_FLAGS,
+        &PAUSE,
+    ]
+    .map(Hook::armed);
+    served_with(&store, &run, &extra, || {
+        let b = Budget::new(16 << 20).unwrap();
+        let s = Schema::parse(VB.as_bytes(), &b).unwrap();
+        let stream = UnixStream::connect(run.join("app/socket")).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut c = Client::new(Sock(stream), &s, &b).unwrap();
+        let epoch = c.hello(&digest(VB.as_bytes()), "t").unwrap().store_epoch;
+        let data = [5u8; 40_000];
+        let id = upload(&mut c, &data).unwrap();
+        assert!(link(&mut c, epoch, 1, &id));
+        let mut a = admin(&run);
+        let until = Instant::now() + Duration::from_secs(10);
+        while stat_of(&stats(&mut a), "archive_behind_bytes") != 0 {
+            assert!(Instant::now() < until, "never copied");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(stat_of(&stats(&mut a), "archive_stalled"), 0);
+    });
+    let r = crate::archive::verify_archive(on.dir.path(), &mut |_| true).unwrap();
+    assert_eq!((r.links, r.findings), (1, 0));
+    // None was taken by this server: each still armed for its own.
+    for h in [
+        &crate::archive::FAIL_TEE,
+        &crate::server::FAIL_GENERATION,
+        &crate::server::FAIL_SEGMENT_SYNC,
+        &crate::server::PAUSE_FLAGS,
+        &PAUSE,
+    ] {
+        assert!(h.load(Ordering::SeqCst));
+    }
+    assert!(!crate::server::PAUSED_FLAGS.load(Ordering::SeqCst));
+}
+
 /// Under an archive an upload's bytes are its blob's file in the
 /// archive, synced, when its ticket is answered (DESIGN.md §17); one
 /// whose copy fails is answered `Busy`, its ticket dropped with its
@@ -421,9 +493,9 @@ fn an_upload_is_in_the_archive_before_its_ticket_or_busy() {
     let on = crate::archive::enable(&store, &parent).unwrap();
     let epoch_dir = on.dir.path().to_path_buf();
     let extra = format!("archive {}\n", parent.display());
-    let _serial = super::ARCHIVE_HOOKS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _serial = super::hooks();
+    // The hooks act on this server's archive alone.
+    let _watch = Watch::on(on.dir);
     let blob_file = |id: &[u8; 32]| {
         epoch_dir.join(std::str::from_utf8(&td_db::archive::blob_name(id)).unwrap())
     };
@@ -584,9 +656,9 @@ fn a_failed_directory_sync_after_a_segments_rename_is_retried() {
     let on = crate::archive::enable(&store, &parent).unwrap();
     let extra = format!("archive {}\n", parent.display());
     let mut last = 0;
-    let _serial = super::ARCHIVE_HOOKS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _serial = super::hooks();
+    // The hooks act on this server's archive alone.
+    let _watch = Watch::on(on.dir);
     served_with(&store, &run, &extra, || {
         let mut a = admin(&run);
         let b = Budget::new(16 << 20).unwrap();
@@ -710,9 +782,9 @@ fn a_stalled_archive_holds_the_ring_and_writes_wait_for_it() {
     let on = crate::archive::enable(&store, &parent).unwrap();
     let extra = format!("archive {}\n", parent.display());
     let mut last = 0;
-    let _serial = super::ARCHIVE_HOOKS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _serial = super::hooks();
+    // The hooks act on this server's archive alone.
+    let _watch = Watch::on(on.dir);
     served_with(&store, &run, &extra, || {
         let mut a = admin(&run);
         let b = Budget::new(16 << 20).unwrap();
@@ -816,13 +888,18 @@ fn the_budget_is_the_documented_one() {
 /// in the archive, and the copy's temporary is gone.
 #[test]
 fn an_upload_open_at_the_end_is_removed_under_the_archives_lock() {
-    for failed in [false, true] {
-        upload_open_at_the_end(failed);
+    for (failed, paused) in [(false, false), (true, false), (false, true)] {
+        upload_open_at_the_end(failed, paused);
     }
 }
 
-fn upload_open_at_the_end(failed: bool) {
-    use crate::archive::TEE_DROPS;
+/// An upload open as the server stops, or fails, has its copy removed
+/// with the archive's lock held, and at a stop before the archiver's
+/// drain: `paused`, the connection's thread waits between its loads of
+/// the hub's flags until the generation has ended, as one preempted
+/// there would, and still closes its slot.
+fn upload_open_at_the_end(failed: bool, paused: bool) {
+    use crate::archive::{TEE_DROPS, TEE_LATE};
     let dir = td_fs::TempDir::new_in(&short_root().unwrap(), "tdul").unwrap();
     let (store, run) = (dir.path().join("s"), dir.path().join("r"));
     let parent = dir.path().join("a");
@@ -838,13 +915,8 @@ fn upload_open_at_the_end(failed: bool) {
     )
     .unwrap();
     let on = crate::archive::enable(&store, &parent).unwrap();
-    let _serial = super::ARCHIVE_HOOKS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _serial = super::hooks();
     let watch = Watch::on(on.dir);
-    for n in &TEE_DROPS {
-        n.store(0, Ordering::SeqCst);
-    }
     let uploads_left = || {
         std::fs::read_dir(on.dir.path())
             .unwrap()
@@ -870,6 +942,8 @@ fn upload_open_at_the_end(failed: bool) {
     // Armed, if at all, while the upload is open: reset only once the
     // server has ended, as an unwinding assertion resets it.
     let fail = Hook::unarmed(&crate::server::FAIL_GENERATION);
+    let pause = Hook::unarmed(&crate::server::PAUSE_FLAGS);
+    let paused_at = Hook::unarmed(&crate::server::PAUSED_FLAGS);
     let (exit, c) = serving(&opts, || {
         let stream = UnixStream::connect(run.join("app/socket")).unwrap();
         stream
@@ -886,6 +960,15 @@ fn upload_open_at_the_end(failed: bool) {
             assert!(Instant::now() < until, "no copy begun");
             std::thread::sleep(Duration::from_millis(5));
         }
+        // The upload's thread past its first load before the stop.
+        if paused {
+            pause.arm();
+            let until = Instant::now() + Duration::from_secs(10);
+            while !crate::server::PAUSED_FLAGS.load(Ordering::SeqCst) {
+                assert!(Instant::now() < until, "never paused");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         if failed {
             fail.arm();
         } else {
@@ -894,11 +977,13 @@ fn upload_open_at_the_end(failed: bool) {
         // Open, the upload with it, until the server has ended.
         c
     });
-    drop((c, fail, watch));
+    drop((c, fail, pause, paused_at));
+    let late = TEE_LATE.load(Ordering::SeqCst);
+    drop(watch);
     let want = if failed { Exit::Failed } else { Exit::Stopped };
     assert_eq!(exit, want);
     let unlocked = TEE_DROPS[0].load(Ordering::SeqCst);
     let locked = TEE_DROPS[1].load(Ordering::SeqCst);
-    assert_eq!((unlocked, locked), (0, 1));
+    assert_eq!((unlocked, locked, late), (0, 1, 0), "paused {paused}");
     assert_eq!(uploads_left(), 0);
 }

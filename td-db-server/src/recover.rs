@@ -255,11 +255,13 @@ fn replay(
         let path = segment_at(dir, lsn)?;
         let mut short: Option<Short> = None;
         // The place is checked before an entry is given here, and none
-        // is once it is found not held: no target stops short of it.
+        // is once it is found not held: no target stops short of it. A
+        // segment that does not begin where the one before ends is
+        // refused as missing before any of its entries replays.
         let seg = read_segment_placed(
             path.path(),
             &mut buf,
-            (h, lsn),
+            (h, lsn, before),
             &mut place,
             &mut |eh: &EntryHeader, entry| {
                 if p.done || cut.is_some() || short.is_some() {
@@ -304,12 +306,6 @@ fn replay(
                 "the archive does not hold the backup's place in its log",
             ));
         }
-        if before.is_some_and(|b| b != seg.header.first) {
-            return Err(refused(
-                "a segment missing: one does not begin where the one before it ends",
-            )
-            .into());
-        }
         if let Some(m) = cut {
             return Err(refused(m).into());
         }
@@ -333,7 +329,7 @@ fn replay(
 
 /// The archive's epoch directory for the backup: `dir` itself when it
 /// holds a header, else the epoch's under it.
-fn archive_of(
+pub(crate) fn archive_of(
     dir: &Path,
     store_id: &[u8; 16],
     epoch: &[u8; 16],
@@ -343,7 +339,7 @@ fn archive_of(
     // directory itself.
     crate::archive::check_dir(dir, "the archive's directory is missing")?;
     let own = crate::archive::At::of(dir, HEADER, b"").ok_or(refused("a path past 1 KiB"))?;
-    if std::fs::symlink_metadata(own.path()).is_ok() {
+    if crate::archive::present(own.path(), "look at the archive's header")? {
         return crate::archive::At::of(dir, b"", b"").ok_or(refused("a path past 1 KiB"));
     }
     let e = epoch_dir(dir, store_id, epoch)?;

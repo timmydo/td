@@ -7,8 +7,14 @@ mod archive;
 mod server;
 
 /// Held by the tests that set the archive's failure hooks, and those the
-/// hooks would fail: they are the process's.
+/// hooks would fail: they are the process's. Every test that serves
+/// holds it too, so no server runs beside one whose hook is armed.
 static ARCHIVE_HOOKS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// [`ARCHIVE_HOOKS`], held, though a test that held it before failed.
+fn hooks() -> std::sync::MutexGuard<'static, ()> {
+    ARCHIVE_HOOKS.lock().unwrap_or_else(|p| p.into_inner())
+}
 
 /// A failure hook of the process's, armed while this is held and reset
 /// when it is dropped, by an unwinding assertion's too: no later test
@@ -44,7 +50,15 @@ impl Drop for Hook {
 pub(crate) struct Watch;
 
 impl Watch {
+    /// Watched from now, nothing counted yet.
     pub(crate) fn on(dir: crate::archive::At) -> Self {
+        use std::sync::atomic::Ordering;
+        crate::archive::TEE_DRAINED.store(false, Ordering::SeqCst);
+        crate::archive::TEE_LATE.store(0, Ordering::SeqCst);
+        crate::server::PAUSED_FLAGS.store(false, Ordering::SeqCst);
+        for n in &crate::archive::TEE_DROPS {
+            n.store(0, Ordering::SeqCst);
+        }
         *crate::archive::TEE_WATCH
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(dir);
@@ -57,6 +71,7 @@ impl Drop for Watch {
         *crate::archive::TEE_WATCH
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = None;
+        crate::archive::TEE_DRAINED.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -65,7 +80,7 @@ impl Drop for Watch {
 #[test]
 fn a_hook_is_reset_when_an_assertion_fails() {
     use std::sync::atomic::Ordering;
-    let _serial = ARCHIVE_HOOKS.lock().unwrap_or_else(|p| p.into_inner());
+    let _serial = hooks();
     let dir = crate::archive::At::of(Path::new("/a"), b"", b"").unwrap();
     let r = std::panic::catch_unwind(|| {
         let _tee = Hook::armed(&crate::archive::FAIL_TEE);

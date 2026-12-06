@@ -54,11 +54,18 @@ pub(crate) fn run<'d>(
     admin: bool,
 ) {
     loop {
+        // `ending` before `running`: a stop clears `running` before it
+        // ends the generation, so an end seen here with `running` clear
+        // after is a stop's, and the slot is closed before the archiver
+        // drains; one seen with it set is a swap's, the slot kept.
+        let ending = hub.ending();
+        #[cfg(test)]
+        between_flags(hub, admin, slot);
         if !hub.running() {
             close(hub, i, &mut lock(slot).conn.st);
             return;
         }
-        if hub.ending() {
+        if ending {
             return;
         }
         let has = lock(slot).conn.st.stream.is_some();
@@ -93,6 +100,33 @@ pub(crate) fn run<'d>(
                 }
             }
         }
+    }
+}
+
+/// Set by a test: the thread of a role slot holding an upload's copy,
+/// in a server of the archive the test watches, waits between its two
+/// loads of the hub's flags, saying so in `PAUSED_FLAGS`, until the
+/// generation ends (at most 20 s), as one preempted there would.
+#[cfg(test)]
+pub(crate) static PAUSE_FLAGS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+pub(crate) static PAUSED_FLAGS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+fn between_flags(hub: &Hub<'_>, admin: bool, slot: &Mutex<Slot<'_, '_>>) {
+    if admin
+        || !hub.watched()
+        || !PAUSE_FLAGS.load(Ordering::SeqCst)
+        || lock(slot).conn.st.tee.is_none()
+    {
+        return;
+    }
+    PAUSED_FLAGS.store(true, Ordering::SeqCst);
+    let until = Instant::now() + Duration::from_secs(20);
+    while !hub.ending() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 

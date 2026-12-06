@@ -3254,7 +3254,11 @@ archiver, one thread holding the directory's `flock`, copies what the
 writer has made durable. The server holds the lock too, to its end:
 past the archiver's drain or failure, until the connection slots are
 dropped, since a slot a connection left as its generation ended may
-hold an upload's unfinished copy, whose temporary is removed then.
+hold an upload's unfinished copy, whose temporary is removed then. At
+an orderly stop every connection's slot is closed, its upload's copy
+removed and its snapshot, hold and upload dropped, before the archiver
+drains: a connection's thread reads the generation's end before
+whether the server runs, and a stop clears the latter first.
 The archiver reads the entries past its end from the ring as recovery
 reads them (either copy that verifies at that LSN in the store's
 epoch, and nothing at or past the durable end it was given, nor an
@@ -3327,8 +3331,9 @@ blob an entry links, its length, chunk hashes and SHA-256. A segment's
 header is held to its store, epoch and name before its entries are
 read (by every reader of segments): one of another archive is a
 finding, as one that does not read whole is, its entries and links not
-counted and the next segment not held to its end. Whatever keeps a
-linked blob from reading, its absence or any other error, is a finding
+counted, though a finding against a blob it linked before it broke
+is, and the next segment not held to its end. Whatever keeps a linked
+blob from reading, its absence or any other error, is a finding
 against that blob, and the segment linking it is still read whole and
 the next checked to continue it. A segment wholly before the start (a
 prune a crash stopped) is named and not read. Each finding is a line,
@@ -3345,7 +3350,8 @@ written says "standard output failed: nothing is made".
 
 `prune-archive` first holds the epoch directory to be private, as a
 server does, takes its lock (so no server holds it) and refuses while
-`running` is there, then takes the history's lock, `prune.lock`, alone
+`running` is there (a failure to look, other than its absence, is an
+I/O error), then takes the history's lock, `prune.lock`, alone
 (so no recovery reads the archive; one that does refuses the prune,
 which changes nothing): a server that stopped without draining may have
 linked blobs in log it has not yet copied. It reads the backup's place,
@@ -3381,9 +3387,11 @@ A crash after the header leaves segments before the start, which verify
 and recovery skip and the next prune removes.
 
 **Point-in-time recovery**: `recover` reads the backup whole, finds
-the archive (the epoch directory, or the one under `DIR`), takes the
-history's lock, `prune.lock`, shared and holds it to its end. Only a
-prune removes from an archive, and it takes that lock alone; a server
+the archive (the epoch directory, or the one under `DIR`, a failure
+to look for a header in `DIR` other than its absence an I/O error),
+takes the history's lock, `prune.lock`, shared and holds it to its
+end. Only a prune removes from an archive, and it takes that lock
+alone; a server
 only adds, each segment whole once named, and holds the directory's
 lock, not this one. So recoveries run beside each other and beside a
 server of the epoch, but not beside a prune: one refuses the recovery,
@@ -3439,8 +3447,9 @@ before it. It reads from the segment that begins at or holds the
 backup's place: those before it may be gone, and the first it reads is
 held to the archive's start only when it is the segment there or the
 place is before every segment. Each segment it reads is read whole,
-seal included, and must be the archive's and continue the one before;
-a segment missing,
+seal included, and must be the archive's and continue the one before,
+which its header is held to before any of its entries replays, so a
+segment missing is said as one; a segment missing,
 damaged, of another store or epoch, a blob missing or not its link's,
 or an archive that ends before the commit asked for refuses, leaving
 nothing. The store is synced, verified and published.
@@ -4575,15 +4584,24 @@ answer.
   by `archive-enable`'s check and by the configuration alike; a hook
   armed or a directory watched when an assertion fails is reset as it
   unwinds, and a failed assertion while served stops the server and
-  the store serves again; recovery grows its cache
+  the store serves again; the failure hooks act on the archive a test
+  watches alone, every one armed while another is watched leaving a
+  server of its own archive to upload, copy and stop as if none were
+  and none taken, and every test that serves or arms one holds one
+  lock; recovery grows its cache
   for `Busy("cache")` and `Busy("cache table")` alone; `remove_own`
-  reports a name it cannot look at, other than a missing one; a failed
+  reports a name it cannot look at, other than a missing one, and so
+  do a prune's look for `running` and a recovery's for a header in the
+  directory given it; a failed
   directory sync after a segment's rename is retried and the archiver
   goes on, the stop draining and the archive verifying whole; an
   enable again over its own header syncs the epoch directory; an
   upload open when the server stops, orderly or failed with its
   generation ended first, has its unfinished copy removed with the
-  epoch directory's lock still held; `verify-archive` whose report is
+  epoch directory's lock still held, and at an orderly stop before the
+  archiver drains, its connection's thread held between its loads of
+  the generation's end and the server's state as the stop comes;
+  `verify-archive` whose report is
   lost reads no blob past the header's line, nor one past the blob
   finding it could not write; the
   place check holds a backup at the archive's start, with and without
@@ -4605,7 +4623,12 @@ answer.
   re-sealed or another archive's file under its name, are each
   refused by `verify-archive` and by `recover`, which leaves nothing,
   another store's or epoch's segment `verify-archive`'s one finding,
-  the archive's next segment not held to its end;
+  the archive's next segment not held to its end; a truncated segment
+  and one without its seal, the segment linking a blob, count, in
+  `verify-archive`'s summary, the entries and links a missing one does,
+  and one without its seal whose blob is gone too counts the blob's
+  finding with its own; a missing segment after the
+  backup, replayed to the end, is said as a segment missing;
   `serve` refuses a configured archive the store does not have and an
   archived store configured without one, `archive-enable` and
   `archive-disable` refuse a served store, a second enable and a second
