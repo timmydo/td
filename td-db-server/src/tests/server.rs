@@ -796,8 +796,9 @@ fn a_stalled_archive_holds_the_ring_and_writes_wait_for_it() {
         let mut c = Client::new(Sock(stream), &s, &b).unwrap();
         let epoch = c.hello(&digest(V1.as_bytes()), "t").unwrap().store_epoch;
         let st = c.statement("put").unwrap();
-        // One connection's `put`: committed, or refused `Busy`.
-        let mut put_on = |id: u32| {
+        // One connection's `put`: committed at its sequence, or refused
+        // `Busy`.
+        let mut put_on = |id: u32| -> Option<u64> {
             let mut op_id = [0u8; 16];
             td_primitives::random::fill(&mut op_id).unwrap();
             let h = TxnHead {
@@ -815,12 +816,15 @@ fn a_stalled_archive_holds_the_ring_and_writes_wait_for_it() {
                 args: &args,
             }];
             let o = c.txn(&h, &calls);
-            let committed = matches!(o, Outcome::Committed { .. });
             let busy = matches!(o, Outcome::Refused(Refusal::Busy));
-            assert!(committed || busy, "{o:?}");
+            let committed = match o {
+                Outcome::Committed { commit_seq, .. } => Some(commit_seq),
+                _ => None,
+            };
+            assert!(committed.is_some() || busy, "{o:?}");
             committed
         };
-        assert!(put_on(1));
+        assert!(put_on(1).is_some());
         let pause = Hook::armed(&PAUSE);
         let until = Instant::now() + Duration::from_secs(5);
         while stat_of(&stats(&mut a), "archive_stalled") == 0 {
@@ -832,12 +836,12 @@ fn a_stalled_archive_holds_the_ring_and_writes_wait_for_it() {
         // more, a checkpoint's while later or not.
         let mut id = 2;
         loop {
-            while put_on(id) {
+            while put_on(id).is_some() {
                 id += 1;
                 assert!(id < 5_000, "the ring never filled");
             }
             std::thread::sleep(Duration::from_millis(300));
-            if !put_on(id) {
+            if put_on(id).is_none() {
                 break;
             }
             id += 1;
@@ -848,14 +852,18 @@ fn a_stalled_archive_holds_the_ring_and_writes_wait_for_it() {
             "refused before the ring was full: {t}"
         );
         std::thread::sleep(Duration::from_millis(300));
-        assert!(!put_on(id));
+        assert!(put_on(id).is_none());
         drop(pause);
         let until = Instant::now() + Duration::from_secs(10);
-        while !put_on(id) {
+        // The last commit's own sequence: the stats' counter is published
+        // after the writer's maintenance, so a sample may not have it yet.
+        last = loop {
+            if let Some(seq) = put_on(id) {
+                break seq;
+            }
             assert!(Instant::now() < until, "never went on");
             std::thread::sleep(Duration::from_millis(20));
-        }
-        last = stat_of(&stats(&mut a), "commit_seq");
+        };
     });
     let r = crate::archive::verify_archive(on.dir.path(), &mut |_| true).unwrap();
     assert_eq!((r.findings, r.end.pos.seq), (0, last), "{r:?}");

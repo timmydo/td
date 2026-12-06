@@ -3344,8 +3344,12 @@ fn archive_commands_fail_when_their_report_cannot_be_written() {
     assert!(st.success() && out.contains("was not archived"), "{out}");
     let dir = enable(&f, parent.path());
     configure(&f, &format!("archive {}\n", parent.path().display()));
+    // A session's segment, then a backup where the next begins: the
+    // prune then moves the archive's start, whatever a segment holds.
     let child = f.start();
     puts(&f, 0, 10, 1);
+    assert!(f.stop(child).success());
+    let child = f.start();
     let base = f.store.with_file_name("base");
     backup(&f, &base);
     puts(&f, 100, 10, 1);
