@@ -154,6 +154,12 @@ pub const BINDINGS: &[Binding] = &[
         help: "Save the document into the Downloads the human granted td-web.",
     },
     Binding {
+        name: "forget-cookies",
+        chord: Some("C-S-Delete"),
+        arguments: "",
+        help: "Forget every cookie the session keeps; the status row says how many.",
+    },
+    Binding {
         name: "body-face",
         chord: Some("F8"),
         arguments: "",
@@ -602,6 +608,25 @@ mod tests {
         for binding in BINDINGS {
             assert!(help.contains(binding.name), "{}", binding.name);
         }
+    }
+
+    /// The seam's `forget-cookies` forgets them as the key does: the
+    /// next request sends none.
+    #[test]
+    fn forget_cookies_is_the_keys_action() {
+        let headers = [("content-type", "text/plain"), ("set-cookie", "a=1")];
+        let table = std::sync::Arc::new(
+            Table::default()
+                .reply("https://example.org/", 200, &headers, b"set")
+                .page("https://example.org/next", "text/plain", "next"),
+        );
+        let mut app = crate::app::tests::app_over(table.clone());
+        open(&mut app, "https://example.org/");
+        let reply = ask(&mut app, "1\t4\taction\tforget-cookies");
+        assert_eq!(body(&reply), "changed");
+        assert_eq!(app.status_text(), "forgot 1 cookie");
+        open(&mut app, "https://example.org/next");
+        assert_eq!(table.sent().last().unwrap().1, "");
     }
 
     /// The page's words read back apart: the painter draws each space,

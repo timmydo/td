@@ -334,6 +334,21 @@ impl Jar {
         Ok(())
     }
 
+    /// Forgets every cookie, its text given back to the term and its
+    /// places kept: how many there were, expired ones among them.
+    pub fn clear(&mut self) -> usize {
+        let had = self.cookies.len();
+        self.cookies.clear();
+        had
+    }
+
+    /// Forgets every cookie, as `clear`: how many were live at `now`,
+    /// the expired not counted.
+    pub fn forget(&mut self, now: u64) -> usize {
+        self.purge(now);
+        self.clear()
+    }
+
     /// The budget's bytes not yet charged.
     fn room(&self) -> usize {
         self.budget.limit().saturating_sub(self.budget.used())
@@ -416,6 +431,17 @@ impl Cookies {
         if let Ok(mut jar) = self.jar.lock() {
             // A refused header is left empty, no cookie marked used.
             let _ = jar.header(url, context, now(), out);
+        }
+    }
+
+    /// Forgets every cookie the jar keeps (`Ctrl+Shift+Delete`): how many
+    /// there were. A jar a fetch left by a panic is emptied too, and
+    /// still sends and keeps nothing more.
+    pub fn forget(&self) -> usize {
+        match self.jar.lock() {
+            Ok(mut jar) => jar.forget(now()),
+            // Half made, perhaps: dropped, never read.
+            Err(poisoned) => poisoned.into_inner().clear(),
         }
     }
 
@@ -1621,6 +1647,56 @@ mod tests {
         assert!(Cookies::shared(&tight, &headers).is_err());
         let room = Budget::new(TERM).unwrap();
         assert!(Cookies::shared(&room, &headers).is_ok());
+    }
+
+    /// Forgetting counts only the cookies live at its time: the expired
+    /// go uncounted.
+    #[test]
+    fn forget_counts_only_the_live() {
+        let mut jar = jar();
+        set(&mut jar, "https://example.org/", "a=1; Max-Age=1");
+        set(&mut jar, "https://example.org/", "b=2; Max-Age=10");
+        set(&mut jar, "https://example.org/", "c=3");
+        assert_eq!(jar.forget(NOW + 2), 2);
+        assert!(jar.cookies.is_empty());
+    }
+
+    /// Forgetting empties the jar, gives its cookies' text back to its
+    /// term and keeps its places, so cookies are kept again after; it
+    /// says how many went. A poisoned jar is emptied too, and still sends
+    /// nothing.
+    #[test]
+    fn forget_empties_the_jar_and_says_how_many() {
+        let term = Budget::new(TERM).unwrap();
+        let cookies = Cookies::shared(&term, &Budget::new(HEADERS).unwrap()).unwrap();
+        let empty = term.used();
+        let home = url("https://example.org/");
+        let lines = [
+            ("set-cookie".to_string(), "a=1".to_string()),
+            ("set-cookie".to_string(), "b=2".to_string()),
+        ];
+        cookies.keep(&home, &lines);
+        cookies.keep(&url("https://other.example/"), &lines);
+        assert!(term.used() > empty);
+        assert_eq!(cookies.forget(), 4);
+        assert_eq!(term.used(), empty, "their text given back, the places kept");
+        assert_eq!(cookies.forget(), 0);
+        let mut out = cookies.header_buffer().unwrap();
+        cookies.header(&home, Context::SameSite, &mut out);
+        assert_eq!(out.as_str(), "");
+        cookies.keep(&home, &lines);
+        cookies.header(&home, Context::SameSite, &mut out);
+        assert_eq!(out.as_str(), "a=1; b=2", "kept again after");
+        let poisoned = std::panic::catch_unwind(|| {
+            let _jar = cookies.jar.lock().unwrap();
+            panic!("a fetch ended holding the jar");
+        });
+        assert!(poisoned.is_err());
+        assert_eq!(cookies.forget(), 2);
+        assert!(cookies.jar.lock().is_err(), "still poisoned");
+        assert_eq!(term.used(), empty, "its text given back");
+        cookies.header(&home, Context::SameSite, &mut out);
+        assert_eq!(out.as_str(), "");
     }
 
     /// A jar a fetch left by a panic, mid-store or mid-header, sends and

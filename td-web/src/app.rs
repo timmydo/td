@@ -2346,6 +2346,19 @@ impl App {
         }
     }
 
+    /// Forgets every cookie the session keeps (DESIGN.md §6, "Cookies"),
+    /// and says how many went.
+    fn forget_cookies(&mut self) {
+        self.message = match self.cookies.forget() {
+            0 => Some(Cow::Borrowed("no cookies to forget")),
+            1 => Some(Cow::Borrowed("forgot 1 cookie")),
+            many => Some(
+                said(format_args!("forgot {many} cookies"))
+                    .map_or(Cow::Borrowed("forgot every cookie"), Cow::Owned),
+            ),
+        };
+    }
+
     fn key(&mut self, chord: &str, clipboard: &mut dyn Clipboard) {
         match chord {
             "C-l" | "F6" => {
@@ -2363,6 +2376,7 @@ impl App {
             "C-f" => return self.open_find(),
             "C-c" => return self.copy(clipboard),
             "C-s" => return self.save(td_alloc::Alloc::UNLIMITED),
+            "C-S-Delete" => return self.forget_cookies(),
             "F8" => return self.toggle_body(),
             "F9" => return self.toggle_styles(),
             _ => {}
@@ -2861,6 +2875,7 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
         "copy the selection, else the link's or page's address",
     ),
     ("Ctrl+S", "save the document in Downloads"),
+    ("Ctrl+Shift+Delete", "forget every cookie"),
     ("F8", "body text in Sans or Serif"),
     ("F9", "the page without its own styles, or with them"),
     ("Ctrl+Q, Ctrl+W", "close"),
@@ -3328,7 +3343,7 @@ mod tests {
     /// The window over `fetcher`, its pages waiting for their sheets
     /// longer than any test but one about lateness takes, even in a debug
     /// build on a loaded host.
-    fn app_over(fetcher: Arc<dyn Fetcher>) -> App {
+    pub(super) fn app_over(fetcher: Arc<dyn Fetcher>) -> App {
         let mut app = App::new(fetcher, surface(800), None).unwrap();
         app.style_wait = std::time::Duration::from_secs(60);
         app
@@ -4108,6 +4123,51 @@ mod tests {
         wait(&mut app, |app| app.slots.out() == 0);
         typed(&mut app, "example.org/next");
         assert_eq!(gate.table.sent().last().unwrap().1, "", "p=1 not kept");
+    }
+
+    /// Ctrl+Shift+Delete forgets every cookie, wherever the focus is,
+    /// and the status row says how many; the next request sends none,
+    /// and cookies are kept again after.
+    #[test]
+    fn ctrl_shift_delete_forgets_every_cookie() {
+        let one = [("content-type", "text/plain"), ("set-cookie", "o=1")];
+        let table = Arc::new(cookie_sites().reply("https://example.org/one", 200, &one, b"one"));
+        let mut app = app_over(table.clone());
+        assert_eq!(app.focus, Focus::Address);
+        key(&mut app, "C-S-Delete");
+        assert_eq!(app.status_text(), "no cookies to forget");
+        // From the page.
+        typed(&mut app, "example.org/");
+        assert_eq!(app.focus, Focus::Page);
+        key(&mut app, "C-S-Delete");
+        assert_eq!(app.status_text(), "forgot 2 cookies");
+        typed(&mut app, "example.org/next");
+        assert_eq!(table.sent().last().unwrap().1, "");
+        // From the address row, one.
+        typed(&mut app, "example.org/one");
+        key(&mut app, "C-l");
+        assert_eq!(app.focus, Focus::Address);
+        key(&mut app, "C-S-Delete");
+        assert_eq!(app.status_text(), "forgot 1 cookie");
+        // From the find row, its text untouched; with no room to say how
+        // many, it still says what it did.
+        typed(&mut app, "example.org/");
+        key(&mut app, "C-f");
+        assert_eq!(app.focus, Focus::Find);
+        key(&mut app, "x");
+        assert_eq!(app.query.text(), "x");
+        td_alloc::with_reservation_limit(0, || key(&mut app, "C-S-Delete"));
+        assert_eq!(app.status_text(), "forgot every cookie");
+        assert_eq!(app.focus, Focus::Find);
+        assert_eq!(app.query.text(), "x");
+        typed(&mut app, "example.org/next");
+        assert_eq!(table.sent().last().unwrap().1, "");
+        typed(&mut app, "example.org/");
+        typed(&mut app, "example.org/next");
+        assert_eq!(table.sent().last().unwrap().1, "s=1; l=1", "kept again");
+        assert!(BROWSER_KEYS
+            .iter()
+            .any(|(keys, _)| *keys == "Ctrl+Shift+Delete"));
     }
 
     /// Answers from a table, stopping the save `state` once asked.

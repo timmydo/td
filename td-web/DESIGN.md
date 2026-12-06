@@ -627,7 +627,11 @@ specifies one, with the four decisions the user took (2026-12-05):
   site sends none and keeps none of its `set-cookie`. With no script
   td-web shows nothing a third party's cookie serves.
 - **One key forgets them all.** `Ctrl+Shift+Delete` (Firefox's clearing
-  key, bound to nothing here) will empty the jar; clearing one site's
+  key) empties the jar wherever the focus is, its places kept, and the
+  status row says how many cookies went ("forgot 3 cookies", or "no
+  cookies to forget", the expired not counted); a jar a panicked fetch
+  poisoned is emptied too and still sends and keeps nothing. A fetch
+  already out may still keep what its answer sets. Clearing one site's
   cookies is later.
 
 The jar reads a `set-cookie` value as 6265bis §5.6 does and keeps it as
@@ -779,6 +783,7 @@ its URL, then ` - td-web`.
 | `Escape` (page) | stop loading, else the page's pictures still to come (§10, "Subresources"), else a save still fetching (§5), else clear the focused link, find's marks and the selection |
 | `Ctrl+C` | copy the address or find row's selection while it has focus, else the page's selection, else the focused link's URL, else the page's |
 | `Ctrl+S` | save the document into Downloads (§5, "Saving") |
+| `Ctrl+Shift+Delete` | forget every cookie (§6, "Cookies") |
 | `F8` | body text in Noto Sans or Noto Serif, for this run |
 | `F9` | the page without its own styles, or with them (§10, "Without the page's styles") |
 | `Ctrl+Q`, `Ctrl+W` | close |
@@ -905,7 +910,7 @@ prints the action table.
   means where the focus is: `address`, `back`, `forward`, `reload`,
   `stop`, `next-link`, `previous-link`, `follow`, `find`, `page-down`,
   `page-up`, `top`, `bottom`, `select-all`, `copy`, `save`,
-  `body-face`, `page-styles` and `close`. The seam's inputs reach no
+  `forget-cookies`, `body-face`, `page-styles` and `close`. The seam's inputs reach no
   clipboard, so a copy through it is refused and the status row says
   so; a paste is not one of its inputs.
 - **Inputs.** A key, a press and a release go through the window's own
@@ -3274,13 +3279,13 @@ increments 7's and 8's runs for the corpus, the slowest page made in
 What a document browser of NetSurf's or Dillo's reach needs, roughly in
 order; each is its own design amendment when it starts:
 
-- **Foundations.** The cookie jar (§6, "Cookies"), in increments: the
-  jar itself; navigations, their redirect hops and saves sending and
-  keeping its cookies; subresources of the page's own site sending
-  them, another site's none (all three built); and
-  `Ctrl+Shift+Delete` forgetting them all. Later, a pinned public
-  suffix list letting a parent domain's cookie reach its hosts, and
-  clearing one site's cookies. Then forms; more concurrent fetches.
+- **Foundations.** The cookie jar (§6, "Cookies") is built: the jar;
+  navigations, their redirect hops and saves sending and keeping its
+  cookies; subresources of the page's own site sending them, another
+  site's none; and `Ctrl+Shift+Delete` forgetting them all. Later, a
+  pinned public suffix list letting a parent domain's cookie reach its
+  hosts, and clearing one site's cookies. Then forms; more concurrent
+  fetches.
 - **Encodings.** A key choosing the encoding a page is decoded with
   (the HTML Standard's user override, kept with the page in the
   history); the XML declaration for `application/xhtml+xml`; Big5,
