@@ -36,6 +36,8 @@ pub struct Tree {
     rank: BudgetVec<u32>,
     /// Each node's nearest `a` or `area` with an `href`, itself included.
     link: BudgetVec<Option<NodeId>>,
+    /// Each node's `OFF` and, a fieldset's, `LEGEND` bits.
+    fieldset: BudgetVec<u8>,
     /// `style` elements whose type is CSS's and `<link rel=stylesheet>`s
     /// with an `href`, in tree order.
     sheets: BudgetVec<NodeId>,
@@ -76,6 +78,41 @@ impl From<BudgetError> for Refusal {
     fn from(_: BudgetError) -> Self {
         Self::Memory
     }
+}
+
+/// A node is disabled by a `fieldset disabled` above it (HTML §4.10.18.5).
+const OFF: u8 = 1;
+/// A fieldset's first `legend` child has been met.
+const LEGEND: u8 = 2;
+/// A `fieldset disabled`, marked as the walk meets it, so its children
+/// test a bit rather than its attributes.
+const DISABLING: u8 = 4;
+
+/// Whether `id`, a child of `parent` met in tree order, is disabled by a
+/// fieldset: as its parent is, or by its parent, a disabled fieldset,
+/// unless `id` is that fieldset's first `legend` child, which only the
+/// fieldsets above it disable. One lookup of each, so the walk stays
+/// linear.
+fn fieldset_disabled(
+    document: &Document,
+    fieldset: &mut BudgetVec<u8>,
+    parent: NodeId,
+    id: NodeId,
+) -> bool {
+    let Some(bits) = fieldset.get_mut(parent.index()) else {
+        return false;
+    };
+    let inherited = *bits & OFF != 0;
+    let disabling = *bits & DISABLING != 0;
+    if !disabling {
+        return inherited;
+    }
+    let legend = html_element(document, id).is_some_and(|e| e.name == "legend");
+    if legend && *bits & LEGEND == 0 {
+        *bits |= LEGEND;
+        return inherited;
+    }
+    true
 }
 
 fn html_element(document: &Document, id: NodeId) -> Option<&td_html::document::Element> {
@@ -312,6 +349,7 @@ impl Tree {
         let count = document.len();
         let mut rank = BudgetVec::filled(page, count, NONE)?;
         let mut link = BudgetVec::filled(page, count, None)?;
+        let mut fieldset = BudgetVec::filled(page, count, 0u8)?;
         let mut sheets = BudgetVec::new(page)?;
         let mut pictures = BudgetVec::new(page)?;
         let mut past = 0usize;
@@ -371,6 +409,17 @@ impl Tree {
             if foreign == Some(id) {
                 foreign = None;
             }
+            if let Some(parent) = node.and_then(|node| node.parent()) {
+                let off = fieldset_disabled(&document, &mut fieldset, parent, id);
+                if let Some(slot) = fieldset.get_mut(id.index()) {
+                    *slot |= u8::from(off) * OFF;
+                }
+            }
+            let disabling = html_element(&document, id)
+                .is_some_and(|e| e.name == "fieldset" && e.attribute("disabled").is_some());
+            if let Some(slot) = fieldset.get_mut(id.index()) {
+                *slot |= u8::from(disabling) * DISABLING;
+            }
             if let Some(slot) = link.get_mut(id.index()) {
                 *slot = own;
             }
@@ -385,6 +434,7 @@ impl Tree {
             source,
             rank,
             link,
+            fieldset,
             sheets,
             pictures,
             past,
@@ -422,8 +472,20 @@ impl Tree {
         self.link.get(id.index()).copied().flatten()
     }
 
-    /// A link's `href`, as written.
+    /// Whether a disabled `fieldset` above `id` disables it: `id` lies
+    /// outside that fieldset's first `legend` child.
+    pub fn fieldset_disabled(&self, id: NodeId) -> bool {
+        self.fieldset
+            .get(id.index())
+            .is_some_and(|&bits| bits & OFF != 0)
+    }
+
+    /// A link's `href`, as written; none for any other element, a form
+    /// control with an `href` among them.
     pub fn href(&self, link: NodeId) -> Option<&str> {
+        if self.link(link) != Some(link) {
+            return None;
+        }
         html_element(&self.document, link)?.attribute("href")
     }
 
@@ -942,7 +1004,8 @@ pub(crate) mod tests {
     fn ranks_follow_tree_order_and_links_reach_their_descendants() {
         let tree = tree(
             "<title> A \n  title\t</title><base href=/x/><base href=/y/>\
-             <p>a<a href=b><i>c</i></a><a name=n>d</a><a href=e id=f>g</a>",
+             <p>a<a href=b><i>c</i></a><a name=n>d</a><a href=e id=f>g</a>\
+             <input id=i href=h>",
         );
         assert_eq!(tree.title(), "A title");
         assert_eq!(tree.base(), Some("/x/"));
@@ -967,6 +1030,11 @@ pub(crate) mod tests {
         let anchor = tree.target("n").unwrap();
         assert!(tree.link(anchor).is_none(), "a name is no link");
         assert_eq!(tree.href(tree.target("f").unwrap()), Some("e"));
+        assert_eq!(
+            tree.href(tree.target("i").unwrap()),
+            None,
+            "a control's is no link's"
+        );
         assert!(tree.target("missing").is_none());
     }
 

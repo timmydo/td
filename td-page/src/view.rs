@@ -65,8 +65,11 @@ pub struct View {
     /// Scrolled down and across, in device pixels.
     pub y: i64,
     pub x: i64,
-    /// The focused link: its index among the laid links.
+    /// The focused link: its index in the view's ring (`ring`).
     pub focus: Option<usize>,
+    /// Form controls take focus as links do: the ring is the laid
+    /// focusables, not the links alone (td-web's, not td-mail's).
+    pub controls: bool,
     pub hits: Option<BudgetVec<Hit>>,
     /// The match last shown.
     pub at: usize,
@@ -84,6 +87,16 @@ fn extent(laid: &Laid, scale: i64) -> (i64, i64) {
 }
 
 impl View {
+    /// What focus steps over: the laid focusables, links and controls,
+    /// when the view takes controls, else the laid links.
+    pub fn ring<'a>(&self, laid: &'a Laid) -> &'a [(NodeId, u32)] {
+        if self.controls {
+            laid.focusables()
+        } else {
+            laid.links()
+        }
+    }
+
     pub fn hits(&self) -> &[Hit] {
         self.hits.as_ref().map_or(&[], |hits| hits.as_slice())
     }
@@ -132,15 +145,9 @@ impl View {
         let Some(line) = laid.lines().get(at) else {
             return;
         };
-        let s = pane.scale.max(1) as f64;
-        let top = (line.y * s).floor() as i64;
-        let bottom = ((line.y + line.height) * s).ceil() as i64;
-        if top < self.y {
-            self.y = top;
-        } else if bottom > self.y + pane.height() {
-            self.y = bottom - pane.height();
-        }
+        self.scroll_to(pane, line.y, line.height);
         if let Some(x) = x {
+            let s = pane.scale.max(1) as f64;
             let x = (x * s).round() as i64;
             let margin = pane.line;
             if x < self.x {
@@ -150,6 +157,38 @@ impl View {
             }
         }
         self.clamp(laid, pane);
+    }
+
+    /// Scrolls a box of the layout into the pane, down and across, its
+    /// top and its left first where it is taller or wider.
+    pub fn show_box(&mut self, laid: &Laid, pane: &Pane, b: td_layout::block::Rect) {
+        let s = pane.scale.max(1) as f64;
+        let top = (b.y * s).floor() as i64;
+        let bottom = ((b.y + b.height) * s).ceil() as i64;
+        if bottom - top > pane.height() {
+            self.y = top;
+        } else {
+            self.scroll_to(pane, b.y, b.height);
+        }
+        let left = (b.x * s).floor() as i64;
+        let right = ((b.x + b.width) * s).ceil() as i64;
+        if left < self.x || right - left > pane.width() {
+            self.x = left;
+        } else if right > self.x + pane.width() {
+            self.x = right - pane.width();
+        }
+        self.clamp(laid, pane);
+    }
+
+    fn scroll_to(&mut self, pane: &Pane, y: f64, height: f64) {
+        let s = pane.scale.max(1) as f64;
+        let top = (y * s).floor() as i64;
+        let bottom = ((y + height) * s).ceil() as i64;
+        if top < self.y {
+            self.y = top;
+        } else if bottom > self.y + pane.height() {
+            self.y = bottom - pane.height();
+        }
     }
 
     /// Scrolls `place` into the pane.
@@ -254,6 +293,13 @@ impl View {
         if !pane.rect.contains(x, y) {
             return None;
         }
+        // A block-level control is on no line: pointed at by its box.
+        if self.controls {
+            let (px, py) = self.point(pane, x, y);
+            if let Some(node) = laid.control_box_at(px, py) {
+                return self.index_of(laid, node);
+            }
+        }
         let (_, item) = self.spot(laid, measure, pane, x, y)?;
         let item = item?;
         let line = laid.lines().get(text::line_of(laid, item.start))?;
@@ -261,8 +307,12 @@ impl View {
             Piece::Text(i) => line.fragments.get(i).map(|f| f.node),
             Piece::Replaced(i) => line.replaced.get(i).map(|r| r.node),
         }?;
+        // A control is its own ring entry, before any link it is in.
+        if self.controls && crate::controls::is_control(laid.tree().document(), node) {
+            return self.index_of(laid, node);
+        }
         let link = laid.tree().link(node)?;
-        link_index(laid, link)
+        self.index_of(laid, link)
     }
 
     /// Steps the focused link forward or back in tree order, showing it;
@@ -271,7 +321,7 @@ impl View {
     /// A link's first line is not in tree order past a float's lines, so
     /// the links are scanned.
     pub fn step_link(&mut self, laid: &Laid, measure: &mut Measure, pane: &Pane, forward: bool) {
-        let links = laid.links();
+        let links = self.ring(laid);
         let count = links.len();
         if count == 0 {
             return;
@@ -291,7 +341,10 @@ impl View {
             (Some(at), false) => (at + count - 1) % count,
         };
         self.focus = Some(next);
-        if let Some(&(link, line)) = laid.links().get(next) {
+        if let Some(&(link, line)) = links.get(next) {
+            if let Some(border) = laid.control_box(link) {
+                return self.show_box(laid, pane, border);
+            }
             let place = first_place(laid, link, line as usize);
             match place {
                 Some(place) => self.reveal(laid, measure, pane, place),
@@ -342,13 +395,25 @@ impl View {
 
 /// A link's index among the laid links.
 pub fn link_index(laid: &Laid, link: NodeId) -> Option<usize> {
-    let rank = laid.tree().rank(link);
-    let links = laid.links();
-    let at = links.partition_point(|&(l, _)| laid.tree().rank(l) < rank);
-    links.get(at).filter(|(l, _)| *l == link).map(|_| at)
+    index_in(laid, laid.links(), link)
 }
 
-/// A link's first place: its first piece on the line it first lies on.
+/// `node`'s index in `ring`, a list in tree order.
+fn index_in(laid: &Laid, ring: &[(NodeId, u32)], node: NodeId) -> Option<usize> {
+    let rank = laid.tree().rank(node);
+    let at = ring.partition_point(|&(n, _)| laid.tree().rank(n) < rank);
+    ring.get(at).filter(|(n, _)| *n == node).map(|_| at)
+}
+
+impl View {
+    /// A link's or a control's index in the view's ring.
+    pub fn index_of(&self, laid: &Laid, node: NodeId) -> Option<usize> {
+        index_in(laid, self.ring(laid), node)
+    }
+}
+
+/// A link's or a control's first place: its first piece on the line it
+/// first lies on, a control's its own.
 pub fn first_place(laid: &Laid, link: NodeId, line: usize) -> Option<Place> {
     let line = laid.lines().get(line)?;
     text::items(laid, line).find_map(|item| {
@@ -356,7 +421,7 @@ pub fn first_place(laid: &Laid, link: NodeId, line: usize) -> Option<Place> {
             Piece::Text(i) => line.fragments.get(i).map(|f| f.node),
             Piece::Replaced(i) => line.replaced.get(i).map(|r| r.node),
         }?;
-        (laid.tree().link(node) == Some(link)).then_some(item.start)
+        (node == link || laid.tree().link(node) == Some(link)).then_some(item.start)
     })
 }
 
@@ -636,6 +701,135 @@ mod tests {
                 .all(|w| all.contains(w)),
             "{all}"
         );
+    }
+
+    /// A view taking controls steps through its links and its controls in
+    /// tree order, a block-level one among them and a disabled one not,
+    /// and a point on a control is it; one that does not steps through the links alone, as
+    /// td-mail's does.
+    #[test]
+    fn a_view_taking_controls_rings_them_with_the_links() {
+        // A page with no control keeps its links alone as its ring.
+        let plain = laid("<a href=/a>a</a> <a href=/b>b</a>");
+        assert!(
+            core::ptr::eq(plain.focusables(), plain.links()),
+            "no copy made"
+        );
+        let laid = laid(
+            "<body style=margin:0><p style=margin:0><a href=/a>first</a> \
+             <input id=f value=x> <input id=off disabled> <input id=v style=visibility:hidden> <select><option>o</select> <a href=/b>last</a>\
+             <input id=g style=display:block value=y><p>below",
+        );
+        let named = |node: NodeId| {
+            let document = laid.tree().document();
+            let element = document.node(node).and_then(|n| n.element()).unwrap();
+            element
+                .attribute("id")
+                .or(element.attribute("href"))
+                .unwrap_or(&element.name)
+        };
+        let ring: Vec<&str> = laid.focusables().iter().map(|&(n, _)| named(n)).collect();
+        assert_eq!(ring, ["/a", "f", "select", "/b", "g"]);
+        assert_eq!(laid.links().len(), 2);
+        let pane = pane();
+        let mut m = measure(WANT);
+        let mut view = View {
+            controls: true,
+            ..View::default()
+        };
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            view.step_link(&laid, &mut m, &pane, true);
+            seen.push(named(view.ring(&laid)[view.focus.unwrap()].0));
+        }
+        assert_eq!(seen, ["/a", "f", "select", "/b", "g", "/a"]);
+        // A point on the field is the field.
+        let r = &laid.lines()[0].replaced[0];
+        let window = |x: f64, y: f64| (pane.rect.x + pane.inset + x as i64, pane.rect.y + y as i64);
+        let (x, y) = window(r.x + 2.0, r.y + 2.0);
+        assert_eq!(view.link_at(&laid, &mut m, &pane, x, y), Some(1));
+        // Without controls, the links alone.
+        let mut links = View::default();
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            links.step_link(&laid, &mut m, &pane, true);
+            seen.push(named(links.ring(&laid)[links.focus.unwrap()].0));
+        }
+        assert_eq!(seen, ["/a", "/b", "/a"]);
+        assert_eq!(links.link_at(&laid, &mut m, &pane, x, y), None);
+    }
+
+    /// A block-level control is pointed at where it is drawn: not where
+    /// its parent's `overflow: hidden` clips it away, so the link drawn
+    /// there takes the point; and `Tab` scrolls it into the pane down and
+    /// across.
+    #[test]
+    fn a_block_level_control_is_pointed_at_where_drawn_and_shown_across() {
+        let laid = laid(
+            "<body style=margin:0><div style=overflow:hidden;height:20px>\
+             <div style=height:20px>h</div>\
+             <input id=hid style=display:block;height:40px;width:200px></div>\
+             <div style=margin:0><a href=/real>Click here</a></div>\
+             <div style=height:2000px></div>\
+             <input id=far style=display:block;margin-left:3000px;width:100px>",
+        );
+        let pane = pane();
+        let mut m = measure(WANT);
+        let mut view = View {
+            controls: true,
+            ..View::default()
+        };
+        let named = |at: usize| {
+            let document = laid.tree().document();
+            let (node, _) = view_ring(&laid)[at];
+            let element = document.node(node).and_then(|n| n.element()).unwrap();
+            element
+                .attribute("id")
+                .or(element.attribute("href"))
+                .unwrap()
+                .to_string()
+        };
+        let window = |x: f64, y: f64| (pane.rect.x + pane.inset + x as i64, pane.rect.y + y as i64);
+        // Under the clip: the hidden part's point is the link's.
+        let text = laid.lines().iter().find(|line| line.y >= 20.0).unwrap();
+        let (x, y) = window(text.fragments[0].x + 2.0, text.y + text.height / 2.0);
+        let at = view.link_at(&laid, &mut m, &pane, x, y).unwrap();
+        assert_eq!(named(at), "/real");
+        // On from the link: the control far down and across, shown.
+        view.focus = Some(at);
+        view.step_link(&laid, &mut m, &pane, true);
+        assert_eq!(view.focus.map(named).as_deref(), Some("far"));
+        let b = laid
+            .control_box(view_ring(&laid)[view.focus.unwrap()].0)
+            .unwrap();
+        assert!(view.x > 0 && view.y > 0, "({}, {})", view.x, view.y);
+        assert!(b.x as i64 >= view.x && (b.x + b.width) as i64 <= view.x + pane.width());
+        assert!(b.y as i64 >= view.y && (b.y + b.height) as i64 <= view.y + pane.height());
+    }
+
+    fn view_ring(laid: &Laid) -> &[(NodeId, u32)] {
+        laid.focusables()
+    }
+
+    /// Where two block-level controls overlap, the one painted last takes
+    /// the point; one laid but not shown over both takes none.
+    #[test]
+    fn overlapping_block_level_controls_give_the_point_to_the_last_painted() {
+        let laid = laid(
+            "<body style=margin:0>\
+             <input id=under style=display:block;width:200px;height:30px;margin:0>\
+             <input id=over style=display:block;width:100px;height:30px;margin-top:-30px>\
+             <input id=ghost style=display:block;width:200px;height:30px;margin-top:-30px;visibility:hidden>",
+        );
+        let document = laid.tree().document();
+        let id = |node: NodeId| {
+            document
+                .node(node)
+                .and_then(|n| n.element())
+                .and_then(|e| e.attribute("id"))
+        };
+        assert_eq!(laid.control_box_at(10.0, 10.0).and_then(id), Some("over"));
+        assert_eq!(laid.control_box_at(150.0, 10.0).and_then(id), Some("under"));
     }
 
     /// A link laid as an inline-block: a point on its text or its padding

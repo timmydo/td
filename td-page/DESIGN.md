@@ -42,7 +42,18 @@ A page made, laid out and painted, and the places over it:
   bounded (§5); `tree`'s `Tree::svg_markup` appends an inline drawing's
   markup for td-svg to read (§6);
 - `text`, `search`, `view`: places, text, find, selection, links and
-  scrolling over a layout.
+  scrolling over a layout; a view taking controls (`View::controls`)
+  rings a layout's links and the form controls a person can use
+  together (`Laid::focusables`; a control disabled or not shown is
+  not one, and a block-level one is pointed at by its border box
+  within its clip, the last painted winning, through the box spans,
+  `Laid::control_box_at`, and shown by it, `Laid::control_box`), one
+  that does not its links alone; paint draws each control as the
+  caller's `controls::State` holds it, given the document, and frames
+  `Marks::focus`. A fieldset's disabling is marked per node in the
+  tree's one walk (`Tree::fieldset_disabled`), so layout and paint ask
+  `controls::disabled` of every control in constant time. A link's
+  `href` (`Tree::href`) is a link's own: a control's is none.
 
 td-web/DESIGN.md is the contract for what these do: §10's "Pipeline
 and threads" (the steps; the threads are the caller's), "Memory" (a

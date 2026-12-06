@@ -770,12 +770,14 @@ its URL, then ` - td-web`.
 | `Ctrl+L`, `F6` | focus the address row, its text selected |
 | `Enter` (address) | navigate to it: a text with no scheme is taken as `https://` |
 | `Escape` (address) | restore the current URL and return to the page |
-| `Tab`, `Shift+Tab` | focus the next or previous link, clearing the selection |
-| `Enter` (page) | follow the focused link |
+| `Tab`, `Shift+Tab` | focus the next or previous link or form control, clearing the selection |
+| `Enter` (page) | follow the focused link; on a focused control, nothing yet (§11, "Forms") |
+| `Space` (control) | toggle a focused check box, check a focused radio button (its group cleared) |
+| `Up`, `Down` (control) | a focused select's option before or after, disabled ones passed by, not past its ends |
 | `Alt+Left`, `Alt+Right` | back, forward |
 | `Ctrl+R`, `F5` | reload |
 | `Ctrl+F`, `/` | find in page, the current match selected; `Enter`/`Shift+Enter`, then `n`/`N`, next/previous |
-| `Up`, `Down`, `PageUp`, `PageDown`, `Space`, `Home`, `End` | scroll |
+| `Up`, `Down`, `PageUp`, `PageDown`, `Space`, `Home`, `End` | scroll, but as a focused control takes them |
 | `Left`, `Right` (page) | scroll across a page wider than the pane |
 | `Shift+Left`, `Shift+Right` (page) | move the selection's end a character; with `Ctrl`, to the word before's start or the word after's end |
 | `Shift+Up`, `Shift+Down` (page) | move it to its paragraph's start or end, from there the paragraph before's start or the one after's end |
@@ -2993,14 +2995,52 @@ each one's own baseline, its border and padding and its font's ascent
 below its top, half of any height it is laid past its own lower, as
 paint centres its line (td-layout/DESIGN.md §5, "Block flow and
 replaced elements"). A check box's and a text area's bottom sits on
-the baseline, as a picture's does. Nothing is focused, typed, checked
-or submitted yet (§11, "Forms").
+the baseline, as a picture's does.
+
+A control laid takes focus as a link does: `Tab` steps through the
+page's links and controls together in tree order (td-page's
+`Laid::focusables`, which a view taking controls walks; td-mail's
+walks its links alone, and a page with no control keeps no ring but
+its links), and a click on one focuses it. A block-level control lies
+on no line: it is pointed at by its border box within the clip paint
+draws it in, the last painted where two overlap, and `Tab` scrolls that box
+into the pane, down and across, its top and left first where it is
+taller or wider; with none
+focused `Tab` starts from the line at or below its top. A control
+taking no input is not in the ring: a disabled one (its own
+`disabled`, or a disabled `fieldset`'s outside that fieldset's first
+`legend`, which the tree marks in its one walk), drawn in the
+placeholder's grey, and one laid but not shown
+(`visibility: hidden` or `collapse`). A focused control is framed in
+the selection's colour, twice as thick; a control is never held as
+hovered, so a focused link keeps its mark under the pointer. It takes
+its own keys before the page's: `Space` toggles a check box and
+checks a radio button, clearing the others of its group (the same
+non-empty `name` and the same form, its nearest `form` ancestor),
+laid, shown, disabled or not; `Up` and `Down` step a select's option,
+passing disabled ones, itself or by its group, and stopping at its
+ends. A click acts as `Space` does, and steps a select on, round from
+its last option to its first; it never follows a link the control is
+in. A control's `href` is no link's: neither shown nor followed.
+
+What the person changed is held for the page shown, in its budget,
+and dropped with it or when a relayout steps down to another tree
+(`forms.rs`); td-page paints each control as it holds it
+(`controls::State`), else as its markup gives it. A radio checked is
+one change for its whole group, the others read as cleared through
+it, so a change is one write: refused for memory or past 4,096
+changes, it says so in the status row and changes nothing. The status
+row shows the hovered link's address, else the focused link's; a
+control has none. `Enter` on a control does nothing, and nothing is
+typed or submitted yet (§11, "Forms"); a control's `form` attribute
+naming its form is not read yet, nor is a `button` element in the
+ring.
 
 ### Out, and the security posture
 
-Not shown, each a later amendment: script (§1); forms beyond what
-their controls show (§10, "Form controls": nothing is focused, edited
-or submitted); positioning other than
+Not shown, each a later amendment: script (§1); forms beyond
+focusing, checking and choosing (§10, "Form controls": nothing is
+typed or submitted); positioning other than
 static and relative (td-css computes no other, so `absolute`, `fixed`
 and `sticky` stay in flow); flex layout's reversed lines and columns
 (`wrap-reverse` laid as `wrap`, `column-reverse` as `column`), a
@@ -3347,11 +3387,11 @@ order; each is its own design amendment when it starts:
   `localhost` (which the fetch service refuses anyway, so in practice
   every `http` one is asked). In increments: controls laid and painted
   as their markup gives them (§10, "Form controls"), and a one-line
-  control's text on its line's baseline (td-layout), both built;
-  controls in the focus ring, a field edited inline (td-ui's
-  `EntryModel`, painted in the page's font), a box checked, a radio
-  chosen, an option
-  chosen; submission, `application/x-www-form-urlencoded` in UTF-8 (a
+  control's text on its line's baseline (td-layout), and controls in
+  the focus ring, a box checked, a radio chosen, an option chosen
+  (§10, "Form controls"), all built; a field edited inline (td-ui's
+  `EntryModel`, painted in the page's font), a key showing a
+  password's value; submission, `application/x-www-form-urlencoded` in UTF-8 (a
   serializer in td-url), a GET's query joined to its action, a POST
   through the fetch service, which follows none of its redirects (a
   303, 301 or 302 followed as a GET, a 307 or 308 sent again), a

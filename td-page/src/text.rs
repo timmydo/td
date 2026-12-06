@@ -127,12 +127,7 @@ pub fn bounds(laid: &Laid, line: &Line) -> Option<(Place, Place)> {
 /// Whether a style paints nothing it lays (`visibility: hidden` or
 /// `collapse`): such text is not found, selected or copied.
 pub fn hidden(laid: &Laid, style: StyleId) -> bool {
-    matches!(
-        laid.styled()
-            .style(style)
-            .and_then(|s| s.get(Property::Visibility)),
-        Some(ComputedValue::Keyword("hidden" | "collapse"))
-    )
+    crate::page::invisible(laid.styled(), style)
 }
 
 /// A line's pieces that are painted, in tree order.

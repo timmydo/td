@@ -14,7 +14,7 @@ use td_alloc::{Budget, BudgetError, BudgetShared, BudgetVec};
 use td_css::values::{ComputedValue, Property};
 use td_css::{ComputedStyle, StyleSet};
 use td_html::document::NodeId;
-use td_layout::block::{layout_with_budget, BoxGeometry, IntrinsicSize, Layout, Request};
+use td_layout::block::{layout_with_budget, BoxGeometry, IntrinsicSize, Layout, Rect, Request};
 use td_layout::inline::{FontMetrics, Line, UNIT};
 use td_layout::{BoxKind, BoxNode, Error, Limits, StyleId, StyledDocument, TableRole};
 use td_ui::picture::Fitted;
@@ -59,6 +59,17 @@ pub struct Styled {
     pub omitted: Omitted,
     /// The page's own sheets or attributes set a colour.
     pub coloured: bool,
+}
+
+/// Whether `style` is laid but not shown: `visibility: hidden` or
+/// `collapse`.
+pub(crate) fn invisible(styled: &Styled, style: StyleId) -> bool {
+    matches!(
+        styled
+            .style(style)
+            .and_then(|s| s.get(Property::Visibility)),
+        Some(ComputedValue::Keyword("hidden" | "collapse"))
+    )
 }
 
 fn decorations_of(style: Option<&ComputedStyle>) -> u8 {
@@ -311,6 +322,9 @@ pub struct Laid {
     /// Links that laid a fragment or replaced box, in tree order, each
     /// with the line its first lies on.
     links: BudgetVec<(NodeId, u32)>,
+    /// Its links and its laid form controls, in tree order, each with
+    /// its first line: td-web's focus ring.
+    focusables: BudgetVec<(NodeId, u32)>,
     /// Each line's index among the lines, or `NONE`, of the line it lies
     /// within: a float's lines lie within the line it was met in, an
     /// inline-block's within the line holding it.
@@ -907,6 +921,59 @@ impl Laid {
             kept += 1;
         }
         links.truncate(kept);
+        // The focus ring of a page with forms: its links and its laid
+        // controls a person can use, in tree order, each with its first
+        // line; a block-level control with the line at or below its top,
+        // only where to step from with none focused, and its box kept to
+        // be pointed at and shown. A page with none keeps no ring but
+        // its links.
+        let document = tree.document();
+        let usable = |node: NodeId, style: StyleId| {
+            crate::controls::is_control(document, node)
+                && !crate::controls::disabled(tree, node)
+                && !invisible(&styled, style)
+        };
+        let mut controls: BudgetVec<(NodeId, u32)> = BudgetVec::new(memory)?;
+        for (index, line) in layout.lines.iter().enumerate() {
+            let index = u32::try_from(index).unwrap_or(NONE);
+            for r in line.replaced.iter().filter(|r| !r.atomic) {
+                if usable(r.node, r.style) {
+                    controls.try_push((r.node, index))?;
+                }
+            }
+        }
+        for g in layout.boxes.iter().filter(|g| g.replaced) {
+            if usable(g.node, g.style) {
+                let below = layout.lines.partition_point(|line| line.y < g.border.y);
+                let index = u32::try_from(below).unwrap_or(NONE);
+                controls.try_push((g.node, index))?;
+            }
+        }
+        let mut focusables: BudgetVec<(NodeId, u32)> = BudgetVec::new(memory)?;
+        if !controls.is_empty() {
+            let count = links.len().saturating_add(controls.len());
+            focusables = td_alloc::BudgetVec::with_capacity(memory, count)?;
+            for &entry in links.iter().chain(controls.iter()) {
+                focusables.try_push(entry)?;
+            }
+        }
+        drop(controls);
+        focusables.sort_unstable_by_key(|&(node, line)| (tree.rank(node), line));
+        let mut kept = 0usize;
+        for at in 0..focusables.len() {
+            let Some(here) = focusables.get(at).copied() else {
+                break;
+            };
+            let previous = kept.checked_sub(1).and_then(|last| focusables.get(last));
+            if previous.is_some_and(|(node, _)| *node == here.0) {
+                continue;
+            }
+            if let Some(slot) = focusables.get_mut(kept) {
+                *slot = here;
+            }
+            kept += 1;
+        }
+        focusables.truncate(kept);
         let mut laid = Self {
             styled,
             layout,
@@ -919,6 +986,7 @@ impl Laid {
             parents,
             node_geometry,
             links,
+            focusables,
             outer: BudgetVec::new(memory)?,
             joins: BudgetVec::new(memory)?,
             fits,
@@ -1203,6 +1271,66 @@ impl Laid {
         &self.links
     }
 
+    /// The links and the form controls laid, in tree order, each with its
+    /// first line: the focus ring of a view that takes controls.
+    pub fn focusables(&self) -> &[(NodeId, u32)] {
+        if self.focusables.is_empty() {
+            &self.links
+        } else {
+            &self.focusables
+        }
+    }
+
+    /// The border box of block-level control `node`, in the layout's
+    /// pixels.
+    pub fn control_box(&self, node: NodeId) -> Option<Rect> {
+        let g = self.geometry(self.geometry_of(node)?)?;
+        let document = self.tree().document();
+        (g.replaced && crate::controls::is_control(document, node)).then_some(g.border)
+    }
+
+    /// The block-level control drawn at a point of the layout: its border
+    /// box, within the clip paint draws it in, holds the point; the last
+    /// painted where they overlap. Only the chunks of boxes reaching the
+    /// point's row are looked through.
+    pub fn control_box_at(&self, x: f64, y: f64) -> Option<NodeId> {
+        let document = self.tree().document();
+        let holds = |at: u32| {
+            let g = self.geometry(at)?;
+            // Drawn: a box not shown takes no point from what is under it.
+            if !g.replaced
+                || !crate::controls::is_control(document, g.node)
+                || invisible(&self.styled, g.style)
+            {
+                return None;
+            }
+            let b = g.border;
+            let clip = self
+                .parent(at)
+                .map_or(Clip::NONE, |parent| self.clip(parent));
+            let inside = x >= b.x
+                && x < b.x + b.width
+                && y >= b.y
+                && y < b.y + b.height
+                && x >= f64::from(clip.left)
+                && x < f64::from(clip.right)
+                && y >= f64::from(clip.top)
+                && y < f64::from(clip.bottom);
+            inside.then_some(g.node)
+        };
+        let mut found = None;
+        for chunk in meeting(&self.box_spans, y, y + 1e-6) {
+            let start = chunk.saturating_mul(CHUNK);
+            let end = start.saturating_add(CHUNK).min(self.painted.len());
+            for &at in self.painted.get(start..end).unwrap_or(&[]) {
+                if let Some(node) = holds(at) {
+                    found = Some(node);
+                }
+            }
+        }
+        found
+    }
+
     /// The output's charge and td-web's indexes beside it.
     pub fn bytes(&self) -> usize {
         let spans =
@@ -1215,7 +1343,8 @@ impl Laid {
                 (self.painted.capacity() + self.parents.capacity() + self.node_geometry.capacity())
                     * 4
                     + self.clips.capacity() * std::mem::size_of::<Clip>()
-                    + self.links.capacity() * std::mem::size_of::<(NodeId, u32)>()
+                    + (self.links.capacity() + self.focusables.capacity())
+                        * std::mem::size_of::<(NodeId, u32)>()
                     + self.outer.capacity() * 4
                     + self.joins.capacity() * 8
                     + self.fits.capacity() * std::mem::size_of::<Fit>()

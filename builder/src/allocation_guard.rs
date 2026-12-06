@@ -301,6 +301,7 @@ const UI_STORAGE_SOURCES: &[&str] = &[
     "td-page/src/tree.rs",
     "td-page/src/vector.rs",
     "td-page/src/view.rs",
+    "td-web/src/forms.rs",
     "td-web/src/pictures.rs",
     "td-web/src/subresource.rs",
     "td-ui/src/clipboard_text.rs",

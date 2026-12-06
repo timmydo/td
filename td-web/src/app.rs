@@ -39,6 +39,7 @@ use td_url::{Reference, Url};
 use crate::cookies::{self, Context, Cookies};
 use crate::document::{self, Answer, Body, Document, Dropped, Lane, Made, Renderer};
 use crate::fetch;
+use crate::forms::Forms;
 use crate::pictures::{self, Pictures};
 use crate::save;
 use crate::subresource::{self, Slots};
@@ -94,6 +95,17 @@ struct Entry {
     url: Url,
     fragment: Option<String>,
     top: Option<Anchor>,
+}
+
+/// What the person does to a focused form control.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ControlAct {
+    /// Space: a check box toggled, a radio button checked.
+    Toggle,
+    /// Up or Down: a select's option before or after, not past its ends.
+    Step(bool),
+    /// A click: as Space, a select's next option, round at its end.
+    Click,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -288,6 +300,8 @@ struct Current {
     /// was laid for: the old layout's copies, let go ahead of it on the
     /// lane, leave room for those refused.
     refitting: bool,
+    /// What the person changed of the page's form controls.
+    forms: Forms,
 }
 
 impl Current {
@@ -295,7 +309,11 @@ impl Current {
         Self {
             doc,
             fragment,
-            view: View::default(),
+            view: View {
+                controls: true,
+                ..View::default()
+            },
+            forms: Forms::default(),
             measure: None,
             relayout: None,
             again: false,
@@ -1639,7 +1657,8 @@ impl App {
     /// The focused link's element in the layout shown.
     fn focused(&self) -> Option<NodeId> {
         let at = self.current.view.focus?;
-        self.current.laid()?.links().get(at).map(|&(node, _)| node)
+        let laid = self.current.laid()?;
+        self.current.view.ring(laid).get(at).map(|&(node, _)| node)
     }
 
     /// `relayout` keeping `top` at the top: the top's place shown, or the
@@ -1841,7 +1860,7 @@ impl App {
                 if let Some(laid) = self.current.laid().and_then(|laid| laid.try_clone().ok()) {
                     let view = &mut self.current.view;
                     if same {
-                        view.focus = focused.and_then(|node| view::link_index(&laid, node));
+                        view.focus = focused.and_then(|node| view.index_of(&laid, node));
                         match top {
                             Some(top) => view.restore(&laid, &pane, top),
                             None => view.clamp(&laid, &pane),
@@ -1855,9 +1874,10 @@ impl App {
                     }
                 }
                 // Stepped down to another tree, rung 3's: no picture of
-                // the old one is in it.
+                // the old one is in it, nor a change to its controls.
                 if !same {
                     self.let_go_pictures();
+                    self.current.forms.clear();
                 }
                 if let (Some(pictures), Some(laid)) = (
                     self.current.pictures.as_mut(),
@@ -1883,6 +1903,7 @@ impl App {
                     self.renderer.let_go(Dropped::Page(page));
                 }
                 self.let_go_pictures();
+                self.current.forms.clear();
             }
         }
         if self.current.again || running.let_go && self.current.laid().is_none() {
@@ -1994,7 +2015,7 @@ impl App {
     /// Where laid link `link` goes.
     fn link_target(&self, link: usize) -> Option<Result<Reference, String>> {
         let laid = self.current.laid()?;
-        let &(node, _) = laid.links().get(link)?;
+        let &(node, _) = self.current.view.ring(laid).get(link)?;
         let href = laid.tree().href(node)?;
         let base = self.base()?;
         Some(td_url::resolve(&base, href.trim()))
@@ -2040,7 +2061,7 @@ impl App {
             // written.
             Ok(Reference::Other { .. }) | Err(_) => {
                 let laid = self.current.laid()?;
-                let &(node, _) = laid.links().get(link)?;
+                let &(node, _) = self.current.view.ring(laid).get(link)?;
                 let href = laid.tree().href(node)?;
                 Some(document::visible(href.trim()))
             }
@@ -2067,8 +2088,20 @@ impl App {
     }
 
     fn refresh_hover(&mut self) {
-        self.hover = self.pointer.and_then(|(x, y)| self.link_at(x, y));
-        self.hover_image = match (self.hover, self.pointer) {
+        // A control shows nothing hovered: only a link is held, so the
+        // focused link keeps its mark and a control's motion redraws
+        // nothing.
+        let at = self.pointer.and_then(|(x, y)| self.link_at(x, y));
+        self.hover = at.filter(|&at| {
+            self.current.laid().is_some_and(|laid| {
+                self.current
+                    .view
+                    .ring(laid)
+                    .get(at)
+                    .is_some_and(|&(node, _)| laid.tree().link(node) == Some(node))
+            })
+        });
+        self.hover_image = match (at, self.pointer) {
             (None, Some((x, y))) => self.image_at(x, y),
             _ => None,
         };
@@ -2098,10 +2131,82 @@ impl App {
         }
     }
 
+    /// The focused ring entry, when it is a form control.
+    fn focused_control(&self) -> Option<NodeId> {
+        let node = self.focused()?;
+        let page = self.current.doc.page()?;
+        td_page::controls::is_control(page.tree.document(), node).then_some(node)
+    }
+
+    /// Acts on form control `node` as `act` asks (DESIGN.md §10, "Form
+    /// controls"): whether it took the act, the window redrawn if so.
+    fn act_on_control(&mut self, node: NodeId, act: ControlAct) -> bool {
+        use td_page::controls::{self, Control};
+        let current = &mut self.current;
+        let Some(page) = current.doc.page() else {
+            return false;
+        };
+        let document = page.tree.document();
+        let Some(control) = controls::control(document, node) else {
+            return false;
+        };
+        if controls::disabled(&page.tree, node) {
+            return false;
+        }
+        let forms = &mut current.forms;
+        let changed = match (control.with(document, node, forms), act) {
+            (
+                Control::Check {
+                    radio: false,
+                    checked,
+                },
+                ControlAct::Toggle | ControlAct::Click,
+            ) => forms.check(&page.budget, node, !checked),
+            // A radio is checked, its group's others cleared, in one
+            // change; checked, it stays so.
+            (Control::Check { radio: true, .. }, ControlAct::Toggle | ControlAct::Click) => {
+                forms.pick(&page.budget, document, node)
+            }
+            (Control::Select { chosen }, ControlAct::Step(forward)) => {
+                match controls::step_option(document, node, chosen, forward) {
+                    Some(next) if Some(next) != chosen => forms.choose(&page.budget, node, next),
+                    _ => return true,
+                }
+            }
+            // A click steps on, round from the last to the first.
+            (Control::Select { chosen }, ControlAct::Click) => {
+                let next = controls::step_option(document, node, chosen, true)
+                    .or_else(|| controls::step_option(document, node, None, true));
+                match next {
+                    Some(next) if Some(next) != chosen => forms.choose(&page.budget, node, next),
+                    _ => return true,
+                }
+            }
+            _ => return false,
+        };
+        if changed.is_err() {
+            self.message = Some(Cow::Borrowed("the control is not changed: no room"));
+        }
+        self.redraw = true;
+        true
+    }
+
     fn page_key(&mut self, chord: &str) {
         if self.current.find_refused && matches!(chord, "n" | "N" | "S-n") {
             self.refind();
             return;
+        }
+        // A focused control takes its own keys before the page's.
+        if let Some(node) = self.focused_control() {
+            let act = match chord {
+                "space" => Some(ControlAct::Toggle),
+                "Up" => Some(ControlAct::Step(false)),
+                "Down" => Some(ControlAct::Step(true)),
+                _ => None,
+            };
+            if act.is_some_and(|act| self.act_on_control(node, act)) {
+                return;
+            }
         }
         let pane = self.pane();
         let page = ((pane.height() - pane.line).max(pane.line) / pane.line.max(1)) as isize;
@@ -2223,7 +2328,7 @@ impl App {
             let start = view
                 .focus
                 .and_then(|link| {
-                    let &(node, line) = laid.links().get(link)?;
+                    let &(node, line) = view.ring(&laid).get(link)?;
                     view::first_place(&laid, node, line as usize)
                 })
                 .or_else(|| view.anchor(&laid, &pane).map(|a| a.place))
@@ -2608,7 +2713,21 @@ impl App {
             return;
         }
         match (press.link, press.image) {
-            (Some(link), _) => self.follow_link(link),
+            (Some(link), _) => {
+                // A control clicked is focused and acted on, not followed.
+                let control = self.current.laid().and_then(|laid| {
+                    let &(node, _) = self.current.view.ring(laid).get(link)?;
+                    let document = laid.tree().document();
+                    td_page::controls::is_control(document, node).then_some(node)
+                });
+                match control {
+                    Some(node) => {
+                        self.current.view.focus = Some(link);
+                        self.act_on_control(node, ControlAct::Click);
+                    }
+                    None => self.follow_link(link),
+                }
+            }
             (None, Some(image)) => self.follow_src(image),
             (None, None) => {
                 self.click = Some(Click {
@@ -2688,8 +2807,9 @@ impl App {
         if self.saving.is_some() {
             return Cow::Borrowed("saving in Downloads");
         }
-        let link = self.hover.or(self.current.view.focus);
-        if let Some(shown) = link.and_then(|link| self.link_shown(link)) {
+        let shown = |link: Option<usize>| link.and_then(|link| self.link_shown(link));
+        // The hovered link's, else the focused one's: a control has none.
+        if let Some(shown) = shown(self.hover).or_else(|| shown(self.current.view.focus)) {
             return shown.into();
         }
         if let Some(shown) = self.hover_image.and_then(|image| self.src_shown(image)) {
@@ -2842,8 +2962,16 @@ fn push_bounded(list: &mut Vec<Entry>, entry: Entry) {
 }
 
 const PAGE_KEYS: &[(&str, &str)] = &[
-    ("Tab, Shift+Tab", "next or previous link"),
+    ("Tab, Shift+Tab", "next or previous link or form control"),
     ("Return", "follow the focused link"),
+    (
+        "Space (control)",
+        "toggle the focused check box, check the radio button",
+    ),
+    (
+        "Up, Down (select)",
+        "the focused select's option before or after",
+    ),
     ("Space, PageDown, PageUp", "page down or up"),
     ("Left, Right", "across a page wider than the pane"),
     ("Home, End", "top or bottom"),
@@ -3073,10 +3201,11 @@ impl App {
                 let pane = self.pane();
                 let hover = self.hover.or(self.current.view.focus);
                 let link = hover.and_then(|at| {
-                    self.current
-                        .laid()
-                        .and_then(|laid| laid.links().get(at).map(|(node, _)| *node))
+                    self.current.laid().and_then(|laid| {
+                        self.current.view.ring(laid).get(at).map(|(node, _)| *node)
+                    })
                 });
+                let focus = self.focused_control();
                 let _ = paint::reserve(&mut self.scratch, self.renderer.budget());
                 let mut scratch = std::mem::replace(&mut self.scratch, Scratch::new_empty());
                 let painted = match measure_of(
@@ -3092,6 +3221,8 @@ impl App {
                                 hits: view.hits(),
                                 selection: view.selection.and_then(Selection::range),
                                 link,
+                                focus,
+                                controls: Some(&self.current.forms),
                             };
                             let frame = view.frame(&pane);
                             // An inline picture is its layout's fitted copy.
@@ -5854,6 +5985,192 @@ mod tests {
         )
     }
 
+    /// A point 2 px into the replaced box laid for `node`.
+    fn on_control(app: &App, node: NodeId) -> (i64, i64) {
+        let pane = app.pane();
+        let frame = app.current.view.frame(&pane);
+        let laid = laid(app);
+        let (x, y) = laid
+            .lines()
+            .iter()
+            .find_map(|line| line.replaced.iter().find(|r| r.node == node))
+            .map(|r| (r.x, r.y))
+            .or_else(|| laid.control_box(node).map(|b| (b.x, b.y)))
+            .unwrap();
+        let scale = pane.scale as f64;
+        (
+            frame.x + ((x + 2.0) * scale) as i64,
+            frame.y + ((y + 2.0) * scale) as i64,
+        )
+    }
+
+    /// The node of the element whose `id` is `id`.
+    fn by_id(app: &App, id: &str) -> NodeId {
+        laid(app)
+            .tree()
+            .document()
+            .nodes()
+            .find(|(_, n)| n.element().and_then(|e| e.attribute("id")) == Some(id))
+            .map(|(node, _)| node)
+            .unwrap()
+    }
+
+    /// A frame of the window as it draws it, recorded.
+    struct Recorded(Vec<Draw>);
+    impl Canvas for Recorded {
+        fn draw(&mut self, draw: Draw) {
+            self.0.push(draw);
+        }
+        fn image(&mut self, _: Rect, _: Rect, _: u64, _: &Fitted, _: usize) {}
+    }
+
+    fn framed(app: &mut App) -> Vec<Draw> {
+        let mut recorded = Recorded(Vec::new());
+        let surface = app.surface;
+        app.frame(surface, &mut recorded);
+        recorded.0
+    }
+
+    /// Tab reaches a page's usable controls among its links, a
+    /// block-level one below the fold shown; Space toggles a check box,
+    /// the page not scrolled, and checks a radio button, clearing its
+    /// group's; Up and Down step a select, not past its ends; a click
+    /// focuses a control and acts as Space does, a select's stepping
+    /// round, and follows no link the control is in; Return on a control
+    /// goes nowhere, nor does an `href` on one show; the window paints
+    /// each as changed and frames the focused one; a new page forgets it.
+    #[test]
+    fn a_pages_controls_take_focus_keys_and_clicks() {
+        use td_page::controls::State;
+        let page = "<title>F</title><p><a href=/a>a</a> \
+                    <input type=checkbox id=c href=/evil> \
+                    <input type=radio name=r id=r1 checked> <input type=radio name=r id=r2> \
+                    <select id=s><option>one<option disabled>off<option>two</select> \
+                    <a href=/b>b</a> <a href=/in><input type=checkbox id=k></a> \
+                    <input type=checkbox id=off disabled>\
+                    <div style=height:3000px></div>\
+                    <input type=checkbox id=bk style=display:block>";
+        let table = Arc::new(site().page("https://example.org/f", "text/html", page));
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/f");
+        let [c, r1, r2, s, k, bk] = ["c", "r1", "r2", "s", "k", "bk"].map(|id| by_id(&app, id));
+        // The ring: links and usable controls in tree order, the
+        // disabled box passed by, the block-level one shown.
+        let mut ring = Vec::new();
+        for _ in 0..9 {
+            key(&mut app, "Tab");
+            ring.push(app.focused().unwrap());
+        }
+        let link = |app: &App, node| laid(app).tree().link(node) == Some(node);
+        assert!([0, 5, 6].iter().all(|&at| link(&app, ring[at])), "{ring:?}");
+        assert_eq!(ring[1..5], [c, r1, r2, s]);
+        assert_eq!(ring[7..], [k, bk]);
+        let border = laid(&app).control_box(bk).unwrap();
+        let pane = app.pane();
+        let top = app.current.view.y;
+        assert!(top > 0, "scrolled to the block-level box");
+        assert!(border.y as i64 >= top && (border.y + border.height) as i64 <= top + pane.height());
+        // Space on the box: checked, and the page not scrolled.
+        app.current.view.y = 0;
+        // Hovering a control holds nothing hovered: the focused link
+        // keeps its mark and its address shows.
+        app.current.view.focus = Some(0);
+        app.motion(Some(on_control(&app, c)));
+        assert_eq!(app.hover, None, "a control is not hovered");
+        assert_eq!(app.status_text(), "https://example.org/a");
+        app.motion(None);
+        app.current.view.focus = None;
+        key(&mut app, "Tab");
+        key(&mut app, "Tab");
+        assert_eq!(app.focused(), Some(c));
+        let tree = app.current.doc.page().unwrap().tree.try_clone().unwrap();
+        let document = tree.document();
+        let checked = |app: &App, node| app.current.forms.checked(document, node);
+        key(&mut app, "space");
+        assert_eq!(checked(&app, c), Some(true));
+        assert_eq!(app.current.view.y, 0, "Space taken, not scrolling");
+        key(&mut app, "space");
+        assert_eq!(checked(&app, c), Some(false));
+        // Its `href` is no link's: nothing shown, nothing followed.
+        assert!(!app.status_text().contains("evil"), "{}", app.status_text());
+        let asked = table.urls().len();
+        key(&mut app, "Return");
+        settle(&mut app);
+        assert_eq!(table.urls().len(), asked);
+        assert_eq!(app.title(), "F - td-web");
+        // The second radio: checked, the first cleared.
+        key(&mut app, "Tab");
+        key(&mut app, "Tab");
+        assert_eq!(app.focused(), Some(r2));
+        key(&mut app, "space");
+        assert_eq!(
+            (checked(&app, r1), checked(&app, r2)),
+            (Some(false), Some(true))
+        );
+        // The select: Down past the disabled option, not past its end.
+        key(&mut app, "Tab");
+        assert_eq!(app.focused(), Some(s));
+        let label = |app: &App| {
+            app.current
+                .forms
+                .chosen(document, s)
+                .map(|option| td_page::controls::label(document, option).collect::<String>())
+        };
+        key(&mut app, "Down");
+        assert_eq!(label(&app).as_deref(), Some("two"));
+        key(&mut app, "Down");
+        assert_eq!(label(&app).as_deref(), Some("two"), "not past its end");
+        key(&mut app, "Up");
+        assert_eq!(label(&app).as_deref(), Some("one"));
+        // A click on the box in a link focuses and checks it, following
+        // nothing; on the select, steps it on, round from its last to
+        // its first; on the block-level box, checks it.
+        let at = on_control(&app, k);
+        app.mouse(PointerPhase::Press, at, false);
+        app.mouse(PointerPhase::Release, at, false);
+        settle(&mut app);
+        assert_eq!(app.focused(), Some(k));
+        assert_eq!(checked(&app, k), Some(true));
+        assert_eq!(table.urls().len(), asked, "the link it is in not followed");
+        let at = on_control(&app, s);
+        app.mouse(PointerPhase::Press, at, false);
+        app.mouse(PointerPhase::Release, at, false);
+        assert_eq!(label(&app).as_deref(), Some("two"));
+        app.mouse(PointerPhase::Press, at, false);
+        app.mouse(PointerPhase::Release, at, false);
+        assert_eq!(label(&app).as_deref(), Some("one"), "round");
+        app.mouse(PointerPhase::Press, at, false);
+        app.mouse(PointerPhase::Release, at, false);
+        assert_eq!(label(&app).as_deref(), Some("two"));
+        // The window paints the select as changed and frames it, focused.
+        let draws = framed(&mut app);
+        let text: String = draws
+            .iter()
+            .filter_map(|d| match d.primitive {
+                Primitive::Glyph { scalar, .. } => Some(scalar),
+                _ => None,
+            })
+            .collect();
+        assert!(text.contains("two") && !text.contains("one"), "{text}");
+        let frames = draws
+            .iter()
+            .filter(|d| matches!(d.primitive, Primitive::Fill { color, .. } if color == td_ui::raster::SELECTED))
+            .count();
+        assert_eq!(frames, 4, "the focused select's frame");
+        // The block-level box, clicked where it is shown.
+        key(&mut app, "End");
+        let at = on_control(&app, bk);
+        app.mouse(PointerPhase::Press, at, false);
+        app.mouse(PointerPhase::Release, at, false);
+        assert_eq!(app.focused(), Some(bk));
+        assert_eq!(checked(&app, bk), Some(true));
+        // A new page forgets it.
+        typed(&mut app, "example.org/f");
+        let tree = app.current.doc.page().unwrap().tree.try_clone().unwrap();
+        let document = tree.document();
+        assert_eq!(app.current.forms.checked(document, c), None);
+    }
+
     /// Each glyph a paint of the page draws: its pen, its scalar and
     /// whether it is on the selection's ground.
     fn painted(app: &mut App) -> Vec<(i64, char, bool)> {
@@ -5864,6 +6181,8 @@ mod tests {
             hits: view.hits(),
             selection: view.selection.and_then(Selection::range),
             link: None,
+            focus: None,
+            controls: None,
         };
         let mut scratch = Scratch::new_empty();
         paint::reserve(&mut scratch, app.renderer.budget()).unwrap();
@@ -7885,6 +8204,8 @@ mod tests {
             hits: &[],
             selection: None,
             link: None,
+            focus: None,
+            controls: None,
         };
         let mut scratch = Scratch::new_empty();
         paint::reserve(&mut scratch, app.renderer.budget()).unwrap();
@@ -13742,6 +14063,8 @@ mod tests {
             hits: &[],
             selection: None,
             link: None,
+            focus: None,
+            controls: None,
         };
         let mut scratch = Scratch::new_empty();
         paint::reserve(&mut scratch, app.renderer.budget()).unwrap();

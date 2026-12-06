@@ -25,6 +25,7 @@ mod bus_client;
 mod cookies;
 mod document;
 mod fetch;
+mod forms;
 mod links;
 #[cfg(test)]
 mod made;

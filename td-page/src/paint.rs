@@ -145,6 +145,11 @@ pub struct Marks<'a> {
     pub selection: Option<(Place, Place)>,
     /// The focused or hovered link, drawn as selected.
     pub link: Option<NodeId>,
+    /// The focused form control, framed in the selection's colour.
+    pub focus: Option<NodeId>,
+    /// What the page's controls hold that their markup does not; none,
+    /// each as its markup gives it.
+    pub controls: Option<&'a dyn crate::controls::State>,
 }
 
 /// A glyph waiting to be drawn in its family and size's turn.
@@ -787,7 +792,16 @@ fn paint_box(
         let rect = frame.rect(b.x, b.y, b.width, b.height);
         if let Some((rect, inner)) = rect.and_then(|rect| Some((rect, rect.intersection(clip)?))) {
             paint_control(
-                p, measure, frame, document, style, &control, &place, rect, inner,
+                p,
+                measure,
+                frame,
+                laid.tree(),
+                style,
+                &control,
+                &place,
+                rect,
+                inner,
+                marks,
             );
         }
         return;
@@ -1241,8 +1255,18 @@ fn paint_picture(
         return;
     };
     if let Some(control) = crate::controls::control(laid.tree().document(), r.node) {
-        let document = laid.tree().document();
-        return paint_control(p, measure, frame, document, style, &control, r, rect, inner);
+        return paint_control(
+            p,
+            measure,
+            frame,
+            laid.tree(),
+            style,
+            &control,
+            r,
+            rect,
+            inner,
+            marks,
+        );
     }
     let one = u32::try_from(frame.scale.max(1)).unwrap_or(1);
     let selected = laid
@@ -1339,22 +1363,40 @@ fn paint_control(
     p: &mut Painter,
     measure: &mut Measure,
     frame: &Frame,
-    document: &td_html::document::Document,
+    tree: &crate::tree::Tree,
     style: &ComputedStyle,
     control: &crate::controls::Control<'_>,
     r: &Placed,
     rect: Rect,
     clip: Rect,
+    marks: &Marks<'_>,
 ) {
     use crate::controls::{self, Control, ARROW, BORDER as EDGE, BUTTON_PADDING, FIELD_PADDING};
-    let one = u32::try_from(frame.scale.max(1)).unwrap_or(1);
+    let document = tree.document();
+    // As the person changed it, else as its markup gives it.
+    let control = &match marks.controls {
+        Some(state) => control.with(document, r.node, state),
+        None => *control,
+    };
+    // Focused, its frame drawn in the selection's colour, twice as thick.
+    let focused = marks.focus == Some(r.node);
+    let scale = u32::try_from(frame.scale.max(1)).unwrap_or(1);
+    let one = if focused {
+        scale.saturating_mul(2)
+    } else {
+        scale
+    };
     let face = match control {
         Control::Button { .. } => BUTTON_FACE,
         _ => FIELD,
     };
     let ground = p.colour(face);
     p.fill(rect, ground, clip);
-    let edge = p.colour(CONTROL_FRAME);
+    let edge = if focused {
+        SELECTED
+    } else {
+        p.colour(CONTROL_FRAME)
+    };
     for side in [
         Rect {
             height: one.min(rect.height),
@@ -1377,7 +1419,12 @@ fn paint_control(
     ] {
         p.fill(side, edge, clip);
     }
-    let ink = p.colour(CONTROL_INK);
+    // A disabled control's text and marks are greyed, as a placeholder's.
+    let ink = if crate::controls::disabled(tree, r.node) {
+        p.colour(PLACEHOLDER)
+    } else {
+        p.colour(CONTROL_INK)
+    };
     let font = measure.font(style);
     let line = measure.line(style);
     let line_height = crate::page::px(line.height);
@@ -2508,6 +2555,97 @@ mod tests {
         }
     }
 
+    /// A caller's state: every box cleared, a select showing `chosen`.
+    #[derive(Debug)]
+    struct Held {
+        chosen: NodeId,
+    }
+    impl crate::controls::State for Held {
+        fn checked(&self, _: &td_html::document::Document, _: NodeId) -> Option<bool> {
+            Some(false)
+        }
+        fn chosen(&self, _: &td_html::document::Document, _: NodeId) -> Option<NodeId> {
+            Some(self.chosen)
+        }
+    }
+
+    /// The caller's state is painted over the markup's, and the focused
+    /// control framed in the selection's colour.
+    #[test]
+    fn a_control_is_painted_as_its_state_holds_it_and_framed_when_focused() {
+        let laid = laid(
+            "<body style=margin:0><p style=margin:0><input type=checkbox checked> \
+             <select><option>one<option>two</select>",
+        );
+        let document = laid.tree().document();
+        let find = |name: &str| {
+            document
+                .nodes()
+                .find(|(_, n)| n.element().is_some_and(|e| e.name == name))
+                .map(|(id, _)| id)
+                .unwrap()
+        };
+        let (select, check) = (find("select"), find("input"));
+        let two = crate::controls::step_option(document, select, None, false).unwrap();
+        let held = Held { chosen: two };
+        let paint_with = |marks: Marks<'_>| {
+            let memory = Budget::new(64 << 20).unwrap();
+            let mut scratch = Scratch::new(&memory);
+            let mut out = Vec::new();
+            paint(
+                &laid,
+                &mut measure(WANT),
+                &frame(),
+                frame().pane,
+                &marks,
+                &mut scratch,
+                &mut |d| out.push(d),
+            );
+            out
+        };
+        let plain = paint_with(Marks::default());
+        assert!(glyphs(&plain).contains("one"));
+        assert_eq!(
+            fills(&plain)
+                .iter()
+                .filter(|&&(_, c)| c == CONTROL_INK)
+                .count(),
+            1 + 4,
+            "the check and the arrow"
+        );
+        let changed = paint_with(Marks {
+            controls: Some(&held),
+            focus: Some(check),
+            ..Marks::default()
+        });
+        let text = glyphs(&changed);
+        assert!(text.contains("two") && !text.contains("one"), "{text:?}");
+        assert_eq!(
+            fills(&changed)
+                .iter()
+                .filter(|&&(_, c)| c == CONTROL_INK)
+                .count(),
+            4,
+            "the arrow alone"
+        );
+        let frames: Vec<Rect> = fills(&changed)
+            .iter()
+            .filter(|&&(_, c)| c == SELECTED)
+            .map(|&(r, _)| r)
+            .collect();
+        assert_eq!(frames.len(), 4, "the focused box's four sides");
+        assert!(
+            frames.iter().all(|r| r.width.min(r.height) == 2),
+            "twice as thick: {frames:?}"
+        );
+        // Hovered, not focused: no frame.
+        let hovered = paint_with(Marks {
+            link: Some(check),
+            ..Marks::default()
+        });
+        assert!(!fills(&hovered).iter().any(|&(_, c)| c == SELECTED));
+    }
+
     /// A control's text is td's ink on its ground whatever the page's
     /// colours, never the page's white on its white field: on a page
     /// that sets colours, the palette's keys as they are, no theme
@@ -2565,6 +2703,28 @@ mod tests {
         let checked = fills_of("<body style=margin:0><input type=checkbox checked>");
         let clear = fills_of("<body style=margin:0><input type=checkbox>");
         assert_eq!((checked, clear), (1, 0));
+    }
+
+    /// A disabled control's check and text are greyed, as a placeholder's;
+    /// one in a disabled fieldset's first legend is not.
+    #[test]
+    fn a_disabled_controls_marks_are_greyed() {
+        let (out, _) = draws(
+            "<body style=margin:0><input type=checkbox checked disabled> \
+             <fieldset disabled><legend><input value=L></legend><input value=X></fieldset>",
+            Marks::default(),
+        );
+        let fills_in = |colour| fills(&out).iter().filter(|&&(_, c)| c == colour).count();
+        assert_eq!(fills_in(CONTROL_INK), 0);
+        assert!(fills_in(PLACEHOLDER) >= 1);
+        let ink = |scalar| {
+            glyph_draws(&out)
+                .into_iter()
+                .find(|&(c, ..)| c == scalar)
+                .map(|(.., ink)| ink)
+        };
+        assert_eq!(ink('X'), Some(PLACEHOLDER));
+        assert_eq!(ink('L'), Some(CONTROL_INK));
     }
 
     /// A password's line breaks are no bullets; a text area with no text

@@ -9,6 +9,8 @@ use td_html::document::{Document, Namespace, NodeId};
 use td_layout::block::IntrinsicSize;
 use td_layout::inline::{FontMetrics, UNIT};
 
+use crate::tree::Tree;
+
 /// The widest `size`, `cols` and `rows` a control is laid at.
 const MAX_CHARACTERS: u32 = 1000;
 /// The most of a select's children and its groups' children looked at,
@@ -54,6 +56,145 @@ pub enum Control<'a> {
         cols: u32,
         rows: u32,
     },
+}
+
+/// What a page's controls hold that their markup does not, as the person
+/// changed them: a box checked or cleared, an option chosen. A caller's;
+/// none by default.
+pub trait State: core::fmt::Debug {
+    /// Whether check box or radio button `node` is checked, if changed.
+    fn checked(&self, _document: &Document, _node: NodeId) -> Option<bool> {
+        None
+    }
+    /// The option select `node` shows, if changed.
+    fn chosen(&self, _document: &Document, _node: NodeId) -> Option<NodeId> {
+        None
+    }
+}
+
+/// No control changed: each as its markup gives it.
+#[derive(Debug)]
+pub struct Unchanged;
+
+impl State for Unchanged {}
+
+impl Control<'_> {
+    /// The control `node` as `state` holds it.
+    pub fn with(self, document: &Document, node: NodeId, state: &dyn State) -> Self {
+        match self {
+            Control::Check { radio, checked } => Control::Check {
+                radio,
+                checked: state.checked(document, node).unwrap_or(checked),
+            },
+            Control::Select { chosen } => Control::Select {
+                chosen: state.chosen(document, node).or(chosen),
+            },
+            other => other,
+        }
+    }
+}
+
+/// The option of select `node` after `from` (`forward`) or before it,
+/// passing by disabled ones, itself or by its group; from none, the
+/// first or the last. None past either end: a select does not wrap.
+pub fn step_option(
+    document: &Document,
+    node: NodeId,
+    from: Option<NodeId>,
+    forward: bool,
+) -> Option<NodeId> {
+    let enabled = |&(id, group): &(NodeId, bool)| !group && !has(document, id, "disabled");
+    let mut previous = None;
+    let mut passed = from.is_none();
+    for (id, group) in options(document, node) {
+        if Some(id) == from {
+            if !forward {
+                return previous;
+            }
+            passed = true;
+            continue;
+        }
+        if !enabled(&(id, group)) {
+            continue;
+        }
+        if forward && passed {
+            return Some(id);
+        }
+        previous = Some(id);
+    }
+    // Backward from none: the last enabled one.
+    (!forward && from.is_none()).then_some(previous).flatten()
+}
+
+/// The deepest a form owner is looked for above a control.
+const MAX_OWNER_DEPTH: usize = 1024;
+
+/// The form `node` belongs to: its nearest `form` ancestor, looked for at
+/// most `MAX_OWNER_DEPTH` up; none outside any.
+pub fn form_owner(document: &Document, node: NodeId) -> Option<NodeId> {
+    let mut at = document.node(node)?.parent();
+    for _ in 0..MAX_OWNER_DEPTH {
+        let id = at?;
+        if named(document, id, "form") {
+            return Some(id);
+        }
+        at = document.node(id)?.parent();
+    }
+    None
+}
+
+/// Whether `node` is an element `control` gives a control for, found
+/// without reading its options or text.
+pub fn is_control(document: &Document, node: NodeId) -> bool {
+    document
+        .node(node)
+        .and_then(|n| n.element())
+        .is_some_and(|e| {
+            let hidden = || {
+                e.attribute("type")
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("hidden"))
+            };
+            e.namespace == Namespace::Html
+                && match e.name.as_str() {
+                    "input" => !hidden(),
+                    "select" | "textarea" => true,
+                    _ => false,
+                }
+        })
+}
+
+/// Whether control `node` is disabled, so takes neither focus nor input
+/// (HTML §4.10.18.5): its own `disabled`, or a disabled `fieldset` above
+/// it unless it lies in that fieldset's first `legend` child, which the
+/// tree found in its one walk (`Tree::fieldset_disabled`): no ancestor
+/// or sibling is looked at here, so layout and paint may ask it of every
+/// control.
+pub fn disabled(tree: &Tree, node: NodeId) -> bool {
+    has(tree.document(), node, "disabled") || tree.fieldset_disabled(node)
+}
+
+/// Whether radio buttons `a` and `b` are one group, so checking one
+/// clears the other: the same non-empty `name`, as written, and the same
+/// form, or none (HTML §4.10.5.1.16). A radio with no name is alone.
+pub fn same_group(document: &Document, a: NodeId, b: NodeId) -> bool {
+    match (radio_name(document, a), radio_name(document, b)) {
+        (Some(x), Some(y)) => x == y && form_owner(document, a) == form_owner(document, b),
+        _ => false,
+    }
+}
+
+/// The `name` of HTML radio button `node`, if it has a non-empty one: a
+/// radio with none is in no group.
+pub fn radio_name(document: &Document, node: NodeId) -> Option<&str> {
+    let element = document.node(node)?.element()?;
+    let radio = element.namespace == Namespace::Html
+        && element.name == "input"
+        && element
+            .attribute("type")
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("radio"));
+    element
+        .attribute("name")
+        .filter(|name| radio && !name.is_empty())
 }
 
 /// The control `node` is, if it is one td-layout lays as replaced.
@@ -512,6 +653,157 @@ mod tests {
         let spaces = " ".repeat(4 * MAX_LABEL_SCAN);
         let html = format!("<select><option>{spaces}late</select>");
         assert_eq!(shown(&html).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn stepping_a_select_passes_disabled_options_and_stops_at_its_ends() {
+        let html = "<select><option>a<option disabled>b<optgroup disabled><option>c</optgroup>\
+                    <option>d<option>e</select>";
+        let (document, node) = first(html, "select");
+        let named = |text: &str| {
+            options(&document, node)
+                .map(|(id, _)| id)
+                .find(|&id| label(&document, id).eq(text.chars()))
+        };
+        let name = |id: Option<NodeId>| id.map(|id| label(&document, id).collect::<String>());
+        let step = |from: Option<&str>, forward| {
+            name(step_option(&document, node, from.and_then(named), forward))
+        };
+        assert_eq!(step(Some("a"), true).as_deref(), Some("d"));
+        assert_eq!(step(Some("d"), true).as_deref(), Some("e"));
+        assert_eq!(step(Some("e"), true), None, "no wrapping");
+        assert_eq!(step(Some("d"), false).as_deref(), Some("a"));
+        assert_eq!(step(Some("a"), false), None);
+        assert_eq!(step(None, true).as_deref(), Some("a"));
+        assert_eq!(step(None, false).as_deref(), Some("e"));
+    }
+
+    /// A caller's state over two controls.
+    #[derive(Debug)]
+    struct Changed(NodeId);
+    impl State for Changed {
+        fn checked(&self, _: &Document, _: NodeId) -> Option<bool> {
+            Some(false)
+        }
+        fn chosen(&self, _: &Document, _: NodeId) -> Option<NodeId> {
+            Some(self.0)
+        }
+    }
+
+    #[test]
+    fn a_control_is_as_its_state_holds_it_else_as_its_markup_gives_it() {
+        let (document, node) = first("<input type=checkbox checked>", "input");
+        let check = control(&document, node).unwrap();
+        assert_eq!(
+            check.with(&document, node, &Changed(node)),
+            Control::Check {
+                radio: false,
+                checked: false
+            }
+        );
+        assert_eq!(check.with(&document, node, &Unchanged), check);
+        let (document, node) = first("<select><option>a<option>b</select>", "select");
+        let select = control(&document, node).unwrap();
+        let b = step_option(&document, node, None, false).unwrap();
+        assert_eq!(
+            select.with(&document, node, &Changed(b)),
+            Control::Select { chosen: Some(b) }
+        );
+        let field = control(&document, node)
+            .map(|_| Control::Button { label: "x" })
+            .unwrap();
+        assert_eq!(
+            field.with(&document, node, &Changed(b)),
+            field,
+            "nothing else changes"
+        );
+    }
+
+    #[test]
+    fn a_control_is_disabled_by_itself_or_a_disabled_fieldset_but_its_first_legend() {
+        let html = "<input id=a disabled><input id=b>\
+                    <fieldset disabled><legend><input id=c></legend>\
+                    <legend><input id=d></legend><p><input id=e></fieldset>\
+                    <fieldset disabled><p><legend><input id=f></legend></fieldset>\
+                    <fieldset disabled><fieldset><legend><input id=g></legend></fieldset>\
+                    </fieldset><fieldset><input id=h></fieldset>\
+                    <fieldset disabled><p>x</p><legend><input id=i></legend></fieldset>\
+                    <fieldset disabled><legend><fieldset disabled><legend><input id=j>\
+                    </legend></fieldset></legend></fieldset>\
+                    <fieldset disabled><fieldset disabled><legend><input id=k>\
+                    </legend></fieldset></fieldset>";
+        let page = td_alloc::Budget::new(1 << 20).unwrap();
+        let tree = Tree::parse(html, crate::tree::Source::Markup, &page).unwrap();
+        let document = tree.document();
+        let id = |name: &str| {
+            document
+                .nodes()
+                .find(|(_, n)| n.element().and_then(|e| e.attribute("id")) == Some(name))
+                .map(|(id, _)| id)
+                .unwrap()
+        };
+        let off = |name: &str| disabled(&tree, id(name));
+        assert!(off("a"));
+        assert!(!off("b"));
+        assert!(!off("c"), "in the first legend");
+        assert!(off("d"), "in the second");
+        assert!(off("e"));
+        assert!(off("f"), "a legend not the fieldset's child");
+        assert!(off("g"), "an inner fieldset's legend");
+        assert!(!off("h"), "an enabled fieldset");
+        assert!(!off("i"), "the first legend after other children");
+        assert!(!off("j"), "each fieldset's first legend");
+        assert!(
+            off("k"),
+            "an inner first legend, the outer fieldset still disabling"
+        );
+    }
+
+    /// `is_control` is `control` found without reading a select's options.
+    #[test]
+    fn is_control_agrees_with_control() {
+        let html = "<input><input type=hidden><input type=checkbox><select></select>\
+                    <textarea></textarea><button>b</button><p>p<img alt=i>\
+                    <svg><input></input><select></select></svg>";
+        let document = td_html::document::parse(html).unwrap();
+        let mut controls = 0;
+        for (node, _) in document.nodes() {
+            assert_eq!(
+                is_control(&document, node),
+                control(&document, node).is_some()
+            );
+            controls += usize::from(is_control(&document, node));
+        }
+        assert_eq!(controls, 4);
+    }
+
+    #[test]
+    fn radios_are_one_group_by_name_within_one_form() {
+        let html = "<form><input type=radio id=a name=n><input type=radio id=b name=n>\
+                    <input type=radio id=c name=N><input type=radio id=d>\
+                    <input type=checkbox id=e name=n></form>\
+                    <form><input type=radio id=f name=n></form>\
+                    <input type=radio id=g name=n><input type=radio id=h name=n>\
+                    <svg><input type=radio id=z name=n></input></svg>";
+        let document = td_html::document::parse(html).unwrap();
+        let id = |name: &str| {
+            document
+                .nodes()
+                .find(|(_, n)| n.element().and_then(|e| e.attribute("id")) == Some(name))
+                .map(|(id, _)| id)
+                .unwrap()
+        };
+        let same = |a: &str, b: &str| same_group(&document, id(a), id(b));
+        assert!(same("a", "b"));
+        assert!(!same("a", "c"), "names compared as written");
+        assert!(!same("d", "d"), "no name: alone");
+        assert!(!same("a", "e"), "a check box is in no group");
+        assert!(!same("a", "f"), "another form");
+        assert!(!same("a", "g"), "no form against a form");
+        assert!(same("g", "h"), "both in no form");
+        assert!(!same("g", "z"), "a foreign radio");
+        assert_eq!(form_owner(&document, id("g")), None);
+        assert!(form_owner(&document, id("a")).is_some());
     }
 
     #[test]
