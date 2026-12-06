@@ -7,7 +7,7 @@ use crate::{FillRule, Line, LineCap, LineJoin, Matrix, Missing, Rgba, Segment};
 
 /// One page of `size` by `size` points whose content is `content`, with
 /// `resources` and further objects from 5 on.
-fn page(size: u32, content: &[u8], resources: &str, extra: &[(u32, &str)]) -> Vec<u8> {
+pub(super) fn page(size: u32, content: &[u8], resources: &str, extra: &[(u32, &str)]) -> Vec<u8> {
     let mut pdf = Pdf::new();
     pdf.obj(1, "<< /Type /Catalog /Pages 2 0 R >>")
         .obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
@@ -32,7 +32,7 @@ fn page(size: u32, content: &[u8], resources: &str, extra: &[(u32, &str)]) -> Ve
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum Call {
+pub(super) enum Call {
     Fill(Vec<Segment>, FillRule, Matrix, Rgba),
     Stroke(Vec<Segment>, f64, Vec<f64>, Matrix, Rgba),
     Push(Vec<Segment>, FillRule, Matrix),
@@ -40,8 +40,8 @@ enum Call {
 }
 
 #[derive(Default)]
-struct Recorder {
-    calls: Vec<Call>,
+pub(super) struct Recorder {
+    pub(super) calls: Vec<Call>,
     /// Each stroke's cap, join, miter limit and dash phase.
     lines: Vec<(LineCap, LineJoin, f64, f64)>,
 }
@@ -87,7 +87,7 @@ fn draw(data: &[u8], device: &mut dyn Device) -> Result<Missing, Error> {
     doc.draw_page(&page, device, &scratch(), 1 << 20, &mut effort(&cancel))
 }
 
-fn record(data: &[u8]) -> (Vec<Call>, Missing) {
+pub(super) fn record(data: &[u8]) -> (Vec<Call>, Missing) {
     let mut recorder = Recorder::default();
     let missing = draw(data, &mut recorder).unwrap();
     (recorder.calls, missing)

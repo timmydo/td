@@ -5,10 +5,12 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+mod colour;
 mod content;
 mod device;
 mod document;
 mod filter;
+mod function;
 mod lex;
 mod store;
 mod xref;
@@ -45,6 +47,15 @@ pub const MAX_GSTATE: usize = 256;
 pub const MAX_FORM_DEPTH: usize = 12;
 /// One operator's top-level operands.
 pub const MAX_OPERANDS: usize = 64;
+/// Colour spaces within one another (Indexed, Separation, DeviceN,
+/// ICCBased's alternate).
+pub const MAX_COLOR_DEPTH: usize = 4;
+/// Functions within one another (type 3 stitching, arrays).
+pub const MAX_FUNCTION_DEPTH: usize = 8;
+/// A type 4 calculator's operand stack, as ISO 32000-2 Annex C gives.
+pub const MAX_CALC_STACK: usize = 100;
+/// Operators one type 4 evaluation runs.
+pub const MAX_CALC_STEPS: usize = 4096;
 
 /// Why a document, object or stream was refused. Allocation-free.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

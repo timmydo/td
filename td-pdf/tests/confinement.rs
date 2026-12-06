@@ -2,8 +2,8 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
 //! What the compiler cannot say about td-pdf: no_std source files that
-//! open nothing, a manifest of td-alloc, td-inflate and td-std, and the
-//! bounds DESIGN.md names.
+//! open nothing, a manifest of td-alloc, td-inflate, td-math and td-std,
+//! and the bounds DESIGN.md names.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -53,10 +53,12 @@ fn names_word(text: &str, word: &str) -> bool {
 }
 
 const SOURCES: &[&str] = &[
+    "colour.rs",
     "content.rs",
     "device.rs",
     "document.rs",
     "filter.rs",
+    "function.rs",
     "lex.rs",
     "lib.rs",
     "store.rs",
@@ -69,7 +71,10 @@ fn pure_source_files_that_open_nothing() {
     let mut expected = set(SOURCES);
     expected.insert("tests".to_string());
     assert_eq!(names("src"), expected);
-    assert_eq!(names("src/tests"), set(&["content.rs", "mod.rs"]));
+    assert_eq!(
+        names("src/tests"),
+        set(&["colour.rs", "content.rs", "mod.rs"])
+    );
     let header = "#![cfg_attr(not(test), no_std)]\n#![forbid(unsafe_code)]\n";
     let lib = read("src/lib.rs");
     let doc_comment_end = lib.find("\n\n").unwrap() + 2;
@@ -100,11 +105,11 @@ fn pure_source_files_that_open_nothing() {
 }
 
 #[test]
-fn the_manifest_names_its_three_siblings_and_joins_the_gate() {
+fn the_manifest_names_its_four_siblings_and_joins_the_gate() {
     let manifest = read("Cargo.toml");
     assert!(manifest.contains("[workspace]\n"), "own workspace root");
     for line in [
-        "[dependencies]\ntd-alloc = { path = \"../td-alloc\" }\ntd-inflate = { path = \"../td-inflate\" }\ntd-std = { path = \"../td-std\" }\n",
+        "[dependencies]\ntd-alloc = { path = \"../td-alloc\" }\ntd-inflate = { path = \"../td-inflate\" }\ntd-math = { path = \"../td-math\" }\ntd-std = { path = \"../td-std\" }\n",
         "[package.metadata.td-gate]\nclippy-all-targets = true\n",
         "[lints.rust]\nunsafe_code = \"forbid\"\n",
     ] {
@@ -125,8 +130,8 @@ fn the_manifest_names_its_three_siblings_and_joins_the_gate() {
         assert!(manifest.contains(&format!("{lint} = \"deny\"")), "{lint}");
     }
     let lock = read("Cargo.lock");
-    assert_eq!(lock.matches("[[package]]").count(), 4);
-    for name in ["td-alloc", "td-inflate", "td-pdf", "td-std"] {
+    assert_eq!(lock.matches("[[package]]").count(), 5);
+    for name in ["td-alloc", "td-inflate", "td-math", "td-pdf", "td-std"] {
         assert!(lock.contains(&format!("name = \"{name}\"")), "{name}");
     }
 }
@@ -145,6 +150,10 @@ fn the_bounds_are_the_ones_the_design_names() {
     assert_eq!(td_pdf::MAX_GSTATE, 256);
     assert_eq!(td_pdf::MAX_FORM_DEPTH, 12);
     assert_eq!(td_pdf::MAX_OPERANDS, 64);
+    assert_eq!(td_pdf::MAX_COLOR_DEPTH, 4);
+    assert_eq!(td_pdf::MAX_FUNCTION_DEPTH, 8);
+    assert_eq!(td_pdf::MAX_CALC_STACK, 100);
+    assert_eq!(td_pdf::MAX_CALC_STEPS, 4096);
     let design = read("DESIGN.md");
     for row in [
         "| `MAX_INPUT` | 256 MiB |",
@@ -159,6 +168,10 @@ fn the_bounds_are_the_ones_the_design_names() {
         "| `MAX_GSTATE` | 256 |",
         "| `MAX_FORM_DEPTH` | 12 |",
         "| `MAX_OPERANDS` | 64 |",
+        "| `MAX_COLOR_DEPTH` | 4 |",
+        "| `MAX_FUNCTION_DEPTH` | 8 |",
+        "| `MAX_CALC_STACK` | 100 |",
+        "| `MAX_CALC_STEPS` | 4096 |",
     ] {
         assert!(design.contains(row), "{row}");
     }

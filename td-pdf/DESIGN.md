@@ -1,9 +1,9 @@
 # td-pdf
 
-td's PDF reader: a bounded, `no_std` library over td-std, td-alloc and
-td-inflate that takes a whole document as bytes and gives its objects,
-its decoded streams and its pages. It opens no file, starts no thread,
-reads no clock and fetches nothing.
+td's PDF reader: a bounded, `no_std` library over td-std, td-alloc,
+td-inflate and td-math that takes a whole document as bytes and gives
+its objects, its decoded streams and its pages. It opens no file,
+starts no thread, reads no clock and fetches nothing.
 
 §1 to §6 are the contract the crate holds today, and §9 how its tests
 hold it there. §7 records the decisions the user made for what is
@@ -101,7 +101,8 @@ is dropped, and `N G R` with one is two integers and a keyword.
 `Bound::Objects` is the store itself passing what a `u32` counts:
 `Bound::Nesting`, `Bound::Filters`, `Bound::Pages` and `Bound::Input`
 are the others a caller sees. The interpreter's bounds (`MAX_GSTATE`,
-`MAX_FORM_DEPTH`, `MAX_OPERANDS`) end part of a page, never the page:
+`MAX_FORM_DEPTH`, `MAX_OPERANDS`, and §6.2's colour and function
+bounds) end part of a page, never the page:
 what they skip is reported as `Missing` (§6.1):
 
 | Bound | Value | Why |
@@ -118,6 +119,10 @@ what they skip is reported as `Missing` (§6.1):
 | `MAX_GSTATE` | 256 | `q` nesting on one page |
 | `MAX_FORM_DEPTH` | 12 | form XObjects, Type 3 glyphs and tiling patterns within one another |
 | `MAX_OPERANDS` | 64 | one operator's top-level operands |
+| `MAX_COLOR_DEPTH` | 4 | colour spaces within one another (Indexed, Separation, DeviceN, ICCBased's alternate) |
+| `MAX_FUNCTION_DEPTH` | 8 | functions within one another (type 3 stitching, arrays of functions) |
+| `MAX_CALC_STACK` | 100 | a type 4 calculator's operand stack, as ISO 32000-2 Annex C gives |
+| `MAX_CALC_STEPS` | 4096 | operators one type 4 evaluation runs |
 
 A refusal returns every charge it took but the store's spare capacity
 (above), which stays charged to the document, and the objects one call
@@ -322,12 +327,11 @@ checked (`Tj` and `'` a string, `"` two numbers and a string, `TJ` an
 array; `DP` and `BDC` a name and a name or dictionary), and a string
 shown is `Missing::TEXT`. An image XObject or an inline image is
 `Missing::IMAGE`; `sh` and a pattern colour (a name after `scn` or
-`SCN`, which alone take one) `Missing::SHADING`; a colour space other
-than the device three `Missing::COLOUR`, painting going on in black; a
-`gs` soft mask other than `/None`, a blend mode other than Normal or
-Compatible (the first of an array, resolved), or a form's transparency
-`/Group`, `Missing::TRANSPARENCY`; an absent or wrong resource
-`Missing::RESOURCE`. Text, images, the other colour spaces,
+`SCN`, which alone take one) `Missing::SHADING`; colour other than the
+device spaces is §6.2's; a `gs` soft mask other than `/None`, a blend
+mode other than Normal or Compatible (the first of an array,
+resolved), or a form's transparency `/Group`, `Missing::TRANSPARENCY`;
+an absent or wrong resource `Missing::RESOURCE`. Text, images,
 shadings and transparency are drawn as §8.1 and §8.2 plan.
 
 An operator with operands of the wrong kind or count is skipped
@@ -335,9 +339,8 @@ An operator with operands of the wrong kind or count is skipped
 whose operands syntax broke (an unmatched `]` or `>>`, a brace, an
 operator inside an array); `BI`, `BX` and `EX`, which take no operands
 and govern how what follows is read, still run after operands lost so.
-`l`, `c` or `y` with no current point
-starts the path at its first point; `v` with none is ignored; a `Q`
-with no `q` saved in the stream or form it is in is ignored, so a form
+`l`, `c` or `y` with no current point starts the path at its first
+point; `v` with none is ignored; a `Q` with no `q` saved in the stream or form it is in is ignored, so a form
 restores no state its caller saved. A `q` past `MAX_GSTATE`, an
 operator with more than `MAX_OPERANDS` top-level operands, and operands
 nested past `MAX_NESTING` are skipped (`Missing::BOUND`). Clips are the device's:
@@ -373,6 +376,75 @@ it, searched from the data's start and charged a mebibyte at a time
 Only a resource or work refusal, cancel, a document error or the
 device's own error stops a page; every other fault is a gap the
 returned `Missing` names.
+
+### 6.2 Colour and functions
+
+`cs` and `CS` take a device space or `/Pattern` by name, else a space
+the resources' `/ColorSpace` names; its initial colour (ISO 32000-2
+§8.6: zero, but black in DeviceCMYK, the first entry in Indexed, and
+full tint in Separation and DeviceN; Lab's a* and b* held to their
+range) is converted at once. `sc` and `scn` (`SC`, `SCN`) take exactly
+the space's components and convert them to sRGB, each held to 0..1:
+
+- DeviceGray, DeviceRGB, and DeviceCMYK by the naive complement (§6.1);
+- CalGray and CalRGB as the device spaces they stand for; no CIE
+  parameter of theirs is read;
+- ICCBased by its `/Alternate` where that has its `/N` components,
+  else the device space of `/N` (1, 3 or 4; any other is no space); no
+  profile is read;
+- Lab by CIE's formula to XYZ relative to its white point, scaled to
+  D65's white, then the sRGB matrix and transfer curve, L* held to
+  0..100 and a* and b* to `/Range` (-100..100 by default);
+- Indexed by its table (a string or a stream) at the index rounded and
+  held to `hival` (0..255), each byte onto its base's component range
+  (Lab's L* 0..100 and its a* and b* range, an ICCBased space's
+  `/Range`, else 0..1); the base is any space but Indexed and Pattern;
+- Separation and DeviceN through their tint transform, whose outputs
+  must be the alternate's components; the alternate is a device or
+  CIE-based space, never a special one. A Separation of the colorant
+  `/None`, or a DeviceN all of whose colorants are, marks nothing: its
+  fills and strokes are not drawn, though a clip still clips; so does
+  an Indexed space over one, or an ICCBased space whose alternate is.
+
+Spaces nest within `MAX_COLOR_DEPTH`. A space that does not hold
+together, a table too short for its index, a function that cannot be
+evaluated, or a colour that is not finite (a Lab range past what
+binary64 holds overflows) is `Missing::COLOUR`, painting in black; so
+is a space this reader does not convert, whose components are then any
+count of numbers. A component that is not finite is no colour, rather
+than the range's end clamping would make of it. The device is never
+given a colour that is not
+finite.
+
+Functions (ISO 32000-2 §7.10) are evaluated where colour needs them:
+each input finite and held to its `/Domain`, each output to its
+`/Range` where there is one (a pair for each output, no more and no
+fewer), and a result that is not finite is no result, before the range
+could clip it. Interpolation halves a span past what binary64 holds,
+so a result within it is found. An optional
+array that is there and not what it should be (`/Range`, `/C0`, `/C1`,
+`/Bounds`, `/Encode`, `/Decode`) makes no function rather than taking
+its default. Type 0 reads its samples (1 to 32 bits, most significant
+first, every sample its `/Size` names present) and interpolates
+multilinearly over at most 8 inputs, its 2^m corners charged as work;
+type 2 is `C0 + x^N (C1 - C0)`; type 3 stitches at most 256 functions
+by `/Bounds`, in order within the domain, and `/Encode`, the encoded
+input finite; type 4 runs a calculator program (its braces matched,
+nested within `MAX_NESTING`, its reals with an exponent read as
+PostScript writes them) with every operator of §7.10.5, PostScript's
+integer and real kinds kept apart (integer arithmetic that overflows
+goes real; comparisons and `cvi` keep integers exact; a boolean is
+unequal to a number; `bitshift` shifts zeros in; `round` takes a half
+up without rounding twice; `atan` is at least 0 and below 360), within
+`MAX_CALC_STACK` and `MAX_CALC_STEPS`, each step charged as work; an
+operator's error (an underflow or overflow, a wrong operand, division
+by zero, a root or logarithm out of its domain) is no result. An array
+of one-output functions, at most 32, gives their outputs in order; a
+part of more outputs makes no function. Functions nest within
+`MAX_FUNCTION_DEPTH`. A function's stream is decoded within the page's
+limit and budget each time it is evaluated; td-math gives `pow`, `ln`,
+`log10`, `atan2`, `sin_cos`, `sqrt`, `floor`, `ceil`, `round` and
+`trunc`.
 
 ## 7. Decisions the user made
 
@@ -413,10 +485,6 @@ its own (§8.7), with these bounds beside §2's:
 | Bound | Value | Why |
 |---|---|---|
 | `MAX_GROUPS` | 4 | transparency groups open at once |
-| `MAX_COLOR_DEPTH` | 4 | colour spaces within one another (Indexed, Separation, DeviceN, Pattern) |
-| `MAX_FUNCTION_DEPTH` | 8 | functions within one another (type 3 stitching) |
-| `MAX_CALC_STACK` | 100 | a type 4 calculator's operand stack, as ISO 32000-2 Annex C gives |
-| `MAX_CALC_STEPS` | 4096 | operators one type 4 evaluation runs |
 | `MAX_TILES` | 65 536 | tiling-pattern cells painted for one fill, each also charged as work |
 | `MAX_OUTLINE` | 65 536 | outline items, page labels or named destinations read |
 
@@ -429,18 +497,7 @@ dictionary abbreviations (`/W`, `/H`, `/BPC`, `/CS`, `/F`, `/DP`, `/IM`,
 as ISO 32000-2 §8.9.7 gives; its data is found as §6.1 finds it. `gs`
 gains `/Font`.
 
-**Colour.** DeviceGray, DeviceRGB and DeviceCMYK, the last by the naive
-complement; CalGray and CalRGB as their device spaces; ICCBased as its
-`/Alternate`, else the device space of its `/N`; Lab by CIE's formula
-to sRGB; Indexed; Separation and DeviceN through their alternate space
-and tint transform, within `MAX_COLOR_DEPTH`. Functions of types 0, 2,
-3 and 4 are evaluated within `MAX_FUNCTION_DEPTH`, type 4's calculator
-within `MAX_CALC_STACK` and `MAX_CALC_STEPS`. No ICC profile is read.
-Lab's cube root and type 2's exponent are `pow`; type 4's `exp` (which
-is x to the y), `ln`, `log`, `atan`, `sin`, `cos` and `truncate` are
-td-math's `pow`, `ln`, `log10`, `atan2`, `sin_cos` and `trunc`
-(td-math/DESIGN.md), which `core` lacks and which this crate may not
-take from std through td-alloc (td-std/DESIGN.md).
+**Colour.** Built: §6.2.
 
 **Images.** Image XObjects and inline images, 1 to 16 bits per
 component with `/Decode`, image masks, colour-key `/Mask`, stencil
@@ -761,8 +818,8 @@ Each a reviewed commit that passes on its own:
    output; each in its own crate's increment.
 2. Interpreter, colour, images, TrueType text, standard-font
    substitution; the device trait and golden-image tests of a reference
-   painter. Built so far: the core (§6.1). Then, each its own commit:
-   colour spaces and functions; images; text; transparency, shadings,
+   painter. Built so far: the core (§6.1), colour and functions (§6.2).
+   Then, each its own commit: images; text; transparency, shadings,
    patterns and annotations.
 3. td-pdf-view, run on a host as `td-pdf-view FILE`.
 4. CFF fonts.
@@ -827,14 +884,32 @@ the part they concern:
 ## 9. State
 
 Built: §1 to §6, with `Document::open`, resolution, `Document::stream`,
-the page list and §6.1's `Document::draw_page`. The tests write their
-documents byte by byte (`src/tests/`): tables, cross-reference and
-object streams, a hybrid file, incremental updates, each repair, wrong
-and indirect lengths, filter chains, encryption in each trailer it can
-be named in, page-tree cycles and depth, every refused reservation,
-byte of budget and unit of work stepped from nothing, a refusal on a
-live document keeping nothing, cancel, and every prefix of each
-document and thousands of mutations of it, none of which may panic.
+the page list, §6.1's `Document::draw_page` and §6.2's colour. The
+tests write their documents byte by byte (`src/tests/`): tables,
+cross-reference and object streams, a hybrid file, incremental
+updates, each repair, wrong and indirect lengths, filter chains,
+encryption in each trailer it can be named in, page-tree cycles and
+depth, every refused reservation, byte of budget and unit of work
+stepped from nothing, a refusal on a live document keeping nothing,
+cancel, and every prefix of each document and thousands of mutations
+of it, none of which may panic. `src/tests/colour.rs` holds each
+space's colour to a value worked out by hand (Lab's mid grey to its
+luminance, Indexed's entries from a string and a stream and over Lab,
+a Separation through a type 2 function, DeviceN through a calculator)
+and a space within itself to its bound; each function type on its own
+(domain and range clipping, stitching's subdomains and its depth
+bound, linear and bilinear samples through `/Encode` and `/Decode`,
+every calculator operator and every error it refuses, its stack and
+step bounds, the integer and real kinds at their edges, exponent
+reals, logical shifts, a half rounded once, an angle below 360, an
+index past the stack, procedures nested past their bound); arrays of
+one-output functions; optional arrays refused when malformed, bounds
+in order, forty stitched functions; samples of every width; colours
+past binary64, special alternates and Indexed over Indexed refused; an
+ICCBased base's range; `/None` colorants marking nothing; three
+thousand mutated calculator programs; and every
+byte of budget and unit of work short of a page in those spaces
+refused by name.
 `src/tests/content.rs` plays pages into a recording device, which pins
 each call (paths, rules, transforms, colours, widths, dashes and
 alpha), and into a reference painter in the test, which samples pixel
@@ -858,5 +933,5 @@ every clip popped; every prefix and two thousand mutations of a stream
 using every operator, each ending with every clip popped; and every
 byte of budget and unit of work short of a page refused by name, its
 clips popped too. `tests/confinement.rs` holds the sources to `no_std`
-and no `unsafe`, the manifest to its three siblings, and the bounds to
+and no `unsafe`, the manifest to its four siblings, and the bounds to
 this document's table.

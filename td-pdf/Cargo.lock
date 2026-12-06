@@ -15,11 +15,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-math"
+version = "0.1.0"
+
+[[package]]
 name = "td-pdf"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
  "td-inflate",
+ "td-math",
  "td-std",
 ]
 

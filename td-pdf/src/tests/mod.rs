@@ -12,6 +12,7 @@ use super::*;
 use core::sync::atomic::AtomicBool;
 use td_alloc::Budget;
 
+mod colour;
 mod content;
 
 /// A document writer that records where each object starts.

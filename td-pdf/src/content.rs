@@ -1,9 +1,11 @@
 //! A page's content played into the caller's `Device` (DESIGN.md §6.1):
 //! paths, their painting and clipping, the graphics state, device
-//! colour and form XObjects. Text, images, shadings and the other colour
-//! spaces are read past and reported `Missing` until they are drawn.
+//! colour (§6.2 the rest) and form XObjects. Text, images and shadings
+//! are read past and reported `Missing` until they are drawn.
 
+use crate::colour::{self, Space};
 use crate::device::{Device, FillRule, Line, LineCap, LineJoin, Matrix, Missing, Rgba, Segment};
+use crate::function::{Context, MAX_COMPONENTS};
 use crate::lex::{is_white, Lexer, Token};
 use crate::store::{decode_name, Dict, Object, Value};
 use crate::{Document, Effort, Error, Page, MAX_FORM_DEPTH, MAX_GSTATE, MAX_NESTING, MAX_OPERANDS};
@@ -26,24 +28,19 @@ enum Operand<'a> {
     Dict,
 }
 
-/// The colour spaces this increment converts; any other is `Other`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Space {
-    Gray,
-    Rgb,
-    Cmyk,
-    Other,
-}
-
 #[derive(Clone, Copy, Debug)]
 struct Paint {
     space: Space,
     rgb: [f32; 3],
+    /// False for a space whose colorants are all `/None`, which marks
+    /// nothing.
+    visible: bool,
 }
 
 const BLACK: Paint = Paint {
     space: Space::Gray,
     rgb: [0.0; 3],
+    visible: true,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -677,12 +674,12 @@ impl<'i, 'a> Interpreter<'i, 'a> {
             b"RG" => self.device_colour(ops, Space::Rgb, true),
             b"k" => self.device_colour(ops, Space::Cmyk, false),
             b"K" => self.device_colour(ops, Space::Cmyk, true),
-            b"cs" => self.colour_space(ops, false),
-            b"CS" => self.colour_space(ops, true),
-            b"sc" => self.colour(ops, false, false),
-            b"scn" => self.colour(ops, false, true),
-            b"SC" => self.colour(ops, true, false),
-            b"SCN" => self.colour(ops, true, true),
+            b"cs" => self.colour_space(ops, false, resources, effort)?,
+            b"CS" => self.colour_space(ops, true, resources, effort)?,
+            b"sc" => self.colour(ops, false, false, effort)?,
+            b"scn" => self.colour(ops, false, true, effort)?,
+            b"SC" => self.colour(ops, true, false, effort)?,
+            b"SCN" => self.colour(ops, true, true, effort)?,
             // XObjects.
             b"Do" => match ops.name() {
                 Some(name) => {
@@ -1021,12 +1018,13 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         let stroke = matches!(word, b"S" | b"s" | b"B" | b"B*" | b"b" | b"b*");
         let drawn = self.path.iter().any(|s| !matches!(s, Segment::Move(..)));
         if drawn {
-            if let Some(rule) = fill {
+            // A paint of `/None` colorants marks nothing; a clip still clips.
+            if let (Some(rule), true) = (fill, self.state.fill.visible) {
                 let colour = rgba(self.state.fill, self.state.fill_alpha);
                 self.device
                     .fill(self.path.as_slice(), rule, &self.state.ctm, colour)?;
             }
-            if stroke {
+            if stroke && self.state.stroke.visible {
                 let colour = rgba(self.state.stroke, self.state.stroke_alpha);
                 let (start, len) = self.state.dash;
                 let dash = self.pool.get(start..start + len).unwrap_or(&[]);
@@ -1059,12 +1057,16 @@ impl<'i, 'a> Interpreter<'i, 'a> {
                 .numbers::<3>()
                 .map(|[r, g, b]| [clamp(r), clamp(g), clamp(b)]),
             Space::Cmyk => ops.numbers::<4>().map(cmyk),
-            Space::Other => None,
+            _ => None,
         };
         let Some(rgb) = rgb else {
             return false;
         };
-        let paint = Paint { space, rgb };
+        let paint = Paint {
+            space,
+            rgb,
+            visible: true,
+        };
         if stroke {
             self.state.stroke = paint;
         } else {
@@ -1073,32 +1075,100 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         true
     }
 
-    fn colour_space(&mut self, ops: &Operands<'_, '_>, stroke: bool) -> bool {
+    /// `cs` and `CS`: a device space or `/Pattern` by name, else a space
+    /// from the resources' `/ColorSpace`, its initial colour converted.
+    fn colour_space(
+        &mut self,
+        ops: &Operands<'_, '_>,
+        stroke: bool,
+        resources: Option<Dict>,
+        effort: &mut Effort,
+    ) -> Result<bool, Error> {
         let Some(raw) = ops.name() else {
-            return false;
+            return Ok(false);
         };
         let mut buffer = [0u8; 256];
-        let (space, rgb) = match decoded(raw, &mut buffer) {
-            Some(b"DeviceGray") => (Space::Gray, [0.0; 3]),
-            Some(b"DeviceRGB") => (Space::Rgb, [0.0; 3]),
-            Some(b"DeviceCMYK") => (Space::Cmyk, [0.0; 3]),
-            _ => {
-                self.missing.add(Missing::COLOUR);
-                (Space::Other, [0.0; 3])
+        let named = match decoded(raw, &mut buffer) {
+            Some(b"DeviceGray") => Some(Space::Gray),
+            Some(b"DeviceRGB") => Some(Space::Rgb),
+            Some(b"DeviceCMYK") => Some(Space::Cmyk),
+            Some(b"Pattern") => Some(Space::Pattern),
+            _ => None,
+        };
+        let (space, initial) = match named {
+            Some(space) => {
+                let mut initial = [0.0; MAX_COMPONENTS];
+                if space == Space::Cmyk {
+                    initial[3] = 1.0;
+                }
+                (space, initial)
+            }
+            None => {
+                let found = match self.resource(resources, b"ColorSpace", raw, effort)? {
+                    Some(value) => colour::parse_space(&mut self.context(), value, 0, effort)?,
+                    None => None,
+                };
+                match found {
+                    Some(found) => found,
+                    None => {
+                        self.missing.add(Missing::COLOUR);
+                        (Space::Other, [0.0; MAX_COMPONENTS])
+                    }
+                }
             }
         };
-        let paint = Paint { space, rgb };
+        let n = space.components().unwrap_or(0);
+        let rgb = self.converted(space, initial.get(..n).unwrap_or(&[]), effort)?;
+        let visible = colour::paints(&mut self.context(), space, effort)?;
+        let paint = Paint {
+            space,
+            rgb,
+            visible,
+        };
         if stroke {
             self.state.stroke = paint;
         } else {
             self.state.fill = paint;
         }
-        true
+        Ok(true)
+    }
+
+    fn context(&mut self) -> Context<'_, 'a> {
+        Context {
+            doc: &mut *self.doc,
+            budget: self.budget,
+            limit: self.limit,
+        }
+    }
+
+    /// A colour in `space` to sRGB; black, and a gap, where it cannot be.
+    fn converted(
+        &mut self,
+        space: Space,
+        components: &[f64],
+        effort: &mut Effort,
+    ) -> Result<[f32; 3], Error> {
+        if matches!(space, Space::Pattern | Space::Other) {
+            return Ok([0.0; 3]);
+        }
+        match colour::convert(&mut self.context(), space, components, 0, effort)? {
+            Some(rgb) => Ok(rgb),
+            None => {
+                self.missing.add(Missing::COLOUR);
+                Ok([0.0; 3])
+            }
+        }
     }
 
     /// `sc` and `SC`, or with `named` `scn` and `SCN`, which alone take a
     /// pattern's name.
-    fn colour(&mut self, ops: &Operands<'_, '_>, stroke: bool, named: bool) -> bool {
+    fn colour(
+        &mut self,
+        ops: &Operands<'_, '_>,
+        stroke: bool,
+        named: bool,
+        effort: &mut Effort,
+    ) -> Result<bool, Error> {
         let space = if stroke {
             self.state.stroke.space
         } else {
@@ -1107,18 +1177,47 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         let last = ops.len().checked_sub(1);
         if named && matches!(last.and_then(|l| ops.get(l)), Some(Operand::Name(_))) {
             self.missing.add(Missing::SHADING);
-            return true;
+            return Ok(true);
         }
-        if space == Space::Other {
+        let numbers = ops.len() > 0 && (0..ops.len()).all(|i| ops.number(i).is_some());
+        let n = match space {
+            Space::Gray | Space::Rgb | Space::Cmyk => {
+                return Ok(self.device_colour(ops, space, stroke))
+            }
+            Space::Array { n, .. } => n,
             // A space not converted: its components are numbers, at least
             // one, whatever their count.
-            let numbers = ops.len() > 0 && (0..ops.len()).all(|i| ops.number(i).is_some());
-            if numbers {
-                self.missing.add(Missing::COLOUR);
+            Space::Other | Space::Pattern => {
+                if numbers {
+                    self.missing.add(Missing::COLOUR);
+                }
+                return Ok(numbers);
             }
-            return numbers;
+        };
+        if !numbers || ops.len() != n {
+            return Ok(false);
         }
-        self.device_colour(ops, space, stroke)
+        let mut components = [0.0; MAX_COMPONENTS];
+        for (i, slot) in components.iter_mut().enumerate().take(n) {
+            *slot = ops.number(i).unwrap_or(0.0);
+        }
+        let rgb = self.converted(space, components.get(..n).unwrap_or(&[]), effort)?;
+        let visible = if stroke {
+            self.state.stroke.visible
+        } else {
+            self.state.fill.visible
+        };
+        let paint = Paint {
+            space,
+            rgb,
+            visible,
+        };
+        if stroke {
+            self.state.stroke = paint;
+        } else {
+            self.state.fill = paint;
+        }
+        Ok(true)
     }
 
     fn xobject(
