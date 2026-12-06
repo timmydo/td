@@ -31,7 +31,8 @@ link-intake name and take the calls by which the portal hands it a
 link (§7), and calls no portal or audio service; it listens on no socket but td-ui's
 control socket, and that only when run on a host with one (§8,
 "Driving"); it keeps no
-cookie, cache or history on disk in its first increments (§6), and
+cookie, cache or history on disk: its cookies are kept in memory for
+the session alone (§6, "Cookies"), and it
 writes no file but one the person saves into
 a Downloads the human granted it (§5, "Saving"); it has no GPU path
 (td-ui renders in software, td-ui/DESIGN.md "The GPU path"); and it is
@@ -48,10 +49,11 @@ making, laying out and painting a page (§10) with `td-html` for
 markup's tree, `td-css` for style sheets, `td-dom` for the tree's HTML
 projection and `td-layout` for layout, `td-charset` for text in
 other encodings, `td-fetch-client` for the network, `td-url` for URLs,
-and `td-picture` for pictures, the bounded path over the shared
-decoders (`td-png`, `td-jpeg`, `td-gif`, `td-webp`, `td-avif`), shared
-crate code any page reader may take at its own limits; td-web's are a
-document's body and `PICTURE_WORK` (`picture.rs`). td-charset's
+`td-civil` for cookies' expiry dates, and `td-picture` for pictures,
+the bounded path over the shared decoders (`td-png`, `td-jpeg`,
+`td-gif`, `td-webp`, `td-avif`), shared crate code any page reader may
+take at its own limits; td-web's are a document's body and
+`PICTURE_WORK` (`picture.rs`). td-charset's
 tables are WHATWG data under BSD-3-Clause, so the `web` package carries
 its notice, td-charset's `data/LICENSE-WHATWG` byte for byte, at
 `files/share/licenses/td-charset/LICENSE-WHATWG`, copied from the
@@ -77,9 +79,10 @@ and an amendment to this section; it is out of scope.
 ## 3. Account and confinement
 
 td-web runs under its own external service account, not as the login
-user: the browsing it does, and the state a later cookie jar keeps, stay
-outside the human's UID domain, as Firefox's do. Its registry name is
-`web`, its account `tda65540`, its external UID 65540 (mail uses 65537, news 65538, and 65539 remains
+user: the browsing it does, and the state its cookie jar keeps (§6,
+"Cookies"), stay outside the human's UID domain, as Firefox's do. Its
+registry name is `web`, its account `tda65540`, its external UID 65540
+(mail uses 65537, news 65538, and 65539 remains
 reserved, APPLICATIONS.md §L), the workload
 account ledger's carried row (td-authd/DESIGN.md, "Workload account
 ledger"), its home `/var/lib/td/applications/65540`. Inside its jail it is UID 1000, as
@@ -362,8 +365,8 @@ none (`redirects 0`), and td-web follows a `3xx` with a `location`
 itself, at most `MAX_REDIRECTS` (5) hops, joining each location against
 the URL that answered. Following them itself is what lets td-web know
 the URL a document came from, which its relative links resolve
-against; a later cookie jar needs it too, to see each hop's
-`set-cookie`.
+against; the cookie jar (§6, "Cookies") needs it too, to send each
+hop its cookies and keep each hop's `set-cookie`.
 
 **Reach.** The fetch service always refuses loopback, link-local,
 multicast and unspecified destinations. td-web further splits requests
@@ -596,12 +599,75 @@ on the cell. Text is unkerned and unshaped (td-ui/DESIGN.md,
 
 A td-web window keeps, in memory only: its back and forward history
 (each entry a URL and the place its top was left at), the current
-document and its layout. Nothing is written to disk in the first
-increments, no cookie, cache, history or bookmark, but a file the
-person saves into Downloads (§5, "Saving"), which is the human's, not
-td-web's state. Closing the window forgets everything. A later
-increment that keeps state writes it under the account's own home,
-never in the login user's.
+document and its layout, and its cookies (below). Nothing is written to
+disk, no cookie, cache, history or bookmark, but a file the person
+saves into Downloads (§5, "Saving"), which is the human's, not td-web's
+state. Closing the window forgets everything. A later increment that
+keeps state writes it under the account's own home, never in the login
+user's.
+
+**Cookies.** td-web keeps a cookie jar, `cookies.rs`, as RFC 6265bis
+specifies one, with the four decisions the user took (2026-12-05):
+
+- **Domain is clamped to the host.** td has no public suffix list, so
+  it cannot tell a site (`example.co.uk`) from a suffix (`co.uk`,
+  `github.io`). A `Domain` attribute the setting host is within keeps
+  the cookie, host-only for that host, as if it named none; one the
+  host is not within ignores the cookie, as 6265bis does. So no suffix
+  ever holds a cookie, and a site keeps its own login; a parent
+  domain's cookie meant for a sibling host, as some single sign-on
+  sends, does not reach it. A pinned public suffix list, as reviewed
+  upstream data (TRUST.md, "Pinned upstream data"), would let a parent
+  domain's cookie reach its hosts; it is later, and its own amendment.
+- **Session only.** The jar is in memory and gone when td-web exits;
+  whether cookies are ever kept on disk is a separate decision not
+  taken.
+- **No third-party cookies.** Navigations carry the jar's cookies, and
+  so do subresources of the page's own site; a subresource of another
+  site sends none and keeps none of its `set-cookie`. With no script
+  td-web shows nothing a third party's cookie serves.
+- **One key forgets them all.** `Ctrl+Shift+Delete` (Firefox's clearing
+  key, bound to nothing here) will empty the jar; clearing one site's
+  cookies is later.
+
+The jar reads a `set-cookie` value as 6265bis §5.6 does and keeps it as
+§5.7 does: a name and value of at most 4096 bytes together, neither
+holding a tab, which the fetch service refuses in a head line; an
+attribute value past 1024 bytes ignored, and a cookie whose host or
+default path is longer; the last `Domain` winning, an empty one
+leaving the cookie host-only; `Expires` by §5.1.1's cookie date, a
+two-digit year read as 1970 to 2069 and a year before 1601, a field
+out of range or a date that does not exist ignored; `Max-Age` winning
+over it, and either reaching no further than 400 days; `Path` by
+§5.1.4, its default the request's path to its last `/`; `Secure`, set
+only from `https`, sent only to it, and an `http` answer leaving an
+unexpired Secure cookie of the name alone; `SameSite` `Strict`, `Lax`
+or `None`, another or none read as `Lax`, `None` kept only `Secure`,
+as browsers keep it; and the `__Secure-` and `__Host-` prefixes in any
+case, a nameless value taking neither, and `__Host-` asking `Path=/`
+written and no `Domain`, an empty one neither, which is stricter than
+6265bis. `HttpOnly` changes nothing: no API but HTTP's shows a
+cookie. A `cookie` header lists the cookies a request
+matches, longer paths first, then the earlier created; a cookie that
+would take it past the fetch service's 8 KiB head line is left out,
+and a shorter one after it is still sent. A navigation the person chose
+(an address typed, a reload, a history step) and a request of the
+page's own site send `Strict` ones; a navigation another site led to,
+by a link or a redirect, does not. Its bounds: 50 cookies a site (a
+site being its host until a public suffix list), 1,000 in all and a
+2 MiB term the window gives it, of which the jar keeps one cookie's
+most (6 KiB) spare. Its places, one past 1,000, are taken from the
+term when the jar is made, so keeping a cookie never grows them. As
+6265bis §5.7 orders it, a cookie is kept first and the excess removed
+after: the expired, then the site's past its 50, then the jar's past
+1,000 or its spare, at each the least recently used non-Secure cookie
+before any Secure one. So an `http` answer evicts no Secure cookie
+while a non-Secure one, its own included, would do, and a site at its
+50 makes room from its own. The spare is what lets a cookie's text be
+reserved before any cookie is evicted for it: a reservation refused is
+returned with the jar as it was, and a header refused is sent empty,
+no cookie marked used. The jar is built and tested; no fetch sends or
+keeps its cookies until the increments that wire it in (§11).
 
 ## 7. Other programs
 
@@ -1593,9 +1659,9 @@ td's bounds past `MAX_FALLBACKS` or `Escape` stopped only by a reload.
 navigation does (§4). A subresource from another site is taken, as
 pages' sheets and pictures so often are; an `http` one under an
 `https` page is refused at whichever hop it appears, as browsers
-refuse mixed content; no cookie (td-web keeps none) and no `referer` is
-sent, so a host learns no more of the page than the subresource's own
-URL. A `data:` URL is taken within the same byte bounds, decoded by
+refuse mixed content; no cookie is sent yet (§6, "Cookies": the
+page's own site's will be, another site's never) and no `referer`, so
+a host learns no more of the page than the subresource's own URL. A `data:` URL is taken within the same byte bounds, decoded by
 td-web on the render thread with no request: it takes no slot; its
 decoding's scratch, at most its URL's length, is charged to the page's
 budget, as the page's text it comes from is, and dropped once decoded,
@@ -3162,7 +3228,8 @@ kinds above alone; a `data:` URL makes none. No executable memory (§2).
    `MAX_PICTURES` is 128, the Guardian's front page naming 108, where
    64 left 44 of them placeholders.
 
-No request carries a cookie until a jar is designed (§11).
+No request carries a cookie until the jar is wired in (§6, "Cookies";
+§11).
 
 ### Open questions
 
@@ -3178,8 +3245,13 @@ increments 7's and 8's runs for the corpus, the slowest page made in
 What a document browser of NetSurf's or Dillo's reach needs, roughly in
 order; each is its own design amendment when it starts:
 
-- **Foundations.** A cookie jar kept in the account's home; forms; more
-  concurrent fetches.
+- **Foundations.** The cookie jar (§6, "Cookies"), in increments: the
+  jar itself, built and tested (landed); navigations, their redirect
+  hops and saves sending and keeping its cookies; subresources of the
+  page's own site sending them, another site's none; and
+  `Ctrl+Shift+Delete` forgetting them all. Later, a pinned public
+  suffix list letting a parent domain's cookie reach its hosts, and
+  clearing one site's cookies. Then forms; more concurrent fetches.
 - **Encodings.** A key choosing the encoding a page is decoded with
   (the HTML Standard's user override, kept with the page in the
   history); the XML declaration for `application/xhtml+xml`; Big5,

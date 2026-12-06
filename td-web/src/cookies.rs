@@ -1,0 +1,1487 @@
+//! The cookie jar (DESIGN.md §6, "Cookies"): RFC 6265bis's `set-cookie`
+//! algorithm (§5.6, §5.7) and the `cookie` header it builds (§5.8.3),
+//! held in memory for the session within the caller's `Budget`. Two
+//! departures, both toward sending less: a `Domain` attribute is clamped
+//! to the host that set it, which keeps the cookie host-only, as td has
+//! no public suffix list to tell a site from a suffix; and `HttpOnly` is
+//! read and kept nowhere, td-web having no API but HTTP's to show a
+//! cookie to.
+
+use core::cmp::Ordering;
+
+use td_alloc::{Budget, BudgetError, BudgetString, BudgetVec};
+use td_url::Url;
+
+/// The most bytes of a cookie's name and value together (6265bis §5.6):
+/// a longer one is ignored.
+pub const MAX_NAME_VALUE: usize = 4096;
+/// The longest attribute value read (6265bis §5.6): a longer attribute
+/// is ignored, the cookie kept.
+pub const MAX_ATTRIBUTE: usize = 1024;
+/// The most cookies one site keeps; one more evicts the site's least
+/// recently used, a non-Secure one before any Secure.
+pub const MAX_PER_SITE: usize = 50;
+/// The most cookies the jar keeps; one more evicts the jar's least
+/// recently used, a non-Secure one before any Secure.
+pub const MAX_COOKIES: usize = 1000;
+/// The term a window gives its jar. The jar keeps `MAX_TEXT` of it spare,
+/// evicting as it evicts past `MAX_COOKIES`.
+pub const TERM: usize = 2 << 20;
+/// The most bytes a cookie keeps: its name and value, and a domain and a
+/// path each within an attribute's bound. The jar keeps as many of its
+/// budget spare, so a cookie's text is reserved before any cookie is
+/// evicted for it.
+pub const MAX_TEXT: usize = MAX_NAME_VALUE + 2 * MAX_ATTRIBUTE;
+/// The places the jar takes: one past `MAX_COOKIES`, for a cookie kept
+/// before the excess is removed (6265bis §5.7).
+const PLACES: usize = MAX_COOKIES + 1;
+/// The furthest a cookie's expiry reaches, in seconds: 400 days
+/// (6265bis §5.6.1, §5.6.2).
+pub const MAX_AGE: u64 = 400 * 24 * 60 * 60;
+/// The most bytes of a `cookie` header's value: the fetch service's
+/// 8 KiB head line less `header cookie: ` and its newline. A cookie that
+/// would go past it is left out.
+pub const MAX_HEADER: usize = 8 * 1024 - "header cookie: ".len() - 1;
+
+/// Months as a cookie date names them, by their first three letters.
+const MONTHS: &[&str] = &[
+    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+];
+
+/// A cookie's `SameSite` attribute; `Default` when it names none or
+/// another value, sent as `Lax` is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SameSite {
+    Strict,
+    Lax,
+    None,
+    Default,
+}
+
+/// How the request a header is built for stands to its site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Context {
+    /// A request of the same site, or a navigation the person chose (an
+    /// address typed, a reload, a history step): every cookie matching.
+    SameSite,
+    /// A navigation another site led to, by a link or a redirect: not the
+    /// `Strict` ones.
+    CrossSiteNavigation,
+}
+
+/// What a `set-cookie` line did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Set {
+    /// The cookie is kept, in place of any of the same name, domain and
+    /// path.
+    Kept,
+    /// It had expired: any it names is removed and none kept.
+    Expired,
+    /// It is not a cookie the jar keeps: malformed, past a bound, Secure
+    /// from `http`, a prefix's rule broken, or a domain not the host's.
+    Ignored,
+}
+
+/// A cookie kept: its name, value, domain and path, one after another in
+/// one string, with the bookkeeping 6265bis §5.7 keeps.
+struct Cookie {
+    text: BudgetString,
+    /// Where the name, the value and the domain end in `text`.
+    name: usize,
+    value: usize,
+    domain: usize,
+    /// When it expires, in seconds since the epoch; none for the session.
+    expires: Option<u64>,
+    secure: bool,
+    same_site: SameSite,
+    /// The jar's clock when it was first kept, and when last sent or set.
+    created: u64,
+    accessed: u64,
+    /// Whether the header being built sends it: marked used only once
+    /// the header is whole.
+    sending: bool,
+}
+
+impl Cookie {
+    fn part(&self, from: usize, to: usize) -> &str {
+        self.text.get(from..to).unwrap_or_default()
+    }
+
+    fn name(&self) -> &str {
+        self.part(0, self.name)
+    }
+
+    fn value(&self) -> &str {
+        self.part(self.name, self.value)
+    }
+
+    fn domain(&self) -> &str {
+        self.part(self.value, self.domain)
+    }
+
+    fn path(&self) -> &str {
+        self.part(self.domain, self.text.len())
+    }
+
+    fn expired(&self, now: u64) -> bool {
+        self.expires.is_some_and(|at| at <= now)
+    }
+
+    /// What a header carries for it: `; ` but for the `first`, then its
+    /// name, `=` but when nameless, and its value.
+    fn parts(&self, first: bool) -> [&str; 4] {
+        let separator = if first { "" } else { "; " };
+        let equals = if self.name().is_empty() { "" } else { "=" };
+        [separator, self.name(), equals, self.value()]
+    }
+
+    /// The order 6265bis §5.8.3 sends cookies in: longer paths first, then
+    /// those created earlier.
+    fn order(&self, other: &Self) -> Ordering {
+        other
+            .path()
+            .len()
+            .cmp(&self.path().len())
+            .then(self.created.cmp(&other.created))
+    }
+}
+
+/// A `set-cookie` line as 6265bis §5.6 reads it, before it is kept.
+struct Parsed<'a> {
+    name: &'a str,
+    value: &'a str,
+    path: &'a str,
+    expires: Option<u64>,
+    secure: bool,
+    same_site: SameSite,
+}
+
+/// The cookies a window keeps for its session.
+pub struct Jar {
+    cookies: BudgetVec<Cookie>,
+    budget: Budget,
+    /// Counts each cookie kept and each header built: what creation and
+    /// access are ordered by.
+    clock: u64,
+}
+
+impl Jar {
+    /// An empty jar charged to `budget`, the caller's (`TERM`), its
+    /// places taken from it now, so keeping a cookie never grows them;
+    /// refused when the budget has not `MAX_TEXT` past them.
+    pub fn new(budget: &Budget) -> Result<Self, BudgetError> {
+        let jar = Self {
+            cookies: td_alloc::BudgetVec::with_capacity(budget, PLACES)?,
+            budget: budget.try_clone()?,
+            clock: 0,
+        };
+        if jar.room() < MAX_TEXT {
+            return Err(BudgetError::Limit);
+        }
+        Ok(jar)
+    }
+
+    /// Keeps the cookie `line`, a `set-cookie` header's value, as `url`'s
+    /// answer set it at `now`, in seconds since the epoch. As 6265bis
+    /// §5.7 orders it, the cookie is kept first, then the excess removed:
+    /// the expired, then the site's least recently used past
+    /// `MAX_PER_SITE`, then the jar's past `MAX_COOKIES` or past its
+    /// spare `MAX_TEXT`, a non-Secure one before any Secure at each; the
+    /// cookie itself removed is `Ignored`. A reservation refused is
+    /// returned before any cookie is removed: the jar is as it was.
+    pub fn store(&mut self, url: &Url, line: &str, now: u64) -> Result<Set, BudgetError> {
+        let host = url.destination.host.as_str();
+        let Some(cookie) = parse(url, line, now) else {
+            return Ok(Set::Ignored);
+        };
+        // An `http` answer leaves a Secure cookie of the name alone
+        // (6265bis §5.7), unless it has expired.
+        if !url.https
+            && self.cookies.iter().any(|old| {
+                old.secure
+                    && !old.expired(now)
+                    && old.name() == cookie.name
+                    && old.domain() == host
+                    && path_match(cookie.path, old.path())
+            })
+        {
+            return Ok(Set::Ignored);
+        }
+        let same = |old: &Cookie| {
+            old.name() == cookie.name && old.domain() == host && old.path() == cookie.path
+        };
+        if cookie.expires.is_some_and(|at| at <= now) {
+            self.purge(now);
+            if let Some(at) = self.cookies.iter().position(same) {
+                self.cookies.remove(at);
+            }
+            return Ok(Set::Expired);
+        }
+        // Reserved within the spare room before anything is removed.
+        let text = text(
+            &self.budget,
+            &[cookie.name, cookie.value, host, cookie.path],
+        )?;
+        self.purge(now);
+        self.clock = self.clock.saturating_add(1);
+        let created = self
+            .cookies
+            .iter()
+            .find(|old| same(old))
+            .map_or(self.clock, |old| old.created);
+        let name = cookie.name.len();
+        let value = name.saturating_add(cookie.value.len());
+        let domain = value.saturating_add(host.len());
+        let new = Cookie {
+            text,
+            name,
+            value,
+            domain,
+            expires: cookie.expires,
+            secure: cookie.secure,
+            same_site: cookie.same_site,
+            created,
+            accessed: self.clock,
+            sending: false,
+        };
+        if let Some(old) = self.cookies.iter_mut().find(|old| same(old)) {
+            *old = new;
+        } else if self.cookies.push_within_capacity(new).is_err() {
+            // No more than `MAX_COOKIES` are kept between stores, and
+            // `PLACES` were taken.
+            return Err(BudgetError::Limit);
+        }
+        while self
+            .cookies
+            .iter()
+            .filter(|old| old.domain() == host)
+            .count()
+            > MAX_PER_SITE
+        {
+            if !self.evict(|old| old.domain() == host) {
+                break;
+            }
+        }
+        while self.cookies.len() > MAX_COOKIES || self.room() < MAX_TEXT {
+            if !self.evict(|_| true) {
+                break;
+            }
+        }
+        Ok(if self.cookies.iter().any(same) {
+            Set::Kept
+        } else {
+            Set::Ignored
+        })
+    }
+
+    /// The `cookie` header's value for a request of `url` at `now`, as
+    /// `context` stands it to its site, into `out`, cleared first: each
+    /// cookie it matches, longer paths first, then those created earlier,
+    /// each left out that would take it past `MAX_HEADER`. Those sent are
+    /// marked used. A reservation refused leaves `out` empty and marks
+    /// none.
+    pub fn header(
+        &mut self,
+        url: &Url,
+        context: Context,
+        now: u64,
+        out: &mut BudgetString,
+    ) -> Result<(), BudgetError> {
+        out.clear();
+        self.purge(now);
+        self.cookies.sort_unstable_by(Cookie::order);
+        let host = url.destination.host.as_str();
+        let path = request_path(url);
+        // Which are sent, and the header's length, before any is reserved.
+        let mut length = 0usize;
+        for cookie in self.cookies.iter_mut() {
+            cookie.sending = false;
+            let matches = cookie.domain() == host
+                && path_match(path, cookie.path())
+                && (url.https || !cookie.secure)
+                && (cookie.same_site != SameSite::Strict || context == Context::SameSite);
+            if !matches {
+                continue;
+            }
+            let longer = cookie
+                .parts(length == 0)
+                .iter()
+                .map(|part| part.len())
+                .fold(length, usize::saturating_add);
+            if longer <= MAX_HEADER {
+                length = longer;
+                cookie.sending = true;
+            }
+        }
+        if out.capacity() < length {
+            *out = td_alloc::BudgetString::with_capacity(out.budget(), length)?;
+        }
+        for cookie in self.cookies.iter().filter(|cookie| cookie.sending) {
+            for part in cookie.parts(out.is_empty()) {
+                if let Err(refused) = out.push_str_within_capacity(part) {
+                    out.clear();
+                    return Err(refused);
+                }
+            }
+        }
+        self.clock = self.clock.saturating_add(1);
+        let clock = self.clock;
+        for cookie in self.cookies.iter_mut().filter(|cookie| cookie.sending) {
+            cookie.accessed = clock;
+        }
+        Ok(())
+    }
+
+    /// The budget's bytes not yet charged.
+    fn room(&self) -> usize {
+        self.budget.limit().saturating_sub(self.budget.used())
+    }
+
+    /// Removes the least recently used cookie of those `within` takes, a
+    /// non-Secure one before any Secure, the earlier created first among
+    /// those used together: whether one was.
+    fn evict(&mut self, within: impl Fn(&Cookie) -> bool) -> bool {
+        let oldest = self
+            .cookies
+            .iter()
+            .enumerate()
+            .filter(|(_, cookie)| within(cookie))
+            .min_by_key(|(_, cookie)| (cookie.secure, cookie.accessed, cookie.created))
+            .map(|(at, _)| at);
+        oldest.and_then(|at| self.cookies.remove(at)).is_some()
+    }
+
+    /// Removes the cookies expired at `now`.
+    fn purge(&mut self, now: u64) {
+        while let Some(at) = self.cookies.iter().position(|cookie| cookie.expired(now)) {
+            self.cookies.remove(at);
+        }
+    }
+}
+
+/// `parts` in one string reserved from `budget`.
+fn text(budget: &Budget, parts: &[&str]) -> Result<BudgetString, BudgetError> {
+    let length = parts
+        .iter()
+        .try_fold(0usize, |length, part| length.checked_add(part.len()))
+        .ok_or(BudgetError::Overflow)?;
+    let mut text = td_alloc::BudgetString::with_capacity(budget, length)?;
+    for part in parts {
+        text.push_str_within_capacity(part)?;
+    }
+    Ok(text)
+}
+
+/// `line` as 6265bis §5.6 reads it from `url`'s answer at `now`, and
+/// none when §5.7 would not keep it.
+fn parse<'a>(url: &'a Url, line: &'a str, now: u64) -> Option<Parsed<'a>> {
+    // Control characters but a tab ignore the line whole.
+    if line
+        .bytes()
+        .any(|byte| (byte < 0x20 && byte != b'\t') || byte == 0x7f)
+    {
+        return None;
+    }
+    let (pair, attributes) = line.split_once(';').unwrap_or((line, ""));
+    let (name, value) = pair.split_once('=').unwrap_or(("", pair));
+    let (name, value) = (trim(name), trim(value));
+    if name.len().saturating_add(value.len()) > MAX_NAME_VALUE
+        || (name.is_empty() && value.is_empty())
+    {
+        return None;
+    }
+    // The fetch service refuses a control byte in a request's head line,
+    // a tab too (net/src/fetchd.rs, `read_line`), and the name and value
+    // are what the `cookie` header carries.
+    if name.contains('\t') || value.contains('\t') {
+        return None;
+    }
+    let mut expires = None;
+    let mut max_age = None;
+    let mut domain = None;
+    let mut domain_named = false;
+    let mut path = None;
+    let mut secure = false;
+    let mut same_site = SameSite::Default;
+    for attribute in attributes.split(';') {
+        let (key, text) = attribute.split_once('=').unwrap_or((attribute, ""));
+        let (key, text) = (trim(key), trim(text));
+        if text.len() > MAX_ATTRIBUTE {
+            continue;
+        }
+        if key.eq_ignore_ascii_case("expires") {
+            if let Some(at) = cookie_date(text) {
+                expires = Some(at);
+            }
+        } else if key.eq_ignore_ascii_case("max-age") {
+            if let Some(age) = max_age_of(text) {
+                max_age = Some(age);
+            }
+        } else if key.eq_ignore_ascii_case("domain") {
+            // The last wins; empty, or `.` alone, it leaves the cookie
+            // host-only (6265bis §5.6.3, §5.7).
+            let text = text.strip_prefix('.').unwrap_or(text);
+            domain = (!text.is_empty()).then_some(text);
+            domain_named = true;
+        } else if key.eq_ignore_ascii_case("path") {
+            path = Some(text);
+        } else if key.eq_ignore_ascii_case("secure") {
+            secure = true;
+        } else if key.eq_ignore_ascii_case("samesite") {
+            same_site = if text.eq_ignore_ascii_case("strict") {
+                SameSite::Strict
+            } else if text.eq_ignore_ascii_case("lax") {
+                SameSite::Lax
+            } else if text.eq_ignore_ascii_case("none") {
+                SameSite::None
+            } else {
+                SameSite::Default
+            };
+        }
+    }
+    // Max-Age wins over Expires; either reaches no further than
+    // `MAX_AGE`, and one past is the epoch, expired.
+    let latest = now.saturating_add(MAX_AGE);
+    let expires = match max_age {
+        Some(None) => Some(0),
+        Some(Some(age)) => Some(now.saturating_add(age.min(MAX_AGE))),
+        None => expires.map(|at: i64| u64::try_from(at).map_or(0, |at| at.min(latest))),
+    };
+    let host = url.destination.host.as_str();
+    // A domain the host is not within ignores the cookie; one it is
+    // within is clamped to the host, which keeps it host-only.
+    if domain.is_some_and(|domain| !domain_match(host, domain)) {
+        return None;
+    }
+    let path_named = path;
+    let path = match path {
+        Some(path) if path.starts_with('/') => path,
+        _ => default_path(url),
+    };
+    // A host or a default path past an attribute's bound ignores the
+    // cookie, which keeps its text within `MAX_TEXT`.
+    if host.len() > MAX_ATTRIBUTE || path.len() > MAX_ATTRIBUTE {
+        return None;
+    }
+    if secure && !url.https {
+        return None;
+    }
+    // SameSite=None is kept only Secure, as browsers keep it.
+    if same_site == SameSite::None && !secure {
+        return None;
+    }
+    let prefixed = |prefix: &str, text: &str| {
+        text.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    };
+    // Nameless, a value may not pose as a prefixed name.
+    if name.is_empty() && (prefixed("__secure-", value) || prefixed("__host-", value)) {
+        return None;
+    }
+    if prefixed("__secure-", name) && !secure {
+        return None;
+    }
+    // `__Host-` asks a `Path=/` written and no `Domain`, an empty one
+    // neither.
+    if prefixed("__host-", name) && (!secure || domain_named || path_named != Some("/")) {
+        return None;
+    }
+    Some(Parsed {
+        name,
+        value,
+        path,
+        expires,
+        secure,
+        same_site,
+    })
+}
+
+/// `text` without the spaces and tabs about it.
+fn trim(text: &str) -> &str {
+    text.trim_matches([' ', '\t'])
+}
+
+/// A `Max-Age` value: its seconds, or `Some(None)` for zero or less, the
+/// cookie expired; none when it is not one, the attribute ignored.
+fn max_age_of(text: &str) -> Option<Option<u64>> {
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, text),
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let seconds = digits.bytes().fold(0u64, |seconds, byte| {
+        seconds
+            .saturating_mul(10)
+            .saturating_add(u64::from(byte - b'0'))
+    });
+    Some((!negative && seconds > 0).then_some(seconds))
+}
+
+/// A cookie date (6265bis §5.1.1), in seconds since the epoch: its
+/// tokens read in turn as the time, the day of the month, the month and
+/// the year, each taken once, a year of two digits read as 1970 to
+/// 2069. None when one is missing, out of its range, or the date does
+/// not exist.
+fn cookie_date(text: &str) -> Option<i64> {
+    let (mut time, mut day, mut month, mut year) = (None, None, None, None);
+    let tokens = text.split(delimiter).filter(|token| !token.is_empty());
+    for token in tokens {
+        if time.is_none() {
+            if let Some(found) = hms(token) {
+                time = Some(found);
+                continue;
+            }
+        }
+        if day.is_none() {
+            if let Some(found) = leading(token, 1, 2) {
+                day = Some(found);
+                continue;
+            }
+        }
+        if month.is_none() {
+            if let Some(found) = month_of(token) {
+                month = Some(found);
+                continue;
+            }
+        }
+        if year.is_none() {
+            if let Some(found) = leading(token, 2, 4) {
+                year = Some(found);
+            }
+        }
+    }
+    let ((hour, minute, second), day, month, year) = (time?, day?, month?, year?);
+    let year = match year {
+        70..=99 => year + 1900,
+        0..=69 => year + 2000,
+        _ => year,
+    };
+    if !(1..=31).contains(&day) || year < 1601 || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let civil = td_civil::Civil::new(
+        i32::try_from(year).ok()?,
+        month,
+        u8::try_from(day).ok()?,
+        u8::try_from(hour).ok()?,
+        u8::try_from(minute).ok()?,
+        u8::try_from(second).ok()?,
+    );
+    td_civil::civil_to_unix_utc(&civil)
+}
+
+/// Whether `c` separates a cookie date's tokens.
+fn delimiter(c: char) -> bool {
+    matches!(c, '\t' | ' '..='/' | ';'..='@' | '['..='`' | '{'..='~')
+}
+
+/// The number `token` begins with, of `least` to `most` digits.
+fn leading(token: &str, least: usize, most: usize) -> Option<u32> {
+    let count = token.bytes().take_while(u8::is_ascii_digit).count();
+    if !(least..=most).contains(&count) {
+        return None;
+    }
+    token.get(..count)?.parse().ok()
+}
+
+/// The hours, minutes and seconds `token` begins with: three fields of
+/// one or two digits, apart by colons, then nothing or not a digit.
+fn hms(token: &str) -> Option<(u32, u32, u32)> {
+    let field = |text: &str| -> Option<(u32, usize)> {
+        let count = text.bytes().take_while(u8::is_ascii_digit).count();
+        (1..=2)
+            .contains(&count)
+            .then(|| text.get(..count)?.parse().ok().map(|value| (value, count)))?
+    };
+    let (hour, at) = field(token)?;
+    let rest = token.get(at..)?.strip_prefix(':')?;
+    let (minute, at) = field(rest)?;
+    let rest = rest.get(at..)?.strip_prefix(':')?;
+    let (second, _) = field(rest)?;
+    Some((hour, minute, second))
+}
+
+/// The month `token` begins with, by its first three letters in any case.
+fn month_of(token: &str) -> Option<u8> {
+    let start = token.get(..3)?;
+    let at = MONTHS
+        .iter()
+        .position(|month| month.eq_ignore_ascii_case(start))?;
+    u8::try_from(at).ok()?.checked_add(1)
+}
+
+/// Whether `host` is within `domain` (6265bis §5.1.3): the same, in any
+/// case, or a name ending in `.` and it; an address only the same.
+fn domain_match(host: &str, domain: &str) -> bool {
+    if host.eq_ignore_ascii_case(domain) {
+        return true;
+    }
+    let address = host.starts_with('[') || host.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    let Some(dot) = host.len().checked_sub(domain.len().saturating_add(1)) else {
+        return false;
+    };
+    !address
+        && host.get(dot..dot.saturating_add(1)) == Some(".")
+        && host
+            .get(dot.saturating_add(1)..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(domain))
+}
+
+/// `url`'s path without its query.
+fn request_path(url: &Url) -> &str {
+    let path = url.path_and_query();
+    path.split_once('?').map_or(path, |(path, _)| path)
+}
+
+/// The path a cookie with none takes (6265bis §5.1.4): the request's up
+/// to its last `/`, or `/`.
+fn default_path(url: &Url) -> &str {
+    let path = request_path(url);
+    match path.rfind('/') {
+        Some(at) if at > 0 && path.starts_with('/') => path.get(..at).unwrap_or("/"),
+        _ => "/",
+    }
+}
+
+/// Whether a request's `path` is within a cookie's (6265bis §5.1.4).
+fn path_match(path: &str, cookie: &str) -> bool {
+    path == cookie
+        || (path.starts_with(cookie)
+            && (cookie.ends_with('/')
+                || path
+                    .get(cookie.len()..)
+                    .is_some_and(|rest| rest.starts_with('/'))))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    /// 2020-01-01T00:00:00Z.
+    const NOW: u64 = 1_577_836_800;
+
+    fn url(text: &str) -> Url {
+        Url::parse(text).unwrap()
+    }
+
+    fn jar() -> Jar {
+        Jar::new(&Budget::new(TERM).unwrap()).unwrap()
+    }
+
+    /// The `cookie` header the jar builds for `at`, same-site, at `NOW`.
+    fn sent(jar: &mut Jar, at: &str) -> String {
+        sent_as(jar, at, Context::SameSite)
+    }
+
+    fn sent_as(jar: &mut Jar, at: &str, context: Context) -> String {
+        let budget = Budget::new(64 << 10).unwrap();
+        let mut out = BudgetString::new(&budget).unwrap();
+        jar.header(&url(at), context, NOW, &mut out).unwrap();
+        out.as_str().to_string()
+    }
+
+    fn set(jar: &mut Jar, at: &str, line: &str) -> Set {
+        jar.store(&url(at), line, NOW).unwrap()
+    }
+
+    /// Every cookie the jar keeps, with what orders it, in one order.
+    fn snapshot(jar: &Jar) -> Vec<String> {
+        let mut all: Vec<String> = jar
+            .cookies
+            .iter()
+            .map(|c| {
+                let (name, value, secure) = (c.name(), c.value(), c.secure);
+                let (created, accessed) = (c.created, c.accessed);
+                format!(
+                    "{} {} {name}={value} {secure} {created} {accessed}",
+                    c.domain(),
+                    c.path()
+                )
+            })
+            .collect();
+        all.sort_unstable();
+        all
+    }
+
+    /// What a jar's budget is charged on its creation.
+    fn places() -> usize {
+        let probe = Budget::new(TERM).unwrap();
+        let _jar = Jar::new(&probe).unwrap();
+        probe.used()
+    }
+
+    fn expires(jar: &Jar, name: &str) -> Option<u64> {
+        jar.cookies
+            .iter()
+            .find(|cookie| cookie.name() == name)
+            .and_then(|cookie| cookie.expires)
+    }
+
+    /// 6265bis §3.1's examples, the `Domain` one clamped to its host.
+    #[test]
+    fn the_rfcs_examples() {
+        let mut jar = jar();
+        assert_eq!(
+            set(&mut jar, "https://example.com/", "SID=31d4d96e407aad42"),
+            Set::Kept
+        );
+        assert_eq!(
+            sent(&mut jar, "https://example.com/"),
+            "SID=31d4d96e407aad42"
+        );
+
+        let mut jar = self::jar();
+        let line = "SID=31d4d96e407aad42; Path=/; Domain=example.com";
+        assert_eq!(set(&mut jar, "https://example.com/", line), Set::Kept);
+        assert_eq!(
+            sent(&mut jar, "https://example.com/a"),
+            "SID=31d4d96e407aad42"
+        );
+        // 6265bis sends it to a subdomain too; clamped, it is not.
+        assert_eq!(sent(&mut jar, "https://www.example.com/"), "");
+
+        let mut jar = self::jar();
+        let at = "https://example.com/";
+        set(
+            &mut jar,
+            at,
+            "SID=31d4d96e407aad42; Path=/; Secure; HttpOnly",
+        );
+        set(&mut jar, at, "lang=en-US; Path=/; Domain=example.com");
+        assert_eq!(sent(&mut jar, at), "SID=31d4d96e407aad42; lang=en-US");
+        assert_eq!(sent(&mut jar, "http://example.com/"), "lang=en-US");
+
+        // Set a month before it expires: from 2020, it would be capped.
+        let mut jar = self::jar();
+        let then = 1_620_000_000;
+        let line = "lang=en-US; Expires=Wed, 09 Jun 2021 10:18:14 GMT";
+        assert_eq!(jar.store(&url(at), line, then).unwrap(), Set::Kept);
+        assert_eq!(expires(&jar, "lang"), Some(1_623_233_894));
+        let line = "lang=; Expires=Sun, 06 Nov 1994 08:49:37 GMT";
+        assert_eq!(jar.store(&url(at), line, then).unwrap(), Set::Expired);
+        assert!(jar.cookies.is_empty());
+    }
+
+    /// Vectors transcribed from the http-state and WPT cookie suites:
+    /// each line set from its URL, then the header the last URL gets.
+    #[test]
+    fn the_suites_vectors() {
+        let cases: &[(&str, &[&str], &str, &str)] = &[
+            // 0001, 0002: a plain cookie; an expired one.
+            (
+                "http://home.example.org/",
+                &["foo=bar"],
+                "http://home.example.org/",
+                "foo=bar",
+            ),
+            (
+                "http://home.example.org/",
+                &["foo=bar; Expires=Fri, 07 Aug 2007 08:04:19 GMT"],
+                "http://home.example.org/",
+                "",
+            ),
+            // 0003, 0004: spaces about the name and value; attribute
+            // names in any case.
+            (
+                "http://home.example.org/",
+                &["  foo  =  bar  "],
+                "http://home.example.org/",
+                "foo=bar",
+            ),
+            (
+                "http://home.example.org/cookie-parser",
+                &["foo=bar; pAtH=/cookie-parser"],
+                "http://home.example.org/cookie-parser-result",
+                "",
+            ),
+            // name0004 and name0005: no `=` is a nameless value; `=bar`
+            // a nameless one too.
+            (
+                "http://home.example.org/",
+                &["foo"],
+                "http://home.example.org/",
+                "foo",
+            ),
+            (
+                "http://home.example.org/",
+                &["=bar"],
+                "http://home.example.org/",
+                "bar",
+            ),
+            // value0002: the value keeps what is within it.
+            (
+                "http://home.example.org/",
+                &["foo=b a r"],
+                "http://home.example.org/",
+                "foo=b a r",
+            ),
+            // value0003: a semicolon ends the value.
+            (
+                "http://home.example.org/",
+                &["foo=bar;baz"],
+                "http://home.example.org/",
+                "foo=bar",
+            ),
+            // attribute0001 and 0005: an unknown attribute is ignored;
+            // `secure` over http ignores the cookie.
+            (
+                "http://home.example.org/",
+                &["foo=bar; bar"],
+                "http://home.example.org/",
+                "foo=bar",
+            ),
+            (
+                "http://home.example.org/",
+                &["foo=bar; secure"],
+                "http://home.example.org/",
+                "",
+            ),
+            // ordering0001: longer paths first, then the earlier set.
+            (
+                "http://home.example.org/cookie-parser?ordering0001",
+                &[
+                    "key=val0;",
+                    "key=val1; path=/cookie-parser-result",
+                    "key=val2; path=/",
+                    "key=val3; path=/bar",
+                    "key=val4; domain=.example.org",
+                    "key=val5; domain=.example.org; path=/cookie-parser-result/foo",
+                ],
+                "http://home.example.org/cookie-parser-result/foo/baz?ordering0001",
+                // val5 and val4 kept host-only here; val0's default path
+                // is `/`, as val2's, which replaced it; val4 replaced it
+                // too, its path `/` as well.
+                "key=val5; key=val1; key=val4",
+            ),
+            // path0006 and path0018: a path's boundary is a slash.
+            (
+                "http://home.example.org/cookie-parser",
+                &["foo=bar; path=/cookie-parser-result/"],
+                "http://home.example.org/cookie-parser-result",
+                "",
+            ),
+            (
+                "http://home.example.org/dir/",
+                &["foo=bar; path=/dir"],
+                "http://home.example.org/dirx",
+                "",
+            ),
+            // max-age: zero and negative expire it, a non-number is
+            // ignored, and it wins over Expires.
+            (
+                "http://home.example.org/",
+                &["foo=bar", "foo=bar; max-age=0"],
+                "http://home.example.org/",
+                "",
+            ),
+            (
+                "http://home.example.org/",
+                &["foo=bar; max-age=-1"],
+                "http://home.example.org/",
+                "",
+            ),
+            (
+                "http://home.example.org/",
+                &["foo=bar; max-age=1x"],
+                "http://home.example.org/",
+                "foo=bar",
+            ),
+            (
+                "http://home.example.org/",
+                &["foo=bar; max-age=60; expires=Fri, 07 Aug 2007 08:04:19 GMT"],
+                "http://home.example.org/",
+                "foo=bar",
+            ),
+            // A control character ignores the line, a tab in the name or
+            // value too; one about them is trimmed.
+            (
+                "http://home.example.org/",
+                &["foo=b\u{1}ar"],
+                "http://home.example.org/",
+                "",
+            ),
+            (
+                "http://home.example.org/",
+                &["foo=a\tb", "f\too=bar", "foo=bar\t;\tpath=/"],
+                "http://home.example.org/",
+                "foo=bar",
+            ),
+        ];
+        for (from, lines, to, want) in cases {
+            let mut jar = jar();
+            for line in *lines {
+                jar.store(&url(from), line, NOW).unwrap();
+            }
+            assert_eq!(&sent(&mut jar, to), want, "{lines:?} from {from} to {to}");
+        }
+    }
+
+    /// The cookie-date algorithm: the formats servers send, two-digit
+    /// years, and dates out of range or that do not exist.
+    #[test]
+    fn cookie_dates() {
+        let cases: &[(&str, Option<i64>)] = &[
+            ("Wed, 09 Jun 2021 10:18:14 GMT", Some(1_623_233_894)),
+            ("Wednesday, 09-Jun-21 10:18:14 GMT", Some(1_623_233_894)),
+            ("Sun Nov  6 08:49:37 1994", Some(784_111_777)),
+            ("Thu, 01-Jan-70 00:00:01 GMT", Some(1)),
+            ("01 Jan 69 00:00:00", Some(3_124_224_000)),
+            ("1 jAN 99 0:0:0", Some(915_148_800)),
+            ("Mon, 01 Jan 1601 00:00:00 GMT", Some(-11_644_473_600)),
+            ("Fri, 01 Jan 1600 00:00:00 GMT", None),
+            ("Sat, 31 Feb 2020 00:00:00 GMT", None),
+            ("Wed, 32 Jan 2020 00:00:00 GMT", None),
+            ("Wed, 01 Jan 2020 24:00:00 GMT", None),
+            ("Wed, 01 Jan 2020 23:60:00 GMT", None),
+            ("Wed, 01 Jan 2020 GMT", None),
+            ("Wed, 01 2020 10:00:00 GMT", None),
+            ("Wed, 01 Jan 10:00:00 GMT", None),
+            ("Wed, 01 Jan 2020 10:00:000 GMT", None),
+            ("", None),
+        ];
+        for (text, want) in cases {
+            assert_eq!(cookie_date(text), *want, "{text}");
+        }
+    }
+
+    /// Max-Age wins over Expires, whichever comes first; neither reaches
+    /// past 400 days, however far it names; an Expires before the epoch
+    /// is expired.
+    #[test]
+    fn max_age_wins_and_both_are_capped() {
+        let at = "https://example.com/";
+        let mut jar = jar();
+        let far = "Fri, 01 Jan 2100 00:00:00 GMT";
+        set(&mut jar, at, &format!("a=1; Max-Age=60; Expires={far}"));
+        set(&mut jar, at, &format!("b=1; Expires={far}; Max-Age=60"));
+        set(&mut jar, at, &format!("c=1; Expires={far}"));
+        set(&mut jar, at, "d=1; Max-Age=99999999999999999999999");
+        set(&mut jar, at, "e=1");
+        assert_eq!(expires(&jar, "a"), Some(NOW + 60));
+        assert_eq!(expires(&jar, "b"), Some(NOW + 60));
+        assert_eq!(expires(&jar, "c"), Some(NOW + MAX_AGE));
+        assert_eq!(expires(&jar, "d"), Some(NOW + MAX_AGE));
+        assert_eq!(expires(&jar, "e"), None);
+        let line = "f=1; Expires=Mon, 01 Jan 1601 00:00:00 GMT";
+        assert_eq!(set(&mut jar, at, line), Set::Expired);
+        // Expired by the time a header is built.
+        let mut later = BudgetString::new(&Budget::new(1 << 16).unwrap()).unwrap();
+        jar.header(&url(at), Context::SameSite, NOW + 61, &mut later)
+            .unwrap();
+        assert_eq!(later.as_str(), "c=1; d=1; e=1");
+    }
+
+    /// `__Secure-` asks Secure; `__Host-` Secure, no Domain, an empty one
+    /// neither, and `Path=/` written, a default `/` not enough; both in
+    /// any case; and a nameless value may not take either.
+    #[test]
+    fn the_prefixes() {
+        let https = "https://example.com/a/b";
+        let cases: &[(&str, &str, Set)] = &[
+            (https, "__Secure-a=1", Set::Ignored),
+            (https, "__Secure-a=1; Secure", Set::Kept),
+            (https, "__secure-b=1; Secure", Set::Kept),
+            ("http://example.com/", "__Secure-a=1; Secure", Set::Ignored),
+            (https, "__Host-a=1; Secure; Path=/", Set::Kept),
+            (https, "__HOST-b=1; Secure; Path=/", Set::Kept),
+            (https, "__Host-c=1; Secure", Set::Ignored),
+            (https, "__Host-c=1; Secure; Path=/a", Set::Ignored),
+            (https, "__Host-c=1; Path=/", Set::Ignored),
+            (
+                https,
+                "__Host-c=1; Secure; Path=/; Domain=example.com",
+                Set::Ignored,
+            ),
+            ("https://example.com/", "__Host-c=1; Secure", Set::Ignored),
+            (
+                "https://example.com/login",
+                "__Host-c=1; Secure",
+                Set::Ignored,
+            ),
+            (
+                "https://example.com/login",
+                "__Host-c=1; Secure; Path=relative",
+                Set::Ignored,
+            ),
+            (
+                "https://example.com/login",
+                "__Host-c=1; Secure; Path=/",
+                Set::Kept,
+            ),
+            (https, "__Host-c=1; Secure; Path=/; Domain=", Set::Ignored),
+            (https, "__Host-c=1; Secure; Path=/; Domain=.", Set::Ignored),
+            (https, "=__Secure-c; Secure", Set::Ignored),
+            (https, "__host-x; Secure; Path=/", Set::Ignored),
+        ];
+        for (at, line, want) in cases {
+            let mut jar = jar();
+            assert_eq!(set(&mut jar, at, line), *want, "{line}");
+        }
+    }
+
+    /// An `http` answer sets no Secure cookie and replaces none, an
+    /// expired one aside, nor does an `http` request get one;
+    /// SameSite=None is kept only Secure.
+    #[test]
+    fn http_and_secure() {
+        let mut jar = jar();
+        assert_eq!(
+            set(&mut jar, "http://example.com/", "a=1; Secure"),
+            Set::Ignored
+        );
+        assert_eq!(
+            set(&mut jar, "https://example.com/", "a=1; Secure"),
+            Set::Kept
+        );
+        assert_eq!(set(&mut jar, "http://example.com/", "a=2"), Set::Ignored);
+        assert_eq!(
+            set(&mut jar, "http://example.com/x/", "a=3; Path=/x"),
+            Set::Ignored
+        );
+        assert_eq!(sent(&mut jar, "https://example.com/"), "a=1");
+        assert_eq!(sent(&mut jar, "http://example.com/"), "");
+        assert_eq!(set(&mut jar, "https://example.com/", "a=4"), Set::Kept);
+        assert_eq!(sent(&mut jar, "http://example.com/"), "a=4");
+        assert_eq!(
+            set(&mut jar, "https://example.com/", "n=1; SameSite=None"),
+            Set::Ignored
+        );
+        let line = "n=1; SameSite=None; Secure";
+        assert_eq!(set(&mut jar, "https://example.com/", line), Set::Kept);
+        // An expired Secure cookie leaves an `http` one be.
+        let mut jar = self::jar();
+        let line = "e=1; Secure; Max-Age=60";
+        assert_eq!(set(&mut jar, "https://example.com/", line), Set::Kept);
+        let later = jar.store(&url("http://example.com/"), "e=2", NOW + 100);
+        assert_eq!(later.unwrap(), Set::Kept);
+    }
+
+    /// SameSite: a navigation another site led to gets no Strict cookie,
+    /// and every other kind.
+    #[test]
+    fn same_site_on_a_cross_site_navigation() {
+        let at = "https://example.com/";
+        let mut jar = jar();
+        set(&mut jar, at, "s=1; SameSite=Strict");
+        set(&mut jar, at, "l=1; SameSite=Lax");
+        set(&mut jar, at, "n=1; SameSite=None; Secure");
+        set(&mut jar, at, "d=1; SameSite=Other");
+        assert_eq!(sent(&mut jar, at), "s=1; l=1; n=1; d=1");
+        let cross = sent_as(&mut jar, at, Context::CrossSiteNavigation);
+        assert_eq!(cross, "l=1; n=1; d=1");
+    }
+
+    /// A `Domain` the host is within is clamped to the host: a suffix's,
+    /// `co.uk` or `github.io`, reaches none of its other names; one the
+    /// host is not within ignores the cookie; the last wins, and an empty
+    /// one leaves the cookie host-only.
+    #[test]
+    fn the_domain_is_clamped_to_the_host() {
+        let mut jar = jar();
+        let home = "https://www.example.co.uk/";
+        assert_eq!(set(&mut jar, home, "a=1; Domain=co.uk"), Set::Kept);
+        assert_eq!(set(&mut jar, home, "b=1; Domain=.EXAMPLE.co.uk"), Set::Kept);
+        assert_eq!(sent(&mut jar, home), "a=1; b=1");
+        assert_eq!(sent(&mut jar, "https://other.co.uk/"), "");
+        assert_eq!(sent(&mut jar, "https://example.co.uk/"), "");
+        assert_eq!(sent(&mut jar, "https://x.www.example.co.uk/"), "");
+        let user = "https://someone.github.io/";
+        assert_eq!(set(&mut jar, user, "c=1; Domain=github.io"), Set::Kept);
+        assert_eq!(sent(&mut jar, "https://another.github.io/"), "");
+        assert_eq!(sent(&mut jar, user), "c=1");
+        assert_eq!(
+            set(&mut jar, home, "d=1; Domain=evil.example"),
+            Set::Ignored
+        );
+        assert_eq!(
+            set(&mut jar, home, "d=1; Domain=ww.example.co.uk"),
+            Set::Ignored
+        );
+        // The last Domain wins; an empty one, or `.` alone, leaves the
+        // cookie host-only.
+        let at = "https://example.com/";
+        let line = "f=1; Domain=other.example; Domain=";
+        assert_eq!(set(&mut jar, at, line), Set::Kept);
+        assert_eq!(set(&mut jar, at, "g=1; Domain=."), Set::Kept);
+        let line = "h=1; Domain=; Domain=other.example";
+        assert_eq!(set(&mut jar, at, line), Set::Ignored);
+        assert_eq!(sent(&mut jar, at), "f=1; g=1");
+        let address = "http://192.0.2.1/";
+        assert_eq!(set(&mut jar, address, "e=1; Domain=0.2.1"), Set::Ignored);
+        assert_eq!(set(&mut jar, address, "e=1; Domain=192.0.2.1"), Set::Kept);
+        assert_eq!(sent(&mut jar, address), "e=1");
+    }
+
+    /// A cookie with no path takes the request's up to its last slash;
+    /// one is sent to its path and those below it, not to a name that
+    /// only begins as it does; a default path past an attribute's bound
+    /// ignores the cookie.
+    #[test]
+    fn path_default_and_matching() {
+        let mut jar = jar();
+        set(&mut jar, "https://example.com/a/b/c?q=/x/y", "p=1");
+        set(&mut jar, "https://example.com/x", "q=1");
+        set(&mut jar, "https://example.com/", "r=1; Path=relative");
+        let paths: Vec<&str> = jar.cookies.iter().map(Cookie::path).collect();
+        assert_eq!(paths, ["/a/b", "/", "/"]);
+        assert_eq!(sent(&mut jar, "https://example.com/a/b"), "p=1; q=1; r=1");
+        assert_eq!(sent(&mut jar, "https://example.com/a/b/"), "p=1; q=1; r=1");
+        assert_eq!(
+            sent(&mut jar, "https://example.com/a/b/c/d"),
+            "p=1; q=1; r=1"
+        );
+        assert_eq!(sent(&mut jar, "https://example.com/a/bc"), "q=1; r=1");
+        assert_eq!(sent(&mut jar, "https://example.com/a"), "q=1; r=1");
+        set(&mut jar, "https://example.com/", "s=1; Path=/d/");
+        assert_eq!(sent(&mut jar, "https://example.com/d"), "q=1; r=1");
+        assert_eq!(sent(&mut jar, "https://example.com/d/e"), "s=1; q=1; r=1");
+        // A default path past an attribute's bound ignores the cookie.
+        let long = format!("https://example.com/{}/x", "p".repeat(MAX_ATTRIBUTE));
+        assert_eq!(set(&mut jar, &long, "t=1"), Set::Ignored);
+        assert_eq!(set(&mut jar, &long, "t=1; Path=/"), Set::Kept);
+    }
+
+    /// The header lists longer paths first, then the earlier created,
+    /// one set again keeping its place; a cookie that would take it past
+    /// `MAX_HEADER` is left out and a shorter after it sent.
+    #[test]
+    fn header_order_and_its_cap() {
+        let at = "https://example.com/a/b";
+        let mut jar = jar();
+        set(&mut jar, at, "first=1; Path=/");
+        set(&mut jar, at, "second=1; Path=/");
+        set(&mut jar, at, "deep=1; Path=/a/b");
+        set(&mut jar, at, "first=2; Path=/");
+        assert_eq!(sent(&mut jar, at), "deep=1; first=2; second=1");
+
+        let mut jar = self::jar();
+        let big = |name: &str| format!("{name}={}", "v".repeat(3000));
+        set(&mut jar, at, &big("a"));
+        set(&mut jar, at, &big("b"));
+        set(&mut jar, at, &big("c"));
+        set(&mut jar, at, "d=1");
+        let header = sent(&mut jar, at);
+        assert_eq!(header, format!("{}; {}; d=1", big("a"), big("b")));
+        assert!(header.len() <= MAX_HEADER);
+        // One just within it is sent whole.
+        let mut jar = self::jar();
+        set(
+            &mut jar,
+            at,
+            &format!("a={}", "v".repeat(MAX_NAME_VALUE - 1)),
+        );
+        set(
+            &mut jar,
+            at,
+            &format!("b={}", "v".repeat(MAX_HEADER - MAX_NAME_VALUE - 5)),
+        );
+        assert_eq!(sent(&mut jar, at).len(), MAX_HEADER);
+        assert_eq!(
+            set(&mut jar, at, &format!("c={}", "v".repeat(MAX_NAME_VALUE))),
+            Set::Ignored
+        );
+        let attribute = format!("d=1; Path=/{}", "p".repeat(MAX_ATTRIBUTE));
+        assert_eq!(set(&mut jar, at, &attribute), Set::Kept);
+        assert_eq!(
+            jar.cookies.iter().find(|c| c.name() == "d").unwrap().path(),
+            "/a"
+        );
+    }
+
+    /// Past `MAX_PER_SITE`, the site's least recently used goes, a
+    /// non-Secure one before any Secure, an expired one first; past
+    /// `MAX_COOKIES`, the jar's, by the same order.
+    #[test]
+    fn eviction_at_each_bound() {
+        let mut jar = jar();
+        let at = "https://example.com/";
+        set(&mut jar, at, "c0=1");
+        set(&mut jar, at, "c1=1");
+        for n in 2..MAX_PER_SITE {
+            set(&mut jar, at, &format!("c{n}=1; Secure"));
+        }
+        set(&mut jar, "https://other.example/", "other=1");
+        // Set again, c0 is used later than c1.
+        set(&mut jar, at, "c0=2");
+        assert_eq!(set(&mut jar, at, "new=1"), Set::Kept);
+        let names: Vec<&str> = jar.cookies.iter().map(Cookie::name).collect();
+        assert_eq!(names.len(), MAX_PER_SITE + 1);
+        assert!(!names.contains(&"c1") && names.contains(&"c0"));
+        assert!(names.contains(&"new") && names.contains(&"c2"));
+        assert!(names.contains(&"other"));
+        assert_eq!(set(&mut jar, at, "newer=1"), Set::Kept);
+        let names: Vec<&str> = jar.cookies.iter().map(Cookie::name).collect();
+        assert!(!names.contains(&"c0") && names.contains(&"c2"));
+        assert!(names.contains(&"new") && names.contains(&"newer"));
+        // An expired one goes before any.
+        jar.cookies
+            .iter_mut()
+            .find(|cookie| cookie.name() == "c30")
+            .unwrap()
+            .expires = Some(NOW);
+        assert_eq!(set(&mut jar, at, "newest=1"), Set::Kept);
+        let names: Vec<&str> = jar.cookies.iter().map(Cookie::name).collect();
+        assert!(!names.contains(&"c30") && names.contains(&"c2"));
+        assert!(names.contains(&"new") && names.contains(&"newer"));
+
+        // The jar's least recently used non-Secure: s1's first, s0's
+        // being Secure.
+        let mut jar = self::jar();
+        for site in 0..MAX_COOKIES / MAX_PER_SITE {
+            for n in 0..MAX_PER_SITE {
+                let at = format!("https://s{site}.example/");
+                let secure = if site == 0 { "; Secure" } else { "" };
+                set(&mut jar, &at, &format!("c{n}=1{secure}"));
+            }
+        }
+        assert_eq!(jar.cookies.len(), MAX_COOKIES);
+        set(&mut jar, "https://last.example/", "last=1");
+        assert_eq!(jar.cookies.len(), MAX_COOKIES);
+        let kept = |site: &str| {
+            jar.cookies
+                .iter()
+                .any(|cookie| cookie.domain() == site && cookie.name() == "c0")
+        };
+        assert!(kept("s0.example") && !kept("s1.example"));
+        assert_eq!(sent(&mut jar, "https://last.example/"), "last=1");
+    }
+
+    /// An `http` answer evicts no Secure cookie: fifty from it, then one
+    /// of a Secure cookie's name, plant nothing in its place; at a site
+    /// full of Secure cookies, one from it is itself the one removed.
+    #[test]
+    fn an_http_answer_evicts_no_secure_cookie() {
+        let (https, http) = ("https://example.com/", "http://example.com/");
+        let mut jar = jar();
+        set(&mut jar, https, "sid=secret; Secure");
+        set(&mut jar, https, "__Host-id=secret; Secure; Path=/");
+        for n in 0..MAX_PER_SITE {
+            set(&mut jar, http, &format!("junk{n}=1"));
+        }
+        assert_eq!(set(&mut jar, http, "sid=planted"), Set::Ignored);
+        let header = sent(&mut jar, https);
+        assert!(header.contains("sid=secret"), "{header}");
+        assert!(header.contains("__Host-id=secret"), "{header}");
+        assert!(!header.contains("planted"), "{header}");
+
+        let mut jar = self::jar();
+        for n in 0..MAX_PER_SITE {
+            set(&mut jar, https, &format!("s{n}=1; Secure"));
+        }
+        assert_eq!(set(&mut jar, http, "junk=1"), Set::Ignored);
+        assert_eq!(jar.cookies.len(), MAX_PER_SITE);
+        assert!(jar.cookies.iter().all(|cookie| cookie.secure));
+    }
+
+    /// A site at its `MAX_PER_SITE` with the term full makes room from
+    /// its own cookies, never another site's; and an answer filling the
+    /// term evicts its own non-Secure cookies before a Secure one of any
+    /// site.
+    #[test]
+    fn the_sites_bound_before_the_jars() {
+        let attacker = "https://s0.attacker.example/";
+        let big = |n: usize| format!("c{n:02}={}", "v".repeat(4000));
+        let text = big(0).len() - 1 + "s0.attacker.example/".len();
+        let banks: Vec<String> = (0..20)
+            .map(|n| format!("https://bank{n:02}.example/"))
+            .collect();
+        let bank = "sid1bank00.example/".len();
+        let site = |jar: &Jar, host: &str| {
+            jar.cookies
+                .iter()
+                .filter(|cookie| cookie.domain() == host)
+                .count()
+        };
+        let banks_kept = |jar: &Jar| {
+            jar.cookies
+                .iter()
+                .filter(|cookie| cookie.domain().starts_with("bank"))
+                .count()
+        };
+        // Room for the banks' and the site's fifty, with `MAX_TEXT` and
+        // less than one more spare.
+        let room = 20 * bank + MAX_PER_SITE * text + MAX_TEXT + 2000;
+        let budget = Budget::new(places() + room).unwrap();
+        let mut jar = Jar::new(&budget).unwrap();
+        for at in &banks {
+            assert_eq!(set(&mut jar, at, "sid=1"), Set::Kept);
+        }
+        for n in 0..MAX_PER_SITE {
+            assert_eq!(set(&mut jar, attacker, &big(n)), Set::Kept);
+        }
+        assert_eq!(jar.cookies.len(), 20 + MAX_PER_SITE);
+        for n in MAX_PER_SITE..MAX_PER_SITE + 10 {
+            assert_eq!(set(&mut jar, attacker, &big(n)), Set::Kept);
+            assert_eq!(site(&jar, "s0.attacker.example"), MAX_PER_SITE);
+            assert_eq!(banks_kept(&jar), 20, "{n}");
+        }
+        // The term full past the spare: the banks' Secure cookies stay.
+        let room = 20 * bank + MAX_PER_SITE * text + 2000;
+        let budget = Budget::new(places() + room).unwrap();
+        let mut jar = Jar::new(&budget).unwrap();
+        for at in &banks {
+            assert_eq!(set(&mut jar, at, "sid=1; Secure"), Set::Kept);
+        }
+        for n in 0..MAX_PER_SITE + 10 {
+            assert_eq!(set(&mut jar, attacker, &big(n)), Set::Kept);
+            assert_eq!(banks_kept(&jar), 20, "{n}");
+        }
+        assert!(budget.used() <= budget.limit());
+    }
+
+    /// A reservation refused leaves the jar as it was: the cookie it was
+    /// for not kept, the one it would replace and the rest kept, though
+    /// evicting would have made room.
+    #[test]
+    fn a_refusal_leaves_the_jar_as_it_was() {
+        let at = "https://example.com/";
+        let (old, new) = (
+            format!("a={}", "v".repeat(3000)),
+            format!("a={}", "x".repeat(3500)),
+        );
+        // The allocator refuses.
+        let budget = Budget::with_reservation_limit(TERM, 2).unwrap();
+        let mut jar = Jar::new(&budget).unwrap();
+        assert_eq!(set(&mut jar, at, &old), Set::Kept);
+        let was = snapshot(&jar);
+        let refused = jar.store(&url(at), &new, NOW);
+        assert_eq!(refused, Err(BudgetError::Allocation));
+        assert_eq!(snapshot(&jar), was);
+        // The budget is short too, by less than the one replaced.
+        let budget = Budget::with_reservation_limit(TERM, 2).unwrap();
+        let mut jar = Jar::new(&budget).unwrap();
+        assert_eq!(set(&mut jar, at, &old), Set::Kept);
+        let was = snapshot(&jar);
+        let _held = budget
+            .charge(budget.limit() - budget.used() - 1000)
+            .unwrap();
+        let refused = jar.store(&url(at), &new, NOW);
+        assert_eq!(refused, Err(BudgetError::Limit));
+        assert_eq!(snapshot(&jar), was);
+        // The budget is short of the cookie with every other evicted.
+        let budget = Budget::new(TERM).unwrap();
+        let mut jar = Jar::new(&budget).unwrap();
+        set(&mut jar, at, "a=1");
+        set(&mut jar, at, "b=1");
+        let was = snapshot(&jar);
+        let _held = budget.charge(budget.limit() - budget.used() - 100).unwrap();
+        let line = format!("a={}", "v".repeat(4000));
+        let refused = jar.store(&url(at), &line, NOW);
+        assert_eq!(refused, Err(BudgetError::Limit));
+        assert_eq!(snapshot(&jar), was);
+    }
+
+    /// Past the jar's budget, its least recently used goes to make room.
+    #[test]
+    fn eviction_at_the_budget() {
+        let budget = Budget::new(256 << 10).unwrap();
+        let mut jar = Jar::new(&budget).unwrap();
+        let value = "v".repeat(4000);
+        for n in 0..40 {
+            let at = format!("https://s{n}.example/");
+            assert_eq!(set(&mut jar, &at, &format!("c={value}")), Set::Kept);
+        }
+        let kept = jar.cookies.len();
+        assert!(kept < 40, "{kept}");
+        assert_eq!(sent(&mut jar, "https://s0.example/"), "");
+        assert!(sent(&mut jar, "https://s39.example/").starts_with("c=v"));
+        assert!(budget.used() <= budget.limit());
+    }
+
+    /// A reservation refused at each step, by the allocator or the
+    /// budget, is returned, never a panic, the jar as it was; and a header
+    /// refused is left empty, no cookie marked used.
+    #[test]
+    fn refusal_under_a_stepped_reservation_limit() {
+        let at = "https://example.com/";
+        let big = format!("a={}", "v".repeat(3000));
+        let steps: &[(&str, &str, bool)] = &[
+            ("a", "a=1", false),
+            ("b", "b=1", false),
+            ("a", big.as_str(), true),
+            ("a", "a=2", false),
+        ];
+        let (mut done, mut limited, mut refused) = (false, false, false);
+        for attempts in 0..64 {
+            for short in [false, true] {
+                let Ok(budget) = Budget::with_reservation_limit(TERM, attempts) else {
+                    continue;
+                };
+                let Ok(mut jar) = Jar::new(&budget) else {
+                    continue;
+                };
+                let mut kept: Vec<(&str, &str)> = Vec::new();
+                for &(name, line, squeezed) in steps {
+                    // The budget's other holder leaves less room than the
+                    // cookie, but more than the one it replaces.
+                    let room = budget.limit() - budget.used();
+                    let _held = (short && squeezed).then(|| budget.charge(room - 1000).unwrap());
+                    let was = snapshot(&jar);
+                    match jar.store(&url(at), line, NOW) {
+                        Ok(set) => {
+                            assert_eq!(set, Set::Kept);
+                            kept.retain(|(had, _)| *had != name);
+                            kept.push((name, line));
+                        }
+                        Err(error) => {
+                            assert_eq!(snapshot(&jar), was, "{attempts} {line}");
+                            limited |= error == BudgetError::Limit;
+                            refused |= error == BudgetError::Allocation;
+                        }
+                    }
+                }
+                let mut names: Vec<(String, String)> = jar
+                    .cookies
+                    .iter()
+                    .map(|cookie| (cookie.name().to_string(), cookie.value().to_string()))
+                    .collect();
+                let mut want: Vec<(String, String)> = kept
+                    .iter()
+                    .map(|(name, line)| {
+                        (
+                            name.to_string(),
+                            line.split_once('=').unwrap().1.to_string(),
+                        )
+                    })
+                    .collect();
+                want.sort_unstable();
+                names.sort_unstable();
+                assert_eq!(names, want, "{attempts}");
+                let outside = Budget::new(1 << 16).unwrap();
+                let mut out = BudgetString::new(&outside).unwrap();
+                jar.header(&url(at), Context::SameSite, NOW, &mut out)
+                    .unwrap();
+                done |= names.len() == 2;
+            }
+        }
+        assert!(done && limited && refused);
+        // A header refused leaves its string empty and marks no cookie
+        // used, though it could hold the first.
+        let mut jar = jar();
+        let (a, b) = (
+            format!("a={}", "v".repeat(1000)),
+            format!("b={}", "v".repeat(4000)),
+        );
+        set(&mut jar, at, &a);
+        set(&mut jar, at, &b);
+        let mut header_refused = false;
+        for attempts in 0..4 {
+            let short = Budget::with_reservation_limit(1 << 16, attempts).unwrap();
+            let mut out = BudgetString::new(&short).unwrap();
+            let was = snapshot(&jar);
+            match jar.header(&url(at), Context::SameSite, NOW, &mut out) {
+                Ok(()) => assert_eq!(out.as_str(), format!("{a}; {b}")),
+                Err(refused) => {
+                    assert_eq!(refused, BudgetError::Allocation);
+                    assert!(out.is_empty());
+                    assert_eq!(snapshot(&jar), was, "{attempts}");
+                    header_refused = true;
+                }
+            }
+        }
+        assert!(header_refused);
+    }
+}

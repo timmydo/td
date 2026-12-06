@@ -8,8 +8,9 @@ use crate::types::Recipe;
 /// td-picture, the picture path it decodes through), td-compositor for
 /// the font and wire sources td-ui mounts, engine for td-png's
 /// checksums, td-inflate for its decoder and td-util for its DEFLATE
-/// encoder, the dev-only td-fs its tests' scratch comes from and
-/// td-test-compositor its native cases drive the compositor with, the
+/// encoder, td-civil for cookies' expiry dates, the dev-only td-fs its
+/// tests' scratch comes from and td-test-compositor its native cases
+/// drive the compositor with, the
 /// `td-web-source` seed pinned by the compiled local-source roster, and the
 /// crate's committed lock naming itself and those crates.
 pub fn recipe() -> Recipe {
@@ -20,6 +21,7 @@ pub fn recipe() -> Recipe {
             "td-avif",
             "td-busd",
             "td-charset",
+            "td-civil",
             "td-css",
             "td-dom",
             "td-fetch-client",
@@ -70,6 +72,7 @@ mod tests {
                 "td-avif".into(),
                 "td-busd".into(),
                 "td-charset".into(),
+                "td-civil".into(),
                 "td-css".into(),
                 "td-dom".into(),
                 "td-fetch-client".into(),
@@ -124,6 +127,7 @@ mod tests {
                 "td-av1",
                 "td-avif",
                 "td-charset",
+                "td-civil",
                 "td-css",
                 "td-dom",
                 "td-fetch-client",
