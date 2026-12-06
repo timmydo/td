@@ -288,7 +288,12 @@ fn init_default(home: &Path, intake: &impl Intake) -> io::Result<()> {
     }
     if let Created::New(_) = ask_create("default", intake)? {
         intake
-            .ask(&intake::grant("default", true, "sandbox")?)?
+            .ask(&intake::grant(
+                &td_alloc::ScopedReservations,
+                "default",
+                true,
+                "sandbox",
+            )?)?
             .accepted()?;
     }
     drop(state::Profile::create(&profiles, "default", None, None)?);
@@ -373,6 +378,80 @@ fn validate_mounts(
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum GrantEdit<'a> {
+    Share {
+        write: bool,
+        target: Option<&'a str>,
+    },
+    Unshare,
+}
+
+fn change_grant(
+    admission: &impl td_alloc::Reservations,
+    root: &intake::Root<'_>,
+    profile: &state::Profile,
+    name: &str,
+    human: &Path,
+    source: &str,
+    edit: GrantEdit<'_>,
+) -> io::Result<()> {
+    profile
+        .change_mount(
+            admission,
+            source,
+            |layout, retry| {
+                let mut reply = Vec::new();
+                let request = match edit {
+                    GrantEdit::Share { write, target } => {
+                        let current = intake::query_grants(admission, root, name, &mut reply)?;
+                        layout.retain(|src| {
+                            src != source && current.iter().any(|(path, _)| path == src)
+                        });
+                        if let Some(target) = target {
+                            layout.add_in(admission, source, target)?;
+                        }
+                        validate_mounts(
+                            admission,
+                            Some(source),
+                            layout,
+                            &current,
+                            human,
+                            profile.personal_home_path,
+                        )?;
+                        intake::grant(admission, name, write, source)?
+                    }
+                    GrantEdit::Unshare => {
+                        layout.retain(|src| src != source);
+                        if retry
+                            && !intake::query_grants(admission, root, name, &mut reply)?
+                                .iter()
+                                .any(|(path, _)| path == source)
+                        {
+                            return Ok(None);
+                        }
+                        intake::revoke(admission, name, source)?
+                    }
+                };
+                crate::workspace_intake::reserve_reply(admission, &mut reply)?;
+                Ok(Some((request, reply)))
+            },
+            |prepared| {
+                if let Some((request, mut reply)) = prepared {
+                    let answer = intake::accepted(
+                        admission,
+                        root.ask_into(admission, &request, &mut reply)?,
+                    )?;
+                    if matches!(edit, GrantEdit::Unshare) && answer != "revoked\n" {
+                        return Err(io::Error::other("unexpected revoke reply"));
+                    }
+                }
+                Ok(())
+            },
+        )
+        .map_err(|e| explain_in(admission, name, e))
 }
 
 fn inspect(
@@ -701,31 +780,15 @@ fn run() -> io::Result<u8> {
                 .as_deref()
                 .map(sandbox_layout::destination)
                 .transpose()?;
-            profile
-                .change_mount(
-                    &admission,
-                    &relative,
-                    |layout| {
-                        let current = intake::query_grants(&admission, &root, &name, &mut reply)?;
-                        layout.retain(|src| {
-                            src != relative && current.iter().any(|(path, _)| path == src)
-                        });
-                        if let Some(target) = target {
-                            layout.add_in(&admission, &relative, target)?;
-                        }
-
-                        validate_mounts(
-                            &admission,
-                            Some(&relative),
-                            layout,
-                            &current,
-                            &canonical,
-                            profile.personal_home_path,
-                        )
-                    },
-                    |_| root.ask(&intake::grant(&name, write, &relative)?),
-                )
-                .map_err(|e| explain_in(&admission, &name, e))?;
+            change_grant(
+                &admission,
+                &root,
+                &profile,
+                &name,
+                &canonical,
+                &relative,
+                GrantEdit::Share { write, target },
+            )?;
         }
         "unshare" => {
             let path = PathBuf::from(args.next().ok_or_else(|| error(HELP))?);
@@ -733,31 +796,15 @@ fn run() -> io::Result<u8> {
             let profile =
                 state::Profile::load(&admission, &profiles, &name, Some(state::Access::Session))?;
             let relative = unshare_path(&admission, &canonical, &home, &path)?;
-            profile
-                .change_mount(
-                    &admission,
-                    &relative,
-                    |layout| {
-                        layout.retain(|src| src != relative);
-                        Ok(())
-                    },
-                    |retry| {
-                        if retry
-                            && !intake::query_grants(&admission, &root, &name, &mut reply)?
-                                .iter()
-                                .any(|(source, _)| source == relative)
-                        {
-                            return Ok(intake::Answer::Ok(String::new()));
-                        }
-                        match root.ask(&intake::revoke(&name, &relative)?)? {
-                            intake::Answer::Ok(answer) if answer != "revoked\n" => {
-                                Err(error("unexpected revoke reply"))
-                            }
-                            answer => Ok(answer),
-                        }
-                    },
-                )
-                .map_err(|e| explain_in(&admission, &name, e))?;
+            change_grant(
+                &admission,
+                &root,
+                &profile,
+                &name,
+                &canonical,
+                &relative,
+                GrantEdit::Unshare,
+            )?;
         }
         "delete" => {
             end(&mut args)?;
@@ -905,15 +952,16 @@ mod tests {
                 profile.change_mount(
                     &admission,
                     "src/td",
-                    |layout| {
+                    |layout, retry| {
                         layout.add_in(&admission, "src/td", "/work")?;
-                        validate_mounts(&admission, Some("src/td"), layout, &rows, human, false)
+                        validate_mounts(&admission, Some("src/td"), layout, &rows, human, false)?;
+                        Ok(retry)
                     },
                     |retry| {
                         calls += 1;
                         assert!(!retry);
                         assert_eq!(fs::read(&marker)?, b"src/td");
-                        Ok(intake::Answer::Ok(String::new()))
+                        Ok(())
                     },
                 )
             });
@@ -933,6 +981,139 @@ mod tests {
             }
         }
         Err(io::Error::other("mount edit never completed"))
+    }
+
+    #[test]
+    fn grant_writer_uses_prepared_storage_and_recovers_uncertain_revokes() -> io::Result<()> {
+        use std::io::BufRead;
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let home = td_fs::TempDir::new("sandbox-grant-writer")?;
+        let profiles = state::profiles(&home)?;
+        let profile = state::Profile::create(&profiles, "dev", None, None)?;
+        let mounts = profiles.join("dev/mounts");
+        let marker = profiles.join("dev/mounts.pending");
+        let socket = home.join("intake");
+        let listener = UnixListener::bind(&socket)?;
+        let root = intake::Root {
+            socket: &socket,
+            patience: Duration::ZERO,
+        };
+        let share = GrantEdit::Share {
+            write: true,
+            target: Some("/work"),
+        };
+        let run = |admission: &td_alloc::Alloc, edit| {
+            td_alloc::with_reservation_limit(0, || {
+                change_grant(admission, &root, &profile, "dev", &home, "code", edit)
+            })
+        };
+
+        // Wake accept on early return or assertion unwind.
+        struct Wake<'a>(&'a Path);
+        impl Drop for Wake<'_> {
+            fn drop(&mut self) {
+                drop(UnixStream::connect(self.0));
+            }
+        }
+
+        std::thread::scope(|scope| -> io::Result<()> {
+            let marker_path = &marker;
+            let server = scope.spawn(move || -> io::Result<(usize, usize)> {
+                let (mut granted, mut grants, mut revokes) = (false, 0, 0);
+                for stream in listener.incoming() {
+                    let mut stream = stream?;
+                    let mut line = String::new();
+                    if io::BufReader::new(&stream).read_line(&mut line)? == 0 {
+                        break;
+                    }
+                    let reply = match line.as_str() {
+                        "grants dev\n" if granted => "ok 98304 off 1\nrw\tcode\n",
+                        "grants dev\n" => "ok 98304 off 0\n",
+                        "grant dev rw code\n" => {
+                            assert_eq!(fs::read(marker_path)?, b"code");
+                            grants += 1;
+                            granted = true;
+                            "ok granted\n"
+                        }
+                        "revoke dev code\n" => {
+                            assert_eq!(fs::read(marker_path)?, b"code");
+                            revokes += 1;
+                            match revokes {
+                                1 => "refused final: busy\n",
+                                2 => {
+                                    granted = false;
+                                    "ok wrong\n"
+                                }
+                                _ => {
+                                    granted = false;
+                                    "ok revoked\n"
+                                }
+                            }
+                        }
+                        _ => "refused unexpected request\n",
+                    };
+                    stream.write_all(reply.as_bytes())?;
+                }
+                Ok((grants, revokes))
+            });
+            let wake = Wake(&socket);
+            for edit in [share, GrantEdit::Unshare] {
+                let previous = fs::read(&mounts).ok();
+                let pending = fs::read(&marker).ok();
+                let mut attempts = 0;
+                loop {
+                    match run(&td_alloc::Alloc::new(attempts), edit) {
+                        Err(e) if e.kind() == io::ErrorKind::OutOfMemory && attempts < 128 => {
+                            assert_eq!(fs::read(&mounts).ok(), previous);
+                            assert_eq!(fs::read(&marker).ok(), pending);
+                            attempts += 1;
+                        }
+                        Ok(()) if matches!(edit, GrantEdit::Share { .. }) => break,
+                        Err(e)
+                            if matches!(edit, GrantEdit::Unshare)
+                                && e.kind() == io::ErrorKind::Other =>
+                        {
+                            assert!(e.get_ref().is_none());
+                            break;
+                        }
+                        other => {
+                            return other.and(Err(io::Error::other("unexpected grant result")))
+                        }
+                    }
+                }
+            }
+            let unlimited = td_alloc::Alloc::UNLIMITED;
+            assert_eq!(fs::read(&marker)?, b"code");
+            assert_eq!(fs::read(&mounts)?, b"code\t/work\n");
+            assert_eq!(
+                run(&td_alloc::Alloc::new(0), GrantEdit::Unshare)
+                    .err()
+                    .map(|e| e.kind()),
+                Some(io::ErrorKind::OutOfMemory)
+            );
+            assert_eq!(fs::read(&marker)?, b"code");
+            let malformed = run(&unlimited, GrantEdit::Unshare).err();
+            assert_eq!(
+                malformed.map(|e| e.to_string()).as_deref(),
+                Some("unexpected revoke reply")
+            );
+            assert_eq!(fs::read(&marker)?, b"code");
+            run(&unlimited, GrantEdit::Unshare)?;
+            assert!(fs::read(&mounts)?.is_empty());
+            assert!(fs::read(&marker)?.is_empty());
+            run(&unlimited, share)?;
+            run(&unlimited, GrantEdit::Unshare)?;
+            assert!(fs::read(&marker)?.is_empty());
+            drop(wake);
+            assert_eq!(
+                server
+                    .join()
+                    .map_err(|_| io::Error::other("grant server panicked"))??,
+                (2, 3)
+            );
+            Ok(())
+        })
     }
 
     #[test]

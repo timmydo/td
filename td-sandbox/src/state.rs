@@ -443,12 +443,12 @@ impl Profile {
 
     /// Serialize layout edits independently of running sessions. The profile's
     /// shared lock keeps deletion away until the grant operation returns.
-    pub fn change_mount(
+    pub fn change_mount<T>(
         &self,
         admission: &impl Reservations,
         source: &str,
-        edit: impl FnOnce(&mut crate::sandbox_layout::Layout) -> io::Result<()>,
-        change: impl FnOnce(bool) -> io::Result<crate::intake::Answer>,
+        prepare: impl FnOnce(&mut crate::sandbox_layout::Layout, bool) -> io::Result<T>,
+        change: impl FnOnce(T) -> io::Result<()>,
     ) -> io::Result<()> {
         let lock = open_private(&self.layout_file(admission, "mounts.lock")?, true)?;
         lock.lock()?;
@@ -462,12 +462,12 @@ impl Profile {
         let mut layout = self.read_layout(admission)?;
         let mut previous = String::new();
         layout.encode_into(admission, "", &mut previous)?;
-        edit(&mut layout)?;
+        let retry = pending.is_some();
+        let prepared = prepare(&mut layout, retry)?;
         let mut next = String::new();
         layout.encode_into(admission, "", &mut next)?;
-        let retry = pending.is_some();
         if !retry && next == previous {
-            return change(false)?.accepted().map(drop);
+            return change(prepared);
         }
         // A lost reply can mean the authority committed. Keep launches
         // closed until an edit of this source has a definite result.
@@ -477,7 +477,7 @@ impl Profile {
             td_fs::replace(&marker, source.as_bytes(), 0o600)?;
         }
         // Even a writer error can arrive after its table was replaced.
-        change(retry)?.accepted()?;
+        change(prepared)?;
         td_fs::replace(&mounts, next.as_bytes(), 0o600)?;
         td_fs::replace(&marker, b"", 0o600)
     }
@@ -649,22 +649,21 @@ mod tests {
         drop(Profile::create(&profiles, "dev", None, None)?);
         let active = Profile::open(&profiles, "dev", Access::Session)?;
         let editor = Profile::open(&profiles, "dev", Access::Session)?;
-        use crate::intake::Answer;
         assert_eq!(active.layout(&UNLIMITED)?.1.mounts().count(), 0);
         editor.change_mount(
             &UNLIMITED,
             "src/td",
-            |m| m.add("src/td", "/work/td"),
-            |_| Ok(Answer::Ok(String::new())),
+            |m, _| m.add("src/td", "/work/td"),
+            |()| Ok(()),
         )?;
         assert_eq!(active.layout(&UNLIMITED)?.1.get("src/td"), Some("/work/td"));
-        let clear = |m: &mut crate::sandbox_layout::Layout| {
+        let clear = |m: &mut crate::sandbox_layout::Layout, retry: bool| {
             m.retain(|_| false);
-            Ok(())
+            Ok(retry)
         };
         assert!(editor
-            .change_mount(&UNLIMITED, "src/td", clear, |_| Ok(Answer::Refused(
-                "writer failed".into()
+            .change_mount(&UNLIMITED, "src/td", clear, |_| Err(io::Error::other(
+                "writer failed"
             )))
             .is_err());
         assert!(active.layout(&UNLIMITED).is_err());
@@ -675,13 +674,11 @@ mod tests {
             .is_err());
         assert!(active.layout(&UNLIMITED).is_err());
         assert!(editor
-            .change_mount(&UNLIMITED, "other", clear, |_| Ok(
-                Answer::Ok(String::new())
-            ))
+            .change_mount(&UNLIMITED, "other", clear, |_| Ok(()))
             .is_err());
         editor.change_mount(&UNLIMITED, "src/td", clear, |retry| {
             assert!(retry);
-            Ok(Answer::Ok(String::new()))
+            Ok(())
         })?;
         assert_eq!(active.layout(&UNLIMITED)?.1.mounts().count(), 0);
         Ok(())

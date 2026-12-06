@@ -237,8 +237,7 @@ impl<const MAX_REQUEST: usize> Root<'_, MAX_REQUEST> {
         line: &str,
         answer: &'a mut Vec<u8>,
     ) -> io::Result<Answer<&'a str>> {
-        let additional = (MAX_ANSWER + 1).saturating_sub(answer.len());
-        td_alloc::reserve_vec_exact(admission, answer, additional).map_err(refused)?;
+        reserve_reply(admission, answer)?;
         let mut stream = self.connect(admission)?;
         send::<MAX_REQUEST>(&mut stream, line)?;
         answer.clear();
@@ -271,6 +270,15 @@ impl<const MAX_REQUEST: usize> Root<'_, MAX_REQUEST> {
         }
         fields(answer)
     }
+}
+
+/// Admit capacity for a complete query reply and its oversize sentinel.
+pub(crate) fn reserve_reply(
+    admission: &impl td_alloc::Reservations,
+    answer: &mut Vec<u8>,
+) -> io::Result<()> {
+    let additional = (MAX_ANSWER + 1).saturating_sub(answer.len());
+    td_alloc::reserve_vec_exact(admission, answer, additional).map_err(refused)
 }
 
 fn send<const MAX_REQUEST: usize>(stream: &mut UnixStream, line: &str) -> io::Result<()> {

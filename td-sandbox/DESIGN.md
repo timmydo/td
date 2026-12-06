@@ -64,8 +64,11 @@ home-relative source and destination per tab-separated line. A separate
 `mounts.lock` serializes edits and layout reads during grant changes.
 Home and share edits use the caller's reservation policy to resolve mount
 destinations and check for overlap, including an unmapped share's original
-path. A layout-changing edit prepares the encoded layout and publication
-paths before recording its source in `mounts.pending` and asking root. A successful grant response commits the destination file. After a failed
+path. Before recording its source in `mounts.pending`, a layout-changing
+edit prepares the encoded layout, publication paths, grant request and
+bounded reply storage. The mutation reuses the grant query's buffer
+when the edit queried current grants. A successful grant response commits
+the destination file. After a failed
 or interrupted edit, the next launch reports the source to share or unshare
 again. Readers hold the layout lock until the jailed relay reports that
 its command has started and the mounts are in place.

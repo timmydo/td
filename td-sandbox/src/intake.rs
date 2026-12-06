@@ -109,16 +109,26 @@ pub fn simple(verb: &str, name: &str) -> io::Result<String> {
 }
 
 /// `grant NAME ro|rw PATH`, PATH relative to the human's home.
-pub fn grant(name: &str, write: bool, path: &str) -> io::Result<String> {
-    text(format_args!(
-        "grant {name} {} {path}\n",
-        if write { "rw" } else { "ro" }
-    ))
+pub fn grant(
+    admission: &impl td_alloc::Reservations,
+    name: &str,
+    write: bool,
+    path: &str,
+) -> io::Result<String> {
+    td_alloc::format_in(
+        admission,
+        format_args!("grant {name} {} {path}\n", if write { "rw" } else { "ro" }),
+    )
+    .map_err(refused)
 }
 
 /// `revoke NAME PATH`.
-pub fn revoke(name: &str, path: &str) -> io::Result<String> {
-    text(format_args!("revoke {name} {path}\n"))
+pub fn revoke(
+    admission: &impl td_alloc::Reservations,
+    name: &str,
+    path: &str,
+) -> io::Result<String> {
+    td_alloc::format_in(admission, format_args!("revoke {name} {path}\n")).map_err(refused)
 }
 
 /// `network NAME off|host`.
@@ -185,8 +195,18 @@ pub fn query_grants<'a>(
     let len = line.position() as usize;
     let bytes = buffer.get(..len).ok_or(io::ErrorKind::InvalidData)?;
     let request = std::str::from_utf8(bytes).map_err(io::Error::other)?;
-    match root.ask_into(admission, request, reply)? {
-        Answer::Ok(rest) => grant_rows(rest),
+    grant_rows(accepted(
+        admission,
+        root.ask_into(admission, request, reply)?,
+    )?)
+}
+
+pub fn accepted<'a>(
+    admission: &impl td_alloc::Reservations,
+    answer: Answer<&'a str>,
+) -> io::Result<&'a str> {
+    match answer {
+        Answer::Ok(rest) => Ok(rest),
         Answer::Refused(reason) => Err(td_alloc::string_in(admission, shown(reason))
             .map_or_else(|_| io::ErrorKind::Other.into(), io::Error::other)),
     }
@@ -336,11 +356,17 @@ mod tests {
         assert_eq!(simple("create", "default")?, "create default\n");
         assert_eq!(simple("delete", "default")?, "delete default\n");
         assert_eq!(
-            grant("default", true, "src/my project")?,
+            grant(&UNLIMITED, "default", true, "src/my project")?,
             "grant default rw src/my project\n"
         );
-        assert_eq!(grant("default", false, "src")?, "grant default ro src\n");
-        assert_eq!(revoke("default", "src")?, "revoke default src\n");
+        assert_eq!(
+            grant(&UNLIMITED, "default", false, "src")?,
+            "grant default ro src\n"
+        );
+        assert_eq!(
+            revoke(&UNLIMITED, "default", "src")?,
+            "revoke default src\n"
+        );
         assert_eq!(network("default", true)?, "network default host\n");
         assert_eq!(network("default", false)?, "network default off\n");
         Ok(())

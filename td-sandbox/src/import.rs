@@ -379,7 +379,12 @@ fn once_within(
                 ))?;
                 continue;
             };
-            if let Answer::Refused(reason) = intake.ask(&intake::grant(name, *write, relative)?)? {
+            if let Answer::Refused(reason) = intake.ask(&intake::grant(
+                &td_alloc::ScopedReservations,
+                name,
+                *write,
+                relative,
+            )?)? {
                 let Some(reason) = intake::lasting(&reason) else {
                     return Err(again(
                         name,
