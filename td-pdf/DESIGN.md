@@ -357,13 +357,11 @@ to sRGB; Indexed; Separation and DeviceN through their alternate space
 and tint transform, within `MAX_COLOR_DEPTH`. Functions of types 0, 2,
 3 and 4 are evaluated within `MAX_FUNCTION_DEPTH`, type 4's calculator
 within `MAX_CALC_STACK` and `MAX_CALC_STEPS`. No ICC profile is read.
-Lab's cube root and type 2's exponent are `powf`; type 4's `exp` (which
-is x to the y), `ln`, `log`, `atan`, `sin`, `cos` and `truncate` need
-`powf`, `ln`, `log10`, `atan2`, `sin_cos` and `trunc`, which `core`
-lacks and which this crate may not take from std through td-alloc
-(td-std/DESIGN.md). td-math, the crate td-svg and td-layout take theirs
-from, has `sin_cos` and a private `trunc`; it exports `trunc` and gains
-the rest in the increment that first needs them.
+Lab's cube root and type 2's exponent are `pow`; type 4's `exp` (which
+is x to the y), `ln`, `log`, `atan`, `sin`, `cos` and `truncate` are
+td-math's `pow`, `ln`, `log10`, `atan2`, `sin_cos` and `trunc`
+(td-math/DESIGN.md), which `core` lacks and which this crate may not
+take from std through td-alloc (td-std/DESIGN.md).
 
 **Images.** Image XObjects and inline images, 1 to 16 bits per
 component with `/Decode`, image masks, colour-key `/Mask`, stencil

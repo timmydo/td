@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-pub use crate::trig::{acos, sin_cos, tan};
+pub use crate::exp::{exp, ln, log10, pow};
+pub use crate::trig::{acos, atan, atan2, sin_cos, tan};
 
 /// Correctly rounded binary64 square root.
 #[inline]
@@ -8,7 +9,9 @@ pub fn sqrt(value: f64) -> f64 {
     super::roots::sqrt64(value)
 }
 
-fn trunc(value: f64) -> f64 {
+/// The integer part, rounding toward zero; the sign of a zero is kept.
+#[inline]
+pub fn trunc(value: f64) -> f64 {
     // At 2^52 and above every finite binary64 magnitude is integral.
     if value.abs() < (1u64 << 52) as f64 {
         (value as i64 as f64).copysign(value)

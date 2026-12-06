@@ -29,7 +29,10 @@ fn production_uses_only_core() -> std::io::Result<()> {
         })
         .collect::<std::io::Result<_>>()?;
     files.sort();
-    assert_eq!(files, ["f64.rs", "lib.rs", "soft.rs", "sse2.rs", "trig.rs"]);
+    assert_eq!(
+        files,
+        ["exp.rs", "f64.rs", "lib.rs", "soft.rs", "sse2.rs", "trig.rs"]
+    );
     let root = include_str!("../src/lib.rs");
     for attr in ["#![no_std]", "#![deny(unsafe_code)]"] {
         assert!(root.lines().any(|line| line == attr), "{attr}");
@@ -40,6 +43,7 @@ fn production_uses_only_core() -> std::io::Result<()> {
         include_str!("../src/lib.rs"),
         include_str!("../src/f64.rs"),
         include_str!("../src/trig.rs"),
+        include_str!("../src/exp.rs"),
         include_str!("../src/soft.rs"),
     ] {
         assert!(!body.contains("/*"));
@@ -83,7 +87,8 @@ fn production_uses_only_core() -> std::io::Result<()> {
                     assert!(
                         matches!(
                             line,
-                            "mod trig;"
+                            "mod exp;"
+                                | "mod trig;"
                                 | "mod sse2;"
                                 | "mod soft;"
                                 | "pub mod f64;"

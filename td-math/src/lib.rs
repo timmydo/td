@@ -2,6 +2,7 @@
 #![no_std]
 #![deny(unsafe_code)]
 
+mod exp;
 pub mod f64;
 mod trig;
 
