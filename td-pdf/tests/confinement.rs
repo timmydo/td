@@ -53,6 +53,8 @@ fn names_word(text: &str, word: &str) -> bool {
 }
 
 const SOURCES: &[&str] = &[
+    "content.rs",
+    "device.rs",
     "document.rs",
     "filter.rs",
     "lex.rs",
@@ -67,7 +69,7 @@ fn pure_source_files_that_open_nothing() {
     let mut expected = set(SOURCES);
     expected.insert("tests".to_string());
     assert_eq!(names("src"), expected);
-    assert_eq!(names("src/tests"), set(&["mod.rs"]));
+    assert_eq!(names("src/tests"), set(&["content.rs", "mod.rs"]));
     let header = "#![cfg_attr(not(test), no_std)]\n#![forbid(unsafe_code)]\n";
     let lib = read("src/lib.rs");
     let doc_comment_end = lib.find("\n\n").unwrap() + 2;
@@ -140,6 +142,9 @@ fn the_bounds_are_the_ones_the_design_names() {
     assert_eq!(td_pdf::MAX_PAGES, 1 << 20);
     assert_eq!(td_pdf::MAX_TREE_DEPTH, 64);
     assert_eq!(td_pdf::MAX_RESOLVE_DEPTH, 8);
+    assert_eq!(td_pdf::MAX_GSTATE, 256);
+    assert_eq!(td_pdf::MAX_FORM_DEPTH, 12);
+    assert_eq!(td_pdf::MAX_OPERANDS, 64);
     let design = read("DESIGN.md");
     for row in [
         "| `MAX_INPUT` | 256 MiB |",
@@ -151,6 +156,9 @@ fn the_bounds_are_the_ones_the_design_names() {
         "| `MAX_PAGES` | 1 048 576 |",
         "| `MAX_TREE_DEPTH` | 64 |",
         "| `MAX_RESOLVE_DEPTH` | 8 |",
+        "| `MAX_GSTATE` | 256 |",
+        "| `MAX_FORM_DEPTH` | 12 |",
+        "| `MAX_OPERANDS` | 64 |",
     ] {
         assert!(design.contains(row), "{row}");
     }

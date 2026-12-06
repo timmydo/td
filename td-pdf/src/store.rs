@@ -544,7 +544,7 @@ fn decode_hex(raw: &[u8], out: &mut dyn FnMut(u8)) {
     }
 }
 
-fn decode_name(raw: &[u8], out: &mut dyn FnMut(u8)) {
+pub(crate) fn decode_name(raw: &[u8], out: &mut dyn FnMut(u8)) {
     let mut i = 0;
     while let Some(&b) = raw.get(i) {
         if b == b'#' {

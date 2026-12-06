@@ -5,6 +5,8 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+mod content;
+mod device;
 mod document;
 mod filter;
 mod lex;
@@ -13,6 +15,7 @@ mod xref;
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
+pub use device::{Device, FillRule, Line, LineCap, LineJoin, Matrix, Missing, Rgba, Segment};
 pub use document::{Decoded, Document, Page, Rect};
 pub use filter::ImageFilter;
 pub use store::{Array, Dict, Object, Ref, Stream, Value};
@@ -36,6 +39,12 @@ pub const MAX_TREE_DEPTH: usize = 64;
 /// References followed within one another while resolving an object (a
 /// stream's indirect `/Length`, an object stream's container).
 pub const MAX_RESOLVE_DEPTH: usize = 8;
+/// `q` nesting on one page.
+pub const MAX_GSTATE: usize = 256;
+/// Form XObjects, Type 3 glyphs and tiling patterns within one another.
+pub const MAX_FORM_DEPTH: usize = 12;
+/// One operator's top-level operands.
+pub const MAX_OPERANDS: usize = 64;
 
 /// Why a document, object or stream was refused. Allocation-free.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

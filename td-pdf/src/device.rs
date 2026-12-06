@@ -1,0 +1,184 @@
+//! What the interpreter hands its caller (DESIGN.md §6.1): each
+//! primitive whole, under its transform, its colour already converted.
+
+use crate::Error;
+
+/// An affine transform `[a b c d e f]`, mapping (x, y) to
+/// (a x + c y + e, b x + d y + f) as ISO 32000-2 §8.3.4 writes it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Matrix {
+    pub a: f64,
+    pub b: f64,
+    pub c: f64,
+    pub d: f64,
+    pub e: f64,
+    pub f: f64,
+}
+
+impl Matrix {
+    pub const IDENTITY: Matrix = Matrix {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        e: 0.0,
+        f: 0.0,
+    };
+
+    /// `self` then `then`: the transform `cm` makes when `self` is its
+    /// operand and `then` the current one.
+    pub fn then(&self, then: &Matrix) -> Matrix {
+        Matrix {
+            a: self.a * then.a + self.b * then.c,
+            b: self.a * then.b + self.b * then.d,
+            c: self.c * then.a + self.d * then.c,
+            d: self.c * then.b + self.d * then.d,
+            e: self.e * then.a + self.f * then.c + then.e,
+            f: self.e * then.b + self.f * then.d + then.f,
+        }
+    }
+
+    pub fn apply(&self, x: f64, y: f64) -> (f64, f64) {
+        (
+            self.a * x + self.c * y + self.e,
+            self.b * x + self.d * y + self.f,
+        )
+    }
+
+    /// Every entry finite.
+    pub fn is_finite(&self) -> bool {
+        [self.a, self.b, self.c, self.d, self.e, self.f]
+            .iter()
+            .all(|v| v.is_finite())
+    }
+}
+
+/// One piece of a path, in the space its transform maps from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Segment {
+    Move(f64, f64),
+    Line(f64, f64),
+    /// A cubic Bézier: two control points, then the end.
+    Curve(f64, f64, f64, f64, f64, f64),
+    /// Closes the subpath back to its start.
+    Close,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FillRule {
+    NonZero,
+    EvenOdd,
+}
+
+/// A colour in sRGB with straight alpha, each component in 0..=1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rgba {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineCap {
+    Butt,
+    Round,
+    Square,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineJoin {
+    Miter,
+    Round,
+    Bevel,
+}
+
+/// How a path is stroked, in the space its transform maps from. A
+/// width of zero is the thinnest line the device can draw, one pixel
+/// wide (ISO 32000-2 §8.4.3.2); the miter limit bounds a miter join's
+/// length over the line's width.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Line<'a> {
+    pub width: f64,
+    pub cap: LineCap,
+    pub join: LineJoin,
+    pub miter_limit: f64,
+    /// Dash lengths, on and off in turn; empty for a solid line.
+    pub dash: &'a [f64],
+    pub dash_phase: f64,
+}
+
+/// What a page met and did not draw (DESIGN.md §6.1): each a gap in the
+/// page, not a refusal of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Missing(u32);
+
+impl Missing {
+    pub const NONE: Missing = Missing(0);
+    /// An operator skipped: unknown outside `BX`/`EX`, or its operands
+    /// of the wrong kind or count.
+    pub const OPERATOR: Missing = Missing(1);
+    /// A colour space or colour this reader does not convert.
+    pub const COLOUR: Missing = Missing(1 << 1);
+    /// An image, inline or an XObject.
+    pub const IMAGE: Missing = Missing(1 << 2);
+    /// Text: a string shown.
+    pub const TEXT: Missing = Missing(1 << 3);
+    /// A shading or pattern.
+    pub const SHADING: Missing = Missing(1 << 4);
+    /// A soft mask, blend mode or transparency group drawn without it.
+    pub const TRANSPARENCY: Missing = Missing(1 << 5);
+    /// A resource that is absent or not what it should be, or a form
+    /// past `MAX_FORM_DEPTH`.
+    pub const RESOURCE: Missing = Missing(1 << 6);
+    /// A `q` past `MAX_GSTATE`, or operands past `MAX_OPERANDS` or nested
+    /// past `MAX_NESTING`.
+    pub const BOUND: Missing = Missing(1 << 7);
+
+    pub fn contains(self, other: Missing) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub fn is_none(self) -> bool {
+        self.0 == 0
+    }
+
+    pub(crate) fn add(&mut self, other: Missing) {
+        self.0 |= other.0;
+    }
+}
+
+/// The caller's painter. Each call is one primitive, whole; an error it
+/// returns stops the page with that error. A fill or a clip closes each
+/// open subpath, as ISO 32000-2 §8.5.3.3 has it; a stroke leaves an
+/// open one open. A paint that is a pattern rather than a colour comes
+/// with the increment that draws patterns, as a parameter these calls
+/// gain (DESIGN.md §8.1).
+pub trait Device {
+    fn fill(
+        &mut self,
+        path: &[Segment],
+        rule: FillRule,
+        transform: &Matrix,
+        colour: Rgba,
+    ) -> Result<(), Error>;
+
+    fn stroke(
+        &mut self,
+        path: &[Segment],
+        line: &Line<'_>,
+        transform: &Matrix,
+        colour: Rgba,
+    ) -> Result<(), Error>;
+
+    /// Intersects the clip with the path's inside; each push is undone by
+    /// one `pop_clip`, innermost first.
+    fn push_clip(
+        &mut self,
+        path: &[Segment],
+        rule: FillRule,
+        transform: &Matrix,
+    ) -> Result<(), Error>;
+
+    fn pop_clip(&mut self) -> Result<(), Error>;
+}

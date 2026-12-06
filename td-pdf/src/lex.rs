@@ -56,6 +56,16 @@ impl<'a> Lexer<'a> {
         self.pos
     }
 
+    /// The bytes this lexer reads.
+    pub(crate) fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
+    /// Continue at `pos`, as past an inline image's data.
+    pub(crate) fn seek(&mut self, pos: usize) {
+        self.pos = pos.min(self.data.len());
+    }
+
     fn peek_byte(&self) -> Option<u8> {
         self.data.get(self.pos).copied()
     }

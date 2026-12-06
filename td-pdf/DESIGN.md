@@ -100,7 +100,9 @@ object number past `MAX_OBJECTS` is not indexed: an entry naming one
 is dropped, and `N G R` with one is two integers and a keyword.
 `Bound::Objects` is the store itself passing what a `u32` counts:
 `Bound::Nesting`, `Bound::Filters`, `Bound::Pages` and `Bound::Input`
-are the others a caller sees:
+are the others a caller sees. The interpreter's bounds (`MAX_GSTATE`,
+`MAX_FORM_DEPTH`, `MAX_OPERANDS`) end part of a page, never the page:
+what they skip is reported as `Missing` (§6.1):
 
 | Bound | Value | Why |
 |---|---|---|
@@ -113,6 +115,9 @@ are the others a caller sees:
 | `MAX_PAGES` | 1 048 576 | pages in the tree |
 | `MAX_TREE_DEPTH` | 64 | page-tree levels |
 | `MAX_RESOLVE_DEPTH` | 8 | references followed within one another: a chain, an indirect `/Length`, an object stream's container |
+| `MAX_GSTATE` | 256 | `q` nesting on one page |
+| `MAX_FORM_DEPTH` | 12 | form XObjects, Type 3 glyphs and tiling patterns within one another |
+| `MAX_OPERANDS` | 64 | one operator's top-level operands |
 
 A refusal returns every charge it took but the store's spare capacity
 (above), which stays charged to the document, and the objects one call
@@ -269,6 +274,106 @@ index with no catalog refuses the document (`Error::Structure`). A box with a
 side that is not finite and positive is no box. The crop box, clipped
 to the media box, is the page's size.
 
+### 6.1 Drawing a page
+
+`Document::draw_page(page, device, budget, limit, effort)` plays a
+page's content into the caller's `Device` and returns what it met and
+did not draw (`Missing`). It works in default user space, the current
+transform starting at the identity: the device maps the page's crop
+box, `/Rotate` and `/UserUnit` to its own pixels. `/Contents`, one
+stream or an array of them, is decoded (each within `limit`, charged to
+`budget`) and the parts joined with a newline between (which also ends
+a comment a part ends in), each part charged as work, so an operator's
+operands may begin in one part and end in the next; a part that is not
+a stream, or ends at an image filter, is `Missing::RESOURCE`. The
+interpreter's storage (operands, the path, the state stack, dash
+arrays) is charged to `budget` too, and its tokens are charged as work
+as the lexer charges any (§2).
+
+The device is given each primitive whole: `fill` (a path, its rule,
+the current transform and an RGBA colour), `stroke` (a path; its
+`Line`, the width, cap, join, miter limit, dash and phase in the space
+the transform maps from; the transform; the colour), `push_clip` and
+`pop_clip`. Paths are `Segment`s: move, line, cubic curve and close;
+`re` is a move, three lines and a close; a rectangle whose corners are
+not finite is no rectangle. A closed subpath closed again is unchanged,
+and a segment after a close begins a new subpath at the closed one's
+start (ISO 32000-2 §8.5.2.1). A path with nothing past its moves is
+not painted. Colours are sRGB with straight alpha: DeviceGray,
+DeviceRGB, and DeviceCMYK by the naive complement (each of red, green
+and blue is one less the sum of its complement and black, at least
+zero), components held to 0..1; the alpha is the state's `/ca` for
+fills and `/CA` for strokes. A line width of zero is the thinnest line
+the device draws. A fill or a clip closes each open subpath; a stroke
+leaves one open. A dash set again at one depth replaces the one before
+it in the interpreter's storage rather than adding to it.
+
+Operators read: the graphics state (`q`, `Q`, `cm`, `w`, `J`, `j`,
+`M`, `d`, `ri`, `i`, and `gs` with `/LW`, `/LC`, `/LJ`, `/ML`, `/D`,
+`/CA`, `/ca`); path construction (`m`, `l`, `c`, `v`, `y`, `h`, `re`);
+painting (`S`, `s`, `f`, `F`, `f*`, `B`, `B*`, `b`, `b*`, `n`);
+clipping (`W`, `W*`, applied once the painting operator that ends the
+path has painted, as ISO 32000-2 §8.5.4 has it); device colour (`g`,
+`G`, `rg`, `RG`, `k`, `K`, and `cs`, `CS`, `sc`, `scn`, `SC`, `SCN` in
+the three device spaces, each starting black); form XObjects (`Do`);
+marked content (`MP`, `DP`, `BMC`, `BDC`, `EMC`); and compatibility
+sections (`BX`, `EX`). Text operators are read and their operands
+checked (`Tj` and `'` a string, `"` two numbers and a string, `TJ` an
+array; `DP` and `BDC` a name and a name or dictionary), and a string
+shown is `Missing::TEXT`. An image XObject or an inline image is
+`Missing::IMAGE`; `sh` and a pattern colour (a name after `scn` or
+`SCN`, which alone take one) `Missing::SHADING`; a colour space other
+than the device three `Missing::COLOUR`, painting going on in black; a
+`gs` soft mask other than `/None`, a blend mode other than Normal or
+Compatible (the first of an array, resolved), or a form's transparency
+`/Group`, `Missing::TRANSPARENCY`; an absent or wrong resource
+`Missing::RESOURCE`. Text, images, the other colour spaces,
+shadings and transparency are drawn as §8.1 and §8.2 plan.
+
+An operator with operands of the wrong kind or count is skipped
+(`Missing::OPERATOR`), as is one unknown outside `BX` ... `EX`, and one
+whose operands syntax broke (an unmatched `]` or `>>`, a brace, an
+operator inside an array); `BI`, `BX` and `EX`, which take no operands
+and govern how what follows is read, still run after operands lost so.
+`l`, `c` or `y` with no current point
+starts the path at its first point; `v` with none is ignored; a `Q`
+with no `q` saved in the stream or form it is in is ignored, so a form
+restores no state its caller saved. A `q` past `MAX_GSTATE`, an
+operator with more than `MAX_OPERANDS` top-level operands, and operands
+nested past `MAX_NESTING` are skipped (`Missing::BOUND`). Clips are the device's:
+each `W` or `W*` is pushed once its path is painted, a `Q` pops those
+pushed since its `q`, and the stack is unwound at the end of each
+content stream and form and at the end of the page, so every push has
+its pop, whatever stopped the page: a clip's count goes down as each
+pop is made, so a pop the device refuses is made again when the page
+unwinds, and the error first met is the one returned.
+
+A form XObject is drawn within a saved state of its own: its `/Matrix`
+(the identity unless six finite numbers) concatenated, its `/BBox`
+pushed as a clip (a form with none is `Missing::RESOURCE` and drawn
+unclipped), its own `/Resources` or else those it was drawn with, and
+its content played a level deeper; past `MAX_FORM_DEPTH` a form is not
+drawn (`Missing::RESOURCE`), which ends one that draws itself. A
+PostScript XObject is not drawn, as no reader draws one. A form's
+unpainted path and pending clip end with it.
+
+An inline image (`BI` dictionary `ID` data `EI`) is read past: its
+data begins after the one white-space byte that ends `ID`. Where its
+`/L` (or `/Length`) lands inside the stream, the data it passes over
+is charged first, so work that runs out before it is `Error::Work`
+rather than a search that could take an `EI` inside the data; then the
+white space after it, a mebibyte at a time, reading cancel each time,
+no further than the work left;
+and if `EI` follows, the data ends there. Otherwise it runs to the
+first `EI` with white space before it and white space or the end after
+it, searched from the data's start and charged a mebibyte at a time
+(reading cancel again), `EI` included, no further than the work left
+(else `Error::Work`). Cancel is read before either.
+
+Only a resource or work refusal, cancel, a document error or the
+device's own error stops a page; every other fault is a gap the
+returned `Missing` names.
+
 ## 7. Decisions the user made
 
 What is built on this crate follows choices the user made when it was
@@ -301,13 +406,12 @@ designed, kept here because they bind the roadmap:
 
 ### 8.1 The interpreter
 
-Its bounds, beside §2's, as planned:
+§6.1 plays a page's paths, graphics state, clips, device colour and
+form XObjects. What follows is what it gains, each in an increment of
+its own (§8.7), with these bounds beside §2's:
 
 | Bound | Value | Why |
 |---|---|---|
-| `MAX_GSTATE` | 256 | `q` nesting on one page |
-| `MAX_FORM_DEPTH` | 12 | form XObjects, Type 3 glyphs and tiling patterns within one another |
-| `MAX_OPERANDS` | 64 | one operator's operands |
 | `MAX_GROUPS` | 4 | transparency groups open at once |
 | `MAX_COLOR_DEPTH` | 4 | colour spaces within one another (Indexed, Separation, DeviceN, Pattern) |
 | `MAX_FUNCTION_DEPTH` | 8 | functions within one another (type 3 stitching) |
@@ -316,39 +420,14 @@ Its bounds, beside §2's, as planned:
 | `MAX_TILES` | 65 536 | tiling-pattern cells painted for one fill, each also charged as work |
 | `MAX_OUTLINE` | 65 536 | outline items, page labels or named destinations read |
 
-A page's `/Contents`, one stream or an array whose
-streams are joined at token boundaries, is lexed into a bounded operand
-stack and played per ISO 32000-2 §8 and §9 into the caller's `Device`:
-a trait whose calls are fill and stroke of a path under a transform,
-push and pop of a clip scope, an image under a transform, a glyph, and
-group begin and end. Graphics state (`q`/`Q`, `cm`, line width, cap,
-join, miter limit, dash, `gs` with its `/LW`, `/LC`, `/LJ`, `/ML`, `/D`,
-`/CA`, `/ca`, `/Font`) lives in the interpreter; the device is given
-each primitive whole, with its colour already converted to RGBA. A clip
-(`W`, `W*`) is the device's: each is pushed as its path, rule and
-transform, and the device intersects the scopes it holds, popped as the
-`q` that holds them is restored, so this crate computes no path
-intersection and a device can keep a scope's mask across the primitives
-inside it. An operator with operands of the wrong kind or count is
-skipped, as readers do; an unknown operator is skipped; a `Q` with no
-`q` is ignored, and the stack is unwound at the end of each content
-stream and form.
-
-An inline image (`BI` dictionary `ID` data `EI`) has no length but
-PDF 2.0's optional `/L`, which is taken when it lands on `EI`. Without
-it, its data runs to the first `EI` with white space before it and
-white space or the end after it, the bytes after which lex as operators
-rather than more data, as readers find it; the search is charged as
-work and reads no further than the work left. Its dictionary's
-abbreviations (`/W`, `/H`, `/BPC`, `/CS`, `/F`, `/DP`, `/IM`, `/D`, `/I`,
-and the colour spaces `/G`, `/RGB`, `/CMYK`, `/I`) are read as ISO
-32000-2 §8.9.7 gives.
-
-A page that cannot be drawn whole is drawn as far as it can be: an
-image whose filter is not read, a font with no usable program, or a
-skipped operator leaves a gap, and the page reports which of those it
-met (`Missing`) so the viewer can say what it did not show. Only a
-resource or work refusal, cancel, or a document error stops a page.
+The device gains an image under a transform, a glyph, and group begin
+and end. A stroke painted with a pattern cannot be drawn as a fill
+inside a clip, so `stroke` (and `fill`, alike) gains a paint, a colour
+or a pattern, when patterns are drawn. A drawn inline image's
+dictionary abbreviations (`/W`, `/H`, `/BPC`, `/CS`, `/F`, `/DP`, `/IM`,
+`/D`, `/I`, and the colour spaces `/G`, `/RGB`, `/CMYK`, `/I`) are read
+as ISO 32000-2 §8.9.7 gives; its data is found as §6.1 finds it. `gs`
+gains `/Font`.
 
 **Colour.** DeviceGray, DeviceRGB and DeviceCMYK, the last by the naive
 complement; CalGray and CalRGB as their device spaces; ICCBased as its
@@ -431,8 +510,9 @@ TrueType reader moved into (td-font/DESIGN.md), which td-ui re-exports
 and the compositor and the recipe evaluator mount by file. It reads an
 embedded TrueType program by glyph id with no Unicode cmap or metrics
 required, through its symbol and Macintosh cmaps and its `post` names
-(td-font/DESIGN.md §1, "Programs a document embeds"); CFF, and outline
-storage charged to a caller's budget, come before the interpreter
+(td-font/DESIGN.md §1, "Programs a document embeds"). CFF comes in an
+increment of its own (§8.7), and outline storage charged to a caller's
+budget with the viewer, which draws outlines
 (td-font/DESIGN.md §4).
 
 **Fonts.**
@@ -681,7 +761,9 @@ Each a reviewed commit that passes on its own:
    output; each in its own crate's increment.
 2. Interpreter, colour, images, TrueType text, standard-font
    substitution; the device trait and golden-image tests of a reference
-   painter.
+   painter. Built so far: the core (§6.1). Then, each its own commit:
+   colour spaces and functions; images; text; transparency, shadings,
+   patterns and annotations.
 3. td-pdf-view, run on a host as `td-pdf-view FILE`.
 4. CFF fonts.
 5. The host route (§8.5): the companion install, `TD_PDF_VIEWER`, the
@@ -744,14 +826,37 @@ the part they concern:
 
 ## 9. State
 
-Built: §1 to §6, with `Document::open`, resolution, `Document::stream`
-and the page list. The tests write their documents byte by byte
-(`src/tests/`): tables, cross-reference and object streams, a hybrid
-file, incremental updates, each repair, wrong and indirect lengths,
-filter chains, encryption in each trailer it can be named in, page-tree
-cycles and depth, every refused reservation, byte of budget and unit of
-work stepped from nothing, a refusal on a live document keeping nothing,
-cancel, and every prefix of each document and thousands of mutations of
-it, none of which may panic. `tests/confinement.rs` holds the sources to
-`no_std` and no `unsafe`, the manifest to its three siblings, and the
-bounds to this document's table.
+Built: §1 to §6, with `Document::open`, resolution, `Document::stream`,
+the page list and §6.1's `Document::draw_page`. The tests write their
+documents byte by byte (`src/tests/`): tables, cross-reference and
+object streams, a hybrid file, incremental updates, each repair, wrong
+and indirect lengths, filter chains, encryption in each trailer it can
+be named in, page-tree cycles and depth, every refused reservation,
+byte of budget and unit of work stepped from nothing, a refusal on a
+live document keeping nothing, cancel, and every prefix of each
+document and thousands of mutations of it, none of which may panic.
+`src/tests/content.rs` plays pages into a recording device, which pins
+each call (paths, rules, transforms, colours, widths, dashes and
+alpha), and into a reference painter in the test, which samples pixel
+centres by winding under its clip stack and draws ASCII golden
+pictures: device colours, the saved and restored transform, nested
+clips, even-odd beside nonzero, curves and their shorthands, a form's
+matrix and box, and forms within forms to their bound. It holds each
+gap to its `Missing`; inline image data holding `EI` read past, white
+space after an `/L` that misses paid for, and work short of an `/L`
+never taking an `EI` inside the data; a
+contents array joined mid-operator, and a comment ending a part; the
+state stack's bound and the clips it unwinds; a form's unmatched `Q`,
+and its unpainted path and
+pending clip, kept to the form; a clip pushed after its paint; closing
+once and starting again after a close; caps, joins, miter limits and
+phases; one dash kept however often it is set; groups and indirect
+blend modes; text operands; nesting and syntax losing one operator;
+a form with no box or with its own resources; a device refusing each
+call in turn, and a cancel set by the device mid-page, each leaving
+every clip popped; every prefix and two thousand mutations of a stream
+using every operator, each ending with every clip popped; and every
+byte of budget and unit of work short of a page refused by name, its
+clips popped too. `tests/confinement.rs` holds the sources to `no_std`
+and no `unsafe`, the manifest to its three siblings, and the bounds to
+this document's table.
