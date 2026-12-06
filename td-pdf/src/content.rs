@@ -6,14 +6,13 @@
 
 use crate::colour::{self, Space};
 use crate::device::{
-    Device, FillRule, Glyph, GlyphSource, Image, Line, LineCap, LineJoin, Matrix, Missing, Rgba,
-    Segment,
+    Device, FillRule, Glyph, Image, Line, LineCap, LineJoin, Matrix, Missing, Rgba, Segment,
 };
 use crate::function::{Context, MAX_COMPONENTS};
 use crate::image::{self, Drawn, Fill, Inline, Source};
 use crate::lex::{is_white, Lexer, Token};
 use crate::store::{decode_hex, decode_literal, decode_name, Dict, Object, Value};
-use crate::text::{self, Font, Unusable};
+use crate::text::{self, Loaded, Unusable};
 use crate::{
     Document, Effort, Error, Page, MAX_FONTS, MAX_FORM_DEPTH, MAX_GSTATE, MAX_NESTING, MAX_OPERANDS,
 };
@@ -188,7 +187,7 @@ struct Interpreter<'i, 'a> {
     base: usize,
     /// The page's fonts as read, each by the value that names it; none
     /// for one this reader cannot show.
-    fonts: BudgetVec<(Value, Option<Font<'a>>)>,
+    fonts: BudgetVec<(Value, Option<Loaded<'a>>)>,
     text_matrix: Matrix,
     line_matrix: Matrix,
     /// A shown string's bytes, decoded.
@@ -903,10 +902,22 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         }
     }
 
-    /// A `TJ` number: thousandths of the font size, moving back.
+    /// A `TJ` number: thousandths of the font size, moving back across,
+    /// horizontally scaled, or in a vertical font down the column
+    /// (§9.4.4).
     fn adjust(&mut self, n: f64) {
         let text = &self.state.text;
-        let m = translate(-n / 1000.0 * text.size * text.scale, 0.0).then(&self.text_matrix);
+        let vertical = text
+            .font
+            .and_then(|at| self.fonts.get(at))
+            .and_then(|(_, font)| font.as_ref())
+            .is_some_and(Loaded::vertical);
+        let by = -n / 1000.0 * text.size;
+        let step = match vertical {
+            true => translate(0.0, by),
+            false => translate(by * text.scale, 0.0),
+        };
+        let m = step.then(&self.text_matrix);
         if m.is_finite() {
             self.text_matrix = m;
         }
@@ -994,7 +1005,7 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         };
         // An approximate font, and the modes that clip, which this reader
         // does not yet keep.
-        if (font.approximate || text.render >= 4) && !self.shown.is_empty() {
+        if (font.approximate() || text.render >= 4) && !self.shown.is_empty() {
             self.missing.add(Missing::TEXT);
         }
         let fills = matches!(text.render, 0 | 2 | 4 | 6) && self.state.fill.visible;
@@ -1019,38 +1030,42 @@ impl<'i, 'a> Interpreter<'i, 'a> {
             f: text.rise,
         };
         let mut tm = self.text_matrix;
-        effort.charge_len(self.shown.len())?;
-        for &code in self.shown.iter() {
-            let c = usize::from(code);
-            let em = size.then(&tm);
-            let source = match &font.program {
-                Some(program) => GlyphSource::TrueType {
-                    program: program.bytes(),
-                    glyph: font.glyphs.get(c).copied().unwrap_or(0),
-                },
-                None => GlyphSource::Face {
-                    face: font.face,
-                    scalar: font.scalars.get(c).copied().flatten(),
-                },
+        let mut rest = self.shown.as_slice();
+        while !rest.is_empty() {
+            let next = font.next(rest, effort)?;
+            rest = rest.get(next.len..).unwrap_or(&[]);
+            // A vertical glyph's origin is its position vector away
+            // (ISO 32000-2 §9.7.4.3).
+            let em = match next.vertical {
+                Some(v) => translate(-v.vx / 1000.0, -v.vy / 1000.0)
+                    .then(&size)
+                    .then(&tm),
+                None => size.then(&tm),
             };
             if em.is_finite() {
                 self.device.glyph(&Glyph {
-                    source,
-                    text: font.texts.get(c).map_or("", |t| t.as_str()),
+                    source: next.source,
+                    text: next.text.as_str(),
                     em,
                     ctm: self.state.ctm,
                     fill,
                     stroke,
                 })?;
             }
-            // The glyph's width, then the spacing, a word's only after a
-            // single-byte space.
-            let w0 = font.widths.get(c).copied().unwrap_or(0.0) / 1000.0;
-            let word = if code == b' ' { text.word_spacing } else { 0.0 };
-            let tx = (w0 * text.size + text.char_spacing + word) * text.scale;
-            let next = translate(tx, 0.0).then(&tm);
-            if next.is_finite() {
-                tm = next;
+            // The glyph's advance, then the spacing, a word's only after
+            // the single-byte code 32; across, horizontally scaled, or
+            // down.
+            let word = if next.space { text.word_spacing } else { 0.0 };
+            let moved = match next.vertical {
+                Some(v) => translate(0.0, v.w1y / 1000.0 * text.size + text.char_spacing + word),
+                None => translate(
+                    (next.width / 1000.0 * text.size + text.char_spacing + word) * text.scale,
+                    0.0,
+                ),
+            }
+            .then(&tm);
+            if moved.is_finite() {
+                tm = moved;
             }
         }
         self.text_matrix = tm;

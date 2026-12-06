@@ -5,7 +5,9 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+mod cmap;
 mod colour;
+mod composite;
 mod content;
 mod device;
 mod document;

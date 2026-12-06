@@ -968,3 +968,435 @@ fn an_empty_name_is_no_post_name() {
     );
     assert_eq!(ids(&shown), [0]);
 }
+
+/// Shows `content` in a Type0 font (object 5) with `type0` entries and
+/// the CID font `cid_font` (object 6), beside `objects` from 7 on.
+fn composite(
+    type0: &str,
+    cid_font: &str,
+    objects: &[(u32, &str, Option<&[u8]>)],
+    content: &str,
+) -> (Vec<Shown>, Missing) {
+    let font =
+        format!("<< /Type /Font /Subtype /Type0 /BaseFont /X {type0} /DescendantFonts [6 0 R] >>");
+    let mut all: Vec<(u32, &str, Option<&[u8]>)> = vec![(5, &font, None), (6, cid_font, None)];
+    all.extend_from_slice(objects);
+    let data = doc(content.as_bytes(), "/Font << /F1 5 0 R >>", &all);
+    let (calls, missing) = record(&data);
+    (glyphs(&calls), missing)
+}
+
+fn xs(shown: &[Shown]) -> Vec<f64> {
+    shown.iter().map(|s| s.em.e).collect()
+}
+
+#[test]
+fn identity_h_places_cids_by_w_and_dw_and_draws_them_by_gid() {
+    let font = program(32, &[]);
+    let length = format!("<< /Length1 {} >>", font.len());
+    let cid_font = "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X /CIDSystemInfo \
+                    << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> \
+                    /FontDescriptor << /Flags 4 /FontFile2 7 0 R >> /CIDToGIDMap /Identity \
+                    /DW 800 /W [1 [500 600] 10 20 300] >>";
+    let to_unicode = b"1 begincodespacerange <0000> <FFFF> endcodespacerange \
+                       1 beginbfrange <0001> <0002> <0041> endbfrange";
+    let (shown, missing) = composite(
+        "/Encoding /Identity-H /ToUnicode 8 0 R",
+        cid_font,
+        &[(7, &length, Some(&font)), (8, "", Some(to_unicode))],
+        "BT /F1 10 Tf <00010002000F0005> Tj ET",
+    );
+    assert_eq!(missing, Missing::NONE);
+    assert_eq!(ids(&shown), [1, 2, 15, 5]);
+    // 500, 600 and 300 (10 to 20) by /W; 5 by /DW.
+    assert_eq!(xs(&shown), [0.0, 5.0, 11.0, 14.0]);
+    assert_eq!(texts(&shown), "AB");
+    // An odd byte at the end is a code of its own, CID 0.
+    let (shown, _) = composite(
+        "/Encoding /Identity-H",
+        cid_font,
+        &[(7, &length, Some(&font))],
+        "BT /F1 10 Tf <000100> Tj ET",
+    );
+    assert_eq!(ids(&shown), [1, 0]);
+}
+
+#[test]
+fn a_cid_to_gid_map_stream_names_each_glyph() {
+    let font = program(32, &[]);
+    let length = format!("<< /Length1 {} >>", font.len());
+    let cid_font = "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X \
+                    /FontDescriptor << /Flags 4 /FontFile2 7 0 R >> /CIDToGIDMap 8 0 R >>";
+    let map: &[u8] = &[0, 0, 0, 7, 0, 9];
+    let (shown, _) = composite(
+        "/Encoding /Identity-H",
+        cid_font,
+        &[(7, &length, Some(&font)), (8, "", Some(map))],
+        "BT /F1 10 Tf <000100020003> Tj ET",
+    );
+    // A CID past the map is glyph 0.
+    assert_eq!(ids(&shown), [7, 9, 0]);
+}
+
+#[test]
+fn an_embedded_cmap_reads_codes_of_each_length() {
+    let cmap = b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+                 2 begincodespacerange <00> <80> <8140> <FEFE> endcodespacerange \
+                 1 begincidrange <20> <7E> 1 endcidrange \
+                 1 begincidchar <8140> 633 endcidchar endcmap";
+    let to_unicode = b"2 begincodespacerange <00> <80> <8140> <FEFE> endcodespacerange \
+                       2 beginbfchar <41> <0041> <8140> <D83DDE00> endbfchar";
+    let cid_font = "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /X /DW 0 \
+                    /W [34 [400] 633 [1000]] >>";
+    let (shown, missing) = composite(
+        "/Encoding 7 0 R /ToUnicode 8 0 R",
+        cid_font,
+        &[(7, "", Some(cmap)), (8, "", Some(to_unicode))],
+        "BT /F1 10 Tf 3 Tw <418140FF2081> Tj ET",
+    );
+    // Unembedded: drawn by the face, approximately, by ToUnicode's text.
+    assert_eq!(missing, Missing::TEXT);
+    let each: Vec<&str> = shown.iter().map(|s| s.text.as_str()).collect();
+    // A, the two-byte 8140, FF outside the codespace (one byte, CID 0),
+    // the space, and 81 cut short (one byte left, CID 0).
+    assert_eq!(each, ["A", "😀", "", "", ""]);
+    assert_eq!(shown[0].source, Source::Face(Face::Sans, Some('A')));
+    // A at 0 (400), 8140 at 4 (1000), FF at 14 (DW 0), the space at 14
+    // then word spacing after it, 81 at 17.
+    assert_eq!(xs(&shown), [0.0, 4.0, 14.0, 14.0, 17.0]);
+}
+
+#[test]
+fn identity_v_stacks_glyphs_by_their_vertical_metrics() {
+    let cid_font = "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /X \
+                    /W2 [2 [-500 250 700]] >>";
+    let (shown, _) = composite(
+        "/Encoding /Identity-V",
+        cid_font,
+        &[],
+        "BT /F1 10 Tf 0 100 Td [<0001> 1000 <0002> <0001>] TJ ET",
+    );
+    let placed: Vec<(f64, f64)> = shown.iter().map(|s| (s.em.e, s.em.f)).collect();
+    // CID 1 by /DW2's default: its origin 500 across and 880 up from the
+    // pen; the pen then down 10, and the adjustment (a thousandth of the
+    // size a unit, along the writing) down 10 more; CID 2 by its own
+    // metrics, the pen down 5 after it.
+    assert_eq!(
+        placed,
+        [(-5.0, 100.0 - 8.8), (-2.5, 80.0 - 7.0), (-5.0, 75.0 - 8.8)]
+    );
+}
+
+#[test]
+fn composite_fonts_this_reader_cannot_read_are_reported() {
+    let cid_font = "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /X >>";
+    for (type0, cid) in [
+        ("/Encoding /UniGB-UCS2-H", cid_font),
+        ("/Encoding /Identity-H", "<< /Type /Font /Subtype /Type1 >>"),
+        ("/Encoding 7 0 R", cid_font),
+    ] {
+        let (shown, missing) = composite(
+            type0,
+            cid,
+            &[(7, "", Some(b"no codespace"))],
+            "BT /F1 10 Tf <0001> Tj ET",
+        );
+        assert!(shown.is_empty(), "{type0}");
+        assert_eq!(missing, Missing::TEXT, "{type0}");
+    }
+    // A CMap built on another is read for what it holds, approximately.
+    let cmap = b"/Base usecmap 1 begincodespacerange <00> <FF> endcodespacerange";
+    let (shown, missing) = composite(
+        "/Encoding 7 0 R",
+        cid_font,
+        &[(7, "", Some(cmap))],
+        "BT /F1 10 Tf (A) Tj ET",
+    );
+    assert_eq!((shown.len(), missing), (1, Missing::TEXT));
+}
+
+fn composite_page(cmap: &[u8], to_unicode: &[u8]) -> Vec<u8> {
+    let font = program(32, &[]);
+    let length = format!("<< /Length1 {} >>", font.len());
+    doc(
+        b"BT /F1 10 Tf <0041000100FF> Tj /F2 9 Tf <41814081> Tj ET",
+        "/Font << /F1 5 0 R /F2 9 0 R >>",
+        &[
+            (5, "<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 8 0 R >>", None),
+            (6, "<< /Type /Font /Subtype /CIDFontType2 /FontDescriptor << /Flags 4 /FontFile2 7 0 R >> /W [1 [500] 65 70 300] >>", None),
+            (7, &length, Some(&font)),
+            (8, "", Some(to_unicode)),
+            (9, "<< /Type /Font /Subtype /Type0 /Encoding 10 0 R /DescendantFonts [11 0 R] /ToUnicode 8 0 R >>", None),
+            (10, "", Some(cmap)),
+            (11, "<< /Type /Font /Subtype /CIDFontType0 /W [1 [1 2 3] 2 9 4] /DW2 [800 -900] >>", None),
+        ],
+    )
+}
+
+const SAMPLE_CODESPACE: &[u8] = b"2 begincodespacerange <00> <80> <8140> <FEFE> endcodespacerange \
+                                  1 begincidrange <20> <7E> 1 endcidrange 1 begincidchar <8140> 5 endcidchar";
+
+const SAMPLE_TO_UNICODE: &[u8] = b"1 begincodespacerange <0000> <FFFF> endcodespacerange \
+                                   2 beginbfrange <0041> <0046> <0061> <0001> <0001> [<D83DDE00>] endbfrange";
+
+#[test]
+fn budget_work_and_mutation_hold_composite_fonts() {
+    let data = composite_page(SAMPLE_CODESPACE, SAMPLE_TO_UNICODE);
+    let mut doc = open(&data).unwrap();
+    let page = doc.page(0).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut bytes = 1;
+    loop {
+        let Ok(budget) = Budget::new(bytes) else {
+            bytes += 1;
+            continue;
+        };
+        let mut recorder = super::content::Recorder::default();
+        match doc.draw_page(&page, &mut recorder, &budget, 1 << 20, &mut effort(&cancel)) {
+            Ok(_) => {
+                assert_eq!(glyphs(&recorder.calls).len(), 6);
+                break;
+            }
+            Err(e) => assert_eq!(e, Error::Resources, "at {bytes}"),
+        }
+        bytes += 7;
+    }
+    let mut work = 0;
+    loop {
+        let mut recorder = super::content::Recorder::default();
+        match doc.draw_page(
+            &page,
+            &mut recorder,
+            &scratch(),
+            1 << 20,
+            &mut Effort::new(work, &cancel),
+        ) {
+            Ok(_) => break,
+            Err(e) => assert_eq!(e, Error::Work, "at {work}"),
+        }
+        work += 101;
+    }
+    let mut seed = 0x51ed_270bu64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let table = b"<>[]0123456789ABCDEF begin endcidrange usecmap";
+    for _ in 0..1000 {
+        let mut cmap = SAMPLE_CODESPACE.to_vec();
+        let mut to_unicode = SAMPLE_TO_UNICODE.to_vec();
+        for _ in 0..4 {
+            let r = next();
+            let at = (r % cmap.len() as u64) as usize;
+            cmap[at] = table[(r >> 32) as usize % table.len()];
+            let r = next();
+            let at = (r % to_unicode.len() as u64) as usize;
+            to_unicode[at] = table[(r >> 32) as usize % table.len()];
+        }
+        let data = composite_page(&cmap, &to_unicode);
+        let mut doc = open(&data).unwrap();
+        let page = doc.page(0).unwrap();
+        let mut recorder = super::content::Recorder::default();
+        doc.draw_page(
+            &page,
+            &mut recorder,
+            &scratch(),
+            1 << 20,
+            &mut effort(&cancel),
+        )
+        .unwrap();
+    }
+}
+
+/// A TrueType CID font drawing each CID by its own id.
+const CID_TRUETYPE: &str = "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X \
+                            /FontDescriptor << /Flags 4 /FontFile2 7 0 R >> >>";
+
+fn by_id(
+    type0: &str,
+    extra: &[(u32, &str, Option<&[u8]>)],
+    content: &str,
+) -> (Vec<Shown>, Missing) {
+    let font = program(16, &[]);
+    let length = format!("<< /Length1 {} >>", font.len());
+    let mut objects: Vec<(u32, &str, Option<&[u8]>)> = vec![(7, &length, Some(&font))];
+    objects.extend_from_slice(extra);
+    composite(type0, CID_TRUETYPE, &objects, content)
+}
+
+#[test]
+fn overlapping_ranges_give_the_one_given_last() {
+    // A narrower /W entry inside a range: the range keeps its tail.
+    let (shown, _) = composite(
+        "/Encoding /Identity-H",
+        "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /X /DW 0 /W [2 9 400 3 [100]] >>",
+        &[],
+        "BT /F1 10 Tf <000200030005> Tj ET",
+    );
+    assert_eq!(xs(&shown), [0.0, 4.0, 5.0]);
+    // A cidchar inside a cidrange, and a bfchar inside a bfrange, given
+    // after it; a code given twice, the later.
+    let cmap = b"1 begincodespacerange <00> <FF> endcodespacerange \
+                 1 begincidrange <20> <7E> 1 endcidrange 1 begincidchar <41> 999 endcidchar";
+    let to_unicode = b"1 begincodespacerange <00> <FF> endcodespacerange \
+                       1 beginbfrange <41> <45> <0061> endbfrange \
+                       2 beginbfchar <42> <0058> <44> <0031> endbfchar \
+                       1 beginbfchar <44> <0032> endbfchar";
+    let (shown, _) = by_id(
+        "/Encoding 8 0 R /ToUnicode 9 0 R",
+        &[(8, "", Some(cmap)), (9, "", Some(to_unicode))],
+        "BT /F1 10 Tf (ABCD) Tj ET",
+    );
+    assert_eq!(ids(&shown), [999, 35, 36, 37]);
+    assert_eq!(texts(&shown), "aXc2");
+}
+
+#[test]
+fn an_unreadable_cid_to_gid_map_draws_by_the_face() {
+    let font = program(16, &[]);
+    let length = format!("<< /Length1 {} >>", font.len());
+    let cid_font = "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X \
+                    /FontDescriptor << /Flags 4 /FontFile2 7 0 R >> /CIDToGIDMap 8 0 R >>";
+    let (shown, missing) = composite(
+        "/Encoding /Identity-H",
+        cid_font,
+        &[
+            (7, &length, Some(&font)),
+            (8, "/Filter /Unknown", Some(b"\x00\x07")),
+        ],
+        "BT /F1 10 Tf <0001> Tj ET",
+    );
+    assert_eq!(missing, Missing::TEXT);
+    assert_eq!(shown[0].source, Source::Face(Face::Sans, None));
+}
+
+#[test]
+fn only_a_held_one_byte_32_is_spaced_and_codes_outside_have_no_text() {
+    let to_unicode = b"1 begincodespacerange <0000> <FFFF> endcodespacerange \
+                       1 beginbfchar <20> <0021> endbfchar 1 beginbfchar <0020> <0020> endbfchar";
+    // A two-byte 0020 is no word space; nor is a lone 20 at the end, which
+    // the codespace does not hold and which has no text.
+    let (shown, _) = by_id(
+        "/Encoding /Identity-H /ToUnicode 8 0 R",
+        &[(8, "", Some(to_unicode))],
+        "BT /F1 10 Tf 5 Tw <0020002020> Tj ET",
+    );
+    assert_eq!(xs(&shown), [0.0, 10.0, 20.0]);
+    assert_eq!(texts(&shown), "  ");
+    assert_eq!(shown[2].text, "");
+}
+
+#[test]
+fn a_codespace_reads_partial_matches_by_their_longest_range() {
+    // Inverted ranges hold nothing: no codespace.
+    let (shown, missing) = by_id(
+        "/Encoding 8 0 R",
+        &[(
+            8,
+            "",
+            Some(b"1 begincodespacerange <FF> <00> endcodespacerange"),
+        )],
+        "BT /F1 10 Tf (A) Tj ET",
+    );
+    assert!(shown.is_empty());
+    assert_eq!(missing, Missing::TEXT);
+    // Two-byte codes only: 80 41 is one code, outside, then 0042.
+    let cmap = b"1 begincodespacerange <0000> <7FFF> endcodespacerange \
+                 1 begincidrange <0000> <7FFF> 0 endcidrange";
+    let (shown, _) = by_id(
+        "/Encoding 8 0 R",
+        &[(8, "", Some(cmap))],
+        "BT /F1 10 Tf <80410042> Tj ET",
+    );
+    assert_eq!(ids(&shown), [0, 0x42]);
+    // Two- and four-byte ranges: 81 30 00 00 matches two bytes of the
+    // four-byte range, one of the two-byte, and is four bytes long.
+    let cmap = b"2 begincodespacerange <8140> <81FE> <81308130> <8139FE39> endcodespacerange \
+                 1 begincidrange <8140> <81FE> 1 endcidrange \
+                 1 begincidrange <81308130> <81308139> 200 endcidrange";
+    let (shown, _) = by_id(
+        "/Encoding 8 0 R",
+        &[(8, "", Some(cmap))],
+        "BT /F1 10 Tf <813000008141813081318140> Tj ET",
+    );
+    assert_eq!(ids(&shown), [0, 2, 201, 1]);
+}
+
+#[test]
+fn bfrange_names_keep_their_places_and_simple_fonts_pass_wide_ranges() {
+    let to_unicode = b"1 begincodespacerange <00> <FF> endcodespacerange \
+                       2 beginbfrange <61> <63> [<0041> /notdef <0043>] <64> <64> <0044> endbfrange";
+    let (shown, _) = by_id(
+        "/Encoding 8 0 R /ToUnicode 9 0 R",
+        &[
+            (8, "", Some(b"1 begincodespacerange <00> <FF> endcodespacerange 1 begincidrange <00> <FF> 0 endcidrange")),
+            (9, "", Some(to_unicode)),
+        ],
+        "BT /F1 10 Tf (abcd) Tj ET",
+    );
+    let each: Vec<&str> = shown.iter().map(|s| s.text.as_str()).collect();
+    assert_eq!(each, ["A", "", "C", "D"]);
+    // A simple font's range reaching past one byte is passed over.
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 5 0 R >>";
+    let data = page(
+        100,
+        b"BT /F1 10 Tf (A) Tj ET",
+        &format!("/Font << /F1 {font} >>"),
+        &[(5, "stream:|1 beginbfrange <0000> <0100> <0058> endbfrange")],
+    );
+    let (calls, _) = record(&data);
+    assert_eq!(glyphs(&calls)[0].text, "A");
+}
+
+#[test]
+fn a_vertical_embedded_cmap_takes_its_own_metrics_and_no_horizontal_scale() {
+    let cmap = b"1 begincodespacerange <00> <FF> endcodespacerange 1 begincidrange <00> <FF> 0 endcidrange";
+    let cid_font = "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /X /DW2 [900 -800] \
+                    /W2 [65 66 -600 300 800] >>";
+    let (shown, missing) = composite(
+        "/Encoding 7 0 R",
+        cid_font,
+        &[(7, "/WMode 1 /UseCMap 8 0 R", Some(cmap))],
+        "BT /F1 10 Tf 50 Tz 1 Tc (AAC) Tj ET",
+    );
+    // /UseCMap is not followed: approximate.
+    assert_eq!(missing, Missing::TEXT);
+    let placed: Vec<(f64, f64)> = shown.iter().map(|s| (s.em.e, s.em.f)).collect();
+    // A and B by the /W2 range (w1y -600, v 300 800), C by /DW2 (w1y
+    // -800, vy 900, vx half its 1000 width); the pen down 6 less the
+    // character spacing each, unscaled by Tz.
+    assert_eq!(placed, [(-1.5, -8.0), (-1.5, -13.0), (-2.5, -19.0)]);
+}
+
+#[test]
+fn wide_array_ranges_and_unexpected_maps_are_not_taken() {
+    // A simple font's array range reaching past one byte is of wider
+    // codes, whichever of its codes is one byte.
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 5 0 R >>";
+    let data = page(
+        100,
+        b"BT /F1 10 Tf (A) Tj ET",
+        &format!("/Font << /F1 {font} >>"),
+        &[(
+            5,
+            "stream:|1 beginbfrange <0041> <0100> [<0058> <0059>] endbfrange",
+        )],
+    );
+    let (calls, _) = record(&data);
+    assert_eq!(glyphs(&calls)[0].text, "A");
+    // A /CIDToGIDMap neither /Identity nor a stream draws by the face.
+    let font = program(16, &[]);
+    let length = format!("<< /Length1 {} >>", font.len());
+    let cid_font = "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X \
+                    /FontDescriptor << /Flags 4 /FontFile2 7 0 R >> /CIDToGIDMap /Other >>";
+    let (shown, missing) = composite(
+        "/Encoding /Identity-H",
+        cid_font,
+        &[(7, &length, Some(&font))],
+        "BT /F1 10 Tf <0001> Tj ET",
+    );
+    assert_eq!(missing, Missing::TEXT);
+    assert_eq!(shown[0].source, Source::Face(Face::Sans, None));
+}

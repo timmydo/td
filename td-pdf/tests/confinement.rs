@@ -53,7 +53,9 @@ fn names_word(text: &str, word: &str) -> bool {
 }
 
 const SOURCES: &[&str] = &[
+    "cmap.rs",
     "colour.rs",
+    "composite.rs",
     "content.rs",
     "device.rs",
     "document.rs",

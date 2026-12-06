@@ -3,14 +3,16 @@
 //! its embedded TrueType program through td-font, its `/ToUnicode` CMap
 //! and its `/Widths`, or a substitute face.
 
+use crate::cmap::{self, Entry};
+use crate::composite::{self, Composite};
+use crate::device::GlyphSource;
 use crate::device::{Device, Face};
 use crate::function::{lenient, Context};
-use crate::lex::{Lexer, Token};
-use crate::store::{decode_hex, Object, Value};
+use crate::store::{Object, Value};
 use crate::{Decoded, Effort, Error};
 use td_font::sfnt;
 
-/// A code's text: up to four UTF-8 characters.
+/// A code's text: at most sixteen bytes of UTF-8.
 #[derive(Clone, Copy)]
 pub(crate) struct Text {
     bytes: [u8; 16],
@@ -18,12 +20,12 @@ pub(crate) struct Text {
 }
 
 impl Text {
-    const EMPTY: Text = Text {
+    pub(crate) const EMPTY: Text = Text {
         bytes: [0; 16],
         len: 0,
     };
 
-    fn put(&mut self, c: char) -> bool {
+    pub(crate) fn put(&mut self, c: char) -> bool {
         let mut buffer = [0u8; 4];
         let encoded = c.encode_utf8(&mut buffer).as_bytes();
         let at = usize::from(self.len);
@@ -40,6 +42,10 @@ impl Text {
     pub(crate) fn as_str(&self) -> &str {
         let bytes = self.bytes.get(..usize::from(self.len)).unwrap_or(&[]);
         core::str::from_utf8(bytes).unwrap_or("")
+    }
+
+    pub(crate) fn first(&self) -> Option<char> {
+        self.as_str().chars().next()
     }
 }
 
@@ -63,7 +69,8 @@ pub(crate) struct Font<'a> {
 
 /// Why a font cannot be shown at all.
 pub(crate) enum Unusable {
-    /// Type0 and Type3 fonts, and fonts that are not fonts.
+    /// Type3 fonts, Type0 fonts whose CMap or CID font this reader cannot
+    /// read, and fonts that are not fonts.
     Kind,
 }
 
@@ -73,23 +80,108 @@ const SERIF: i64 = 1 << 1;
 const SYMBOLIC: i64 = 1 << 2;
 const NONSYMBOLIC: i64 = 1 << 5;
 
-/// Reads a simple font's dictionary. A program that does not read is
-/// drawn by the face; a font of another kind is unusable.
+/// A font as a page reads it. A simple font's tables are its largest
+/// part; each font is held once, in the page's budgeted list of them, and
+/// boxing it would allocate outside that budget.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Loaded<'a> {
+    Simple(Font<'a>),
+    Composite(Composite<'a>),
+}
+
+/// One glyph a string's next code shows.
+pub(crate) struct Next<'f> {
+    /// The bytes its code took.
+    pub(crate) len: usize,
+    pub(crate) source: GlyphSource<'f>,
+    pub(crate) text: Text,
+    /// Its width, thousandths of the font size.
+    pub(crate) width: f64,
+    /// Its vertical metrics, in a vertical font.
+    pub(crate) vertical: Option<composite::Vertical>,
+    /// Whether it is the single-byte code 32, which word spacing follows.
+    pub(crate) space: bool,
+}
+
+impl Loaded<'_> {
+    pub(crate) fn approximate(&self) -> bool {
+        match self {
+            Loaded::Simple(font) => font.approximate,
+            Loaded::Composite(font) => font.approximate,
+        }
+    }
+
+    pub(crate) fn vertical(&self) -> bool {
+        matches!(self, Loaded::Composite(font) if font.vertical)
+    }
+
+    /// The glyph the next code in `bytes` (which holds one at least)
+    /// shows, its reading charged as work.
+    pub(crate) fn next(&self, bytes: &[u8], effort: &mut Effort) -> Result<Next<'_>, Error> {
+        Ok(match self {
+            Loaded::Simple(font) => {
+                effort.charge(1)?;
+                let code = bytes.first().copied().unwrap_or(0);
+                let c = usize::from(code);
+                Next {
+                    len: 1,
+                    source: match &font.program {
+                        Some(program) => GlyphSource::TrueType {
+                            program: program.bytes(),
+                            glyph: font.glyphs.get(c).copied().unwrap_or(0),
+                        },
+                        None => GlyphSource::Face {
+                            face: font.face,
+                            scalar: font.scalars.get(c).copied().flatten(),
+                        },
+                    },
+                    text: font.texts.get(c).copied().unwrap_or(Text::EMPTY),
+                    width: font.widths.get(c).copied().unwrap_or(0.0),
+                    vertical: None,
+                    space: code == b' ',
+                }
+            }
+            Loaded::Composite(font) => {
+                let read = font.read(bytes, effort)?;
+                let text = font.text(&read, effort)?;
+                // A vertical font's width is wanted only for its default
+                // position vector.
+                let (width, vertical) = match font.vertical {
+                    true => (0.0, Some(font.vertical_metrics(read.cid, effort)?)),
+                    false => (font.width(read.cid, effort)?, None),
+                };
+                Next {
+                    len: usize::from(read.code.len).max(1),
+                    source: font.source(&read, &text),
+                    text,
+                    width,
+                    vertical,
+                    space: read.held && read.code.len == 1 && read.code.value == 32,
+                }
+            }
+        })
+    }
+}
+
+/// Reads a font's dictionary: a simple font here, a Type0 font in
+/// `composite`. A program that does not read is drawn by the face; a
+/// font of another kind is unusable.
 pub(crate) fn load<'a>(
     cx: &mut Context<'_, 'a>,
     device: &mut dyn Device,
     font: Value,
     effort: &mut Effort,
-) -> Result<Result<Font<'a>, Unusable>, Error> {
+) -> Result<Result<Loaded<'a>, Unusable>, Error> {
     let Some(dict) = cx.doc.dict(font, effort)? else {
         return Ok(Err(Unusable::Kind));
     };
     let subtype = cx.doc.get(dict, b"Subtype", effort)?;
-    if !matches!(
-        cx.doc.object(subtype),
-        Object::Name(b"Type1" | b"MMType1" | b"TrueType")
-    ) {
-        return Ok(Err(Unusable::Kind));
+    match cx.doc.object(subtype) {
+        Object::Name(b"Type1" | b"MMType1" | b"TrueType") => {}
+        Object::Name(b"Type0") => {
+            return Ok(composite::load(cx, dict, effort)?.map(Loaded::Composite));
+        }
+        _ => return Ok(Err(Unusable::Kind)),
     }
     let descriptor = cx.doc.get(dict, b"FontDescriptor", effort)?;
     let descriptor = cx.doc.dict(descriptor, effort)?;
@@ -297,13 +389,13 @@ pub(crate) fn load<'a>(
         }
     }
     font.program = program.filter(|_| drawn);
-    Ok(Ok(font))
+    Ok(Ok(Loaded::Simple(font)))
 }
 
 /// The face that stands in for a font by its name and its flags, and
 /// whether it is Symbol or ZapfDingbats, whose characters the substitutes
 /// do not have in their places.
-fn face_for(name: &[u8], flags: i64) -> (Face, bool) {
+pub(crate) fn face_for(name: &[u8], flags: i64) -> (Face, bool) {
     // A font's name is read to its first 64 bytes, which hold any part
     // a face is chosen by. A subset's name begins with six capitals and
     // a plus.
@@ -410,130 +502,41 @@ fn truetype_glyph(
     Ok(0)
 }
 
-/// Reads a `/ToUnicode` CMap's `bfchar` and `bfrange` entries for
-/// one-byte codes into `texts`, each UTF-16BE destination to its text.
+/// Reads a `/ToUnicode` CMap's text for one-byte codes (written as one
+/// byte, or two below 256) into `texts`, each code of a range charged.
 fn read_to_unicode(
     bytes: &[u8],
     texts: &mut [Text; 256],
     effort: &mut Effort,
 ) -> Result<(), Error> {
-    let mut lexer = Lexer::new(bytes, 0);
-    loop {
-        match lexer.next(effort)? {
-            Token::Eof => return Ok(()),
-            // Each entry is read a token at a time, so the token that ends
-            // a list is never taken as part of one.
-            Token::Keyword(b"beginbfchar") => {
-                while let Token::Hex(src) = lexer.next(effort)? {
-                    let Token::Hex(dst) = lexer.next(effort)? else {
-                        break;
-                    };
-                    if let Some(text) = code_of(src).and_then(|c| texts.get_mut(c)) {
-                        *text = units_of(dst).text(0);
-                    }
-                }
+    cmap::read(bytes, effort, &mut |entry, effort| {
+        let Entry::Text(lo, hi, units, reach) = entry else {
+            return Ok(());
+        };
+        // A range reaching past one byte is of wider codes, and passed over.
+        if lo.len > 2 || hi.value > 255 || reach > 255 {
+            return Ok(());
+        }
+        let hi = hi.value;
+        effort.charge_len(usize::try_from((hi + 1).saturating_sub(lo.value)).unwrap_or(256))?;
+        for code in lo.value..=hi {
+            if let Some(text) = usize::try_from(code).ok().and_then(|c| texts.get_mut(c)) {
+                *text = text_of(units.raised(code - lo.value));
             }
-            Token::Keyword(b"beginbfrange") => {
-                while let Token::Hex(lo) = lexer.next(effort)? {
-                    let Token::Hex(hi) = lexer.next(effort)? else {
-                        break;
-                    };
-                    let range = match (code_of(lo), code_of(hi)) {
-                        (Some(lo), Some(hi)) => Some((lo, hi)),
-                        // A range of wider codes is read past.
-                        _ => None,
-                    };
-                    match lexer.next(effort)? {
-                        Token::Hex(dst) => {
-                            let dst = units_of(dst);
-                            if let Some((lo, hi)) = range {
-                                effort.charge_len((hi + 1).saturating_sub(lo))?;
-                                for (offset, code) in (lo..=hi).enumerate() {
-                                    if let Some(text) = texts.get_mut(code) {
-                                        *text = dst.text(offset as u16);
-                                    }
-                                }
-                            }
-                        }
-                        // One destination each, to `hi` and no further.
-                        Token::ArrayOpen => {
-                            let mut code = range.map(|(lo, _)| lo);
-                            while let Token::Hex(dst) = lexer.next(effort)? {
-                                let within = code.zip(range).filter(|&(c, (_, hi))| c <= hi);
-                                if let Some(text) = within.and_then(|(c, _)| texts.get_mut(c)) {
-                                    *text = units_of(dst).text(0);
-                                }
-                                code = code.map(|c| c.saturating_add(1));
-                            }
-                        }
-                        _ => break,
-                    }
-                }
-            }
-            _ => {}
+        }
+        Ok(())
+    })
+}
+
+/// UTF-16 units as text, cut at sixteen bytes of UTF-8.
+pub(crate) fn text_of(units: impl Iterator<Item = u16>) -> Text {
+    let mut text = Text::EMPTY;
+    for c in char::decode_utf16(units) {
+        if !text.put(c.unwrap_or('\u{fffd}')) {
+            break;
         }
     }
-}
-
-/// A one-byte source code from its hex bytes; none for a wider one.
-fn code_of(hex: &[u8]) -> Option<usize> {
-    let mut value = 0usize;
-    let mut len = 0usize;
-    decode_hex(hex, &mut |b| {
-        value = value << 8 | usize::from(b);
-        len += 1;
-    });
-    (len == 1 || (len == 2 && value < 256)).then_some(value)
-}
-
-/// A destination's UTF-16BE units: the first sixteen, which hold any
-/// text a code keeps (sixteen bytes of UTF-8 take at most sixteen
-/// units), and whether there were more.
-struct Units {
-    units: [u16; 16],
-    count: usize,
-    cut: bool,
-}
-
-fn units_of(hex: &[u8]) -> Units {
-    let mut out = Units {
-        units: [0; 16],
-        count: 0,
-        cut: false,
-    };
-    let mut high = None;
-    decode_hex(hex, &mut |b| match high.take() {
-        None => high = Some(b),
-        Some(h) => match out.units.get_mut(out.count) {
-            Some(slot) => {
-                *slot = u16::from_be_bytes([h, b]);
-                out.count += 1;
-            }
-            None => out.cut = true,
-        },
-    });
-    out
-}
-
-impl Units {
-    /// The text, its last unit raised by `offset` as a bfrange's
-    /// destinations are; one cut short is not raised, its last unit not
-    /// being the destination's.
-    fn text(&self, offset: u16) -> Text {
-        let mut units = self.units;
-        if !self.cut {
-            if let Some(last) = self.count.checked_sub(1).and_then(|i| units.get_mut(i)) {
-                *last = last.wrapping_add(offset);
-            }
-        }
-        let mut text = Text::EMPTY;
-        for c in char::decode_utf16(units.iter().take(self.count).copied()) {
-            if !text.put(c.unwrap_or('\u{fffd}')) {
-                break;
-            }
-        }
-        text
-    }
+    text
 }
 
 /// A glyph name's character: `uniXXXX`, `uXXXX` to `uXXXXXX`, or the

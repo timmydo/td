@@ -564,9 +564,9 @@ kept (§8.2). An empty string reports nothing.
 are read once a page, the first time `Tf` or `gs` names one (by the
 value it resolves to, so names for one font are one font), at most
 `MAX_FONTS` a page (one past it is `Missing::BOUND`, its text not
-shown); `Type0`, `Type3` and what is not a font are read once as fonts
-this reader does not show, whose strings are `Missing::TEXT`, as a
-string shown with no font is.
+shown); `Type3` fonts, Type0 fonts below that cannot be read, and what
+is not a font are read once as fonts this reader does not show, whose
+strings are `Missing::TEXT`, as a string shown with no font is.
 
 Each of the 256 codes is given a glyph name: `/Differences` first,
 else the base encoding (`/Encoding`, or its `/BaseEncoding`:
@@ -637,6 +637,61 @@ program, its CMap and its tables are charged to the page's budget,
 and a string's decoded bytes to its storage. A font that does not
 read (a document fault) is one this reader does not show; the
 caller's bounds, cancel and encryption stop the page.
+
+**Composite fonts.** A `Type0` font's codes are read by its CMap:
+`Identity-H` and `Identity-V` (two-byte codes, each its own CID), or an
+embedded CMap stream, its `/WMode` 1 vertical. Another predefined CMap
+needs Adobe's data, which td does not pin, and makes the font one this
+reader does not show, as does an embedded CMap with no codespace or a
+first `/DescendantFonts` entry that is not a `CIDFontType0` or
+`CIDFontType2`. CMaps, embedded encodings and every `/ToUnicode` alike,
+are read by one reader: `begincodespacerange` (a range inverted at any
+byte holds nothing and is dropped), `cidchar`, `cidrange`, `bfchar` and
+`bfrange` (a destination that is a name gives no text, and in a
+`bfrange` array keeps its code's place), codes of one to four bytes,
+each list read a token at a time and ended by anything else. `usecmap`
+and a `/UseCMap` entry are not followed: in an embedded encoding they
+make the font approximate; in a `/ToUnicode` the text they would give
+is missing.
+
+Each code is read from a string as §9.7.6.2 and §9.7.6.3 have it: the
+shortest prefix of one to four bytes a codespace range holds (each byte
+within its position's bounds); else, as a code of CID 0 the codespace
+does not hold, as many bytes as the range matching the most leading
+bytes is long (the shortest such; one with none), never past the
+string. A code held but unmapped is CID 0 too. Only a held code has
+text, and word spacing follows only a held one-byte code 32.
+
+The CID font's `CIDFontType2` `FontFile2` is read through td-font,
+each CID drawn by glyph `/CIDToGIDMap` names (the identity by default
+or `/Identity`, else a stream of two bytes a CID, a CID past it glyph
+0; any other value, or a stream that cannot be read, leaves the font
+drawn by the face, approximately). Any other CID font (`CIDFontType0`, with CFF §8.7
+brings, or none embedded) is drawn by the face its name and flags
+choose, by its `/ToUnicode` text's first character, approximately. A
+CID is placed by `/W` (`c [w ...]`, or `c_first c_last w`), else `/DW`
+(1000). In a vertical font, by `/W2` (`c [w1y vx vy ...]` or a range),
+else `/DW2` (`[880 -1000]`: `vy`, `w1y`) with `vx` half the CID's width:
+its glyph drawn with its origin the position vector away, the pen
+moved down by `w1y` and the character and word spacing, unscaled by
+`Tz`, and a `TJ` number moving it down the column (§9.7.4.3). Text is
+the `/ToUnicode` CMap's alone. An entry of `/W` or `/W2` that is
+neither form ends it; a CID's numbers not all finite are passed over,
+and a list stops at the last CID.
+
+CID ranges, width and vertical-metric ranges and text ranges are each
+kept unexpanded in storage charged to the page's budget, sorted once
+read (charged as work) by length, low code and the order they were
+given, each marked with how far those before it reach. Ranges may
+overlap, as a `cidchar` inside a `cidrange` or a `/W` entry inside a
+range does: a code's range is the one given last that holds it, found
+by a search down to the code, its depth charged, then back while a
+range before can still reach it, each step charged. The codespace is
+kept as given and tried whole in one pass, five times its ranges
+charged a code. Simple fonts' `/ToUnicode` goes through the same
+reader, taking only ranges of one-byte codes (written as one byte, or
+two below 256); a range reaching past them, an array's included, is of
+wider codes and passed over.
 
 ## 7. Decisions the user made
 
@@ -713,9 +768,9 @@ go-to action, or a URI action's bytes (§1).
 
 ### 8.2 Text and fonts
 
-Built: §6.4, simple fonts with embedded TrueType programs or drawn by
-a substitute face. What follows is what text gains, in the commits
-§8.7 lists.
+Built: §6.4, simple and composite fonts with embedded TrueType
+programs or drawn by a substitute face. What follows is what text
+gains, in the commits §8.7 lists.
 
 The viewer draws a glyph's outline as a path under its `em` and
 current transform (`Rasterizer::fill` and `stroke`), not through
@@ -729,10 +784,6 @@ storage charged to a caller's budget comes with the viewer
 
 **Fonts.**
 
-- Composite fonts (`Type0`) read `Identity-H` and `Identity-V`, and an
-  embedded CMap stream; other predefined CMaps need Adobe's CMap data,
-  which td does not pin, and are `Missing`. Their CID fonts place
-  glyphs by `/W` and `/DW`, and a `CIDFontType2`'s `/CIDToGIDMap`.
 - `Type3` glyphs are content streams the interpreter plays itself,
   within `MAX_FORM_DEPTH`.
 - `FontFile3` programs (`/Subtype` `Type1C`, `CIDFontType0C` or
@@ -959,8 +1010,8 @@ Each a reviewed commit that passes on its own:
 2. Interpreter, colour, images, TrueType text, standard-font
    substitution; the device trait and golden-image tests of a reference
    painter. Built so far: the core (§6.1), colour and functions (§6.2),
-   images (§6.3), simple fonts (§6.4). Then, each its own commit:
-   composite fonts; Type 3 fonts, the clipping text modes,
+   images (§6.3), simple and composite fonts (§6.4). Then, each its
+   own commit: Type 3 fonts, the clipping text modes,
    `/ActualText` and the symbol encodings; transparency, shadings,
    patterns and annotations.
 3. td-pdf-view, run on a host as `td-pdf-view FILE`.
@@ -1124,9 +1175,23 @@ longer than any known read no further, and a face chosen by a long
 name's first 64 bytes; `TJ`
 refusing nested containers; each render mode; Type0, Type3 and broken
 fonts, a missing font, approximate fonts and empty strings reported or
-not; the font bound, and names for one font kept once; every seventh
-byte of budget and every 1009th unit of work short of a page of text
-refused by name; and a thousand mutated programs and CMaps.
-`tests/confinement.rs` holds the sources to `no_std`
-and no `unsafe`, the manifest to its six siblings, and the bounds to
-this document's table.
+not; the font bound, and names for one font kept once; composite
+fonts: `Identity-H` placed by `/W` and `/DW` and drawn by glyph id, a
+`/CIDToGIDMap` stream and a CID past it, an embedded CMap's codes of
+each length, outside its codespace and cut short, two-byte
+`/ToUnicode` text and word spacing on a one-byte space, `Identity-V`
+by `/DW2` and `/W2` with a `TJ` number along the column, and fonts
+whose CMap or CID font cannot be read; ranges overlapping in `/W`,
+`cidrange` and `bfrange` and a code given twice, the later; a
+`/CIDToGIDMap` that cannot be read drawn by the face; word spacing
+only on a held one-byte 32, and no text outside the codespace;
+inverted codespaces, and partial matches over two- and four-byte
+ranges; names in a `bfrange` array, and a simple font's wide range
+passed over; an embedded vertical CMap with `/W2` ranges, `/DW2`,
+character spacing and `Tz`; every seventh byte of budget
+and every 1009th unit of work short of a page of text refused by name,
+and every 101st for composite fonts; and a thousand mutated programs
+and CMaps, and as many embedded and `/ToUnicode` CMaps.
+`tests/confinement.rs` holds the sources to `no_std` and no `unsafe`,
+the manifest to its six siblings, and the bounds to this document's
+table.
