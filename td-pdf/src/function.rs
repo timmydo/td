@@ -356,7 +356,7 @@ impl Context<'_, '_> {
         if encode_len.is_some_and(|l| l != 2 * m) || decode_len.is_some_and(|l| l != 2 * n) {
             return Ok(None);
         }
-        let Some(data) = self.doc.stream(stream, self.limit, self.budget, effort)? else {
+        let Some(data) = lenient(self.doc.stream(stream, self.limit, self.budget, effort))? else {
             return Ok(None);
         };
         if data.image.is_some() {
@@ -454,7 +454,7 @@ impl Context<'_, '_> {
         let Some(range) = range else {
             return Ok(None);
         };
-        let Some(data) = self.doc.stream(stream, self.limit, self.budget, effort)? else {
+        let Some(data) = lenient(self.doc.stream(stream, self.limit, self.budget, effort))? else {
             return Ok(None);
         };
         if data.image.is_some() {
@@ -996,4 +996,13 @@ fn exponent_real(word: &[u8]) -> Option<f64> {
         .parse::<f64>()
         .ok()
         .filter(|r| r.is_finite())
+}
+
+/// A read of something a page draws, its document's faults made none:
+/// only the caller's bounds and an encrypted document stop the page.
+pub(crate) fn lenient<T>(read: Result<Option<T>, Error>) -> Result<Option<T>, Error> {
+    match read {
+        Err(error) if !error.stops() => Ok(None),
+        other => other,
+    }
 }

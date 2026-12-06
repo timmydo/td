@@ -472,7 +472,7 @@ fn reference_ahead(
     Ok(r)
 }
 
-fn decode_literal(raw: &[u8], out: &mut dyn FnMut(u8)) {
+pub(crate) fn decode_literal(raw: &[u8], out: &mut dyn FnMut(u8)) {
     let mut i = 0;
     while let Some(&b) = raw.get(i) {
         i += 1;
@@ -530,7 +530,7 @@ pub(crate) fn hex_digit(b: u8) -> Option<u8> {
 
 /// Hex digits in pairs; anything else is skipped, and a final odd digit
 /// is followed by 0.
-fn decode_hex(raw: &[u8], out: &mut dyn FnMut(u8)) {
+pub(crate) fn decode_hex(raw: &[u8], out: &mut dyn FnMut(u8)) {
     let mut high: Option<u8> = None;
     for &b in raw {
         let Some(d) = hex_digit(b) else { continue };

@@ -698,41 +698,35 @@ impl<'a> Document<'a> {
                 break;
             }
         }
-        // Bytes returned as they are in the document are held to the same
-        // limit and charged as work, as decoded bytes are.
-        let undecoded = |effort: &mut Effort| -> Result<(), Error> {
-            if raw.len() > limit {
-                return Err(Error::Filter(FilterError::Limit));
-            }
-            effort.charge_len(raw.len())
-        };
-        let mut bytes = Bytes::Borrowed(raw);
+        // The stages before an image filter are decoded here; the image
+        // filter, if one ends the chain, is its reader's.
+        let mut chain = [(Filter::Flate, Params::default()); MAX_FILTERS];
+        let mut stages = 0usize;
+        let mut image = None;
         for (&filter, &parm) in filters.iter().zip(parms.iter()).take(count) {
             match filter {
-                Filter::Image(image) => {
-                    if matches!(bytes, Bytes::Borrowed(_)) {
-                        undecoded(effort)?;
-                    }
-                    return Ok(Some(Decoded {
-                        bytes,
-                        image: Some((image, parm)),
-                    }));
+                Filter::Image(found) => {
+                    image = Some((found, parm));
+                    break;
                 }
                 Filter::Crypt => return Err(Error::Filter(FilterError::Crypt)),
                 _ => {}
             }
             let params = self.params(parm, effort)?;
-            let input = match &bytes {
-                Bytes::Borrowed(b) => b,
-                Bytes::Owned(o) => o.as_slice(),
-            };
-            let out = filter::decode(filter, params, input, limit, budget, effort)?;
-            bytes = Bytes::Owned(out);
+            if let Some(slot) = chain.get_mut(stages) {
+                *slot = (filter, params);
+                stages += 1;
+            }
         }
-        if matches!(bytes, Bytes::Borrowed(_)) {
-            undecoded(effort)?;
-        }
-        Ok(Some(Decoded { bytes, image: None }))
+        let mut decoded = decode_chain(
+            raw,
+            chain.get(..stages).unwrap_or(&[]),
+            limit,
+            budget,
+            effort,
+        )?;
+        decoded.image = image;
+        Ok(Some(decoded))
     }
 
     fn params(&mut self, parm: Value, effort: &mut Effort) -> Result<Params, Error> {
@@ -995,4 +989,40 @@ pub(crate) fn scan(
         start = start.saturating_add(SCAN_CHUNK);
     }
     Ok(None)
+}
+
+/// `raw` through each stage of `chain` in turn, each held to `limit` and
+/// charged to `budget` and `effort`; with no stage, `raw` itself, held
+/// and charged alike. An inline image's data takes this path as a
+/// stream's does.
+pub(crate) fn decode_chain<'r>(
+    raw: &'r [u8],
+    chain: &[(Filter, Params)],
+    limit: usize,
+    budget: &Budget,
+    effort: &mut Effort,
+) -> Result<Decoded<'r>, Error> {
+    // No caller's limit passes the crate's own.
+    let limit = limit.min(MAX_STREAM);
+    let mut bytes = Bytes::Borrowed(raw);
+    for &(filter, params) in chain {
+        if matches!(filter, Filter::Image(_) | Filter::Crypt) {
+            return Err(Error::Filter(FilterError::Crypt));
+        }
+        let input = match &bytes {
+            Bytes::Borrowed(b) => b,
+            Bytes::Owned(o) => o.as_slice(),
+        };
+        let out = filter::decode(filter, params, input, limit, budget, effort)?;
+        bytes = Bytes::Owned(out);
+    }
+    // Bytes returned as they are in the document are held to the same
+    // limit and charged as work, as decoded bytes are.
+    if matches!(bytes, Bytes::Borrowed(_)) {
+        if raw.len() > limit {
+            return Err(Error::Filter(FilterError::Limit));
+        }
+        effort.charge_len(raw.len())?;
+    }
+    Ok(Decoded { bytes, image: None })
 }

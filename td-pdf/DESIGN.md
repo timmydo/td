@@ -1,9 +1,9 @@
 # td-pdf
 
 td's PDF reader: a bounded, `no_std` library over td-std, td-alloc,
-td-inflate and td-math that takes a whole document as bytes and gives
-its objects, its decoded streams and its pages. It opens no file,
-starts no thread, reads no clock and fetches nothing.
+td-inflate, td-jpeg and td-math that takes a whole document as bytes
+and gives its objects, its decoded streams and its pages. It opens no
+file, starts no thread, reads no clock and fetches nothing.
 
 §1 to §6 are the contract the crate holds today, and §9 how its tests
 hold it there. §7 records the decisions the user made for what is
@@ -87,7 +87,9 @@ The caller brings:
   td-inflate decodes a stream whole, so it reads neither cancel nor the
   budget's bytes while it runs, and is held instead to the stream's
   limit and the work left (§5). A caller sizes both for the memory it
-  will spare one stream.
+  will spare one stream. A JPEG is the other: td-jpeg decodes one whole
+  under its own bounds, so its memory and work are charged before it
+  starts (§6.3).
 
 The library's own fixed bounds, each a `MAX_*` constant in the crate. A
 bound that stops an operation is named in its refusal (`Error::Bound`);
@@ -252,8 +254,9 @@ limit and charged the same:
   copy is no longer than the data, whatever the parameters claim.
 - `DCTDecode`, `JPXDecode`, `CCITTFaxDecode` and `JBIG2Decode` end the
   chain undecoded: the stream layer returns the bytes before them and
-  names the image filter, which only an image reader reads (§8.1);
-  filters named after it are that reader's. A stream the reader decodes
+  names the image filter, which only an image reader reads (§6.3);
+  filters named after it are that reader's, and an image reader reads
+  none (§6.3). A stream the reader decodes
   for itself (a cross-reference or object stream) that ends at one is
   no data of its own, and reads as unreadable.
 - `Crypt` refuses that stream (`FilterError::Crypt`); a document that
@@ -325,14 +328,14 @@ marked content (`MP`, `DP`, `BMC`, `BDC`, `EMC`); and compatibility
 sections (`BX`, `EX`). Text operators are read and their operands
 checked (`Tj` and `'` a string, `"` two numbers and a string, `TJ` an
 array; `DP` and `BDC` a name and a name or dictionary), and a string
-shown is `Missing::TEXT`. An image XObject or an inline image is
+shown is `Missing::TEXT`. Images are §6.3's, an image not drawn
 `Missing::IMAGE`; `sh` and a pattern colour (a name after `scn` or
 `SCN`, which alone take one) `Missing::SHADING`; colour other than the
 device spaces is §6.2's; a `gs` soft mask other than `/None`, a blend
 mode other than Normal or Compatible (the first of an array,
 resolved), or a form's transparency `/Group`, `Missing::TRANSPARENCY`;
-an absent or wrong resource `Missing::RESOURCE`. Text, images,
-shadings and transparency are drawn as §8.1 and §8.2 plan.
+an absent or wrong resource `Missing::RESOURCE`. Text, shadings and
+transparency are drawn as §8.1 and §8.2 plan.
 
 An operator with operands of the wrong kind or count is skipped
 (`Missing::OPERATOR`), as is one unknown outside `BX` ... `EX`, and one
@@ -446,6 +449,86 @@ limit and budget each time it is evaluated; td-math gives `pow`, `ln`,
 `log10`, `atan2`, `sin_cos`, `sqrt`, `floor`, `ceil`, `round` and
 `trunc`.
 
+### 6.3 Images
+
+An image XObject (`Do`) or an inline image (`BI` ... `EI`) is read into
+eight-bit RGBA with straight alpha and given to the device's `image`
+whole, with the current transform, which maps the unit square onto the
+page, the image's top row along y = 1 (ISO 32000-2 §8.9.4). Its
+pixels' room is taken first, by a charge on the page's budget, whose
+parents count too, let go without allocating: an image past it is a
+gap, and its data is not decoded. Then its pixels are charged as work,
+before anything is decoded or filled, so an image that turns out
+broken costs what it claims; the pixels are allocated last, the
+allocator's own refusal `Error::Resources`.
+
+- **Inline images.** The dictionary is read from the content into a
+  table of at most 256 items, nested within 8, not the document's
+  store, so a page of many does not grow the document. Keys and values
+  in turn, `#` escapes decoded; a stray value that is no key is passed
+  over whole, and a null value is absent. Its abbreviations (`/W`,
+  `/H`, `/BPC`, `/CS`, `/IM`, `/D`, `/F`, `/DP`, `/L`, and `/G`,
+  `/RGB`, `/CMYK`, `/I`) are read as §8.9.7 gives; the colour space
+  abbreviations are inline images' alone, so an XObject's `/G` is the
+  resources'. Its colour space is a device space's name, a name the
+  resources' `/ColorSpace` defines, or an Indexed array over either
+  (never itself Indexed) with its table in the content, each byte onto
+  the base's component range (§6.2). Its data, found as §6.1 finds it
+  (`/L` read only from a dictionary that read whole), goes through its
+  filters as a stream's does, within the page's limit and `MAX_STREAM`;
+  an image filter must end them. Content that ends before `ID` is a gap.
+- **Samples.** 1, 2, 4, 8 or 16 bits a component, rows padded to a
+  byte; data short of its rows, or an index past what binary64 or a
+  `usize` counts, reads as zeros. Each component goes through its
+  `/Decode` pair (by default an Indexed space's index range, else the
+  space's component ranges, §6.2: 0..1, Lab's, ICCBased's `/Range`),
+  interpolated so a span past binary64 is no overflow, into the image's
+  space and through §6.2 to sRGB. A space of one component at eight
+  bits or fewer is read through a table of its codes, each converted
+  when first met (so a code no pixel uses is never converted); any
+  other remembers the last pixel's colour. Every pixel, and every
+  colour converted, is charged as work. A colour that cannot be
+  converted makes the image a gap.
+- **Image masks.** `/ImageMask true` is one bit a sample, painted in
+  the fill colour at the fill's alpha where the sample is 0 (or 1 under
+  `/Decode [1 0]`).
+- **Masks.** An image XObject's `/SMask` is read as greyscale whatever
+  it names (one that says it is an image mask is none), at any size,
+  its values the image's alpha at the nearest of its pixels, and its
+  `/Matte` taken back out of the colours (§11.6.5.3) in sRGB after they
+  are converted; else its `/Mask`: a stencil, which must be an image
+  mask, its paint the alpha, sampled alike, or a colour key's ranges of
+  raw samples that leave a pixel out. A mask that cannot be read leaves
+  the image opaque; a mask's own masks are not read. The fill's alpha
+  (`/ca`) multiplies the image's.
+- **Nothing.** An image mask painted in `/None` colorants, or an image
+  whose own space is one (§6.2), marks nothing and is no gap.
+- **JPEG.** `DCTDecode` is eight bits a component and never an image
+  mask, and must end its filters. It goes through td-jpeg, whose frame
+  must be the image's size and component count. Three components are
+  YCbCr as the Adobe APP14 marker's transform says where it has one (0
+  is RGB, any other YCbCr, as libjpeg reads it), which overrides
+  `/ColorTransform` (Adobe Technical Note 5116), else as
+  `/ColorTransform` says, else YCbCr (§7.4.8); YCbCr is `decode`d, RGB
+  `decode_untransformed`. td-jpeg runs whole once started, so before it
+  reads even its header, the building of its Huffman tables (64 Ki
+  entries for each a stream defines, at most 32, counted as the most
+  each DHT segment's length holds at 17 bytes a definition, once for
+  the header and once to decode) is charged as work;
+  its tables (2 MiB), its peak as td-picture reckons one (a progressive
+  frame's coefficients beside its planes) and its RGB are charged to
+  the budget, each refused charge a gap; and its samples and
+  coefficients are charged as work. Its RGB stays charged while the image is
+  read; td-jpeg's own allocation refused is `Error::Resources`.
+- **Gaps.** JPX, CCITT and JBIG2 data, a JPEG td-jpeg does not read, a
+  size of zero, a width that is not 1, 2, 4, 8 or 16 bits, a space that
+  is not one, and any fault of the document's in reading an image (a
+  filter that does not decode, an object that does not parse) are
+  `Missing::IMAGE`: only the caller's bounds and encryption stop the
+  page there. So it is for functions' sample and program streams and
+  Indexed tables in streams, which are then no colour, and for a form's
+  stream, then `Missing::RESOURCE`.
+
 ## 7. Decisions the user made
 
 What is built on this crate follows choices the user made when it was
@@ -488,36 +571,14 @@ its own (§8.7), with these bounds beside §2's:
 | `MAX_TILES` | 65 536 | tiling-pattern cells painted for one fill, each also charged as work |
 | `MAX_OUTLINE` | 65 536 | outline items, page labels or named destinations read |
 
-The device gains an image under a transform, a glyph, and group begin
-and end. A stroke painted with a pattern cannot be drawn as a fill
-inside a clip, so `stroke` (and `fill`, alike) gains a paint, a colour
-or a pattern, when patterns are drawn. A drawn inline image's
-dictionary abbreviations (`/W`, `/H`, `/BPC`, `/CS`, `/F`, `/DP`, `/IM`,
-`/D`, `/I`, and the colour spaces `/G`, `/RGB`, `/CMYK`, `/I`) are read
-as ISO 32000-2 §8.9.7 gives; its data is found as §6.1 finds it. `gs`
-gains `/Font`.
+The device gains a glyph, and group begin and end. A stroke painted
+with a pattern cannot be drawn as a fill inside a clip, so `stroke`
+(and `fill`, alike) gains a paint, a colour or a pattern, when patterns
+are drawn. `gs` gains `/Font`.
 
 **Colour.** Built: §6.2.
 
-**Images.** Image XObjects and inline images, 1 to 16 bits per
-component with `/Decode`, image masks, colour-key `/Mask`, stencil
-`/Mask` and `/SMask`. JPEG goes through td-jpeg, which reads baseline
-and progressive JPEGs of one and three components. Whether a PDF JPEG
-of three components is YCbCr is its Adobe APP14 marker's transform
-(`Header::adobe_transform`) where it has one, which overrides the
-filter's parameter (Adobe Technical Note 5116, as other readers take
-it), else its `/ColorTransform` where the stream's parameters give one,
-else yes (ISO 32000-2 §7.4.8). A transform of 0 is RGB and read through
-`decode_untransformed`; any other, as libjpeg reads it, is YCbCr and
-`decode`d (td-jpeg/DESIGN.md). Its peak working memory is reckoned
-from its header before decoding, as td-picture's plan does, and
-charged to the page's budget; a JPEG past the page's room is
-`Missing`. Every refusal of
-td-jpeg's but allocation (its 64 MiB input bound, axis, pixel and scan
-bounds, corrupt data, and the forms it does not read: 12-bit,
-arithmetic, lossless, hierarchical, multi-scan sequential, four
-components) leaves the image `Missing`, as do JPX, CCITT and JBIG2
-until a decoder for each is admitted.
+**Images.** Built: §6.3.
 
 **Transparency.** Constant alpha (`/CA`, `/ca`) and isolated groups by
 opacity, at most `MAX_GROUPS` open at once, each a layer of the pixels
@@ -818,9 +879,9 @@ Each a reviewed commit that passes on its own:
    output; each in its own crate's increment.
 2. Interpreter, colour, images, TrueType text, standard-font
    substitution; the device trait and golden-image tests of a reference
-   painter. Built so far: the core (§6.1), colour and functions (§6.2).
-   Then, each its own commit: images; text; transparency, shadings,
-   patterns and annotations.
+   painter. Built so far: the core (§6.1), colour and functions (§6.2),
+   images (§6.3). Then, each its own commit: text; transparency,
+   shadings, patterns and annotations.
 3. td-pdf-view, run on a host as `td-pdf-view FILE`.
 4. CFF fonts.
 5. The host route (§8.5): the companion install, `TD_PDF_VIEWER`, the
@@ -884,8 +945,9 @@ the part they concern:
 ## 9. State
 
 Built: §1 to §6, with `Document::open`, resolution, `Document::stream`,
-the page list, §6.1's `Document::draw_page` and §6.2's colour. The
-tests write their documents byte by byte (`src/tests/`): tables,
+the page list, §6.1's `Document::draw_page`, §6.2's colour and §6.3's
+images. The tests write their documents byte by byte (`src/tests/`):
+tables,
 cross-reference and object streams, a hybrid file, incremental
 updates, each repair, wrong and indirect lengths, filter chains,
 encryption in each trailer it can be named in, page-tree cycles and
@@ -910,6 +972,30 @@ ICCBased base's range; `/None` colorants marking nothing; three
 thousand mutated calculator programs; and every
 byte of budget and unit of work short of a page in those spaces
 refused by name.
+`src/tests/image.rs` holds each image to its pixels: grey samples of
+every width and inverted by `/Decode`, short data padded, RGB, CMYK,
+Indexed, a Separation and a named space; an image mask in the fill
+colour at the fill's alpha and inverted, a soft mask and a stencil of
+other sizes, a colour key; a JPEG encoded by td-jpeg in the test, drawn
+as YCbCr, untransformed under `/ColorTransform 0`, and YCbCr again
+under an Adobe marker that overrides it, and refused at the wrong size
+or as not a JPEG; inline images with an inline Indexed space and a
+filter, as a mask, in a named space, and broken, their data still read
+past; each gap; an image drawn by the reference painter; work and
+budget short of a page of images refused by name or left a gap, never
+a panic; mutated JPEGs and two thousand mutated inline images;
+td-jpeg's progressive and grey fixtures matching their baseline twins;
+JPEGs misdeclared (a mask, four bits, a filter after DCT) left gaps,
+and an inline JPEG untransformed; work short of a JPEG's samples
+refused before it is decoded, and a page budget inside a parent with
+less room leaving a gap; unreadable soft and stencil masks, a soft mask
+that says it is a mask, and a stencil that is not, leaving the image
+opaque; a soft mask read as grey and taken before `/Mask`; a matte
+taken back out; `/None` colorants marking no image; ICCBased's `/Range`
+as its decode, unaligned 4-bit rows, a decode past binary64, an
+XObject's `/G` the resources'; inline dictionaries with escaped and
+stray names, null and parameter arrays, an inline Indexed over Lab and
+not over Indexed, and content ending before `ID`.
 `src/tests/content.rs` plays pages into a recording device, which pins
 each call (paths, rules, transforms, colours, widths, dashes and
 alpha), and into a reference painter in the test, which samples pixel
@@ -933,5 +1019,5 @@ every clip popped; every prefix and two thousand mutations of a stream
 using every operator, each ending with every clip popped; and every
 byte of budget and unit of work short of a page refused by name, its
 clips popped too. `tests/confinement.rs` holds the sources to `no_std`
-and no `unsafe`, the manifest to its four siblings, and the bounds to
+and no `unsafe`, the manifest to its five siblings, and the bounds to
 this document's table.

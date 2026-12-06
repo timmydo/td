@@ -1,11 +1,14 @@
 //! A page's content played into the caller's `Device` (DESIGN.md §6.1):
 //! paths, their painting and clipping, the graphics state, device
-//! colour (§6.2 the rest) and form XObjects. Text, images and shadings
-//! are read past and reported `Missing` until they are drawn.
+//! colour (§6.2 the rest), form XObjects and images (§6.3). Text and
+//! shadings are read past and reported `Missing` until they are drawn.
 
 use crate::colour::{self, Space};
-use crate::device::{Device, FillRule, Line, LineCap, LineJoin, Matrix, Missing, Rgba, Segment};
+use crate::device::{
+    Device, FillRule, Image, Line, LineCap, LineJoin, Matrix, Missing, Rgba, Segment,
+};
 use crate::function::{Context, MAX_COMPONENTS};
+use crate::image::{self, Drawn, Fill, Inline, Source};
 use crate::lex::{is_white, Lexer, Token};
 use crate::store::{decode_name, Dict, Object, Value};
 use crate::{Document, Effort, Error, Page, MAX_FORM_DEPTH, MAX_GSTATE, MAX_NESTING, MAX_OPERANDS};
@@ -387,7 +390,7 @@ impl<'i, 'a> Interpreter<'i, 'a> {
                     match word {
                         b"BX" => compatibility += 1,
                         b"EX" => compatibility = compatibility.saturating_sub(1),
-                        b"BI" => self.inline_image(&mut lexer, effort)?,
+                        b"BI" => self.inline_image(&mut lexer, resources, effort)?,
                         _ if lost => {}
                         _ => {
                             let operands = Operands {
@@ -426,42 +429,76 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         }
     }
 
-    /// Reads past an inline image (`BI` dictionary `ID` data `EI`),
-    /// which this increment does not draw.
-    fn inline_image(&mut self, lexer: &mut Lexer<'_>, effort: &mut Effort) -> Result<(), Error> {
-        let mut length = None;
-        let mut key_l = false;
-        loop {
-            match lexer.next(effort)? {
-                Token::Keyword(b"ID") => break,
-                Token::Eof => return Ok(()),
-                Token::Name(b"L") | Token::Name(b"Length") => key_l = true,
-                Token::Int(i) if key_l => {
-                    length = usize::try_from(i).ok();
-                    key_l = false;
-                }
-                _ => key_l = false,
-            }
-        }
-        self.missing.add(Missing::IMAGE);
+    /// An inline image (`BI` dictionary `ID` data `EI`): its dictionary,
+    /// its data found past `ID`, drawn as §6.3 draws one.
+    fn inline_image(
+        &mut self,
+        lexer: &mut Lexer<'_>,
+        resources: Option<Dict>,
+        effort: &mut Effort,
+    ) -> Result<(), Error> {
+        let Some(dict) = Inline::read(lexer, effort)? else {
+            // The content ends before `ID`: an image cut short.
+            self.missing.add(Missing::IMAGE);
+            return Ok(());
+        };
         let data = lexer.data();
         // One white-space byte ends `ID`; the data follows it.
-        let start = lexer.pos().saturating_add(1);
-        let end = self.image_end(data, start, length, effort)?;
-        lexer.seek(end);
-        Ok(())
+        let start = lexer.pos().saturating_add(1).min(data.len());
+        let (end, resume) = self.image_end(data, start, dict.length(), effort)?;
+        lexer.seek(resume);
+        let bytes = data.get(start..end.max(start)).unwrap_or(&[]);
+        self.draw_image(
+            Source::Inline {
+                dict: &dict,
+                data: bytes,
+            },
+            resources,
+            effort,
+        )
     }
 
-    /// Where an inline image's data ends, past its `EI`: `/L` where it
-    /// lands on `EI`, else the first `EI` with white space before it and
-    /// white space or the end after it. The search is charged as work.
+    /// An image, inline or an XObject, drawn under the current transform;
+    /// a gap where it cannot be.
+    fn draw_image(
+        &mut self,
+        source: Source<'_, '_>,
+        resources: Option<Dict>,
+        effort: &mut Effort,
+    ) -> Result<(), Error> {
+        let fill = Fill {
+            rgb: self.state.fill.rgb,
+            alpha: self.state.fill_alpha,
+            visible: self.state.fill.visible,
+        };
+        match image::read(&mut self.context(), source, resources, fill, effort)? {
+            Drawn::Pixels(pixels) => {
+                let image = Image {
+                    width: pixels.width,
+                    height: pixels.height,
+                    rgba: pixels.rgba.as_slice(),
+                };
+                self.device.image(&image, &self.state.ctm)
+            }
+            Drawn::Nothing => Ok(()),
+            Drawn::Gap => {
+                self.missing.add(Missing::IMAGE);
+                Ok(())
+            }
+        }
+    }
+
+    /// Where an inline image's data ends, and where its `EI` does: `/L`
+    /// where it lands on `EI`, else the first `EI` with white space
+    /// before it and white space or the end after it. The search is
+    /// charged as work.
     fn image_end(
         &mut self,
         data: &[u8],
         start: usize,
         length: Option<usize>,
         effort: &mut Effort,
-    ) -> Result<usize, Error> {
+    ) -> Result<(usize, usize), Error> {
         // Cancel is read before any scan.
         effort.charge(0)?;
         // `ID` may end the stream, leaving nothing after it.
@@ -496,7 +533,8 @@ impl<'i, 'a> Interpreter<'i, 'a> {
                 }
                 if at_ei(p) {
                     effort.charge(2)?;
-                    return Ok(p + 2);
+                    // `/L` bytes of data, then white space and `EI`.
+                    return Ok((target, p + 2));
                 }
             }
         }
@@ -509,7 +547,8 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         while p < end {
             if data.get(p.wrapping_sub(1)).is_some_and(|&b| is_white(b)) && at_ei(p) {
                 effort.charge_len(p + 2 - charged)?;
-                return Ok(p + 2);
+                // The data ends before the white space ahead of `EI`.
+                return Ok((p.saturating_sub(1).max(start), p + 2));
             }
             p += 1;
             if p - charged >= STEP {
@@ -521,7 +560,7 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         if end < data.len() {
             return Err(Error::Work);
         }
-        Ok(data.len())
+        Ok((data.len(), data.len()))
     }
 
     /// One operator; whether it is one this reader knows.
@@ -1240,8 +1279,7 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         match self.doc.object(subtype) {
             Object::Name(b"Form") => {}
             Object::Name(b"Image") => {
-                self.missing.add(Missing::IMAGE);
-                return Ok(());
+                return self.draw_image(Source::XObject(value), resources, effort);
             }
             // PostScript XObjects are not drawn by any reader.
             Object::Name(b"PS") => return Ok(()),
@@ -1266,7 +1304,11 @@ impl<'i, 'a> Interpreter<'i, 'a> {
                 self.missing.add(Missing::TRANSPARENCY);
             }
         }
-        let Some(decoded) = self.doc.stream(value, self.limit, self.budget, effort)? else {
+        // A form whose stream does not decode is a gap.
+        let Some(decoded) =
+            crate::function::lenient(self.doc.stream(value, self.limit, self.budget, effort))?
+        else {
+            self.missing.add(Missing::RESOURCE);
             return Ok(());
         };
         if decoded.image.is_some() {

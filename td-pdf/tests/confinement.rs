@@ -2,8 +2,8 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
 //! What the compiler cannot say about td-pdf: no_std source files that
-//! open nothing, a manifest of td-alloc, td-inflate, td-math and td-std,
-//! and the bounds DESIGN.md names.
+//! open nothing, a manifest of td-alloc, td-inflate, td-jpeg, td-math and
+//! td-std, and the bounds DESIGN.md names.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -59,6 +59,7 @@ const SOURCES: &[&str] = &[
     "document.rs",
     "filter.rs",
     "function.rs",
+    "image.rs",
     "lex.rs",
     "lib.rs",
     "store.rs",
@@ -73,7 +74,7 @@ fn pure_source_files_that_open_nothing() {
     assert_eq!(names("src"), expected);
     assert_eq!(
         names("src/tests"),
-        set(&["colour.rs", "content.rs", "mod.rs"])
+        set(&["colour.rs", "content.rs", "image.rs", "mod.rs"])
     );
     let header = "#![cfg_attr(not(test), no_std)]\n#![forbid(unsafe_code)]\n";
     let lib = read("src/lib.rs");
@@ -105,11 +106,11 @@ fn pure_source_files_that_open_nothing() {
 }
 
 #[test]
-fn the_manifest_names_its_four_siblings_and_joins_the_gate() {
+fn the_manifest_names_its_five_siblings_and_joins_the_gate() {
     let manifest = read("Cargo.toml");
     assert!(manifest.contains("[workspace]\n"), "own workspace root");
     for line in [
-        "[dependencies]\ntd-alloc = { path = \"../td-alloc\" }\ntd-inflate = { path = \"../td-inflate\" }\ntd-math = { path = \"../td-math\" }\ntd-std = { path = \"../td-std\" }\n",
+        "[dependencies]\ntd-alloc = { path = \"../td-alloc\" }\ntd-inflate = { path = \"../td-inflate\" }\ntd-jpeg = { path = \"../td-jpeg\" }\ntd-math = { path = \"../td-math\" }\ntd-std = { path = \"../td-std\" }\n",
         "[package.metadata.td-gate]\nclippy-all-targets = true\n",
         "[lints.rust]\nunsafe_code = \"forbid\"\n",
     ] {
@@ -130,8 +131,15 @@ fn the_manifest_names_its_four_siblings_and_joins_the_gate() {
         assert!(manifest.contains(&format!("{lint} = \"deny\"")), "{lint}");
     }
     let lock = read("Cargo.lock");
-    assert_eq!(lock.matches("[[package]]").count(), 5);
-    for name in ["td-alloc", "td-inflate", "td-math", "td-pdf", "td-std"] {
+    assert_eq!(lock.matches("[[package]]").count(), 6);
+    for name in [
+        "td-alloc",
+        "td-inflate",
+        "td-jpeg",
+        "td-math",
+        "td-pdf",
+        "td-std",
+    ] {
         assert!(lock.contains(&format!("name = \"{name}\"")), "{name}");
     }
 }

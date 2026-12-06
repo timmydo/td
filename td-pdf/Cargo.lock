@@ -15,6 +15,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-jpeg"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-std",
+]
+
+[[package]]
 name = "td-math"
 version = "0.1.0"
 
@@ -24,6 +32,7 @@ version = "0.1.0"
 dependencies = [
  "td-alloc",
  "td-inflate",
+ "td-jpeg",
  "td-math",
  "td-std",
 ]

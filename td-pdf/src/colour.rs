@@ -284,7 +284,7 @@ fn indexed(
     let lookup = cx.doc.resolve(lookup, effort)?;
     let stream = matches!(cx.doc.object(lookup), Object::Stream(_));
     let entry = if stream {
-        match cx.doc.stream(lookup, cx.limit, cx.budget, effort)? {
+        match crate::function::lenient(cx.doc.stream(lookup, cx.limit, cx.budget, effort))? {
             Some(decoded) if decoded.image.is_none() => {
                 entry_at(decoded.bytes(), index, m, &ranges)
             }
@@ -321,7 +321,7 @@ fn entry_at(bytes: &[u8], index: usize, m: usize, ranges: &Ranges) -> Option<Com
 }
 
 /// Each component's range, in pairs.
-type Ranges = [f64; 2 * MAX_COMPONENTS];
+pub(crate) type Ranges = [f64; 2 * MAX_COMPONENTS];
 
 /// The families whose components or nesting this reader tells apart.
 #[derive(Clone, Copy, PartialEq)]
@@ -371,7 +371,7 @@ fn special(cx: &mut Context<'_, '_>, space: Space, effort: &mut Effort) -> Resul
 /// A space's `m` component ranges: Lab's L* 0..100 and its a* and b*
 /// ranges, an ICCBased space's `/Range` (0..1 each where it has none
 /// that holds together), and 0..1 for any other.
-fn component_ranges(
+pub(crate) fn component_ranges(
     cx: &mut Context<'_, '_>,
     space: Space,
     m: usize,
@@ -428,7 +428,7 @@ pub(crate) fn paints(
     paints_at(cx, space, 0, effort)
 }
 
-fn paints_at(
+pub(crate) fn paints_at(
     cx: &mut Context<'_, '_>,
     space: Space,
     depth: usize,
@@ -563,4 +563,13 @@ fn lab_to_srgb(l: f64, a: f64, b: f64) -> Option<[f32; 3]> {
         };
         encoded.clamp(0.0, 1.0) as f32
     }))
+}
+
+/// Whether a space is Indexed, whose image samples decode to indices.
+pub(crate) fn is_indexed(
+    cx: &mut Context<'_, '_>,
+    space: Space,
+    effort: &mut Effort,
+) -> Result<bool, Error> {
+    Ok(family(cx, space, effort)? == Some(Family::Indexed))
 }

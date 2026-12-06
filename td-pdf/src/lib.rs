@@ -11,13 +11,16 @@ mod device;
 mod document;
 mod filter;
 mod function;
+mod image;
 mod lex;
 mod store;
 mod xref;
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-pub use device::{Device, FillRule, Line, LineCap, LineJoin, Matrix, Missing, Rgba, Segment};
+pub use device::{
+    Device, FillRule, Image, Line, LineCap, LineJoin, Matrix, Missing, Rgba, Segment,
+};
 pub use document::{Decoded, Document, Page, Rect};
 pub use filter::ImageFilter;
 pub use store::{Array, Dict, Object, Ref, Stream, Value};

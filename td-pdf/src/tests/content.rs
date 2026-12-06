@@ -3,7 +3,7 @@
 //! golden images, sampled at pixel centres.
 
 use super::*;
-use crate::{FillRule, Line, LineCap, LineJoin, Matrix, Missing, Rgba, Segment};
+use crate::{FillRule, Image, Line, LineCap, LineJoin, Matrix, Missing, Rgba, Segment};
 
 /// One page of `size` by `size` points whose content is `content`, with
 /// `resources` and further objects from 5 on.
@@ -36,6 +36,7 @@ pub(super) enum Call {
     Fill(Vec<Segment>, FillRule, Matrix, Rgba),
     Stroke(Vec<Segment>, f64, Vec<f64>, Matrix, Rgba),
     Push(Vec<Segment>, FillRule, Matrix),
+    Image(usize, usize, Vec<u8>, Matrix),
     Pop,
 }
 
@@ -75,6 +76,15 @@ impl Device for Recorder {
     }
     fn pop_clip(&mut self) -> Result<(), Error> {
         self.calls.push(Call::Pop);
+        Ok(())
+    }
+    fn image(&mut self, image: &Image<'_>, m: &Matrix) -> Result<(), Error> {
+        self.calls.push(Call::Image(
+            image.width,
+            image.height,
+            image.rgba.to_vec(),
+            *m,
+        ));
         Ok(())
     }
 }
@@ -194,14 +204,14 @@ fn near(polys: &[Vec<(f64, f64)>], half: f64, (px, py): (f64, f64)) -> bool {
 
 /// A grid of `size` by `size` pixels over user space with y up, each
 /// painted with a letter for its colour.
-struct Painter {
+pub(super) struct Painter {
     size: usize,
     pixels: Vec<char>,
     clips: Vec<Vec<bool>>,
 }
 
 impl Painter {
-    fn new(size: usize) -> Self {
+    pub(super) fn new(size: usize) -> Self {
         Painter {
             size,
             pixels: vec!['.'; size * size],
@@ -240,7 +250,7 @@ impl Painter {
         }
     }
 
-    fn picture(&self) -> String {
+    pub(super) fn picture(&self) -> String {
         self.pixels
             .chunks(self.size)
             .map(|row| row.iter().collect::<String>())
@@ -280,6 +290,39 @@ impl Device for Painter {
     }
     fn pop_clip(&mut self) -> Result<(), Error> {
         self.clips.pop().unwrap();
+        Ok(())
+    }
+    fn image(&mut self, image: &Image<'_>, m: &Matrix) -> Result<(), Error> {
+        // Each pixel centre back into the unit square, the nearest image
+        // pixel there, its row 0 at the top.
+        let det = m.a * m.d - m.b * m.c;
+        for i in 0..self.pixels.len() {
+            let (x, y) = self.centre(i);
+            let (dx, dy) = (x - m.e, y - m.f);
+            let u = (m.d * dx - m.c * dy) / det;
+            let v = (m.a * dy - m.b * dx) / det;
+            if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) || self.clipped(i) {
+                continue;
+            }
+            let col = ((u * image.width as f64) as usize).min(image.width - 1);
+            let row = ((1.0 - v) * image.height as f64) as usize;
+            let at = (row.min(image.height - 1) * image.width + col) * 4;
+            let px = &image.rgba[at..at + 4];
+            if px[3] >= 128 {
+                let c = Rgba {
+                    r: f32::from(px[0]) / 255.0,
+                    g: f32::from(px[1]) / 255.0,
+                    b: f32::from(px[2]) / 255.0,
+                    a: f32::from(px[3]) / 255.0,
+                };
+                let letter = Self::letter(c);
+                self.pixels[i] = if px[3] < 255 {
+                    letter.to_ascii_uppercase()
+                } else {
+                    letter
+                };
+            }
+        }
         Ok(())
     }
 }
@@ -569,7 +612,7 @@ fn what_is_not_drawn_is_reported() {
             8,
             content.as_bytes(),
             resources,
-            &[(5, "stream:/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray|x")],
+            &[(5, "stream:/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Filter /JPXDecode|x")],
         ));
         assert!(missing.contains(expected), "{content}: {missing:?}");
     }
@@ -589,17 +632,33 @@ fn what_is_not_drawn_is_reported() {
 #[test]
 fn inline_image_data_is_read_past() {
     // Data holding `EI` without white space around it, and with it but
-    // inside `/L`, is not taken for the end; the fill after the image is
-    // drawn.
-    for content in [
-        &b"BI /W 2 /H 1 /BPC 8 /CS /G ID xEIyz EI 0 0 1 1 re f"[..],
-        &b"BI /W 4 /H 1 /BPC 8 /CS /G /L 4 ID a EI EI 0 0 1 1 re f"[..],
-        &b"BI /W 1 /H 1 /BPC 8 /CS /G ID \x00\n EI\n0 0 1 1 re f"[..],
+    // inside `/L`, is not taken for the end: the image is drawn from its
+    // own bytes, then the fill after it.
+    let grey = |bytes: &[u8]| -> Vec<u8> { bytes.iter().flat_map(|&b| [b, b, b, 255]).collect() };
+    for (content, width, pixels) in [
+        (
+            &b"BI /W 2 /H 1 /BPC 8 /CS /G ID xEIyz EI 0 0 1 1 re f"[..],
+            2,
+            grey(b"xE"),
+        ),
+        (
+            &b"BI /W 4 /H 1 /BPC 8 /CS /G /L 4 ID a EI EI 0 0 1 1 re f"[..],
+            4,
+            grey(b"a EI"),
+        ),
+        (
+            &b"BI /W 1 /H 1 /BPC 8 /CS /G ID \x00\n EI\n0 0 1 1 re f"[..],
+            1,
+            grey(b"\x00"),
+        ),
     ] {
         let (calls, missing) = record(&page(8, content, "", &[]));
-        assert!(missing.contains(Missing::IMAGE));
-        assert!(!missing.contains(Missing::OPERATOR), "{missing:?}");
-        assert_eq!(calls.len(), 1, "{}", String::from_utf8_lossy(content));
+        assert!(missing.is_none(), "{missing:?}");
+        assert!(
+            matches!(&calls[..], [Call::Image(w, 1, rgba, _), Call::Fill(..)] if *w == width && *rgba == pixels),
+            "{}: {calls:?}",
+            String::from_utf8_lossy(content)
+        );
     }
 }
 
@@ -778,6 +837,10 @@ impl Device for Refusing {
         self.turn()?;
         self.inner.pop_clip()
     }
+    fn image(&mut self, image: &Image<'_>, m: &Matrix) -> Result<(), Error> {
+        self.turn()?;
+        self.inner.image(image, m)
+    }
 }
 
 #[test]
@@ -953,6 +1016,9 @@ impl Device for Cancelling<'_> {
     }
     fn pop_clip(&mut self) -> Result<(), Error> {
         self.inner.pop_clip()
+    }
+    fn image(&mut self, image: &Image<'_>, m: &Matrix) -> Result<(), Error> {
+        self.inner.image(image, m)
     }
 }
 

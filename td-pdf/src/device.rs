@@ -181,4 +181,19 @@ pub trait Device {
     ) -> Result<(), Error>;
 
     fn pop_clip(&mut self) -> Result<(), Error>;
+
+    /// Paints an image, its pixels sampled under `transform` as the
+    /// device chooses, masked by its alpha.
+    fn image(&mut self, image: &Image<'_>, transform: &Matrix) -> Result<(), Error>;
+}
+
+/// An image's pixels: eight-bit RGBA with straight alpha, `width` by
+/// `height`, rows from the top, no padding. Its transform maps the unit
+/// square onto the page, the image's top row along y = 1 and its first
+/// column along x = 0, as ISO 32000-2 §8.9.4's image space has it.
+#[derive(Clone, Copy, Debug)]
+pub struct Image<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: &'a [u8],
 }
