@@ -2987,10 +2987,14 @@ td-page's sheet's inline-block, framed in `BORDER` on `CHROME`, its
 label in `INK`, its content laid as its label. A block-level control,
 as an inline one, is painted over its border box: the page's CSS does
 not restyle a control, its border, padding and background are
-td-page's. Each control's bottom sits on its line's baseline, as a
-picture's does, since td-layout aligns no replaced box by a baseline
-of its own yet (§11). Nothing is focused, typed, checked or submitted
-yet (§11, "Forms").
+td-page's. A field's, a select's and a button input's text stands on
+its line's baseline with the text about it: td-page gives td-layout
+each one's own baseline, its border and padding and its font's ascent
+below its top, half of any height it is laid past its own lower, as
+paint centres its line (td-layout/DESIGN.md §5, "Block flow and
+replaced elements"). A check box's and a text area's bottom sits on
+the baseline, as a picture's does. Nothing is focused, typed, checked
+or submitted yet (§11, "Forms").
 
 ### Out, and the security posture
 
@@ -3342,10 +3346,11 @@ order; each is its own design amendment when it starts:
   carrying a password over `http` asked before it is sent, but to
   `localhost` (which the fetch service refuses anyway, so in practice
   every `http` one is asked). In increments: controls laid and painted
-  as their markup gives them (§10, "Form controls"; built); a control's
-  own baseline aligned with its line's text (td-layout); controls in
-  the focus ring, a field edited inline (td-ui's `EntryModel`, painted
-  in the page's font), a box checked, a radio chosen, an option
+  as their markup gives them (§10, "Form controls"), and a one-line
+  control's text on its line's baseline (td-layout), both built;
+  controls in the focus ring, a field edited inline (td-ui's
+  `EntryModel`, painted in the page's font), a box checked, a radio
+  chosen, an option
   chosen; submission, `application/x-www-form-urlencoded` in UTF-8 (a
   serializer in td-url), a GET's query joined to its action, a POST
   through the fetch service, which follows none of its redirects (a

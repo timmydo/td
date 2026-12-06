@@ -302,6 +302,23 @@ pub fn baseline(padding: (u32, u32), line: u32, ascent: u32, height: u32) -> u32
     inset + room.saturating_sub(line) / 2 + ascent
 }
 
+/// A one-line control's own baseline at its intrinsic height, below its
+/// box's top, in 1/64 CSS px, which td-layout aligns its line's by: a
+/// field's, a button input's and a select's, the text's. A check box and
+/// a text area have none, their bottom on the line's baseline.
+pub fn own_baseline(
+    control: &Control<'_>,
+    measure: &mut dyn FontMetrics,
+    style: &ComputedStyle,
+) -> Option<u32> {
+    let padding = match control {
+        Control::Field { .. } | Control::Select { .. } => FIELD_PADDING,
+        Control::Button { .. } => BUTTON_PADDING,
+        Control::Check { .. } | Control::Area { .. } => return None,
+    };
+    Some(units(BORDER + padding.1).saturating_add(measure.line(style).baseline))
+}
+
 /// `control`'s intrinsic size, its border and padding within it, in
 /// `style`'s font; a select's as wide as its widest option.
 pub fn intrinsic(
@@ -596,6 +613,27 @@ mod tests {
         // them passed by.
         let long = format!("<input type=submit value='{}x'>", "\u{1}".repeat(MAX_LABEL));
         assert_eq!(size(&long, "input"), (14, 20));
+    }
+
+    #[test]
+    fn a_one_line_controls_text_is_its_baseline_and_no_other_has_one() {
+        let style = td_css::StyleSet::new(&[])
+            .unwrap()
+            .compute(&P, None, 16.0, "")
+            .unwrap();
+        let of = |html: &str, name: &str| {
+            let (document, node) = first(html, name);
+            let control = control(&document, node).unwrap();
+            own_baseline(&control, &mut Fixed, &style).map(|at| at / UNIT)
+        };
+        // Its 1 px border and 1 px padding, and the font's 12 px ascent.
+        assert_eq!(of("<input>", "input"), Some(14));
+        assert_eq!(of("<input type=submit>", "input"), Some(14));
+        assert_eq!(of("<select><option>a</select>", "select"), Some(14));
+        // Its bottom on the line's baseline, as a picture's.
+        assert_eq!(of("<input type=checkbox>", "input"), None);
+        assert_eq!(of("<input type=radio>", "input"), None);
+        assert_eq!(of("<textarea></textarea>", "textarea"), None);
     }
 
     #[test]

@@ -497,6 +497,17 @@ when it is a number from 0 to td-css MAX_ABSOLUTE_VALUE (1,000,000 px).
 Box-sizing applies to the CSS values; attributes and intrinsic sizes
 are content sizes.
 
+An inline replaced box sits its bottom margin edge on its line's
+baseline (CSS 2.2 §10.8.1), unless the caller gives it a baseline of
+its own (`IntrinsicSizes::baseline`, as td-page gives a one-line form
+control's text): that many 1/64 px below its border box's top at its
+intrinsic height, and half of any height it is laid past that lower,
+its line centred down it. The line's baseline then passes there, the
+box and its top margin rising that far above it and the rest of its
+height and its bottom margin, signed as an inline-block's are, below,
+so the box's text stands on the line's baseline with the text about
+it. No other `vertical-align` is applied to inline content.
+
 **Intrinsic sizes.** `Request::intrinsic` names the caller's
 `IntrinsicSizes` lookup, `Sync` so a request stays `Send` and `Sync`,
 which a layout asks once for each image box it sizes, and again for

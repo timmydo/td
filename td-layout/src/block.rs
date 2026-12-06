@@ -109,6 +109,14 @@ impl IntrinsicSize {
 /// own handle or answers what was measured before the layout.
 pub trait IntrinsicSizes {
     fn intrinsic(&self, node: NodeId, style: StyleId) -> Option<IntrinsicSize>;
+    /// An inline replaced box's own baseline, in 1/64 CSS px below its
+    /// border box's top at its intrinsic height, as a form control's
+    /// text has one; a box laid taller than that height has it lower by
+    /// half the difference, its line centred. None sits the box's
+    /// bottom margin edge on its line's baseline (CSS 2.2 §10.8.1).
+    fn baseline(&self, _node: NodeId, _style: StyleId) -> Option<u32> {
+        None
+    }
 }
 impl<F: Fn(NodeId, StyleId) -> Option<IntrinsicSize>> IntrinsicSizes for F {
     fn intrinsic(&self, node: NodeId, style: StyleId) -> Option<IntrinsicSize> {
@@ -866,27 +874,24 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                     if self.styled.lays_apart() && flex::percent_height(style) {
                         self.flex_wants |= flex::HEIGHT | flex::PERCENT;
                     }
-                    let dims = dimensions(
-                        self.styled,
-                        b,
-                        style,
-                        container.width,
-                        definite,
-                        lookup(self.request, b),
-                    )?;
+                    let intrinsic = lookup(self.request, b);
+                    let dims =
+                        dimensions(self.styled, b, style, container.width, definite, intrinsic)?;
                     let decor = dims.decoration();
+                    let height = dims.height.unwrap_or(0.0) + decor.vertical();
                     flow.image(
                         ImageRun {
                             node: b.node,
                             style: b.style,
                             width: dims.width + decor.horizontal(),
-                            height: dims.height.unwrap_or(0.0) + decor.vertical(),
+                            height,
                             margin: [
                                 dims.margin.top,
                                 dims.margin.right,
                                 dims.margin.bottom,
                                 dims.margin.left,
                             ],
+                            baseline: own_baseline(self.request, b, intrinsic, height),
                         },
                         &mut self.counters,
                         &mut sink,
@@ -2299,6 +2304,19 @@ fn constrain(w: f64, h: f64, ratio: f64, bounds: Bounds) -> (f64, f64) {
         (w, h)
     }
 }
+/// An inline replaced box's own baseline below its border box's top, in
+/// CSS px, laid `height` tall: the caller's at its intrinsic height,
+/// half of any height past that lower (`IntrinsicSizes::baseline`).
+fn own_baseline(
+    request: &Request<'_>,
+    b: &BoxNode,
+    intrinsic: Option<IntrinsicSize>,
+    height: f64,
+) -> Option<f64> {
+    let natural = (f64::from(intrinsic?.height?) / 64.0).min(MAX_VIEWPORT);
+    let at = request.intrinsic?.baseline(b.node, b.style)?;
+    Some(f64::from(at) / 64.0 + ((height - natural) / 2.0).max(0.0))
+}
 fn lookup(request: &Request<'_>, b: &BoxNode) -> Option<IntrinsicSize> {
     if b.kind != BoxKind::Image {
         return None;
@@ -3151,6 +3169,67 @@ mod tests {
         assert_eq!((fragment.width, fragment.height), (30.0, 30.0));
         fn shareable<T: Send + Sync>(_: &T) {}
         shareable(&request);
+    }
+    /// Sizes giving every image 40 by 20 px and, when `baseline`, its own
+    /// baseline 15 px below its top.
+    struct Based {
+        baseline: bool,
+    }
+    impl IntrinsicSizes for Based {
+        fn intrinsic(&self, _: NodeId, _: StyleId) -> Option<IntrinsicSize> {
+            Some(IntrinsicSize {
+                width: Some(40 * PX),
+                height: Some(20 * PX),
+                ratio: None,
+            })
+        }
+        fn baseline(&self, _: NodeId, _: StyleId) -> Option<u32> {
+            self.baseline.then_some(15 * PX)
+        }
+    }
+    #[test]
+    fn a_replaced_box_with_its_own_baseline_sits_it_on_the_lines() {
+        // The line's height and baseline and the image's top, a line of
+        // the test font being 20 px with its baseline 15 px down.
+        let lay = |css: &str, baseline: bool| {
+            let html = "<p>a<img>b";
+            let doc = td_html::document::parse(html).unwrap();
+            let styled =
+                StyledDocument::new(&doc, &sheets(css), html.len(), Limits::default()).unwrap();
+            let sizes = Based { baseline };
+            let request = Request {
+                intrinsic: Some(&sizes),
+                ..Request::new(500.0, 300.0)
+            };
+            let out = layout(&styled, &mut Metrics, &request).unwrap();
+            let line = &out.lines[0];
+            let image = &line.replaced[0];
+            (line.height, line.baseline, image.y)
+        };
+        // Its baseline 15 px down, as the text's: it fills the line.
+        assert_eq!(lay("p{margin:0}", true), (20.0, 15.0, 0.0));
+        // Laid 20 px taller: its baseline 10 px lower, the rest below.
+        assert_eq!(lay("p{margin:0}img{height:40px}", true), (40.0, 25.0, 0.0));
+        // Laid shorter: its baseline where it was, its top too.
+        assert_eq!(lay("p{margin:0}img{height:10px}", true), (20.0, 15.0, 0.0));
+        // A top margin above it.
+        assert_eq!(
+            lay("p{margin:0}img{margin-top:6px}", true),
+            (26.0, 21.0, 6.0)
+        );
+        // A negative bottom margin takes its margin box's bottom 5 px
+        // above the baseline: with no leading, the line 10 px tall
+        // (CSS 2.2 §10.8), not 15.
+        assert_eq!(
+            lay("p{margin:0;line-height:0}img{margin-bottom:-10px}", true),
+            (10.0, 15.0, 0.0)
+        );
+        // With none, its bottom on the line's baseline, as before.
+        assert_eq!(lay("p{margin:0}", false), (25.0, 20.0, 0.0));
+        assert_eq!(
+            lay("p{margin:0}img{margin-bottom:4px}", false),
+            (29.0, 24.0, 0.0)
+        );
     }
     #[test]
     fn none_supplied_lays_out_as_without_sizes() {

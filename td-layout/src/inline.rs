@@ -288,7 +288,9 @@ pub(crate) struct Pending {
 /// margin box's top left.
 #[derive(Clone, Copy)]
 enum Atomic {
-    Image(f64, f64, [f64; 4]),
+    /// Its width, height and left margin, and how far its border box
+    /// rises above the baseline.
+    Image(f64, f64, f64, f64),
     Marker(MarkerKind, i32),
     Apart(u32, [f64; 4]),
 }
@@ -526,6 +528,10 @@ pub(crate) struct ImageRun {
     pub width: f64,
     pub height: f64,
     pub margin: [f64; 4],
+    /// Its baseline below its border box's top, in CSS px, when it has
+    /// one of its own (`IntrinsicSizes::baseline`); else its bottom
+    /// margin edge sits on the line's.
+    pub baseline: Option<f64>,
 }
 pub(crate) struct Flow<'s, 'd, 'm, M> {
     styled: &'s StyledDocument<'d>,
@@ -890,6 +896,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             width,
             height,
             margin,
+            baseline,
         } = image;
         counters.step(1)?;
         let [top, right, bottom, left] = margin;
@@ -907,7 +914,14 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             }
             self.restart();
         }
-        let above = round((height + top + bottom) * 64.0) as i64;
+        // How far its border box's top rises above the line's baseline:
+        // to its own baseline when it has one, else its whole height and
+        // bottom margin, its bottom margin edge on the baseline.
+        let rise = baseline.unwrap_or(height + bottom);
+        let above = round((rise + top) * 64.0) as i64;
+        // Signed, as an inline-block's: a negative bottom margin may take
+        // it above the baseline, and the line is measured from it.
+        let below = round((height + bottom - rise) * 64.0) as i64;
         self.queue(
             Pending {
                 node,
@@ -917,10 +931,10 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                 pen: 0,
                 advance,
                 above,
-                below: 0,
+                below,
                 space: false,
                 tab: false,
-                atomic: Some(Atomic::Image(width, height, margin)),
+                atomic: Some(Atomic::Image(width, height, left, rise)),
             },
             // Its soft break was taken above; with the pending line
             // emptied or within the width, queue breaks no further.
@@ -1376,10 +1390,9 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             let end = (p.pen + p.advance) as f64 / 64.0;
             bounds.left = bounds.left.min(x).min(end);
             bounds.right = bounds.right.max(x).max(end);
-            if let Some(Atomic::Image(width, height, margin)) = p.atomic {
-                let [_, _, bottom, left] = margin;
+            if let Some(Atomic::Image(width, height, left, rise)) = p.atomic {
                 let image_x = x + left;
-                let image_y = self.y + (above as f64 / 64.0 - height - bottom);
+                let image_y = self.y + (above as f64 / 64.0 - rise);
                 bounds.left = bounds.left.min(image_x);
                 bounds.right = bounds.right.max(image_x + width);
                 bounds.top = bounds.top.min(image_y);
@@ -1438,18 +1451,17 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                     marker = Some(measured.fragment(end, self.y + above as f64 / 64.0, true));
                     continue;
                 }
-                if let Some(Atomic::Image(width, height, margin)) = p.atomic {
+                if let Some(Atomic::Image(width, height, left, rise)) = p.atomic {
                     if counters.fragments >= counters.limits.fragments {
                         return Err(Error::Limit("MAX_FRAGMENTS"));
                     }
                     counters.fragments += 1;
-                    let [_, _, bottom, left] = margin;
                     replaced.add(
                         ReplacedFragment {
                             node: p.node,
                             style: p.style,
                             x: p.pen as f64 / 64.0 + left,
-                            y: above as f64 / 64.0 - height - bottom,
+                            y: above as f64 / 64.0 - rise,
                             width,
                             height,
                             atomic: false,

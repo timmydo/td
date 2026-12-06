@@ -2480,6 +2480,34 @@ mod tests {
         assert_eq!(ink('h'), Some(CONTROL_INK));
     }
 
+    /// A field's, a select's and a button input's text stand on their
+    /// line's baseline with the text about them, at their own height and
+    /// laid taller.
+    #[test]
+    fn a_controls_text_stands_on_its_lines_baseline() {
+        for markup in [
+            "<p style=margin:0>Name <input value=hello> <select><option>one</select> \
+             <input type=submit value=Go>",
+            "<p style=margin:0>Name <input value=hello style=height:40px> \
+             <select style=height:40px><option>one</select> \
+             <input type=submit value=Go style=height:40px>",
+        ] {
+            let (out, _) = draws(&format!("<body style=margin:0>{markup}"), Marks::default());
+            let top_of = |wanted: char| {
+                glyph_draws(&out)
+                    .into_iter()
+                    .find(|&(c, ..)| c == wanted)
+                    .map(|(_, _, y, _)| y)
+            };
+            let line = top_of('N');
+            assert!(line.is_some());
+            // Each a scalar only its control draws: `n` the select's `one`.
+            for scalar in ['h', 'n', 'G'] {
+                assert_eq!(top_of(scalar), line, "{scalar} in {markup}");
+            }
+        }
+    }
+
     /// A control's text is td's ink on its ground whatever the page's
     /// colours, never the page's white on its white field: on a page
     /// that sets colours, the palette's keys as they are, no theme

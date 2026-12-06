@@ -598,7 +598,7 @@ fn alt_sizes(
     measure: &mut Measure,
     pictures: Option<&Set>,
     memory: &Budget,
-) -> Result<BudgetVec<(usize, IntrinsicSize)>, BudgetError> {
+) -> Result<BudgetVec<(usize, IntrinsicSize, Option<u32>)>, BudgetError> {
     let mut out = BudgetVec::new(memory)?;
     for b in styled.styled().boxes() {
         if b.kind != BoxKind::Image {
@@ -610,11 +610,12 @@ fn alt_sizes(
         let document = styled.tree().document();
         if let Some(control) = crate::controls::control(document, b.node) {
             let size = crate::controls::intrinsic(&control, document, b.node, measure, style);
-            out.try_push((b.node.index(), size))?;
+            let baseline = crate::controls::own_baseline(&control, measure, style);
+            out.try_push((b.node.index(), size, baseline))?;
             continue;
         }
         if let Some(size) = pictures.and_then(|set| set.intrinsic(b.node)) {
-            out.try_push((b.node.index(), size))?;
+            out.try_push((b.node.index(), size, None))?;
             continue;
         }
         let alt = styled.tree().alt(b.node).unwrap_or("");
@@ -636,10 +637,34 @@ fn alt_sizes(
                 ratio: None,
             }
         };
-        out.try_push((b.node.index(), size))?;
+        out.try_push((b.node.index(), size, None))?;
     }
-    out.sort_unstable_by_key(|(node, _)| *node);
+    out.sort_unstable_by_key(|(node, ..)| *node);
     Ok(out)
+}
+
+/// The sizes `alt_sizes` gave, sorted by node, and a control's baseline,
+/// as td-layout asks for them.
+struct Sizes<'a>(&'a [(usize, IntrinsicSize, Option<u32>)]);
+
+impl Sizes<'_> {
+    fn of(&self, node: NodeId) -> Option<&(usize, IntrinsicSize, Option<u32>)> {
+        let at = self
+            .0
+            .binary_search_by_key(&node.index(), |(at, ..)| *at)
+            .ok()?;
+        self.0.get(at)
+    }
+}
+
+impl td_layout::block::IntrinsicSizes for Sizes<'_> {
+    fn intrinsic(&self, node: NodeId, _: StyleId) -> Option<IntrinsicSize> {
+        self.of(node).map(|&(_, size, _)| size)
+    }
+
+    fn baseline(&self, node: NodeId, _: StyleId) -> Option<u32> {
+        self.of(node).and_then(|&(.., baseline)| baseline)
+    }
 }
 
 /// CSS px of `units` of 1/64.
@@ -762,13 +787,7 @@ impl Laid {
     ) -> Result<Self, Error> {
         measure.forget();
         let sizes = alt_sizes(&styled, measure, pictures, memory)?;
-        let intrinsic = |node: NodeId, _: StyleId| {
-            sizes
-                .binary_search_by_key(&node.index(), |(at, _)| *at)
-                .ok()
-                .and_then(|at| sizes.get(at))
-                .map(|(_, size)| *size)
-        };
+        let intrinsic = Sizes(&sizes);
         let request = Request {
             intrinsic: Some(&intrinsic),
             retained_output_bytes: retained,

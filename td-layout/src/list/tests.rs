@@ -421,7 +421,7 @@ mod cases {
         use std::mem::size_of;
         assert_eq!(size_of::<MarkerFragment>(), 72);
         assert_eq!(size_of::<Line>(), 136);
-        assert_eq!(size_of::<crate::inline::Pending>(), 120);
+        assert_eq!(size_of::<crate::inline::Pending>(), 104);
     }
 
     #[test]
