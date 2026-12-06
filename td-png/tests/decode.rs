@@ -689,6 +689,7 @@ fn errors_name_themselves() {
         },
         Error::Inflate("why".into()),
         Error::Filter(9),
+        Error::Reduced,
     ] {
         let text = error.to_string();
         assert!(
@@ -729,4 +730,236 @@ fn no_prefix_or_corruption_panics() {
             at += 12 + length;
         }
     }
+}
+
+/// `image` reduced by `factor` as `decode_reduced` promises: each pixel
+/// the alpha-weighted mean of its box, or its colours' plain mean where
+/// the box has no alpha at all, rounded to nearest; written from the
+/// promise, not the decoder, over a frame the oracle's hash holds.
+fn reduced(image: &Rgba8, factor: usize) -> Rgba8 {
+    let width = image.width.div_ceil(factor);
+    let height = image.height.div_ceil(factor);
+    let mut data = Vec::new();
+    for oy in 0..height {
+        for ox in 0..width {
+            let (mut weighted, mut plain) = ([0u64; 3], [0u64; 3]);
+            let (mut alpha, mut n) = (0u64, 0u64);
+            for y in oy * factor..(oy + 1).saturating_mul(factor).min(image.height) {
+                for x in ox * factor..(ox + 1).saturating_mul(factor).min(image.width) {
+                    let [r, g, b, a] = image.pixel(x, y).unwrap();
+                    for (c, value) in [r, g, b].into_iter().enumerate() {
+                        weighted[c] += u64::from(value) * u64::from(a);
+                        plain[c] += u64::from(value);
+                    }
+                    alpha += u64::from(a);
+                    n += 1;
+                }
+            }
+            let colour = |c: usize| match alpha {
+                0 => ((plain[c] + n / 2) / n) as u8,
+                _ => ((weighted[c] + alpha / 2) / alpha) as u8,
+            };
+            data.extend_from_slice(&[colour(0), colour(1), colour(2), ((alpha + n / 2) / n) as u8]);
+        }
+    }
+    Rgba8 {
+        width,
+        height,
+        data,
+    }
+}
+
+/// Every non-interlaced image of the suite, every colour type, depth and
+/// filter, and the libpng-written file, reduced by every factor up to
+/// past its axes, is its whole frame's reduction exactly, its rows never
+/// held; a factor of one is the whole frame.
+#[test]
+fn a_reduced_decode_is_the_whole_frames_reduction() {
+    let mut files: Vec<String> = SUITE
+        .iter()
+        .map(|(name, ..)| format!("suite/{name}.png"))
+        .collect();
+    files.push("shapes.png".to_string());
+    let mut reduced_files = 0;
+    for file in &files {
+        let bytes = fixture(file);
+        if header(&bytes).unwrap().interlaced {
+            continue;
+        }
+        reduced_files += 1;
+        let whole = decode(&bytes).unwrap();
+        assert_eq!(
+            td_png::decode_reduced(&UNLIMITED, &bytes, 1).unwrap(),
+            whole,
+            "{file}"
+        );
+        for factor in [2, 3, 4, 8, 16] {
+            let got = td_png::decode_reduced(&UNLIMITED, &bytes, factor).unwrap();
+            assert_eq!(got, reduced(&whole, factor), "{file} by {factor}");
+        }
+    }
+    // The suite's eighteen plain images, whatever shapes.png is.
+    assert!(reduced_files >= 18, "{reduced_files}");
+}
+
+/// An encoder's noise, its stream past DEFLATE's window, reduces as its
+/// whole frame does.
+#[test]
+fn a_large_frame_reduces_through_the_window() {
+    let (width, height) = (301, 203);
+    let mut x = 0x2545_f491u32;
+    let rgb: Vec<u8> = (0..width * height * 3)
+        .map(|n| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            // Noise in half of each row, flat in the rest.
+            if n % (width * 3) < width * 3 / 2 {
+                (x & 0xff) as u8
+            } else {
+                (n / (width * 3)) as u8
+            }
+        })
+        .collect();
+    let bytes = td_png::encode_rgb8(width, height, &rgb).unwrap();
+    assert!(bytes.len() > 64 << 10);
+    let whole = decode(&bytes).unwrap();
+    for factor in [2, 4, 8] {
+        let got = td_png::decode_reduced(&UNLIMITED, &bytes, factor).unwrap();
+        assert_eq!(got, reduced(&whole, factor), "by {factor}");
+    }
+}
+
+/// An interlaced image or a factor of zero is refused as `Reduced`; the
+/// image data's own refusals are `decode`'s.
+#[test]
+fn a_reduced_decode_refuses_by_name() {
+    let reduce = |bytes: &[u8], factor| td_png::decode_reduced(&UNLIMITED, bytes, factor);
+    assert_eq!(reduce(&fixture("suite/rgb8-i.png"), 2), Err(Error::Reduced));
+    assert_eq!(reduce(&good(), 0), Err(Error::Reduced));
+    // The 2x2 frame's four pixels, averaged.
+    assert_eq!(reduce(&good(), 2).unwrap().data, vec![6, 7, 8, 255]);
+    let with = |raw: &[u8]| {
+        png(&[
+            ihdr(2, 2, 8, 2, 0),
+            chunk(b"IDAT", &zlib(raw)),
+            chunk(b"IEND", b""),
+        ])
+    };
+    let mut stream = zlib(&rgb_raw());
+    let last = stream.len() - 1;
+    stream[last] ^= 1;
+    let bad = png(&[
+        ihdr(2, 2, 8, 2, 0),
+        chunk(b"IDAT", &stream),
+        chunk(b"IEND", b""),
+    ]);
+    assert_eq!(reduce(&bad, 2), Err(Error::Adler));
+    assert_eq!(decode(&bad), Err(Error::Adler));
+    let mut long = rgb_raw();
+    long.push(0);
+    assert_eq!(reduce(&with(&long), 2), Err(Error::Length));
+    let mut short = rgb_raw();
+    short.pop();
+    assert_eq!(reduce(&with(&short), 2), Err(Error::Length));
+    let mut filtered = rgb_raw();
+    filtered[0] = 9;
+    assert_eq!(reduce(&with(&filtered), 2), Err(Error::Filter(9)));
+    // The image data's refusals, `decode`'s by name: the zlib header,
+    // a trailer cut short or followed, an index past the palette.
+    let iend = || chunk(b"IEND", b"");
+    let stream = zlib(&rgb_raw());
+    let mut cases = Vec::new();
+    for head in [[0x77, 0x01], [0x88, 0x1c], [0x78, 0x02], [0x78, 0x20]] {
+        let mut bad = stream.clone();
+        bad[..2].copy_from_slice(&head);
+        cases.push(png(&[ihdr(2, 2, 8, 2, 0), chunk(b"IDAT", &bad), iend()]));
+    }
+    cases.push(png(&[
+        ihdr(2, 2, 8, 2, 0),
+        chunk(b"IDAT", &stream[..1]),
+        iend(),
+    ]));
+    let mut cut = stream.clone();
+    cut.truncate(stream.len() - 2);
+    cases.push(png(&[ihdr(2, 2, 8, 2, 0), chunk(b"IDAT", &cut), iend()]));
+    let mut followed = stream.clone();
+    followed.push(0);
+    cases.push(png(&[
+        ihdr(2, 2, 8, 2, 0),
+        chunk(b"IDAT", &followed),
+        iend(),
+    ]));
+    cases.push(png(&[
+        ihdr(2, 2, 8, 3, 0),
+        chunk(b"PLTE", &[9, 9, 9]),
+        chunk(b"IDAT", &zlib(&[0, 0, 0, 0, 0, 1])),
+        iend(),
+    ]));
+    let expected = [
+        Error::Zlib,
+        Error::Zlib,
+        Error::Zlib,
+        Error::Zlib,
+        Error::Truncated,
+        Error::Truncated,
+        Error::Length,
+        Error::Palette,
+    ];
+    for (case, want) in cases.iter().zip(expected) {
+        assert_eq!(decode(case), Err(want.clone()));
+        assert_eq!(reduce(case, 2), Err(want));
+    }
+}
+
+/// A box past what `u32` sums hold, a 257x257 white frame reduced to
+/// one pixel by 257 or by the most a factor can be, is white.
+#[test]
+fn a_box_of_any_size_reduces_exactly() {
+    let bytes = td_png::encode_rgb8(257, 257, &[255; 257 * 257 * 3]).unwrap();
+    for factor in [257, usize::MAX] {
+        let one = td_png::decode_reduced(&UNLIMITED, &bytes, factor).unwrap();
+        assert_eq!(
+            (one.width, one.height, one.data),
+            (1, 1, vec![255; 4]),
+            "by {factor}"
+        );
+    }
+}
+
+/// Stepped from no allowance, a reduced decode is refused for its
+/// storage (`Error::Allocation`) or its inflater's tables until it is
+/// admitted, and then makes the frame an unrestricted one makes; its
+/// refusals by factor and interlacing come before any storage.
+#[test]
+fn a_reduced_decode_takes_its_storage_from_the_caller() {
+    let bytes = fixture("suite/p4.png");
+    let expected = td_png::decode_reduced(&UNLIMITED, &bytes, 3).unwrap();
+    let interlaced = fixture("suite/p4-i.png");
+    td_alloc::with_reservation_limit(0, || {
+        let none = td_alloc::Alloc::new(0);
+        assert_eq!(
+            td_png::decode_reduced(&none, &interlaced, 2),
+            Err(Error::Reduced)
+        );
+        assert_eq!(
+            td_png::decode_reduced(&none, &bytes, 0),
+            Err(Error::Reduced)
+        );
+        let mut image_refused = false;
+        let mut inflater_refused = false;
+        for attempts in 0..512 {
+            match td_png::decode_reduced(&td_alloc::Alloc::new(attempts), &bytes, 3) {
+                Err(Error::Allocation) => image_refused = true,
+                Err(Error::Inflate(td_png::InflateError::Allocation)) => inflater_refused = true,
+                Ok(image) => {
+                    assert!(image_refused && inflater_refused);
+                    assert_eq!(image, expected);
+                    return;
+                }
+                Err(other) => panic!("unexpected PNG refusal: {other:?}"),
+            }
+        }
+        panic!("the reduced decode was never admitted");
+    });
 }

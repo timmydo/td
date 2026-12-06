@@ -192,6 +192,9 @@ pub enum Error {
     Adler,
     /// A row filter type past 4.
     Filter(u8),
+    /// An interlaced image, or a factor of zero, asked of
+    /// `decode_reduced`, which reduces only rows that come in order.
+    Reduced,
 }
 
 fn name(kind: &[u8; 4]) -> &str {
@@ -220,6 +223,7 @@ impl fmt::Display for Error {
             Self::Length => f.write_str("PNG image data is not the size its header implies"),
             Self::Adler => f.write_str("PNG image data fails its Adler-32"),
             Self::Filter(kind) => write!(f, "PNG row filter {kind} not defined"),
+            Self::Reduced => f.write_str("PNG interlaced, or reduced by zero, not reduced"),
         }
     }
 }
@@ -404,6 +408,263 @@ enum Transparency {
 
 /// Decodes the stream to eight-bit RGBA.
 pub fn decode(admission: &impl td_alloc::Reservations, data: &[u8]) -> Result<Rgba8, Error> {
+    let read = read(admission, data)?;
+    let raw = inflate(admission, &read.image, read.expected)?;
+    drop(read.image);
+    expand(
+        admission,
+        &read.head,
+        &raw,
+        read.palette.as_deref(),
+        &read.transparency,
+    )
+}
+
+/// Decodes a non-interlaced stream to eight-bit RGBA reduced by `factor`
+/// on each axis, `ceil(width / factor)` by `ceil(height / factor)`: each
+/// pixel the mean of the box of up to `factor` by `factor` pixels it
+/// covers (fewer at the right and bottom edges), its colour weighted by
+/// alpha so a transparent pixel's colour does not bleed, each mean
+/// rounded to nearest. A factor of one is `decode`'s frame.
+///
+/// The inflated rows are never held: the image data is inflated through
+/// DEFLATE's 32 KiB window, each row unfiltered against the one above
+/// as it completes and summed into its output row, so beside the
+/// gathered image data it holds two rows, one output row of sums and the
+/// reduced frame. The Adler-32 and the inflated length are checked as
+/// `decode` checks them. Refused (`Error::Reduced`) for a factor of zero
+/// or an interlaced image, whose passes do not come in row order, from
+/// its header before any chunk is gathered; the zlib header is checked
+/// before any buffer is had.
+pub fn decode_reduced(
+    admission: &impl td_alloc::Reservations,
+    data: &[u8],
+    factor: usize,
+) -> Result<Rgba8, Error> {
+    // Refused before any chunk is gathered: by the factor, then by the
+    // header alone.
+    if factor == 0 || header(data)?.interlaced {
+        return Err(Error::Reduced);
+    }
+    let read = read(admission, data)?;
+    let head = &read.head;
+    // The zlib header checked before any buffer is had, as `decode`
+    // checks it before inflating.
+    let body = zlib_body(&read.image)?;
+    let axis = || Error::Axis {
+        width: head.width,
+        height: head.height,
+    };
+    let width = head.width.div_ceil(factor);
+    let height = head.height.div_ceil(factor);
+    let size = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(axis)?;
+    let len = row_bytes(head, head.width).ok_or(Error::Length)?;
+    let filled = |n: usize| -> Result<Vec<u8>, Error> {
+        td_alloc::filled_vec(admission, n, 0).map_err(|_| Error::Allocation)
+    };
+    let mut frame = filled(size)?;
+    let mut window = filled(gzip::WINDOW_BYTES)?;
+    // The row being filled, its filter byte first, and the one above.
+    let mut row = filled(len + 1)?;
+    let mut prior = filled(len)?;
+    // Each output pixel's alpha-weighted red, green and blue, their plain
+    // sums, and its alpha and pixels, over its box's rows so far: in
+    // `u64`, as a box may be the whole frame's 64 Mi pixels.
+    let mut sums: Vec<Sums> =
+        td_alloc::filled_vec(admission, width, Sums::default()).map_err(|_| Error::Allocation)?;
+
+    let channels = head.colour.channels();
+    let bpp = (channels * usize::from(head.depth)).div_ceil(8).max(1);
+    let palette = read.palette.as_deref();
+    let mut adler = Adler::new();
+    let mut at = 0usize;
+    let mut y = 0usize;
+    // A refusal met in a row, which the inflater reports as its sink's.
+    let mut refused: Option<Error> = None;
+    let mut take = |byte: u8| -> Result<(), Error> {
+        *row.get_mut(at).ok_or(Error::Length)? = byte;
+        at += 1;
+        if at < len + 1 {
+            return Ok(());
+        }
+        at = 0;
+        // A whole row, filter byte and all, as it was inflated.
+        adler.update(&row);
+        let (kind, line) = row.split_first_mut().ok_or(Error::Length)?;
+        unfilter(*kind, line, &prior, bpp)?;
+        // Each output pixel takes its span of `factor` input pixels.
+        let mut x = 0;
+        for sum in sums.iter_mut() {
+            for _ in 0..factor.min(head.width - x) {
+                let pixel = rgba(head, line, x * channels, palette, &read.transparency)?;
+                sum.add(pixel);
+                x += 1;
+            }
+        }
+        prior.copy_from_slice(line);
+        y += 1;
+        if y.is_multiple_of(factor) || y == head.height {
+            let out = (y - 1) / factor * width * 4;
+            let pixels = frame.get_mut(out..out + width * 4).ok_or(Error::Length)?;
+            let (pixels, _) = pixels.as_chunks_mut::<4>();
+            for (pixel, sum) in pixels.iter_mut().zip(sums.iter_mut()) {
+                *pixel = sum.mean();
+                *sum = Sums::default();
+            }
+        }
+        Ok(())
+    };
+    let inflated = gzip::decompress_raw_prefix_streaming(
+        admission,
+        body,
+        read.expected,
+        &mut window,
+        |byte| {
+            take(byte).map_err(|why| {
+                refused = Some(why);
+                gzip::RawError::Message("PNG row refused")
+            })
+        },
+    );
+    if let Some(why) = refused {
+        return Err(why);
+    }
+    let (consumed, produced) = inflated.map_err(|why| {
+        if matches!(why, gzip::RawError::OutputLimit(_)) {
+            Error::Length
+        } else {
+            Error::Inflate(why)
+        }
+    })?;
+    if produced != read.expected {
+        return Err(Error::Length);
+    }
+    check_trailer(body, consumed, adler.value())?;
+    Ok(Rgba8 {
+        width,
+        height,
+        data: frame,
+    })
+}
+
+/// One output pixel's sums over its box: alpha-weighted red, green and
+/// blue, their plain sums, its alpha and its pixels.
+#[derive(Clone, Copy, Default)]
+struct Sums {
+    weighted: [u64; 3],
+    plain: [u64; 3],
+    alpha: u64,
+    pixels: u64,
+}
+
+impl Sums {
+    fn add(&mut self, [r, g, b, alpha]: [u8; 4]) {
+        let weight = u64::from(alpha);
+        for ((w, p), value) in self.weighted.iter_mut().zip(&mut self.plain).zip([r, g, b]) {
+            *w += u64::from(value) * weight;
+            *p += u64::from(value);
+        }
+        self.alpha += weight;
+        self.pixels += 1;
+    }
+
+    /// The box's pixel: its colour weighted by alpha, or where it has no
+    /// alpha at all its colours' plain mean, as a whole frame keeps a
+    /// transparent pixel's colour; each mean rounded to nearest.
+    fn mean(&self) -> [u8; 4] {
+        let n = self.pixels.max(1);
+        let colour = |at: usize| -> u8 {
+            let (sum, of) = if self.alpha == 0 {
+                (self.plain.get(at).copied().unwrap_or(0), n)
+            } else {
+                (self.weighted.get(at).copied().unwrap_or(0), self.alpha)
+            };
+            ((sum + of / 2) / of) as u8
+        };
+        [
+            colour(0),
+            colour(1),
+            colour(2),
+            ((self.alpha + n / 2) / n) as u8,
+        ]
+    }
+}
+
+/// Adler-32 kept as bytes come, summed in runs short enough that neither
+/// sum passes `u32` before its reduction (zlib's NMAX).
+struct Adler {
+    s1: u32,
+    s2: u32,
+}
+
+impl Adler {
+    fn new() -> Self {
+        Self { s1: 1, s2: 0 }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        for run in data.chunks(5552) {
+            for &byte in run {
+                self.s1 += u32::from(byte);
+                self.s2 += self.s1;
+            }
+            self.s1 %= 65521;
+            self.s2 %= 65521;
+        }
+    }
+
+    fn value(&self) -> u32 {
+        (self.s2 << 16) | self.s1
+    }
+}
+
+/// The DEFLATE body of the zlib `stream` gathered from the `IDAT`s, its
+/// header checked: DEFLATE, a window of at most 32 KiB, a sound check
+/// and no preset dictionary.
+fn zlib_body(stream: &[u8]) -> Result<&[u8], Error> {
+    let cmf = *stream.first().ok_or(Error::Truncated)?;
+    let flg = *stream.get(1).ok_or(Error::Truncated)?;
+    if cmf & 0x0f != 8 || cmf >> 4 > 7 || (u16::from(cmf) * 256 + u16::from(flg)) % 31 != 0 {
+        return Err(Error::Zlib);
+    }
+    if flg & 0x20 != 0 {
+        return Err(Error::Zlib);
+    }
+    stream.get(2..).ok_or(Error::Truncated)
+}
+
+/// What follows the DEFLATE stream, which ended `consumed` bytes into
+/// `body`: exactly its Adler-32, which must be `adler`.
+fn check_trailer(body: &[u8], consumed: usize, adler: u32) -> Result<(), Error> {
+    let trailer = body.get(consumed..).ok_or(Error::Truncated)?;
+    if trailer.len() < 4 {
+        return Err(Error::Truncated);
+    }
+    if trailer.len() > 4 {
+        return Err(Error::Length);
+    }
+    if u32::from_be_bytes(four(trailer, 0)?) != adler {
+        return Err(Error::Adler);
+    }
+    Ok(())
+}
+
+/// A stream's chunks read: its header, the image data gathered from its
+/// `IDAT`s, the size it must inflate to, and its palette and `tRNS`.
+struct Read {
+    head: Header,
+    image: Vec<u8>,
+    expected: usize,
+    palette: Option<Vec<[u8; 4]>>,
+    transparency: Transparency,
+}
+
+/// Reads every chunk, checking their order and framing, and gathers the
+/// image data.
+fn read(admission: &impl td_alloc::Reservations, data: &[u8]) -> Result<Read, Error> {
     let mut chunks = Chunks::new(data)?;
     let head = read_header(&chunks.next_chunk()?.checked()?)?;
     let expected = inflated_size(&head).ok_or(Error::Axis {
@@ -490,9 +751,13 @@ pub fn decode(admission: &impl td_alloc::Reservations, data: &[u8]) -> Result<Rg
     if idat == 0 {
         return Err(Error::NoData);
     }
-    let raw = inflate(admission, &image, expected)?;
-    drop(image);
-    expand(admission, &head, &raw, palette.as_deref(), &transparency)
+    Ok(Read {
+        head,
+        image,
+        expected,
+        palette,
+        transparency,
+    })
 }
 
 /// What a `tRNS` chunk says for `head`'s colour type, a key's bits above
@@ -540,15 +805,7 @@ fn inflate(
     stream: &[u8],
     expected: usize,
 ) -> Result<Vec<u8>, Error> {
-    let cmf = *stream.first().ok_or(Error::Truncated)?;
-    let flg = *stream.get(1).ok_or(Error::Truncated)?;
-    if cmf & 0x0f != 8 || cmf >> 4 > 7 || (u16::from(cmf) * 256 + u16::from(flg)) % 31 != 0 {
-        return Err(Error::Zlib);
-    }
-    if flg & 0x20 != 0 {
-        return Err(Error::Zlib);
-    }
-    let body = stream.get(2..).ok_or(Error::Truncated)?;
+    let body = zlib_body(stream)?;
     // The inflater refuses output past its bound, so a stream that runs
     // long is refused there, by name.
     let (raw, consumed) = gzip::decompress_raw_prefix_preallocated_checked(
@@ -564,16 +821,7 @@ fn inflate(
     if raw.len() != expected {
         return Err(Error::Length);
     }
-    let trailer = body.get(consumed..).ok_or(Error::Truncated)?;
-    if trailer.len() < 4 {
-        return Err(Error::Truncated);
-    }
-    if trailer.len() > 4 {
-        return Err(Error::Length);
-    }
-    if u32::from_be_bytes(four(trailer, 0)?) != adler32(&raw) {
-        return Err(Error::Adler);
-    }
+    check_trailer(body, consumed, adler32(&raw))?;
     Ok(raw)
 }
 

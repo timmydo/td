@@ -26,6 +26,27 @@ applet's), mounted the same way; its gzip framing is unused here.
 - `decode(admission, bytes) -> Result<Rgba8, Error>` returns the whole image.
   The caller's reservation policy admits IDAT and palette storage, DEFLATE
   tables and output, scanline scratch and the final RGBA buffer.
+- `decode_reduced(admission, bytes, factor) -> Result<Rgba8, Error>` returns
+  a non-interlaced image reduced by `factor` on each axis,
+  `ceil(width / factor)` by `ceil(height / factor)`, each pixel the mean of
+  the box of up to `factor` by `factor` pixels it covers (fewer at the
+  right and bottom edges): its colour weighted by alpha, or, where the box
+  has no alpha at all, its colours' plain mean, as `decode` keeps a
+  transparent pixel's colour; each mean rounded to nearest. A factor of one
+  is `decode`'s frame. It never holds the inflated rows or the whole frame:
+  the image data inflates through td-inflate's 32 KiB window
+  (`decompress_raw_prefix_streaming`), each row unfiltered against the one
+  above as it completes and summed into its output row, so beside the
+  gathered IDAT data it holds the window, two rows, one output row of sums
+  and the reduced frame. The Adler-32 and the inflated length are checked
+  as `decode` checks them. A factor of zero or an interlaced image, whose
+  passes do not come in row order, is refused (`Error::Reduced`) from its
+  header, before any chunk is gathered; the zlib header is checked before
+  any buffer is had. The box sums are 64-bit, so a box of the whole frame
+  sums exactly. It is held
+  to the reduction of `decode`'s oracle-checked frame, computed in the
+  test from this promise, over every non-interlaced image of the suite at
+  factors 1, 2, 3, 4, 8 and 16.
 - `Rgba8`: eight-bit RGBA, rows top to bottom, no padding, alpha
   straight (not premultiplied); its fields public, `pixel` checking them
   rather than trusting them.
@@ -92,8 +113,9 @@ cut to them, since no index past them can occur.
 What it does not do, so a consumer can say so: no colour management
 (`gAMA`, `cHRM`, `sRGB`, `iCCP` and every other ancillary chunk are
 skipped, the samples taken as sRGB); an animated PNG decodes to its
-default image; and the image data is gathered and inflated whole, so
-the inflater reserves once from the header's inflated byte count. Bounds
+default image; and `decode` gathers the image data and inflates it
+whole (`decode_reduced` streams it through the window instead), so the
+inflater reserves once from the header's inflated byte count. Bounds
 up to 16 MiB round up to a power of two for reuse; larger bounds reserve
 exactly. It
 retains no geometrically grown spare capacity and needs no output-buffer
