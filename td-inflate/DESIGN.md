@@ -22,6 +22,16 @@ bounds up to 16 MiB round up to a power of two so repeated decodes reuse
 common buffer sizes; larger bounds reserve exactly. It still refuses
 output past the original bound and returns the consumed input prefix.
 The ordinary raw entry point retains incremental growth.
+`decompress_raw_prefix_streaming` holds no output at all: each byte is
+handed to the caller's sink as it is made, and only DEFLATE's history,
+`WINDOW_BYTES` (32 KiB, the furthest distance a stream may name), is
+kept, in storage the caller supplies; a shorter window is refused before
+any input is read, and a sink's refusal stops the stream with it. It is
+for a reader that consumes its output as it comes, an image's rows say,
+so they are never held whole. The
+same block loop writes to either through one private `Output` trait, a
+`Vec` growing as before or the window, so the bounds, errors and
+consumed prefix are the whole buffer's.
 The caller passes the reservation policy through each decoder, including
 gzip member aggregation, output growth and Huffman tables. Engine source
 extraction passes `Alloc::UNLIMITED`; PNG passes its caller's reservation policy into
@@ -53,6 +63,9 @@ relocated implementation. td-web, td-mail and td-news do not change.
 
 Tests retain the original stored, fixed and dynamic Huffman, malformed
 stream, checksum, output-bound, block-budget and member-budget cases.
+The streaming reader is held to the whole buffer's bytes, consumed
+prefix and output-bound error, over a stream whose history wraps its
+window at the furthest distance (`src/lib.rs`, outside the mounted file).
 Zlib tests cover framing, dictionary refusal, checksum, trailing bytes,
 empty output and every truncated prefix. Fetch-service loopback tests
 exercise negotiation and framing through the actual HTTP reader. PNG's

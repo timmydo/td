@@ -1905,7 +1905,7 @@ td-image-transfer/src/transfer.rs	unchecked-growth-or-clone	10
 td-inflate/src/gzip.rs	allocating-conversion	22
 td-inflate/src/gzip.rs	allocation-macro	14
 td-inflate/src/gzip.rs	heap-owner	1
-td-inflate/src/gzip.rs	unchecked-growth-or-clone	6
+td-inflate/src/gzip.rs	unchecked-growth-or-clone	5
 td-init/src/bootmenu.rs	allocating-conversion	4
 td-init/src/bootmenu.rs	allocation-macro	6
 td-init/src/bootmenu.rs	heap-owner	1

@@ -355,7 +355,7 @@ fn parse_gzip_header(input: &[u8], start: usize) -> Result<usize, String> {
 fn inflate(
     admission: &impl allocation::Reservations,
     bits: &mut BitReader<'_>,
-    out: &mut Vec<u8>,
+    out: &mut impl Output,
     max_output_bytes: usize,
     max_blocks: usize,
 ) -> Result<usize, RawError> {
@@ -397,7 +397,7 @@ fn inflate(
 fn inflate_stored(
     admission: &impl allocation::Reservations,
     bits: &mut BitReader<'_>,
-    out: &mut Vec<u8>,
+    out: &mut impl Output,
     max_output_bytes: usize,
 ) -> Result<(), RawError> {
     bits.align_to_byte();
@@ -418,7 +418,7 @@ fn inflate_stored(
 fn inflate_huffman(
     admission: &impl allocation::Reservations,
     bits: &mut BitReader<'_>,
-    out: &mut Vec<u8>,
+    out: &mut impl Output,
     lit: &Huffman,
     dist: &Huffman,
     max_output_bytes: usize,
@@ -598,47 +598,155 @@ fn decode_distance(sym: u16, bits: &mut BitReader<'_>) -> Result<usize, RawError
     Ok(base + usize::from(bits.read_bits(extra)?))
 }
 
+/// DEFLATE's history: no distance reaches further back.
+pub const WINDOW_BYTES: usize = 32 * 1024;
+
+/// Where inflation writes: a whole buffer, or a window that keeps only
+/// DEFLATE's history and hands each byte on as it is made.
+trait Output {
+    /// The bytes made so far.
+    fn produced(&self) -> usize;
+    /// Room for `len` more, before they are put.
+    fn make_room(
+        &mut self,
+        admission: &impl allocation::Reservations,
+        len: usize,
+    ) -> Result<(), RawError>;
+    fn put(&mut self, byte: u8) -> Result<(), RawError>;
+    /// The byte made `distance` before the next.
+    fn back(&self, distance: usize) -> Option<u8>;
+}
+
+impl Output for Vec<u8> {
+    fn produced(&self) -> usize {
+        self.len()
+    }
+    fn make_room(
+        &mut self,
+        admission: &impl allocation::Reservations,
+        len: usize,
+    ) -> Result<(), RawError> {
+        allocation::reserve_vec(admission, self, len).map_err(|_| RawError::Allocation)
+    }
+    fn put(&mut self, byte: u8) -> Result<(), RawError> {
+        self.push(byte);
+        Ok(())
+    }
+    fn back(&self, distance: usize) -> Option<u8> {
+        self.get(self.len().checked_sub(distance)?).copied()
+    }
+}
+
+/// The caller's `ring`, `WINDOW_BYTES` of it, holding the history, and
+/// `sink` taking each byte as it is made.
+struct Window<'r, F> {
+    ring: &'r mut [u8],
+    produced: usize,
+    sink: F,
+}
+
+impl<F: FnMut(u8) -> Result<(), RawError>> Output for Window<'_, F> {
+    fn produced(&self) -> usize {
+        self.produced
+    }
+    fn make_room(&mut self, _: &impl allocation::Reservations, _: usize) -> Result<(), RawError> {
+        Ok(())
+    }
+    fn put(&mut self, byte: u8) -> Result<(), RawError> {
+        let slot = self
+            .ring
+            .get_mut(self.produced % WINDOW_BYTES)
+            .ok_or(RawError::Message("DEFLATE window too short"))?;
+        *slot = byte;
+        self.produced = self
+            .produced
+            .checked_add(1)
+            .ok_or(RawError::Message("DEFLATE output length overflow"))?;
+        (self.sink)(byte)
+    }
+    fn back(&self, distance: usize) -> Option<u8> {
+        if distance == 0 || distance > WINDOW_BYTES {
+            return None;
+        }
+        let at = self.produced.checked_sub(distance)?;
+        self.ring.get(at % WINDOW_BYTES).copied()
+    }
+}
+
+/// Inflate one raw DEFLATE stream at the beginning of `input`, as
+/// `decompress_raw_prefix_checked` does, holding no output: each byte is
+/// handed to `sink` as it is made, and only DEFLATE's history is kept, in
+/// the caller's `window` of at least `WINDOW_BYTES`. A `sink` refusal
+/// stops the stream with it. Returns the input consumed and the bytes
+/// made.
+pub fn decompress_raw_prefix_streaming(
+    admission: &impl allocation::Reservations,
+    input: &[u8],
+    max_output_bytes: usize,
+    window: &mut [u8],
+    sink: impl FnMut(u8) -> Result<(), RawError>,
+) -> Result<(usize, usize), RawError> {
+    let ring = window
+        .get_mut(..WINDOW_BYTES)
+        .ok_or(RawError::Message("DEFLATE window too short"))?;
+    if input.len() as u128 > u128::from(MAX_GZIP_INPUT_BYTES) {
+        return Err(RawError::Message("raw DEFLATE input exceeds its limit"));
+    }
+    if input.is_empty() {
+        return Err(RawError::Message("empty raw DEFLATE stream"));
+    }
+    let mut out = Window {
+        ring,
+        produced: 0,
+        sink,
+    };
+    let mut bits = BitReader::new(input);
+    inflate(
+        admission,
+        &mut bits,
+        &mut out,
+        max_output_bytes,
+        MAX_DEFLATE_BLOCKS,
+    )?;
+    Ok((bits.byte_position(), out.produced))
+}
+
 fn push_output(
     admission: &impl allocation::Reservations,
-    out: &mut Vec<u8>,
+    out: &mut impl Output,
     byte: u8,
     max_output_bytes: usize,
 ) -> Result<(), RawError> {
-    if out.len() >= max_output_bytes {
+    if out.produced() >= max_output_bytes {
         return Err(output_limit_error(max_output_bytes));
     }
-    allocation::reserve_vec(admission, out, 1).map_err(|_| RawError::Allocation)?;
-    out.push(byte);
-    Ok(())
+    out.make_room(admission, 1)?;
+    out.put(byte)
 }
 
 fn copy_match(
     admission: &impl allocation::Reservations,
-    out: &mut Vec<u8>,
+    out: &mut impl Output,
     distance: usize,
     len: usize,
     max_output_bytes: usize,
 ) -> Result<(), RawError> {
-    if distance == 0 || distance > out.len() {
+    if distance == 0 || distance > out.produced() {
         return Err(RawError::Value("invalid DEFLATE distance", distance));
     }
     let new_len = out
-        .len()
+        .produced()
         .checked_add(len)
         .ok_or(RawError::Message("DEFLATE output length overflow"))?;
     if new_len > max_output_bytes {
         return Err(output_limit_error(max_output_bytes));
     }
-    allocation::reserve_vec(admission, out, len).map_err(|_| RawError::Allocation)?;
+    out.make_room(admission, len)?;
     for _ in 0..len {
-        let src = out
-            .len()
-            .checked_sub(distance)
-            .ok_or(RawError::Message("DEFLATE copy distance underflow"))?;
-        let b = *out
-            .get(src)
+        let b = out
+            .back(distance)
             .ok_or(RawError::Message("DEFLATE copy source out of bounds"))?;
-        out.push(b);
+        out.put(b)?;
     }
     Ok(())
 }
