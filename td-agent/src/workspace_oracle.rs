@@ -264,21 +264,6 @@ fn exercise(
     let wb = crate::workspace::Workspace::Directory(PathBuf::from(path(second)?));
     let (ca, _) = Conversation::create(state, a, Role::Conversation, Some(wa), Duration::ZERO)?;
     let (cb, _) = Conversation::create(state, b, Role::Conversation, Some(wb), Duration::ZERO)?;
-    // Reopen one conversation from the pre-account layout, including all
-    // private scratch roots. The other starts with no legacy data.
-    let legacy = crate::workspace::jail_dir(state, a);
-    td_fs::private_dir(&legacy).map_err(error)?;
-    for tree in [
-        "home",
-        "runtime/tmp",
-        "runtime/var-tmp",
-        "runtime/shm",
-        "runtime/run",
-    ] {
-        let tree = joined(&legacy, tree)?;
-        fs::create_dir_all(&tree).map_err(error)?;
-        fs::write(joined(&tree, "upgrade-marker")?, b"old-private-state").map_err(error)?;
-    }
     let wa = ca
         .meta()
         .workspace
@@ -302,8 +287,8 @@ fn exercise(
         aa.name() != ab.name(),
         "two conversations shared an account",
     )?;
-    let ua = probe(&mut ba, first, second, secret, "upgrade")?;
-    let ub = probe(&mut bb, second, first, secret, "check")?;
+    let ua = probe(&mut ba, first, second, secret, "fresh")?;
+    let ub = probe(&mut bb, second, first, secret, "fresh")?;
     need(ua != ub, "two slots launched as the same uid")?;
     need(
         fs::metadata(joined(first, "probe")?).map_err(error)?.uid() == 1000,
@@ -312,6 +297,10 @@ fn exercise(
     let again =
         crate::workspace_slot::ensure(state, a)?.ok_or_else(|| error("lost persistent slot"))?;
     need(again == aa, "reopening a conversation changed its account")?;
+    need(
+        probe(&mut ba, first, second, secret, "reopen")? == ua,
+        "reopened slot changed its ledger uid",
+    )?;
 
     // An entry which ignores its channel must end when that channel is
     // closed, independently of the tool host's cooperative cancellation.
@@ -464,7 +453,7 @@ pub fn inside(args: &[String]) -> Result<(), String> {
                 std::thread::park();
             }
         }
-        [mode, own, other, secret] if mode == "check" || mode == "fresh" || mode == "upgrade" => {
+        [mode, own, other, secret] if mode == "fresh" || mode == "reopen" => {
             let uid = fs::metadata("/proc/self").map_err(error)?.uid();
             need(
                 (98304..=131071).contains(&uid),
@@ -483,26 +472,22 @@ pub fn inside(args: &[String]) -> Result<(), String> {
                 PathBuf::from("/dev/shm/oracle-marker"),
                 PathBuf::from("/run/oracle-marker"),
             ] {
-                let imported = joined(
-                    marker
-                        .parent()
-                        .ok_or_else(|| error("marker has no parent"))?,
-                    "upgrade-marker",
-                )?;
-                if mode == "upgrade" {
-                    need(
-                        fs::read(&imported).map_err(error)? == b"old-private-state",
-                        "old private data was not imported",
-                    )?;
-                }
                 if mode == "fresh" {
                     need(
-                        !marker.try_exists().map_err(error)?
-                            && !imported.try_exists().map_err(error)?,
-                        "slot was reused with old home or scratch contents",
+                        !marker.try_exists().map_err(error)?,
+                        "fresh slot contains old home or scratch contents",
+                    )?;
+                    fs::write(marker, b"private").map_err(error)?;
+                } else {
+                    let mut contents = [0; 7];
+                    fs::File::open(marker)
+                        .and_then(|mut file| file.read_exact(&mut contents))
+                        .map_err(error)?;
+                    need(
+                        &contents == b"private",
+                        "reopening lost private home or scratch contents",
                     )?;
                 }
-                fs::write(marker, b"private").map_err(error)?;
             }
             fs::write(
                 joined(Path::new(own), "probe")?,

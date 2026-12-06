@@ -452,24 +452,8 @@ pub fn ensure(state: &StateDir, id: &Id) -> Result<Option<Account>, String> {
     let owner = owner(&admission, state, id).map_err(failed)?;
     let service = Root::default();
     let name = acquire(&admission, &pool, &owner, &service).map_err(failed)?;
-    let account = Account { name, home };
-    initialize(
-        &admission,
-        &pool,
-        &owner,
-        account.name(),
-        &service,
-        || {
-            crate::workspace_upgrade::prepare(
-                &account,
-                &account.home,
-                &crate::workspace::jail_dir(state, id),
-            )
-        },
-        || crate::workspace_upgrade::finish(&crate::workspace::jail_dir(state, id)),
-    )
-    .map_err(failed)?;
-    Ok(Some(account))
+    initialize(&admission, &pool, &owner, &name, &service).map_err(failed)?;
+    Ok(Some(Account { name, home }))
 }
 
 fn ready(admission: &impl td_alloc::Reservations, pool: &Path, name: &str) -> io::Result<PathBuf> {
@@ -482,8 +466,6 @@ fn initialize(
     owner: &Path,
     name: &str,
     service: &impl Service,
-    import: impl FnOnce() -> io::Result<()>,
-    finish: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     let _lock = lock(admission, pool)?;
     if claim(&joined_in(admission, pool, name)?, owner)? != Some(true) {
@@ -493,21 +475,18 @@ fn initialize(
     }
     let ready = ready(admission, pool, name)?;
     if claim(&ready, owner)? == Some(true) {
-        return finish();
+        return Ok(());
     }
     let slot = Slot::parse(name)?;
     let mut reply = Vec::new();
-    // No entry is launched before this receipt. A crashed partial import
-    // must start from an empty account; never merge it with a retry.
+    // Only a slot without its owner's ready receipt may be reset.
     service.delete(admission, slot, &mut reply)?;
     if service.create(admission, slot, &mut reply)? == Created::Held {
         return Err(io::Error::other(
             "workspace account was occupied during initialization",
         ));
     }
-    import()?;
-    td_fs::replace(&ready, owner.as_os_str().as_bytes(), 0o600)?;
-    finish()
+    td_fs::replace(&ready, owner.as_os_str().as_bytes(), 0o600)
 }
 
 fn release(
@@ -557,7 +536,7 @@ pub fn delete(state: &StateDir, id: &Id) -> Result<(), String> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::panic)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use super::*;
@@ -624,15 +603,7 @@ mod tests {
         td_alloc::with_reservation_limit(0, || -> io::Result<()> {
             let name = acquire(&td_alloc::Alloc::new(16), &pool, owner, &service)?;
             assert_eq!(name, "agent-960");
-            initialize(
-                &td_alloc::Alloc::new(24),
-                &pool,
-                owner,
-                &name,
-                &service,
-                || Ok(()),
-                || Ok(()),
-            )?;
+            initialize(&td_alloc::Alloc::new(24), &pool, owner, &name, &service)?;
             service.deleted.borrow_mut().clear();
             for attempts in 0..24 {
                 match release(&td_alloc::Alloc::new(attempts), &pool, owner, &service) {
@@ -774,45 +745,30 @@ mod tests {
     }
 
     #[test]
-    fn initialization_retries_partial_import_but_not_a_finished_copy() {
-        let dir = td_fs::TempDir::new("agent-slot-import").unwrap();
-        let pool = dir.path().join("pool");
+    fn initialization_retries_a_refused_reset_and_preserves_a_ready_slot() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("agent-slot-init")?;
+        let pool = dir.join("pool");
         let owner = Path::new("/state/conversations/one");
         let service = Fake::default();
-        let name = acquire(&UNLIMITED, &pool, owner, &service).unwrap();
-        assert!(initialize(
-            &UNLIMITED,
-            &pool,
-            owner,
-            &name,
-            &service,
-            || Err(io::Error::other("copy failed")),
-            || Ok(())
-        )
-        .is_err());
-        assert!(initialize(
-            &UNLIMITED,
-            &pool,
-            owner,
-            &name,
-            &service,
-            || Ok(()),
-            || Err(io::Error::other("crash before conversation receipt"))
-        )
-        .is_err());
-        initialize(
-            &UNLIMITED,
-            &pool,
-            owner,
-            &name,
-            &service,
-            || panic!("completed copy must not be reset"),
-            || Ok(()),
-        )
-        .unwrap();
-        assert_eq!(service.deleted.borrow().len(), 2);
-        release(&UNLIMITED, &pool, owner, &service).unwrap();
-        assert!(!ready(&UNLIMITED, &pool, &name).unwrap().exists());
+        let name = acquire(&UNLIMITED, &pool, owner, &service)?;
+        let receipt = ready(&UNLIMITED, &pool, &name)?;
+
+        service.fail.set(true);
+        assert!(initialize(&UNLIMITED, &pool, owner, &name, &service).is_err());
+        assert!(!receipt.try_exists()?);
+
+        service.fail.set(false);
+        initialize(&UNLIMITED, &pool, owner, &name, &service)?;
+        assert_eq!(claim(&receipt, owner)?, Some(true));
+
+        service.fail.set(true);
+        initialize(&UNLIMITED, &pool, owner, &name, &service)?;
+        assert_eq!(*service.deleted.borrow(), [name.as_str()]);
+
+        service.fail.set(false);
+        release(&UNLIMITED, &pool, owner, &service)?;
+        assert!(!receipt.try_exists()?);
+        Ok(())
     }
     #[test]
     fn reservations_survive_failures_and_separate_state_directories() {

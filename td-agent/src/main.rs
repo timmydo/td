@@ -234,9 +234,6 @@ fn main() -> ExitCode {
         Some((first, rest)) if first == "review" => td_agent::review::run(rest),
         Some((first, rest)) if first == "calibrate" => td_agent::calibrate::run(rest),
         Some((first, [])) if first == "workspace-oracle" => td_agent::workspace_oracle::run(),
-        Some((first, rest)) if first == "workspace-import" => {
-            td_agent::workspace_upgrade::inside(rest)
-        }
         Some((first, rest)) if first == "workspace-probe" => {
             td_agent::workspace_oracle::inside(rest)
         }

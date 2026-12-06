@@ -4476,25 +4476,12 @@ transport reserves the bounded reply before dispatch. Each pool scan or
 reset reuses one reply buffer across its requests, including the held-slot
 response to creation. Known refusal words survive diagnostic exhaustion.
 
-Before any tools start, initialization records `ready-agent-N` in the
-locked pool. A missing receipt means the account has never been exposed:
-root empties and recreates it before retrying a partial initialization.
-Existing conversations copy their old `jail/ID/home` and four `runtime/`
-trees into a private temporary directory below the human's home. One
-ordinary read grant lets a native development account instance import that snapshot
-into its own home and scratch. Each source directory is fd-pinned, and
-files are opened without following symlinks; symlinks retain their bytes.
-The copy retains file bytes and ordinary permission bits, not hard-link
-identity, timestamps or privileged mode bits. Absolute paths embedded in
-files or links are not rewritten. Dead sockets are omitted; other special
-files refuse with the originals retained. Each copy is bounded by 250000
-entries, 64 directory levels and 64 GiB, and the import has a ten-minute
-socket wait. Failure refuses launch and retains the originals for recovery.
-A successful copy is synced before the pool receipt, then the conversation's
-`jail/ID/account-imported` receipt is synced. A crash between receipts
-finishes the second without resetting the copied account. Later slot reuse
-never imports the old backups again. Originals remain until conversation
-deletion; the temporary grant tree is removed after the import ends.
+Before any tools start, initialization checks the slot reservation under
+the pool lock. If the owner already has a matching `ready-agent-N`
+receipt, its home and scratch are ready for reuse. Otherwise root empties
+and recreates the claimed account before td-agent writes the owner's
+receipt. An interrupted initialization can retry before any tool receives
+the account.
 
 Deletion renames the conversation to its tombstone first, asks root to end
 and empty its slot, then removes the reservation. A refusal retains the
@@ -4520,8 +4507,8 @@ The image's `agent-workspace-evidence` unit runs `workspace-oracle` as the
 human, only under `td.autotest=1`. With no model or API key it creates two
 real directory conversations and drives `Bench`'s MCP/program path. It
 checks distinct workload uids, idmapped writes owned by the human outside,
-ungranted directory and world-readable-file refusal, old-layout home and
-scratch import, persistent reservation,
+ungranted directory and world-readable-file refusal, persistence of the
+reservation and private files across reopening,
 a nonreading entry ended on client disconnect, and reuse of an emptied
 home and all four scratch directories. It deletes its conversations and
 also stages both a CLI source repository and the GUI's bare `/review`
