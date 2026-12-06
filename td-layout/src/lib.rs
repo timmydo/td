@@ -560,6 +560,10 @@ impl<'d> StyledDocument<'d> {
                         // An inline drawing, the only SVG element td-dom
                         // projects: replaced, its subtree its picture's.
                         Some(("img", _) | ("svg", Namespace::Svg)) => BoxKind::Image,
+                        // A form control: replaced, its size and what it
+                        // shows the caller's, its subtree (a select's
+                        // options, a textarea's text) laid as none.
+                        Some(("input" | "select" | "textarea", Namespace::Html)) => BoxKind::Image,
                         Some(("br", _)) => BoxKind::Break,
                         _ if keyword(computed, Property::Display) == "inline" => BoxKind::Inline,
                         _ => BoxKind::Block,

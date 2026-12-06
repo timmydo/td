@@ -1,0 +1,619 @@
+//! Form controls as a page lays and paints them (td-web/DESIGN.md §10,
+//! "Form controls"): an `input`, a `select` and a `textarea` are replaced
+//! boxes (td-layout), each sized here from its attributes and the page's
+//! font, and painted in the state the markup gives it, its value or
+//! placeholder, a box checked, an option chosen.
+
+use td_css::ComputedStyle;
+use td_html::document::{Document, Namespace, NodeId};
+use td_layout::block::IntrinsicSize;
+use td_layout::inline::{FontMetrics, UNIT};
+
+/// The widest `size`, `cols` and `rows` a control is laid at.
+const MAX_CHARACTERS: u32 = 1000;
+/// The most of a select's children and its groups' children looked at,
+/// options or not, and of an option's children: work bounded however
+/// many nodes a page puts there.
+const MAX_SELECT_NODES: usize = 1024;
+const MAX_OPTION_NODES: usize = 64;
+/// The most scalars of a label or a value measured or painted.
+pub const MAX_LABEL: usize = 256;
+/// The most scalars of an option's text read for its label, white space
+/// that collapses to nothing among them.
+const MAX_LABEL_SCAN: usize = 4 * MAX_LABEL;
+/// A field's border and its padding across and down, in CSS px.
+pub const BORDER: u32 = 1;
+pub const FIELD_PADDING: (u32, u32) = (2, 1);
+pub const BUTTON_PADDING: (u32, u32) = (6, 1);
+/// A check box's or radio button's side, and a select's arrow's room.
+pub const CHECK: u32 = 13;
+pub const ARROW: u32 = 16;
+
+/// What a control shows, as its markup gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Control<'a> {
+    /// A one-line field: its value, else its placeholder, `size`
+    /// characters wide; a password's value shown as bullets.
+    Field {
+        value: &'a str,
+        placeholder: &'a str,
+        size: u32,
+        masked: bool,
+    },
+    /// A check box or radio button.
+    Check { radio: bool, checked: bool },
+    /// A button `input`: its label.
+    Button { label: &'a str },
+    /// A drop-down list: the option it shows, if any.
+    Select { chosen: Option<NodeId> },
+    /// A text area: its text, else its placeholder, `cols` wide and
+    /// `rows` high.
+    Area {
+        text: &'a str,
+        placeholder: &'a str,
+        cols: u32,
+        rows: u32,
+    },
+}
+
+/// The control `node` is, if it is one td-layout lays as replaced.
+pub fn control(document: &Document, node: NodeId) -> Option<Control<'_>> {
+    let element = document.node(node)?.element()?;
+    if element.namespace != Namespace::Html {
+        return None;
+    }
+    let attribute = |name| element.attribute(name).unwrap_or("");
+    match element.name.as_str() {
+        "input" => {
+            // An enumerated attribute, matched in any case and never
+            // trimmed: ` hidden ` is no type, so a text field.
+            let kind = attribute("type");
+            let is = |name: &str| kind.eq_ignore_ascii_case(name);
+            let button = |fallback| Control::Button {
+                label: element.attribute("value").unwrap_or(fallback),
+            };
+            Some(if is("checkbox") || is("radio") {
+                Control::Check {
+                    radio: is("radio"),
+                    checked: element.attribute("checked").is_some(),
+                }
+            } else if is("submit") {
+                button("Submit")
+            } else if is("reset") {
+                button("Reset")
+            } else if is("button") {
+                button("")
+            } else if is("image") {
+                Control::Button {
+                    label: element
+                        .attribute("alt")
+                        .or(element.attribute("value"))
+                        .unwrap_or("Submit"),
+                }
+            } else if is("file") {
+                Control::Button {
+                    label: "Choose file",
+                }
+            } else if is("hidden") {
+                return None;
+            } else {
+                Control::Field {
+                    value: attribute("value"),
+                    placeholder: attribute("placeholder"),
+                    size: count(element.attribute("size"), 20),
+                    masked: is("password"),
+                }
+            })
+        }
+        "select" => Some(Control::Select {
+            chosen: chosen(document, node),
+        }),
+        "textarea" => Some(Control::Area {
+            text: document
+                .children(node)
+                .find_map(|(_, child)| child.text())
+                .unwrap_or(""),
+            placeholder: attribute("placeholder"),
+            cols: count(element.attribute("cols"), 20),
+            rows: count(element.attribute("rows"), 2),
+        }),
+        _ => None,
+    }
+}
+
+/// A positive integer attribute, within `MAX_CHARACTERS`, else `default`
+/// (HTML's rules for parsing non-negative integers: leading white space
+/// and a `+` skipped, digits up to anything else, zero refused here).
+fn count(value: Option<&str>, default: u32) -> u32 {
+    let Some(value) = value else {
+        return default;
+    };
+    let rest = value.trim_start_matches([' ', '\t', '\n', '\x0c', '\r']);
+    let digits = rest.strip_prefix('+').unwrap_or(rest);
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    match digits.get(..end).filter(|d| !d.is_empty()) {
+        None => default,
+        // Past `u32`, as past the bound, the bound.
+        Some(d) => match d.parse::<u32>() {
+            Ok(0) => default,
+            Ok(n) => n.min(MAX_CHARACTERS),
+            Err(_) => MAX_CHARACTERS,
+        },
+    }
+}
+
+/// Whether `id` is an HTML element named `name`.
+fn named(document: &Document, id: NodeId, name: &str) -> bool {
+    document
+        .node(id)
+        .and_then(|n| n.element())
+        .is_some_and(|e| e.namespace == Namespace::Html && e.name == name)
+}
+
+/// Whether `id` has the attribute `name`.
+fn has(document: &Document, id: NodeId, name: &str) -> bool {
+    document
+        .node(id)
+        .and_then(|n| n.element())
+        .is_some_and(|e| e.attribute(name).is_some())
+}
+
+/// Each option of select `node`, its own and its groups', in order, with
+/// whether its group is disabled; at most `MAX_SELECT_NODES` nodes looked
+/// at, options or not.
+fn options(document: &Document, node: NodeId) -> impl Iterator<Item = (NodeId, bool)> + '_ {
+    document
+        .children(node)
+        .flat_map(move |(id, _)| {
+            let group = named(document, id, "optgroup");
+            // A group is yielded too, so it counts against the bound,
+            // then passed by as no option.
+            let own = core::iter::once((id, false));
+            let disabled = group && has(document, id, "disabled");
+            let grouped = group
+                .then(|| {
+                    document
+                        .children(id)
+                        .map(move |(child, _)| (child, disabled))
+                })
+                .into_iter()
+                .flatten();
+            own.chain(grouped)
+        })
+        .take(MAX_SELECT_NODES)
+        .filter(move |&(id, _)| named(document, id, "option"))
+}
+
+/// The option a select shows: the last marked `selected`, else the first
+/// not disabled, itself or by its group (HTML §4.10.7's selectedness for
+/// a drop-down box), else none.
+fn chosen(document: &Document, node: NodeId) -> Option<NodeId> {
+    let (mut selected, mut enabled) = (None, None);
+    for (id, group) in options(document, node) {
+        if has(document, id, "selected") {
+            selected = Some(id);
+        } else if enabled.is_none() && !group && !has(document, id, "disabled") {
+            enabled = Some(id);
+        }
+    }
+    selected.or(enabled)
+}
+
+/// An option's label as scalars: its `label` attribute as written when
+/// it is not empty, else its text (its text children, comments passed
+/// by), its ASCII white space stripped and collapsed to single spaces
+/// (HTML §4.10.10). At most `MAX_LABEL`.
+pub fn label(document: &Document, option: NodeId) -> impl Iterator<Item = char> + '_ {
+    let written = document
+        .node(option)
+        .and_then(|n| n.element())
+        .and_then(|e| e.attribute("label"))
+        .filter(|label| !label.is_empty());
+    let text = written.is_none().then(|| {
+        Collapsed::new(
+            document
+                .children(option)
+                .take(MAX_OPTION_NODES)
+                .filter_map(|(_, child)| child.text())
+                .flat_map(str::chars)
+                .take(MAX_LABEL_SCAN),
+        )
+    });
+    written
+        .into_iter()
+        .flat_map(str::chars)
+        .chain(text.into_iter().flatten())
+        .take(MAX_LABEL)
+}
+
+/// Scalars with ASCII white space stripped from both ends and each run of
+/// it within made one space.
+struct Collapsed<I> {
+    inner: I,
+    /// A space owed before the next scalar that is not one.
+    owed: bool,
+    /// Some scalar has been given: a leading run is not owed.
+    begun: bool,
+    /// A scalar read past a run, given after its space.
+    next: Option<char>,
+}
+
+impl<I: Iterator<Item = char>> Collapsed<I> {
+    fn new(inner: I) -> Self {
+        Self {
+            inner,
+            owed: false,
+            begun: false,
+            next: None,
+        }
+    }
+}
+
+impl<I: Iterator<Item = char>> Iterator for Collapsed<I> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        if let Some(c) = self.next.take() {
+            return Some(c);
+        }
+        loop {
+            let c = self.inner.next()?;
+            if c.is_ascii_whitespace() {
+                self.owed = self.begun;
+                continue;
+            }
+            self.begun = true;
+            if core::mem::take(&mut self.owed) {
+                self.next = Some(c);
+                return Some(' ');
+            }
+            return Some(c);
+        }
+    }
+}
+
+/// The width of `scalars` in `style`'s font, in 1/64 CSS px: the first
+/// `MAX_LABEL` taken, then control characters passed by, as `paint`
+/// draws them.
+pub fn width(
+    measure: &mut dyn FontMetrics,
+    style: &ComputedStyle,
+    scalars: impl Iterator<Item = char>,
+) -> u32 {
+    scalars
+        .take(MAX_LABEL)
+        .filter(|c| !c.is_control())
+        .fold(0u32, |sum, c| sum.saturating_add(measure.advance(style, c)))
+}
+
+/// CSS px in 1/64.
+const fn units(px: u32) -> u32 {
+    px * UNIT
+}
+
+/// The baseline of a one-line control's text below the top of its box,
+/// in 1/64 CSS px, its line centred down its content: what td-layout
+/// aligns it by.
+pub fn baseline(padding: (u32, u32), line: u32, ascent: u32, height: u32) -> u32 {
+    let inset = units(BORDER + padding.1);
+    let room = height.saturating_sub(2 * inset);
+    inset + room.saturating_sub(line) / 2 + ascent
+}
+
+/// `control`'s intrinsic size, its border and padding within it, in
+/// `style`'s font; a select's as wide as its widest option.
+pub fn intrinsic(
+    control: &Control<'_>,
+    document: &Document,
+    node: NodeId,
+    measure: &mut dyn FontMetrics,
+    style: &ComputedStyle,
+) -> IntrinsicSize {
+    let line = measure.line(style).height;
+    let digit = measure.advance(style, '0');
+    let framed = |inner_width: u32, inner_height: u32, padding: (u32, u32)| IntrinsicSize {
+        width: Some(inner_width.saturating_add(units(2 * (BORDER + padding.0)))),
+        height: Some(inner_height.saturating_add(units(2 * (BORDER + padding.1)))),
+        ratio: None,
+    };
+    match *control {
+        Control::Field { size, .. } => framed(digit.saturating_mul(size), line, FIELD_PADDING),
+        Control::Check { .. } => IntrinsicSize {
+            width: Some(units(CHECK)),
+            height: Some(units(CHECK)),
+            ratio: None,
+        },
+        Control::Button { label } => {
+            framed(width(measure, style, label.chars()), line, BUTTON_PADDING)
+        }
+        Control::Select { .. } => {
+            let widest = options(document, node)
+                .map(|(option, _)| width(measure, style, label(document, option)))
+                .max()
+                .unwrap_or(0);
+            framed(widest.saturating_add(units(ARROW)), line, FIELD_PADDING)
+        }
+        Control::Area { cols, rows, .. } => framed(
+            digit.saturating_mul(cols),
+            line.saturating_mul(rows),
+            FIELD_PADDING,
+        ),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn first(html: &str, name: &str) -> (td_html::document::Document, NodeId) {
+        let document = td_html::document::parse(html).unwrap();
+        let node = document
+            .nodes()
+            .find(|(_, n)| n.element().is_some_and(|e| e.name == name))
+            .map(|(id, _)| id)
+            .unwrap();
+        (document, node)
+    }
+
+    fn of(html: &str, name: &str) -> Option<String> {
+        let (document, node) = first(html, name);
+        control(&document, node).map(|c| format!("{c:?}"))
+    }
+
+    #[test]
+    fn each_input_type_is_its_control() {
+        let field = |value: &str, placeholder: &str, size, masked| {
+            Some(format!(
+                "{:?}",
+                Control::Field {
+                    value,
+                    placeholder,
+                    size,
+                    masked
+                }
+            ))
+        };
+        assert_eq!(
+            of("<input value=v placeholder=p>", "input"),
+            field("v", "p", 20, false)
+        );
+        assert_eq!(
+            of("<input type=PassWord size=8>", "input"),
+            field("", "", 8, true)
+        );
+        assert_eq!(
+            of("<input type=whatever size=0>", "input"),
+            field("", "", 20, false)
+        );
+        assert_eq!(
+            of("<input type=search size=' +5x'>", "input"),
+            field("", "", 5, false)
+        );
+        assert_eq!(
+            of("<input type=text size=99999>", "input"),
+            field("", "", MAX_CHARACTERS, false)
+        );
+        assert_eq!(
+            of("<input size=99999999999999>", "input"),
+            field("", "", MAX_CHARACTERS, false)
+        );
+        assert_eq!(of("<input size=-3>", "input"), field("", "", 20, false));
+        // Never trimmed: no type, so a field, not hidden.
+        assert_eq!(
+            of("<input type=' hidden ' value=v>", "input"),
+            field("v", "", 20, false)
+        );
+        let check = |radio, checked| Some(format!("{:?}", Control::Check { radio, checked }));
+        assert_eq!(
+            of("<input type=checkbox checked>", "input"),
+            check(false, true)
+        );
+        assert_eq!(of("<input type=radio>", "input"), check(true, false));
+        let button = |label| Some(format!("{:?}", Control::Button { label }));
+        assert_eq!(of("<input type=submit>", "input"), button("Submit"));
+        assert_eq!(of("<input type=submit value=Go>", "input"), button("Go"));
+        assert_eq!(of("<input type=reset>", "input"), button("Reset"));
+        assert_eq!(of("<input type=button>", "input"), button(""));
+        assert_eq!(
+            of("<input type=image alt=Search>", "input"),
+            button("Search")
+        );
+        assert_eq!(of("<input type=file>", "input"), button("Choose file"));
+        assert_eq!(of("<input type=hidden value=x>", "input"), None);
+        assert_eq!(of("<p>not one</p>", "p"), None);
+    }
+
+    /// The label of the option a select shows, if any.
+    fn shown(html: &str) -> Option<String> {
+        let (document, node) = first(html, "select");
+        match control(&document, node) {
+            Some(Control::Select { chosen }) => chosen.map(|id| label(&document, id).collect()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_select_shows_the_last_option_marked_selected_else_its_first_enabled() {
+        assert_eq!(
+            shown("<select><option> one <option>two</select>").as_deref(),
+            Some("one")
+        );
+        assert_eq!(
+            shown(
+                "<select><optgroup label=g><option>a<option selected>b</optgroup>\
+                 <option selected label=' C '>c</select>"
+            )
+            .as_deref(),
+            Some(" C "),
+            "a label as written"
+        );
+        assert_eq!(
+            shown("<select><option label=''>text</select>").as_deref(),
+            Some("text"),
+            "an empty label is none"
+        );
+        assert_eq!(
+            shown(
+                "<select><option disabled>Choose<optgroup disabled><option>x</optgroup>\
+                 <option>Alpha</select>"
+            )
+            .as_deref(),
+            Some("Alpha")
+        );
+        assert_eq!(shown("<select><option disabled>only</select>"), None);
+        assert_eq!(shown("<select></select>"), None);
+    }
+
+    #[test]
+    fn an_options_text_is_its_text_children_collapsed_comments_passed_by() {
+        assert_eq!(
+            shown("<select><option>\n  United\n\t  States <!-- c -->of<!--x--> America\n</select>")
+                .as_deref(),
+            Some("United States of America")
+        );
+        assert_eq!(
+            shown("<select><option> <!-- c -->One</select>").as_deref(),
+            Some("One")
+        );
+    }
+
+    #[test]
+    fn a_selects_walk_is_bounded_however_many_nodes_it_holds() {
+        let comments = "<!---->".repeat(MAX_SELECT_NODES);
+        let html = format!("<select>{comments}<option>late</select>");
+        assert_eq!(shown(&html), None, "past the bound: not looked at");
+        let html = format!("<select><option>early{comments}</select>");
+        assert_eq!(shown(&html).as_deref(), Some("early"));
+        // Empty groups count against it as any node does.
+        let groups = "<optgroup>".repeat(MAX_SELECT_NODES);
+        let html = format!("<select>{groups}</optgroup><option>late</select>");
+        assert_eq!(shown(&html), None, "past the bound: not looked at");
+        // An option's white space read only to a bound.
+        let spaces = " ".repeat(4 * MAX_LABEL_SCAN);
+        let html = format!("<select><option>{spaces}late</select>");
+        assert_eq!(shown(&html).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn a_textarea_keeps_its_text_placeholder_and_size() {
+        let area = |text, placeholder, cols, rows| {
+            Some(format!(
+                "{:?}",
+                Control::Area {
+                    text,
+                    placeholder,
+                    cols,
+                    rows
+                }
+            ))
+        };
+        assert_eq!(
+            of(
+                "<textarea cols=30 rows=4>\nline one\nline two</textarea>",
+                "textarea"
+            ),
+            area("line one\nline two", "", 30, 4)
+        );
+        assert_eq!(
+            of("<textarea placeholder=Note></textarea>", "textarea"),
+            area("", "Note", 20, 2)
+        );
+    }
+
+    /// Every scalar 8 px, a line 16 px.
+    struct Fixed;
+    impl FontMetrics for Fixed {
+        fn advance(&mut self, _: &ComputedStyle, _: char) -> u32 {
+            units(8)
+        }
+        fn line(&mut self, _: &ComputedStyle) -> td_layout::inline::FontLine {
+            td_layout::inline::FontLine {
+                height: units(16),
+                baseline: units(12),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct P;
+    impl td_css::selectors::Element for P {
+        fn tag_name(&self) -> &str {
+            "p"
+        }
+        fn attribute(&self, _: &str) -> Option<&str> {
+            None
+        }
+        fn parent(&self) -> Option<Self> {
+            None
+        }
+        fn previous_sibling(&self) -> Option<Self> {
+            None
+        }
+        fn next_sibling(&self) -> Option<Self> {
+            None
+        }
+        fn first_child(&self) -> Option<Self> {
+            None
+        }
+        fn has_text(&self) -> bool {
+            true
+        }
+        fn is_link(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn each_control_is_sized_from_its_attributes_and_the_font() {
+        let style = td_css::StyleSet::new(&[])
+            .unwrap()
+            .compute(&P, None, 16.0, "")
+            .unwrap();
+        let size = |html: &str, name: &str| {
+            let (document, node) = first(html, name);
+            let control = control(&document, node).unwrap();
+            let size = intrinsic(&control, &document, node, &mut Fixed, &style);
+            (size.width.unwrap() / UNIT, size.height.unwrap() / UNIT)
+        };
+        // 10 digits of 8 px, 2 px padding and 1 px border each side; a
+        // line of 16 px, 1 px padding and 1 px border each side.
+        assert_eq!(size("<input size=10>", "input"), (86, 20));
+        assert_eq!(size("<input type=checkbox>", "input"), (13, 13));
+        assert_eq!(size("<input type=submit value=Go>", "input"), (30, 20));
+        // Its widest option, `three`, and the arrow's 16 px.
+        assert_eq!(
+            size("<select><option>a<option>three</select>", "select"),
+            (62, 20)
+        );
+        assert_eq!(
+            size("<textarea cols=5 rows=3></textarea>", "textarea"),
+            (46, 52)
+        );
+        // A label's first `MAX_LABEL` scalars, control characters among
+        // them passed by.
+        let long = format!("<input type=submit value='{}x'>", "\u{1}".repeat(MAX_LABEL));
+        assert_eq!(size(&long, "input"), (14, 20));
+    }
+
+    #[test]
+    fn a_lines_baseline_is_centred_down_the_box() {
+        // A 20 px box: 2 px inset, its 16 px line, a 12 px ascent.
+        assert_eq!(
+            baseline(FIELD_PADDING, units(16), units(12), units(20)),
+            units(14)
+        );
+        // 20 px taller: the line 10 px lower.
+        assert_eq!(
+            baseline(FIELD_PADDING, units(16), units(12), units(40)),
+            units(24)
+        );
+        // Shorter than its line: the line at the inset.
+        assert_eq!(
+            baseline(FIELD_PADDING, units(16), units(12), units(10)),
+            units(14)
+        );
+    }
+}

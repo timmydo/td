@@ -771,6 +771,27 @@ fn paint_box(
         return;
     };
     let b = g.border;
+    // A block-level form control draws itself over its border box, as an
+    // inline one does: the page's background and border are not its.
+    let document = laid.tree().document();
+    if let Some(control) = crate::controls::control(document, g.node).filter(|_| g.replaced) {
+        let place = Placed {
+            node: g.node,
+            style: g.style,
+            x: b.x,
+            y: b.y,
+            width: b.width,
+            height: b.height,
+            baseline: b.y,
+        };
+        let rect = frame.rect(b.x, b.y, b.width, b.height);
+        if let Some((rect, inner)) = rect.and_then(|rect| Some((rect, rect.intersection(clip)?))) {
+            paint_control(
+                p, measure, frame, document, style, &control, &place, rect, inner,
+            );
+        }
+        return;
+    }
     // The ground is walked to only for a translucent colour.
     let mut under = None;
     let mut shown = |p: &mut Painter, c: td_css::values::Color| match c.alpha {
@@ -1123,7 +1144,7 @@ fn paint_run(
     measure: &mut Measure,
     frame: &Frame,
     font: Font,
-    text: &str,
+    text: impl Iterator<Item = char>,
     x: f64,
     baseline: i64,
     ink: u32,
@@ -1133,8 +1154,8 @@ fn paint_run(
     let top = measure.metrics().top_at(font.size, baseline);
     let mut pen = x;
     let mut stack = Stack::NEW;
-    for c in text.chars().take(crate::page::MAX_ALT_SCALARS) {
-        if !p.work(1) {
+    for c in text.take(crate::page::MAX_ALT_SCALARS) {
+        if frame.x(pen) > clip.x + i64::from(clip.width) || !p.work(1) {
             break;
         }
         if c.is_control() {
@@ -1145,9 +1166,6 @@ fn paint_run(
             p.glyph(at, top, shown(c), font.glyph(ink, ground), clip);
         }
         pen += crate::page::px(measure.advance_in(font, c));
-        if frame.x(pen) > clip.x + i64::from(clip.width) {
-            break;
-        }
     }
 }
 
@@ -1222,6 +1240,10 @@ fn paint_picture(
     let Some(inner) = rect.intersection(clip) else {
         return;
     };
+    if let Some(control) = crate::controls::control(laid.tree().document(), r.node) {
+        let document = laid.tree().document();
+        return paint_control(p, measure, frame, document, style, &control, r, rect, inner);
+    }
     let one = u32::try_from(frame.scale.max(1)).unwrap_or(1);
     let selected = laid
         .tree()
@@ -1236,8 +1258,9 @@ fn paint_picture(
     }
     // An inline drawing not painted, or refused, is nothing, as a
     // browser draws a broken one; its frame only shows its link chosen.
-    // A replaced box is an `img` or a drawing (td-layout), so an SVG
-    // element's is a drawing's: no walk up its ancestors each redraw.
+    // A replaced box not a control (painted above) is an `img` or a
+    // drawing (td-layout), so an SVG element's is a drawing's: no walk
+    // up its ancestors each redraw.
     let drawing = laid
         .tree()
         .document()
@@ -1282,8 +1305,225 @@ fn paint_picture(
         let baseline = frame.y(r.baseline);
         let ground = p.colour(ground);
         paint_run(
-            p, measure, frame, font, alt, r.x, baseline, ink, ground, inner,
+            p,
+            measure,
+            frame,
+            font,
+            alt.chars(),
+            r.x,
+            baseline,
+            ink,
+            ground,
+            inner,
         );
+    }
+}
+
+/// A control's ground, a button's face, the frame about either, its text
+/// and a placeholder's: td-ui's palette keys, as the rest of td-web's own
+/// sheet is (`page.css`), so a theme maps them on a page that sets no
+/// colours, and a page's own colours, which a control does not take, as
+/// browsers' do not, never hide its text.
+const FIELD: u32 = PAPER;
+const BUTTON_FACE: u32 = td_ui::raster::CHROME;
+const CONTROL_FRAME: u32 = BORDER;
+const CONTROL_INK: u32 = INK;
+const PLACEHOLDER: u32 = td_ui::raster::LINE_NUMBER;
+
+/// A form control in the state its markup gives it (td-web/DESIGN.md
+/// §10, "Form controls"): its frame, then its value or placeholder, its
+/// check, its label or its option chosen, in its font, within its
+/// padding; a one-line control's line centred down it.
+#[allow(clippy::too_many_arguments)]
+fn paint_control(
+    p: &mut Painter,
+    measure: &mut Measure,
+    frame: &Frame,
+    document: &td_html::document::Document,
+    style: &ComputedStyle,
+    control: &crate::controls::Control<'_>,
+    r: &Placed,
+    rect: Rect,
+    clip: Rect,
+) {
+    use crate::controls::{self, Control, ARROW, BORDER as EDGE, BUTTON_PADDING, FIELD_PADDING};
+    let one = u32::try_from(frame.scale.max(1)).unwrap_or(1);
+    let face = match control {
+        Control::Button { .. } => BUTTON_FACE,
+        _ => FIELD,
+    };
+    let ground = p.colour(face);
+    p.fill(rect, ground, clip);
+    let edge = p.colour(CONTROL_FRAME);
+    for side in [
+        Rect {
+            height: one.min(rect.height),
+            ..rect
+        },
+        Rect {
+            y: rect.y + i64::from(rect.height.saturating_sub(one)),
+            height: one.min(rect.height),
+            ..rect
+        },
+        Rect {
+            width: one.min(rect.width),
+            ..rect
+        },
+        Rect {
+            x: rect.x + i64::from(rect.width.saturating_sub(one)),
+            width: one.min(rect.width),
+            ..rect
+        },
+    ] {
+        p.fill(side, edge, clip);
+    }
+    let ink = p.colour(CONTROL_INK);
+    let font = measure.font(style);
+    let line = measure.line(style);
+    let line_height = crate::page::px(line.height);
+    let padding = match control {
+        Control::Button { .. } => BUTTON_PADDING,
+        _ => FIELD_PADDING,
+    };
+    let inset = (f64::from(EDGE + padding.0), f64::from(EDGE + padding.1));
+    let left = r.x + inset.0;
+    // A select keeps its arrow's room clear of its label.
+    let room = match control {
+        Control::Select { .. } => f64::from(ARROW),
+        _ => 0.0,
+    };
+    // The text within the frame and its padding, never over them.
+    let inside = frame
+        .rect(
+            left,
+            r.y + inset.1,
+            (r.width - 2.0 * inset.0 - room).max(0.0),
+            (r.height - 2.0 * inset.1).max(0.0),
+        )
+        .and_then(|inside| inside.intersection(clip));
+    let height = (r.height * f64::from(UNIT)) as u32;
+    let centred = controls::baseline(padding, line.height, line.baseline, height);
+    let baseline = frame.y(r.y + crate::page::px(centred));
+    // Text is drawn only where its padding leaves room and the clip
+    // meets it; the arrow and the check are drawn regardless.
+    let text = |p: &mut Painter,
+                measure: &mut Measure,
+                scalars: &mut dyn Iterator<Item = char>,
+                x,
+                at,
+                ink| {
+        if let Some(inside) = inside {
+            paint_run(p, measure, frame, font, scalars, x, at, ink, ground, inside);
+        }
+    };
+    match *control {
+        Control::Field {
+            value,
+            placeholder,
+            masked,
+            ..
+        } => {
+            // A value's line breaks are not its text (HTML's value
+            // sanitization), and `paint_run` passes control characters by
+            // after taking its bound, so neither are they bullets.
+            if value.is_empty() {
+                let shade = p.colour(PLACEHOLDER);
+                text(p, measure, &mut placeholder.chars(), left, baseline, shade);
+            } else if masked {
+                let mut bullets = value.chars().map(|c| if c.is_control() { c } else { '•' });
+                text(p, measure, &mut bullets, left, baseline, ink);
+            } else {
+                text(p, measure, &mut value.chars(), left, baseline, ink);
+            }
+        }
+        Control::Check { checked, .. } => {
+            let inset = 3.0;
+            if checked {
+                let mark = frame.rect(
+                    r.x + inset,
+                    r.y + inset,
+                    (r.width - 2.0 * inset).max(0.0),
+                    (r.height - 2.0 * inset).max(0.0),
+                );
+                if let Some(mark) = mark {
+                    p.fill(mark, ink, clip);
+                }
+            }
+        }
+        Control::Button { label } => {
+            // Its width measured, a glyph's work a scalar.
+            let scalars = label.chars().take(controls::MAX_LABEL).count();
+            if !p.work(scalars) {
+                return;
+            }
+            let width = crate::page::px(controls::width(measure, style, label.chars()));
+            let x = r.x + ((r.width - width) / 2.0).max(inset.0);
+            text(p, measure, &mut label.chars(), x, baseline, ink);
+        }
+        Control::Select { chosen } => {
+            if let Some(option) = chosen {
+                let mut label = controls::label(document, option);
+                text(p, measure, &mut label, left, baseline, ink);
+            }
+            // A small arrow, pointing down, in the room kept for it,
+            // within the frame.
+            let Some(within) = frame
+                .rect(
+                    r.x + f64::from(EDGE),
+                    r.y + f64::from(EDGE),
+                    (r.width - 2.0 * f64::from(EDGE)).max(0.0),
+                    (r.height - 2.0 * f64::from(EDGE)).max(0.0),
+                )
+                .and_then(|within| within.intersection(clip))
+            else {
+                return;
+            };
+            let tip_x = r.x + r.width - inset.0 - f64::from(ARROW) / 2.0;
+            let middle = r.y + r.height / 2.0;
+            for step in 0..4 {
+                let half = 3.5 - f64::from(step);
+                let row = frame.rect(
+                    tip_x - half,
+                    middle - 2.0 + f64::from(step),
+                    2.0 * half,
+                    1.0,
+                );
+                if let Some(row) = row {
+                    p.fill(row, ink, within);
+                }
+            }
+        }
+        Control::Area {
+            text: written,
+            placeholder,
+            ..
+        } => {
+            let Some(inside) = inside else {
+                return;
+            };
+            // Its lines from the top, as many as its box shows: none past
+            // its bottom asked for, and those above the clip passed by,
+            // each a step's work.
+            let (written, ink) = if written.is_empty() {
+                (placeholder, p.colour(PLACEHOLDER))
+            } else {
+                (written, ink)
+            };
+            let first = r.y + inset.1 + crate::page::px(line.baseline);
+            let bottom = inside.y + i64::from(inside.height);
+            for (at, row) in written.split('\n').enumerate() {
+                let top = frame.y(r.y + inset.1 + at as f64 * line_height);
+                if top >= bottom || !p.work(1) {
+                    break;
+                }
+                let below = frame.y(r.y + inset.1 + (at + 1) as f64 * line_height);
+                if below <= inside.y {
+                    continue;
+                }
+                let baseline = frame.y(first + at as f64 * line_height);
+                text(p, measure, &mut row.chars(), left, baseline, ink);
+            }
+        }
     }
 }
 
@@ -1445,7 +1685,7 @@ pub fn paint(
                 measure,
                 frame,
                 font,
-                text.as_str(),
+                text.as_str().chars(),
                 marker.x,
                 frame.y(marker.baseline),
                 ink,
@@ -1759,7 +1999,7 @@ mod tests {
             &mut measure,
             &one,
             font,
-            &"a".repeat(20),
+            "a".repeat(20).chars(),
             0.0,
             20,
             0,
@@ -2193,6 +2433,246 @@ mod tests {
         let colours: Vec<u32> = fills(&out).iter().map(|&(_, c)| c).collect();
         assert_eq!(colours, [1]);
         assert_eq!(painted.pixels, 1);
+    }
+
+    /// Each glyph's scalar, its pen and its ink.
+    fn glyph_draws(draws: &[Draw]) -> Vec<(char, i64, i64, u32)> {
+        draws
+            .iter()
+            .filter_map(|d| match d.primitive {
+                Primitive::Glyph {
+                    scalar,
+                    x,
+                    y,
+                    style,
+                    ..
+                } => Some((scalar, x, y, style.ink)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn form_controls_draw_what_their_markup_gives_them() {
+        let (out, _) = draws(
+            "<body style=margin:0><p><input value=hello> <input type=password value=abc> \
+             <input placeholder=find> <select><option>one<option selected>two</select> \
+             <input type=submit value=Go> <textarea rows=2>top\nnext</textarea>",
+            Marks::default(),
+        );
+        let text = glyphs(&out);
+        for shown in ["hello", "•••", "find", "two", "Go", "top", "next"] {
+            assert!(text.contains(shown), "{shown}: {text:?}");
+        }
+        // A password's value, the select's other option: never drawn.
+        assert!(!text.contains("abc") && !text.contains("one"), "{text:?}");
+        let colours: Vec<u32> = fills(&out).iter().map(|&(_, c)| c).collect();
+        for colour in [FIELD, BUTTON_FACE, CONTROL_FRAME] {
+            assert!(colours.contains(&colour), "{colour:x}: {colours:x?}");
+        }
+        let ink = |wanted: char| {
+            glyph_draws(&out)
+                .into_iter()
+                .find(|&(c, ..)| c == wanted)
+                .map(|(.., ink)| ink)
+        };
+        assert_eq!(ink('f'), Some(PLACEHOLDER));
+        assert_eq!(ink('h'), Some(CONTROL_INK));
+    }
+
+    /// A control's text is td's ink on its ground whatever the page's
+    /// colours, never the page's white on its white field: on a page
+    /// that sets colours, the palette's keys as they are, no theme
+    /// mapping them.
+    #[test]
+    fn a_control_on_a_dark_page_keeps_its_own_ink() {
+        let (out, _) = draws(
+            "<body style='margin:0;background:#111;color:#fff'><p><input value=hello> \
+             <select><option>one</select> <textarea>area</textarea> \
+             <input type=submit value=Go> <button>push</button>",
+            Marks::default(),
+        );
+        let drawn = glyph_draws(&out);
+        for word in ["hello", "one", "area", "Go", "push"] {
+            for scalar in word.chars() {
+                let ink = drawn
+                    .iter()
+                    .find(|&&(c, ..)| c == scalar)
+                    .map(|&(.., ink)| ink);
+                assert_eq!(ink, Some(CONTROL_INK ^ 1), "{word}: {scalar}");
+            }
+        }
+        let colours: Vec<u32> = fills(&out).iter().map(|&(_, c)| c).collect();
+        assert!(colours.contains(&(FIELD ^ 1)), "{colours:x?}");
+    }
+
+    /// A `button` is td-page's sheet's inline-block: its face, its frame
+    /// and its content as its label, on its line's baseline.
+    #[test]
+    fn a_button_draws_its_face_frame_and_label_on_its_line() {
+        let (out, _) = draws(
+            "<body style=margin:0><p style=margin:0>a<button>b</button>c",
+            Marks::default(),
+        );
+        let mut seen: Vec<char> = glyphs(&out).chars().collect();
+        seen.sort_unstable();
+        assert_eq!(seen, ['a', 'b', 'c'], "its content painted after its line");
+        let colours: Vec<u32> = fills(&out).iter().map(|&(_, c)| c).collect();
+        for colour in [BUTTON_FACE, CONTROL_FRAME] {
+            assert!(colours.contains(&colour), "{colour:x}: {colours:x?}");
+        }
+        let tops: Vec<i64> = glyph_draws(&out).iter().map(|&(_, _, y, _)| y).collect();
+        assert!(tops.windows(2).all(|w| w[0] == w[1]), "{tops:?}");
+    }
+
+    #[test]
+    fn a_check_box_is_filled_only_checked() {
+        let fills_of = |markup: &str| {
+            let (out, _) = draws(markup, Marks::default());
+            fills(&out)
+                .iter()
+                .filter(|&&(_, c)| c == CONTROL_INK)
+                .count()
+        };
+        let checked = fills_of("<body style=margin:0><input type=checkbox checked>");
+        let clear = fills_of("<body style=margin:0><input type=checkbox>");
+        assert_eq!((checked, clear), (1, 0));
+    }
+
+    /// A password's line breaks are no bullets; a text area with no text
+    /// draws its placeholder in the placeholder's ink.
+    #[test]
+    fn a_passwords_breaks_are_no_bullets_and_an_areas_placeholder_shows() {
+        let (out, _) = draws(
+            "<body style=margin:0><input type=password value='a&#10;b'> \
+             <textarea placeholder=Note></textarea>",
+            Marks::default(),
+        );
+        assert_eq!(glyphs(&out).matches('•').count(), 2);
+        let ink = glyph_draws(&out)
+            .into_iter()
+            .find(|&(c, ..)| c == 'N')
+            .map(|(.., ink)| ink);
+        assert_eq!(ink, Some(PLACEHOLDER));
+        // A value's control characters count against its bound before
+        // they are passed by: what follows 300 of them is not drawn.
+        let value = format!("{}abc", "&#1;".repeat(300));
+        let (out, _) = draws(
+            &format!("<body style=margin:0><input value='{value}'>"),
+            Marks::default(),
+        );
+        assert!(!glyphs(&out).contains("abc"), "{:?}", glyphs(&out));
+    }
+
+    /// A text area scrolled so its first lines are above the pane draws
+    /// the lines in the pane, none of those above it.
+    #[test]
+    fn a_text_area_passes_by_the_lines_above_the_pane() {
+        let many = "x".repeat(100) + "\n";
+        let markup = format!(
+            "<body style=margin:0><textarea style=width:2000px;height:30000px>{}</textarea>",
+            many.repeat(4000)
+        );
+        let laid = laid(&markup);
+        let memory = Budget::new(64 << 20).unwrap();
+        let mut scratch = Scratch::new(&memory);
+        let mut out = Vec::new();
+        // The 300 px pane over lines well down the area.
+        let shown = Frame {
+            y: -18_000,
+            ..frame()
+        };
+        paint(
+            &laid,
+            &mut measure(WANT),
+            &shown,
+            shown.pane,
+            &Marks::default(),
+            &mut scratch,
+            &mut |d| out.push(d),
+        );
+        // The rows a 300 px pane holds, 100 scalars each, and no more.
+        let drawn = glyphs(&out).matches('x').count();
+        assert!(drawn > 0 && drawn <= 20 * 100, "{drawn}");
+    }
+
+    /// A text area draws the lines its box shows, from its top: none past
+    /// its bottom however many it has, and all of them in a taller box
+    /// than its rows.
+    #[test]
+    fn a_text_area_draws_the_lines_its_box_shows() {
+        let lines = "x\n".repeat(1000);
+        let short = format!(
+            "<body style=margin:0><textarea rows=1000 style=height:20px>{lines}</textarea>"
+        );
+        let (out, _) = draws(&short, Marks::default());
+        assert_eq!(glyphs(&out).matches('x').count(), 1);
+        let tall = format!(
+            "<body style=margin:0><textarea rows=2 style=height:250px>{}</textarea>",
+            "x\n".repeat(10)
+        );
+        let (out, _) = draws(&tall, Marks::default());
+        assert_eq!(glyphs(&out).matches('x').count(), 10);
+    }
+
+    /// A select's label stops short of its arrow, which it draws within
+    /// its frame.
+    #[test]
+    fn a_selects_label_stops_short_of_its_arrow() {
+        let (out, _) = draws(
+            "<body style=margin:0><select style=width:60px><option>abcdefghijklmnop</select>",
+            Marks::default(),
+        );
+        // Its arrow's room, 16 px, and its frame and padding, 3 px, at
+        // its right.
+        let right = 60 - 3 - 16;
+        let drawn = glyph_draws(&out);
+        assert!(!drawn.is_empty());
+        assert!(drawn.iter().all(|&(_, x, ..)| x < right), "{drawn:?}");
+        let arrow = fills(&out)
+            .iter()
+            .filter(|&&(_, c)| c == CONTROL_INK)
+            .count();
+        assert_eq!(arrow, 4);
+        // Too narrow for any label, it still draws its arrow.
+        let (out, _) = draws(
+            "<body style=margin:0><select style=width:20px><option>abc</select>",
+            Marks::default(),
+        );
+        let arrow = fills(&out)
+            .iter()
+            .filter(|&&(_, c)| c == CONTROL_INK)
+            .count();
+        assert_eq!(arrow, 4);
+    }
+
+    /// A button's label is centred in it.
+    #[test]
+    fn a_buttons_label_is_centred() {
+        let (out, _) = draws(
+            "<body style=margin:0><input type=submit value=Go style=width:200px>",
+            Marks::default(),
+        );
+        let first = glyph_draws(&out).first().map(|&(_, x, ..)| x);
+        assert!(first.is_some_and(|x| x > 80 && x < 100), "{first:?}");
+    }
+
+    /// A block-level control is painted over its border box, as an inline
+    /// one is: the page's background and border are not drawn about it.
+    #[test]
+    fn a_block_level_control_is_drawn_whole_not_framed_twice() {
+        let (out, _) = draws(
+            "<body style=margin:0><input value=hello style='display:block;width:200px;\
+             height:28px;padding:6px;border:2px solid #cccccc;background:#f8f8f8'>",
+            Marks::default(),
+        );
+        assert!(glyphs(&out).contains("hello"));
+        let colours: Vec<u32> = fills(&out).iter().map(|&(_, c)| c).collect();
+        assert!(
+            !colours.contains(&0xf8_f8f8) && !colours.contains(&0xcc_cccc),
+            "{colours:x?}"
+        );
+        assert!(colours.contains(&(CONTROL_FRAME ^ 1)), "{colours:x?}");
     }
 
     /// A translucent box is blended over its nearest opaque ancestor's

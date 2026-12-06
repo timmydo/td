@@ -14,6 +14,9 @@ A page made, laid out and painted, and the places over it:
   a page's style sheets gathered from its `style` elements
   and `<link rel=stylesheet>`s and decoded, and compiled with td-css's
   user-agent sheet and td-page's own (`page.css`) for an environment;
+- `controls`: a form control's state as its markup gives it, its
+  intrinsic size and how it is painted (td-web/DESIGN.md §10, "Form
+  controls");
 - `pipeline`, `page`, `fonts`: parsed, cascaded and laid out by
   td-layout over td-ui's faces, stepping down the cuts' ladder on a
   refusal, and laid out again for a new viewport, scale, face or styles;
@@ -535,7 +538,8 @@ text is not laid; td-web paints it from this markup (td-web/DESIGN.md
 yet painted or refused, as nothing: no placeholder frame, as a browser
 draws a broken inline `<svg>`, but its link's `SELECTED` frame when that
 link is marked. It knows a replaced box for a drawing by its node's SVG
-namespace, td-layout replacing only an HTML `img` and a drawing, not by
+namespace, td-layout replacing only an HTML `img`, a drawing and a form
+control (which `controls` knows and paints first), not by
 `Tree::drawing`'s walk up its ancestors, which no redraw takes. A
 replaced box's picture that is a clear pixel beside its natural size
 (`Inline::blank`: a drawing `Blank::Measured` only, or an image

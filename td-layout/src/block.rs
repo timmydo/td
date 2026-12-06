@@ -2034,9 +2034,18 @@ fn sized(
         // SVG lengths, read as td-svg reads its own size, so it is laid
         // at the size it is drawn at.
         let svg = element.namespace == Namespace::Svg;
+        // A form control's are not its size (HTML §15.4.3 maps them for
+        // an `img` and an image button only).
+        let sized = svg
+            || element.name == "img"
+            || (element.name == "input"
+                && element
+                    .attribute("type")
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("image")));
         let attribute = |name| {
             element
                 .attribute(name)
+                .filter(|_| sized)
                 .and_then(|value| match svg {
                     true => td_svg::attribute_length(value),
                     false => dimension(value),

@@ -2943,11 +2943,60 @@ worst paint is so about 90 ms at 3840x2160 and 40 ms at 1920x1200.
 Nothing animates: a paint is a function of the page, its layout, the
 view and the damage, and no timer asks for one.
 
+**Form controls.** An `input` (a hidden one has no box), a `select`
+and a `textarea` are replaced boxes (td-layout/DESIGN.md), sized and
+painted by td-page's `controls` in the state their markup gives them,
+since a field's value must not lay the page out again as it is typed
+(a page is laid whole, in up to hundreds of milliseconds). An input's
+`type` is matched in any case and never trimmed, so ` hidden ` is no
+type and a text field, as an unknown type is. Each is laid at an
+intrinsic size from its attributes and its own font, its 1 px frame
+and padding within it: a field `size` characters (HTML's non-negative
+integer, a `+` taken; 20 if none or zero; at most 1,000) of the font's
+`0` wide and a line high, with 2 px and 1 px of padding; a text area
+`cols` by `rows` (20 by 2) the same way; a check box or radio button
+13 px square; a button `input` its label wide, with 6 px and 1 px; a
+select its widest option's label and 16 px for its arrow. A page's CSS
+`width` and `height` size one as they size a picture; its `width` and
+`height` attributes do not, but an image button's. A select's options
+are its own and its groups', at most 1,024 of its children and theirs
+looked at, options or not; it shows the last marked `selected`, else
+the first not disabled, itself or by its group, else none. An option's
+label is its `label` attribute as written when not empty, else its
+text children, comments passed by and at most 64 looked at, their
+ASCII white space stripped and collapsed to single spaces (HTML
+§4.10.10). A label or value is measured and drawn to at most 256
+scalars, control characters passed by.
+
+A control is painted in td's palette, as the rest of td-page's own
+sheet (`page.css`) is, so a theme maps it on a page that sets no
+colours, and a page's own colours, which a control does not take, as
+browsers' do not, never hide its text: a field on `PAPER` framed in
+`BORDER`, its text in `INK`, a placeholder in `LINE_NUMBER`; a submit,
+reset or plain button `input` on `CHROME`, its label centred (its
+`value`, else `Submit` or `Reset`; an image button its `alt`; a file
+chooser `Choose file`); a password's value as one bullet a scalar, a
+line break no scalar of it; a check box or radio button filled within
+3 px when `checked`; a select its chosen option's label, kept clear of
+its arrow's 16 px, and the arrow within its frame; a text area its
+text, else its placeholder, a line a row from its top, as many as its
+box shows. A one-line control's line is centred down its content box.
+Its text is drawn within its padding and charged as glyphs are, a
+button's label measured first charged too. A `button` element is
+td-page's sheet's inline-block, framed in `BORDER` on `CHROME`, its
+label in `INK`, its content laid as its label. A block-level control,
+as an inline one, is painted over its border box: the page's CSS does
+not restyle a control, its border, padding and background are
+td-page's. Each control's bottom sits on its line's baseline, as a
+picture's does, since td-layout aligns no replaced box by a baseline
+of its own yet (§11). Nothing is focused, typed, checked or submitted
+yet (§11, "Forms").
+
 ### Out, and the security posture
 
 Not shown, each a later amendment: script (§1); forms beyond what
-their elements lay out (a `button`'s or `textarea`'s text shows, an
-`input` nothing, and nothing is submitted); positioning other than
+their controls show (§10, "Form controls": nothing is focused, edited
+or submitted); positioning other than
 static and relative (td-css computes no other, so `absolute`, `fixed`
 and `sticky` stay in flow); flex layout's reversed lines and columns
 (`wrap-reverse` laid as `wrap`, `column-reverse` as `column`), a
@@ -3286,6 +3335,23 @@ order; each is its own design amendment when it starts:
   pinned public suffix list letting a parent domain's cookie reach its
   hosts, and clearing one site's cookies. Then forms; more concurrent
   fetches.
+- **Forms**, as the user decided (2026-12-06): GET and POST submission
+  both; text fields edited inline in the page, as browsers edit them;
+  a reload or history step that would send a POST again asks first; a
+  password field masked, a key showing its value, and a submission
+  carrying a password over `http` asked before it is sent, but to
+  `localhost` (which the fetch service refuses anyway, so in practice
+  every `http` one is asked). In increments: controls laid and painted
+  as their markup gives them (§10, "Form controls"; built); a control's
+  own baseline aligned with its line's text (td-layout); controls in
+  the focus ring, a field edited inline (td-ui's `EntryModel`, painted
+  in the page's font), a box checked, a radio chosen, an option
+  chosen; submission, `application/x-www-form-urlencoded` in UTF-8 (a
+  serializer in td-url), a GET's query joined to its action, a POST
+  through the fetch service, which follows none of its redirects (a
+  303, 301 or 302 followed as a GET, a 307 or 308 sent again), a
+  cross-site POST sending only `SameSite=None` cookies, the history
+  entry keeping its method and body; then a text area's lines.
 - **Encodings.** A key choosing the encoding a page is decoded with
   (the HTML Standard's user override, kept with the page in the
   history); the XML declaration for `application/xhtml+xml`; Big5,

@@ -182,6 +182,66 @@ mod cases {
             .collect();
         assert_eq!(boxed, ["y"]);
     }
+    #[test]
+    fn form_controls_are_replaced_and_a_button_is_not() {
+        // Their subtrees, a select's options and a textarea's text, make
+        // no box; a button's label does.
+        let html = "<p><input id=i><select id=s><option>one<option>two</select>\
+                    <textarea id=t>text</textarea><button id=b>go</button>";
+        let doc = td_html::document::parse(html).unwrap();
+        let styled = styled(&doc, html, "");
+        let kind_of = |id: &str| {
+            styled
+                .boxes()
+                .iter()
+                .find(|b| {
+                    doc.node(b.node)
+                        .and_then(|n| n.element())
+                        .and_then(|e| e.attribute("id"))
+                        == Some(id)
+                })
+                .map(|b| b.kind)
+        };
+        for id in ["i", "s", "t"] {
+            assert_eq!(kind_of(id), Some(crate::BoxKind::Image), "{id}");
+        }
+        // Inline under td-css's sheet alone; td-page's makes it an
+        // inline-block.
+        assert_eq!(kind_of("b"), Some(crate::BoxKind::Inline));
+        let texts: Vec<&str> = styled
+            .boxes()
+            .iter()
+            .filter(|b| b.kind == crate::BoxKind::Text)
+            .filter_map(|b| doc.node(b.node).and_then(|n| n.text()))
+            .collect();
+        assert_eq!(texts, ["go"]);
+    }
+    #[test]
+    fn a_controls_width_attribute_is_not_its_size() {
+        let html = "<p><input id=i width=300 height=90>";
+        let (_doc, out) = lay(html, "p{margin:0}", 400.0);
+        let fragment = out
+            .lines
+            .iter()
+            .flat_map(|line| line.replaced.iter())
+            .next()
+            .unwrap();
+        // The 300 by 150 placeholder, no intrinsic size given, not 300 by 90.
+        assert_eq!((fragment.width, fragment.height), (300.0, 150.0));
+        // An image button's are its size, its type in any case; one with
+        // ` image ` as its type is no image button.
+        for (kind, size) in [("IMAGE", (200.0, 90.0)), ("' image '", (300.0, 150.0))] {
+            let html = format!("<p><input type={kind} width=200 height=90>");
+            let (_doc, out) = lay(&html, "p{margin:0}", 400.0);
+            let fragment = out
+                .lines
+                .iter()
+                .flat_map(|line| line.replaced.iter())
+                .next()
+                .unwrap();
+            assert_eq!((fragment.width, fragment.height), size, "{kind}");
+        }
+    }
     fn styled_plain(doc: &Document) -> StyledDocument<'_> {
         StyledDocument::new(doc, &sheets(""), 12, Limits::default()).unwrap()
     }

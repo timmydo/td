@@ -10,3 +10,10 @@ hr {
   display: block; margin: 0.5em 0;
   border-top-width: 1px; border-top-style: solid; border-top-color: #b5ada0 }
 plaintext { display: block; font-family: monospace; white-space: pre-wrap }
+/* HTML §15.5.3, the button element: an inline-block framed in BORDER on
+   CHROME, its content its label in INK whatever the page's colour, as
+   browsers' controls take none; input, select and textarea are replaced,
+   td-page painting them (td-web/DESIGN.md §10, "Form controls"). */
+button {
+  display: inline-block; padding: 1px 6px; border: 1px solid #b5ada0;
+  background-color: #e1dbcf; color: #48453f; text-align: center }

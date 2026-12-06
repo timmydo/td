@@ -590,7 +590,9 @@ fn fit(
 /// Each image's intrinsic size: its picture's, its pixels over its
 /// density in CSS px (`Inline::intrinsic`), once it has come; else its
 /// `alt` text's line in its own font, none without one
-/// (td-web/DESIGN.md §10, "Subresources"). Sorted by node index.
+/// (td-web/DESIGN.md §10, "Subresources"); a form control's, its
+/// attributes' and its font's (`controls::intrinsic`). Sorted by node
+/// index.
 fn alt_sizes(
     styled: &Styled,
     measure: &mut Measure,
@@ -605,6 +607,12 @@ fn alt_sizes(
         let Some(style) = styled.style(b.style) else {
             continue;
         };
+        let document = styled.tree().document();
+        if let Some(control) = crate::controls::control(document, b.node) {
+            let size = crate::controls::intrinsic(&control, document, b.node, measure, style);
+            out.try_push((b.node.index(), size))?;
+            continue;
+        }
         if let Some(size) = pictures.and_then(|set| set.intrinsic(b.node)) {
             out.try_push((b.node.index(), size))?;
             continue;

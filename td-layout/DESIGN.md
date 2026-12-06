@@ -475,9 +475,15 @@ block below them (below, "Floats").
 HTML img is a replaced element even when no image bytes are available,
 and so is an inline drawing, the outermost SVG `svg` td-dom projects: its
 subtree is its picture's, painted by the caller (td-web/DESIGN.md §10,
-"Inline drawings"), so none of it, its text neither, is laid.
+"Inline drawings"), so none of it, its text neither, is laid. So is an
+HTML form control, `input` (a hidden one has no box), `select` and
+`textarea`: what it shows, a value, a box checked, an option chosen,
+is the caller's to size and paint (td-web/DESIGN.md §10, "Form
+controls"), so a select's options and a textarea's text are not laid;
+a `button` is not replaced, its content laid as its label.
 Its content size comes from its CSS width and height, then its width
-and height attributes, then the intrinsic size the caller supplies, then
+and height attributes (an `img`'s, a drawing's and an image button's
+only), then the intrinsic size the caller supplies, then
 the 300 by 150 CSS px placeholder. An `img`'s attribute is read by
 HTML's rules for parsing dimension values: after ASCII whitespace,
 digits and an optional fraction, whatever follows ignored, so `20px` is
