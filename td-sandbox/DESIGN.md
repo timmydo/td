@@ -79,6 +79,13 @@ that file KVM is off. Reads and atomic replacements use `kvm.lock`.
 Device and runtime edits use the command’s reservation policy to open
 and update the profile. A refused reservation preserves the saved value.
 
+The launcher's `launcher-ids` helper uses the command's allocation
+policy for the profile directory, sorted names and record reads.
+It transfers each name to the ledger lookup and stages readable sandbox
+UID offsets in a fixed buffer. If a reservation is refused it returns
+an error before writing any offsets. Reading and parsing the published
+ledger remain the shared workload-account reader's responsibility.
+
 A sandbox is **held** when its account's home or temporary directories hold files or
 the grant table holds a row of its name; root answers `status NAME` with `absent`
 (no ledger row), `free UID` or `held UID`. Root never creates over a held

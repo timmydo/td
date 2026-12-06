@@ -373,7 +373,15 @@ impl Ledger {
     }
 
     pub fn uid_of(&self, kind: Kind, name: &str) -> Option<u32> {
-        self.rows.get(&(kind, name.to_string())).copied()
+        self.lookup_name(kind, name.to_string()).map(|(_, uid)| uid)
+    }
+
+    /// Look up an owned name without copying its bytes. Return the ledger's
+    /// spelling so the caller can use it after transferring the lookup key.
+    pub fn lookup_name(&self, kind: Kind, name: String) -> Option<(&str, u32)> {
+        self.rows
+            .get_key_value(&(kind, name))
+            .map(|((_, name), uid)| (name.as_str(), *uid))
     }
 
     /// The name of the `kind` account holding `uid`.

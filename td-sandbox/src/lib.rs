@@ -620,14 +620,13 @@ fn runtime_catalog(output: &mut impl Write) -> io::Result<()> {
 }
 
 fn launcher_ids(
+    admission: &impl td_alloc::Reservations,
     home: &Path,
     ledger: impl FnOnce() -> Result<workload_accounts::Ledger, String>,
     out: &mut impl Write,
 ) -> io::Result<()> {
-    let profiles = PathBuf::from(text(format_args!(
-        "{}/.local/share/td-sandbox/.profiles",
-        state::text(home)?
-    ))?);
+    state::text(home)?;
+    let profiles = state::child_path(admission, home, ".local/share/td-sandbox/.profiles")?;
     let base = profiles.parent().ok_or(io::ErrorKind::InvalidInput)?;
     for directory in [base, profiles.as_path()] {
         match td_fs::check_private_dir(directory) {
@@ -636,15 +635,24 @@ fn launcher_ids(
         }
     }
     let ledger = ledger().map_err(io::Error::other)?;
-    for name in state::list(&td_alloc::ScopedReservations, &profiles)? {
-        if let Some(uid) = ledger.uid_of(workload_accounts::Kind::Sandbox, &name) {
-            if state::Profile::read(&profiles, &name).is_ok() {
+    let mut offsets = [0u8; 2 * state::MAX_PROFILES];
+    let mut rows = io::Cursor::new(offsets.as_mut_slice());
+    for entry in state::list(admission, &profiles)? {
+        let Some((name, uid)) = ledger.lookup_name(workload_accounts::Kind::Sandbox, entry) else {
+            continue;
+        };
+        match state::Profile::load(admission, &profiles, name, None) {
+            Ok(_) => {
                 let offset = u16::try_from(uid - workload_accounts::WORKLOAD_UIDS.start())
                     .map_err(io::Error::other)?;
-                out.write_all(&offset.to_be_bytes())?;
+                rows.write_all(&offset.to_be_bytes())?;
             }
+            Err(e) if e.kind() == io::ErrorKind::OutOfMemory => return Err(e),
+            Err(_) => {}
         }
     }
+    let len = rows.position() as usize;
+    out.write_all(offsets.get(..len).ok_or(io::ErrorKind::InvalidData)?)?;
     out.flush()
 }
 
@@ -679,6 +687,7 @@ fn run() -> io::Result<u8> {
     if command == "launcher-ids" {
         end(&mut args)?;
         launcher_ids(
+            &admission,
             &canonical,
             workload_accounts::load,
             &mut io::stdout().lock(),
@@ -1170,18 +1179,57 @@ mod tests {
             )
         };
         let mut answer = Vec::new();
-        launcher_ids(&home, ledger, &mut answer)?;
+        launcher_ids(&UNLIMITED, &home, ledger, &mut answer)?;
         assert!(answer.is_empty());
         let base = state::base(&UNLIMITED, &home)?;
         let profiles = state::profiles(&UNLIMITED, &base)?;
         drop(state::Profile::create(
             &UNLIMITED, &profiles, "dev", None, None,
         )?);
-        launcher_ids(&home, ledger, &mut answer)?;
+        launcher_ids(&UNLIMITED, &home, ledger, &mut answer)?;
         assert_eq!(answer, [0, 6]);
         fs::set_permissions(&profiles, fs::Permissions::from_mode(0o755))?;
-        assert!(launcher_ids(&home, ledger, &mut Vec::new()).is_err());
+        assert!(launcher_ids(&UNLIMITED, &home, ledger, &mut Vec::new()).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn launcher_refusal_never_publishes_a_partial_listing() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("sandbox-launcher-admission")?;
+        let base = state::base(&UNLIMITED, &dir)?;
+        let profiles = state::profiles(&UNLIMITED, &base)?;
+        for name in ["b", "bad", "dev", "unassigned", "workspace"] {
+            drop(state::Profile::create(
+                &UNLIMITED,
+                &profiles,
+                name,
+                Some("native-glibc".into()),
+                None,
+            )?);
+        }
+        fs::write(profiles.join("bad/record"), b"broken\n")?;
+        let ledger = || {
+            workload_accounts::Ledger::parse(
+            "td-accounts-v1\nsandbox\tb\t98312\nsandbox\tbad\t98305\nsandbox\tdev\t98308\nworkspace\tworkspace\t98309\n"
+        )
+        };
+        for attempts in 0..128 {
+            let policy = td_alloc::Alloc::new(attempts);
+            let mut answer = Vec::new();
+            match td_alloc::with_reservation_limit(0, || {
+                launcher_ids(&policy, &dir, ledger, &mut answer)
+            }) {
+                Ok(()) => {
+                    assert_eq!(answer, [0, 8, 0, 4]);
+                    return Ok(());
+                }
+                Err(e) => {
+                    assert_eq!(e.kind(), io::ErrorKind::OutOfMemory);
+                    assert!(answer.is_empty());
+                }
+            }
+        }
+        Err(io::Error::other("launcher listing never admitted"))
     }
 
     #[test]
