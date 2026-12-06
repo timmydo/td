@@ -234,14 +234,16 @@ fn shot(compositor: &Compositor, name: &str) -> Vec<u8> {
 /// A message's attached photo is shown in its window: the message opened
 /// from the inbox through the keyboard, the picture fetched from the
 /// account's own server through the fetch service, decoded and drawn
-/// below the message, where the output shows its colour.
+/// below the message, where the output shows its colour; and a click on
+/// it opens it as the attachment list does, saving its bytes under the
+/// downloads directory.
 #[test]
 #[ignore = "ready supplies the disposable native compositor"]
 fn an_attached_photo_is_shown_below_its_message() {
     const PHOTO: [u8; 3] = [200, 30, 160];
     let server = mock_jmap::MockJmapServer::start();
     let png = td_png::encode_rgb8(160, 120, &PHOTO.repeat(160 * 120)).unwrap();
-    server.seed_picture("Trip photo", "photo.png", png);
+    server.seed_picture("Trip photo", "photo.png", png.clone());
     let compositor_directory = Directory::new("td-mail-process");
     let controls = Controls {
         capture: true,
@@ -287,6 +289,19 @@ fn an_attached_photo_is_shown_below_its_message() {
     });
     assert!(drawn <= 160 * 120 * 2, "{drawn}");
     assert!(mail.said().contains("Downloading blob from:"));
+
+    // A click a few pixels into the photo saves it; the opener td-mail
+    // then runs is none in this test's environment, which it says.
+    let place = compositor.placement("td-mail").expect("td-mail is placed");
+    let rgb = shot(&compositor, "message.png");
+    let (pixels, _) = rgb.as_chunks::<3>();
+    let first = pixels.iter().position(|pixel| *pixel == PHOTO).unwrap();
+    let (x, y) = (first % place.width + 5, first / place.width + 5);
+    compositor.click(place.x + x, place.y + y);
+    let saved = mail.home.join("Downloads/photo.png");
+    wait(&mail, "the clicked photo is saved", || {
+        (std::fs::read(&saved).ok()? == png).then_some(())
+    });
 
     drop(mail);
     drop(fetch);

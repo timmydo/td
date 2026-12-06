@@ -727,6 +727,43 @@ impl Paged {
         self.band.as_ref()?.laid.as_deref()
     }
 
+    /// The place of the attachment whose picture the band draws under a
+    /// window point (`pictures::attachment_place`): in its box as `emit`
+    /// paints the band, scrolled, never its name or a margin. A picture is
+    /// a block's replaced box under the band's own style, or an inline one
+    /// in a line's under the user agent's alone, which the band may be
+    /// laid with; each is rounded to device pixels as td-page paints it.
+    pub fn band_picture_at(&self, x: i64, y: i64) -> Option<usize> {
+        let band_page = self.band.as_ref()?;
+        let laid = band_page.laid.as_deref()?;
+        let top = self.rect.y - self.y + self.band_top();
+        band(self.rect, top, i64::MAX).filter(|shown| shown.contains(x, y))?;
+        let left = self.rect.x + INSET * self.scale;
+        let scale = self.scale as f64;
+        let at = |origin: i64, css: f64| origin.saturating_add((css * scale).round() as i64);
+        let blocks = laid
+            .layout
+            .boxes
+            .iter()
+            .filter(|geometry| geometry.replaced)
+            .map(|geometry| {
+                let c = geometry.content;
+                (geometry.node, c.x, c.y, c.width, c.height)
+            });
+        let inline = laid
+            .layout
+            .lines
+            .iter()
+            .flat_map(|line| line.replaced.iter())
+            .filter(|fragment| !fragment.atomic)
+            .map(|r| (r.node, r.x, r.y, r.width, r.height));
+        let (node, ..) = blocks.chain(inline).find(|&(_, cx, cy, width, height)| {
+            (at(left, cx)..at(left, cx + width)).contains(&x)
+                && (at(top, cy)..at(top, cy + height)).contains(&y)
+        })?;
+        pictures::attachment_place(band_page.tree.src(node)?)
+    }
+
     /// How many pictures the band lays, when it has one: the tests'.
     #[cfg(test)]
     pub fn band_pictures(&self) -> Option<u32> {
@@ -1783,6 +1820,124 @@ mod tests {
             paged.band_top(),
             paged.page_top
         );
+    }
+
+    /// A press is on an attachment's picture where its pixels are drawn,
+    /// each picture's place its own, and on none at its name, below the
+    /// pictures or on the message's text; scrolled, as drawn.
+    #[test]
+    fn a_band_picture_is_found_where_it_is_drawn() {
+        use crate::ui::pictures::tests::attached_come;
+        let one = Scale::default();
+        let red = td_png::encode_rgb8(60, 40, &[200, 20, 20].repeat(60 * 40)).unwrap();
+        let blue = td_png::encode_rgb8(60, 40, &[20, 20, 200].repeat(60 * 40)).unwrap();
+        let pictures = attached_come(&[("red.png", &red), ("blue.png", &blue)]);
+        let band = pictures.attachments().expect("names");
+        let text = "a line of the message\n".repeat(14);
+        let mut paged = Paged::make_with(
+            "m",
+            "Subject: Hi",
+            Content::Text(&text),
+            BODY,
+            one,
+            None,
+            BUDGET,
+            &band,
+            Some(&pictures),
+        )
+        .expect("made");
+        // Where a picture's colour is first drawn, a few pixels in.
+        let found = |paged: &Paged, colour: [u8; 3]| {
+            let frame = td_ui::driven::paint(&Shown(paged)).expect("painted");
+            let (rgb, _) = frame.rgb.as_chunks::<3>();
+            let first = rgb.iter().position(|pixel| *pixel == colour)?;
+            let (x, y) = ((first % 640) as i64 + 3, (first / 640) as i64 + 3);
+            Some(paged.band_picture_at(x, y))
+        };
+        // The message's text is no picture.
+        assert_eq!(paged.band_picture_at(BODY.x + 20, BODY.y + 40), None);
+        // Scrolled to its end, both are in view, each found as its own.
+        assert!(paged.scroll_to(true));
+        assert_eq!(found(&paged, [200, 20, 20]), Some(Some(0)));
+        assert_eq!(found(&paged, [20, 20, 200]), Some(Some(1)));
+        // At a name, beside a picture or below the pictures, none.
+        let top = BODY.y - paged.y + paged.band_top();
+        assert_eq!(paged.band_picture_at(BODY.x + 20, top + 4), None);
+        let frame = td_ui::driven::paint(&Shown(&paged)).expect("painted");
+        let (rgb, _) = frame.rgb.as_chunks::<3>();
+        let first = rgb
+            .iter()
+            .position(|pixel| *pixel == [20, 20, 200])
+            .unwrap();
+        let (x, y) = ((first % 640) as i64, (first / 640) as i64);
+        assert_eq!(paged.band_picture_at(x + 100, y + 3), None);
+        assert_eq!(paged.band_picture_at(x + 3, y + 45), None);
+    }
+
+    /// Laid under the user agent's style alone, as when td-page steps the
+    /// band down its ladder, the pictures are inline in lines, not boxes,
+    /// and a press is found on each where it is drawn as well.
+    #[test]
+    fn an_inline_band_picture_is_found_where_it_is_drawn() {
+        use crate::ui::pictures::{attachment_src, tests::attached_come};
+        let one = Scale::default();
+        let red = td_png::encode_rgb8(60, 40, &[200, 20, 20].repeat(60 * 40)).unwrap();
+        let blue = td_png::encode_rgb8(60, 40, &[20, 20, 200].repeat(60 * 40)).unwrap();
+        let pictures = attached_come(&[("red.png", &red), ("blue.png", &blue)]);
+        let band = pictures.attachments().expect("names");
+        let mut paged = Paged::make_with(
+            "m",
+            "Subject: Hi",
+            Content::Text("hello"),
+            BODY,
+            one,
+            None,
+            BUDGET,
+            &band,
+            Some(&pictures),
+        )
+        .expect("made");
+        let markup = format!(
+            "<!doctype html><body><p>red.png</p><img alt=\"\" src=\"{}\">\
+             <p>blue.png</p><img alt=\"\" src=\"{}\">",
+            attachment_src(0).unwrap(),
+            attachment_src(1).unwrap()
+        );
+        let budget = Budget::new(BUDGET).unwrap();
+        let wanted = want(BODY, 1).unwrap();
+        let mut measure = Measure::new(Metrics::new(None, one), TextFamily::Sans);
+        let cancel = AtomicBool::new(false);
+        let markup = BudgetShared::new(&budget, BudgetString::copy(&budget, &markup).unwrap());
+        let page =
+            pipeline::markup_page(markup.unwrap(), wanted, &mut measure, &cancel, &budget).unwrap();
+        let page = with_pictures(
+            page,
+            pictures.come().as_ref(),
+            Names::Attached,
+            wanted,
+            &mut measure,
+            &cancel,
+        )
+        .unwrap();
+        paged.band = Some(page);
+        let laid = paged.band_laid().unwrap();
+        assert!(!laid.layout.boxes.iter().any(|geometry| geometry.replaced));
+        let inline = laid
+            .layout
+            .lines
+            .iter()
+            .flat_map(|line| line.replaced.iter());
+        assert_eq!(inline.filter(|r| !r.atomic).count(), 2);
+        let frame = td_ui::driven::paint(&Shown(&paged)).expect("painted");
+        let (rgb, _) = frame.rgb.as_chunks::<3>();
+        for (colour, place) in [([200, 20, 20], 0), ([20, 20, 200], 1)] {
+            let first = rgb.iter().position(|pixel| *pixel == colour).unwrap();
+            let (x, y) = ((first % 640) as i64, (first / 640) as i64);
+            assert_eq!(paged.band_picture_at(x, y), Some(place));
+            assert_eq!(paged.band_picture_at(x + 59, y + 39), Some(place));
+            assert_eq!(paged.band_picture_at(x + 60, y + 3), None);
+            assert_eq!(paged.band_picture_at(x - 1, y + 3), None);
+        }
     }
 
     /// How many pixels of a painted `paged` are the test PNG's colour.

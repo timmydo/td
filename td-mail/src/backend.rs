@@ -100,6 +100,10 @@ pub enum BackendCommand {
         blob_id: String,
         name: String,
         content_type: String,
+        /// A file of that name already holding the same bytes is the one
+        /// saved, as when the window opens an attachment again; else any
+        /// file of that name refuses the save, as the CLI promises.
+        reopen: bool,
     },
     /// The bytes of a picture message `email_id` carries in its part
     /// `blob_id`, for its HTML's `cid:` URL: at most `limit` bytes, held
@@ -1053,6 +1057,77 @@ fn queue_offline(
     queue_mutation(cache, op)
         .map(|_| apply_local_mutation(cache, op))
         .map_err(|e| offline_error(&e, reason))
+}
+
+/// An attachment's `bytes` saved as `name` (its path separators and NULs
+/// made `_`) in `dir`, never over another file: with `reopen`, a name
+/// taken by a regular file of the same bytes, as when the window opens
+/// the same attachment again, is that file; a name taken otherwise, or
+/// at all without `reopen`, is refused.
+fn save_download(dir: &Path, name: &str, bytes: &[u8], reopen: bool) -> Result<PathBuf, String> {
+    let safe_name = name.replace(['/', '\\', '\0'], "_");
+    let path = dir.join(&safe_name);
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e)
+            if reopen
+                && e.kind() == std::io::ErrorKind::AlreadyExists
+                && same_file(&path, bytes) =>
+        {
+            log_info!("[Backend] Attachment already saved: {}", path.display());
+            return Ok(path);
+        }
+        Err(e) => {
+            return Err(format!(
+                "Cannot create download {}: {} (choose an unused name)",
+                path.display(),
+                e
+            ))
+        }
+    };
+    std::io::Write::write_all(&mut file, bytes)
+        .map_err(|e| format!("Failed to write file: {}", e))?;
+    log_info!(
+        "[Backend] Attachment saved: {} ({} bytes)",
+        path.display(),
+        bytes.len()
+    );
+    Ok(path)
+}
+
+/// Whether `path` is a regular file, not a link, of exactly `bytes`: opened
+/// as the file it was typed as (`td_fs::open_real_file`), and compared
+/// through a fixed buffer only once its length is theirs.
+fn same_file(path: &Path, bytes: &[u8]) -> bool {
+    let Ok((mut file, meta)) = td_fs::open_real_file(path, "download") else {
+        return false;
+    };
+    if meta.len() != bytes.len() as u64 {
+        return false;
+    }
+    let mut buffer = [0u8; 8192];
+    let mut rest = bytes;
+    loop {
+        match std::io::Read::read(&mut file, &mut buffer) {
+            Ok(0) => return rest.is_empty(),
+            Ok(n) => {
+                let (Some(read), Some((want, after))) = (buffer.get(..n), rest.split_at_checked(n))
+                else {
+                    return false;
+                };
+                if read != want {
+                    return false;
+                }
+                rest = after;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
 }
 
 /// Part `blob_id`'s bytes, a picture of `content_type`, from the account's
@@ -2878,6 +2953,7 @@ fn backend_loop(
                 blob_id,
                 name,
                 content_type,
+                reopen,
             } => {
                 let result = (|| {
                     let bytes = client
@@ -2894,29 +2970,7 @@ fn backend_loop(
                         });
                     std::fs::create_dir_all(&dir)
                         .map_err(|e| format!("Failed to create download dir: {}", e))?;
-
-                    let safe_name = name.replace(['/', '\\', '\0'], "_");
-                    let path = dir.join(&safe_name);
-                    let mut file = std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&path)
-                        .map_err(|e| {
-                            format!(
-                                "Cannot create download {}: {} (choose an unused name)",
-                                path.display(),
-                                e
-                            )
-                        })?;
-                    std::io::Write::write_all(&mut file, &bytes)
-                        .map_err(|e| format!("Failed to write file: {}", e))?;
-
-                    log_info!(
-                        "[Backend] Attachment saved: {} ({} bytes)",
-                        path.display(),
-                        bytes.len()
-                    );
-                    Ok(path)
+                    save_download(&dir, &name, &bytes, reopen)
                 })();
 
                 let _ = resp_tx.send(BackendResponse::AttachmentDownloaded { name, result });
@@ -4257,6 +4311,42 @@ fn received_days(received: &str) -> Option<i64> {
 mod tests {
     use super::*;
     use crate::cache::Cache;
+
+    /// An attachment is saved under its name, never over another file:
+    /// opened again from the window (`reopen`), the same bytes are the file
+    /// already saved, as when its picture is pressed twice; other bytes, or
+    /// a link, under that name are refused and left as they were; and
+    /// without `reopen`, as the CLI asks, any file of that name refuses it.
+    #[test]
+    fn a_download_is_saved_once_and_never_over_another_file() {
+        let dir = td_fs::TempDir::new("mail-download").unwrap();
+        let saved = save_download(dir.path(), "a/b.png", b"one", true).unwrap();
+        assert_eq!(saved, dir.path().join("a_b.png"));
+        assert_eq!(std::fs::read(&saved).unwrap(), b"one");
+        assert_eq!(
+            save_download(dir.path(), "a/b.png", b"one", true).unwrap(),
+            saved
+        );
+        assert!(save_download(dir.path(), "a/b.png", b"one", false).is_err());
+        let refused = save_download(dir.path(), "a/b.png", b"two", true).unwrap_err();
+        assert!(refused.contains("choose an unused name"), "{refused}");
+        assert_eq!(std::fs::read(&saved).unwrap(), b"one");
+        let link = dir.path().join("link.png");
+        std::os::unix::fs::symlink(&saved, &link).unwrap();
+        assert!(save_download(dir.path(), "link.png", b"one", true).is_err());
+        // Past the comparison's buffer, the same bytes again are the file;
+        // of that length but differing at its end, they are refused.
+        let long: Vec<u8> = (0..20_000u32).map(|n| (n % 251) as u8).collect();
+        let saved = save_download(dir.path(), "long.png", &long, true).unwrap();
+        assert_eq!(
+            save_download(dir.path(), "long.png", &long, true).unwrap(),
+            saved
+        );
+        let mut other = long.clone();
+        *other.last_mut().unwrap() ^= 1;
+        assert!(save_download(dir.path(), "long.png", &other, true).is_err());
+        assert_eq!(std::fs::read(&saved).unwrap(), long);
+    }
 
     #[test]
     fn a_deferred_read_refreshes_the_cached_count_without_contacting_the_server() {

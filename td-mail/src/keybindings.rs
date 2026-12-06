@@ -184,12 +184,12 @@ pub const EMAIL_VIEW: Table = Table {
         (
             "click",
             "open_page_link",
-            "Open the page's link the status row names, else name it",
+            "Open the attachment a picture below shows, or the page's link the status row names, else name it",
         ),
         (
             "S-click",
             "open_page_link_other",
-            "As click, in the other browser (other_browser)",
+            "As click on a link, in the other browser (other_browser)",
         ),
         ("l", "next_link", "Focus the page's next link"),
         ("L", "previous_link", "Focus the page's previous link"),

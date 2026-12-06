@@ -692,6 +692,7 @@ impl EmailView {
                     blob_id: blob_id.clone(),
                     name,
                     content_type,
+                    reopen: true,
                 });
             } else {
                 self.status_message = Some("Attachment has no blob ID".to_string());
@@ -1440,6 +1441,24 @@ impl View for EmailView {
             self.ask_next_picture();
         }
         false
+    }
+
+    fn open_picture_at(&mut self, x: i64, y: i64) -> bool {
+        let Some(place) = self.page.get().and_then(|page| page.band_picture_at(x, y)) else {
+            return false;
+        };
+        let part = self
+            .pictures
+            .as_ref()
+            .filter(|pictures| pictures.of_email(&self.email_id))
+            .and_then(|pictures| pictures.attachment_part(place));
+        match part {
+            Some(part) => {
+                self.download_attachment(part);
+                true
+            }
+            None => false,
+        }
     }
 
     fn poll_work(&mut self) -> bool {
@@ -2839,7 +2858,7 @@ mod tests {
             assert!(!view.attachment_picking);
             assert!(
                 matches!(rx.try_recv().unwrap(), BackendCommand::DownloadAttachment {
-                blob_id, name, content_type,
+                blob_id, name, content_type, reopen: true,
             } if blob_id == "blob-12" && name == "attachment-12.pdf" && content_type == "application/pdf")
             );
             assert!(rx.try_recv().is_err());

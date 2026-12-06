@@ -238,6 +238,12 @@ pub trait View {
     ) -> bool {
         false
     }
+    /// A press at a window point on the view's page: whether it was on an
+    /// attachment's picture, which the view then opens as its attachment
+    /// list opens one.
+    fn open_picture_at(&mut self, _x: i64, _y: i64) -> bool {
+        false
+    }
     /// Takes what the page thread has answered the view: whether it
     /// changed what the view shows (`ui::worker`).
     fn poll_work(&mut self) -> bool {

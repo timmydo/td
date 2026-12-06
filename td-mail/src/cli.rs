@@ -1316,6 +1316,7 @@ fn cmd_download_attachment(state: &mut CliState, input: &Value) -> Value {
         blob_id,
         name,
         content_type,
+        reopen: false,
     }) {
         return err_response(&e);
     }

@@ -46,10 +46,16 @@ Press A or click Attachments in a message to open its attachment list.
 Each row shows the filename, content type and size. Use Up/Down (or
 j/k or n/p), the mouse wheel, PageUp/PageDown, or Home/End to select any
 attachment, including attachments numbered 10 and above. Enter or Open
-downloads the selected attachment through the existing open/save flow;
-clicking a row does the same. Escape, q or Cancel returns to the message.
+saves the selected attachment to the downloads directory
+(`$XDG_DOWNLOAD_DIR`, else `~/Downloads`) under its name and opens it
+with `$OPENER` (td-open on td, which shows a picture in the photo
+viewer); clicking a row does the same. A file of that name is never
+replaced: one holding the same bytes, as when the same attachment is
+opened again, is opened as it is, and any other refuses the save, the
+status row saying so. Escape, q or Cancel returns to the message.
 Number keys do not open attachments. Attachments that are pictures are
-also shown in the message itself ("Attachment pictures").
+also shown in the message itself, and a click on one opens it the same
+way ("Attachment pictures").
 
 ## Attachment pictures
 
@@ -84,7 +90,10 @@ them, those the page names not counted, so inline images crowd out no
 photo; they share the message's 24 MiB term
 with the `cid:` ones: one that does not come, as
 when offline, or does not decode or fit, leaves its name over an empty
-place. A is still how an attachment is downloaded or opened.
+place. A click on a picture shown below the message opens its
+attachment at its own size, as A and Return on it do ("Reading
+attachments"); a click on its name, on a picture the message's HTML
+shows, or with Shift held, does not.
 
 A message shown as its HTML page shows below it the attachments its
 page does not show itself, by an `img` naming its `cid:`; until the

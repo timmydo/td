@@ -127,6 +127,9 @@ pub struct Attached {
     pub at: usize,
     pub name: String,
     pub in_html: bool,
+    /// Its index among the message's attachments, which the A list and
+    /// a press on its picture open.
+    pub part: usize,
 }
 
 /// What a raster of `format` is decoded within: an attachment's
@@ -436,6 +439,11 @@ pub fn attachment_src(at: usize) -> Option<String> {
     td_alloc::format(format_args!("{ATTACHMENT_SCHEME}{at}")).ok()
 }
 
+/// The place td-mail's own `src` names, `attachment_src`'s inverse.
+pub fn attachment_place(src: &str) -> Option<usize> {
+    src.strip_prefix(ATTACHMENT_SCHEME)?.parse().ok()
+}
+
 impl Come {
     /// How many had come, as `Pictures::count` says: drawings painted
     /// among them, each painted again once more, so a page laid with
@@ -454,7 +462,7 @@ impl Come {
     /// The attachment's picture td-mail's own `src` names, if it has
     /// come.
     pub fn attached(&self, src: &str) -> Option<&BudgetShared<Inline>> {
-        let at: usize = src.strip_prefix(ATTACHMENT_SCHEME)?.parse().ok()?;
+        let at = attachment_place(src)?;
         self.attached
             .iter()
             .find_map(|(place, inline)| (*place == at).then_some(inline))
@@ -633,8 +641,9 @@ impl Pictures {
     fn attach(&mut self, email: &Email) -> Option<()> {
         let mut at = 0;
         let mut own = 0;
-        for part in email.attachments.iter().flatten().take(MAX_PARTS) {
-            let Some(mut wanted) = attachment(part, at) else {
+        let parts = email.attachments.iter().flatten().take(MAX_PARTS);
+        for (index, part) in parts.enumerate() {
+            let Some(mut wanted) = attachment(part, at, index) else {
                 continue;
             };
             let blob = wanted.blob_id.as_str();
@@ -802,6 +811,16 @@ impl Pictures {
     /// below it or not: its page's names leave this as it is.
     pub fn any_attachment(&self) -> bool {
         self.asked.iter().any(|part| part.attached.is_some())
+    }
+
+    /// The index among the message's attachments of the one shown at
+    /// `place` below it.
+    pub fn attachment_part(&self, place: usize) -> Option<usize> {
+        self.asked
+            .iter()
+            .filter_map(|part| part.attached.as_ref())
+            .find(|attached| attached.at == place)
+            .map(|attached| attached.part)
     }
 
     /// Whether any attachment is shown below the message.
@@ -1201,10 +1220,11 @@ fn wanted(part: &BodyPart, urls: &[&str], raster: u64) -> Option<Wanted> {
     })
 }
 
-/// The attachment `part` as the `at`th picture shown below its message:
-/// one with a blob, a type td-picture reads and a size within
-/// `MAX_ATTACHMENT_BODY`, an SVG's within what td-svg reads.
-fn attachment(part: &BodyPart, at: usize) -> Option<Wanted> {
+/// The attachment `part`, the `index`th of its message's, as the `at`th
+/// picture shown below its message: one with a blob, a type td-picture
+/// reads and a size within `MAX_ATTACHMENT_BODY`, an SVG's within what
+/// td-svg reads.
+fn attachment(part: &BodyPart, at: usize, index: usize) -> Option<Wanted> {
     let blob_id = part.blob_id.as_deref()?;
     let content_type = part.r#type.as_deref()?;
     let decoded = DECODED
@@ -1228,6 +1248,7 @@ fn attachment(part: &BodyPart, at: usize) -> Option<Wanted> {
             at,
             name: td_alloc::string(name).ok()?,
             in_html: false,
+            part: index,
         }),
         tried: false,
     })
@@ -1450,6 +1471,7 @@ pub(crate) mod tests {
                     at,
                     name: name.to_string(),
                     in_html: false,
+                    part: at,
                 }),
                 tried: false,
             });

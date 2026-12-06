@@ -2031,10 +2031,21 @@ impl Session {
             self.sidebar.focused = false;
             self.redraw();
         }
-        // A press on a page's link opens it, Control held or not, once
-        // the status row names it: the page takes no other press.
+        // A press on an attachment's picture below a message opens it as
+        // the attachment list does; one on a page's link opens it,
+        // Control held or not, once the status row names it: the page
+        // takes no other press.
         if phase == PointerPhase::Press && shape.layout.page.is_some_and(|page| page.contains(x, y))
         {
+            if !extend
+                && self
+                    .stack
+                    .top_mut()
+                    .is_some_and(|slot| slot.view.open_picture_at(x, y))
+            {
+                self.redraw();
+                return;
+            }
             // Shift held, the other browser's.
             let said = if extend {
                 self.open_in_other(Some((x, y)))
@@ -4296,7 +4307,7 @@ mod frame_tests {
     fn the_window_draws_a_messages_pictures_at_their_multiple() {
         const LOGO: [u8; 3] = [210, 40, 30];
         const PHOTO: [u8; 3] = [30, 160, 60];
-        let (mut session, cmd_rx, resp_tx) = session(false);
+        let (mut session, cmd_rx, resp_tx) = session(true);
         let part = |id: &str, name: &str, cid: Option<&str>| crate::jmap::types::BodyPart {
             part_id: id.to_string(),
             blob_id: Some(format!("blob-{id}")),
@@ -4310,6 +4321,10 @@ mod frame_tests {
             &resp_tx,
             "<p>see <img src='cid:logo@x'>",
             Some(vec![
+                crate::jmap::types::BodyPart {
+                    r#type: Some("application/pdf".to_string()),
+                    ..part("4", "notes.pdf", None)
+                },
                 part("2", "logo.png", Some("logo@x")),
                 part("3", "photo.png", None),
             ]),
@@ -4356,6 +4371,50 @@ mod frame_tests {
         let covered = |colour: [u8; 3]| rgb.iter().filter(|pixel| **pixel == colour).count();
         assert_eq!(covered(LOGO), 4 * 40 * 30);
         assert_eq!(covered(PHOTO), 4 * 80 * 60);
+
+        // A press on the photo opens it as the attachment list does, the
+        // list's third, after the PDF and the logo, though the band's
+        // first; one on the logo, the page's own, past the pictures or
+        // with Shift held opens nothing.
+        let at = |colour: [u8; 3]| {
+            let first = rgb.iter().position(|pixel| *pixel == colour).unwrap();
+            // A few pixels in from its top left corner.
+            ((first % 800) as i64 + 6, (first / 800) as i64 + 6)
+        };
+        let downloads = |cmd_rx: &Receiver<BackendCommand>| -> Vec<String> {
+            cmd_rx
+                .try_iter()
+                .filter_map(|command| match command {
+                    BackendCommand::DownloadAttachment {
+                        blob_id,
+                        name,
+                        reopen,
+                        ..
+                    } => Some(format!("{blob_id} {name} {reopen}")),
+                    _ => None,
+                })
+                .collect()
+        };
+        let _ = downloads(&cmd_rx);
+        let (x, y) = at(LOGO);
+        press(&mut session, x, y);
+        assert!(downloads(&cmd_rx).is_empty());
+        press(&mut session, 790, 1100);
+        assert!(downloads(&cmd_rx).is_empty());
+        let (x, y) = at(PHOTO);
+        for phase in [PointerPhase::Press, PointerPhase::Release] {
+            let shifted = Input::Pointer {
+                phase,
+                x,
+                y,
+                extend: true,
+                follow: false,
+            };
+            session.input(shifted, &mut NoClipboard);
+        }
+        assert!(downloads(&cmd_rx).is_empty());
+        press(&mut session, x, y);
+        assert_eq!(downloads(&cmd_rx), ["blob-3 photo.png true"]);
     }
 
     /// An HTML message is its page in the window, below td-mail's head:
