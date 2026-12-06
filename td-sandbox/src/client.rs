@@ -53,10 +53,7 @@ impl Sandbox {
         let home = if profile.personal_home_path {
             PathBuf::from(td_alloc::string_in(admission, state::text(&human)?).map_err(refused)?)
         } else {
-            workload_accounts::Kind::Sandbox
-                .format_home(rows.uid, |args| td_alloc::format_in(admission, args))
-                .map(PathBuf::from)
-                .map_err(refused)?
+            crate::account_home(admission, rows.uid)?
         };
         let shares = rows.directories(admission, |path| {
             if path.is_empty()
@@ -501,7 +498,7 @@ mod tests {
         assert!(discover(&human, &UNLIMITED, b"ok 0 off 0\n").is_err());
         let mut profile = state::Profile::open(&profiles, "dev", state::Access::Change)?;
         profile.personal_home_path = true;
-        profile.save()?;
+        profile.save(&UNLIMITED)?;
         drop(profile);
         let snapshot = discover(&human, &UNLIMITED, b"ok 98304 off 1\nro\tproject\n")?;
         assert!(snapshot.personal_home_path && !snapshot.host_network);

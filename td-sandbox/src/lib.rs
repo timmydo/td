@@ -93,7 +93,11 @@ pub(crate) fn owned(value: &str) -> io::Result<String> {
 /// An error saying what `args` formats, or, its text refused, the
 /// refusal.
 pub(crate) fn failure(args: fmt::Arguments<'_>) -> io::Error {
-    text(args).map_or_else(|refusal| refusal, io::Error::other)
+    failure_with(&td_alloc::ScopedReservations, args)
+}
+
+fn failure_with(admission: &impl td_alloc::Reservations, args: fmt::Arguments<'_>) -> io::Error {
+    td_alloc::format_in(admission, args).map_or_else(refused, io::Error::other)
 }
 
 fn failure_in(
@@ -126,32 +130,46 @@ fn homes() -> io::Result<(PathBuf, PathBuf)> {
 
 /// A directory to share, as a grant row holds it: relative to the
 /// canonical home, below it.
-fn grant_path(home: &Path, path: &Path) -> io::Result<String> {
+fn grant_path(
+    admission: &impl td_alloc::Reservations,
+    home: &Path,
+    path: &Path,
+) -> io::Result<String> {
     let path = fs::canonicalize(path)?;
     match intake::relative(home, &path) {
-        Some(relative) => owned(relative),
-        None => Err(failure(format_args!(
-            "{} is not below your home {}: only a directory below it can be shared",
-            path.display(),
-            home.display()
-        ))),
+        Some(relative) => td_alloc::string_in(admission, relative).map_err(refused),
+        None => Err(failure_with(
+            admission,
+            format_args!(
+                "{} is not below your home {}: only a directory below it can be shared",
+                path.display(),
+                home.display()
+            ),
+        )),
     }
 }
 
 /// A share to remove, which may be gone: its canonical path when it is
 /// there, else the path as given, below either form of the home; or the
 /// row's own home-relative form as `inspect` shows it, after `~/`.
-fn unshare_path(home: &Path, given_home: &Path, path: &Path) -> io::Result<String> {
+fn unshare_path(
+    admission: &impl td_alloc::Reservations,
+    home: &Path,
+    given_home: &Path,
+    path: &Path,
+) -> io::Result<String> {
     if let Some(row) = path.to_str().and_then(|p| p.strip_prefix("~/")) {
-        return owned(row);
+        return td_alloc::string_in(admission, row).map_err(refused);
     }
-    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    match intake::relative(home, &resolved).or_else(|| intake::relative(given_home, path)) {
-        Some(relative) => owned(relative),
-        None => Err(failure(format_args!(
-            "{} is not below your home",
-            path.display()
-        ))),
+    let resolved = fs::canonicalize(path).ok();
+    match intake::relative(home, resolved.as_deref().unwrap_or(path))
+        .or_else(|| intake::relative(given_home, path))
+    {
+        Some(relative) => td_alloc::string_in(admission, relative).map_err(refused),
+        None => Err(failure_with(
+            admission,
+            format_args!("{} is not below your home", path.display()),
+        )),
     }
 }
 
@@ -308,15 +326,28 @@ fn network_text(host: bool) -> &'static str {
     }
 }
 
+fn account_home(admission: &impl td_alloc::Reservations, uid: u32) -> io::Result<PathBuf> {
+    workload_accounts::Kind::Sandbox
+        .format_home(uid, |args| td_alloc::format_in(admission, args))
+        .map(PathBuf::from)
+        .map_err(refused)
+}
+
 fn validate_mounts(
+    admission: &impl td_alloc::Reservations,
     added: Option<&str>,
     layout: &sandbox_layout::Layout,
     grants: &intake::GrantRows<'_>,
     human: &Path,
     personal: bool,
 ) -> io::Result<()> {
-    let account_home = workload_accounts::Kind::Sandbox.home(grants.uid);
-    let home = if personal { human } else { &account_home };
+    let private;
+    let home = if personal {
+        human
+    } else {
+        private = account_home(admission, grants.uid)?;
+        &private
+    };
     let mut targets = Vec::new();
     for path in grants
         .iter()
@@ -324,18 +355,21 @@ fn validate_mounts(
         .filter(|p| Some(*p) != added)
         .chain(added)
     {
-        let (target, original) = layout.targets(path, home, human)?;
+        let (target, original) = layout.targets_in(admission, path, home, human)?;
         for mount in std::iter::once(target).chain(original) {
             if targets
                 .iter()
                 .any(|prior: &PathBuf| sandbox_layout::overlaps(prior, &mount))
             {
-                return Err(failure(format_args!(
-                    "sandbox mount destination {} overlaps another mount",
-                    mount.display()
-                )));
+                return Err(failure_with(
+                    admission,
+                    format_args!(
+                        "sandbox mount destination {} overlaps another mount",
+                        mount.display()
+                    ),
+                ));
             }
-            td_alloc::push(&mut targets, mount).map_err(refused)?;
+            td_alloc::push_in(admission, &mut targets, mount).map_err(refused)?;
         }
     }
     Ok(())
@@ -612,16 +646,18 @@ fn run() -> io::Result<u8> {
                 "private" => false,
                 path if Path::new(path) == canonical || Path::new(path) == home => true,
                 _ => {
-                    return Err(failure(format_args!(
-                        "choose {} or private",
-                        canonical.display()
-                    )))
+                    return Err(failure_with(
+                        &admission,
+                        format_args!("choose {} or private", canonical.display()),
+                    ))
                 }
             };
-            let mut profile = state::Profile::open(&profiles, &name, state::Access::Change)?;
-            let (_lock, layout) = profile.layout(&td_alloc::ScopedReservations)?;
+            let mut profile =
+                state::Profile::load(&admission, &profiles, &name, Some(state::Access::Change))?;
+            let (_lock, layout) = profile.layout(&admission)?;
             if layout.mounts().next().is_some() {
                 validate_mounts(
+                    &admission,
                     None,
                     &layout,
                     &intake::query_grants(&admission, &root, &name, &mut reply)?,
@@ -630,7 +666,7 @@ fn run() -> io::Result<u8> {
                 )?;
             }
             profile.personal_home_path = personal;
-            profile.save()?;
+            profile.save(&admission)?;
         }
         "runtime" => {
             let choice = word(args.next())?;
@@ -643,7 +679,7 @@ fn run() -> io::Result<u8> {
                     runtime,
                 )?)?),
             };
-            profile.save()?;
+            profile.save(&admission)?;
         }
         "share" => {
             let path = PathBuf::from(args.next().ok_or_else(|| error(HELP))?);
@@ -658,14 +694,16 @@ fn run() -> io::Result<u8> {
                 _ => return Err(error(HELP)),
             };
             end(&mut args)?;
-            let profile = state::Profile::open(&profiles, &name, state::Access::Session)?;
-            let relative = grant_path(&canonical, &path)?;
+            let profile =
+                state::Profile::load(&admission, &profiles, &name, Some(state::Access::Session))?;
+            let relative = grant_path(&admission, &canonical, &path)?;
             let target = target
                 .as_deref()
                 .map(sandbox_layout::destination)
                 .transpose()?;
             profile
                 .change_mount(
+                    &admission,
                     &relative,
                     |layout| {
                         let current = intake::query_grants(&admission, &root, &name, &mut reply)?;
@@ -673,10 +711,11 @@ fn run() -> io::Result<u8> {
                             src != relative && current.iter().any(|(path, _)| path == src)
                         });
                         if let Some(target) = target {
-                            layout.add(&relative, target)?;
+                            layout.add_in(&admission, &relative, target)?;
                         }
 
                         validate_mounts(
+                            &admission,
                             Some(&relative),
                             layout,
                             &current,
@@ -686,15 +725,17 @@ fn run() -> io::Result<u8> {
                     },
                     |_| root.ask(&intake::grant(&name, write, &relative)?),
                 )
-                .map_err(|e| explain(&name, e))?;
+                .map_err(|e| explain_in(&admission, &name, e))?;
         }
         "unshare" => {
             let path = PathBuf::from(args.next().ok_or_else(|| error(HELP))?);
             end(&mut args)?;
-            let profile = state::Profile::open(&profiles, &name, state::Access::Session)?;
-            let relative = unshare_path(&canonical, &home, &path)?;
+            let profile =
+                state::Profile::load(&admission, &profiles, &name, Some(state::Access::Session))?;
+            let relative = unshare_path(&admission, &canonical, &home, &path)?;
             profile
                 .change_mount(
+                    &admission,
                     &relative,
                     |layout| {
                         layout.retain(|src| src != relative);
@@ -716,7 +757,7 @@ fn run() -> io::Result<u8> {
                         }
                     },
                 )
-                .map_err(|e| explain(&name, e))?;
+                .map_err(|e| explain_in(&admission, &name, e))?;
         }
         "delete" => {
             end(&mut args)?;
@@ -824,12 +865,74 @@ mod tests {
         let grants = intake::grant_rows("98304 off 2\nrw\tsrc/td\nro\tbooks\n")?;
         let mut layout = sandbox_layout::Layout::default();
         layout.add("books", "/var/home/alice")?;
-        assert!(validate_mounts(None, &layout, &grants, human, true).is_err());
+        let admission = td_alloc::Alloc::UNLIMITED;
+        td_alloc::with_reservation_limit(0, || {
+            let conflict = |personal| {
+                validate_mounts(&admission, None, &layout, &grants, human, personal)
+                    .err()
+                    .map(|e| e.to_string())
+            };
+            assert_eq!(
+                conflict(true).as_deref(),
+                Some("a share cannot cover the private home")
+            );
+            assert_eq!(
+                conflict(false).as_deref(),
+                Some("sandbox mount destination /var/home/alice overlaps another mount")
+            );
+        });
         assert!(sandbox_layout::destination("/oldroot/nested").is_err());
         assert!(sandbox_layout::destination(&"a".repeat(256)).is_err());
         assert!(sandbox_layout::destination("~/~/double").is_err());
         assert!(sandbox_layout::destination("/root-write-probe").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn mount_preparation_refuses_before_the_marker_or_writer() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("sandbox-mount-admission")?;
+        let profiles = state::profiles(&dir)?;
+        let profile = state::Profile::create(&profiles, "dev", None, None)?;
+        let mounts = profiles.join("dev/mounts");
+        let marker = profiles.join("dev/mounts.pending");
+        fs::write(&mounts, b"books\tshelf\n")?;
+        let rows = intake::grant_rows("98304 off 3\nro\tbooks\nrw\tsrc/td\nro\tphotos\n")?;
+        let human = Path::new("/var/home/alice");
+        let mut calls = 0;
+        for attempts in 0..128 {
+            let admission = td_alloc::Alloc::new(attempts);
+            let result = td_alloc::with_reservation_limit(0, || {
+                profile.change_mount(
+                    &admission,
+                    "src/td",
+                    |layout| {
+                        layout.add_in(&admission, "src/td", "/work")?;
+                        validate_mounts(&admission, Some("src/td"), layout, &rows, human, false)
+                    },
+                    |retry| {
+                        calls += 1;
+                        assert!(!retry);
+                        assert_eq!(fs::read(&marker)?, b"src/td");
+                        Ok(intake::Answer::Ok(String::new()))
+                    },
+                )
+            });
+            match result {
+                Err(e) => {
+                    assert_eq!(e.kind(), io::ErrorKind::OutOfMemory);
+                    assert_eq!(calls, 0);
+                    assert!(!marker.try_exists()?);
+                    assert_eq!(fs::read(&mounts)?, b"books\tshelf\n");
+                }
+                Ok(()) => {
+                    assert_eq!(calls, 1);
+                    assert_eq!(fs::read(&marker)?, b"");
+                    assert_eq!(fs::read(&mounts)?, b"books\tshelf\nsrc/td\t/work\n");
+                    return Ok(());
+                }
+            }
+        }
+        Err(io::Error::other("mount edit never completed"))
     }
 
     #[test]
@@ -1035,23 +1138,29 @@ mod tests {
     fn shares_are_home_relative() -> io::Result<()> {
         let home = td_fs::TempDir::new("sandbox-share")?;
         let canonical = fs::canonicalize(home.path())?;
+        let admission = td_alloc::Alloc::UNLIMITED;
         fs::create_dir_all(canonical.join("src/my project"))?;
         assert_eq!(
-            grant_path(&canonical, &canonical.join("src/my project"))?,
+            grant_path(&admission, &canonical, &canonical.join("src/my project"))?,
             "src/my project"
         );
-        assert!(grant_path(&canonical, &canonical).is_err());
-        assert!(grant_path(&canonical, Path::new("/")).is_err());
-        assert!(grant_path(&canonical, &canonical.join("absent")).is_err());
+        assert!(grant_path(&admission, &canonical, &canonical).is_err());
+        assert!(grant_path(&admission, &canonical, Path::new("/")).is_err());
+        assert!(grant_path(&admission, &canonical, &canonical.join("absent")).is_err());
         assert_eq!(
-            unshare_path(&canonical, home.path(), &canonical.join("gone"))?,
+            unshare_path(&admission, &canonical, home.path(), &canonical.join("gone"))?,
             "gone"
         );
         assert_eq!(
-            unshare_path(&canonical, home.path(), Path::new("~/src/my project"))?,
+            unshare_path(
+                &admission,
+                &canonical,
+                home.path(),
+                Path::new("~/src/my project")
+            )?,
             "src/my project"
         );
-        assert!(unshare_path(&canonical, home.path(), Path::new("/srv")).is_err());
+        assert!(unshare_path(&admission, &canonical, home.path(), Path::new("/srv")).is_err());
         Ok(())
     }
 

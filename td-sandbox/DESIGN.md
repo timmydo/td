@@ -62,8 +62,10 @@ lock. Changing the runtime or home location, or removing the record, takes it ex
 The optional private `mounts` file stores only explicit destinations, one
 home-relative source and destination per tab-separated line. A separate
 `mounts.lock` serializes edits and layout reads during grant changes.
-A layout-changing edit records its source in `mounts.pending` before asking
-root. A successful grant response commits the destination file. After a failed
+Home and share edits use the caller's reservation policy to resolve mount
+destinations and check for overlap, including an unmapped share's original
+path. A layout-changing edit prepares the encoded layout and publication
+paths before recording its source in `mounts.pending` and asking root. A successful grant response commits the destination file. After a failed
 or interrupted edit, the next launch reports the source to share or unshare
 again. Readers hold the layout lock until the jailed relay reports that
 its command has started and the mounts are in place.

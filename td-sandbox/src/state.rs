@@ -267,7 +267,7 @@ impl Profile {
             lock.try_lock()
                 .map_err(|e| crate::failure(format_args!("sandbox is being changed: {e}")))?;
             let mut record = open_private(&profile.root.join("record"), true)?;
-            record.write_all(profile.render()?.as_bytes())?;
+            record.write_all(profile.render(&ScopedReservations)?.as_bytes())?;
             record.sync_all()?;
             Ok(lock)
         })();
@@ -348,8 +348,12 @@ impl Profile {
         })
     }
 
-    pub fn save(&self) -> io::Result<()> {
-        td_fs::replace(&self.root.join("record"), self.render()?.as_bytes(), 0o600)
+    pub fn save(&self, admission: &impl Reservations) -> io::Result<()> {
+        td_fs::replace(
+            &child_path(admission, &self.root, "record")?,
+            self.render(admission)?.as_bytes(),
+            0o600,
+        )
     }
 
     fn layout_file(&self, admission: &impl Reservations, name: &str) -> io::Result<PathBuf> {
@@ -441,23 +445,26 @@ impl Profile {
     /// shared lock keeps deletion away until the grant operation returns.
     pub fn change_mount(
         &self,
+        admission: &impl Reservations,
         source: &str,
         edit: impl FnOnce(&mut crate::sandbox_layout::Layout) -> io::Result<()>,
         change: impl FnOnce(bool) -> io::Result<crate::intake::Answer>,
     ) -> io::Result<()> {
-        let admission = &ScopedReservations;
         let lock = open_private(&self.layout_file(admission, "mounts.lock")?, true)?;
         lock.lock()?;
         let pending = self.pending_mount(admission)?;
         if let Some(other) = pending.as_deref().filter(|other| *other != source) {
-            return Err(crate::failure(format_args!(
-                "finish the interrupted share edit for ~/{other} first"
-            )));
+            return Err(crate::failure_with(
+                admission,
+                format_args!("finish the interrupted share edit for ~/{other} first"),
+            ));
         }
         let mut layout = self.read_layout(admission)?;
-        let previous = layout.encode("")?;
+        let mut previous = String::new();
+        layout.encode_into(admission, "", &mut previous)?;
         edit(&mut layout)?;
-        let next = layout.encode("")?;
+        let mut next = String::new();
+        layout.encode_into(admission, "", &mut next)?;
         let retry = pending.is_some();
         if !retry && next == previous {
             return change(false)?.accepted().map(drop);
@@ -465,16 +472,13 @@ impl Profile {
         // A lost reply can mean the authority committed. Keep launches
         // closed until an edit of this source has a definite result.
         let marker = self.layout_file(admission, "mounts.pending")?;
+        let mounts = self.layout_file(admission, "mounts")?;
         if !retry {
             td_fs::replace(&marker, source.as_bytes(), 0o600)?;
         }
         // Even a writer error can arrive after its table was replaced.
         change(retry)?.accepted()?;
-        td_fs::replace(
-            &self.layout_file(admission, "mounts")?,
-            next.as_bytes(),
-            0o600,
-        )?;
+        td_fs::replace(&mounts, next.as_bytes(), 0o600)?;
         td_fs::replace(&marker, b"", 0o600)
     }
 
@@ -487,18 +491,24 @@ impl Profile {
         fs::remove_dir_all(&self.root)
     }
 
-    fn render(&self) -> io::Result<String> {
-        let mut record = crate::text(format_args!("{RECORD_FORMAT}\n"))?;
+    fn render(&self, admission: &impl Reservations) -> io::Result<String> {
+        let mut record = td_alloc::format_in(admission, format_args!("{RECORD_FORMAT}\n"))
+            .map_err(crate::refused)?;
         if let Some(runtime) = &self.runtime {
-            let line = crate::text(format_args!("runtime={runtime}\n"))?;
-            td_alloc::push_str(&mut record, &line).map_err(crate::refused)?;
+            td_alloc::write_fmt_in(admission, &mut record, format_args!("runtime={runtime}\n"))
+                .map_err(crate::refused)?;
         }
         if self.personal_home_path {
-            td_alloc::push_str(&mut record, "home=personal-path\n").map_err(crate::refused)?;
+            td_alloc::push_str_in(admission, &mut record, "home=personal-path\n")
+                .map_err(crate::refused)?;
         }
         if let Some(home) = &self.old_home {
-            let line = crate::text(format_args!("old-home={}\n", text(home)?))?;
-            td_alloc::push_str(&mut record, &line).map_err(crate::refused)?;
+            td_alloc::write_fmt_in(
+                admission,
+                &mut record,
+                format_args!("old-home={}\n", text(home)?),
+            )
+            .map_err(crate::refused)?;
         }
         Ok(record)
     }
@@ -572,7 +582,7 @@ mod tests {
             (None, None)
         );
         profile.runtime = Some(runtime(&ScopedReservations, "freedesktop-sdk-25-08")?.to_string());
-        profile.save()?;
+        profile.save(&UNLIMITED)?;
         drop(profile);
         assert_eq!(
             fs::read_to_string(profiles.join("tools/record"))?,
@@ -599,12 +609,27 @@ mod tests {
         let mut profile = Profile::open(&profiles, "default", Access::Change)?;
         assert!(!profile.personal_home_path);
         profile.personal_home_path = true;
-        profile.save()?;
+        let record = profiles.join("default/record");
+        let before = fs::read(&record)?;
+        let mut attempts = 0;
+        loop {
+            let result = td_alloc::with_reservation_limit(0, || {
+                profile.save(&td_alloc::Alloc::new(attempts))
+            });
+            match result {
+                Ok(()) => break,
+                Err(e) if e.kind() == io::ErrorKind::OutOfMemory && attempts < 32 => {
+                    assert_eq!(fs::read(&record)?, before);
+                    attempts += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
         let saved = Profile::read(&profiles, "default")?;
         assert!(saved.personal_home_path);
         assert_eq!(saved.old_home, profile.old_home);
         profile.personal_home_path = false;
-        profile.save()?;
+        profile.save(&UNLIMITED)?;
         assert!(!Profile::read(&profiles, "default")?.personal_home_path);
         drop(profile);
         assert_eq!(list(&ScopedReservations, &profiles)?, ["default", "tools"]);
@@ -627,6 +652,7 @@ mod tests {
         use crate::intake::Answer;
         assert_eq!(active.layout(&UNLIMITED)?.1.mounts().count(), 0);
         editor.change_mount(
+            &UNLIMITED,
             "src/td",
             |m| m.add("src/td", "/work/td"),
             |_| Ok(Answer::Ok(String::new())),
@@ -637,19 +663,23 @@ mod tests {
             Ok(())
         };
         assert!(editor
-            .change_mount("src/td", clear, |_| Ok(Answer::Refused(
+            .change_mount(&UNLIMITED, "src/td", clear, |_| Ok(Answer::Refused(
                 "writer failed".into()
             )))
             .is_err());
         assert!(active.layout(&UNLIMITED).is_err());
         assert!(editor
-            .change_mount("src/td", clear, |_| Err(io::Error::other("reply lost")))
+            .change_mount(&UNLIMITED, "src/td", clear, |_| Err(io::Error::other(
+                "reply lost"
+            )))
             .is_err());
         assert!(active.layout(&UNLIMITED).is_err());
         assert!(editor
-            .change_mount("other", clear, |_| Ok(Answer::Ok(String::new())))
+            .change_mount(&UNLIMITED, "other", clear, |_| Ok(
+                Answer::Ok(String::new())
+            ))
             .is_err());
-        editor.change_mount("src/td", clear, |retry| {
+        editor.change_mount(&UNLIMITED, "src/td", clear, |retry| {
             assert!(retry);
             Ok(Answer::Ok(String::new()))
         })?;
@@ -695,7 +725,7 @@ mod tests {
             Some("freedesktop-platform-24-08")
         );
         profile.runtime = None;
-        profile.save()?;
+        profile.save(&UNLIMITED)?;
         drop(profile);
         assert_eq!(Profile::read(&profiles, "tools")?.runtime, None);
         Ok(())

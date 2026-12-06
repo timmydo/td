@@ -125,7 +125,7 @@ impl Layout {
     pub fn add(&mut self, source: &str, target: &str) -> io::Result<()> {
         self.add_in(&crate::allocation::ScopedReservations, source, target)
     }
-    fn add_in(
+    pub(crate) fn add_in(
         &mut self,
         admission: &impl crate::allocation::Reservations,
         source: &str,
