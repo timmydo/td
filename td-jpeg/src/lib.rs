@@ -225,6 +225,14 @@ pub struct Header {
     /// A progressive frame (SOF2), which holds its coefficients whole
     /// until its last scan, rather than baseline.
     pub progressive: bool,
+    /// The colour transform byte of the stream's Adobe APP14 segment (0 for
+    /// components as they are, 1 for YCbCr, 2 for YCCK), when one precedes
+    /// the scan (past the frame header the header reads on for it alone,
+    /// leniently); the last such segment's when there are several, as
+    /// libjpeg reads them. Decoding does not act on it: `decode` always
+    /// converts three components from YCbCr, `decode_untransformed` never
+    /// does.
+    pub adobe_transform: Option<u8>,
 }
 
 /// Reads the frame header of a baseline or progressive stream.
@@ -238,6 +246,7 @@ pub fn header(admission: &impl td_alloc::Reservations, data: &[u8]) -> Result<He
         components: frame.components.len() as u8,
         sampling: (first.h, first.v),
         progressive: frame.progressive,
+        adobe_transform: parsed.adobe_transform,
     })
 }
 
@@ -248,6 +257,29 @@ pub fn decode(
     scale: Scale,
 ) -> Result<Rgb8, Error> {
     decode_with(admission, data, scale, &mut |_| {})
+}
+
+/// Decodes the stream at `scale` with its components as they are: three
+/// components are written to the red, green and blue samples unconverted,
+/// each replicated to the full grid as `decode` replicates chroma; one is
+/// grey, as `decode` gives it. A caller whose stream is not YCbCr (an Adobe
+/// APP14 transform of 0, or a PDF image whose `/ColorTransform` is 0) reads
+/// it this way.
+pub fn decode_untransformed(
+    admission: &impl td_alloc::Reservations,
+    data: &[u8],
+    scale: Scale,
+) -> Result<Rgb8, Error> {
+    decode_as(admission, data, scale, &mut |_| {}, Colour::Untransformed)
+}
+
+/// How three components become the output samples.
+#[derive(Clone, Copy, PartialEq)]
+enum Colour {
+    /// From YCbCr by the JFIF transform.
+    YCbCr,
+    /// As they are.
+    Untransformed,
 }
 
 // --------------------------------------------------------------- segments
@@ -289,6 +321,8 @@ struct Parsed {
     /// Where the entropy-coded data begins.
     data_start: usize,
     progression: Option<progressive::Scan>,
+    /// The last Adobe APP14 segment's transform byte before the scan.
+    adobe_transform: Option<u8>,
     definitions: usize,
     segments: usize,
 }
@@ -324,6 +358,7 @@ fn parse(
     let mut restart = 0usize;
     let mut definitions = 0usize;
     let mut segments = 0usize;
+    let mut adobe_transform = None;
     loop {
         segments += 1;
         if segments > MAX_SEGMENTS {
@@ -369,6 +404,7 @@ fn parse(
                         scan: Vec::new(),
                         data_start: end,
                         progression: None,
+                        adobe_transform: adobe_after(data, end, segments, adobe_transform),
                         definitions,
                         segments,
                     });
@@ -399,17 +435,84 @@ fn parse(
                     scan,
                     data_start: end,
                     progression,
+                    adobe_transform,
                     definitions,
                     segments,
                 });
             }
-            // APPn, COM, DNL and the rest carry nothing this decoder needs.
+            // Adobe APP14: "Adobe", version, two flag words, then the
+            // transform byte (Adobe Technical Note 5116); the last such
+            // segment before the scan, as libjpeg reads it.
+            0xEE if is_adobe(segment) => {
+                adobe_transform = segment.get(11).copied();
+            }
+            // Other APPn, COM, DNL and the rest carry nothing this decoder
+            // needs.
             _ => {}
         }
         pos = end;
     }
 }
 
+/// An Adobe APP14 segment: "Adobe", version, two flag words and the
+/// transform byte, at least, as libjpeg's `examine_app14` reads one.
+fn is_adobe(segment: &[u8]) -> bool {
+    segment.len() >= 12 && segment.starts_with(b"Adobe")
+}
+
+/// The Adobe transform of the segments between the frame header at `pos`
+/// and the scan, for `header`, which stops at the frame: T.81 admits an
+/// APPn there and libjpeg reads it. The walk is lenient, so a header that
+/// was read stays read: whatever does not hold together ends it, as the
+/// scan, the end of the image or the segment budget do.
+fn adobe_after(
+    data: &[u8],
+    mut pos: usize,
+    mut segments: usize,
+    mut found: Option<u8>,
+) -> Option<u8> {
+    while segments < MAX_SEGMENTS {
+        segments += 1;
+        if data.get(pos) != Some(&0xFF) {
+            break;
+        }
+        pos += 1;
+        let mut marker = match data.get(pos) {
+            Some(&marker) => marker,
+            None => break,
+        };
+        pos += 1;
+        while marker == 0xFF {
+            marker = match data.get(pos) {
+                Some(&marker) => marker,
+                None => return found,
+            };
+            pos += 1;
+        }
+        match marker {
+            // The scan, the end of the image, and a byte that is no
+            // marker end it; the standalone markers carry no length.
+            0xDA | 0xD9 | 0x00 => break,
+            0xD8 | 0xD0..=0xD7 | 0x01 => continue,
+            _ => {}
+        }
+        let Ok(len) = u16_at(data, pos).map(usize::from) else {
+            break;
+        };
+        let Some(segment) = pos
+            .checked_add(len)
+            .filter(|_| len >= 2)
+            .and_then(|end| data.get(pos + 2..end))
+        else {
+            break;
+        };
+        if marker == 0xEE && is_adobe(segment) {
+            found = segment.get(11).copied();
+        }
+        pos += len;
+    }
+    found
+}
 fn count_definition(definitions: &mut usize) -> Result<(), Error> {
     *definitions += 1;
     if *definitions > MAX_TABLE_DEFINITIONS {
@@ -1102,9 +1205,19 @@ pub fn decode_with(
     scale: Scale,
     sink: &mut dyn FnMut(&[i32; 64]),
 ) -> Result<Rgb8, Error> {
+    decode_as(admission, data, scale, sink, Colour::YCbCr)
+}
+
+fn decode_as(
+    admission: &impl td_alloc::Reservations,
+    data: &[u8],
+    scale: Scale,
+    sink: &mut dyn FnMut(&[i32; 64]),
+    colour: Colour,
+) -> Result<Rgb8, Error> {
     let parsed = parse(admission, data, false)?;
     if parsed.frame.progressive {
-        return progressive::decode(admission, data, parsed, scale, sink);
+        return progressive::decode(admission, data, parsed, scale, sink, colour);
     }
     let frame = &parsed.frame;
     let n = scale.n();
@@ -1199,7 +1312,7 @@ pub fn decode_with(
         }
     }
     bits.finish()?;
-    render(admission, frame, scale, &planes, |plane, x, y| {
+    render(admission, frame, scale, colour, &planes, |plane, x, y| {
         let px = (x >> plane.xshift).min(plane.width.saturating_sub(1));
         let py = (y >> plane.yshift).min(plane.height.saturating_sub(1));
         plane
@@ -1214,6 +1327,7 @@ fn render<T>(
     admission: &impl td_alloc::Reservations,
     frame: &Frame,
     scale: Scale,
+    colour: Colour,
     planes: &[T],
     sample: impl Fn(&T, usize, usize) -> u8,
 ) -> Result<Rgb8, Error> {
@@ -1229,6 +1343,17 @@ fn render<T>(
                 for (x, px) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                     let v = sample(grey, x, y);
                     *px = [v, v, v];
+                }
+            }
+        }
+        [first, second, third] if colour == Colour::Untransformed => {
+            for (y, row) in image.data.chunks_exact_mut(ow * 3).enumerate() {
+                for (x, px) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                    *px = [
+                        sample(first, x, y),
+                        sample(second, x, y),
+                        sample(third, x, y),
+                    ];
                 }
             }
         }

@@ -14,11 +14,22 @@ starts a thread.
 - `header(admission, bytes) -> Result<Header, Error>`: the frame's width, height,
   components, luma sampling and whether it is progressive, read without
   decoding, so a consumer reckons its peak (only a progressive frame
-  holds its coefficients whole).
+  holds its coefficients whole), and `adobe_transform`, the transform
+  byte of an Adobe APP14 segment before the scan (the last when
+  there are several, as libjpeg reads them; one of fewer than twelve
+  bytes, or not named `Adobe`, is not one). Past the frame header the
+  header walks on to the scan for it alone, leniently: what does not
+  hold together there ends the search, not the header.
 - `decode(admission, bytes, Scale) -> Result<Rgb8, Error>`, and `decode_with`, which
   also hands each block's coefficients to a sink for the oracle tests:
   the frame at `Scale::Full`, `Half`, `Quarter` or `Eighth`;
   `Scale::covering(width, height, long_edge)` and `scaled(axis, scale)`.
+- `decode_untransformed(admission, bytes, Scale)`: as `decode`, but three
+  components are written to the red, green and blue samples as they
+  are, each replicated to the full grid as `decode` replicates chroma;
+  one is grey either way. A stream that is not YCbCr (an Adobe transform
+  of 0, a PDF image whose `/ColorTransform` is 0) is read this way:
+  the decoder acts on neither, its caller chooses.
 - `Rgb8`: eight-bit interleaved RGB, rows top to bottom, no padding, its
   fields public so a pipeline fills one in place, every accessor
   checking the axes against the buffer; `Rgb8::new`, `is_consistent`
@@ -74,12 +85,14 @@ truncated after the MCU row it ran out in, so a cut file is an error and
 not a partial picture.
 
 What it does not do, so a consumer can say so: CMYK and
-YCCK (four components) are refused; application segments are skipped,
-so an EXIF orientation is not applied and an Adobe transform not read.
+YCCK (four components) are refused; application segments other than
+Adobe's APP14 before the scan are skipped, so an EXIF orientation is
+not applied, and no segment chooses the colour transform.
 
 ### Progressive streams
 
-SOF2 uses the same `header`, `decode`, `decode_with`, scales, RGB layout,
+SOF2 uses the same `header`, `decode`, `decode_with`,
+`decode_untransformed`, scales, RGB layout,
 transform and colour conversion. The baseline encoder remains baseline.
 The progressive decoder implements Huffman DC first/refinement and AC
 spectral selection/refinement, including signed correction bits, newly
@@ -183,7 +196,18 @@ zero-valued table and more definitions than the budget, a scan that is
 not the whole frame or lists it out of order, a missing, wrong or
 out-of-sequence restart marker and an unread byte before one, a code no
 table holds, a reserved AC symbol, a predictor past 16 bits, a run or a
-ZRL past the block, and anything but EOI after the scan).
+ZRL past the block, and anything but EOI after the scan). It also holds
+`decode_untransformed` to `decode`: the JFIF transform written again in
+the test, over the untransformed samples of every sampling shape at
+every scale and of the thumbnail, gives `decode`'s pixels exactly, and
+one component is the same grey either way; and the Adobe transform to
+the segments before the scan (0, 1, 2, the last of two, none for one
+of eleven bytes or misnamed, one of twelve and a longer one read by
+their twelfth byte, a segment that is not one leaving the one before
+it, one between the frame header and the scan read too, and a stream
+cut past the frame keeping its header and what was read), with the
+pixels the same whatever it says, converted or untransformed; a
+subsampled first component replicated as `decode` replicates it.
 
 `tests/encode.rs` holds the encoder to the decoder: the round trips
 above over sizes from 1x1 to ones that are no multiple of a block, a
@@ -207,9 +231,11 @@ fields disagree, overflow or are out of range.
 `tests/progressive.rs` compares libjpeg-turbo coefficient-preserving
 progressive transcodes against baseline at every scale: grey, 4:4:4,
 4:2:0, 4:2:2, vertical subsampling and chroma finer than luma, with and
-without restarts. It also checks callback coefficients/order, every
-truncation of the grey fixtures and sampled cuts of the colour fixtures,
-deterministic mutations, progression errors and scan/segment limits.
+without restarts, converted and untransformed, and a progressive
+header's Adobe transform. It also checks callback
+coefficients/order, every truncation of the grey fixtures and sampled
+cuts of the colour fixtures, deterministic mutations, progression
+errors and scan/segment limits.
 The fixture generator and provenance live under `tests/fixtures/progressive`.
 
 `tests/confinement.rs` pins the two decoder source files: the no_std

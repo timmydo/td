@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
-use td_jpeg::{decode, decode_with, header, Error, Header, Scale};
+use td_jpeg::{decode, decode_untransformed, decode_with, header, Error, Header, Scale};
 
 const PAIRS: &[(&[u8], &[u8], &[u8])] = &[
     (
@@ -57,6 +57,10 @@ fn libjpeg_progression_matches_baseline_at_every_scale_and_sampling() {
                 assert_eq!(
                     decode(&UNLIMITED, stream, scale).unwrap(),
                     decode(&UNLIMITED, base, scale).unwrap()
+                );
+                assert_eq!(
+                    decode_untransformed(&UNLIMITED, stream, scale).unwrap(),
+                    decode_untransformed(&UNLIMITED, base, scale).unwrap()
                 );
             }
         }
@@ -271,4 +275,24 @@ fn coefficient_budget_is_checked_before_allocating_large_planes() {
     let out = ended(out);
     assert!(header(&UNLIMITED, &out).is_ok());
     assert_eq!(decode(&UNLIMITED, &out, Scale::Eighth), Err(Error::Limit));
+}
+
+#[test]
+fn a_progressive_header_reads_the_adobe_transform() {
+    for &(_, progressive, _) in PAIRS {
+        let mut adobe = Vec::new();
+        segment(&mut adobe, 0xEE, b"Adobe\0\x64\0\0\0\0\x01");
+        let with = [&progressive[..2], &adobe, &progressive[2..]].concat();
+        let head = header(&UNLIMITED, &with).unwrap();
+        assert!(head.progressive);
+        assert_eq!(head.adobe_transform, Some(1));
+        assert_eq!(
+            header(&UNLIMITED, progressive).unwrap().adobe_transform,
+            None
+        );
+        assert_eq!(
+            decode_untransformed(&UNLIMITED, &with, Scale::Half).unwrap(),
+            decode_untransformed(&UNLIMITED, progressive, Scale::Half).unwrap()
+        );
+    }
 }

@@ -366,16 +366,17 @@ take from std through td-alloc (td-std/DESIGN.md).
 **Images.** Image XObjects and inline images, 1 to 16 bits per
 component with `/Decode`, image masks, colour-key `/Mask`, stencil
 `/Mask` and `/SMask`. JPEG goes through td-jpeg, which reads baseline
-and progressive JPEGs of one and three components and always converts
-three from YCbCr. Whether a PDF JPEG of three components is YCbCr is
-its `/ColorTransform` where the stream's parameters give one, else its
-Adobe APP14 marker's transform where it has one, else yes (ISO 32000-2
-§7.4.8); one that is not is RGB, so td-jpeg gains an output of its
-components untransformed, and reads APP14's transform, before such
-images are drawn; until then they are `Missing` rather than drawn in
-wrong colours. Its peak working memory is reckoned from its header
-before decoding, as td-picture's plan does, and charged to the page's
-budget; a JPEG past the page's room is `Missing`. Every refusal of
+and progressive JPEGs of one and three components. Whether a PDF JPEG
+of three components is YCbCr is its Adobe APP14 marker's transform
+(`Header::adobe_transform`) where it has one, which overrides the
+filter's parameter (Adobe Technical Note 5116, as other readers take
+it), else its `/ColorTransform` where the stream's parameters give one,
+else yes (ISO 32000-2 §7.4.8). A transform of 0 is RGB and read through
+`decode_untransformed`; any other, as libjpeg reads it, is YCbCr and
+`decode`d (td-jpeg/DESIGN.md). Its peak working memory is reckoned
+from its header before decoding, as td-picture's plan does, and
+charged to the page's budget; a JPEG past the page's room is
+`Missing`. Every refusal of
 td-jpeg's but allocation (its 64 MiB input bound, axis, pixel and scan
 bounds, corrupt data, and the forms it does not read: 12-bit,
 arithmetic, lossless, hierarchical, multi-scan sequential, four

@@ -770,7 +770,8 @@ fn a_flat_grey_block_decodes_to_its_level_at_every_scale() {
             height: 8,
             components: 1,
             sampling: (1, 1),
-            progressive: false
+            progressive: false,
+            adobe_transform: None,
         }
     );
 }
@@ -861,7 +862,8 @@ fn the_z8_thumbnail_decodes_to_the_oracles_hashes() {
             height: 120,
             components: 3,
             sampling: (2, 1),
-            progressive: false
+            progressive: false,
+            adobe_transform: None,
         }
     );
     // Every dequantised coefficient, integer-exact.
@@ -1352,5 +1354,182 @@ fn every_named_refusal_is_reported() {
         Error::Run,
     ] {
         assert!(e.to_string().contains("JPEG"), "{e}");
+    }
+}
+
+// ------------------------------------------------- components and Adobe
+
+/// The JFIF transform with the decoder's rounding, written again here.
+fn from_ycbcr(y: u8, cb: u8, cr: u8) -> [u8; 3] {
+    let (y, cb, cr) = (f64::from(y), f64::from(cb) - 128.0, f64::from(cr) - 128.0);
+    let byte = |v: f64| (v + 0.5) as u8;
+    [
+        byte(y + 1.402 * cr),
+        byte(y - 0.344136 * cb - 0.714136 * cr),
+        byte(y + 1.772 * cb),
+    ]
+}
+
+fn assert_transform_of(untransformed: &Rgb8, decoded: &Rgb8, what: &str) {
+    assert_eq!(
+        (untransformed.width, untransformed.height),
+        (decoded.width, decoded.height)
+    );
+    for (i, (raw, rgb)) in untransformed
+        .data
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(decoded.data.as_chunks::<3>().0.iter())
+        .enumerate()
+    {
+        assert_eq!(from_ycbcr(raw[0], raw[1], raw[2]), *rgb, "{what} pixel {i}");
+    }
+}
+
+#[test]
+fn untransformed_components_are_what_decode_converts() {
+    for (sampling, seed) in [((1, 1), 40), ((2, 1), 41), ((1, 2), 42), ((2, 2), 43)] {
+        let s = colour(37, 21, sampling, seed);
+        let file = s.encode();
+        for scale in SCALES {
+            let raw = jpeg::decode_untransformed(&UNLIMITED, &file, scale).unwrap();
+            let rgb = jpeg::decode(&UNLIMITED, &file, scale).unwrap();
+            assert_transform_of(&raw, &rgb, &format!("{sampling:?} {scale:?}"));
+            // Every sample varies: the components are not all equal, so the
+            // untransformed output is not the converted one.
+            assert_ne!(raw, rgb, "{sampling:?} {scale:?}");
+        }
+    }
+    let data = thumb();
+    for scale in SCALES {
+        let raw = jpeg::decode_untransformed(&UNLIMITED, &data, scale).unwrap();
+        let rgb = jpeg::decode(&UNLIMITED, &data, scale).unwrap();
+        assert_transform_of(&raw, &rgb, &format!("thumbnail {scale:?}"));
+    }
+    // One component is grey either way.
+    let file = grey(20, 13, 44).encode();
+    for scale in SCALES {
+        assert_eq!(
+            jpeg::decode_untransformed(&UNLIMITED, &file, scale).unwrap(),
+            jpeg::decode(&UNLIMITED, &file, scale).unwrap()
+        );
+    }
+}
+
+/// An Adobe APP14 segment: identifier, version 100, two flag words, then
+/// the transform byte.
+fn app14(transform: u8) -> Vec<u8> {
+    let mut payload = b"Adobe".to_vec();
+    payload.extend_from_slice(&[0, 100, 0, 0, 0, 0, transform]);
+    segment(0xEE, &payload)
+}
+
+#[test]
+fn the_adobe_transform_is_read_up_to_the_scan() {
+    let plain = colour(16, 16, (2, 2), 45);
+    let pixels = jpeg::decode(&UNLIMITED, &plain.encode(), Scale::Full).unwrap();
+    let raw = jpeg::decode_untransformed(&UNLIMITED, &plain.encode(), Scale::Full).unwrap();
+    // One byte short of the transform, and the shortest that has it.
+    let eleven = segment(0xEE, b"Adobe\0\x64\0\0\0\0");
+    let twelve = segment(0xEE, b"Adobe\0\x64\0\0\0\0\x01");
+    // A longer segment, of another version and flags, is read by its
+    // first twelve bytes.
+    let longer = segment(0xEE, b"Adobe\x01\x01\x80\x00\x00\x03\x00extra");
+    let mut misnamed = app14(0);
+    misnamed[8] = b'f';
+    for (prefix, expected) in [
+        (vec![], None),
+        (app14(0), Some(0)),
+        (app14(1), Some(1)),
+        (app14(2), Some(2)),
+        ([app14(1), app14(0)].concat(), Some(0)),
+        (eleven.clone(), None),
+        (twelve, Some(1)),
+        (longer, Some(0)),
+        (misnamed.clone(), None),
+        // A segment that is not one leaves the one before it.
+        ([app14(0), eleven].concat(), Some(0)),
+        ([app14(0), misnamed].concat(), Some(0)),
+    ] {
+        let mut s = colour(16, 16, (2, 2), 45);
+        s.prefix = prefix;
+        let file = s.encode();
+        assert_eq!(
+            jpeg::header(&UNLIMITED, &file).unwrap().adobe_transform,
+            expected
+        );
+        // Decoding acts on it neither way.
+        assert_eq!(
+            jpeg::decode(&UNLIMITED, &file, Scale::Full).unwrap(),
+            pixels
+        );
+        assert_eq!(
+            jpeg::decode_untransformed(&UNLIMITED, &file, Scale::Full).unwrap(),
+            raw
+        );
+    }
+    // Between the frame header and the scan it is read too, the last
+    // there as before it; past what holds together it is not looked for.
+    let file = plain.encode();
+    let sof = file.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+    let length = usize::from(u16::from_be_bytes([file[sof + 2], file[sof + 3]]));
+    let at = sof + 2 + length;
+    let with = |inserted: &[u8]| [&file[..at], inserted, &file[at..]].concat();
+    for (inserted, expected) in [
+        (app14(0), Some(0)),
+        ([app14(2), app14(1)].concat(), Some(1)),
+        ([vec![0xFF, 0xFF], app14(0)].concat(), Some(0)),
+        // A standalone marker carries no length, as the decoder reads it.
+        ([vec![0xFF, 0xD8], app14(0)].concat(), Some(0)),
+    ] {
+        let file = with(&inserted);
+        assert_eq!(
+            jpeg::header(&UNLIMITED, &file).unwrap().adobe_transform,
+            expected
+        );
+        assert_eq!(
+            jpeg::decode(&UNLIMITED, &file, Scale::Full).unwrap(),
+            pixels
+        );
+    }
+    // Before the frame and after it, the one after is the last.
+    let mut before = colour(16, 16, (2, 2), 45);
+    before.prefix = app14(1);
+    let file = before.encode();
+    let sof = file.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+    let at_before = sof + 2 + length;
+    let both = [&file[..at_before], &app14(0)[..], &file[at_before..]].concat();
+    assert_eq!(
+        jpeg::header(&UNLIMITED, &both).unwrap().adobe_transform,
+        Some(0)
+    );
+    // A stream cut inside a later segment still has its header, with
+    // what was read before the cut.
+    let file = with(&[app14(0), app14(2)].concat());
+    let cut = &file[..at + app14(0).len() + 6];
+    assert_eq!(
+        jpeg::header(&UNLIMITED, cut).unwrap().adobe_transform,
+        Some(0)
+    );
+}
+
+#[test]
+fn untransformed_components_replicate_a_subsampled_first_component() {
+    for (chroma, w, h) in [
+        ((2u8, 1u8), 21u16, 13u16),
+        ((1, 2), 17, 30),
+        ((2, 2), 33, 9),
+    ] {
+        let mut s = colour(w, h, (1, 1), 48);
+        s.comps[1].h = chroma.0;
+        s.comps[1].v = chroma.1;
+        regenerate(&mut s, 48);
+        let file = s.encode();
+        for scale in SCALES {
+            let raw = jpeg::decode_untransformed(&UNLIMITED, &file, scale).unwrap();
+            let rgb = jpeg::decode(&UNLIMITED, &file, scale).unwrap();
+            assert_transform_of(&raw, &rgb, &format!("chroma {chroma:?} {scale:?}"));
+        }
     }
 }

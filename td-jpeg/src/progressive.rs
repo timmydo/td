@@ -142,6 +142,7 @@ pub(super) fn decode(
     mut parsed: Parsed,
     scale: Scale,
     sink: &mut dyn FnMut(&[i32; 64]),
+    colour: Colour,
 ) -> Result<Rgb8, Error> {
     let mut planes = planes(admission, &parsed.frame)?;
     let mut scans = 0usize;
@@ -208,7 +209,7 @@ pub(super) fn decode(
                 {
                     return Err(Error::Scan);
                 }
-                return finish(admission, &parsed.frame, scale, planes, sink);
+                return finish(admission, &parsed.frame, scale, planes, sink, colour);
             }
             if marker == 0 || marker == 0xd8 || (0xd0..=0xd7).contains(&marker) {
                 return Err(Error::Scan);
@@ -471,6 +472,7 @@ fn finish(
     scale: Scale,
     mut planes: Vec<ComponentData>,
     sink: &mut dyn FnMut(&[i32; 64]),
+    colour: Colour,
 ) -> Result<Rgb8, Error> {
     let n = scale.n();
     for p in &mut planes {
@@ -513,7 +515,7 @@ fn finish(
     for p in &mut planes {
         p.blocks = Vec::new();
     }
-    render(admission, frame, scale, &planes, |p, x, y| {
+    render(admission, frame, scale, colour, &planes, |p, x, y| {
         p.samples
             .get((y >> p.yshift) * p.stride * n + (x >> p.xshift))
             .copied()
