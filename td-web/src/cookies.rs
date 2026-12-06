@@ -8,8 +8,10 @@
 //! cookie to.
 
 use core::cmp::Ordering;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use td_alloc::{Budget, BudgetError, BudgetString, BudgetVec};
+use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString, BudgetVec};
 use td_url::Url;
 
 /// The most bytes of a cookie's name and value together (6265bis §5.6):
@@ -61,11 +63,11 @@ pub enum SameSite {
 /// How the request a header is built for stands to its site.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Context {
-    /// A request of the same site, or a navigation the person chose (an
-    /// address typed, a reload, a history step): every cookie matching.
+    /// A request its own site led to, or a navigation the person chose
+    /// (DESIGN.md §6, "Cookies"): every cookie matching.
     SameSite,
-    /// A navigation another site led to, by a link or a redirect: not the
-    /// `Strict` ones.
+    /// A navigation another site or another program led to, by a link or
+    /// a redirect: not the `Strict` ones.
     CrossSiteNavigation,
 }
 
@@ -357,6 +359,87 @@ impl Jar {
             self.cookies.remove(at);
         }
     }
+}
+
+/// The most fetches holding a `cookie` header at once: the window's
+/// navigations and saves, `app::MAX_WORKERS` of them.
+pub const FETCHES: usize = 4;
+/// The term their headers are reserved from: one header's most for each,
+/// past the term's own control block.
+pub const HEADERS: usize = FETCHES * MAX_HEADER + Budget::metadata_bytes();
+
+/// The window's jar, shared with the threads its fetches run on, and the
+/// term their `cookie` headers are reserved from.
+pub struct Cookies {
+    jar: Mutex<Jar>,
+    headers: Budget,
+}
+
+/// The jar as the window and its fetch threads hold it.
+pub type Shared = BudgetShared<Cookies>;
+
+impl Cookies {
+    /// An empty jar charged to `term`, the caller's (`TERM`), which holds
+    /// this too, its headers reserved from `headers` (`HEADERS`); refused
+    /// when `term` has not `MAX_TEXT` past them both.
+    pub fn shared(term: &Budget, headers: &Budget) -> Result<Shared, BudgetError> {
+        let cookies = Self {
+            jar: Mutex::new(Jar::new(term)?),
+            headers: headers.try_clone()?,
+        };
+        let shared = BudgetShared::new(term, cookies)?;
+        if term.limit().saturating_sub(term.used()) < MAX_TEXT {
+            return Err(BudgetError::Limit);
+        }
+        Ok(shared)
+    }
+
+    /// A fetch's `cookie` header, one header's most reserved from the
+    /// headers' term for as long as it is held; refused past `FETCHES`
+    /// at once.
+    pub fn header_buffer(&self) -> Result<BudgetString, BudgetError> {
+        td_alloc::BudgetString::with_capacity(&self.headers, MAX_HEADER)
+    }
+
+    /// The `cookie` header for a request of `url`, as `context` stands it
+    /// to its site, into `out`: empty when the jar refuses it, or a fetch
+    /// that held the jar ended in a panic.
+    pub fn header(&self, url: &Url, context: Context, out: &mut BudgetString) {
+        out.clear();
+        if let Ok(mut jar) = self.jar.lock() {
+            // A refused header is left empty, no cookie marked used.
+            let _ = jar.header(url, context, now(), out);
+        }
+    }
+
+    /// Keeps each `set-cookie` among `headers` (names in lower case),
+    /// `url`'s answer; none once a fetch that held the jar ended in a
+    /// panic.
+    pub fn keep(&self, url: &Url, headers: &[(String, String)]) {
+        let Ok(mut jar) = self.jar.lock() else {
+            return;
+        };
+        let now = now();
+        for (_, line) in headers.iter().filter(|(name, _)| name == "set-cookie") {
+            // A refused reservation leaves the jar as it was: the cookie
+            // is not kept.
+            let _ = jar.store(url, line, now);
+        }
+    }
+}
+
+/// Whether `a` and `b` are the same site: the same scheme and host, a
+/// site being its host until td has a public suffix list (DESIGN.md §6,
+/// "Cookies").
+pub fn same_site(a: &Url, b: &Url) -> bool {
+    a.https == b.https && a.same_host(b)
+}
+
+/// The clock cookies expire by, in seconds since the epoch.
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 /// `parts` in one string reserved from `budget`.
@@ -656,7 +739,7 @@ fn path_match(path: &str, cookie: &str) -> bool {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -1483,5 +1566,44 @@ mod tests {
             }
         }
         assert!(header_refused);
+    }
+
+    /// The shared jar keeps its spare past its own control block: a term
+    /// with `MAX_TEXT` past the places alone, as `Jar::new` takes, is
+    /// refused.
+    #[test]
+    fn the_shared_jar_keeps_its_spare() {
+        let headers = Budget::new(HEADERS).unwrap();
+        let tight = Budget::new(places() + MAX_TEXT).unwrap();
+        assert!(Jar::new(&tight).is_ok());
+        assert!(Cookies::shared(&tight, &headers).is_err());
+        let room = Budget::new(TERM).unwrap();
+        assert!(Cookies::shared(&room, &headers).is_ok());
+    }
+
+    /// A jar a fetch left by a panic, mid-store or mid-header, sends and
+    /// keeps nothing more: what it holds may be half made.
+    #[test]
+    fn a_jar_left_by_a_panic_sends_and_keeps_nothing() {
+        let cookies =
+            Cookies::shared(&Budget::new(TERM).unwrap(), &Budget::new(HEADERS).unwrap()).unwrap();
+        let headers = |line: &str| [("set-cookie".to_string(), line.to_string())];
+        let home = url("https://example.org/");
+        cookies.keep(&home, &headers("a=1"));
+        let mut out = cookies.header_buffer().unwrap();
+        cookies.header(&home, Context::SameSite, &mut out);
+        assert_eq!(out.as_str(), "a=1");
+        let poisoned = std::panic::catch_unwind(|| {
+            let _jar = cookies.jar.lock().unwrap();
+            panic!("a fetch ended holding the jar");
+        });
+        assert!(poisoned.is_err());
+        cookies.keep(&home, &headers("b=2"));
+        cookies.header(&home, Context::SameSite, &mut out);
+        assert_eq!(out.as_str(), "");
+        let Err(poisoned) = cookies.jar.lock() else {
+            panic!("the jar is no longer poisoned");
+        };
+        assert_eq!(poisoned.into_inner().cookies.len(), 1, "b was not kept");
     }
 }

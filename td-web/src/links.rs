@@ -8,8 +8,8 @@
 //! by its broker credentials before calling (APPLICATIONS.md §E row 4);
 //! this side refuses every other caller, the login user's own unjailed
 //! processes included. A link taken goes to the window, which opens it as
-//! a typed address. No descriptor is taken, no signal sent, nothing else
-//! served.
+//! a typed address, its cookies sent as another site's link sends them.
+//! No descriptor is taken, no signal sent, nothing else served.
 
 use crate::bus_client;
 use crate::message::{self, Builder, Message, MessageType};

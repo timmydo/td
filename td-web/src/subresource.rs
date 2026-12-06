@@ -477,7 +477,7 @@ mod tests {
             }
             let reply = corpus
                 .table
-                .get(address, fetch::Ask::navigation(true))
+                .get(address, fetch::Ask::navigation(true), "")
                 .unwrap();
             let text = String::from_utf8_lossy(&reply.body);
             let page = Budget::new(memory::PAGES).unwrap();

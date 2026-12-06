@@ -3,8 +3,9 @@
 //! `limit`, `redirects`, `public`, `deadline` and `body N` lines, then the
 //! body; a reply of `status`, `header` and `body N` lines and the bytes),
 //! served from a thread at `RUNTIME/td-fetch/socket` and answered from a
-//! fixed table of URLs, a `404` for any other. td-mail's
-//! `tests/mock_fetch.rs` is the precedent. No test reaches the network.
+//! fixed table of URLs, a `404` for any other, each with any headers
+//! given for its URL. td-mail's `tests/mock_fetch.rs` is the precedent.
+//! No test reaches the network.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -19,9 +20,16 @@ const PROTOCOL: &str = "td-fetch 1";
 /// One URL's answer: its type and body.
 pub type Page = (&'static str, &'static str, Vec<u8>);
 
+/// A header one URL's answer carries besides its type: the URL and the
+/// header's `name: value`.
+pub type Header = (&'static str, &'static str);
+
+/// Each request: its URL and the `name: value` of each header it sent.
+type Asked = Mutex<Vec<(String, Vec<String>)>>;
+
 pub struct MockFetch {
     stop: Arc<AtomicBool>,
-    asked: Arc<Mutex<Vec<String>>>,
+    asked: Arc<Asked>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -29,21 +37,26 @@ impl MockFetch {
     /// Serves `pages` at `runtime/td-fetch/socket`; the test hands
     /// `runtime` to td-web as `XDG_RUNTIME_DIR`.
     pub fn start(runtime: &Path, pages: Vec<Page>) -> Self {
+        Self::start_with(runtime, pages, Vec::new())
+    }
+
+    /// `start`, each answer carrying the `headers` given for its URL.
+    pub fn start_with(runtime: &Path, pages: Vec<Page>, headers: Vec<Header>) -> Self {
         let directory = runtime.join("td-fetch");
         std::fs::create_dir(&directory).unwrap();
         let listener = UnixListener::bind(directory.join("socket")).unwrap();
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let asked = Arc::new(Mutex::new(Vec::new()));
-        let pages = Arc::new(pages);
+        let site = Arc::new((pages, headers));
         let thread = {
             let (stop, asked) = (Arc::clone(&stop), Arc::clone(&asked));
             thread::spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            let (pages, asked) = (Arc::clone(&pages), Arc::clone(&asked));
-                            thread::spawn(move || serve(stream, &pages, &asked));
+                            let (site, asked) = (Arc::clone(&site), Arc::clone(&asked));
+                            thread::spawn(move || serve(stream, &site.0, &site.1, &asked));
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(5));
@@ -62,7 +75,24 @@ impl MockFetch {
 
     /// The URLs asked so far, in the order they came.
     pub fn asked(&self) -> Vec<String> {
-        self.asked.lock().unwrap().clone()
+        let asked = self.asked.lock().unwrap();
+        asked.iter().map(|(url, _)| url.clone()).collect()
+    }
+
+    /// The `cookie` header each request of `url` sent, in the order they
+    /// came, none where it sent none (an empty one is `Some("")`).
+    pub fn cookies(&self, url: &str) -> Vec<Option<String>> {
+        let asked = self.asked.lock().unwrap();
+        asked
+            .iter()
+            .filter(|(asked, _)| asked == url)
+            .map(|(_, headers)| {
+                headers
+                    .iter()
+                    .find_map(|header| header.strip_prefix("cookie:"))
+                    .map(|value| value.trim_start().to_string())
+            })
+            .collect()
     }
 }
 
@@ -75,21 +105,24 @@ impl Drop for MockFetch {
     }
 }
 
-fn serve(stream: UnixStream, pages: &[Page], asked: &Mutex<Vec<String>>) {
+fn serve(stream: UnixStream, pages: &[Page], headers: &[Header], asked: &Asked) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let Ok(mut writer) = stream.try_clone() else {
         return;
     };
     let mut reader = BufReader::new(stream);
-    let reply = match url_of(&mut reader) {
-        Ok(url) => {
-            asked.lock().unwrap().push(url.clone());
+    let reply = match request_of(&mut reader) {
+        Ok((url, sent)) => {
+            asked.lock().unwrap().push((url.clone(), sent));
             let (status, kind, body) = match pages.iter().find(|(at, _, _)| *at == url) {
                 Some((_, kind, body)) => (200, *kind, body.as_slice()),
                 None => (404, "text/plain", &b"not here"[..]),
             };
-            let mut head =
-                format!("{PROTOCOL}\nstatus {status}\nheader content-type: {kind}\n").into_bytes();
+            let mut head = format!("{PROTOCOL}\nstatus {status}\nheader content-type: {kind}\n");
+            for (_, header) in headers.iter().filter(|(at, _)| *at == url) {
+                head.push_str(&format!("header {header}\n"));
+            }
+            let mut head = head.into_bytes();
             head.extend_from_slice(format!("body {}\n\n", body.len()).as_bytes());
             head.extend_from_slice(body);
             head
@@ -101,8 +134,9 @@ fn serve(stream: UnixStream, pages: &[Page], asked: &Mutex<Vec<String>>) {
     let _ = writer.shutdown(std::net::Shutdown::Write);
 }
 
-/// The request's URL, its head and body read whole; only GET is served.
-fn url_of(reader: &mut impl BufRead) -> Result<String, String> {
+/// The request's URL and the `name: value` of each header it sent, its
+/// head and body read whole; only GET is served.
+fn request_of(reader: &mut impl BufRead) -> Result<(String, Vec<String>), String> {
     let mut line = String::new();
     let mut next = |line: &mut String| -> Result<(), String> {
         line.clear();
@@ -119,7 +153,7 @@ fn url_of(reader: &mut impl BufRead) -> Result<String, String> {
     if line != PROTOCOL {
         return Err("not a td-fetch request".into());
     }
-    let (mut url, mut get, mut body) = (None, false, 0usize);
+    let (mut url, mut get, mut body, mut sent) = (None, false, 0usize, Vec::new());
     loop {
         next(&mut line)?;
         if line.is_empty() {
@@ -130,7 +164,8 @@ fn url_of(reader: &mut impl BufRead) -> Result<String, String> {
             "method" => get = value == "GET",
             "url" => url = Some(value.to_string()),
             "body" => body = value.parse().map_err(|_| format!("body {value:?}"))?,
-            "header" | "limit" | "redirects" | "public" | "deadline" => {}
+            "header" => sent.push(value.to_string()),
+            "limit" | "redirects" | "public" | "deadline" => {}
             other => return Err(format!("head key {other:?}")),
         }
     }
@@ -141,5 +176,6 @@ fn url_of(reader: &mut impl BufRead) -> Result<String, String> {
     if !get {
         return Err("only GET is served".into());
     }
-    url.ok_or_else(|| "no url".into())
+    let url = url.ok_or("no url")?;
+    Ok((url, sent))
 }

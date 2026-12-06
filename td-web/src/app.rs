@@ -36,6 +36,7 @@ use td_ui::window::{Clipboard, Flow, Handler, Input, PointerPhase};
 use td_ui::CELL_WIDTH;
 use td_url::{Reference, Url};
 
+use crate::cookies::{self, Context, Cookies};
 use crate::document::{self, Answer, Body, Document, Dropped, Lane, Made, Renderer};
 use crate::fetch;
 use crate::pictures::{self, Pictures};
@@ -154,9 +155,25 @@ struct Told {
     styles: Sender<()>,
 }
 
-/// What a navigation's fetch thread fetches its page's sheets with.
+/// Who chose a navigation, which decides how its first hop stands to
+/// its site (DESIGN.md §6, "Cookies").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Chooser {
+    /// The person: an address typed, or given on the command line or
+    /// the control seam, a reload, a history step, a save.
+    Person,
+    /// The page shown, by a link or a picture.
+    Page,
+    /// Another program, by a link the portal handed td-web.
+    Elsewhere,
+}
+
+/// What a navigation's fetch thread fetches its page and its sheets with,
+/// and how its first hop stands to the site that led to it.
 struct Sheets {
     fetcher: fetch::Shared,
+    cookies: cookies::Shared,
+    context: Context,
     slots: Slots,
     wait: Duration,
 }
@@ -434,6 +451,9 @@ fn notice(surface: Surface, page: Rect, bounds: Rect, sink: &mut dyn FnMut(td_ui
 
 pub struct App {
     fetcher: fetch::Shared,
+    /// The session's cookies (DESIGN.md §6, "Cookies"), which its
+    /// navigations and saves send and keep.
+    cookies: cookies::Shared,
     renderer: Renderer,
     workers: Arc<AtomicUsize>,
     /// The subresource fetches out, every page's.
@@ -524,7 +544,9 @@ fn arrive(
     stopped: &Arc<AtomicBool>,
     told: &Told,
 ) -> Option<Arrival> {
-    match fetch::navigate(sheets.fetcher.as_ref(), url.clone()) {
+    let fetcher = sheets.fetcher.as_ref();
+    let gone = || stopped.load(Ordering::SeqCst);
+    match fetch::navigate(fetcher, &sheets.cookies, url.clone(), sheets.context, &gone) {
         Ok(mut loaded) => {
             let came = Instant::now();
             let content_type = loaded.reply.header("content-type").map(str::to_string);
@@ -569,6 +591,8 @@ fn arrive(
             doc.disposition = disposition;
             Some((doc, loaded.fragment.or(fragment)))
         }
+        // Stopped or overtaken: nothing is made, as for a page.
+        Err(_) if gone() => None,
         Err(why) => Some((renderer.error(Some(url), &why, want), fragment)),
     }
 }
@@ -609,10 +633,12 @@ const MAX_SAVED_URL: usize = 60;
 
 /// Saves into `directory` the body `held` of a reply td-web does not
 /// show, with its `content-disposition`, else `url` fetched again as a
-/// reload fetches it; what the status row says once it has run, none
-/// once `state` says it was stopped before it began to write.
+/// reload fetches it, its cookies with it; what the status row says once
+/// it has run, none once `state` says it was stopped before it began to
+/// write.
 fn saved(
     fetcher: &dyn fetch::Fetcher,
+    cookies: &Cookies,
     directory: &File,
     url: Url,
     held: Option<(td_page::memory::Resident<Vec<u8>>, Option<String>)>,
@@ -626,7 +652,9 @@ fn saved(
             &***body,
             url,
         ),
-        None => match fetch::navigate(fetcher, url) {
+        None => match fetch::navigate(fetcher, cookies, url, Context::SameSite, &|| {
+            state.phase.load(Ordering::SeqCst) == STOPPED
+        }) {
             Ok(loaded) if (200..300).contains(&loaded.reply.status) => {
                 let name = save::name(
                     admission,
@@ -643,6 +671,8 @@ fn saved(
                     "not saved: the server did not return a successful status",
                 ))
             }
+            // Stopped while it fetched: nothing to say.
+            Err(_) if state.phase.load(Ordering::SeqCst) == STOPPED => return None,
             Err(why) => {
                 return Some(save_message(
                     admission,
@@ -707,8 +737,15 @@ impl App {
             td_alloc::string("no memory for the subresource slots").unwrap_or_default()
         })?;
         let scratch = Scratch::new_empty();
+        let cookies = td_alloc::Budget::new(cookies::TERM)
+            .and_then(|term| {
+                let headers = td_alloc::Budget::new(cookies::HEADERS)?;
+                Cookies::shared(&term, &headers)
+            })
+            .map_err(|_| td_alloc::string("no memory for the cookie jar").unwrap_or_default())?;
         Ok(Self {
             fetcher,
+            cookies,
             renderer,
             workers: Arc::new(AtomicUsize::new(0)),
             slots,
@@ -839,23 +876,38 @@ impl App {
     // Navigation.
 
     fn go(&mut self, typed: &str) {
+        self.go_by(typed, Chooser::Person);
+    }
+
+    /// `go`, the address chosen by `by`.
+    fn go_by(&mut self, typed: &str, by: Chooser) {
         match td_url::address(typed) {
-            Ok(reference) => self.follow(reference),
+            Ok(reference) => self.follow(reference, by),
             Err(why) => self.message = Some(why.into()),
         }
     }
 
-    fn follow(&mut self, reference: Reference) {
+    /// Goes where `reference` names, as `by` chose it.
+    fn follow(&mut self, reference: Reference, by: Chooser) {
         match reference {
             Reference::Fetch { url, fragment } => {
-                let same = self.current.doc.url.as_ref() == Some(&url);
+                let shown = self.current.doc.url.as_ref();
+                let same = shown == Some(&url);
                 if same && fragment.is_some() && self.loading.is_none() {
                     self.current.fragment = fragment;
                     self.show_fragment();
                     self.show_address();
                     self.focus = Focus::Page;
                 } else {
-                    self.load(url, fragment, Motion::New, None);
+                    // A page of td-web's own is no site of the target's.
+                    let led_by_its_site = by == Chooser::Page
+                        && shown.is_some_and(|page| cookies::same_site(page, &url));
+                    let context = if by == Chooser::Person || led_by_its_site {
+                        Context::SameSite
+                    } else {
+                        Context::CrossSiteNavigation
+                    };
+                    self.load(url, fragment, Motion::New, None, context);
                 }
             }
             Reference::Other { scheme } => {
@@ -899,13 +951,22 @@ impl App {
         }
     }
 
-    fn load(&mut self, url: Url, fragment: Option<String>, motion: Motion, top: Option<Anchor>) {
-        self.load_restoring(Entry { url, fragment, top }, motion, false);
+    /// Navigates to `url`, its first hop as `context` stands it to the
+    /// site that led to it.
+    fn load(
+        &mut self,
+        url: Url,
+        fragment: Option<String>,
+        motion: Motion,
+        top: Option<Anchor>,
+        context: Context,
+    ) {
+        self.load_restoring(Entry { url, fragment, top }, motion, false, context);
     }
 
     /// `load`; with `restores`, `entry` is the page let go for a picture's
     /// room, held again if this navigation does not start.
-    fn load_restoring(&mut self, entry: Entry, motion: Motion, restores: bool) {
+    fn load_restoring(&mut self, entry: Entry, motion: Motion, restores: bool, context: Context) {
         let Entry { url, fragment, top } = entry;
         let refused = |app: &mut Self, url: Url, fragment: Option<String>, top| {
             if restores {
@@ -927,7 +988,11 @@ impl App {
             released: given,
             styles: styling,
         };
-        let (Ok(renderer), Ok(slots)) = (self.renderer.try_clone(), self.slots.try_clone()) else {
+        let (Ok(renderer), Ok(slots), Ok(cookies)) = (
+            self.renderer.try_clone(),
+            self.slots.try_clone(),
+            self.cookies.try_clone(),
+        ) else {
             self.message = said(format_args!(
                 "the page could not be started: memory exhausted"
             ))
@@ -937,6 +1002,8 @@ impl App {
         };
         let sheets = Sheets {
             fetcher: Arc::clone(&self.fetcher),
+            cookies,
+            context,
             slots,
             wait: self.style_wait,
         };
@@ -1296,18 +1363,21 @@ impl App {
             Motion::Forward => self.forward.last(),
             Motion::New | Motion::Reload => None,
         };
+        // A history step is the person's choice, as a typed address is.
         if let Some(entry) = entry.cloned() {
-            self.load(entry.url, entry.fragment, motion, entry.top);
+            let (url, fragment) = (entry.url, entry.fragment);
+            self.load(url, fragment, motion, entry.top, Context::SameSite);
         }
     }
 
     /// The page shown fetched again; on the paper a page left for a
     /// picture's room, that page, its entry held until the reload ends.
     fn reload(&mut self) {
+        let same = Context::SameSite;
         if let Some(held) = self.current.held.take() {
-            self.load_restoring(held, Motion::Reload, true);
+            self.load_restoring(held, Motion::Reload, true, same);
         } else if let Some(entry) = self.entry() {
-            self.load(entry.url, entry.fragment, Motion::Reload, entry.top);
+            self.load(entry.url, entry.fragment, Motion::Reload, entry.top, same);
         }
     }
 
@@ -1474,6 +1544,10 @@ impl App {
             self.message = Some(Cow::Borrowed("not saved: no memory"));
             return;
         };
+        let Ok(cookies) = self.cookies.try_clone() else {
+            self.message = Some(Cow::Borrowed("not saved: no memory"));
+            return;
+        };
         // A kept body is given up here: a save that then fails, or never
         // starts, leaves the next one to fetch it again.
         let doc = &mut self.current.doc;
@@ -1493,7 +1567,8 @@ impl App {
             .name(worker_name)
             .spawn(move || {
                 let _worker = worker;
-                let _ = send.send(saved(fetcher.as_ref(), &directory, url, held, &told));
+                let fetcher = fetcher.as_ref();
+                let _ = send.send(saved(fetcher, &cookies, &directory, url, held, &told));
             });
         match spawned {
             Ok(thread) => {
@@ -1893,7 +1968,7 @@ impl App {
 
     fn follow_link(&mut self, link: usize) {
         match self.link_target(link) {
-            Some(Ok(reference)) => self.follow(reference),
+            Some(Ok(reference)) => self.follow(reference, Chooser::Page),
             Some(Err(why)) => {
                 self.message = Some(format!("the link is not followed: {why}").into())
             }
@@ -1943,7 +2018,7 @@ impl App {
             Some(td_url::resolve(&base, src.trim()))
         })();
         match target {
-            Some(Ok(reference)) => self.follow(reference),
+            Some(Ok(reference)) => self.follow(reference, Chooser::Page),
             Some(Err(why)) => {
                 self.message =
                     said(format_args!("the picture is not opened: {why}")).map(Cow::Owned)
@@ -3051,8 +3126,9 @@ impl App {
     }
 
     /// Opens the links the portal has handed td-web since the last turn,
-    /// each as a typed address: one taken while another loads supersedes
-    /// it, as a second typed address does.
+    /// each as a typed address, but as another program's choice for its
+    /// cookies: one taken while another loads supersedes it, as a second
+    /// typed address does.
     fn take_links(&mut self) {
         let Some(links) = self.links.take() else {
             return;
@@ -3061,7 +3137,7 @@ impl App {
         for _ in 0..LINKS_PER_TURN {
             match links.try_recv() {
                 Ok(link) => {
-                    self.open(&link);
+                    self.go_by(&link, Chooser::Elsewhere);
                     self.redraw = true;
                 }
                 Err(TryRecvError::Empty) => break,
@@ -3196,7 +3272,7 @@ mod tests {
             .is_some());
     }
 
-    use crate::fetch::tests::Table;
+    use crate::fetch::tests::{jar, Table};
     use crate::fetch::Reply;
     use crate::fetch::{Ask, Fetcher};
     use std::ops::ControlFlow;
@@ -3237,9 +3313,9 @@ mod tests {
     }
 
     impl Fetcher for Held {
-        fn get(&self, url: &str, ask: Ask) -> Result<Reply, String> {
+        fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String> {
             let _ = self.release.lock().unwrap().recv();
-            self.table.get(url, ask)
+            self.table.get(url, ask, cookie)
         }
     }
 
@@ -3404,9 +3480,10 @@ mod tests {
         (0..count).map(|n| format!("<p>line {n}</p>")).collect()
     }
 
-    /// A link the portal handed td-web opens as a typed address, the page
-    /// it replaces kept in history; of two taken in one turn the later is
-    /// the navigation. Once the intake ends, none is taken.
+    /// A link the portal handed td-web opens as a typed address does, but
+    /// for its cookies, which go as another site's link sends them; the
+    /// page it replaces kept in history; of two taken in one turn the
+    /// later is the navigation. Once the intake ends, none is taken.
     #[test]
     fn links_handed_to_td_web_open_in_the_window() {
         let mut app = app(site());
@@ -3680,15 +3757,17 @@ mod tests {
             .open(temp.join("Downloads"))
             .unwrap();
         let table = downloads_site();
+        let jar = jar();
         for attempts in 0..64 {
             let url = Url::parse("https://example.org/notes.txt").unwrap();
             let state = SaveState {
                 phase: AtomicU8::new(FETCHING),
                 admission: td_alloc::Alloc::new(attempts),
             };
-            let message =
-                td_alloc::with_reservation_limit(0, || saved(&table, &dir, url, None, &state))
-                    .unwrap();
+            let message = td_alloc::with_reservation_limit(0, || {
+                saved(&table, &jar, &dir, url, None, &state)
+            })
+            .unwrap();
             let path = temp.join("Downloads/notes.txt");
             if path.exists() {
                 assert_eq!(std::fs::read(&path).unwrap(), b"some notes");
@@ -3764,6 +3843,218 @@ mod tests {
             return;
         }
         panic!("a complete save exceeded the reservation sweep");
+    }
+
+    /// A site setting a Strict and a Lax cookie on its home page, which
+    /// links to its own `/next`; and another site linking and redirecting
+    /// there.
+    fn cookie_sites() -> Table {
+        Table::default()
+            .reply(
+                "https://example.org/",
+                200,
+                &[
+                    ("content-type", "text/html"),
+                    ("set-cookie", "s=1; SameSite=Strict"),
+                    ("set-cookie", "l=1"),
+                ],
+                b"<title>Home</title><p><a href=/next>next</a>",
+            )
+            .page(
+                "https://example.org/next",
+                "text/plain",
+                "next, as its server sends it",
+            )
+            .page(
+                "https://other.example/",
+                "text/html",
+                "<title>Other</title><p><a href=\"https://example.org/next\">there</a>",
+            )
+            .redirect("https://other.example/go", "https://example.org/next")
+            .page(
+                "https://other.example/i",
+                "text/html",
+                "<p><img src=\"https://example.org/pic\" alt=picture>",
+            )
+            .page("https://example.org/pic", "text/plain", "not a picture")
+            .reply(
+                "https://example.org/late",
+                200,
+                &[("content-type", "text/plain"), ("set-cookie", "late=1")],
+                b"late",
+            )
+    }
+
+    #[test]
+    fn strict_cookies_go_where_the_person_or_the_site_itself_chose() {
+        let temp = home();
+        let table = Arc::new(cookie_sites());
+        let mut app = app_over(table.clone());
+        app.home = Some(temp.to_path_buf());
+        let last = |table: &Table| table.sent().last().cloned().unwrap();
+        let next = |cookies: &str| ("https://example.org/next".to_string(), cookies.to_string());
+        typed(&mut app, "example.org/");
+        assert_eq!(last(&table).1, "", "none kept yet");
+        // A link of the site's own.
+        key(&mut app, "Tab");
+        key(&mut app, "Return");
+        settle(&mut app);
+        assert_eq!(last(&table), next("s=1; l=1"));
+        // A reload, a history step and a save are the person's.
+        table.cookies.lock().unwrap().clear();
+        key(&mut app, "C-r");
+        settle(&mut app);
+        key(&mut app, "M-Left");
+        settle(&mut app);
+        key(&mut app, "M-Right");
+        settle(&mut app);
+        key(&mut app, "C-s");
+        assert!(save_done(&mut app).starts_with("saved"));
+        let home = ("https://example.org/".to_string(), "s=1; l=1".to_string());
+        let each = [next("s=1; l=1"), home, next("s=1; l=1"), next("s=1; l=1")];
+        assert_eq!(table.sent(), each);
+        // Led from another site, by a link or a redirect: not the Strict.
+        typed(&mut app, "other.example/");
+        assert_eq!(last(&table).1, "", "another site's own");
+        key(&mut app, "Tab");
+        key(&mut app, "Return");
+        settle(&mut app);
+        assert_eq!(last(&table), next("l=1"));
+        typed(&mut app, "other.example/go");
+        assert_eq!(last(&table), next("l=1"));
+        // So does a picture with no link that another site's page shows.
+        typed(&mut app, "other.example/i");
+        // Its picture's own fetch, another site's subresource, sent none.
+        wait(&mut app, |app| app.slots.out() == 0);
+        let pic = ("https://example.org/pic".to_string(), String::new());
+        assert_eq!(last(&table), pic);
+        let image = point(&app, 0, 1);
+        app.mouse(PointerPhase::Press, image, false);
+        app.mouse(PointerPhase::Release, image, false);
+        settle(&mut app);
+        assert_eq!(app.address.text(), "https://example.org/pic");
+        assert_eq!(last(&table).1, "l=1");
+        // Typed, it is the person's choice again.
+        typed(&mut app, "example.org/next");
+        assert_eq!(last(&table), next("s=1; l=1"));
+        // A link another program hands td-web is no choice of the
+        // person's, though the page shown is of its site.
+        let (links, window) = mpsc::sync_channel(1);
+        app.links = Some(window);
+        links.send("https://example.org/".to_string()).unwrap();
+        settle(&mut app);
+        let home = ("https://example.org/".to_string(), "l=1".to_string());
+        assert_eq!(last(&table), home);
+        idle(&app);
+        temp.cleanup().unwrap();
+    }
+
+    /// Answers from a table, stopping the save `state` once asked.
+    struct StoppingSave {
+        table: Table,
+        state: Arc<SaveState>,
+    }
+
+    impl Fetcher for StoppingSave {
+        fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String> {
+            let phase = &self.state.phase;
+            let _ = phase.compare_exchange(FETCHING, STOPPED, Ordering::SeqCst, Ordering::SeqCst);
+            self.table.get(url, ask, cookie)
+        }
+    }
+
+    /// A save stopped while its fetch was out keeps none of its answer's
+    /// cookies, writes nothing and says nothing.
+    #[test]
+    fn a_stopped_save_keeps_no_cookie() {
+        let temp = home();
+        let dir = File::open(temp.join("Downloads")).unwrap();
+        let state = Arc::new(SaveState {
+            phase: AtomicU8::new(FETCHING),
+            admission: td_alloc::Alloc::new(usize::MAX),
+        });
+        let stopping = StoppingSave {
+            table: cookie_sites(),
+            state: Arc::clone(&state),
+        };
+        let jar = jar();
+        let late = Url::parse("https://example.org/late").unwrap();
+        assert_eq!(saved(&stopping, &jar, &dir, late, None, &state), None);
+        let next = Url::parse("https://example.org/next").unwrap();
+        let mut header = jar.header_buffer().unwrap();
+        jar.header(&next, Context::SameSite, &mut header);
+        assert_eq!(header.as_str(), "", "late=1 not kept");
+        assert!(!temp.join("Downloads/late").exists());
+        temp.cleanup().unwrap();
+    }
+
+    /// Answers from a table, raising `stop` once asked.
+    struct StoppingNavigation {
+        table: Table,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Fetcher for StoppingNavigation {
+        fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String> {
+            self.stop.store(true, Ordering::SeqCst);
+            self.table.get(url, ask, cookie)
+        }
+    }
+
+    /// A navigation stopped while its fetch was out makes nothing, an
+    /// error page no more than its page.
+    #[test]
+    fn a_navigation_stopped_while_out_makes_no_page() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let fetcher = Arc::new(StoppingNavigation {
+            table: cookie_sites(),
+            stop: Arc::clone(&stopped),
+        });
+        let app = app_over(fetcher.clone());
+        let sheets = Sheets {
+            fetcher,
+            cookies: app.cookies.try_clone().unwrap(),
+            context: Context::SameSite,
+            slots: app.slots.try_clone().unwrap(),
+            wait: app.style_wait,
+        };
+        let (send, _answer) = mpsc::channel();
+        let (room, _asked) = mpsc::channel();
+        let (_given, released) = mpsc::channel();
+        let (styles, _styling) = mpsc::channel();
+        let told = Told {
+            send,
+            room,
+            released,
+            styles,
+        };
+        let renderer = app.renderer.try_clone().unwrap();
+        let used = renderer.budget().used();
+        let late = Url::parse("https://example.org/late").unwrap();
+        let arrived = arrive(&sheets, &renderer, late, None, app.want(), &stopped, &told);
+        assert!(arrived.is_none(), "an error page was made");
+        assert_eq!(renderer.budget().used(), used);
+    }
+
+    /// A navigation stopped before its answer came keeps none of its
+    /// cookies.
+    #[test]
+    fn a_stopped_navigation_keeps_no_cookie() {
+        let late = "https://example.org/late";
+        let (gate, release) = gate(cookie_sites(), &[late]);
+        let mut app = app_over(gate.clone());
+        type_address(&mut app, "example.org/late");
+        // Out, its answer held, when it is stopped.
+        wait(&mut app, |_| {
+            gate.started.lock().unwrap().iter().any(|url| url == late)
+        });
+        key(&mut app, "Escape");
+        assert!(app.loading.is_none());
+        release.send(()).unwrap();
+        idle(&app);
+        assert_eq!(gate.table.urls(), [late], "the answer was had");
+        typed(&mut app, "example.org/next");
+        assert_eq!(gate.table.sent().last().unwrap().1, "");
     }
 
     #[test]
@@ -6664,14 +6955,14 @@ mod tests {
     }
 
     impl Fetcher for Gate {
-        fn get(&self, url: &str, ask: Ask) -> Result<Reply, String> {
+        fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String> {
             self.started.lock().unwrap().push(url.into());
             if let Some((_, release)) = self.apart.iter().find(|(apart, _)| apart == url) {
                 let _ = release.lock().unwrap().recv();
             } else if self.held.iter().any(|held| held == url) {
                 let _ = self.release.lock().unwrap().recv();
             }
-            self.table.get(url, ask)
+            self.table.get(url, ask, cookie)
         }
     }
 
@@ -7059,7 +7350,7 @@ mod tests {
     }
 
     impl Fetcher for Service {
-        fn get(&self, url: &str, ask: Ask) -> Result<Reply, String> {
+        fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String> {
             let came = std::time::Instant::now();
             let mut workers = self.workers.lock().unwrap();
             while *workers >= subresource::SERVICE_WORKERS {
@@ -7079,7 +7370,7 @@ mod tests {
                 std::thread::sleep(until.saturating_duration_since(std::time::Instant::now()));
                 Err("transport: the origin timed out".into())
             } else {
-                self.table.get(url, ask)
+                self.table.get(url, ask, cookie)
             };
             *self.workers.lock().unwrap() -= 1;
             self.free.notify_one();

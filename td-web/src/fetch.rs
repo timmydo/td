@@ -12,6 +12,8 @@ use std::time::Instant;
 
 use td_url::{Reference, Url};
 
+use crate::cookies::{self, Context, Cookies};
+
 /// The most redirects one navigation follows.
 pub const MAX_REDIRECTS: usize = 5;
 /// The most bytes of a body taken; the service refuses one past it.
@@ -69,9 +71,10 @@ impl Ask {
     }
 }
 
-/// One GET, following no redirect.
+/// One GET, following no redirect, `cookie` sent as its `cookie` header
+/// unless it is empty.
 pub trait Fetcher: Send + Sync {
-    fn get(&self, url: &str, ask: Ask) -> Result<Reply, String>;
+    fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String>;
 }
 
 /// A fetcher the window, its navigations and their subresources share.
@@ -81,8 +84,16 @@ pub type Shared = Arc<dyn Fetcher>;
 pub struct Service;
 
 impl Fetcher for Service {
-    fn get(&self, url: &str, ask: Ask) -> Result<Reply, String> {
-        let headers = [("accept", ask.accept), ("user-agent", USER_AGENT)];
+    fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String> {
+        let all = [
+            ("accept", ask.accept),
+            ("user-agent", USER_AGENT),
+            ("cookie", cookie),
+        ];
+        let headers = match all.split_last() {
+            Some((_, without)) if cookie.is_empty() => without,
+            _ => &all,
+        };
         let within = match ask.deadline {
             Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
                 Some(left) if !left.is_zero() => Some(left),
@@ -92,9 +103,9 @@ impl Fetcher for Service {
             None => None,
         };
         let response = if ask.public {
-            td_fetch_client::get_public_within(url, &headers, Some(ask.limit), within)
+            td_fetch_client::get_public_within(url, headers, Some(ask.limit), within)
         } else {
-            td_fetch_client::get(url, &headers, Some(ask.limit), Some(0))
+            td_fetch_client::get(url, headers, Some(ask.limit), Some(0))
         };
         response
             .map(|response| Reply {
@@ -116,16 +127,44 @@ pub struct Loaded {
     pub reply: Reply,
 }
 
-/// Fetches `url`, a navigation the person chose, following at most
-/// `MAX_REDIRECTS` redirects: a hop to another host is asked `public`,
-/// and every hop after it too.
-pub fn navigate(fetcher: &dyn Fetcher, url: Url) -> Result<Loaded, String> {
+/// Fetches `url`, a navigation, following at most `MAX_REDIRECTS`
+/// redirects: a hop to another host is asked `public`, and every hop
+/// after it too. Each hop sends `cookies`' cookies for it and keeps its
+/// `set-cookie`s (DESIGN.md §6, "Cookies"): the first as `context`
+/// stands it to the site that led to it, and a hop to another site than
+/// the one before it, and every hop after, as a cross-site navigation.
+/// Once `stopped` says so, no hop is asked and no answer's cookies kept:
+/// it is `STOPPED`.
+pub fn navigate(
+    fetcher: &dyn Fetcher,
+    cookies: &Cookies,
+    url: Url,
+    context: Context,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Loaded, String> {
     let mut url = url;
     let mut fragment = None;
     let mut public = false;
+    let mut context = context;
     let mut hops = 0;
+    // Refused past `cookies::FETCHES` at once: no cookie is sent.
+    let mut header = cookies.header_buffer().ok();
     loop {
-        let reply = fetcher.get(&url.text(), Ask::navigation(public))?;
+        if stopped() {
+            return Err(STOPPED.into());
+        }
+        let cookie = match header.as_mut() {
+            Some(out) => {
+                cookies.header(&url, context, out);
+                out.as_str()
+            }
+            None => "",
+        };
+        let reply = fetcher.get(&url.text(), Ask::navigation(public), cookie)?;
+        if stopped() {
+            return Err(STOPPED.into());
+        }
+        cookies.keep(&url, &reply.headers);
         let location = match reply.header("location") {
             Some(location) if REDIRECTS.contains(&reply.status) => location,
             _ => {
@@ -167,12 +206,17 @@ pub fn navigate(fetcher: &dyn Fetcher, url: Url) -> Result<Loaded, String> {
             }
         };
         public = public || !next.same_host(&url);
+        if !cookies::same_site(&next, &url) {
+            context = Context::CrossSiteNavigation;
+        }
         url = next;
     }
 }
 
 /// What the service is not asked once a request's deadline has passed.
 const LATE: &str = "past the deadline";
+/// What a navigation stopped before it was had is.
+const STOPPED: &str = "stopped";
 
 /// Why a subresource was not had.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -215,7 +259,10 @@ pub fn subresource(
         if https && !url.https {
             return Err(Failure::Mixed);
         }
-        let reply = fetcher.get(&url.text(), ask).map_err(|_| Failure::Fetch)?;
+        // A subresource sends no cookie yet (DESIGN.md §11).
+        let reply = fetcher
+            .get(&url.text(), ask, "")
+            .map_err(|_| Failure::Fetch)?;
         let location = match reply.header("location") {
             Some(location) if REDIRECTS.contains(&reply.status) => location,
             _ => {
@@ -245,9 +292,31 @@ pub mod tests {
     pub struct Table {
         pub answers: Vec<(String, Reply)>,
         pub asked: Mutex<Vec<(String, Ask)>>,
+        /// Each request's URL and the `cookie` header it sent, empty for
+        /// none.
+        pub cookies: Mutex<Vec<(String, String)>>,
+    }
+
+    /// A navigation never stopped.
+    pub fn going() -> bool {
+        false
+    }
+
+    /// An empty jar.
+    pub fn jar() -> cookies::Shared {
+        Cookies::shared(
+            &td_alloc::Budget::new(cookies::TERM).unwrap(),
+            &td_alloc::Budget::new(cookies::HEADERS).unwrap(),
+        )
+        .unwrap()
     }
 
     impl Table {
+        /// The `cookie` header each request sent, in order.
+        pub fn sent(&self) -> Vec<(String, String)> {
+            self.cookies.lock().unwrap().clone()
+        }
+
         pub fn reply(
             mut self,
             url: &str,
@@ -364,19 +433,23 @@ pub mod tests {
     }
 
     impl Fetcher for Corpus {
-        fn get(&self, url: &str, ask: Ask) -> Result<Reply, String> {
+        fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String> {
             if self.replay {
                 if let Some((_, took)) = self.seconds.iter().find(|(known, _)| known == url) {
                     std::thread::sleep(std::time::Duration::from_secs_f64(*took));
                 }
             }
-            self.table.get(url, ask)
+            self.table.get(url, ask, cookie)
         }
     }
 
     impl Fetcher for Table {
-        fn get(&self, url: &str, ask: Ask) -> Result<Reply, String> {
+        fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String> {
             self.asked.lock().unwrap().push((url.into(), ask));
+            self.cookies
+                .lock()
+                .unwrap()
+                .push((url.into(), cookie.into()));
             let reply = self
                 .answers
                 .iter()
@@ -401,7 +474,14 @@ pub mod tests {
             .redirect("http://192.0.2.1/", "https://192.0.2.1/setup/#top")
             .redirect("https://192.0.2.1/setup/", "index.html")
             .page("https://192.0.2.1/setup/index.html", "text/html", "<p>hi");
-        let loaded = navigate(&table, url("http://192.0.2.1/")).unwrap();
+        let loaded = navigate(
+            &table,
+            &jar(),
+            url("http://192.0.2.1/"),
+            Context::SameSite,
+            &going,
+        )
+        .unwrap();
         assert_eq!(loaded.url.text(), "https://192.0.2.1/setup/index.html");
         assert_eq!(loaded.reply.body, b"<p>hi");
         assert_eq!(
@@ -419,7 +499,14 @@ pub mod tests {
             .redirect("https://example.org/", "https://other.example/a")
             .redirect("https://other.example/a", "https://example.org/b")
             .page("https://example.org/b", "text/plain", "x");
-        navigate(&table, url("https://example.org/")).unwrap();
+        navigate(
+            &table,
+            &jar(),
+            url("https://example.org/"),
+            Context::SameSite,
+            &going,
+        )
+        .unwrap();
         let reach: Vec<bool> = table.reach().iter().map(|(_, public)| *public).collect();
         assert_eq!(reach, [false, true, true]);
     }
@@ -430,10 +517,24 @@ pub mod tests {
         for n in 0..=MAX_REDIRECTS {
             table = table.redirect(&format!("https://example.org/{n}"), &format!("/{}", n + 1));
         }
-        let err = navigate(&table, url("https://example.org/0")).unwrap_err();
+        let err = navigate(
+            &table,
+            &jar(),
+            url("https://example.org/0"),
+            Context::SameSite,
+            &going,
+        )
+        .unwrap_err();
         assert!(err.contains("more than 5"), "{err}");
         let table = Table::default().redirect("https://example.org/", "mailto:a@example.org");
-        let err = navigate(&table, url("https://example.org/")).unwrap_err();
+        let err = navigate(
+            &table,
+            &jar(),
+            url("https://example.org/"),
+            Context::SameSite,
+            &going,
+        )
+        .unwrap_err();
         assert!(err.contains("mailto"), "{err}");
     }
 
@@ -446,10 +547,191 @@ pub mod tests {
                 &[("location", "/elsewhere")],
                 b"",
             );
-            let loaded = navigate(&table, url("https://example.org/")).unwrap();
+            let loaded = navigate(
+                &table,
+                &jar(),
+                url("https://example.org/"),
+                Context::SameSite,
+                &going,
+            )
+            .unwrap();
             assert_eq!(loaded.reply.status, status);
             assert_eq!(table.reach().len(), 1);
         }
+    }
+
+    /// `lines` kept in `jar` as `at`'s answer set them.
+    fn keep(jar: &Cookies, at: &str, lines: &[&str]) {
+        let headers: Vec<(String, String)> = lines
+            .iter()
+            .map(|line| ("set-cookie".to_string(), line.to_string()))
+            .collect();
+        jar.keep(&url(at), &headers);
+    }
+
+    #[test]
+    fn each_hop_sends_its_cookies_and_keeps_its_set_cookies() {
+        let table = Table::default()
+            .reply(
+                "https://example.org/login",
+                302,
+                &[
+                    ("set-cookie", "id=1"),
+                    ("location", "/home"),
+                    ("set-cookie", "s=2; SameSite=Strict"),
+                    ("x-set-cookie", "no=1"),
+                ],
+                b"",
+            )
+            .reply(
+                "https://example.org/home",
+                200,
+                &[("content-type", "text/plain"), ("set-cookie", "seen=1")],
+                b"in",
+            );
+        let jar = jar();
+        let login = url("https://example.org/login");
+        navigate(&table, &jar, login, Context::SameSite, &going).unwrap();
+        let home = url("https://example.org/home");
+        navigate(&table, &jar, home, Context::SameSite, &going).unwrap();
+        assert_eq!(
+            table.sent(),
+            [
+                ("https://example.org/login".into(), "".into()),
+                ("https://example.org/home".into(), "id=1; s=2".into()),
+                (
+                    "https://example.org/home".into(),
+                    "id=1; s=2; seen=1".into()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn strict_cookies_go_only_while_a_navigation_stays_on_its_site() {
+        let jar = jar();
+        let all = [
+            "s=1; SameSite=Strict",
+            "l=1; SameSite=Lax",
+            "n=1; SameSite=None; Secure",
+            "d=1",
+        ];
+        keep(&jar, "https://example.org/", &all);
+        let table = Table::default()
+            .page("https://example.org/", "text/plain", "x")
+            .redirect("https://other.example/", "https://example.org/")
+            .redirect("https://example.org/x", "https://other.example/y")
+            .redirect("https://other.example/y", "https://example.org/")
+            .redirect("http://example.org/", "https://example.org/")
+            .redirect("https://example.org/a", "https://example.org/")
+            .redirect("https://other.example/z", "https://example.org/a");
+        let go = |at: &str, context| {
+            table.cookies.lock().unwrap().clear();
+            navigate(&table, &jar, url(at), context, &going).unwrap();
+            table.sent()
+        };
+        let to = |cookies: &str| ("https://example.org/".to_string(), cookies.to_string());
+        let (every, lax) = (to("s=1; l=1; n=1; d=1"), to("l=1; n=1; d=1"));
+        // Chosen by the person, or led from its own site: every one.
+        assert_eq!(
+            go("https://example.org/", Context::SameSite),
+            std::slice::from_ref(&every)
+        );
+        // Led from another site: not the Strict.
+        let led = go("https://example.org/", Context::CrossSiteNavigation);
+        assert_eq!(led, std::slice::from_ref(&lax));
+        // Redirected from another site, the person's choice though it is.
+        let redirected = go("https://other.example/", Context::SameSite);
+        assert_eq!(redirected.last(), Some(&lax));
+        // A hop within the site keeps the navigation as it stood: led
+        // from another site, or redirected from one, its next hop on the
+        // site sends no Strict either.
+        let a = |cookies: &str| ("https://example.org/a".to_string(), cookies.to_string());
+        let led_on = go("https://example.org/a", Context::CrossSiteNavigation);
+        assert_eq!(led_on, [a("l=1; n=1; d=1"), lax.clone()]);
+        let redirected_on = go("https://other.example/z", Context::SameSite);
+        assert_eq!(
+            redirected_on.get(1..),
+            Some(&[a("l=1; n=1; d=1"), lax.clone()][..])
+        );
+        // Once a hop leaves the site, no hop after sends them, back on it
+        // though it is.
+        let away = go("https://example.org/x", Context::SameSite);
+        assert_eq!(away.first().map(|(_, sent)| sent), Some(&every.1));
+        assert_eq!(away.last(), Some(&lax));
+        // A site is its scheme as well as its host.
+        let upgraded = go("http://example.org/", Context::SameSite);
+        assert_eq!(
+            upgraded,
+            [("http://example.org/".into(), "s=1; l=1; d=1".into()), lax]
+        );
+    }
+
+    /// A navigation stopped while a hop was out keeps none of that hop's
+    /// cookies and asks no hop after it; one stopped before it began
+    /// asks none.
+    #[test]
+    fn a_stopped_navigation_keeps_no_cookie_and_asks_no_further_hop() {
+        let jar = jar();
+        let stop = AtomicBool::new(false);
+        let stopping = Stopping {
+            table: Table::default()
+                .reply(
+                    "https://example.org/out",
+                    302,
+                    &[("set-cookie", "sid=stale"), ("location", "/confirm")],
+                    b"",
+                )
+                .page("https://example.org/confirm", "text/plain", "x"),
+            at: "https://example.org/out",
+            stop: &stop,
+        };
+        let stopped = || stop.load(Ordering::SeqCst);
+        let out = url("https://example.org/out");
+        let got = navigate(&stopping, &jar, out, Context::SameSite, &stopped);
+        assert_eq!(got.err().as_deref(), Some(STOPPED));
+        assert_eq!(stopping.table.urls(), ["https://example.org/out"]);
+        let home = url("https://example.org/");
+        let mut header = jar.header_buffer().unwrap();
+        jar.header(&home, Context::SameSite, &mut header);
+        assert_eq!(header.as_str(), "", "sid=stale not kept");
+        let got = navigate(&stopping, &jar, home, Context::SameSite, &stopped);
+        assert_eq!(got.err().as_deref(), Some(STOPPED));
+        assert_eq!(stopping.table.urls().len(), 1, "nothing asked once stopped");
+    }
+
+    #[test]
+    fn past_the_fetches_a_header_is_had_for_none_is_sent_but_each_is_kept() {
+        let jar = jar();
+        keep(&jar, "https://example.org/", &["a=1"]);
+        let held: Vec<_> = (0..cookies::FETCHES)
+            .map(|_| jar.header_buffer().unwrap())
+            .collect();
+        let table =
+            Table::default().reply("https://example.org/", 200, &[("set-cookie", "b=2")], b"");
+        navigate(
+            &table,
+            &jar,
+            url("https://example.org/"),
+            Context::SameSite,
+            &going,
+        )
+        .unwrap();
+        assert_eq!(table.sent(), [("https://example.org/".into(), "".into())]);
+        drop(held);
+        table.cookies.lock().unwrap().clear();
+        navigate(
+            &table,
+            &jar,
+            url("https://example.org/"),
+            Context::SameSite,
+            &going,
+        )
+        .unwrap();
+        assert_eq!(
+            table.sent(),
+            [("https://example.org/".into(), "a=1; b=2".into())]
+        );
     }
 
     const SHEET: Ask = Ask {
@@ -468,11 +750,11 @@ pub mod tests {
     }
 
     impl Fetcher for Stopping<'_> {
-        fn get(&self, url: &str, ask: Ask) -> Result<Reply, String> {
+        fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String> {
             if url == self.at {
                 self.stop.store(true, Ordering::SeqCst);
             }
-            self.table.get(url, ask)
+            self.table.get(url, ask, cookie)
         }
     }
 

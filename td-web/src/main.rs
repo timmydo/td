@@ -22,9 +22,6 @@ mod app;
     reason = "the shared bus client is broader than the link intake"
 )]
 mod bus_client;
-// The cookie jar (DESIGN.md §6, "Cookies"): built and tested here, sent
-// and kept by the fetches the next increments wire it into (§11).
-#[cfg(test)]
 mod cookies;
 mod document;
 mod fetch;

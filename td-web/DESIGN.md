@@ -399,7 +399,8 @@ decode to, are not rendered, and the page says so (§5). Requests carry
 `accept: text/html, application/xhtml+xml, text/plain;q=0.9,
 image/png;q=0.8, image/jpeg;q=0.8, image/gif;q=0.8, image/webp;q=0.8, */*;q=0.1` and td-web's
 `user-agent`, a stylesheet's `accept: text/css,*/*;q=0.1` (§10,
-"Subresources"). Every request names its limit, so the service asks for
+"Subresources"), and a navigation's hops and a save's the jar's
+`cookie` for them (§6, "Cookies"). Every request names its limit, so the service asks for
 gzip and deflate itself and hands td-web the decoded body, the limit
 bounding its decoded bytes (APPLICATIONS.md, the fetch service).
 
@@ -649,10 +650,8 @@ written and no `Domain`, an empty one neither, which is stricter than
 cookie. A `cookie` header lists the cookies a request
 matches, longer paths first, then the earlier created; a cookie that
 would take it past the fetch service's 8 KiB head line is left out,
-and a shorter one after it is still sent. A navigation the person chose
-(an address typed, a reload, a history step) and a request of the
-page's own site send `Strict` ones; a navigation another site led to,
-by a link or a redirect, does not. Its bounds: 50 cookies a site (a
+and a shorter one after it is still sent; which requests send `Strict`
+ones is below. Its bounds: 50 cookies a site (a
 site being its host until a public suffix list), 1,000 in all and a
 2 MiB term the window gives it, of which the jar keeps one cookie's
 most (6 KiB) spare. Its places, one past 1,000, are taken from the
@@ -665,8 +664,27 @@ while a non-Secure one, its own included, would do, and a site at its
 50 makes room from its own. The spare is what lets a cookie's text be
 reserved before any cookie is evicted for it: a reservation refused is
 returned with the jar as it was, and a header refused is sent empty,
-no cookie marked used. The jar is built and tested; no fetch sends or
-keeps its cookies until the increments that wire it in (§11).
+no cookie marked used.
+
+A navigation, each of its redirect hops, and a save's fetch send the
+jar's cookies and keep every `set-cookie` of every answer, a
+redirect's included; a subresource sends and keeps none yet (§11).
+Once a navigation or a save is stopped, or overtaken, it asks no more
+hops and keeps no answer's cookies. A request sends `Strict` cookies
+when the person chose it or the target's own site led to it, a site
+being a scheme and a host, as HTML's same site is: an address typed,
+or given on the command line or the control seam (§8), a reload, a
+history step and a save are the person's choice, and a link or
+picture followed from a page of the target's site is that site's. A
+link from another site's page or from td-web's own, a link another
+program hands td-web through the portal (§7), which may be a mail's or
+an untrusted application's, a redirect hop to another site than the
+hop before it, and any hop after that one, send `Lax` and `None` ones
+but no `Strict`. Each fetch's header is reserved at its most
+from a term of `HEADERS`, one for each of `FETCHES` (the window's
+`MAX_WORKERS`) at once; a fetch past them sends none but still keeps
+what it is set. A fetch that panics holding the jar leaves it sending
+and keeping nothing more for the session, its state not to be trusted.
 
 ## 7. Other programs
 
@@ -700,7 +718,8 @@ The link must be `http` or `https`, with no whitespace or control
 character, within the portal's 8192-byte bound, as the portal admits
 one; the window opens it as a typed address, which td-url encodes or
 refuses further, replacing the page shown, which stays in history
-behind it. At most four links wait for the window, and a fifth is
+behind it, but sends its cookies as another site's link does, never
+the `Strict` ones (§6, "Cookies"). At most four links wait for the window, and a fifth is
 refused as busy; up to four calls that arrive while the intake asks the
 bus something wait in four inline slots and are answered in arrival
 order. A fifth is refused as busy. The worker owns the reservation allowance
@@ -1369,6 +1388,8 @@ relayout does not fit beside it and lets the old layout go first.
   `MAX_SUBRESOURCE`, below, "Subresources"), a sheet's at most 1 MiB
   and a picture's 4 MiB (`MAX_PICTURE_BODY`), each held by its fetch
   thread, and so by its slot, until the render thread has decoded it;
+- the cookie jar, 2.1 MB: its 2 MiB `TERM` and its headers' 32 KiB
+  `HEADERS` (§6, "Cookies");
 - `WORKING`, td-layout's `WORKING_BYTES` (64 MiB): a cascade's
   candidate, wrapping scratch and the allocator's overhead, for the one
   step the render thread runs at a time, measured for layout and, for
@@ -1379,7 +1400,7 @@ relayout does not fit beside it and lets the old layout go first.
   GitHub's sheets.
 
 With the root's `PAGES` (not td-ui's `prose::PAGES`) that is 145 +
-13.5 + 67.1 + 16.8 + 67.1 + 335.5 = 645.0 MB, 26 MB under
+13.5 + 67.1 + 16.8 + 2.1 + 67.1 + 335.5 = 647.1 MB, 24 MB under
 `memory-high` (671 MB), with `memory-max` 768 MiB, §3's keyfile. A
 test,
 `the_page_budgets_fit_the_jail`, holds that sum at least 20 MB under
@@ -3227,8 +3248,7 @@ kinds above alone; a `data:` URL makes none. No executable memory (§2).
    `MAX_PICTURES` is 128, the Guardian's front page naming 108, where
    64 left 44 of them placeholders.
 
-No request carries a cookie until the jar is wired in (§6, "Cookies";
-§11).
+A subresource carries no cookie yet (§6, "Cookies"; §11).
 
 ### Open questions
 
@@ -3245,9 +3265,9 @@ What a document browser of NetSurf's or Dillo's reach needs, roughly in
 order; each is its own design amendment when it starts:
 
 - **Foundations.** The cookie jar (§6, "Cookies"), in increments: the
-  jar itself, built and tested (landed); navigations, their redirect
-  hops and saves sending and keeping its cookies; subresources of the
-  page's own site sending them, another site's none; and
+  jar itself, and navigations, their redirect hops and saves sending
+  and keeping its cookies (both built); subresources of the page's own
+  site sending them, another site's none; and
   `Ctrl+Shift+Delete` forgetting them all. Later, a pinned public
   suffix list letting a parent domain's cookie reach its hosts, and
   clearing one site's cookies. Then forms; more concurrent fetches.

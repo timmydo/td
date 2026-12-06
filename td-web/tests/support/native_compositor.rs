@@ -204,6 +204,89 @@ fn site() -> Vec<super::mock_fetch::Page> {
     ]
 }
 
+/// A site setting a Strict and a Lax cookie on its home page, which
+/// links to its own `/next`, and another site linking there.
+fn cookie_sites() -> (Vec<super::mock_fetch::Page>, Vec<super::mock_fetch::Header>) {
+    let pages = vec![
+        (
+            "https://example.org/",
+            "text/html",
+            b"<title>Home</title><p><a href=/next>next</a>".to_vec(),
+        ),
+        (
+            "https://example.org/next",
+            "text/html",
+            b"<title>Next</title><p>next".to_vec(),
+        ),
+        (
+            "https://other.example/",
+            "text/html",
+            b"<title>Other</title><p><a href=\"https://example.org/next\">there</a>".to_vec(),
+        ),
+    ];
+    let headers = vec![
+        ("https://example.org/", "set-cookie: s=1; SameSite=Strict"),
+        ("https://example.org/", "set-cookie: l=1"),
+    ];
+    (pages, headers)
+}
+
+/// The binary's cookies through the fetch service's protocol: the home
+/// page's `set-cookie`s kept, both sent on to its own link, and only the
+/// Lax one when another site's link leads there.
+#[test]
+#[ignore = "ready supplies the disposable native compositor"]
+fn cookies_go_through_the_service_as_the_window_chose() {
+    let server = Directory::new("td-web-process");
+    let compositor = Compositor::start(
+        &server.0,
+        Controls {
+            capture: false,
+            clipboard: false,
+        },
+    );
+    let runtime = Directory::new("td-web-process");
+    let (pages, headers) = cookie_sites();
+    let service = MockFetch::start_with(&runtime.0, pages, headers);
+    let web = Web::start(&runtime, &compositor.display(), "https://example.org/");
+    let deadline = Instant::now() + TIMEOUT;
+    while compositor.focused_placement("td-web").is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "no td-web window; it said: {}",
+            web.stderr()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    web.until(&[("title", "Home - td-web"), ("loading", "none")]);
+    assert_eq!(
+        service.cookies("https://example.org/"),
+        [None],
+        "no cookie header at all"
+    );
+    web.request(&["action", "next-link"]);
+    web.until(&[("link", "https://example.org/next")]);
+    web.request(&["action", "follow"]);
+    web.until(&[("title", "Next - td-web"), ("loading", "none")]);
+    let other = hex(b"https://other.example/");
+    web.request(&["action", "open", &other]);
+    web.until(&[("title", "Other - td-web"), ("loading", "none")]);
+    web.request(&["action", "next-link"]);
+    web.until(&[("link", "https://example.org/next")]);
+    web.request(&["action", "follow"]);
+    web.until(&[
+        ("title", "Next - td-web"),
+        ("loading", "none"),
+        ("back", "3"),
+    ]);
+    assert_eq!(
+        service.cookies("https://example.org/next"),
+        [Some("s=1; l=1".into()), Some("l=1".into())]
+    );
+    web.request(&["action", "close"]);
+    assert!(web.finish(), "td-web did not close well");
+}
+
 /// The window's tile once the output shows what the seam paints: the
 /// window paints the frame the seam digests when its picture has been
 /// laid out, which `loading=none` does not wait for, and the output
