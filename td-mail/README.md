@@ -68,8 +68,15 @@ reads; a blob attached twice is shown once. A JPEG is decoded within
 8 MiB of working memory, at the largest of td-jpeg's half, quarter or
 eighth scales that fits it when its own size does not, so a 12 MP phone
 photo is decoded at a quarter of its size; another format is held to
-the message's 24 MiB term, so a 1920x1080 PNG screenshot is shown and a
-2560x1440 one is not. They are listed from the message's own list of
+the message's 24 MiB term. A PNG that is not interlaced is decoded
+there at half, a quarter or an eighth of its size, the largest that
+fits, when its own does not, its rows read as they come and never held
+whole (td-png's reduced decode), so a 1920x1080 screenshot is shown
+whole, a 2560x1440 one at half, and a 3840x2160 one at half or a
+quarter as its size on the wire allows. Its compressed data is held
+whole while it is read, so a PNG of more than about 7.7 MiB is not
+shown at any size; nor is an interlaced PNG, a GIF, a WebP or an AVIF
+past the term. They are listed from the message's own list of
 its attachments, never from its HTML. At most 16 are asked for, after
 the `cid:` ones its page names, which are known once it is first laid
 (while it is shown, none is asked for before), and counted apart from
@@ -123,11 +130,12 @@ attachments, which is fetched and decoded as an attachment is
 ("Attachment pictures"), an SVG of at most the 1 MiB td-svg reads.
 The message's pictures share one 24 MiB term, which each decoding's
 reckoned peak (td-picture/DESIGN.md) must fit beside those already
-kept: a JPEG whose peak at its own size is past the term is decoded at
-the largest of td-jpeg's half, quarter or eighth scales within it, and
-drawn soft at its own size; a JPEG past the term at every scale (a
-large progressive one keeps its coefficients whole), another picture
-past it, or one past what the others left, is not shown. One that does
+kept: a JPEG, or a PNG that is not interlaced, whose peak at its own
+size is past the term is decoded at the largest of td-jpeg's half,
+quarter or eighth scales within it, and drawn soft at its own size; one
+past the term at every scale (a large progressive JPEG keeps its
+coefficients whole), another picture past it, or one past what the
+others left, is not shown. One that does
 not come, as when offline, or does not decode, leaves its place as the
 page lays an `img` without one; it is not asked for again while the
 message is open. A picture that comes lays the page out again where it

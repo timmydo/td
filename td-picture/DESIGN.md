@@ -18,9 +18,12 @@ and its own `Limits`, and gets a td-ui picture or a refusal.
 2. **Plan.** The header read before any pixel (`plan`): refused for a
    body past `Limits::body`, a header that does not read, or a size
    td-ui cannot hold at any scale (`td_ui::picture`'s axis and pixel
-   bounds); a JPEG too large at its own size, for those bounds or for
-   the caller's `Limits::work`, is planned at the largest of td-jpeg's
-   scales within both.
+   bounds); a JPEG, or a PNG that is not interlaced, too large at its
+   own size, for those bounds or for the caller's `Limits::work`, is
+   planned at the largest of td-jpeg's scales (a half, a quarter, an
+   eighth on each axis) within both: a JPEG decoded so by td-jpeg, a PNG
+   by td-png's reduced decode (`decode_reduced`), each output pixel its
+   box's alpha-weighted mean, its inflated rows never held.
 3. **Work.** The plan's reckoned working peak (`work`): each decoder's
    largest phase, from its stated layout, the pixels it keeps and the
    tables it keeps whatever the size. td-web/DESIGN.md §10, "Memory",
@@ -198,11 +201,15 @@ return `Error::Room`.
 ## Limits are the caller's, and bind
 
 `Limits::body` is the largest body read as a picture; `Limits::work` the
-most one decoding may hold. A JPEG whose reckoned peak passes `work` at
-its own size is planned at the largest of td-jpeg's scales whose peak
-does not, keeping its frame's size as its natural size. A picture whose
+most one decoding may hold. A JPEG, or a PNG that is not interlaced,
+whose reckoned peak passes `work` at its own size is planned at the
+largest of td-jpeg's scales whose peak does not, keeping its frame's
+size as its natural size. A reduced PNG's peak is its gathered stream,
+then that stream's capacity beside DEFLATE's 32 KiB window, two whole
+rows, a row of sums and the reduced RGBA, its inflated rows never held,
+so a 2560x1440 screenshot within 24 MiB is decoded at half. A picture whose
 reckoned peak passes `work` at every scale it may be decoded at is
-refused at its plan (`Error::Work`, the least scale's peak), before any
+refused at its plan (`Error::Work`, the least of its peaks), before any
 pixel, so a caller
 that charges what `work` returns, as `decode_inline` does, has admitted
 everything the decoder will hold. A caller's `work` need not cover every

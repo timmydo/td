@@ -8581,12 +8581,14 @@ mod tests {
             .collect()
     }
 
-    /// A PNG whose header names `width` by `height` pixels, its body one
-    /// pixel's: refused by its size before any is decoded.
+    /// A PNG whose header names `width` by `height` pixels, interlaced so
+    /// it has no smaller size, its body one pixel's: refused by its size
+    /// before any is decoded.
     fn png_claiming(width: u32, height: u32) -> Vec<u8> {
         let mut bytes = png(1, 1, [0, 0, 0]);
         bytes[16..20].copy_from_slice(&width.to_be_bytes());
         bytes[20..24].copy_from_slice(&height.to_be_bytes());
+        bytes[28] = 1;
         let mut crc = 0xffff_ffffu32;
         for &byte in &bytes[12..29] {
             crc ^= u32::from(byte);

@@ -1800,7 +1800,30 @@ pub(crate) mod tests {
             &vec![0; (MAX_PICTURE_AXIS + 1) * 3],
         )
         .unwrap();
+        // Past td-ui's axis, a PNG whose rows come in order is shown at
+        // half; interlaced, it has no smaller size and is refused from
+        // its header.
         let doc = reply(200, Some("image/png"), &wide);
+        let shown = picture(&doc).unwrap();
+        assert_eq!(
+            (shown.width(), shown.height()),
+            ((MAX_PICTURE_AXIS + 1).div_ceil(2), 1)
+        );
+        let mut interlaced = wide.clone();
+        // IHDR's data is bytes 16..29, its interlace method the last; its
+        // CRC, over its type and data, follows.
+        interlaced[28] = 1;
+        let crc = (12..29).fold(!0u32, |crc, at| {
+            (0..8).fold(crc ^ u32::from(interlaced[at]), |crc, _| {
+                if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                }
+            })
+        });
+        interlaced[29..33].copy_from_slice(&(!crc).to_be_bytes());
+        let doc = reply(200, Some("image/png"), &interlaced);
         assert!(picture(&doc).is_none());
         assert!(text_of(&doc).contains("too large to show"));
         let doc = reply(200, Some("image/png"), b"not a png");

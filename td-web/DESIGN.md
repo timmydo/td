@@ -388,8 +388,10 @@ by who chose them:
 **Bounds.** A body is taken up to `MAX_DOCUMENT` (16 MiB), a picture's
 too; a larger body is refused by the service and shown as an error. A
 picture is shown within td-ui's bounds (8192 pixels an axis, 16 Mi
-pixels): a larger JPEG is decoded at the largest of td-jpeg's scales
-that fits, a larger PNG, GIF, WebP or AVIF is refused. Markup past `MAX_MARKUP` (2 MiB)
+pixels): a larger JPEG, or a larger PNG that is not interlaced, is
+decoded at the largest of td-jpeg's scales that fits (td-picture/
+DESIGN.md, "The path"), a larger interlaced PNG, GIF, WebP or AVIF is
+refused. Markup past `MAX_MARKUP` (2 MiB)
 and text past `MAX_TEXT` (4 MiB), both counted in the UTF-8 they
 decode to, are not rendered, and the page says so (§5). Requests carry
 `accept: text/html, application/xhtml+xml, text/plain;q=0.9,
@@ -1196,7 +1198,9 @@ page's, charged to its budget with the rest of the layout. The
 reckoned peak is the largest of the decoder's phases, each holding
 what it holds once the last let go, not their sum: a PNG's gathered
 stream (three times its body while it is grown), that stream beside
-its inflated rows, then those rows beside RGBA; a JPEG's sample
+its inflated rows, then those rows beside RGBA, or, reduced (a PNG past
+td-ui's bounds, "Bounds" above), that stream beside DEFLATE's 32 KiB
+window, two rows, a row of 64-byte sums and the reduced RGBA; a JPEG's sample
 planes, padded to whole MCUs, beside RGB, then RGB beside td-web's
 RGBA, a progressive frame's whole-size coefficients beside its planes
 before them (td-jpeg's `Header::progressive`; a baseline frame holds
@@ -1791,9 +1795,9 @@ fast they come, and the window takes the inbox each time it polls. A
 picture whose fetch fails or is refused (an answer other than `2xx`,
 mixed content, past its bound or its wait), whose body is not a picture
 td-web decodes or fails to decode, or which the term has not the room
-for, keeps its placeholder, its frame and its `alt` text. A JPEG
-decoded at a reduced scale keeps its frame's size as its intrinsic
-size.
+for, keeps its placeholder, its frame and its `alt` text. A JPEG, or a
+PNG that is not interlaced, decoded at a reduced scale keeps its
+frame's size as its intrinsic size.
 
 A picture taken lays the page again, not at once: those come since the
 last settle are laid together by one relayout, a settle waiting until

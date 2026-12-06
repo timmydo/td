@@ -108,7 +108,8 @@ fn fits(width: usize, height: usize) -> bool {
 }
 
 /// What a caller admits: the largest body read as a picture, and the most
-/// one decoding may hold at its peak. A JPEG past it at its own size is
+/// one decoding may hold at its peak. A JPEG, or a PNG that is not
+/// interlaced, past it at its own size is
 /// planned at a smaller td-jpeg scale within it; a picture whose
 /// reckoned peak (`work()`) passes `Limits::work` at every scale it may
 /// be decoded at is refused at its plan, before any pixel, so a
@@ -129,8 +130,8 @@ pub enum Error {
     Room,
     Input(Format),
     Size(Format, usize, usize),
-    /// Its reckoned peak at the least scale it may be decoded at, more
-    /// than the caller's `Limits::work`.
+    /// The least of its reckoned peaks at the scales it may be decoded at,
+    /// each more than the caller's `Limits::work`.
     Work(Format, usize),
     Read(Format, Cause),
     Decode(Format, Cause),
@@ -255,7 +256,8 @@ fn resident(
 /// What a picture is decoded as, read from its header before any of its
 /// pixels: its size as stored, and the scale it is decoded at, the
 /// largest of td-jpeg's within td-ui's bounds and the caller's
-/// `Limits::work` (a JPEG's), else whole.
+/// `Limits::work` (a JPEG's, or a PNG's that is not interlaced), else
+/// whole.
 #[derive(Clone, Copy, Debug)]
 pub struct Plan {
     format: Format,
@@ -291,7 +293,8 @@ enum Shape {
 /// `body` read as `format` up to its pixels: refused past
 /// `limits.body`, for a header that does not read, for a size td-ui
 /// cannot hold at any scale, or for a reckoned peak past `limits.work`
-/// at every scale td-ui holds. A JPEG is planned at the largest of
+/// at every scale td-ui holds. A JPEG, or a PNG that is not interlaced,
+/// is planned at the largest of
 /// td-jpeg's scales within both.
 pub fn plan(
     admission: &impl td_alloc::Reservations,
@@ -343,7 +346,14 @@ pub fn plan(
             .map_err(|e| read_error(Cause::Gif(e)))?,
         Format::Svg => return Err(Error::Vector),
     };
-    let scales: &[td_jpeg::Scale] = if format == Format::Jpeg {
+    // A JPEG is decoded smaller by td-jpeg, a PNG whose rows come in
+    // order by td-png's reduced decode; another only whole.
+    let reducible = match shape {
+        Shape::Jpeg { .. } => true,
+        Shape::Png { interlaced, .. } => !interlaced,
+        _ => false,
+    };
+    let scales: &[td_jpeg::Scale] = if reducible {
         &[
             td_jpeg::Scale::Full,
             td_jpeg::Scale::Half,
@@ -354,18 +364,13 @@ pub fn plan(
         &[td_jpeg::Scale::Full]
     };
     // The largest scale td-ui holds whose reckoned peak is within the
-    // caller's cap; past it at every such scale, the least one's peak.
+    // caller's cap; past it at every such scale, the least peak.
     let mut least = None;
     for &scale in scales {
-        // Only a JPEG is scaled: td-jpeg's own axis bound is no other's.
-        let sized = if format == Format::Jpeg {
-            (
-                td_jpeg::scaled(width, scale),
-                td_jpeg::scaled(height, scale),
-            )
-        } else {
-            (width, height)
-        };
+        let sized = (
+            decoded_axis(format, width, scale),
+            decoded_axis(format, height, scale),
+        );
         if !fits(sized.0, sized.1) {
             continue;
         }
@@ -381,13 +386,38 @@ pub fn plan(
         if peak <= limits.work {
             return Ok(plan);
         }
-        least = Some(peak);
+        // A reduced PNG keeps its window and sums, so a small one's peak
+        // may grow as its scale falls: the least of them is reported.
+        least = Some(least.map_or(peak, |best: usize| best.min(peak)));
     }
     Err(match least {
         Some(peak) => Error::Work(format, peak),
         None => Error::Size(format, width, height),
     })
 }
+
+/// The factor a scale divides each axis by: 1, 2, 4 or 8.
+fn reduction(scale: td_jpeg::Scale) -> usize {
+    8 / scale.n()
+}
+
+/// `axis` as `format` is decoded at `scale`: td-jpeg's own reduction for
+/// a JPEG (bounded by td-jpeg's axis), td-png's box reduction by the same
+/// factor for a PNG; any other whole.
+fn decoded_axis(format: Format, axis: usize, scale: td_jpeg::Scale) -> usize {
+    match format {
+        Format::Jpeg => td_jpeg::scaled(axis, scale),
+        Format::Png => axis.div_ceil(reduction(scale)),
+        _ => axis,
+    }
+}
+
+/// td-inflate's window, which td-png's reduced decode inflates through.
+const DEFLATE_WINDOW: usize = 32 << 10;
+
+/// What td-png's reduced decode keeps for each output pixel of a row:
+/// eight `u64` sums.
+const PNG_SUMS: usize = 64;
 
 const MIB: usize = 1 << 20;
 
@@ -417,14 +447,28 @@ pub fn work(plan: &Plan, body: usize) -> usize {
 /// `work`'s reckoning, before the caller's cap.
 fn reckoned(plan: &Plan, body: usize) -> usize {
     let (width, height) = (
-        td_jpeg::scaled(plan.width, plan.scale),
-        td_jpeg::scaled(plan.height, plan.scale),
+        decoded_axis(plan.format, plan.width, plan.scale),
+        decoded_axis(plan.format, plan.height, plan.scale),
     );
     let pixels = width.saturating_mul(height);
     let rgba = pixels.saturating_mul(4);
     // Each decoder's phases in turn, what one holds let go before the
     // next grows: its peak is the largest phase's, not their sum.
     match plan.shape {
+        // Reduced, the compressed stream gathered as whole; then its
+        // capacity beside the window, two whole rows, a row of sums and
+        // the reduced RGBA, the inflated rows never held.
+        Shape::Png { bits, .. } if reduction(plan.scale) > 1 => {
+            let row = 1 + plan.width.saturating_mul(bits).div_ceil(8);
+            let gathered = body.saturating_mul(3);
+            let streaming = body
+                .saturating_mul(2)
+                .saturating_add(DEFLATE_WINDOW)
+                .saturating_add(row.saturating_mul(2))
+                .saturating_add(width.saturating_mul(PNG_SUMS))
+                .saturating_add(rgba);
+            gathered.max(streaming).saturating_add(MIB)
+        }
         // The compressed stream grown by doubling (three times the body
         // while it is replaced); that capacity beside the inflated rows,
         // reserved once and rounded up to a power of two up to 16 MiB;
@@ -549,7 +593,11 @@ fn decode_plan(
     let decode_error = |why| Error::Decode(format, why);
     let (width, height, rgba) = match format {
         Format::Png => {
-            let image = td_png::decode(admission, body).map_err(|e| match e {
+            let image = match reduction(scale) {
+                1 => td_png::decode(admission, body),
+                factor => td_png::decode_reduced(admission, body, factor),
+            };
+            let image = image.map_err(|e| match e {
                 td_png::Error::Allocation
                 | td_png::Error::Inflate(td_png::InflateError::Allocation) => Error::Resources,
                 other => decode_error(Cause::Png(other)),
@@ -1209,14 +1257,160 @@ mod tests {
         assert!(matches!(quarter.scale, td_jpeg::Scale::Quarter));
     }
 
+    /// A non-interlaced PNG past the caller's cap whole is planned at the
+    /// largest scale within it and decoded so, by td-png's reduced
+    /// decode, keeping its frame's size as its intrinsic size; past it at
+    /// every scale, refused with the least of its peaks. A screenshot of
+    /// 2560x1440 within td-mail's 24 MiB is planned at half, where whole
+    /// it is refused.
+    #[test]
+    fn a_png_past_the_cap_is_planned_at_a_scale_within_it() {
+        let (w, h) = (600, 400);
+        let mut x = 0x2545_f491u32;
+        let rgb: Vec<u8> = (0..w * h * 3)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x & 0xff) as u8
+            })
+            .collect();
+        let body = td_png::encode_rgb8(w, h, &rgb).unwrap();
+        let unbounded = Limits {
+            body: usize::MAX as u64,
+            work: usize::MAX,
+        };
+        let whole = plan(&UNLIMITED, Format::Png, &body, unbounded).unwrap();
+        assert!(matches!(whole.scale, td_jpeg::Scale::Full));
+        let peak = work(&whole, body.len());
+        let under = Limits {
+            body: unbounded.body,
+            work: peak - 1,
+        };
+        let reduced = plan(&UNLIMITED, Format::Png, &body, under).unwrap();
+        assert!(matches!(reduced.scale, td_jpeg::Scale::Half));
+        let term = td_alloc::Budget::new(64 << 20).unwrap();
+        let (picture, natural) = decode_inline(Format::Png, &body, &term, under).unwrap();
+        assert_eq!(natural, (w, h));
+        assert_eq!((picture.width, picture.height), (w / 2, h / 2));
+
+        let mut eighth = whole;
+        eighth.scale = td_jpeg::Scale::Eighth;
+        let least = work(&eighth, body.len());
+        let none = Limits {
+            body: unbounded.body,
+            work: least - 1,
+        };
+        assert!(matches!(
+            plan(&UNLIMITED, Format::Png, &body, none),
+            Err(Error::Work(Format::Png, n)) if n == least
+        ));
+
+        let screen = td_png::encode_rgb8(2560, 1440, &[30, 30, 40].repeat(2560 * 1440)).unwrap();
+        let mail = Limits {
+            body: 8 << 20,
+            work: 24 << 20,
+        };
+        let shot = plan(&UNLIMITED, Format::Png, &screen, mail).unwrap();
+        assert!(matches!(shot.scale, td_jpeg::Scale::Half));
+        let mut whole = shot;
+        whole.scale = td_jpeg::Scale::Full;
+        assert!(reckoned(&whole, screen.len()) > mail.work);
+    }
+
+    /// A PNG whose header names `width` by `height`, interlaced or not,
+    /// its body one pixel's: enough for a plan, which reads no further.
+    fn png_claiming(width: u32, height: u32, interlaced: bool) -> Vec<u8> {
+        let mut bytes = td_png::encode_rgb8(1, 1, &[0, 0, 0]).unwrap();
+        bytes[16..20].copy_from_slice(&width.to_be_bytes());
+        bytes[20..24].copy_from_slice(&height.to_be_bytes());
+        bytes[28] = u8::from(interlaced);
+        let crc = bytes[12..29].iter().fold(!0u32, |crc, &byte| {
+            (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+                if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                }
+            })
+        });
+        bytes[29..33].copy_from_slice(&(!crc).to_be_bytes());
+        bytes
+    }
+
+    /// A PNG past td-ui's axis is planned at the largest scale td-ui
+    /// holds, its size reduced by td-png's factor, not clamped by
+    /// td-jpeg's axis bound; interlaced, it has no smaller size and is
+    /// refused by its size.
+    #[test]
+    fn a_png_past_td_uis_bounds_is_planned_smaller() {
+        let unbounded = Limits {
+            body: u64::MAX,
+            work: usize::MAX,
+        };
+        let wide = png_claiming(20_000, 10, false);
+        let planned = plan(&UNLIMITED, Format::Png, &wide, unbounded).unwrap();
+        assert!(matches!(planned.scale, td_jpeg::Scale::Quarter));
+        assert_eq!(decoded_axis(Format::Png, 20_000, planned.scale), 5000);
+        assert!(td_jpeg::scaled(20_000, planned.scale) < 5000);
+        let interlaced = png_claiming(9000, 10, true);
+        assert!(matches!(
+            plan(&UNLIMITED, Format::Png, &interlaced, unbounded),
+            Err(Error::Size(Format::Png, 9000, 10))
+        ));
+    }
+
+    /// The cap chooses among a PNG's reduced scales: between the half's
+    /// peak and the quarter's, a quarter. Refused at every scale, the
+    /// least peak is reported, though a small PNG's grows as its scale
+    /// falls.
+    #[test]
+    fn a_pngs_scale_and_refusal_follow_its_peaks() {
+        let flat = td_png::encode_rgb8(2000, 2000, &[5, 6, 7].repeat(2000 * 2000)).unwrap();
+        let unbounded = Limits {
+            body: u64::MAX,
+            work: usize::MAX,
+        };
+        let whole = plan(&UNLIMITED, Format::Png, &flat, unbounded).unwrap();
+        let at = |scale| {
+            let mut plan = whole;
+            plan.scale = scale;
+            reckoned(&plan, flat.len())
+        };
+        let (half, quarter) = (at(td_jpeg::Scale::Half), at(td_jpeg::Scale::Quarter));
+        assert!(quarter < half);
+        let between = Limits {
+            body: u64::MAX,
+            work: half - 1,
+        };
+        let planned = plan(&UNLIMITED, Format::Png, &flat, between).unwrap();
+        assert!(matches!(planned.scale, td_jpeg::Scale::Quarter));
+
+        let small = td_png::encode_rgb8(100, 1, &[1; 300]).unwrap();
+        let tight = Limits {
+            body: u64::MAX,
+            work: 1,
+        };
+        let whole = plan(&UNLIMITED, Format::Png, &small, unbounded).unwrap();
+        let full = reckoned(&whole, small.len());
+        let mut eighth = whole;
+        eighth.scale = td_jpeg::Scale::Eighth;
+        assert!(reckoned(&eighth, small.len()) > full);
+        assert!(matches!(
+            plan(&UNLIMITED, Format::Png, &small, tight),
+            Err(Error::Work(Format::Png, n)) if n == full
+        ));
+    }
+
     const GIF: &[u8] = b"GIF89a\x02\0\x01\0\x80\0\0\0\0\0\xff\0\0\x21\xf9\x04\x01\0\0\0\0\x2c\0\0\0\0\x02\0\x01\0\0\x02\x02\x44\x0a\0\x3b";
 
-    /// A picture whose reckoned peak passes the caller's cap is refused at
-    /// its plan, before any pixel; under the cap it is admitted, and its
-    /// charge never passes the cap.
+    /// A picture with no smaller size, a GIF or an interlaced PNG, whose
+    /// reckoned peak passes the caller's cap is refused at its plan,
+    /// before any pixel; under the cap it is admitted, and its charge
+    /// never passes the cap.
     #[test]
     fn a_picture_costlier_than_the_callers_cap_is_refused() {
-        let png = include_bytes!("../../td-png/tests/fixtures/suite/rgb8.png").as_slice();
+        let png = include_bytes!("../../td-png/tests/fixtures/suite/rgb8-i.png").as_slice();
         for (format, body) in [(Format::Gif, GIF), (Format::Png, png)] {
             let peak = work(&plan(&UNLIMITED, format, body, LIMITS).unwrap(), body.len());
             let under = Limits {
@@ -1518,6 +1712,18 @@ mod tests {
                 .max(inflated + width * height * 4 + row * 2);
             assert_eq!(estimate(Format::Png, &body), peak + MIB, "{width}x{height}");
         }
+        // Reduced, a PNG's stream gathered, then its capacity beside the
+        // window, two whole rows, a row of sums and the reduced RGBA.
+        let (width, height) = (300, 200);
+        let body = td_png::encode_rgb8(width, height, &[9, 8, 7].repeat(width * height)).unwrap();
+        let mut half = plan(&UNLIMITED, Format::Png, &body, LIMITS).unwrap();
+        half.scale = td_jpeg::Scale::Half;
+        let row = 1 + width * 3;
+        let streaming = body.len() * 2 + (32 << 10) + row * 2 + 150 * 64 + 150 * 100 * 4;
+        assert_eq!(
+            work(&half, body.len()),
+            (body.len() * 3).max(streaming) + MIB
+        );
         // A body far longer than its rows, past its end: three times it,
         // as its stream is grown.
         let mut body = td_png::encode_rgb8(7, 5, &[9, 8, 7].repeat(35)).unwrap();

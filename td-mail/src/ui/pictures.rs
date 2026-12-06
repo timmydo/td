@@ -86,8 +86,9 @@ pub const MAX_ATTACHMENT_BODY: u64 = 8 << 20;
 /// The most an attached JPEG's decoding may hold, which td-picture
 /// reaches by decoding it smaller: a 12 MP photo at a quarter of its
 /// size (about 6.5 MB at its peak, 3 MB kept), so several share `TERM`.
-/// Another format, which has no smaller size, may hold `TERM`, as a
-/// `cid:` picture may: a 1920x1080 PNG, about 18 MB.
+/// Another format may hold `TERM`, as a `cid:` picture may: a 1920x1080
+/// PNG whole, about 18 MB, and a larger PNG that is not interlaced at
+/// the largest reduced size within it.
 pub const ATTACHMENT_JPEG_WORK: usize = 8 << 20;
 /// The scheme td-mail's own markup names an attachment's picture by,
 /// with its place among them; the message's HTML names none so.
@@ -1284,12 +1285,13 @@ pub(crate) mod tests {
     }
 
     /// A PNG's signature and header alone, `width` by `height`, 8-bit
-    /// RGB: enough for a plan, which reads no further.
+    /// RGB, interlaced so it has no smaller size: enough for a plan,
+    /// which reads no further.
     fn header_only(width: u32, height: u32) -> Vec<u8> {
         let mut ihdr = b"IHDR".to_vec();
         ihdr.extend_from_slice(&width.to_be_bytes());
         ihdr.extend_from_slice(&height.to_be_bytes());
-        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 1]);
         let mut crc = !0u32;
         for byte in &ihdr {
             crc ^= u32::from(*byte);
@@ -2249,8 +2251,9 @@ pub(crate) mod tests {
             answer(&mut fresh, "b1", Some(b"not a picture")),
             Some(false)
         );
-        // A picture whose reckoned peak passes the term is refused before
-        // its pixels: 3000 by 3000 is 36 MB of RGBA alone.
+        // A picture whose reckoned peak passes the term at every size it
+        // has is refused before its pixels: 3000 by 3000, interlaced, is
+        // 36 MB of RGBA alone.
         let huge = header_only(3000, 3000);
         let admission = td_alloc::Alloc::UNLIMITED;
         assert!(matches!(
