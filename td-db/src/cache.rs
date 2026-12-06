@@ -240,8 +240,8 @@ impl<S: Storage> Cache<S> {
         Self::with_frames(storage, frames)
     }
 
-    /// A cache below the production minimum, for tests.
-    #[cfg(test)]
+    /// A cache below the production minimum, for tests and the
+    /// simulation soak.
     pub(crate) fn small(storage: S, frames: usize) -> Result<Self, Error> {
         Self::with_frames(storage, frames)
     }

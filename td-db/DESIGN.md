@@ -4024,11 +4024,11 @@ real threads.
 A simulated disk owns its reservation allowance. `SimStorage::new`
 allows unlimited attempts, and `with_admission` accepts the caller's
 allowance for construction and all later extensions. Both byte images,
-the write order and the three bitmaps reserve before the disk changes
+the write order and the four bitmaps reserve before the disk changes
 size or spends a scheduled operation. Refusal reports `NoSpace`.
 
-`SimStorage` keeps, per 512-byte unit, the durable bytes and the
-latest unsynced write. Faults, all seeded or scheduled: at a crash each
+`SimStorage` keeps, per 512-byte unit, the durable bytes and the latest
+unsynced write. Faults, all seeded or scheduled: at a crash each
 unsynced unit is independently kept, dropped or replaced by garbage,
 told the unit's last write number so prefixes of the write order and
 single torn writes can be enumerated; a sync may fail, after which
@@ -4036,22 +4036,32 @@ unsynced writes read back as written, are not persisted by a later
 successful sync, and are decided at the crash like any other (the
 fsyncgate model), until rewritten; a write may fail, be short, be lost
 or land at another address; a durable unit may rot or return a read
-error; an extension's size is durable only once its sync succeeds.
-Only a unit's latest unsynced bytes can survive, which matches the
-engine: it never rewrites a unit between syncs, and the simulation
-counts any rewrite so the oracles hold it to that. Faults that exceed
+error, and a scheduled read fail once; an extension's size is durable
+only once its sync succeeds. Only a unit's latest unsynced bytes can
+survive, which matches the engine: it never rewrites a unit between
+syncs, and the simulation counts any rewrite so the oracles hold it to
+that, but a new process's first write of a unit the last one left
+unsynced (`reopen`, a restart without a crash), which that process
+cannot know was written. It counts every read, write and sync a
+transient injected fault (a drawn or scheduled one, or the power off)
+failed, and apart from them each read of a unit damaged for good, so a
+harness can tell an error it caused from any other. Faults that exceed
 what the design tolerates (both copies of the live superblock pair, any
 single data page) must produce `Corrupt` or a refusal, never a wrong
 answer.
 
 ### Oracles
 
-- **Model**: an in-memory reference (one `BTreeMap` per tree, applying
-  the same logical operations) runs beside the engine; after every
-  group and every recovery the content digests match, and every query
-  result equals the model's. The content digest covers every tree's
-  pairs in order but the directory's physical fields, index, receipt
-  and trigram trees included, unlike the cross-copy state digest
+- **Model**: an in-memory reference (`simulate::Model`: one ordered
+  map per tree and each blob's references, in the caller's budget,
+  applying the same logical operations) runs beside the engine; after
+  every group and every recovery the content digests match, and every
+  query result equals the model's. The engine's own tests and the soak
+  share it and the workload generator. The content digest covers each
+  tree's id, kind and pairs in order, every tree but the engine's own
+  (directory, blob manifests, receipts and their expiry, which the
+  blob and receipt oracles hold), index and trigram trees included,
+  and each blob's references, unlike the cross-copy state digest
   (section 17), so a recovery bug in any tree shows.
 - **Durability**: every acknowledged commit survives every crash; the
   recovered state is the model's at some commit at or after the last
@@ -4795,9 +4805,92 @@ answer.
   one checkpoint between them, and a backup, export or verify asked
   while it streams is refused without another.
 
-The gate runs fixed seeds and a bounded number of fresh ones; the
-`td-db-sim` binary runs a given seed or soaks, and prints a failing
-seed for replay.
+### Soak
+
+`simulate::run(&Config { seed, steps }, &Budget)` is one run: the seed
+alone determines it, and it returns a `Summary` of what it did or a
+`Failure` naming the oracle, the seed, the step and the replay command.
+The run's own memory (the model, the workload's batch, the digests' and
+checks' scratch) is the caller's budget; `td-db-sim` gives each run
+`RUN_BUDGET` (512 MiB). The simulated disk, 4 to 12 MiB, owns its
+allowance as above, and the cache and `Db` take theirs as the engine's
+do.
+
+A run draws its plan from the seed: the store and log sizes (a 1 or 2
+MiB ring), a cache of up to 255 frames above the engine's minimum, the
+workload's shape (trees, key count, alphabet and padding, value sizes,
+how often a value is large, ops and transactions per group, drops, blobs
+up to 200 KiB), and how often faults strike. Each of `steps` steps then,
+seeded, does one of: a group of one to several transactions over up to
+eight user trees (puts, deletes, tree creates and drops, blob uploads
+and removals, growing and shrinking in phases so pages split and merge
+and a dropped tree's blocks are reclaimed and reused), sent with a fault
+armed or not; a checkpoint; a restart, clean or by crash; queries (point
+gets, ranges both ways from a random start in small cursor steps, blob
+reads whole and in pieces, some under read errors); a snapshot pinned
+and later released against the model it was taken at; the clock moved on
+or back; or damage the design tolerates (rot in one log copy, or in one
+copy of a superblock pair). Armed faults are a failed sync, now or after
+some more, failed or short writes, or the power cut after some writes;
+lost and misdirected writes are past tolerance and come only in the
+damaged phase. A crash decides every unsynced unit by one of: each drawn
+alone, all kept, all dropped, all garbage, or a prefix of the write
+order kept with the write at its edge torn. An open may itself be cut
+part way, up to three times in a row, and crashed again; or, before the
+damaged phase, up to three times in a row and never right after a cut
+open, meet one scheduled read error, refuse, and be retried: a cut may
+leave the live superblock pair one copy, and that copy unread is a
+second fault (no two faults past section 7's tolerance are drawn
+together).
+
+The oracles above hold throughout. After every group the content digest
+and an order-free digest equal the model's. After every recovery: the
+commit is at or after the last acknowledged one and at most the call in
+flight's, whose transactions found by their receipts join the model; the
+receipts agree with the transactions; the digests match; `verify`
+passes; nothing is reserved; and no unit was written twice between syncs
+by one process. An error is excused only when it is what a transient
+fault the run injected since the step or open began makes the engine
+answer, by the storage's counts: an I/O error of the kind the simulation
+reports (`Os` or `Injected`, or `Short` for a write) of a read, write or
+sync one failed, an injected one with the power off, or `Failed` once a
+write or sync failed or the power went; a flaky open only by the `Os`
+read error its scheduled failure caused. A read of a unit damaged for
+good is never excused: past tolerance it is a refusal. Any other error
+breaks an oracle. An open, checkpoint, upload or group that answers `Ok`
+after a write or sync failed or the power went since the step began
+breaks the engine oracle: those are fatal (section 7). A checkpoint
+refused `Space` or `Busy` lets the held snapshots go and the run take
+its next step; the gate holds such refusals to a tenth of a run's steps.
+Half of all runs end in a damaged phase past tolerance: a live tree's
+root or other grid blocks rot or fail their reads, both copies of the
+live superblock pair rot, or writes fail, misdirect and get lost at
+random. There every answer is `Corrupt`, a refusal, or the model's at
+some commit, never another; the summary says whether the store answered
+or refused, a transaction rejected `Corrupt` included.
+
+`td-db-sim`, a std-only binary of the crate:
+
+```text
+td-db-sim --seed N [--steps N]
+td-db-sim --soak [--runs N | --seconds S] [--from SEED] [--steps N]
+```
+
+`--seed` replays one run and prints its summary. `--soak` runs seeds
+`from`, `from + 1`, ... (`from` the clock's when not given) until the
+runs or seconds are done, or for ever, printing progress every 10 s
+and a summary line; at the first failure it prints the failure, the
+failing seed and the command that replays it, and exits 1. A usage
+error exits 2. Runs are sequential in one process, so a soak's memory
+is one run's, well under run-capped's 1 GiB data limit.
+
+The gate runs 18 fixed seeds of 400 steps, in three tests of six that
+each must meet crashes and recovery cuts, failed syncs, writes and
+power, tolerated damage, a wrapped ring, splits, merges, blobs and a
+damaged phase; and four fresh seeds from the clock each gate run, each
+printed before it runs and named with its replay command if it fails.
+A fresh seed that fails is a finding to triage, not a flake: the seed
+replays it.
 
 ## 20. Benchmarks and unsafe surfaces
 

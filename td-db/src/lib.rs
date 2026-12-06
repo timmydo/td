@@ -40,6 +40,7 @@ pub mod page;
 pub mod receipt;
 pub mod row;
 pub mod sim;
+pub mod simulate;
 pub mod store;
 pub mod superblock;
 pub mod txn;

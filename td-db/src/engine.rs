@@ -4057,12 +4057,12 @@ mod tests {
     use crate::layout::SECTOR;
     use crate::log::ops_len;
     use crate::sim::{Fate, Rng, SimClock, SimStorage, WriteFault};
+    use crate::simulate::{Batch, Model, Shape, SimOp, Workload};
     use crate::txn::Ops;
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
     type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
-    type Model = BTreeMap<u32, (u8, Rows)>;
     type Sim<'a> = Engine<'a, &'a SimStorage, &'a SimClock>;
     type SimDb<'a> = Db<&'a SimStorage, &'a SimClock>;
     type Snap<'a> = Snapshot<'a, &'a SimStorage, &'a SimClock>;
@@ -4089,9 +4089,6 @@ mod tests {
         /// Drop a reference to the blob of these bytes.
         BlobDel(Vec<u8>),
     }
-
-    /// The model's pseudo tree of blobs: id to references and bytes.
-    const BLOB_MODEL: u32 = u32::MAX;
 
     fn blob_id(data: &[u8]) -> [u8; 32] {
         crate::checksum::sha256(data)
@@ -4228,46 +4225,45 @@ mod tests {
         }
     }
 
+    /// The memory a test's model takes from.
+    fn budget() -> td_alloc::Budget {
+        td_alloc::Budget::with_reservation_limit(1 << 30, usize::MAX).unwrap()
+    }
+
+    /// An empty reference model (`simulate::Model`).
+    fn new_model() -> Model {
+        Model::new(&budget()).unwrap()
+    }
+
+    /// A copy of a model.
+    fn copy(m: &Model) -> Model {
+        m.try_copy().unwrap()
+    }
+
+    /// The rows of `tree` in a model, empty for a tree it lacks.
+    fn tree_rows(m: &Model, tree: u32) -> Rows {
+        m.tree(tree)
+            .map(|t| t.rows().map(|(k, v)| (k.to_vec(), v.to_vec())).collect())
+            .unwrap_or_default()
+    }
+
     /// Apply a transaction the engine committed to the model.
     fn apply(model: &mut Model, t: &T) {
         for o in &t.ops {
             match o {
-                O::Put(t, k, v) => {
-                    model.get_mut(t).unwrap().1.insert(k.clone(), v.clone());
-                }
-                O::Del(t, k) => {
-                    model.get_mut(t).unwrap().1.remove(k);
-                }
-                O::New(t, kind) => {
-                    assert!(model.insert(*t, (*kind, Rows::new())).is_none());
-                }
-                O::Drop(t) => {
-                    model.remove(t).unwrap();
-                }
-                O::BlobAdd(data) => {
-                    let rows = &mut model.entry(BLOB_MODEL).or_insert((0, Rows::new())).1;
-                    let v = rows.entry(blob_id(data).to_vec()).or_insert_with(|| {
-                        let mut v = 0u64.to_be_bytes().to_vec();
-                        v.extend_from_slice(data);
-                        v
-                    });
-                    let refs = u64::from_be_bytes(v[..8].try_into().unwrap()) + 1;
-                    v[..8].copy_from_slice(&refs.to_be_bytes());
-                }
-                O::BlobDel(data) => {
-                    let rows = &mut model.get_mut(&BLOB_MODEL).unwrap().1;
-                    let id = blob_id(data).to_vec();
-                    let v = rows.get_mut(&id).unwrap();
-                    let refs = u64::from_be_bytes(v[..8].try_into().unwrap()) - 1;
-                    v[..8].copy_from_slice(&refs.to_be_bytes());
-                    if refs == 0 {
-                        rows.remove(&id);
-                        if rows.is_empty() {
-                            model.remove(&BLOB_MODEL);
-                        }
-                    }
-                }
+                O::BlobAdd(data) => model.apply(&Op::BlobRef {
+                    id: &blob_id(data),
+                    delta: 1,
+                }),
+                O::BlobDel(data) => model.apply(&Op::BlobRef {
+                    id: &blob_id(data),
+                    delta: -1,
+                }),
+                o => tree_ops(std::slice::from_ref(o))
+                    .iter()
+                    .try_for_each(|op| model.apply(op)),
             }
+            .unwrap();
         }
     }
 
@@ -4295,47 +4291,18 @@ mod tests {
         rows_at(&e.snapshot().unwrap(), tree)
     }
 
-    /// A snapshot's whole state, as a model.
+    /// A snapshot's whole state, as a model: every tree but the
+    /// engine's, and each blob's references, its bytes read whole.
     fn try_dump_at(snap: &Snap<'_>) -> Result<Model, Error> {
-        let mut model = Model::new();
-        for (k, v) in try_rows_at(snap, DIRECTORY)? {
-            let tree = u32::from_be_bytes(k.try_into().unwrap());
-            let info = TreeInfo::decode(&v).unwrap();
-            assert_eq!(snap.tree_info(tree)?, Some(info));
-            model.insert(tree, (info.kind, try_rows_at(snap, tree)?));
-        }
-        assert_eq!(snap.published().trees as usize, model.len());
-        let mut blobs = Rows::new();
-        if let Some((_, rows)) = model.get(&BLOBS) {
-            for k in rows.keys().filter(|k| k[32] == 0) {
-                let id: [u8; 32] = k[..32].try_into().unwrap();
-                let b = snap.blob(&id)?.unwrap();
-                let mut v = b.refs().to_be_bytes().to_vec();
-                let mut buf = vec![0u8; crate::blob::MAX_READ];
-                let mut at = 0;
-                while at < b.len() {
-                    let n = b.read(at, &mut buf)?;
-                    v.extend_from_slice(&buf[..n]);
-                    at += n as u64;
-                }
-                assert_eq!(blob_id(&v[8..]), id);
-                blobs.insert(id.to_vec(), v);
-            }
-        }
-        if !blobs.is_empty() {
-            model.insert(BLOB_MODEL, (0, blobs));
-        }
-        Ok(model)
+        Model::of(snap, &budget())
     }
 
     /// The engine's whole published state, as a model.
     fn dump(e: &Sim<'_>) -> Model {
         let snap = e.snapshot().unwrap();
         assert_eq!(snap.published(), e.published());
-        let model = try_dump_at(&snap).unwrap();
-        let blobs = usize::from(model.contains_key(&BLOB_MODEL));
-        assert_eq!(e.tree_count() as usize, model.len() - blobs);
-        model
+        assert_eq!(e.tree_count(), snap.published().trees);
+        try_dump_at(&snap).unwrap()
     }
 
     /// Every page reachable from a sealed root, each verified.
@@ -4424,55 +4391,37 @@ mod tests {
         assert_eq!(cache.unsealed(), 0);
     }
 
-    fn key(rng: &mut Rng) -> Vec<u8> {
-        let mut k = b"k".to_vec();
-        for _ in 0..rng.below(4) {
-            k.push(b'a' + rng.below(5) as u8);
+    /// A test transaction of a generated one's operations.
+    fn owned(op: SimOp<'_>) -> O {
+        match op {
+            SimOp::Tree(Op::Put { tree, key, value }) => O::Put(tree, key.to_vec(), value.to_vec()),
+            SimOp::Tree(Op::Delete { tree, key }) => O::Del(tree, key.to_vec()),
+            SimOp::Tree(Op::TreeNew { tree, kind }) => O::New(tree, kind),
+            SimOp::Tree(Op::TreeDrop { tree }) => O::Drop(tree),
+            SimOp::BlobAdd(spec) => {
+                let mut data = vec![0; spec.len as usize];
+                spec.fill(0, &mut data);
+                O::BlobAdd(data)
+            }
+            SimOp::BlobRemove(id) => panic!("a removal of {id:?} the test cannot name by bytes"),
+            SimOp::Tree(op) => panic!("not a workload operation: {op:?}"),
         }
-        k
     }
 
-    fn value(rng: &mut Rng) -> Vec<u8> {
-        let n = if rng.chance(50_000) {
-            2000 + rng.below(1500)
-        } else {
-            rng.below(200)
-        };
-        let mut v = vec![0u8; n as usize];
-        rng.fill(&mut v);
-        v
-    }
-
-    /// A transaction valid against `view`, which it updates.
-    fn random_txn(rng: &mut Rng, view: &mut Model, tag: u8) -> T {
-        let mut ops = Vec::new();
-        for _ in 0..1 + rng.below(6) {
-            let tree = 16 + rng.below(4) as u32;
-            let op = if !view.contains_key(&tree) {
-                O::New(tree, tree as u8)
-            } else {
-                match rng.below(100) {
-                    0..=69 => O::Put(tree, key(rng), value(rng)),
-                    70..=96 => O::Del(tree, key(rng)),
-                    _ => O::Drop(tree),
-                }
-            };
-            ops.push(op);
-            let t = T {
-                tag,
-                ops: vec![ops.last().unwrap().clone()],
-            };
-            apply(view, &t);
-        }
-        T { tag, ops }
-    }
-
+    /// A group of transactions valid against `model`, from the shared
+    /// workload generator (`simulate::Workload`) in its small shape.
     fn random_group(rng: &mut Rng, model: &Model, tag: &mut u8) -> Vec<T> {
-        let mut view = model.clone();
-        (0..1 + rng.below(5))
-            .map(|_| {
+        let b = budget();
+        let mut w = Workload::new(Shape::SMALL, &b).unwrap();
+        let mut batch = Batch::new(&b).unwrap();
+        w.group(rng, model, &mut batch).unwrap();
+        (0..batch.txns())
+            .map(|i| {
                 *tag = tag.wrapping_add(1);
-                random_txn(rng, &mut view, *tag)
+                T {
+                    tag: *tag,
+                    ops: batch.ops(i).map(|(_, op)| owned(op)).collect(),
+                }
             })
             .collect()
     }
@@ -4625,67 +4574,23 @@ mod tests {
         assert_eq!(s.stats().unwrap().writes, writes);
     }
 
+    /// The model oracle through checkpoints, reopens and crashes, as the
+    /// simulation soak drives it (`simulate::run`, DESIGN.md §19): a
+    /// fixed seed whose run crashes and reopens often, its content
+    /// digest checked against the model after every group and every
+    /// recovery, and the structure verified after every recovery.
     #[test]
     fn model_with_checkpoints_reopens_and_crashes() {
-        let s = sim(3);
-        let clock = SimClock::new(10);
-        let mut rng = Rng::new(77);
-        let mut model = Model::new();
-        let mut tag = 0u8;
-        let mut db = new_db(&s, 140, &clock);
-        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
-        let mut seq = 0;
-        let mut reopens = 0;
-        for round in 0..150 {
-            let txns = random_group(&mut rng, &model, &mut tag);
-            let crash = round % 17 == 16;
-            if crash {
-                s.power_off_after(rng.below(4)).unwrap();
-            }
-            match run(&mut e, &txns) {
-                Ok(o) => {
-                    let seqs = committed(&o);
-                    assert_eq!(
-                        seqs,
-                        (seq + 1..=seq + txns.len() as u64).collect::<Vec<_>>()
-                    );
-                    seq += txns.len() as u64;
-                    txns.iter().for_each(|t| apply(&mut model, t));
-                }
-                Err(_) => assert!(crash),
-            }
-            clock.advance_ms(rng.below(50));
-            if round % 5 == 4 && !e.failed() && e.checkpoint().is_err() {
-                assert!(crash);
-            }
-            if crash || round % 23 == 22 {
-                drop(e);
-                assert_eq!(s.stats().unwrap().unsynced_rewrites, 0);
-                if crash {
-                    s.crash_random().unwrap();
-                }
-                db = new_db(&s, 140, &clock);
-                let (opened, _) = Engine::open(&db).unwrap();
-                e = opened;
-                reopens += 1;
-                // An unacknowledged group may have survived whole.
-                let got = e.commit_seq();
-                if got > seq {
-                    assert!(crash);
-                    for t in &txns[..(got - seq) as usize] {
-                        apply(&mut model, t);
-                    }
-                    seq = got;
-                }
-                assert_eq!(got, seq);
-                check_structure(&e);
-            }
-            assert_eq!(dump(&e), model, "round {round}");
-        }
-        assert!(reopens >= 8);
-        assert_eq!(s.stats().unwrap().unsynced_rewrites, 0);
-        // The workload outgrew the small cache.
-        assert!(s.stats().unwrap().writes > 100);
+        let config = crate::simulate::Config {
+            seed: 78,
+            steps: 300,
+        };
+        let s = crate::simulate::run(&config, &budget()).unwrap_or_else(|f| panic!("{f}"));
+        assert!(
+            s.restarts >= 8 && s.crashes >= 8 && s.recovery_cuts > 0,
+            "{s}"
+        );
+        assert!(s.checkpoints > 10 && s.commits > 150, "{s}");
     }
 
     enum Act {
@@ -4792,11 +4697,12 @@ mod tests {
     /// The model after every transaction of `acts`: log groups close at
     /// transaction boundaries, possibly inside one act.
     fn states_of(acts: &[Act]) -> Vec<(u64, Model)> {
-        let mut states = vec![(0u64, Model::new())];
+        let mut states = vec![(0u64, new_model())];
         for a in acts {
             if let Act::Group(g) = a {
                 for t in g {
-                    let (seq, mut m) = states.last().unwrap().clone();
+                    let (seq, last) = states.last().unwrap();
+                    let (seq, mut m) = (*seq, copy(last));
                     apply(&mut m, t);
                     states.push((seq + 1, m));
                 }
@@ -4824,8 +4730,15 @@ mod tests {
     /// writes, syncs or extensions. Readers are present: each act runs
     /// with the snapshots taken before it and the one before that
     /// pinned, and each is checked against the model as it is let go.
-    fn run_acts(s: &SimStorage, clock: &SimClock, acts: &[Act], cut: u64) -> Ran {
-        let states = states_of(acts);
+    /// Run `acts`, whose model states are `states` (`states_of`), with
+    /// the power cut after `cut` writes and syncs.
+    fn run_acts(
+        s: &SimStorage,
+        clock: &SimClock,
+        acts: &[Act],
+        states: &[(u64, Model)],
+        cut: u64,
+    ) -> Ran {
         let db = new_db(s, ENUM_FRAMES, clock);
         let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
         s.power_off_after(cut).unwrap();
@@ -4963,7 +4876,7 @@ mod tests {
             let mut done = false;
             for rfate in [2, 3] {
                 let s = sim(cut * 8 + fate);
-                let ran = run_acts(&s, &clock, acts, cut);
+                let ran = run_acts(&s, &clock, acts, states, cut);
                 crash(&s, fate, ran.ring);
                 s.power_off_after(rc).unwrap();
                 let db = new_db(&s, ENUM_FRAMES, &clock);
@@ -5018,7 +4931,7 @@ mod tests {
                     continue;
                 }
                 let s = sim(cut * 8 + fate);
-                ran = run_acts(&s, &clock, &acts, cut);
+                ran = run_acts(&s, &clock, &acts, &states, cut);
                 reader_failures += u64::from(ran.reader_failed);
                 let mut units = Vec::new();
                 s.each_unsynced(|u| units.push(u.unit)).unwrap();
@@ -5039,7 +4952,7 @@ mod tests {
                     let step = units.len().div_ceil(TORN);
                     for &torn in units.iter().step_by(step) {
                         let s = sim(cut * 8 + 4);
-                        let r = run_acts(&s, &clock, &acts, cut);
+                        let r = run_acts(&s, &clock, &acts, &states, cut);
                         s.crash_with(|u| {
                             if u.unit == torn {
                                 Fate::Garbage
@@ -5073,7 +4986,7 @@ mod tests {
     fn big_groups(e: &mut Sim<'_>, n: u8, model: &mut Model) {
         for i in 0..n {
             let mut ops = vec![];
-            if !model.contains_key(&16) {
+            if model.tree(16).is_none() {
                 ops.push(O::New(16, 0));
             }
             ops.push(O::Put(16, vec![i], vec![i; 3000]));
@@ -5090,7 +5003,7 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         big_groups(&mut e, 4, &mut model);
         let ring = e.log_capacity();
         drop(e);
@@ -5108,7 +5021,7 @@ mod tests {
         let s = sim(6);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
-        big_groups(&mut e, 4, &mut Model::new());
+        big_groups(&mut e, 4, &mut new_model());
         drop(e);
         s.rot(a, 1).unwrap();
         s.rot(a + ring, 1).unwrap();
@@ -5130,7 +5043,7 @@ mod tests {
             let db = new_db(&s, FRAMES, &clock);
             let size = 4 << 20;
             let mut e = Engine::create(&db, &options(size)).unwrap();
-            let mut model = Model::new();
+            let mut model = new_model();
             big_groups(&mut e, 3, &mut model);
             let ring = e.log_capacity();
             let last = e.next_lsn;
@@ -5196,7 +5109,7 @@ mod tests {
             ..options(64 << 20)
         };
         let mut e = Engine::create(&db, &opts).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         big_groups(&mut e, 128, &mut model);
         assert_eq!(e.log_used(), e.log_capacity());
         drop(e);
@@ -5217,7 +5130,7 @@ mod tests {
             let clock = SimClock::new(1);
             let db = new_db(&s, FRAMES, &clock);
             let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
-            let mut model = Model::new();
+            let mut model = new_model();
             big_groups(&mut e, 3, &mut model);
             let ring = e.log_capacity();
             let p = LOG_FIRST * BLOCK64 + (e.next_lsn + 2 * SECTOR64) % ring;
@@ -5256,7 +5169,7 @@ mod tests {
             let clock = SimClock::new(1);
             let db = new_db(&s, FRAMES, &clock);
             let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
-            let mut model = Model::new();
+            let mut model = new_model();
             big_groups(&mut e, 2, &mut model);
             let ring = e.log_capacity();
             let x_lsn = e.next_lsn;
@@ -5334,9 +5247,9 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         big_groups(&mut e, 3, &mut model);
-        let before = model.clone();
+        let before = copy(&model);
         let ring = e.log_capacity();
         let a = LOG_FIRST * BLOCK64 + e.next_lsn % ring;
         big_groups(&mut e, 1, &mut model);
@@ -5358,7 +5271,7 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
-        big_groups(&mut e, 2, &mut Model::new());
+        big_groups(&mut e, 2, &mut new_model());
         let ring = e.log_capacity();
         let a = LOG_FIRST * BLOCK64 + e.next_lsn % ring;
         let seal = Seal {
@@ -5390,9 +5303,9 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         big_groups(&mut e, 3, &mut model);
-        let before = model.clone();
+        let before = copy(&model);
         let tail = e.next_lsn;
         // The fourth group's entry is written, its sync never happens.
         s.power_off_after(1).unwrap();
@@ -5440,7 +5353,7 @@ mod tests {
             let clock = SimClock::new(1);
             let db = new_db(&s, FRAMES, &clock);
             let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
-            let mut model = Model::new();
+            let mut model = new_model();
             big_groups(&mut e, 2, &mut model);
             e.checkpoint().unwrap();
             let t = T {
@@ -5631,7 +5544,7 @@ mod tests {
         Engine::create(&db, &options(4 << 20)).unwrap();
         let (mut e, _) = Engine::open(&db).unwrap();
         let mut rng = Rng::new(3);
-        let mut model = Model::new();
+        let mut model = new_model();
         let mut tag = 0;
         let groups: Vec<Vec<T>> = (0..20)
             .map(|_| {
@@ -5756,9 +5669,16 @@ mod tests {
         assert_eq!(user_trees(dump(&e)), model);
     }
 
-    /// The trees a client created.
+    /// The trees a client created at or past the first user tree.
     fn user_trees(mut m: Model) -> Model {
-        m.retain(|&t, _| t >= FIRST_USER_TREE);
+        let low: Vec<u32> = m
+            .trees()
+            .map(|(id, _)| id)
+            .filter(|&id| id < FIRST_USER_TREE)
+            .collect();
+        for id in low {
+            m.remove_tree(id);
+        }
         m
     }
 
@@ -5825,8 +5745,8 @@ mod tests {
             ]
         );
         assert!(!e.failed());
-        let mut model = Model::new();
-        model.insert(16, (0, Rows::new()));
+        let mut model = new_model();
+        model.apply(&Op::TreeNew { tree: 16, kind: 0 }).unwrap();
         apply(&mut model, &small(1, b"a"));
         apply(&mut model, &small(3, b"c"));
         assert_eq!(dump(&e), model);
@@ -5888,7 +5808,7 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         new_tree(&mut e, &mut model, 16);
         fill(&mut e, &mut model, 16, 0);
         for n in [3u32, 4000] {
@@ -5929,7 +5849,7 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         for tree in 16..19 {
             new_tree(&mut e, &mut model, tree);
         }
@@ -5972,7 +5892,7 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         new_tree(&mut e, &mut model, 16);
         new_tree(&mut e, &mut model, 17);
         e.checkpoint().unwrap();
@@ -6052,7 +5972,7 @@ mod tests {
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
         e.dir_seal_pins = 2;
-        let mut model = Model::new();
+        let mut model = new_model();
         let mut ops: Vec<O> = (16..40).map(|t| O::New(t, 1)).collect();
         ops.extend((16..40).map(|t| O::Put(t, b"k".to_vec(), vec![t as u8; 3000])));
         let t = T { tag: 1, ops };
@@ -6096,7 +6016,7 @@ mod tests {
             ..options(72 << 20)
         };
         let mut e = Engine::create(&db, &opts).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         new_tree(&mut e, &mut model, 16);
         // Distinct keys: a transaction's rewrites of one key log once.
         let value = vec![5u8; 3988];
@@ -6151,7 +6071,7 @@ mod tests {
             let clock = SimClock::new(1);
             let db = new_db(&s, FRAMES, &clock);
             let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
-            let mut model = Model::new();
+            let mut model = new_model();
             big_groups(&mut e, 2, &mut model);
             let ops = [Op::TreeNew { tree: 20, kind: 0 }];
             let txn = TxnRecord { ops: &ops };
@@ -6196,7 +6116,7 @@ mod tests {
                 let s = sim(27);
                 let db = new_db(&s, FRAMES, &clock);
                 let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
-                let mut model = Model::new();
+                let mut model = new_model();
                 // Pair A then holds checkpoint 2, pair B checkpoint 3.
                 for round in 0..3u8 {
                     big_groups(&mut e, 4 + round, &mut model);
@@ -6247,7 +6167,7 @@ mod tests {
         loop {
             let finished = done.load(SeqCst);
             if let Some(m) = states.lock().unwrap().get(&seq) {
-                return Some(m.clone());
+                return Some(copy(m));
             }
             if finished {
                 return None;
@@ -6278,7 +6198,7 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
-        let states: States = std::sync::Mutex::new(BTreeMap::from([(0u64, Model::new())]));
+        let states: States = std::sync::Mutex::new(BTreeMap::from([(0u64, new_model())]));
         let checkpoints = AtomicU64::new(0);
         let done = AtomicBool::new(false);
         let reader = || {
@@ -6290,7 +6210,7 @@ mod tests {
                     break;
                 };
                 assert_eq!(try_dump_at(&snap).unwrap(), want, "at {seq}");
-                let tree = *want.keys().next().unwrap_or(&16);
+                let tree = want.trees().next().map_or(16, |(id, _)| id);
                 let mut part = Rows::new();
                 let mut cursor = snap.cursor(tree, Direction::Forward, Start::Edge).ok();
                 if let Some(c) = cursor.as_mut() {
@@ -6322,7 +6242,7 @@ mod tests {
                             break;
                         }
                     }
-                    assert_eq!(part, want[&tree].1, "cursor at {seq}");
+                    assert_eq!(part, tree_rows(&want, tree), "cursor at {seq}");
                 }
             }
             held
@@ -6331,7 +6251,7 @@ mod tests {
             let readers: Vec<_> = (0..READERS).map(|_| scope.spawn(reader)).collect();
             let finish = DoneOnDrop(&done);
             let mut rng = Rng::new(17);
-            let mut model = Model::new();
+            let mut model = new_model();
             let mut tag = 0;
             for i in 0..GROUPS {
                 let g = random_group(&mut rng, &model, &mut tag);
@@ -6340,7 +6260,7 @@ mod tests {
                 assert_eq!(o.groups, 1);
                 committed(&o);
                 g.iter().for_each(|t| apply(&mut model, t));
-                states.lock().unwrap().insert(e.commit_seq(), model.clone());
+                states.lock().unwrap().insert(e.commit_seq(), copy(&model));
                 if i % 4 == 3 || e.needs_checkpoint() {
                     e.checkpoint().unwrap();
                     checkpoints.fetch_add(1, SeqCst);
@@ -6369,12 +6289,12 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         let mut ops = vec![O::New(16, 0)];
         ops.extend(puts(16, 0..40, 3000, 0));
         commit_one(&mut e, &mut model, ops);
         let states: States =
-            std::sync::Mutex::new(BTreeMap::from([(e.commit_seq(), model.clone())]));
+            std::sync::Mutex::new(BTreeMap::from([(e.commit_seq(), copy(&model))]));
         let done = AtomicBool::new(false);
         let (correct, expired) = (AtomicU64::new(0), AtomicU64::new(0));
         let reader = || {
@@ -6411,7 +6331,7 @@ mod tests {
             for round in 1..=ROUNDS {
                 for k in (0..40).step_by(10) {
                     commit_one(&mut e, &mut model, puts(16, k..k + 10, 3000, round));
-                    states.lock().unwrap().insert(e.commit_seq(), model.clone());
+                    states.lock().unwrap().insert(e.commit_seq(), copy(&model));
                 }
                 if round % 3 == 0 {
                     // Expire whatever is held now, then reclaim under it.
@@ -6446,11 +6366,11 @@ mod tests {
         };
         let db = Db::new(Cache::small(&s, FRAMES).unwrap(), &clock, &config).unwrap();
         let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
         let mut held = Vec::new();
         for i in 0..3u8 {
-            held.push((e.snapshot().unwrap(), model.clone()));
+            held.push((e.snapshot().unwrap(), copy(&model)));
             commit_one(&mut e, &mut model, vec![O::Put(16, vec![i], vec![i; 100])]);
         }
         assert_eq!(e.snapshot().err(), Some(Error::Busy("readers")));
@@ -6509,11 +6429,11 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         let mut ops = vec![O::New(16, 0)];
         ops.extend(puts(16, 0..40, 3000, 1));
         commit_one(&mut e, &mut model, ops);
-        let want = model.clone();
+        let want = copy(&model);
         let old = e.snapshot().unwrap();
         let root = old.tree_info(16).unwrap().unwrap().root;
         let mut pages = walk(e.cache(), root);
@@ -6577,9 +6497,9 @@ mod tests {
         );
         assert_eq!(dumped, Err(Error::SnapshotExpired));
         let mut expired = 0;
-        for (k, v) in &want[&16].1 {
+        for (k, v) in want.tree(16).unwrap().rows() {
             match old.settle(btree::get(cache, root, k, <[u8]>::to_vec)) {
-                Ok(got) => assert_eq!(got.as_ref(), Some(v)),
+                Ok(got) => assert_eq!(got.as_deref(), Some(v)),
                 Err(err) => {
                     assert_eq!(err, Error::SnapshotExpired);
                     expired += 1;
@@ -6603,7 +6523,7 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
         let mut ops = vec![O::New(17, 0)];
         ops.extend(puts(17, 0..10, 3000, 2));
@@ -6723,7 +6643,7 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
         let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
         // Rewritten without a checkpoint: more dirty pages than frames.
         for fill in 1..4 {
@@ -6827,7 +6747,7 @@ mod tests {
         let clock = SimClock::new(1);
         let mut db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
         let put = [Op::Put {
             tree: 16,
@@ -7001,7 +6921,7 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
         let put = [Op::Put {
             tree: 16,
@@ -7096,7 +7016,7 @@ mod tests {
             let clock = SimClock::new(1);
             let db = new_db(&s, FRAMES, &clock);
             let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
-            let mut model = Model::new();
+            let mut model = new_model();
             commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
             let put = [Op::Put {
                 tree: 16,
@@ -7351,7 +7271,7 @@ mod tests {
         let clock = SimClock::new(1);
         let mut db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
         let mut rng = Rng::new(9);
         let epoch = e.superblock().store_epoch;
@@ -7637,7 +7557,7 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(32 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
         let big: Vec<u8> = vec![7; MAX_RESULT];
         // Receipts that will be due once the clock moves.
@@ -7734,7 +7654,12 @@ mod tests {
                 one(&mut e, Request::Txn(t)),
                 Outcome::Committed(_)
             ));
-            model.get_mut(&16).unwrap().1.remove(&key);
+            model
+                .apply(&Op::Delete {
+                    tree: 16,
+                    key: &key,
+                })
+                .unwrap();
         }
         e.checkpoint().unwrap();
         assert_eq!(user_trees(dump(&e)), model);
@@ -7750,7 +7675,7 @@ mod tests {
         let clock = SimClock::new(1);
         let mut db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
         let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
         assert!(e.tree_info(RECEIPTS).unwrap().is_none());
         let small_a = [Op::Put {
@@ -7847,7 +7772,7 @@ mod tests {
             let clock = SimClock::new(1);
             let db = new_db(&s, FRAMES, &clock);
             let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
-            let mut model = Model::new();
+            let mut model = new_model();
             big_groups(&mut e, 2, &mut model);
             let ops = [Op::TreeNew { tree, kind: 0 }];
             let seal = Seal {
@@ -7886,7 +7811,7 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(20 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         let client = MAX_TREES - 3;
         for from in (0..client).step_by(64) {
             let batch = (from..client.min(from + 64))
@@ -7970,7 +7895,7 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
         let put = [Op::Put {
             tree: 16,
@@ -8058,7 +7983,7 @@ mod tests {
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
         assert!(e.space_reserve() >= RESERVE_MIN, "{}", e.space_reserve());
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
         for n in 0..8 {
             let t = TxnRequest {
@@ -8105,7 +8030,7 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(16 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
         let due = MAINTENANCE_RECEIPTS as u32;
         let ids: Vec<[u8; 16]> = (0..2 * due).map(rid).collect();
@@ -8265,7 +8190,7 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(24 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
         let sizes = [0, 1, 8192, 65_536, 70_000, 300_000, 16_100_000];
         // Made again when needed, so one copy is held at a time.
@@ -8552,7 +8477,7 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
         let data = blob_bytes(20_000, 6);
         let id = blob_id(&data);
@@ -8865,7 +8790,7 @@ mod tests {
         let clock = SimClock::new(1);
         let mut db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
         let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
         let (xd, yd) = (blob_bytes(70_000, 1), blob_bytes(40_000, 2));
         let (x, y) = (upload(&db, &xd).unwrap(), upload(&db, &yd).unwrap());
@@ -8980,7 +8905,7 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
         let data = blob_bytes(50_000, 4);
         let mut u = db.begin_upload(50_000, &blob_id(&data), 60_000).unwrap();
@@ -9016,7 +8941,7 @@ mod tests {
             let clock = SimClock::new(1);
             let db = new_db(&s, FRAMES, &clock);
             let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
-            let mut model = Model::new();
+            let mut model = new_model();
             big_groups(&mut e, 2, &mut model);
             e.checkpoint().unwrap();
             let start = if live {
@@ -9079,7 +9004,7 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
         let datas: Vec<Vec<u8>> = (0..6)
             .map(|i| blob_bytes(90_000 + i * 7_000, i as u8))
@@ -9182,7 +9107,7 @@ mod tests {
             }
         };
         let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(&mut e, &mut model, (16..28).map(|t| O::New(t, 0)).collect());
         let data = blob_bytes(70_000, 3);
         let id = blob_id(&data);
@@ -9336,7 +9261,7 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
         let blocks = reserve_all(&db)
             .unwrap()
@@ -9597,7 +9522,7 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
         let mut e = Engine::create(&db, &options(16 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
         let linked: std::sync::Mutex<Vec<[u8; 32]>> = std::sync::Mutex::new(Vec::new());
         let stop = AtomicBool::new(false);
@@ -9814,7 +9739,7 @@ mod tests {
             }
         };
         let mut e = Engine::create(&db, &options(16 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(&mut e, &mut model, vec![O::New(16, 0), O::New(17, 0)]);
         // A tree of more pages than frames, for readers to hold.
         for k in 0..10u32 {
@@ -10041,7 +9966,7 @@ mod tests {
                 }
             };
             let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
-            let mut model = Model::new();
+            let mut model = new_model();
             commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
             let ticket = upload(&db, &blob_bytes(30_000, 1)).unwrap();
             let add = adds(std::slice::from_ref(&ticket));
@@ -10109,7 +10034,7 @@ mod tests {
                 }
             };
             let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
-            let mut model = Model::new();
+            let mut model = new_model();
             commit_one(&mut e, &mut model, (16..28).map(|t| O::New(t, 0)).collect());
             // Rows in twelve trees, so the checks count on more than an
             // upload's own floor; then a tree of some fifteen pages,
@@ -10209,7 +10134,7 @@ mod tests {
             }
         };
         let mut e = Engine::create(&db, &options(16 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(&mut e, &mut model, vec![O::New(16, 0), O::New(17, 0)]);
         for k in 0..10u32 {
             commit_one(&mut e, &mut model, puts(17, k * 40..k * 40 + 40, 3000, 9));
@@ -10347,7 +10272,7 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         let row =
             |t: u32, k: &str, v: &str| O::Put(t, k.as_bytes().to_vec(), v.as_bytes().to_vec());
         commit_one(
@@ -10535,7 +10460,7 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(&mut e, &mut model, vec![O::New(16, 0), O::New(17, 0)]);
         let mut rng = Rng::new(21);
         let key = |rng: &mut Rng| -> Vec<u8> {
@@ -10694,7 +10619,7 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(
             &mut e,
             &mut model,
@@ -10762,7 +10687,7 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(16 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(
             &mut e,
             &mut model,
@@ -10845,7 +10770,7 @@ mod tests {
         {
             let db = new_db(&s, 2048, &clock);
             let mut e = Engine::create(&db, &options(32 << 20)).unwrap();
-            let mut model = Model::new();
+            let mut model = new_model();
             commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
             commit_one(&mut e, &mut model, puts(16, 0..40, 3900, 1));
             e.checkpoint().unwrap();
@@ -10888,7 +10813,7 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
         let a = Prog(|tx: &mut Tx<'_>| tx.put(Write::Row, 16, b"a", b"1"));
         let b = Prog(|tx: &mut Tx<'_>| {
@@ -10952,7 +10877,7 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(16 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(
             &mut e,
             &mut model,
@@ -11158,7 +11083,7 @@ mod tests {
         {
             let db = new_db(&s, 2048, &clock);
             let mut e = Engine::create(&db, &options(32 << 20)).unwrap();
-            let mut model = Model::new();
+            let mut model = new_model();
             commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
             // A leaf a row: 400 leaves.
             for k in (0..400u32).step_by(20) {
@@ -11233,7 +11158,7 @@ mod tests {
             let clock = SimClock::new(1);
             let db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
             let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
-            let mut model = Model::new();
+            let mut model = new_model();
             commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
             let runs = AtomicU64::new(0);
             let p = Prog(|tx: &mut Tx<'_>| {
@@ -11294,7 +11219,7 @@ mod tests {
         let clock = SimClock::new(1);
         let mut db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
         let runs = AtomicU64::new(0);
         let p = Prog(|tx: &mut Tx<'_>| {
@@ -11341,7 +11266,7 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
         let mut e = Engine::create(&db, &options(16 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(&mut e, &mut model, vec![O::New(16, 0), O::New(17, 0)]);
         commit_one(&mut e, &mut model, puts(17, 0..40, 100, 1));
         let work = Prog(|tx: &mut Tx<'_>| {
@@ -11438,7 +11363,7 @@ mod tests {
         let clock = SimClock::new(1);
         let db = new_db(&s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
-        let mut model = Model::new();
+        let mut model = new_model();
         commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
         drop(e);
         s.fail_next_sync().unwrap();
