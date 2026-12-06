@@ -15,6 +15,7 @@ use td_alloc::Budget;
 mod colour;
 mod content;
 mod image;
+mod text;
 
 /// A document writer that records where each object starts.
 struct Pdf {

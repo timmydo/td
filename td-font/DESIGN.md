@@ -94,6 +94,9 @@ What a program is read through:
   the table's own strings once, marking those equal to the name in a
   fixed bitmap over the 65278 an index can reach, then walks the
   glyphs once; a caller that asks for many names keeps what it found.
+  `names_glyphs()` says from the header alone whether the table names
+  glyphs at all (format 1 or 2), so a caller asks it before paying for
+  lookups, whatever glyph 0's own name is.
 
 The reader's growth (an outline's vectors, the table directory) is the
 allocation debt `builder/allocation-debt.tsv` records for
@@ -114,8 +117,9 @@ throughout is its own increment.
   control-plane workspace takes no roster crate, and names `alloc` as
   `td_std` for its mounted files, as it does for td-encoding's (and
   the engine for td-inflate's).
-- **td-pdf** will depend on it for what a PDF's font programs need
-  (below).
+- **td-pdf** depends on it by path for an embedded TrueType program's
+  maps, names and advances (td-pdf/DESIGN.md §6.4), and will for more
+  of what a PDF's font programs need (below).
 
 So that every mounter can compile it, `src/sfnt.rs` names nothing of
 std, nothing of its mounter (`crate`, `super`), declares no module and

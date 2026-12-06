@@ -1,9 +1,9 @@
 # td-pdf
 
 td's PDF reader: a bounded, `no_std` library over td-std, td-alloc,
-td-inflate, td-jpeg and td-math that takes a whole document as bytes
-and gives its objects, its decoded streams and its pages. It opens no
-file, starts no thread, reads no clock and fetches nothing.
+td-font, td-inflate, td-jpeg and td-math that takes a whole document
+as bytes and gives its objects, its decoded streams and its pages. It
+opens no file, starts no thread, reads no clock and fetches nothing.
 
 §1 to §6 are the contract the crate holds today, and §9 how its tests
 hold it there. §7 records the decisions the user made for what is
@@ -103,8 +103,8 @@ is dropped, and `N G R` with one is two integers and a keyword.
 `Bound::Objects` is the store itself passing what a `u32` counts:
 `Bound::Nesting`, `Bound::Filters`, `Bound::Pages` and `Bound::Input`
 are the others a caller sees. The interpreter's bounds (`MAX_GSTATE`,
-`MAX_FORM_DEPTH`, `MAX_OPERANDS`, and §6.2's colour and function
-bounds) end part of a page, never the page:
+`MAX_FORM_DEPTH`, `MAX_OPERANDS`, §6.2's colour and function bounds
+and §6.4's `MAX_FONTS`) end part of a page, never the page:
 what they skip is reported as `Missing` (§6.1):
 
 | Bound | Value | Why |
@@ -125,6 +125,7 @@ what they skip is reported as `Missing` (§6.1):
 | `MAX_FUNCTION_DEPTH` | 8 | functions within one another (type 3 stitching, arrays of functions) |
 | `MAX_CALC_STACK` | 100 | a type 4 calculator's operand stack, as ISO 32000-2 Annex C gives |
 | `MAX_CALC_STEPS` | 4096 | operators one type 4 evaluation runs |
+| `MAX_FONTS` | 256 | fonts one page holds read at once |
 
 A refusal returns every charge it took but the store's spare capacity
 (above), which stays charged to the document, and the objects one call
@@ -318,24 +319,23 @@ it in the interpreter's storage rather than adding to it.
 
 Operators read: the graphics state (`q`, `Q`, `cm`, `w`, `J`, `j`,
 `M`, `d`, `ri`, `i`, and `gs` with `/LW`, `/LC`, `/LJ`, `/ML`, `/D`,
-`/CA`, `/ca`); path construction (`m`, `l`, `c`, `v`, `y`, `h`, `re`);
+`/CA`, `/ca`, and `/Font` as §6.4's `Tf`); path construction (`m`,
+`l`, `c`, `v`, `y`, `h`, `re`);
 painting (`S`, `s`, `f`, `F`, `f*`, `B`, `B*`, `b`, `b*`, `n`);
 clipping (`W`, `W*`, applied once the painting operator that ends the
 path has painted, as ISO 32000-2 §8.5.4 has it); device colour (`g`,
 `G`, `rg`, `RG`, `k`, `K`, and `cs`, `CS`, `sc`, `scn`, `SC`, `SCN` in
 the three device spaces, each starting black); form XObjects (`Do`);
-marked content (`MP`, `DP`, `BMC`, `BDC`, `EMC`); and compatibility
-sections (`BX`, `EX`). Text operators are read and their operands
-checked (`Tj` and `'` a string, `"` two numbers and a string, `TJ` an
-array; `DP` and `BDC` a name and a name or dictionary), and a string
-shown is `Missing::TEXT`. Images are §6.3's, an image not drawn
+marked content (`MP`, `DP`, `BMC`, `BDC`, `EMC`; `DP` and `BDC` a
+name and a name or dictionary); and compatibility sections (`BX`,
+`EX`). Text is §6.4's. Images are §6.3's, an image not drawn
 `Missing::IMAGE`; `sh` and a pattern colour (a name after `scn` or
 `SCN`, which alone take one) `Missing::SHADING`; colour other than the
 device spaces is §6.2's; a `gs` soft mask other than `/None`, a blend
 mode other than Normal or Compatible (the first of an array,
 resolved), or a form's transparency `/Group`, `Missing::TRANSPARENCY`;
-an absent or wrong resource `Missing::RESOURCE`. Text, shadings and
-transparency are drawn as §8.1 and §8.2 plan.
+an absent or wrong resource `Missing::RESOURCE`. Shadings and
+transparency are drawn as §8.1 plans.
 
 An operator with operands of the wrong kind or count is skipped
 (`Missing::OPERATOR`), as is one unknown outside `BX` ... `EX`, and one
@@ -518,8 +518,9 @@ allocator's own refusal `Error::Resources`.
   its tables (2 MiB), its peak as td-picture reckons one (a progressive
   frame's coefficients beside its planes) and its RGB are charged to
   the budget, each refused charge a gap; and its samples and
-  coefficients are charged as work. Its RGB stays charged while the image is
-  read; td-jpeg's own allocation refused is `Error::Resources`.
+  coefficients are charged as work. Its RGB stays charged while the
+  image is read; td-jpeg's own allocation refused is
+  `Error::Resources`.
 - **Gaps.** JPX, CCITT and JBIG2 data, a JPEG td-jpeg does not read, a
   size of zero, a width that is not 1, 2, 4, 8 or 16 bits, a space that
   is not one, and any fault of the document's in reading an image (a
@@ -528,6 +529,114 @@ allocator's own refusal `Error::Resources`.
   page there. So it is for functions' sample and program streams and
   Indexed tables in streams, which are then no colour, and for a form's
   stream, then `Missing::RESOURCE`.
+
+### 6.4 Text
+
+The interpreter keeps the text state as part of the graphics state
+(`Tc`, `Tw`, `Tz` as a factor, `TL`, `Tf` and `gs /Font`, `Tr` from 0
+to 7, `Ts`; ISO 32000-2 §9.3), so `Q` restores it, and the text and
+line matrices beside it, which `BT` resets and `Td`, `TD` (which also
+sets the leading), `T*`, `Tm`, `'` and `"` (which sets the word and
+character spacing first) move; a matrix that would not be finite is
+not taken. `Tj`, `'`, `"` and `TJ` show strings: each byte a code, each
+code a glyph handed to `Device::glyph`, then the text matrix moved by
+the code's width in thousandths of the font size, plus the character
+spacing, plus the word spacing after the single-byte code 32 whatever
+it names, all scaled horizontally; a `TJ` number moves it back by
+thousandths of the font size, scaled alike (§9.4.4). A `TJ` array of
+anything but strings and finite numbers (a nested array or dictionary)
+is no operand (`Missing::OPERATOR`).
+
+A `Glyph` carries where its outline is (an embedded TrueType program's
+bytes and the glyph's id in it, or a substitute `Face` and the
+character to find there), its text, `em` (the glyph's em square, one
+unit an em, into user space: the font size, horizontal scaling and
+rise, then the text matrix), the current transform, and its fill and
+stroke by the render mode: fill (0, 4), stroke (1, 5), both (2, 6),
+neither (3, 7), each with the state's colour and alpha, a stroke with
+the state's `Line` in user space as a path's is, and a paint of `/None`
+colorants none. A glyph with neither is still handed over, for its
+text, as an OCR layer's is. The clipping modes (4 to 7) are drawn as
+their painting part and reported `Missing::TEXT` until the clip is
+kept (§8.2). An empty string reports nothing.
+
+**Simple fonts.** `Type1`, `MMType1` and `TrueType` font dictionaries
+are read once a page, the first time `Tf` or `gs` names one (by the
+value it resolves to, so names for one font are one font), at most
+`MAX_FONTS` a page (one past it is `Missing::BOUND`, its text not
+shown); `Type0`, `Type3` and what is not a font are read once as fonts
+this reader does not show, whose strings are `Missing::TEXT`, as a
+string shown with no font is.
+
+Each of the 256 codes is given a glyph name: `/Differences` first,
+else the base encoding (`/Encoding`, or its `/BaseEncoding`:
+StandardEncoding, WinAnsiEncoding or MacRomanEncoding, written from
+ISO 32000-2 Annex D; any other name, MacExpert among them, makes the
+font approximate, save in a symbolic font its program draws, which
+ignores its encoding as §9.6.5.4 has it and takes only its codes' text
+from it), else StandardEncoding's, as §9.6.5.4 fills what a base
+leaves undefined; a TrueType program that maps codes by code (below)
+has no default names. A name's character is its `uniXXXX` or `uXXXX`
+to `uXXXXXX` form, or its character in a table of the names the three
+encodings use, a suffix after a period ignored; a name with no period
+in its first 33 bytes, longer than any of these, has none, and no more
+of it is read. That character is what a face draws, and the code's
+text, unless a
+`/ToUnicode` CMap says the text (for find and copy only, as §9.10.1
+has it): its `bfchar` and `bfrange` entries for one-byte codes, a
+range's last UTF-16 unit counting up along it or an array giving one
+destination a code to the range's end and no further, an inverted
+range nothing; each read a token at a time, ranges of wider codes
+passed over. Each destination is decoded once, its first sixteen
+UTF-16 units kept (sixteen bytes of UTF-8 take no more); one cut short
+is not counted up. A code's text is at most sixteen bytes of UTF-8,
+the rest dropped. A CMap stream that ends at an image filter is not
+read.
+
+An embedded `FontFile2` is read through td-font as a program
+(td-font/DESIGN.md §1), parsed once, and its (3,0), (3,1) and (1,0)
+maps found once. A symbolic font (flag 3), and one with neither an
+`/Encoding` nor the Nonsymbolic flag (6), maps by code: through (3,0)
+at `0xF000`, `0xF100` or `0xF200` plus the code or at the code, else
+(1,0) at the code; a program with neither map through (3,1) at the
+code, as readers do. Any other maps by name (ISO 32000-2 §9.6.5.4):
+through (3,1) by the name's character, else (1,0) by its Mac Roman
+code, else the `post` table's names (an empty name is none); a program
+with neither (3,1) nor (1,0) through (3,0) as by code, as readers do.
+A code found nowhere is glyph 0,
+`.notdef`, never another code's glyph. A program that does not read,
+and one of another kind (`FontFile`, `FontFile3`, which §8.7 brings),
+is drawn by the face, and the font is approximate. td-font's parse
+allocates one table list of at most 64 entries (td-font's
+`MAX_TABLES`) outside the page's budget and frees it before
+returning, as td-jpeg's tables are the decoder's (§2).
+
+Otherwise the font is drawn by the face that stands for it: Mono for a
+fixed-pitch font (flag 1) or a Courier or Mono name, Serif for a serif
+font (flag 2) or a Times, Serif or Roman name, Sans otherwise, a
+subset's tag (six capitals and a plus) ignored, the name read to its
+first 64 bytes. Symbol and ZapfDingbats drawn by a face, whose
+built-in encodings this reader does not yet have, are drawn by Sans
+and are approximate; a program of that name is its own and exact. An
+approximate font's text is shown, and reported `Missing::TEXT`.
+
+Widths: `/Widths` from `/FirstChar` to `/LastChar` (where it is
+given), `/MissingWidth` (else 0) for every code they do not give or
+give as no finite number. A font with no `/Widths` takes its program's
+advances, scaled by its units per em, else the face's
+(`Device::advance`, in ems, for the code's character), else
+`/MissingWidth`; a width that would not be finite is not taken.
+
+Reading a font is charged as work: 256 lookups each in the glyph-name
+table and the Mac Roman names; the program's length, for finding its
+maps; the program's length again for each name looked up in a `post`
+whose header says it names glyphs (td-font reads that table whole for
+each); each code of a CMap range; and the
+`/Differences`, `/Widths` and CMap tokens as they are read. A font's
+program, its CMap and its tables are charged to the page's budget,
+and a string's decoded bytes to its storage. A font that does not
+read (a document fault) is one this reader does not show; the
+caller's bounds, cancel and encryption stop the page.
 
 ## 7. Decisions the user made
 
@@ -571,10 +680,10 @@ its own (§8.7), with these bounds beside §2's:
 | `MAX_TILES` | 65 536 | tiling-pattern cells painted for one fill, each also charged as work |
 | `MAX_OUTLINE` | 65 536 | outline items, page labels or named destinations read |
 
-The device gains a glyph, and group begin and end. A stroke painted
+The device gains group begin and end. A stroke painted
 with a pattern cannot be drawn as a fill inside a clip, so `stroke`
 (and `fill`, alike) gains a paint, a colour or a pattern, when patterns
-are drawn. `gs` gains `/Font`.
+are drawn.
 
 **Colour.** Built: §6.2.
 
@@ -604,80 +713,50 @@ go-to action, or a URI action's bytes (§1).
 
 ### 8.2 Text and fonts
 
-The interpreter keeps text state (`BT`/`ET`, `Tc`, `Tw`, `Tz`, `TL`,
-`Tf`, `Tr`, `Ts`, the text and line matrices) and lays each shown
-string's character codes as glyphs by the font's widths. The device is
-given each glyph as a font, a glyph, its full transform (text matrix,
-`Tz`, `Ts` and CTM: rotated, skewed or scaled alike), the text render
-mode (`Tr`: fill, stroke with the line state, both, invisible, and each
-with clip, whose glyphs join one clip scope at `ET`), and the
-character's Unicode text where the font says it (below), so one pass
-both draws and extracts; invisible text, as an OCR layer over a scanned
-page is, is extracted and not drawn. The device draws a glyph's outline
-as a path under that transform (`Rasterizer::fill` and `stroke`), not
-through td-ui's scaled glyph masks, which take one scale and no larger
-than 512 pixels.
+Built: §6.4, simple fonts with embedded TrueType programs or drawn by
+a substitute face. What follows is what text gains, in the commits
+§8.7 lists.
 
-**Font programs.** Mapping a code to a glyph needs the program's own
-tables (a TrueType cmap and `post` names, a CFF charset and encoding),
-and placing an unembedded font without `/Widths` needs a face's
-advances, both inside the interpreter; drawing needs the outlines, in
-the viewer. This crate cannot depend on td-ui, which is std-linked, so
-both sides read programs through td-font, the `no_std` reader td-ui's
-TrueType reader moved into (td-font/DESIGN.md), which td-ui re-exports
-and the compositor and the recipe evaluator mount by file. It reads an
-embedded TrueType program by glyph id with no Unicode cmap or metrics
-required, through its symbol and Macintosh cmaps and its `post` names
-(td-font/DESIGN.md §1, "Programs a document embeds"). CFF comes in an
-increment of its own (§8.7), and outline storage charged to a caller's
-budget with the viewer, which draws outlines
+The viewer draws a glyph's outline as a path under its `em` and
+current transform (`Rasterizer::fill` and `stroke`), not through
+td-ui's scaled glyph masks, which take one scale and no larger than
+512 pixels. Both sides read programs through td-font, the `no_std`
+reader td-ui's TrueType reader moved into (td-font/DESIGN.md), which
+td-ui re-exports and the compositor and the recipe evaluator mount by
+file: this crate for the mapping, the viewer for the outline. Outline
+storage charged to a caller's budget comes with the viewer
 (td-font/DESIGN.md §4).
 
 **Fonts.**
 
-- Simple fonts (`Type1`, `MMType1`, `TrueType`) map codes to glyphs
-  through `/Encoding` (a base encoding of Standard, WinAnsi, MacRoman or
-  MacExpert, and `/Differences`) and the font program's own encoding,
-  charset or cmap, and place them by `/Widths`. Symbol and ZapfDingbats
-  have built-in encodings of their own (ISO 32000-2 Annex D.5 and D.6),
-  which their codes are read by when no `/Encoding` overrides them, so
-  their characters are Greek, mathematical and dingbat ones, not Latin.
-  A TrueType program's own cmap is read as readers do: (3,1) by Unicode,
-  else (3,0) at `0xF000` plus the code, else (1,0) by the code, else the
-  `post` table's glyph names.
 - Composite fonts (`Type0`) read `Identity-H` and `Identity-V`, and an
   embedded CMap stream; other predefined CMaps need Adobe's CMap data,
   which td does not pin, and are `Missing`. Their CID fonts place
   glyphs by `/W` and `/DW`, and a `CIDFontType2`'s `/CIDToGIDMap`.
 - `Type3` glyphs are content streams the interpreter plays itself,
   within `MAX_FORM_DEPTH`.
-- Embedded programs are handed to the device as bytes with their kind
-  (`FontFile2` TrueType, `FontFile3` `/Subtype` `Type1C`,
-  `CIDFontType0C` or `OpenType`, the last carrying either `glyf` or a
-  `CFF ` table; `FontFile` Type 1) with the glyph's id, both read
-  through td-font, the interpreter for the mapping and the viewer for
-  the outline (§8.4).
+- `FontFile3` programs (`/Subtype` `Type1C`, `CIDFontType0C` or
+  `OpenType`, the last carrying either `glyf` or a `CFF ` table) with
+  CFF, and `FontFile` Type 1 later (§8.7), each handed over by kind
+  with the glyph's id, mapped through its own charset and encoding.
+- Symbol and ZapfDingbats have built-in encodings of their own (ISO
+  32000-2 Annex D.5 and D.6), which their codes are read by when no
+  `/Encoding` overrides them, so their characters are Greek,
+  mathematical and dingbat ones, found by Unicode in the substitute
+  face, whose cmap is by Unicode; the glyph-name table gains their
+  names, and MacExpertEncoding comes beside the three Latin ones.
+- The clipping render modes' glyphs join one clip scope at `ET`.
+- A marked-content `/ActualText` (`BDC` ... `EMC`) replaces the text of
+  the glyphs inside it.
 
-**Fonts a document does not embed.** The standard 14 and any other
-unembedded font are drawn with the faces td-ui already pins: JetBrains
-Mono for a fixed-pitch font or a Courier, Noto Serif for a serif font
-or a Times, Noto Sans otherwise; Symbol and ZapfDingbats with what those
-faces cover. Glyphs
-are placed by the document's `/Widths`, unscaled, so a line keeps the
-length its author set; a standard-14 font with no `/Widths` is placed by
-the face's own advances, and its lines may be longer or shorter than
-intended. This was the user's decision over pinning Adobe's metrics or
-metric-compatible faces: no new pinned data, at the cost of that drift.
-
-**Unicode.** A font's `/ToUnicode` CMap first; else the glyph name its
-encoding gives, by `uniXXXX` and `uXXXX[XX]` forms and a table of the
-glyph names the built-in encodings use, the Latin ones and Symbol's and
-ZapfDingbats' (Annex D.2 to D.6), each with the character ISO 32000-2
-shows for it, written in this crate's source from the standard; else
-nothing, which draws but cannot be found or copied. That Unicode is also
-how an unembedded Symbol or ZapfDingbats glyph is found in the
-substitute face, whose cmap is by Unicode. A marked-content `/ActualText`
-(`BDC` ... `EMC`) replaces the text of the glyphs inside it.
+**Fonts a document does not embed** (§7). The faces are td-ui's pinned
+ones: JetBrains Mono, Noto Serif and Noto Sans for §6.4's Mono, Serif
+and Sans. Glyphs are placed by the document's `/Widths`, unscaled, so
+a line keeps the length its author set; a standard-14 font with no
+`/Widths` is placed by the face's own advances, and its lines may be
+longer or shorter than intended. This was the user's decision over
+pinning Adobe's metrics or metric-compatible faces: no new pinned
+data, at the cost of that drift.
 
 **Words and lines.** Documents often draw no space glyph: a word's end
 is a `TJ` offset or a move. Text for find and copy gains a space where
@@ -880,8 +959,10 @@ Each a reviewed commit that passes on its own:
 2. Interpreter, colour, images, TrueType text, standard-font
    substitution; the device trait and golden-image tests of a reference
    painter. Built so far: the core (§6.1), colour and functions (§6.2),
-   images (§6.3). Then, each its own commit: text; transparency,
-   shadings, patterns and annotations.
+   images (§6.3), simple fonts (§6.4). Then, each its own commit:
+   composite fonts; Type 3 fonts, the clipping text modes,
+   `/ActualText` and the symbol encodings; transparency, shadings,
+   patterns and annotations.
 3. td-pdf-view, run on a host as `td-pdf-view FILE`.
 4. CFF fonts.
 5. The host route (§8.5): the companion install, `TD_PDF_VIEWER`, the
@@ -945,9 +1026,9 @@ the part they concern:
 ## 9. State
 
 Built: §1 to §6, with `Document::open`, resolution, `Document::stream`,
-the page list, §6.1's `Document::draw_page`, §6.2's colour and §6.3's
-images. The tests write their documents byte by byte (`src/tests/`):
-tables,
+the page list, §6.1's `Document::draw_page`, §6.2's colour, §6.3's
+images and §6.4's text. The tests write their documents byte by
+byte (`src/tests/`): tables,
 cross-reference and object streams, a hybrid file, incremental
 updates, each repair, wrong and indirect lengths, filter chains,
 encryption in each trailer it can be named in, page-tree cycles and
@@ -1018,6 +1099,34 @@ call in turn, and a cancel set by the device mid-page, each leaving
 every clip popped; every prefix and two thousand mutations of a stream
 using every operator, each ending with every clip popped; and every
 byte of budget and unit of work short of a page refused by name, its
-clips popped too. `tests/confinement.rs` holds the sources to `no_std`
-and no `unsafe`, the manifest to its five siblings, and the bounds to
+clips popped too.
+`src/tests/text.rs` holds each glyph to its source, text, place and
+paint: a face's glyphs at its advances and the face each name and flag
+chooses; `/Widths`, character, word and horizontal spacing, rise and
+`TJ` adjustments; the line operators and the leading; `BT` resetting
+the matrix and `Q` the text state; the transform and `gs /Font`; the
+three Latin encodings and `/Differences`, every name they give having
+its character; `/ToUnicode` single and range entries, arrays of them,
+surrogate pairs, ranges of wider codes passed over, a text cut at
+sixteen bytes and not counted up, an array kept to its range, an
+inverted range, and a CMap behind an image filter unread; an embedded
+TrueType program through its Unicode, symbol and Macintosh maps and
+`post` names, by code or by name as its flags and encoding say, a code
+found nowhere `.notdef`, an empty name no Mac Roman code nor `post`
+name, `post` read from its header, a symbolic program ignoring its
+encoding and read at 0xF100, a program with only a symbol map, one
+named
+Symbol exact, and one that does not read drawn by the face; its
+advances without `/Widths`; `/MissingWidth` and `/LastChar`; a rotated
+text matrix and rise; text in `/None` colorants handed over unpainted;
+word spacing on code 32 renamed and not on a space by name; names
+longer than any known read no further, and a face chosen by a long
+name's first 64 bytes; `TJ`
+refusing nested containers; each render mode; Type0, Type3 and broken
+fonts, a missing font, approximate fonts and empty strings reported or
+not; the font bound, and names for one font kept once; every seventh
+byte of budget and every 1009th unit of work short of a page of text
+refused by name; and a thousand mutated programs and CMaps.
+`tests/confinement.rs` holds the sources to `no_std`
+and no `unsafe`, the manifest to its six siblings, and the bounds to
 this document's table.

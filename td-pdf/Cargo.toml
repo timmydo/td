@@ -24,6 +24,7 @@ indexing_slicing = "deny"
 
 [dependencies]
 td-alloc = { path = "../td-alloc" }
+td-font = { path = "../td-font" }
 td-inflate = { path = "../td-inflate" }
 td-jpeg = { path = "../td-jpeg" }
 td-math = { path = "../td-math" }

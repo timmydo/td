@@ -439,6 +439,13 @@ impl<'a> Font<'a> {
         })
     }
 
+    /// Whether the `post` table names glyphs at all (formats 1 and 2),
+    /// read from its header alone: a caller that would look up many names
+    /// asks first.
+    pub fn names_glyphs(&self) -> bool {
+        post_names(self.post).is_some()
+    }
+
     /// The glyph's name from the `post` table: one of the 258 standard
     /// Macintosh names, or one the table itself carries. None for a glyph
     /// past the face, a font with no `post`, or a `post` of a format that

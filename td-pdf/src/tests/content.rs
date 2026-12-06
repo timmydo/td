@@ -3,7 +3,10 @@
 //! golden images, sampled at pixel centres.
 
 use super::*;
-use crate::{FillRule, Image, Line, LineCap, LineJoin, Matrix, Missing, Rgba, Segment};
+use crate::{
+    Face, FillRule, Glyph, GlyphSource, Image, Line, LineCap, LineJoin, Matrix, Missing, Rgba,
+    Segment,
+};
 
 /// One page of `size` by `size` points whose content is `content`, with
 /// `resources` and further objects from 5 on.
@@ -37,9 +40,53 @@ pub(super) enum Call {
     Stroke(Vec<Segment>, f64, Vec<f64>, Matrix, Rgba),
     Push(Vec<Segment>, FillRule, Matrix),
     Image(usize, usize, Vec<u8>, Matrix),
+    Glyph(Shown),
     Pop,
 }
 
+/// One glyph as the device was handed it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Shown {
+    /// A TrueType glyph id, or a face and its character.
+    pub(super) source: Source,
+    pub(super) text: String,
+    pub(super) em: Matrix,
+    pub(super) ctm: Matrix,
+    pub(super) fill: Option<Rgba>,
+    /// The stroke's colour and width.
+    pub(super) stroke: Option<(Rgba, f64)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Source {
+    TrueType(u16),
+    Face(Face, Option<char>),
+}
+
+impl Shown {
+    fn of(glyph: &Glyph<'_>) -> Shown {
+        Shown {
+            source: match glyph.source {
+                GlyphSource::TrueType { glyph, .. } => Source::TrueType(glyph),
+                GlyphSource::Face { face, scalar } => Source::Face(face, scalar),
+            },
+            text: glyph.text.to_string(),
+            em: glyph.em,
+            ctm: glyph.ctm,
+            fill: glyph.fill,
+            stroke: glyph.stroke.map(|(c, line)| (c, line.width)),
+        }
+    }
+}
+
+/// Every substitute character half an em wide, a space a quarter.
+pub(super) fn half_em(_face: Face, scalar: char) -> f64 {
+    if scalar == ' ' {
+        0.25
+    } else {
+        0.5
+    }
+}
 #[derive(Default)]
 pub(super) struct Recorder {
     pub(super) calls: Vec<Call>,
@@ -48,6 +95,13 @@ pub(super) struct Recorder {
 }
 
 impl Device for Recorder {
+    fn glyph(&mut self, glyph: &Glyph<'_>) -> Result<(), Error> {
+        self.calls.push(Call::Glyph(Shown::of(glyph)));
+        Ok(())
+    }
+    fn advance(&mut self, face: Face, scalar: char) -> f64 {
+        half_em(face, scalar)
+    }
     fn fill(&mut self, path: &[Segment], rule: FillRule, m: &Matrix, c: Rgba) -> Result<(), Error> {
         self.calls.push(Call::Fill(path.to_vec(), rule, *m, c));
         Ok(())
@@ -260,6 +314,25 @@ impl Painter {
 }
 
 impl Device for Painter {
+    /// A glyph fills its em box's lower half, the size of a lowercase
+    /// letter, where its mode fills.
+    fn glyph(&mut self, glyph: &Glyph<'_>) -> Result<(), Error> {
+        if let Some(colour) = glyph.fill {
+            let m = glyph.em.then(&glyph.ctm);
+            let path = [
+                Segment::Move(0.0, 0.0),
+                Segment::Line(0.5, 0.0),
+                Segment::Line(0.5, 0.5),
+                Segment::Line(0.0, 0.5),
+                Segment::Close,
+            ];
+            self.fill(&path, FillRule::NonZero, &m, colour)?;
+        }
+        Ok(())
+    }
+    fn advance(&mut self, face: Face, scalar: char) -> f64 {
+        half_em(face, scalar)
+    }
     fn fill(&mut self, path: &[Segment], rule: FillRule, m: &Matrix, c: Rgba) -> Result<(), Error> {
         let polys = polygons(path, m);
         self.mark(|p| inside(&polys, rule, p), c);
@@ -815,6 +888,13 @@ impl Refusing {
 }
 
 impl Device for Refusing {
+    fn glyph(&mut self, glyph: &Glyph<'_>) -> Result<(), Error> {
+        self.turn()?;
+        self.inner.glyph(glyph)
+    }
+    fn advance(&mut self, face: Face, scalar: char) -> f64 {
+        self.inner.advance(face, scalar)
+    }
     fn fill(&mut self, path: &[Segment], rule: FillRule, m: &Matrix, c: Rgba) -> Result<(), Error> {
         self.turn()?;
         self.inner.fill(path, rule, m, c)
@@ -997,6 +1077,12 @@ struct Cancelling<'c> {
 }
 
 impl Device for Cancelling<'_> {
+    fn glyph(&mut self, glyph: &Glyph<'_>) -> Result<(), Error> {
+        self.inner.glyph(glyph)
+    }
+    fn advance(&mut self, face: Face, scalar: char) -> f64 {
+        self.inner.advance(face, scalar)
+    }
     fn fill(&mut self, path: &[Segment], rule: FillRule, m: &Matrix, c: Rgba) -> Result<(), Error> {
         self.cancel
             .store(true, core::sync::atomic::Ordering::Relaxed);

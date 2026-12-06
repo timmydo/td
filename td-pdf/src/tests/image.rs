@@ -8,7 +8,11 @@ use crate::Missing;
 
 /// One page whose content is `content`, with `resources`, and objects
 /// from 5 on: a body alone, or a stream's dictionary and bytes.
-fn doc(content: &[u8], resources: &str, objects: &[(u32, &str, Option<&[u8]>)]) -> Vec<u8> {
+pub(super) fn doc(
+    content: &[u8],
+    resources: &str,
+    objects: &[(u32, &str, Option<&[u8]>)],
+) -> Vec<u8> {
     let mut pdf = Pdf::new();
     pdf.obj(1, "<< /Type /Catalog /Pages 2 0 R >>")
         .obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>")

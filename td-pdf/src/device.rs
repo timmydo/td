@@ -122,7 +122,8 @@ impl Missing {
     pub const COLOUR: Missing = Missing(1 << 1);
     /// An image, inline or an XObject.
     pub const IMAGE: Missing = Missing(1 << 2);
-    /// Text: a string shown.
+    /// Text: a string shown in a font this reader does not show or
+    /// draws only approximately, or in a mode whose clip it does not keep.
     pub const TEXT: Missing = Missing(1 << 3);
     /// A shading or pattern.
     pub const SHADING: Missing = Missing(1 << 4);
@@ -131,8 +132,8 @@ impl Missing {
     /// A resource that is absent or not what it should be, or a form
     /// past `MAX_FORM_DEPTH`.
     pub const RESOURCE: Missing = Missing(1 << 6);
-    /// A `q` past `MAX_GSTATE`, or operands past `MAX_OPERANDS` or nested
-    /// past `MAX_NESTING`.
+    /// A `q` past `MAX_GSTATE`, a font past `MAX_FONTS`, or operands past
+    /// `MAX_OPERANDS` or nested past `MAX_NESTING`.
     pub const BOUND: Missing = Missing(1 << 7);
 
     pub fn contains(self, other: Missing) -> bool {
@@ -185,6 +186,14 @@ pub trait Device {
     /// Paints an image, its pixels sampled under `transform` as the
     /// device chooses, masked by its alpha.
     fn image(&mut self, image: &Image<'_>, transform: &Matrix) -> Result<(), Error>;
+
+    /// Draws a glyph: or, with neither fill nor stroke (invisible text),
+    /// only takes its text.
+    fn glyph(&mut self, glyph: &Glyph<'_>) -> Result<(), Error>;
+
+    /// A substitute face's advance for a character, in ems, for a font
+    /// that gives no widths of its own.
+    fn advance(&mut self, face: Face, scalar: char) -> f64;
 }
 
 /// An image's pixels: eight-bit RGBA with straight alpha, `width` by
@@ -196,4 +205,44 @@ pub struct Image<'a> {
     pub width: usize,
     pub height: usize,
     pub rgba: &'a [u8],
+}
+
+/// A face the viewer pins, standing in for a font a document does not
+/// embed or embeds in a form this reader does not read (DESIGN.md §6.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Face {
+    Sans,
+    Serif,
+    Mono,
+}
+
+/// Where a glyph's outline is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GlyphSource<'a> {
+    /// An embedded TrueType program (`FontFile2`) and the glyph's id in it;
+    /// its outline is in the program's units, `units_per_em` to the em.
+    TrueType { program: &'a [u8], glyph: u16 },
+    /// A substitute face and the character to find in it; none where the
+    /// code has no Unicode, which draws nothing.
+    Face { face: Face, scalar: Option<char> },
+}
+
+/// One glyph shown, whole.
+#[derive(Clone, Copy, Debug)]
+pub struct Glyph<'a> {
+    pub source: GlyphSource<'a>,
+    /// The text the glyph stands for, for find and copy; empty where the
+    /// font does not say.
+    pub text: &'a str,
+    /// Maps the glyph's em square (one unit an em) into user space: the
+    /// font size, horizontal scaling and rise, then the text matrix.
+    pub em: Matrix,
+    /// The current transform, user space onto the page; a stroke's line
+    /// is in user space, as a path's is.
+    pub ctm: Matrix,
+    /// The colour it is filled with, if its render mode fills.
+    pub fill: Option<Rgba>,
+    /// The colour and line it is stroked with, if its render mode
+    /// strokes.
+    pub stroke: Option<(Rgba, Line<'a>)>,
 }

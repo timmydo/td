@@ -14,12 +14,14 @@ mod function;
 mod image;
 mod lex;
 mod store;
+mod text;
 mod xref;
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
 pub use device::{
-    Device, FillRule, Image, Line, LineCap, LineJoin, Matrix, Missing, Rgba, Segment,
+    Device, Face, FillRule, Glyph, GlyphSource, Image, Line, LineCap, LineJoin, Matrix, Missing,
+    Rgba, Segment,
 };
 pub use document::{Decoded, Document, Page, Rect};
 pub use filter::ImageFilter;
@@ -59,6 +61,8 @@ pub const MAX_FUNCTION_DEPTH: usize = 8;
 pub const MAX_CALC_STACK: usize = 100;
 /// Operators one type 4 evaluation runs.
 pub const MAX_CALC_STEPS: usize = 4096;
+/// Fonts one page holds read at once.
+pub const MAX_FONTS: usize = 256;
 
 /// Why a document, object or stream was refused. Allocation-free.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

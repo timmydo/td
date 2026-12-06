@@ -7,6 +7,13 @@ name = "td-alloc"
 version = "0.1.0"
 
 [[package]]
+name = "td-font"
+version = "0.1.0"
+dependencies = [
+ "td-std",
+]
+
+[[package]]
 name = "td-inflate"
 version = "0.1.0"
 dependencies = [
@@ -31,6 +38,7 @@ name = "td-pdf"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
+ "td-font",
  "td-inflate",
  "td-jpeg",
  "td-math",

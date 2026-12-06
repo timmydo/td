@@ -442,3 +442,20 @@ fn post_names_are_found_wherever_the_table_keeps_them() {
     assert_eq!(program.glyph_name(3), None);
     assert_eq!(program.glyph_by_name(b"space"), None);
 }
+
+#[test]
+fn whether_post_names_glyphs_is_read_from_its_header() {
+    // A format 2 table whose glyph 0 names past its strings still names.
+    let named = font(4, &[(b"post", post2(&[300, 3, 258, 0], &["alpha.sc"]))]);
+    let program = Font::parse_program(&named).unwrap();
+    assert!(program.names_glyphs());
+    assert_eq!(program.glyph_name(0), None);
+    assert_eq!(program.glyph_by_name(b"alpha.sc"), Some(2));
+    let standard = font(4, &[(b"post", post_header(0x0001_0000))]);
+    assert!(Font::parse_program(&standard).unwrap().names_glyphs());
+    for post in [post_header(0x0003_0000), vec![0u8; 8]] {
+        let data = font(4, &[(b"post", post)]);
+        assert!(!Font::parse_program(&data).unwrap().names_glyphs());
+    }
+    assert!(!Font::parse_program(&font(4, &[])).unwrap().names_glyphs());
+}

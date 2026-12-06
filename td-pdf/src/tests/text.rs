@@ -1,0 +1,970 @@
+//! Simple fonts shown (DESIGN.md §6.4): each code's glyph, text and
+//! advance, through the encodings, `/ToUnicode`, an embedded TrueType
+//! program's maps or a substitute face, placed by the text state.
+
+use super::content::{page, record, Call, Shown, Source};
+use super::image::doc;
+use super::{effort, open, scratch};
+use crate::{Effort, Error};
+use core::sync::atomic::AtomicBool;
+use td_alloc::Budget;
+
+use crate::text::{name_in, unicode_of, Encoding, ASCII, LATIN1_UPPER, MAC_ROMAN_UPPER};
+use crate::text::{STANDARD_UPPER, WIN_ANSI_CONTROL};
+use crate::{Face, Matrix, Missing, Rgba};
+
+fn glyphs(calls: &[Call]) -> Vec<Shown> {
+    calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Glyph(shown) => Some(shown.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The em matrix of an unscaled glyph of `size` at (x, y).
+fn at(x: f64, y: f64, size: f64) -> Matrix {
+    Matrix {
+        a: size,
+        b: 0.0,
+        c: 0.0,
+        d: size,
+        e: x,
+        f: y,
+    }
+}
+
+/// Each glyph's text, its x and y, and its size along x.
+fn placed(shown: &[Shown]) -> Vec<(String, f64, f64, f64)> {
+    shown
+        .iter()
+        .map(|s| (s.text.clone(), s.em.e, s.em.f, s.em.a))
+        .collect()
+}
+
+/// Shows `content` with `/F1` the font dictionary `font`.
+fn show(font: &str, content: &str) -> (Vec<Shown>, Missing) {
+    let resources = format!("/Font << /F1 {font} >>");
+    let data = page(100, content.as_bytes(), &resources, &[]);
+    let (calls, missing) = record(&data);
+    (glyphs(&calls), missing)
+}
+
+const HELVETICA: &str = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+
+fn texts(shown: &[Shown]) -> String {
+    shown.iter().map(|s| s.text.as_str()).collect()
+}
+
+#[test]
+fn an_unembedded_font_is_drawn_by_a_face_at_its_advances() {
+    let (shown, missing) = show(HELVETICA, "BT /F1 10 Tf 1 0 0 1 20 30 Tm (Hi H) Tj ET");
+    assert_eq!(missing, Missing::NONE);
+    assert_eq!(shown.len(), 4);
+    assert_eq!(shown[0].source, Source::Face(Face::Sans, Some('H')));
+    assert_eq!(shown[0].em, at(20.0, 30.0, 10.0));
+    assert_eq!(
+        shown[0].fill,
+        Some(Rgba {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0
+        })
+    );
+    assert_eq!(shown[0].stroke, None);
+    // Half an em for each letter, a quarter for the space.
+    let xs: Vec<f64> = shown.iter().map(|s| s.em.e).collect();
+    assert_eq!(xs, [20.0, 25.0, 30.0, 32.5]);
+    assert_eq!(texts(&shown), "Hi H");
+    // The face follows the name and the flags.
+    for (font, face) in [
+        ("/BaseFont /Times-Roman", Face::Serif),
+        ("/BaseFont /ABCDEF+Courier-Bold", Face::Mono),
+        (
+            "/BaseFont /Unknown /FontDescriptor << /Flags 2 >>",
+            Face::Serif,
+        ),
+        (
+            "/BaseFont /Unknown /FontDescriptor << /Flags 1 >>",
+            Face::Mono,
+        ),
+        ("/BaseFont /Arial", Face::Sans),
+    ] {
+        let dict = format!("<< /Type /Font /Subtype /Type1 {font} >>");
+        let (shown, _) = show(&dict, "BT /F1 1 Tf (A) Tj ET");
+        assert_eq!(shown[0].source, Source::Face(face, Some('A')), "{font}");
+    }
+}
+
+#[test]
+fn widths_spacing_scaling_and_adjustments_place_each_glyph() {
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 65 \
+                /Widths [600 400] /Encoding /WinAnsiEncoding >>";
+    let (shown, missing) = show(
+        font,
+        "BT /F1 10 Tf 2 Tc 50 Tz [(A) -500 (B)] TJ 3 Tw (A A) Tj 4 Ts (B) Tj ET",
+    );
+    assert_eq!(missing, Missing::NONE);
+    // A at 0, by (6 + 2) / 2; back 2.5 for the adjustment; B by (4 + 2)
+    // / 2; A again; the space, of no width, by (0 + 2 + 3) / 2; A; then
+    // B raised by the rise.
+    assert_eq!(
+        placed(&shown),
+        [
+            ("A".to_string(), 0.0, 0.0, 5.0),
+            ("B".to_string(), 6.5, 0.0, 5.0),
+            ("A".to_string(), 9.5, 0.0, 5.0),
+            (" ".to_string(), 13.5, 0.0, 5.0),
+            ("A".to_string(), 16.0, 0.0, 5.0),
+            ("B".to_string(), 20.0, 4.0, 5.0),
+        ]
+    );
+}
+
+#[test]
+fn the_line_operators_move_by_the_leading() {
+    let (shown, _) = show(
+        HELVETICA,
+        "BT /F1 10 Tf 5 40 Td (A) Tj 0 -12 TD (B) Tj T* (C) Tj (D) ' 1 2 (EE) \" ET",
+    );
+    assert_eq!(
+        placed(&shown),
+        [
+            ("A".to_string(), 5.0, 40.0, 10.0),
+            ("B".to_string(), 5.0, 28.0, 10.0),
+            ("C".to_string(), 5.0, 16.0, 10.0),
+            ("D".to_string(), 5.0, 4.0, 10.0),
+            // `"` sets the word and character spacing first.
+            ("E".to_string(), 5.0, -8.0, 10.0),
+            ("E".to_string(), 12.0, -8.0, 10.0),
+        ]
+    );
+    // BT resets the text matrix; a saved state keeps the text state but
+    // not the matrix.
+    let (shown, _) = show(
+        HELVETICA,
+        "BT /F1 10 Tf 50 50 Td ET BT q /F1 20 Tf 5 Tc Q (AA) Tj ET",
+    );
+    assert_eq!(
+        placed(&shown),
+        [
+            ("A".to_string(), 0.0, 0.0, 10.0),
+            ("A".to_string(), 5.0, 0.0, 10.0),
+        ]
+    );
+}
+
+#[test]
+fn the_current_transform_and_the_graphics_state_font_reach_the_glyph() {
+    let resources = "/Font << /F1 5 0 R >> /ExtGState << /G << /Font [5 0 R 12] >> >>";
+    let data = page(
+        100,
+        b"2 0 0 2 0 0 cm BT /G gs (A) Tj ET",
+        resources,
+        &[(5, HELVETICA)],
+    );
+    let (calls, missing) = record(&data);
+    let shown = glyphs(&calls);
+    assert_eq!(missing, Missing::NONE);
+    assert_eq!(shown[0].em, at(0.0, 0.0, 12.0));
+    assert_eq!(shown[0].ctm, at(0.0, 0.0, 2.0));
+}
+
+#[test]
+fn the_latin_encodings_and_differences_name_each_code() {
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << \
+                /BaseEncoding /WinAnsiEncoding /Differences [65 /Euro /uni00E9 67 /quoteright \
+                /u1F600 /ff.alt /bogus] >> >>";
+    let (shown, missing) = show(font, "BT /F1 10 Tf <414243444546478096C5AD> Tj ET");
+    assert_eq!(missing, Missing::NONE);
+    // ff.alt is ff's variant, which this reader does not name; bogus is
+    // nothing.
+    assert_eq!(texts(&shown), "€é’😀G€–Å-");
+    assert_eq!((shown[4].text.as_str(), shown[5].text.as_str()), ("", ""));
+    assert_eq!(shown[5].source, Source::Face(Face::Sans, None));
+    let mac = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /MacRomanEncoding >>";
+    let (shown, _) = show(mac, "BT /F1 10 Tf <8A27A5DE> Tj ET");
+    assert_eq!(texts(&shown), "ä'•ﬁ");
+    // No encoding: StandardEncoding, its quotes curly.
+    let (shown, _) = show(HELVETICA, "BT /F1 10 Tf <276041AE> Tj ET");
+    assert_eq!(texts(&shown), "’‘Aﬁ");
+}
+
+#[test]
+fn the_encoding_tables_are_whole() {
+    assert_eq!(ASCII.len(), 95);
+    assert_eq!(STANDARD_UPPER.len(), 128);
+    assert_eq!(WIN_ANSI_CONTROL.len(), 32);
+    assert_eq!(LATIN1_UPPER.len(), 96);
+    assert_eq!(MAC_ROMAN_UPPER.len(), 128);
+    // Every name an encoding gives has its character.
+    for encoding in [Encoding::Standard, Encoding::WinAnsi, Encoding::MacRoman] {
+        for code in 0..256 {
+            let name = name_in(encoding, code);
+            assert!(
+                name.is_empty() || unicode_of(name.as_bytes()).is_some(),
+                "{name}"
+            );
+        }
+    }
+    // Spot checks against ISO 32000-2 Annex D.
+    assert_eq!(name_in(Encoding::Standard, 0xE1), "AE");
+    assert_eq!(name_in(Encoding::Standard, 0xFB), "germandbls");
+    assert_eq!(name_in(Encoding::WinAnsi, 0x9F), "Ydieresis");
+    assert_eq!(name_in(Encoding::WinAnsi, 0xFF), "ydieresis");
+    assert_eq!(name_in(Encoding::MacRoman, 0xF0), "");
+    assert_eq!(name_in(Encoding::MacRoman, 0xFF), "caron");
+    assert_eq!(name_in(Encoding::MacRoman, 0x7E), "asciitilde");
+    assert_eq!(name_in(Encoding::WinAnsi, 0x10), "");
+}
+
+#[test]
+fn to_unicode_says_each_codes_text() {
+    let cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+                1 begincodespacerange <00> <FF> endcodespacerange \
+                2 beginbfchar <41> <0066006C> <42> <D83DDE00> endbfchar \
+                4 beginbfrange <61> <63> <0410> <0100> <0101> <0041> <78> <79> [<0058> <0059>] \
+                <7A> <7A> <005A> endbfrange endcmap end end";
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 5 0 R >>";
+    let resources = format!("/Font << /F1 {font} >>");
+    let stream = format!("stream:|{cmap}");
+    let data = page(
+        100,
+        b"BT /F1 10 Tf (ABabcdxyz) Tj ET",
+        &resources,
+        &[(5, &stream)],
+    );
+    let (calls, missing) = record(&data);
+    let shown = glyphs(&calls);
+    assert_eq!(missing, Missing::NONE);
+    let each: Vec<&str> = shown.iter().map(|s| s.text.as_str()).collect();
+    // A range of wider codes is passed over, the ranges after it read.
+    assert_eq!(each, ["fl", "😀", "А", "Б", "В", "d", "X", "Y", "Z"]);
+    // The face draws the encoding's character, not the text.
+    assert_eq!(shown[0].source, Source::Face(Face::Sans, Some('A')));
+}
+
+fn u16be(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_be_bytes());
+}
+
+fn u32be(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_be_bytes());
+}
+
+/// A TrueType program of `glyphs` empty glyphs with the given tables,
+/// as td-font's tests build one.
+fn program(glyphs: u16, extra: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let mut head = vec![0u8; 54];
+    head[12..16].copy_from_slice(&0x5f0f_3cf5u32.to_be_bytes());
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+    let mut maxp = Vec::new();
+    u32be(&mut maxp, 0x0000_5000);
+    u16be(&mut maxp, glyphs);
+    let loca = vec![0u8; 2 * (usize::from(glyphs) + 1)];
+    let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
+        (b"glyf", Vec::new()),
+        (b"head", head),
+        (b"loca", loca),
+        (b"maxp", maxp),
+    ];
+    tables.extend(extra.iter().cloned());
+    tables.sort_by_key(|(tag, _)| **tag);
+    let mut out = Vec::new();
+    u32be(&mut out, 0x0001_0000);
+    u16be(&mut out, tables.len() as u16);
+    out.extend_from_slice(&[0; 6]);
+    let mut body = Vec::new();
+    for (tag, table) in &tables {
+        out.extend_from_slice(*tag);
+        u32be(&mut out, 0);
+        u32be(&mut out, (12 + 16 * tables.len() + body.len()) as u32);
+        u32be(&mut out, table.len() as u32);
+        body.extend_from_slice(table);
+        while body.len() % 4 != 0 {
+            body.push(0);
+        }
+    }
+    out.extend_from_slice(&body);
+    out
+}
+
+/// A `cmap` of `(platform, encoding, subtable)`s.
+fn cmap(subtables: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    u16be(&mut out, 0);
+    u16be(&mut out, subtables.len() as u16);
+    let mut offset = 4 + 8 * subtables.len();
+    for (platform, encoding, table) in subtables {
+        u16be(&mut out, *platform);
+        u16be(&mut out, *encoding);
+        u32be(&mut out, offset as u32);
+        offset += table.len();
+    }
+    for (_, _, table) in subtables {
+        out.extend_from_slice(table);
+    }
+    out
+}
+
+/// Format 0: one-byte codes to glyph ids.
+fn format0(map: &[(u8, u8)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    u16be(&mut out, 0);
+    u16be(&mut out, 262);
+    u16be(&mut out, 0);
+    let mut ids = [0u8; 256];
+    for &(code, glyph) in map {
+        ids[usize::from(code)] = glyph;
+    }
+    out.extend_from_slice(&ids);
+    out
+}
+
+/// Format 4: `start..=end` to glyphs from `first`.
+fn format4(start: u16, end: u16, first: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    u16be(&mut out, 4);
+    u16be(&mut out, 32);
+    u16be(&mut out, 0);
+    u16be(&mut out, 4);
+    out.extend_from_slice(&[0; 6]);
+    for end in [end, 0xffff] {
+        u16be(&mut out, end);
+    }
+    u16be(&mut out, 0);
+    for start in [start, 0xffff] {
+        u16be(&mut out, start);
+    }
+    for delta in [first.wrapping_sub(start), 1] {
+        u16be(&mut out, delta);
+    }
+    for _ in 0..2 {
+        u16be(&mut out, 0);
+    }
+    out
+}
+
+/// Shows `content` in an embedded TrueType font of `program`, with the
+/// descriptor's `flags` and the font's `encoding` entry.
+fn embedded(program: &[u8], flags: u32, encoding: &str, content: &str) -> (Vec<Shown>, Missing) {
+    let font = format!(
+        "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Arial /FirstChar 0 \
+         /LastChar 0 /Widths [0] {encoding} /FontDescriptor 6 0 R >>"
+    );
+    let descriptor = format!("<< /Type /FontDescriptor /Flags {flags} /FontFile2 7 0 R >>");
+    let length = format!("<< /Length1 {} >>", program.len());
+    let data = doc(
+        content.as_bytes(),
+        "/Font << /F1 5 0 R >>",
+        &[
+            (5, &font, None),
+            (6, &descriptor, None),
+            (7, &length, Some(program)),
+        ],
+    );
+    let (calls, missing) = record(&data);
+    (glyphs(&calls), missing)
+}
+
+fn ids(shown: &[Shown]) -> Vec<u16> {
+    shown
+        .iter()
+        .map(|s| match s.source {
+            Source::TrueType(id) => id,
+            Source::Face(..) => panic!("{s:?} drawn by a face"),
+        })
+        .collect()
+}
+
+#[test]
+fn an_embedded_truetype_program_draws_through_its_maps() {
+    let font = program(
+        16,
+        &[(
+            b"cmap",
+            cmap(&[
+                (1, 0, format0(&[(0x80, 7), (0x41, 9)])),
+                (3, 0, format4(0xF041, 0xF042, 5)),
+                (3, 1, format4(0x41, 0x42, 1)),
+            ]),
+        )],
+    );
+    // With an encoding, by each code's Unicode through (3,1); Ä has
+    // none there and is found through (1,0) by its Mac Roman code.
+    let (shown, missing) = embedded(
+        &font,
+        32,
+        "/Encoding /WinAnsiEncoding",
+        "BT /F1 10 Tf (AB\\304) Tj ET",
+    );
+    assert_eq!(missing, Missing::NONE);
+    assert_eq!(ids(&shown), [1, 2, 7]);
+    assert_eq!(texts(&shown), "ABÄ");
+    // Symbolic, by the code through (3,0) at 0xF000 on.
+    let (shown, _) = embedded(&font, 4, "", "BT /F1 10 Tf (AB) Tj ET");
+    assert_eq!(ids(&shown), [5, 6]);
+    // A program that does not read is drawn by the face, approximately.
+    let (shown, missing) = embedded(b"not a font", 32, "", "BT /F1 10 Tf (A) Tj ET");
+    assert_eq!(shown[0].source, Source::Face(Face::Sans, Some('A')));
+    assert_eq!(missing, Missing::TEXT);
+}
+
+#[test]
+fn render_modes_fill_stroke_and_hide() {
+    let (shown, missing) = show(
+        HELVETICA,
+        "0.5 G 2 w BT /F1 10 Tf 1 Tr (A) Tj 2 Tr (B) Tj 3 Tr (C) Tj 9 Tr (D) Tj ET",
+    );
+    let grey = Rgba {
+        r: 0.5,
+        g: 0.5,
+        b: 0.5,
+        a: 1.0,
+    };
+    let black = Rgba {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    assert_eq!(missing, Missing::NONE);
+    assert_eq!((shown[0].fill, shown[0].stroke), (None, Some((grey, 2.0))));
+    assert_eq!(
+        (shown[1].fill, shown[1].stroke),
+        (Some(black), Some((grey, 2.0)))
+    );
+    // Invisible text is still handed over, for its text; a mode past 7
+    // is no mode.
+    assert_eq!(
+        (shown[2].fill, shown[2].stroke, shown[2].text.as_str()),
+        (None, None, "C")
+    );
+    assert_eq!((shown[3].fill, shown[3].stroke), (None, None));
+    // The clipping modes are drawn as their painting part, and reported
+    // until the clip is kept.
+    let (shown, missing) = show(HELVETICA, "BT /F1 10 Tf 4 Tr (A) Tj 7 Tr (B) Tj ET");
+    assert_eq!(missing, Missing::TEXT);
+    assert_eq!((shown[0].fill, shown[1].fill), (Some(black), None));
+}
+
+#[test]
+fn fonts_this_reader_does_not_show_are_reported() {
+    for font in [
+        "<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H >>",
+        "<< /Type /Font /Subtype /Type3 /FontMatrix [0.001 0 0 0.001 0 0] >>",
+        "(not a font)",
+    ] {
+        let (shown, missing) = show(font, "BT /F1 10 Tf (A) Tj ET");
+        assert!(shown.is_empty(), "{font}");
+        assert_eq!(missing, Missing::TEXT, "{font}");
+    }
+    // No font at all, and a font the resources do not name.
+    let (shown, missing) = show(HELVETICA, "BT (A) Tj /F9 10 Tf (A) Tj () Tj ET");
+    assert!(shown.is_empty());
+    assert_eq!(missing, both(Missing::TEXT, Missing::RESOURCE));
+    // A program of a kind this reader does not read, and the symbol
+    // fonts the faces do not hold, are drawn and reported.
+    for font in [
+        "<< /Type /Font /Subtype /Type1 /BaseFont /X /FontDescriptor << /FontFile3 4 0 R >> >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>",
+    ] {
+        let (shown, missing) = show(font, "BT /F1 10 Tf (A) Tj ET");
+        assert_eq!(shown.len(), 1, "{font}");
+        assert_eq!(missing, Missing::TEXT, "{font}");
+    }
+}
+
+#[test]
+fn a_page_holds_its_bound_of_fonts() {
+    let mut fonts = String::new();
+    let mut content = String::from("BT ");
+    for i in 0..=crate::MAX_FONTS {
+        fonts += &format!("/F{i} {HELVETICA} ");
+        content += &format!("/F{i} 10 Tf (A) Tj ");
+    }
+    content += "/F0 10 Tf (A) Tj ET";
+    let data = page(
+        100,
+        content.as_bytes(),
+        &format!("/Font << {fonts} >>"),
+        &[],
+    );
+    let (calls, missing) = record(&data);
+    // Each font read is kept; the one past the bound is not shown, and
+    // the first is still shown.
+    assert_eq!(glyphs(&calls).len(), crate::MAX_FONTS + 1);
+    assert_eq!(missing, both(Missing::BOUND, Missing::TEXT));
+}
+
+fn both(a: Missing, b: Missing) -> Missing {
+    let mut m = a;
+    m.add(b);
+    m
+}
+
+/// A page showing text in an embedded TrueType font with a `/ToUnicode`
+/// CMap and in a substitute face, its program and CMap given.
+fn text_page(program: &[u8], cmap: &[u8]) -> Vec<u8> {
+    let font = "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Arial /Encoding \
+                /WinAnsiEncoding /FontDescriptor 6 0 R /ToUnicode 8 0 R >>";
+    let descriptor = "<< /Type /FontDescriptor /Flags 32 /FontFile2 7 0 R >>";
+    doc(
+        b"BT /F1 10 Tf 1 2 Td (AB\\304) Tj /F2 12 Tf [(Hi) -250 (there)] TJ 1 Tr (x) ' ET",
+        &format!("/Font << /F1 5 0 R /F2 {HELVETICA} >>"),
+        &[
+            (5, font, None),
+            (6, descriptor, None),
+            (7, "", Some(program)),
+            (8, "", Some(cmap)),
+        ],
+    )
+}
+
+fn sample_program() -> Vec<u8> {
+    program(
+        16,
+        &[(
+            b"cmap",
+            cmap(&[
+                (1, 0, format0(&[(0x80, 7), (0x41, 9)])),
+                (3, 1, format4(0x41, 0x42, 1)),
+            ]),
+        )],
+    )
+}
+
+const SAMPLE_CMAP: &[u8] = b"begincmap 1 beginbfchar <41> <0041> endbfchar \
+                             1 beginbfrange <42> <43> <0062> endbfrange endcmap";
+
+#[test]
+fn budget_and_work_refuse_text_by_name() {
+    let data = text_page(&sample_program(), SAMPLE_CMAP);
+    let mut doc = open(&data).unwrap();
+    let page = doc.page(0).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut bytes = 1;
+    loop {
+        let Ok(budget) = Budget::new(bytes) else {
+            bytes += 1;
+            continue;
+        };
+        let mut recorder = super::content::Recorder::default();
+        match doc.draw_page(&page, &mut recorder, &budget, 1 << 20, &mut effort(&cancel)) {
+            Ok(missing) => {
+                assert!(missing.is_none(), "{missing:?}");
+                assert_eq!(glyphs(&recorder.calls).len(), 11);
+                break;
+            }
+            Err(e) => assert_eq!(e, Error::Resources, "at {bytes}"),
+        }
+        bytes += 7;
+    }
+    // A font costs some hundred thousand units to read: work is stepped
+    // coarsely.
+    let mut work = 0;
+    loop {
+        let mut recorder = super::content::Recorder::default();
+        match doc.draw_page(
+            &page,
+            &mut recorder,
+            &scratch(),
+            1 << 20,
+            &mut Effort::new(work, &cancel),
+        ) {
+            Ok(_) => break,
+            Err(e) => assert_eq!(e, Error::Work, "at {work}"),
+        }
+        work += 1009;
+    }
+}
+
+#[test]
+fn mutated_fonts_and_cmaps_end() {
+    let program = sample_program();
+    let mut seed = 0x9e37_79b9u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for _ in 0..1000 {
+        let mut bytes = program.clone();
+        let mut cmap = SAMPLE_CMAP.to_vec();
+        for _ in 0..4 {
+            let r = next();
+            let at = (r % bytes.len() as u64) as usize;
+            bytes[at] = (r >> 40) as u8;
+            let r = next();
+            let at = (r % cmap.len() as u64) as usize;
+            let table = b"<>[]0123456789abcdef begin";
+            cmap[at] = table[(r >> 32) as usize % table.len()];
+        }
+        let data = text_page(&bytes, &cmap);
+        let mut doc = open(&data).unwrap();
+        let page = doc.page(0).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut recorder = super::content::Recorder::default();
+        doc.draw_page(
+            &page,
+            &mut recorder,
+            &scratch(),
+            1 << 20,
+            &mut effort(&cancel),
+        )
+        .unwrap();
+    }
+}
+
+/// A `post` of format 2 naming glyph `glyph` its own `name`, the rest
+/// `.notdef`.
+fn post_naming(glyphs: u16, glyph: u16, name: &str) -> Vec<u8> {
+    let mut out = vec![0, 2, 0, 0];
+    out.extend_from_slice(&[0; 28]);
+    u16be(&mut out, glyphs);
+    for g in 0..glyphs {
+        u16be(&mut out, if g == glyph { 258 } else { 0 });
+    }
+    out.push(name.len() as u8);
+    out.extend_from_slice(name.as_bytes());
+    out
+}
+
+/// `hhea` and `hmtx` giving each of `glyphs` glyphs `advance(g)` units.
+fn metrics(glyphs: u16, advance: impl Fn(u16) -> u16) -> [(&'static [u8; 4], Vec<u8>); 2] {
+    let mut hhea = vec![0u8; 36];
+    hhea[4..6].copy_from_slice(&800u16.to_be_bytes());
+    hhea[34..36].copy_from_slice(&glyphs.to_be_bytes());
+    let mut hmtx = Vec::new();
+    for g in 0..glyphs {
+        u16be(&mut hmtx, advance(g));
+        u16be(&mut hmtx, 0);
+    }
+    [(b"hhea", hhea), (b"hmtx", hmtx)]
+}
+
+#[test]
+fn a_named_code_is_found_by_its_name_or_is_notdef() {
+    let font = program(
+        16,
+        &[
+            (
+                b"cmap",
+                cmap(&[
+                    (1, 0, format0(&[(0x27, 5)])),
+                    (3, 1, format4(0x41, 0x42, 1)),
+                ]),
+            ),
+            (b"post", post_naming(16, 3, "myglyph")),
+        ],
+    );
+    // An encoded code whose name's character the program lacks is
+    // `.notdef`, not the glyph its byte would reach; a name `post` has
+    // is found there.
+    let (shown, missing) = embedded(
+        &font,
+        32,
+        "/Encoding << /Differences [65 /Euro /myglyph] >>",
+        "BT /F1 10 Tf (AB) Tj ET",
+    );
+    assert_eq!(missing, Missing::NONE);
+    assert_eq!(ids(&shown), [0, 3]);
+    // Nonsymbolic with no encoding: by StandardEncoding's names, so 0x27
+    // is quoteright, which (3,1) and (1,0) lack.
+    let (shown, _) = embedded(&font, 32, "", "BT /F1 10 Tf (\\047A) Tj ET");
+    assert_eq!(ids(&shown), [0, 1]);
+    assert_eq!(texts(&shown), "’A");
+    // With neither flag nor encoding, by code: 0x27 through (1,0).
+    let (shown, _) = embedded(&font, 0, "", "BT /F1 10 Tf (\\047) Tj ET");
+    assert_eq!(ids(&shown), [5]);
+    // An encoding this reader lacks is still an encoding: by name, as
+    // Standard's, and approximate.
+    let (shown, missing) = embedded(
+        &font,
+        32,
+        "/Encoding /MacExpertEncoding",
+        "BT /F1 10 Tf (A) Tj ET",
+    );
+    assert_eq!((ids(&shown), missing), (vec![1], Missing::TEXT));
+}
+
+#[test]
+fn a_program_with_only_a_symbol_map_is_read_by_code_and_is_exact() {
+    let font = program(
+        16,
+        &[(b"cmap", cmap(&[(3, 0, format4(0xF041, 0xF042, 5))]))],
+    );
+    // A nonsymbolic encoded font whose program has no (3,1) or (1,0) map
+    // is read through (3,0), as readers do; a program named Symbol is its
+    // own, not a substitute's.
+    let font_dict = "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Symbol \
+         /Encoding /WinAnsiEncoding /FontDescriptor 6 0 R >>";
+    let length = format!("<< /Length1 {} >>", font.len());
+    let data = doc(
+        b"BT /F1 10 Tf (AB) Tj () Tj ET",
+        "/Font << /F1 5 0 R >>",
+        &[
+            (5, font_dict, None),
+            (
+                6,
+                "<< /Type /FontDescriptor /Flags 32 /FontFile2 7 0 R >>",
+                None,
+            ),
+            (7, &length, Some(&font)),
+        ],
+    );
+    let (calls, missing) = record(&data);
+    assert_eq!(ids(&glyphs(&calls)), [5, 6]);
+    assert_eq!(missing, Missing::NONE);
+}
+
+#[test]
+fn a_program_without_widths_is_placed_by_its_advances() {
+    let mut tables = vec![(b"cmap", cmap(&[(3, 1, format4(0x41, 0x42, 1))]))];
+    tables.extend(metrics(16, |g| 100 * g + 300));
+    let font = program(16, &tables);
+    let font_dict = "<< /Type /Font /Subtype /TrueType /BaseFont /F /Encoding /WinAnsiEncoding \
+                     /FontDescriptor 6 0 R >>";
+    let length = format!("<< /Length1 {} >>", font.len());
+    let data = doc(
+        b"BT /F1 10 Tf (ABA) Tj ET",
+        "/Font << /F1 5 0 R >>",
+        &[
+            (5, font_dict, None),
+            (
+                6,
+                "<< /Type /FontDescriptor /Flags 32 /FontFile2 7 0 R >>",
+                None,
+            ),
+            (7, &length, Some(&font)),
+        ],
+    );
+    let (calls, _) = record(&data);
+    // A is glyph 1, 400 units; B glyph 2, 500.
+    let xs: Vec<f64> = glyphs(&calls).iter().map(|s| s.em.e).collect();
+    assert_eq!(xs, [0.0, 4.0, 9.0]);
+}
+
+#[test]
+fn missing_width_and_last_char_bound_the_widths() {
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 65 /LastChar 65 \
+                /Widths [600 900] /FontDescriptor << /MissingWidth 250 >> >>";
+    let (shown, _) = show(font, "BT /F1 10 Tf (ABA) Tj ET");
+    let xs: Vec<f64> = shown.iter().map(|s| s.em.e).collect();
+    // B is past /LastChar: /MissingWidth, not the 900 beyond it.
+    assert_eq!(xs, [0.0, 6.0, 8.5]);
+}
+
+#[test]
+fn to_unicode_keeps_long_texts_and_ranges_to_their_bounds() {
+    let hello = "0048006500650065006500650065006500650065006500650065006500650065006500650065";
+    let cmap = format!(
+        "1 beginbfchar <41> <{hello}> endbfchar \
+         3 beginbfrange <61> <62> [<0058> <0059> <005A>] <63> <61> [<0051>] \
+         <64> <65> <{hello}0021> endbfrange"
+    );
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 5 0 R >>";
+    let resources = format!("/Font << /F1 {font} >>");
+    let stream = format!("stream:|{cmap}");
+    let data = page(
+        100,
+        b"BT /F1 10 Tf (Aabcde) Tj ET",
+        &resources,
+        &[(5, &stream)],
+    );
+    let (calls, _) = record(&data);
+    let each: Vec<String> = glyphs(&calls).iter().map(|s| s.text.clone()).collect();
+    // Sixteen bytes of a nineteen-character text; an array's extra
+    // destination and an inverted range written nowhere; a destination
+    // cut short not raised along its range.
+    assert_eq!(
+        each,
+        [
+            "Heeeeeeeeeeeeeee",
+            "X",
+            "Y",
+            "c",
+            "Heeeeeeeeeeeeeee",
+            "Heeeeeeeeeeeeeee",
+        ]
+    );
+    // A CMap stream that ends at an image filter is not read.
+    let stream = format!("stream:/Filter /DCTDecode|{cmap}");
+    let data = page(100, b"BT /F1 10 Tf (A) Tj ET", &resources, &[(5, &stream)]);
+    let (calls, _) = record(&data);
+    assert_eq!(glyphs(&calls)[0].text, "A");
+}
+
+#[test]
+fn a_rotated_text_matrix_moves_along_its_baseline() {
+    let (shown, _) = show(
+        HELVETICA,
+        "BT /F1 10 Tf 0 1 -1 0 50 50 Tm (AB) Tj 2 Ts (A) Tj ET",
+    );
+    let rotated = |e: f64, f: f64| Matrix {
+        a: 0.0,
+        b: 10.0,
+        c: -10.0,
+        d: 0.0,
+        e,
+        f,
+    };
+    assert_eq!(shown[0].em, rotated(50.0, 50.0));
+    assert_eq!(shown[1].em, rotated(50.0, 55.0));
+    // The rise moves across the baseline, here along -x.
+    assert_eq!(shown[2].em, rotated(48.0, 60.0));
+}
+
+#[test]
+fn text_in_none_colorants_is_handed_over_unpainted() {
+    let resources = format!(
+        "/Font << /F1 {HELVETICA} >> /ColorSpace << /N [/Separation /None /DeviceGray \
+         << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>] >>"
+    );
+    let data = page(100, b"/N cs 1 sc BT /F1 10 Tf (A) Tj ET", &resources, &[]);
+    let (calls, missing) = record(&data);
+    let shown = glyphs(&calls);
+    assert_eq!(missing, Missing::NONE);
+    assert_eq!((shown[0].fill, shown[0].text.as_str()), (None, "A"));
+}
+
+#[test]
+fn word_spacing_follows_the_single_byte_code_32() {
+    // Code 32 renamed is still spaced; WinAnsi's 0xA0, a space by name,
+    // is not.
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /BaseEncoding \
+                /WinAnsiEncoding /Differences [32 /A] >> >>";
+    let (shown, _) = show(font, "BT /F1 10 Tf 4 Tw ( \\240A) Tj ET");
+    let xs: Vec<f64> = shown.iter().map(|s| s.em.e).collect();
+    assert_eq!(xs, [0.0, 9.0, 11.5]);
+    assert_eq!(texts(&shown), "A A");
+}
+
+#[test]
+fn tj_refuses_nested_containers_and_fonts_are_kept_once() {
+    let (shown, missing) = show(
+        HELVETICA,
+        "BT /F1 10 Tf [(a) [(hidden)] (b)] TJ [(c) << /K (d) >>] TJ ET",
+    );
+    assert!(shown.is_empty());
+    assert_eq!(missing, Missing::OPERATOR);
+    // Names past the bound for one font are one font.
+    let mut fonts = String::new();
+    let mut content = String::from("BT ");
+    for i in 0..=crate::MAX_FONTS {
+        fonts += &format!("/F{i} 5 0 R ");
+        content += &format!("/F{i} 10 Tf (A) Tj ");
+    }
+    content += "ET";
+    let data = page(
+        100,
+        content.as_bytes(),
+        &format!("/Font << {fonts} >>"),
+        &[(5, HELVETICA)],
+    );
+    let (calls, missing) = record(&data);
+    assert_eq!(glyphs(&calls).len(), crate::MAX_FONTS + 1);
+    assert_eq!(missing, Missing::NONE);
+    // An empty string in an approximate font shows nothing to report.
+    let symbol = "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>";
+    let (_, missing) = show(symbol, "BT /F1 10 Tf () Tj 5 Tr () Tj ET");
+    assert_eq!(missing, Missing::NONE);
+}
+
+#[test]
+fn long_names_are_read_no_further_than_a_known_name_reaches() {
+    let long = "A".repeat(40);
+    let suffix = format!("A.{}", "x".repeat(4000));
+    let font = format!(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Courier{} /Encoding << \
+         /Differences [65 /{long} /{suffix}] >> >>",
+        "x".repeat(4000)
+    );
+    let (shown, _) = show(&font, "BT /F1 10 Tf (AB) Tj ET");
+    // A name longer than any known one is no character; a long suffix
+    // after a known one is that one's.
+    assert_eq!((shown[0].text.as_str(), shown[1].text.as_str()), ("", "A"));
+    assert_eq!(shown[1].source, Source::Face(Face::Mono, Some('A')));
+    // A face is chosen by the name's first 64 bytes.
+    let font = format!(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /{}Courier >>",
+        "x".repeat(64)
+    );
+    let (shown, _) = show(&font, "BT /F1 10 Tf (A) Tj ET");
+    assert_eq!(shown[0].source, Source::Face(Face::Sans, Some('A')));
+}
+
+#[test]
+fn a_symbolic_program_ignores_its_encoding_and_reads_every_symbol_range() {
+    let font = program(
+        16,
+        &[(b"cmap", cmap(&[(3, 0, format4(0xF141, 0xF142, 5))]))],
+    );
+    // Its encoding, one this reader lacks, is ignored: exact, and the
+    // codes found at 0xF100 on.
+    let (shown, missing) = embedded(
+        &font,
+        4,
+        "/Encoding /MacExpertEncoding",
+        "BT /F1 10 Tf (AB) Tj ET",
+    );
+    assert_eq!((ids(&shown), missing), (vec![5, 6], Missing::NONE));
+}
+
+#[test]
+fn an_empty_name_is_no_mac_roman_code_and_post_is_read_from_its_header() {
+    // Glyph 0's own name runs past the strings; glyph 3 is named.
+    let mut post = vec![0, 2, 0, 0];
+    post.extend_from_slice(&[0; 28]);
+    u16be(&mut post, 16);
+    for g in 0..16u16 {
+        u16be(
+            &mut post,
+            match g {
+                0 => 300,
+                3 => 258,
+                _ => 0,
+            },
+        );
+    }
+    post.push(7);
+    post.extend_from_slice(b"myglyph");
+    let font = program(
+        16,
+        &[
+            (b"cmap", cmap(&[(1, 0, format0(&[(0, 7)]))])),
+            (b"post", post),
+        ],
+    );
+    let (shown, _) = embedded(
+        &font,
+        32,
+        "/Encoding << /Differences [65 / /myglyph] >>",
+        "BT /F1 10 Tf (AB) Tj ET",
+    );
+    assert_eq!(ids(&shown), [0, 3]);
+}
+
+#[test]
+fn an_empty_name_is_no_post_name() {
+    // Glyph 4's own name is the empty string.
+    let mut post = vec![0, 2, 0, 0];
+    post.extend_from_slice(&[0; 28]);
+    u16be(&mut post, 16);
+    for g in 0..16u16 {
+        u16be(&mut post, if g == 4 { 258 } else { 0 });
+    }
+    post.push(0);
+    let font = program(16, &[(b"post", post)]);
+    let (shown, _) = embedded(
+        &font,
+        32,
+        "/Encoding << /Differences [65 /] >>",
+        "BT /F1 10 Tf (A) Tj ET",
+    );
+    assert_eq!(ids(&shown), [0]);
+}

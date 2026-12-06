@@ -1,17 +1,22 @@
 //! A page's content played into the caller's `Device` (DESIGN.md §6.1):
 //! paths, their painting and clipping, the graphics state, device
-//! colour (§6.2 the rest), form XObjects and images (§6.3). Text and
-//! shadings are read past and reported `Missing` until they are drawn.
+//! colour (§6.2 the rest), form XObjects, images (§6.3) and text
+//! (§6.4). Shadings are read past and reported `Missing` until they
+//! are drawn.
 
 use crate::colour::{self, Space};
 use crate::device::{
-    Device, FillRule, Image, Line, LineCap, LineJoin, Matrix, Missing, Rgba, Segment,
+    Device, FillRule, Glyph, GlyphSource, Image, Line, LineCap, LineJoin, Matrix, Missing, Rgba,
+    Segment,
 };
 use crate::function::{Context, MAX_COMPONENTS};
 use crate::image::{self, Drawn, Fill, Inline, Source};
 use crate::lex::{is_white, Lexer, Token};
-use crate::store::{decode_name, Dict, Object, Value};
-use crate::{Document, Effort, Error, Page, MAX_FORM_DEPTH, MAX_GSTATE, MAX_NESTING, MAX_OPERANDS};
+use crate::store::{decode_hex, decode_literal, decode_name, Dict, Object, Value};
+use crate::text::{self, Font, Unusable};
+use crate::{
+    Document, Effort, Error, Page, MAX_FONTS, MAX_FORM_DEPTH, MAX_GSTATE, MAX_NESTING, MAX_OPERANDS,
+};
 use td_alloc::{Budget, BudgetVec};
 
 /// One operand as lexed. Arrays and dictionaries are flat: the entries
@@ -24,8 +29,8 @@ enum Operand<'a> {
     Real(f64),
     /// A name's raw bytes after `/`, `#` escapes undecoded.
     Name(&'a [u8]),
-    /// A literal or hexadecimal string.
-    String,
+    /// A literal string's raw bytes, or a hexadecimal one's (true).
+    String(&'a [u8], bool),
 
     Array(u32),
     Dict,
@@ -62,8 +67,38 @@ struct State {
     stroke_alpha: f32,
     /// Clips pushed to the device while this state was current.
     clips: usize,
+    text: TextState,
     /// The dash pool's length when this state was saved, to truncate to.
     pool: usize,
+}
+
+/// The text state's parameters (ISO 32000-2 §9.3), part of the graphics
+/// state; the text and line matrices are the interpreter's.
+#[derive(Clone, Copy, Debug)]
+struct TextState {
+    /// The font, by its place among the page's read fonts.
+    font: Option<usize>,
+    size: f64,
+    char_spacing: f64,
+    word_spacing: f64,
+    /// Horizontal scaling, as a factor.
+    scale: f64,
+    leading: f64,
+    render: u8,
+    rise: f64,
+}
+
+impl TextState {
+    const INITIAL: TextState = TextState {
+        font: None,
+        size: 0.0,
+        char_spacing: 0.0,
+        word_spacing: 0.0,
+        scale: 1.0,
+        leading: 0.0,
+        render: 0,
+        rise: 0.0,
+    };
 }
 
 impl State {
@@ -80,6 +115,7 @@ impl State {
             dash_phase: 0.0,
             fill_alpha: 1.0,
             stroke_alpha: 1.0,
+            text: TextState::INITIAL,
             clips: 0,
             pool: 0,
         }
@@ -115,6 +151,10 @@ impl<'a> Document<'a> {
             start: (0.0, 0.0),
             clip: None,
             base: 0,
+            fonts: BudgetVec::new(budget)?,
+            text_matrix: Matrix::IDENTITY,
+            line_matrix: Matrix::IDENTITY,
+            shown: BudgetVec::new(budget)?,
         };
         let resources = run.doc.dict(page.resources, effort)?;
         let contents = run.doc.get(page.dict, b"Contents", effort)?;
@@ -146,6 +186,13 @@ struct Interpreter<'i, 'a> {
     /// The state stack's depth where the stream being played began: a
     /// `Q` restores no state saved before it.
     base: usize,
+    /// The page's fonts as read, each by the value that names it; none
+    /// for one this reader cannot show.
+    fonts: BudgetVec<(Value, Option<Font<'a>>)>,
+    text_matrix: Matrix,
+    line_matrix: Matrix,
+    /// A shown string's bytes, decoded.
+    shown: BudgetVec<u8>,
 }
 
 /// The top-level operands of one operator, over the flat list.
@@ -322,7 +369,8 @@ impl<'i, 'a> Interpreter<'i, 'a> {
                 Token::Int(i) => Operand::Int(i),
                 Token::Real(r) => Operand::Real(r),
                 Token::Name(raw) => Operand::Name(raw),
-                Token::Literal(_) | Token::Hex(_) => Operand::String,
+                Token::Literal(raw) => Operand::String(raw, false),
+                Token::Hex(raw) => Operand::String(raw, true),
 
                 Token::ArrayOpen | Token::DictOpen => {
                     let dict = token == Token::DictOpen;
@@ -727,32 +775,106 @@ impl<'i, 'a> Interpreter<'i, 'a> {
                 }
                 None => false,
             },
-            // Text, read past until it is drawn.
-            b"BT" | b"ET" | b"T*" => ops.len() == 0,
-            b"Tc" | b"Tw" | b"Tz" | b"TL" | b"Tr" | b"Ts" => ops.numbers::<1>().is_some(),
-            b"Td" | b"TD" => ops.numbers::<2>().is_some(),
-            b"Tm" => ops.numbers::<6>().is_some(),
-            b"Tf" => {
-                matches!(ops.get(0), Some(Operand::Name(_)))
-                    && ops.len() == 2
-                    && ops.number(1).is_some()
-            }
-            b"Tj" | b"'" | b"\"" | b"TJ" => {
-                let shown = match word {
-                    b"TJ" => ops.len() == 1 && ops.array(0).is_some(),
-                    b"\"" => {
-                        ops.len() == 3
-                            && ops.number(0).is_some()
-                            && ops.number(1).is_some()
-                            && matches!(ops.get(2), Some(Operand::String))
-                    }
-                    _ => ops.len() == 1 && matches!(ops.get(0), Some(Operand::String)),
-                };
-                if shown {
-                    self.missing.add(Missing::TEXT);
+            // Text (§6.4).
+            b"BT" => {
+                if ops.len() == 0 {
+                    self.text_matrix = Matrix::IDENTITY;
+                    self.line_matrix = Matrix::IDENTITY;
                 }
-                shown
+                ops.len() == 0
             }
+            b"ET" => ops.len() == 0,
+            b"T*" => {
+                if ops.len() == 0 {
+                    self.next_line(0.0, -self.state.text.leading);
+                }
+                ops.len() == 0
+            }
+            b"Tc" => self.set(ops.numbers::<1>(), |s, [v]| s.text.char_spacing = v),
+            b"Tw" => self.set(ops.numbers::<1>(), |s, [v]| s.text.word_spacing = v),
+            b"Tz" => self.set(ops.numbers::<1>(), |s, [v]| s.text.scale = v / 100.0),
+            b"TL" => self.set(ops.numbers::<1>(), |s, [v]| s.text.leading = v),
+            b"Ts" => self.set(ops.numbers::<1>(), |s, [v]| s.text.rise = v),
+            b"Tr" => self.set(ops.numbers::<1>(), |s, [v]| {
+                if (0.0..=7.0).contains(&v) && v == f64::from(v as u8) {
+                    s.text.render = v as u8;
+                }
+            }),
+            b"Td" | b"TD" => match ops.numbers::<2>() {
+                Some([x, y]) => {
+                    if word == b"TD" {
+                        self.state.text.leading = -y;
+                    }
+                    self.next_line(x, y);
+                    true
+                }
+                None => false,
+            },
+            b"Tm" => match ops.numbers::<6>() {
+                Some([a, b, c, d, e, f]) => {
+                    let m = Matrix { a, b, c, d, e, f };
+                    if m.is_finite() {
+                        self.text_matrix = m;
+                        self.line_matrix = m;
+                    }
+                    true
+                }
+                None => false,
+            },
+            b"Tf" => match (ops.len(), ops.get(0), ops.number(1)) {
+                (2, Some(Operand::Name(raw)), Some(size)) => {
+                    self.select_font(raw, size, resources, effort)?;
+                    true
+                }
+                _ => false,
+            },
+            b"Tj" => match (ops.len(), ops.get(0)) {
+                (1, Some(Operand::String(raw, hex))) => {
+                    self.show(raw, hex, effort)?;
+                    true
+                }
+                _ => false,
+            },
+            b"'" => match (ops.len(), ops.get(0)) {
+                (1, Some(Operand::String(raw, hex))) => {
+                    self.next_line(0.0, -self.state.text.leading);
+                    self.show(raw, hex, effort)?;
+                    true
+                }
+                _ => false,
+            },
+            b"\"" => match (ops.len(), ops.number(0), ops.number(1), ops.get(2)) {
+                (3, Some(aw), Some(ac), Some(Operand::String(raw, hex))) => {
+                    self.state.text.word_spacing = aw;
+                    self.state.text.char_spacing = ac;
+                    self.next_line(0.0, -self.state.text.leading);
+                    self.show(raw, hex, effort)?;
+                    true
+                }
+                _ => false,
+            },
+            b"TJ" => match (ops.len(), ops.array(0)) {
+                // Strings and finite numbers only: a nested array or
+                // dictionary is no operand of TJ (ISO 32000-2 Table 107).
+                (1, Some(entries))
+                    if entries.iter().all(|e| match e {
+                        Operand::String(..) | Operand::Int(_) => true,
+                        Operand::Real(r) => r.is_finite(),
+                        _ => false,
+                    }) =>
+                {
+                    for entry in entries {
+                        match *entry {
+                            Operand::String(raw, hex) => self.show(raw, hex, effort)?,
+                            Operand::Int(i) => self.adjust(i as f64),
+                            Operand::Real(r) => self.adjust(r),
+                            _ => {}
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            },
             b"d0" => ops.numbers::<2>().is_some(),
             b"d1" => ops.numbers::<6>().is_some(),
             b"sh" => {
@@ -770,6 +892,169 @@ impl<'i, 'a> Interpreter<'i, 'a> {
             _ => return Ok(false),
         };
         Ok(ok)
+    }
+
+    /// `Td`: the next line, offset from the start of this one.
+    fn next_line(&mut self, x: f64, y: f64) {
+        let m = translate(x, y).then(&self.line_matrix);
+        if m.is_finite() {
+            self.line_matrix = m;
+            self.text_matrix = m;
+        }
+    }
+
+    /// A `TJ` number: thousandths of the font size, moving back.
+    fn adjust(&mut self, n: f64) {
+        let text = &self.state.text;
+        let m = translate(-n / 1000.0 * text.size * text.scale, 0.0).then(&self.text_matrix);
+        if m.is_finite() {
+            self.text_matrix = m;
+        }
+    }
+
+    /// `Tf`: the font a resource names, at `size`.
+    fn select_font(
+        &mut self,
+        raw: &[u8],
+        size: f64,
+        resources: Option<Dict>,
+        effort: &mut Effort,
+    ) -> Result<(), Error> {
+        self.state.text.size = size;
+        self.state.text.font = None;
+        match self.resource(resources, b"Font", raw, effort)? {
+            Some(value) => self.state.text.font = self.font(value, effort)?,
+            None => self.missing.add(Missing::RESOURCE),
+        }
+        Ok(())
+    }
+
+    /// The place among the page's fonts of the font `value` names, read
+    /// the first time it is used; none past `MAX_FONTS`.
+    fn font(&mut self, value: Value, effort: &mut Effort) -> Result<Option<usize>, Error> {
+        let value = self.doc.resolve(value, effort)?;
+        effort.charge_len(self.fonts.len())?;
+        if let Some(at) = self.fonts.iter().position(|(v, _)| *v == value) {
+            return Ok(Some(at));
+        }
+        if self.fonts.len() >= MAX_FONTS {
+            self.missing.add(Missing::BOUND);
+            return Ok(None);
+        }
+        let mut cx = Context {
+            doc: &mut *self.doc,
+            budget: self.budget,
+            limit: self.limit,
+        };
+        // A font that is not one this reader shows, or does not read, is
+        // kept as none, so it is read once.
+        let font = match text::load(&mut cx, &mut *self.device, value, effort) {
+            Ok(Ok(font)) => Some(font),
+            Ok(Err(Unusable::Kind)) => None,
+            Err(error) if !error.stops() => None,
+            Err(error) => return Err(error),
+        };
+        let at = self.fonts.len();
+        self.fonts.try_push((value, font))?;
+        Ok(Some(at))
+    }
+
+    /// Shows a string: each code's glyph handed to the device and the
+    /// text matrix moved past it (ISO 32000-2 §9.4.4).
+    fn show(&mut self, raw: &[u8], hex: bool, effort: &mut Effort) -> Result<(), Error> {
+        effort.charge_len(raw.len())?;
+        self.shown.clear();
+        let mut refused = None;
+        let shown = &mut self.shown;
+        let mut put = |b: u8| {
+            if refused.is_none() {
+                if let Err(error) = shown.try_push(b) {
+                    refused = Some(error);
+                }
+            }
+        };
+        if hex {
+            decode_hex(raw, &mut put);
+        } else {
+            decode_literal(raw, &mut put);
+        }
+        if let Some(error) = refused {
+            return Err(error.into());
+        }
+        let text = self.state.text;
+        let Some(Some(font)) = text
+            .font
+            .and_then(|at| self.fonts.get(at))
+            .map(|(_, font)| font.as_ref())
+        else {
+            if !self.shown.is_empty() {
+                self.missing.add(Missing::TEXT);
+            }
+            return Ok(());
+        };
+        // An approximate font, and the modes that clip, which this reader
+        // does not yet keep.
+        if (font.approximate || text.render >= 4) && !self.shown.is_empty() {
+            self.missing.add(Missing::TEXT);
+        }
+        let fills = matches!(text.render, 0 | 2 | 4 | 6) && self.state.fill.visible;
+        let strokes = matches!(text.render, 1 | 2 | 5 | 6) && self.state.stroke.visible;
+        let fill = fills.then(|| rgba(self.state.fill, self.state.fill_alpha));
+        let (start, len) = self.state.dash;
+        let line = Line {
+            width: self.state.width,
+            cap: self.state.cap,
+            join: self.state.join,
+            miter_limit: self.state.miter_limit,
+            dash: self.pool.get(start..start + len).unwrap_or(&[]),
+            dash_phase: self.state.dash_phase,
+        };
+        let stroke = strokes.then(|| (rgba(self.state.stroke, self.state.stroke_alpha), line));
+        let size = Matrix {
+            a: text.size * text.scale,
+            b: 0.0,
+            c: 0.0,
+            d: text.size,
+            e: 0.0,
+            f: text.rise,
+        };
+        let mut tm = self.text_matrix;
+        effort.charge_len(self.shown.len())?;
+        for &code in self.shown.iter() {
+            let c = usize::from(code);
+            let em = size.then(&tm);
+            let source = match &font.program {
+                Some(program) => GlyphSource::TrueType {
+                    program: program.bytes(),
+                    glyph: font.glyphs.get(c).copied().unwrap_or(0),
+                },
+                None => GlyphSource::Face {
+                    face: font.face,
+                    scalar: font.scalars.get(c).copied().flatten(),
+                },
+            };
+            if em.is_finite() {
+                self.device.glyph(&Glyph {
+                    source,
+                    text: font.texts.get(c).map_or("", |t| t.as_str()),
+                    em,
+                    ctm: self.state.ctm,
+                    fill,
+                    stroke,
+                })?;
+            }
+            // The glyph's width, then the spacing, a word's only after a
+            // single-byte space.
+            let w0 = font.widths.get(c).copied().unwrap_or(0.0) / 1000.0;
+            let word = if code == b' ' { text.word_spacing } else { 0.0 };
+            let tx = (w0 * text.size + text.char_spacing + word) * text.scale;
+            let next = translate(tx, 0.0).then(&tm);
+            if next.is_finite() {
+                tm = next;
+            }
+        }
+        self.text_matrix = tm;
+        Ok(())
     }
 
     fn set<const N: usize>(
@@ -915,6 +1200,17 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         let dash = self.doc.get(dict, b"D", effort)?;
         if let Object::Array(pair) = self.doc.object(dash) {
             self.ext_dash(pair, effort)?;
+        }
+        // `/Font [font size]`, as `Tf` sets them.
+        let font = self.doc.get(dict, b"Font", effort)?;
+        if let Object::Array(pair) = self.doc.object(font) {
+            if let (Some(font), Some(size)) = (pair.get(0), pair.get(1)) {
+                let size = self.doc.resolve(size, effort)?;
+                if let Some(size) = self.doc.number(size).filter(|s| s.is_finite()) {
+                    self.state.text.size = size;
+                    self.state.text.font = self.font(font, effort)?;
+                }
+            }
         }
         let mask = self.doc.get(dict, b"SMask", effort)?;
         if !matches!(self.doc.object(mask), Object::Null | Object::Name(b"None")) {
@@ -1422,4 +1718,12 @@ fn cmyk([c, m, y, k]: [f64; 4]) -> [f32; 3] {
 fn rgba(paint: Paint, alpha: f32) -> Rgba {
     let [r, g, b] = paint.rgb;
     Rgba { r, g, b, a: alpha }
+}
+
+fn translate(x: f64, y: f64) -> Matrix {
+    Matrix {
+        e: x,
+        f: y,
+        ..Matrix::IDENTITY
+    }
 }
