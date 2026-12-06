@@ -62,7 +62,8 @@ impl Account {
     }
 
     pub(crate) fn delete(&self) -> io::Result<()> {
-        Root::default().delete(Slot::parse(&self.name)?)
+        let admission = td_alloc::Alloc::UNLIMITED;
+        Root::default().delete(&admission, Slot::parse(&self.name)?, &mut Vec::new())
     }
 
     pub(crate) fn describe(
@@ -106,19 +107,49 @@ fn home() -> io::Result<PathBuf> {
 }
 
 trait Service {
-    fn status(&self, slot: Slot<'_>) -> io::Result<Status>;
-    fn create(&self, slot: Slot<'_>) -> io::Result<Created>;
-    fn delete(&self, slot: Slot<'_>) -> io::Result<()>;
+    fn status(
+        &self,
+        admission: &impl td_alloc::Reservations,
+        slot: Slot<'_>,
+        reply: &mut Vec<u8>,
+    ) -> io::Result<Status>;
+    fn create(
+        &self,
+        admission: &impl td_alloc::Reservations,
+        slot: Slot<'_>,
+        reply: &mut Vec<u8>,
+    ) -> io::Result<Created>;
+    fn delete(
+        &self,
+        admission: &impl td_alloc::Reservations,
+        slot: Slot<'_>,
+        reply: &mut Vec<u8>,
+    ) -> io::Result<()>;
 }
 impl Service for Root<'_> {
-    fn status(&self, slot: Slot<'_>) -> io::Result<Status> {
-        self.status(slot)
+    fn status(
+        &self,
+        admission: &impl td_alloc::Reservations,
+        slot: Slot<'_>,
+        reply: &mut Vec<u8>,
+    ) -> io::Result<Status> {
+        self.status(admission, slot, reply)
     }
-    fn create(&self, slot: Slot<'_>) -> io::Result<Created> {
-        self.create(slot)
+    fn create(
+        &self,
+        admission: &impl td_alloc::Reservations,
+        slot: Slot<'_>,
+        reply: &mut Vec<u8>,
+    ) -> io::Result<Created> {
+        self.create(admission, slot, reply)
     }
-    fn delete(&self, slot: Slot<'_>) -> io::Result<()> {
-        self.delete(slot)
+    fn delete(
+        &self,
+        admission: &impl td_alloc::Reservations,
+        slot: Slot<'_>,
+        reply: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        self.delete(admission, slot, reply)
     }
 }
 
@@ -171,7 +202,9 @@ pub(crate) fn review<'a>(
     protected: impl IntoIterator<Item = &'a Path>,
 ) -> Result<(PathBuf, File, Account), String> {
     let home = home().map_err(error)?;
-    let (root, held, name) = review_in(&home, &Root::default(), protected).map_err(error)?;
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let (root, held, name) =
+        review_in(&admission, &home, &Root::default(), protected).map_err(error)?;
     Ok((root, held, Account { name, home }))
 }
 
@@ -187,6 +220,7 @@ fn review_storage_in(home: &Path) -> io::Result<[PathBuf; 2]> {
 }
 
 fn review_in<'a>(
+    admission: &impl td_alloc::Reservations,
     home: &Path,
     service: &impl Service,
     protected: impl IntoIterator<Item = &'a Path>,
@@ -207,6 +241,7 @@ fn review_in<'a>(
             "review state must use its canonical home paths",
         ));
     }
+    let mut reply = Vec::new();
     for n in 1..=crate::workload_accounts::REVIEW_SLOTS {
         let name =
             td_alloc::format(format_args!("review-{n}")).map_err(|_| io::ErrorKind::OutOfMemory)?;
@@ -218,10 +253,10 @@ fn review_in<'a>(
         }
         let root = joined(&runs, &name)?;
         let slot = Slot::parse(&name)?;
-        service.delete(slot)?;
+        service.delete(admission, slot, &mut reply)?;
         crate::workspace::remove_tree(&root)?;
         td_fs::private_dir(&root)?;
-        if service.create(slot)? == Created::Held {
+        if service.create(admission, slot, &mut reply)? == Created::Held {
             return Err(io::Error::other(
                 "review slot changed while it was reserved",
             ));
@@ -274,12 +309,18 @@ fn owner(state: &StateDir, id: &Id) -> io::Result<PathBuf> {
     )
 }
 
-fn acquire(pool: &Path, owner: &Path, service: &impl Service) -> io::Result<String> {
+fn acquire(
+    admission: &impl td_alloc::Reservations,
+    pool: &Path,
+    owner: &Path,
+    service: &impl Service,
+) -> io::Result<String> {
     let bytes = owner.as_os_str().as_bytes();
     if bytes.len() > 4096 {
         return Err(io::Error::other("workspace owner path exceeds 4096 bytes"));
     }
     let _lock = lock(pool)?;
+    let mut reply = Vec::new();
     // Find an existing reservation before considering any free slot.
     let mut ours = None;
     for n in 1..=COUNT {
@@ -295,10 +336,10 @@ fn acquire(pool: &Path, owner: &Path, service: &impl Service) -> io::Result<Stri
     }
     if let Some(name) = ours {
         let slot = Slot::parse(&name)?;
-        match service.status(slot)? {
+        match service.status(admission, slot, &mut reply)? {
             Status::Held(_) => {} // Its own persistent home and scratch.
             Status::Absent | Status::Free(_) => {
-                service.create(slot)?;
+                service.create(admission, slot, &mut reply)?;
             }
         }
         return Ok(name);
@@ -310,14 +351,17 @@ fn acquire(pool: &Path, owner: &Path, service: &impl Service) -> io::Result<Stri
             continue;
         }
         let slot = Slot::parse(&name)?;
-        if matches!(service.status(slot)?, Status::Held(_)) {
+        if matches!(
+            service.status(admission, slot, &mut reply)?,
+            Status::Held(_)
+        ) {
             continue;
         }
         // Reserve durably BEFORE root creates anything. A crash resumes
         // this owner; neither another state directory nor a new process
         // can take its still-empty account between creation and launch.
         td_fs::replace(&path, bytes, 0o600)?;
-        match service.create(slot)? {
+        match service.create(admission, slot, &mut reply)? {
             Created::Ready(_) => return Ok(name),
             Created::Held => {
                 return Err(io::Error::other(
@@ -339,9 +383,11 @@ pub fn ensure(state: &StateDir, id: &Id) -> Result<Option<Account>, String> {
     let pool = joined(&home, POOL).map_err(error)?;
     let owner = owner(state, id).map_err(error)?;
     let service = Root::default();
-    let name = acquire(&pool, &owner, &service).map_err(error)?;
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let name = acquire(&admission, &pool, &owner, &service).map_err(error)?;
     let account = Account { name, home };
     initialize(
+        &admission,
         &pool,
         &owner,
         account.name(),
@@ -367,6 +413,7 @@ fn ready(pool: &Path, name: &str) -> io::Result<PathBuf> {
 }
 
 fn initialize(
+    admission: &impl td_alloc::Reservations,
     pool: &Path,
     owner: &Path,
     name: &str,
@@ -385,10 +432,11 @@ fn initialize(
         return finish();
     }
     let slot = Slot::parse(name)?;
+    let mut reply = Vec::new();
     // No entry is launched before this receipt. A crashed partial import
     // must start from an empty account; never merge it with a retry.
-    service.delete(slot)?;
-    if service.create(slot)? == Created::Held {
+    service.delete(admission, slot, &mut reply)?;
+    if service.create(admission, slot, &mut reply)? == Created::Held {
         return Err(io::Error::other(
             "workspace account was occupied during initialization",
         ));
@@ -398,18 +446,24 @@ fn initialize(
     finish()
 }
 
-fn release(pool: &Path, owner: &Path, service: &impl Service) -> io::Result<()> {
+fn release(
+    admission: &impl td_alloc::Reservations,
+    pool: &Path,
+    owner: &Path,
+    service: &impl Service,
+) -> io::Result<()> {
     if !pool.try_exists()? {
         return Ok(());
     }
     let _lock = lock(pool)?;
+    let mut reply = Vec::new();
     for n in 1..=COUNT {
         let name = name(n)?;
         let path = joined(pool, &name)?;
         if claim(&path, owner)? == Some(true) {
             // Retain the reservation on refusal or a crash. A deleted
             // conversation's tombstone retries this before removing it.
-            service.delete(Slot::parse(&name)?)?;
+            service.delete(admission, Slot::parse(&name)?, &mut reply)?;
             match fs::remove_file(ready(pool, &name)?) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -426,7 +480,9 @@ pub fn delete(state: &StateDir, id: &Id) -> Result<(), String> {
     if !product().map_err(error)? {
         return Ok(());
     }
+    let admission = td_alloc::Alloc::UNLIMITED;
     release(
+        &admission,
         &joined(&home().map_err(error)?, POOL).map_err(error)?,
         &owner(state, id).map_err(error)?,
         &Root::default(),
@@ -437,6 +493,7 @@ pub fn delete(state: &StateDir, id: &Id) -> Result<(), String> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use super::*;
     use std::cell::RefCell;
     #[derive(Default)]
@@ -446,21 +503,36 @@ mod tests {
         fail: std::cell::Cell<bool>,
     }
     impl Service for Fake {
-        fn status(&self, slot: Slot<'_>) -> io::Result<Status> {
+        fn status(
+            &self,
+            _: &impl td_alloc::Reservations,
+            slot: Slot<'_>,
+            _: &mut Vec<u8>,
+        ) -> io::Result<Status> {
             Ok(if self.held.borrow().iter().any(|n| n == slot.name()) {
                 Status::Held(98304)
             } else {
                 Status::Free(98304)
             })
         }
-        fn create(&self, slot: Slot<'_>) -> io::Result<Created> {
+        fn create(
+            &self,
+            _: &impl td_alloc::Reservations,
+            slot: Slot<'_>,
+            _: &mut Vec<u8>,
+        ) -> io::Result<Created> {
             if self.fail.get() {
                 return Err(io::Error::other("root unavailable"));
             }
             self.held.borrow_mut().push(slot.name().into());
             Ok(Created::Ready(98304))
         }
-        fn delete(&self, slot: Slot<'_>) -> io::Result<()> {
+        fn delete(
+            &self,
+            _: &impl td_alloc::Reservations,
+            slot: Slot<'_>,
+            _: &mut Vec<u8>,
+        ) -> io::Result<()> {
             if self.fail.get() {
                 return Err(io::Error::other("still running"));
             }
@@ -473,7 +545,7 @@ mod tests {
     fn review_leases_exclude_live_runs_and_reset_abandoned_state_before_reuse() {
         let home = td_fs::TempDir::new("review-slots").unwrap();
         let service = Fake::default();
-        let acquire = || review_in(home.path(), &service, std::iter::empty());
+        let acquire = || review_in(&UNLIMITED, home.path(), &service, std::iter::empty());
         let (first, held, name) = acquire().unwrap();
         assert_eq!(name, "review-1");
         fs::write(first.join("old"), "private review data").unwrap();
@@ -505,11 +577,11 @@ mod tests {
         let service = Fake::default();
         let mut leases = Vec::new();
         for n in 1..=crate::workload_accounts::REVIEW_SLOTS {
-            let (_, held, name) = review_in(home.path(), &service, []).unwrap();
+            let (_, held, name) = review_in(&UNLIMITED, home.path(), &service, []).unwrap();
             assert_eq!(name, format!("review-{n}"));
             leases.push(held);
         }
-        assert!(review_in(home.path(), &service, [])
+        assert!(review_in(&UNLIMITED, home.path(), &service, [])
             .unwrap_err()
             .to_string()
             .contains("64"));
@@ -518,12 +590,12 @@ mod tests {
         fs::create_dir(&sensitive).unwrap();
         fs::write(sensitive.join("key"), "keep").unwrap();
         let calls = service.deleted.borrow().len();
-        assert!(review_in(home.path(), &service, [sensitive.as_path()]).is_err());
+        assert!(review_in(&UNLIMITED, home.path(), &service, [sensitive.as_path()]).is_err());
         assert_eq!(service.deleted.borrow().len(), calls);
         assert_eq!(fs::read(sensitive.join("key")).unwrap(), b"keep");
         let other = td_fs::TempDir::new("review-slot-alias").unwrap();
         std::os::unix::fs::symlink(home.path(), other.join(".local")).unwrap();
-        assert!(review_in(other.path(), &service, []).is_err());
+        assert!(review_in(&UNLIMITED, other.path(), &service, []).is_err());
         assert_eq!(service.deleted.borrow().len(), calls);
     }
 
@@ -531,20 +603,20 @@ mod tests {
     fn review_lock_refuses_links_and_shared_permissions() {
         let home = td_fs::TempDir::new("review-slot-lock").unwrap();
         let service = Fake::default();
-        let (_, held, _) = review_in(home.path(), &service, []).unwrap();
+        let (_, held, _) = review_in(&UNLIMITED, home.path(), &service, []).unwrap();
         drop(held);
         let lock = home.join(".local/state/td-agent/review-slots/review-1");
         let copy = home.join("linked");
         fs::hard_link(&lock, &copy).unwrap();
-        assert!(review_in(home.path(), &service, []).is_err());
+        assert!(review_in(&UNLIMITED, home.path(), &service, []).is_err());
         fs::remove_file(&copy).unwrap();
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(review_in(home.path(), &service, []).is_err());
+        assert!(review_in(&UNLIMITED, home.path(), &service, []).is_err());
         fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
         fs::remove_file(&lock).unwrap();
         std::os::unix::fs::symlink(&copy, &lock).unwrap();
-        assert!(review_in(home.path(), &service, []).is_err());
+        assert!(review_in(&UNLIMITED, home.path(), &service, []).is_err());
     }
 
     #[test]
@@ -553,8 +625,9 @@ mod tests {
         let pool = dir.path().join("pool");
         let owner = Path::new("/state/conversations/one");
         let service = Fake::default();
-        let name = acquire(&pool, owner, &service).unwrap();
+        let name = acquire(&UNLIMITED, &pool, owner, &service).unwrap();
         assert!(initialize(
+            &UNLIMITED,
             &pool,
             owner,
             &name,
@@ -564,6 +637,7 @@ mod tests {
         )
         .is_err());
         assert!(initialize(
+            &UNLIMITED,
             &pool,
             owner,
             &name,
@@ -573,6 +647,7 @@ mod tests {
         )
         .is_err());
         initialize(
+            &UNLIMITED,
             &pool,
             owner,
             &name,
@@ -582,7 +657,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(service.deleted.borrow().len(), 2);
-        release(&pool, owner, &service).unwrap();
+        release(&UNLIMITED, &pool, owner, &service).unwrap();
         assert!(!ready(&pool, &name).unwrap().exists());
     }
     #[test]
@@ -592,27 +667,69 @@ mod tests {
         let service = Fake::default();
         service.held.borrow_mut().push("agent-1".into());
         service.fail.set(true);
-        assert!(acquire(&pool, Path::new("/a/conversations/one"), &service).is_err());
+        assert!(acquire(
+            &UNLIMITED,
+            &pool,
+            Path::new("/a/conversations/one"),
+            &service
+        )
+        .is_err());
         service.fail.set(false);
         assert_eq!(
-            acquire(&pool, Path::new("/a/conversations/one"), &service).unwrap(),
+            acquire(
+                &UNLIMITED,
+                &pool,
+                Path::new("/a/conversations/one"),
+                &service
+            )
+            .unwrap(),
             "agent-2"
         );
         assert_eq!(
-            acquire(&pool, Path::new("/b/conversations/one"), &service).unwrap(),
+            acquire(
+                &UNLIMITED,
+                &pool,
+                Path::new("/b/conversations/one"),
+                &service
+            )
+            .unwrap(),
             "agent-3"
         );
         assert_eq!(
-            acquire(&pool, Path::new("/a/conversations/one"), &service).unwrap(),
+            acquire(
+                &UNLIMITED,
+                &pool,
+                Path::new("/a/conversations/one"),
+                &service
+            )
+            .unwrap(),
             "agent-2"
         );
         service.fail.set(true);
-        assert!(release(&pool, Path::new("/a/conversations/one"), &service).is_err());
+        assert!(release(
+            &UNLIMITED,
+            &pool,
+            Path::new("/a/conversations/one"),
+            &service
+        )
+        .is_err());
         assert!(pool.join("agent-2").exists());
         service.fail.set(false);
-        release(&pool, Path::new("/a/conversations/one"), &service).unwrap();
+        release(
+            &UNLIMITED,
+            &pool,
+            Path::new("/a/conversations/one"),
+            &service,
+        )
+        .unwrap();
         assert_eq!(
-            acquire(&pool, Path::new("/c/conversations/new"), &service).unwrap(),
+            acquire(
+                &UNLIMITED,
+                &pool,
+                Path::new("/c/conversations/new"),
+                &service
+            )
+            .unwrap(),
             "agent-2"
         );
         assert_eq!(*service.deleted.borrow(), ["agent-2"]);
@@ -623,12 +740,12 @@ mod tests {
         let pool = dir.path().join("pool");
         let service = Fake::default();
         let owner = Path::new("/state/conversations/one");
-        acquire(&pool, owner, &service).unwrap();
+        acquire(&UNLIMITED, &pool, owner, &service).unwrap();
         td_fs::replace(&pool.join("agent-2"), b"", 0o600).unwrap();
-        assert!(acquire(&pool, owner, &service).is_err());
+        assert!(acquire(&UNLIMITED, &pool, owner, &service).is_err());
         fs::remove_file(pool.join("agent-2")).unwrap();
         std::os::unix::fs::symlink(pool.join("agent-1"), pool.join("agent-2")).unwrap();
-        assert!(acquire(&pool, owner, &service).is_err());
+        assert!(acquire(&UNLIMITED, &pool, owner, &service).is_err());
         assert!(service.deleted.borrow().is_empty());
     }
 }

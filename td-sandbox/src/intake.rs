@@ -3,17 +3,19 @@
 //! one answer, `ok` with what it found or did, or `refused` and why. A
 //! launch's `ok` hands the connection on to the relay.
 
+use crate::refused;
 use crate::workload_accounts::KVM_REQUEST_PREFIX;
-use crate::{refused, text};
+use std::io;
 #[cfg(test)]
-use std::io::Read;
-use std::io::{self, Write};
+use std::io::{Read, Write};
 
 use std::path::Path;
 #[cfg(test)]
 use std::time::Duration;
 
-pub use crate::workspace_intake::{lasting, shown, Answer, Intake, DELETED, EXISTS, LOG};
+pub use crate::workspace_intake::{
+    accepted, lasting, query_name, Answer, Intake, DELETED, EXISTS, LOG,
+};
 pub type Root<'a> = crate::workspace_intake::Root<
     'a,
     { MAX_REQUEST + KVM_REQUEST_PREFIX.len() + crate::sandbox_layout::MAX_BYTES + 16 },
@@ -101,11 +103,6 @@ pub fn launch_request(
         td_alloc::push_str_in(admission, &mut request, part).map_err(refused)?;
     }
     Ok(request)
-}
-
-/// `create NAME`, `delete NAME` or `status NAME`.
-pub fn simple(verb: &str, name: &str) -> io::Result<String> {
-    text(format_args!("{verb} {name}\n"))
 }
 
 /// `grant NAME ro|rw PATH`, PATH relative to the human's home.
@@ -198,37 +195,6 @@ pub fn query_grants<'a>(
         admission,
         query_name(admission, root, "grants", name, reply)?,
     )?)
-}
-
-/// Named create, status and grants queries all fit the same six-byte verb slot.
-pub fn query_name<'a>(
-    admission: &impl td_alloc::Reservations,
-    intake: &impl Intake,
-    verb: &str,
-    name: &str,
-    reply: &'a mut Vec<u8>,
-) -> io::Result<Answer<&'a str>> {
-    let mut buffer = [0; "grants \n".len() + crate::workload_accounts::MAX_NAME_BYTES];
-    let mut line = io::Cursor::new(buffer.as_mut_slice());
-    writeln!(line, "{verb} {name}")?;
-    let len = line.position() as usize;
-    let bytes = buffer.get(..len).ok_or(io::ErrorKind::InvalidData)?;
-    intake.ask_into(
-        admission,
-        std::str::from_utf8(bytes).map_err(io::Error::other)?,
-        reply,
-    )
-}
-
-pub fn accepted<'a>(
-    admission: &impl td_alloc::Reservations,
-    answer: Answer<&'a str>,
-) -> io::Result<&'a str> {
-    match answer {
-        Answer::Ok(rest) => Ok(rest),
-        Answer::Refused(reason) => Err(td_alloc::string_in(admission, shown(reason))
-            .map_or_else(|_| io::ErrorKind::Other.into(), io::Error::other)),
-    }
 }
 
 pub struct GrantRows<'a> {
@@ -372,8 +338,6 @@ mod tests {
             false
         )
         .is_err());
-        assert_eq!(simple("create", "default")?, "create default\n");
-        assert_eq!(simple("delete", "default")?, "delete default\n");
         assert_eq!(
             grant(&UNLIMITED, "default", true, "src/my project")?,
             "grant default rw src/my project\n"
@@ -647,7 +611,9 @@ mod tests {
             socket: &dir.join("absent"),
             patience: Duration::ZERO,
         };
-        let error = missing.ask("create x\n").err().map(|e| e.to_string());
+        let error = query_name(&UNLIMITED, &missing, "create", "x", &mut Vec::new())
+            .err()
+            .map(|e| e.to_string());
         assert!(error.unwrap_or_default().contains("workspace-intake"));
         Ok(())
     }

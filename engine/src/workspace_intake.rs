@@ -9,9 +9,6 @@ use std::time::{Duration, Instant};
 fn refused<E>(_: E) -> io::Error {
     io::ErrorKind::OutOfMemory.into()
 }
-fn owned(value: &str) -> io::Result<String> {
-    td_alloc::string(value).map_err(refused)
-}
 
 /// Encode a launch command line, reserving room within the same wire limit for its trailer.
 pub(crate) fn command_line(
@@ -93,30 +90,39 @@ pub fn shown(reason: &str) -> &str {
 
 /// An answer: `ok` and what follows it, or the reason root refused.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Answer<T = String> {
-    Ok(T),
-    Refused(T),
+pub enum Answer<'a> {
+    Ok(&'a str),
+    Refused(&'a str),
 }
 
-impl Answer {
-    /// What followed `ok`, or the refusal as an error.
-    pub fn accepted(self) -> io::Result<String> {
-        match self {
-            Self::Ok(rest) => Ok(rest),
-            Self::Refused(reason) => Err(io::Error::other(shown(&reason))),
-        }
+pub fn accepted<'a>(
+    admission: &impl td_alloc::Reservations,
+    answer: Answer<'a>,
+) -> io::Result<&'a str> {
+    match answer {
+        Answer::Ok(rest) => Ok(rest),
+        Answer::Refused(reason) => Err(refusal(admission, reason)),
     }
 }
 
-/// Known launch diagnostics need no owned text.
+fn refusal(admission: &impl td_alloc::Reservations, reason: &str) -> io::Error {
+    match shown(reason) {
+        DELETED => io::Error::other(IntakeError::Deleted),
+        EXISTS => io::Error::other(IntakeError::Exists),
+        other => td_alloc::string_in(admission, other)
+            .map_or_else(|_| io::ErrorKind::Other.into(), io::Error::other),
+    }
+}
+
+/// Known intake diagnostics need no owned text.
 #[derive(Debug)]
-enum LaunchError {
+enum IntakeError {
     Closed,
     Deleted,
     Exists,
 }
 
-impl std::fmt::Display for LaunchError {
+impl std::fmt::Display for IntakeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Closed => write!(
@@ -129,7 +135,7 @@ impl std::fmt::Display for LaunchError {
     }
 }
 
-impl std::error::Error for LaunchError {}
+impl std::error::Error for IntakeError {}
 
 /// Root's intake as td-sandbox asks it, or a stand-in in the tests.
 pub trait Intake {
@@ -139,15 +145,27 @@ pub trait Intake {
         admission: &impl td_alloc::Reservations,
         line: &str,
         answer: &'a mut Vec<u8>,
-    ) -> io::Result<Answer<&'a str>>;
+    ) -> io::Result<Answer<'a>>;
+}
 
-    fn ask(&self, line: &str) -> io::Result<Answer> {
-        let mut storage = Vec::new();
-        match self.ask_into(&td_alloc::ScopedReservations, line, &mut storage)? {
-            Answer::Ok(rest) => Ok(Answer::Ok(owned(rest)?)),
-            Answer::Refused(reason) => Ok(Answer::Refused(owned(reason)?)),
-        }
-    }
+/// Send a name-only sandbox or workspace slot request from fixed storage.
+pub fn query_name<'a>(
+    admission: &impl td_alloc::Reservations,
+    intake: &impl Intake,
+    verb: &str,
+    name: &str,
+    reply: &'a mut Vec<u8>,
+) -> io::Result<Answer<'a>> {
+    let mut buffer = [0; "workspace delete \n".len() + crate::workload_accounts::MAX_NAME_BYTES];
+    let mut line = io::Cursor::new(buffer.as_mut_slice());
+    writeln!(line, "{verb} {name}")?;
+    let len = line.position() as usize;
+    let bytes = buffer.get(..len).ok_or(io::ErrorKind::InvalidData)?;
+    intake.ask_into(
+        admission,
+        std::str::from_utf8(bytes).map_err(io::Error::other)?,
+        reply,
+    )
 }
 
 /// The intake at a socket path.
@@ -217,7 +235,7 @@ impl<const MAX_REQUEST: usize> Root<'_, MAX_REQUEST> {
                 Ok(0) => {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
-                        LaunchError::Closed,
+                        IntakeError::Closed,
                     ))
                 }
                 Ok(_) => {
@@ -234,12 +252,7 @@ impl<const MAX_REQUEST: usize> Root<'_, MAX_REQUEST> {
         match fields(answer.get(..used).ok_or_else(amiss)?)? {
             Answer::Ok("") => Ok(stream),
             Answer::Ok(_) => Err(amiss()),
-            Answer::Refused(reason) => Err(match shown(reason) {
-                DELETED => io::Error::other(LaunchError::Deleted),
-                EXISTS => io::Error::other(LaunchError::Exists),
-                other => td_alloc::string_in(admission, other)
-                    .map_or_else(|_| io::ErrorKind::Other.into(), io::Error::other),
-            }),
+            Answer::Refused(reason) => Err(refusal(admission, reason)),
         }
     }
 }
@@ -271,7 +284,7 @@ impl<const MAX_REQUEST: usize> Intake for Root<'_, MAX_REQUEST> {
         admission: &impl td_alloc::Reservations,
         line: &str,
         answer: &'a mut Vec<u8>,
-    ) -> io::Result<Answer<&'a str>> {
+    ) -> io::Result<Answer<'a>> {
         reserve_reply(admission, answer)?;
         let mut stream = self.connect(admission)?;
         send::<MAX_REQUEST>(&mut stream, line)?;
@@ -311,7 +324,7 @@ fn amiss() -> io::Error {
     io::Error::other("root's workspace intake answered amiss")
 }
 
-pub(crate) fn fields(answer: &[u8]) -> io::Result<Answer<&str>> {
+pub(crate) fn fields(answer: &[u8]) -> io::Result<Answer<'_>> {
     let text = std::str::from_utf8(answer).map_err(|_| amiss())?;
     if let Some(reason) = text
         .strip_prefix("refused ")
@@ -504,6 +517,23 @@ mod tests {
     }
 
     #[test]
+    fn known_refusals_survive_an_exhausted_reply_allowance() -> io::Result<()> {
+        let denied = td_alloc::Alloc::new(0);
+        for (wire, expected) in [("deleted", DELETED), ("final: exists", EXISTS)] {
+            let error = accepted(&denied, Answer::Refused(wire))
+                .err()
+                .ok_or_else(amiss)?;
+            assert_eq!(error.to_string(), expected);
+        }
+        let error = accepted(&denied, Answer::Refused("unknown"))
+            .err()
+            .ok_or_else(amiss)?;
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(error.get_ref().is_none());
+        Ok(())
+    }
+
+    #[test]
     fn answer_storage_and_request_sizes_are_bounded() -> io::Result<()> {
         let dir = td_fs::TempDir::new("workspace-answer")?;
         let path = dir.join("socket");
@@ -518,7 +548,9 @@ mod tests {
             stream.read_exact(&mut request)?;
             stream.write_all(&vec![b'x'; MAX_ANSWER + 1])
         });
-        assert!(root.ask("x\n").is_err());
+        assert!(root
+            .ask_into(&td_alloc::Alloc::new(1), "x\n", &mut Vec::new())
+            .is_err());
         server
             .join()
             .map_err(|_| io::Error::other("server panicked"))??;

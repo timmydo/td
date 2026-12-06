@@ -4464,6 +4464,12 @@ on failure so a retry resumes it. A restarted conversation reuses its own
 held account. Unclaimed held accounts are never inherited or emptied. Pool
 exhaustion refuses; no directory's absence silently frees a reservation.
 
+Conversation and review operations supply the allocation policy for their
+slot intake requests. A name-only request fits in fixed storage. The
+transport reserves the bounded reply before dispatch. Each pool scan or
+reset reuses one reply buffer across its requests, including the held-slot
+response to creation. Known refusal words survive diagnostic exhaustion.
+
 Before any tools start, initialization records `ready-agent-N` in the
 locked pool. A missing receipt means the account has never been exposed:
 root empties and recreates it before retrying a partial initialization.

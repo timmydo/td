@@ -123,7 +123,9 @@ sandbox, so a lost record never costs a sandbox its files or grants.
   grants expose host files there. Other files, including dotfiles, use
   the same private storage across launches and location changes.
   `home NAME private` restores the default account path.
-- `network NAME off|host` sets the network row.
+- `network NAME off|host` sets the network row. The command opens the
+  profile and prepares the request and reply under its allocation policy.
+  The writer acknowledges a changed or unchanged row.
 - `device NAME kvm on|off` selects the KVM device for new sessions.
   The primary's launch request asks root to provision it. Root refuses the
   launch if the desktop KVM device is unavailable. All processes in a
@@ -131,7 +133,9 @@ sandbox, so a lost record never costs a sandbox its files or grants.
   it off takes effect at the next launch. Running sessions keep their
   existing device until they end.
 - `runtime NAME RUNTIME|native|native-glibc` changes the record alone.
-- `delete NAME` asks root to `delete`, then removes the record. Root
+- `delete NAME` reserves the bounded reply before taking the record for
+  removal. It holds the lock through root's empty `ok` acknowledgement,
+  then removes the record. A refusal or malformed reply keeps it. Root
   refuses while a shell or command of the sandbox runs or its grants are
   being read or changed; the client's lock refuses while its own session
   does. A record that cannot be read, a crash's half-written one, is

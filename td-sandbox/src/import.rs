@@ -493,7 +493,7 @@ mod tests {
             admission: &impl td_alloc::Reservations,
             line: &str,
             reply: &'a mut Vec<u8>,
-        ) -> io::Result<Answer<&'a str>> {
+        ) -> io::Result<Answer<'a>> {
             crate::workspace_intake::reserve_reply(admission, reply)?;
             if self.lost.borrow().is_some_and(|lost| line == lost) {
                 self.lost.replace(None);
@@ -749,7 +749,7 @@ mod tests {
                 _admission: &impl td_alloc::Reservations,
                 line: &str,
                 _reply: &'a mut Vec<u8>,
-            ) -> io::Result<Answer<&'a str>> {
+            ) -> io::Result<Answer<'a>> {
                 if line == "create default\n" {
                     assert!(matches!(
                         fs::File::open(self.1)?.try_lock(),

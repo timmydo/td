@@ -9,7 +9,9 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use td_alloc::{Reservations, ScopedReservations};
+use td_alloc::Reservations;
+#[cfg(test)]
+use td_alloc::ScopedReservations;
 
 /// A record's first line.
 const RECORD_FORMAT: &str = "td-sandbox-profile-v1";
@@ -309,6 +311,7 @@ impl Profile {
     }
 
     /// The record of `name`, unlocked, to show.
+    #[cfg(test)]
     pub fn read(profiles: &Path, name_: &str) -> io::Result<Self> {
         Self::load(&ScopedReservations, profiles, name_, None)
     }

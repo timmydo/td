@@ -80,11 +80,6 @@ pub(crate) fn refused<E>(_: E) -> io::Error {
     io::ErrorKind::OutOfMemory.into()
 }
 
-/// Text formatted into fallibly grown storage.
-pub(crate) fn text(args: fmt::Arguments<'_>) -> io::Result<String> {
-    td_alloc::format(args).map_err(refused)
-}
-
 /// An error saying what `args` formats, or, its text refused, the
 /// refusal.
 fn failure_with(admission: &impl td_alloc::Reservations, args: fmt::Arguments<'_>) -> io::Error {
@@ -186,10 +181,6 @@ fn ask_create(
 }
 
 /// Root's refusals by their words, told as what the human can do.
-fn explain(name: &str, e: io::Error) -> io::Error {
-    explain_in(&td_alloc::ScopedReservations, name, e)
-}
-
 fn explain_in(admission: &impl td_alloc::Reservations, name: &str, e: io::Error) -> io::Error {
     // The intake's two refusal words fit in eight bytes.
     let mut word = [0; 8];
@@ -586,6 +577,44 @@ fn session(
     )
 }
 
+fn set_network(
+    admission: &impl td_alloc::Reservations,
+    profiles: &Path,
+    name: &str,
+    host: bool,
+    root: &impl Intake,
+    reply: &mut Vec<u8>,
+) -> io::Result<()> {
+    state::Profile::load(admission, profiles, name, None)?;
+    let request = intake::network(admission, name, host)?;
+    let answer = root.ask_into(admission, &request, reply)?;
+    match intake::accepted(admission, answer).map_err(|e| explain_in(admission, name, e))? {
+        "changed\n" | "unchanged\n" => Ok(()),
+        _ => Err(io::Error::other("unexpected network reply")),
+    }
+}
+
+fn delete(
+    admission: &impl td_alloc::Reservations,
+    profiles: &Path,
+    name: &str,
+    root: &impl Intake,
+    reply: &mut Vec<u8>,
+) -> io::Result<()> {
+    // Root can hold an account even when its local record is absent or broken.
+    state::name(name)?;
+    workspace_intake::reserve_reply(admission, reply)?;
+    let record = state::removal(admission, profiles, name)?;
+    let answer = intake::query_name(admission, root, "delete", name, reply)?;
+    if !intake::accepted(admission, answer)?.is_empty() {
+        return Err(io::Error::other("unexpected delete reply"));
+    }
+    if let Some(record) = record {
+        record.remove()?;
+    }
+    Ok(())
+}
+
 fn set_runtime(
     admission: &impl td_alloc::Reservations,
     profiles: &Path,
@@ -759,10 +788,7 @@ fn run() -> io::Result<u8> {
                 _ => return Err(error(HELP)),
             };
             end(&mut args)?;
-            state::Profile::read(&profiles, &name)?;
-            root.ask(&intake::network(&admission, &name, host)?)?
-                .accepted()
-                .map_err(|e| explain(&name, e))?;
+            set_network(&admission, &profiles, &name, host, &root, &mut reply)?;
         }
         "device" => {
             if word(args.next())? != "kvm" {
@@ -860,13 +886,7 @@ fn run() -> io::Result<u8> {
         }
         "delete" => {
             end(&mut args)?;
-            // Readable or not, or absent, as for a sandbox root holds
-            // whose record was lost: root deletes it all the same.
-            let record = state::removal(&admission, &profiles, &name)?;
-            root.ask(&intake::simple("delete", &name)?)?.accepted()?;
-            if let Some(record) = record {
-                record.remove()?;
-            }
+            delete(&admission, &profiles, &name, &root, &mut reply)?;
         }
         "shell" | "run" => {
             let admission = td_alloc::Budget::with_reservation_limit(usize::MAX, usize::MAX)
@@ -1036,10 +1056,105 @@ mod tests {
         Err(io::Error::other("mount edit never completed"))
     }
 
+    // Wake a test server's accept on early return or assertion unwind.
+    struct Wake<'a>(&'a Path);
+    impl Drop for Wake<'_> {
+        fn drop(&mut self) {
+            drop(std::os::unix::net::UnixStream::connect(self.0));
+        }
+    }
+
+    #[test]
+    fn network_and_delete_complete_with_borrowed_acknowledgements() -> io::Result<()> {
+        use std::io::BufRead;
+        use std::os::unix::net::UnixListener;
+
+        let dir = td_fs::TempDir::new("sandbox-mutation-replies")?;
+        let profiles = state::profiles(&UNLIMITED, &dir)?;
+        drop(state::Profile::create(
+            &UNLIMITED,
+            &profiles,
+            "dev",
+            Some("native-glibc".into()),
+            None,
+        )?);
+        let record = profiles.join("dev/record");
+        let socket = dir.join("root");
+        let listener = UnixListener::bind(&socket)?;
+        let root = intake::Root {
+            socket: &socket,
+            patience: Duration::ZERO,
+        };
+        std::thread::scope(|scope| {
+            let server = scope.spawn(|| -> io::Result<()> {
+                for (request, reply) in [
+                    ("network dev host\n", "ok changed\n"),
+                    ("network dev off\n", "ok unchanged\n"),
+                    ("network dev off\n", "refused deleted\n"),
+                    ("network dev off\n", "ok revoked\n"),
+                    ("delete dev\n", "refused busy\n"),
+                    ("delete dev\n", "ok changed\n"),
+                    ("delete dev\n", "ok\n"),
+                    ("delete dev\n", "ok\n"),
+                ] {
+                    let (mut stream, _) = listener.accept()?;
+                    let mut line = String::new();
+                    io::BufReader::new(&stream).read_line(&mut line)?;
+                    assert_eq!(line, request);
+                    if request == "delete dev\n" && record.exists() {
+                        assert_eq!(
+                            state::removal(&UNLIMITED, &profiles, "dev")
+                                .err()
+                                .map(|e| e.kind()),
+                            Some(io::ErrorKind::WouldBlock)
+                        );
+                    }
+                    stream.write_all(reply.as_bytes())?;
+                }
+                Ok(())
+            });
+            let _wake = Wake(&socket);
+            let sweep = |action: &dyn Fn(&td_alloc::Alloc) -> io::Result<()>| {
+                for attempts in 0..64 {
+                    match td_alloc::with_reservation_limit(0, || {
+                        action(&td_alloc::Alloc::new(attempts))
+                    }) {
+                        Err(e) if e.kind() == io::ErrorKind::OutOfMemory => {
+                            assert!(record.exists())
+                        }
+                        result => return result,
+                    }
+                }
+                Err(io::Error::other("mutation never admitted"))
+            };
+            sweep(&|policy| set_network(policy, &profiles, "dev", true, &root, &mut Vec::new()))?;
+            td_alloc::with_reservation_limit(0, || -> io::Result<()> {
+                let network =
+                    || set_network(&UNLIMITED, &profiles, "dev", false, &root, &mut Vec::new());
+                network()?;
+                assert!(network()
+                    .err()
+                    .is_some_and(|e| e.to_string().contains("sandbox dev was deleted")));
+                assert!(network().is_err());
+                fs::write(&record, b"broken\n")?;
+                for _ in 0..2 {
+                    assert!(delete(&UNLIMITED, &profiles, "dev", &root, &mut Vec::new()).is_err());
+                    assert_eq!(fs::read(&record)?, b"broken\n");
+                }
+                sweep(&|policy| delete(policy, &profiles, "dev", &root, &mut Vec::new()))?;
+                assert!(!profiles.join("dev").exists());
+                delete(&UNLIMITED, &profiles, "dev", &root, &mut Vec::new())
+            })?;
+            server
+                .join()
+                .map_err(|_| io::Error::other("mutation server panicked"))?
+        })
+    }
+
     #[test]
     fn grant_writer_uses_prepared_storage_and_recovers_uncertain_revokes() -> io::Result<()> {
         use std::io::BufRead;
-        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::os::unix::net::UnixListener;
 
         let home = td_fs::TempDir::new("sandbox-grant-writer")?;
         let profiles = state::profiles(&UNLIMITED, &home)?;
@@ -1061,14 +1176,6 @@ mod tests {
                 change_grant(admission, &root, &profile, "dev", &home, "code", edit)
             })
         };
-
-        // Wake accept on early return or assertion unwind.
-        struct Wake<'a>(&'a Path);
-        impl Drop for Wake<'_> {
-            fn drop(&mut self) {
-                drop(UnixStream::connect(self.0));
-            }
-        }
 
         std::thread::scope(|scope| -> io::Result<()> {
             let marker_path = &marker;
@@ -1327,7 +1434,7 @@ mod tests {
             admission: &impl td_alloc::Reservations,
             line: &str,
             reply: &'a mut Vec<u8>,
-        ) -> io::Result<intake::Answer<&'a str>> {
+        ) -> io::Result<intake::Answer<'a>> {
             crate::workspace_intake::reserve_reply(admission, reply)?;
             self.asked.borrow_mut().push(line.to_string());
             if self.refuse.is_some_and(|verb| line.starts_with(verb)) {

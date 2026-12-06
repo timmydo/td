@@ -8,7 +8,7 @@ use std::path::Path;
 use crate::jail::Policy;
 use crate::workload_accounts as accounts;
 use crate::workload_grants::{self as grants, Role};
-use crate::workspace_intake::{Answer, Intake};
+use crate::workspace_intake::{accepted, query_name, Answer};
 
 pub use crate::workspace_intake::LOG;
 
@@ -67,27 +67,56 @@ impl Default for Root<'_> {
 }
 
 impl Root<'_> {
-    fn ask(&self, verb: &str, slot: Slot<'_>) -> io::Result<Answer> {
-        let request = td_alloc::format(format_args!("workspace {verb} {}\n", slot.name()))
-            .map_err(allocation)?;
-        self.transport.ask(&request)
-    }
-
-    pub fn create(&self, slot: Slot<'_>) -> io::Result<Created> {
-        match self.ask("create", slot)? {
+    pub fn create(
+        &self,
+        admission: &impl td_alloc::Reservations,
+        slot: Slot<'_>,
+        reply: &mut Vec<u8>,
+    ) -> io::Result<Created> {
+        match query_name(
+            admission,
+            &self.transport,
+            "workspace create",
+            slot.name(),
+            reply,
+        )? {
             Answer::Refused(reason) if reason == crate::workspace_intake::EXISTS => {
                 Ok(Created::Held)
             }
-            answer => uid(&answer.accepted()?).map(Created::Ready),
+            answer => uid(accepted(admission, answer)?).map(Created::Ready),
         }
     }
 
-    pub fn status(&self, slot: Slot<'_>) -> io::Result<Status> {
-        status(&self.ask("status", slot)?.accepted()?)
+    pub fn status(
+        &self,
+        admission: &impl td_alloc::Reservations,
+        slot: Slot<'_>,
+        reply: &mut Vec<u8>,
+    ) -> io::Result<Status> {
+        let answer = query_name(
+            admission,
+            &self.transport,
+            "workspace status",
+            slot.name(),
+            reply,
+        )?;
+        status(accepted(admission, answer)?)
     }
 
-    pub fn delete(&self, slot: Slot<'_>) -> io::Result<()> {
-        if self.ask("delete", slot)?.accepted()?.is_empty() {
+    pub fn delete(
+        &self,
+        admission: &impl td_alloc::Reservations,
+        slot: Slot<'_>,
+        reply: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        let answer = query_name(
+            admission,
+            &self.transport,
+            "workspace delete",
+            slot.name(),
+            reply,
+        )?;
+        if accepted(admission, answer)?.is_empty() {
             Ok(())
         } else {
             Err(amiss())
@@ -445,10 +474,26 @@ mod tests {
             .map(|e| e.kind()),
             Some(io::ErrorKind::OutOfMemory)
         );
-        assert_eq!(root.create(slot)?, Created::Ready(98304));
-        assert_eq!(root.create(slot)?, Created::Held);
-        assert_eq!(root.status(slot)?, Status::Held(98304));
-        root.delete(slot)?;
+        td_alloc::with_reservation_limit(0, || -> io::Result<()> {
+            assert_eq!(
+                root.delete(&td_alloc::Alloc::new(0), slot, &mut Vec::new())
+                    .err()
+                    .map(|e| e.kind()),
+                Some(io::ErrorKind::OutOfMemory)
+            );
+            let allowance = td_alloc::Alloc::new(1);
+            let mut reply = Vec::new();
+            assert_eq!(
+                root.create(&allowance, slot, &mut reply)?,
+                Created::Ready(98304)
+            );
+            assert_eq!(root.create(&allowance, slot, &mut reply)?, Created::Held);
+            assert_eq!(
+                root.status(&allowance, slot, &mut reply)?,
+                Status::Held(98304)
+            );
+            root.delete(&allowance, slot, &mut reply)
+        })?;
         let mut host = td_alloc::with_reservation_limit(0, || {
             root.launch(
                 &td_alloc::Alloc::new(1),
