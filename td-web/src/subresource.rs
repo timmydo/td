@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::document::{Document, Dropped, Made, Renderer, Styling};
+use crate::cookies::{self, Site};
+use crate::document::{Document, Dropped, Made, Renderer, Stop, Styling};
 use crate::fetch::{self, Ask, Failure, Loaded};
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString};
 use td_page::gather::{self, Refused};
@@ -190,12 +191,16 @@ pub(crate) fn acceptable(loaded: &Loaded) -> bool {
 }
 
 /// What a sheet's fetch thread is given: where it is fetched from, its
-/// page's reach and deadline, and where it answers.
+/// page's site, whether another site's sheet imports it, the jar, its
+/// deadline, its navigation's stop flag, and where it answers.
 struct Asked {
     at: usize,
     url: BudgetString,
-    https: bool,
+    site: Site,
+    foreign: bool,
+    cookies: cookies::Shared,
     deadline: Instant,
+    stopped: Stop,
     mailbox: BudgetShared<Mailbox>,
 }
 
@@ -214,19 +219,28 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
             let Asked {
                 at,
                 url,
-                https,
+                site,
+                foreign,
+                cookies,
                 deadline,
+                stopped,
                 mailbox,
             } = asked;
             let ask = Ask {
                 deadline: Some(deadline),
                 ..SHEET
             };
+            // The page let go, or its navigation stopped or overtaken,
+            // which the window says at once.
+            let gone = || mailbox.gone.load(Ordering::SeqCst) || stopped.is_set();
             let fetched = match Url::parse(url.as_str()) {
-                Ok(url) => fetch::subresource(fetcher.as_ref(), url, https, ask, &mailbox.gone),
+                Ok(url) => {
+                    let fetcher = fetcher.as_ref();
+                    fetch::subresource(fetcher, &cookies, &site, foreign, url, ask, &gone)
+                }
                 Err(_) => Err(Failure::Fetch),
             };
-            drop(url);
+            drop((url, site, cookies));
             let answer = match fetched {
                 Ok(loaded) if acceptable(&loaded) => Answer::Came(Arrived {
                     at,
@@ -250,9 +264,11 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
 /// passes with those that came by then; none once `stopped`, the page
 /// let go on the render thread. Its sheets are fetched as slots free
 /// until the deadline, each handed to the render thread as it comes so
-/// its imports are asked for at once.
+/// its imports are asked for at once, those of its own site with the
+/// jar's `cookies` (DESIGN.md §6, "Cookies").
 pub fn gather(
     fetcher: &fetch::Shared,
+    cookies: &cookies::Shared,
     renderer: &Renderer,
     slots: &Slots,
     styling: Styling,
@@ -290,17 +306,22 @@ pub fn gather(
             let Some(slot) = slots.take() else {
                 break;
             };
-            let copied = BudgetString::copy(renderer.budget(), url);
-            let Ok((url, mailbox)) = copied.and_then(|url| Ok((url, mailbox.try_clone()?))) else {
+            let budget = renderer.budget();
+            let copied = (|| {
+                Ok::<_, BudgetError>(Asked {
+                    at,
+                    url: BudgetString::copy(budget, url)?,
+                    site: Site::of(styling.url(), budget)?,
+                    foreign: styling.is_foreign(at),
+                    cookies: cookies.try_clone()?,
+                    deadline,
+                    stopped: styling.stop(),
+                    mailbox: mailbox.try_clone()?,
+                })
+            })();
+            let Ok(asked) = copied else {
                 styling.refused(at, Refused::Skipped);
                 continue;
-            };
-            let asked = Asked {
-                at,
-                url,
-                https: styling.https(),
-                deadline,
-                mailbox,
             };
             match spawn(fetcher, asked, slot) {
                 Ok(()) => styling.asked(at),
@@ -343,11 +364,17 @@ fn finished(renderer: &Renderer, made: Made) -> Option<Document> {
 /// refused counted, its slot given back.
 fn take(styling: &mut Styling, held: &mut Arrivals, answer: Answer) {
     match answer {
-        Answer::Came(arrived) => match held.iter_mut().find(|slot| slot.is_none()) {
-            Some(free) => *free = Some(arrived),
-            // Not reached: each held holds one of the slots.
-            None => styling.refused(arrived.at, Refused::Skipped),
-        },
+        Answer::Came(arrived) => {
+            // Before it arrives, so the sheets it imports are foreign too.
+            if arrived.loaded.off_site {
+                styling.foreign(arrived.at);
+            }
+            match held.iter_mut().find(|slot| slot.is_none()) {
+                Some(free) => *free = Some(arrived),
+                // Not reached: each held holds one of the slots.
+                None => styling.refused(arrived.at, Refused::Skipped),
+            }
+        }
         Answer::Refused(at, why, slot) => {
             drop(slot);
             styling.refused(at, why);
@@ -362,7 +389,71 @@ mod tests {
     use crate::fetch::Reply;
     use crate::made::{markup, measure, WANT};
     use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
     use td_alloc::Budget;
+
+    /// Answers from a table, stopping the navigation once asked.
+    struct StopsNavigation {
+        table: crate::fetch::tests::Table,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl fetch::Fetcher for StopsNavigation {
+        fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String> {
+            self.stop.store(true, Ordering::SeqCst);
+            self.table.get(url, ask, cookie)
+        }
+    }
+
+    /// A sheet's fetch watches its navigation's stop flag, not only its
+    /// mailbox, which the page lets go a turn later: stopped while its
+    /// answer was out, it keeps none of its cookies.
+    #[test]
+    fn a_sheet_fetch_keeps_no_cookie_once_its_navigation_stops() {
+        let budget = Budget::new(1 << 20).unwrap();
+        let slots = Slots::new(&budget).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let at = "https://example.org/a.css";
+        let fetcher: fetch::Shared = Arc::new(StopsNavigation {
+            table: crate::fetch::tests::Table::default().reply(
+                at,
+                200,
+                &[("content-type", "text/css"), ("set-cookie", "a=1")],
+                b"p{}",
+            ),
+            stop: Arc::clone(&stop),
+        });
+        let jar = crate::fetch::tests::jar();
+        let mailbox = Mailbox {
+            answers: Mutex::new(Default::default()),
+            ready: Condvar::new(),
+            gone: AtomicBool::new(false),
+        };
+        let mailbox = BudgetShared::new(&budget, mailbox).unwrap();
+        let url = Url::parse(at).unwrap();
+        let asked = Asked {
+            at: 0,
+            url: BudgetString::copy(&budget, at).unwrap(),
+            site: Site::of(&url, &budget).unwrap(),
+            foreign: false,
+            cookies: jar.try_clone().unwrap(),
+            deadline: Instant::now() + Duration::from_secs(60),
+            stopped: crate::document::Stop(Arc::clone(&stop)),
+            mailbox: mailbox.try_clone().unwrap(),
+        };
+        spawn(&fetcher, asked, slots.take().unwrap()).unwrap();
+        let mut answered = false;
+        // A condvar may wake early: asked again until it answers.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !answered && Instant::now() < deadline {
+            mailbox.take(Duration::from_millis(100), |_| answered = true);
+        }
+        assert!(answered, "the sheet answered");
+        assert!(!mailbox.gone.load(Ordering::SeqCst));
+        let mut header = jar.header_buffer().unwrap();
+        jar.header(&url, cookies::Context::SameSite, &mut header);
+        assert_eq!(header.as_str(), "", "a=1 not kept");
+    }
 
     fn loaded(status: u16, kind: Option<&str>) -> Loaded {
         Loaded {
@@ -376,6 +467,7 @@ mod tests {
                     .collect(),
                 body: Vec::new(),
             },
+            off_site: false,
         }
     }
 
@@ -471,6 +563,7 @@ mod tests {
         let corpus = Corpus::read(&dir).unwrap();
         let only = std::env::var("TD_WEB_ONLY").ok();
         let cancel = AtomicBool::new(false);
+        let jar = crate::fetch::tests::jar();
         for (name, address) in &corpus.pages {
             if only.as_ref().is_some_and(|only| only != name) {
                 continue;
@@ -495,11 +588,18 @@ mod tests {
             };
             let url = td_url::Url::parse(address).unwrap();
             let mut sheets = Sheets::new(&tree, &url, td_charset::Encoding::Utf8, &page).unwrap();
+            let site = crate::cookies::Site::of(&url, &page).unwrap();
             while let Some((at, wanted)) = sheets.wanted() {
                 let wanted = td_url::Url::parse(wanted).unwrap();
                 sheets.asked(at);
-                match fetch::subresource(&corpus, wanted, url.https, SHEET, &cancel) {
+                let foreign = sheets.is_foreign(at);
+                let stopped = || cancel.load(Ordering::SeqCst);
+                match fetch::subresource(&corpus, &jar, &site, foreign, wanted, SHEET, &stopped) {
                     Ok(loaded) if acceptable(&loaded) => {
+                        // As `gather` does, before its imports are read.
+                        if loaded.off_site {
+                            sheets.foreign(at);
+                        }
                         let kind = loaded.reply.header("content-type");
                         sheets
                             .arrived(at, &loaded.url, kind, &loaded.reply.body)

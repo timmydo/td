@@ -42,7 +42,10 @@ mod tests {
         assert_eq!(root.limit(), PAGES + 16 * Budget::metadata_bytes());
         let bodies = crate::app::MAX_WORKERS * crate::fetch::MAX_DOCUMENT as usize;
         // Every fetch that sends cookies holds a header from their term.
-        assert!(crate::app::MAX_WORKERS <= crate::cookies::FETCHES);
+        assert!(
+            crate::app::MAX_WORKERS + crate::subresource::MAX_SUBRESOURCES
+                <= crate::cookies::FETCHES
+        );
         let cookies = crate::cookies::TERM + crate::cookies::HEADERS;
         let total = WINDOW
             + td_ui::prose::ATLAS

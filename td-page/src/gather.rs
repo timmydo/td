@@ -69,6 +69,9 @@ struct Entry {
     /// The URL it is fetched from, as text, in the sheets term.
     url: Option<BudgetString>,
     state: State,
+    /// Had from another site than the page's, or imported by one that
+    /// was: the caller's to say, and what it is fetched with.
+    foreign: bool,
 }
 
 /// What became of the sheets a page linked and imported but did not
@@ -232,6 +235,10 @@ impl Sheets {
             return Err(BudgetError::Limit);
         }
         let at = u32::try_from(self.entries.len()).map_err(|_| BudgetError::Limit)?;
+        // An import of a foreign sheet is foreign, a `data:` one too.
+        let foreign = parent
+            .and_then(|parent| self.entries.get(parent as usize))
+            .is_some_and(|parent| parent.foreign);
         self.entries.try_push(Entry {
             node,
             parent,
@@ -239,6 +246,7 @@ impl Sheets {
             media,
             url,
             state,
+            foreign,
         })?;
         if parent.is_some() {
             self.imports.try_push(at)?;
@@ -425,6 +433,20 @@ impl Sheets {
             .enumerate()
             .find(|(_, entry)| matches!(entry.state, State::Wanted))
             .and_then(|(at, entry)| Some((at, entry.url.as_ref()?.as_str())))
+    }
+
+    /// Sheet `at` was had from another site than the page's: it and every
+    /// sheet it imports are foreign. Said before its `arrived`.
+    pub fn foreign(&mut self, at: usize) {
+        if let Some(entry) = self.entries.get_mut(at) {
+            entry.foreign = true;
+        }
+    }
+
+    /// Whether sheet `at` is foreign: had from another site than the
+    /// page's, or imported, at any depth, by one that was.
+    pub fn is_foreign(&self, at: usize) -> bool {
+        self.entries.get(at).is_some_and(|entry| entry.foreign)
     }
 
     /// Sheet `at` is being fetched.
@@ -1641,6 +1663,50 @@ mod tests {
             texts,
             ["x{}", "y{}", "@import 'x.css'; @import 'y.css'; a{}"]
         );
+    }
+
+    /// A sheet the caller says is foreign makes its imports foreign, at
+    /// any depth and through a `data:` sheet; the page's own sheets, and
+    /// a `style` element's imports, are not.
+    #[test]
+    fn a_foreign_sheets_imports_are_foreign() {
+        let (_, mut sheets, _budget) = page(
+            "<link rel=stylesheet href=https://cdn.example/a.css>\
+             <link rel=stylesheet href=/own.css>\
+             <style>@import '/s.css';</style>",
+            "https://example.org/",
+        );
+        let at = |sheets: &Sheets, url: &str| {
+            sheets
+                .entries
+                .iter()
+                .position(|entry| entry.url.as_ref().is_some_and(|u| u.as_str() == url))
+                .unwrap()
+        };
+        let cdn = at(&sheets, "https://cdn.example/a.css");
+        sheets.foreign(cdn);
+        reply(
+            &mut sheets,
+            "https://cdn.example/a.css",
+            "@import 'https://example.org/me.css'; \
+             @import 'data:text/css,@import \"https://example.org/deep.css\";';",
+        );
+        reply(
+            &mut sheets,
+            "https://example.org/own.css",
+            "@import '/o.css';",
+        );
+        for (url, foreign) in [
+            ("https://cdn.example/a.css", true),
+            ("https://example.org/me.css", true),
+            ("https://example.org/deep.css", true),
+            ("https://example.org/own.css", false),
+            ("https://example.org/o.css", false),
+            ("https://example.org/s.css", false),
+        ] {
+            assert_eq!(sheets.is_foreign(at(&sheets, url)), foreign, "{url}");
+        }
+        assert!(!sheets.is_foreign(usize::MAX), "none past the entries");
     }
 
     #[test]

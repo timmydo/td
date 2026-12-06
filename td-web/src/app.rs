@@ -452,7 +452,7 @@ fn notice(surface: Surface, page: Rect, bounds: Rect, sink: &mut dyn FnMut(td_ui
 pub struct App {
     fetcher: fetch::Shared,
     /// The session's cookies (DESIGN.md §6, "Cookies"), which its
-    /// navigations and saves send and keep.
+    /// navigations, saves and own-site subresources send and keep.
     cookies: cookies::Shared,
     renderer: Renderer,
     workers: Arc<AtomicUsize>,
@@ -571,6 +571,7 @@ fn arrive(
                     let _ = told.styles.send(());
                     subresource::gather(
                         &sheets.fetcher,
+                        &sheets.cookies,
                         renderer,
                         &sheets.slots,
                         styling,
@@ -1295,6 +1296,7 @@ impl App {
         if let (Some(base), Some(page)) = (&base, self.current.doc.page()) {
             let asker = pictures::Asker {
                 fetcher: &self.fetcher,
+                cookies: &self.cookies,
                 renderer: &self.renderer,
                 slots: &self.slots,
                 tree: &page.tree,
@@ -3951,6 +3953,161 @@ mod tests {
         assert_eq!(last(&table), home);
         idle(&app);
         temp.cleanup().unwrap();
+    }
+
+    /// A page's own site's sheets and pictures send its cookies, Strict
+    /// ones too, and keep theirs; another site's send and keep none; and
+    /// a `data:` picture asks nothing.
+    #[test]
+    fn a_pages_own_subresources_have_its_cookies_and_anothers_none() {
+        let page = "<link rel=stylesheet href=/a.css>\
+                    <link rel=stylesheet href=\"https://cdn.example/b.css\">\
+                    <p><img src=/p.png alt=own> <img src=\"https://cdn.example/q.png\" alt=cdn>\
+                    <img src=\"data:image/png;base64,AAAA\" alt=data>";
+        let set = |cookie| [("content-type", "text/css"), ("set-cookie", cookie)];
+        let picture = |cookie| [("content-type", "image/png"), ("set-cookie", cookie)];
+        let table = Arc::new(
+            Table::default()
+                .reply(
+                    "https://example.org/",
+                    200,
+                    &[
+                        ("content-type", "text/html"),
+                        ("set-cookie", "s=1; SameSite=Strict"),
+                        ("set-cookie", "l=1"),
+                    ],
+                    page.as_bytes(),
+                )
+                .reply("https://example.org/a.css", 200, &set("a=1"), b"p{}")
+                .reply("https://cdn.example/b.css", 200, &set("b=1"), b"p{}")
+                .reply("https://example.org/p.png", 200, &picture("p=1"), b"x")
+                .reply("https://cdn.example/q.png", 200, &picture("q=1"), b"x")
+                .page("https://example.org/next", "text/plain", "next")
+                .page("https://cdn.example/next", "text/plain", "next"),
+        );
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/");
+        wait(&mut app, |app| {
+            app.slots.out() == 0 && app.workers.load(Ordering::SeqCst) == 0
+        });
+        let sent = table.sent();
+        let of = |at: &str| {
+            let all: Vec<&str> = sent
+                .iter()
+                .filter(|(url, _)| url == at)
+                .map(|(_, cookie)| cookie.as_str())
+                .collect();
+            assert_eq!(all.len(), 1, "{at}: {sent:?}");
+            all.first().copied().unwrap_or_default().to_string()
+        };
+        assert_eq!(of("https://example.org/a.css"), "s=1; l=1");
+        // Asked once the sheets have come, so after a=1 was kept.
+        assert_eq!(of("https://example.org/p.png"), "s=1; l=1; a=1");
+        assert_eq!(of("https://cdn.example/b.css"), "");
+        assert_eq!(of("https://cdn.example/q.png"), "");
+        assert!(
+            table.urls().iter().all(|url| !url.starts_with("data:")),
+            "{sent:?}"
+        );
+        // Kept: the page's own site's; not another's.
+        typed(&mut app, "example.org/next");
+        let next = table.sent().last().cloned().unwrap();
+        assert_eq!(next.1, "s=1; l=1; a=1; p=1");
+        typed(&mut app, "https://cdn.example/next");
+        assert_eq!(table.sent().last().cloned().unwrap().1, "");
+    }
+
+    /// A sheet another site's sheet imports has none of the page's
+    /// cookies, of the page's site though it is, nor does one it imports
+    /// through a `data:` sheet; a page whose `<base href>` names another
+    /// site gives its pictures on that site none.
+    #[test]
+    fn neither_another_sites_import_nor_a_base_reaches_the_pages_cookies() {
+        let css = |cookie| [("content-type", "text/css"), ("set-cookie", cookie)];
+        let theme = "@import 'https://example.org/me.css'; \
+                     @import 'data:text/css,@import \"https://example.org/deep.css\";';";
+        let table = Arc::new(
+            Table::default()
+                .reply(
+                    "https://example.org/",
+                    200,
+                    &[
+                        ("content-type", "text/html"),
+                        ("set-cookie", "s=1; SameSite=Strict"),
+                    ],
+                    b"<link rel=stylesheet href=\"https://cdn.example/theme.css\"><p>home",
+                )
+                .reply(
+                    "https://cdn.example/theme.css",
+                    200,
+                    &css("t=1"),
+                    theme.as_bytes(),
+                )
+                .reply("https://example.org/me.css", 200, &css("me=1"), b"p{}")
+                .reply("https://example.org/deep.css", 200, &css("deep=1"), b"p{}")
+                .page(
+                    "https://cdn.example/b",
+                    "text/html",
+                    "<base href=\"https://example.org/\"><p><img src=p.png alt=based>",
+                )
+                .reply(
+                    "https://example.org/p.png",
+                    200,
+                    &[("content-type", "image/png"), ("set-cookie", "p=1")],
+                    b"x",
+                )
+                .page("https://example.org/next", "text/plain", "next"),
+        );
+        let mut app = app_over(table.clone());
+        let quiet = |app: &App| app.slots.out() == 0 && app.workers.load(Ordering::SeqCst) == 0;
+        typed(&mut app, "example.org/");
+        wait(&mut app, quiet);
+        typed(&mut app, "https://cdn.example/b");
+        wait(&mut app, quiet);
+        let sent = table.sent();
+        for at in [
+            "https://example.org/me.css",
+            "https://example.org/deep.css",
+            "https://example.org/p.png",
+        ] {
+            let had: Vec<&str> = sent
+                .iter()
+                .filter(|(url, _)| url == at)
+                .map(|(_, cookie)| cookie.as_str())
+                .collect();
+            assert_eq!(had, [""], "{at}: {sent:?}");
+        }
+        typed(&mut app, "example.org/next");
+        assert_eq!(table.sent().last().unwrap().1, "s=1", "none of theirs kept");
+    }
+
+    /// A picture whose fetch is out when its page is left keeps none of
+    /// its answer's cookies.
+    #[test]
+    fn a_picture_of_a_page_left_keeps_no_cookie() {
+        let pic = "https://example.org/p.png";
+        let table = Table::default()
+            .page(
+                "https://example.org/",
+                "text/html",
+                "<p><img src=/p.png alt=p>",
+            )
+            .reply(
+                pic,
+                200,
+                &[("content-type", "image/png"), ("set-cookie", "p=1")],
+                b"x",
+            )
+            .page("https://example.org/next", "text/plain", "next");
+        let (gate, release) = gate(table, &[pic]);
+        let mut app = app_over(gate.clone());
+        typed(&mut app, "example.org/");
+        wait(&mut app, |_| out(&gate) == 2);
+        typed(&mut app, "example.org/next");
+        release.send(()).unwrap();
+        wait(&mut app, |app| app.slots.out() == 0);
+        typed(&mut app, "example.org/next");
+        assert_eq!(gate.table.sent().last().unwrap().1, "", "p=1 not kept");
     }
 
     /// Answers from a table, stopping the save `state` once asked.

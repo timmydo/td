@@ -571,9 +571,42 @@ impl Styling {
         self.gathered.sheets().is_some_and(Sheets::unsettled)
     }
 
-    /// The page is `https`: its subresources are refused over `http`.
-    pub fn https(&self) -> bool {
-        self.gathered.url.https
+    /// The page's URL: its subresources are refused over `http` under
+    /// `https`, and have cookies only on its site.
+    pub fn url(&self) -> &Url {
+        &self.gathered.url
+    }
+
+    /// Sheet `at` was had from another site than the page's, so it and
+    /// its imports have no cookies. Said before it is handed on.
+    pub fn foreign(&mut self, at: usize) {
+        if let Some(sheets) = self.gathered.sheets_mut() {
+            sheets.foreign(at);
+        }
+    }
+
+    /// Whether sheet `at` is foreign, another site's or imported by one.
+    pub fn is_foreign(&self, at: usize) -> bool {
+        self.gathered
+            .sheets()
+            .is_some_and(|sheets| sheets.is_foreign(at))
+    }
+
+    /// The navigation's stop flag, which its sheets' fetches watch.
+    pub fn stop(&self) -> Stop {
+        Stop(Arc::clone(&self.stopped))
+    }
+}
+
+/// A navigation's stop flag, shared with the fetches of its sheets: set
+/// on the window's thread the moment the navigation is stopped or
+/// overtaken.
+pub struct Stop(pub(crate) Arc<AtomicBool>);
+
+impl Stop {
+    /// Whether the navigation has been stopped or overtaken.
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
     }
 }
 

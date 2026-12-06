@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::cookies::{self, Site};
 use crate::document::{Dropped, Lane, Renderer};
 use crate::fetch::{self, Ask, Failure, Loaded};
 use crate::picture::{self, Format};
@@ -627,9 +628,9 @@ pub struct Pictures {
     /// The pictures term: pixels, fitted copies, decoding's peak, and
     /// this bookkeeping.
     term: Budget,
-    /// The page is `https`: a picture's `http` hop under it is mixed
-    /// content.
-    https: bool,
+    /// The page's site: a picture's `http` hop under an `https` page is
+    /// mixed content, and only its own site's pictures have cookies.
+    site: Site,
     /// The overlap steps a layout's copies may take.
     work: u64,
     /// The next entry to ask for.
@@ -724,6 +725,8 @@ pub struct Repainter<'a> {
 /// What a picture's fetch is given and asks with.
 pub struct Asker<'a> {
     pub fetcher: &'a fetch::Shared,
+    /// The jar the page's own site's pictures send and keep cookies in.
+    pub cookies: &'a cookies::Shared,
     pub renderer: &'a Renderer,
     pub slots: &'a Slots,
     /// The page's tree, which a `data:` picture is decoded from.
@@ -818,8 +821,8 @@ impl Pictures {
             choices,
             environment: *environment,
             inbox: BudgetShared::new(&term, inbox)?,
+            site: Site::of(url, &term)?,
             term,
-            https: url.https,
             work,
             next: 0,
             came: 0,
@@ -1046,7 +1049,8 @@ impl Pictures {
                     url: BudgetString::copy(&self.term, &text)?,
                     density: chosen.density,
                     scale: self.environment.resolution_dppx,
-                    https: self.https,
+                    site: self.site.copy(&self.term)?,
+                    cookies: asker.cookies.try_clone()?,
                     deadline,
                     term: self.term.try_clone()?,
                     renderer: asker.renderer.try_clone()?,
@@ -2116,7 +2120,9 @@ struct Asked {
     density: f64,
     /// The window's device pixels to a CSS px, an SVG's painted at.
     scale: f64,
-    https: bool,
+    /// The page's site, and the jar its own site's pictures use.
+    site: Site,
+    cookies: cookies::Shared,
     deadline: Instant,
     term: Budget,
     renderer: Renderer,
@@ -2179,7 +2185,8 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                 url,
                 density,
                 scale,
-                https,
+                site,
+                cookies,
                 deadline,
                 term,
                 renderer,
@@ -2189,11 +2196,17 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                 deadline: Some(deadline),
                 ..PICTURE
             };
+            // A picture is the page's own subresource, never an import.
+            let gone = || owed.inbox.gone.load(Ordering::SeqCst);
             let fetched = match Url::parse(url.as_str()) {
-                Ok(url) => fetch::subresource(fetcher.as_ref(), url, https, ask, &owed.inbox.gone),
+                Ok(url) => {
+                    let fetcher = fetcher.as_ref();
+                    fetch::subresource(fetcher, &cookies, &site, false, url, ask, &gone)
+                }
                 Err(_) => Err(Failure::Fetch),
             };
-            drop(url);
+            // Let go before it is decoded into the same term.
+            drop((url, site, cookies));
             // Its page gone, past its wait, or anything but `2xx`: failed,
             // as `owed` drops.
             if let Ok(loaded) = fetched {

@@ -56,7 +56,10 @@ caller brings:
 - the markup, charged to the page's budget, and a cancel flag each step
   reads;
 - the sheets a page names: `gather::Sheets` says which it wants, and the
-  caller answers each `arrived` or `refused`, from wherever it likes;
+  caller answers each `arrived` or `refused`, from wherever it likes,
+  and may first mark one `foreign` (had from another site than the
+  page's), a mark every sheet it imports inherits, for the caller to
+  read back with `is_foreign` when it fetches them;
 - the pictures: `inline::Inline` from pixels the caller decoded, and an
   `inline::Set` of them by node for a layout; td-picture is the decoding
   td's callers share, each at its own limits;

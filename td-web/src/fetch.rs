@@ -6,13 +6,12 @@
 //! sent `public` and refused at any hop that would take an `https`
 //! page's subresource over `http`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use td_url::{Reference, Url};
 
-use crate::cookies::{self, Context, Cookies};
+use crate::cookies::{self, Context, Cookies, Site};
 
 /// The most redirects one navigation follows.
 pub const MAX_REDIRECTS: usize = 5;
@@ -125,6 +124,9 @@ pub struct Loaded {
     pub url: Url,
     pub fragment: Option<String>,
     pub reply: Reply,
+    /// A subresource asked as foreign, or with a hop off its page's site:
+    /// what it imports is foreign too. Never a navigation.
+    pub off_site: bool,
 }
 
 /// Fetches `url`, a navigation, following at most `MAX_REDIRECTS`
@@ -172,6 +174,7 @@ pub fn navigate(
                     url,
                     fragment,
                     reply,
+                    off_site: false,
                 })
             }
         };
@@ -232,37 +235,57 @@ pub enum Failure {
     Stopped,
 }
 
-/// Fetches `url`, a subresource of a page that is `https` or not, as
-/// `ask` says but always `public`, following at most `MAX_REDIRECTS`
-/// redirects, any hop to `http` under an `https` page refused before it
-/// is asked, and no hop asked once `stopped` is set or `ask`'s deadline
-/// has passed (DESIGN.md §10, "Subresources" and "Slots").
+/// Fetches `url`, a subresource of a page of `site`, as `ask` says but
+/// always `public`, following at most `MAX_REDIRECTS` redirects, any hop
+/// to `http` under an `https` page refused before it is asked, and no
+/// hop asked once `stopped` is set or `ask`'s deadline has passed
+/// (DESIGN.md §10, "Subresources" and "Slots"). While its hops stay on
+/// the page's site, each sends `cookies`' cookies for it, `Strict` ones
+/// too, and keeps its `set-cookie`s; from the first hop off it, none is
+/// sent or kept (DESIGN.md §6, "Cookies"), nor by one `foreign` (a
+/// sheet another site's sheet imports), nor once `stopped` says so.
 pub fn subresource(
     fetcher: &dyn Fetcher,
+    cookies: &Cookies,
+    site: &Site,
+    foreign: bool,
     url: Url,
-    https: bool,
     ask: Ask,
-    stopped: &AtomicBool,
+    stopped: &dyn Fn() -> bool,
 ) -> Result<Loaded, Failure> {
     let ask = Ask {
         public: true,
         ..ask
     };
     let mut url = url;
+    let mut on_site = !foreign && site.holds(&url);
+    // Taken only for a request of the page's site; refused past
+    // `cookies::FETCHES` at once, no cookie is sent.
+    let mut header = on_site.then(|| cookies.header_buffer().ok()).flatten();
     for _ in 0..=MAX_REDIRECTS {
         let late = ask
             .deadline
             .is_some_and(|deadline| Instant::now() >= deadline);
-        if late || stopped.load(Ordering::SeqCst) {
+        if late || stopped() {
             return Err(Failure::Stopped);
         }
-        if https && !url.https {
+        if site.https() && !url.https {
             return Err(Failure::Mixed);
         }
-        // A subresource sends no cookie yet (DESIGN.md §11).
+        on_site = on_site && site.holds(&url);
+        let cookie = match header.as_mut().filter(|_| on_site) {
+            Some(out) => {
+                cookies.header(&url, Context::SameSite, out);
+                out.as_str()
+            }
+            None => "",
+        };
         let reply = fetcher
-            .get(&url.text(), ask, "")
+            .get(&url.text(), ask, cookie)
             .map_err(|_| Failure::Fetch)?;
+        if on_site && !stopped() {
+            cookies.keep(&url, &reply.headers);
+        }
         let location = match reply.header("location") {
             Some(location) if REDIRECTS.contains(&reply.status) => location,
             _ => {
@@ -270,6 +293,7 @@ pub fn subresource(
                     url,
                     fragment: None,
                     reply,
+                    off_site: !on_site,
                 })
             }
         };
@@ -285,6 +309,7 @@ pub fn subresource(
 pub mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
     /// Answers from a table, recording each request and what it asked.
@@ -734,6 +759,239 @@ pub mod tests {
         );
     }
 
+    /// `subresource` for a page on another host than any asked, `https`
+    /// or not, with an empty jar.
+    fn subresource_of(
+        fetcher: &dyn Fetcher,
+        url: Url,
+        https: bool,
+        ask: Ask,
+        stopped: &AtomicBool,
+    ) -> Result<Loaded, Failure> {
+        let page = if https {
+            "https://page.example/"
+        } else {
+            "http://page.example/"
+        };
+        let site = site_of(page);
+        subresource(fetcher, &jar(), &site, false, url, ask, &|| {
+            stopped.load(Ordering::SeqCst)
+        })
+    }
+
+    fn site_of(page: &str) -> Site {
+        Site::of(&url(page), &td_alloc::Budget::new(1 << 10).unwrap()).unwrap()
+    }
+
+    /// A subresource of the page's own site sends its cookies, Strict
+    /// ones too, and keeps its `set-cookie`s; another site's sends and
+    /// keeps none; and once a hop leaves the site, none after it does,
+    /// back on it though it is.
+    #[test]
+    fn a_subresource_has_cookies_only_on_its_pages_site() {
+        let jar = jar();
+        keep(
+            &jar,
+            "https://example.org/",
+            &["s=1; SameSite=Strict", "l=1"],
+        );
+        keep(&jar, "https://other.example/", &["o=1"]);
+        let mut table = Table::default();
+        for (at, cookie) in [
+            ("https://example.org/a.css", "a=1"),
+            ("https://other.example/b.css", "b=1"),
+            ("https://example.org/c.css", "c=1"),
+            ("http://example.org/d.css", "d=1"),
+        ] {
+            table = table.reply(at, 200, &[("set-cookie", cookie)], b"p{}");
+        }
+        let table = table
+            .reply(
+                "https://example.org/away.css",
+                302,
+                &[
+                    ("location", "https://other.example/to.css"),
+                    ("set-cookie", "w=1"),
+                ],
+                b"",
+            )
+            .reply(
+                "https://other.example/to.css",
+                302,
+                &[("location", "https://example.org/c.css")],
+                b"",
+            );
+        let site = site_of("https://example.org/page");
+        let ask = |at: &str| {
+            table.cookies.lock().unwrap().clear();
+            subresource(&table, &jar, &site, false, url(at), SHEET, &going).unwrap();
+            table.sent()
+        };
+        let one = |at: &str, cookie: &str| vec![(at.to_string(), cookie.to_string())];
+        // The page's own: every cookie, and its own kept.
+        assert_eq!(
+            ask("https://example.org/a.css"),
+            one("https://example.org/a.css", "s=1; l=1")
+        );
+        // Another site's: none, and none of its own kept.
+        assert_eq!(
+            ask("https://other.example/b.css"),
+            one("https://other.example/b.css", "")
+        );
+        // Away and back: none from the hop that left.
+        let away = ask("https://example.org/away.css");
+        let sent: Vec<&str> = away.iter().map(|(_, cookie)| cookie.as_str()).collect();
+        assert_eq!(sent, ["s=1; l=1; a=1", "", ""]);
+        // A site is its scheme too: an `https` page's own host over
+        // `http` is refused as mixed content, never asked.
+        let mixed = subresource(
+            &table,
+            &jar,
+            &site,
+            false,
+            url("http://example.org/d.css"),
+            SHEET,
+            &going,
+        );
+        assert_eq!(mixed.err(), Some(Failure::Mixed));
+        // What was kept: a's and w's, from hops on the site; not b's, nor
+        // c's, asked only after a hop left it.
+        let mut header = jar.header_buffer().unwrap();
+        jar.header(&url("https://example.org/"), Context::SameSite, &mut header);
+        assert_eq!(header.as_str(), "s=1; l=1; a=1; w=1");
+        jar.header(
+            &url("https://other.example/"),
+            Context::SameSite,
+            &mut header,
+        );
+        assert_eq!(header.as_str(), "o=1");
+    }
+
+    /// An `http` page's subresource of its own host over `https` is
+    /// another site's: it sends and keeps none.
+    #[test]
+    fn a_subresource_of_another_scheme_is_another_sites() {
+        let jar = jar();
+        keep(&jar, "https://example.org/", &["s=1"]);
+        let table = Table::default().reply(
+            "https://example.org/a.css",
+            200,
+            &[("set-cookie", "a=1")],
+            b"p{}",
+        );
+        let site = site_of("http://example.org/page");
+        let at = url("https://example.org/a.css");
+        subresource(&table, &jar, &site, false, at, SHEET, &going).unwrap();
+        assert_eq!(
+            table.sent(),
+            [("https://example.org/a.css".into(), "".into())]
+        );
+        let mut header = jar.header_buffer().unwrap();
+        jar.header(&url("https://example.org/"), Context::SameSite, &mut header);
+        assert_eq!(header.as_str(), "s=1");
+    }
+
+    /// A sheet another site's sheet imports is foreign: of the page's
+    /// own site though it is, it sends and keeps none, and says it was
+    /// off the site, as one with a hop off it does; one wholly on it
+    /// does not.
+    #[test]
+    fn a_foreign_subresource_has_no_cookies_and_says_so() {
+        let jar = jar();
+        keep(&jar, "https://example.org/", &["s=1; SameSite=Strict"]);
+        let table = Table::default()
+            .reply(
+                "https://example.org/me.css",
+                200,
+                &[("set-cookie", "me=1")],
+                b"p{}",
+            )
+            .redirect("https://example.org/away.css", "https://cdn.example/a.css")
+            .sheet("https://cdn.example/a.css", "p{}");
+        let site = site_of("https://example.org/");
+        let me = || url("https://example.org/me.css");
+        let foreign = subresource(&table, &jar, &site, true, me(), SHEET, &going).unwrap();
+        assert!(foreign.off_site);
+        assert_eq!(
+            table.sent(),
+            [("https://example.org/me.css".into(), "".into())]
+        );
+        let mut header = jar.header_buffer().unwrap();
+        jar.header(&url("https://example.org/"), Context::SameSite, &mut header);
+        assert_eq!(header.as_str(), "s=1", "me=1 not kept");
+        drop(header);
+        let own = subresource(&table, &jar, &site, false, me(), SHEET, &going).unwrap();
+        assert!(!own.off_site);
+        let away = url("https://example.org/away.css");
+        let left = subresource(&table, &jar, &site, false, away, SHEET, &going).unwrap();
+        assert!(left.off_site);
+    }
+
+    /// Answers from a table, noting the headers' term each request sees.
+    struct Watching<'a> {
+        table: Table,
+        jar: &'a Cookies,
+        used: Mutex<Vec<usize>>,
+    }
+
+    impl Fetcher for Watching<'_> {
+        fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String> {
+            self.used.lock().unwrap().push(self.jar.headers_used());
+            self.table.get(url, ask, cookie)
+        }
+    }
+
+    /// Only a request of the page's site takes a header from the term:
+    /// another site's, or a foreign one, leaves it as it was.
+    #[test]
+    fn only_a_request_of_the_pages_site_takes_a_header() {
+        let jar = jar();
+        let idle = jar.headers_used();
+        let watching = Watching {
+            table: Table::default()
+                .sheet("https://example.org/a.css", "p{}")
+                .sheet("https://cdn.example/b.css", "p{}"),
+            jar: &jar,
+            used: Mutex::default(),
+        };
+        let site = site_of("https://example.org/");
+        let ask = |at: &str, foreign| {
+            subresource(&watching, &jar, &site, foreign, url(at), SHEET, &going).unwrap();
+        };
+        ask("https://cdn.example/b.css", false);
+        ask("https://example.org/a.css", true);
+        ask("https://example.org/a.css", false);
+        let used = watching.used.lock().unwrap().clone();
+        assert_eq!(used, [idle, idle, idle + cookies::MAX_HEADER]);
+        assert_eq!(jar.headers_used(), idle, "given back");
+    }
+
+    /// A subresource stopped while its hop was out keeps none of its
+    /// cookies.
+    #[test]
+    fn a_stopped_subresource_keeps_no_cookie() {
+        let jar = jar();
+        let stop = AtomicBool::new(false);
+        let stopping = Stopping {
+            table: Table::default().reply(
+                "https://example.org/a.css",
+                200,
+                &[("set-cookie", "a=1")],
+                b"p{}",
+            ),
+            at: "https://example.org/a.css",
+            stop: &stop,
+        };
+        let site = site_of("https://example.org/");
+        let at = url("https://example.org/a.css");
+        let _ = subresource(&stopping, &jar, &site, false, at, SHEET, &|| {
+            stop.load(Ordering::SeqCst)
+        });
+        let mut header = jar.header_buffer().unwrap();
+        jar.header(&url("https://example.org/"), Context::SameSite, &mut header);
+        assert_eq!(header.as_str(), "");
+    }
+
     const SHEET: Ask = Ask {
         public: false,
         accept: "text/css,*/*;q=0.1",
@@ -773,7 +1031,7 @@ pub mod tests {
             at: "https://example.org/b.css",
             stop: &stop,
         };
-        let got = subresource(
+        let got = subresource_of(
             &stopping,
             url("https://example.org/a.css"),
             true,
@@ -792,7 +1050,7 @@ pub mod tests {
             deadline: Some(Instant::now()),
             ..SHEET
         };
-        let got = subresource(&table, url("https://example.org/a.css"), true, past, &GO);
+        let got = subresource_of(&table, url("https://example.org/a.css"), true, past, &GO);
         assert_eq!(got.err(), Some(Failure::Stopped));
         assert!(table.urls().is_empty());
         let deadline = Instant::now() + std::time::Duration::from_secs(60);
@@ -800,7 +1058,7 @@ pub mod tests {
             deadline: Some(deadline),
             ..SHEET
         };
-        subresource(&table, url("https://example.org/a.css"), true, within, &GO).unwrap();
+        subresource_of(&table, url("https://example.org/a.css"), true, within, &GO).unwrap();
         let asked = table.asked.lock().unwrap();
         assert_eq!(asked.len(), 3);
         assert!(asked.iter().all(|(_, ask)| ask.deadline == Some(deadline)));
@@ -811,7 +1069,8 @@ pub mod tests {
         let table = Table::default()
             .redirect("https://192.0.2.1/a.css", "/b.css")
             .sheet("https://192.0.2.1/b.css", "p{}");
-        let loaded = subresource(&table, url("https://192.0.2.1/a.css"), true, SHEET, &GO).unwrap();
+        let loaded =
+            subresource_of(&table, url("https://192.0.2.1/a.css"), true, SHEET, &GO).unwrap();
         assert_eq!(loaded.url.text(), "https://192.0.2.1/b.css");
         let asked = table.asked.lock().unwrap();
         assert_eq!(asked.len(), 2);
@@ -829,26 +1088,28 @@ pub mod tests {
             .redirect("https://example.org/a.css", "http://example.org/b.css")
             .sheet("http://example.org/b.css", "p{}");
         assert_eq!(
-            subresource(&table, url("https://example.org/a.css"), true, SHEET, &GO).err(),
+            subresource_of(&table, url("https://example.org/a.css"), true, SHEET, &GO).err(),
             Some(Failure::Mixed)
         );
         assert_eq!(table.urls(), ["https://example.org/a.css"], "b never asked");
         assert_eq!(
-            subresource(&table, url("http://example.org/b.css"), true, SHEET, &GO).err(),
+            subresource_of(&table, url("http://example.org/b.css"), true, SHEET, &GO).err(),
             Some(Failure::Mixed)
         );
         // An http page's http subresource is no mixed content.
-        assert!(subresource(&table, url("https://example.org/a.css"), false, SHEET, &GO).is_ok());
+        assert!(
+            subresource_of(&table, url("https://example.org/a.css"), false, SHEET, &GO).is_ok()
+        );
         let mut table = Table::default();
         for n in 0..=MAX_REDIRECTS {
             table = table.redirect(&format!("https://example.org/{n}"), &format!("/{}", n + 1));
         }
         assert_eq!(
-            subresource(&table, url("https://example.org/0"), true, SHEET, &GO).err(),
+            subresource_of(&table, url("https://example.org/0"), true, SHEET, &GO).err(),
             Some(Failure::Redirect)
         );
         assert_eq!(
-            subresource(&table, url("https://example.org/none"), true, SHEET, &GO).err(),
+            subresource_of(&table, url("https://example.org/none"), true, SHEET, &GO).err(),
             Some(Failure::Fetch)
         );
     }

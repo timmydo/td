@@ -46,11 +46,11 @@ pub fn recipe() -> Recipe {
     // and the Wayland socket it draws in. No filesystem grant: it keeps
     // nothing between runs. No terminal. One bus name, under `org.td.web.*`,
     // where the portal finds td-web to hand it a link. `memory-high` is
-    // 640 MiB for td-web's worst on a 3840x2160 output, 647.1 MB: its own
+    // 640 MiB for td-web's worst on a 3840x2160 output, 647.2 MB: its own
     // memory with three window buffers (145 MB), td-ui's atlas pages
     // (13.5), a 16 MiB body for each of four fetches out (67.1), four
     // subresource bodies of 4 MiB (16.8), the cookie jar and its headers
-    // (2.1), td-layout's working allowance (67.1) and the page budgets'
+    // (2.2), td-layout's working allowance (67.1) and the page budgets'
     // root, `PAGES` of 320 MiB with its
     // control blocks (335.5) (td-web/DESIGN.md §10, "The jail", which
     // `the_page_budgets_fit_the_jail` holds to these figures).

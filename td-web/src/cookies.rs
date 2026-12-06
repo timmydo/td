@@ -362,8 +362,9 @@ impl Jar {
 }
 
 /// The most fetches holding a `cookie` header at once: the window's
-/// navigations and saves, `app::MAX_WORKERS` of them.
-pub const FETCHES: usize = 4;
+/// navigations and saves, `app::MAX_WORKERS` of them, and its
+/// subresources, `subresource::MAX_SUBRESOURCES`.
+pub const FETCHES: usize = 8;
 /// The term their headers are reserved from: one header's most for each,
 /// past the term's own control block.
 pub const HEADERS: usize = FETCHES * MAX_HEADER + Budget::metadata_bytes();
@@ -392,6 +393,12 @@ impl Cookies {
             return Err(BudgetError::Limit);
         }
         Ok(shared)
+    }
+
+    /// The bytes the headers' term has reserved.
+    #[cfg(test)]
+    pub fn headers_used(&self) -> usize {
+        self.headers.used()
     }
 
     /// A fetch's `cookie` header, one header's most reserved from the
@@ -433,6 +440,41 @@ impl Cookies {
 /// "Cookies").
 pub fn same_site(a: &Url, b: &Url) -> bool {
     a.https == b.https && a.same_host(b)
+}
+
+/// A page's site, held by its subresources' fetches: its scheme and its
+/// host, copied into the caller's budget.
+pub struct Site {
+    https: bool,
+    host: BudgetString,
+}
+
+impl Site {
+    /// `url`'s site.
+    pub fn of(url: &Url, budget: &Budget) -> Result<Self, BudgetError> {
+        Ok(Self {
+            https: url.https,
+            host: BudgetString::copy(budget, &url.destination.host)?,
+        })
+    }
+
+    /// The same site again, its host reserved from `budget`.
+    pub fn copy(&self, budget: &Budget) -> Result<Self, BudgetError> {
+        Ok(Self {
+            https: self.https,
+            host: BudgetString::copy(budget, &self.host)?,
+        })
+    }
+
+    /// The page is `https`.
+    pub fn https(&self) -> bool {
+        self.https
+    }
+
+    /// Whether `url` is of this site, as `same_site` judges it.
+    pub fn holds(&self, url: &Url) -> bool {
+        url.https == self.https && url.destination.host == self.host.as_str()
+    }
 }
 
 /// The clock cookies expire by, in seconds since the epoch.
