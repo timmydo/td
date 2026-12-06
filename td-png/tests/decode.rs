@@ -22,6 +22,89 @@ fn decode(bytes: &[u8]) -> Result<Rgba8, Error> {
     td_png::decode(&UNLIMITED, bytes)
 }
 
+/// The fewest reservations `run` decodes `bytes` within.
+fn fewest(bytes: &[u8], run: impl Fn(&td_alloc::Alloc, &[u8]) -> bool) -> usize {
+    td_alloc::with_reservation_limit(0, || {
+        (0..512)
+            .find(|&attempts| run(&td_alloc::Alloc::new(attempts), bytes))
+            .unwrap()
+    })
+}
+
+/// Image data split over many IDATs is gathered into storage reserved
+/// once at its length, so it takes no more reservations than the same
+/// data in one IDAT, decoded whole or reduced.
+#[test]
+fn split_image_data_is_reserved_once() {
+    let raw: Vec<u8> = (0..20u8)
+        .flat_map(|row| {
+            let mut line = vec![0u8];
+            line.extend((0..60u8).map(|n| n.wrapping_mul(row)));
+            line
+        })
+        .collect();
+    let stream = zlib(&raw);
+    let whole = png(&[
+        ihdr(20, 20, 8, 2, 0),
+        chunk(b"IDAT", &stream),
+        chunk(b"IEND", b""),
+    ]);
+    let mut parts = vec![ihdr(20, 20, 8, 2, 0)];
+    parts.extend(stream.chunks(16).map(|part| chunk(b"IDAT", part)));
+    parts.push(chunk(b"IEND", b""));
+    let split = png(&parts);
+    assert!(parts.len() > 32);
+    assert_eq!(decode(&split).unwrap(), decode(&whole).unwrap());
+    let whole_decode =
+        |admission: &td_alloc::Alloc, bytes: &[u8]| td_png::decode(admission, bytes).is_ok();
+    let reduced = |admission: &td_alloc::Alloc, bytes: &[u8]| {
+        td_png::decode_reduced(admission, bytes, 2).is_ok()
+    };
+    assert_eq!(fewest(&split, whole_decode), fewest(&whole, whole_decode));
+    assert_eq!(fewest(&split, reduced), fewest(&whole, reduced));
+}
+
+/// A stream refused before or at its first IDAT is refused for what it
+/// is, with no reservation had: the image data is reserved only at an
+/// IDAT that is gathered.
+#[test]
+fn a_refusal_before_the_image_data_reserves_nothing() {
+    let none = td_alloc::Alloc::new(0);
+    let stream = zlib(&[0, 1, 2, 3]);
+    let critical = png(&[
+        ihdr(1, 1, 8, 2, 0),
+        chunk(b"QUUX", b""),
+        chunk(b"IDAT", &stream),
+        chunk(b"IEND", b""),
+    ]);
+    assert!(matches!(
+        td_png::decode(&none, &critical),
+        Err(Error::Critical(_))
+    ));
+    let unpaletted = png(&[
+        ihdr(1, 1, 8, 3, 0),
+        chunk(b"IDAT", &stream),
+        chunk(b"IEND", b""),
+    ]);
+    assert!(matches!(
+        td_png::decode(&none, &unpaletted),
+        Err(Error::Palette)
+    ));
+    let over = png(&[
+        ihdr(1, 1, 8, 2, 0),
+        chunk(b"IDAT", &vec![0; 200_000]),
+        chunk(b"IEND", b""),
+    ]);
+    assert!(matches!(td_png::decode(&none, &over), Err(Error::Budget)));
+    let mut bad = chunk(b"IDAT", &stream);
+    *bad.last_mut().unwrap() ^= 1;
+    let unsound = png(&[ihdr(1, 1, 8, 2, 0), bad, chunk(b"IEND", b"")]);
+    assert!(matches!(
+        td_png::decode(&none, &unsound),
+        Err(Error::Crc(_))
+    ));
+}
+
 #[test]
 fn reservations_distinguish_image_and_inflater_storage() {
     for file in ["suite/p4-i.png", "shapes.png"] {

@@ -204,10 +204,13 @@ return `Error::Room`.
 most one decoding may hold. A JPEG, or a PNG that is not interlaced,
 whose reckoned peak passes `work` at its own size is planned at the
 largest of td-jpeg's scales whose peak does not, keeping its frame's
-size as its natural size. A reduced PNG's peak is its gathered stream,
-then that stream's capacity beside DEFLATE's 32 KiB window, two whole
-rows, a row of sums and the reduced RGBA, its inflated rows never held,
-so a 2560x1440 screenshot within 24 MiB is decoded at half. A picture whose
+size as its natural size. A PNG's gathered stream is held at its own
+length, at most its body's (td-png reserves it once), so a 1600x1700
+PNG that hardly compresses (about 7.8 MiB) is decoded whole within
+24 MiB. A reduced PNG's peak is that stream beside DEFLATE's 32 KiB
+window, two whole rows, a row of sums and the reduced RGBA, its
+inflated rows never held, so a 2560x1440 screenshot within 24 MiB is
+decoded at half. A picture whose
 reckoned peak passes `work` at every scale it may be decoded at is
 refused at its plan (`Error::Work`, the least of its peaks), before any
 pixel, so a caller

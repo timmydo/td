@@ -272,10 +272,9 @@ reserve exactly. The smaller case fits below 81 MiB with RGBA and row
 scratch; the larger case avoids geometric spare capacity and old/new
 inflater-buffer overlap. At
 td-web's picture bounds, inflated rows plus RGBA and row scratch fit below
-200 MiB; compressed IDAT growth (at most three times the 16 MiB input
-while replacing a buffer) and IDAT capacity beside inflated rows are
-smaller. JPEG's coefficient/plane peak is at most 192 MiB plus bounded
-tables; WebP's working bound is below 145 MiB; AVIF joins at most 64 MiB of coded extents, including repeated ranges.
+200 MiB; IDAT storage, reserved once at its length (at most the 16 MiB
+input), beside inflated rows is smaller. JPEG's coefficient/plane
+peak is at most 192 MiB plus bounded tables; WebP's working bound is below 145 MiB; AVIF joins at most 64 MiB of coded extents, including repeated ranges.
 That copy plus codec storage fits below 144 MiB. Conversion then holds
 cropped YUV and at most 64 MiB of RGBA. Thus the
 200 MiB allowance covers these decoder layouts, apart from allocator/RSS
@@ -1263,8 +1262,8 @@ between its two in the term too. A layout's list of its fits is the
 page's, charged to its budget with the rest of the layout. The
 reckoned peak is the largest of the decoder's phases, each holding
 what it holds once the last let go, not their sum: a PNG's gathered
-stream (three times its body while it is grown), that stream beside
-its inflated rows, then those rows beside RGBA, or, reduced (a PNG past
+stream (reserved once at its length, at most its body's) beside its
+inflated rows, then those rows beside RGBA, or, reduced (a PNG past
 td-ui's bounds, "Bounds" above), that stream beside DEFLATE's 32 KiB
 window, two rows, a row of 64-byte sums and the reduced RGBA; a JPEG's sample
 planes, padded to whole MCUs, beside RGB, then RGB beside td-web's

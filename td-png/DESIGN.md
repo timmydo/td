@@ -25,7 +25,13 @@ applet's), mounted the same way; its gzip framing is unused here.
   with it before it decodes.
 - `decode(admission, bytes) -> Result<Rgba8, Error>` returns the whole image.
   The caller's reservation policy admits IDAT and palette storage, DEFLATE
-  tables and output, scanline scratch and the final RGBA buffer.
+  tables and output, scanline scratch and the final RGBA buffer. The IDAT
+  storage is reserved once, at the first `IDAT` once it and the chunks
+  before it are checked, at the length the run of `IDAT`s from it states
+  in their chunk headers (never past the bytes given, the stream budget
+  or `MAX_CHUNKS`), so however many chunks carry it, the compressed
+  stream is held once at its length and never regrown, and a stream
+  refused before its image data reserves none for it.
 - `decode_reduced(admission, bytes, factor) -> Result<Rgba8, Error>` returns
   a non-interlaced image reduced by `factor` on each axis,
   `ceil(width / factor)` by `ceil(height / factor)`, each pixel the mean of

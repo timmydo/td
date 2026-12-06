@@ -78,12 +78,13 @@ the message's 24 MiB term. A PNG that is not interlaced is decoded
 there at half, a quarter or an eighth of its size, the largest that
 fits, when its own does not, its rows read as they come and never held
 whole (td-png's reduced decode), so a 1920x1080 screenshot is shown
-whole, a 2560x1440 one at half, and a 3840x2160 one at half or a
-quarter as its size on the wire allows. Its compressed data is held
-whole while it is read, so a PNG of more than about 7.7 MiB is not
-shown at any size; nor is an interlaced PNG, a GIF, a WebP or an AVIF
-past the term. They are listed from the message's own list of
-its attachments, never from its HTML. At most 16 are asked for, after
+whole and a 2560x1440 or 3840x2160 one at half. Its compressed data
+is held once, at its own length, while it is read, so a PNG up to the
+8 MiB attachment bound is not refused for its size on the wire: a
+1600x1700 one that hardly compresses, about 7.8 MiB, is shown whole.
+An interlaced PNG, a GIF, a WebP or an AVIF past the term is not
+shown. They are listed from the message's own list of its
+attachments, never from its HTML. At most 16 are asked for, after
 the `cid:` ones its page names, which are known once it is first laid
 (while it is shown, none is asked for before), and counted apart from
 them, those the page names not counted, so inline images crowd out no

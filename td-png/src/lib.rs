@@ -290,6 +290,43 @@ impl<'a> Chunks<'a> {
     }
 }
 
+/// The length of a run of `IDAT`s, the first `first` bytes long and the
+/// rest those at the head of `rest`, read from their chunk headers alone:
+/// no CRC is checked and nothing is kept. It counts at most `chunks` more
+/// and stops before a chunk that does not fit `rest` or would take the
+/// run past `budget`, so it is never more than `read` gathers before it
+/// refuses. The gathering that checks them is `read`'s.
+fn idat_run(first: usize, mut rest: &[u8], mut chunks: usize, budget: usize) -> usize {
+    let mut total = first;
+    while chunks > 0 {
+        let Some((head, after)) = rest.split_at_checked(8) else {
+            break;
+        };
+        if head.get(4..8) != Some(b"IDAT") {
+            break;
+        }
+        let Ok(length) = four(head, 0).map(u32::from_be_bytes) else {
+            break;
+        };
+        let Some(length) = usize::try_from(length).ok().filter(|&n| n <= 0x7fff_ffff) else {
+            break;
+        };
+        let Some((_, after)) = after
+            .split_at_checked(length)
+            .and_then(|(_, after)| after.split_at_checked(4))
+        else {
+            break;
+        };
+        match total.checked_add(length).filter(|&sum| sum <= budget) {
+            Some(sum) => total = sum,
+            None => break,
+        }
+        chunks -= 1;
+        rest = after;
+    }
+    total
+}
+
 fn four(bytes: &[u8], at: usize) -> Result<[u8; 4], Error> {
     bytes
         .get(at..at.checked_add(4).ok_or(Error::Truncated)?)
@@ -691,10 +728,20 @@ fn read(admission: &impl td_alloc::Reservations, data: &[u8]) -> Result<Read, Er
             if indexed && palette.is_none() {
                 return Err(Error::Palette);
             }
-            idat = 1;
             if image.len().saturating_add(chunk.data.len()) > budget {
                 return Err(Error::Budget);
             }
+            if idat == 0 {
+                // At the first IDAT, the run's length reserved once, so
+                // it is gathered without growing: held once, never twice
+                // while grown; past the budget or MAX_CHUNKS, no more
+                // than is gathered before the refusal.
+                let left = MAX_CHUNKS.saturating_sub(chunks.count);
+                let run = idat_run(chunk.data.len(), chunks.rest, left, budget);
+                td_alloc::reserve_vec_exact(admission, &mut image, run)
+                    .map_err(|_| Error::Allocation)?;
+            }
+            idat = 1;
             td_alloc::reserve_vec(admission, &mut image, chunk.data.len())
                 .map_err(|_| Error::Allocation)?;
             image.extend_from_slice(chunk.data);
@@ -1016,6 +1063,33 @@ fn rgba(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
+    /// A run of IDATs' length is read from their headers alone: an IDAT
+    /// past another chunk is no more of it; a chunk that does not fit the
+    /// data, would pass the budget or is past the chunks left ends it.
+    #[test]
+    fn an_idat_runs_length_is_read_from_the_headers() {
+        let chunk = |kind: &[u8; 4], data: &[u8]| {
+            let mut out = (data.len() as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&[0; 4]);
+            out
+        };
+        let mut rest = chunk(b"IDAT", &[2; 7]);
+        rest.extend(chunk(b"IDAT", &[3; 5]));
+        rest.extend(chunk(b"tEXt", &[4; 5]));
+        rest.extend(chunk(b"IDAT", &[5; 100]));
+        rest.extend(chunk(b"IEND", &[]));
+        assert_eq!(crate::idat_run(10, &rest, 100, 1000), 22);
+        assert_eq!(crate::idat_run(10, &rest, 1, 1000), 17);
+        assert_eq!(crate::idat_run(10, &rest, 0, 1000), 10);
+        assert_eq!(crate::idat_run(10, &rest, 100, 20), 17);
+        let mut cut = chunk(b"IDAT", &[2; 7]);
+        cut.truncate(cut.len() - 3);
+        assert_eq!(crate::idat_run(10, &cut, 100, 1000), 10);
+        assert_eq!(crate::idat_run(10, b"", 100, 1000), 10);
+    }
+
     /// The encoder's five filters are what the decoder's `unfilter`
     /// undoes, at three bytes a pixel, whichever row a frame's pixels give
     /// the heuristic.

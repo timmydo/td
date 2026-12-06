@@ -455,22 +455,20 @@ fn reckoned(plan: &Plan, body: usize) -> usize {
     // Each decoder's phases in turn, what one holds let go before the
     // next grows: its peak is the largest phase's, not their sum.
     match plan.shape {
-        // Reduced, the compressed stream gathered as whole; then its
-        // capacity beside the window, two whole rows, a row of sums and
-        // the reduced RGBA, the inflated rows never held.
+        // Reduced, the compressed stream, gathered into storage reserved
+        // once at its length (at most the body's), beside the window, two
+        // whole rows, a row of sums and the reduced RGBA, the inflated
+        // rows never held.
         Shape::Png { bits, .. } if reduction(plan.scale) > 1 => {
             let row = 1 + plan.width.saturating_mul(bits).div_ceil(8);
-            let gathered = body.saturating_mul(3);
-            let streaming = body
-                .saturating_mul(2)
-                .saturating_add(DEFLATE_WINDOW)
+            body.saturating_add(DEFLATE_WINDOW)
                 .saturating_add(row.saturating_mul(2))
                 .saturating_add(width.saturating_mul(PNG_SUMS))
-                .saturating_add(rgba);
-            gathered.max(streaming).saturating_add(MIB)
+                .saturating_add(rgba)
+                .saturating_add(MIB)
         }
-        // The compressed stream grown by doubling (three times the body
-        // while it is replaced); that capacity beside the inflated rows,
+        // The compressed stream, gathered into storage reserved once at
+        // its length (at most the body's), beside the inflated rows,
         // reserved once and rounded up to a power of two up to 16 MiB;
         // then those rows, RGBA and two rows of scratch.
         Shape::Png { bits, interlaced } => {
@@ -483,12 +481,11 @@ fn reckoned(plan: &Plan, body: usize) -> usize {
             if inflated <= 16 * MIB {
                 inflated = inflated.next_power_of_two();
             }
-            let gathered = body.saturating_mul(3);
-            let inflating = body.saturating_mul(2).saturating_add(inflated);
+            let inflating = body.saturating_add(inflated);
             let expanding = inflated
                 .saturating_add(rgba)
                 .saturating_add(row.saturating_mul(2));
-            gathered.max(inflating).max(expanding).saturating_add(MIB)
+            inflating.max(expanding).saturating_add(MIB)
         }
         // A progressive frame's coefficients at the whole size, two bytes
         // each, every component at most whole and its blocks padded to
@@ -1316,6 +1313,28 @@ mod tests {
         let mut whole = shot;
         whole.scale = td_jpeg::Scale::Full;
         assert!(reckoned(&whole, screen.len()) > mail.work);
+
+        // A PNG that hardly compresses, past a third of the term, which
+        // three times its body (its stream once grown by doubling) passed
+        // at every scale, is planned whole within it and decoded so.
+        let (w, h) = (1600, 1700);
+        let mut x = 0x9e37_79b9u32;
+        let noise: Vec<u8> = (0..w * h * 3)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x & 0xff) as u8
+            })
+            .collect();
+        let big = td_png::encode_rgb8(w, h, &noise).unwrap();
+        assert!(3 * big.len() + MIB > mail.work && big.len() as u64 <= mail.body);
+        let planned = plan(&UNLIMITED, Format::Png, &big, mail).unwrap();
+        assert!(matches!(planned.scale, td_jpeg::Scale::Full));
+        let term = td_alloc::Budget::new(24 << 20).unwrap();
+        let (picture, natural) = decode_inline(Format::Png, &big, &term, mail).unwrap();
+        assert_eq!(natural, (w, h));
+        assert_eq!((picture.width, picture.height), (w, h));
     }
 
     /// A PNG whose header names `width` by `height`, interlaced or not,
@@ -1700,35 +1719,31 @@ mod tests {
                 "{name}"
             );
         }
-        // A PNG: the stream gathered; its capacity beside the inflated
-        // rows; those rows beside RGBA and two rows.
+        // A PNG: the stream, reserved once at its length, beside the
+        // inflated rows; those rows beside RGBA and two rows.
         for (width, height) in [(7, 5), (300, 200)] {
             let body =
                 td_png::encode_rgb8(width, height, &[9, 8, 7].repeat(width * height)).unwrap();
             let row = 1 + width * 3;
             let inflated = (height * row).next_power_of_two();
-            let peak = (body.len() * 3)
-                .max(body.len() * 2 + inflated)
-                .max(inflated + width * height * 4 + row * 2);
+            let peak = (body.len() + inflated).max(inflated + width * height * 4 + row * 2);
             assert_eq!(estimate(Format::Png, &body), peak + MIB, "{width}x{height}");
         }
-        // Reduced, a PNG's stream gathered, then its capacity beside the
-        // window, two whole rows, a row of sums and the reduced RGBA.
+        // Reduced, a PNG's stream beside the window, two whole rows, a
+        // row of sums and the reduced RGBA.
         let (width, height) = (300, 200);
         let body = td_png::encode_rgb8(width, height, &[9, 8, 7].repeat(width * height)).unwrap();
         let mut half = plan(&UNLIMITED, Format::Png, &body, LIMITS).unwrap();
         half.scale = td_jpeg::Scale::Half;
         let row = 1 + width * 3;
-        let streaming = body.len() * 2 + (32 << 10) + row * 2 + 150 * 64 + 150 * 100 * 4;
-        assert_eq!(
-            work(&half, body.len()),
-            (body.len() * 3).max(streaming) + MIB
-        );
-        // A body far longer than its rows, past its end: three times it,
-        // as its stream is grown.
+        let streaming = body.len() + (32 << 10) + row * 2 + 150 * 64 + 150 * 100 * 4;
+        assert_eq!(work(&half, body.len()), streaming + MIB);
+        // A body far longer than its rows, past its end: once it beside
+        // the rows, its stream never held past the body's length.
         let mut body = td_png::encode_rgb8(7, 5, &[9, 8, 7].repeat(35)).unwrap();
         body.resize(body.len() + 100_000, 0);
-        assert_eq!(estimate(Format::Png, &body), 3 * body.len() + MIB);
+        let inflated = (5 * (1 + 7 * 3) as usize).next_power_of_two();
+        assert_eq!(estimate(Format::Png, &body), body.len() + inflated + MIB);
         let gif = td_gif::header(GIF).unwrap();
         assert_eq!(estimate(Format::Gif, GIF), gif.width * gif.height * 4 + MIB);
         let webp = td_webp::header(WEBP).unwrap();
