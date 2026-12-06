@@ -144,19 +144,74 @@ pub struct Font<'a> {
     hmtx: &'a [u8],
     loca: &'a [u8],
     glyf: &'a [u8],
-    cmap: Cmap<'a>,
+    /// The Unicode character map `glyph` reads: always present in a face
+    /// `parse` admits, possibly absent from a program `parse_program` does.
+    cmap: Option<Cmap<'a>>,
+    /// The whole `cmap` table, for subtables named by platform and
+    /// encoding; empty if the font has none.
+    cmap_table: &'a [u8],
+    /// The `post` table, for glyph names; empty if the font has none.
+    post: &'a [u8],
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Cmap<'a> {
+    /// Format 0: one byte of glyph index for each of 256 codes.
+    Bytes(&'a [u8]),
     /// Format 4: the Basic Multilingual Plane in segments.
     Segments(&'a [u8]),
+    /// Format 6: one contiguous range of codes.
+    Trimmed(&'a [u8]),
     /// Format 12: every plane in sequential groups.
     Groups(&'a [u8]),
 }
 
+/// One cmap subtable, resolved by `Font::code_map`: codes to glyphs,
+/// a `Copy` handle over the font's bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct CodeMap<'a> {
+    cmap: Cmap<'a>,
+    glyphs: u16,
+}
+
+impl CodeMap<'_> {
+    /// The glyph for `code`: unmapped, the missing glyph or an index past
+    /// the face is none. A symbol font's (3,0) map is typically at
+    /// `0xF000` plus a byte code; a Macintosh (1,0) map at the byte code.
+    pub fn glyph(&self, code: u32) -> Option<u16> {
+        let glyph = cmap_glyph(self.cmap, code)?;
+        (glyph != 0 && glyph < self.glyphs).then_some(glyph)
+    }
+}
+
+/// What a constructor requires of the font.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// A face to set text in: a Unicode cmap, `hhea` and `hmtx`.
+    Face,
+    /// A program embedded in a document, which reaches glyphs by id and
+    /// gives widths itself: none of those three is required.
+    Program,
+}
+
 impl<'a> Font<'a> {
+    /// A face to set text in: it must map Unicode and give its metrics.
     pub fn parse(data: &'a [u8]) -> Result<Self, Error> {
+        Self::parse_as(data, Kind::Face)
+    }
+
+    /// A font program as a document embeds it, a subset more often than
+    /// not: read by glyph id, it need have no Unicode cmap (`glyph` is
+    /// then none, and `code_map` reads its other subtables), and no
+    /// `hhea` and `hmtx` (both or neither: its line metrics are then zero
+    /// and `advance` is none), since the document gives the widths. With
+    /// both, they are checked as `parse` checks them; a Unicode subtable
+    /// `parse` would refuse leaves `glyph` none.
+    pub fn parse_program(data: &'a [u8]) -> Result<Self, Error> {
+        Self::parse_as(data, Kind::Program)
+    }
+
+    fn parse_as(data: &'a [u8], kind: Kind) -> Result<Self, Error> {
         if data.len() > MAX_FONT_BYTES {
             return Err(Error::Limit("font bytes"));
         }
@@ -227,26 +282,39 @@ impl<'a> Font<'a> {
             return Err(Error::Malformed("glyph count"));
         }
 
-        let hhea = table(b"hhea", "hhea")?;
-        if hhea.len() < 36 {
-            return Err(Error::Truncated("hhea"));
-        }
-        let metric = |at| {
-            be_u16(hhea, at)
-                .map(|v| v as i16)
-                .ok_or(Error::Truncated("hhea"))
+        // A program may carry neither: its widths are the document's, and
+        // it has no line metrics to give. Both or neither: metrics with no
+        // advances to read are no metrics.
+        // A face reaches its errors in the order it always did: hhea
+        // found and checked before hmtx is looked for.
+        let hhea = match kind {
+            Kind::Face => Some(table(b"hhea", "hhea")?),
+            Kind::Program => find(b"hhea").filter(|_| find(b"hmtx").is_some()),
         };
-        let (ascender, descender, line_gap) = (metric(4)?, metric(6)?, metric(8)?);
-        let long_metrics = be_u16(hhea, 34).ok_or(Error::Truncated("hhea"))?;
-        if long_metrics == 0 || long_metrics > glyphs {
-            return Err(Error::Malformed("horizontal metric count"));
-        }
-
-        let hmtx = table(b"hmtx", "hmtx")?;
-        let needed = 4 * usize::from(long_metrics) + 2 * usize::from(glyphs - long_metrics);
-        if hmtx.len() < needed {
-            return Err(Error::Truncated("hmtx"));
-        }
+        let (ascender, descender, line_gap, long_metrics, hmtx) = match hhea {
+            None => (0, 0, 0, 0, &[][..]),
+            Some(hhea) => {
+                if hhea.len() < 36 {
+                    return Err(Error::Truncated("hhea"));
+                }
+                let metric = |at| {
+                    be_u16(hhea, at)
+                        .map(|v| v as i16)
+                        .ok_or(Error::Truncated("hhea"))
+                };
+                let (ascender, descender, line_gap) = (metric(4)?, metric(6)?, metric(8)?);
+                let long_metrics = be_u16(hhea, 34).ok_or(Error::Truncated("hhea"))?;
+                if long_metrics == 0 || long_metrics > glyphs {
+                    return Err(Error::Malformed("horizontal metric count"));
+                }
+                let hmtx = table(b"hmtx", "hmtx")?;
+                let needed = 4 * usize::from(long_metrics) + 2 * usize::from(glyphs - long_metrics);
+                if hmtx.len() < needed {
+                    return Err(Error::Truncated("hmtx"));
+                }
+                (ascender, descender, line_gap, long_metrics, hmtx)
+            }
+        };
 
         let Some(glyf) = find(b"glyf") else {
             if find(b"CFF ").is_some() || find(b"CFF2").is_some() {
@@ -260,7 +328,18 @@ impl<'a> Font<'a> {
             return Err(Error::Truncated("loca"));
         }
 
-        let cmap = select_cmap(table(b"cmap", "cmap")?)?;
+        // A face needs its Unicode map; a program may have none, or only
+        // the symbol and Macintosh ones `code_glyph` reads.
+        let (cmap, cmap_table) = match (find(b"cmap"), kind) {
+            (Some(table), Kind::Face) => (Some(select_cmap(table)?), table),
+            (Some(table), Kind::Program) => match select_cmap(table) {
+                Ok(cmap) => (Some(cmap), table),
+                Err(_) => (None, table),
+            },
+            (None, Kind::Face) => return Err(Error::Missing("cmap")),
+            (None, Kind::Program) => (None, &[][..]),
+        };
+        let post = find(b"post").unwrap_or(&[]);
         Ok(Self {
             units_per_em,
             y_min,
@@ -275,6 +354,8 @@ impl<'a> Font<'a> {
             loca,
             glyf,
             cmap,
+            cmap_table,
+            post,
         })
     }
 
@@ -311,21 +392,116 @@ impl<'a> Font<'a> {
         self.glyphs
     }
 
-    /// The glyph the character map gives a scalar; unmapped, the missing
-    /// glyph or an index past the face is none.
+    /// The glyph the Unicode character map gives a scalar; unmapped, the
+    /// missing glyph, an index past the face, or a program with no Unicode
+    /// map is none.
     pub fn glyph(&self, scalar: char) -> Option<u16> {
-        let code = u32::from(scalar);
-        let glyph = match self.cmap {
-            Cmap::Segments(table) => segment_glyph(table, code),
-            Cmap::Groups(table) => group_glyph(table, code),
-        }?;
+        let glyph = cmap_glyph(self.cmap?, u32::from(scalar))?;
         (glyph != 0 && glyph < self.glyphs).then_some(glyph)
     }
 
-    /// The glyph's advance width in font units; glyphs past the long
-    /// metrics share the last one's, as the format has it.
-    pub fn advance(&self, glyph: u16) -> Option<u16> {
+    /// The cmap subtable for `platform` and `encoding`, in a format this
+    /// reader maps (0, 4, 6 or 12), resolved once: a caller that maps
+    /// many codes keeps it, rather than finding the subtable per code. A
+    /// PDF reader chooses among a TrueType program's (3,1), (3,0) and
+    /// (1,0) maps by which it has. None if the font has no such subtable,
+    /// or its fixed part runs past the table.
+    pub fn code_map(&self, platform: u16, encoding: u16) -> Option<CodeMap<'a>> {
+        let cmap = self.find_cmap(platform, encoding)?;
+        Some(CodeMap {
+            cmap,
+            glyphs: self.glyphs,
+        })
+    }
+
+    /// Whether the font has the subtable `code_map` would resolve.
+    pub fn has_cmap(&self, platform: u16, encoding: u16) -> bool {
+        self.code_map(platform, encoding).is_some()
+    }
+
+    /// `code_map(platform, encoding)`'s glyph for `code`, for one lookup.
+    pub fn code_glyph(&self, platform: u16, encoding: u16, code: u32) -> Option<u16> {
+        self.code_map(platform, encoding)?.glyph(code)
+    }
+
+    fn find_cmap(&self, platform: u16, encoding: u16) -> Option<Cmap<'a>> {
+        let cmap = self.cmap_table;
+        // No more records than the table holds, whatever its count says.
+        let records = cmap.len().saturating_sub(4) / 8;
+        let count = usize::from(be_u16(cmap, 2)?).min(records);
+        (0..count).find_map(|index| {
+            let record = 4 + 8 * index;
+            if be_u16(cmap, record)? != platform || be_u16(cmap, record + 2)? != encoding {
+                return None;
+            }
+            let offset = usize::try_from(be_u32(cmap, record + 4)?).ok()?;
+            subtable(cmap, offset)?.ok()
+        })
+    }
+
+    /// The glyph's name from the `post` table: one of the 258 standard
+    /// Macintosh names, or one the table itself carries. None for a glyph
+    /// past the face, a font with no `post`, or a `post` of a format that
+    /// names no glyphs (3) or that this reader does not (2.5, 4).
+    pub fn glyph_name(&self, glyph: u16) -> Option<&'a [u8]> {
         if glyph >= self.glyphs {
+            return None;
+        }
+        match post_names(self.post)? {
+            PostNames::Standard => STANDARD_NAMES.get(usize::from(glyph)).map(|n| n.as_bytes()),
+            PostNames::Indexed { indices, names } => {
+                let index = usize::from(be_u16(indices, 2 * usize::from(glyph))?);
+                match index.checked_sub(STANDARD_NAMES.len()) {
+                    None => STANDARD_NAMES.get(index).map(|n| n.as_bytes()),
+                    Some(own) => pascal_strings(names).nth(own),
+                }
+            }
+        }
+    }
+
+    /// The first glyph whose `post` name, as `glyph_name` reads it, is
+    /// `name`; none if no glyph is so named. A format 2 table may carry a
+    /// standard name among its own strings, or one of its own twice, so
+    /// every index naming it counts: the table's own strings are read
+    /// once, those equal to `name` marked, and the glyphs walked once. A
+    /// caller that asks for many names keeps what it found.
+    pub fn glyph_by_name(&self, name: &[u8]) -> Option<u16> {
+        let standard = STANDARD_NAMES.iter().position(|n| n.as_bytes() == name);
+        match post_names(self.post)? {
+            PostNames::Standard => u16::try_from(standard?).ok().filter(|&g| g < self.glyphs),
+            PostNames::Indexed { indices, names } => {
+                // An index is a u16, so the table's own strings it can
+                // reach number at most 65536 less the standard names.
+                let mut own = [0u64; 1024];
+                let reach = usize::from(u16::MAX) + 1 - STANDARD_NAMES.len();
+                for (k, string) in pascal_strings(names).take(reach).enumerate() {
+                    if string == name {
+                        if let Some(word) = own.get_mut(k / 64) {
+                            *word |= 1 << (k % 64);
+                        }
+                    }
+                }
+                let count = (indices.len() / 2).min(usize::from(self.glyphs));
+                (0..count)
+                    .find(|&g| {
+                        let Some(index) = be_u16(indices, 2 * g).map(usize::from) else {
+                            return false;
+                        };
+                        match index.checked_sub(STANDARD_NAMES.len()) {
+                            None => standard == Some(index),
+                            Some(k) => own.get(k / 64).is_some_and(|w| w & 1 << (k % 64) != 0),
+                        }
+                    })
+                    .and_then(|g| u16::try_from(g).ok())
+            }
+        }
+    }
+
+    /// The glyph's advance width in font units; glyphs past the long
+    /// metrics share the last one's, as the format has it. None for a
+    /// program with no horizontal metrics.
+    pub fn advance(&self, glyph: u16) -> Option<u16> {
+        if glyph >= self.glyphs || self.long_metrics == 0 {
             return None;
         }
         let index = usize::from(glyph.min(self.long_metrics - 1));
@@ -634,6 +810,12 @@ fn select_cmap(cmap: &[u8]) -> Result<Cmap<'_>, Error> {
         if !unicode {
             continue;
         }
+        // A face's Unicode map is format 4 or 12; the byte and trimmed
+        // formats only `code_glyph` reads are passed over unread here, as
+        // they always were.
+        if matches!(be_u16(cmap, offset), Some(0 | 6)) {
+            continue;
+        }
         let rank = match (platform, encoding) {
             (3, 10) => 0,
             (0, _) => 1,
@@ -647,6 +829,7 @@ fn select_cmap(cmap: &[u8]) -> Result<Cmap<'_>, Error> {
             }
             Some(Ok(Cmap::Groups(table))) => (rank, Cmap::Groups(table)),
             Some(Ok(Cmap::Segments(table))) => (rank + 3, Cmap::Segments(table)),
+            Some(Ok(Cmap::Bytes(_) | Cmap::Trimmed(_))) => continue,
         };
         if best.as_ref().is_none_or(|(rank, _)| candidate.0 < *rank) {
             best = Some(candidate);
@@ -660,13 +843,31 @@ fn select_cmap(cmap: &[u8]) -> Result<Cmap<'_>, Error> {
 }
 
 /// The subtable at `offset` with its fixed part checked, or none when its
-/// format is neither 4 nor 12. An offset past the table is truncated.
+/// format is not 0, 4, 6 or 12. An offset past the table is truncated.
 fn subtable(cmap: &[u8], offset: usize) -> Option<Result<Cmap<'_>, Error>> {
     let at = |delta: usize| offset.checked_add(delta);
     let Some(format) = be_u16(cmap, offset) else {
         return Some(Err(Error::Truncated("cmap")));
     };
     match format {
+        0 => Some(
+            at(6)
+                .and_then(|start| cmap.get(start..start.checked_add(256)?))
+                .map(Cmap::Bytes)
+                .ok_or(Error::Truncated("cmap format 0")),
+        ),
+        6 => {
+            // first code, entry count, then that many glyph ids
+            let table = at(10).and_then(|start| {
+                let count = usize::from(be_u16(cmap, at(8)?)?);
+                cmap.get(offset..start.checked_add(2 * count)?)
+            });
+            Some(
+                table
+                    .map(Cmap::Trimmed)
+                    .ok_or(Error::Truncated("cmap format 6")),
+            )
+        }
         12 => {
             let table = at(4)
                 .and_then(|at| be_u32(cmap, at))
@@ -706,6 +907,326 @@ fn subtable(cmap: &[u8], offset: usize) -> Option<Result<Cmap<'_>, Error>> {
         _ => None,
     }
 }
+
+fn cmap_glyph(cmap: Cmap<'_>, code: u32) -> Option<u16> {
+    match cmap {
+        Cmap::Bytes(table) => {
+            let code = usize::try_from(code).ok()?;
+            table.get(code).map(|&glyph| u16::from(glyph))
+        }
+        Cmap::Segments(table) => segment_glyph(table, code),
+        Cmap::Trimmed(table) => {
+            let first = u32::from(be_u16(table, 6)?);
+            let count = u32::from(be_u16(table, 8)?);
+            // Within the range before any arithmetic on it, so no code
+            // reaches past the entries whatever the pointer width.
+            let index = code.checked_sub(first).filter(|&i| i < count)?;
+            be_u16(table, 10 + 2 * usize::try_from(index).ok()?)
+        }
+        Cmap::Groups(table) => group_glyph(table, code),
+    }
+}
+
+/// How a `post` table names its glyphs.
+enum PostNames<'a> {
+    /// Format 1: glyph n is the nth standard Macintosh name.
+    Standard,
+    /// Format 2: an index per glyph, into the standard names below 258
+    /// and the table's own Pascal strings from there.
+    Indexed { indices: &'a [u8], names: &'a [u8] },
+}
+
+fn post_names(post: &[u8]) -> Option<PostNames<'_>> {
+    // Every format has the 32-byte header; a shorter table names nothing.
+    if post.len() < 32 {
+        return None;
+    }
+    match be_u32(post, 0)? {
+        0x0001_0000 => Some(PostNames::Standard),
+        0x0002_0000 => {
+            let count = usize::from(be_u16(post, 32)?);
+            let indices = post.get(34..34 + 2 * count)?;
+            let names = post.get(34 + 2 * count..)?;
+            Some(PostNames::Indexed { indices, names })
+        }
+        _ => None,
+    }
+}
+
+/// A `post` table's own names, each a length byte and that many bytes,
+/// ending where the bytes do.
+fn pascal_strings(names: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = names;
+    core::iter::from_fn(move || {
+        let (&len, tail) = rest.split_first()?;
+        let name = tail.get(..usize::from(len))?;
+        rest = tail.get(usize::from(len)..)?;
+        Some(name)
+    })
+}
+
+/// The 258 standard Macintosh glyph names, in the order the TrueType
+/// `post` table's formats 1 and 2 number them.
+const STANDARD_NAMES: &[&str] = &[
+    ".notdef",
+    ".null",
+    "nonmarkingreturn",
+    "space",
+    "exclam",
+    "quotedbl",
+    "numbersign",
+    "dollar",
+    "percent",
+    "ampersand",
+    "quotesingle",
+    "parenleft",
+    "parenright",
+    "asterisk",
+    "plus",
+    "comma",
+    "hyphen",
+    "period",
+    "slash",
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "colon",
+    "semicolon",
+    "less",
+    "equal",
+    "greater",
+    "question",
+    "at",
+    "A",
+    "B",
+    "C",
+    "D",
+    "E",
+    "F",
+    "G",
+    "H",
+    "I",
+    "J",
+    "K",
+    "L",
+    "M",
+    "N",
+    "O",
+    "P",
+    "Q",
+    "R",
+    "S",
+    "T",
+    "U",
+    "V",
+    "W",
+    "X",
+    "Y",
+    "Z",
+    "bracketleft",
+    "backslash",
+    "bracketright",
+    "asciicircum",
+    "underscore",
+    "grave",
+    "a",
+    "b",
+    "c",
+    "d",
+    "e",
+    "f",
+    "g",
+    "h",
+    "i",
+    "j",
+    "k",
+    "l",
+    "m",
+    "n",
+    "o",
+    "p",
+    "q",
+    "r",
+    "s",
+    "t",
+    "u",
+    "v",
+    "w",
+    "x",
+    "y",
+    "z",
+    "braceleft",
+    "bar",
+    "braceright",
+    "asciitilde",
+    "Adieresis",
+    "Aring",
+    "Ccedilla",
+    "Eacute",
+    "Ntilde",
+    "Odieresis",
+    "Udieresis",
+    "aacute",
+    "agrave",
+    "acircumflex",
+    "adieresis",
+    "atilde",
+    "aring",
+    "ccedilla",
+    "eacute",
+    "egrave",
+    "ecircumflex",
+    "edieresis",
+    "iacute",
+    "igrave",
+    "icircumflex",
+    "idieresis",
+    "ntilde",
+    "oacute",
+    "ograve",
+    "ocircumflex",
+    "odieresis",
+    "otilde",
+    "uacute",
+    "ugrave",
+    "ucircumflex",
+    "udieresis",
+    "dagger",
+    "degree",
+    "cent",
+    "sterling",
+    "section",
+    "bullet",
+    "paragraph",
+    "germandbls",
+    "registered",
+    "copyright",
+    "trademark",
+    "acute",
+    "dieresis",
+    "notequal",
+    "AE",
+    "Oslash",
+    "infinity",
+    "plusminus",
+    "lessequal",
+    "greaterequal",
+    "yen",
+    "mu",
+    "partialdiff",
+    "summation",
+    "product",
+    "pi",
+    "integral",
+    "ordfeminine",
+    "ordmasculine",
+    "Omega",
+    "ae",
+    "oslash",
+    "questiondown",
+    "exclamdown",
+    "logicalnot",
+    "radical",
+    "florin",
+    "approxequal",
+    "Delta",
+    "guillemotleft",
+    "guillemotright",
+    "ellipsis",
+    "nonbreakingspace",
+    "Agrave",
+    "Atilde",
+    "Otilde",
+    "OE",
+    "oe",
+    "endash",
+    "emdash",
+    "quotedblleft",
+    "quotedblright",
+    "quoteleft",
+    "quoteright",
+    "divide",
+    "lozenge",
+    "ydieresis",
+    "Ydieresis",
+    "fraction",
+    "currency",
+    "guilsinglleft",
+    "guilsinglright",
+    "fi",
+    "fl",
+    "daggerdbl",
+    "periodcentered",
+    "quotesinglbase",
+    "quotedblbase",
+    "perthousand",
+    "Acircumflex",
+    "Ecircumflex",
+    "Aacute",
+    "Edieresis",
+    "Egrave",
+    "Iacute",
+    "Icircumflex",
+    "Idieresis",
+    "Igrave",
+    "Oacute",
+    "Ocircumflex",
+    "apple",
+    "Ograve",
+    "Uacute",
+    "Ucircumflex",
+    "Ugrave",
+    "dotlessi",
+    "circumflex",
+    "tilde",
+    "macron",
+    "breve",
+    "dotaccent",
+    "ring",
+    "cedilla",
+    "hungarumlaut",
+    "ogonek",
+    "caron",
+    "Lslash",
+    "lslash",
+    "Scaron",
+    "scaron",
+    "Zcaron",
+    "zcaron",
+    "brokenbar",
+    "Eth",
+    "eth",
+    "Yacute",
+    "yacute",
+    "Thorn",
+    "thorn",
+    "minus",
+    "multiply",
+    "onesuperior",
+    "twosuperior",
+    "threesuperior",
+    "onehalf",
+    "onequarter",
+    "threequarters",
+    "franc",
+    "Gbreve",
+    "gbreve",
+    "Idotaccent",
+    "Scedilla",
+    "scedilla",
+    "Cacute",
+    "cacute",
+    "Ccaron",
+    "ccaron",
+    "dcroat",
+];
 
 fn segment_glyph(table: &[u8], code: u32) -> Option<u16> {
     let code = u16::try_from(code).ok()?;

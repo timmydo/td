@@ -429,10 +429,12 @@ advances, both inside the interpreter; drawing needs the outlines, in
 the viewer. This crate cannot depend on td-ui, which is std-linked, so
 both sides read programs through td-font, the `no_std` reader td-ui's
 TrueType reader moved into (td-font/DESIGN.md), which td-ui re-exports
-and the compositor and the recipe evaluator mount by file. It gains what
-a PDF needs before the interpreter does: fonts by glyph id with no
-Unicode cmap, the other cmaps and `post` names, CFF, and outlines into a
-caller's sink without allocating (td-font/DESIGN.md §4).
+and the compositor and the recipe evaluator mount by file. It reads an
+embedded TrueType program by glyph id with no Unicode cmap or metrics
+required, through its symbol and Macintosh cmaps and its `post` names
+(td-font/DESIGN.md §1, "Programs a document embeds"); CFF, and outline
+storage charged to a caller's budget, come before the interpreter
+(td-font/DESIGN.md §4).
 
 **Fonts.**
 

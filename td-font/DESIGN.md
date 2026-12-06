@@ -49,6 +49,52 @@ on-curve bit; `Error` (`Truncated`, `Missing`, `Unsupported`,
 `MAX_FONT_BYTES` (32 MiB), `MAX_TABLES`, `MAX_POINTS`,
 `MAX_CONTOURS`, `MAX_COMPONENTS` and `MAX_DEPTH`.
 
+### Programs a document embeds
+
+A PDF embeds TrueType programs that are subsets: reached by glyph id,
+often with no Unicode map and no horizontal metrics, since the document
+gives each glyph's width. `Font::parse_program` reads such a program.
+It requires what `parse` does but a Unicode cmap, `hhea` and `hmtx`:
+- with no `hhea` and `hmtx` (both or neither: one alone is ignored,
+  unchecked), its line metrics are zero and `advance` is none; with
+  both, they are checked as for a face;
+- with no Unicode cmap, `glyph` is none; a malformed Unicode subtable
+  does not refuse it.
+
+`parse` is unchanged: a face still needs all three, and refuses a font
+without them by the same error, in the same order (`hhea` found and
+checked before `hmtx` is looked for), as it always did. Its choice of
+Unicode map reads formats 4 and 12 alone, passing a subtable of format
+0 or 6 over unread, as before.
+
+What a program is read through:
+- `code_map(platform, encoding)`: the subtable a document names, of
+  format 0 (a byte per code), 4 (segments), 6 (one contiguous range) or
+  12 (groups), resolved once into a `CodeMap`, a `Copy` handle whose
+  `glyph(code)` a caller uses for every code it maps; `has_cmap` and
+  `code_glyph` are the one-lookup forms. A symbol font's (3,0) map
+  typically sits at `0xF000` plus a byte code, a Macintosh (1,0) map at
+  the code itself; the PDF reader chooses among (3,1), (3,0) and (1,0)
+  by which the program has. The directory is read no further than the
+  table holds, whatever its count says; a subtable whose fixed part runs
+  past the table is no subtable; a format 6 code is checked against the
+  range before any arithmetic on it. As for `glyph`, the missing glyph
+  and an index past the face are none.
+- `glyph_name(glyph)` and `glyph_by_name(name)`: the `post` table's
+  names, format 1 (the 258 standard Macintosh names in their order,
+  written in this crate from the TrueType specification) and format 2
+  (an index per glyph into those, and from 258 on into the table's own
+  length-prefixed names). Other formats (2.5, 3, 4), and a table shorter
+  than its 32-byte header, name nothing here. A table whose index runs
+  past its end, or an index past its own names (a string running past
+  the table ends them), names nothing rather than another glyph's name.
+  `glyph_by_name` agrees with `glyph_name`: a standard name the table
+  carries among its own strings, or one of its own twice, is found by
+  every index naming it, and the first glyph so named is given. It reads
+  the table's own strings once, marking those equal to the name in a
+  fixed bitmap over the 65278 an index can reach, then walks the
+  glyphs once; a caller that asks for many names keeps what it found.
+
 The reader's growth (an outline's vectors, the table directory) is the
 allocation debt `builder/allocation-debt.tsv` records for
 `td-font/src/sfnt.rs`; moving it onto caller-supplied storage
@@ -82,19 +128,25 @@ mounted file cannot, and its test holds `sfnt.rs` to those rules.
 The reader's behaviour is tested through td-ui's re-export, where its
 fixtures already were: `td-ui/tests/sfnt.rs` encodes its own fonts (every
 compact coordinate form, composites, the cmap formats and each refusal)
-and rasterizes them through td-ui's `coverage`. td-font's own test pins
-the mount rule (§2).
+and rasterizes them through td-ui's `coverage`. td-font's own unit tests
+pin the mount rule (§2) and its manifest. `tests/embedded.rs` builds
+programs byte by byte, as small as the reader admits, for what a
+document embeds: a program with no Unicode map or metrics, a face
+refused as before beside the same bytes read as a program, the byte,
+segment, trimmed and group maps by code and through a resolved
+`CodeMap`, metrics both or neither and the face's error order, maps and
+directories that do not hold together, `post` formats 1 and 2 both ways
+(the standard names' order checked at its ends and through it, a
+standard name among the table's own strings, an own name twice), and
+`post` tables that do not hold together.
 
 ## 4. Roadmap (not normative)
 
 What td-pdf needs, each its own increment with its contract stated
 here when it lands (td-pdf/DESIGN.md §8.2):
 
-- fonts read by glyph id, with no Unicode cmap: the (3,0) and (1,0)
-  cmaps of formats 0, 4 and 6 and the `post` table's glyph names, and
-  no `hhea` or `hmtx`, whose widths a PDF gives itself;
 - CFF, alone (`FontFile3` `/Type1C`, `/CIDFontType0C`) or in an
   OpenType program, with its charset, encoding and charstrings, its
   subroutine depth bounded;
-- outlines delivered into a caller's sink with no allocation, for
-  td-pdf's `no_std` interpreter.
+- an outline's storage charged to a caller's td-alloc budget, in place of
+  `Outline`'s unchecked growth, for td-pdf's budgeted interpreter.
