@@ -43,7 +43,7 @@ There is exactly one algorithm suite, compiled in:
 | Slot | Names |
 |---|---|
 | KEX | `mlkem768x25519-sha256`, `sntrup761x25519-sha512`, its `@openssh.com` alias, then `curve25519-sha256` |
-| Host and user keys | `ssh-ed25519`, `ssh-mldsa87-p384` |
+| Host and user keys | `ssh-ed25519`, `ssh-mldsa87-p384`, opt-in `ssh-mldsa87-ed448` |
 | Cipher | `chacha20-poly1305@openssh.com` |
 | MAC | never used; see below |
 | Compression | `none` |
@@ -56,6 +56,15 @@ signature and the ECDSA P-384 signature must both verify over the specified
 SHA-512 message representative. The peer supplies an uncompressed P-384 point
 and the signature carries two canonical positive SSH integers. Ed25519 remains
 the first client preference and the default generated identity.
+
+For td-to-td use, `ssh-mldsa87-ed448` follows draft-sun-ssh-composite-sigs-03
+and RFC 10073. Its key concatenates the ML-DSA-87 and Ed448 public keys.
+Both signatures cover the same message representative with the Ed448 composite
+label, empty application context and SHAKE256/64 prehash. Each component
+uses its own independently generated seed. Configure the client with
+`HostKeyAlgorithms=+ssh-mldsa87-ed448` for host authentication and
+`PubkeyAcceptedAlgorithms=+ssh-mldsa87-ed448` for user authentication.
+The server opts in by configuring that host key or authorizing that user key.
 
 `mlkem768x25519-sha256` follows RFC 10042: the shared
 secret is SHA-256 of the ML-KEM secret then the X25519 secret, carried as an SSH
@@ -156,8 +165,8 @@ Explicitly **not** claimed:
   chose. It binds to the session ID the worker named: a compromised worker can relay
   a signature a client made for a hostile server's session, as with OpenSSH's
   monitor;
-- that a recorded key in another type pins a host. td-ssh compares plain Ed25519 and
-  ML-DSA-87/P-384 keys, so a host recorded only under other types is unknown (§6): it warns, then
+- that a recorded key in another type pins a host. td-ssh compares Ed25519 and both
+  composite key types, so a host recorded only under other types is unknown (§6): it warns, then
   `yes` refuses, `ask` asks, and `accept-new` and `no` take the presented key beside
   the other. A first connection to such a host trusts what it is shown;
 - that a fatal signal leaves the terminal as it found it. td-ssh has no signal
@@ -422,7 +431,7 @@ filter on its way out, U+0085, U+2028 and U+2029 included, so nothing a peer or 
 account supplied (a KEXINIT name-list, a symlink target) can begin a line of its own. No
 stage's log write can panic it. A compromised stage is another matter (§3).
 
-**`authorized_keys`** accepts plain `ssh-ed25519` and `ssh-mldsa87-p384` lines with options `restrict`,
+**`authorized_keys`** accepts plain keys of all three supported types with options `restrict`,
 `from=`, `command=`, `no-pty`, `no-port-forwarding`, `no-agent-forwarding`,
 `no-X11-forwarding`, `no-user-rc`. An unknown option or other key type makes the
 line unusable, never unrestricted, and so does a repeated option: last-wins would let
@@ -647,13 +656,15 @@ no other is read: a copied configuration may need editing.
   valid name, sends nothing), `LogLevel`, `RequestTTY`, `PreferredAuthentications` (must include
   `publickey`), and `RekeyLimit` in bytes, which can only lower the compiled limit and
   refuses a time.
-- *Algorithm lists* (`KexAlgorithms`, `HostKeyAlgorithms`, `PubkeyAcceptedAlgorithms`,
-  `Ciphers`), which the boot probes and tests pin: `+` and `^` forms keep the compiled
-  set; `-` subtracts; a plain list intersects. An empty result is a hard error. Unknown
-  names are not errors, so a `+ssh-rsa` line is harmless. For host and user keys a
-  plain list or `^` also orders the enabled algorithms. Without an explicit host
-  algorithm policy the client prefers a recorded key type. Rekeys offer only the
-  original host key type and require the original key.
+- *Algorithm lists.* For `KexAlgorithms` and `Ciphers`, `+` and `^` keep the
+  compiled set, `-` subtracts, and a plain list intersects. For
+  `HostKeyAlgorithms` and `PubkeyAcceptedAlgorithms`, a plain list selects and
+  orders matches, `+` appends matches to the defaults, `^` prefers its matches,
+  and `-` removes matches from the defaults. An empty result is an error.
+  Unknown names in a pattern list are harmless if enabled names remain.
+  With defaults, `+` or `-`, the client offers already pinned host key types
+  first among enabled types. A plain list or `^` sets explicit preference.
+  Rekeys offer only the original host key type and require the original key.
 - *Stated, each only at the one value saying what td-ssh already does:*
   `ClearAllForwardings yes`, `RemoteCommand none`, `ControlPath none`, which `td-remote`
   passes because it also runs over a stock `ssh` on a host, with a person's configuration
@@ -688,7 +699,7 @@ other than asked: `AddressFamily`, `BindAddress`, `BindInterface`, `CertificateF
 **No agent.** `SSH_AUTH_SOCK` is ignored. A key held only in an agent elsewhere
 does not authenticate through td-ssh.
 
-**Identities.** `-i` and `IdentityFile`, else `~/.ssh/id_ed25519` then `~/.ssh/id_mldsa87_p384`. A private key
+**Identities.** `-i` and `IdentityFile`, else the enabled algorithms choose `~/.ssh/id_ed25519`, `~/.ssh/id_mldsa87_p384` or `~/.ssh/id_mldsa87_ed448` in preference order. A private key
 file must be owned by the caller and not group or other accessible. That is stricter
 than OpenSSH, which checks the mode only of a key the caller owns.
 Encrypted `openssh-key-v1` with `bcrypt` and `aes256-ctr` is read, never written (§7), with the
@@ -719,14 +730,14 @@ activating it. An interrupted append can leave whitespace or a comment.
 Concurrent appenders keep their own bytes, including writers outside td. Failure to record an accepted key is reported. If hashing cannot
 get its salt nothing is recorded: a line in the clear is what `HashKnownHosts` refuses.
 
-**`td-ssh-keygen`.** Generates `-t ed25519` or `-t mldsa87-p384` with
+**`td-ssh-keygen`.** Generates `-t ed25519`, `-t mldsa87-p384` or `-t mldsa87-ed448` with
 `-q -N '' -C -f`, refusing before it makes a secret if either file of the pair exists,
 writing private then public and removing the private half if the public cannot be
 written, with `~/.ssh` made 0700 for the default path, as OpenSSH does; `-y [-P pass] -f`,
 asking for the passphrase of a protected key without `-P`, which td-firstboot (every boot)
 and td-vm-guest pass as `-P ''`, so a protected key fails rather than prompting on a
 closed stdin, and which nothing else takes; `-l [-E sha256] -f`, printing
-one fingerprint line with OpenSSH's size and short name (256/ED25519 or 640/MLDSA87-P384), its comment through the filter
+one fingerprint line (256/ED25519, 640/MLDSA87-P384 or 704/MLDSA87-ED448), its comment through the filter
 above; `-q -Y sign -n -f` (a signature is synced in a private staging directory
 and renamed into place exclusively through td-fs’s descriptor-bound
 `RENAME_NOREPLACE` wrapper (UNSAFE.md §14)); `-q -Y
@@ -748,7 +759,7 @@ ordinary code: asking the CPU what it has takes no syscall, so the jail's allowl
 
 td-ssh takes SHA-256, SHA-512, HMAC, X25519, Ed25519 and `ct` as they stand there,
 shared with TLS and td's other consumers. It added these, for itself: `OpenSshAead`
-(`chacha20-poly1305@openssh.com`), ML-KEM-768, sntrup761, the Keccak used in their sampling,
+(`chacha20-poly1305@openssh.com`), ML-DSA-87, Ed448, ML-KEM-768, sntrup761 and Keccak,
 `hmac_sha1` (hashed `known_hosts` only), Blowfish with `bcrypt_pbkdf`, AES-256-CTR over
 `aes_gcm`'s AES, and `ed25519::is_small_order` (§3). What belongs to td-ssh and not to
 that crate is `openssh-key-v1`, the wire encodings, and the following.
@@ -766,9 +777,10 @@ td-ssh does not support it. The wait is short where the kernel can make jitter
 entropy, and a connection that arrives before it ends meets LoginGraceTime.
 
 **Private keys.** Composite keys store the 32-byte ML-DSA seed and an independent
-P-384 scalar. The private key reader derives both public halves and compares them
+P-384 scalar or 57-byte Ed448 seed. For Ed448 the private field contains the
+ML-DSA and Ed448 seeds concatenated in that order. The private key reader derives both public halves and compares them
 with the inner and outer copies. The monitor hands the signer the algorithm tag,
-seed and, for the composite key, the scalar over the private pipe.
+seed and the composite key’s second secret over the private pipe.
 
 `SigningKey` cannot give its seed back, and the signer hand-off and key
 writing need it, so `keyfile::PrivateKey` keeps a copy beside the signing key, wiped
@@ -822,7 +834,8 @@ reach the jail.
 ## 9. Tests
 
 OpenSSH portable's composite private-key and SSHSIG fixtures exercise the
-wire format in keygen. A td client and server exercise composite host and
+P-384 wire format in keygen. The Ed448 test derives the published RFC 10073
+Appendix E public key from its private seeds and verifies its signature. A td client and server exercise composite host and
 user authentication, host-key pinning, algorithm restrictions and rekeying.
 
 - Unit: every parser against malformed and boundary input, the packet and strict

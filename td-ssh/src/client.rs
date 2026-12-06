@@ -398,20 +398,27 @@ fn other_key_warning(path: &Path, name: &str, other: &known_hosts::OtherKey) -> 
 }
 
 impl HostCheck {
-    fn preferred_host_algorithms(&self) -> Result<&'static [&'static str]> {
-        let mut composite = false;
+    fn preferred_host_algorithms(&self, enabled: &[&'static str]) -> Result<Vec<&'static str>> {
+        let mut pinned = [false; crate::signature::AVAILABLE.len()];
         for path in self.user_files.iter().chain(&self.global_files) {
             let bytes = read_known_hosts(path)?;
-            if known_hosts::has_pin(&bytes, &self.name, crate::kex::HOST_KEY_ALGORITHM) {
-                return Ok(crate::signature::ALGORITHMS);
+            for (&name, found) in enabled.iter().zip(&mut pinned) {
+                if !*found {
+                    *found = known_hosts::has_pin(&bytes, &self.name, name);
+                }
             }
-            composite |= known_hosts::has_pin(&bytes, &self.name, crate::signature::HYBRID);
         }
-        Ok(if composite {
-            crate::signature::HYBRID_FIRST
-        } else {
-            crate::signature::ALGORITHMS
-        })
+        let mut ordered = td_alloc::with_capacity(enabled.len())
+            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        for preferred in [true, false] {
+            for (&name, found) in enabled.iter().zip(pinned) {
+                if found == preferred {
+                    td_alloc::push(&mut ordered, name)
+                        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                }
+            }
+        }
+        Ok(ordered)
     }
 
     /// The verdict across every file, and a warning for each pin in a key type
@@ -1841,7 +1848,7 @@ fn establish(
     mut env: ClientEnv,
     algorithms: Vec<&'static str>,
     login: &Login<'_>,
-    host_algorithms: &'static [&'static str],
+    host_algorithms: &[&'static str],
     limits: SetupLimits,
 ) -> Result<Established> {
     let write_half = stream.try_clone()?;
@@ -1854,7 +1861,7 @@ fn establish(
         .logger
         .debug(&format!("Remote protocol version: {server_version}"));
     let mut kex = Kex::new(Role::Client, IDENTIFICATION, &server_version, algorithms);
-    kex.host_algorithms = host_algorithms;
+    kex.set_host_algorithms(host_algorithms)?;
     let mut reader = PacketReader::new(stream);
     let mut writer = PacketWriter::new(write_half);
     let session_id = conn::initial_kex(&mut reader, &mut writer, &mut kex, &mut env)?;
@@ -1979,12 +1986,13 @@ pub fn run(mut invocation: Invocation) -> Result<i32> {
     if !explicit_identities {
         for &algorithm in options
             .pubkey_algorithms
+            .as_deref()
             .unwrap_or(crate::signature::ALGORITHMS)
         {
-            let path = if algorithm == crate::signature::HYBRID {
-                ".ssh/id_mldsa87_p384"
-            } else {
-                ".ssh/id_ed25519"
+            let path = match algorithm {
+                crate::signature::HYBRID => ".ssh/id_mldsa87_p384",
+                crate::signature::ED448 => ".ssh/id_mldsa87_ed448",
+                _ => ".ssh/id_ed25519",
             };
             td_alloc::push(&mut identity_paths, home.join(path))
                 .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
@@ -1996,6 +2004,7 @@ pub fn run(mut invocation: Invocation) -> Result<i32> {
         .filter(|id| {
             options
                 .pubkey_algorithms
+                .as_deref()
                 .unwrap_or(crate::signature::ALGORITHMS)
                 .contains(&id.file.public().algorithm())
         })
@@ -2030,9 +2039,16 @@ pub fn run(mut invocation: Invocation) -> Result<i32> {
         accepted: None,
         clock: clock.clone(),
     };
-    let host_algorithms = match options.host_algorithms {
-        Some(configured) => configured,
-        None => check.preferred_host_algorithms()?,
+    let configured = options
+        .host_algorithms
+        .as_deref()
+        .unwrap_or(crate::signature::ALGORITHMS);
+    let preferred;
+    let host_algorithms = if options.explicit_host_order {
+        configured
+    } else {
+        preferred = check.preferred_host_algorithms(configured)?;
+        &preferred
     };
     let env = ClientEnv {
         random: RandomSource(File::open("/dev/random")?),
@@ -2078,14 +2094,16 @@ fn dump_config(options: &Options, host: &str, user: &str, port: u16) -> i32 {
     }
     out.push_str(&format!(
         "ciphers {CIPHER}\nhostkeyalgorithms {}\npubkeyacceptedalgorithms {}\n",
-        crate::signature::list_name(
+        crate::signature::NameList(
             options
                 .host_algorithms
+                .as_deref()
                 .unwrap_or(crate::signature::ALGORITHMS)
         ),
-        crate::signature::list_name(
+        crate::signature::NameList(
             options
                 .pubkey_algorithms
+                .as_deref()
                 .unwrap_or(crate::signature::ALGORITHMS)
         )
     ));
@@ -2986,12 +3004,54 @@ mod tests {
         );
         fs::write(&path, &line).unwrap();
         assert_eq!(
-            check.preferred_host_algorithms().unwrap(),
-            crate::signature::HYBRID_FIRST
+            check
+                .preferred_host_algorithms(crate::signature::ALGORITHMS)
+                .unwrap(),
+            [crate::signature::HYBRID, HOST_KEY_ALGORITHM]
+        );
+        assert_eq!(
+            check
+                .preferred_host_algorithms(crate::signature::AVAILABLE)
+                .unwrap(),
+            [
+                crate::signature::HYBRID,
+                HOST_KEY_ALGORITHM,
+                crate::signature::ED448
+            ]
+        );
+        let ed = include_str!("../tests/fixtures/mldsa87-ed448-rfc10073")
+            .lines()
+            .next()
+            .unwrap();
+        let mut blob = Writer::new();
+        blob.str(crate::signature::ED448)
+            .string(&from_base64(ed).unwrap());
+        fs::write(
+            &path,
+            known_hosts::new_line("h", crate::signature::ED448, &base64(blob.as_slice()), None),
+        )
+        .unwrap();
+        assert_eq!(
+            check
+                .preferred_host_algorithms(crate::signature::AVAILABLE)
+                .unwrap(),
+            [
+                crate::signature::ED448,
+                HOST_KEY_ALGORITHM,
+                crate::signature::HYBRID
+            ]
+        );
+        assert_eq!(
+            check
+                .preferred_host_algorithms(crate::signature::ALGORITHMS)
+                .unwrap(),
+            crate::signature::ALGORITHMS
         );
         fs::write(&path, format!("@revoked {line}")).unwrap();
         assert_eq!(
-            check.preferred_host_algorithms().unwrap(),
+            check
+                .preferred_host_algorithms(crate::signature::ALGORITHMS)
+                .unwrap(),
             crate::signature::ALGORITHMS
         );
     }

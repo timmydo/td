@@ -307,7 +307,7 @@ impl ServerConfig {
             "authorizedkeysfile {}\n",
             effective.authorized_keys.join(" ")
         ));
-        let keys = crate::signature::list_name(crate::signature::ALGORITHMS);
+        let keys = crate::signature::NameList(crate::signature::AVAILABLE);
         out.push_str(&format!(
             "kexalgorithms {}\nhostkeyalgorithms {keys}\npubkeyacceptedalgorithms {keys}\nciphers {CIPHER}\n",
             DEFAULT_KEX.join(",")

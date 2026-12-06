@@ -21,7 +21,7 @@ const SIG_HASH: &str = "sha512";
 const SIG_BEGIN: &str = "-----BEGIN SSH SIGNATURE-----";
 const SIG_END: &str = "-----END SSH SIGNATURE-----";
 const MAX_FILE: u64 = 64 * 1024;
-const USAGE: &str = "usage: ssh-keygen [-q] -t ed25519|mldsa87-p384 -N '' [-C comment] [-f file]\n       ssh-keygen -y [-P pass] -f file\n       ssh-keygen -l [-E sha256] -f file\n       ssh-keygen -Y sign -n namespace -f key [file]\n       ssh-keygen -Y verify -n namespace -I identity -f allowed -s signature";
+const USAGE: &str = "usage: ssh-keygen [-q] -t ed25519|mldsa87-p384|mldsa87-ed448 -N '' [-C comment] [-f file]\n       ssh-keygen -y [-P pass] -f file\n       ssh-keygen -l [-E sha256] -f file\n       ssh-keygen -Y sign -n namespace -f key [file]\n       ssh-keygen -Y verify -n namespace -I identity -f allowed -s signature";
 
 #[derive(Default, Debug)]
 struct Arguments {
@@ -168,9 +168,9 @@ fn generate(arguments: &Arguments) -> Result<i32> {
         ));
     }
     let key_type = arguments.generate_type.as_deref().unwrap_or("ed25519");
-    if !matches!(key_type, "ed25519" | "mldsa87-p384") {
+    if !matches!(key_type, "ed25519" | "mldsa87-p384" | "mldsa87-ed448") {
         return Err(Error::refused(format!(
-            "unknown key type {key_type}: td-ssh-keygen generates ed25519 or mldsa87-p384"
+            "unknown key type {key_type}: td-ssh-keygen generates ed25519, mldsa87-p384 or mldsa87-ed448"
         )));
     }
     let path = match &arguments.file {
@@ -200,10 +200,10 @@ fn generate(arguments: &Arguments) -> Result<i32> {
     let mut check = [0u8; 4];
     random(&mut check)?;
     let comment = arguments.comment.clone().unwrap_or_else(default_comment);
-    let key = if key_type == "mldsa87-p384" {
-        PrivateKey::generate_composite(&seed, &comment, random)
-    } else {
-        PrivateKey::from_seed(&seed, &comment)
+    let key = match key_type {
+        "mldsa87-p384" => PrivateKey::generate_composite(&seed, &comment, random),
+        "mldsa87-ed448" => PrivateKey::generate_ed448(&seed, &comment, random),
+        _ => PrivateKey::from_seed(&seed, &comment),
     };
     td_primitives::ct::zero(&mut seed);
     let key = key?;
@@ -228,10 +228,10 @@ fn default_key_path(key_type: &str) -> Result<PathBuf> {
     let home = std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .ok_or_else(|| Error::refused("no HOME for the default key path; use -f"))?;
-    Ok(PathBuf::from(home).join(if key_type == "ed25519" {
-        ".ssh/id_ed25519"
-    } else {
-        ".ssh/id_mldsa87_p384"
+    Ok(PathBuf::from(home).join(match key_type {
+        "mldsa87-p384" => ".ssh/id_mldsa87_p384",
+        "mldsa87-ed448" => ".ssh/id_mldsa87_ed448",
+        _ => ".ssh/id_ed25519",
     }))
 }
 
@@ -321,6 +321,7 @@ fn fingerprint_line(key: &PublicKey) -> Result<String> {
     let (bits, name) = match key.key {
         Material::Ed25519(_) => (256, "ED25519"),
         Material::Composite(_) => (640, "MLDSA87-P384"),
+        Material::CompositeEd448(_) => (704, "MLDSA87-ED448"),
     };
     Ok(format!(
         "{bits} {} {comment} ({name})\n",

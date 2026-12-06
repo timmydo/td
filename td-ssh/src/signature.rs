@@ -1,10 +1,12 @@
-//! Plain SSH signing keys, including draft-ietf-sshm-composite-sigs-01.
+//! SSH signing keys from draft-ietf-sshm-composite-sigs-01 and draft-sun-ssh-composite-sigs-03.
 use crate::error::{Error, Result};
 use crate::kex::{parse_ed25519_public, parse_ed25519_signature, HOST_KEY_ALGORITHM};
 use crate::wire::{Reader, Writer};
 use td_primitives::{
     curve25519::ed25519,
     ec::p384,
+    ed448,
+    keccak::Shake256,
     mldsa87,
     sha::{Digest, Sha512},
 };
@@ -14,32 +16,39 @@ pub const ALGORITHMS: &[&str] = &[HOST_KEY_ALGORITHM, HYBRID];
 const PREFIX: &[u8; 32] = b"CompositeAlgorithmSignatures2025";
 const LABEL: &[u8; 33] = b"COMPSIG-MLDSA87-ECDSA-P384-SHA512";
 
-pub const HYBRID_FIRST: &[&str] = &[HYBRID, HOST_KEY_ALGORITHM];
+pub const ED448: &str = "ssh-mldsa87-ed448";
+pub const AVAILABLE: &[&str] = &[HOST_KEY_ALGORITHM, HYBRID, ED448];
+const ED448_LABEL: &[u8; 30] = b"COMPSIG-MLDSA87-Ed448-SHAKE256";
 
 pub fn name(algorithm: &str) -> &'static str {
-    if algorithm == HYBRID {
-        "MLDSA87-P384"
-    } else {
-        "ED25519"
+    match algorithm {
+        HYBRID => "MLDSA87-P384",
+        ED448 => "MLDSA87-ED448",
+        _ => "ED25519",
     }
 }
 
-pub fn list_name(names: &[&'static str]) -> &'static str {
-    match names {
-        [name] => name,
-        [] => "",
-        [HYBRID, ..] => "ssh-mldsa87-p384,ssh-ed25519",
-        _ => "ssh-ed25519,ssh-mldsa87-p384",
+pub(crate) struct NameList<'a>(pub &'a [&'static str]);
+
+impl std::fmt::Display for NameList<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some((first, rest)) = self.0.split_first() {
+            f.write_str(first)?;
+            for name in rest {
+                f.write_str(",")?;
+                f.write_str(name)?;
+            }
+        }
+        Ok(())
     }
 }
 
-pub fn supported(names: &[&str]) -> &'static [&'static str] {
-    match (names.contains(&HOST_KEY_ALGORITHM), names.contains(&HYBRID)) {
-        (true, true) if names.first() == Some(&HYBRID) => HYBRID_FIRST,
-        (true, true) => ALGORITHMS,
-        (true, false) => &[HOST_KEY_ALGORITHM],
-        (false, true) => &[HYBRID],
-        (false, false) => &[],
+pub fn single(name: &str) -> &'static [&'static str] {
+    match name {
+        HOST_KEY_ALGORITHM => &[HOST_KEY_ALGORITHM],
+        HYBRID => &[HYBRID],
+        ED448 => &[ED448],
+        _ => &[],
     }
 }
 
@@ -70,6 +79,7 @@ fn representative(message: &[u8]) -> [u8; 130] {
 pub enum Material {
     Ed25519([u8; 32]),
     Composite(Vec<u8>),
+    CompositeEd448(Vec<u8>),
 }
 
 fn components(raw: &[u8]) -> Result<(&[u8; mldsa87::PUBLIC_LEN], &[u8; 97])> {
@@ -81,6 +91,29 @@ fn components(raw: &[u8]) -> Result<(&[u8; mldsa87::PUBLIC_LEN], &[u8; 97])> {
     let point = r.string()?.try_into().map_err(|_| malformed())?;
     r.finish()?;
     Ok((ml, point))
+}
+
+fn ed448_components(raw: &[u8]) -> Result<(&[u8; mldsa87::PUBLIC_LEN], &[u8; ed448::KEY_LEN])> {
+    let (ml, ed) = raw
+        .split_at_checked(mldsa87::PUBLIC_LEN)
+        .ok_or_else(malformed)?;
+    Ok((
+        ml.try_into().map_err(|_| malformed())?,
+        ed.try_into().map_err(|_| malformed())?,
+    ))
+}
+
+fn ed448_representative(message: &[u8]) -> [u8; 127] {
+    let mut out = [0; 127];
+    let (prefix, rest) = out.split_at_mut(PREFIX.len());
+    let (label, rest) = rest.split_at_mut(ED448_LABEL.len());
+    prefix.copy_from_slice(PREFIX);
+    label.copy_from_slice(ED448_LABEL);
+    let (_, digest) = rest.split_at_mut(1);
+    let mut shake = Shake256::new();
+    shake.absorb(message);
+    shake.squeeze(digest);
+    out
 }
 
 impl Material {
@@ -99,6 +132,15 @@ impl Material {
                     std::io::Error::from(std::io::ErrorKind::OutOfMemory)
                 })?))
             }
+            ED448 => {
+                let raw = r.string()?;
+                r.finish()?;
+                let (_, ed) = ed448_components(raw)?;
+                ed448::validate_public(ed).map_err(|_| malformed())?;
+                Ok(Self::CompositeEd448(td_alloc::copy(raw).map_err(|_| {
+                    std::io::Error::from(std::io::ErrorKind::OutOfMemory)
+                })?))
+            }
             _ => Err(Error::protocol("unsupported public key algorithm")),
         }
     }
@@ -106,12 +148,13 @@ impl Material {
         match self {
             Self::Ed25519(_) => HOST_KEY_ALGORITHM,
             Self::Composite(_) => HYBRID,
+            Self::CompositeEd448(_) => ED448,
         }
     }
     pub fn raw(&self) -> &[u8] {
         match self {
             Self::Ed25519(k) => k,
-            Self::Composite(k) => k,
+            Self::Composite(k) | Self::CompositeEd448(k) => k,
         }
     }
     pub fn blob(&self) -> Result<Vec<u8>> {
@@ -126,6 +169,28 @@ impl Material {
                     Ok(true) => Ok(()),
                     _ => Err(Error::protocol("bad Ed25519 signature")),
                 }
+            }
+            Self::CompositeEd448(raw) => {
+                let (ml, ed) = ed448_components(raw)?;
+                let mut outer = Reader::new(signature);
+                if outer.str()? != ED448 {
+                    return Err(malformed());
+                }
+                let (ml_sig, ed_sig) = outer
+                    .string()?
+                    .split_at_checked(mldsa87::SIGNATURE_LEN)
+                    .ok_or_else(malformed)?;
+                outer.finish()?;
+                let m = ed448_representative(message);
+                ed448::verify(ed, &m, ed_sig.try_into().map_err(|_| malformed())?)
+                    .map_err(|_| malformed())?;
+                mldsa87::verify(
+                    ml,
+                    ED448_LABEL,
+                    &m,
+                    ml_sig.try_into().map_err(|_| malformed())?,
+                )
+                .map_err(|_| malformed())
             }
             Self::Composite(raw) => {
                 let (ml, point) = components(raw)?;
@@ -175,4 +240,25 @@ pub(crate) fn composite_sign(
         sig.raw(&ml_sig).mpint(&r).mpint(&s);
     });
     Ok(outer.into_vec())
+}
+
+pub(crate) fn ed448_public(seed: &[u8; 32], ed_seed: &[u8; 57]) -> Result<Material> {
+    let mut ml = [0; mldsa87::PUBLIC_LEN];
+    mldsa87::public_key(seed, &mut ml).map_err(|_| malformed())?;
+    let ed = ed448::public_key(ed_seed);
+    let mut w = Writer::reserved(ml.len() + ed.len())?;
+    w.raw(&ml).raw(&ed);
+    Ok(Material::CompositeEd448(w.into_vec()))
+}
+
+pub(crate) fn ed448_sign(seed: &[u8; 32], ed_seed: &[u8; 57], message: &[u8]) -> Result<Vec<u8>> {
+    let m = ed448_representative(message);
+    let mut ml = [0; mldsa87::SIGNATURE_LEN];
+    mldsa87::sign(seed, ED448_LABEL, &m, &mut ml).map_err(|_| malformed())?;
+    let ed = ed448::sign(ed_seed, &m);
+    let mut w = Writer::reserved(8 + ED448.len() + ml.len() + ed.len())?;
+    w.str(ED448).nested(|sig| {
+        sig.raw(&ml).raw(&ed);
+    });
+    Ok(w.into_vec())
 }

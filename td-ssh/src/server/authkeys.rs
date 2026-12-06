@@ -91,7 +91,7 @@ fn parse_line(raw: &str) -> Option<Line> {
     let key_text = if line
         .split_ascii_whitespace()
         .next()
-        .is_some_and(|k| crate::signature::ALGORITHMS.contains(&k))
+        .is_some_and(|k| crate::signature::AVAILABLE.contains(&k))
     {
         line
     } else {

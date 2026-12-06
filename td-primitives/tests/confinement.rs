@@ -98,6 +98,7 @@ pub mod ct;
 pub mod curve25519;
 mod der;
 pub mod ec;
+pub mod ed448;
 pub mod hmac;
 pub mod keccak;
 #[cfg(test)]

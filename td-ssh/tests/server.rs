@@ -205,12 +205,16 @@ fn start_with_keys(options: &Options<'_>, algorithm: &str) -> Server {
 
 impl Server {
     fn ssh(&self, key: &str) -> Command {
+        let mut command = self.ssh_default();
+        command.arg("-i").arg(self.root.join(key));
+        command
+    }
+
+    fn ssh_default(&self) -> Command {
         let mut command = test_command(SSH);
         command
             .args(["-F", "/dev/null", "-p"])
             .arg(self.port.to_string())
-            .arg("-i")
-            .arg(self.root.join(key))
             .args([
                 "-o",
                 "BatchMode=yes",
@@ -354,6 +358,15 @@ fn stdin_reaches_the_child_and_eof_is_delivered() {
 
 #[test]
 fn composite_host_and_user_authenticate_and_rekey() {
+    composite_login("mldsa87-p384", td_ssh::signature::HYBRID, true);
+}
+
+#[test]
+fn opt_in_ed448_host_and_user_authenticate_and_rekey() {
+    composite_login("mldsa87-ed448", td_ssh::signature::ED448, false);
+}
+
+fn composite_login(key_type: &str, algorithm: &'static str, enabled_by_default: bool) {
     let server = start_with_keys(
         &Options {
             listen: "127.0.0.1",
@@ -361,15 +374,15 @@ fn composite_host_and_user_authenticate_and_rekey() {
             extra: "",
             login_grace: 30,
         },
-        "mldsa87-p384",
+        key_type,
     );
     let output = server
         .ssh("client")
         .args([
             "-o",
-            "HostKeyAlgorithms=ssh-mldsa87-p384",
+            &format!("HostKeyAlgorithms={algorithm}"),
             "-o",
-            "PubkeyAcceptedAlgorithms=ssh-mldsa87-p384",
+            &format!("PubkeyAcceptedAlgorithms={algorithm}"),
         ])
         .arg(format!("{USER}@127.0.0.1"))
         .arg("echo composite")
@@ -384,7 +397,7 @@ fn composite_host_and_user_authenticate_and_rekey() {
     );
     assert_eq!(output.stdout, b"composite\n");
     // Request the second exchange while the authenticated session is idle.
-    let mut client = RawClient::connect(server.port);
+    let mut client = RawClient::connect_with(server.port, &[algorithm]);
     client.login(&load_key(&server.root.join("client")));
     let mut rekey = Kex::resume(
         Role::Client,
@@ -392,6 +405,7 @@ fn composite_host_and_user_authenticate_and_rekey() {
         &client.server_version,
         client.session_id,
     );
+    rekey.set_host_algorithms(&[algorithm]).unwrap();
     let mut env = ClientEnv(RandomSource(fs::File::open("/dev/urandom").unwrap()));
     assert_eq!(
         conn::initial_kex(&mut client.reader, &mut client.writer, &mut rekey, &mut env).unwrap(),
@@ -399,8 +413,44 @@ fn composite_host_and_user_authenticate_and_rekey() {
     );
     client.open_session(u32::MAX);
     let pin = fs::read_to_string(server.root.join("known_hosts")).unwrap();
-    assert_eq!(pin.split_whitespace().nth(1), Some("ssh-mldsa87-p384"));
-    assert!(server.run("echo pinned").status.success());
+    assert_eq!(pin.split_whitespace().nth(1), Some(algorithm));
+    assert_eq!(
+        server.run("echo pinned").status.success(),
+        enabled_by_default
+    );
+    if !enabled_by_default {
+        let keygen = test_command(KEYGEN)
+            .env("HOME", &server.home)
+            .args(["-q", "-t", key_type, "-N", "", "-C", "default-ed448"])
+            .output()
+            .unwrap();
+        assert!(keygen.status.success(), "{}", stderr(&keygen));
+        let path = server.home.join(".ssh/id_mldsa87_ed448.pub");
+        let fingerprint = test_command(KEYGEN)
+            .args(["-l", "-f"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(fingerprint.status.success());
+        assert!(stdout(&fingerprint).starts_with("704 SHA256:"));
+        assert!(stdout(&fingerprint).contains("default-ed448 (MLDSA87-ED448)"));
+        fs::copy(&path, server.home.join(".ssh/authorized_keys")).unwrap();
+        let output = server
+            .ssh_default()
+            .env("HOME", &server.home)
+            .args([
+                "-o",
+                "HostKeyAlgorithms=+ssh-mldsa87-ed448",
+                "-o",
+                "PubkeyAcceptedAlgorithms=+ssh-mldsa87-ed448",
+            ])
+            .arg(format!("{USER}@127.0.0.1"))
+            .arg("echo default-identity")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(output.stdout, b"default-identity\n");
+    }
     for restriction in [
         "HostKeyAlgorithms=ssh-ed25519",
         "PubkeyAcceptedAlgorithms=ssh-ed25519",
@@ -897,6 +947,9 @@ struct RawClient {
 
 impl RawClient {
     fn connect(port: u16) -> Self {
+        Self::connect_with(port, td_ssh::signature::ALGORITHMS)
+    }
+    fn connect_with(port: u16, algorithms: &[&'static str]) -> Self {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream.set_read_timeout(Some(DEADLINE)).unwrap();
         let server_version = exchange_versions(&mut stream, true).unwrap();
@@ -906,6 +959,7 @@ impl RawClient {
             &server_version,
             DEFAULT_KEX.to_vec(),
         );
+        engine.set_host_algorithms(algorithms).unwrap();
         let writer_half = stream.try_clone().unwrap();
         let mut reader = PacketReader::new(stream);
         let mut writer = PacketWriter::new(writer_half);

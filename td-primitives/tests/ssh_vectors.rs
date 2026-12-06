@@ -861,3 +861,75 @@ fn mldsa87_refuses_malformed_signatures_and_changed_inputs() {
     public[32] ^= 1;
     assert!(verify(&public, b"context", b"message", &sig).is_err());
 }
+
+#[test]
+fn ed448_rfc8032_and_strict_encodings() {
+    use td_primitives::ed448;
+    let mut count = 0;
+    for row in rows(include_str!("ssh/ed448-rfc8032.txt")) {
+        let [seed, public, message, signature] = row[..] else {
+            panic!("bad row")
+        };
+        let public = array(public);
+        let signature = array(signature);
+        let message = if message == "-" {
+            Vec::new()
+        } else {
+            hex(message)
+        };
+        assert_eq!(ed448::public_key(&array(seed)), public);
+        assert_eq!(ed448::sign(&array(seed), &message), signature);
+        assert!(ed448::verify(&public, &message, &signature).is_ok());
+        let mut bad = signature;
+        assert!(ed448::verify(&public, b"different message", &signature).is_err());
+        assert!(ed448::verify(&ed448::public_key(&[42; 57]), &message, &signature).is_err());
+        bad[57] ^= 1;
+        assert!(ed448::verify(&public, &message, &bad).is_err());
+        bad = signature;
+        bad[56] ^= 128;
+        assert!(ed448::verify(&public, &message, &bad).is_err());
+        bad = signature;
+        bad[56] |= 1;
+        assert!(ed448::verify(&public, &message, &bad).is_err());
+        let mut reserved = public;
+        reserved[56] |= 1;
+        assert!(ed448::validate_public(&reserved).is_err());
+        let mut off_curve = [0; 57];
+        off_curve[0] = 2;
+        assert!(ed448::validate_public(&off_curve).is_err());
+        bad[..57].copy_from_slice(&off_curve);
+        assert!(ed448::verify(&public, &message, &bad).is_err());
+        bad = signature;
+        // Adding the subgroup order preserves the equation if S is reduced.
+        let order = hex("f34458ab92c27823558fc58d72c26c219036d6ae49db4ec4e923ca7cffffffffffffffffffffffffffffffffffffffffffffffffffffff3f00");
+        let mut carry = 0u16;
+        for (byte, add) in bad[57..].iter_mut().zip(order) {
+            let sum = u16::from(*byte) + u16::from(add) + carry;
+            *byte = sum as u8;
+            carry = sum >> 8;
+        }
+        assert!(ed448::verify(&public, &message, &bad).is_err());
+        let mut bad = signature;
+        bad[113] = 1;
+        assert!(ed448::verify(&public, &message, &bad).is_err());
+        count += 1;
+    }
+    assert_eq!(count, 7);
+    let mut identity = [0; 57];
+    identity[0] = 1;
+    let mut negative_zero = identity;
+    negative_zero[56] = 128;
+    let noncanonical_y = array("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffffffffffffffffffffffffffffffffffffffffffffffffff00");
+    // RFC 8032's first public key plus the order-two point (0, -1).
+    let mixed_order = array("a028bb64a64b9e02d31878139e952b95e25ecbdb7a58f1e075f158a27e169887120edb8964b938f9e42987c20e1af0932e05e5415017da9e00");
+    for bad in [
+        identity,
+        negative_zero,
+        noncanonical_y,
+        mixed_order,
+        [0; 57],
+        [255; 57],
+    ] {
+        assert!(ed448::validate_public(&bad).is_err());
+    }
+}

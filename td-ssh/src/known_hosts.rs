@@ -7,7 +7,7 @@ use td_encoding::{base64, from_base64};
 use td_primitives::curve25519::ed25519;
 use td_primitives::hmac;
 
-use crate::signature::{Material, ALGORITHMS};
+use crate::signature::{Material, AVAILABLE};
 const HASH_MAGIC: &str = "|1|";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -149,7 +149,7 @@ pub fn other_keys(text: impl AsRef<[u8]>, name: &str) -> Vec<OtherKey> {
         else {
             continue;
         };
-        if !ALGORITHMS.contains(&algorithm) && names_host(hosts, name) {
+        if !AVAILABLE.contains(&algorithm) && names_host(hosts, name) {
             found.push(OtherKey {
                 line,
                 algorithm: algorithm.to_string(),
@@ -185,7 +185,7 @@ impl<'a> Entry<'a> {
             first = fields.next()?;
         }
         let algorithm = fields.next()?;
-        if !ALGORITHMS.contains(&algorithm) {
+        if !AVAILABLE.contains(&algorithm) {
             return None;
         }
         let key = fields.next()?;

@@ -361,6 +361,8 @@ fn secrets_are_wiped_and_identities_dropped_after_authentication() {
     assert!(squeeze(&keyfile).contains("secret_section:Wiped,"));
     assert!(squeeze(&keyfile)
         .contains("implDropforScalar{fndrop(&mutself){td_primitives::ct::zero(&mutself.0);}}"));
+    assert!(squeeze(&keyfile)
+        .contains("implDropforEdSeed{fndrop(&mutself){td_primitives::ct::zero(&mutself.0);}}"));
     let wire = strip_comments(&source(&tree.rs, "wire.rs"));
     assert!(wire.contains("impl Drop for Wiped"));
     let packet = strip_comments(&source(&tree.rs, "packet.rs"));

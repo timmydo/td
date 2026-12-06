@@ -72,9 +72,10 @@ pub struct Options {
     /// Algorithm keywords that came up empty, reported once validated: the
     /// first obtained value decides, as it does for everything else.
     empty_algorithms: Vec<&'static str>,
-    pub host_algorithms: Option<&'static [&'static str]>,
+    pub host_algorithms: Option<Vec<&'static str>>,
+    pub explicit_host_order: bool,
     cipher_set: bool,
-    pub pubkey_algorithms: Option<&'static [&'static str]>,
+    pub pubkey_algorithms: Option<Vec<&'static str>>,
 }
 
 /// Keywords td's callers write only to state what td-ssh already does, and the one
@@ -227,6 +228,38 @@ fn filter_algorithms(value: &str, compiled: &[&'static str]) -> Vec<&'static str
         .filter(|name| value.split(',').any(|pattern| glob(pattern, name)))
         .copied()
         .collect()
+}
+
+fn signature_algorithms(value: &str) -> Result<Vec<&'static str>> {
+    use crate::signature::{ALGORITHMS, AVAILABLE};
+    let (modifier, patterns) = match value.as_bytes().first() {
+        Some(b'+' | b'-' | b'^') => value.split_at(1),
+        _ => ("", value),
+    };
+    let position = |name: &str| patterns.split(',').position(|pattern| glob(pattern, name));
+    let mut kept = td_alloc::with_capacity(AVAILABLE.len())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
+    for &name in AVAILABLE {
+        let matched = position(name).is_some();
+        let default = ALGORITHMS.contains(&name);
+        if match modifier {
+            "-" => default && !matched,
+            "+" | "^" => default || matched,
+            _ => matched,
+        } {
+            td_alloc::push(&mut kept, name)
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
+        }
+    }
+    if matches!(modifier, "" | "^") {
+        kept.sort_unstable_by_key(|name| {
+            (
+                position(name).unwrap_or(usize::MAX),
+                AVAILABLE.iter().position(|n| n == name),
+            )
+        });
+    }
+    Ok(kept)
 }
 
 /// Splits `Keyword value`, `Keyword=value` and a quoted value. Returns the
@@ -391,20 +424,15 @@ impl Options {
                     (&mut self.pubkey_algorithms, "PubkeyAcceptedAlgorithms")
                 };
                 if slot.is_none() {
-                    let mut kept = filter_algorithms(&word, crate::signature::ALGORITHMS);
-                    if !word.starts_with(['+', '-']) {
-                        let list = word.trim_start_matches('^');
-                        kept.sort_unstable_by_key(|name| {
-                            list.split(',')
-                                .position(|pattern| glob(pattern, name))
-                                .unwrap_or(usize::MAX)
-                        });
+                    let kept = signature_algorithms(&word)?;
+                    if keyword == "hostkeyalgorithms" {
+                        self.explicit_host_order = !word.starts_with(['+', '-']);
                     }
                     if kept.is_empty() {
                         td_alloc::push(&mut self.empty_algorithms, name)
                             .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
                     }
-                    *slot = Some(crate::signature::supported(&kept));
+                    *slot = Some(kept);
                 }
                 Ok(())
             }
@@ -999,19 +1027,36 @@ mod tests {
 
     #[test]
     fn algorithm_lists_filter_and_empty_refuses() {
+        use crate::signature::{ALGORITHMS, AVAILABLE, ED448, HYBRID};
+        assert_eq!(signature_algorithms("+unknown").unwrap(), ALGORITHMS);
+        assert_eq!(signature_algorithms("-ssh-ed25519").unwrap(), [HYBRID]);
+        assert_eq!(
+            signature_algorithms("+ssh-mldsa87-ed448").unwrap(),
+            AVAILABLE
+        );
+        assert_eq!(
+            signature_algorithms("^ssh-mldsa87-ed448").unwrap(),
+            [ED448, HOST_KEY_ALGORITHM, HYBRID]
+        );
+        let mut appended = Options::default();
+        appended
+            .apply_keyword("hostkeyalgorithms", "+ssh-mldsa87-ed448")
+            .unwrap();
+        assert!(!appended.explicit_host_order);
         for value in ["ssh-mldsa87-p384,ssh-ed25519", "^ssh-mldsa87-p384"] {
             let mut options = Options::default();
             options.apply_keyword("hostkeyalgorithms", value).unwrap();
             options
                 .apply_keyword("pubkeyacceptedalgorithms", value)
                 .unwrap();
+            assert!(options.explicit_host_order);
             assert_eq!(
-                options.host_algorithms,
-                Some(crate::signature::HYBRID_FIRST)
+                options.host_algorithms.as_deref(),
+                Some([HYBRID, HOST_KEY_ALGORITHM].as_slice())
             );
             assert_eq!(
-                options.pubkey_algorithms,
-                Some(crate::signature::HYBRID_FIRST)
+                options.pubkey_algorithms.as_deref(),
+                Some([HYBRID, HOST_KEY_ALGORITHM].as_slice())
             );
         }
         assert_eq!(

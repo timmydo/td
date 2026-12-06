@@ -204,7 +204,7 @@ pub struct Kex {
     client_version: Vec<u8>,
     server_version: Vec<u8>,
     algorithms: Vec<&'static str>,
-    pub(crate) host_algorithms: &'static [&'static str],
+    host_algorithms: std::borrow::Cow<'static, [&'static str]>,
     host_algorithm: Option<&'static str>,
     state: State,
     negotiated: Option<&'static str>,
@@ -227,10 +227,10 @@ impl Kex {
             client_version: client_version.as_bytes().to_vec(),
             server_version: server_version.as_bytes().to_vec(),
             algorithms,
-            host_algorithms: match role {
+            host_algorithms: std::borrow::Cow::Borrowed(match role {
                 Role::Client => crate::signature::ALGORITHMS,
                 Role::Server => &[HOST_KEY_ALGORITHM],
-            },
+            }),
             host_algorithm: None,
             state: State::Idle,
             negotiated: None,
@@ -254,8 +254,25 @@ impl Kex {
         kex
     }
 
+    /// Sets the client's ordered, explicitly enabled host key algorithms.
+    pub fn set_host_algorithms(&mut self, names: &[&'static str]) -> Result<()> {
+        if names.is_empty()
+            || names
+                .iter()
+                .any(|name| !crate::signature::AVAILABLE.contains(name))
+        {
+            return Err(Error::refused("unsupported host key algorithm list"));
+        }
+        self.host_algorithms = std::borrow::Cow::Owned(
+            td_alloc::copy(names)
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?,
+        );
+        Ok(())
+    }
+
     pub(crate) fn use_server_key(&mut self, blob: &[u8]) -> Result<()> {
-        self.host_algorithms = crate::signature::supported(&[Reader::new(blob).str()?]);
+        self.host_algorithms =
+            std::borrow::Cow::Borrowed(crate::signature::single(Reader::new(blob).str()?));
         if self.host_algorithms.is_empty() {
             return Err(Error::protocol("unsupported server host key"));
         }
@@ -303,7 +320,7 @@ impl Kex {
         let mut writer = Writer::message(msg::KEXINIT);
         writer.raw(&cookie);
         writer.name_list(&kex_names);
-        writer.name_list(self.host_algorithms);
+        writer.name_list(&self.host_algorithms);
         writer.str(CIPHER).str(CIPHER);
         writer.str(MAC_PLACEHOLDER).str(MAC_PLACEHOLDER);
         writer.str(COMPRESSION).str(COMPRESSION);
@@ -502,7 +519,8 @@ impl Kex {
         if public_key.verify(&hash, signature).is_err() {
             return Err(Error::protocol("host key signature is invalid"));
         }
-        self.host_algorithms = crate::signature::supported(&[public_key.algorithm()]);
+        self.host_algorithms =
+            std::borrow::Cow::Borrowed(crate::signature::single(public_key.algorithm()));
         env.host_key_verified();
         let session_id = *self.session_id.get_or_insert(hash);
         let keys = derive_keys(&secret, &hash, &session_id);
@@ -1184,7 +1202,7 @@ mod tests {
             .on_message(&client_tx.send[0], &mut server_env)
             .unwrap();
         assert!(client_rx.finished && server_rx.finished);
-        assert_eq!(client.host_algorithms, &[HOST_KEY_ALGORITHM]);
+        assert_eq!(client.host_algorithms.as_ref(), &[HOST_KEY_ALGORITHM]);
         assert_eq!(client.session_id(), server.session_id());
         (
             *client_tx.tx_key.unwrap().bytes(),

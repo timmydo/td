@@ -4,7 +4,7 @@
 use crate::error::{Error, Result};
 use crate::kex::Secret32;
 use crate::kex::{ed25519_signature_blob, HOST_KEY_ALGORITHM};
-use crate::signature::{self, Material, HYBRID};
+use crate::signature::{self, Material};
 use crate::wire::{Reader, Wiped, Writer};
 use td_encoding::{base64, from_base64};
 use td_primitives::aes256_ctr::Aes256Ctr;
@@ -306,6 +306,14 @@ fn parse_secret_section(section: &[u8], block: usize, public: &Material) -> Resu
             }
             PrivateKey::from_seed(seed.try_into().map_err(bad_length)?, &comment)?
         }
+        Material::CompositeEd448(_) => {
+            let (seed, ed) = combined.split_at_checked(32).ok_or_else(invalid)?;
+            PrivateKey::composite_ed448(
+                seed.try_into().map_err(bad_length)?,
+                EdSeed(ed.try_into().map_err(bad_length)?),
+                &comment,
+            )?
+        }
         Material::Composite(_) => {
             let mut parts = Reader::new(combined);
             let seed = parts.bytes(32)?.try_into().map_err(bad_length)?;
@@ -336,9 +344,16 @@ impl Drop for Scalar {
         td_primitives::ct::zero(&mut self.0);
     }
 }
+struct EdSeed([u8; 57]);
+impl Drop for EdSeed {
+    fn drop(&mut self) {
+        td_primitives::ct::zero(&mut self.0);
+    }
+}
 enum Signing {
     Ed25519(ed25519::SigningKey),
     Composite(Scalar),
+    CompositeEd448(EdSeed),
 }
 
 pub struct PrivateKey {
@@ -364,9 +379,21 @@ impl PrivateKey {
 
     fn composite(seed: &[u8; 32], scalar: Scalar, comment: &str) -> Result<Self> {
         let material = signature::composite_public(seed, &scalar.0)?;
+        Self::from_composite(seed, material, Signing::Composite(scalar), comment)
+    }
+    fn composite_ed448(seed: &[u8; 32], ed: EdSeed, comment: &str) -> Result<Self> {
+        let material = signature::ed448_public(seed, &ed.0)?;
+        Self::from_composite(seed, material, Signing::CompositeEd448(ed), comment)
+    }
+    fn from_composite(
+        seed: &[u8; 32],
+        material: Material,
+        signing: Signing,
+        comment: &str,
+    ) -> Result<Self> {
         Ok(Self {
             seed: Secret32(*seed),
-            signing: Signing::Composite(scalar),
+            signing,
             public: PublicKey {
                 key: material,
                 comment: td_alloc::string(comment)
@@ -388,12 +415,24 @@ impl PrivateKey {
         }
         Self::composite(seed, scalar, comment)
     }
+    pub(crate) fn generate_ed448(
+        seed: &[u8; 32],
+        comment: &str,
+        mut random: impl FnMut(&mut [u8]) -> Result<()>,
+    ) -> Result<Self> {
+        let mut ed = EdSeed([0; 57]);
+        random(&mut ed.0)?;
+        Self::composite_ed448(seed, ed, comment)
+    }
     pub(crate) fn write_signer(&self, mut out: impl std::io::Write) -> Result<()> {
-        out.write_all(&[u8::from(matches!(self.signing, Signing::Composite(_)))])?;
+        let (tag, extra): (u8, &[u8]) = match &self.signing {
+            Signing::Ed25519(_) => (0, &[]),
+            Signing::Composite(scalar) => (1, &scalar.0),
+            Signing::CompositeEd448(ed) => (2, &ed.0),
+        };
+        out.write_all(&[tag])?;
         out.write_all(&self.seed.0)?;
-        if let Signing::Composite(scalar) = &self.signing {
-            out.write_all(&scalar.0)?;
-        }
+        out.write_all(extra)?;
         Ok(())
     }
     pub(crate) fn read_signer(mut input: impl std::io::Read) -> Result<Self> {
@@ -408,6 +447,11 @@ impl PrivateKey {
                 input.read_exact(&mut scalar.0)?;
                 Self::composite(&seed.0, scalar, "")
             }
+            [2] => {
+                let mut ed = EdSeed([0; 57]);
+                input.read_exact(&mut ed.0)?;
+                Self::composite_ed448(&seed.0, ed, "")
+            }
             _ => Err(Error::protocol("unknown signer key type")),
         }
     }
@@ -420,6 +464,7 @@ impl PrivateKey {
                 &ed.sign(message)
                     .map_err(|_| Error::refused("Ed25519 signing was refused"))?,
             ),
+            Signing::CompositeEd448(ed) => signature::ed448_sign(&self.seed.0, &ed.0, message),
             Signing::Composite(scalar) => {
                 signature::composite_sign(&self.seed.0, &scalar.0, message)
             }
@@ -440,6 +485,11 @@ impl PrivateKey {
             Signing::Ed25519(_) => {
                 secret.u32(64).raw(&self.seed.0).raw(self.public.key.raw());
             }
+            Signing::CompositeEd448(ed) => {
+                secret.nested(|fields| {
+                    fields.raw(&self.seed.0).raw(&ed.0);
+                });
+            }
             Signing::Composite(scalar) => {
                 secret.nested(|fields| {
                     fields.raw(&self.seed.0).mpint(&scalar.0);
@@ -456,7 +506,7 @@ impl PrivateKey {
     }
 
     fn extra_room(&self) -> usize {
-        if self.public.key.algorithm() == HYBRID {
+        if !matches!(self.signing, Signing::Ed25519(_)) {
             self.public.key.raw().len() + 128
         } else {
             0
@@ -506,6 +556,95 @@ mod tests {
     /// and passphrase `hunter2`: a test fixture, not a real identity.
     const ENCRYPTED_FIXTURE: &str = include_str!("../tests/fixtures/protected_ed25519");
 
+    #[test]
+    fn ed448_composite_matches_rfc10073_appendix_e() {
+        let mut vectors = include_str!("../tests/fixtures/mldsa87-ed448-rfc10073")
+            .lines()
+            .map(|l| from_base64(l).unwrap());
+        let public = vectors.next().unwrap();
+        let private = vectors.next().unwrap();
+        let signature = vectors.next().unwrap();
+        assert!(vectors.next().is_none());
+        let (seed, ed) = private.split_at(32);
+        let key = PrivateKey::composite_ed448(
+            seed.try_into().unwrap(),
+            EdSeed(ed.try_into().unwrap()),
+            "RFC 10073",
+        )
+        .unwrap();
+        assert_eq!(key.public.key.raw(), public);
+        let public = Material::parse(&key.public.blob().unwrap()).unwrap();
+        let message = b"The quick brown fox jumps over the lazy dog.";
+        let verify = |raw: &[u8]| {
+            let mut w = Writer::new();
+            w.str(signature::ED448).string(raw);
+            public.verify(message, w.as_slice())
+        };
+        assert!(verify(&signature).is_ok());
+        for index in [0, td_primitives::mldsa87::SIGNATURE_LEN] {
+            let mut changed = signature.clone();
+            changed[index] ^= 1;
+            assert!(verify(&changed).is_err());
+        }
+        assert!(verify(&signature[..signature.len() - 1]).is_err());
+        let text = key.to_file(9).unwrap();
+        let parsed = PrivateKeyFile::parse(&text).unwrap().decrypt(None).unwrap();
+        assert_eq!(key.public(), parsed.public());
+        assert!(public
+            .verify(message, &parsed.sign_blob(message).unwrap())
+            .is_ok());
+        let armored = crate::keygen::sign_message(&parsed, "file", message).unwrap();
+        assert_eq!(
+            crate::keygen::verify_signature(&armored, "file", message).unwrap(),
+            public
+        );
+    }
+
+    #[test]
+    fn ed448_composite_refuses_malformed_keys() {
+        let key = PrivateKey::composite_ed448(&[1; 32], EdSeed([2; 57]), "").unwrap();
+        let raw = key.public.key.raw();
+        let accepts = |raw: &[u8]| {
+            let mut blob = Writer::new();
+            blob.str(signature::ED448).string(raw);
+            Material::parse(blob.as_slice()).is_ok()
+        };
+        assert!(!accepts(&raw[..raw.len() - 1]));
+        let mut malformed = raw.to_vec();
+        malformed.push(0);
+        assert!(!accepts(&malformed));
+        malformed.pop();
+        malformed[td_primitives::mldsa87::PUBLIC_LEN..].fill(0);
+        assert!(!accepts(&malformed));
+
+        let mut secret = [2; 89];
+        secret[..32].fill(1);
+        let accepts_private = |seeds: &[u8]| {
+            let mut section = Writer::new();
+            section
+                .u32(0)
+                .u32(0)
+                .str(signature::ED448)
+                .string(raw)
+                .string(seeds)
+                .str("");
+            let mut padding = 1;
+            while !section.as_slice().len().is_multiple_of(NONE_BLOCK) {
+                section.u8(padding);
+                padding += 1;
+            }
+            parse_secret_section(section.as_slice(), NONE_BLOCK, &key.public.key).is_ok()
+        };
+        assert!(accepts_private(&secret));
+        assert!(!accepts_private(&secret[..88]));
+        assert!(!accepts_private(&[0; 90]));
+        for index in [0, 32] {
+            let mut other = secret;
+            other[index] ^= 1;
+            assert!(!accepts_private(&other));
+        }
+    }
+
     /// Growing would leave a shorter copy of the seed on the heap, unwiped.
     #[test]
     fn the_seed_bearing_section_is_written_into_room_made_up_front() {
@@ -517,6 +656,7 @@ mod tests {
             for key in [
                 PrivateKey::from_seed(&[5; 32], comment).unwrap(),
                 PrivateKey::composite(&[5; 32], Scalar([0x81; 48]), comment).unwrap(),
+                PrivateKey::composite_ed448(&[5; 32], EdSeed([6; 57]), comment).unwrap(),
             ] {
                 let section = key.secret_section(7).unwrap();
                 let size = secret_section_size(comment.len(), NONE_BLOCK) + key.extra_room();
