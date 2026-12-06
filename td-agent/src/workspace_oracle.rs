@@ -206,7 +206,10 @@ fn review_probe(
     key: &Path,
     secret: &Path,
 ) -> Result<u32, String> {
-    let policy = review.policy()?;
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let policy = review
+        .policy(&admission)
+        .map_err(|e| crate::workspace_slot::io_error(&admission, e))?;
     let account = policy
         .account
         .as_ref()
@@ -219,7 +222,6 @@ fn review_probe(
         .read
         .get(1)
         .ok_or_else(|| error("review lacks repository"))?;
-    let admission = td_alloc::Alloc::UNLIMITED;
     let mut stream = account
         .launch(
             &admission,

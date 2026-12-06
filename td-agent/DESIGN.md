@@ -648,6 +648,10 @@ its configuration, conversation records and staging parent stay outside.
 Root launches each instance as that slot's ledger account with its own
 home. The trace records the typed `workspace_launch_request`.
 
+Review tool and Git maintenance policies use the caller's reservation
+allowance for the account copy and all owned grant and working paths.
+Construction must succeed before the caller dispatches the operation.
+
 Before using an unlocked slot, root ends residual processes and empties
 the account; only then does td-agent remove abandoned staging and create
 fresh staging and an account instance. Cleanup uses the same order. A

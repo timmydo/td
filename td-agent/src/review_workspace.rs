@@ -2,7 +2,8 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -226,6 +227,59 @@ fn owned_root(key_path: &Path) -> Result<(PathBuf, File), String> {
     Ok((root, held))
 }
 
+// Keep Unix path bytes intact, including paths that cannot be displayed as UTF-8.
+fn copy_path(admission: &impl td_alloc::Reservations, path: &Path) -> io::Result<PathBuf> {
+    let source = path.as_os_str().as_bytes();
+    let mut bytes =
+        td_alloc::filled_vec(admission, source.len(), 0).map_err(|_| io::ErrorKind::OutOfMemory)?;
+    bytes.copy_from_slice(source);
+    Ok(std::ffi::OsString::from_vec(bytes).into())
+}
+
+fn joined_path(
+    admission: &impl td_alloc::Reservations,
+    base: &Path,
+    name: &Path,
+) -> io::Result<PathBuf> {
+    if name.is_absolute() {
+        return copy_path(admission, name);
+    }
+    let base = base.as_os_str().as_bytes();
+    let name = name.as_os_str().as_bytes();
+    let mut bytes = Vec::new();
+    let separator = !base.is_empty() && !base.ends_with(b"/");
+    td_alloc::reserve_vec_exact(
+        admission,
+        &mut bytes,
+        base.len()
+            .saturating_add(name.len())
+            .saturating_add(usize::from(separator)),
+    )
+    .map_err(|_| io::ErrorKind::OutOfMemory)?;
+    td_alloc::extend_from_slice_in(admission, &mut bytes, base)
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+    if separator {
+        td_alloc::push_in(admission, &mut bytes, b'/').map_err(|_| io::ErrorKind::OutOfMemory)?;
+    }
+    td_alloc::extend_from_slice_in(admission, &mut bytes, name)
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+    Ok(std::ffi::OsString::from_vec(bytes).into())
+}
+
+fn paths<'a>(
+    admission: &impl td_alloc::Reservations,
+    entries: impl Iterator<Item = &'a PathBuf>,
+) -> io::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    td_alloc::reserve_vec_exact(admission, &mut out, entries.size_hint().0)
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+    for path in entries {
+        td_alloc::push_in(admission, &mut out, copy_path(admission, path)?)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+    }
+    Ok(out)
+}
+
 impl Workspace {
     pub fn prepare(
         source: &Path,
@@ -369,9 +423,12 @@ impl Workspace {
             branch: "review".into(),
             base: result.commit.clone(),
         };
+        let admission = td_alloc::Alloc::UNLIMITED;
         jail::maintain(
             &result.programs,
-            &result.maintenance()?,
+            &result
+                .maintenance(&admission)
+                .map_err(|e| crate::workspace_slot::io_error(&admission, e))?,
             &result.root.join("specs"),
             &task,
             GIT_TIME,
@@ -379,25 +436,34 @@ impl Workspace {
         Ok(result)
     }
 
-    fn maintenance(&self) -> Result<jail::Policy, String> {
+    fn base_policy(&self, admission: &impl td_alloc::Reservations) -> io::Result<jail::Policy> {
+        let account = self
+            .account
+            .as_ref()
+            .map(|a| a.try_clone_in(admission))
+            .transpose()?;
+        let home = if account.is_some() {
+            PathBuf::new()
+        } else {
+            joined_path(admission, &self.root, Path::new("home"))?
+        };
         Ok(jail::Policy {
-            account: self
-                .account
-                .as_ref()
-                .map(crate::workspace_slot::Account::try_clone)
-                .transpose()?,
-            home: if self.account.is_some() {
-                PathBuf::new()
-            } else {
-                self.root.join("home")
-            },
-            checkouts: vec![self.checkout.clone()],
-            repositories: vec![self.repository.clone()],
-            objects: std::iter::once(self.objects.clone())
-                .chain(self.borrowed.iter().cloned())
-                .collect(),
-            directory: Some(self.checkout.clone()),
+            account,
+            home,
+            directory: Some(copy_path(admission, &self.checkout)?),
             ..jail::Policy::default()
+        })
+    }
+
+    fn maintenance(&self, admission: &impl td_alloc::Reservations) -> io::Result<jail::Policy> {
+        Ok(jail::Policy {
+            checkouts: paths(admission, std::iter::once(&self.checkout))?,
+            repositories: paths(admission, std::iter::once(&self.repository))?,
+            objects: paths(
+                admission,
+                std::iter::once(&self.objects).chain(&self.borrowed),
+            )?,
+            ..self.base_policy(admission)?
         })
     }
 
@@ -405,7 +471,10 @@ impl Workspace {
         &self,
         journal: &mut crate::review_log::Journal,
     ) -> Result<(), String> {
-        let policy = self.policy()?;
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let policy = self
+            .policy(&admission)
+            .map_err(|e| crate::workspace_slot::io_error(&admission, e))?;
         let mut visible = policy.roots();
         visible.extend(policy.repositories.iter().chain(&policy.objects).cloned());
         visible.extend(
@@ -416,12 +485,11 @@ impl Workspace {
         visible.extend(self.borrowed.iter().cloned());
         journal.outside(&visible)?;
         if let Some(account) = &self.account {
-            let admission = td_alloc::Alloc::UNLIMITED;
             let arguments = jail::host_arguments(&admission, &policy, false)
-                .map_err(crate::workspace_slot::error)?;
+                .map_err(|e| crate::workspace_slot::io_error(&admission, e))?;
             let plan = account
                 .describe(&admission, &policy, &arguments)
-                .map_err(crate::workspace_slot::error)?;
+                .map_err(|e| crate::workspace_slot::io_error(&admission, e))?;
             journal.text("workspace_launch_request", &plan)
         } else {
             let spec = jail::host_spec_text(&self.programs, &policy)?;
@@ -429,34 +497,16 @@ impl Workspace {
         }
     }
 
-    pub fn policy(&self) -> Result<jail::Policy, String> {
-        let mut policy = jail::Policy {
-            account: self
-                .account
-                .as_ref()
-                .map(crate::workspace_slot::Account::try_clone)
-                .transpose()?,
-            home: if self.account.is_some() {
-                PathBuf::new()
-            } else {
-                self.root.join("home")
-            },
-            read: [
-                self.checkout.clone(),
-                self.repository.clone(),
-                self.objects.clone(),
-            ]
+    pub fn policy(&self, admission: &impl td_alloc::Reservations) -> io::Result<jail::Policy> {
+        let read = [&self.checkout, &self.repository, &self.objects]
             .into_iter()
-            .chain(self.borrowed.iter().cloned())
-            .collect(),
-            worktrees: vec![self.scratch.clone()],
-            directory: Some(self.checkout.clone()),
-            ..jail::Policy::default()
-        };
-        if let Some(vendor) = &self.vendor {
-            policy.read.push(vendor.clone());
-        }
-        Ok(policy)
+            .chain(&self.borrowed)
+            .chain(&self.vendor);
+        Ok(jail::Policy {
+            read: paths(admission, read)?,
+            worktrees: paths(admission, std::iter::once(&self.scratch))?,
+            ..self.base_policy(admission)?
+        })
     }
 
     pub(crate) fn tracked_text(&self, path: &Path) -> Result<Option<String>, String> {
@@ -547,9 +597,12 @@ impl Workspace {
             base: self.commit.clone(),
             paths: selected.clone(),
         };
+        let admission = td_alloc::Alloc::UNLIMITED;
         jail::maintain(
             &self.programs,
-            &self.maintenance()?,
+            &self
+                .maintenance(&admission)
+                .map_err(|e| crate::workspace_slot::io_error(&admission, e))?,
             &self.root.join("specs"),
             &task,
             GIT_TIME,
@@ -694,7 +747,14 @@ impl Workspace {
         if matches!(call, host::Call::Background { .. }) {
             return Err("background processes are unavailable in the review profile".into());
         }
-        let mut client = jail::launch(&self.programs, &self.policy()?, &self.root.join("specs"))?;
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut client = jail::launch(
+            &self.programs,
+            &self
+                .policy(&admission)
+                .map_err(|e| crate::workspace_slot::io_error(&admission, e))?,
+            &self.root.join("specs"),
+        )?;
         let id = client.call(call)?;
         let deadline = Instant::now()
             .checked_add(TOOL_TIME)
@@ -778,6 +838,110 @@ impl Drop for Workspace {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    fn policy_workspace(dir: &td_fs::TempDir) -> Workspace {
+        let root = dir.path();
+        Workspace {
+            root: root.into(),
+            // The fixture owns the directory and has no live root lease.
+            cleaned: true,
+            _lock: File::open(root).unwrap(),
+            account: Some(crate::workspace_slot::Account::test_review(root)),
+            checkout: root.join("source"),
+            scratch: root.join("scratch"),
+            repository: root.join("repository.git"),
+            objects: root.join("objects"),
+            borrowed: vec![root.join(std::ffi::OsStr::from_bytes(b"alternate-\xff"))],
+            vendor: Some(root.join("vendor")),
+            commit: String::new(),
+            subject: String::new(),
+            diff: String::new(),
+            sparse: Vec::new(),
+            changed: Vec::new(),
+            runner: None,
+            cargo_home: None,
+            programs: jail::Programs {
+                jail: "jail".into(),
+                agent: "agent".into(),
+                txt: "txt".into(),
+            },
+            native: Default::default(),
+            git: "git".into(),
+        }
+    }
+
+    #[test]
+    fn policy_builders_charge_the_caller_and_preserve_grants() {
+        let dir = td_fs::TempDir::new("review-policy").unwrap();
+        let mut workspace = policy_workspace(&dir);
+        for leased in [true, false] {
+            if !leased {
+                workspace.account = None;
+                workspace.vendor = None;
+            }
+            for maintenance in [true, false] {
+                let build = |admission: &td_alloc::Alloc| {
+                    if maintenance {
+                        workspace.maintenance(admission)
+                    } else {
+                        workspace.policy(admission)
+                    }
+                };
+                td_alloc::with_reservation_limit(0, || {
+                    assert_eq!(
+                        build(&td_alloc::Alloc::new(0)).unwrap_err().kind(),
+                        io::ErrorKind::OutOfMemory
+                    );
+                    let policy = (1..64)
+                        .find_map(|n| match build(&td_alloc::Alloc::new(n)) {
+                            Ok(policy) => Some(policy),
+                            Err(e) => {
+                                assert_eq!(e.kind(), io::ErrorKind::OutOfMemory);
+                                None
+                            }
+                        })
+                        .unwrap();
+                    assert_eq!(policy.account, workspace.account);
+                    assert_eq!(policy.directory.as_ref(), Some(&workspace.checkout));
+                    assert_eq!(
+                        policy.home,
+                        if leased {
+                            PathBuf::new()
+                        } else {
+                            dir.join("home")
+                        }
+                    );
+                    assert!(policy.write.is_empty());
+                    if maintenance {
+                        assert_eq!(policy.checkouts, [workspace.checkout.clone()]);
+                        assert_eq!(policy.repositories, [workspace.repository.clone()]);
+                        assert_eq!(
+                            policy.objects,
+                            [&[workspace.objects.clone()][..], &workspace.borrowed].concat()
+                        );
+                        assert!(policy.worktrees.is_empty() && policy.read.is_empty());
+                    } else {
+                        let expected: Vec<_> = [
+                            &workspace.checkout,
+                            &workspace.repository,
+                            &workspace.objects,
+                        ]
+                        .into_iter()
+                        .chain(&workspace.borrowed)
+                        .chain(&workspace.vendor)
+                        .collect();
+                        assert_eq!(policy.read.iter().collect::<Vec<_>>(), expected);
+                        assert_eq!(policy.worktrees, [workspace.scratch.clone()]);
+                        assert!(
+                            policy.checkouts.is_empty()
+                                && policy.repositories.is_empty()
+                                && policy.objects.is_empty()
+                        );
+                    }
+                });
+            }
+        }
+    }
 
     /// The alternates a reviewed repository borrows: none without the
     /// file; each named directory, relative ones against `objects`, and

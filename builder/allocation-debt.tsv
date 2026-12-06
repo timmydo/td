@@ -990,9 +990,9 @@ td-agent/src/review_rust.rs	allocation-macro	4
 td-agent/src/review_session.rs	allocating-conversion	23
 td-agent/src/review_session.rs	allocation-macro	60
 td-agent/src/review_session.rs	unchecked-growth-or-clone	39
-td-agent/src/review_workspace.rs	allocating-conversion	64
-td-agent/src/review_workspace.rs	allocation-macro	27
-td-agent/src/review_workspace.rs	unchecked-growth-or-clone	38
+td-agent/src/review_workspace.rs	allocating-conversion	60
+td-agent/src/review_workspace.rs	allocation-macro	24
+td-agent/src/review_workspace.rs	unchecked-growth-or-clone	27
 td-agent/src/reviewing.rs	allocating-conversion	14
 td-agent/src/reviewing.rs	allocation-macro	19
 td-agent/src/reviewing.rs	unchecked-growth-or-clone	12

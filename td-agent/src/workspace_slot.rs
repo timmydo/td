@@ -25,6 +25,13 @@ fn error_in(admission: &impl td_alloc::Reservations, e: impl fmt::Display) -> St
     td_alloc::format_in(admission, format_args!("{e}")).unwrap_or_default()
 }
 
+pub(crate) fn io_error(admission: &impl td_alloc::Reservations, error: io::Error) -> String {
+    if error.kind() == io::ErrorKind::OutOfMemory {
+        return String::new();
+    }
+    error_in(admission, error)
+}
+
 fn refused<E>(_: E) -> io::Error {
     io::ErrorKind::OutOfMemory.into()
 }
@@ -64,20 +71,22 @@ pub struct Account {
 }
 
 impl Account {
+    #[cfg(test)]
+    pub(crate) fn test_review(home: &Path) -> Self {
+        Self {
+            name: "review-1".into(),
+            home: home.into(),
+        }
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
-    pub(crate) fn try_clone(&self) -> Result<Self, String> {
+    pub(crate) fn try_clone_in(&self, admission: &impl td_alloc::Reservations) -> io::Result<Self> {
+        let home = path_text(&self.home)?;
         Ok(Self {
-            name: td_alloc::string(&self.name).map_err(error)?,
-            home: PathBuf::from(
-                td_alloc::string(
-                    self.home
-                        .to_str()
-                        .ok_or_else(|| error("human home is not UTF-8"))?,
-                )
-                .map_err(error)?,
-            ),
+            name: td_alloc::string_in(admission, &self.name).map_err(refused)?,
+            home: PathBuf::from(td_alloc::string_in(admission, home).map_err(refused)?),
         })
     }
 
