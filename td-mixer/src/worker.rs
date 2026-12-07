@@ -80,9 +80,15 @@ pub struct Worker {
 impl Worker {
     /// Start both threads against `socket`.
     pub fn start(socket: &'static Path) -> io::Result<Self> {
+        Self::start_in(td_alloc::Alloc::UNLIMITED, socket)
+    }
+
+    pub fn start_in(
+        admission: impl td_alloc::Reservations + Send + 'static,
+        socket: &'static Path,
+    ) -> io::Result<Self> {
         let (messages, queued) = mpsc::sync_channel(QUEUE);
         let (replies, received) = mpsc::sync_channel(QUEUE);
-        let admission = td_alloc::Alloc::UNLIMITED;
         let name = |text| {
             td_alloc::string_in(&admission, text)
                 .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))
@@ -90,7 +96,7 @@ impl Worker {
         let control_name = name("td-mixer-control")?;
         let watch_name = name("td-mixer-watch")?;
         spawn(control_name, move || {
-            control_loop(socket, &queued, &replies)
+            control_loop(&admission, socket, &queued, &replies)
         })?;
         let changed = SyncSender::clone(&messages);
         spawn(watch_name, move || watch_loop(socket, &changed))?;
@@ -272,18 +278,22 @@ fn next(queued: &Receiver<Message>, retrying: bool, retry: Duration) -> Option<M
     }
 }
 
-fn control_loop(socket: &Path, queued: &Receiver<Message>, replies: &SyncSender<Reply>) {
+fn control_loop(
+    admission: &impl td_alloc::Reservations,
+    socket: &Path,
+    queued: &Receiver<Message>,
+    replies: &SyncSender<Reply>,
+) {
     let mut connection = None;
     let mut unavailable = false;
     while let Some(first) = next(queued, unavailable, RETRY) {
         let jobs = batch(first, queued);
-        let admission = td_alloc::Alloc::UNLIMITED;
         // One deadline for the whole batch, retry and reconnect included.
         let now = Instant::now();
         let until = now.checked_add(REQUEST_DEADLINE).unwrap_or(now);
         let left = || until.saturating_duration_since(Instant::now());
         let open = run(
-            &admission,
+            admission,
             &mut connection,
             || connect(socket, left()),
             |transport: &mut UnixSocket| transport.deadline_in(left()),
@@ -607,6 +617,46 @@ mod tests {
             found.push(Reader::new(&packet).u32().unwrap());
         }
         found.split_off(2)
+    }
+
+    #[test]
+    fn both_thread_names_are_admitted_before_startup() {
+        for attempts in [0, 1] {
+            let result = Worker::start_in(td_alloc::Alloc::new(attempts), Path::new("/unused"));
+            assert_eq!(result.err().unwrap().kind(), io::ErrorKind::OutOfMemory);
+        }
+    }
+
+    #[test]
+    fn the_panel_and_worker_spend_the_same_session_allowance() {
+        let budget = td_alloc::Budget::with_reservation_limit(usize::MAX, 2).unwrap();
+        let app = crate::app::App::with_admission(
+            budget.try_clone().unwrap(),
+            td_ui::raster::Surface::new(560, 420, Default::default()).unwrap(),
+        );
+        td_alloc::with_reservation_limit(0, || {
+            assert!(!app.key_list().is_empty());
+            let mut connection = Some(connected(&snapshot_replies(2, 45, 30)));
+            let mut replies = Vec::new();
+            assert!(run(
+                &budget,
+                &mut connection,
+                || panic!("already connected"),
+                |_| {},
+                &[],
+                &mut |reply| {
+                    replies.push(reply);
+                    true
+                }
+            ));
+            assert!(matches!(
+                replies.as_slice(),
+                [Reply::Unavailable {
+                    answered: 0,
+                    why: Some(Cow::Borrowed(_))
+                }]
+            ));
+        });
     }
 
     #[test]

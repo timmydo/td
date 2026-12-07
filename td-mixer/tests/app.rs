@@ -51,6 +51,14 @@ fn text(app: &App) -> String {
     td_ui::driven::text(&app.frame()).unwrap().2
 }
 
+fn paint(app: &mut App, surface: Surface) {
+    let mut pixels = vec![0; surface.width * surface.height * 4];
+    let font = td_ui::font::pinned().unwrap();
+    let mut raster =
+        td_ui::raster::Raster::new(&mut pixels, &font, surface, surface.width * 4).unwrap();
+    app.paint(&mut raster, surface).unwrap();
+}
+
 fn key(app: &mut App, chord: &str) {
     app.input(Input::Key {
         chord,
@@ -100,6 +108,151 @@ fn row_y(row: i64) -> i64 {
     8 + ROW * row + ROW / 2 + 1
 }
 const BAND_Y: i64 = 420 - 24 - 8 - 24 + 12;
+
+#[test]
+fn a_refused_step_still_paints_the_current_level_and_status() {
+    let mut app = App::with_admission(td_alloc::Alloc::new(0), surface());
+    answer(&mut app, snapshot(45, 30), 0);
+    key(&mut app, "Right");
+    td_alloc::with_reservation_limit(0, || {
+        let shown = text(&app);
+        assert!(
+            shown.contains("45%") && shown.contains("out of memory"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("PLAYING") && shown.contains("30%"),
+            "{shown}"
+        );
+        assert!(app.key_list().is_empty());
+    });
+    assert!(!app.pending());
+}
+
+#[test]
+fn a_missing_focused_row_reveals_the_surviving_row_even_after_refusal() {
+    let mut app = App::with_admission(td_alloc::Alloc::new(1), surface());
+    let mut many = snapshot(45, 30);
+    for n in 0..40 {
+        many.apps.push(app_level(&format!("app-{n}"), 60));
+    }
+    answer(&mut app, many, 0);
+    key(&mut app, "End");
+    assert_eq!(app.focus(), &Key::App("app-39".into()));
+    answer(&mut app, snapshot(45, 30), 0);
+    let shown = text(&app);
+    assert!(
+        shown.contains("Firefox") && shown.contains("30%"),
+        "{shown}"
+    );
+    assert!(shown.contains("out of memory"), "{shown}");
+    paint(&mut app, surface());
+    assert!(!app.needs_redraw());
+    app.input(Input::Resize(
+        Surface::new(480, 360, Scale::default()).unwrap(),
+    ));
+    assert!(app.needs_redraw());
+    assert!(text(&app).contains("Firefox"));
+    answer(&mut app, Snapshot::default(), 0);
+    assert!(text(&app).contains("No audio"));
+}
+
+#[test]
+fn a_refused_slider_press_reports_the_error_and_does_not_start_a_drag() {
+    let mut app = App::with_admission(td_alloc::Alloc::new(1), surface());
+    answer(&mut app, snapshot(45, 30), 0);
+    key(&mut app, "End");
+    pointer(&mut app, PointerPhase::Press, 400, BAND_Y);
+    assert_eq!(app.message(), "out of memory");
+    pointer(&mut app, PointerPhase::Move, 460, BAND_Y);
+    assert_eq!(app.snapshot().apps[0].level, level(30, false));
+    assert!(!app.pending());
+}
+
+#[test]
+fn repeated_queue_refusal_does_not_request_another_paint() {
+    let mut app = App::with_admission(td_alloc::Alloc::new(1), surface());
+    answer(&mut app, snapshot(45, 30), 0);
+    key(&mut app, "m");
+    assert!(app.pending());
+    app.flush(|_| -> Result<Option<Job>, ()> { panic!("refused send") })
+        .unwrap();
+    paint(&mut app, surface());
+    app.flush(|_| -> Result<Option<Job>, ()> { panic!("refused retry") })
+        .unwrap();
+    assert!(!app.needs_redraw());
+    assert!(app.pending());
+}
+
+#[test]
+fn a_muted_step_and_its_worker_acknowledgements_survive_refusal() {
+    struct Gate(std::cell::Cell<usize>);
+    impl td_alloc::Reservations for Gate {
+        fn admit_allocation(&self) -> Result<(), td_alloc::Error> {
+            let left = self.0.get().checked_sub(1).ok_or(td_alloc::Error)?;
+            self.0.set(left);
+            Ok(())
+        }
+    }
+    td_alloc::with_reservation_limit(0, || {
+        for attempts in 0..=3 {
+            let mut app = App::with_admission(Gate(std::cell::Cell::new(1)), surface());
+            let mut original = snapshot(45, 30);
+            original.apps[0].level.muted = true;
+            app.reply(Reply::Snapshot {
+                snapshot: original.clone(),
+                answered: 0,
+            });
+            app.input(Input::Key {
+                chord: "End",
+                repeat: false,
+            });
+            assert_eq!(app.focus(), &Key::App("Firefox".into()));
+            app.admission().0.set(attempts);
+            app.input(Input::Key {
+                chord: "Right",
+                repeat: false,
+            });
+            if attempts < 3 {
+                assert_eq!(app.snapshot(), &original);
+                assert!(!app.pending());
+                assert_eq!(app.message(), "out of memory");
+                continue;
+            }
+            assert_eq!(app.snapshot().apps[0].level, level(35, false));
+            let mut sent = Vec::new();
+            app.admission().0.set(2);
+            app.flush(|job| {
+                sent.push(job);
+                Ok::<_, ()>(None)
+            })
+            .unwrap();
+            assert_eq!(sent, [Job::Level(Target::App("Firefox".into()), 35)]);
+            original.apps[0].level.percent = 35;
+            app.reply(Reply::Snapshot {
+                snapshot: original.clone(),
+                answered: 1,
+            });
+            assert_eq!(app.snapshot().apps[0].level, level(35, false));
+            assert!(app.pending());
+            app.admission().0.set(1);
+            app.flush(|job| Ok::<_, ()>(Some(job))).unwrap();
+            app.admission().0.set(1);
+            app.flush(|job| {
+                sent.push(job);
+                Ok::<_, ()>(None)
+            })
+            .unwrap();
+            assert_eq!(sent[1], Job::Mute(Target::App("Firefox".into()), false));
+            original.apps[0].level.muted = false;
+            app.reply(Reply::Snapshot {
+                snapshot: original,
+                answered: 1,
+            });
+            assert!(!app.pending());
+        }
+    });
+}
 
 #[test]
 fn before_the_daemon_answers_the_panel_says_it_is_connecting() {

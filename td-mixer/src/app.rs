@@ -9,6 +9,7 @@
 use crate::model::{self, AppLevel, Job, Level, Output, Snapshot, Target};
 use crate::worker::Reply;
 use std::borrow::Cow;
+use td_alloc::Reservations;
 use td_pulse::client::MAX_PERCENT;
 use td_ui::chrome::{Item, List, Slider, Status as StatusRow, ROW};
 use td_ui::keys::{self, Section};
@@ -79,11 +80,11 @@ impl Row<'_> {
         }
     }
 
-    fn key(&self) -> Option<Key> {
+    fn key(&self, admission: &impl Reservations) -> Option<Key> {
         Some(match self {
             Self::Master(_) => Key::Master,
-            Self::Output(output) => Key::Output(td_alloc::string(&output.name).ok()?),
-            Self::App(app) => Key::App(td_alloc::string(&app.name).ok()?),
+            Self::Output(output) => Key::Output(td_alloc::string_in(admission, &output.name).ok()?),
+            Self::App(app) => Key::App(td_alloc::string_in(admission, &app.name).ok()?),
         })
     }
 
@@ -95,10 +96,12 @@ impl Row<'_> {
         }
     }
 
-    fn target(&self) -> Option<Target> {
+    fn target(&self, admission: &impl Reservations) -> Option<Target> {
         match self {
             Self::Master(_) => Some(Target::Master),
-            Self::App(app) => td_alloc::string(&app.name).ok().map(Target::App),
+            Self::App(app) => td_alloc::string_in(admission, &app.name)
+                .ok()
+                .map(Target::App),
             Self::Output(_) => None,
         }
     }
@@ -110,7 +113,8 @@ struct Layout {
     band: Rect,
 }
 
-pub struct App {
+pub struct App<A = td_alloc::Alloc> {
+    admission: A,
     surface: Surface,
     snapshot: Snapshot,
     daemon: Daemon,
@@ -132,7 +136,14 @@ pub struct App {
 
 impl App {
     pub fn new(surface: Surface) -> Self {
+        Self::with_admission(td_alloc::Alloc::UNLIMITED, surface)
+    }
+}
+
+impl<A: Reservations> App<A> {
+    pub fn with_admission(admission: A, surface: Surface) -> Self {
         Self {
+            admission,
             surface,
             snapshot: Snapshot::default(),
             daemon: Daemon::Waiting,
@@ -147,6 +158,10 @@ impl App {
             redraw: true,
             show_keys: false,
         }
+    }
+
+    pub fn admission(&self) -> &A {
+        &self.admission
     }
 
     pub fn title(&self) -> &str {
@@ -184,7 +199,22 @@ impl App {
     pub fn key_list(&self) -> Vec<Section> {
         let mut sections = Vec::new();
         // A list that cannot be held shows the window's own keys alone.
-        let _ = td_alloc::push(&mut sections, Section::new(KEYS_TITLE, KEYS));
+        let Ok(mut rows) = td_alloc::with_capacity_in(&self.admission, KEYS.len()) else {
+            return sections;
+        };
+        for &pair in KEYS {
+            if td_alloc::push_in(&self.admission, &mut rows, keys::row(pair)).is_err() {
+                return sections;
+            }
+        }
+        let _ = td_alloc::push_in(
+            &self.admission,
+            &mut sections,
+            Section {
+                title: KEYS_TITLE,
+                rows,
+            },
+        );
         sections
     }
 
@@ -199,23 +229,34 @@ impl App {
         &mut self,
         mut send: impl FnMut(Job) -> Result<Option<Job>, E>,
     ) -> Result<(), E> {
-        let mut waiting = std::mem::take(&mut self.waiting).into_iter();
-        while let Some(job) = waiting.next() {
-            // An action whose copy cannot be held is sent untracked: the
-            // next snapshot shows what it did.
-            let tracked = copy_job(&job);
-            if let Some(back) = send(job)? {
-                let _ = td_alloc::push(&mut self.waiting, back);
-                for later in waiting {
-                    let _ = td_alloc::push(&mut self.waiting, later);
+        if td_alloc::reserve_vec(&self.admission, &mut self.flight, self.waiting.len()).is_err() {
+            self.no_memory();
+            return Ok(());
+        }
+        let mut sent = 0;
+        let mut result = Ok(());
+        for job in &mut self.waiting {
+            let Some(outgoing) = copy_job(&self.admission, job) else {
+                self.no_memory();
+                break;
+            };
+            match send(outgoing) {
+                Ok(None) => sent += 1,
+                Ok(Some(back)) => {
+                    *job = back;
+                    break;
                 }
-                return Ok(());
-            }
-            if let Some(tracked) = tracked {
-                let _ = td_alloc::push(&mut self.flight, tracked);
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
             }
         }
-        Ok(())
+        for job in self.waiting.drain(..sent) {
+            // The whole batch was admitted before the first send.
+            let _ = td_alloc::push_in(&self.admission, &mut self.flight, job);
+        }
+        result
     }
 
     /// Whether an action waits or is in flight.
@@ -293,24 +334,38 @@ impl App {
         self.select(at);
     }
 
-    fn select(&mut self, index: usize) {
+    fn select(&mut self, index: usize) -> bool {
         let last = self.count().saturating_sub(1);
         let index = index.min(last);
-        self.at = index;
-        let key = self.rows().nth(index).and_then(|row| row.key());
-        if let Some(key) = key {
-            self.focus = key;
+        let row = self.rows().nth(index);
+        if let Some(row) = row {
+            if !row.is(&self.focus) {
+                let Some(key) = row.key(&self.admission) else {
+                    self.reveal(self.selected().min(last));
+                    self.no_memory();
+                    return false;
+                };
+                self.focus = key;
+            }
         }
-        if let Some(list) = self.layout().list {
-            self.first = list.reveal(self.count(), index, self.first);
-        }
+        self.reveal(index);
         self.redraw = true;
+        true
+    }
+
+    fn reveal(&mut self, index: usize) {
+        self.at = index;
+        self.first = self
+            .layout()
+            .list
+            .map_or(0, |list| list.reveal(self.count(), index, self.first));
     }
 
     pub fn input(&mut self, input: Input<'_>) {
         match input {
             Input::Resize(surface) => {
                 self.surface = surface;
+                self.redraw = true;
                 self.select(self.selected());
             }
             Input::Close => self.quitting = true,
@@ -333,10 +388,18 @@ impl App {
         let at = self.selected();
         match chord {
             "C-q" | "Escape" => self.quitting = true,
-            "Up" | "S-Tab" => self.select(at.saturating_sub(1)),
-            "Down" | "Tab" => self.select(at.saturating_add(1)),
-            "Home" => self.select(0),
-            "End" => self.select(self.count()),
+            "Up" | "S-Tab" => {
+                self.select(at.saturating_sub(1));
+            }
+            "Down" | "Tab" => {
+                self.select(at.saturating_add(1));
+            }
+            "Home" => {
+                self.select(0);
+            }
+            "End" => {
+                self.select(self.count());
+            }
             "Left" | "-" => self.step(false),
             "Right" | "+" | "=" => self.step(true),
             // A held key repeats a step, never a toggle or a switch.
@@ -359,23 +422,33 @@ impl App {
     /// The level first, then the unmute, as the volume keys write them, so
     /// a muted level is never heard at its old level.
     fn set_level(&mut self, target: Target, percent: u32, was_muted: bool) {
-        let unmute = if was_muted { copy(&target) } else { None };
-        self.send(Job::Level(target, percent.min(MAX_PERCENT)));
-        if let Some(target) = unmute {
-            self.send(Job::Mute(target, false));
-        }
+        let unmute = if was_muted {
+            let Some(copy) = copy(&self.admission, &target) else {
+                self.no_memory();
+                return;
+            };
+            Some(Job::Mute(copy, false))
+        } else {
+            None
+        };
+        self.send(Job::Level(target, percent.min(MAX_PERCENT)), unmute);
     }
 
     /// The focused row's target and level, unless it is the playing
     /// output's while a choice of output is unanswered: the level shown is
     /// still the output's being left, and a step from it would land on the
     /// one chosen.
-    fn adjustable(&self) -> Option<(Target, Level)> {
+    fn adjustable(&mut self) -> Option<(Target, Level)> {
         let row = self.focused()?;
         if matches!(row, Row::Master(_)) && self.choosing() {
             return None;
         }
-        Some((row.target()?, row.level()?))
+        let level = row.level()?;
+        let target = row.target(&self.admission);
+        if target.is_none() {
+            self.no_memory();
+        }
+        target.map(|target| (target, level))
     }
 
     fn choosing(&self) -> bool {
@@ -387,25 +460,57 @@ impl App {
 
     /// Show `job` at once and queue it; a new action clears what the
     /// status row said about an old one.
-    fn send(&mut self, job: Job) {
-        show(&mut self.snapshot, &job);
+    fn send(&mut self, job: Job, next: Option<Job>) {
+        // A level and its unmute are one gesture. Admit both before showing either.
+        let needed = std::iter::once(&job)
+            .chain(next.as_ref())
+            .filter(|job| !self.waiting.iter().any(|waiting| supersedes(job, waiting)))
+            .count();
+        if td_alloc::reserve_vec(&self.admission, &mut self.waiting, needed).is_err() {
+            self.no_memory();
+            return;
+        }
+        for job in std::iter::once(job).chain(next) {
+            show(&mut self.snapshot, &job);
+            if let Some(slot) = self
+                .waiting
+                .iter_mut()
+                .find(|waiting| supersedes(&job, waiting))
+            {
+                *slot = job;
+            } else {
+                let _ = td_alloc::push_in(&self.admission, &mut self.waiting, job);
+            }
+        }
         if self.daemon == Daemon::Live {
             self.message = Cow::Borrowed("");
         }
-        queue(&mut self.waiting, job);
         self.redraw = true;
+    }
+
+    fn no_memory(&mut self) {
+        if self.message != "out of memory" {
+            self.message = Cow::Borrowed("out of memory");
+            self.redraw = true;
+        }
     }
 
     fn toggle_mute(&mut self) {
         let Some((target, level)) = self.adjustable() else {
             return;
         };
-        self.send(Job::Mute(target, !level.muted));
+        self.send(Job::Mute(target, !level.muted), None);
     }
 
     fn activate(&mut self) {
         let chosen = match self.focused() {
-            Some(Row::Output(output)) if !output.playing => td_alloc::string(&output.name).ok(),
+            Some(Row::Output(output)) if !output.playing => {
+                let Ok(name) = td_alloc::string_in(&self.admission, &output.name) else {
+                    self.no_memory();
+                    return;
+                };
+                Some(name)
+            }
             Some(Row::Master(_) | Row::App(_)) => {
                 self.toggle_mute();
                 return;
@@ -413,7 +518,7 @@ impl App {
             _ => None,
         };
         if let Some(name) = chosen {
-            self.send(Job::Choose(name));
+            self.send(Job::Choose(name), None);
         }
     }
 
@@ -428,19 +533,23 @@ impl App {
                 if let Some(row) = layout.list.and_then(|list| list.hit(x, y)) {
                     // The list's rows below the last are empty.
                     let index = self.first.saturating_add(row);
-                    if index < self.count() {
-                        self.select(index);
-                        if matches!(self.focused(), Some(Row::Output(_))) {
-                            self.activate();
-                        }
+                    if index < self.count()
+                        && self.select(index)
+                        && matches!(self.focused(), Some(Row::Output(_)))
+                    {
+                        self.activate();
                     }
                     return;
                 }
                 if layout.slider.is_some_and(|slider| slider.hit(x, y)) {
-                    self.dragging = self
-                        .focused()
-                        .filter(|row| row.level().is_some())
-                        .and_then(|row| row.key());
+                    self.dragging = None;
+                    if let Some(row) = self.focused().filter(|row| row.level().is_some()) {
+                        let Some(key) = row.key(&self.admission) else {
+                            self.no_memory();
+                            return;
+                        };
+                        self.dragging = Some(key);
+                    }
                     self.slide(x);
                 }
             }
@@ -464,11 +573,11 @@ impl App {
         let Some(dragged) = self.dragging.as_ref() else {
             return;
         };
-        let Some((target, level)) = self
-            .focused()
-            .filter(|row| row.is(dragged))
-            .and_then(|_| self.adjustable())
-        else {
+        if !self.focused().is_some_and(|row| row.is(dragged)) {
+            self.dragging = None;
+            return;
+        }
+        let Some((target, level)) = self.adjustable() else {
             self.dragging = None;
             return;
         };
@@ -514,13 +623,20 @@ impl App {
     }
 
     /// The status row's text: the last message, else the keys.
-    pub fn status_line(&self) -> String {
-        let shown = if self.message.is_empty() {
+    fn status_text(&self) -> &str {
+        if self.message.is_empty() {
             "Left/Right: level  m: mute  Return: choose output"
         } else {
             self.message.as_ref()
-        };
-        td_alloc::format(format_args!("{}: keys  {shown}", keys::CHORD)).unwrap_or_default()
+        }
+    }
+
+    pub fn status_line(&self) -> String {
+        td_alloc::format_in(
+            &self.admission,
+            format_args!("{}: keys  {}", keys::CHORD, self.status_text()),
+        )
+        .unwrap_or_default()
     }
 
     pub fn frame(&self) -> impl Composition + '_ {
@@ -535,38 +651,24 @@ impl App {
         self.redraw = false;
         raster
             .paint(&Frame { app: self }, surface.bounds())
-            .map_err(|error| td_alloc::format(format_args!("{error}")).unwrap_or_default())
+            .map_err(|error| {
+                td_alloc::format_in(&self.admission, format_args!("{error}")).unwrap_or_default()
+            })
     }
 }
 
-/// Add `job`, replacing a waiting one it makes moot: a level or mute of
-/// the same target, or another choice of output, so a drag or a held key
-/// sends only where it ended. The one it replaces keeps its place, so a
-/// level asked before an unmute stays before it however often it is
-/// replaced. No level or mute of the playing output waits behind a choice
-/// of output (`adjustable`), so none is replaced across one.
-fn queue(jobs: &mut Vec<Job>, job: Job) {
-    if let Some(slot) = jobs.iter_mut().find(|waiting| supersedes(&job, waiting)) {
-        *slot = job;
-        return;
-    }
-    // An action that cannot be held is not sent; the next snapshot shows
-    // what the daemon has.
-    let _ = td_alloc::push(jobs, job);
-}
-
-fn copy(target: &Target) -> Option<Target> {
+fn copy(admission: &impl Reservations, target: &Target) -> Option<Target> {
     Some(match target {
         Target::Master => Target::Master,
-        Target::App(name) => Target::App(td_alloc::string(name).ok()?),
+        Target::App(name) => Target::App(td_alloc::string_in(admission, name).ok()?),
     })
 }
 
-fn copy_job(job: &Job) -> Option<Job> {
+fn copy_job(admission: &impl Reservations, job: &Job) -> Option<Job> {
     Some(match job {
-        Job::Choose(name) => Job::Choose(td_alloc::string(name).ok()?),
-        Job::Level(target, percent) => Job::Level(copy(target)?, *percent),
-        Job::Mute(target, muted) => Job::Mute(copy(target)?, *muted),
+        Job::Choose(name) => Job::Choose(td_alloc::string_in(admission, name).ok()?),
+        Job::Level(target, percent) => Job::Level(copy(admission, target)?, *percent),
+        Job::Mute(target, muted) => Job::Mute(copy(admission, target)?, *muted),
     })
 }
 
@@ -613,20 +715,40 @@ fn supersedes(new: &Job, old: &Job) -> bool {
 }
 
 /// A level as a row's right column says it.
-fn meta(level: Level) -> String {
-    let said = if level.muted {
-        td_alloc::format(format_args!("MUTED {}%", level.percent))
-    } else {
-        td_alloc::format(format_args!("{}%", level.percent))
-    };
-    said.unwrap_or_default()
+#[derive(Clone, Copy, Default)]
+struct LevelText {
+    // "MUTED ", ten decimal digits of a u32, and "%".
+    bytes: [u8; 17],
+    len: u8,
 }
 
-struct Frame<'a> {
-    app: &'a App,
+impl LevelText {
+    fn new(level: Level) -> Self {
+        use std::io::Write;
+        let mut bytes = [0; 17];
+        let mut sink = bytes.as_mut_slice();
+        let prefix = if level.muted { "MUTED " } else { "" };
+        let len = if write!(sink, "{prefix}{}%", level.percent).is_ok() {
+            (17 - sink.len()) as u8
+        } else {
+            0
+        };
+        Self { bytes, len }
+    }
+
+    fn as_str(&self) -> &str {
+        self.bytes
+            .get(..usize::from(self.len))
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .unwrap_or("")
+    }
 }
 
-impl Composition for Frame<'_> {
+struct Frame<'a, A> {
+    app: &'a App<A>,
+}
+
+impl<A: Reservations> Composition for Frame<'_, A> {
     fn surface(&self) -> Surface {
         self.app.surface
     }
@@ -648,29 +770,23 @@ impl Composition for Frame<'_> {
         let layout = app.layout();
         let selected = app.selected();
         if let Some(list) = layout.list {
-            let mut metas = Vec::new();
-            for row in app.rows().skip(app.first).take(list.rows()) {
-                let said = match row {
-                    Row::Master(level) => meta(level),
-                    Row::App(entry) => meta(entry.level),
-                    Row::Output(output) if output.playing => {
-                        td_alloc::string("PLAYING").unwrap_or_default()
-                    }
-                    Row::Output(_) => String::new(),
-                };
-                // A row whose column cannot be held shows none.
-                let _ = td_alloc::push(&mut metas, said);
+            // The daemon bounds the snapshot. Format just the visible rows.
+            let mut metas = [LevelText::default(); 1 + model::MAX_OUTPUTS + model::MAX_APPS];
+            for (row, slot) in app.rows().skip(app.first).take(list.rows()).zip(&mut metas) {
+                if let Some(level) = row.level() {
+                    *slot = LevelText::new(level);
+                }
             }
             let items = app
                 .rows()
                 .skip(app.first)
+                .take(list.rows())
                 .zip(
                     metas
                         .iter()
-                        .map(String::as_str)
+                        .map(LevelText::as_str)
                         .chain(std::iter::repeat("")),
                 )
-                .take(list.rows())
                 .map(|(row, meta)| match row {
                     Row::Master(_) => Item {
                         label: "Volume",
@@ -680,7 +796,7 @@ impl Composition for Frame<'_> {
                     },
                     Row::Output(output) => Item {
                         label: &output.label,
-                        meta,
+                        meta: if output.playing { "PLAYING" } else { "" },
                         enabled: true,
                         marked: output.playing,
                     },
@@ -733,7 +849,8 @@ impl Composition for Frame<'_> {
                 damage,
                 sink,
             );
-            let said = level.map(meta).unwrap_or_default();
+            let text = level.map(LevelText::new);
+            let said = text.as_ref().map_or("", LevelText::as_str);
             let right = slider.rect().x + i64::from(slider.rect().width) + cell;
             let value_box = Rect {
                 x: right,
@@ -750,6 +867,13 @@ impl Composition for Frame<'_> {
                 sink,
             );
         }
-        StatusRow::new(surface).emit(app.status_line().chars(), damage, sink);
+        StatusRow::new(surface).emit(
+            keys::CHORD
+                .chars()
+                .chain(": keys  ".chars())
+                .chain(app.status_text().chars()),
+            damage,
+            sink,
+        );
     }
 }

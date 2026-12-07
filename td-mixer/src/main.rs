@@ -30,11 +30,24 @@ fn main() -> ExitCode {
     }
 }
 
-fn usage() -> String {
-    td_alloc::string(USAGE).unwrap_or_default()
+enum Error {
+    Usage,
+    Window(String),
+    Write(std::io::Error),
 }
 
-fn run() -> Result<(), String> {
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Usage => f.write_str(USAGE),
+            Self::Window(message) if message.is_empty() => f.write_str("out of memory"),
+            Self::Window(message) => f.write_str(message),
+            Self::Write(error) => std::fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+fn run() -> Result<(), Error> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
     match first.as_ref().and_then(|arg| arg.to_str()) {
@@ -57,21 +70,21 @@ fn run() -> Result<(), String> {
             let size = args
                 .next()
                 .and_then(|arg| arg.into_string().ok())
-                .ok_or_else(usage)?;
+                .ok_or(Error::Usage)?;
             let (width, height) = size
                 .split_once('x')
                 .and_then(|(w, h)| Some((w.parse::<usize>().ok()?, h.parse::<usize>().ok()?)))
-                .ok_or_else(usage)?;
+                .ok_or(Error::Usage)?;
             if args.next().is_some() {
-                return Err(usage());
+                return Err(Error::Usage);
             }
-            let ppm = window::preview(width, height)?;
+            let ppm = window::preview(width, height).map_err(Error::Window)?;
             std::io::stdout()
                 .lock()
                 .write_all(&ppm)
-                .map_err(|error| td_alloc::format(format_args!("{error}")).unwrap_or_default())
+                .map_err(Error::Write)
         }
-        Some(_) => Err(usage()),
-        None => window::run(),
+        Some(_) => Err(Error::Usage),
+        None => window::run().map_err(Error::Window),
     }
 }
