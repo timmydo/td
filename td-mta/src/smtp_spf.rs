@@ -68,7 +68,7 @@ struct Mailbox {
     live: AtomicU64,
 }
 
-struct Shared {
+pub(super) struct Shared {
     cells: Vec<Mailbox>,
     order: AtomicU64,
     stopped: AtomicBool,
@@ -126,12 +126,12 @@ impl Drop for Ticket<'_> {
     }
 }
 
-pub(super) struct Service<'a> {
+pub(super) struct Service<'a, 'threads> {
     shared: &'a Shared,
-    workers: &'a [Option<&'a thread::Thread>],
+    workers: &'threads [Option<&'threads thread::Thread>],
 }
 
-impl<'a> Service<'a> {
+impl<'a> Service<'a, '_> {
     pub(super) fn start(
         &self,
         admission: td_alloc::Alloc,
@@ -268,25 +268,31 @@ impl Drop for Stop<'_> {
     }
 }
 
-pub(super) fn with_worker<T>(
+impl Shared {
+    pub(super) fn prepare(
+        admission: &td_alloc::Alloc,
+        slots: usize,
+        servers: &[SocketAddr],
+    ) -> Option<Self> {
+        if servers.is_empty() || slots == 0 {
+            return None;
+        }
+        let mut cells = td_alloc::with_capacity_in(admission, slots).ok()?;
+        for _ in 0..slots {
+            td_alloc::push_in(admission, &mut cells, Mailbox::default()).ok()?;
+        }
+        Some(Self::new(cells))
+    }
+}
+
+pub(super) fn serve_with_worker<'pool, T>(
+    pool: Option<&'pool Shared>,
     admission: &td_alloc::Alloc,
-    slots: usize,
     servers: &[SocketAddr],
     wake: &crate::network_wake::Notifications,
-    run: impl FnOnce(Option<&Service<'_>>) -> T,
+    run: impl FnOnce(Option<&Service<'pool, '_>>) -> T,
 ) -> T {
-    if servers.is_empty() || slots == 0 {
-        return run(None);
-    }
-    let Ok(mut cells) = td_alloc::with_capacity_in(admission, slots) else {
-        return run(None);
-    };
-    for _ in 0..slots {
-        if td_alloc::push_in(admission, &mut cells, Mailbox::default()).is_err() {
-            return run(None);
-        }
-    }
-    let shared = Shared::new(cells);
+    let Some(shared) = pool else { return run(None) };
     let clock = RuntimeClock::new();
     thread::scope(|scope| {
         let mut handles = [const { None }; WORKERS];
@@ -299,7 +305,7 @@ pub(super) fn with_worker<T>(
             let Ok(name) = td_alloc::string_in(admission, "smtp-spf") else {
                 break;
             };
-            let (shared, clock) = (&shared, &clock);
+            let clock = &clock;
             let spawned = thread::Builder::new()
                 .name(name)
                 .stack_size(STACK_BYTES)
@@ -321,7 +327,7 @@ pub(super) fn with_worker<T>(
         let stop = Stop(&shared.stopped, &threads);
         let result = if threads.iter().any(Option::is_some) {
             run(Some(&Service {
-                shared: &shared,
+                shared,
                 workers: &threads,
             }))
         } else {
@@ -344,6 +350,17 @@ mod tests {
         sync::mpsc,
         time::{Duration, Instant},
     };
+
+    fn with_worker<T>(
+        admission: &td_alloc::Alloc,
+        slots: usize,
+        servers: &[SocketAddr],
+        wake: &crate::network_wake::Notifications,
+        run: impl FnOnce(Option<&Service<'_, '_>>) -> T,
+    ) -> T {
+        let pool = Shared::prepare(admission, slots, servers);
+        serve_with_worker(pool.as_ref(), admission, servers, wake, run)
+    }
 
     fn shared(slots: usize) -> Shared {
         Shared::new((0..slots).map(|_| Mailbox::default()).collect())

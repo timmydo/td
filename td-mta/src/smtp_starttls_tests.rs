@@ -1,4 +1,5 @@
 use super::*;
+static ALLOCATION: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 use crate::{
     admission::{timers::NetworkLimits, DiskLimits, ViewMode, WorkLimits},
     limits::Limits,
@@ -57,6 +58,7 @@ fn fixture(clock: &dyn Clock, run: impl FnOnce(Network<'_>)) {
             run(Network::new(
                 records.routes(),
                 Settings {
+                    allocation: &ALLOCATION,
                     hostname: "localhost",
                     message_bytes: 32768,
                     trace_bytes: 1024,

@@ -13121,6 +13121,7 @@ fn exercise_smtp_storage(fixture: &Fixture, binding: &td_mta::postgres_runtime_p
         let mut session = Session::new(
             &routes,
             Settings {
+                allocation: &UNLIMITED,
                 hostname: "mail.example.test",
                 message_bytes: 32768,
                 trace_bytes: 4096,

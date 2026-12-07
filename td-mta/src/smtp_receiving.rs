@@ -417,6 +417,7 @@ fn rate_turn(
 /// Startup storage checks precede readiness; no gateway is enabled, and a reload
 /// replaces the whole snapshot with a new generation.
 pub struct Receiving<'s, 'cfg, B: Storage> {
+    pub allocation: &'cfg td_alloc::Alloc,
     pub storage: &'s B,
     pub routes: &'cfg Routing<'cfg>,
     pub resources: &'cfg ResourcePlan,
@@ -433,13 +434,9 @@ pub struct Receiving<'s, 'cfg, B: Storage> {
 fn after(now: Tick, seconds: u64) -> Result<Deadline, Error> {
     timers::deadline(now, seconds).map_err(|_| Error::Invalid)
 }
-fn buffer() -> Result<Wire, Error> {
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(TLS_WIRE_BYTES)
-        .map_err(|_| Error::Capacity)?;
-    bytes.resize(TLS_WIRE_BYTES, 0);
-    bytes
+fn buffer(allocation: &td_alloc::Alloc) -> Result<Wire, Error> {
+    td_alloc::filled_vec(allocation, TLS_WIRE_BYTES, 0)
+        .map_err(|_| Error::Capacity)?
         .into_boxed_slice()
         .try_into()
         .map_err(|_| Error::Capacity)
@@ -472,14 +469,7 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
             .state
             .compare_exchange(0, 5, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| Error::Conflict)?;
-        let worker_storage = td_alloc::Alloc::UNLIMITED;
-        let result = crate::smtp_spf::with_worker(
-            &worker_storage,
-            self.resources.limits().smtp_sessions,
-            resolvers,
-            &control.smtp_wake,
-            |spf| self.run_inner(control, ready, spf, resolvers),
-        );
+        let result = self.run_inner(control, ready, resolvers);
         if result.is_err() {
             control.fail();
             return result;
@@ -496,7 +486,6 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
         &self,
         control: &Control,
         ready: impl FnOnce() -> Result<(), Error>,
-        spf: Option<&crate::smtp_spf::Service<'_>>,
         resolvers: &[std::net::SocketAddr],
     ) -> Result<(), Error> {
         let limits = self.resources.limits();
@@ -562,14 +551,22 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
             }
         }
         let receiver = control.smtp_wake.attach()?;
-        let mut slots = Vec::new();
-        slots
-            .try_reserve_exact(total)
-            .map_err(|_| Error::Capacity)?;
-        let mut occupied = Vec::new();
-        occupied
-            .try_reserve_exact(total)
-            .map_err(|_| Error::Capacity)?;
+        let slot_storage =
+            td_alloc::with_capacity_in(self.allocation, total).map_err(|_| Error::Capacity)?;
+        let mut occupied =
+            td_alloc::with_capacity_in(self.allocation, total).map_err(|_| Error::Capacity)?;
+        // Owned by this network loop alone, like `occupied`.
+        let mut rates = crate::smtp_rate::PeerRates::new(self.rates);
+        let finished = AtomicBool::new(false);
+        let started = AtomicU8::new(0);
+        let main = std::thread::current();
+        let storage_name =
+            td_alloc::string_in(self.allocation, "smtp-storage").map_err(|_| Error::Capacity)?;
+        let tls_name =
+            td_alloc::string_in(self.allocation, "smtp-tls").map_err(|_| Error::Capacity)?;
+        let pool =
+            crate::smtp_spf::Shared::prepare(self.allocation, limits.smtp_sessions, resolvers);
+        let mut slots = slot_storage;
         for _ in 0..total {
             slots.push(Cell::new(Slot {
                 phase: Phase::Empty,
@@ -587,248 +584,269 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
             }));
             occupied.push(None);
         }
-        // Owned by this network loop alone, like `occupied`.
-        let mut rates = crate::smtp_rate::PeerRates::new(self.rates);
-        let finished = AtomicBool::new(false);
-        let started = AtomicU8::new(0);
-        let main = std::thread::current();
-        std::thread::scope(|scope| {
-            let storage = std::thread::Builder::new()
-                .name("smtp-storage".into())
-                .spawn_scoped(scope, || {
-                    self.worker(&slots, false, &finished, &started, &main, control)
-                })
-                .map_err(Error::from)?;
-            let tls = match std::thread::Builder::new()
-                .name("smtp-tls".into())
-                .spawn_scoped(scope, || {
-                    self.worker(&slots, true, &finished, &started, &main, control)
-                }) {
-                Ok(handle) => handle,
-                Err(error) => {
-                    finished.store(true, Ordering::Release);
-                    storage.thread().unpark();
-                    let _ = storage.join();
-                    return Err(Error::from(error));
-                }
-            };
-            // Each verifier owns its DNS packet; a failed spawn leaves fewer.
-            let mut dkim_workers = [const { None }; dkim_worker::WORKERS];
-            for worker in &mut dkim_workers {
-                *worker = td_alloc::string("smtp-dkim").ok().and_then(|name| {
-                    std::thread::Builder::new()
-                        .name(name)
-                        .stack_size(dkim_worker::STACK_BYTES)
+        crate::smtp_spf::serve_with_worker(
+            pool.as_ref(),
+            self.allocation,
+            resolvers,
+            &control.smtp_wake,
+            |spf| {
+                std::thread::scope(|scope| {
+                    let storage = std::thread::Builder::new()
+                        .name(storage_name)
                         .spawn_scoped(scope, || {
-                            self.verify_message(&slots, &finished, control, resolvers)
+                            self.worker(&slots, false, &finished, &started, &main, control)
                         })
-                        .ok()
-                });
-            }
-            let dkim_threads = dkim_workers
-                .each_ref()
-                .map(|worker| worker.as_ref().map(std::thread::ScopedJoinHandle::thread));
-            let dkim_available = dkim_threads.iter().any(Option::is_some);
-            let _finish = Finish {
-                finished: &finished,
-                storage: storage.thread(),
-                tls: tls.thread(),
-                dkim: &dkim_threads,
-                control,
-            };
-            while started.load(Ordering::Acquire) != 2 {
-                if storage.is_finished() || tls.is_finished() {
-                    break;
-                }
-                std::thread::park_timeout(SCAN);
-            }
-            let result = (|| {
-                if started.load(Ordering::Acquire) == 2 && !control.stop.load(Ordering::Acquire) {
-                    let utc_ms = self.clock.sample()?.utc_ms;
-                    for listener in self.listeners {
-                        TlsPolicies::check_receiving_certificate(
-                            self.policies,
-                            listener.policy,
-                            utc_ms,
-                        )?;
-                    }
-                    ready()?;
-                    control.transition(1);
-                }
-                let mut cursor = 0;
-                let mut stopping = None;
-                let mut accept_after = Tick(0);
-                let mut certificate_failed = false;
-                loop {
-                    receiver.consume()?;
-                    if storage.is_finished() || tls.is_finished() {
-                        control.fail();
-                        break Err(Error::WriterStopped);
-                    }
-                    let now = match self.clock.sample() {
-                        Ok(time) => {
-                            if !certificate_failed
-                                && self.listeners.iter().any(|listener| {
-                                    TlsPolicies::check_receiving_certificate(
-                                        self.policies,
-                                        listener.policy,
-                                        time.utc_ms,
-                                    )
-                                    .is_err()
-                                })
-                            {
-                                // Fail closed: workers discard queued, uncommitted work.
-                                certificate_failed = true;
-                                control.fail();
-                            }
-                            time.monotonic
-                        }
+                        .map_err(Error::from)?;
+                    let tls = match std::thread::Builder::new()
+                        .name(tls_name)
+                        .spawn_scoped(scope, || {
+                            self.worker(&slots, true, &finished, &started, &main, control)
+                        }) {
+                        Ok(handle) => handle,
                         Err(error) => {
-                            control.fail();
-                            break Err(error);
+                            finished.store(true, Ordering::Release);
+                            storage.thread().unpark();
+                            let _ = storage.join();
+                            return Err(Error::from(error));
                         }
                     };
-                    if control.stop.load(Ordering::Acquire) && stopping.is_none() {
-                        let deadline = after(now, 5)?;
-                        control
-                            .smtp_drain
-                            .set(deadline)
-                            .map_err(|_| Error::Conflict)?;
-                        stopping = Some(deadline);
-                        if control.state() != State::Failed {
-                            control.transition(2);
-                        }
-                    }
-                    let mut progress = false;
-                    let mut wake_storage = false;
-                    let mut wake_tls = false;
-                    let mut wake_dkim = false;
-                    for offset in 0..total {
-                        let index = (cursor + offset) % total;
-                        let Some(cell) = slots.get(index) else {
+                    // Each verifier owns its DNS packet; a failed spawn leaves fewer.
+                    let mut dkim_workers = [const { None }; dkim_worker::WORKERS];
+                    for worker in &mut dkim_workers {
+                        let Ok(name) = td_alloc::string_in(self.allocation, "smtp-dkim") else {
                             break;
                         };
-                        if !cell.owned(Owner::Network) && !cell.owned(Owner::Dkim) {
-                            continue;
-                        }
-                        let mut slot = match cell.slot.try_lock() {
-                            Ok(slot) => slot,
-                            Err(TryLockError::WouldBlock) => continue,
-                            Err(TryLockError::Poisoned(_)) => {
-                                control.fail();
-                                continue;
-                            }
+                        let Ok(packet) = td_alloc::filled_vec(
+                            self.allocation,
+                            crate::dns_transport::PACKET_BYTES,
+                            0u8,
+                        ) else {
+                            break;
                         };
-                        if matches!(slot.phase, Phase::Empty) {
-                            if let Some(entry) = occupied.get_mut(index) {
-                                *entry = None;
-                            }
-                            continue;
+                        *worker = std::thread::Builder::new()
+                            .name(name)
+                            .stack_size(dkim_worker::STACK_BYTES)
+                            .spawn_scoped(scope, || {
+                                self.verify_message(&slots, &finished, control, resolvers, packet)
+                            })
+                            .ok();
+                    }
+                    let dkim_threads = dkim_workers
+                        .each_ref()
+                        .map(|worker| worker.as_ref().map(std::thread::ScopedJoinHandle::thread));
+                    let dkim_available = dkim_threads.iter().any(Option::is_some);
+                    let _finish = Finish {
+                        finished: &finished,
+                        storage: storage.thread(),
+                        tls: tls.thread(),
+                        dkim: &dkim_threads,
+                        control,
+                    };
+                    while started.load(Ordering::Acquire) != 2 {
+                        if storage.is_finished() || tls.is_finished() {
+                            break;
                         }
-                        let final_reply = slot.final_reply
-                            && slot
-                                .connection
-                                .as_ref()
-                                .and_then(|connection| connection.network().ok())
-                                .is_some_and(|network| {
-                                    matches!(network.session().pending(), Pending::Reply { .. })
-                                });
-                        slot.final_reply = final_reply;
-                        if stopping.is_some_and(|deadline| deadline.expired(now)) && !final_reply {
-                            slot.queue_retirement();
-                        }
-                        if let Phase::Done = slot.phase {
-                            slot.phase = Phase::Network;
-                        }
-                        if let Phase::AwaitAuthentication { until } = slot.phase {
-                            let result = slot.spf_result.or_else(|| match spf {
-                                Some(service) => service.poll(index, slot.spf_ticket.as_ref()),
-                                None => Some(crate::spf::Outcome::Temperror),
-                            });
-                            slot.spf_result = result;
-                            if now < until && stopping.is_none() {
-                                if slot.authentication.is_none() && dkim_available {
-                                    cell.assign(Owner::Dkim);
-                                    wake_dkim = true;
-                                    continue;
-                                }
-                                if result.is_none() {
-                                    continue;
-                                }
+                        std::thread::park_timeout(SCAN);
+                    }
+                    let result = (|| {
+                        if started.load(Ordering::Acquire) == 2
+                            && !control.stop.load(Ordering::Acquire)
+                        {
+                            let utc_ms = self.clock.sample()?.utc_ms;
+                            for listener in self.listeners {
+                                TlsPolicies::check_receiving_certificate(
+                                    self.policies,
+                                    listener.policy,
+                                    utc_ms,
+                                )?;
                             }
-                            slot.authentication.get_or_insert_with(
-                                dkim_worker::MessageAuthentication::unavailable,
-                            );
-                            slot.freeze_spf(result);
-                            slot.phase = Phase::Network;
+                            ready()?;
+                            control.transition(1);
                         }
-                        if let Phase::Retry { work, deadline, at } = slot.phase {
-                            if at <= now || deadline.expired(now) {
-                                slot.phase = Phase::Queued { work, deadline };
-                                progress = true;
+                        let mut cursor = 0;
+                        let mut stopping = None;
+                        let mut accept_after = Tick(0);
+                        let mut certificate_failed = false;
+                        loop {
+                            receiver.consume()?;
+                            if storage.is_finished() || tls.is_finished() {
+                                control.fail();
+                                break Err(Error::WriterStopped);
                             }
-                        }
-                        for _ in 0..NETWORK_TURNS {
-                            if matches!(slot.phase, Phase::Done) {
-                                slot.phase = Phase::Network;
-                            }
-                            if !matches!(slot.phase, Phase::Network) {
-                                break;
-                            }
-                            if stopping.is_some_and(|deadline| deadline.expired(now))
-                                && !final_reply
-                            {
-                                slot.queue_retirement();
-                            } else {
-                                let turn = (|| {
-                                    let peer = slot.peer;
-                                    if let Some(envelope) =
-                                        slot.connection()?.network_mut()?.take_spf_envelope()
+                            let now = match self.clock.sample() {
+                                Ok(time) => {
+                                    if !certificate_failed
+                                        && self.listeners.iter().any(|listener| {
+                                            TlsPolicies::check_receiving_certificate(
+                                                self.policies,
+                                                listener.policy,
+                                                time.utc_ms,
+                                            )
+                                            .is_err()
+                                        })
                                     {
-                                        slot.spf_ticket = spf.and_then(|service| {
-                                            service.start(
-                                                td_alloc::Alloc::UNLIMITED,
-                                                index,
-                                                peer,
-                                                &envelope.ehlo,
-                                                &envelope.reverse_path,
+                                        // Fail closed: workers discard queued, uncommitted work.
+                                        certificate_failed = true;
+                                        control.fail();
+                                    }
+                                    time.monotonic
+                                }
+                                Err(error) => {
+                                    control.fail();
+                                    break Err(error);
+                                }
+                            };
+                            if control.stop.load(Ordering::Acquire) && stopping.is_none() {
+                                let deadline = after(now, 5)?;
+                                control
+                                    .smtp_drain
+                                    .set(deadline)
+                                    .map_err(|_| Error::Conflict)?;
+                                stopping = Some(deadline);
+                                if control.state() != State::Failed {
+                                    control.transition(2);
+                                }
+                            }
+                            let mut progress = false;
+                            let mut wake_storage = false;
+                            let mut wake_tls = false;
+                            let mut wake_dkim = false;
+                            for offset in 0..total {
+                                let index = (cursor + offset) % total;
+                                let Some(cell) = slots.get(index) else {
+                                    break;
+                                };
+                                if !cell.owned(Owner::Network) && !cell.owned(Owner::Dkim) {
+                                    continue;
+                                }
+                                let mut slot = match cell.slot.try_lock() {
+                                    Ok(slot) => slot,
+                                    Err(TryLockError::WouldBlock) => continue,
+                                    Err(TryLockError::Poisoned(_)) => {
+                                        control.fail();
+                                        continue;
+                                    }
+                                };
+                                if matches!(slot.phase, Phase::Empty) {
+                                    if let Some(entry) = occupied.get_mut(index) {
+                                        *entry = None;
+                                    }
+                                    continue;
+                                }
+                                let final_reply = slot.final_reply
+                                    && slot
+                                        .connection
+                                        .as_ref()
+                                        .and_then(|connection| connection.network().ok())
+                                        .is_some_and(|network| {
+                                            matches!(
+                                                network.session().pending(),
+                                                Pending::Reply { .. }
                                             )
                                         });
-                                        slot.spf_result = None;
-                                        slot.authentication = None;
-                                    }
-                                    let connection = slot.connection()?;
-                                    let network = connection.network_mut()?;
-                                    rate_turn(&mut rates, peer, network, now);
-                                    if let Some(reply) = network.take_rejection() {
-                                        if let Some(logger) = control.logging() {
-                                            logger.smtp_rejection(
-                                                reply,
-                                                peer,
-                                                network.session().rejected_envelope(),
-                                            );
+                                slot.final_reply = final_reply;
+                                if stopping.is_some_and(|deadline| deadline.expired(now))
+                                    && !final_reply
+                                {
+                                    slot.queue_retirement();
+                                }
+                                if let Phase::Done = slot.phase {
+                                    slot.phase = Phase::Network;
+                                }
+                                if let Phase::AwaitAuthentication { until } = slot.phase {
+                                    let result = slot.spf_result.or_else(|| match spf {
+                                        Some(service) => {
+                                            service.poll(index, slot.spf_ticket.as_ref())
+                                        }
+                                        None => Some(crate::spf::Outcome::Temperror),
+                                    });
+                                    slot.spf_result = result;
+                                    if now < until && stopping.is_none() {
+                                        if slot.authentication.is_none() && dkim_available {
+                                            cell.assign(Owner::Dkim);
+                                            wake_dkim = true;
+                                            continue;
+                                        }
+                                        if result.is_none() {
+                                            continue;
                                         }
                                     }
-                                    if stopping.is_some() {
-                                        let _ = connection
-                                            .network_mut()?
-                                            .service_unavailable(self.clock.as_ref());
+                                    slot.authentication.get_or_insert_with(
+                                        dkim_worker::MessageAuthentication::unavailable,
+                                    );
+                                    slot.freeze_spf(result);
+                                    slot.phase = Phase::Network;
+                                }
+                                if let Phase::Retry { work, deadline, at } = slot.phase {
+                                    if at <= now || deadline.expired(now) {
+                                        slot.phase = Phase::Queued { work, deadline };
+                                        progress = true;
                                     }
-                                    let mut blocked = Blocked::default();
-                                    let progress =
-                                        connection.advance(self.clock.as_ref(), &mut blocked)?;
-                                    if connection.network()?.session().envelope().is_none() {
-                                        slot.spf_ticket = None;
+                                }
+                                for _ in 0..NETWORK_TURNS {
+                                    if matches!(slot.phase, Phase::Done) {
+                                        slot.phase = Phase::Network;
                                     }
-                                    slot.blocked = blocked;
-                                    Ok(progress)
-                                })();
-                                match turn {
-                                    Ok(Progress::Pending) => break,
-                                    Ok(Progress::Advanced) => progress = true,
-                                    Ok(Progress::Closed) | Err(_) => {
-                                        if slot.data_timing.is_some() {
-                                            control.log(
+                                    if !matches!(slot.phase, Phase::Network) {
+                                        break;
+                                    }
+                                    if stopping.is_some_and(|deadline| deadline.expired(now))
+                                        && !final_reply
+                                    {
+                                        slot.queue_retirement();
+                                    } else {
+                                        let turn = (|| {
+                                            let peer = slot.peer;
+                                            if let Some(envelope) = slot
+                                                .connection()?
+                                                .network_mut()?
+                                                .take_spf_envelope()
+                                            {
+                                                slot.spf_ticket = spf.and_then(|service| {
+                                                    service.start(
+                                                        td_alloc::Alloc::UNLIMITED,
+                                                        index,
+                                                        peer,
+                                                        &envelope.ehlo,
+                                                        &envelope.reverse_path,
+                                                    )
+                                                });
+                                                slot.spf_result = None;
+                                                slot.authentication = None;
+                                            }
+                                            let connection = slot.connection()?;
+                                            let network = connection.network_mut()?;
+                                            rate_turn(&mut rates, peer, network, now);
+                                            if let Some(reply) = network.take_rejection() {
+                                                if let Some(logger) = control.logging() {
+                                                    logger.smtp_rejection(
+                                                        reply,
+                                                        peer,
+                                                        network.session().rejected_envelope(),
+                                                    );
+                                                }
+                                            }
+                                            if stopping.is_some() {
+                                                let _ = connection
+                                                    .network_mut()?
+                                                    .service_unavailable(self.clock.as_ref());
+                                            }
+                                            let mut blocked = Blocked::default();
+                                            let progress = connection
+                                                .advance(self.clock.as_ref(), &mut blocked)?;
+                                            if connection.network()?.session().envelope().is_none()
+                                            {
+                                                slot.spf_ticket = None;
+                                            }
+                                            slot.blocked = blocked;
+                                            Ok(progress)
+                                        })();
+                                        match turn {
+                                            Ok(Progress::Pending) => break,
+                                            Ok(Progress::Advanced) => progress = true,
+                                            Ok(Progress::Closed) | Err(_) => {
+                                                if slot.data_timing.is_some() {
+                                                    control.log(
                                                 crate::observability::Kind::SmtpDataInterrupted {
                                                     peer: slot.peer,
                                                     error: turn.err(),
@@ -836,195 +854,208 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                                                 None,
                                                 None,
                                             );
+                                                }
+                                                slot.queue_retirement();
+                                                progress = true;
+                                            }
+                                            Ok(Progress::Work) => {
+                                                let dispatched = self.dispatch(
+                                                    &mut slot,
+                                                    now,
+                                                    control,
+                                                    spf,
+                                                    index,
+                                                    dkim_available,
+                                                );
+                                                if dispatched.is_err() {
+                                                    slot.queue_retirement();
+                                                }
+                                                progress = true;
+                                            }
                                         }
-                                        slot.queue_retirement();
-                                        progress = true;
                                     }
-                                    Ok(Progress::Work) => {
-                                        let dispatched = self.dispatch(
-                                            &mut slot,
-                                            now,
-                                            control,
-                                            spf,
-                                            index,
-                                            dkim_available,
-                                        );
-                                        if dispatched.is_err() {
-                                            slot.queue_retirement();
+                                }
+                                let owner = wait::owner(
+                                    slot.phase,
+                                    dkim_available && slot.authentication.is_none(),
+                                );
+                                cell.assign(owner);
+                                match owner {
+                                    Owner::Tls => wake_tls = true,
+                                    Owner::Storage => wake_storage = true,
+                                    Owner::Dkim => wake_dkim = true,
+                                    Owner::Network | Owner::Verifying => (),
+                                }
+                            }
+                            cursor = (cursor + 1) % total;
+                            // Each worker can acquire the queued slot when it wakes.
+                            if wake_dkim {
+                                for thread in dkim_threads.iter().flatten() {
+                                    thread.unpark();
+                                }
+                            }
+                            if wake_storage {
+                                storage.thread().unpark();
+                            }
+                            if wake_tls {
+                                tls.thread().unpark();
+                            }
+                            if stopping.is_some() && occupied.iter().all(Option::is_none) {
+                                break if certificate_failed {
+                                    Err(Error::Tls)
+                                } else if control.state() == State::Failed {
+                                    Err(Error::WriterStopped)
+                                } else {
+                                    Ok(())
+                                };
+                            }
+                            if stopping.is_none()
+                                && !control.stop.load(Ordering::Acquire)
+                                && now >= accept_after
+                            {
+                                for (index, listener) in self.listeners.iter().enumerate() {
+                                    if control.stop.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    match listener.socket.accept() {
+                                        Ok((socket, _)) => {
+                                            progress = true;
+                                            let mut transport =
+                                                match TcpTransport::from_stream(socket) {
+                                                    Ok(transport) => transport,
+                                                    Err(_) => continue,
+                                                };
+                                            if self
+                                                .clock
+                                                .sample()
+                                                .and_then(|time| {
+                                                    TlsPolicies::check_receiving_certificate(
+                                                        self.policies,
+                                                        listener.policy,
+                                                        time.utc_ms,
+                                                    )
+                                                })
+                                                .is_err()
+                                            {
+                                                let _ = transport
+                                                    .write(b"421 4.3.2 Service unavailable\r\n");
+                                                transport.abort();
+                                                certificate_failed = true;
+                                                control.fail();
+                                                continue;
+                                            }
+                                            let peer = transport.peer_addr().ip();
+                                            let candidate = (index, PeerKey::from(peer));
+                                            if !session_capacity(
+                                                &occupied,
+                                                candidate,
+                                                listener.row.session_limit.unwrap_or(0),
+                                                listener.row.per_peer_limit.unwrap_or(0),
+                                                limits.smtp_per_peer,
+                                            ) {
+                                                let _ = transport
+                                                    .write(b"421 4.3.2 Service unavailable\r\n");
+                                                transport.abort();
+                                                continue;
+                                            }
+                                            let free = occupied
+                                                .iter()
+                                                .enumerate()
+                                                .filter(|(_, entry)| entry.is_none())
+                                                .find_map(|(index, _)| {
+                                                    slots.get(index).and_then(|cell| {
+                                                        cell.slot
+                                                            .try_lock()
+                                                            .ok()
+                                                            .map(|slot| (index, slot))
+                                                    })
+                                                });
+                                            let Some((free, mut slot)) = free else {
+                                                let _ = transport
+                                                    .write(b"421 4.3.2 Service unavailable\r\n");
+                                                transport.abort();
+                                                continue;
+                                            };
+                                            let network = match Network::new(
+                                                self.routes,
+                                                self.settings(listener),
+                                                self.timeouts,
+                                                self.clock.as_ref(),
+                                            ) {
+                                                Ok(network) => network,
+                                                Err(_) => {
+                                                    let _ = transport.write(
+                                                        b"421 4.3.2 Service unavailable\r\n",
+                                                    );
+                                                    transport.abort();
+                                                    continue;
+                                                }
+                                            };
+                                            slot.connection =
+                                                Some(Connection::Plain(network, transport));
+                                            slot.listener = index;
+                                            slot.peer = peer;
+                                            slot.phase = Phase::Network;
+                                            if let Some(entry) = occupied.get_mut(free) {
+                                                *entry = Some(candidate);
+                                            }
                                         }
-                                        progress = true;
+                                        Err(error)
+                                            if matches!(
+                                                error.kind(),
+                                                std::io::ErrorKind::WouldBlock
+                                                    | std::io::ErrorKind::Interrupted
+                                            ) => {}
+                                        Err(error) if retry_accept(&error) => {
+                                            accept_after = later(self.clock.as_ref(), 5)?;
+                                        }
+                                        Err(_) => control.fail(),
                                     }
                                 }
                             }
-                        }
-                        let owner = wait::owner(
-                            slot.phase,
-                            dkim_available && slot.authentication.is_none(),
-                        );
-                        cell.assign(owner);
-                        match owner {
-                            Owner::Tls => wake_tls = true,
-                            Owner::Storage => wake_storage = true,
-                            Owner::Dkim => wake_dkim = true,
-                            Owner::Network | Owner::Verifying => (),
-                        }
-                    }
-                    cursor = (cursor + 1) % total;
-                    // Each worker can acquire the queued slot when it wakes.
-                    if wake_dkim {
-                        for thread in dkim_threads.iter().flatten() {
-                            thread.unpark();
-                        }
-                    }
-                    if wake_storage {
-                        storage.thread().unpark();
-                    }
-                    if wake_tls {
-                        tls.thread().unpark();
-                    }
-                    if stopping.is_some() && occupied.iter().all(Option::is_none) {
-                        break if certificate_failed {
-                            Err(Error::Tls)
-                        } else if control.state() == State::Failed {
-                            Err(Error::WriterStopped)
-                        } else {
-                            Ok(())
-                        };
-                    }
-                    if stopping.is_none()
-                        && !control.stop.load(Ordering::Acquire)
-                        && now >= accept_after
-                    {
-                        for (index, listener) in self.listeners.iter().enumerate() {
-                            if control.stop.load(Ordering::Acquire) {
-                                break;
-                            }
-                            match listener.socket.accept() {
-                                Ok((socket, _)) => {
-                                    progress = true;
-                                    let mut transport = match TcpTransport::from_stream(socket) {
-                                        Ok(transport) => transport,
-                                        Err(_) => continue,
-                                    };
-                                    if self
-                                        .clock
-                                        .sample()
-                                        .and_then(|time| {
-                                            TlsPolicies::check_receiving_certificate(
-                                                self.policies,
-                                                listener.policy,
-                                                time.utc_ms,
-                                            )
-                                        })
-                                        .is_err()
-                                    {
-                                        let _ =
-                                            transport.write(b"421 4.3.2 Service unavailable\r\n");
-                                        transport.abort();
-                                        certificate_failed = true;
-                                        control.fail();
-                                        continue;
-                                    }
-                                    let peer = transport.peer_addr().ip();
-                                    let candidate = (index, PeerKey::from(peer));
-                                    if !session_capacity(
-                                        &occupied,
-                                        candidate,
-                                        listener.row.session_limit.unwrap_or(0),
-                                        listener.row.per_peer_limit.unwrap_or(0),
-                                        limits.smtp_per_peer,
-                                    ) {
-                                        let _ =
-                                            transport.write(b"421 4.3.2 Service unavailable\r\n");
-                                        transport.abort();
-                                        continue;
-                                    }
-                                    let free = occupied
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(_, entry)| entry.is_none())
-                                        .find_map(|(index, _)| {
-                                            slots.get(index).and_then(|cell| {
-                                                cell.slot.try_lock().ok().map(|slot| (index, slot))
-                                            })
-                                        });
-                                    let Some((free, mut slot)) = free else {
-                                        let _ =
-                                            transport.write(b"421 4.3.2 Service unavailable\r\n");
-                                        transport.abort();
-                                        continue;
-                                    };
-                                    let network = match Network::new(
-                                        self.routes,
-                                        self.settings(listener),
-                                        self.timeouts,
-                                        self.clock.as_ref(),
-                                    ) {
-                                        Ok(network) => network,
-                                        Err(_) => {
-                                            let _ = transport
-                                                .write(b"421 4.3.2 Service unavailable\r\n");
-                                            transport.abort();
-                                            continue;
-                                        }
-                                    };
-                                    slot.connection = Some(Connection::Plain(network, transport));
-                                    slot.listener = index;
-                                    slot.peer = peer;
-                                    slot.phase = Phase::Network;
-                                    if let Some(entry) = occupied.get_mut(free) {
-                                        *entry = Some(candidate);
-                                    }
-                                }
-                                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
-                                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => (),
-                                Err(error) if retry_accept(&error) => {
-                                    accept_after = later(self.clock.as_ref(), 5)?;
-                                }
-                                Err(_) => control.fail(),
+                            if !progress {
+                                wait::wait(
+                                    &receiver,
+                                    &slots,
+                                    self.listeners,
+                                    accept_after,
+                                    stopping,
+                                    now,
+                                    self.clock.as_ref(),
+                                )?;
                             }
                         }
+                    })();
+                    finished.store(true, Ordering::Release);
+                    storage.thread().unpark();
+                    tls.thread().unpark();
+                    drop(_finish);
+                    let storage_result = storage.join();
+                    let tls_result = tls.join();
+                    let failed = storage_result.is_err() || tls_result.is_err();
+                    if failed {
+                        control.fail();
                     }
-                    if !progress {
-                        wait::wait(
-                            &receiver,
-                            &slots,
-                            self.listeners,
-                            accept_after,
-                            stopping,
-                            now,
-                            self.clock.as_ref(),
-                        )?;
+                    // Terminal teardown is outside the event loop; never resume a poisoned job.
+                    for cell in &slots {
+                        match cell.slot.lock() {
+                            Ok(mut slot) => slot.retire(),
+                            Err(poisoned) => poisoned.into_inner().retire(),
+                        }
                     }
-                }
-            })();
-            finished.store(true, Ordering::Release);
-            storage.thread().unpark();
-            tls.thread().unpark();
-            drop(_finish);
-            let storage_result = storage.join();
-            let tls_result = tls.join();
-            let failed = storage_result.is_err() || tls_result.is_err();
-            if failed {
-                control.fail();
-            }
-            // Terminal teardown is outside the event loop; never resume a poisoned job.
-            for cell in &slots {
-                match cell.slot.lock() {
-                    Ok(mut slot) => slot.retire(),
-                    Err(poisoned) => poisoned.into_inner().retire(),
-                }
-            }
-            if failed {
-                Err(Error::WriterStopped)
-            } else {
-                result
-            }
-        })
+                    if failed {
+                        Err(Error::WriterStopped)
+                    } else {
+                        result
+                    }
+                })
+            },
+        )
     }
 
     fn settings(&self, listener: &BoundListener<'cfg>) -> Settings<'cfg> {
         Settings {
+            allocation: self.allocation,
             hostname: listener.hostname,
             message_bytes: self.resources.limits().message_bytes,
             trace_bytes: listener.trace_bytes,
@@ -1038,7 +1069,7 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
         slot: &mut Slot<'s, 'cfg, '_, B>,
         now: Tick,
         control: &Control,
-        spf: Option<&crate::smtp_spf::Service<'_>>,
+        spf: Option<&crate::smtp_spf::Service<'_, '_>>,
         index: usize,
         dkim_available: bool,
     ) -> Result<(), Error> {
@@ -1496,8 +1527,8 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                     self.policies.clone(),
                     listener.policy,
                     self.handshakes,
-                    buffer()?,
-                    buffer()?,
+                    buffer(self.allocation)?,
+                    buffer(self.allocation)?,
                 );
                 let prepared = match reserved {
                     Ok(reserved) => reserved.construct().map_err(|r| r.error())?,
@@ -1538,6 +1569,15 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn starttls_wire_storage_uses_the_receivers_allowance() {
+        td_alloc::with_reservation_limit(0, || {
+            let allocation = td_alloc::Alloc::new(1);
+            assert!(buffer(&allocation).is_ok());
+            assert!(matches!(buffer(&allocation), Err(Error::Capacity)));
+        });
+    }
 
     #[test]
     fn session_peer_limits_apply_within_and_across_listeners() {

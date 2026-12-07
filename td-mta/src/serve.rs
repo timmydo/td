@@ -95,6 +95,7 @@ fn run_once(
     reload: &AtomicBool,
     endpoint: &mut Option<Endpoint>,
 ) -> Result<(), ConfigFailure> {
+    let allocation = td_alloc::Alloc::UNLIMITED;
     let mode = if options.read_only {
         td_mta::postgres_probe::Mode::ReplicaRead
     } else {
@@ -413,12 +414,14 @@ fn run_once(
                 let outbound = candidate
                     .outbound()
                     .map_err(|_| config_failure("receiving", "resolvers"))?;
+                td_alloc::reserve_vec_exact(&allocation, &mut spf_resolvers, outbound.resolver_count())
+                    .map_err(|_| config_failure("receiving", "capacity"))?;
                 for index in 0..outbound.resolver_count() {
                     let resolver = outbound
                         .resolver(index)
                         .map_err(|_| config_failure("receiving", "resolvers"))?
                         .ok_or_else(|| config_failure("receiving", "resolvers"))?;
-                    td_alloc::push(&mut spf_resolvers, resolver.endpoint)
+                    td_alloc::push_in(&allocation, &mut spf_resolvers, resolver.endpoint)
                         .map_err(|_| config_failure("receiving", "capacity"))?;
                 }
             }
@@ -441,6 +444,7 @@ fn run_once(
                 None
             };
             let receiving = storage.as_ref().map(|storage| Receiving {
+                allocation: &allocation,
                 storage,
                 routes: records.routes(),
                 resources,

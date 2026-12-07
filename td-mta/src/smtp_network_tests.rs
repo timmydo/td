@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 use super::*;
+static ALLOCATION: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 use crate::ports::Commit;
 use crate::{
     admission::{DiskLimits, ViewMode, WorkLimits},
@@ -142,6 +143,7 @@ fn network<'a>(routes: &'a Routing<'a>, plan: &TimeoutPlan, timer: &Timer) -> Ne
     Network::new(
         routes,
         Settings {
+            allocation: &ALLOCATION,
             hostname: "mx.example.test",
             message_bytes: 32768,
             trace_bytes: 1024,

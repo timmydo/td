@@ -104,12 +104,9 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
         finished: &AtomicBool,
         control: &Control,
         servers: &[SocketAddr],
+        mut packet: Vec<u8>,
     ) {
         let clock = RuntimeClock::new();
-        let worker_storage = td_alloc::Alloc::UNLIMITED;
-        let mut packet =
-            td_alloc::filled_vec(&worker_storage, crate::dns_transport::PACKET_BYTES, 0u8)
-                .unwrap_or_default();
         let mut entropy = td_crypto::SystemEntropy::try_new().ok();
         while !finished.load(Ordering::Acquire) {
             let mut worked = false;

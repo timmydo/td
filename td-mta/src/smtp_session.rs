@@ -20,6 +20,7 @@ const DATA_BYTES: usize = 1000;
 /// Pinned routing and validated limits; the trusted driver supplies transport
 /// identity separately to delivery. Neither this context nor EHLO authenticates.
 pub struct Settings<'a> {
+    pub allocation: &'a td_alloc::Alloc,
     pub hostname: &'a str,
     /// Stored-message ceiling, including generated Received and Return-Path.
     pub message_bytes: usize,
@@ -338,7 +339,8 @@ impl<'a> Session<'a> {
             return Err(Error::Invalid);
         }
         let mut reply = String::new();
-        reply.try_reserve(1024).map_err(|_| Error::Capacity)?;
+        td_alloc::reserve_string_in(settings.allocation, &mut reply, 1024)
+            .map_err(|_| Error::Capacity)?;
         write!(reply, "220 {} ESMTP ready\r\n", settings.hostname).map_err(|_| Error::Capacity)?;
         Ok(Self {
             routes,
@@ -730,7 +732,7 @@ impl<'a> Session<'a> {
                 self.respond("501 5.5.2 Invalid greeting\r\n", Next::Command);
                 return Ok(());
             }
-            let hello = copy(arg)?;
+            let hello = copy(self.settings.allocation, arg)?;
             self.reset();
             self.hello = hello;
             self.extended = verb.eq_ignore_ascii_case("EHLO");
@@ -856,13 +858,12 @@ impl<'a> Session<'a> {
             self.respond("421 4.3.2 Transaction limit reached\r\n", Next::Closed);
             return Ok(());
         }
-        let mut recipients = Vec::new();
-        recipients
-            .try_reserve(self.settings.recipients)
-            .map_err(|_| Error::Capacity)?;
+        let recipients =
+            td_alloc::with_capacity_in(self.settings.allocation, self.settings.recipients)
+                .map_err(|_| Error::Capacity)?;
         self.envelope = Some(Envelope {
-            ehlo: copy(&self.hello)?,
-            reverse_path: copy(address)?,
+            ehlo: copy(self.settings.allocation, &self.hello)?,
+            reverse_path: copy(self.settings.allocation, address)?,
             recipients,
             eight_bit: body.unwrap_or(false),
             declared_bytes: size,
@@ -919,7 +920,7 @@ impl<'a> Session<'a> {
             .any(|recipient| recipient.account == account);
         let recipient = Recipient {
             account,
-            address: copy(address)?,
+            address: copy(self.settings.allocation, address)?,
         };
         // An account's first RCPT waits for its quota and Inbox check.
         if known {
@@ -933,19 +934,19 @@ impl<'a> Session<'a> {
     fn accept(&mut self, recipient: Recipient) -> Result<(), Error> {
         let envelope = self.envelope.as_mut().ok_or(Error::Invalid)?;
         let needed = self.recipient_bytes + 4 + recipient.address.len();
-        td_alloc::push(&mut envelope.recipients, recipient).map_err(|_| Error::Capacity)?;
+        td_alloc::push_in(
+            self.settings.allocation,
+            &mut envelope.recipients,
+            recipient,
+        )
+        .map_err(|_| Error::Capacity)?;
         self.recipient_bytes = needed;
         self.respond("250 2.1.5 Recipient accepted\r\n", Next::Command);
         Ok(())
     }
 }
-fn copy(input: &str) -> Result<String, Error> {
-    let mut result = String::new();
-    result
-        .try_reserve_exact(input.len())
-        .map_err(|_| Error::Capacity)?;
-    result.push_str(input);
-    Ok(result)
+fn copy(allocation: &td_alloc::Alloc, input: &str) -> Result<String, Error> {
+    td_alloc::string_in(allocation, input).map_err(|_| Error::Capacity)
 }
 fn domain(input: &str) -> bool {
     if let Some(literal) = input.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {

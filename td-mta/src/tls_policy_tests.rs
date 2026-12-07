@@ -965,3 +965,172 @@ fn smtp_aliases_require_certificate_coverage_before_publication() {
         .prepare(&set, &source)
         .is_ok());
 }
+
+#[cfg(test)]
+mod receiving_startup {
+    use super::*;
+    use crate::{
+        ids::AccountId,
+        ports::Deadline,
+        smtp_receiving::{BoundListener, Control, Receiving, State},
+        smtp_storage::{Begin, Completion, Failure, Job, Recipient, Storage},
+        tls_admission::HandshakePool,
+    };
+    use std::{
+        io::{BufRead, BufReader},
+        net::{TcpListener, TcpStream},
+        sync::mpsc,
+        time::Duration,
+    };
+
+    struct Idle;
+    enum NoJob {}
+    impl Job for NoJob {
+        fn write(&mut self, _: &[u8]) -> Result<(), Failure> {
+            match *self {}
+        }
+        fn prepare(&mut self, _: Deadline) -> Result<(), Failure> {
+            match *self {}
+        }
+        fn commit(&mut self) -> Result<Completion, Failure> {
+            match *self {}
+        }
+    }
+    impl Storage for Idle {
+        type Job<'a> = NoJob;
+        fn capacity(&self) -> u64 {
+            u64::MAX
+        }
+        fn ready(&self, _: AccountId, _: Deadline) -> Result<(), Error> {
+            Ok(())
+        }
+        fn recipient(
+            &self,
+            _: AccountId,
+            _: Option<u64>,
+            _: Deadline,
+        ) -> Result<Recipient, Failure> {
+            Err(Failure::Refused(Error::Invalid))
+        }
+        fn stopped(&self) -> bool {
+            false
+        }
+        fn begin(
+            &self,
+            _: Begin<'_, '_>,
+            _: &mut td_crypto::SystemEntropy,
+        ) -> Result<NoJob, Failure> {
+            Err(Failure::Refused(Error::Invalid))
+        }
+    }
+
+    struct Stop<'a>(&'a Control);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.stop()
+        }
+    }
+
+    #[test]
+    fn required_startup_precedes_optional_dns_and_connections_use_the_remaining_allowance() {
+        let _guard = serial();
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap();
+        let source = source(false)
+            .replace("127.0.0.1:25", &address.to_string())
+            .replace(
+                "session_limit = 1\nper_peer_limit = 1",
+                "session_limit = 2\nper_peer_limit = 2",
+            );
+        let material = Material::new();
+        let mut set = GenerationSet::at_startup();
+        let configuration = resolved(&source);
+        let prepared = TlsPolicies::prepare(
+            set.reserve().unwrap(),
+            &configuration,
+            material.clock.clone(),
+            |request| material.open(request),
+        )
+        .unwrap();
+        drop(set.publish(prepared).unwrap());
+        let policies = set.current().unwrap();
+        let candidate = configuration.candidate();
+        let validated = candidate.resources();
+        let pool = HandshakePool::new(validated.resources().limits().tls_handshakes).unwrap();
+        candidate
+            .with_graph(|records, graph| {
+                let view = records.view(graph).unwrap();
+                let listeners = view.listeners().unwrap();
+                let row = (0..listeners.len())
+                    .find_map(|i| {
+                        listeners
+                            .listener(i)
+                            .unwrap()
+                            .filter(|row| row.name == "smtp")
+                    })
+                    .unwrap();
+                let bound = [BoundListener::new(socket, row, &policies).unwrap()];
+                // Five required startup reservations, then the SPF pool and two reservations per DNS worker.
+                let ready_cost =
+                    5 + 1 + 2 * (crate::smtp_spf::WORKERS + crate::limits::SMTP_DATA_PER_PEER + 1);
+                for limit in (0..=ready_cost + 2).chain([usize::MAX]) {
+                    let admission = td_alloc::Alloc::new(limit);
+                    let receiving = Receiving {
+                        allocation: &admission,
+                        storage: &Idle,
+                        routes: records.routes(),
+                        resources: validated.resources(),
+                        admission: validated.admission(),
+                        timeouts: validated.timeouts(),
+                        policies: &policies,
+                        handshakes: &pool,
+                        listeners: &bound,
+                        clock: material.source.clone(),
+                        rates: crate::smtp_rate::Policy::DEFAULT,
+                    };
+                    let control = Control::default();
+                    std::thread::scope(|scope| {
+                        let (ready, rx) = mpsc::channel();
+                        let server = scope.spawn(|| {
+                            td_alloc::with_reservation_limit(0, || {
+                                receiving.run_with_resolvers(
+                                    &control,
+                                    move || ready.send(()).map_err(|_| Error::Conflict),
+                                    &["127.0.0.1:53".parse().unwrap()],
+                                )
+                            })
+                        });
+                        let stop = Stop(&control);
+                        let announced = rx.recv_timeout(Duration::from_secs(5));
+                        if limit < 5 {
+                            assert_eq!(announced, Err(mpsc::RecvTimeoutError::Disconnected));
+                            assert_eq!(server.join().unwrap(), Err(Error::Capacity));
+                            assert_eq!(control.state(), State::Failed);
+                        } else {
+                            announced.unwrap();
+                            let mut clients = [None, None];
+                            for (index, client) in clients.iter_mut().enumerate() {
+                                let stream = TcpStream::connect(address).unwrap();
+                                stream
+                                    .set_read_timeout(Some(Duration::from_secs(5)))
+                                    .unwrap();
+                                let mut line = String::new();
+                                let reader = client.insert(BufReader::new(stream));
+                                reader.read_line(&mut line).unwrap();
+                                if limit > ready_cost + index {
+                                    assert_eq!(line, "220 localhost ESMTP ready\r\n");
+                                } else {
+                                    assert_eq!(line, "421 4.3.2 Service unavailable\r\n");
+                                }
+                            }
+                            drop(clients);
+                            drop(stop);
+                            server.join().unwrap().unwrap();
+                            assert_eq!(control.state(), State::Stopped);
+                        }
+                    });
+                }
+            })
+            .unwrap();
+    }
+}

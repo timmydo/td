@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 use super::*;
+static ALLOCATION: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 use crate::{
     config::{
         routing::{AliasSlot, Builder, DomainSlot},
@@ -32,6 +33,7 @@ fn session<'a>(routes: &'a Routing<'a>) -> Session<'a> {
     let mut s = Session::new(
         routes,
         Settings {
+            allocation: &ALLOCATION,
             hostname: "mx.example.test",
             message_bytes: 4096 + 256,
             trace_bytes: 256,
@@ -81,6 +83,56 @@ fn receipt() -> Commit {
         sequence: Sequence::from_u64(1),
     }
 }
+#[test]
+fn session_allocation_covers_greeting_and_accepted_envelope() {
+    fixture(|routes| {
+        let exchange = |allocation: &td_alloc::Alloc| -> Result<(), Error> {
+            let mut session = Session::new(
+                routes,
+                Settings {
+                    allocation,
+                    hostname: "mx.example.test",
+                    message_bytes: 4352,
+                    trace_bytes: 256,
+                    recipients: 100,
+                    starttls: true,
+                },
+            )?;
+            session.reply_sent()?;
+            for line in [
+                "EHLO sender.test\r\n",
+                "MAIL FROM:<s@sender.test>\r\n",
+                "RCPT TO:<Alice@example.test>\r\n",
+                "RCPT TO:<alias@example.test>\r\n",
+            ] {
+                if let Err(error) = session.feed(line.as_bytes()) {
+                    assert_eq!(session.pending(), Pending::Closed);
+                    assert!(session.envelope().is_none());
+                    return Err(error);
+                }
+                if matches!(session.pending(), Pending::Recipient { .. }) {
+                    session.recipient_checked(Ok(Check::Accepted))?;
+                }
+                assert!(reply(&session).starts_with("250"));
+                session.reply_sent()?;
+            }
+            assert_eq!(session.envelope().unwrap().recipients.len(), 2);
+            Ok(())
+        };
+        td_alloc::with_reservation_limit(0, || {
+            for limit in 0..7 {
+                assert_eq!(
+                    exchange(&td_alloc::Alloc::new(limit)),
+                    Err(Error::Capacity),
+                    "{limit}"
+                );
+            }
+            exchange(&td_alloc::Alloc::new(7)).unwrap();
+            exchange(&ALLOCATION).unwrap();
+        });
+    });
+}
+
 #[test]
 fn sequence_routes_aliases_and_reset() {
     fixture(|routes| {
@@ -553,6 +605,7 @@ fn retained_recipients_fit_the_actual_receipt_codec() {
 fn trace_allowance_reduces_size_offer_but_not_the_storage_reservation() {
     fixture(|routes| {
         let settings = || Settings {
+            allocation: &ALLOCATION,
             hostname: "mx.example.test",
             message_bytes: MAX_MESSAGE_BYTES,
             trace_bytes: 1024,

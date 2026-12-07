@@ -607,7 +607,9 @@ pub(super) fn exercise(
             listeners.listener(index).unwrap().filter(|row| row.name == "smtp")
         }).unwrap();
         let bound = [BoundListener::new(socket, row, policies).unwrap()];
+        let allocation = td_alloc::Alloc::UNLIMITED;
         let receiving = Receiving {
+            allocation: &allocation,
             storage: &storage, routes: records.routes(), resources: validated.resources(),
             admission: validated.admission(), timeouts: validated.timeouts(), policies,
             handshakes: &pool, listeners: &bound, clock: clock.clone(),
