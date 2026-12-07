@@ -563,6 +563,17 @@ log intact. A dirty page may also be written to its own address early,
 at any time, to make its frame evictable: nothing durable references
 that address yet.
 
+That holds only while the engine that sealed it is attached, and only
+then is a frame dirty or unsealed. An engine detaches as it drops, one
+whose open failed among them: it revokes its snapshots, then drops
+every dirty and unsealed frame unwritten. What they held its log
+holds, and their blocks are free to whatever comes next, a blob's
+extent among them, whose bytes the cache does not hold. The cache
+writes a frame only at eviction and at a checkpoint's write-out, so
+neither a view's reads (section 17) nor a later engine's checkpoint
+writes a page of an engine gone. A failure to drop them stops the
+cache, which then writes nothing.
+
 No separate checkpoint thread is built: the engine writes every dirty
 frame and checkpoints on the writer's thread between groups, which is
 where the server calls it. As it begins it takes the oldest pin over
@@ -611,15 +622,31 @@ groups and checkpoints.
    The scan of step 3 stays strict. The probe can only cause refusal;
    nothing it finds is applied.
 5. Pass two: read each entry again and apply its operations through
-   the commit path (section 12) as one group. Nothing is rewritten: a
-   copy that failed while its twin verified is left as it is, behind
-   step 6's `log_lsn`. An entry pass one found valid that pass two
-   does not, or a copy B that verifies and then differs when read
-   again, means the storage changed under recovery, as a doomed tail
-   lost between the passes would: the open fails `LogChanged`, and an
-   open again judges the log afresh. The caller opens again at most
-   three times (`RECOVERY_RETRIES`), then treats the store as damaged
-   and restores; it is not `Corrupt` on the first sight.
+   the commit path (section 12), consecutive entries in one group.
+   Pass one keeps each entry's checksum (section 10), and an entry
+   applies only when its checksum is the one pass one kept for it.
+   Any other entry there, or none, or a copy B that verifies and then
+   differs when read again, means the storage changed under recovery,
+   as a doomed tail lost between the passes would: the open fails
+   `LogChanged`, its open group discarded, and an open again judges
+   the log afresh. So nothing of a log other than pass one's is ever
+   applied, in memory or otherwise. A group ends, sealed and
+   published, before an entry once its unsealed pages pin a quarter of
+   the cache, as a writer group closes, or half the trees,
+   allocations or blob runs a group may take are taken. Before it
+   seals anything a group checks for the room its directory updates
+   take, as a writer group's guard keeps it. A group of several
+   entries that fails before it seals is discarded and its entries
+   applied again one to a group, as they were committed; nothing of it
+   was dirty, so nothing of it was written. Once it seals, its pages
+   may be written out early, and no block is written twice between
+   syncs (section 19), so a failure from then on fails the open, as an
+   entry alone that fails does; the next open's step 2 syncs before it
+   writes anything. Nothing is rewritten: a copy that
+   failed while its twin verified is left as it is, behind step 6's
+   `log_lsn`. The caller opens again at most three times
+   (`RECOVERY_RETRIES`), then treats the store as damaged and
+   restores; it is not `Corrupt` on the first sight.
 6. Take a checkpoint of the replayed state: its pages in blocks free in
    `N`, `sync_data`, then the other pair, `sync_data`. Serve only
    after both succeed.
@@ -628,16 +655,33 @@ Nothing durable is rewritten in place but `N`'s pair, one copy at a
 time, so a crash anywhere in recovery leaves `N`, its pages, its free
 set and its log, and recovery from it is repeatable.
 
-Replay holds a group whole in the cache, and a primary with a larger
-cache may have committed one the default does not hold. The server's
+A failed attempt's pages are dropped unwritten as its engine detaches
+(section 6), but one evicted under pressure during it was written at
+once, to a block free in `N` and outside every extent the log it read
+links, which pass one reserved before replay allocated anything.
+Between attempts storage changes only by losing writes no sync
+acknowledged, and recovery writes no log, so a later attempt reads a
+prefix of an earlier one's log, entry for entry, and links no extent
+the earlier did not; a blob uploaded once a recovery completes writes
+its bytes after them. So nothing an attempt wrote lies under a blob a
+later one links. A log that gained or changed an entry between
+attempts, which no fault here explains (another writer on the file,
+say), could link such a block; that blob then answers `BlobCorrupt` by
+its chunk hashes, never wrong bytes.
+
+Replay holds an entry's group whole in the cache, alone where entries
+together do not fit, and a primary with a larger cache may have
+committed one the default does not hold. The server's
 offline commands that open a store (`verify --store`, `export`,
 `grow`, `archive-enable`, `archive-disable`, and the verify ending an
 import, a restore or a recovery) open it through one path: recovery in
 the default cache and, on `Busy("cache")` or `Busy("cache table")`,
 again in one twice the size, up to the default plus a group's 65,536
-allocations, which any group fits. An open that fails so has written
-only `N`'s own bytes, so trying again is safe. A server opens with
-the cache its configuration names.
+allocations, which any group fits. An open that fails so has
+rewritten `N`'s own pair and may have written pages evicted early,
+each to a block free in `N` and outside every extent its log links,
+and the next open syncs before it writes, so trying again is safe, as
+above. A server opens with the cache its configuration names.
 
 An entry with one verifying copy is applied whether or not its group
 was acknowledged: an unacknowledged group is `Unknown` to its clients,
@@ -719,7 +763,8 @@ held for it (section 6). A store whose archive flag is set opens,
 offline or served, as any other.
 
 Recovery work is bounded by the log area, each entry read in both
-copies by each pass, and two superblock writes.
+copies by each pass, again by pass two where a group of several is
+applied again one to a group, and two superblock writes.
 Replayed transactions were acknowledged or were `Unknown` to their
 clients; both are consistent with being committed.
 
@@ -968,11 +1013,12 @@ named, correct for its state, or a mismatch. Any error of a read is
 reported as `SnapshotExpired` when the snapshot is invalid by the time
 the read returns. So a revoked reader never returns wrong data, never
 reports `Corrupt` for reuse, and one stuck reader costs at most
-`snapshot_max` of deferred reclamation and bounded space. A new engine
-on the same `Db` revokes its predecessor's snapshots, since recovery
-may reuse their blocks, and admits new ones only after recovery's
-checkpoint. Revoking the oldest slots under release-queue pressure is
-not built.
+`snapshot_max` of deferred reclamation and bounded space. An engine
+revokes its snapshots as it detaches, its unwritten pages going with
+it (section 6), and one attaching to the same `Db` every snapshot
+still held, a view's among them, since recovery may reuse their
+blocks; it admits new ones only after recovery's checkpoint. Revoking
+the oldest slots under release-queue pressure is not built.
 
 The age takes a clock reading, a system call on some clock sources
 (1.35 µs on `hpet`, section 20), more than a cached row costs. So a
@@ -1070,6 +1116,7 @@ growth.
 | Free set | 6 bitmaps of `block_count` / 8 B, 512 KiB group log |
 | Reader slots | 24 B each |
 | Writer overlay and group buffer | 16 MiB + 8 MiB |
+| Recovery's entry checksums | 16 B per log sector while recovery runs: 512 KiB for the default ring, 8 MiB at most |
 | Schema sources | 2 × 1 MiB |
 | Schema trees | 2 × 20.5 MiB, and 4.5 MiB while one parses |
 | Plans and catalog | 2 × 4 MiB |
@@ -1123,7 +1170,8 @@ shard tables, reader slots, upload buffers and B+tree writer scratch use
 its reservation allowance. Offline opens reuse the command allowance when
 recovery needs a larger cache. The simulator uses its run allowance.
 The same allowance admits free-set bitmaps, group and transaction tables,
-maintenance scratch, and the recovery log buffer. Creating a store admits
+maintenance scratch, the recovery log buffer and recovery's entry
+checksums. Creating a store admits
 these structures before extending empty storage. Reopening admits them
 before repairing a superblock twin or installing the free set. Group processing only
 writes within the capacities reserved at startup.
@@ -4995,9 +5043,10 @@ alone, all kept, all dropped, all garbage, or a prefix of the write
 order kept with the write at its edge torn. An open may itself be cut
 part way, up to three times in a row, and crashed again; or, before the
 damaged phase, up to three times in a row and never right after a cut
-open, meet one scheduled read error, refuse, and be retried: a cut may
-leave the live superblock pair one copy, and that copy unread is a
-second fault (no two faults past section 7's tolerance are drawn
+open, meet one scheduled read error among its first 16 reads (its
+superblocks', free set's and directory's), refuse, and be retried: a
+cut may leave the live superblock pair one copy, and that copy unread
+is a second fault (no two faults past section 7's tolerance are drawn
 together).
 
 The oracles above hold throughout. After every group the content digest
@@ -5082,8 +5131,7 @@ header):
 | a cached point query, over the socket | `mta/cached point query` | 50 µs |
 | a search answered in one page | `mta/search`, one page (330 hits, none) | 20 ms |
 | a search of 3,300 hits, five pages | `mta/search`, more than one page | 25 ms |
-| recovery of a full default ring, clustered rows or large values | `recovery/clustered rows`, `recovery/large values`, a full default ring | 10 s |
-| recovery of a full default ring, small rows scattered | `recovery/scattered rows`, a full default ring | 17 s |
+| recovery of a full default ring | `recovery/scattered rows`, `recovery/clustered rows`, `recovery/large values`, a full default ring | 10 s |
 
 PostgreSQL's GIN path measures 154 to 168 ms for the search.
 
@@ -5151,16 +5199,16 @@ change: AMD Ryzen 7 5700G (16 threads, `powersave`), NVMe under btrfs,
 store files no-copy-on-write, clock source `hpet` (a clock read
 1.35 µs), the file system 97% full. That run checked the search and
 recovery targets against 20 ms and 10 s alone and printed 6 met, 2
-missed; against the targets above all eight checks are met. It printed
-the load per row; the table gives it per transaction, 64 times that.
-The `commit` rows are a second run of that group and `mta`, 2026-12-06,
-on base `ef17e9370` with a transaction without a deadline reading no
-clock per call (section 12), on the same host and clock source; it
-printed 5 met, 0 missed. The upload set's row is a third run, of the
-`trigram` and `mta` groups, 2026-12-06, on base `cbd7ade0e` with
-uploads carrying their trigram sets (section 14) and the bench's
-received bodies 75 KiB of words under a trigram index, on the same host
-and clock source, the file system 70% full; it printed 4 met, 0 missed.
+missed. It printed the load per row; the table gives it per
+transaction, 64 times that. The `commit` rows are a second run of that
+group and `mta`, 2026-12-06, on base `ef17e9370` with a transaction
+without a deadline reading no clock per call (section 12), on the same
+host and clock source; it printed 5 met, 0 missed. The upload set's
+row is a third run, of the `trigram` and `mta` groups, 2026-12-06, on
+base `cbd7ade0e` with uploads carrying their trigram sets (section 14)
+and the bench's received bodies 75 KiB of words under a trigram index,
+on the same host and clock source, the file system 70% full; it
+printed 4 met, 0 missed.
 The `mta` rows are a fourth run, of that group alone, 2026-12-07, on
 base `87e880623` with a query's page reading no clock per row (sections
 10, 16) and its last rows and `Done` written together, on the same host
@@ -5168,7 +5216,11 @@ and clock source, the file system 92% full; it printed 4 met, 0 missed.
 The readers' rows are a fifth run, of that group alone, 2026-12-07, on
 base `0b73d69cc` with queries waiting for an executor (section 16), on
 the same host and clock source; it printed 4 met, 0 missed, and its
-other `mta` medians were within 5% of the fourth run's.
+other `mta` medians were within 5% of the fourth run's. The recovery
+rows are the first of three runs of that group alone, 2026-12-07, on
+base `baabf5055` with replay grouping entries (section 7), on the same
+host and clock source, the file system 92% full; each printed 3 met, 0
+missed, and their full-ring figures agree within 7%.
 
 | Case | n | median | p99 | note |
 |---|---|---|---|---|
@@ -5187,9 +5239,9 @@ other `mta` medians were within 5% of the fourth run's.
 | device sync, 4 KiB `sync_data` | 1000 | 8.98 ms | 9.27 ms | p99.9 17.7 ms |
 | checkpoint, 2,760 pages | 30 | 50.6 ms | 94.3 ms | 426 MiB/s |
 | 16 puts, cached / scattered | 500 | 9.38 / 9.78 ms | 12.2 / 11.6 ms | 15.8 misses, 5.4 µs pread + 5.3 µs H128 each |
-| recovery, scattered rows, 8 MiB | 1 | 1.19 s | | 6.7 MiB/s; 16.7 s for 128 MiB, under 17 s: met |
-| recovery, clustered rows, 32 MiB | 1 | 1.14 s | | 28.1 MiB/s; 4.36 s for 128 MiB, under 10 s: met |
-| recovery, large values, 32 MiB | 1 | 453 ms | | 71.2 MiB/s; 1.59 s for 128 MiB, under 10 s: met |
+| recovery, scattered rows, 8 MiB | 1 | 325 ms | | 24.8 MiB/s; 3.80 s for 128 MiB, under 10 s: met |
+| recovery, clustered rows, 32 MiB | 1 | 540 ms | | 59.3 MiB/s; 1.94 s for 128 MiB, under 10 s: met |
+| recovery, large values, 32 MiB | 1 | 274 ms | | 118 MiB/s; 889 ms for 128 MiB, under 10 s: met |
 | mta: load, a transaction of 64 indexed rows | 516 | 1.12 s | 1.42 s | mean 1.01 s; 33,000 rows in 524 s, 15.9 ms a row (63/s); 15,340 `Busy` retries |
 | mta: trigram merge step | | 38.5 ms mean | | 431 steps in the settle after the load |
 | mta: receive a 75 KiB message | 300 | 46.5 ms | 65.5 ms | its Txn 35.8 ms, behind merge steps; the body's set indexed |
@@ -5263,12 +5315,22 @@ again.
   waiting between pages, about 40 µs a continuation the server's. That
   bound keeps a page's storage reads, and so its time on a cold cache,
   bounded; a change to it is a change to section 13.
-- Recovery: amended. Replay is CPU-bound (reading the log, cached by
-  the kernel, is 3 to 8% of it) and costs per rebuilt leaf: clustered
-  rows and large values replay a full ring in 4.4 s and 1.6 s, under
-  10 s; small rows scattered over a 40,000-row tree in 16.7 s, under
-  17 s. A full ring is the worst case only: the scattered load found a
-  checkpoint due after 0.8 MiB of log.
+- Recovery: met. Replay was a writer group an entry, so each entry
+  copied and sealed every leaf it touched and the next entry's copy of
+  the same leaf left that one dead. Of an open replaying 8 MiB of
+  scattered rows, 1.44 s timed through the engine, applying the ops
+  took 927 ms (300 ms of it writing evicted dead pages back), sealing
+  186 ms and the closing checkpoint 290 ms, nearly all of it syncing
+  some 330 MiB of dead pages; reading the log took 18 ms. Consecutive
+  entries now replay as one group (section 7), each page copied and
+  sealed once: a full ring of scattered rows in 3.8 to 4.1 s against
+  17.5 to 18.6 s before, clustered rows in 1.9 to 2.0 s against 4.3 to
+  4.8 s and large values in 0.88 to 0.90 s against 1.6 to 1.7 s, three
+  runs each, so the 10 s target holds for all three. What remains is
+  applying the ops, some 1.9 µs a put through the B+tree, pass one's
+  reads of both copies and its probe, and the checkpoint's syncs,
+  about 40 ms. A full ring is the worst case only: the scattered load
+  found a checkpoint due after 0.8 MiB of log.
 - Trigram merges bound indexed writes. An insert finding 1,024 rows
   pending is answered `Busy` (section 14's cap), and rows leave pending
   only as a slice of 64 finishes, so the load runs at the merges' rate:

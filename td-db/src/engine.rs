@@ -287,6 +287,8 @@ pub struct RecoveryReport {
     pub superblock_repaired: bool,
     pub entries_replayed: u64,
     pub transactions_replayed: u64,
+    /// Writer groups the entries were replayed in.
+    pub groups_replayed: u64,
     /// The log ended in an entry that claimed its position but did not
     /// verify: an unacknowledged group torn by the crash.
     pub torn_tail: bool,
@@ -370,6 +372,23 @@ pub struct Maintenance {
     pub more: bool,
     /// The step's commit, if it deleted anything.
     pub commit_seq: Option<u64>,
+}
+
+/// A replayed op or sealing refused as invalid: the log names what the
+/// store does not hold, damage no crash explains.
+fn not_applicable(e: Error) -> Error {
+    match e {
+        Error::Invalid(_) => Error::corrupt("log entry does not apply", 0),
+        e => e,
+    }
+}
+
+/// Where pass two is (DESIGN.md §7): the next entry's LSN, and which
+/// of pass one's entries it is.
+#[derive(Clone, Copy, Debug)]
+struct At {
+    lsn: u64,
+    entry: usize,
 }
 
 /// An error after which the engine stops (DESIGN.md §7): any write or
@@ -627,6 +646,10 @@ pub struct Engine<'d, S: Storage + Copy, C: Clock> {
     hook: Option<&'d (dyn Fn(u64) + Sync)>,
     #[cfg(test)]
     guards: u64,
+    /// Fail the next sealing once its trees are sealed, their pages
+    /// written out as evictions would.
+    #[cfg(test)]
+    seal_fault: bool,
     /// Blocks a checkpoint needs: every bitmap page and the index.
     /// Derived from the block count at open: growing the store must
     /// recompute it.
@@ -672,10 +695,11 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             let (store, free, slot) =
                 db.synced(|| Store::prepare_open(cache.admission(), *cache.storage()))?;
             let mut engine = Self::assemble(db, attached, store)?;
+            let mut sums = engine.log_sums()?;
             let repaired = db.synced(|| engine.store.repair(slot))?;
             db.install_free(free)?;
             engine.publish_log_start()?;
-            let report = engine.recover(repaired)?;
+            let report = engine.recover(repaired, &mut sums)?;
             engine.serve()?;
             Ok((engine, report))
         })
@@ -685,29 +709,19 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     /// [`RECOVERY_RETRIES`] times; a log still changing is then
     /// damage, `Corrupt`.
     ///
-    /// The `Db` keeps the frames an abandoned attempt left, which is
-    /// safe. `LogChanged` comes between replayed entries, each sealed, so
-    /// none is unsealed (`attach` would refuse one). A clean frame
-    /// holds what its block holds. A dirty one holds a page replay wrote
-    /// to a block free in the durable checkpoint: written out early it
-    /// lands on a free block, as early write-out does (DESIGN.md §6); a
-    /// later attempt that allocates the block installs over the frame
-    /// first; and a read accepts a frame only when its sealed checksum
-    /// equals the pointer's, which then names exactly those bytes.
+    /// An abandoned attempt leaves the `Db` only clean frames, each
+    /// holding what its block holds: its engine detaching drops the
+    /// rest unwritten (DESIGN.md §6).
     pub fn open_retrying(db: &'d Db<S, C>) -> Result<(Self, RecoveryReport), Error> {
         retry_open(|| Self::open(db))
     }
 
+    /// Claim `db`, refused before anything changes.
     fn attach(db: &'d Db<S, C>) -> Result<Attached<'d, S, C>, Error> {
-        let attached = db.attach()?;
-        let cache = db.cache();
-        if cache.frames() < MIN_ENGINE_FRAMES {
+        if db.cache().frames() < MIN_ENGINE_FRAMES {
             return Err(Error::Invalid("cache too small for the engine"));
         }
-        if cache.unsealed() != 0 {
-            return Err(Error::Invalid("cache holds unsealed pages"));
-        }
-        Ok(attached)
+        db.attach()
     }
 
     /// Everything allocated at open.
@@ -780,6 +794,8 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             hook: None,
             #[cfg(test)]
             guards: 0,
+            #[cfg(test)]
+            seal_fault: false,
             checkpoint_need: sb.block_count.div_ceil(BITS_PER_PAGE) + 1,
             scratch: td_alloc::filled_vec(admission, 1, [0; BLOCK])?,
             failed: false,
@@ -2537,6 +2553,11 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 self.touched_mut(i)?.info.root = root;
             }
         }
+        #[cfg(test)]
+        if std::mem::take(&mut self.seal_fault) {
+            self.cache.flush_dirty()?;
+            return Err(Error::Busy(BUSY_CACHE));
+        }
         self.writer.set_tree(DIRECTORY);
         let mut dir = self.published.directory;
         for i in 0..self.touched.len() {
@@ -3031,7 +3052,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     /// Recovery (DESIGN.md §7). Nothing durable is rewritten in place
     /// except the selected superblock pair, one copy per sync; replayed
     /// state goes to free blocks and a new checkpoint in the other pair.
-    fn recover(&mut self, repaired: bool) -> Result<RecoveryReport, Error> {
+    fn recover(&mut self, repaired: bool, sums: &mut Vec<H128>) -> Result<RecoveryReport, Error> {
         let sb = *self.store.superblock();
         let mut report = RecoveryReport {
             superblock_repaired: repaired,
@@ -3045,28 +3066,24 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         self.trees = count_rows(self.cache, directory)?;
         self.trees_start = self.trees;
         self.published.trees = self.trees;
-        // Pass one: how far the log is valid.
-        let end = self.scan_log(&sb, &mut report)?;
-        // Pass two: replay through the commit path.
-        let mut lsn = sb.log_lsn;
-        while lsn < end {
-            // Pass one verified it: storage changed under recovery,
-            // which an open again judges afresh.
-            let h = match self.read_entry(lsn, self.ring.bytes(), false)? {
-                Found::Valid(h) => h,
-                _ => return Err(Error::LogChanged),
-            };
-            report.transactions_replayed += u64::from(h.count);
-            self.replay(&h)?;
-            report.entries_replayed += 1;
-            lsn = entry_end(&h)?;
-        }
+        // Pass one: how far the log is valid, and each entry's checksum.
+        self.scan_log(&sb, sums, &mut report)?;
+        // Pass two: pass one's entries through the commit path.
+        self.replay_log(sb.log_lsn, sums, &mut report)?;
         self.db.publish(self.published)?;
         self.publish_end()?;
         // Writes the replayed pages, syncs, then the next pair, syncs.
         self.checkpoint()?;
         report.commit_seq = self.published.commit_seq;
         Ok(report)
+    }
+
+    /// Room for pass one's checksums (DESIGN.md §7), one an entry, an
+    /// entry taking a sector at least.
+    fn log_sums(&self) -> Result<Vec<H128>, Error> {
+        let entries = usize::try_from(self.ring.bytes() / SECTOR64)
+            .map_err(|_| Error::Invalid("log size"))?;
+        Ok(td_alloc::with_capacity_in(self.cache.admission(), entries)?)
     }
 
     /// Rewrite each copy of the selected superblock's pair with its own
@@ -3132,17 +3149,23 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         )
     }
 
-    /// Pass one (DESIGN.md §7), [`scan_log`] in the group buffer: the
-    /// LSN where the valid log ends, every extent the log links
-    /// reserved in the checkpoint's free set on the way.
-    fn scan_log(&mut self, sb: &Superblock, report: &mut RecoveryReport) -> Result<u64, Error> {
+    /// Pass one (DESIGN.md §7), [`scan_log`] in the group buffer: where
+    /// the valid log ends, each entry's checksum in `sums`, and every
+    /// extent the log links reserved in the checkpoint's free set.
+    fn scan_log(
+        &mut self,
+        sb: &Superblock,
+        sums: &mut Vec<H128>,
+        report: &mut RecoveryReport,
+    ) -> Result<(), Error> {
         let storage = *self.store.storage();
         let db = self.db;
         let mut buf = self.group.take();
-        let r = scan_log(&storage, self.ring, sb, &mut buf, &mut |payload, count| {
+        let r = scan_log(&storage, self.ring, sb, &mut buf, &mut |h, payload| {
+            td_alloc::push_in(db.cache().admission(), sums, h.checksum)?;
             // Before replay allocates anything: every extent the log
             // links, free in the checkpoint (DESIGN.md §7 step 3).
-            let mut txns = Txns::new(payload, count);
+            let mut txns = Txns::new(payload, h.count);
             while let Some(t) = txns.next_txn()? {
                 let mut ops = t.ops();
                 while let Some(op) = ops.next_op()? {
@@ -3159,13 +3182,143 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             Ok(())
         });
         self.group.restore(buf);
-        let scanned = r?;
-        report.torn_tail |= scanned.torn;
-        Ok(scanned.end)
+        report.torn_tail |= r?.torn;
+        Ok(())
     }
 
-    /// Pass two for one entry held in the group buffer: apply its ops
-    /// through the commit path and publish it.
+    /// Pass two (DESIGN.md §7): from `lsn`, the entries pass one read,
+    /// `sums` their checksums, consecutive entries in one writer group
+    /// until it fills. A group of several that fails before it seals
+    /// anything, other than `LogChanged`, is applied again an entry a
+    /// group, as its entries were committed, so a log this replays is
+    /// any log one group an entry replays.
+    fn replay_log(
+        &mut self,
+        lsn: u64,
+        sums: &[H128],
+        report: &mut RecoveryReport,
+    ) -> Result<(), Error> {
+        let mut at = At { lsn, entry: 0 };
+        while at.entry < sums.len() {
+            at = match self.replay_group(at, usize::MAX, sums, report) {
+                Ok(next) => next,
+                Err((e, alone)) if alone > 1 && e != Error::LogChanged && !fatal(&e) => {
+                    for _ in 0..alone {
+                        at = self.replay_group(at, 1, sums, report).map_err(|(e, _)| e)?;
+                    }
+                    at
+                }
+                Err((e, _)) => return Err(e),
+            };
+        }
+        Ok(())
+    }
+
+    /// One writer group of pass two: from `at`, apply entries until
+    /// `limit` of them, pass one's last or
+    /// [`replay_full`](Self::replay_full), then seal and publish it. An
+    /// entry applies only when its checksum is the one pass one read
+    /// there; else the log changed under recovery, `LogChanged`. On any
+    /// error the group is discarded, no page left unsealed, and the
+    /// error returned with the entries to apply again alone: those the
+    /// group held, the failing one counted, or none once it began to
+    /// seal, since a sealed page may have been written out early and no
+    /// block is written twice between syncs (DESIGN.md §7). A discard
+    /// that fails fails the store.
+    fn replay_group(
+        &mut self,
+        mut at: At,
+        limit: usize,
+        sums: &[H128],
+        report: &mut RecoveryReport,
+    ) -> Result<At, (Error, usize)> {
+        let (mut held, mut txns, mut sealing) = (0, 0, false);
+        let r = (|| {
+            let first = self.published.commit_seq.checked_add(1);
+            self.begin_group(first.ok_or(Error::corrupt("commit sequence", 0))?)?;
+            let mut last = None;
+            while let Some(&sum) = sums.get(at.entry) {
+                if held == limit || (held > 0 && self.replay_full()?) {
+                    break;
+                }
+                held += 1;
+                let h = match self.read_entry(at.lsn, self.ring.bytes(), false)? {
+                    Found::Valid(h) if h.checksum == sum => h,
+                    _ => return Err(Error::LogChanged),
+                };
+                self.replay(&h)?;
+                txns += u64::from(h.count);
+                at = At {
+                    lsn: entry_end(&h)?,
+                    entry: at.entry + 1,
+                };
+                last = Some(h);
+            }
+            let last = last.ok_or(Error::Invalid("an empty replay group"))?;
+            self.seal_room()?;
+            sealing = true;
+            let directory = self.seal_trees().map_err(not_applicable)?;
+            self.writer.end_group(&mut *self.db.free_set()?)?;
+            self.next_lsn = at.lsn;
+            self.chain = last.checksum;
+            self.publish(last.last_seq(), directory, last.now_ms)
+        })();
+        let Err(e) = r else {
+            report.entries_replayed += held as u64;
+            report.transactions_replayed += txns;
+            report.groups_replayed += 1;
+            return Ok(at);
+        };
+        self.engine_ops = false;
+        let alone = if sealing { 0 } else { held };
+        if fatal(&e) {
+            return Err((self.fail(e), alone));
+        }
+        if self.writer.in_group() {
+            let undone = self
+                .discard_writer()
+                .and_then(|()| self.group_ended())
+                .map(|()| self.restart_trees());
+            if let Err(u) = undone {
+                return Err((self.fail(u), alone));
+            }
+        }
+        Err((e, alone))
+    }
+
+    /// Refuse, before the open replay group seals anything, unless the
+    /// free set holds what its directory updates take, as a writer
+    /// group's guard keeps for them: once sealing begins, a failure
+    /// fails the open.
+    fn seal_room(&mut self) -> Result<(), Error> {
+        let free = self.db.free_set()?;
+        let blocks = self.changed_trees.saturating_mul(OP_BLOCKS);
+        if (free.group_alloc_room() as u64) < blocks {
+            return Err(Error::Busy(BUSY_GROUP_ALLOCS));
+        }
+        if free.available() < blocks {
+            return Err(Error::Space);
+        }
+        if (free.release_room() as u64) < self.changed_trees.saturating_mul(OP_RELEASES) {
+            return Err(Error::Busy(BUSY_RELEASES));
+        }
+        Ok(())
+    }
+
+    /// Whether the open replay group ends before its next entry: once a
+    /// quarter of the cache is pinned unsealed, as a writer group
+    /// closes (DESIGN.md §12), or half the trees, allocations or blob
+    /// runs a group may take are taken. Past that a bound the next
+    /// entry meets, or [`seal_room`](Self::seal_room), fails the group
+    /// before it seals, and its entries are applied again one a group.
+    fn replay_full(&mut self) -> Result<bool, Error> {
+        Ok(self.cache.unsealed() >= self.dir_seal_pins
+            || self.touched.len() >= GROUP_TREES / 2
+            || self.db.free_set()?.group_half_taken())
+    }
+
+    /// Apply the ops of the entry `h` held in the group buffer to the
+    /// open group.
     fn replay(&mut self, h: &EntryHeader) -> Result<(), Error> {
         let buf = self.group.take();
         let r = self.replay_from(&buf, h);
@@ -3177,11 +3330,6 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         let payload = buf
             .get(HEADER..HEADER + h.payload_len())
             .ok_or(Error::Invalid("group buffer"))?;
-        self.begin_group(h.first_seq)?;
-        let not_applicable = |e: Error| match e {
-            Error::Invalid(_) => Error::corrupt("log entry does not apply", 0),
-            e => e,
-        };
         let mut txns = Txns::new(payload, h.count);
         // The log is trusted to create the engine's trees.
         self.engine_ops = true;
@@ -3195,12 +3343,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             Ok::<(), Error>(())
         })();
         self.engine_ops = false;
-        applied?;
-        let directory = self.seal_trees().map_err(not_applicable)?;
-        self.writer.end_group(&mut *self.db.free_set()?)?;
-        self.next_lsn = entry_end(h)?;
-        self.chain = h.checksum;
-        self.publish(h.last_seq(), directory, h.now_ms)
+        applied
     }
 
     /// Point-in-time recovery's replay (DESIGN.md §17): apply `entry`,
@@ -3905,12 +4048,12 @@ fn entry_end(h: &EntryHeader) -> Result<u64, Error> {
         .ok_or(Error::corrupt("log position", 0))
 }
 
-/// What [`scan_log`] calls with each entry's payload and op count.
-pub(crate) type EntryFn<'f> = dyn FnMut(&[u8], u32) -> Result<(), Error> + 'f;
+/// What [`scan_log`] calls with each entry's header and payload.
+pub(crate) type EntryFn<'f> = dyn FnMut(&EntryHeader, &[u8]) -> Result<(), Error> + 'f;
 
 /// Pass one (DESIGN.md §7), reading only: from `sb`'s checkpoint, each
 /// entry that verifies and chains, its payload validated and handed to
-/// `each` with its op count, to where the valid log ends; then the
+/// `each` with its header, to where the valid log ends; then the
 /// probe, which finds a damaged durable entry before that end. Recovery
 /// runs it, and so does an offline verify, which so judges the log as
 /// an open would without writing. `buf` holds an entry.
@@ -3965,7 +4108,7 @@ pub(crate) fn scan_log(
             .get(HEADER..HEADER + h.payload_len())
             .ok_or(Error::Invalid("group buffer"))?;
         crate::log::validate(payload, h.count)?;
-        each(payload, h.count)?;
+        each(&h, payload)?;
         entries += 1;
         lsn = lsn.checked_add(h.size64()).ok_or_else(past)?;
         chain = h.checksum;
@@ -4085,7 +4228,7 @@ mod tests {
 
     const FRAMES: usize = 256;
 
-    fn new_db<'a>(s: &'a SimStorage, frames: usize, clock: &'a SimClock) -> SimDb<'a> {
+    fn new_db<S: Storage>(s: S, frames: usize, clock: &SimClock) -> Db<S, &SimClock> {
         Db::new(
             Cache::small(s, frames).unwrap(),
             clock,
@@ -5704,21 +5847,35 @@ mod tests {
         let clock = SimClock::new(1);
         for (frames, error) in [
             (MIN_ENGINE_FRAMES - 1, "cache too small for the engine"),
-            (MIN_ENGINE_FRAMES, "cache holds unsealed pages"),
+            (MIN_ENGINE_FRAMES, "cache holds unwritten pages"),
+            (MIN_ENGINE_FRAMES + 1, "cache holds unwritten pages"),
         ] {
             let budget = td_alloc::Budget::with_reservation_limit(usize::MAX, 2048).unwrap();
             let cache = Cache::with_frames(&budget, &disk, frames).unwrap();
             let db = Db::new(cache, &clock, &DbConfig::default()).unwrap();
-            if frames == MIN_ENGINE_FRAMES {
+            // An unsealed frame, or a dirty one.
+            if frames >= MIN_ENGINE_FRAMES {
                 let mut block = [0; BLOCK];
                 Header::new(Kind::Bitmap, 1, 2).encode(&mut block);
                 db.cache().install(1, &block).unwrap();
+                if frames > MIN_ENGINE_FRAMES {
+                    db.cache().seal(1).unwrap();
+                }
             }
             while td_alloc::Reservations::admit_allocation(&budget).is_ok() {}
             let before = disk.stats().unwrap();
             assert_eq!(
                 Engine::create(&db, &options(4 << 20)).err(),
                 Some(Error::Invalid(error))
+            );
+            // Refused before anything changed.
+            let unwritten = (db.cache().unsealed(), db.cache().dirty());
+            assert_eq!(
+                unwritten,
+                (
+                    usize::from(frames == MIN_ENGINE_FRAMES),
+                    usize::from(frames > MIN_ENGINE_FRAMES)
+                )
             );
             assert_eq!(Engine::open(&db).err(), Some(Error::Invalid(error)));
             assert_eq!(disk.stats().unwrap(), before);
@@ -9221,6 +9378,545 @@ mod tests {
                 assert_eq!(e.free_set().unwrap().reserved(), 0);
             }
         }
+    }
+
+    /// A checkpointed store whose log then holds three entries. With
+    /// `rows`, the store holds that many rows of 1,200 bytes, six a leaf,
+    /// and the first entry rewrites a row in each of 100 leaves, more
+    /// than a quarter of [`FRAMES`] unsealed, so that the next entries
+    /// replay in a group of their own.
+    struct Logged {
+        s: SimStorage,
+        model: Model,
+        ring: crate::log::Ring,
+        /// Where copy A of each entry starts, and its seal.
+        entries: Vec<(u64, Seal)>,
+        blocks: u64,
+    }
+
+    fn logged(seed: u64, rows: u32) -> Logged {
+        let s = sim(seed);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(16 << 20)).unwrap();
+        let mut model = new_model();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+        for i in 0..rows / 60 {
+            let ops = (i * 60..(i + 1) * 60)
+                .map(|k| O::Put(16, k.to_be_bytes().to_vec(), vec![9; 1_200]))
+                .collect();
+            commit_one(&mut e, &mut model, ops);
+            if e.needs_checkpoint() {
+                e.checkpoint().unwrap();
+            }
+        }
+        e.checkpoint().unwrap();
+        let first: Vec<O> = if rows == 0 {
+            vec![O::Put(16, b"a".to_vec(), vec![1; 99])]
+        } else {
+            let k = |i: u32| (6 * i).to_be_bytes().to_vec();
+            (0..100).map(|i| O::Put(16, k(i), vec![8; 1_200])).collect()
+        };
+        let ring = e.ring;
+        let mut entries = vec![];
+        let row = |k: &[u8]| vec![O::Put(16, k.to_vec(), vec![2; 99])];
+        for ops in [first, row(b"b"), row(b"c")] {
+            let seal = Seal {
+                lsn: e.next_lsn,
+                prev: e.chain,
+                store_epoch: e.superblock().store_epoch,
+                first_seq: e.commit_seq() + 1,
+                now_ms: e.published().now_ms,
+            };
+            let at = e.superblock().log_first * BLOCK64 + seal.lsn % ring.bytes();
+            entries.push((at, seal));
+            commit_one(&mut e, &mut model, ops);
+        }
+        let blocks = e.free_set().unwrap().blocks();
+        drop(e);
+        Logged {
+            s,
+            model,
+            ring,
+            entries,
+            blocks,
+        }
+    }
+
+    /// `ops` as the entry `seal` seals.
+    fn sealed_as(seal: &Seal, ops: &[Op<'_>]) -> Vec<u8> {
+        let mut g = GroupBuf::new(&td_alloc::Alloc::new(usize::MAX)).unwrap();
+        g.encode(&TxnRecord { ops }).unwrap();
+        g.seal(seal).unwrap().0.to_vec()
+    }
+
+    /// A valid entry of `seal`'s that is not the one logged there.
+    fn other_than(seal: &Seal) -> Vec<u8> {
+        let ops = [Op::Put {
+            tree: 16,
+            key: b"z",
+            value: &[3; 99],
+        }];
+        sealed_as(seal, &ops)
+    }
+
+    /// What [`Twisted`] reads in place of an entry.
+    enum Twist {
+        /// Neither copy reads.
+        Fail,
+        /// Both copies read as this other entry.
+        Other(Vec<u8>),
+    }
+
+    /// Storage whose log entry at copy A's `at` reads as `twist` in the
+    /// first open's pass two only: from the second read of copy B's
+    /// first sector, pass one's being the first, to the third.
+    struct Twisted<'a> {
+        s: &'a SimStorage,
+        at: u64,
+        ring: u64,
+        b_reads: AtomicU64,
+        twist: Twist,
+    }
+
+    impl Storage for Twisted<'_> {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<(), crate::io::IoError> {
+            let b = self.at + self.ring;
+            if offset == b {
+                self.b_reads.fetch_add(1, SeqCst);
+            }
+            if self.b_reads.load(SeqCst) != 2 {
+                return self.s.read_at(buf, offset);
+            }
+            match &self.twist {
+                Twist::Fail if offset == b || offset == self.at => {
+                    let injected = crate::io::IoKind::Injected;
+                    Err(crate::io::IoError::new(IoOp::Read, injected))
+                }
+                Twist::Fail => self.s.read_at(buf, offset),
+                Twist::Other(t) => {
+                    self.s.read_at(buf, offset)?;
+                    for (i, x) in buf.iter_mut().enumerate() {
+                        let p = offset + i as u64;
+                        for base in [self.at, b] {
+                            if let Some(&y) = p.checked_sub(base).and_then(|d| t.get(d as usize)) {
+                                *x = y;
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+            }
+        }
+        fn write_at(&self, buf: &[u8], offset: u64) -> Result<(), crate::io::IoError> {
+            self.s.write_at(buf, offset)
+        }
+        fn sync(&self) -> Result<(), crate::io::IoError> {
+            self.s.sync()
+        }
+        fn size(&self) -> Result<u64, crate::io::IoError> {
+            self.s.size()
+        }
+        fn extend_to(&self, n: u64) -> Result<(), crate::io::IoError> {
+            self.s.extend_to(n)
+        }
+    }
+
+    fn twisted(l: &Logged, entry: usize, twist: Twist) -> Twisted<'_> {
+        Twisted {
+            s: &l.s,
+            at: l.entries[entry].0,
+            ring: l.ring.bytes(),
+            b_reads: AtomicU64::new(0),
+            twist,
+        }
+    }
+
+    /// Open `l`'s store afresh: what it holds is `l`'s model, with no
+    /// log left to replay.
+    fn reopens(l: &Logged) {
+        let clock = SimClock::new(1);
+        let db = new_db(&l.s, FRAMES, &clock);
+        let (e, report) = Engine::open(&db).unwrap();
+        assert_eq!(report.entries_replayed, 0);
+        assert_eq!(dump(&e), l.model);
+        check_structure(&e);
+    }
+
+    /// Pass two applies only the entries pass one read, by their
+    /// checksums: a valid entry in the place of the first, a middle or
+    /// the last between the passes is a changed log, and nothing of it
+    /// applies; the open again on the same `Db` replays the log as it
+    /// is, in one group.
+    #[test]
+    fn an_entry_other_than_pass_ones_is_a_changed_log() {
+        for i in 0..3 {
+            let l = logged(85 + i as u64, 0);
+            let t = twisted(&l, i, Twist::Other(other_than(&l.entries[i].1)));
+            let clock = SimClock::new(1);
+            let db = new_db(&t, FRAMES, &clock);
+            assert_eq!(Engine::open(&db).err(), Some(Error::LogChanged), "{i}");
+            let (e, report) = Engine::open(&db).unwrap();
+            assert_eq!((report.entries_replayed, report.groups_replayed), (3, 1));
+            drop(e);
+            reopens(&l);
+        }
+    }
+
+    /// Consecutive entries replay as one writer group. A group of
+    /// several that fails, for a read here, is discarded and its entries
+    /// replayed one a group, then grouping goes on.
+    #[test]
+    fn a_failed_replay_group_replays_its_entries_alone() {
+        let l = logged(88, 0);
+        let t = twisted(&l, 1, Twist::Fail);
+        let clock = SimClock::new(1);
+        let db = new_db(&t, FRAMES, &clock);
+        let (e, report) = Engine::open(&db).unwrap();
+        assert_eq!((report.entries_replayed, report.groups_replayed), (3, 3));
+        drop(e);
+        reopens(&l);
+    }
+
+    /// One group holds entries that pin no more than a writer group
+    /// would; an entry that then does not fit beside the group fails it,
+    /// and its entries replay again one a group, as their writer, with a
+    /// larger cache, committed them.
+    #[test]
+    fn replay_groups_entries_and_takes_them_alone_when_they_do_not_fit() {
+        let clock = SimClock::new(1);
+        // Keys six apart are in leaves of their own.
+        let written = || {
+            let mut l = logged(69, 3_200);
+            let db = new_db(&l.s, 2_048, &clock);
+            let (mut e, _) = Engine::open(&db).unwrap();
+            e.checkpoint().unwrap();
+            // One transaction rewrites 100 leaves, the next 425: each
+            // pins its leaves and their parents unsealed.
+            for keys in [0..100u32, 100..525] {
+                let k = |i: u32| (6 * i).to_be_bytes().to_vec();
+                let ops = keys.map(|i| O::Put(16, k(i), vec![i as u8; 1_200]));
+                commit_one(&mut e, &mut l.model, ops.collect());
+            }
+            drop(e);
+            l
+        };
+        // A cache that holds them both: one group.
+        let l = written();
+        let db = new_db(&l.s, 2_048, &clock);
+        let (e, report) = Engine::open(&db).unwrap();
+        assert_eq!((report.entries_replayed, report.groups_replayed), (2, 1));
+        assert_eq!(dump(&e), l.model);
+        drop(e);
+        reopens(&l);
+        // 480 frames: the first leaves the group open, under a quarter
+        // pinned, and the second does not fit beside it, only alone.
+        let l = written();
+        let db = new_db(&l.s, 480, &clock);
+        let (e, report) = Engine::open(&db).unwrap();
+        assert_eq!((report.entries_replayed, report.groups_replayed), (2, 2));
+        assert_eq!(dump(&e), l.model);
+        drop(e);
+        reopens(&l);
+    }
+
+    /// Entries whose blob links together pass a group's blob runs, which
+    /// the free set refuses as `Invalid` and replay reads as damage,
+    /// replay in groups that hold them: 600 links end a group before the
+    /// next entry, and 500 do not, so the next entry's links fail the
+    /// group part way, its runs go back to reserved, and both entries
+    /// replay alone.
+    #[test]
+    fn replay_groups_end_before_blob_runs_they_cannot_link() {
+        for (seed, first) in [(70, 600), (71, 500)] {
+            let s = sim(seed);
+            let clock = SimClock::new(1);
+            let db = new_db(&s, FRAMES, &clock);
+            let mut e = Engine::create(&db, &options(16 << 20)).unwrap();
+            e.checkpoint().unwrap();
+            let top = e.free_set().unwrap().blocks();
+            let links = first + 600;
+            let ids: Vec<[u8; 32]> = (0..links as u32)
+                .map(|i| {
+                    let mut id = [0; 32];
+                    id[..4].copy_from_slice(&i.to_be_bytes());
+                    id
+                })
+                .collect();
+            let runs: Vec<[u8; RUN_LEN]> = (0..links as u64)
+                .map(|i| {
+                    let start = top - 1 - i;
+                    crate::blob::Run { start, blocks: 1 }.encode()
+                })
+                .collect();
+            let (mut lsn, mut prev, mut seq) = (e.next_lsn, e.chain, e.commit_seq());
+            // Two entries, each within a group's 1,024 runs.
+            for range in [0..first, first..links] {
+                let mut ops = vec![];
+                if range.start == 0 {
+                    ops.push(Op::TreeNew {
+                        tree: BLOBS,
+                        kind: 0,
+                    });
+                }
+                for i in range {
+                    ops.push(Op::BlobLink {
+                        id: &ids[i],
+                        length: 100,
+                        runs: &runs[i],
+                        hashes: &[0; 16],
+                    });
+                    ops.push(Op::BlobRef {
+                        id: &ids[i],
+                        delta: 1,
+                    });
+                }
+                let seal = Seal {
+                    lsn,
+                    prev,
+                    store_epoch: e.superblock().store_epoch,
+                    first_seq: seq + 1,
+                    now_ms: e.published().now_ms,
+                };
+                let entry = sealed_as(&seal, &ops);
+                let h = crate::log::verify(&entry).unwrap();
+                e.ring.write(e.store().storage(), lsn, &entry).unwrap();
+                (lsn, prev, seq) = (entry_end(&h).unwrap(), h.checksum, h.last_seq());
+            }
+            s.sync().unwrap();
+            drop(e);
+            let db = new_db(&s, FRAMES, &clock);
+            let (e, report) = Engine::open(&db).unwrap();
+            assert_eq!((report.entries_replayed, report.groups_replayed), (2, 2));
+            for (i, id) in ids.iter().enumerate() {
+                let b = blob_head_of(&e, id).unwrap();
+                assert_eq!((b.refs, b.runs()[0].start), (1, top - 1 - i as u64));
+            }
+            assert_eq!(e.free_set().unwrap().reserved(), 0);
+            check_structure(&e);
+        }
+    }
+
+    /// [`Engine::open`]'s steps over `db` to its recovery, its engine kept
+    /// until then and its sealing failed once when `seal_fault`: what
+    /// recovery answered, and the blocks of the store's `blocks` the
+    /// cache then held dirty.
+    fn recovery<S: Storage + Copy, C: Clock>(
+        db: &Db<S, C>,
+        blocks: u64,
+        seal_fault: bool,
+    ) -> (Result<RecoveryReport, Error>, Vec<u64>) {
+        let attached = db.attach().unwrap();
+        let cache = db.cache();
+        let (store, free, slot) = Store::prepare_open(cache.admission(), *cache.storage()).unwrap();
+        let mut engine = Engine::assemble(db, attached, store).unwrap();
+        let mut sums = engine.log_sums().unwrap();
+        let repaired = engine.store.repair(slot).unwrap();
+        db.install_free(free).unwrap();
+        engine.publish_log_start().unwrap();
+        engine.seal_fault = seal_fault;
+        let r = engine.recover(repaired, &mut sums);
+        let dirty = (0..blocks).filter(|&b| cache.unwritten_at(b)).collect();
+        drop(engine);
+        assert_eq!((cache.dirty(), cache.unsealed()), (0, 0));
+        (r, dirty)
+    }
+
+    /// A replay group of several entries that fails once it has begun to
+    /// seal, its sealed pages written out early as evictions write them,
+    /// fails the open: its entries applied again alone would write those
+    /// blocks again before a sync. The next open syncs before it writes.
+    #[test]
+    fn a_replay_group_failing_as_it_seals_fails_the_open() {
+        let l = logged(89, 0);
+        let clock = SimClock::new(1);
+        let db = new_db(&l.s, FRAMES, &clock);
+        let rewrites = || l.s.stats().unwrap().unsynced_rewrites;
+        let before = rewrites();
+        let (r, _) = recovery(&db, l.blocks, true);
+        assert_eq!(
+            (r.err(), rewrites()),
+            (Some(Error::Busy(BUSY_CACHE)), before)
+        );
+        let (e, report) = Engine::open(&db).unwrap();
+        assert_eq!((report.entries_replayed, report.groups_replayed), (3, 1));
+        assert_eq!(rewrites(), before);
+        drop(e);
+        reopens(&l);
+    }
+
+    /// Write `fill` over each of `blocks`.
+    fn mark(s: &SimStorage, blocks: &[u64], fill: u8) {
+        for &b in blocks {
+            s.write_at(&[fill; BLOCK], b * BLOCK64).unwrap();
+        }
+        s.sync().unwrap();
+    }
+
+    /// Those of `blocks` that no longer hold only `fill`.
+    fn unmarked(s: &SimStorage, blocks: &[u64], fill: u8) -> Vec<u64> {
+        let mut got = [0u8; BLOCK];
+        let mut read = |b: u64| s.read_at(&mut got, b * BLOCK64).map(|()| got);
+        let changed = |b: &u64| read(*b).unwrap().iter().any(|&x| x != fill);
+        blocks.iter().copied().filter(changed).collect()
+    }
+
+    /// An open that fails `LogChanged` after sealing a replay group
+    /// leaves no dirty page once its engine is gone: an open again
+    /// whose log, read otherwise, links one of that group's blocks as a
+    /// blob extent writes nothing over the blob.
+    #[test]
+    fn a_failed_opens_pages_never_land_on_a_blob_the_next_open_links() {
+        let l = logged(81, 600);
+        let seal = l.entries[2].1;
+        let t = twisted(&l, 2, Twist::Other(other_than(&seal)));
+        let clock = SimClock::new(1);
+        let db = new_db(&t, FRAMES, &clock);
+        let (r, dirty) = recovery(&db, l.blocks, false);
+        assert_eq!(r.err(), Some(Error::LogChanged));
+        // A page of the group the failed open sealed; the third entry
+        // now links its block, which the blob's upload wrote.
+        let x = dirty[0];
+        mark(&l.s, &[x], 0x5a);
+        let id = [7; 32];
+        let run = crate::blob::Run {
+            start: x,
+            blocks: 1,
+        }
+        .encode();
+        let ops = [
+            Op::TreeNew {
+                tree: BLOBS,
+                kind: 0,
+            },
+            Op::BlobLink {
+                id: &id,
+                length: 100,
+                runs: &run,
+                hashes: &[0; 16],
+            },
+            Op::BlobRef { id: &id, delta: 1 },
+        ];
+        l.ring
+            .write(&l.s, seal.lsn, &sealed_as(&seal, &ops))
+            .unwrap();
+        l.s.sync().unwrap();
+        drop(Engine::open(&db).unwrap());
+        assert_eq!(unmarked(&l.s, &[x], 0x5a), Vec::<u64>::new());
+    }
+
+    /// A view of the checkpoint after an open that failed having sealed
+    /// a replay group, reading more than the cache holds, writes none of
+    /// that group's pages.
+    #[test]
+    fn a_view_after_a_failed_open_writes_none_of_its_pages() {
+        let l = logged(82, 3_000);
+        let t = twisted(&l, 2, Twist::Other(other_than(&l.entries[2].1)));
+        let clock = SimClock::new(1);
+        let db = new_db(&t, FRAMES, &clock);
+        let (r, dirty) = recovery(&db, l.blocks, false);
+        assert_eq!(r.err(), Some(Error::LogChanged));
+        assert!(dirty.len() > 100, "{}", dirty.len());
+        mark(&l.s, &dirty, 0x5a);
+        let sb = crate::superblock::select(&l.s).unwrap().superblock;
+        let snap = db.view(&sb).unwrap();
+        Model::of(&snap, &budget()).unwrap();
+        drop(snap);
+        assert_eq!(unmarked(&l.s, &dirty, 0x5a), Vec::<u64>::new());
+    }
+
+    /// Storage that reads and writes `a` until `reset`, then `b`.
+    struct Switch<'a> {
+        a: &'a SimStorage,
+        b: &'a SimStorage,
+        reset: AtomicBool,
+    }
+
+    impl Switch<'_> {
+        fn now(&self) -> &SimStorage {
+            if self.reset.load(SeqCst) {
+                self.b
+            } else {
+                self.a
+            }
+        }
+    }
+
+    impl Storage for Switch<'_> {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<(), crate::io::IoError> {
+            self.now().read_at(buf, offset)
+        }
+        fn write_at(&self, buf: &[u8], offset: u64) -> Result<(), crate::io::IoError> {
+            self.now().write_at(buf, offset)
+        }
+        fn sync(&self) -> Result<(), crate::io::IoError> {
+            self.now().sync()
+        }
+        fn size(&self) -> Result<u64, crate::io::IoError> {
+            self.now().size()
+        }
+        fn extend_to(&self, n: u64) -> Result<(), crate::io::IoError> {
+            self.now().extend_to(n)
+        }
+    }
+
+    /// Commit `ops` as one transaction of its own group, on any storage.
+    fn commit_plain<S: Storage + Copy, C: Clock>(e: &mut Engine<'_, S, C>, ops: &[O]) {
+        let ops = tree_ops(ops);
+        let program = Ops {
+            ops: &ops,
+            blobs: &[],
+            result: &[],
+        };
+        let t = Request::Txn(TxnRequest {
+            program: &program,
+            request: &[9],
+            ..plain(e)
+        });
+        committed(&e.run_group(&[t]).unwrap());
+    }
+
+    /// An engine dropped with groups no checkpoint wrote leaves no dirty
+    /// page: an engine created on its `Db` over storage reset to empty
+    /// writes none of them.
+    #[test]
+    fn an_engine_dropped_unwritten_leaves_nothing_for_the_next_to_write() {
+        let (a, b) = (sim(83), SimStorage::new(0, 64 << 20, 84).unwrap());
+        let sw = Switch {
+            a: &a,
+            b: &b,
+            reset: AtomicBool::new(false),
+        };
+        let clock = SimClock::new(1);
+        let db = new_db(&sw, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(16 << 20)).unwrap();
+        commit_plain(&mut e, &[O::New(16, 0)]);
+        e.checkpoint().unwrap();
+        for i in 0..4u32 {
+            let ops: Vec<O> = (i * 60..(i + 1) * 60)
+                .map(|k| O::Put(16, k.to_be_bytes().to_vec(), vec![9; 1_200]))
+                .collect();
+            commit_plain(&mut e, &ops);
+        }
+        let blocks = e.free_set().unwrap().blocks();
+        let dirty: Vec<u64> = (0..blocks)
+            .filter(|&b| db.cache().unwritten_at(b))
+            .collect();
+        assert!(dirty.len() > 10, "{}", dirty.len());
+        drop(e);
+        sw.reset.store(true, SeqCst);
+        let mut e = Engine::create(&db, &options(16 << 20)).unwrap();
+        mark(&b, &dirty, 0x5a);
+        e.checkpoint().unwrap();
+        let free = e.free_set().unwrap();
+        let unused: Vec<u64> = dirty
+            .iter()
+            .copied()
+            .filter(|&x| !free.is_live(x))
+            .collect();
+        drop(free);
+        assert!(!unused.is_empty());
+        assert_eq!(unmarked(&b, &unused, 0x5a), Vec::<u64>::new());
     }
 
     /// Uploading, linking, reading, unlinking and their checkpoints

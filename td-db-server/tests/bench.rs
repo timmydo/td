@@ -129,9 +129,9 @@ fn a_quick_run_reports_every_case() {
             .count();
         assert_eq!(of_log, 1, "{load}:\n{text}");
     }
-    // The six targets, stated in the header.
+    // The five targets, stated in the header.
     let targets = text.lines().filter(|l| l.starts_with("# target: ")).count();
-    assert_eq!(targets, 6, "{text}");
+    assert_eq!(targets, 5, "{text}");
     assert!(
         text.contains("store files no-copy-on-write: yes")
             || text.contains("not btrfs: overwritten in place"),

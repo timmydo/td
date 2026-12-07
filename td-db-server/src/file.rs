@@ -314,8 +314,10 @@ pub(crate) fn needs_cache(e: &Error) -> bool {
 /// may have committed one that the default does not hold: on the
 /// cache's own limit the open is tried again in a cache twice the size,
 /// up to the default plus a group's allocations, which any group fits.
-/// A failed open writes nothing but the selected superblock pair's own
-/// bytes, so trying again is safe.
+/// A failed open rewrites the selected superblock pair with its own
+/// bytes and may have written pages evicted early to blocks free in its
+/// checkpoint, outside every extent its log links, so trying again is
+/// safe (DESIGN.md §7).
 pub(crate) fn with_recovered<R>(
     budget: &Budget,
     storage: &FileStorage,

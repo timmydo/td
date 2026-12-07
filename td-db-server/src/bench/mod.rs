@@ -590,26 +590,14 @@ pub(crate) const SEARCH_PAGES: Target = Target {
     shown: "25 ms",
 };
 pub(crate) const RECOVERY: Target = Target {
-    what: "recovery of a full default ring, clustered rows or large values",
+    what: "recovery of a full default ring",
     under: 10_000 * MS,
     shown: "10 s",
-};
-pub(crate) const RECOVERY_SCATTERED: Target = Target {
-    what: "recovery of a full default ring, small rows scattered",
-    under: 17_000 * MS,
-    shown: "17 s",
 };
 
 /// Every target: the table DESIGN.md §20 states, printed in each run's
 /// header.
-const TARGETS: &[&Target] = &[
-    &COMMIT,
-    &POINT,
-    &SEARCH_PAGE,
-    &SEARCH_PAGES,
-    &RECOVERY,
-    &RECOVERY_SCATTERED,
-];
+const TARGETS: &[&Target] = &[&COMMIT, &POINT, &SEARCH_PAGE, &SEARCH_PAGES, &RECOVERY];
 
 /// A target's verdict, as a note writes it.
 pub(crate) struct Verdict {

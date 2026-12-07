@@ -634,15 +634,30 @@ impl<S: Storage> Cache<S> {
 
     /// Drop every unsealed frame; returns how many there were.
     pub fn discard_unsealed(&self) -> Result<usize, Error> {
+        self.drop_unwritten(false)
+    }
+
+    /// Drop every unsealed and dirty frame unwritten: pages no
+    /// checkpoint made durable, which the log holds (DESIGN.md §6).
+    /// Returns how many there were.
+    pub fn discard_unwritten(&self) -> Result<usize, Error> {
+        self.drop_unwritten(true)
+    }
+
+    fn drop_unwritten(&self, dirty: bool) -> Result<usize, Error> {
+        let left = || {
+            self.unsealed()
+                .saturating_add(if dirty { self.dirty() } else { 0 })
+        };
         let mut dropped = 0;
         for (i, frame) in self.frames.iter().enumerate() {
-            if self.unsealed() == 0 {
+            if left() == 0 {
                 break;
             }
             let mut slot = frame.slot.write().map_err(|_| Error::Poisoned)?;
-            if slot.state == State::Unsealed {
+            if slot.state == State::Unsealed || (dirty && slot.state == State::Dirty) {
                 self.shard(slot.address)?.remove(slot.address, i);
-                self.leave(State::Unsealed);
+                self.leave(slot.state);
                 slot.address = 0;
                 slot.state = State::Free;
                 dropped += 1;

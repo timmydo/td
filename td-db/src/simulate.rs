@@ -1696,8 +1696,11 @@ impl<'b> Sim<'b> {
                         .map_err(|e| self.io(e))?;
                 }
                 if flaky {
+                    // Among the open's first reads, its superblocks',
+                    // free set's and directory's, where a failure
+                    // refuses it; a log read's failure has its twin.
                     storage
-                        .fail_read_after(self.rng.below(80))
+                        .fail_read_after(self.rng.below(16))
                         .map_err(|e| self.io(e))?;
                 }
                 self.mark(&storage)?;

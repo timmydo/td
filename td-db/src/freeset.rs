@@ -430,6 +430,12 @@ impl FreeSet {
         GROUP_ALLOCS.saturating_sub(self.allocs.len())
     }
 
+    /// Whether a marked group has made half the allocations, or logged
+    /// half the blob runs, a group may.
+    pub fn group_half_taken(&self) -> bool {
+        self.allocs.len() >= GROUP_ALLOCS / 2 || self.group_runs.len() >= GROUP_BLOB_RUNS / 2
+    }
+
     /// Begin a writer group. Until [`unmark`](Self::unmark) or
     /// [`rollback`](Self::rollback), `alloc_low` logs what it gives, and
     /// `persist` and `grow` refuse and `reclaim` waits, so that a

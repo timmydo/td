@@ -446,10 +446,11 @@ impl<S: Storage, C: Clock> Db<S, C> {
         self.pin(u64::MAX, sb.sequence)
     }
 
-    /// Claim the store for one engine: refused while another holds it or
-    /// after a failure. Snapshots of an earlier engine are revoked, as
-    /// its recovery may reuse their blocks, and none begins until the
-    /// engine serves.
+    /// Claim the store for one engine: refused while another holds it,
+    /// after a failure, or while the cache holds a dirty or unsealed
+    /// frame, which no engine attached may (DESIGN.md §6); a refusal
+    /// changes nothing. Snapshots held are revoked, as recovery may
+    /// reuse their blocks, and none begins until the engine serves.
     pub(crate) fn attach(&self) -> Result<Attached<'_, S, C>, Error> {
         if self.failed() {
             return Err(Error::Failed);
@@ -457,11 +458,22 @@ impl<S: Storage, C: Clock> Db<S, C> {
         if self.attached.swap(true, Ordering::SeqCst) {
             return Err(Error::Invalid("store already open"));
         }
+        if self.cache.dirty() != 0 || self.cache.unsealed() != 0 {
+            self.attached.store(false, Ordering::SeqCst);
+            return Err(Error::Invalid("cache holds unwritten pages"));
+        }
         let attached = Attached { db: self };
         // The new engine loads its own free set: no reservation carries.
         self.uploads_reset()?;
         let mut shared = self.lock()?;
         shared.open = false;
+        self.revoke_active();
+        drop(shared);
+        Ok(attached)
+    }
+
+    /// Revoke every snapshot held; called under the shared lock.
+    fn revoke_active(&self) {
         for slot in &self.slots {
             let w = slot.word.load(Ordering::SeqCst);
             if w & STATE == ACTIVE {
@@ -474,8 +486,6 @@ impl<S: Storage, C: Clock> Db<S, C> {
                 );
             }
         }
-        drop(shared);
-        Ok(attached)
     }
 
     /// Replace the published state; readers see it once the store
@@ -585,7 +595,17 @@ impl<S: Storage, C: Clock> Db<S, C> {
             Err(poisoned) => poisoned.into_inner(),
         };
         shared.open = false;
+        // Its snapshots end with it: what they read may be frames
+        // dropped next.
+        self.revoke_active();
         drop(shared);
+        // No engine attached, no dirty or unsealed frame (DESIGN.md §6):
+        // what its engine sealed and no checkpoint wrote, its log holds,
+        // and no one after it may write it. Failing to drop them stops
+        // the cache, which then writes nothing.
+        if self.cache.discard_unwritten().is_err() {
+            self.fail();
+        }
         // No upload begins, and none in progress writes again, until an
         // engine attaches; it loads its own free set.
         let _ = self.uploads_reset();

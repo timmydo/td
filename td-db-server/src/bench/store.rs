@@ -580,7 +580,7 @@ const LOADS: &[Load] = &[
         puts: 8,
         value: 120,
         volumes: &[2, 4, 8],
-        target: &super::RECOVERY_SCATTERED,
+        target: &super::RECOVERY,
     },
     Load {
         name: "clustered rows",
@@ -697,8 +697,9 @@ pub(crate) fn recovery(b: &mut Bench<'_>) -> Result<(), Fail> {
                 format_args!("recovery/{}, {} of log", load.name, super::Size(used)),
                 &s.summary(),
                 format_args!(
-                    "{} txns: {:.1} MiB/s; reads {}, syncs {} in {}",
+                    "{} txns, replay groups {}; {:.1} MiB/s; reads {}, syncs {} in {}",
                     report.transactions_replayed,
+                    report.groups_replayed,
                     per_second(mib, took),
                     Ps(io.read_ns.saturating_mul(1000)),
                     io.syncs,
