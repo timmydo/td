@@ -220,7 +220,8 @@ engine/src/bzip2.rs	allocation-macro	17
 engine/src/bzip2.rs	unchecked-growth-or-clone	10
 engine/src/cpio.rs	allocating-conversion	1
 engine/src/cpio.rs	allocation-macro	12
-engine/src/cpio.rs	unchecked-growth-or-clone	6
+engine/src/cpio.rs	direct-reservation	1
+engine/src/cpio.rs	unchecked-growth-or-clone	1
 engine/src/debian_root.rs	allocating-conversion	6
 engine/src/debian_root.rs	allocation-macro	1
 engine/src/debian_root.rs	unchecked-growth-or-clone	1
@@ -487,9 +488,9 @@ recipes/src/bin/td_recipe_eval/checks/qemu_boot/efi.rs	allocating-conversion	13
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/efi.rs	allocation-macro	21
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/efi.rs	unchecked-growth-or-clone	20
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/encrypted.rs	allocating-constructor	5
-recipes/src/bin/td_recipe_eval/checks/qemu_boot/encrypted.rs	allocating-conversion	28
-recipes/src/bin/td_recipe_eval/checks/qemu_boot/encrypted.rs	allocation-macro	89
-recipes/src/bin/td_recipe_eval/checks/qemu_boot/encrypted.rs	unchecked-growth-or-clone	11
+recipes/src/bin/td_recipe_eval/checks/qemu_boot/encrypted.rs	allocating-conversion	26
+recipes/src/bin/td_recipe_eval/checks/qemu_boot/encrypted.rs	allocation-macro	86
+recipes/src/bin/td_recipe_eval/checks/qemu_boot/encrypted.rs	unchecked-growth-or-clone	9
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/encrypted_boot.rs	allocating-constructor	3
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/encrypted_boot.rs	allocating-conversion	43
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/encrypted_boot.rs	allocation-macro	124
@@ -500,10 +501,10 @@ recipes/src/bin/td_recipe_eval/checks/qemu_boot/feed.rs	allocation-macro	7
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/guest_screens.rs	allocating-conversion	6
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/guest_screens.rs	allocation-macro	24
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/install.rs	allocating-constructor	3
-recipes/src/bin/td_recipe_eval/checks/qemu_boot/install.rs	allocating-conversion	84
+recipes/src/bin/td_recipe_eval/checks/qemu_boot/install.rs	allocating-conversion	82
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/install.rs	allocation-macro	150
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/install.rs	heap-owner	4
-recipes/src/bin/td_recipe_eval/checks/qemu_boot/install.rs	unchecked-growth-or-clone	23
+recipes/src/bin/td_recipe_eval/checks/qemu_boot/install.rs	unchecked-growth-or-clone	18
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/live.rs	allocating-constructor	1
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/live.rs	allocating-conversion	8
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/live.rs	allocation-macro	23

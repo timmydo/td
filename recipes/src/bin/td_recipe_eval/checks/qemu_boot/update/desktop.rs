@@ -1,12 +1,12 @@
 //! The installed viewer and helper share an enrolled guest's ordinary session.
 //! The monitor observes physical scanout independently of both desktop streams.
 
-use super::super as boot;
+use super::super::{self as boot, fixture_path as child};
 use super::{Guest, Options, Result};
 use crate::check_runner::RecipeCheckRunner;
 use std::fs::{self, File, Permissions};
 use std::io::{Read, Write};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
@@ -22,23 +22,6 @@ fn error(admission: &allocation::Alloc, e: impl std::fmt::Display) -> String {
 
 fn no_storage<T>(_: T) -> String {
     String::new()
-}
-
-fn child(admission: &allocation::Alloc, parent: &Path, name: &str) -> Result<PathBuf> {
-    let parent = parent.as_os_str().as_bytes();
-    let separator = !parent.is_empty() && !parent.ends_with(b"/") && !name.is_empty();
-    let size = parent
-        .len()
-        .checked_add(usize::from(separator))
-        .and_then(|size| size.checked_add(name.len()))
-        .ok_or_else(String::new)?;
-    let mut bytes = allocation::with_capacity_in(admission, size).map_err(no_storage)?;
-    allocation::extend_from_slice_in(admission, &mut bytes, parent).map_err(no_storage)?;
-    if separator {
-        allocation::push_in(admission, &mut bytes, b'/').map_err(no_storage)?;
-    }
-    allocation::extend_from_slice_in(admission, &mut bytes, name.as_bytes()).map_err(no_storage)?;
-    Ok(std::ffi::OsString::from_vec(bytes).into())
 }
 
 fn read_file(admission: &allocation::Alloc, path: &Path, limit: usize) -> Result<Vec<u8>> {

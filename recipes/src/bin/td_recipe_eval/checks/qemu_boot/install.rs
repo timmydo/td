@@ -216,58 +216,64 @@ pub(super) fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 pub(super) type PackedFile = (String, u32, Vec<u8>);
 
-pub(super) fn initramfs(
+pub(super) fn initramfs<'a>(
+    admission: &td_engine::allocation::Alloc,
     base: &[u8],
-    common: &[PackedFile],
+    common: &'a [PackedFile],
     phase: &str,
-    extra: &[PackedFile],
+    extra: impl IntoIterator<Item = &'a PackedFile, IntoIter: Clone>,
 ) -> Result<Vec<u8>, String> {
-    let mut parents = std::collections::BTreeSet::new();
-    for (name, _, _) in common.iter().chain(extra) {
+    use td_engine::allocation::{push_in, with_capacity_in};
+    let files = common.iter().chain(extra);
+    let mut parents = Vec::new();
+    let mut count = 1usize;
+    for (name, _, _) in files.clone() {
+        count = count
+            .checked_add(1 + usize::from(phase == "selector\n" && name == "bin/td-init"))
+            .ok_or_else(String::new)?;
         let mut parent = Path::new(name).parent();
         while let Some(path) = parent.filter(|path| !path.as_os_str().is_empty()) {
-            parents.insert(path.to_str().ok_or("non-UTF-8 fixture parent")?.to_owned());
+            let name = path.to_str().ok_or("non-UTF-8 fixture parent")?;
+            if parents.contains(&name) {
+                break;
+            }
+            push_in(admission, &mut parents, name).map_err(|_| String::new())?;
             parent = path.parent();
         }
     }
-    let mut entries = Vec::new();
-    for name in &parents {
-        entries.push(Entry {
+    parents.sort_unstable();
+    let count = count.checked_add(parents.len()).ok_or_else(String::new)?;
+    let mut entries = with_capacity_in(admission, count).map_err(|_| String::new())?;
+    let mut push = |entry| push_in(admission, &mut entries, entry).map_err(|_| String::new());
+    for name in parents {
+        push(Entry {
             name,
             mode: 0o755,
             kind: Kind::Directory,
-        });
+        })?;
     }
-    entries.push(Entry {
+    push(Entry {
         name: "fixture-phase",
         mode: 0o644,
         kind: Kind::File(phase.as_bytes()),
-    });
-    for (name, mode, bytes) in common.iter().chain(extra) {
+    })?;
+    for (name, mode, bytes) in files {
         if phase == "selector\n" && name == "bin/td-init" {
-            td_engine::allocation::push(
-                &mut entries,
-                Entry {
-                    name: "bin/boot-menu",
-                    mode: *mode,
-                    kind: Kind::File(bytes),
-                },
-            )
-            .map_err(|_| String::new())?;
+            push(Entry {
+                name: "bin/boot-menu",
+                mode: *mode,
+                kind: Kind::File(bytes),
+            })?;
         }
-        entries.push(Entry {
+        push(Entry {
             name,
             mode: *mode,
             kind: Kind::File(bytes),
-        });
+        })?;
     }
-    let mut image = base.to_vec();
-    image.resize(
-        image.len() + td_engine::cpio::alignment_padding(image.len()),
-        0,
-    );
-    image.extend_from_slice(&td_engine::cpio::build(&entries)?);
-    Ok(image)
+    td_engine::cpio::build_prefixed(base, &entries, |size| {
+        with_capacity_in(admission, size).map_err(|_| String::new())
+    })
 }
 
 pub(super) struct LiveInstaller {
@@ -371,8 +377,11 @@ pub(crate) fn run_native(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
 fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Result<(), String> {
     use super::release_delivery::fixture_temp::TempDir;
     let scratch = TempDir::new_in(runner.scratch_dir(), "install").map_err(|e| {
-        td_engine::allocation::format(format_args!("create install fixture: {e}"))
-            .unwrap_or_default()
+        td_engine::allocation::format_in(
+            runner.admission,
+            format_args!("create install fixture: {e}"),
+        )
+        .unwrap_or_default()
     })?;
     let (code, vars_template) = match &machine {
         FixtureMachine::Qemu(qemu) => efi::firmware(qemu)?,
@@ -391,11 +400,12 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
         common,
         extra,
     } = LiveInstaller::load(runner)?;
-    let installed = initramfs(&base, &common, "installed\n", &[])?;
+    let installed = initramfs(runner.admission, &base, &common, "installed\n", &[])?;
     let deployment = scratch.path().join("source");
     fs::create_dir(&deployment).map_err(|e| format!("create deployment: {e}"))?;
     write(&deployment.join("bzImage"), &read(&kernel)?)?;
     write(&deployment.join("initramfs.cpio"), &installed)?;
+    drop(installed);
     let root = scratch.path().join("root");
     fs::create_dir(&root).map_err(|e| format!("create fixture root: {e}"))?;
     write(&root.join("installed.txt"), b"td installation fixture\n")?;
@@ -421,14 +431,18 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
         .map_err(|e| format!("hash manifest: {e}"))?;
     // No volume identity, as the stock template carries none: the guest's
     // `prepare-selector` appends it, and the installed boots read it.
-    let selector = initramfs(&base, &common, "selector\n", &[])?;
+    let selector = initramfs(runner.admission, &base, &common, "selector\n", &[])?;
     write(&scratch.path().join("selector.cpio"), &selector)?;
+    drop(selector);
     let payloads: Vec<_> = protocol::MEDIA_FILES
         .iter()
         .map(|(iso_name, name)| (*iso_name, scratch.path().join(name)))
         .collect();
     let live = scratch.path().join("installer.cpio");
-    write(&live, &initramfs(&base, &common, "install\n", &extra)?)?;
+    write(
+        &live,
+        &initramfs(runner.admission, &base, &common, "install\n", &extra)?,
+    )?;
     let iso = scratch.path().join("installer.iso");
     media::write_image_with_payloads(&iso, &kernel, &live, &payloads)?;
     let mut volume_ids = std::collections::BTreeSet::new();
@@ -571,7 +585,7 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
     let interrupted_live = scratch.path().join("interrupted.cpio");
     write(
         &interrupted_live,
-        &initramfs(&base, &common, "interrupt\n", &extra)?,
+        &initramfs(runner.admission, &base, &common, "interrupt\n", &extra)?,
     )?;
     let interrupted_iso = scratch.path().join("interrupted.iso");
     media::write_image_with_payloads(&interrupted_iso, &kernel, &interrupted_live, &payloads)?;
@@ -717,7 +731,13 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
     let limited_live = scratch.path().join("limited-scratch.cpio");
     write(
         &limited_live,
-        &initramfs(&base, &common, "install-scratch\n", &extra)?,
+        &initramfs(
+            runner.admission,
+            &base,
+            &common,
+            "install-scratch\n",
+            &extra,
+        )?,
     )?;
     let limited_iso = scratch.path().join("limited-scratch.iso");
     media::write_image_with_payloads(&limited_iso, &kernel, &limited_live, &payloads)?;
@@ -776,7 +796,7 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
     let protected_live = scratch.path().join("protected-media.cpio");
     write(
         &protected_live,
-        &initramfs(&base, &common, "protect-media\n", &extra)?,
+        &initramfs(runner.admission, &base, &common, "protect-media\n", &extra)?,
     )?;
     let protected_iso = scratch.path().join("protected-media.iso");
     media::write_image_with_payloads(&protected_iso, &kernel, &protected_live, &payloads)?;
@@ -1840,17 +1860,19 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
     let live = scratch.join("installer.cpio");
     write(
         &live,
-        &initramfs(&base, &common, "install-system\n", &extra)?,
+        &initramfs(runner.admission, &base, &common, "install-system\n", &extra)?,
     )?;
     let iso = scratch.join("installer.iso");
     media::write_image_with_payloads(&iso, &kernel, &live, &payloads)?;
     let capacity = system_target_capacity(payload_bytes)?;
     let mut volume_ids = std::collections::BTreeSet::new();
-    let mut installations: Vec<(&str, BootResult)> = Vec::new();
-    for (name, attachment, source_device) in [
+    let media = [
         ("optical", FirmwareAttachment::Optical, "/dev/sr0"),
         ("raw", FirmwareAttachment::NativeRawSource, "/dev/vda"),
-    ] {
+    ];
+    let mut installations = td_engine::allocation::with_capacity_in(runner.admission, media.len())
+        .map_err(|_| String::new())?;
+    for (name, attachment, source_device) in media {
         let target = TargetDisk::with_capacity(scratch, &format!("{name}.img"), capacity)?;
         let vars = scratch.join(format!("{name}-install-vars.fd"));
         efi::copy_input(&vars_template, &vars)?;
@@ -1974,7 +1996,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
         }
         fs::remove_file(&target.path)
             .map_err(|error| format!("remove {}: {error}", target.path.display()))?;
-        td_engine::allocation::push(&mut installations, (name, first))
+        td_engine::allocation::push_in(runner.admission, &mut installations, (name, first))
             .map_err(|_| String::new())?;
     }
     println!("PASS: stock system installed offline through optical and raw disk firmware onto virtio disks; immutable root, compositor page flips, acknowledged deployment and stable machine identity across reordered cold boots; all four jailed applications start in an additional direct selector boot of the timezone-configured installed disk");
@@ -2705,6 +2727,58 @@ pub(super) fn require(result: &BootResult, marker: &str, phase: &str) -> Result<
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn selector_archive_uses_only_its_supplied_storage() {
+        use td_engine::allocation::{with_reservation_limit, Alloc};
+        let common = [("bin/td-init".into(), 0o755, vec![10, 11])];
+        let extra = [("etc/share/env".into(), 0o644, vec![12])];
+        let files = [("etc/share/key".into(), 0o600, vec![13])];
+        let dir = |name| Entry {
+            name,
+            mode: 0o755,
+            kind: Kind::Directory,
+        };
+        let file = |name, mode, data| Entry {
+            name,
+            mode,
+            kind: Kind::File(data),
+        };
+        for phase in ["selector\n", "installed\n"] {
+            let mut entries = vec![
+                dir("bin"),
+                dir("etc"),
+                dir("etc/share"),
+                file("fixture-phase", 0o644, phase.as_bytes()),
+            ];
+            if phase == "selector\n" {
+                entries.push(file("bin/boot-menu", 0o755, &[10, 11]));
+            }
+            entries.extend([
+                file("bin/td-init", 0o755, &[10, 11]),
+                file("etc/share/env", 0o644, &[12]),
+                file("etc/share/key", 0o600, &[13]),
+            ]);
+            let mut expected = b"abc\0".to_vec();
+            expected.extend(td_engine::cpio::build(&entries).unwrap());
+            with_reservation_limit(0, || {
+                for attempts in 0..=3 {
+                    let result = initramfs(
+                        &Alloc::new(attempts),
+                        b"abc",
+                        &common,
+                        phase,
+                        extra.iter().chain(&files),
+                    );
+                    if attempts == 3 {
+                        assert_eq!(result.unwrap(), expected);
+                    } else {
+                        assert_eq!(result, Err(String::new()));
+                    }
+                }
+            });
+        }
+    }
 
     #[test]
     fn installed_hostname_requires_exactly_one_verified_saved_name() {

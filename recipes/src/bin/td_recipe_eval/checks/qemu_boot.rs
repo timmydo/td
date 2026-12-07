@@ -4590,6 +4590,29 @@ fn append_archive(path: &Path, length: usize, archive: &[u8]) -> std::io::Result
         })
 }
 
+fn fixture_path(
+    admission: &td_engine::allocation::Alloc,
+    parent: &Path,
+    name: &str,
+) -> Result<PathBuf, String> {
+    use td_engine::allocation;
+    let parent = parent.as_os_str().as_bytes();
+    let separator = !parent.is_empty() && !parent.ends_with(b"/") && !name.is_empty();
+    let size = parent
+        .len()
+        .checked_add(usize::from(separator))
+        .and_then(|size| size.checked_add(name.len()))
+        .ok_or_else(String::new)?;
+    let mut bytes = allocation::with_capacity_in(admission, size).map_err(|_| String::new())?;
+    allocation::extend_from_slice_in(admission, &mut bytes, parent).map_err(|_| String::new())?;
+    if separator {
+        allocation::push_in(admission, &mut bytes, b'/').map_err(|_| String::new())?;
+    }
+    allocation::extend_from_slice_in(admission, &mut bytes, name.as_bytes())
+        .map_err(|_| String::new())?;
+    Ok(std::ffi::OsString::from_vec(bytes).into())
+}
+
 /// Every proper directory prefix of `path`, shallowest first.
 ///
 /// Derived from the path rather than written beside it, so moving a member

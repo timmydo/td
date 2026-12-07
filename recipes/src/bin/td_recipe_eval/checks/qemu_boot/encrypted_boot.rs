@@ -967,7 +967,7 @@ struct Extra<'b> {
 
 /// Everything the legs share once the installation is done.
 struct Machine<'a> {
-    bench: &'a Bench,
+    bench: &'a Bench<'a>,
     tpm: &'a Path,
     /// The installed machine's TPM state, kept across its boots; a short
     /// private path, for the emulator's socket.
@@ -1265,7 +1265,7 @@ fn wizard(runner: &RecipeCheckRunner, bench: &Bench, tpm: &Path) -> Result<Strin
 /// over the private serial port. Returns the disk and the machine.
 fn install_leg<'a>(
     runner: &RecipeCheckRunner,
-    bench: &'a Bench,
+    bench: &'a Bench<'a>,
     tpm: &'a Path,
 ) -> Result<(TargetDisk, Machine<'a>), String> {
     static SEQ: AtomicU64 = AtomicU64::new(0);

@@ -170,8 +170,29 @@ pub struct Entry<'a> {
 /// ensure the append point is 4-byte aligned; `gen_init_cpio` pads its own
 /// trailer out to a 512 multiple, so a recipe-built archive already is.
 pub fn build(entries: &[Entry]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let mut ino = FIRST_INO;
+    build_prefixed(&[], entries, |bytes| {
+        let mut out = Vec::new();
+        out.try_reserve_exact(bytes).map_err(|_| String::new())?;
+        Ok(out)
+    })
+}
+
+/// Append an archive to a base image with one caller-supplied allocation.
+/// The storage provider returns an empty vector with at least the requested capacity.
+pub fn build_prefixed(
+    base: &[u8],
+    entries: &[Entry],
+    storage: impl FnOnce(usize) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    fn aligned(bytes: usize) -> Option<usize> {
+        bytes.checked_add(alignment_padding(bytes))
+    }
+    fn entry_bytes(name: &str, data: usize) -> Option<usize> {
+        aligned(HEADER_LEN.checked_add(name.len())?.checked_add(1)?)?.checked_add(aligned(data)?)
+    }
+    let mut size = aligned(base.len())
+        .and_then(|size| size.checked_add(entry_bytes(TRAILER_NAME, 0)?))
+        .ok_or_else(String::new)?;
     for entry in entries {
         check_name(entry.name)?;
         if entry.mode & !PERMISSION_BITS != 0 {
@@ -180,6 +201,28 @@ pub fn build(entries: &[Entry]) -> Result<Vec<u8>, String> {
                 entry.mode, entry.name
             ));
         }
+        let data = match entry.kind {
+            Kind::Directory => 0,
+            Kind::File(bytes) => bytes.len(),
+        };
+        if u32::try_from(data).is_err() {
+            return Err(format!(
+                "cpio: {} is too large for a newc filesize field",
+                entry.name
+            ));
+        }
+        size = size
+            .checked_add(entry_bytes(entry.name, data).ok_or_else(String::new)?)
+            .ok_or_else(String::new)?;
+    }
+    let mut out = storage(size)?;
+    if !out.is_empty() || out.capacity() < size {
+        return Err(String::new());
+    }
+    append(&mut out, base)?;
+    pad_to_four(&mut out)?;
+    let mut ino = FIRST_INO;
+    for entry in entries {
         let (mode, nlink, data) = match &entry.kind {
             // nlink 2 for a directory is what `gen_init_cpio` writes
             // (`usr/gen_init_cpio.c:195`); the kernel does not check it.
@@ -188,17 +231,12 @@ pub fn build(entries: &[Entry]) -> Result<Vec<u8>, String> {
             // header: it is what keeps `maybe_link` out of the path entirely.
             Kind::File(data) => (S_IFREG | entry.mode, 1u32, *data),
         };
-        let size = u32::try_from(data.len()).map_err(|_| {
-            format!(
-                "cpio: {} is too large for a newc filesize field",
-                entry.name
-            )
-        })?;
+        let size = u32::try_from(data.len()).map_err(|_| String::new())?;
         push_header(
             &mut out, ino, mode, nlink, MTIME, size, entry.name, DEV_MAJOR, DEV_MINOR,
         )?;
-        out.extend_from_slice(data);
-        pad_to(&mut out, 4);
+        append(&mut out, data)?;
+        pad_to_four(&mut out)?;
         ino = ino.saturating_add(1);
     }
     // The trailer takes 0 for mtime as well as for its device numbers: EVERY
@@ -287,7 +325,7 @@ fn push_header(
     let namesize = u32::try_from(name.len().saturating_add(1))
         .map_err(|_| format!("cpio: entry name {name:?} is too long for a newc namesize field"))?;
     let before = out.len();
-    out.extend_from_slice(MAGIC);
+    append(out, MAGIC)?;
     for field in [
         ino, mode, 0, // uid
         0, // gid
@@ -295,7 +333,7 @@ fn push_header(
         0, // rdevminor
         namesize, 0, // chksum: zero, and only honest because the magic is 070701
     ] {
-        out.extend_from_slice(&hex8(field));
+        append(out, &hex8(field))?;
     }
     if out.len().saturating_sub(before) != HEADER_LEN {
         return Err(format!(
@@ -303,19 +341,26 @@ fn push_header(
             out.len().saturating_sub(before)
         ));
     }
-    out.extend_from_slice(name.as_bytes());
-    out.push(0);
-    pad_to(out, 4);
+    append(out, name.as_bytes())?;
+    append(out, &[0])?;
+    pad_to_four(out)
+}
+
+fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() > out.capacity().saturating_sub(out.len()) {
+        return Err(String::new());
+    }
+    out.extend_from_slice(bytes);
     Ok(())
 }
 
-fn pad_to(out: &mut Vec<u8>, align: usize) {
-    let padding = if align == 0 {
-        0
-    } else {
-        (align - (out.len() % align)) % align
-    };
-    out.resize(out.len().saturating_add(padding), 0);
+fn pad_to_four(out: &mut Vec<u8>) -> Result<(), String> {
+    append(
+        out,
+        [0; 3]
+            .get(..alignment_padding(out.len()))
+            .ok_or_else(String::new)?,
+    )
 }
 
 /// Eight uppercase hex digits, the width every newc field has.
@@ -334,6 +379,63 @@ fn hex8(value: u32) -> [u8; 8] {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn prefixed_writer_requests_exactly_one_complete_image() {
+        let entries = [Entry {
+            name: "a",
+            mode: 0o644,
+            kind: Kind::File(b"abc"),
+        }];
+        let archive = build(&entries).unwrap();
+        for base in [&b""[..], b"x", b"xx", b"xxx", b"xxxx"] {
+            let padded = base.len() + alignment_padding(base.len());
+            let expected = padded + archive.len();
+            let mut backing = None;
+            let image = build_prefixed(base, &entries, |size| {
+                assert_eq!(size, expected);
+                let allocation = Vec::with_capacity(size);
+                backing = Some((allocation.as_ptr(), allocation.capacity()));
+                Ok(allocation)
+            })
+            .unwrap();
+            assert_eq!(backing, Some((image.as_ptr(), image.capacity())));
+            assert_eq!(&image[..base.len()], base);
+            assert!(image[base.len()..padded].iter().all(|&b| b == 0));
+            assert_eq!(&image[padded..], &archive);
+            assert!(
+                build_prefixed(base, &entries, |size| Ok(Vec::with_capacity(size - 1))).is_err()
+            );
+            assert!(build_prefixed(base, &entries, |_| Err(String::new())).is_err());
+            assert_eq!(
+                build_prefixed(base, &entries, |size| {
+                    let mut nonempty = Vec::with_capacity(size + 1);
+                    nonempty.push(3);
+                    Ok(nonempty)
+                }),
+                Err(String::new())
+            );
+        }
+        let entries = [
+            Entry {
+                name: "valid",
+                mode: 0o644,
+                kind: Kind::File(b"ok"),
+            },
+            Entry {
+                name: "../invalid",
+                mode: 0o755,
+                kind: Kind::Directory,
+            },
+        ];
+        let mut attempted = false;
+        assert!(build_prefixed(&[], &entries, |_| {
+            attempted = true;
+            Err(String::new())
+        })
+        .is_err());
+        assert!(!attempted);
+    }
 
     fn field(archive: &[u8], header_at: usize, index: usize) -> u32 {
         let start = header_at + 6 + index * 8;

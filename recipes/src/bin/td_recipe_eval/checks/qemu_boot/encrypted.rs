@@ -45,7 +45,8 @@ pub(crate) fn options(args: &[String]) -> Result<Option<PathBuf>, String> {
 /// the system deployment the fixture installs, the fixture's live
 /// medium parts and the encrypted target's capacity, in a scratch
 /// directory removed when the bench is dropped.
-pub(super) struct Bench {
+pub(super) struct Bench<'a> {
+    admission: &'a td_engine::allocation::Alloc,
     pub(super) qemu: String,
     pub(super) code: PathBuf,
     pub(super) vars_template: PathBuf,
@@ -65,8 +66,8 @@ pub(super) struct Bench {
     pub(super) scratch: Scratch,
 }
 
-impl Bench {
-    pub(super) fn new(runner: &RecipeCheckRunner) -> Result<Self, String> {
+impl<'a> Bench<'a> {
+    pub(super) fn new(runner: &RecipeCheckRunner<'a>) -> Result<Self, String> {
         let qemu = find_qemu()?;
         let timeout = install::installation_timeout(
             env::var("TD_QEMU_BOOT_TIMEOUT_SECS").ok().as_deref(),
@@ -109,6 +110,7 @@ impl Bench {
             .checked_add(HEADER_BYTES)
             .ok_or("encrypted installation capacity overflow")?;
         Ok(Self {
+            admission: runner.admission,
             qemu,
             code,
             vars_template,
@@ -135,23 +137,39 @@ impl Bench {
     pub(super) fn medium(
         &self,
         phase: &str,
-        files: Vec<install::PackedFile>,
+        mut files: Vec<install::PackedFile>,
     ) -> Result<PathBuf, String> {
-        let live = self.scratch.dir.join(format!("{phase}.cpio"));
-        let mut extra = self.extra.clone();
-        let fixed = extra.len();
-        extra.extend(files);
-        let built = install::initramfs(&self.base, &self.common, &format!("{phase}\n"), &extra);
-        for (_, _, bytes) in extra.iter_mut().skip(fixed) {
+        let built = td_engine::allocation::format_in(self.admission, format_args!("{phase}\n"))
+            .map_err(|_| String::new())
+            .and_then(|phase| {
+                install::initramfs(
+                    self.admission,
+                    &self.base,
+                    &self.common,
+                    &phase,
+                    self.extra.iter().chain(&files),
+                )
+            });
+        for (_, _, bytes) in &mut files {
             bytes.fill(0);
             std::hint::black_box(&bytes);
         }
         let mut image = built?;
-        let wrote = install::write(&live, &image);
+        let output_path = |ext: &str| {
+            let name =
+                td_engine::allocation::format_in(self.admission, format_args!("{phase}.{ext}"))
+                    .map_err(|_| String::new())?;
+            super::fixture_path(self.admission, &self.scratch.dir, &name)
+        };
+        let wrote = (|| {
+            let live = output_path("cpio")?;
+            let iso = output_path("iso")?;
+            install::write(&live, &image)?;
+            Ok::<_, String>((live, iso))
+        })();
         image.fill(0);
         std::hint::black_box(&image);
-        wrote?;
-        let iso = self.scratch.dir.join(format!("{phase}.iso"));
+        let (live, iso) = wrote?;
         let written = media::write_image_with_payloads(&iso, &self.kernel, &live, &self.payloads);
         fs::remove_file(&live).map_err(|error| format!("remove {}: {error}", live.display()))?;
         written.map(|()| iso)

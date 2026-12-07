@@ -209,6 +209,12 @@ and String diagnostics, recorded in that same inventory. It is an explicit
 bootstrap debt admission, not an allocation-safe runtime boundary; migrating
 it requires migrating that whole scanner operation and its error paths.
 
+The newc writer in `engine/src/cpio.rs` is also mounted by standalone
+target programs and fixtures. Its original `build` entry point has one
+direct fallible reservation for the complete validated archive. Callers
+that own storage supply the exact backing through `build_prefixed`,
+including the base image and its alignment bytes in that reservation.
+
 The guard is deliberately not a type-system proof: aliases, custom methods,
 macro expansion, callbacks, trait implementations and dependency internals
 can hide allocations. Counts per file and category also cannot distinguish
