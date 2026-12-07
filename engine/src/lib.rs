@@ -184,12 +184,16 @@ mod gzip_file_reader {
 
     #[test]
     fn a_file_decodes_and_its_output_limit_holds() {
+        let admission = crate::allocation::Alloc::UNLIMITED;
         let dir = TempDir::new("td-engine-gzip-file").unwrap();
         let path = dir.join("hello.gz");
         fs::write(&path, gzip(b"hello")).unwrap();
-        assert_eq!(decompress_file(&path).unwrap(), b"hello");
-        assert_eq!(decompress_file_with_limit(&path, 5).unwrap(), b"hello");
-        let refused = decompress_file_with_limit(&path, 4).unwrap_err();
+        assert_eq!(decompress_file(&admission, &path).unwrap(), b"hello");
+        assert_eq!(
+            decompress_file_with_limit(&admission, &path, 5).unwrap(),
+            b"hello"
+        );
+        let refused = decompress_file_with_limit(&admission, &path, 4).unwrap_err();
         assert!(
             refused.starts_with(&format!("decompress {}: ", path.display())),
             "{refused}"
@@ -197,10 +201,47 @@ mod gzip_file_reader {
     }
 
     #[test]
+    fn file_input_and_member_output_share_one_allowance() {
+        use crate::allocation::Alloc;
+        let dir = TempDir::new("td-engine-gzip-admission").unwrap();
+        let path = dir.join("archive.gz");
+        fs::write(&path, gzip(b"hello")).unwrap();
+        let mut refused_decode = false;
+        let decoded = (0..16).any(|attempts| {
+            match crate::allocation::with_reservation_limit(0, || {
+                decompress_file(&Alloc::new(attempts), &path)
+            }) {
+                Ok(bytes) => {
+                    assert!(refused_decode);
+                    assert_eq!(bytes, b"hello");
+                    true
+                }
+                Err(error) if attempts == 0 => {
+                    assert_eq!(error, format!("read {}: out of memory", path.display()));
+                    false
+                }
+                Err(error) => {
+                    assert_eq!(
+                        error,
+                        format!(
+                            "decompress {}: DEFLATE buffer allocation failed",
+                            path.display()
+                        )
+                    );
+                    refused_decode = true;
+                    false
+                }
+            }
+        });
+        assert!(decoded);
+    }
+
+    #[test]
     fn what_cannot_be_read_names_the_path() {
+        let admission = crate::allocation::Alloc::UNLIMITED;
         let dir = TempDir::new("td-engine-gzip-file").unwrap();
         for path in [dir.join("absent.gz"), dir.path().to_path_buf()] {
-            let error = decompress_file(&path).unwrap_err();
+            let error = decompress_file(&admission, &path).unwrap_err();
             assert!(
                 error.starts_with(&format!("read {}: ", path.display())),
                 "{error}"
@@ -213,14 +254,15 @@ mod gzip_file_reader {
     /// decoder, which finds no gzip in the zeros.
     #[test]
     fn the_input_limit_is_inclusive() {
+        let admission = crate::allocation::Alloc::UNLIMITED;
         let dir = TempDir::new("td-engine-gzip-file").unwrap();
         let path = dir.join("big.gz");
         let file = File::create(&path).unwrap();
         file.set_len(MAX_GZIP_INPUT_BYTES + 1).unwrap();
-        let error = decompress_file(&path).unwrap_err();
+        let error = decompress_file(&admission, &path).unwrap_err();
         assert_eq!(error, format!("read {}: file too large", path.display()));
         file.set_len(MAX_GZIP_INPUT_BYTES).unwrap();
-        let error = decompress_file(&path).unwrap_err();
+        let error = decompress_file(&admission, &path).unwrap_err();
         assert!(
             error.starts_with(&format!("decompress {}: ", path.display())),
             "{error}"

@@ -10253,7 +10253,8 @@ fn main() -> ExitCode {
         // gzip-decompress: expand a gzip member stream with td's std-only reader.
         Some("gzip-decompress") if args.len() == 4 => {
             let (input, out_file) = (&args[2], &args[3]);
-            match gzip_file::decompress_file(Path::new(input))
+            let admission = td_engine::allocation::Alloc::UNLIMITED;
+            match gzip_file::decompress_file(&admission, Path::new(input))
                 .and_then(|bytes| std::fs::write(out_file, bytes).map_err(|e| e.to_string()))
             {
                 Ok(()) => ExitCode::SUCCESS,

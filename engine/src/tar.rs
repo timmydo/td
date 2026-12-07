@@ -8,7 +8,8 @@ pub fn extract_tar(tar: &Path, dest: &Path) -> Result<(), String> {
 }
 
 pub fn extract_tar_gz(tar_gz: &Path, dest: &Path) -> Result<(), String> {
-    let bytes = crate::gzip_file::decompress_file(tar_gz)?;
+    let admission = crate::allocation::Alloc::UNLIMITED;
+    let bytes = crate::gzip_file::decompress_file(&admission, tar_gz)?;
     let mut reader = Cursor::new(bytes);
     extract_tar_reader(&mut reader, &tar_gz.display().to_string(), dest)
 }

@@ -34,7 +34,9 @@ same block loop writes to either through one private `Output` trait, a
 consumed prefix are the whole buffer's.
 The caller passes the reservation policy through each decoder, including
 gzip member aggregation, output growth and Huffman tables. Engine source
-extraction passes `Alloc::UNLIMITED`; PNG passes its caller's reservation policy into
+extraction passes `Alloc::UNLIMITED`. The bounded gzip file reader uses the
+same policy for the initial input buffer, growth after stat, and decoding.
+PNG passes its caller's reservation policy into
 the raw reader. All raw-decoder buffers reserve fallibly before growth; fixed alphabets use
 stack arrays. The older String-returning entry points adapt these errors
 for existing callers and are outside the allocation-free error guarantee.
