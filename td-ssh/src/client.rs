@@ -1043,13 +1043,28 @@ pub fn signed_auth_data(
     algorithm: &str,
     blob: &[u8],
 ) -> Result<Vec<u8>> {
+    signed_auth_data_in(
+        &td_alloc::ScopedReservations,
+        session_id,
+        user,
+        algorithm,
+        blob,
+    )
+}
+pub(crate) fn signed_auth_data_in(
+    admission: &impl td_alloc::Reservations,
+    session_id: &[u8],
+    user: &str,
+    algorithm: &str,
+    blob: &[u8],
+) -> Result<Vec<u8>> {
     let capacity = [session_id.len(), user.len(), algorithm.len(), blob.len()]
         .into_iter()
         .fold(
             6 * 4 + 2 + "ssh-connection".len() + "publickey".len(),
             usize::saturating_add,
         );
-    let mut data = Writer::reserved(capacity)?;
+    let mut data = Writer::reserved_in(admission, capacity)?;
     data.string(session_id);
     data.u8(msg::USERAUTH_REQUEST);
     data.str(user).str("ssh-connection").str("publickey");

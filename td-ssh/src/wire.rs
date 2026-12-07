@@ -114,6 +114,15 @@ impl Writer {
         })
     }
 
+    pub(crate) fn reserved_in(
+        admission: &impl td_alloc::Reservations,
+        capacity: usize,
+    ) -> Result<Self> {
+        Ok(Self {
+            buf: td_alloc::with_capacity_in(admission, capacity)?,
+        })
+    }
+
     /// For what holds a secret: growing would leave the old copies behind, unwiped.
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
@@ -209,9 +218,15 @@ impl Writer {
 /// Secret bytes on the heap, wiped however their scope ends. Only what the vector
 /// holds now: a copy it left behind by growing is not, so what fills one is sized
 /// first (`Writer::with_capacity`).
+#[derive(Default)]
 pub struct Wiped(pub(crate) Vec<u8>);
 
 impl Wiped {
+    pub(crate) fn clear(&mut self) {
+        self.wipe();
+        self.0.clear();
+    }
+
     pub(crate) fn wipe(&mut self) {
         td_primitives::ct::zero(&mut self.0);
     }

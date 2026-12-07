@@ -907,7 +907,14 @@ pub fn ed25519_public_blob(key: &[u8; 32]) -> Vec<u8> {
 }
 
 pub fn ed25519_signature_blob(signature: &[u8; 64]) -> Result<Vec<u8>> {
-    let mut writer = Writer::reserved(8 + HOST_KEY_ALGORITHM.len() + signature.len())?;
+    ed25519_signature_blob_in(&td_alloc::ScopedReservations, signature)
+}
+pub(crate) fn ed25519_signature_blob_in(
+    admission: &impl td_alloc::Reservations,
+    signature: &[u8; 64],
+) -> Result<Vec<u8>> {
+    let mut writer =
+        Writer::reserved_in(admission, 8 + HOST_KEY_ALGORITHM.len() + signature.len())?;
     writer.str(HOST_KEY_ALGORITHM).string(signature);
     Ok(writer.into_vec())
 }

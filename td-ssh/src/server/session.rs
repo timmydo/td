@@ -46,6 +46,7 @@ const KEEPALIVE_REQUEST: &str = "keepalive@openssh.com";
 const MAX_WINDOW: u64 = u32::MAX as u64;
 
 struct SessionEnv {
+    admission: td_alloc::Alloc,
     random: RandomSource<File>,
     signer: UnixStream,
     host_blob: Vec<u8>,
@@ -57,7 +58,7 @@ impl KexEnvironment for SessionEnv {
     }
 
     fn host_key_blob(&mut self) -> Result<Vec<u8>> {
-        Ok(self.host_blob.clone())
+        Ok(td_alloc::copy_vec(&self.admission, &self.host_blob)?)
     }
 
     fn sign(
@@ -66,8 +67,11 @@ impl KexEnvironment for SessionEnv {
         transcript: &crate::kex::Transcript<'_>,
     ) -> Result<Vec<u8>> {
         ipc::write_sign_request(&mut self.signer, false, hash, transcript)?;
-        let reply = ipc::read_frame(&mut self.signer)?;
-        Ok(Reader::new(&reply).string()?.to_vec())
+        let reply = ipc::read_frame(&self.admission, &mut self.signer)?;
+        Ok(td_alloc::copy_vec(
+            &self.admission,
+            Reader::new(&reply).string()?,
+        )?)
     }
 
     fn check_host_key(&mut self, _blob: &[u8]) -> Result<()> {
@@ -97,15 +101,16 @@ fn refuse_root_grant(uid: u32) -> Result<()> {
 }
 
 fn run(single_user: bool) -> Result<()> {
+    let admission = td_alloc::Alloc::UNLIMITED;
     let socket = TcpStream::from(std::io::stdin().as_fd().try_clone_to_owned()?);
     let mut signer = UnixStream::from(std::io::stdout().as_fd().try_clone_to_owned()?);
     let mut status = credentials::open_status()?;
 
-    let frame = ipc::read_frame(&mut signer)?;
+    let frame = ipc::read_frame(&admission, &mut signer)?;
     let mut reader = Reader::new(&frame);
-    let state = TransportState::decode(&mut reader)?;
-    let grant = SessionGrant::decode(&mut reader)?;
-    let host_blob = reader.string()?.to_vec();
+    let state = TransportState::decode(&admission, &mut reader)?;
+    let grant = SessionGrant::decode(&admission, &mut reader)?;
+    let host_blob = td_alloc::copy_vec(&admission, reader.string()?)?;
     reader.finish()?;
     // It holds the first keys, which a rekey would otherwise leave behind here.
     drop(frame);
@@ -138,6 +143,7 @@ fn run(single_user: bool) -> Result<()> {
     );
     kex_engine.use_server_key(&host_blob)?;
     let env = SessionEnv {
+        admission,
         random,
         signer,
         host_blob,
@@ -1102,6 +1108,7 @@ mod tests {
                 crate::kex::ExchangeHash::Sha256([0; 32]),
             ),
             SessionEnv {
+                admission: td_alloc::Alloc::UNLIMITED,
                 random: RandomSource(File::open("/dev/urandom").unwrap()),
                 signer: UnixStream::pair().unwrap().0,
                 host_blob: Vec::new(),

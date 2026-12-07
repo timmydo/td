@@ -3,7 +3,7 @@
 
 use crate::error::{Error, Result};
 use crate::kex::Secret32;
-use crate::kex::{ed25519_signature_blob, HOST_KEY_ALGORITHM};
+use crate::kex::{ed25519_signature_blob_in, HOST_KEY_ALGORITHM};
 use crate::signature::{self, Material};
 use crate::wire::{Reader, Wiped, Writer};
 use td_encoding::{base64, from_base64};
@@ -459,14 +459,24 @@ impl PrivateKey {
         &self.public
     }
     pub fn sign_blob(&self, message: &[u8]) -> Result<Vec<u8>> {
+        self.sign_blob_in(&td_alloc::ScopedReservations, message)
+    }
+    pub(crate) fn sign_blob_in(
+        &self,
+        admission: &impl td_alloc::Reservations,
+        message: &[u8],
+    ) -> Result<Vec<u8>> {
         match &self.signing {
-            Signing::Ed25519(ed) => ed25519_signature_blob(
+            Signing::Ed25519(ed) => ed25519_signature_blob_in(
+                admission,
                 &ed.sign(message)
                     .map_err(|_| Error::refused("Ed25519 signing was refused"))?,
             ),
-            Signing::CompositeEd448(ed) => signature::ed448_sign(&self.seed.0, &ed.0, message),
+            Signing::CompositeEd448(ed) => {
+                signature::ed448_sign(admission, &self.seed.0, &ed.0, message)
+            }
             Signing::Composite(scalar) => {
-                signature::composite_sign(&self.seed.0, &scalar.0, message)
+                signature::composite_sign(admission, &self.seed.0, &scalar.0, message)
             }
         }
     }
@@ -555,6 +565,29 @@ mod tests {
     /// A real OpenSSH_10.3p1 `ssh-keygen -a 2 -Z aes256-ctr` file, comment `td-ssh fixture`
     /// and passphrase `hunter2`: a test fixture, not a real identity.
     const ENCRYPTED_FIXTURE: &str = include_str!("../tests/fixtures/protected_ed25519");
+
+    #[test]
+    fn composite_signatures_use_the_callers_allowance() {
+        for key in [
+            PrivateKey::composite(&[5; 32], Scalar([0x81; 48]), "").unwrap(),
+            PrivateKey::composite_ed448(&[5; 32], EdSeed([6; 57]), "").unwrap(),
+        ] {
+            let blob = key.public().blob().unwrap();
+            td_alloc::with_reservation_limit(0, || {
+                let zero = td_alloc::Alloc::new(0);
+                assert!(
+                    matches!(Material::parse_in(&zero,&blob),Err(Error::Io(e)) if e.kind()==std::io::ErrorKind::OutOfMemory)
+                );
+                assert!(
+                    matches!(key.sign_blob_in(&zero,b"data"),Err(Error::Io(e)) if e.kind()==std::io::ErrorKind::OutOfMemory)
+                );
+                let policy = td_alloc::Alloc::new(2);
+                let material = Material::parse_in(&policy, &blob).unwrap();
+                let signature = key.sign_blob_in(&policy, b"data").unwrap();
+                material.verify(b"data", &signature).unwrap();
+            });
+        }
+    }
 
     #[test]
     fn ed448_composite_matches_rfc10073_appendix_e() {

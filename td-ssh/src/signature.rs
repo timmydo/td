@@ -118,6 +118,9 @@ fn ed448_representative(message: &[u8]) -> [u8; 127] {
 
 impl Material {
     pub fn parse(blob: &[u8]) -> Result<Self> {
+        Self::parse_in(&td_alloc::ScopedReservations, blob)
+    }
+    pub(crate) fn parse_in(admission: &impl td_alloc::Reservations, blob: &[u8]) -> Result<Self> {
         let mut r = Reader::new(blob);
         match r.str()? {
             HOST_KEY_ALGORITHM => Ok(Self::Ed25519(parse_ed25519_public(blob)?)),
@@ -128,18 +131,20 @@ impl Material {
                 if point.first() != Some(&4) || p384::uncompressed(point).is_err() {
                     return Err(malformed());
                 }
-                Ok(Self::Composite(td_alloc::copy(raw).map_err(|_| {
-                    std::io::Error::from(std::io::ErrorKind::OutOfMemory)
-                })?))
+                Ok(Self::Composite(
+                    td_alloc::copy_vec(admission, raw)
+                        .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?,
+                ))
             }
             ED448 => {
                 let raw = r.string()?;
                 r.finish()?;
                 let (_, ed) = ed448_components(raw)?;
                 ed448::validate_public(ed).map_err(|_| malformed())?;
-                Ok(Self::CompositeEd448(td_alloc::copy(raw).map_err(|_| {
-                    std::io::Error::from(std::io::ErrorKind::OutOfMemory)
-                })?))
+                Ok(Self::CompositeEd448(
+                    td_alloc::copy_vec(admission, raw)
+                        .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?,
+                ))
             }
             _ => Err(Error::protocol("unsupported public key algorithm")),
         }
@@ -158,7 +163,10 @@ impl Material {
         }
     }
     pub fn blob(&self) -> Result<Vec<u8>> {
-        let mut w = Writer::reserved(8 + self.algorithm().len() + self.raw().len())?;
+        self.blob_in(&td_alloc::ScopedReservations)
+    }
+    pub(crate) fn blob_in(&self, admission: &impl td_alloc::Reservations) -> Result<Vec<u8>> {
+        let mut w = Writer::reserved_in(admission, 8 + self.algorithm().len() + self.raw().len())?;
         w.str(self.algorithm()).string(self.raw());
         Ok(w.into_vec())
     }
@@ -226,6 +234,7 @@ pub(crate) fn composite_public(seed: &[u8; 32], scalar: &[u8; 48]) -> Result<Mat
 }
 
 pub(crate) fn composite_sign(
+    admission: &impl td_alloc::Reservations,
     seed: &[u8; 32],
     scalar: &[u8; 48],
     message: &[u8],
@@ -235,7 +244,7 @@ pub(crate) fn composite_sign(
     let (r, s) = ec.sign_sha384(&m).map_err(|_| malformed())?;
     let mut ml_sig = [0; mldsa87::SIGNATURE_LEN];
     mldsa87::sign(seed, LABEL, &m, &mut ml_sig).map_err(|_| malformed())?;
-    let mut outer = Writer::reserved(8 + HYBRID.len() + ml_sig.len() + 2 * (4 + 49))?;
+    let mut outer = Writer::reserved_in(admission, 8 + HYBRID.len() + ml_sig.len() + 2 * (4 + 49))?;
     outer.str(HYBRID).nested(|sig| {
         sig.raw(&ml_sig).mpint(&r).mpint(&s);
     });
@@ -251,12 +260,17 @@ pub(crate) fn ed448_public(seed: &[u8; 32], ed_seed: &[u8; 57]) -> Result<Materi
     Ok(Material::CompositeEd448(w.into_vec()))
 }
 
-pub(crate) fn ed448_sign(seed: &[u8; 32], ed_seed: &[u8; 57], message: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn ed448_sign(
+    admission: &impl td_alloc::Reservations,
+    seed: &[u8; 32],
+    ed_seed: &[u8; 57],
+    message: &[u8],
+) -> Result<Vec<u8>> {
     let m = ed448_representative(message);
     let mut ml = [0; mldsa87::SIGNATURE_LEN];
     mldsa87::sign(seed, ED448_LABEL, &m, &mut ml).map_err(|_| malformed())?;
     let ed = ed448::sign(ed_seed, &m);
-    let mut w = Writer::reserved(8 + ED448.len() + ml.len() + ed.len())?;
+    let mut w = Writer::reserved_in(admission, 8 + ED448.len() + ml.len() + ed.len())?;
     w.str(ED448).nested(|sig| {
         sig.raw(&ml).raw(&ed);
     });

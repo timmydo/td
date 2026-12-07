@@ -388,7 +388,11 @@ fn secrets_are_wiped_and_identities_dropped_after_authentication() {
         // Ed25519 blob carries, and the public SHA-512 exchange hash.
         let allowed = match name {
             "packet.rs" => 4,
-            "kex.rs" => 3,
+            "kex.rs" => {
+                assert!(text.contains("fned25519_signature_blob(signature:&[u8;64])"));
+                assert!(text.contains("fned25519_signature_blob_in(admission:&impltd_alloc::Reservations,signature:&[u8;64],)"));
+                4
+            }
             _ => 0,
         };
         assert_eq!(arrays, allowed, "{name}");
@@ -422,11 +426,17 @@ fn secrets_are_wiped_and_identities_dropped_after_authentication() {
         "server/ipc.rs",
     ))));
     assert!(ipc.contains("->Result<Wiped>{"));
-    assert!(ipc.contains("fnframe_writer()->Writer{Writer::with_capacity(MAX_FRAME)}"));
+    assert!(ipc.contains("fnframe_writer(admission:&td_alloc::Alloc)->Result<Writer>{Writer::reserved_in(admission,MAX_FRAME)}"));
     let write = body(&ipc, "write_frame<W:Write>");
     assert!(write.contains("stream.write_all(payload)?;"), "{write}");
     let read = body(&ipc, "read_frame<R:Read>");
-    for frame in [write, read] {
+    let fill = body(&ipc, "fill_frame<R:Read>");
+    assert!(fill.contains("payload.clear();letmutlength=[0u8;4];stream.read_exact(&mutlength)?;"));
+    assert!(fill.contains("td_alloc::resize_in(admission,&mutpayload.0,length,0)?;"));
+    assert!(
+        ipc.contains("lethash=hybrid_hash(admission,stream,host_blob,field);field.clear();hash")
+    );
+    for frame in [write, read, fill] {
         for copy in ["Writer", "extend", "clone", "to_vec", "Vec::"] {
             assert!(!frame.contains(copy), "{copy}: {frame}");
         }
@@ -437,13 +447,15 @@ fn secrets_are_wiped_and_identities_dropped_after_authentication() {
         "implDropforTransportKey{fndrop(&mutself){td_primitives::ct::zero(self.0.as_mut_slice());}}"
     ));
     assert!(squeeze(&wire).contains("implDropforWiped{fndrop(&mutself){self.wipe();}}"));
+    assert!(squeeze(&wire).contains("fnclear(&mutself){self.wipe();self.0.clear();}"));
     assert!(squeeze(&wire).contains("fnwipe(&mutself){td_primitives::ct::zero(&mutself.0);}"));
     for name in ["server/preauth.rs", "server/monitor.rs"] {
         let text = squeeze(production(&strip_comments(&source(&tree.rs, name))));
         let encoded = text.split("state.encode(&mutframe);").count() - 1;
         assert_eq!(encoded, 1, "{name}");
         assert_eq!(
-            text.matches("letmutframe=ipc::frame_writer();").count(),
+            text.matches("letmutframe=ipc::frame_writer(&admission)?;")
+                .count(),
             1,
             "{name}"
         );

@@ -20,6 +20,7 @@ use std::mem::ManuallyDrop;
 use std::os::fd::AsFd;
 
 struct WorkerEnv<'a> {
+    admission: &'a td_alloc::Alloc,
     random: RandomSource<&'a File>,
     monitor: &'a File,
     host_key: Vec<u8>,
@@ -31,7 +32,7 @@ impl KexEnvironment for WorkerEnv<'_> {
     }
 
     fn host_key_blob(&mut self) -> Result<Vec<u8>> {
-        Ok(self.host_key.clone())
+        Ok(td_alloc::copy_vec(self.admission, &self.host_key)?)
     }
 
     fn sign(
@@ -40,12 +41,12 @@ impl KexEnvironment for WorkerEnv<'_> {
         transcript: &crate::kex::Transcript<'_>,
     ) -> Result<Vec<u8>> {
         ipc::write_sign_request(&mut self.monitor, true, hash, transcript)?;
-        let reply = ipc::read_frame(&mut self.monitor)?;
+        let reply = ipc::read_frame(self.admission, &mut self.monitor)?;
         let mut reader = Reader::new(&reply);
         if reader.u8()? != ipc::MONITOR_SIGNATURE {
             return Err(Error::protocol("the monitor refused to sign"));
         }
-        Ok(reader.string()?.to_vec())
+        Ok(td_alloc::copy_vec(self.admission, reader.string()?)?)
     }
 
     fn check_host_key(&mut self, _blob: &[u8]) -> Result<()> {
@@ -76,6 +77,7 @@ fn setup_and_run(drop_identity: bool) -> Result<()> {
     // Closed by the process ending and never before: a debug build of std checks a
     // descriptor with `fcntl` as it drops, which the filter would answer with
     // SIGSYS before a failure could be logged.
+    let admission = td_alloc::Alloc::UNLIMITED;
     let socket = ManuallyDrop::new(duplicate(std::io::stdin())?);
     let socket_writer = ManuallyDrop::new(socket.try_clone()?);
     let monitor = ManuallyDrop::new(duplicate(std::io::stdout())?);
@@ -84,15 +86,16 @@ fn setup_and_run(drop_identity: bool) -> Result<()> {
     jail::enter(status, drop_identity).map_err(Error::refused)?;
 
     let mut monitor_reader: &File = &monitor;
-    let init = ipc::read_frame(&mut monitor_reader)?;
+    let init = ipc::read_frame(&admission, &mut monitor_reader)?;
     let mut reader = Reader::new(&init);
     if reader.u8()? != ipc::MONITOR_INIT {
         return Err(Error::protocol("unexpected first frame from the monitor"));
     }
-    let host_key = reader.string()?.to_vec();
+    let host_key = td_alloc::copy_vec(&admission, reader.string()?)?;
 
     let client_version = exchange_versions(&mut &*socket, false)?;
     let mut env = WorkerEnv {
+        admission: &admission,
         random: RandomSource(&*random),
         monitor: &monitor,
         host_key,
@@ -112,7 +115,12 @@ fn setup_and_run(drop_identity: bool) -> Result<()> {
         &mut kex_engine,
         &mut env,
     )?;
-    userauth(&mut packet_reader, &mut packet_writer, env.monitor)?;
+    userauth(
+        &admission,
+        &mut packet_reader,
+        &mut packet_writer,
+        env.monitor,
+    )?;
 
     let state = TransportState {
         client_version,
@@ -126,7 +134,7 @@ fn setup_and_run(drop_identity: bool) -> Result<()> {
         tx: packet_writer.counters(),
         rx: packet_reader.counters(),
     };
-    let mut frame = ipc::frame_writer();
+    let mut frame = ipc::frame_writer(&admission)?;
     frame.u8(ipc::WORKER_AUTHENTICATED);
     state.encode(&mut frame);
     ipc::write_frame(&mut monitor_reader, &frame.into_wiped())?;
@@ -142,13 +150,16 @@ fn failure(writer: &mut PacketWriter<&File>) -> Result<()> {
 /// Asks the monitor one question. True means yes; a too-many answer ends the
 /// connection with the same word OpenSSH's clients show.
 fn ask_monitor(
+    admission: &td_alloc::Alloc,
     mut monitor: &File,
     writer: &mut PacketWriter<&File>,
-    request: &[u8],
+    tag: u8,
+    fields: &[&[u8]],
+    reply: &mut crate::wire::Wiped,
 ) -> Result<bool> {
-    ipc::write_frame(&mut monitor, request)?;
-    let reply = ipc::read_frame(&mut monitor)?;
-    let mut reader = Reader::new(&reply);
+    ipc::write_strings(&mut monitor, Some(tag), fields)?;
+    ipc::fill_frame(admission, &mut monitor, reply)?;
+    let mut reader = Reader::new(reply);
     match reader.u8()? {
         ipc::MONITOR_ANSWER => reader.bool(),
         ipc::MONITOR_TOO_MANY => {
@@ -166,10 +177,12 @@ fn ask_monitor(
 /// The `ssh-userauth` service: only `none`, as the method probe, and `publickey`.
 /// Returns once the monitor has accepted and the client has been told.
 fn userauth(
+    admission: &td_alloc::Alloc,
     reader: &mut PacketReader<&File>,
     writer: &mut PacketWriter<&File>,
     monitor: &File,
 ) -> Result<()> {
+    let mut answer = crate::wire::Wiped::default();
     let mut service_requested = false;
     loop {
         let payload = reader.read_packet()?;
@@ -198,25 +211,39 @@ fn userauth(
                 let has_signature = message.bool()?;
                 let algorithm = message.str()?;
                 let key = message.string()?;
-                if !crate::signature::Material::parse(key)
-                    .is_ok_and(|material| material.algorithm() == algorithm)
-                {
-                    failure(writer)?;
-                    continue;
+                match crate::signature::Material::parse_in(admission, key) {
+                    Ok(material) if material.algorithm() == algorithm => {}
+                    Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::OutOfMemory => {
+                        return Err(Error::Io(error));
+                    }
+                    _ => {
+                        failure(writer)?;
+                        continue;
+                    }
                 }
                 if has_signature {
                     let signature = message.string()?;
-                    let mut request = Writer::message(ipc::WORKER_AUTHENTICATE);
-                    request.str(user).string(key).string(signature);
-                    if ask_monitor(monitor, writer, request.as_slice())? {
+                    if ask_monitor(
+                        admission,
+                        monitor,
+                        writer,
+                        ipc::WORKER_AUTHENTICATE,
+                        &[user.as_bytes(), key, signature],
+                        &mut answer,
+                    )? {
                         writer.write_packet(&[msg::USERAUTH_SUCCESS])?;
                         return Ok(());
                     }
                     failure(writer)?;
                 } else {
-                    let mut request = Writer::message(ipc::WORKER_KEY_ACCEPTABLE);
-                    request.str(user).string(key);
-                    if ask_monitor(monitor, writer, request.as_slice())? {
+                    if ask_monitor(
+                        admission,
+                        monitor,
+                        writer,
+                        ipc::WORKER_KEY_ACCEPTABLE,
+                        &[user.as_bytes(), key],
+                        &mut answer,
+                    )? {
                         let mut ok = Writer::message(msg::USERAUTH_PK_OK);
                         ok.str(algorithm).string(key);
                         writer.write_packet(ok.as_slice())?;

@@ -8,11 +8,11 @@ use super::config::ServerConfig;
 use super::ipc::{self, SessionGrant, TransportState};
 use super::keys;
 use super::log;
-use crate::client::signed_auth_data;
+use crate::client::signed_auth_data_in;
 use crate::error::{Error, Result};
 use crate::keyfile::{fingerprint_of_blob, PrivateKey};
 use crate::signature::Material;
-use crate::wire::{Reader, Writer};
+use crate::wire::Reader;
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::os::fd::{AsFd, OwnedFd};
@@ -67,6 +67,7 @@ fn spawn_stage(mut command: Command, socket: OwnedFd, stream: UnixStream) -> Res
 }
 
 fn run(args: &MonitorArgs<'_>) -> Result<()> {
+    let admission = td_alloc::Alloc::UNLIMITED;
     // Standard descriptors are this stage's whole interface: the socket on 0,
     // the listener's status pipe on 1, logging on 2.
     let stdin_fd = std::io::stdin().as_fd().try_clone_to_owned()?;
@@ -96,10 +97,8 @@ fn run(args: &MonitorArgs<'_>) -> Result<()> {
         worker_end,
     )?;
 
-    let host_blob = host_key.public().blob()?;
-    let mut init = Writer::message(ipc::MONITOR_INIT);
-    init.string(&host_blob);
-    ipc::write_frame(&mut worker_stream, init.as_slice())?;
+    let host_blob = host_key.public().key.blob_in(&admission)?;
+    ipc::write_strings(&mut worker_stream, Some(ipc::MONITOR_INIT), &[&host_blob])?;
 
     let mut decisions = Decisions {
         config: &config,
@@ -113,7 +112,7 @@ fn run(args: &MonitorArgs<'_>) -> Result<()> {
         exhausted: false,
         authenticated: None,
     };
-    let outcome = serve_worker(&mut worker_stream, &mut decisions, deadline);
+    let outcome = serve_worker(&admission, &mut worker_stream, &mut decisions, deadline);
     let authenticated = match outcome {
         Ok(state) => state,
         Err(error) => {
@@ -176,7 +175,7 @@ fn run(args: &MonitorArgs<'_>) -> Result<()> {
     single_user_args(&mut session_command, args.single_user.as_ref());
     spawn_stage(session_command, OwnedFd::from(socket), session_end)?;
 
-    let mut frame = ipc::frame_writer();
+    let mut frame = ipc::frame_writer(&admission)?;
     state.encode(&mut frame);
     // Wiped here, not left to the exec that ends this process's memory.
     drop(state);
@@ -263,25 +262,34 @@ impl Decisions<'_> {
         self.failures >= self.config.max_auth_tries
     }
 
-    fn answer(&mut self, ok: bool) -> Vec<u8> {
-        if !ok && self.refuse() {
-            return vec![ipc::MONITOR_TOO_MANY];
+    fn answer(&mut self, ok: bool) -> &'static [u8] {
+        if ok {
+            &[ipc::MONITOR_ANSWER, 1]
+        } else if self.refuse() {
+            &[ipc::MONITOR_TOO_MANY]
+        } else {
+            &[ipc::MONITOR_ANSWER, 0]
         }
-        let mut reply = Writer::message(ipc::MONITOR_ANSWER);
-        reply.bool(ok);
-        reply.into_vec()
     }
 
-    fn on_key_acceptable(&mut self, reader: &mut Reader<'_>) -> Result<Vec<u8>> {
+    fn on_key_acceptable(
+        &mut self,
+        admission: &td_alloc::Alloc,
+        reader: &mut Reader<'_>,
+    ) -> Result<&'static [u8]> {
         let user = reader.str()?;
         let blob = reader.string()?;
         reader.finish()?;
-        let key = Material::parse(blob)?;
+        let key = Material::parse_in(admission, blob)?;
         let ok = evaluate(self, user, &key).is_some();
         Ok(self.answer(ok))
     }
 
-    fn on_authenticate(&mut self, reader: &mut Reader<'_>) -> Result<Vec<u8>> {
+    fn on_authenticate(
+        &mut self,
+        admission: &td_alloc::Alloc,
+        reader: &mut Reader<'_>,
+    ) -> Result<&'static [u8]> {
         let user = reader.str()?;
         let blob = reader.string()?;
         let signature = reader.string()?;
@@ -289,10 +297,10 @@ impl Decisions<'_> {
         let session_id = self
             .session_id
             .ok_or_else(|| Error::protocol("authentication before key exchange"))?;
-        let key = Material::parse(blob)?;
+        let key = Material::parse_in(admission, blob)?;
         // The signed bytes are rebuilt here: the worker supplies none of them
         // but the fields the signature must then cover.
-        let signed = signed_auth_data(&session_id, user, key.algorithm(), blob)?;
+        let signed = signed_auth_data_in(admission, &session_id, user, key.algorithm(), blob)?;
         if key.verify(&signed, signature).is_err() {
             log::line(format_args!(
                 "td-sshd: bad signature for {user:?} from {}",
@@ -305,7 +313,7 @@ impl Decisions<'_> {
                 self.authenticated = Some((
                     account,
                     AcceptedKey {
-                        key_blob: blob.to_vec(),
+                        key_blob: td_alloc::copy_vec(admission, blob)?,
                         grant,
                     },
                 ));
@@ -319,15 +327,18 @@ impl Decisions<'_> {
 type Authenticated = (TransportState, Account, AcceptedKey);
 
 fn serve_worker(
+    admission: &td_alloc::Alloc,
     worker: &mut UnixStream,
     decisions: &mut Decisions<'_>,
     deadline: Instant,
 ) -> Result<Authenticated> {
+    let mut frame = crate::wire::Wiped::default();
+    let mut field = crate::wire::Wiped::default();
     loop {
         // The one absolute deadline holds for the whole frame: neither staying busy
         // nor sending it a byte at a time can extend it.
         let mut bounded = ipc::UntilDeadline::new(worker, deadline);
-        let frame = ipc::read_frame(&mut bounded).map_err(|error| match error {
+        ipc::fill_frame(admission, &mut bounded, &mut frame).map_err(|error| match error {
             Error::Io(io) if ipc::is_timeout(&io) => Error::refused("login grace time expired"),
             other => other,
         })?;
@@ -338,13 +349,18 @@ fn serve_worker(
                 if decisions.session_id.is_some() {
                     return Err(Error::protocol("a second signature request"));
                 }
-                let host_blob = decisions.host_key.public().blob()?;
-                let hash = ipc::read_sign_hash(&mut reader, &mut bounded, &host_blob)?;
+                let host_blob = decisions.host_key.public().key.blob_in(admission)?;
+                let hash = ipc::read_sign_hash(
+                    admission,
+                    &mut reader,
+                    &mut bounded,
+                    &host_blob,
+                    &mut field,
+                )?;
                 decisions.session_id = Some(hash);
-                let signature = decisions.host_key.sign_blob(&hash)?;
-                let mut reply = Writer::message(ipc::MONITOR_SIGNATURE);
-                reply.string(&signature);
-                reply.into_vec()
+                let signature = decisions.host_key.sign_blob_in(admission, &hash)?;
+                ipc::write_strings(worker, Some(ipc::MONITOR_SIGNATURE), &[&signature])?;
+                continue;
             }
             ipc::WORKER_KEY_ACCEPTABLE | ipc::WORKER_AUTHENTICATE => {
                 if decisions.authenticated.is_some() {
@@ -352,11 +368,11 @@ fn serve_worker(
                 }
                 decisions.queries = decisions.queries.saturating_add(1);
                 if decisions.queries > MAX_QUERIES {
-                    vec![ipc::MONITOR_TOO_MANY]
+                    &[ipc::MONITOR_TOO_MANY][..]
                 } else if kind == ipc::WORKER_KEY_ACCEPTABLE {
-                    decisions.on_key_acceptable(&mut reader)?
+                    decisions.on_key_acceptable(admission, &mut reader)?
                 } else {
-                    decisions.on_authenticate(&mut reader)?
+                    decisions.on_authenticate(admission, &mut reader)?
                 }
             }
             ipc::WORKER_AUTHENTICATED => {
@@ -364,7 +380,7 @@ fn serve_worker(
                     .authenticated
                     .take()
                     .ok_or_else(|| Error::protocol("no authentication succeeded"))?;
-                let state = TransportState::decode(&mut reader)?;
+                let state = TransportState::decode(admission, &mut reader)?;
                 reader.finish()?;
                 if Some(state.session_id) != decisions.session_id {
                     return Err(Error::protocol("transport state names another session"));
@@ -373,7 +389,7 @@ fn serve_worker(
             }
             other => return Err(Error::protocol(format!("unknown worker request {other}"))),
         };
-        ipc::write_frame(worker, &reply)?;
+        ipc::write_frame(worker, reply)?;
         // No further question gets an answer, whatever the worker sends next.
         if reply.first() == Some(&ipc::MONITOR_TOO_MANY) {
             decisions.exhausted = true;
@@ -441,9 +457,12 @@ fn report_death(status: Option<ExitStatus>, peer: SocketAddr) {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use super::*;
+    use crate::client::signed_auth_data;
     use crate::kex;
     use crate::keyfile::PublicKey;
+    use crate::wire::Writer;
 
     #[test]
     fn only_a_signal_is_an_abnormal_death() {
@@ -545,7 +564,7 @@ mod tests {
 
     fn ask(worker: &mut UnixStream, request: &Writer) -> Result<Vec<u8>> {
         ipc::write_frame(worker, request.as_slice())?;
-        Ok(ipc::read_frame(worker)?.to_vec())
+        Ok(ipc::read_frame(&UNLIMITED, worker)?.to_vec())
     }
 
     fn query(user: &str, key: &[u8; 32]) -> Writer {
@@ -575,7 +594,7 @@ mod tests {
         std::thread::scope(|scope| {
             let served = scope.spawn(move || {
                 let mut decisions = fixture.decisions(deadline);
-                let outcome = serve_worker(&mut monitor, &mut decisions, deadline);
+                let outcome = serve_worker(&UNLIMITED, &mut monitor, &mut decisions, deadline);
                 (outcome.is_err(), decisions.exhausted)
             });
             let mut sign = Writer::message(ipc::WORKER_SIGN);
@@ -592,7 +611,7 @@ mod tests {
             let request = signed(fixture, &session_id);
             let late = ipc::write_frame(&mut worker, request.as_slice());
             assert_eq!(served.join().unwrap(), (true, true));
-            assert!(late.is_err() || ipc::read_frame(&mut worker).is_err());
+            assert!(late.is_err() || ipc::read_frame(&UNLIMITED, &mut worker).is_err());
         });
     }
 
@@ -608,7 +627,11 @@ mod tests {
         std::thread::scope(|scope| {
             let served = scope.spawn(move || {
                 let mut decisions = fixture.decisions(deadline);
-                let _ = serve_worker(&mut monitor, &mut decisions, deadline);
+                td_alloc::with_reservation_limit(0, || {
+                    let policy = td_alloc::Alloc::new(7);
+                    let result = serve_worker(&policy, &mut monitor, &mut decisions, deadline);
+                    assert!(matches!(result, Err(Error::Io(e)) if e.kind()==std::io::ErrorKind::UnexpectedEof));
+                });
                 decisions.authenticated.is_some()
             });
             let mut sign = Writer::message(ipc::WORKER_SIGN);
@@ -624,6 +647,56 @@ mod tests {
     }
 
     #[test]
+    fn monitor_handoff_uses_one_finite_allowance() {
+        let fixture = fixture();
+        let id = [3; 32];
+        let mut sign = Writer::message(ipc::WORKER_SIGN);
+        sign.string(&id);
+        let auth = signed(&fixture, &id);
+        let state = TransportState {
+            session_id: crate::kex::ExchangeHash::Sha256(id),
+            client_version: "SSH-2.0-test".into(),
+            tx_key: crate::packet::TransportKey::from_slice(&[1; 64]).unwrap(),
+            rx_key: crate::packet::TransportKey::from_slice(&[2; 64]).unwrap(),
+            tx: Default::default(),
+            rx: Default::default(),
+        };
+        let mut handoff = Writer::message(ipc::WORKER_AUTHENTICATED);
+        state.encode(&mut handoff);
+        let run = |policy: &td_alloc::Alloc| {
+            let (mut peer, mut monitor) = UnixStream::pair().unwrap();
+            for frame in [&sign, &auth, &handoff] {
+                ipc::write_frame(&mut peer, frame.as_slice()).unwrap();
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut decisions = fixture.decisions(deadline);
+            let result = td_alloc::with_reservation_limit(0, || {
+                serve_worker(policy, &mut monitor, &mut decisions, deadline)
+            });
+            assert!(!decisions.exhausted);
+            result
+        };
+        let mut success = false;
+        for n in 0..16 {
+            match run(&td_alloc::Alloc::new(n)) {
+                Ok((decoded, _, _)) => {
+                    assert_eq!(decoded, state);
+                    success = true;
+                    break;
+                }
+                Err(Error::Io(error)) => assert_eq!(
+                    error.kind(),
+                    std::io::ErrorKind::OutOfMemory,
+                    "allowance {n}"
+                ),
+                Err(error) => assert!(matches!(error, Error::Io(_)), "unexpected {error} at {n}"),
+            }
+        }
+        assert!(success);
+        assert_eq!(run(&UNLIMITED).unwrap().0, state);
+    }
+
+    #[test]
     fn a_worker_dribbling_a_frame_cannot_extend_the_grace_time() {
         let fixture = fixture();
         let (mut worker, mut monitor) = UnixStream::pair().unwrap();
@@ -633,7 +706,7 @@ mod tests {
         std::thread::scope(|scope| {
             let served = scope.spawn(move || {
                 let mut decisions = fixture.decisions(deadline);
-                let outcome = serve_worker(&mut monitor, &mut decisions, deadline);
+                let outcome = serve_worker(&UNLIMITED, &mut monitor, &mut decisions, deadline);
                 (outcome.is_err(), start.elapsed())
             });
             for byte in [0u8, 0, 1, 0].into_iter().chain([1; 200]) {
