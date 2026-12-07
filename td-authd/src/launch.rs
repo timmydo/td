@@ -2,6 +2,7 @@
 
 use crate::channel::Channel;
 use crate::inspection::Inspection;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -10,6 +11,24 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+pub(crate) type ReplyFrame = [u8; crate::channel::MAX_MESSAGE];
+
+pub(crate) fn encode_reply(
+    frame: &mut ReplyFrame,
+    write: impl FnOnce(&mut &mut [u8]) -> std::io::Result<()>,
+) -> &[u8] {
+    let mut rest = frame.as_mut_slice();
+    if write(&mut rest).is_err() {
+        return &[0xff, 2];
+    }
+    let remaining = rest.len();
+    frame
+        .len()
+        .checked_sub(remaining)
+        .and_then(|used| frame.get(..used))
+        .unwrap_or(&[0xff, 2])
+}
 
 const LIMIT: usize = 16;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -111,7 +130,7 @@ impl Config {
     /// The credential helper's command for a human program, or for
     /// td-software opened at an application, which terminal-exec checks
     /// again.
-    fn terminal(&self, generation: &str, handle: u64, launch: &Launch) -> Command {
+    fn terminal(&self, generation: &str, handle: u64, launch: &Launch<'_>) -> Command {
         let mut command = Command::new("/bin/td-login");
         command.args([
             "exec-as",
@@ -551,13 +570,13 @@ enum Request {
 /// What a start runs: a fixed program, or td-software opened at an
 /// application, so only td-software can carry a selection.
 #[derive(Debug, PartialEq, Eq)]
-enum Launch {
+enum Launch<'a> {
     Fixed(Program),
-    SandboxAt(String),
-    SoftwareAt(String),
+    SandboxAt(&'a str),
+    SoftwareAt(&'a str),
 }
 
-impl Launch {
+impl Launch<'_> {
     fn program(&self) -> Program {
         match self {
             Self::Fixed(program) => *program,
@@ -1092,8 +1111,10 @@ impl Launches {
         if std::fs::symlink_metadata(LIVE_MEDIUM).is_ok() {
             return Ok(false);
         }
-        let path = crate::text(format_args!("/proc/{pid}"))?;
-        let Ok(directory) = File::open(&path) else {
+        let mut path_storage = [0; 16];
+        let path = crate::allocation::format_into(&mut path_storage, format_args!("/proc/{pid}"))
+            .map_err(|_| String::new())?;
+        let Ok(directory) = File::open(path) else {
             return Ok(false);
         };
         if directory.metadata().ok().is_none_or(|m| m.ino() != inode) {
@@ -1102,14 +1123,18 @@ impl Launches {
         if self.stopping.is_some() {
             return Ok(false);
         }
-        let pid = crate::text(format_args!("{pid}"))?;
-        let inode = crate::text(format_args!("{inode}"))?;
+        let mut pid_storage = [0; 10];
+        let mut inode_storage = [0; 20];
+        let pid = crate::allocation::format_into(&mut pid_storage, format_args!("{pid}"))
+            .map_err(|_| String::new())?;
+        let inode = crate::allocation::format_into(&mut inode_storage, format_args!("{inode}"))
+            .map_err(|_| String::new())?;
         let command = if let Some(name) = name {
             if self.registered(name) != Some(true) {
                 return Ok(false);
             }
             let mut command = Command::new("/bin/td-svc");
-            command.args(["stop-instance", name, &pid, &inode]);
+            command.args(["stop-instance", name, pid, inode]);
             command
         } else {
             let mut command = Command::new("/bin/td-login");
@@ -1119,8 +1144,8 @@ impl Launches {
                 "--",
                 "/bin/td-taskmgr",
                 "--force-quit-peer",
-                &pid,
-                &inode,
+                pid,
+                inode,
             ]);
             command
         };
@@ -1135,7 +1160,12 @@ impl Launches {
             .is_some())
     }
 
-    fn answer(&mut self, config: &Config, request: Request) -> Result<Vec<u8>, String> {
+    fn answer_into<'a>(
+        &mut self,
+        config: &Config,
+        request: Request,
+        frame: &'a mut ReplyFrame,
+    ) -> Result<Cow<'a, [u8]>, String> {
         self.reap_supervised();
         if self
             .stopping
@@ -1159,13 +1189,16 @@ impl Launches {
                 application,
             } => {
                 let stopped = self.force_quit(config, pid, inode, application.as_deref())?;
-                crate::allocation::copy(if stopped { &[0xb3] } else { &[0xff, 2] })
-                    .map_err(crate::refused)
+                Ok(Cow::Borrowed(if stopped { &[0xb3] } else { &[0xff, 2] }))
             }
-            Request::Software(request) => Ok(self.software.answer(config.owner, request)),
+            Request::Software(request) => Ok(Cow::Borrowed(self.software.answer_into(
+                config.owner,
+                request,
+                frame,
+            ))),
             Request::Sandboxes => {
                 if self.sandbox_reader.is_some() {
-                    return crate::allocation::copy(&[0xff, 2]).map_err(crate::refused);
+                    return Ok(Cow::Borrowed(&[0xff, 2]));
                 }
                 let mut command = Command::new("/bin/td-login");
                 command.args([
@@ -1179,11 +1212,12 @@ impl Launches {
                 self.sandbox_reader = Inspection::printing(command, bound, CHECK_TIMEOUT).ok();
                 let bytes = self.sandbox_reader.as_mut().and_then(Inspection::wait);
                 let Some(bytes) = bytes.filter(|bytes| bytes.len() % 2 == 0) else {
-                    return crate::allocation::copy(&[0xff, 2]).map_err(crate::refused);
+                    return Ok(Cow::Borrowed(&[0xff, 2]));
                 };
-                let mut reply = crate::allocation::copy(&[0xb1]).map_err(crate::refused)?;
-                crate::allocation::extend_from_slice(&mut reply, &bytes).map_err(crate::refused)?;
-                Ok(reply)
+                Ok(Cow::Borrowed(encode_reply(frame, |out| {
+                    out.write_all(&[0xb1])?;
+                    out.write_all(&bytes)
+                })))
             }
             Request::SandboxAt(offset) => {
                 use crate::workload_accounts::{self as accounts, Kind};
@@ -1194,66 +1228,73 @@ impl Launches {
                     .ok()
                     .and_then(|l| l.name(Kind::Sandbox, uid))
                 else {
-                    return crate::allocation::copy(&[0xff, 2]).map_err(crate::refused);
+                    return Ok(Cow::Borrowed(&[0xff, 2]));
                 };
-                self.start(config, &Launch::SandboxAt(crate::owned(name)?))
+                self.start(config, &Launch::SandboxAt(name), frame)
             }
-            Request::Installed => Ok(self.software.installed(config.owner)),
+            Request::Installed => Ok(Cow::Borrowed(
+                self.software.installed_into(config.owner, frame),
+            )),
             // The writer is waited for here, within its own bound.
             Request::Grants(request) => {
                 if std::fs::symlink_metadata(LIVE_MEDIUM).is_ok() {
-                    return Ok(vec![0xff, 3]);
+                    return Ok(Cow::Borrowed(&[0xff, 3]));
                 }
-                Ok(crate::grant_requests::answer(config.owner, &request))
+                Ok(Cow::Owned(crate::grant_requests::answer(
+                    config.owner,
+                    &request,
+                )))
             }
             Request::Secret(_) => Err("secret request reached terminal dispatcher".into()),
             Request::Supervised(unit) => {
                 // The live table skips the application; td-svc's `start`
                 // would not.
                 if std::fs::symlink_metadata(LIVE_MEDIUM).is_ok() {
-                    return Ok(vec![0xff, 3]);
+                    return Ok(Cow::Borrowed(&[0xff, 3]));
                 }
                 match self.registered(unit.name()) {
                     Some(true) => {}
-                    Some(false) => return Ok(vec![0xff, 4]),
-                    None => return Ok(vec![0xff, 2]),
+                    Some(false) => return Ok(Cow::Borrowed(&[0xff, 4])),
+                    None => return Ok(Cow::Borrowed(&[0xff, 2])),
                 }
                 if self.supervised.contains_key(&unit) {
-                    return Ok(vec![0xff, 1]);
+                    return Ok(Cow::Borrowed(&[0xff, 1]));
                 }
                 if self.supervised.len() >= SUPERVISED_LIMIT {
-                    return Ok(vec![0xff, 5]);
+                    return Ok(Cow::Borrowed(&[0xff, 5]));
                 }
                 self.unit.restart(unit.name());
                 match spawn(&mut Config::supervised(&unit)) {
                     Ok(child) => {
                         self.supervised.insert(unit, (child, Instant::now()));
-                        Ok(vec![0x84])
+                        Ok(Cow::Borrowed(&[0x84]))
                     }
                     Err(why) => {
                         let _ = writeln!(std::io::stderr().lock(), "td-authd: {why}");
                         self.unit.start_failed = true;
-                        Ok(vec![0xff, 2])
+                        Ok(Cow::Borrowed(&[0xff, 2]))
                     }
                 }
             }
             Request::UnitState(name) => {
                 if std::fs::symlink_metadata(LIVE_MEDIUM).is_ok() {
-                    return Ok(vec![0xff, 3]);
+                    return Ok(Cow::Borrowed(&[0xff, 3]));
                 }
                 match self.registered(&name) {
                     Some(true) => {}
-                    Some(false) => return Ok(vec![0xff, 4]),
-                    None => return Ok(vec![0xff, 2]),
+                    Some(false) => return Ok(Cow::Borrowed(&[0xff, 4])),
+                    None => return Ok(Cow::Borrowed(&[0xff, 2])),
                 }
                 let asking = self
                     .supervised
                     .contains_key(&Supervised::Start(name.clone()));
-                Ok(vec![0x85, self.unit.answer(&name, asking).byte()])
+                Ok(Cow::Borrowed(encode_reply(frame, |out| {
+                    out.write_all(&[0x85, self.unit.answer(&name, asking).byte()])
+                })))
             }
-            Request::Heartbeat => Ok(vec![0x83]),
-            Request::Start(terminal) => self.start(config, &Launch::Fixed(terminal)),
-            Request::SoftwareAt(name) => self.start(config, &Launch::SoftwareAt(name)),
+            Request::Heartbeat => Ok(Cow::Borrowed(&[0x83])),
+            Request::Start(terminal) => self.start(config, &Launch::Fixed(terminal), frame),
+            Request::SoftwareAt(name) => self.start(config, &Launch::SoftwareAt(&name), frame),
             Request::Poll(handle) => {
                 let child = self
                     .children
@@ -1270,7 +1311,9 @@ impl Launches {
                 if status.is_some() {
                     self.children.remove(&handle);
                 }
-                Ok(vec![0x82, code])
+                Ok(Cow::Borrowed(encode_reply(frame, |out| {
+                    out.write_all(&[0x82, code])
+                })))
             }
         }
     }
@@ -1280,9 +1323,14 @@ impl Launches {
     /// A human program, td-software perhaps opened at an application:
     /// `81` and its new handle, `ff 01` with the table full, `ff 02` if
     /// it could not be spawned.
-    fn start(&mut self, config: &Config, launch: &Launch) -> Result<Vec<u8>, String> {
+    fn start<'a>(
+        &mut self,
+        config: &Config,
+        launch: &Launch<'_>,
+        frame: &'a mut ReplyFrame,
+    ) -> Result<Cow<'a, [u8]>, String> {
         if self.children.len() >= LIMIT {
-            return Ok(vec![0xff, 1]);
+            return Ok(Cow::Borrowed(&[0xff, 1]));
         }
         let handle = self.next;
         self.next = self
@@ -1294,13 +1342,14 @@ impl Launches {
             Ok(child) => child,
             Err(why) => {
                 let _ = writeln!(std::io::stderr().lock(), "td-authd: {why}");
-                return Ok(vec![0xff, 2]);
+                return Ok(Cow::Borrowed(&[0xff, 2]));
             }
         };
         self.children.insert(handle, child);
-        let mut response = vec![0x81];
-        response.extend_from_slice(&handle.to_be_bytes());
-        Ok(response)
+        Ok(Cow::Borrowed(encode_reply(frame, |out| {
+            out.write_all(&[0x81])?;
+            out.write_all(&handle.to_be_bytes())
+        })))
     }
 }
 
@@ -1314,6 +1363,7 @@ pub(crate) fn serve(mut channel: Channel, config: Config) -> Result<(), String> 
     let mut launches = Launches::new(generation()?);
     let mut secrets = crate::session::Session::new(config.owner, &config.user)?;
     channel.send(&[0x80]).map_err(|e| e.to_string())?;
+    let mut frame = [0; crate::channel::MAX_MESSAGE];
     let result = (|| -> Result<(), String> {
         loop {
             let mut bytes = channel.receive().map_err(|e| e.to_string())?;
@@ -1322,10 +1372,10 @@ pub(crate) fn serve(mut channel: Channel, config: Config) -> Result<(), String> 
             bytes.fill(0);
             let request = decoded?;
             let answer = match request {
-                Request::Secret(request) => secrets.answer(request)?,
+                Request::Secret(request) => Cow::Owned(secrets.answer(request)?),
                 request => {
                     secrets.tick()?;
-                    launches.answer(&config, request)?
+                    launches.answer_into(&config, request, &mut frame)?
                 }
             };
             channel.send(&answer).map_err(|e| e.to_string())?;

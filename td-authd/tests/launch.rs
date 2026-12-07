@@ -2,6 +2,13 @@
 use super::*;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
+impl Launches {
+    fn answer(&mut self, config: &Config, request: Request) -> Result<Vec<u8>, String> {
+        self.answer_into(config, request, &mut [0; crate::channel::MAX_MESSAGE])
+            .map(Cow::into_owned)
+    }
+}
+
 fn primary(name: &str) -> crate::primary_account::PrimaryAccount {
     crate::primary_account::parse(&format!("{name}:x:1000:1000:human:/home/{name}:/bin/sh\n"))
         .unwrap()
@@ -732,7 +739,7 @@ fn software_opens_at_an_application_named_in_the_registry_grammar() {
     let wrapper = config().terminal(
         "000102030405060708090a0b0c0d0e0f",
         17,
-        &Launch::SoftwareAt("firefox".into()),
+        &Launch::SoftwareAt("firefox"),
     );
     let args: Vec<_> = wrapper.get_args().map(|a| a.to_str().unwrap()).collect();
     assert_eq!(
@@ -1558,4 +1565,30 @@ fn force_quit_rejects_a_stale_inode_or_an_invalid_record() {
     let mut named = record(inode);
     named.extend_from_slice(b"../unknown");
     assert!(request(&named).is_err());
+}
+
+#[test]
+fn reply_frame_reuse_and_writer_failure() {
+    let mut frame = [0xa5; crate::channel::MAX_MESSAGE];
+    crate::allocation::with_reservation_limit(0, || {
+        assert_eq!(
+            encode_reply(&mut frame, |out| out.write_all(b"abcdef")),
+            b"abcdef"
+        );
+        assert_eq!(encode_reply(&mut frame, |out| out.write_all(b"a")), b"a");
+        assert_eq!(
+            encode_reply(&mut frame, |out| {
+                out.write_all(b"a")?;
+                Err(std::io::ErrorKind::InvalidData.into())
+            }),
+            [0xff, 2]
+        );
+        assert_eq!(
+            encode_reply(&mut frame, |out| {
+                out.write_all(&[0; crate::channel::MAX_MESSAGE])?;
+                out.write_all(b"!")
+            }),
+            [0xff, 2]
+        );
+    });
 }

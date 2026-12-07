@@ -1462,7 +1462,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     let launch = include_str!("../src/launch.rs");
     // A live boot refuses `2c` as it refuses `0d` and `24`.
     assert!(launch.contains(
-        "Request::Grants(request) => {\n                if std::fs::symlink_metadata(LIVE_MEDIUM).is_ok() {\n                    return Ok(vec![0xff, 3]);\n                }\n                Ok(crate::grant_requests::answer(config.owner, &request))"
+        "Request::Grants(request) => {\n                if std::fs::symlink_metadata(LIVE_MEDIUM).is_ok() {\n                    return Ok(Cow::Borrowed(&[0xff, 3]));\n                }\n                Ok(Cow::Owned(crate::grant_requests::answer(\n                    config.owner,\n                    &request,\n                )))"
     ));
     for forbidden in [
         "thread::spawn",
@@ -1483,7 +1483,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     assert_eq!(launch.matches(".process_group(0)").count(), 1);
     assert_eq!(launch.matches("Command::new(").count(), 10);
     assert!(launch.contains("self.registered(name) != Some(true)"));
-    assert!(launch.contains("command.args([\"stop-instance\", name, &pid, &inode]);"));
+    assert!(launch.contains("command.args([\"stop-instance\", name, pid, inode]);"));
     // The root commands a peer can cause beside the credential helper:
     // its supervisor starting an application's unit or the fixed update
     // unit, and reading an application unit's status line. The name is
@@ -1497,7 +1497,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     assert_eq!(launch.matches("match self.registered(").count(), 2);
     assert_eq!(
         launch
-            .matches("Some(false) => return Ok(vec![0xff, 4]),")
+            .matches("Some(false) => return Ok(Cow::Borrowed(&[0xff, 4])),")
             .count(),
         2
     );
@@ -1919,8 +1919,8 @@ const SHARED_LOGIN_STATE_FINGERPRINT: u64 = 0x36b736e5dda17cc6;
 const SHARED_HOSTNAME_FINGERPRINT: u64 = 0x49026f28c1db76ec;
 
 const CACHE_FINGERPRINT: u64 = 0x1277edf9e370582f;
-const SOFTWARE_FINGERPRINT: u64 = 0x725c5011756b1eac;
-const LAUNCH_FINGERPRINT: u64 = 0xea0d45741a1c6f5c;
+const SOFTWARE_FINGERPRINT: u64 = 0xb3deca42b5387c8f;
+const LAUNCH_FINGERPRINT: u64 = 0xefc43adae816974f;
 const MAIN_FINGERPRINT: u64 = 0xfb2e781617f01e30;
 const STDERR_TAIL_FINGERPRINT: u64 = 0x3b8b113de258e6ee;
 const SESSION_FINGERPRINT: u64 = 0x0065a818b7d44dd0;

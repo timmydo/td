@@ -6,6 +6,7 @@
 
 use crate::application_cache::Verb;
 use crate::flathub_app::{self, Status};
+use crate::launch::{encode_reply, ReplyFrame};
 use crate::stderr_tail;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -407,36 +408,38 @@ impl Entry {
 
     /// `87`'s answer: the operation running, the last one's outcome, and
     /// the last record.
-    fn answer(&self) -> Vec<u8> {
-        let mut answer = vec![
-            0x87,
-            self.operation
-                .as_ref()
-                .map_or(0, |(verb, _)| verb_byte(*verb)),
-        ];
-        match &self.last {
-            None => answer.extend_from_slice(&[0, 0, 0]),
-            Some((verb, None)) => answer.extend_from_slice(&[verb_byte(*verb), 0, 0]),
-            Some((verb, Some(refusal))) => {
-                // `reason` made it printable ASCII of at most this many
-                // bytes; the cut holds the length byte to it regardless.
-                let refusal = refusal.as_bytes();
-                let refusal = refusal.get(..REASON_BYTES).unwrap_or(refusal);
-                let length = u8::try_from(refusal.len()).unwrap_or(0);
-                answer.extend_from_slice(&[verb_byte(*verb), 1, length]);
-                answer.extend_from_slice(refusal.get(..usize::from(length)).unwrap_or_default());
+    fn answer_into<'a>(&self, frame: &'a mut ReplyFrame) -> &'a [u8] {
+        let op = self
+            .operation
+            .as_ref()
+            .map_or(0, |(verb, _)| verb_byte(*verb));
+        let (verb, failed, reason) = match &self.last {
+            None => (0, 0, &[][..]),
+            Some((verb, None)) => (verb_byte(*verb), 0, &[][..]),
+            Some((verb, Some(reason))) => {
+                let bytes = reason.as_bytes();
+                (
+                    verb_byte(*verb),
+                    1,
+                    bytes.get(..REASON_BYTES).unwrap_or(bytes),
+                )
             }
-        }
-        match &self.record {
-            Record::Unread => answer.push(0),
-            Record::Failed(_) => answer.push(3),
+        };
+        let (state, record) = match &self.record {
+            Record::Unread => (0, &[][..]),
+            Record::Failed(_) => (3, &[][..]),
             Record::Read(record, began, _) => {
                 let older = self.ended.is_some_and(|ended| ended > *began);
-                answer.push(if older { 2 } else { 1 });
-                answer.extend_from_slice(record);
+                (if older { 2 } else { 1 }, record.as_slice())
             }
-        }
-        answer
+        };
+        encode_reply(frame, |out| {
+            let length = u8::try_from(reason.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+            out.write_all(&[0x87, op, verb, failed, length])?;
+            out.write_all(reason)?;
+            out.write_all(&[state])?;
+            out.write_all(record)
+        })
     }
 }
 
@@ -605,20 +608,19 @@ impl Requests {
 
     /// The name's entry, making room by forgetting the idlest idle one
     /// no request named for a status interval.
-    fn entry(&mut self, name: &str) -> Option<&mut Entry> {
-        if !self.entries.contains_key(name) {
-            if self.entries.len() >= NAMES {
-                let idlest = self
-                    .entries
+    fn entry<'a>(entries: &'a mut BTreeMap<String, Entry>, name: &str) -> Option<&'a mut Entry> {
+        if !entries.contains_key(name) {
+            if entries.len() >= NAMES {
+                let idlest = entries
                     .iter()
                     .filter(|(_, entry)| entry.idle() && entry.used.elapsed() >= STATUS_INTERVAL)
                     .min_by_key(|(_, entry)| entry.used)
                     .map(|(name, _)| name.clone())?;
-                self.entries.remove(&idlest);
+                entries.remove(&idlest);
             }
-            self.entries.insert(name.to_string(), Entry::new());
+            entries.insert(name.to_string(), Entry::new());
         }
-        let entry = self.entries.get_mut(name)?;
+        let entry = entries.get_mut(name)?;
         entry.used = Instant::now();
         Some(entry)
     }
@@ -628,52 +630,57 @@ impl Requests {
     /// answer leaves out the image ships, which is always installed. Each
     /// is followed through its entry, as a status request would be, so a
     /// read starts no more often than a status's.
-    pub(crate) fn installed(&mut self, owner: u32) -> Vec<u8> {
+    pub(crate) fn installed_into<'a>(&mut self, owner: u32, frame: &'a mut ReplyFrame) -> &'a [u8] {
         if std::fs::symlink_metadata(crate::launch::LIVE_MEDIUM).is_ok() {
-            return vec![0xff, 3];
+            return &[0xff, 3];
+        }
+        if let Err(why) = self.registry() {
+            let _ = writeln!(io::stderr().lock(), "td-authd: {why}");
+            return &[0xff, 2];
         }
         let flathub = self.flathub;
-        let names: Vec<String> = match self.registry() {
-            Ok(names) => names.iter().filter(|name| flathub(name)).cloned().collect(),
-            Err(why) => {
-                let _ = writeln!(io::stderr().lock(), "td-authd: {why}");
-                return vec![0xff, 2];
-            }
-        };
-        // Leaving one out would say the image ships it; a test holds the
-        // declarations to half of what root follows.
-        if names.len() > NAMES {
+        let registry = self.registry.as_deref().unwrap_or_default();
+        let names = || registry.iter().filter(|name| flathub(name));
+        let count = names().count();
+        if count > NAMES {
             let _ = writeln!(
                 io::stderr().lock(),
                 "td-authd: the registry holds more Flathub declarations than root follows"
             );
-            return vec![0xff, 2];
+            return &[0xff, 2];
         }
         let start = self.start;
-        let mut answer = vec![0x88, u8::try_from(names.len()).unwrap_or(0)];
-        for name in &names {
-            // With no room to follow it, root cannot say yet.
-            let state = self.entry(name).map_or(PENDING, |entry| {
-                entry.advance(name);
-                entry.read(owner, name, &start);
-                entry.installed()
-            });
-            answer.push(state);
-            answer.push(u8::try_from(name.len()).unwrap_or(0));
-            answer.extend_from_slice(name.as_bytes());
-        }
-        answer
+        encode_reply(frame, |out| {
+            let count = u8::try_from(count).map_err(|_| io::ErrorKind::InvalidData)?;
+            out.write_all(&[0x88, count])?;
+            for name in names() {
+                let state = Self::entry(&mut self.entries, name).map_or(PENDING, |entry| {
+                    entry.advance(name);
+                    entry.read(owner, name, &start);
+                    entry.installed()
+                });
+                let length = u8::try_from(name.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+                out.write_all(&[state, length])?;
+                out.write_all(name.as_bytes())?;
+            }
+            Ok(())
+        })
     }
 
     /// The configured owner's request, answered at once.
-    pub(crate) fn answer(&mut self, owner: u32, request: Request) -> Vec<u8> {
+    pub(crate) fn answer_into<'a>(
+        &mut self,
+        owner: u32,
+        request: Request,
+        frame: &'a mut ReplyFrame,
+    ) -> &'a [u8] {
         // The live medium's session runs only the installer.
         if std::fs::symlink_metadata(crate::launch::LIVE_MEDIUM).is_ok() {
-            return vec![0xff, 3];
+            return &[0xff, 3];
         }
         if flathub_app::flathub_runtime(&request.name).is_some() && request.verb == Verb::DeleteData
         {
-            return crate::allocation::copy(&[0xff, 3]).unwrap_or_default();
+            return &[0xff, 3];
         }
         // A runtime and every application using it share one mutation lane.
         // Status reads stay independent, including throughout the runtime
@@ -689,32 +696,32 @@ impl Requests {
                     .iter()
                     .any(|(name, entry)| entry.operation.is_some() && runtime(name) == Some(wanted))
                 {
-                    return crate::allocation::copy(&[0xff, 1]).unwrap_or_default();
+                    return &[0xff, 1];
                 }
             }
         }
         let start = self.start;
-        let Some(entry) = self.entry(&request.name) else {
-            return vec![0xff, 4];
+        let Some(entry) = Self::entry(&mut self.entries, &request.name) else {
+            return &[0xff, 4];
         };
         entry.advance(&request.name);
         if request.verb == Verb::Status {
             entry.read(owner, &request.name, &start);
-            return entry.answer();
+            return entry.answer_into(frame);
         }
         if let Some(refusal) = entry.refusal() {
             // What a later request needs is a newer read.
             entry.read(owner, &request.name, &start);
-            return vec![0xff, refusal];
+            return encode_reply(frame, |out| out.write_all(&[0xff, refusal]));
         }
         match start(owner, &request.name, request.verb) {
             Ok(run) => {
                 entry.operation = Some((request.verb, run));
-                vec![0x86]
+                &[0x86]
             }
             Err(why) => {
                 let _ = writeln!(io::stderr().lock(), "td-authd: {why}");
-                vec![0xff, 2]
+                &[0xff, 2]
             }
         }
     }

@@ -7,6 +7,16 @@
 use super::*;
 use std::thread;
 
+impl Requests {
+    fn answer(&mut self, owner: u32, request: Request) -> Vec<u8> {
+        self.answer_into(owner, request, &mut [0; FRAME_BYTES])
+            .to_vec()
+    }
+    fn installed(&mut self, owner: u32) -> Vec<u8> {
+        self.installed_into(owner, &mut [0; FRAME_BYTES]).to_vec()
+    }
+}
+
 const RECORD: &[u8] = b"format=1\nname=firefox\nkind=flathub\ncurrent=none\nprevious=none\n\
 checked=never\nrefused=none\nprogress=none\n";
 
@@ -159,7 +169,7 @@ fn install(name: &str) -> Request {
 
 /// Gives `name` a recent read that shows no writer, as a status would.
 fn fresh(requests: &mut Requests, name: &str) {
-    let entry = requests.entry(name).unwrap();
+    let entry = Requests::entry(&mut requests.entries, name).unwrap();
     entry.record = Record::Read(RECORD.to_vec(), Instant::now(), Found::default());
     entry.finished = Some(Instant::now());
 }
@@ -361,7 +371,7 @@ fn an_operation_starts_only_on_a_recent_read_that_shows_no_writer() {
     // however long it ran.
     let mut requests = Requests::with_starter(fixture);
     fresh(&mut requests, "firefox");
-    let entry = requests.entry("firefox").unwrap();
+    let entry = Requests::entry(&mut requests.entries, "firefox").unwrap();
     entry.record = Record::Read(
         RECORD.to_vec(),
         Instant::now() - 2 * FRESH,
@@ -373,7 +383,7 @@ fn an_operation_starts_only_on_a_recent_read_that_shows_no_writer() {
     // One that began long ago but ended just now is.
     let mut requests = Requests::with_starter(fixture);
     fresh(&mut requests, "firefox");
-    let entry = requests.entry("firefox").unwrap();
+    let entry = Requests::entry(&mut requests.entries, "firefox").unwrap();
     entry.record = Record::Read(
         RECORD.to_vec(),
         Instant::now() - 2 * FRESH,
@@ -757,7 +767,13 @@ fn runtime_and_application_mutations_exclude_each_other_but_status_does_not() {
         fresh(&mut requests, first);
         fresh(&mut requests, second);
         assert_eq!(requests.answer(1000, install(first)), [0x86]);
-        assert_eq!(requests.answer(1000, install(second)), [0xff, 1]);
+        let request = install(second);
+        crate::allocation::with_reservation_limit(0, || {
+            assert_eq!(
+                requests.answer_into(1000, request, &mut [0xa5; FRAME_BYTES]),
+                [0xff, 1]
+            );
+        });
         assert_eq!(requests.answer(1000, status(second))[0], 0x87);
         // The SDK has another store, so it need not wait on Firefox.
         fresh(&mut requests, "freedesktop-sdk-25-08");
@@ -767,4 +783,19 @@ fn runtime_and_application_mutations_exclude_each_other_but_status_does_not() {
         );
         stop(&mut requests);
     }
+}
+
+#[test]
+fn runtime_refusal_survives_exhausted_reservations() {
+    let mut requests = Requests::with_starter(fixture);
+    let request = Request {
+        name: "freedesktop-sdk-25-08".into(),
+        verb: Verb::DeleteData,
+    };
+    crate::allocation::with_reservation_limit(0, || {
+        assert_eq!(
+            requests.answer_into(1000, request, &mut [0xa5; FRAME_BYTES]),
+            [0xff, 3]
+        );
+    });
 }
