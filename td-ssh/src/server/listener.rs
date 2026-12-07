@@ -82,9 +82,10 @@ pub fn main(config_path: &str, single_user: Option<&SingleUser>) -> i32 {
 pub fn validate(
     config_path: &str,
     single_user: Option<&SingleUser>,
-) -> Result<ServerConfig, String> {
+) -> crate::error::Result<ServerConfig> {
     let config = read_config(config_path, single_user.is_some())?;
-    keys::load_host_key(&config.host_key, single_user)?;
+    let admission = td_alloc::Alloc::UNLIMITED;
+    keys::load_host_key(&admission, &config.host_key, single_user)?;
     Ok(config)
 }
 
@@ -94,7 +95,7 @@ pub fn read_config(config_path: &str, allow_port_zero: bool) -> Result<ServerCon
     ServerConfig::parse(&text, allow_port_zero).map_err(|error| format!("{config_path}: {error}"))
 }
 
-fn run(config_path: &str, single_user: Option<&SingleUser>) -> Result<(), String> {
+fn run(config_path: &str, single_user: Option<&SingleUser>) -> crate::error::Result<()> {
     // Every stage and account process inherits this; td-svc promises no umask.
     sys::raise_umask_floor().map_err(|error| format!("umask: {error}"))?;
     let config = validate(config_path, single_user)?;

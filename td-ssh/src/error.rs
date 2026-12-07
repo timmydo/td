@@ -31,6 +31,13 @@ impl Error {
         Self::Protocol(message.into())
     }
 
+    pub(crate) fn refused_in(
+        admission: &impl td_alloc::Reservations,
+        args: fmt::Arguments<'_>,
+    ) -> Self {
+        td_alloc::format_in(admission, args).map_or_else(|_| td_alloc::Error.into(), Self::Refused)
+    }
+
     pub fn refused(message: impl Into<String>) -> Self {
         Self::Refused(message.into())
     }
@@ -52,6 +59,12 @@ impl fmt::Display for Error {
 impl From<td_alloc::Error> for Error {
     fn from(_: td_alloc::Error) -> Self {
         Self::Io(io::ErrorKind::OutOfMemory.into())
+    }
+}
+
+impl From<String> for Error {
+    fn from(message: String) -> Self {
+        Self::Refused(message)
     }
 }
 

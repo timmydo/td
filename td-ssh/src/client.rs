@@ -959,75 +959,79 @@ fn identity_problem(uid: u32, mode: u32, caller: u32, path: &Path) -> Option<Str
     None
 }
 
-fn load_identity(path: &Path, logger: &Logger) -> Option<Identity> {
+fn load_identity(
+    admission: &td_alloc::Alloc,
+    path: PathBuf,
+    logger: &Logger,
+) -> Result<Option<Identity>> {
     // Opened first, so what is judged is what is read.
-    let mut file = match File::open(path) {
+    let mut file = match File::open(&path) {
         Ok(file) => file,
         Err(error) => {
             logger.debug(&format!("identity file {} : {error}", path.display()));
-            return None;
+            return Ok(None);
         }
     };
     let metadata = match file.metadata() {
         Ok(metadata) => metadata,
         Err(error) => {
             logger.debug(&format!("identity file {} : {error}", path.display()));
-            return None;
+            return Ok(None);
         }
     };
     let caller = match caller_uid() {
         Ok(caller) => caller,
         Err(error) => {
             logger.error(&format!("{}: {error}", path.display()));
-            return None;
+            return Ok(None);
         }
     };
-    if let Some(problem) = identity_problem(metadata.uid(), metadata.mode(), caller, path) {
+    if let Some(problem) = identity_problem(metadata.uid(), metadata.mode(), caller, &path) {
         logger.error(&problem);
-        return None;
+        return Ok(None);
     }
     if metadata.len() as usize > crate::keyfile::MAX_PRIVATE_KEY_FILE {
         logger.error(&format!("{} is too large to be a key", path.display()));
-        return None;
+        return Ok(None);
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    if let Err(error) = file.read_to_end(&mut bytes) {
-        td_primitives::ct::zero(&mut bytes);
-        logger.debug(&format!("reading {}: {error}", path.display()));
-        return None;
-    }
-    match PrivateKeyFile::parse_owned(bytes) {
-        Ok(file) => Some(Identity {
-            path: path.to_path_buf(),
-            file,
-        }),
+    match PrivateKeyFile::read_file(admission, &mut file) {
+        Ok(file) => Ok(Some(Identity { path, file })),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::OutOfMemory => Err(Error::Io(e)),
         Err(error) => {
             logger.debug(&format!("skipping {}: {error}", path.display()));
-            None
+            Ok(None)
         }
     }
 }
 
-fn decrypt_identity(identity: &Identity, attempts: u32, batch: bool) -> Result<PrivateKey> {
+fn decrypt_identity(
+    admission: &td_alloc::Alloc,
+    identity: &Identity,
+    attempts: u32,
+    mut ask: impl FnMut(&str) -> Result<Vec<u8>>,
+) -> Result<PrivateKey> {
     if !identity.file.is_encrypted() {
-        return identity.file.decrypt(None);
+        return identity.file.decrypt(admission, None);
     }
-    let prompter = Prompter::new(batch);
-    let prompt = format!("Enter passphrase for key '{}': ", identity.path.display());
-    let mut last = Error::refused("no passphrase attempts allowed");
-    for _ in 0..attempts.max(1) {
-        let mut answer = prompter.secret(&prompt)?;
+    let prompt = td_alloc::format_in(
+        admission,
+        format_args!("Enter passphrase for key '{}': ", identity.path.display()),
+    )
+    .map_err(|_| td_alloc::Error)?;
+    let mut remaining = attempts.max(1);
+    loop {
+        let mut answer = ask(&prompt)?;
         if answer.is_empty() {
             return Err(Error::refused("no passphrase given"));
         }
-        let result = identity.file.decrypt(Some(&answer));
+        let result = identity.file.decrypt(admission, Some(&answer));
         td_primitives::ct::zero(&mut answer);
         match result {
             Ok(key) => return Ok(key),
-            Err(error) => last = error,
+            Err(Error::Refused(_)) if remaining > 1 => remaining -= 1,
+            Err(error) => return Err(error),
         }
     }
-    Err(last)
 }
 
 fn auth_request(user: &str, method: &str) -> Writer {
@@ -1084,6 +1088,7 @@ struct Login<'a> {
 }
 
 fn authenticate<R: Read, W: Write, E: KexEnvironment>(
+    admission: &td_alloc::Alloc,
     link: &mut AuthLink<'_, R, W, E>,
     session_id: &[u8],
     login: &Login<'_>,
@@ -1095,7 +1100,7 @@ fn authenticate<R: Read, W: Write, E: KexEnvironment>(
     }
     for identity in login.identities {
         let public = identity.file.public();
-        let blob = public.blob()?;
+        let blob = public.blob_in(admission)?;
         let algorithm = public.algorithm();
         let key_type = crate::signature::name(algorithm);
         logger.debug(&format!(
@@ -1111,9 +1116,14 @@ fn authenticate<R: Read, W: Write, E: KexEnvironment>(
             AuthReply::Success => return Ok(()),
             AuthReply::KeyOk => {}
         }
-        let key = match decrypt_identity(identity, login.prompts, login.batch) {
+        let key = match decrypt_identity(admission, identity, login.prompts, |prompt| {
+            Prompter::new(login.batch).secret(prompt)
+        }) {
             Ok(key) => key,
             Err(Error::Aborted) => return Err(Error::Aborted),
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::OutOfMemory => {
+                return Err(Error::Io(e))
+            }
             Err(error) => {
                 logger.error(&format!(
                     "Load key \"{}\": {error}",
@@ -1122,7 +1132,8 @@ fn authenticate<R: Read, W: Write, E: KexEnvironment>(
                 continue;
             }
         };
-        let signature = key.sign_blob(&signed_auth_data(session_id, user, algorithm, &blob)?)?;
+        let payload = signed_auth_data_in(admission, session_id, user, algorithm, &blob)?;
+        let signature = key.sign_blob_in(admission, &payload)?;
         let mut request = auth_request(user, "publickey");
         request
             .bool(true)
@@ -1958,7 +1969,7 @@ fn establish(
         env: &mut env,
     };
     userauth_service(&mut link)?;
-    authenticate(&mut link, &session_id, login)?;
+    authenticate(admission, &mut link, &session_id, login)?;
     Ok(Established {
         reader,
         writer,
@@ -2045,17 +2056,19 @@ pub fn run(admission: &td_alloc::Alloc, mut invocation: Invocation) -> Result<i3
         expand,
     )?;
     let identity_paths = identity_paths(admission, &invocation.identity_args, &options, expand)?;
-    let identities: Vec<Identity> = identity_paths
-        .iter()
-        .filter_map(|path| load_identity(path, &logger))
-        .filter(|id| {
-            options
+    let mut identities = Vec::new();
+    for path in identity_paths {
+        if let Some(identity) = load_identity(admission, path, &logger)? {
+            if options
                 .pubkey_algorithms
                 .as_deref()
                 .unwrap_or(crate::signature::ALGORITHMS)
-                .contains(&id.file.public().algorithm())
-        })
-        .collect();
+                .contains(&identity.file.public().algorithm())
+            {
+                td_alloc::push_in(admission, &mut identities, identity)?;
+            }
+        }
+    }
 
     let timeout = options
         .connect_timeout
@@ -3089,7 +3102,8 @@ mod tests {
         let dir = td_fs::TempDir::new("td-ssh-host-order").unwrap();
         let path = dir.path().join("known_hosts");
         let check = check_for(Strict::Yes, vec![path.clone()]);
-        let key = PrivateKeyFile::parse(include_str!("../tests/fixtures/mldsa87-p384")).unwrap();
+        let key = PrivateKeyFile::parse(&UNLIMITED, include_str!("../tests/fixtures/mldsa87-p384"))
+            .unwrap();
         let line = known_hosts::new_line(
             "h",
             key.public().algorithm(),
@@ -3399,6 +3413,42 @@ mod tests {
     }
 
     #[test]
+    fn refused_decryption_never_repeats_the_passphrase_prompt() {
+        let identity = Identity {
+            path: PathBuf::from("/key"),
+            file: PrivateKeyFile::parse(
+                &UNLIMITED,
+                include_str!("../tests/fixtures/protected_ed25519"),
+            )
+            .unwrap(),
+        };
+        let mut refused_after_prompt = false;
+        let mut accepted = false;
+        for limit in 0..=12 {
+            let mut asked = 0;
+            let result = td_alloc::with_reservation_limit(0, || {
+                decrypt_identity(&td_alloc::Alloc::new(limit), &identity, 3, |_| {
+                    asked += 1;
+                    Ok(b"hunter2".to_vec())
+                })
+            });
+            assert!(asked <= 1);
+            match result {
+                Err(Error::Io(e)) if e.kind() == io::ErrorKind::OutOfMemory => {
+                    refused_after_prompt |= asked == 1;
+                }
+                Ok(key) => {
+                    assert_eq!(key.public().comment, "td-ssh fixture");
+                    accepted = true;
+                    break;
+                }
+                _ => panic!("unexpected decryption outcome"),
+            }
+        }
+        assert!(refused_after_prompt && accepted);
+    }
+
+    #[test]
     fn identities_must_be_the_callers_and_private() {
         let path = Path::new("/k");
         assert_eq!(identity_problem(1000, 0o600, 1000, path), None);
@@ -3421,9 +3471,15 @@ mod tests {
             .unwrap();
         fs::write(&path, text).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(load_identity(&path, &quiet()).is_none());
+        assert!(load_identity(&UNLIMITED, path.clone(), &quiet())
+            .unwrap()
+            .is_none());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(load_identity(&path, &quiet()).is_some());
+        assert!(
+            matches!(load_identity(&td_alloc::Alloc::new(0), path.clone(), &quiet()),
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::OutOfMemory)
+        );
+        assert!(load_identity(&UNLIMITED, path, &quiet()).unwrap().is_some());
     }
 
     #[test]
@@ -4716,7 +4772,7 @@ mod tests {
             .unwrap();
         vec![Identity {
             path: PathBuf::from("/test/key"),
-            file: PrivateKeyFile::parse(&text).unwrap(),
+            file: PrivateKeyFile::parse(&UNLIMITED, &text).unwrap(),
         }]
     }
 

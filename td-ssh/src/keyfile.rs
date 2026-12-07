@@ -6,7 +6,7 @@ use crate::kex::Secret32;
 use crate::kex::{ed25519_signature_blob_in, HOST_KEY_ALGORITHM};
 use crate::signature::{self, Material};
 use crate::wire::{Reader, Wiped, Writer};
-use std::io::Write;
+use std::io::{Read, Write};
 use td_encoding::from_base64;
 use td_primitives::aes256_ctr::Aes256Ctr;
 use td_primitives::bcrypt_pbkdf::bcrypt_pbkdf;
@@ -160,7 +160,7 @@ impl PublicKey {
 /// An `openssh-key-v1` file as read, before any passphrase is known.
 pub struct PrivateKeyFile {
     public: Material,
-    cipher: String,
+    encrypted: bool,
     salt: Vec<u8>,
     rounds: u32,
     secret_section: Wiped,
@@ -168,14 +168,44 @@ pub struct PrivateKeyFile {
 
 impl PrivateKeyFile {
     /// `parse` of a file's bytes, which are wiped however it goes.
-    pub fn parse_owned(bytes: Vec<u8>) -> Result<Self> {
+    pub fn parse_owned(admission: &impl td_alloc::Reservations, bytes: Vec<u8>) -> Result<Self> {
         let bytes = Wiped(bytes);
         let text = std::str::from_utf8(&bytes.0)
             .map_err(|_| Error::refused("private key file is not text"))?;
-        Self::parse(text)
+        Self::parse(admission, text)
     }
 
-    pub fn parse(text: &str) -> Result<Self> {
+    pub(crate) fn read_file(
+        admission: &impl td_alloc::Reservations,
+        file: &mut std::fs::File,
+    ) -> Result<Self> {
+        if file.metadata()?.len() > MAX_PRIVATE_KEY_FILE as u64 {
+            return Err(Error::refused("private key file is too large"));
+        }
+        // A pipe has no size and a regular file may grow. Read to EOF
+        // into one fixed allocation so relocating a key cannot leave a copy.
+        let mut bytes = Wiped(td_alloc::filled_vec(
+            admission,
+            MAX_PRIVATE_KEY_FILE + 1,
+            0,
+        )?);
+        let mut used = 0;
+        while let Some(room) = bytes.0.get_mut(used..) {
+            match file.read(room) {
+                Ok(0) => break,
+                Ok(n) => used += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            }
+            if used > MAX_PRIVATE_KEY_FILE {
+                return Err(Error::refused("private key file is too large"));
+            }
+        }
+        bytes.0.truncate(used);
+        Self::parse_owned(admission, std::mem::take(&mut bytes.0))
+    }
+
+    pub fn parse(admission: &impl td_alloc::Reservations, text: &str) -> Result<Self> {
         if text.len() > MAX_PRIVATE_KEY_FILE {
             return Err(Error::refused("private key file is too large"));
         }
@@ -186,14 +216,14 @@ impl PrivateKeyFile {
                     "not an OpenSSH private key (openssh-key-v1)",
                 ));
             }
-            let mut body = Wiped(Vec::with_capacity(text.len()));
+            let mut body = Wiped(td_alloc::with_capacity_in(admission, text.len())?);
             let mut closed = false;
             for line in lines {
                 if line == END {
                     closed = true;
                     break;
                 }
-                body.0.extend_from_slice(line.as_bytes());
+                td_alloc::extend_from_slice_in(admission, &mut body.0, line.as_bytes())?;
             }
             if !closed {
                 return Err(Error::refused("private key file has no end marker"));
@@ -201,31 +231,28 @@ impl PrivateKeyFile {
             body
         };
         let not_base64 = || Error::refused("private key is not base64");
-        let decoded = Wiped(
-            std::str::from_utf8(&body.0)
-                .ok()
-                .and_then(from_base64)
-                .ok_or_else(not_base64)?,
-        );
+        let mut decoded = Wiped(td_alloc::filled_vec(admission, body.len() / 4 * 3, 0)?);
+        let used = td_encoding::from_base64_into(&body, &mut decoded.0).ok_or_else(not_base64)?;
+        drop(body);
         let structure = decoded
-            .0
-            .strip_prefix(MAGIC)
+            .get(..used)
+            .and_then(|data| data.strip_prefix(MAGIC))
             .ok_or_else(|| Error::refused("private key has the wrong magic"))?;
         let mut reader = Reader::new(structure);
         let bad = |_| Error::refused("private key structure is malformed");
-        let cipher = reader.str().map_err(bad)?.to_string();
-        let kdf = reader.str().map_err(bad)?.to_string();
+        let cipher = reader.str().map_err(bad)?;
+        let kdf = reader.str().map_err(bad)?;
         let kdf_options = reader.string().map_err(bad)?;
         let key_count = reader.u32().map_err(bad)?;
         if key_count != 1 {
             return Err(Error::refused("private key file holds more than one key"));
         }
         let public_blob = reader.string().map_err(bad)?;
-        let secret_section = Wiped(
-            td_alloc::copy(reader.string().map_err(bad)?)
-                .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?,
-        );
-        let (salt, rounds) = match kdf.as_str() {
+        let secret_section = Wiped(td_alloc::copy_vec(
+            admission,
+            reader.string().map_err(bad)?,
+        )?);
+        let (salt, rounds) = match kdf {
             KDF_NONE => {
                 if !kdf_options.is_empty() {
                     return Err(Error::refused("private key has stray KDF options"));
@@ -234,33 +261,35 @@ impl PrivateKeyFile {
             }
             KDF_BCRYPT => {
                 let mut options = Reader::new(kdf_options);
-                let salt = options.string().map_err(bad)?.to_vec();
+                let salt = options.string().map_err(bad)?;
                 let rounds = options.u32().map_err(bad)?;
                 options.finish().map_err(bad)?;
                 if rounds == 0 || rounds > MAX_ROUNDS || salt.is_empty() {
                     return Err(Error::refused("private key has unusable KDF parameters"));
                 }
-                (salt, rounds)
+                (td_alloc::copy_vec(admission, salt)?, rounds)
             }
             other => {
-                return Err(Error::refused(format!(
-                    "unsupported private key KDF: {other}"
-                )))
+                return Err(Error::refused_in(
+                    admission,
+                    format_args!("unsupported private key KDF: {other}"),
+                ))
             }
         };
-        match (cipher.as_str(), kdf.as_str()) {
+        match (cipher, kdf) {
             (CIPHER_NONE, KDF_NONE) | (CIPHER_AES, KDF_BCRYPT) => {}
             (other, _) => {
-                return Err(Error::refused(format!(
-                    "unsupported private key cipher: {other}"
-                )))
+                return Err(Error::refused_in(
+                    admission,
+                    format_args!("unsupported private key cipher: {other}"),
+                ))
             }
         }
-        let public = Material::parse(public_blob)
+        let public = Material::parse_in(admission, public_blob)
             .map_err(|e| key_error(e, "private key public data is malformed"))?;
         Ok(Self {
             public,
-            cipher,
+            encrypted: cipher == CIPHER_AES,
             salt,
             rounds,
             secret_section,
@@ -274,7 +303,7 @@ impl PrivateKeyFile {
         }
     }
     pub fn is_encrypted(&self) -> bool {
-        self.cipher != CIPHER_NONE
+        self.encrypted
     }
 
     pub fn public(&self) -> &Material {
@@ -283,21 +312,24 @@ impl PrivateKeyFile {
 
     /// The decrypted key. `None` passphrase on an encrypted file, or a wrong
     /// one, reports the same refusal.
-    pub fn decrypt(&self, passphrase: Option<&[u8]>) -> Result<PrivateKey> {
-        let mut section = Wiped(
-            td_alloc::copy(&self.secret_section)
-                .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?,
-        );
-        let block = if self.is_encrypted() {
+    pub fn decrypt(
+        &self,
+        admission: &impl td_alloc::Reservations,
+        passphrase: Option<&[u8]>,
+    ) -> Result<PrivateKey> {
+        let decrypted;
+        let (section, block) = if self.is_encrypted() {
             let passphrase = passphrase
                 .filter(|p| !p.is_empty())
                 .ok_or_else(wrong_passphrase)?;
+            let mut section = Wiped(td_alloc::copy_vec(admission, &self.secret_section)?);
             apply_key_cipher(passphrase, &self.salt, self.rounds, &mut section.0)?;
-            AES_BLOCK
+            decrypted = section;
+            (decrypted.0.as_slice(), AES_BLOCK)
         } else {
-            NONE_BLOCK
+            (self.secret_section.0.as_slice(), NONE_BLOCK)
         };
-        parse_secret_section(&section.0, block, &self.public).map_err(|error| match error {
+        parse_secret_section(admission, section, block, &self.public).map_err(|error| match error {
             Error::Refused(_) | Error::Protocol(_) if self.is_encrypted() => wrong_passphrase(),
             other => key_error(other, "private key contents are malformed"),
         })
@@ -330,7 +362,12 @@ fn apply_key_cipher(pass: &[u8], salt: &[u8], rounds: u32, data: &mut [u8]) -> R
     result
 }
 
-fn parse_secret_section(section: &[u8], block: usize, public: &Material) -> Result<PrivateKey> {
+fn parse_secret_section(
+    admission: &impl td_alloc::Reservations,
+    section: &[u8],
+    block: usize,
+    public: &Material,
+) -> Result<PrivateKey> {
     let invalid = || Error::refused("private key contents are malformed");
     if section.is_empty() || !section.len().is_multiple_of(block) {
         return Err(invalid());
@@ -350,27 +387,28 @@ fn parse_secret_section(section: &[u8], block: usize, public: &Material) -> Resu
     }
     // Borrowed from the section, which the caller wipes: no copy of the seed.
     let combined = reader.string().map_err(bad)?;
-    let comment = String::from_utf8_lossy(reader.string().map_err(bad)?).into_owned();
+    let comment = reader.string().map_err(bad)?;
     // Deterministic padding 1, 2, 3, ... is required: OpenSSH writes and checks it.
     for (index, byte) in reader.rest().iter().enumerate() {
         if usize::from(*byte) != index + 1 {
             return Err(Error::refused("private key padding is malformed"));
         }
     }
-    let key = match public {
+    let mut key = match public {
         Material::Ed25519(key) => {
             let (seed, copy) = combined.split_at_checked(32).ok_or_else(invalid)?;
             if copy != key {
                 return Err(invalid());
             }
-            PrivateKey::from_seed(seed.try_into().map_err(bad_length)?, &comment)?
+            PrivateKey::from_seed_in(admission, seed.try_into().map_err(bad_length)?, "")?
         }
         Material::CompositeEd448(_) => {
             let (seed, ed) = combined.split_at_checked(32).ok_or_else(invalid)?;
-            PrivateKey::composite_ed448(
+            PrivateKey::composite_ed448_in(
+                admission,
                 seed.try_into().map_err(bad_length)?,
                 EdSeed(ed.try_into().map_err(bad_length)?),
-                &comment,
+                "",
             )?
         }
         Material::Composite(_) => {
@@ -384,11 +422,22 @@ fn parse_secret_section(section: &[u8], block: usize, public: &Material) -> Resu
                 .get_mut(48 - integer.len()..)
                 .ok_or_else(invalid)?
                 .copy_from_slice(integer);
-            PrivateKey::composite(seed, scalar, &comment)?
+            PrivateKey::composite_in(admission, seed, scalar, "")?
         }
     };
     if key.public.key != *public {
         return Err(Error::refused("private key does not match its public half"));
+    }
+    let length = comment
+        .utf8_chunks()
+        .map(|chunk| chunk.valid().len() + if chunk.invalid().is_empty() { 0 } else { 3 })
+        .sum();
+    td_alloc::reserve_string_in(admission, &mut key.public.comment, length)?;
+    for chunk in comment.utf8_chunks() {
+        td_alloc::push_str_in(admission, &mut key.public.comment, chunk.valid())?;
+        if !chunk.invalid().is_empty() {
+            td_alloc::push_str_in(admission, &mut key.public.comment, "\u{fffd}")?;
+        }
     }
     Ok(key)
 }
@@ -444,10 +493,6 @@ impl PrivateKey {
         })
     }
 
-    fn composite(seed: &[u8; 32], scalar: Scalar, comment: &str) -> Result<Self> {
-        let admission = td_alloc::ScopedReservations;
-        Self::composite_in(&admission, seed, scalar, comment)
-    }
     fn composite_in(
         admission: &impl td_alloc::Reservations,
         seed: &[u8; 32],
@@ -462,10 +507,6 @@ impl PrivateKey {
             Signing::Composite(scalar),
             comment,
         )
-    }
-    fn composite_ed448(seed: &[u8; 32], ed: EdSeed, comment: &str) -> Result<Self> {
-        let admission = td_alloc::ScopedReservations;
-        Self::composite_ed448_in(&admission, seed, ed, comment)
     }
     fn composite_ed448_in(
         admission: &impl td_alloc::Reservations,
@@ -694,6 +735,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
     use td_encoding::base64;
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
     /// A real OpenSSH_10.3p1 `ssh-keygen -a 2 -Z aes256-ctr` file, comment `td-ssh fixture`
     /// and passphrase `hunter2`: a test fixture, not a real identity.
@@ -702,8 +744,8 @@ mod tests {
     #[test]
     fn composite_signatures_use_the_callers_allowance() {
         for key in [
-            PrivateKey::composite(&[5; 32], Scalar([0x81; 48]), "").unwrap(),
-            PrivateKey::composite_ed448(&[5; 32], EdSeed([6; 57]), "").unwrap(),
+            PrivateKey::composite_in(&UNLIMITED, &[5; 32], Scalar([0x81; 48]), "").unwrap(),
+            PrivateKey::composite_ed448_in(&UNLIMITED, &[5; 32], EdSeed([6; 57]), "").unwrap(),
         ] {
             let blob = key.public().blob().unwrap();
             td_alloc::with_reservation_limit(0, || {
@@ -732,7 +774,8 @@ mod tests {
         let signature = vectors.next().unwrap();
         assert!(vectors.next().is_none());
         let (seed, ed) = private.split_at(32);
-        let key = PrivateKey::composite_ed448(
+        let key = PrivateKey::composite_ed448_in(
+            &UNLIMITED,
             seed.try_into().unwrap(),
             EdSeed(ed.try_into().unwrap()),
             "RFC 10073",
@@ -754,7 +797,10 @@ mod tests {
         }
         assert!(verify(&signature[..signature.len() - 1]).is_err());
         let text = key.to_file(9).unwrap();
-        let parsed = PrivateKeyFile::parse(&text).unwrap().decrypt(None).unwrap();
+        let parsed = PrivateKeyFile::parse(&UNLIMITED, &text)
+            .unwrap()
+            .decrypt(&UNLIMITED, None)
+            .unwrap();
         assert_eq!(key.public(), parsed.public());
         assert!(public
             .verify(message, &parsed.sign_blob(message).unwrap())
@@ -768,7 +814,8 @@ mod tests {
 
     #[test]
     fn ed448_composite_refuses_malformed_keys() {
-        let key = PrivateKey::composite_ed448(&[1; 32], EdSeed([2; 57]), "").unwrap();
+        let key =
+            PrivateKey::composite_ed448_in(&UNLIMITED, &[1; 32], EdSeed([2; 57]), "").unwrap();
         let raw = key.public.key.raw();
         let accepts = |raw: &[u8]| {
             let mut blob = Writer::new();
@@ -799,7 +846,8 @@ mod tests {
                 section.u8(padding);
                 padding += 1;
             }
-            parse_secret_section(section.as_slice(), NONE_BLOCK, &key.public.key).is_ok()
+            parse_secret_section(&UNLIMITED, section.as_slice(), NONE_BLOCK, &key.public.key)
+                .is_ok()
         };
         assert!(accepts_private(&secret));
         assert!(!accepts_private(&secret[..88]));
@@ -821,8 +869,10 @@ mod tests {
         ] {
             for key in [
                 PrivateKey::from_seed(&[5; 32], comment).unwrap(),
-                PrivateKey::composite(&[5; 32], Scalar([0x81; 48]), comment).unwrap(),
-                PrivateKey::composite_ed448(&[5; 32], EdSeed([6; 57]), comment).unwrap(),
+                PrivateKey::composite_in(&UNLIMITED, &[5; 32], Scalar([0x81; 48]), comment)
+                    .unwrap(),
+                PrivateKey::composite_ed448_in(&UNLIMITED, &[5; 32], EdSeed([6; 57]), comment)
+                    .unwrap(),
             ] {
                 let size = secret_section_size(comment.len(), NONE_BLOCK) + key.extra_room();
                 let mut section = Writer::with_capacity(size);
@@ -858,6 +908,7 @@ mod tests {
     #[test]
     fn a_parsed_key_file_wipes_its_secret_section() {
         let mut parsed = PrivateKeyFile::parse(
+            &UNLIMITED,
             &PrivateKey::from_seed(&[4; 32], "")
                 .unwrap()
                 .to_file(1)
@@ -876,23 +927,109 @@ mod tests {
             key.to_file_in(&td_alloc::Alloc::new(2), 0x1234_5678)
         })
         .unwrap();
-        let parsed = PrivateKeyFile::parse(&file).unwrap();
+        let parsed = PrivateKeyFile::parse(&UNLIMITED, &file).unwrap();
         assert!(!parsed.is_encrypted());
         assert_eq!(parsed.public(), &key.public.key);
-        let back = parsed.decrypt(None).unwrap();
+        let back = parsed.decrypt(&UNLIMITED, None).unwrap();
         assert_eq!(back.public.comment, "alice@host");
         assert_eq!(back.seed.0, [5; 32]);
     }
 
     #[test]
+    fn admission_covers_armored_input_and_each_decryption_attempt() {
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+        for limit in 0..=7 {
+            let admission = td_alloc::Alloc::new(limit);
+            let (mut writer, reader) = UnixStream::pair().unwrap();
+            writer.write_all(ENCRYPTED_FIXTURE.as_bytes()).unwrap();
+            drop(writer);
+            let mut file = std::fs::File::from(OwnedFd::from(reader));
+            let result = td_alloc::with_reservation_limit(0, || {
+                let key = PrivateKeyFile::read_file(&admission, &mut file)?;
+                key.decrypt(&admission, Some(b"hunter2"))
+            });
+            if limit < 7 {
+                assert!(
+                    matches!(result, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory),
+                    "limit {limit}"
+                );
+            } else {
+                assert_eq!(result.unwrap().public.comment, "td-ssh fixture");
+            }
+        }
+    }
+
+    #[test]
+    fn imported_comments_replace_invalid_utf8_in_one_reservation() {
+        let key = PrivateKey::from_seed(&[5; 32], "example").unwrap();
+        let mut parsed = PrivateKeyFile::parse(&UNLIMITED, &key.to_file(1).unwrap()).unwrap();
+        let offset = parsed
+            .secret_section
+            .windows(7)
+            .position(|s| s == b"example")
+            .unwrap();
+        parsed.secret_section.0[offset..offset + 7].copy_from_slice(b"x\x80\x81z\xe2\x82\x81");
+        td_alloc::with_reservation_limit(0, || {
+            assert!(matches!(parsed.decrypt(&td_alloc::Alloc::new(0),None),
+                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory));
+            let fresh = parsed.decrypt(&td_alloc::Alloc::new(1), None).unwrap();
+            assert_eq!(fresh.public.comment, "x\u{fffd}\u{fffd}z\u{2081}");
+        });
+    }
+
+    #[test]
+    fn streamed_private_keys_enforce_the_file_limit() {
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+        let (mut writer, reader) = UnixStream::pair().unwrap();
+        writer
+            .write_all(&vec![b'x'; MAX_PRIVATE_KEY_FILE + 1])
+            .unwrap();
+        drop(writer);
+        let mut file = std::fs::File::from(OwnedFd::from(reader));
+        let error = PrivateKeyFile::read_file(&td_alloc::Alloc::new(1), &mut file)
+            .err()
+            .unwrap();
+        assert!(matches!(error,Error::Refused(s) if s.contains("too large")));
+    }
+
+    #[test]
+    fn composite_import_shares_one_allowance() {
+        for key in [
+            PrivateKey::composite_in(&UNLIMITED, &[5; 32], Scalar([0x81; 48]), "host").unwrap(),
+            PrivateKey::composite_ed448_in(&UNLIMITED, &[5; 32], EdSeed([6; 57]), "host").unwrap(),
+        ] {
+            let text = key.to_file(1).unwrap();
+            let mut accepted = false;
+            for limit in 0..=12 {
+                let admission = td_alloc::Alloc::new(limit);
+                let result = td_alloc::with_reservation_limit(0, || {
+                    PrivateKeyFile::parse(&admission, &text)?.decrypt(&admission, None)
+                });
+                match result {
+                    Err(error) => assert!(
+                        matches!(error, Error::Io(e) if e.kind() == std::io::ErrorKind::OutOfMemory),
+                        "limit {limit}"
+                    ),
+                    Ok(parsed) => {
+                        assert_eq!(key.public(), parsed.public());
+                        accepted = true;
+                        break;
+                    }
+                }
+            }
+            assert!(accepted);
+        }
+    }
+
+    #[test]
     fn a_stock_encrypted_file_decrypts_and_refuses_a_wrong_passphrase() {
-        let parsed = PrivateKeyFile::parse(ENCRYPTED_FIXTURE).unwrap();
+        let parsed = PrivateKeyFile::parse(&UNLIMITED, ENCRYPTED_FIXTURE).unwrap();
         assert!(parsed.is_encrypted());
-        let key = parsed.decrypt(Some(b"hunter2")).unwrap();
+        let key = parsed.decrypt(&UNLIMITED, Some(b"hunter2")).unwrap();
         assert_eq!(parsed.public(), &key.public.key);
         assert_eq!(key.public.comment, "td-ssh fixture");
         for wrong in [Some(&b"wrong"[..]), Some(&b""[..]), None] {
-            let error = parsed.decrypt(wrong).err().unwrap().to_string();
+            let error = parsed.decrypt(&UNLIMITED, wrong).err().unwrap().to_string();
             assert!(error.contains("incorrect passphrase"), "{error}");
         }
     }
@@ -908,16 +1045,16 @@ mod tests {
         while !section.as_slice().len().is_multiple_of(8) {
             section.u8(u8::try_from(section.as_slice().len() % 8).unwrap());
         }
-        let result = parse_secret_section(section.as_slice(), 8, &key.public.key);
+        let result = parse_secret_section(&UNLIMITED, section.as_slice(), 8, &key.public.key);
         assert!(result.is_err());
     }
 
     #[test]
     fn malformed_key_files_are_refused_without_panicking() {
-        assert!(PrivateKeyFile::parse("").is_err());
-        assert!(PrivateKeyFile::parse("hello\n").is_err());
-        assert!(PrivateKeyFile::parse(&format!("{BEGIN}\nZm9v\n")).is_err());
-        assert!(PrivateKeyFile::parse(&format!("{BEGIN}\nZm9v\n{END}\n")).is_err());
+        assert!(PrivateKeyFile::parse(&UNLIMITED, "").is_err());
+        assert!(PrivateKeyFile::parse(&UNLIMITED, "hello\n").is_err());
+        assert!(PrivateKeyFile::parse(&UNLIMITED, &format!("{BEGIN}\nZm9v\n")).is_err());
+        assert!(PrivateKeyFile::parse(&UNLIMITED, &format!("{BEGIN}\nZm9v\n{END}\n")).is_err());
         let good = PrivateKey::from_seed(&[8; 32], "c")
             .unwrap()
             .to_file(1)
@@ -929,8 +1066,8 @@ mod tests {
         let decoded = from_base64(&body).unwrap();
         for cut in 0..decoded.len() {
             let text = format!("{BEGIN}\n{}\n{END}\n", base64(&decoded[..cut]));
-            if let Ok(parsed) = PrivateKeyFile::parse(&text) {
-                let _ = parsed.decrypt(None);
+            if let Ok(parsed) = PrivateKeyFile::parse(&UNLIMITED, &text) {
+                let _ = parsed.decrypt(&UNLIMITED, None);
             }
         }
     }
@@ -950,7 +1087,10 @@ mod tests {
             .string(&crate::kex::ed25519_public_blob(&[1; 32]));
         writer.string(&[0; 16]);
         let text = format!("{BEGIN}\n{}\n{END}\n", base64(writer.as_slice()));
-        let error = PrivateKeyFile::parse(&text).err().unwrap().to_string();
+        let error = PrivateKeyFile::parse(&UNLIMITED, &text)
+            .err()
+            .unwrap()
+            .to_string();
         assert!(error.contains("KDF"), "{error}");
     }
 

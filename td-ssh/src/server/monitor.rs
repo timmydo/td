@@ -83,8 +83,7 @@ fn run(args: &MonitorArgs<'_>) -> Result<()> {
         .map_err(|error| Error::refused(format!("{}: {error}", args.config_path)))?;
     let config = ServerConfig::parse(&text, args.single_user.is_some())
         .map_err(|error| Error::refused(format!("{}: {error}", args.config_path)))?;
-    let host_key =
-        keys::load_host_key(&config.host_key, args.single_user.as_ref()).map_err(Error::refused)?;
+    let host_key = keys::load_host_key(&admission, &config.host_key, args.single_user.as_ref())?;
     let deadline = Instant::now() + Duration::from_secs(config.login_grace_seconds);
 
     let (mut worker_stream, worker_end) = UnixStream::pair()?;

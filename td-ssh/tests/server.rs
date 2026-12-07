@@ -1043,7 +1043,11 @@ impl RawClient {
 
 fn load_key(path: &Path) -> PrivateKey {
     let text = fs::read_to_string(path).unwrap();
-    PrivateKeyFile::parse(&text).unwrap().decrypt(None).unwrap()
+    let admission = td_alloc::Alloc::UNLIMITED;
+    PrivateKeyFile::parse(&admission, &text)
+        .unwrap()
+        .decrypt(&admission, None)
+        .unwrap()
 }
 
 fn wait_for(what: &str, done: impl Fn() -> bool) {

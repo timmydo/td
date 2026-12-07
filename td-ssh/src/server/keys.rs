@@ -2,43 +2,52 @@
 
 use super::account::SingleUser;
 use super::authkeys::check_path;
-use crate::keyfile::{wipe_text, PrivateKey, PrivateKeyFile, MAX_PRIVATE_KEY_FILE};
+use crate::error::{Error, Result};
+use crate::keyfile::{PrivateKey, PrivateKeyFile, MAX_PRIVATE_KEY_FILE};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 const GROUP_OTHER_ACCESS: u32 = 0o077;
 
-pub fn load_host_key(path: &Path, single_user: Option<&SingleUser>) -> Result<PrivateKey, String> {
+pub fn load_host_key(
+    admission: &td_alloc::Alloc,
+    path: &Path,
+    single_user: Option<&SingleUser>,
+) -> Result<PrivateKey> {
     // /etc/ssh/ssh_host_ed25519_key is a reviewed link into persistent state.
-    let resolved =
-        fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let resolved = fs::canonicalize(path).map_err(|error| {
+        Error::refused_in(admission, format_args!("{}: {error}", path.display()))
+    })?;
     let owner = single_user.map_or(0, |single| single.uid);
     check_path(&resolved, owner)?;
-    let metadata =
-        fs::metadata(&resolved).map_err(|error| format!("{}: {error}", resolved.display()))?;
+    let mut input = fs::File::open(&resolved).map_err(|error| {
+        Error::refused_in(admission, format_args!("{}: {error}", resolved.display()))
+    })?;
+    let metadata = input.metadata().map_err(|error| {
+        Error::refused_in(admission, format_args!("{}: {error}", resolved.display()))
+    })?;
     if !metadata.is_file()
         || metadata.uid() != owner
         || metadata.mode() & GROUP_OTHER_ACCESS != 0
         || metadata.len() > MAX_PRIVATE_KEY_FILE as u64
     {
-        return Err(format!(
-            "{}: a host key must be a small regular file only uid {owner} can access",
-            resolved.display()
+        return Err(Error::refused_in(
+            admission,
+            format_args!(
+                "{}: a host key must be a small regular file only uid {owner} can access",
+                resolved.display()
+            ),
         ));
     }
-    let text = fs::read_to_string(&resolved)
-        .map_err(|error| format!("{}: {error}", resolved.display()))?;
-    let file = PrivateKeyFile::parse(&text).map_err(|error| error.to_string());
-    wipe_text(text);
-    let file = file?;
+    let file = PrivateKeyFile::read_file(admission, &mut input)?;
     if file.is_encrypted() {
-        return Err(format!(
-            "{}: a host key cannot be encrypted",
-            resolved.display()
+        return Err(Error::refused_in(
+            admission,
+            format_args!("{}: a host key cannot be encrypted", resolved.display()),
         ));
     }
-    file.decrypt(None).map_err(|error| error.to_string())
+    file.decrypt(admission, None)
 }
 
 #[cfg(test)]
@@ -69,15 +78,34 @@ mod tests {
         let key = PrivateKey::from_seed(&[1; 32], "").unwrap();
         fs::write(&path, key.to_file(1).unwrap()).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(load_host_key(&path, Some(&single(uid))).is_ok());
-        assert!(load_host_key(&path, Some(&single(uid.wrapping_add(1)))).is_err());
+        for limit in 0..4 {
+            assert!(
+                matches!(load_host_key(&td_alloc::Alloc::new(limit), &path, Some(&single(uid))),
+                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory)
+            );
+        }
+        assert!(td_alloc::with_reservation_limit(0, || load_host_key(
+            &td_alloc::Alloc::new(4),
+            &path,
+            Some(&single(uid))
+        ))
+        .is_ok());
+        let refused = |path: &Path, owner| match load_host_key(
+            &td_alloc::Alloc::UNLIMITED,
+            path,
+            Some(&single(owner)),
+        ) {
+            Err(Error::Refused(message)) => Some(message),
+            _ => None,
+        };
+        assert!(refused(&path, uid.wrapping_add(1)).is_some());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-        assert!(load_host_key(&path, Some(&single(uid))).is_err());
+        assert!(refused(&path, uid).is_some());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(&path, ENCRYPTED_KEY).unwrap();
-        assert!(load_host_key(&path, Some(&single(uid))).is_err());
+        assert!(refused(&path, uid).is_some_and(|why| why.contains("cannot be encrypted")));
         fs::write(&path, "not a key").unwrap();
-        assert!(load_host_key(&path, Some(&single(uid))).is_err());
-        assert!(load_host_key(&dir.path().join("gone"), Some(&single(uid))).is_err());
+        assert!(refused(&path, uid).is_some());
+        assert!(refused(&dir.path().join("gone"), uid).is_some());
     }
 }

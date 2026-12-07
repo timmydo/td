@@ -330,36 +330,46 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn load_private(path: &Path, passphrase: Option<&str>, batch_prompt: bool) -> Result<PrivateKey> {
-    let text = read_bounded(path)?;
-    let file = PrivateKeyFile::parse(&text);
-    wipe_text(text);
-    let file = file?;
+fn load_private(
+    admission: &td_alloc::Alloc,
+    path: &Path,
+    passphrase: Option<&str>,
+    batch_prompt: bool,
+) -> Result<PrivateKey> {
+    let mut input = File::open(path)
+        .map_err(|e| Error::refused_in(admission, format_args!("{}: {e}", path.display())))?;
+    let file = PrivateKeyFile::read_file(admission, &mut input)?;
     if !file.is_encrypted() {
-        return file.decrypt(None);
+        return file.decrypt(admission, None);
     }
     if let Some(passphrase) = passphrase {
-        return file.decrypt(Some(passphrase.as_bytes()));
+        return file.decrypt(admission, Some(passphrase.as_bytes()));
     }
-    let mut answer = Prompter::new(batch_prompt)
-        .secret(&format!("Enter passphrase for \"{}\": ", path.display()))?;
-    let key = file.decrypt(Some(&answer));
+    let prompt = td_alloc::format_in(
+        admission,
+        format_args!("Enter passphrase for \"{}\": ", path.display()),
+    )
+    .map_err(|_| td_alloc::Error)?;
+    let mut answer = Prompter::new(batch_prompt).secret(&prompt)?;
+    let key = file.decrypt(admission, Some(&answer));
     td_primitives::ct::zero(&mut answer);
     key
 }
 
-fn print_public(arguments: &Arguments) -> Result<i32> {
+fn print_public(admission: &td_alloc::Alloc, arguments: &Arguments) -> Result<i32> {
     let key = load_private(
+        admission,
         required_file(arguments)?,
         arguments.old_passphrase.as_deref(),
         false,
     )?;
-    primary_output(&key.public().to_line()?)?;
+    let public = key.public();
+    primary_output(&public.line_for_blob(admission, &public.key.blob_in(admission)?)?)?;
     Ok(0)
 }
 
 /// Fingerprints a public line, or a private file's cleartext public half.
-fn fingerprint(arguments: &Arguments) -> Result<i32> {
+fn fingerprint(admission: &td_alloc::Alloc, arguments: &Arguments) -> Result<i32> {
     if let Some(hash) = arguments.hash_name.as_deref() {
         if hash != "sha256" {
             return Err(Error::refused(format!(
@@ -369,7 +379,7 @@ fn fingerprint(arguments: &Arguments) -> Result<i32> {
     }
     let path = required_file(arguments)?;
     let text = read_bounded(path)?;
-    let key = public_half(&text, path);
+    let key = public_half(admission, &text, path);
     wipe_text(text);
     let key = key?;
     primary_output(&fingerprint_line(&key)?)?;
@@ -395,14 +405,19 @@ fn fingerprint_line(key: &PublicKey) -> Result<String> {
     ))
 }
 
-fn public_half(text: &str, path: &Path) -> Result<PublicKey> {
+fn public_half(admission: &td_alloc::Alloc, text: &str, path: &Path) -> Result<PublicKey> {
     if let Ok(key) = PublicKey::parse_line(text.lines().next().unwrap_or_default()) {
         return Ok(key);
     }
-    let file = PrivateKeyFile::parse(text)
-        .map_err(|_| Error::refused(format!("{} is not a key file.", path.display())))?;
+    let file = PrivateKeyFile::parse(admission, text).map_err(|error| match error {
+        Error::Io(e) if e.kind() == io::ErrorKind::OutOfMemory => Error::Io(e),
+        _ => Error::refused_in(
+            admission,
+            format_args!("{} is not a key file.", path.display()),
+        ),
+    })?;
     if !file.is_encrypted() {
-        return Ok(file.decrypt(None)?.public);
+        return Ok(file.decrypt(admission, None)?.public);
     }
     Ok(file.into_public())
 }
@@ -583,12 +598,12 @@ fn publish_signature(out: &Path, write: impl FnOnce(&mut File) -> io::Result<()>
     Ok(())
 }
 
-fn sign_command(arguments: &Arguments) -> Result<i32> {
+fn sign_command(admission: &td_alloc::Alloc, arguments: &Arguments) -> Result<i32> {
     let namespace = arguments
         .namespace
         .as_deref()
         .ok_or_else(|| Error::refused(USAGE))?;
-    let key = load_private(required_file(arguments)?, None, false)?;
+    let key = load_private(admission, required_file(arguments)?, None, false)?;
     match arguments.positional.as_slice() {
         [] => {
             let mut message = Vec::new();
@@ -647,6 +662,7 @@ fn verify_command(arguments: &Arguments) -> Result<i32> {
 }
 
 pub fn run(args: &[OsString]) -> Result<i32> {
+    let admission = td_alloc::Alloc::UNLIMITED;
     let arguments = parse(args)?;
     let reading_public = arguments.print_public
         && arguments.sign_action.is_none()
@@ -657,7 +673,7 @@ pub fn run(args: &[OsString]) -> Result<i32> {
     }
     if let Some(action) = arguments.sign_action.as_deref() {
         return match action {
-            "sign" => sign_command(&arguments),
+            "sign" => sign_command(&admission, &arguments),
             "verify" => verify_command(&arguments),
             other => Err(Error::refused(format!(
                 "-Y {other} is not supported by td-ssh-keygen"
@@ -665,13 +681,12 @@ pub fn run(args: &[OsString]) -> Result<i32> {
         };
     }
     if arguments.print_public {
-        return print_public(&arguments);
+        return print_public(&admission, &arguments);
     }
     if arguments.fingerprint {
-        return fingerprint(&arguments);
+        return fingerprint(&admission, &arguments);
     }
     if arguments.generate_type.is_some() || arguments.new_passphrase.is_some() {
-        let admission = td_alloc::Alloc::UNLIMITED;
         return generate(&admission, &arguments);
     }
     Err(Error::refused(USAGE))
@@ -681,6 +696,7 @@ pub fn run(args: &[OsString]) -> Result<i32> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use crate::kex::{ed25519_public_blob, HOST_KEY_ALGORITHM};
     use std::os::unix::ffi::OsStringExt;
 
@@ -720,8 +736,10 @@ mod tests {
     #[test]
     fn openssh_composite_key_and_sshsig() {
         const MESSAGE: &[u8] = b"This is a test, this is only a test";
-        let file = PrivateKeyFile::parse(include_str!("../tests/fixtures/mldsa87-p384")).unwrap();
-        let key = file.decrypt(None).unwrap();
+        let file =
+            PrivateKeyFile::parse(&UNLIMITED, include_str!("../tests/fixtures/mldsa87-p384"))
+                .unwrap();
+        let key = file.decrypt(&UNLIMITED, None).unwrap();
         let upstream = include_str!("../tests/fixtures/mldsa87-p384.sig");
         assert_eq!(
             verify_signature(upstream, "unittest", MESSAGE).unwrap(),
@@ -851,7 +869,7 @@ mod tests {
         name.extend_from_slice(b"/k\xff");
         let path = PathBuf::from(OsString::from_vec(name));
         assert_eq!(run(&generate_args(&path)).unwrap(), 0);
-        assert!(PrivateKeyFile::parse(&fs::read_to_string(&path).unwrap()).is_ok());
+        assert!(PrivateKeyFile::parse(&UNLIMITED, &fs::read_to_string(&path).unwrap()).is_ok());
         assert!(fs::symlink_metadata(public_path_of(&path)).is_ok());
     }
 
@@ -900,7 +918,7 @@ mod tests {
         assert_eq!(run(&base(&["-t", "ed25519"])).unwrap(), 0);
         assert!(run(&base(&["-t", "ed25519"])).is_err());
         let text = fs::read_to_string(&path).unwrap();
-        assert!(PrivateKeyFile::parse(&text).is_ok());
+        assert!(PrivateKeyFile::parse(&UNLIMITED, &text).is_ok());
         let public = fs::read_to_string(public_path_of(&path)).unwrap();
         assert_eq!(PublicKey::parse_line(&public).unwrap().comment, "c");
         let hostile = PublicKey::parse_line(&format!("{} a\x1b[2Jb", public.trim())).unwrap();
@@ -938,7 +956,9 @@ mod tests {
                         assert!(attempts > 0);
                         let decoded =
                             PublicKey::parse_line(&fs::read_to_string(&public).unwrap()).unwrap();
-                        let secret = PrivateKeyFile::parse_owned(fs::read(&path).unwrap()).unwrap();
+                        let secret =
+                            PrivateKeyFile::parse_owned(&UNLIMITED, fs::read(&path).unwrap())
+                                .unwrap();
                         assert_eq!(secret.public(), &decoded.key);
                         assert_eq!(decoded.comment, "admission test");
                         complete = true;

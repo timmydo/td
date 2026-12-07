@@ -83,7 +83,7 @@ fn user_of(spec: Option<&str>) -> Result<Option<String>, String> {
     Ok(user)
 }
 
-fn run() -> Result<i32, String> {
+fn run() -> td_ssh::error::Result<i32> {
     let arguments = parse()?;
     if let Some(path) = arguments.read_user_file {
         return Ok(account::read_user_file_main(
@@ -99,7 +99,9 @@ fn run() -> Result<i32, String> {
         Some("--session") => return Ok(session::main(!drop_identity)),
         _ => {}
     }
-    let config_path = arguments.config.ok_or(USAGE)?;
+    let config_path = arguments
+        .config
+        .ok_or_else(|| td_ssh::error::Error::refused(USAGE))?;
     if arguments.print {
         // Parses the file alone, reading no key.
         let text = std::fs::read_to_string(&config_path)
