@@ -215,7 +215,8 @@ where
             // The launcher's pid, which the outer process was tied to.
             drop(arguments.next());
             let spec = arguments.next().ok_or_else(host_usage_error)?;
-            transition::launch_workspace(workspace::resolve(&spec, arguments)?)
+            let admission = allocation::Alloc::UNLIMITED;
+            transition::launch_workspace(workspace::resolve(&admission, &spec, arguments)?)
         }
         None => Err(host_usage_error()),
     }

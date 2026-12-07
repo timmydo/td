@@ -2042,8 +2042,8 @@ td-jail/src/transition.rs	allocation-macro	374
 td-jail/src/transition.rs	heap-owner	3
 td-jail/src/transition.rs	unchecked-growth-or-clone	124
 td-jail/src/workspace.rs	allocating-conversion	18
-td-jail/src/workspace.rs	allocation-macro	42
-td-jail/src/workspace.rs	unchecked-growth-or-clone	36
+td-jail/src/workspace.rs	allocation-macro	33
+td-jail/src/workspace.rs	unchecked-growth-or-clone	26
 td-jpeg/src/lib.rs	allocating-constructor	4
 td-jpeg/src/lib.rs	allocation-macro	1
 td-jpeg/src/lib.rs	unchecked-growth-or-clone	26

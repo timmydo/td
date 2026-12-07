@@ -665,7 +665,7 @@ mod tests {
         editor.change_mount(
             &UNLIMITED,
             "src/td",
-            |m, _| m.add("src/td", "/work/td"),
+            |m, _| m.add_in(&UNLIMITED, "src/td", "/work/td"),
             |()| Ok(()),
         )?;
         assert_eq!(active.layout(&UNLIMITED)?.1.get("src/td"), Some("/work/td"));

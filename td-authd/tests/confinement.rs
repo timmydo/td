@@ -1774,7 +1774,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     // process; a failed instance's account is prepared again; a launch's
     // hold and spec are given back by a guard, a panic included.
     assert!(workspace.contains(
-        "    let launch = Exec::parse(arguments)?;\n    require_form(&accounts::load()?, &launch)?;\n    application::require_process(\n"
+        "    let launch = Exec::parse(&admission, arguments)?;\n    require_form(&accounts::load()?, &launch)?;\n    application::require_process(\n"
     ));
     assert!(workspace.contains(
         "            self.release_views(prepared.uid, id);\n            if failed {\n                self.instances.forget(prepared.uid);\n            }\n"
@@ -1810,7 +1810,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     // once a boot, its plan held, then its views and spec; a refusal
     // or a panic after the hold gives it back, through its guard.
     let instance = workspace
-        .split("fn instance(&self, slot: &str, instance: &Instance, id: u64) -> Result<Prepared, String> {")
+        .split("fn instance(\n        &self,\n        slot: &str,\n        instance: &Instance,\n        id: u64,\n    ) -> Result<Prepared, Cow<'static, str>> {")
         .nth(1)
         .unwrap();
     let at = |needle: &str| instance.find(needle).unwrap();
@@ -1905,7 +1905,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
 const RAW_FINGERPRINT: u64 = 0xb64878d738ec4031;
 const GRANT_REQUESTS_FINGERPRINT: u64 = 0x5f7221258ec5d3d1;
 const GRANT_VIEWS_FINGERPRINT: u64 = 0x48b5bc7296ae3585;
-const WORKSPACE_FINGERPRINT: u64 = 0x6c717ae289584cc6;
+const WORKSPACE_FINGERPRINT: u64 = 0x4c2b4f5de0643904;
 const APPLICATION_FINGERPRINT: u64 = 0x5974d63997917e06;
 
 fn fingerprint(source: &str) -> u64 {

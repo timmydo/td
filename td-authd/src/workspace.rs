@@ -187,22 +187,23 @@ pub(crate) struct Launch {
 }
 
 impl Launch {
-    fn words(&self) -> Result<Vec<String>, String> {
+    fn words(&self, admission: &dyn allocation::Reservations) -> Result<Vec<String>, String> {
         if let Some(command) = &self.command {
-            return copied(command);
+            return copied(admission, command);
         }
         if self
             .runtime
             .is_some_and(|runtime| runtime != flathub_app::NATIVE_GLIBC)
         {
             // The runtime's /bin/sh exists only after td-jail builds /bin.
-            return copied(&[SHELL, "-i"]);
+            return copied(admission, &[SHELL, "-i"]);
         }
-        let native = fs::canonicalize(SHELL).map_err(|e| message(format_args!("{SHELL}: {e}")))?;
-        let shell = native
-            .to_str()
-            .ok_or_else(|| message(format_args!("{} is not UTF-8", native.display())))?;
-        copied(&[shell, "-i"])
+        let native = fs::canonicalize(SHELL)
+            .map_err(|e| request_message(admission, format_args!("{SHELL}: {e}")))?;
+        let shell = native.to_str().ok_or_else(|| {
+            request_message(admission, format_args!("{} is not UTF-8", native.display()))
+        })?;
+        copied(admission, &[shell, "-i"])
     }
 }
 
@@ -302,16 +303,19 @@ impl Request {
     /// `development`. SLOT is one of td-agent's slots
     /// (`workload_accounts::workspace_slot`). A launch's plan follows on
     /// lines of its own (`read_plan`).
-    pub(crate) fn parse(line: &[u8]) -> Result<Self, String> {
+    pub(crate) fn parse(
+        admission: &dyn allocation::Reservations,
+        line: &[u8],
+    ) -> Result<Self, Cow<'static, str>> {
         if line.len() > request_limit(line) {
-            return Err("the workspace request is too long".into());
+            return Err(Cow::Borrowed("the workspace request is too long"));
         }
         let text = std::str::from_utf8(line)
             .ok()
             .and_then(|text| text.strip_suffix('\n'))
             .filter(|text| !text.chars().any(char::is_control))
-            .ok_or("the workspace request is not one line")?;
-        let malformed = || message(format_args!("the workspace request is malformed"));
+            .ok_or_else(|| Cow::Borrowed("the workspace request is not one line"))?;
+        let malformed = || Cow::Borrowed("the workspace request is malformed");
         let (kvm, text) = match text.strip_prefix(KVM_REQUEST_PREFIX) {
             Some(launch) => (true, launch),
             None => (false, text),
@@ -322,18 +326,17 @@ impl Request {
         }
         let named = |name: &str| {
             if accounts::valid_name(name) {
-                owned(name)
+                allocation::string_in(admission, name).map_err(|_| Cow::Borrowed("out of memory"))
             } else {
-                Err(message(format_args!(
-                    "the workspace request names no sandbox"
-                )))
+                Err(Cow::Borrowed("the workspace request names no sandbox"))
             }
         };
         let path = |path: &str| {
             if !path.is_empty() && path.len() <= grant_requests::PATH_BYTES {
-                allocation::copy(path.as_bytes()).map_err(refused)
+                allocation::copy_vec(admission, path.as_bytes())
+                    .map_err(|_| Cow::Borrowed("out of memory"))
             } else {
-                Err(message(format_args!("the workspace request names no path")))
+                Err(Cow::Borrowed("the workspace request names no path"))
             }
         };
         let (name, verb) = match verb {
@@ -345,13 +348,13 @@ impl Request {
                     personal_home_path: verb.ends_with("-home"),
                     runtime: runtime_of(runtime)?,
                     mode: Mode::Pty,
-                    term: term_of(term)?,
+                    term: term_of(admission, term)?,
                     command: None,
                 };
                 (name, Verb::Launch(launch))
             }
             "run" | "run-home" => {
-                let mut words = rest.split(' ');
+                let mut words = rest.splitn(5, ' ');
                 let (Some(name), Some(runtime), Some(mode), Some(term)) =
                     (words.next(), words.next(), words.next(), words.next())
                 else {
@@ -363,12 +366,12 @@ impl Request {
                     personal_home_path: verb.ends_with("-home"),
                     runtime: runtime_of(runtime)?,
                     mode: Mode::parse(mode).ok_or_else(malformed)?,
-                    term: term_of(term)?,
-                    command: Some(command_of(words)?),
+                    term: term_of(admission, term)?,
+                    command: Some(command_of(admission, words.next())?),
                 };
                 (name, Verb::Launch(launch))
             }
-            "workspace" => return workspace_request(rest),
+            "workspace" => return workspace_request(admission, rest),
             "create" | "delete" | "status" | "grants" => {
                 let [name] = words(rest).ok_or_else(malformed)?;
                 let verb = match verb {
@@ -417,32 +420,45 @@ impl Request {
 /// The words of a command or an entry's arguments, each `x` and its
 /// UTF-8 bytes in lowercase hex: at least one, the first not empty, and
 /// at most `MAX_ARGUMENTS`.
-fn command_of<'a>(words: impl Iterator<Item = &'a str>) -> Result<Vec<String>, String> {
-    let mut command = Vec::new();
-    for word in words {
-        let Some(argument) = argument(word)? else {
-            return Err("the workspace request's command is not encoded".into());
-        };
-        allocation::push(&mut command, argument).map_err(refused)?;
+fn command_of(
+    admission: &dyn allocation::Reservations,
+    encoded: Option<&str>,
+) -> Result<Vec<String>, Cow<'static, str>> {
+    let missing = || Cow::Borrowed("the workspace request names no command");
+    let encoded = encoded.ok_or_else(missing)?;
+    if encoded.split(' ').next() == Some("x")
+        || encoded.split(' ').take(MAX_ARGUMENTS + 1).count() > MAX_ARGUMENTS
+    {
+        return Err(missing());
     }
-    if command.first().is_none_or(String::is_empty) || command.len() > MAX_ARGUMENTS {
-        return Err("the workspace request names no command".into());
+    let mut command = Vec::new();
+    for word in encoded.split(' ') {
+        let Some(argument) = argument(admission, word)? else {
+            return Err(Cow::Borrowed(
+                "the workspace request's command is not encoded",
+            ));
+        };
+        allocation::push_in(admission, &mut command, argument)
+            .map_err(|_| Cow::Borrowed("out of memory"))?;
     }
     Ok(command)
 }
 
 /// A workspace slot's request after its `workspace` (`Request::parse`);
 /// a launch's plan is read after it.
-fn workspace_request(rest: &str) -> Result<Request, String> {
-    let malformed = || message(format_args!("the workspace request is malformed"));
+fn workspace_request(
+    admission: &dyn allocation::Reservations,
+    rest: &str,
+) -> Result<Request, Cow<'static, str>> {
+    let malformed = || Cow::Borrowed("the workspace request is malformed");
     let (verb, rest) = rest.split_once(' ').ok_or_else(malformed)?;
     let slot = |name: &str| {
         if accounts::workspace_slot(name).is_some() {
-            owned(name)
+            allocation::string_in(admission, name).map_err(|_| Cow::Borrowed("out of memory"))
         } else {
-            Err(message(format_args!(
-                "the workspace request names no workspace slot"
-            )))
+            Err(Cow::Borrowed(
+                "the workspace request names no workspace slot",
+            ))
         }
     };
     let (name, verb) = match verb {
@@ -456,7 +472,7 @@ fn workspace_request(rest: &str) -> Result<Request, String> {
             (name, verb)
         }
         "launch" => {
-            let mut words = rest.split(' ');
+            let mut words = rest.splitn(4, ' ');
             let (Some(name), Some(profile), Some(runtime)) =
                 (words.next(), words.next(), words.next())
             else {
@@ -466,15 +482,17 @@ fn workspace_request(rest: &str) -> Result<Request, String> {
             let runtime = runtime_of(runtime)?;
             // td's glibc at /lib is a sandbox's choice; td-agent offers none.
             if runtime == Some(flathub_app::NATIVE_GLIBC) {
-                return Err("native-glibc is a td-sandbox runtime".into());
+                return Err(Cow::Borrowed("native-glibc is a td-sandbox runtime"));
             }
             if runtime.is_some() && profile == Profile::Isolated {
-                return Err("a workspace runtime runs only in a development instance".into());
+                return Err(Cow::Borrowed(
+                    "a workspace runtime runs only in a development instance",
+                ));
             }
             let instance = Instance {
                 profile,
                 runtime,
-                arguments: command_of(words)?,
+                arguments: command_of(admission, words.next())?,
                 plan: Vec::new(),
             };
             (name, Verb::Instance(instance))
@@ -492,42 +510,52 @@ fn workspace_request(rest: &str) -> Result<Request, String> {
 /// taken: a role td-jail binds and a path below the human's home, the
 /// rest of the line, which `workload_grants::validate_role` admits in
 /// that role. Its refusal is final: asking again cannot change it.
-fn plan_entry(line: &[u8]) -> Result<Entry, String> {
+fn plan_entry(line: &[u8]) -> Result<(Role, &str), Cow<'static, str>> {
     let text = std::str::from_utf8(line)
         .ok()
         .and_then(|text| text.strip_suffix('\n'))
-        .ok_or("the workspace plan's line is not one line")?;
+        .ok_or_else(|| Cow::Borrowed("the workspace plan's line is not one line"))?;
     let (role, path) = text
         .split_once(' ')
-        .ok_or("the workspace plan's line is malformed")?;
-    let role = Role::parse(role).ok_or("the workspace plan names an unknown role")?;
-    workload_grants::validate_role(role, path.as_bytes())
-        .map_err(|why| message(format_args!("{FINAL}{why}")))?;
-    Ok(Entry {
-        role,
-        path: owned(path)?,
-    })
+        .ok_or_else(|| Cow::Borrowed("the workspace plan's line is malformed"))?;
+    let role = Role::parse(role)
+        .ok_or_else(|| Cow::Borrowed("the workspace plan names an unknown role"))?;
+    Ok((role, path))
 }
 
 /// `entry` beside the plan's earlier entries: at most `MAX_PLAN`, and no
 /// two of them one directory or nested, since an account's views never
 /// overlap.
-fn admit_entry(plan: &mut Vec<Entry>, entry: Entry) -> Result<(), String> {
+fn admit_entry(
+    admission: &dyn allocation::Reservations,
+    plan: &mut Vec<Entry>,
+    (role, path): (Role, &str),
+) -> Result<(), Cow<'static, str>> {
     if plan.len() >= MAX_PLAN {
-        return Err(message(format_args!(
-            "{FINAL}the workspace plan names more than {MAX_PLAN} directories"
-        )));
+        return Err(plan_refusal(
+            admission,
+            format_args!("{FINAL}the workspace plan names more than {MAX_PLAN} directories"),
+        ));
     }
+    workload_grants::validate_role(role, path.as_bytes())
+        .map_err(|why| plan_refusal(admission, format_args!("{FINAL}{why}")))?;
     if let Some(other) = plan
         .iter()
-        .find(|other| workload_grants::overlapping(&other.path, &entry.path))
+        .find(|other| workload_grants::overlapping(&other.path, path))
     {
-        return Err(message(format_args!(
-            "{FINAL}the workspace plan's {} and {} overlap",
-            other.path, entry.path
-        )));
+        return Err(plan_refusal(
+            admission,
+            format_args!(
+                "{FINAL}the workspace plan's {} and {} overlap",
+                other.path, path
+            ),
+        ));
     }
-    allocation::push(plan, entry).map_err(refused)
+    let entry = Entry {
+        role,
+        path: allocation::string_in(admission, path).map_err(|_| Cow::Borrowed("out of memory"))?,
+    };
+    allocation::push_in(admission, plan, entry).map_err(|_| Cow::Borrowed("out of memory"))
 }
 
 /// Exactly `N` words separated by single spaces.
@@ -541,28 +569,36 @@ fn words<const N: usize>(text: &str) -> Option<[&str; N]> {
 }
 
 /// `native`, `native-glibc`, or a declared runtime's td name.
-fn runtime_of(word: &str) -> Result<Option<&'static str>, String> {
+fn runtime_of(word: &str) -> Result<Option<&'static str>, Cow<'static, str>> {
     match word {
         "native" => Ok(None),
         flathub_app::NATIVE_GLIBC => Ok(Some(flathub_app::NATIVE_GLIBC)),
         named => flathub_app::flathub_runtime(named)
             .map(|runtime| Some(runtime.name))
-            .ok_or_else(|| "the workspace request names no declared runtime".into()),
+            .ok_or_else(|| Cow::Borrowed("the workspace request names no declared runtime")),
     }
 }
 
-fn term_of(word: &str) -> Result<String, String> {
+fn term_of(
+    admission: &dyn allocation::Reservations,
+    word: &str,
+) -> Result<String, Cow<'static, str>> {
     if valid_term(word) {
-        owned(word)
+        allocation::string_in(admission, word).map_err(|_| Cow::Borrowed("out of memory"))
     } else {
-        Err("the workspace request names no terminal type".into())
+        Err(Cow::Borrowed(
+            "the workspace request names no terminal type",
+        ))
     }
 }
 
 /// One word of a `run` command: `x` and its UTF-8 bytes in lowercase hex,
 /// with no NUL, so any argument, an empty one included, is one word; none
 /// for a word that is not one.
-fn argument(word: &str) -> Result<Option<String>, String> {
+fn argument(
+    admission: &dyn allocation::Reservations,
+    word: &str,
+) -> Result<Option<String>, Cow<'static, str>> {
     let Some(hex) = word.strip_prefix('x') else {
         return Ok(None);
     };
@@ -575,12 +611,19 @@ fn argument(word: &str) -> Result<Option<String>, String> {
         b'a'..=b'f' => Some(byte - b'a' + 10),
         _ => None,
     };
-    let mut bytes = allocation::with_capacity(pairs.len()).map_err(refused)?;
+    if pairs.iter().any(|[high, low]| {
+        digit(*high).is_none() || digit(*low).is_none() || (*high == b'0' && *low == b'0')
+    }) {
+        return Ok(None);
+    }
+    let mut bytes = allocation::with_capacity_in(admission, pairs.len())
+        .map_err(|_| Cow::Borrowed("out of memory"))?;
     for [high, low] in pairs {
         let (Some(high), Some(low)) = (digit(*high), digit(*low)) else {
             return Ok(None);
         };
-        allocation::push(&mut bytes, (high << 4) | low).map_err(refused)?;
+        allocation::push_in(admission, &mut bytes, (high << 4) | low)
+            .map_err(|_| Cow::Borrowed("out of memory"))?;
     }
     Ok(String::from_utf8(bytes)
         .ok()
@@ -604,37 +647,75 @@ fn admitted(peer: io::Result<u32>) -> bool {
 
 /// One printable line of at most `MAX_REASON` bytes, never without a
 /// reason: a refused allocation, whose error is empty, is said as one.
-fn refusal(why: &str) -> Result<Vec<u8>, String> {
-    const HEAD: &[u8] = b"refused ";
-    let why = if why.is_empty() { "out of memory" } else { why };
-    let mut line = allocation::with_capacity(HEAD.len() + MAX_REASON + 1).map_err(refused)?;
-    allocation::extend_from_slice(&mut line, HEAD).map_err(refused)?;
+const REFUSAL_BYTES: usize = b"refused ".len() + MAX_REASON + 1;
+
+fn refusal<'a>(why: &str, bytes: &'a mut [u8; REFUSAL_BYTES]) -> io::Result<&'a [u8]> {
+    let why = reason(why);
+    let mut out = bytes.as_mut_slice();
+    out.write_all(b"refused ")?;
     for c in why.chars().take(MAX_REASON) {
         let byte = u8::try_from(c)
             .ok()
             .filter(|byte| (b' '..=b'~').contains(byte))
             .unwrap_or(b'?');
-        allocation::push(&mut line, byte).map_err(refused)?;
+        out.write_all(&[byte])?;
     }
-    allocation::push(&mut line, b'\n').map_err(refused)?;
-    Ok(line)
+    out.write_all(b"\n")?;
+    let used = REFUSAL_BYTES - out.len();
+    bytes.get(..used).ok_or(io::ErrorKind::InvalidData.into())
 }
 
-/// Writes the refusal of `why` to `stream`; when even its line cannot be
-/// had, the requester sees the connection close.
+fn reason(why: &str) -> &str {
+    if why.is_empty() {
+        "out of memory"
+    } else {
+        why
+    }
+}
+
 fn refuse(stream: &mut UnixStream, why: &str) {
-    if let Ok(line) = refusal(why) {
-        let _ = stream.write_all(&line);
+    if let Ok(line) = refusal(why, &mut [0; REFUSAL_BYTES]) {
+        let _ = stream.write_all(line);
     }
 }
 
-/// Reads one request: byte by byte to its newline, so nothing after it,
-/// which is the channel's, is taken, within `REQUEST_DEADLINE` and
-/// `MAX_REQUEST`.
-fn read_request(stream: &mut UnixStream) -> Result<Request, String> {
+fn request_message(admission: &dyn allocation::Reservations, reason: impl fmt::Display) -> String {
+    allocation::format_in(admission, format_args!("{reason}")).unwrap_or_default()
+}
+
+fn request_io(admission: &dyn allocation::Reservations, error: io::Error) -> String {
+    if error.kind() == io::ErrorKind::OutOfMemory {
+        return String::new();
+    }
+    request_message(admission, error)
+}
+
+fn plan_refusal(
+    admission: &dyn allocation::Reservations,
+    args: fmt::Arguments<'_>,
+) -> Cow<'static, str> {
+    allocation::format_in(admission, args)
+        .map(Cow::Owned)
+        .unwrap_or(Cow::Borrowed("final: invalid workspace plan"))
+}
+
+fn read_error(admission: &dyn allocation::Reservations, error: io::Error) -> Cow<'static, str> {
+    if error.kind() == io::ErrorKind::OutOfMemory {
+        return Cow::Borrowed("out of memory");
+    }
+    allocation::format_in(admission, format_args!("{error}"))
+        .map(Cow::Owned)
+        .unwrap_or(Cow::Borrowed("the workspace request could not be read"))
+}
+
+fn read_request(
+    admission: &dyn allocation::Reservations,
+    stream: &mut UnixStream,
+) -> Result<Request, Cow<'static, str>> {
     let deadline = Instant::now() + REQUEST_DEADLINE;
-    let request_line = |stream: &mut UnixStream| read_line(stream, deadline, request_limit);
-    let mut line = request_line(stream)?;
+    let mut line =
+        allocation::with_capacity_in(admission, 256).map_err(|_| Cow::Borrowed("out of memory"))?;
+    read_line(admission, stream, deadline, request_limit, &mut line)?;
     let mut layout = crate::sandbox_layout::Layout::default();
     let mapped = line.starts_with(b"mounts ");
     if mapped {
@@ -644,38 +725,40 @@ fn read_request(stream: &mut UnixStream) -> Result<Request, String> {
             .and_then(|s| s.strip_suffix('\n'))
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|n| (1..=crate::sandbox_layout::MAX_MOUNTS).contains(n))
-            .ok_or("invalid sandbox mount count")?;
+            .ok_or_else(|| Cow::Borrowed("invalid sandbox mount count"))?;
         for _ in 0..count {
-            let row = read_line(stream, deadline, |_| 2050)?;
-            let fields = std::str::from_utf8(&row)
+            read_line(admission, stream, deadline, |_| 2050, &mut line)?;
+            let fields = std::str::from_utf8(&line)
                 .ok()
                 .and_then(|s| s.strip_suffix('\n'))
-                .ok_or("invalid sandbox mount row")?;
+                .ok_or_else(|| Cow::Borrowed("invalid sandbox mount row"))?;
             layout
-                .row(fields)
-                .map_err(|e| message(format_args!("{e}")))?;
+                .row_in(admission, fields)
+                .map_err(|e| read_error(admission, e))?;
         }
-        line = request_line(stream)?;
+        read_line(admission, stream, deadline, request_limit, &mut line)?;
     }
-    let mut request = Request::parse(&line)?;
+    let mut request = Request::parse(admission, &line)?;
     if mapped {
         let Verb::Launch(launch) = &mut request.verb else {
-            return Err("mounts require a sandbox launch".into());
+            return Err(Cow::Borrowed("mounts require a sandbox launch"));
         };
         launch.mounts = layout;
     }
     if let Verb::Instance(instance) = &mut request.verb {
         read_plan(
+            admission,
             stream,
             deadline,
             MAX_INSTANCE_REQUEST.saturating_sub(line.len()),
             &mut instance.plan,
+            &mut line,
         )?;
     }
     // The timeout is the socket's, which the jail inherits.
     stream
         .set_read_timeout(None)
-        .map_err(|e| message(format_args!("{e}")))?;
+        .map_err(|e| read_error(admission, e))?;
     Ok(request)
 }
 
@@ -683,18 +766,20 @@ fn read_request(stream: &mut UnixStream) -> Result<Request, String> {
 /// directory (`plan_entry`), then `end`, all of it within `budget` bytes
 /// and by `deadline`.
 fn read_plan(
+    admission: &dyn allocation::Reservations,
     stream: &mut UnixStream,
     deadline: Instant,
     mut budget: usize,
     plan: &mut Vec<Entry>,
-) -> Result<(), String> {
+    line: &mut Vec<u8>,
+) -> Result<(), Cow<'static, str>> {
     loop {
-        let line = read_line(stream, deadline, |_| budget)?;
-        if line == PLAN_END {
+        read_line(admission, stream, deadline, |_| budget, line)?;
+        if line.as_slice() == PLAN_END {
             return Ok(());
         }
         budget = budget.saturating_sub(line.len());
-        admit_entry(plan, plan_entry(&line)?)?;
+        admit_entry(admission, plan, plan_entry(line)?)?;
     }
 }
 
@@ -702,26 +787,29 @@ fn read_plan(
 /// taken, within the bound `bound` sets for what it has read and by
 /// `deadline`.
 fn read_line(
+    admission: &dyn allocation::Reservations,
     stream: &mut UnixStream,
     deadline: Instant,
     bound: impl Fn(&[u8]) -> usize,
-) -> Result<Vec<u8>, String> {
-    let mut line = allocation::with_capacity(256).map_err(refused)?;
+    line: &mut Vec<u8>,
+) -> Result<(), Cow<'static, str>> {
+    line.clear();
     let mut byte = [0u8; 1];
     while line.last() != Some(&b'\n') {
-        if line.len() >= bound(&line) {
-            return Err("the workspace request is too long".into());
+        if line.len() >= bound(line) {
+            return Err(Cow::Borrowed("the workspace request is too long"));
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err("the workspace request timed out".into());
+            return Err(Cow::Borrowed("the workspace request timed out"));
         }
         stream
             .set_read_timeout(Some(remaining))
-            .map_err(|e| message(format_args!("{e}")))?;
+            .map_err(|e| read_error(admission, e))?;
         match stream.read(&mut byte) {
-            Ok(0) => return Err("the workspace request ended early".into()),
-            Ok(_) => allocation::extend_from_slice(&mut line, &byte).map_err(refused)?,
+            Ok(0) => return Err(Cow::Borrowed("the workspace request ended early")),
+            Ok(_) => allocation::extend_from_slice_in(admission, line, &byte)
+                .map_err(|_| Cow::Borrowed("out of memory"))?,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e)
                 if matches!(
@@ -729,12 +817,12 @@ fn read_line(
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) =>
             {
-                return Err("the workspace request timed out".into())
+                return Err(Cow::Borrowed("the workspace request timed out"))
             }
-            Err(e) => return Err(message(format_args!("read the workspace request: {e}"))),
+            Err(e) => return Err(read_error(admission, e)),
         }
     }
-    Ok(line)
+    Ok(())
 }
 
 /// The launch spec root writes (APPLICATIONS.md §C, "The `workspace`
@@ -743,6 +831,7 @@ fn read_line(
 /// as the entry and the account's home. Nothing else: the views td-jail
 /// binds come from the account's manifest.
 fn spec_text(
+    admission: &dyn allocation::Reservations,
     network: Network,
     runtime: Option<&str>,
     entry: &Path,
@@ -753,21 +842,37 @@ fn spec_text(
         Network::Host => "profile=development\n",
         Network::Off => "profile=development-offline\n",
     };
-    let runtime = match runtime {
+    let [prefix, runtime, suffix] = match runtime {
         Some(runtime) => ["runtime=", runtime, "\n"],
         None => ["", "", ""],
     };
-    let mut spec = owned("format=1\n")?;
-    for part in [profile]
-        .into_iter()
-        .chain(runtime)
-        .chain(["entry=", spec_line(entry)?, "\n"])
-        .chain(["home=", spec_line(home)?, "\n"])
-    {
-        allocation::push_str(&mut spec, part).map_err(refused)?;
-    }
-    if personal_home_path {
-        allocation::push_str(&mut spec, "home-location=personal\n").map_err(refused)?;
+    let parts = [
+        "format=1\n",
+        profile,
+        prefix,
+        runtime,
+        suffix,
+        "entry=",
+        spec_line(admission, entry)?,
+        "\n",
+        "home=",
+        spec_line(admission, home)?,
+        "\n",
+        if personal_home_path {
+            "home-location=personal\n"
+        } else {
+            ""
+        },
+    ];
+    let mut spec = String::new();
+    allocation::reserve_string_in(
+        admission,
+        &mut spec,
+        parts.iter().map(|part| part.len()).sum(),
+    )
+    .map_err(refused)?;
+    for part in parts {
+        allocation::push_str_in(admission, &mut spec, part).map_err(refused)?;
     }
     Ok(spec)
 }
@@ -788,16 +893,17 @@ struct Places<'a> {
 /// entry, by role in the spec's order, naming the human's directory, which
 /// td-jail binds from the account's manifest's view of it.
 fn instance_spec(
+    admission: &dyn allocation::Reservations,
     instance: &Instance,
     entry: &Path,
     program: &Path,
     places: &Places<'_>,
 ) -> Result<String, String> {
-    let mut spec = owned("format=1\n")?;
+    let mut spec = allocation::string_in(admission, "format=1\n").map_err(refused)?;
     let mut put = |parts: &[&str]| {
         parts
             .iter()
-            .try_for_each(|part| allocation::push_str(&mut spec, part))
+            .try_for_each(|part| allocation::push_str_in(admission, &mut spec, part))
             .map_err(refused)
     };
     if instance.profile == Profile::Development {
@@ -806,43 +912,60 @@ fn instance_spec(
     if let Some(runtime) = instance.runtime {
         put(&["runtime=", runtime, "\n"])?;
     }
-    put(&["entry=", spec_line(entry)?, "\n"])?;
-    put(&["program=", spec_line(program)?, "\n"])?;
-    put(&["home=", spec_line(places.home)?, "\n"])?;
+    put(&["entry=", spec_line(admission, entry)?, "\n"])?;
+    put(&["program=", spec_line(admission, program)?, "\n"])?;
+    put(&["home=", spec_line(admission, places.home)?, "\n"])?;
     if instance.profile == Profile::Development {
         for name in accounts::SCRATCH_NAMES {
-            let directory = joined(places.scratch, name.as_ref())?;
-            put(&["scratch=", spec_line(&directory)?, "\n"])?;
+            let directory = joined_in(admission, places.scratch, name.as_ref())?;
+            put(&["scratch=", spec_line(admission, &directory)?, "\n"])?;
         }
     }
     for role in Role::ALL {
         for entry in instance.plan.iter().filter(|entry| entry.role == *role) {
-            let directory = joined(places.human, entry.path.as_ref())?;
-            put(&[role.as_str(), "=", spec_line(&directory)?, "\n"])?;
+            let directory = joined_in(admission, places.human, entry.path.as_ref())?;
+            put(&[role.as_str(), "=", spec_line(admission, &directory)?, "\n"])?;
         }
     }
     Ok(spec)
 }
 
 /// `path` as one spec line's value.
-fn spec_line(path: &Path) -> Result<&str, String> {
+fn spec_line<'a>(
+    admission: &dyn allocation::Reservations,
+    path: &'a Path,
+) -> Result<&'a str, String> {
     path.to_str()
         .filter(|text| text.len() <= MAX_PATH && !text.contains(['\n', '\0']))
-        .ok_or_else(|| message(format_args!("{} cannot be a spec line", path.display())))
+        .ok_or_else(|| {
+            request_message(
+                admission,
+                format_args!("{} cannot be a spec line", path.display()),
+            )
+        })
 }
 
 /// `base` joined with the relative `name`, as `Path::join` joins them, in
 /// fallibly grown storage.
 fn joined(base: &Path, name: &OsStr) -> Result<PathBuf, String> {
+    joined_in(&allocation::ScopedReservations, base, name)
+}
+
+fn joined_in(
+    admission: &dyn allocation::Reservations,
+    base: &Path,
+    name: &OsStr,
+) -> Result<PathBuf, String> {
     let (base, name) = (base.as_os_str().as_bytes(), name.as_bytes());
     let slash = !base.is_empty() && !base.ends_with(b"/");
     let mut bytes =
-        allocation::with_capacity(base.len() + usize::from(slash) + name.len()).map_err(refused)?;
-    allocation::extend_from_slice(&mut bytes, base).map_err(refused)?;
+        allocation::with_capacity_in(admission, base.len() + usize::from(slash) + name.len())
+            .map_err(refused)?;
+    allocation::extend_from_slice_in(admission, &mut bytes, base).map_err(refused)?;
     if slash {
-        allocation::push(&mut bytes, b'/').map_err(refused)?;
+        allocation::push_in(admission, &mut bytes, b'/').map_err(refused)?;
     }
-    allocation::extend_from_slice(&mut bytes, name).map_err(refused)?;
+    allocation::extend_from_slice_in(admission, &mut bytes, name).map_err(refused)?;
     Ok(PathBuf::from(OsString::from_vec(bytes)))
 }
 
@@ -1020,10 +1143,18 @@ fn helper(
 }
 
 /// A copy of `words` in fallibly grown storage.
-fn copied(words: &[impl AsRef<str>]) -> Result<Vec<String>, String> {
-    let mut copy = allocation::with_capacity(words.len()).map_err(refused)?;
+fn copied(
+    admission: &dyn allocation::Reservations,
+    words: &[impl AsRef<str>],
+) -> Result<Vec<String>, String> {
+    let mut copy = allocation::with_capacity_in(admission, words.len()).map_err(refused)?;
     for word in words {
-        allocation::push(&mut copy, owned(word.as_ref())?).map_err(refused)?;
+        allocation::push_in(
+            admission,
+            &mut copy,
+            allocation::string_in(admission, word.as_ref()).map_err(refused)?,
+        )
+        .map_err(refused)?;
     }
     Ok(copy)
 }
@@ -1046,7 +1177,10 @@ impl Exec {
     /// workspace's uid, root's service's pid, that uid's spec below root's
     /// tree, a sandbox relay's mode and terminal type, and a command or a
     /// workspace instance's entry's arguments.
-    fn parse(arguments: &[String]) -> Result<Self, String> {
+    fn parse(
+        admission: &dyn allocation::Reservations,
+        arguments: &[String],
+    ) -> Result<Self, String> {
         const USAGE: &str = "workspace-exec requires UID LAUNCHER SPEC [MODE TERM] -- WORD...";
         let [uid, launcher, spec, rest @ ..] = arguments else {
             return Err(USAGE.into());
@@ -1058,7 +1192,14 @@ impl Exec {
                 if !valid_term(term) {
                     return Err("invalid workspace terminal type".into());
                 }
-                (Some((mode, owned(term)?)), separator, command)
+                (
+                    Some((
+                        mode,
+                        allocation::string_in(admission, term).map_err(refused)?,
+                    )),
+                    separator,
+                    command,
+                )
             }
             _ => return Err(USAGE.into()),
         };
@@ -1089,7 +1230,7 @@ impl Exec {
             launcher,
             spec: spec_path(uid, id)?,
             relay,
-            command: copied(command)?,
+            command: copied(admission, command)?,
         })
     }
 
@@ -1110,7 +1251,8 @@ impl Exec {
 /// credentials and session leaf checked, then td-jail in its place, the
 /// connection still its standard input and output.
 pub(crate) fn exec(arguments: &[String]) -> Result<(), String> {
-    let launch = Exec::parse(arguments)?;
+    let admission = allocation::Alloc::UNLIMITED;
+    let launch = Exec::parse(&admission, arguments)?;
     require_form(&accounts::load()?, &launch)?;
     application::require_process(
         launch.uid,
@@ -1613,7 +1755,12 @@ trait Serve {
     /// Admits and prepares a sandbox's launch before its answer.
     fn prepare(&self, name: &str, launch: &Launch, id: u64) -> Result<Prepared, String>;
     /// Admits and prepares a workspace slot's instance before its answer.
-    fn instance(&self, slot: &str, instance: &Instance, id: u64) -> Result<Prepared, String>;
+    fn instance(
+        &self,
+        slot: &str,
+        instance: &Instance,
+        id: u64,
+    ) -> Result<Prepared, Cow<'static, str>>;
     /// Runs a prepared launch with `stream` as the jail's channel and
     /// waits for it, returning what td-jail last said.
     fn run(&self, stream: UnixStream, prepared: &Prepared) -> Result<(ExitStatus, String), String>;
@@ -1647,8 +1794,13 @@ type Plans = HashMap<u32, Vec<(u64, Vec<Entry>)>>;
 fn table_message(
     admission: &dyn allocation::Reservations,
     args: std::fmt::Arguments<'_>,
-) -> String {
-    allocation::format_in(admission, args).unwrap_or_default()
+) -> Cow<'static, str> {
+    if let Some(literal) = args.as_str() {
+        return Cow::Borrowed(literal);
+    }
+    allocation::format_in(admission, args)
+        .map(Cow::Owned)
+        .unwrap_or(Cow::Borrowed("workspace is busy"))
 }
 
 impl Instances {
@@ -1669,7 +1821,7 @@ impl Instances {
         admission: &dyn allocation::Reservations,
         uid: u32,
         prepare: impl FnOnce() -> Result<u32, String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Cow<'static, str>> {
         if self.prepared().contains_key(&uid) {
             return Ok(());
         }
@@ -1679,7 +1831,8 @@ impl Instances {
                 format_args!("the workspace's account is not the ledger's"),
             ));
         }
-        crate::hash_map::insert(admission, &mut self.prepared(), uid, ()).map_err(refused)?;
+        crate::hash_map::insert(admission, &mut self.prepared(), uid, ())
+            .map_err(|_| Cow::Borrowed("out of memory"))?;
         Ok(())
     }
 
@@ -1701,16 +1854,7 @@ impl Instances {
         uid: u32,
         id: u64,
         plan: &[Entry],
-    ) -> Result<(), String> {
-        let mut directories = Vec::new();
-        allocation::reserve_vec_exact(admission, &mut directories, plan.len()).map_err(refused)?;
-        for entry in plan {
-            let entry = Entry {
-                role: entry.role,
-                path: allocation::string_in(admission, &entry.path).map_err(refused)?,
-            };
-            allocation::push_in(admission, &mut directories, entry).map_err(refused)?;
-        }
+    ) -> Result<(), Cow<'static, str>> {
         let mut plans = self.plans();
         let held = plans.get(&uid).map_or(&[][..], Vec::as_slice);
         let all = || held.iter().flat_map(|(_, held)| held);
@@ -1719,7 +1863,7 @@ impl Instances {
             .enumerate()
             .filter(|(at, directory)| !all().take(*at).any(|other| other == *directory))
             .count();
-        for directory in &directories {
+        for directory in plan {
             let mut shared = false;
             for other in all() {
                 if other == directory {
@@ -1746,12 +1890,27 @@ impl Instances {
             ),
             ));
         }
+        let mut directories = Vec::new();
+        allocation::reserve_vec_exact(admission, &mut directories, plan.len())
+            .map_err(|_| Cow::Borrowed("out of memory"))?;
+        for entry in plan {
+            let entry = Entry {
+                role: entry.role,
+                path: allocation::string_in(admission, &entry.path)
+                    .map_err(|_| Cow::Borrowed("out of memory"))?,
+            };
+            allocation::push_in(admission, &mut directories, entry)
+                .map_err(|_| Cow::Borrowed("out of memory"))?;
+        }
         match plans.get_mut(&uid) {
-            Some(held) => allocation::push_in(admission, held, (id, directories)).map_err(refused),
+            Some(held) => allocation::push_in(admission, held, (id, directories))
+                .map_err(|_| Cow::Borrowed("out of memory")),
             None => {
                 let mut held = Vec::new();
-                allocation::push_in(admission, &mut held, (id, directories)).map_err(refused)?;
-                crate::hash_map::insert(admission, &mut plans, uid, held).map_err(refused)?;
+                allocation::push_in(admission, &mut held, (id, directories))
+                    .map_err(|_| Cow::Borrowed("out of memory"))?;
+                crate::hash_map::insert(admission, &mut plans, uid, held)
+                    .map_err(|_| Cow::Borrowed("out of memory"))?;
                 Ok(())
             }
         }
@@ -1841,8 +2000,14 @@ impl Root<'_> {
             scratch: &scratch,
             human: &human,
         };
-        let text = instance_spec(instance, &canonical(AGENT)?, &canonical(TXT)?, &places)?;
-        let command = copied(&instance.arguments)?;
+        let text = instance_spec(
+            self.admission,
+            instance,
+            &canonical(AGENT)?,
+            &canonical(TXT)?,
+            &places,
+        )?;
+        let command = copied(self.admission, &instance.arguments)?;
         let spec = specs().write(uid, id, &text)?;
         Ok(Prepared {
             uid,
@@ -1873,23 +2038,29 @@ impl Serve for Root<'_> {
         let table = grant_views::publish(Kind::Sandbox, name, uid)?;
         let network = table.network(Kind::Sandbox, name);
         let entry = fs::canonicalize(ENTRY).map_err(|e| message(format_args!("{ENTRY}: {e}")))?;
-        let command = launch.words()?;
+        let command = launch.words(self.admission)?;
+        let home = Kind::Sandbox
+            .format_home(uid, |args| allocation::format_in(self.admission, args))
+            .map_err(|_| String::new())?;
         let mut text = spec_text(
+            self.admission,
             network,
             launch.runtime,
             &entry,
-            &Kind::Sandbox.home(uid),
+            Path::new(&home),
             launch.personal_home_path,
         )?;
-        let mounts = launch
-            .mounts
-            .encode("mount=")
-            .map_err(|e| message(format_args!("{e}")))?;
         if launch.kvm {
-            allocation::push_str(&mut text, "device=kvm\n").map_err(refused)?;
+            allocation::push_str_in(self.admission, &mut text, "device=kvm\n").map_err(refused)?;
         }
-        allocation::push_str(&mut text, &mounts).map_err(refused)?;
-        let relay = Some((launch.mode, owned(&launch.term)?));
+        launch
+            .mounts
+            .encode_into(self.admission, "mount=", &mut text)
+            .map_err(|e| request_io(self.admission, e))?;
+        let relay = Some((
+            launch.mode,
+            allocation::string_in(self.admission, &launch.term).map_err(refused)?,
+        ));
         let spec = specs().write(uid, id, &text)?;
         let mut prepared = Prepared {
             uid,
@@ -1911,7 +2082,12 @@ impl Serve for Root<'_> {
     /// account's, its views published and its spec written. All of it
     /// before the answer, so the requester hears what refused it; a
     /// refusal after the plan is held gives it back.
-    fn instance(&self, slot: &str, instance: &Instance, id: u64) -> Result<Prepared, String> {
+    fn instance(
+        &self,
+        slot: &str,
+        instance: &Instance,
+        id: u64,
+    ) -> Result<Prepared, Cow<'static, str>> {
         let uid = account_uid(&accounts::load()?, Kind::Workspace, slot)?;
         require_runtime(Path::new(flathub_app::RUNTIME_STORE), instance.runtime)?;
         self.instances.prepare_once(self.admission, uid, || {
@@ -2292,11 +2468,11 @@ impl Active {
         kind: Kind,
         name: &str,
         verb: &Verb,
-    ) -> Result<Claim<'_>, String> {
+    ) -> Result<Claim<'_>, Cow<'static, str>> {
         // The claim's own key first: past this point a hold is recorded,
         // and only the claim gives it back.
         let key = allocation::format_in(admission, format_args!("{} {name}", kind.as_str()))
-            .map_err(|_| String::new())?;
+            .map_err(|_| Cow::Borrowed("out of memory"))?;
         let what = kind.as_str();
         let mut busy = self.busy();
         if busy.exclusive.contains_key(&key) {
@@ -2330,10 +2506,11 @@ impl Active {
                 crate::hash_map::insert(
                     admission,
                     &mut busy.exclusive,
-                    allocation::string_in(admission, &key).map_err(refused)?,
+                    allocation::string_in(admission, &key)
+                        .map_err(|_| Cow::Borrowed("out of memory"))?,
                     (),
                 )
-                .map_err(refused)?;
+                .map_err(|_| Cow::Borrowed("out of memory"))?;
             }
             Hold::Launch => {
                 if busy.running >= MAX_LAUNCHES {
@@ -2381,17 +2558,18 @@ fn count_up(
     admission: &dyn allocation::Reservations,
     counts: &mut HashMap<String, usize>,
     name: &str,
-) -> Result<(), String> {
+) -> Result<(), Cow<'static, str>> {
     match counts.get_mut(name) {
         Some(count) => *count = count.saturating_add(1),
         None => {
             crate::hash_map::insert(
                 admission,
                 counts,
-                allocation::string_in(admission, name).map_err(refused)?,
+                allocation::string_in(admission, name)
+                    .map_err(|_| Cow::Borrowed("out of memory"))?,
                 1,
             )
-            .map_err(refused)?;
+            .map_err(|_| Cow::Borrowed("out of memory"))?;
         }
     }
     Ok(())
@@ -2427,9 +2605,9 @@ impl Drop for Claim<'_> {
 /// The answer to a verb other than a launch: `ok` and what it found or
 /// did, or a refusal. A fixed answer is static, so no allocation can
 /// refuse it after the change it reports.
-fn answer(request: &Request, serve: &impl Serve) -> Cow<'static, [u8]> {
+fn answer(request: &Request, serve: &impl Serve) -> Result<Cow<'static, str>, String> {
     let (kind, name) = (request.kind, &request.name);
-    let answered: Result<Cow<'static, str>, String> = match &request.verb {
+    match &request.verb {
         Verb::Launch(_) | Verb::Instance(_) => Err("a launch is answered by its start".into()),
         Verb::Create => serve
             .create(kind, name)
@@ -2459,14 +2637,6 @@ fn answer(request: &Request, serve: &impl Serve) -> Cow<'static, [u8]> {
                     .map_err(failure)
                     .and_then(|written| grant_text(account, &written))
             })
-        }
-    };
-    match answered {
-        Ok(Cow::Borrowed(text)) => Cow::Borrowed(text.as_bytes()),
-        Ok(Cow::Owned(text)) => Cow::Owned(text.into_bytes()),
-        Err(why) => {
-            log(format_args!("{} {name}: {why}", kind.as_str()));
-            Cow::Owned(refusal(&why).unwrap_or_default())
         }
     }
 }
@@ -2558,10 +2728,10 @@ fn handle(
     active: &Active,
     serve: &impl Serve,
 ) {
-    let request = match read_request(&mut stream) {
+    let request = match read_request(admission, &mut stream) {
         Ok(request) => request,
         Err(why) => {
-            log(format_args!("{why}"));
+            log(format_args!("{}", reason(&why)));
             refuse(&mut stream, &why);
             return;
         }
@@ -2575,10 +2745,9 @@ fn handle(
         match stream.try_clone() {
             Ok(channel) => Some(channel),
             Err(error) => {
-                refuse(
-                    &mut stream,
-                    &message(format_args!("hold workspace completion: {error}")),
-                );
+                let why = read_error(admission, error);
+                log(format_args!("hold workspace completion: {why}"));
+                refuse(&mut stream, &why);
                 return;
             }
         }
@@ -2588,27 +2757,35 @@ fn handle(
     let _claim = match active.claim(admission, kind, name, &request.verb) {
         Ok(claim) => claim,
         Err(why) => {
-            log(format_args!("{why}"));
+            log(format_args!("{}", reason(&why)));
             refuse(&mut stream, &why);
             return;
         }
     };
     let prepared = match &request.verb {
-        Verb::Launch(launch) => {
-            refuse_deleted(kind, name, serve).and_then(|()| serve.prepare(name, launch, id))
-        }
-        Verb::Instance(instance) => {
-            refuse_deleted(kind, name, serve).and_then(|()| serve.instance(name, instance, id))
-        }
+        Verb::Launch(launch) => refuse_deleted(kind, name, serve)
+            .and_then(|()| serve.prepare(name, launch, id))
+            .map_err(Cow::Owned),
+        Verb::Instance(instance) => refuse_deleted(kind, name, serve)
+            .map_err(Cow::Owned)
+            .and_then(|()| serve.instance(name, instance, id)),
         _ => {
-            let _ = stream.write_all(&answer(&request, serve));
+            match answer(&request, serve) {
+                Ok(text) => {
+                    let _ = stream.write_all(text.as_bytes());
+                }
+                Err(why) => {
+                    log(format_args!("{} {name}: {}", kind.as_str(), reason(&why)));
+                    refuse(&mut stream, &why);
+                }
+            }
             return;
         }
     };
     let prepared = match prepared {
         Ok(prepared) => prepared,
         Err(why) => {
-            log(format_args!("{} {name}: {why}", kind.as_str()));
+            log(format_args!("{} {name}: {}", kind.as_str(), reason(&why)));
             refuse(&mut stream, &why);
             return;
         }
@@ -2629,7 +2806,7 @@ fn handle(
                 !status.success()
             }
             Err(why) => {
-                log(format_args!("{} {name}: {why}", kind.as_str()));
+                log(format_args!("{} {name}: {}", kind.as_str(), reason(&why)));
                 true
             }
         };

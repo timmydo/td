@@ -13,7 +13,7 @@ static UNLIMITED: allocation::Alloc = allocation::Alloc::UNLIMITED;
 
 /// Each refusal must leave the same table ready for the next attempt.
 fn sweep_table_allowance<T>(
-    mut operation: impl FnMut(&allocation::Alloc) -> Result<T, String>,
+    mut operation: impl FnMut(&allocation::Alloc) -> Result<T, Cow<'static, str>>,
 ) -> T {
     allocation::with_reservation_limit(0, || {
         for attempts in 0..32 {
@@ -22,7 +22,7 @@ fn sweep_table_allowance<T>(
                     assert!(attempts > 0);
                     return value;
                 }
-                Err(why) => assert!(why.is_empty()),
+                Err(why) => assert_eq!(why, "out of memory"),
             }
         }
         panic!("workspace table operation never admitted")
@@ -166,18 +166,18 @@ fn the_kvm_prefix_preserves_the_command_budget() {
     let (mut caller, mut root) = UnixStream::pair().unwrap();
     caller.write_all(line.as_bytes()).unwrap();
     assert!(matches!(
-        read_request(&mut root).unwrap().verb,
+        read_request(&UNLIMITED, &mut root).unwrap().verb,
         Verb::Launch(Launch { kvm: true, .. })
     ));
     let longer = format!("{KVM_REQUEST_PREFIX}{base}{encoded}61\n");
-    assert!(Request::parse(longer.as_bytes()).is_err());
+    assert!(Request::parse(&UNLIMITED, longer.as_bytes()).is_err());
     caller.write_all(longer.as_bytes()).unwrap();
-    assert!(read_request(&mut root).is_err());
+    assert!(read_request(&UNLIMITED, &mut root).is_err());
 }
 
 #[test]
 fn a_request_is_one_exact_bounded_line() {
-    let request = Request::parse(b"start default native xterm-256color\n").unwrap();
+    let request = Request::parse(&UNLIMITED, b"start default native xterm-256color\n").unwrap();
     assert_eq!(
         request,
         Request {
@@ -198,7 +198,7 @@ fn a_request_is_one_exact_bounded_line() {
         "run-home tools native pipes dumb x6c73\n",
     ] {
         assert!(matches!(
-            Request::parse(line.as_bytes()).unwrap().verb,
+            Request::parse(&UNLIMITED, line.as_bytes()).unwrap().verb,
             Verb::Launch(Launch {
                 personal_home_path: true,
                 ..
@@ -210,7 +210,7 @@ fn a_request_is_one_exact_bounded_line() {
         b"kvm run-home tools native pipes dumb x6c73\n",
     ] {
         assert!(matches!(
-            Request::parse(line).unwrap().verb,
+            Request::parse(&UNLIMITED, line).unwrap().verb,
             Verb::Launch(Launch { kvm: true, .. })
         ));
     }
@@ -219,17 +219,17 @@ fn a_request_is_one_exact_bounded_line() {
         b"kvm workspace launch agent-1 development native x6c73\n",
         b"kvm kvm start tools native linux\n",
     ] {
-        assert!(Request::parse(line).is_err());
+        assert!(Request::parse(&UNLIMITED, line).is_err());
     }
-    let runtime = Request::parse(b"start tools freedesktop-sdk-25-08 linux\n").unwrap();
+    let runtime = Request::parse(&UNLIMITED, b"start tools freedesktop-sdk-25-08 linux\n").unwrap();
     assert_eq!(runtime.verb, shell(Some("freedesktop-sdk-25-08"), "linux"));
     let Verb::Launch(launch) = &runtime.verb else {
         panic!("{runtime:?}");
     };
-    assert_eq!(launch.words().unwrap(), ["/bin/sh", "-i"]);
+    assert_eq!(launch.words(&UNLIMITED).unwrap(), ["/bin/sh", "-i"]);
     // `native-glibc` is td's own trees, so its shell is td's as native's
     // is, by the path /bin/sh resolves to.
-    let glibc = Request::parse(b"start tools native-glibc linux\n").unwrap();
+    let glibc = Request::parse(&UNLIMITED, b"start tools native-glibc linux\n").unwrap();
     assert_eq!(glibc.verb, shell(Some("native-glibc"), "linux"));
     let Verb::Launch(launch) = &glibc.verb else {
         panic!("{glibc:?}");
@@ -239,9 +239,12 @@ fn a_request_is_one_exact_bounded_line() {
         b"start tools native-glibc linux\n".to_vec()
     );
     if let Ok(native) = fs::canonicalize("/bin/sh") {
-        assert_eq!(launch.words().unwrap(), [native.to_str().unwrap(), "-i"]);
+        assert_eq!(
+            launch.words(&UNLIMITED).unwrap(),
+            [native.to_str().unwrap(), "-i"]
+        );
     }
-    assert!(Request::parse(b"start tools native-musl linux\n").is_err());
+    assert!(Request::parse(&UNLIMITED, b"start tools native-musl linux\n").is_err());
     // A command's words are hex, so any argument is one word: an empty
     // one, one with spaces, a newline or a quote.
     let line = format!(
@@ -252,7 +255,7 @@ fn a_request_is_one_exact_bounded_line() {
         word("")
     );
     assert_eq!(
-        Request::parse(line.as_bytes()).unwrap(),
+        Request::parse(&UNLIMITED, line.as_bytes()).unwrap(),
         Request {
             kind: Kind::Sandbox,
             name: "oracle".into(),
@@ -274,7 +277,7 @@ fn a_request_is_one_exact_bounded_line() {
     );
     let pty = format!("run tools freedesktop-sdk-25-08 pty xterm {}\n", word("ls"));
     assert!(matches!(
-        Request::parse(pty.as_bytes()).unwrap().verb,
+        Request::parse(&UNLIMITED, pty.as_bytes()).unwrap().verb,
         Verb::Launch(Launch {
             mode: Mode::Pty,
             runtime: Some("freedesktop-sdk-25-08"),
@@ -318,7 +321,7 @@ fn a_request_is_one_exact_bounded_line() {
         ),
     ] {
         assert_eq!(
-            Request::parse(line.as_bytes()).unwrap(),
+            Request::parse(&UNLIMITED, line.as_bytes()).unwrap(),
             Request {
                 kind: Kind::Sandbox,
                 name: "default".into(),
@@ -331,7 +334,7 @@ fn a_request_is_one_exact_bounded_line() {
         "grant default rw {}\n",
         "a".repeat(grant_requests::PATH_BYTES)
     );
-    assert!(Request::parse(longest.as_bytes()).is_ok());
+    assert!(Request::parse(&UNLIMITED, longest.as_bytes()).is_ok());
     let too_long = format!(
         "grant default rw {}\n",
         "a".repeat(grant_requests::PATH_BYTES + 1)
@@ -344,7 +347,7 @@ fn a_request_is_one_exact_bounded_line() {
         "run default native pipes dumb {}\n",
         vec![word("a"); MAX_ARGUMENTS].join(" ")
     );
-    assert!(Request::parse(most.as_bytes()).is_ok());
+    assert!(Request::parse(&UNLIMITED, most.as_bytes()).is_ok());
     for refused in [
         &b"start default native xterm"[..],
         b"start default native xterm\n\n",
@@ -397,14 +400,18 @@ fn a_request_is_one_exact_bounded_line() {
         too_long.as_bytes(),
         too_many.as_bytes(),
     ] {
-        assert!(Request::parse(refused).is_err(), "{refused:?}");
+        assert!(Request::parse(&UNLIMITED, refused).is_err(), "{refused:?}");
     }
     let long = format!("start default native {}\n", "x".repeat(MAX_TERM + 1));
-    assert!(Request::parse(long.as_bytes()).is_err());
+    assert!(Request::parse(&UNLIMITED, long.as_bytes()).is_err());
     let name = "a".repeat(65);
-    assert!(Request::parse(format!("start {name} native xterm\n").as_bytes()).is_err());
+    assert!(Request::parse(
+        &UNLIMITED,
+        format!("start {name} native xterm\n").as_bytes()
+    )
+    .is_err());
     let oversized = vec![b'a'; MAX_REQUEST + 1];
-    assert!(Request::parse(&oversized).is_err());
+    assert!(Request::parse(&UNLIMITED, &oversized).is_err());
 }
 
 /// The request is read to its newline and no further, so what follows is
@@ -415,7 +422,7 @@ fn the_request_is_read_exactly_within_its_bound_and_deadline() {
     let (mut root, mut peer) = UnixStream::pair().unwrap();
     peer.write_all(b"start default native xterm\n\x01\x00\x00\x00\x00")
         .unwrap();
-    let request = read_request(&mut root).unwrap();
+    let request = read_request(&UNLIMITED, &mut root).unwrap();
     assert_eq!(request.name, "default");
     assert_eq!(root.read_timeout().unwrap(), None);
     let mut rest = [0u8; 5];
@@ -427,30 +434,108 @@ fn the_request_is_read_exactly_within_its_bound_and_deadline() {
         let _ = peer.write_all(&[b'a'; MAX_REQUEST + 8]);
         peer
     });
-    assert!(read_request(&mut root).unwrap_err().contains("too long"));
+    assert!(read_request(&UNLIMITED, &mut root)
+        .unwrap_err()
+        .contains("too long"));
     drop(root);
     drop(writer.join().unwrap());
 
     let (mut root, peer) = UnixStream::pair().unwrap();
     drop(peer);
-    assert!(read_request(&mut root).unwrap_err().contains("ended early"));
+    assert!(read_request(&UNLIMITED, &mut root)
+        .unwrap_err()
+        .contains("ended early"));
 
     // A peer that sends part of a line and holds the connection open is
     // given up at the deadline, not waited for.
     let (mut root, mut peer) = UnixStream::pair().unwrap();
     peer.write_all(b"start default").unwrap();
     let begun = Instant::now();
-    assert!(read_request(&mut root).unwrap_err().contains("timed out"));
+    assert!(read_request(&UNLIMITED, &mut root)
+        .unwrap_err()
+        .contains("timed out"));
     assert!(begun.elapsed() >= REQUEST_DEADLINE);
     assert!(begun.elapsed() < REQUEST_DEADLINE + Duration::from_secs(2));
     drop(peer);
 }
 
 #[test]
+fn request_refusal_is_framed_even_after_the_allowance_is_spent() {
+    for request in [
+        &b"mounts 1\nsrc\tcheckout\nrun tools native pipes dumb x6c73\n"[..],
+        &b"workspace launch agent-1 development native x746f6f6c2d686f7374\ncheckout src/td\nend\n"
+            [..],
+    ] {
+        let mut completed = false;
+        for limit in 0..64 {
+            let (mut stream, mut peer) = UnixStream::pair().unwrap();
+            peer.write_all(request).unwrap();
+            peer.write_all(b"NEXT").unwrap();
+            let term = allocation::Alloc::new(limit);
+            let operation =
+                allocation::with_reservation_limit(0, || read_request(&term, &mut stream));
+            match operation {
+                Ok(request) => {
+                    match request.verb {
+                        Verb::Launch(launch) => {
+                            assert_eq!(launch.mounts.get("src"), Some("checkout"))
+                        }
+                        Verb::Instance(instance) => {
+                            assert_eq!(instance.plan.first().unwrap().path, "src/td")
+                        }
+                        _ => panic!("unexpected verb"),
+                    }
+                    let mut next = [0; 4];
+                    stream.read_exact(&mut next).unwrap();
+                    assert_eq!(&next, b"NEXT");
+                    assert!(limit > 0);
+                    completed = true;
+                    break;
+                }
+                Err(why) => {
+                    assert_eq!(why, "out of memory", "limit {limit}");
+                    allocation::with_reservation_limit(0, || refuse(&mut stream, &why));
+                    let mut frame = [0; b"refused out of memory\n".len()];
+                    peer.read_exact(&mut frame).unwrap();
+                    assert_eq!(&frame, b"refused out of memory\n");
+                }
+            }
+        }
+        assert!(completed);
+    }
+}
+
+#[test]
+fn exhausted_requests_keep_syntax_and_final_plan_refusals() {
+    let read = |text: &[u8], limit| {
+        let (mut stream, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(text).unwrap();
+        allocation::with_reservation_limit(0, || {
+            read_request(&allocation::Alloc::new(limit), &mut stream)
+        })
+        .err()
+        .unwrap()
+    };
+    assert_ne!(read(b"start tools\n", 1), "out of memory");
+    let invalid = b"workspace launch agent-1 development native x6c73\nwrite .ssh\nend\n";
+    let mut reached = false;
+    for limit in 0..48 {
+        let why = read(invalid, limit);
+        if why != "out of memory" {
+            assert!(why.starts_with("final: "), "{limit}: {why}");
+            reached = true;
+        } else {
+            assert!(!reached);
+        }
+    }
+    assert!(reached);
+}
+
+#[test]
 fn mount_preamble_names_destinations_only_for_sandbox_launches() {
     let (mut root, mut peer) = UnixStream::pair().unwrap();
     peer.write_all(b"mounts 2\nsrc/td\t/work/td\nreference\tmy books\nrun tools native pipes dumb x6c73\nPAYLOAD").unwrap();
-    let Verb::Launch(launch) = read_request(&mut root).unwrap().verb else {
+    let Verb::Launch(launch) = read_request(&UNLIMITED, &mut root).unwrap().verb else {
         panic!()
     };
     assert_eq!(launch.mounts.get("src/td"), Some("/work/td"));
@@ -467,7 +552,7 @@ fn mount_preamble_names_destinations_only_for_sandbox_launches() {
         let (mut stream, mut peer) = UnixStream::pair().unwrap();
         peer.write_all(malformed.as_bytes()).unwrap();
         drop(peer);
-        assert!(read_request(&mut stream).is_err());
+        assert!(read_request(&UNLIMITED, &mut stream).is_err());
     }
 }
 
@@ -487,12 +572,17 @@ fn only_the_primary_human_is_admitted() {
 /// reason, which td-sandbox would take for an answer amiss.
 #[test]
 fn a_refusal_is_one_bounded_printable_line() {
+    let mut bytes = [0; REFUSAL_BYTES];
     assert_eq!(
-        refusal("sandbox x has no account").unwrap(),
+        refusal("sandbox x has no account", &mut bytes).unwrap(),
         b"refused sandbox x has no account\n"
     );
-    assert_eq!(refusal("").unwrap(), b"refused out of memory\n");
-    let line = refusal(&format!("{}\n\u{1b}[2J{}", "a", "b".repeat(400))).unwrap();
+    assert_eq!(refusal("", &mut bytes).unwrap(), b"refused out of memory\n");
+    let line = refusal(
+        &format!("{}\n\u{1b}[2J{}", "a", "b".repeat(400)),
+        &mut bytes,
+    )
+    .unwrap();
     assert!(line.starts_with(b"refused a??[2J"));
     assert_eq!(line.len(), "refused ".len() + MAX_REASON + 1);
     assert_eq!(line.iter().filter(|byte| **byte == b'\n').count(), 1);
@@ -523,26 +613,59 @@ fn a_launch_needs_the_sandboxs_own_ledger_row() {
 /// entry and the account's home, and nothing the jail would bind of the
 /// human's: those are the manifest's views.
 #[test]
+fn the_sandbox_spec_and_mount_rows_share_the_preparation_allowance() {
+    let mut layout = crate::sandbox_layout::Layout::default();
+    layout.add_in(&UNLIMITED, "docs", "/books").unwrap();
+    for attempts in 0..16 {
+        let admission = allocation::Alloc::new(attempts);
+        let result = allocation::with_reservation_limit(0, || {
+            let mut spec = spec_text(
+                &admission,
+                Network::Off,
+                Some("native-glibc"),
+                Path::new("/bin/td-sandbox"),
+                Path::new("/sandbox"),
+                true,
+            )?;
+            layout
+                .encode_into(&admission, "mount=", &mut spec)
+                .map_err(|e| request_io(&admission, e))?;
+            Ok::<_, String>(spec)
+        });
+        match result {
+            Ok(spec) => {
+                assert!(attempts > 0);
+                assert_eq!(spec, "format=1\nprofile=development-offline\nruntime=native-glibc\nentry=/bin/td-sandbox\nhome=/sandbox\nhome-location=personal\nmount=docs\t/books\n");
+                return;
+            }
+            Err(why) => assert_eq!(reason(&why), "out of memory"),
+        }
+    }
+    panic!("sandbox spec never admitted");
+}
+
+#[test]
 fn the_spec_maps_the_network_row_and_names_only_the_account() {
     let entry = Path::new("/td/store/abc-td-sandbox/bin/td-sandbox");
     let home = Kind::Sandbox.home(98304);
     assert_eq!(
-        spec_text(Network::Off, None, entry, &home, false).unwrap(),
+        spec_text(&UNLIMITED, Network::Off, None, entry, &home, false).unwrap(),
         "format=1\nprofile=development-offline\nentry=/td/store/abc-td-sandbox/bin/td-sandbox\nhome=/var/lib/td/workloads/98304\n"
     );
     assert_eq!(
-        spec_text(Network::Host, Some("freedesktop-platform-25-08"), entry, &home, false).unwrap(),
+        spec_text(&UNLIMITED, Network::Host, Some("freedesktop-platform-25-08"), entry, &home, false).unwrap(),
         "format=1\nprofile=development\nruntime=freedesktop-platform-25-08\nentry=/td/store/abc-td-sandbox/bin/td-sandbox\nhome=/var/lib/td/workloads/98304\n"
     );
     assert_eq!(
-        spec_text(Network::Off, Some("native-glibc"), entry, &home, false).unwrap(),
+        spec_text(&UNLIMITED, Network::Off, Some("native-glibc"), entry, &home, false).unwrap(),
         "format=1\nprofile=development-offline\nruntime=native-glibc\nentry=/td/store/abc-td-sandbox/bin/td-sandbox\nhome=/var/lib/td/workloads/98304\n"
     );
     assert_eq!(
-        spec_text(Network::Off, None, entry, &home, true).unwrap(),
+        spec_text(&UNLIMITED, Network::Off, None, entry, &home, true).unwrap(),
         "format=1\nprofile=development-offline\nentry=/td/store/abc-td-sandbox/bin/td-sandbox\nhome=/var/lib/td/workloads/98304\nhome-location=personal\n"
     );
     assert!(spec_text(
+        &UNLIMITED,
         Network::Off,
         None,
         Path::new("/td/a\nwrite=/x"),
@@ -594,7 +717,7 @@ fn the_launch_runs_the_jail_as_the_sandboxs_account() {
         expected.extend(command.iter().cloned());
         assert_eq!(words(&helper), expected);
         let arguments: Vec<String> = words(&helper).split_off(5);
-        let exec = Exec::parse(&arguments).unwrap();
+        let exec = Exec::parse(&UNLIMITED, &arguments).unwrap();
         let jail = exec.jail();
         assert_eq!(jail.get_program(), "/bin/td-jail");
         let mut expected: Vec<String> = [
@@ -631,6 +754,7 @@ fn workspace_exec_refuses_anything_but_its_own_launch() {
     ];
     let parse = |words: &[&str]| {
         Exec::parse(
+            &UNLIMITED,
             &words
                 .iter()
                 .map(|word| word.to_string())
@@ -893,7 +1017,12 @@ impl Serve for Fake {
         )
     }
 
-    fn instance(&self, slot: &str, instance: &Instance, id: u64) -> Result<Prepared, String> {
+    fn instance(
+        &self,
+        slot: &str,
+        instance: &Instance,
+        id: u64,
+    ) -> Result<Prepared, Cow<'static, str>> {
         let plan: Vec<String> = instance
             .plan
             .iter()
@@ -915,6 +1044,7 @@ impl Serve for Fake {
                 _kvm: None,
             },
         )
+        .map_err(Cow::Owned)
     }
 
     fn run(
@@ -1755,12 +1885,13 @@ fn a_workspace_request_names_a_slot_and_its_launch() {
         ("workspace delete review-64\n", Verb::Delete),
         ("workspace status agent-960\n", Verb::Status),
     ] {
-        let request = Request::parse(line.as_bytes()).unwrap();
+        let request = Request::parse(&UNLIMITED, line.as_bytes()).unwrap();
         assert_eq!(request.kind, Kind::Workspace, "{line}");
         assert_eq!(request.verb, verb, "{line}");
     }
     let tool_host = format!("{} {}", word("tool-host"), word("--root"));
     let request = Request::parse(
+        &UNLIMITED,
         format!("workspace launch agent-2 development native {tool_host}\n").as_bytes(),
     )
     .unwrap();
@@ -1778,6 +1909,7 @@ fn a_workspace_request_names_a_slot_and_its_launch() {
         }
     );
     let isolated = Request::parse(
+        &UNLIMITED,
         format!("workspace launch agent-2 isolated native {tool_host}\n").as_bytes(),
     )
     .unwrap();
@@ -1790,9 +1922,12 @@ fn a_workspace_request_names_a_slot_and_its_launch() {
     ));
     let runtime =
         format!("workspace launch agent-2 development freedesktop-sdk-25-08 {tool_host}\n");
-    assert!(Request::parse(runtime.as_bytes()).is_ok());
-    let refused =
-        Request::parse(runtime.replace("development", "isolated").as_bytes()).unwrap_err();
+    assert!(Request::parse(&UNLIMITED, runtime.as_bytes()).is_ok());
+    let refused = Request::parse(
+        &UNLIMITED,
+        runtime.replace("development", "isolated").as_bytes(),
+    )
+    .unwrap_err();
     assert!(refused.contains("development"), "{refused}");
     for wrong in [
         "workspace create agent-0\n".to_string(),
@@ -1811,11 +1946,14 @@ fn a_workspace_request_names_a_slot_and_its_launch() {
         format!("workspace launch agent-1 development native-glibc {tool_host}\n"),
         format!("workspace launch agent-1 isolated native-glibc {tool_host}\n"),
     ] {
-        assert!(Request::parse(wrong.as_bytes()).is_err(), "{wrong}");
+        assert!(
+            Request::parse(&UNLIMITED, wrong.as_bytes()).is_err(),
+            "{wrong}"
+        );
     }
     // A sandbox's verbs never name a slot's account.
     assert_eq!(
-        Request::parse(b"create agent-1\n").map(|request| request.kind),
+        Request::parse(&UNLIMITED, b"create agent-1\n").map(|request| request.kind),
         Ok(Kind::Sandbox)
     );
 }
@@ -1836,7 +1974,7 @@ fn a_workspace_plan_is_read_exactly_and_admitted_by_role() {
             let _ = peer.write_all(&bytes);
             peer
         });
-        let request = read_request(&mut root);
+        let request = read_request(&UNLIMITED, &mut root);
         let mut rest = vec![0u8; tail.len()];
         if request.is_ok() {
             root.read_exact(&mut rest).unwrap();
@@ -1911,7 +2049,9 @@ fn a_workspace_plan_is_read_exactly_and_admitted_by_role() {
     peer.write_all(format!("workspace launch {head}\nwrite out\n").as_bytes())
         .unwrap();
     drop(peer);
-    assert!(read_request(&mut root).unwrap_err().contains("ended early"));
+    assert!(read_request(&UNLIMITED, &mut root)
+        .unwrap_err()
+        .contains("ended early"));
     // A sandbox's line stays within `MAX_REQUEST`.
     let (mut root, mut peer) = UnixStream::pair().unwrap();
     let writer = std::thread::spawn(move || {
@@ -1922,7 +2062,9 @@ fn a_workspace_plan_is_read_exactly_and_admitted_by_role() {
         let _ = peer.write_all(line.as_bytes());
         peer
     });
-    assert!(read_request(&mut root).unwrap_err().contains("too long"));
+    assert!(read_request(&UNLIMITED, &mut root)
+        .unwrap_err()
+        .contains("too long"));
     drop(root);
     drop(writer.join().unwrap());
 }
@@ -1957,7 +2099,7 @@ fn an_instance_spec_names_the_account_its_scratch_and_its_plan_by_role() {
     let agent = Path::new("/td/store/a-td-agent/bin/td-agent");
     let txt = Path::new("/td/store/t-td-txt/bin/td-txt");
     assert_eq!(
-        instance_spec(&instance, agent, txt, &places).unwrap(),
+        instance_spec(&UNLIMITED, &instance, agent, txt, &places).unwrap(),
         concat!(
             "format=1\n",
             "profile=development\n",
@@ -1979,7 +2121,7 @@ fn an_instance_spec_names_the_account_its_scratch_and_its_plan_by_role() {
     instance.runtime = None;
     instance.plan.truncate(1);
     assert_eq!(
-        instance_spec(&instance, agent, txt, &places).unwrap(),
+        instance_spec(&UNLIMITED, &instance, agent, txt, &places).unwrap(),
         concat!(
             "format=1\n",
             "entry=/td/store/a-td-agent/bin/td-agent\n",
@@ -1990,7 +2132,7 @@ fn an_instance_spec_names_the_account_its_scratch_and_its_plan_by_role() {
     );
     // A line cannot be smuggled through a path.
     instance.plan = vec![entry(Role::Write, "a\nwrite=/etc")];
-    assert!(instance_spec(&instance, agent, txt, &places).is_err());
+    assert!(instance_spec(&UNLIMITED, &instance, agent, txt, &places).is_err());
 }
 
 /// A workspace instance runs the jail as its account with no relay: the
@@ -2015,7 +2157,7 @@ fn an_instance_runs_the_jail_as_its_account_with_no_relay() {
     .to_vec();
     expected.extend(command.iter().cloned());
     assert_eq!(words(&helper), expected);
-    let exec = Exec::parse(&words(&helper).split_off(5)).unwrap();
+    let exec = Exec::parse(&UNLIMITED, &words(&helper).split_off(5)).unwrap();
     assert!(exec.relay.is_none());
     let mut expected: Vec<String> = ["--workspace", "4242", "/run/td-authd/workspaces/98305/5"]
         .map(String::from)
@@ -2190,7 +2332,7 @@ fn workspace_exec_takes_the_form_of_its_accounts_kind() {
             words.extend(["pty".into(), "xterm".into()]);
         }
         words.extend(["--".into(), "tool-host".into()]);
-        Exec::parse(&words).unwrap()
+        Exec::parse(&UNLIMITED, &words).unwrap()
     };
     require_form(&ledger, &exec(98304, true)).unwrap();
     require_form(&ledger, &exec(98305, false)).unwrap();

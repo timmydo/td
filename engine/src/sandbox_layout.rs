@@ -79,17 +79,9 @@ impl Layout {
         self.mounts()
             .find_map(|(src, dst)| (src == source).then_some(dst))
     }
-    pub fn targets(
-        &self,
-        source: &str,
-        home: &Path,
-        human: &Path,
-    ) -> io::Result<(PathBuf, Option<PathBuf>)> {
-        self.targets_in(&crate::allocation::ScopedReservations, source, home, human)
-    }
     pub fn targets_in(
         &self,
-        admission: &impl crate::allocation::Reservations,
+        admission: &(impl crate::allocation::Reservations + ?Sized),
         source: &str,
         home: &Path,
         human: &Path,
@@ -122,12 +114,9 @@ impl Layout {
     pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
         self.0.retain(|(src, _)| keep(src));
     }
-    pub fn add(&mut self, source: &str, target: &str) -> io::Result<()> {
-        self.add_in(&crate::allocation::ScopedReservations, source, target)
-    }
     pub(crate) fn add_in(
         &mut self,
-        admission: &impl crate::allocation::Reservations,
+        admission: &(impl crate::allocation::Reservations + ?Sized),
         source: &str,
         target: &str,
     ) -> io::Result<()> {
@@ -142,21 +131,13 @@ impl Layout {
         );
         crate::allocation::push_in(admission, &mut self.0, row).map_err(oom)
     }
-    pub fn row(&mut self, line: &str) -> io::Result<()> {
-        self.row_in(&crate::allocation::ScopedReservations, line)
-    }
     pub fn row_in(
         &mut self,
-        admission: &impl crate::allocation::Reservations,
+        admission: &(impl crate::allocation::Reservations + ?Sized),
         line: &str,
     ) -> io::Result<()> {
         let (source, target) = line.split_once('\t').ok_or_else(invalid)?;
         self.add_in(admission, source, target)
-    }
-    pub fn encode(&self, prefix: &str) -> io::Result<String> {
-        let mut out = String::new();
-        self.encode_into(&crate::allocation::ScopedReservations, prefix, &mut out)?;
-        Ok(out)
     }
 
     pub fn encoded_len(&self, prefix: &str) -> usize {
@@ -171,7 +152,7 @@ impl Layout {
 
     pub fn encode_into(
         &self,
-        admission: &impl crate::allocation::Reservations,
+        admission: &(impl crate::allocation::Reservations + ?Sized),
         prefix: &str,
         out: &mut String,
     ) -> io::Result<()> {

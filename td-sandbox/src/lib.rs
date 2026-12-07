@@ -984,7 +984,7 @@ mod tests {
         let human = Path::new("/var/home/alice");
         let grants = intake::grant_rows("98304 off 2\nrw\tsrc/td\nro\tbooks\n")?;
         let mut layout = sandbox_layout::Layout::default();
-        layout.add("books", "/var/home/alice")?;
+        layout.add_in(&UNLIMITED, "books", "/var/home/alice")?;
         let admission = td_alloc::Alloc::UNLIMITED;
         td_alloc::with_reservation_limit(0, || {
             let conflict = |personal| {
@@ -1835,8 +1835,8 @@ mod tests {
         let profile = state::Profile::read(&profiles, "default")?;
         let grants = intake::grant_rows("98304 off 3\nro\tMy Pictures\nrw\tsandbox\nro\tbooks\n")?;
         let mut layout = sandbox_layout::Layout::default();
-        layout.add("My Pictures", "/pictures")?;
-        layout.add("books", "shelf")?;
+        layout.add_in(&UNLIMITED, "My Pictures", "/pictures")?;
+        layout.add_in(&UNLIMITED, "books", "shelf")?;
         profile.set_kvm(&UNLIMITED, true)?;
         let mut output = Vec::new();
         let human = Path::new("/var/home/alice");

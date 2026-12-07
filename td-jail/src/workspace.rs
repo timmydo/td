@@ -509,10 +509,23 @@ impl Spec {
 /// `program`s and `path` directories, one `home`, then any `worktree`,
 /// `checkout`, `repository`, `read` and `write` lines, each group in that
 /// order.
-fn parse_spec(text: &str) -> io::Result<Spec> {
+fn layout_error(
+    admission: &impl crate::allocation::Reservations,
+    args: std::fmt::Arguments<'_>,
+) -> io::Error {
+    match crate::allocation::format_in(admission, args) {
+        Ok(text) => io::Error::new(io::ErrorKind::InvalidInput, text),
+        Err(_) => io::ErrorKind::OutOfMemory.into(),
+    }
+}
+
+fn parse_spec(admission: &impl crate::allocation::Reservations, text: &str) -> io::Result<Spec> {
     let mut lines = text.lines().peekable();
     if lines.next() != Some(FORMAT_LINE) {
-        return Err(invalid("workspace spec does not begin with format=1"));
+        return Err(layout_error(
+            admission,
+            format_args!("workspace spec does not begin with format=1"),
+        ));
     }
     let profile = lines.peek().copied();
     let development = matches!(
@@ -549,13 +562,21 @@ fn parse_spec(text: &str) -> io::Result<Spec> {
     let mut home = None;
     let mut entry = false;
     for line in lines {
-        let (key, value) = line
-            .split_once('=')
-            .ok_or_else(|| invalid(format!("workspace spec line {line:?} has no `=`")))?;
+        let (key, value) = line.split_once('=').ok_or_else(|| {
+            layout_error(
+                admission,
+                format_args!("workspace spec line {line:?} has no `=`"),
+            )
+        })?;
         let rank = ORDER
             .iter()
             .position(|known| *known == key)
-            .ok_or_else(|| invalid(format!("workspace spec has an unknown key {key:?}")))?;
+            .ok_or_else(|| {
+                layout_error(
+                    admission,
+                    format_args!("workspace spec has an unknown key {key:?}"),
+                )
+            })?;
         let repeated = match key {
             "runtime" => spec.runtime.is_some() || spec.native_glibc,
             "entry" => entry,
@@ -565,9 +586,10 @@ fn parse_spec(text: &str) -> io::Result<Spec> {
             _ => false,
         };
         if rank < last || repeated {
-            return Err(invalid(format!(
-                "workspace spec key {key:?} is out of order or repeated"
-            )));
+            return Err(layout_error(
+                admission,
+                format_args!("workspace spec key {key:?} is out of order or repeated"),
+            ));
         }
         last = rank;
         if key == "runtime" && value == flathub_app::NATIVE_GLIBC {
@@ -576,117 +598,184 @@ fn parse_spec(text: &str) -> io::Result<Spec> {
         }
         if key == "runtime" {
             spec.runtime = Some(flathub_app::flathub_runtime(value).ok_or_else(|| {
-                invalid(format!(
-                    "workspace spec names {value:?}, which is no declared runtime"
-                ))
+                layout_error(
+                    admission,
+                    format_args!("workspace spec names {value:?}, which is no declared runtime"),
+                )
             })?);
             continue;
         }
         if key == "home-location" {
             if value != "personal" {
-                return Err(invalid("invalid sandbox home location"));
+                return Err(layout_error(
+                    admission,
+                    format_args!("invalid sandbox home location"),
+                ));
             }
             spec.personal_home_path = true;
             continue;
         }
         if key == "mount" {
-            spec.mounts.row(value)?;
+            spec.mounts.row_in(admission, value)?;
             continue;
         }
         if key == "device" {
             if value != "kvm" {
-                return Err(crate::error(
-                    io::ErrorKind::InvalidInput,
+                return Err(layout_error(
+                    admission,
                     format_args!("unknown sandbox device"),
                 ));
             }
             spec.kvm = true;
             continue;
         }
-        if key == "alias" {
-            let (name, source) = value
-                .split_once(' ')
-                .ok_or_else(|| invalid("workspace alias needs a name and source"))?;
-            if !crate::host_path::valid_name(name) {
-                return Err(invalid("workspace alias has an invalid command name"));
+        match key {
+            "alias" if spec.aliases.len() >= crate::host_path::MAX_ALIASES => {
+                return Err(layout_error(
+                    admission,
+                    format_args!("workspace spec names more than 64 PATH aliases"),
+                ))
             }
-            spec.aliases.push(crate::host_path::Alias {
-                name: name.into(),
-                source: spec_path(key, source)?,
-            });
+            "path" if spec.path.len() >= MAX_PATH_DIRECTORIES => {
+                return Err(layout_error(
+                    admission,
+                    format_args!(
+                        "workspace spec names more than {MAX_PATH_DIRECTORIES} path directories"
+                    ),
+                ))
+            }
+            "program" if !entry => {
+                return Err(layout_error(
+                    admission,
+                    format_args!("workspace spec names a program before its entry"),
+                ))
+            }
+            "program" if spec.programs.len() >= MAX_PROGRAMS => {
+                return Err(layout_error(
+                    admission,
+                    format_args!("workspace spec names more than {MAX_PROGRAMS} programs"),
+                ))
+            }
+            "scratch" if !development || spec.scratch.len() >= SCRATCH_TARGETS.len() => {
+                return Err(layout_error(
+                    admission,
+                    format_args!("persistent scratch needs development and four directories"),
+                ))
+            }
+            "worktree" | "checkout" | "repository" | "read" | "write"
+                if spec.worktrees.len()
+                    + spec.checkouts.len()
+                    + spec.repositories.len()
+                    + spec.read.len()
+                    + spec.write.len()
+                    >= MAX_TREES =>
+            {
+                return Err(layout_error(
+                    admission,
+                    format_args!("workspace spec names more than {MAX_TREES} directories"),
+                ))
+            }
+            _ => {}
+        }
+        if key == "alias" {
+            let (name, source) = value.split_once(' ').ok_or_else(|| {
+                layout_error(
+                    admission,
+                    format_args!("workspace alias needs a name and source"),
+                )
+            })?;
+            if !crate::host_path::valid_name(name) {
+                return Err(layout_error(
+                    admission,
+                    format_args!("workspace alias has an invalid command name"),
+                ));
+            }
+            crate::allocation::push_in(
+                admission,
+                &mut spec.aliases,
+                crate::host_path::Alias {
+                    name: crate::allocation::string_in(admission, name)
+                        .map_err(|_| io::ErrorKind::OutOfMemory)?,
+                    source: spec_path(admission, key, source)?,
+                },
+            )
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
             continue;
         }
-        let path = spec_path(key, value)?;
+        let path = spec_path(admission, key, value)?;
         match key {
             "entry" => {
                 entry = true;
-                spec.programs.push(path);
+                crate::allocation::push_in(admission, &mut spec.programs, path)
+                    .map_err(|_| io::ErrorKind::OutOfMemory)?;
             }
-            "program" if entry => spec.programs.push(path),
-            "program" => return Err(invalid("workspace spec names a program before its entry")),
-            "path" => spec.path.push(path),
+            "program" => crate::allocation::push_in(admission, &mut spec.programs, path)
+                .map_err(|_| io::ErrorKind::OutOfMemory)?,
+            "path" => crate::allocation::push_in(admission, &mut spec.path, path)
+                .map_err(|_| io::ErrorKind::OutOfMemory)?,
             "home" => home = Some(path),
-            "scratch" => spec.scratch.push(path),
-            "worktree" => spec.worktrees.push(path),
-            "checkout" => spec.checkouts.push(path),
-            "repository" => spec.repositories.push(path),
-            "read" => spec.read.push(path),
-            _ => spec.write.push(path),
+            "scratch" => crate::allocation::push_in(admission, &mut spec.scratch, path)
+                .map_err(|_| io::ErrorKind::OutOfMemory)?,
+            "worktree" => crate::allocation::push_in(admission, &mut spec.worktrees, path)
+                .map_err(|_| io::ErrorKind::OutOfMemory)?,
+            "checkout" => crate::allocation::push_in(admission, &mut spec.checkouts, path)
+                .map_err(|_| io::ErrorKind::OutOfMemory)?,
+            "repository" => crate::allocation::push_in(admission, &mut spec.repositories, path)
+                .map_err(|_| io::ErrorKind::OutOfMemory)?,
+            "read" => crate::allocation::push_in(admission, &mut spec.read, path)
+                .map_err(|_| io::ErrorKind::OutOfMemory)?,
+            _ => crate::allocation::push_in(admission, &mut spec.write, path)
+                .map_err(|_| io::ErrorKind::OutOfMemory)?,
         }
     }
     if !entry {
-        return Err(invalid("workspace spec names no entry"));
+        return Err(layout_error(
+            admission,
+            format_args!("workspace spec names no entry"),
+        ));
     }
-    spec.home = home.ok_or_else(|| invalid("workspace spec names no home"))?;
+    spec.home =
+        home.ok_or_else(|| layout_error(admission, format_args!("workspace spec names no home")))?;
     if !spec.scratch.is_empty()
         && (!spec.development || spec.scratch.len() != SCRATCH_TARGETS.len())
     {
-        return Err(invalid(
-            "persistent scratch needs development and four directories",
+        return Err(layout_error(
+            admission,
+            format_args!("persistent scratch needs development and four directories"),
         ));
-    }
-    if spec.aliases.len() > crate::host_path::MAX_ALIASES {
-        return Err(invalid("workspace spec names more than 64 PATH aliases"));
-    }
-    if spec.path.len() > MAX_PATH_DIRECTORIES {
-        return Err(invalid(format!(
-            "workspace spec names more than {MAX_PATH_DIRECTORIES} path directories"
-        )));
-    }
-    if spec.programs.len() > MAX_PROGRAMS {
-        return Err(invalid(format!(
-            "workspace spec names more than {MAX_PROGRAMS} programs"
-        )));
-    }
-    if spec.worktrees.len()
-        + spec.checkouts.len()
-        + spec.repositories.len()
-        + spec.read.len()
-        + spec.write.len()
-        > MAX_TREES
-    {
-        return Err(invalid(format!(
-            "workspace spec names more than {MAX_TREES} directories"
-        )));
     }
     Ok(spec)
 }
 
-fn spec_path(key: &str, value: &str) -> io::Result<PathBuf> {
-    let path = PathBuf::from(value);
+fn spec_path(
+    admission: &impl crate::allocation::Reservations,
+    key: &str,
+    value: &str,
+) -> io::Result<PathBuf> {
     if value.len() > MAX_PATH_BYTES || value.contains('\0') {
-        return Err(invalid(format!(
-            "workspace spec {key} is not a bounded path"
-        )));
+        return Err(layout_error(
+            admission,
+            format_args!("workspace spec {key} is not a bounded path"),
+        ));
     }
-    authority::validate_filesystem_target(&path)
-        .map_err(|_| invalid(format!("workspace spec {key} {value:?} is not canonical")))?;
-    Ok(path)
+    authority::validate_filesystem_target(Path::new(value)).map_err(|_| {
+        layout_error(
+            admission,
+            format_args!("workspace spec {key} {value:?} is not canonical"),
+        )
+    })?;
+    crate::allocation::string_in(admission, value)
+        .map(PathBuf::from)
+        .map_err(|_| io::ErrorKind::OutOfMemory.into())
 }
 
 /// Reads and admits `spec_path` for the calling identity (§C's source
 /// checks, with the workspace kind's departures, APPLICATIONS.md §C).
-pub(crate) fn resolve<I>(spec_path: &OsStr, arguments: I) -> io::Result<WorkspacePlan>
+pub(crate) fn resolve<I>(
+    admission: &impl crate::allocation::Reservations,
+    spec_path: &OsStr,
+    arguments: I,
+) -> io::Result<WorkspacePlan>
 where
     I: Iterator<Item = OsString>,
 {
@@ -705,7 +794,7 @@ where
     )?;
     let spec_path = Path::new(spec_path);
     let text = read_spec(spec_path, uid, caller)?;
-    let mut spec = parse_spec(&text)?;
+    let mut spec = parse_spec(admission, &text)?;
     if caller == Caller::Host {
         require_host_spec(&spec)?;
     }
@@ -713,14 +802,18 @@ where
         require_account_spec(&spec, kind, uid)?;
         spec.account_private = true;
         if kind == Kind::Sandbox {
-            let tree = PathBuf::from(crate::text(format_args!(
-                "{}/{}/{uid}",
-                crate::workload_accounts::DIRECTORY,
-                crate::workload_accounts::SCRATCH
-            ))?);
             for name in kind.scratch_names() {
-                crate::allocation::push(&mut spec.scratch, joined(&tree, name.as_ref())?)
-                    .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                let path = crate::allocation::format_in(
+                    admission,
+                    format_args!(
+                        "{}/{}/{uid}/{name}",
+                        crate::workload_accounts::DIRECTORY,
+                        crate::workload_accounts::SCRATCH
+                    ),
+                )
+                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                crate::allocation::push_in(admission, &mut spec.scratch, PathBuf::from(path))
+                    .map_err(|_| io::ErrorKind::OutOfMemory)?;
             }
         }
         let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
@@ -737,6 +830,7 @@ where
         )?;
         match kind {
             Kind::Workspace => select_views(
+                admission,
                 &mut spec,
                 views,
                 &crate::primary_account::load()?.persistent_home(),
@@ -766,15 +860,24 @@ where
     if caller == Caller::Account(Kind::Sandbox) {
         let human = crate::primary_account::load()?.persistent_home();
         if personal_home_path {
-            plan.home.target = PathBuf::from(crate::text(format_args!("{}", human.display()))?);
+            plan.home.target = PathBuf::from(OsString::from_vec(
+                crate::allocation::copy_vec(admission, human.as_os_str().as_bytes())
+                    .map_err(|_| io::ErrorKind::OutOfMemory)?,
+            ));
         }
         plan.sandbox = true;
-        plan.shared = sandbox_views(plan.shared, &mounts, &human, &plan.home.target)?;
+        plan.shared = sandbox_views(admission, plan.shared, &mounts, &human, &plan.home.target)?;
         if kvm {
-            plan.kvm = Some(PathBuf::from(crate::text(format_args!(
-                "{}{KVM_SPEC_SUFFIX}",
-                spec_path.display()
-            ))?));
+            let mut bytes =
+                crate::allocation::copy_vec(admission, spec_path.as_os_str().as_bytes())
+                    .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            crate::allocation::extend_from_slice_in(
+                admission,
+                &mut bytes,
+                KVM_SPEC_SUFFIX.as_bytes(),
+            )
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            plan.kvm = Some(PathBuf::from(OsString::from_vec(bytes)));
         }
     }
     plan.intake = matches!(caller, Caller::Account(_));
@@ -791,6 +894,7 @@ where
 /// Source identity and access come only from the admitted manifest. Apply
 /// layout after admission, then check every destination including old paths.
 fn sandbox_views(
+    admission: &impl crate::allocation::Reservations,
     views: Vec<FilesystemGrant>,
     layout: &Layout,
     human: &Path,
@@ -803,19 +907,28 @@ fn sandbox_views(
             .strip_prefix(human)
             .ok()
             .and_then(Path::to_str)
-            .ok_or_else(|| invalid("sandbox view is outside the primary home"))?;
-        let (target, original) = layout.targets(source, home, human)?;
+            .ok_or_else(|| {
+                layout_error(
+                    admission,
+                    format_args!("sandbox view is outside the primary home"),
+                )
+            })?;
+        let (target, original) = layout.targets_in(admission, source, home, human)?;
         if let Some(target) = original {
             let alias = FilesystemGrant {
                 target,
-                source: PathBuf::from(crate::text(format_args!("{}", view.source.display()))?),
+                source: PathBuf::from(
+                    crate::allocation::copy_vec(admission, view.source.as_os_str().as_bytes())
+                        .map(OsString::from_vec)
+                        .map_err(|_| io::ErrorKind::OutOfMemory)?,
+                ),
                 ..view
             };
-            crate::allocation::push(&mut result, alias)
+            crate::allocation::push_in(admission, &mut result, alias)
                 .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
         }
         view.target = target;
-        crate::allocation::push(&mut result, view)
+        crate::allocation::push_in(admission, &mut result, view)
             .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
     }
     for (index, view) in result.iter().enumerate() {
@@ -824,8 +937,8 @@ fn sandbox_views(
             .skip(index + 1)
             .any(|other| paths_overlap(&view.target, &other.target))
         {
-            return Err(crate::error(
-                io::ErrorKind::InvalidInput,
+            return Err(layout_error(
+                admission,
                 format_args!(
                     "sandbox mount destination {} overlaps another mount",
                     view.target.display()
@@ -1029,7 +1142,12 @@ fn account_scratch(scratch: &[PathBuf], uid: u32) -> bool {
 /// names, another running instance's, is not bound. Read and write views
 /// become shared directories; the rest are bound from their views at the
 /// paths their lines name.
-fn select_views(spec: &mut Spec, mut views: Vec<FilesystemGrant>, human: &Path) -> io::Result<()> {
+fn select_views(
+    admission: &impl crate::allocation::Reservations,
+    spec: &mut Spec,
+    mut views: Vec<FilesystemGrant>,
+    human: &Path,
+) -> io::Result<()> {
     use crate::workload_grants::{validate_role, Access, Role};
     let oom = |_| io::Error::from(io::ErrorKind::OutOfMemory);
     spec.views_only = true;
@@ -1047,8 +1165,8 @@ fn select_views(spec: &mut Spec, mut views: Vec<FilesystemGrant>, human: &Path) 
                 .ok()
                 .and_then(Path::to_str)
                 .ok_or_else(|| {
-                    crate::error(
-                        io::ErrorKind::InvalidInput,
+                    layout_error(
+                        admission,
                         format_args!(
                             "workspace {} {} is not below the human's home",
                             role.as_str(),
@@ -1062,8 +1180,8 @@ fn select_views(spec: &mut Spec, mut views: Vec<FilesystemGrant>, human: &Path) 
                 .iter()
                 .position(|view| view.target == *target && view.read_only == read_only)
                 .ok_or_else(|| {
-                    crate::error(
-                        io::ErrorKind::InvalidInput,
+                    layout_error(
+                        admission,
                         format_args!(
                             "workspace {} {} is no view the account's manifest lists at its access",
                             role.as_str(),
@@ -1077,7 +1195,7 @@ fn select_views(spec: &mut Spec, mut views: Vec<FilesystemGrant>, human: &Path) 
                 Role::Worktree | Role::Checkout => &mut spec.viewed_trees,
                 Role::Repository => &mut spec.viewed_repositories,
             };
-            crate::allocation::push(into, view).map_err(oom)?;
+            crate::allocation::push_in(admission, into, view).map_err(oom)?;
         }
     }
     spec.read.clear();
@@ -1947,6 +2065,11 @@ fn invalid(message: impl Into<String>) -> io::Error {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+    static MOUNT_ADMISSION: crate::allocation::Alloc = crate::allocation::Alloc::UNLIMITED;
+
+    fn parse_spec(text: &str) -> io::Result<Spec> {
+        super::parse_spec(&MOUNT_ADMISSION, text)
+    }
 
     /// td's mounts: a read-only root, the persistent `@var` subvolume at
     /// `/var` (where `/home` resolves), and the whole volume, root and all,
@@ -2375,6 +2498,63 @@ mod tests {
     }
 
     #[test]
+    fn workspace_spec_and_mounted_views_share_one_allowance() {
+        for (text, mapped) in [
+            (
+                "format=1\nentry=/bin/sh\nhome=/h\nmount=docs\t/books\n",
+                true,
+            ),
+            ("format=1\nentry=/bin/sh\nhome=/h\n", false),
+        ] {
+            let mut completed = false;
+            let source = Path::new(OsStr::from_bytes(b"/views/\xff"));
+            for attempts in 0..64 {
+                let admission = crate::allocation::Alloc::new(attempts);
+                let views = vec![FilesystemGrant {
+                    source: source.into(),
+                    target: "/human/docs".into(),
+                    source_kind: FilesystemSourceKind::Directory,
+                    source_device: 1,
+                    source_inode: 2,
+                    read_only: true,
+                }];
+                let result = crate::allocation::with_reservation_limit(0, || {
+                    let spec = super::parse_spec(&admission, text)?;
+                    sandbox_views(
+                        &admission,
+                        views,
+                        &spec.mounts,
+                        Path::new("/human"),
+                        Path::new("/h"),
+                    )
+                });
+                match result {
+                    Ok(views) => {
+                        assert!(attempts > 0);
+                        let targets: Vec<_> = views.iter().map(|v| v.target.as_path()).collect();
+                        if mapped {
+                            assert_eq!(targets, [Path::new("/books")]);
+                        } else {
+                            assert_eq!(targets, [Path::new("/human/docs"), Path::new("/h/docs")]);
+                        }
+                        for view in views {
+                            assert_eq!(view.source, source);
+                            assert_eq!(
+                                (view.source_device, view.source_inode, view.read_only),
+                                (1, 2, true)
+                            );
+                        }
+                        completed = true;
+                        break;
+                    }
+                    Err(e) => assert_eq!(e.kind(), io::ErrorKind::OutOfMemory),
+                }
+            }
+            assert!(completed);
+        }
+    }
+
+    #[test]
     fn sandbox_mounts_preserve_sources_access_and_legacy_paths() -> io::Result<()> {
         let human = Path::new("/var/home/timmy");
         let home = Path::new("/var/lib/td/workloads/98304");
@@ -2388,7 +2568,7 @@ mod tests {
         };
         let mut layout = Layout::default();
         let old = view("src/td", false);
-        let legacy = sandbox_views(vec![old.clone()], &layout, human, home)?;
+        let legacy = sandbox_views(&MOUNT_ADMISSION, vec![old.clone()], &layout, human, home)?;
         let [alias, nested]: [_; 2] = legacy.try_into().unwrap();
         assert_eq!(alias, old);
         assert_eq!(nested.target, home.join("src/td"));
@@ -2397,16 +2577,23 @@ mod tests {
             ("/work/td", "/work/td".into()),
         ] {
             let mut mapped = Layout::default();
-            mapped.add("src/td", dest)?;
-            let mapped = sandbox_views(vec![old.clone()], &mapped, human, home)?;
+            mapped.add_in(&MOUNT_ADMISSION, "src/td", dest)?;
+            let mapped = sandbox_views(&MOUNT_ADMISSION, vec![old.clone()], &mapped, human, home)?;
             let [entry]: [_; 1] = mapped.try_into().unwrap();
             assert_eq!(entry.target, expected);
             assert_eq!(entry.source, old.source);
             assert!(!entry.read_only);
         }
-        layout.add("docs", "src")?;
-        assert!(sandbox_views(vec![old, view("docs", true)], &layout, human, home).is_err());
-        let unused = sandbox_views(Vec::new(), &layout, human, home)?;
+        layout.add_in(&MOUNT_ADMISSION, "docs", "src")?;
+        assert!(sandbox_views(
+            &MOUNT_ADMISSION,
+            vec![old, view("docs", true)],
+            &layout,
+            human,
+            home
+        )
+        .is_err());
+        let unused = sandbox_views(&MOUNT_ADMISSION, Vec::new(), &layout, human, home)?;
         assert!(unused.is_empty());
         Ok(())
     }
@@ -2443,8 +2630,7 @@ mod tests {
                 "{extra}"
             );
         }
-        let other = parse_spec(
-            "format=1\nentry=/td/store/x/bin/td-sandbox\nhome=/var/home/alice/.local/share/td-sandbox/x/home\n",
+        let other = parse_spec("format=1\nentry=/td/store/x/bin/td-sandbox\nhome=/var/home/alice/.local/share/td-sandbox/x/home\n",
         )
         .unwrap();
         assert!(require_account_spec(&other, Kind::Sandbox, 98304).is_err());
@@ -2868,7 +3054,7 @@ mod tests {
         let mut spec = lines(
             "worktree=/var/home/alice/.local/state/td-agent/jail/0123456789abcdef0123456789abcdef/scratch\ncheckout=/var/home/alice/src\nrepository=/var/home/alice/.local/share/td-agent/ws/w/r.git\nread=/var/home/alice/.local/share/td-agent/store/s.git/objects\nread=/var/home/alice/doc\n",
         );
-        select_views(&mut spec, views(), human).unwrap();
+        select_views(&MOUNT_ADMISSION, &mut spec, views(), human).unwrap();
         assert!(spec.views_only);
         let sources = |grants: &[FilesystemGrant]| {
             grants
@@ -2896,11 +3082,14 @@ mod tests {
             "worktree=/var/home/alice/.ssh\n",
         ] {
             let mut spec = lines(wrong);
-            assert!(select_views(&mut spec, views(), human).is_err(), "{wrong}");
+            assert!(
+                select_views(&MOUNT_ADMISSION, &mut spec, views(), human).is_err(),
+                "{wrong}"
+            );
         }
         // One view answers one line.
         let mut twice = lines("read=/var/home/alice/doc\nread=/var/home/alice/doc\n");
-        assert!(select_views(&mut twice, views(), human).is_err());
+        assert!(select_views(&MOUNT_ADMISSION, &mut twice, views(), human).is_err());
     }
 
     /// A workspace account's repository and checkout are bound from their

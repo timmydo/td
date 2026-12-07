@@ -2235,6 +2235,10 @@ of `SOURCE<TAB>DEST`. N is 1 to 32. Each path is at most 1024 bytes.
 The same request deadline applies throughout. Root validates the layout
 and appends its `mount=SOURCE<TAB>DEST` lines to the sealed spec. The jail
 applies them only to grant views it independently admitted for this account.
+The request worker reuses one line buffer for the preamble, command and
+plan. Its allowance covers those reads, the retained arguments and mount
+rows, and appending the rows to the launch spec. A refusal fits in a
+fixed buffer, including when the worker has spent its last attempt.
 
 `NAME` is a ledger name (td-sandbox's old names that begin with a digit
 or a hyphen are not), `RUNTIME` `native`, `native-glibc`

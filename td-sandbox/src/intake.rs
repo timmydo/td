@@ -365,7 +365,7 @@ mod tests {
     fn bounded_launch_uses_the_callers_allowance() -> io::Result<()> {
         let args = ["λ x\n".into(), String::new()];
         let mut layout = crate::sandbox_layout::Layout::default();
-        layout.row("src\t/work")?;
+        layout.row_in(&UNLIMITED, "src\t/work")?;
         let encode = |a: &td_alloc::Alloc| run(a, "tools", None, false, "dumb", &args, false);
         td_alloc::with_reservation_limit(0, || -> io::Result<()> {
             let zero = td_alloc::Alloc::new(0);
@@ -467,7 +467,7 @@ mod tests {
             launch_request(&UNLIMITED, line.into(), &layout, true)?,
             format!("kvm {line}")
         );
-        layout.row("src\t/work")?;
+        layout.row_in(&UNLIMITED, "src\t/work")?;
         assert_eq!(
             launch_request(&UNLIMITED, line.into(), &layout, true)?,
             format!("mounts 1\nsrc\t/work\nkvm {line}")
