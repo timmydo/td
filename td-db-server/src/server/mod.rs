@@ -28,7 +28,7 @@ pub(crate) use archiver::FAIL_SEGMENT_SYNC;
 #[cfg(test)]
 pub(crate) use archiver::{ARCHIVER_BYTES, PAUSE};
 #[cfg(test)]
-pub(crate) use conn::{PAUSED_FLAGS, PAUSE_FLAGS};
+pub(crate) use conn::{EXPIRE_READ, PAUSED_FLAGS, PAUSE_FLAGS};
 pub(crate) use serve::budget_limit;
 pub use serve::{serve, Exit, Fail, Options, Where};
 #[cfg(test)]
@@ -49,7 +49,7 @@ use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 use td_alloc::{Budget, BudgetVec};
 use td_db::blob::{Ticket, Upload, MAX_UPLOADS};
@@ -431,8 +431,6 @@ pub(crate) struct Hub<'d> {
     pub start: Instant,
     /// Uploads and unlinked tickets each role's connections hold.
     pub uploads: [AtomicU32; ROLES_MAX],
-    /// Pooled executors each role's queries hold.
-    pub execs: Mutex<[u32; ROLES_MAX]>,
     /// The generation's writer has returned: nothing queued is answered.
     pub writer_done: AtomicBool,
     pub archive: ArchiveObs,
@@ -675,25 +673,317 @@ impl Conn<'_> {
     }
 }
 
-/// Whether role `r` may take one more of a `pool` of executors, `held`
-/// each role's (DESIGN.md §16): under its cap, and within its reserve or
-/// among the executors no role's reserve holds.
-pub(crate) fn exec_admit(held: &[u32], roles: &[Role], pool: u32, r: usize) -> bool {
-    let (Some(role), Some(&mine)) = (roles.get(r), held.get(r)) else {
-        return false;
-    };
-    if mine >= role.executors {
-        return false;
+/// The longest a query waits for an executor, within its deadline
+/// (DESIGN.md §16): past it, it is answered `Busy`.
+pub(crate) const EXEC_WAIT: Duration = Duration::from_millis(100);
+
+/// A generation's pool of executors and the roles' shares of it
+/// (DESIGN.md §16), built from the validated configuration and the
+/// pool: the pool is not empty and the reserves fit in it.
+///
+/// Whenever `state` is unlocked: a role is sent no more wakes than it
+/// has waiting queries; and a role with more waiting queries than wakes
+/// sent to it is one its share does not admit, were each woken query
+/// already holding an executor ([`ExecGate::dispatch`]). A woken query
+/// stays counted as waiting until it locks `state` again; it then takes
+/// up a wake sent to its role, if one is, and with it an executor or,
+/// failing that, it passes the wake on. So an executor that some
+/// waiting query's share admits always has a woken query on its way to
+/// it, and none waits out its time while one is free to it.
+pub(crate) struct ExecGate<'p, T> {
+    pool: &'p [Mutex<T>],
+    size: u32,
+    roles: usize,
+    /// Each role's cap and reserve.
+    cap: [u32; ROLES_MAX],
+    reserve: [u32; ROLES_MAX],
+    state: Mutex<ExecState>,
+    /// Each role's waiting queries.
+    free: [Condvar; ROLES_MAX],
+}
+
+#[derive(Default)]
+struct ExecState {
+    held: [u32; ROLES_MAX],
+    waiting: [u32; ROLES_MAX],
+    /// Wakes sent to the role's waiting queries and not yet taken up.
+    woken: [u32; ROLES_MAX],
+}
+
+/// Wakes [`ExecGate::dispatch`] counted, each role's, sent once `state`
+/// is unlocked so that a woken query need not wait for it.
+#[derive(Default)]
+struct Wakes([u32; ROLES_MAX]);
+
+impl Wakes {
+    fn any(&self) -> bool {
+        self.0.iter().any(|&n| n > 0)
     }
-    if mine < role.executor_reserve {
-        return true;
+
+    fn send<T>(&self, gate: &ExecGate<'_, T>) {
+        for (cv, &n) in gate.free.iter().zip(&self.0) {
+            for _ in 0..n {
+                cv.notify_one();
+            }
+        }
     }
-    let taken: u32 = roles
-        .iter()
-        .zip(held)
-        .map(|(x, &n)| n.max(x.executor_reserve))
-        .sum();
-    taken < pool
+}
+
+/// An executor of the pool, counted against its role's share until
+/// dropped; held only within [`ExecGate::with_executor`].
+struct Lease<'a, 'p, T> {
+    /// Dropped first, as declared: the executor is free before its
+    /// share comes back and a waiting query is woken for it.
+    exec: MutexGuard<'a, T>,
+    _share: Share<'a, 'p, T>,
+}
+
+struct Share<'a, 'p, T> {
+    gate: &'a ExecGate<'p, T>,
+    role: usize,
+}
+
+impl<T> Drop for Share<'_, '_, T> {
+    fn drop(&mut self) {
+        self.gate.give_back(self.role);
+    }
+}
+
+/// Each role's executor cap and reserve for a pool of `size`: refused
+/// for an empty pool, more than [`ROLES_MAX`] roles, a cap below its
+/// reserve or reserves past the pool, so that admission implies a free
+/// executor. `Config::check` refuses these first; `serve` asks again of
+/// a configuration it was handed.
+pub(crate) fn exec_shares(
+    roles: &[Role],
+    size: u32,
+) -> Result<([u32; ROLES_MAX], [u32; ROLES_MAX]), &'static str> {
+    if size == 0 {
+        return Err("an empty executor pool");
+    }
+    if roles.len() > ROLES_MAX {
+        return Err("more roles than the executor pool's shares");
+    }
+    let mut cap = [0; ROLES_MAX];
+    let mut reserve = [0; ROLES_MAX];
+    let mut reserved = 0u32;
+    for ((c, x), r) in cap.iter_mut().zip(&mut reserve).zip(roles) {
+        if r.executors < r.executor_reserve {
+            return Err("a role's executors below its executor reserve");
+        }
+        *c = r.executors;
+        *x = r.executor_reserve;
+        reserved = reserved
+            .checked_add(r.executor_reserve)
+            .ok_or("executor reserves past the pool")?;
+    }
+    if reserved > size {
+        return Err("executor reserves past the pool");
+    }
+    Ok((cap, reserve))
+}
+
+impl<'p, T> ExecGate<'p, T> {
+    /// The gate of `pool` for `roles`' shares, as [`exec_shares`] admits
+    /// them.
+    pub(crate) fn new(roles: &[Role], pool: &'p [Mutex<T>]) -> Result<Self, &'static str> {
+        let size = u32::try_from(pool.len()).map_err(|_| "an executor pool past u32")?;
+        let (cap, reserve) = exec_shares(roles, size)?;
+        Ok(Self {
+            pool,
+            size,
+            roles: roles.len(),
+            cap,
+            reserve,
+            state: Mutex::new(ExecState::default()),
+            free: std::array::from_fn(|_| Condvar::new()),
+        })
+    }
+
+    /// Whether role `r` may take one more executor, `held` each role's:
+    /// under its cap, and within its reserve or among the executors no
+    /// role's reserve holds. Admission so keeps the reserves and what is
+    /// held past them within the pool, so an executor is then free.
+    fn admits(&self, held: &[u32; ROLES_MAX], r: usize) -> bool {
+        let (Some(&cap), Some(&reserve), Some(&mine)) =
+            (self.cap.get(r), self.reserve.get(r), held.get(r))
+        else {
+            return false;
+        };
+        if mine >= cap {
+            return false;
+        }
+        if mine < reserve {
+            return true;
+        }
+        let taken = held
+            .iter()
+            .zip(&self.reserve)
+            .fold(0u32, |a, (&n, &x)| a.saturating_add(n.max(x)));
+        taken < self.size
+    }
+
+    /// Run `f` on an executor for role `r`'s query: one free that its
+    /// share admits, else one given back before `deadline_ns` and
+    /// within [`EXEC_WAIT`] of the first miss, by `now_ns`; `None`, `f`
+    /// not run, past that, and at once for a role whose share is none.
+    /// The executor is back in the pool before this returns, so the
+    /// caller writes what `f` encoded holding none; `f` writes only
+    /// what must go while it runs, a page's full frames, each bounded
+    /// by its own limit.
+    pub(crate) fn with_executor<R>(
+        &self,
+        r: usize,
+        now_ns: impl Fn() -> u64,
+        deadline_ns: u64,
+        f: impl FnOnce(&mut T) -> R,
+    ) -> Option<R> {
+        let mut lease = self.lease(r, now_ns, deadline_ns)?;
+        Some(f(&mut lease.exec))
+    }
+
+    /// An executor for role `r`, as [`ExecGate::with_executor`] takes
+    /// it: the clock read after a miss and after each wake, so that
+    /// none is taken past its time.
+    fn lease(
+        &self,
+        r: usize,
+        now_ns: impl Fn() -> u64,
+        deadline_ns: u64,
+    ) -> Option<Lease<'_, 'p, T>> {
+        let cv = self.free.get(r)?;
+        if self.cap.get(r).is_none_or(|&c| c == 0) {
+            return None;
+        }
+        let mut st = lock(&self.state);
+        if let Some(l) = self.take(&mut st, r) {
+            return Some(l);
+        }
+        // The clock is read with the lock let go: every query and every
+        // executor given back takes it, and a reading is a system call
+        // on some clock sources (section 20).
+        drop(st);
+        let cap = u64::try_from(EXEC_WAIT.as_nanos()).unwrap_or(u64::MAX);
+        let mut now = now_ns();
+        let until = deadline_ns.min(now.saturating_add(cap));
+        st = lock(&self.state);
+        loop {
+            if now >= until {
+                return None;
+            }
+            if let Some(l) = self.take(&mut st, r) {
+                return Some(l);
+            }
+            *st.waiting.get_mut(r)? += 1;
+            st = match cv.wait_timeout(st, Duration::from_nanos(until.saturating_sub(now))) {
+                Ok((g, _)) => g,
+                Err(p) => p.into_inner().0,
+            };
+            // Still counted as waiting, any wake sent for it still
+            // counted, while the clock is read.
+            drop(st);
+            now = now_ns();
+            st = lock(&self.state);
+            if let Some(w) = st.waiting.get_mut(r) {
+                *w = w.saturating_sub(1);
+            }
+            let Some(woken) = st.woken.get_mut(r).filter(|w| **w > 0) else {
+                continue;
+            };
+            *woken -= 1;
+            // The wake taken up: an executor, or the wake passed on.
+            if now < until {
+                if let Some(l) = self.take(&mut st, r) {
+                    return Some(l);
+                }
+            }
+            let wakes = self.dispatch(&mut st, r);
+            if wakes.any() {
+                drop(st);
+                wakes.send(self);
+                if now >= until {
+                    return None;
+                }
+                st = lock(&self.state);
+            }
+        }
+    }
+
+    /// A free executor for role `r`, if its share admits one. While it
+    /// does an executor is free: only leases lock them, and `held`
+    /// counts a lease until after its executor is unlocked.
+    fn take(&self, st: &mut ExecState, r: usize) -> Option<Lease<'_, 'p, T>> {
+        if !self.admits(&st.held, r) {
+            return None;
+        }
+        let exec = self.pool.iter().find_map(|m| match m.try_lock() {
+            Ok(g) => Some(g),
+            Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        })?;
+        *st.held.get_mut(r)? += 1;
+        Some(Lease {
+            exec,
+            _share: Share {
+                gate: self,
+                role: r,
+            },
+        })
+    }
+
+    /// Wake waiting queries until the invariant above holds: round from
+    /// role `r`, its own last, a query of each role with more waiting
+    /// than woken whose share admits one more executor, the executors
+    /// the queries already woken will take counted as held, until no
+    /// role's does.
+    fn dispatch(&self, st: &mut ExecState, r: usize) -> Wakes {
+        let mut wakes = Wakes::default();
+        let k = self.roles;
+        let mut counted = st.held;
+        for (c, &w) in counted.iter_mut().zip(&st.woken) {
+            *c = c.saturating_add(w);
+        }
+        loop {
+            let mut sent = false;
+            for i in 1..=k {
+                let Some(w) = (r + i).checked_rem(k) else {
+                    return wakes;
+                };
+                let more = match (st.waiting.get(w), st.woken.get(w)) {
+                    (Some(&waiting), Some(&woken)) => waiting > woken,
+                    _ => false,
+                };
+                if !more || !self.admits(&counted, w) {
+                    continue;
+                }
+                if let (Some(c), Some(x), Some(n)) =
+                    (counted.get_mut(w), st.woken.get_mut(w), wakes.0.get_mut(w))
+                {
+                    *c += 1;
+                    *x += 1;
+                    *n += 1;
+                    sent = true;
+                }
+            }
+            // Each round wakes one more query or ends: at most the
+            // waiting queries' count.
+            if !sent {
+                return wakes;
+            }
+        }
+    }
+
+    /// Role `r`'s query gave back an executor: wake the waiting queries
+    /// it and the wakes in flight leave admitted.
+    fn give_back(&self, r: usize) {
+        let mut st = lock(&self.state);
+        if let Some(n) = st.held.get_mut(r) {
+            *n = n.saturating_sub(1);
+        }
+        let wakes = self.dispatch(&mut st, r);
+        drop(st);
+        wakes.send(self);
+    }
 }
 
 /// One slot during one generation: its connection, which the slot's
@@ -714,8 +1004,9 @@ pub(crate) struct Gen<'s> {
     /// Whether a trigram index of the schema is on a blob column: an
     /// upload begun then extracts its trigram set (DESIGN.md §14).
     pub blob_trigrams: bool,
-    /// The executors the connections' queries share.
-    pub pool: &'s [Mutex<Executor<'s>>],
+    /// The executors the connections' queries share and the roles'
+    /// shares of them, exactly when the generation has a catalog.
+    pub execs: Option<&'s ExecGate<'s, Executor<'s>>>,
     /// What a backup or an online verify runs with, one at a time.
     pub audit: &'s Mutex<Audit<'s>>,
 }
@@ -808,7 +1099,7 @@ pub(crate) fn hub_parts<'d>(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 
@@ -846,6 +1137,13 @@ mod tests {
         });
     }
 
+    /// `h` as a gate's `held`, the roles past it none.
+    fn held(h: &[u32]) -> [u32; ROLES_MAX] {
+        let mut a = [0; ROLES_MAX];
+        a[..h.len()].copy_from_slice(h);
+        a
+    }
+
     #[test]
     fn a_role_takes_its_reserve_and_only_executors_no_reserve_holds() {
         let c = Config::parse(
@@ -853,20 +1151,435 @@ mod tests {
              role b group 1\nrole c group 1 executor-reserve 0 executors 1\n",
         )
         .unwrap();
-        let r = c.roles();
+        let pool: Vec<Mutex<()>> = (0..4).map(|_| Mutex::new(())).collect();
+        let gate = ExecGate::new(c.roles(), &pool).unwrap();
+        let admits = |h: &[u32], r| gate.admits(&held(h), r);
         // b: its reserve of one, then the one no reserve holds.
-        assert!(exec_admit(&[0, 0, 0], r, 4, 1));
-        assert!(exec_admit(&[0, 1, 0], r, 4, 1));
+        assert!(admits(&[0, 0, 0], 1));
+        assert!(admits(&[0, 1, 0], 1));
         // Not a's two, however many b wants.
-        assert!(!exec_admit(&[0, 2, 0], r, 4, 1));
+        assert!(!admits(&[0, 2, 0], 1));
         // a takes its reserve though b holds the shared one.
-        assert!(exec_admit(&[1, 2, 0], r, 4, 0));
-        assert!(!exec_admit(&[2, 2, 0], r, 4, 0));
+        assert!(admits(&[1, 2, 0], 0));
+        assert!(!admits(&[2, 2, 0], 0));
         // c has no reserve: only the shared one, while free, and its cap.
-        assert!(exec_admit(&[0, 1, 0], r, 4, 2));
-        assert!(!exec_admit(&[0, 1, 1], r, 4, 2));
-        assert!(!exec_admit(&[0, 2, 0], r, 4, 2));
+        assert!(admits(&[0, 1, 0], 2));
+        assert!(!admits(&[0, 1, 1], 2));
+        assert!(!admits(&[0, 2, 0], 2));
         // No role past the configuration's.
-        assert!(!exec_admit(&[0, 0, 0], r, 4, 3));
+        assert!(!admits(&[0, 0, 0], 3));
+    }
+
+    /// A gate is built only over a pool that is not empty and holds
+    /// every reserve, for the roles it has shares for.
+    #[test]
+    fn a_gate_needs_a_pool_holding_every_reserve() {
+        let c = Config::parse("executors 2\nrole a group 1\nrole b group 1\n").unwrap();
+        let pool = [Mutex::new(()), Mutex::new(())];
+        let empty: [Mutex<()>; 0] = [];
+        assert!(ExecGate::new(c.roles(), &pool).is_ok());
+        assert!(ExecGate::new(c.roles(), &empty).is_err());
+        let mut r = c.roles().to_vec();
+        r[1].executor_reserve = 2;
+        assert!(ExecGate::new(&r, &pool).is_err());
+        r[1].executor_reserve = u32::MAX;
+        assert!(ExecGate::new(&r, &pool).is_err());
+        let r = vec![c.roles()[0]; ROLES_MAX + 1];
+        let big: Vec<Mutex<()>> = (0..2 * ROLES_MAX).map(|_| Mutex::new(())).collect();
+        assert!(ExecGate::new(&r, &big).is_err());
+        assert!(ExecGate::new(&r[..ROLES_MAX], &big).is_ok());
+        // A cap below its reserve would hold executors no role can take.
+        let mut r = c.roles().to_vec();
+        r[0].executors = 0;
+        assert!(ExecGate::new(&r, &pool).is_err());
+        // Reserves summed past u32 are refused, not saturated, even for
+        // a pool of u32::MAX.
+        let mut r = c.roles().to_vec();
+        for x in &mut r {
+            x.executors = u32::MAX;
+        }
+        r[0].executor_reserve = u32::MAX;
+        assert!(exec_shares(&r, u32::MAX).is_err());
+        r[1].executor_reserve = 0;
+        assert!(exec_shares(&r, u32::MAX).is_ok());
+    }
+
+    /// A configuration handed to `serve` that `Config::check` never saw
+    /// is refused before the store is opened.
+    #[test]
+    fn serve_refuses_an_unchecked_configuration_before_the_store() {
+        let opts = Options {
+            store: std::path::Path::new("/nonexistent/td-db-store"),
+            run: std::path::Path::new("/nonexistent/td-db-run"),
+            config: Config::default(),
+        };
+        let budget = td_alloc::Budget::new(1 << 20).unwrap();
+        let r = serve::serve_with_budget(&opts, budget);
+        assert!(
+            matches!(r, Err(Fail::Msg("an empty executor pool"))),
+            "{r:?}"
+        );
+    }
+
+    /// `with_executor` runs its function on an executor counted against
+    /// the role, and gives it back before it returns; it runs nothing
+    /// when none came.
+    #[test]
+    fn an_executor_is_given_back_before_its_scope_returns() {
+        let c = Config::parse("executors 1\nrole a group 1\n").unwrap();
+        let pool = [Mutex::new(0u32)];
+        let gate = ExecGate::new(c.roles(), &pool).unwrap();
+        let now = || 0;
+        let ran = gate.with_executor(0, now, 0, |e| {
+            *e += 1;
+            assert!(pool[0].try_lock().is_err());
+            assert_eq!(lock(&gate.state).held[0], 1);
+            // None free and the deadline passed: nothing runs.
+            gate.with_executor(0, now, 0, |e| *e += 10)
+        });
+        assert_eq!(ran, Some(None));
+        assert_eq!(*pool[0].try_lock().unwrap(), 1);
+        assert_eq!(lock(&gate.state).held[0], 0);
+    }
+
+    fn clock(start: Instant) -> impl Fn() -> u64 {
+        move || u64::try_from(start.elapsed().as_nanos()).unwrap()
+    }
+
+    /// How long a test waits for a query to wait or be answered before
+    /// it fails.
+    const STALLED: Duration = Duration::from_secs(10);
+
+    /// Wait until `n` of role `r`'s queries wait; fail past `STALLED`.
+    fn waiting<T>(gate: &ExecGate<'_, T>, r: usize, n: u32) {
+        let t = Instant::now();
+        while lock(&gate.state).waiting[r] != n {
+            assert!(t.elapsed() < STALLED, "role {r}: never {n} waiting");
+            std::thread::yield_now();
+        }
+    }
+
+    /// Sets a test's clock past every wait when dropped, however its
+    /// scope ends: queries waiting by a clock that stands still are
+    /// otherwise woken only by an executor given back.
+    struct Expire<'a>(&'a AtomicU64);
+
+    impl Drop for Expire<'_> {
+        fn drop(&mut self) {
+            self.0.store(u64::MAX / 2, Ordering::SeqCst);
+        }
+    }
+
+    /// `h`'s result once it is answered; fails past `STALLED`.
+    fn answered<T>(h: std::thread::ScopedJoinHandle<'_, T>) -> T {
+        let t = Instant::now();
+        while !h.is_finished() {
+            assert!(t.elapsed() < STALLED, "never answered");
+            std::thread::yield_now();
+        }
+        h.join().unwrap()
+    }
+
+    /// A query finding no executor free waits for one coming back and
+    /// takes it; one that none reaches ends at its deadline, and at
+    /// `EXEC_WAIT` before a later one.
+    #[test]
+    fn a_query_waits_for_an_executor_within_its_deadline_and_the_cap() {
+        let c = Config::parse("executors 1\nrole a group 1\n").unwrap();
+        let pool = [Mutex::new(0u32)];
+        let gate = ExecGate::new(c.roles(), &pool).unwrap();
+        let now = clock(Instant::now());
+        let held = gate.lease(0, &now, 0).unwrap();
+        // None free, the deadline passed: no wait.
+        let t = Instant::now();
+        assert!(gate.lease(0, &now, 0).is_none());
+        assert!(t.elapsed() < Duration::from_millis(20));
+        // A deadline 50 ms on ends it then.
+        let t = Instant::now();
+        assert!(gate.lease(0, &now, now() + 50_000_000).is_none());
+        let waited = t.elapsed();
+        assert!(
+            waited >= Duration::from_millis(50) && waited < EXEC_WAIT,
+            "{waited:?}"
+        );
+        // A far one: the cap ends it.
+        let t = Instant::now();
+        assert!(gate.lease(0, &now, u64::MAX).is_none());
+        let waited = t.elapsed();
+        assert!(waited >= EXEC_WAIT && waited < 5 * EXEC_WAIT, "{waited:?}");
+        // Given back while one waits: it is woken for it, by a clock
+        // standing still so that no stall of the host ends its wait.
+        let still = AtomicU64::new(0);
+        let now = || still.load(Ordering::SeqCst);
+        std::thread::scope(|s| {
+            let _expire = Expire(&still);
+            let w = s.spawn(|| gate.with_executor(0, now, u64::MAX, |e| *e += 1));
+            waiting(&gate, 0, 1);
+            let t = Instant::now();
+            drop(held);
+            assert_eq!(answered(w), Some(()));
+            assert!(t.elapsed() < EXEC_WAIT / 2, "{:?}", t.elapsed());
+        });
+        assert_eq!(*lock(&pool[0]), 1);
+        let st = lock(&gate.state);
+        assert_eq!((st.held[0], st.waiting[0]), (0, 0));
+    }
+
+    /// An executor given back wakes a waiting query only of a role its
+    /// share admits, and a role with room takes a free one at once
+    /// beside another's waiting query.
+    #[test]
+    fn a_waiting_query_takes_only_what_its_share_admits() {
+        let c = Config::parse("executors 2\nrole a group 1 executors 1\nrole b group 1\n").unwrap();
+        let pool = [Mutex::new(()), Mutex::new(())];
+        let gate = ExecGate::new(c.roles(), &pool).unwrap();
+        let still = AtomicU64::new(0);
+        let now = || still.load(Ordering::SeqCst);
+        let a = gate.lease(0, now, 0).unwrap();
+        let b = gate.lease(1, now, 0).unwrap();
+        std::thread::scope(|s| {
+            let _expire = Expire(&still);
+            let w = s.spawn(|| gate.lease(0, now, u64::MAX).map(drop));
+            waiting(&gate, 0, 1);
+            // b's executor back: a holds its one, so its query waits on.
+            drop(b);
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(!w.is_finished());
+            drop(gate.lease(1, now, 0).unwrap());
+            let t = Instant::now();
+            drop(a);
+            assert_eq!(answered(w), Some(()));
+            assert!(t.elapsed() < EXEC_WAIT / 2, "{:?}", t.elapsed());
+        });
+    }
+
+    /// Two executors given back at once, before a query woken for the
+    /// first runs, wake a query of each role they admit: the second
+    /// is the reserve of a role whose query waits, which takes it.
+    #[test]
+    fn executors_given_back_together_wake_each_role_they_admit() {
+        // Each role reserves one and may hold three of the four.
+        let c = Config::parse("executors 4\nrole frontend group 1\nrole relay group 1\n").unwrap();
+        let pool: Vec<Mutex<()>> = (0..4).map(|_| Mutex::new(())).collect();
+        let gate = ExecGate::new(c.roles(), &pool).unwrap();
+        for _ in 0..5 {
+            let still = AtomicU64::new(0);
+            let now = || still.load(Ordering::SeqCst);
+            let f = [0, 0].map(|_| gate.lease(0, now, 0).unwrap());
+            let r = [1, 1].map(|_| gate.lease(1, now, 0).unwrap());
+            let done = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                let _expire = Expire(&still);
+                let answer = SetOnDrop(&done);
+                let front = s.spawn(|| {
+                    let l = gate.lease(0, now, u64::MAX);
+                    (l.is_some(), Instant::now())
+                });
+                let relay = s.spawn(|| {
+                    let l = gate.lease(1, now, u64::MAX);
+                    // Held, its role at its cap, until the other is
+                    // answered.
+                    while !done.load(Ordering::SeqCst) {
+                        std::thread::yield_now();
+                    }
+                    l.is_some()
+                });
+                waiting(&gate, 0, 1);
+                waiting(&gate, 1, 1);
+                // The give-back's wake alone, once both wait.
+                let t = Instant::now();
+                drop(f);
+                let (got, at) = answered(front);
+                let waited = at.saturating_duration_since(t);
+                drop(answer);
+                assert!(got && waited < EXEC_WAIT / 2, "{got} after {waited:?}");
+                assert!(answered(relay));
+            });
+            drop(r);
+        }
+    }
+
+    /// A query woken after its time is up takes no executor, though
+    /// one is free.
+    #[test]
+    fn a_query_woken_past_its_time_takes_no_executor() {
+        let c = Config::parse("executors 1\nrole a group 1\n").unwrap();
+        let pool = [Mutex::new(())];
+        let gate = ExecGate::new(c.roles(), &pool).unwrap();
+        let t = AtomicU64::new(0);
+        let now = || t.load(Ordering::SeqCst);
+        let held = gate.lease(0, now, 0).unwrap();
+        std::thread::scope(|s| {
+            let _expire = Expire(&t);
+            let w = s.spawn(|| gate.lease(0, now, u64::MAX).is_some());
+            waiting(&gate, 0, 1);
+            // Its `EXEC_WAIT` passed by the clock it was given, and then
+            // the executor comes back.
+            t.store(
+                2 * u64::try_from(EXEC_WAIT.as_nanos()).unwrap(),
+                Ordering::SeqCst,
+            );
+            drop(held);
+            assert!(!w.join().unwrap());
+        });
+    }
+
+    /// A barrier for rounds that a failure opens for good: every thread
+    /// waiting, or coming to wait, leaves together.
+    struct Rounds {
+        /// Arrived this round, the round, failed.
+        st: Mutex<(usize, u64, bool)>,
+        next: Condvar,
+        n: usize,
+    }
+
+    impl Rounds {
+        fn new(n: usize) -> Self {
+            Self {
+                st: Mutex::new((0, 0, false)),
+                next: Condvar::new(),
+                n,
+            }
+        }
+
+        /// Wait for the round's other threads; false once one failed.
+        fn wait(&self) -> bool {
+            let mut st = lock(&self.st);
+            if st.2 {
+                return false;
+            }
+            let round = st.1;
+            st.0 += 1;
+            if st.0 == self.n {
+                st.0 = 0;
+                st.1 += 1;
+                self.next.notify_all();
+            }
+            while st.1 == round && !st.2 {
+                st = self.next.wait(st).unwrap();
+            }
+            !st.2
+        }
+
+        fn fail(&self) {
+            lock(&self.st).2 = true;
+            self.next.notify_all();
+        }
+    }
+
+    /// Fails its rounds if dropped unwinding: a thread's failed
+    /// assertion.
+    struct FailOnUnwind<'a>(&'a Rounds);
+
+    impl Drop for FailOnUnwind<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.0.fail();
+            }
+        }
+    }
+
+    /// Sets its flag when dropped, however its scope ends.
+    struct SetOnDrop<'a>(&'a AtomicBool);
+
+    impl Drop for SetOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Bursts of queries of several roles, more than the pool, each
+    /// holding its executor to the next tick of 1 ms, so that executors
+    /// come back together. Whenever the gate's lock is free its
+    /// invariant holds: no role is sent more wakes than it has waiting
+    /// queries, and none with more waiting than woken has a share that
+    /// admits one more executor, the woken counted as holding one. And
+    /// every query gets an executor within its `EXEC_WAIT`, so each wake
+    /// reaches one, and no role holds past its share.
+    #[test]
+    fn bursts_of_queries_never_wait_beside_a_free_executor() {
+        let c = Config::parse(
+            "executors 4\nrole a group 1\nrole b group 1\n\
+             role c group 1 executor-reserve 0 executors 2\n",
+        )
+        .unwrap();
+        let roles = c.roles();
+        let pool: Vec<Mutex<()>> = (0..4).map(|_| Mutex::new(())).collect();
+        let gate = ExecGate::new(roles, &pool).unwrap();
+        let now = clock(Instant::now());
+        const EACH: usize = 6;
+        const ROUNDS: usize = 25;
+        const TICK: u64 = 1_000_000;
+        let start = Rounds::new(3 * EACH);
+        let stop = AtomicBool::new(false);
+        // The leases counted after each is taken and before it is
+        // given back: at every moment some of those held.
+        let counted = Mutex::new([0u32; 3]);
+        let broken = std::thread::scope(|s| {
+            // However the scope ends, a failure among them, the watch ends.
+            let stopping = SetOnDrop(&stop);
+            // The first state, read with the gate's lock held, that
+            // breaks its invariant.
+            let watch = s.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    let st = lock(&gate.state);
+                    let woken = st.woken;
+                    let mut counted = st.held;
+                    for (c, w) in counted.iter_mut().zip(woken) {
+                        *c += w;
+                    }
+                    for w in 0..3 {
+                        if woken[w] > st.waiting[w]
+                            || (st.waiting[w] > woken[w] && gate.admits(&counted, w))
+                        {
+                            return Some((w, st.held, st.waiting, woken));
+                        }
+                    }
+                    drop(st);
+                    std::thread::sleep(Duration::from_micros(20));
+                }
+                None
+            });
+            let queries: Vec<_> = (0..3 * EACH)
+                .map(|t| {
+                    let (start, counted, now, gate) = (&start, &counted, &now, &gate);
+                    s.spawn(move || {
+                        let r = t % 3;
+                        let _fail = FailOnUnwind(start);
+                        for _ in 0..ROUNDS {
+                            if !start.wait() {
+                                break;
+                            }
+                            let t0 = Instant::now();
+                            let l = gate.lease(r, now, u64::MAX);
+                            assert!(l.is_some(), "role {r} Busy after {:?}", t0.elapsed());
+                            {
+                                let mut n = lock(counted);
+                                n[r] += 1;
+                                assert!(n[r] <= roles[r].executors, "role {r} past its cap");
+                                let taken: u32 = roles
+                                    .iter()
+                                    .zip(n.iter())
+                                    .map(|(x, &h)| h.max(x.executor_reserve))
+                                    .sum();
+                                assert!(taken <= 4, "a reserve taken: {n:?}");
+                            }
+                            let end = (now() / TICK + 1) * TICK;
+                            while now() < end {
+                                std::thread::sleep(Duration::from_micros(100));
+                            }
+                            lock(counted)[r] -= 1;
+                            drop(l);
+                        }
+                    })
+                })
+                .collect();
+            for q in queries {
+                q.join().unwrap();
+            }
+            drop(stopping);
+            watch.join().unwrap()
+        });
+        assert!(broken.is_none(), "role, held, waiting, woken: {broken:?}");
     }
 }

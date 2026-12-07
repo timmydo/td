@@ -6,8 +6,8 @@ use super::tset::{Sets, SET_BYTES};
 use super::wake::Wake;
 use super::writer::EXEC_BYTES;
 use super::{
-    conn, encode, hub_parts, writer, Audit, Conn, End, EngineObs, FixedPath, Gen, Handoff, Hub,
-    Queue, Quota, SDb, SEngine, Slot, SLOT_BYTES, TICK,
+    conn, encode, hub_parts, writer, Audit, Conn, End, EngineObs, ExecGate, FixedPath, Gen,
+    Handoff, Hub, Queue, Quota, SDb, SEngine, Slot, SLOT_BYTES, TICK,
 };
 use crate::catalog::{Catalog, CatalogError, Pending};
 use crate::config::{Config, ADMIN, ADMIN_SLOTS, CONNECTIONS_MAX, ROLES_MAX};
@@ -400,6 +400,9 @@ pub fn serve(opts: &Options<'_>) -> Result<Exit, Fail> {
 
 pub(crate) fn serve_with_budget(opts: &Options<'_>, budget: Budget) -> Result<Exit, Fail> {
     let cfg = opts.config;
+    // A configuration not from `Config::parse` is refused before the
+    // store is opened, not when a generation builds its gate.
+    super::exec_shares(cfg.roles(), cfg.executors).map_err(Fail::Msg)?;
     let file = file::open(opts.store).map_err(Fail::File)?;
     let storage =
         FileStorage::new(file).map_err(|e| Fail::Store("the store", td_db::error::Error::Io(e)))?;
@@ -474,7 +477,6 @@ fn serve_recovered<'d>(
         log: Log::new(),
         start: Instant::now(),
         uploads: std::array::from_fn(|_| AtomicU32::new(0)),
-        execs: Mutex::new([0; ROLES_MAX]),
         writer_done: AtomicBool::new(false),
         archive: super::ArchiveObs {
             dir: archive_dir,
@@ -717,6 +719,11 @@ fn generation<'d>(
             td_alloc::push_in(&eb, &mut pool, Mutex::new(e)).map_err(|_| MEMORY)?;
         }
     }
+    // A generation has executors exactly when it has a catalog.
+    let execs = match catalog {
+        Some(_) => Some(ExecGate::new(hub.cfg.roles(), pool.as_slice()).map_err(Fail::Msg)?),
+        None => None,
+    };
     let wexec = new_exec()?;
     let ab = budget.child(AUDIT_BYTES).map_err(|_| MEMORY)?;
     let audit_exec = match (plans.as_ref(), catalog.as_ref()) {
@@ -739,7 +746,7 @@ fn generation<'d>(
         roles,
         blobs,
         blob_trigrams,
-        pool: pool.as_slice(),
+        execs: execs.as_ref(),
         audit: &audit,
     };
     // The writer's: a migration's source, schema, plans and builder.

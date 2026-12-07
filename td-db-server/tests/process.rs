@@ -1199,6 +1199,55 @@ fn the_run_directory_is_checked_and_no_stale_socket_is_left() {
     assert!(f.stop(child).success());
 }
 
+/// Queries finding the pool's one executor taken wait for it, within
+/// their deadline and `EXEC_WAIT`, instead of being answered `Busy`.
+#[test]
+fn queries_wait_for_an_executor_in_use() {
+    let g = gid();
+    let f = Fixture::new(
+        Some(V1),
+        &format!("connections 6\nexecutors 1\nrole app group {g}\n"),
+    );
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(V1.as_bytes(), &b).unwrap();
+    let dg = digest(V1.as_bytes());
+    let mut app = connect(&f, "app", &s, &b);
+    let e = app.hello(&dg, "app").unwrap().store_epoch;
+    for id in 1..=50 {
+        put(&mut app, e, id, id).unwrap();
+    }
+    drop(app);
+    let all = s.statement("all").unwrap();
+    let (ok, busy) = std::thread::scope(|sc| {
+        let each: Vec<_> = (0..4)
+            .map(|_| {
+                sc.spawn(|| {
+                    let b = budget();
+                    let mut c = connect(&f, "app", &s, &b);
+                    c.hello(&dg, "app").unwrap();
+                    let until = Instant::now() + Duration::from_millis(500);
+                    let (mut ok, mut busy) = (0u32, 0u32);
+                    while Instant::now() < until {
+                        match c.query(all, &[], &mut Continuation::new(), &mut |_| {}) {
+                            Ok(_) => ok += 1,
+                            Err(Error::Refused(Refusal::Busy)) => busy += 1,
+                            Err(e) => panic!("{e:?}"),
+                        }
+                    }
+                    (ok, busy)
+                })
+            })
+            .collect();
+        each.into_iter()
+            .map(|h| h.join().unwrap())
+            .fold((0, 0), |(a, b), (c, d)| (a + c, b + d))
+    });
+    // A wait past 100 ms is a stall of the host, not of the pool.
+    assert!(ok > 100 && busy * 1000 <= ok, "{ok} answered, {busy} busy");
+    assert!(f.stop(child).success());
+}
+
 #[test]
 fn a_role_whose_peer_reads_nothing_holds_no_other_roles_executor() {
     let g = gid();
@@ -1256,6 +1305,356 @@ fn a_role_whose_peer_reads_nothing_holds_no_other_roles_executor() {
     for t in stalls {
         drop(t.join().unwrap());
     }
+    drop(app);
+    assert!(f.stop(child).success());
+}
+
+/// A store whose `all()` page is several frames: a peer that reads
+/// none of it holds its executor for a frame's write, `HELD_WRITE`
+/// (1 s). Nothing notifies channel `c`.
+const WIDE: &str = "store w version 1;
+role app;
+channel c;
+table t { id u32, v bytes(..1000), primary key (id), }
+command put(id u32, v bytes(..1000)) for app { insert t (id, v) values ($id, $v); }
+query all() for app { select id, v from t limit 4096 scan 4096 }
+query get(id u32) for app { select id from t where id = $id }
+";
+
+/// `rows` rows of `WIDE`, sixteen to a transaction.
+fn put_wide(c: &mut Client<'_, Sock>, epoch: [u8; 16], rows: u32) {
+    let st = c.statement("put").unwrap();
+    let v = vec![7u8; 1000];
+    for at in (0..rows).step_by(16) {
+        let args: Vec<[Arg<'_>; 2]> = (at..rows.min(at + 16))
+            .map(|id| {
+                [
+                    Arg::Value(Value::Uint(id.into())),
+                    Arg::Value(Value::Bytes(&v)),
+                ]
+            })
+            .collect();
+        let calls: Vec<CallIn<'_>> = args
+            .iter()
+            .map(|a| CallIn {
+                statement: st,
+                args: a,
+            })
+            .collect();
+        let h = head(c, epoch, op_id(2));
+        let o = c.txn(&h, &calls);
+        assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
+    }
+}
+
+/// `get(1)` on `c`: whether it was refused `Busy`, and how long it
+/// took.
+fn get_busy(c: &mut Client<'_, Sock>, get: u16) -> (bool, Duration) {
+    let args = [Arg::Value(Value::Uint(1))];
+    let t = Instant::now();
+    let r = c.query(get, &args, &mut Continuation::new(), &mut |_| {});
+    match r {
+        Ok(_) => (false, t.elapsed()),
+        Err(Error::Refused(Refusal::Busy)) => (true, t.elapsed()),
+        Err(e) => panic!("{e:?}"),
+    }
+}
+
+/// Sets its flag when dropped, so a thread looping until it is set ends
+/// when the test does, by a failure or not.
+struct Stop<'a>(&'a AtomicBool);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A query on a `Begin` snapshot past its age is refused before it
+/// waits for an executor: it takes none, nor a wake a live query waits
+/// for. The one executor is held by a page whose peer reads nothing.
+#[test]
+fn an_expired_snapshot_is_refused_without_waiting_for_an_executor() {
+    let g = gid();
+    let f = Fixture::new(
+        Some(WIDE),
+        &format!("connections 6\nexecutors 1\nrole app group {g}\n"),
+    );
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(WIDE.as_bytes(), &b).unwrap();
+    let dg = digest(WIDE.as_bytes());
+    let mut app = connect(&f, "app", &s, &b);
+    let e = app.hello(&dg, "app").unwrap().store_epoch;
+    put_wide(&mut app, e, 800);
+    let mut old = connect(&f, "app", &s, &b);
+    old.hello(&dg, "app").unwrap();
+    old.begin(1).unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    let mut stall = connect(&f, "app", &s, &b);
+    stall.hello(&dg, "app").unwrap();
+    let mut stall = stall.into_transport().0;
+    let mut frame = vec![0u8; BUF];
+    let n = wire::encode_query(&mut frame, &s, s.statement("all").unwrap(), &[], None).unwrap();
+    stall.write_all(&frame[..n]).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    // `app` waits out the 100 ms wait before and after: the stalled page
+    // holds the executor throughout.
+    let get = s.statement("get").unwrap();
+    let (before, w1) = get_busy(&mut app, get);
+    let (expired, waited) = get_busy(&mut old, get);
+    let (after, w2) = get_busy(&mut app, get);
+    let wait = Duration::from_millis(100);
+    assert!(
+        before && after && w1 >= wait && w2 >= wait,
+        "the stall held no executor: {before} {w1:?}, {after} {w2:?}"
+    );
+    assert!(expired && waited < wait, "{expired} after {waited:?}");
+    // Past the stall the snapshot is gone and a query reads a new one.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!get_busy(&mut old, get).0);
+    drop(stall);
+    assert!(f.stop(child).success());
+}
+
+/// The ages `Stats` gives the slots' snapshots, in ms.
+fn snapshot_ages(f: &Fixture) -> Vec<u64> {
+    let mut a = f.admin();
+    let mut buf = vec![0u8; BUF];
+    let mut text = vec![];
+    let r = adm::call(&mut a, Admin::Stats, &[], &mut buf, &mut |b| {
+        text.extend_from_slice(b)
+    })
+    .unwrap();
+    assert_eq!(r, Reply::Status(1));
+    String::from_utf8(text)
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.split("snapshot_age_ms ").nth(1))
+        .map(|n| n.trim().parse().unwrap())
+        .collect()
+}
+
+/// A `Begin` snapshot dropped once expired, by a query or a blob read
+/// on it, is gone from `Stats` as one ended is.
+#[test]
+fn a_snapshot_dropped_expired_leaves_no_age_in_stats() {
+    let f = Fixture::new(Some(V1), &config(""));
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(V1.as_bytes(), &b).unwrap();
+    let dg = digest(V1.as_bytes());
+    let get = s.statement("get").unwrap();
+    let mut app = connect(&f, "app", &s, &b);
+    app.hello(&dg, "app").unwrap();
+    for read in [false, true] {
+        app.begin(1).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            snapshot_ages(&f).iter().any(|&a| a >= 20),
+            "{:?}",
+            snapshot_ages(&f)
+        );
+        let r = if read {
+            app.blob_read(&[0; 32], 0, &mut [0; 1]).map(drop)
+        } else {
+            let args = [Arg::Value(Value::Uint(1))];
+            app.query(get, &args, &mut Continuation::new(), &mut |_| {})
+                .map(drop)
+        };
+        assert!(matches!(r, Err(Error::Refused(Refusal::Busy))), "{r:?}");
+        assert!(
+            snapshot_ages(&f).iter().all(|&a| a == 0),
+            "{:?}",
+            snapshot_ages(&f)
+        );
+    }
+    drop(app);
+    assert!(f.stop(child).success());
+}
+
+/// A `Begin` snapshot a checkpoint revokes while a query's page is
+/// read, rows having reached the sink, is answered `Busy` once and
+/// ended there: `Stats` shows no snapshot age, and the next query reads
+/// a new snapshot.
+#[test]
+fn a_snapshot_revoked_mid_query_ends_with_its_busy() {
+    let g = gid();
+    let f = Fixture::new(
+        Some(WIDE),
+        &format!("connections 6\nsnapshot-max-ms 200\nrole app group {g}\n"),
+    );
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(WIDE.as_bytes(), &b).unwrap();
+    let dg = digest(WIDE.as_bytes());
+    let mut app = connect(&f, "app", &s, &b);
+    let e = app.hello(&dg, "app").unwrap().store_epoch;
+    put_wide(&mut app, e, 2400);
+    let all = s.statement("all").unwrap();
+    let mut a = f.admin();
+    let mut buf = vec![0u8; BUF];
+    app.begin(200).unwrap();
+    let begun = Instant::now();
+    let mut rows = 0u32;
+    // The first frame's rows arrive while the page's next frames wait
+    // for room, its executor held: the snapshot passes its age, and a
+    // checkpoint revokes it before the page reads on.
+    let r = app.query(all, &[], &mut Continuation::new(), &mut |_| {
+        if rows == 0 {
+            std::thread::sleep(Duration::from_millis(300).saturating_sub(begun.elapsed()));
+            let r = adm::call(&mut a, Admin::Checkpoint, &[0], &mut buf, &mut |_| {});
+            assert!(matches!(r, Ok(Reply::Status(_))), "{r:?}");
+        }
+        rows += 1;
+    });
+    drop(a);
+    assert!(
+        matches!(r, Err(Error::Refused(Refusal::Busy))) && rows > 0 && rows < 2400,
+        "{r:?} after {rows} rows"
+    );
+    assert_eq!(app.message(), "snapshot expired");
+    assert!(
+        snapshot_ages(&f).iter().all(|&a| a == 0),
+        "{:?}",
+        snapshot_ages(&f)
+    );
+    assert!(!get_busy(&mut app, s.statement("get").unwrap()).0);
+    drop(app);
+    assert!(f.stop(child).success());
+}
+
+/// Send `query` on `sock`, read nothing for 10 ms, then read its page
+/// to its end: whether the connection is still whole.
+fn slow_page(sock: &mut UnixStream, query: &[u8], frame: &mut [u8]) -> bool {
+    if sock.write_all(query).is_err() {
+        return false;
+    }
+    std::thread::sleep(Duration::from_millis(10));
+    loop {
+        if sock.read_exact(&mut frame[..HEAD]).is_err() {
+            return false;
+        }
+        let Ok(h) = wire::Head::parse(&frame[..HEAD]) else {
+            return false;
+        };
+        if sock.read_exact(&mut frame[HEAD..HEAD + h.body]).is_err() {
+            return false;
+        }
+        if h.kind != Kind::Rows {
+            return true;
+        }
+    }
+}
+
+/// Peers that read nothing, each asking again and again for a
+/// snapshot and a query on it: some `Wait` past the snapshot's age
+/// between, so it has expired when the query comes; the rest do not,
+/// and it expires while the query waits for the executor a slowly read
+/// `all()` page holds. Whichever answer finds the socket full, the
+/// query's refusal among them, waits holding no executor, so another
+/// connection's queries find the one executor free once they stall.
+#[test]
+fn a_peer_that_reads_nothing_holds_no_executor_for_an_expired_snapshot() {
+    let g = gid();
+    let f = Fixture::new(
+        Some(WIDE),
+        &format!("connections 20\nexecutors 1\nrole app group {g}\n"),
+    );
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(WIDE.as_bytes(), &b).unwrap();
+    let dg = digest(WIDE.as_bytes());
+    let mut app = connect(&f, "app", &s, &b);
+    let e = app.hello(&dg, "app").unwrap().store_epoch;
+    put_wide(&mut app, e, 800);
+    let mut counter = [0u64; 1];
+    app.wait(&[(0, u64::MAX)], 0, &mut counter).unwrap();
+    let get = s.statement("get").unwrap();
+    let all = s.statement("all").unwrap();
+    let mut frame = vec![0u8; BUF];
+    let n = wire::Request::Begin { max_age_ms: 1 }
+        .encode(&mut frame)
+        .unwrap();
+    let begin = frame[..n].to_vec();
+    let n = wire::encode_wait(&mut frame, &[(0, counter[0])], 5).unwrap();
+    let wait = frame[..n].to_vec();
+    let args = [Arg::Value(Value::Uint(1))];
+    let n = wire::encode_query(&mut frame, &s, get, &args, None).unwrap();
+    let query = frame[..n].to_vec();
+    let n = wire::Request::Now.encode(&mut frame).unwrap();
+    let now = frame[..n].to_vec();
+    // A `Wait` of 5 ms after `Begin`, so the query comes past the
+    // snapshot's age, or before it, so it comes within.
+    let kinds = [
+        [&begin, &wait, &query]
+            .map(|f| f.as_slice())
+            .concat()
+            .repeat(1000),
+        [&wait, &begin, &query]
+            .map(|f| f.as_slice())
+            .concat()
+            .repeat(1000),
+    ];
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|sc| {
+        let stopping = Stop(&stop);
+        // `all()`'s pages, one after another: each full frame is written
+        // holding the executor, the first waiting 10 ms for its reader.
+        // A stall of this host past `HELD_WRITE` closes the connection,
+        // and the pages go on over a new one.
+        sc.spawn(|| {
+            let mut query = vec![0u8; BUF];
+            let n = wire::encode_query(&mut query, &s, all, &[], None).unwrap();
+            let mut frame = vec![0u8; BUF];
+            while !stop.load(Ordering::Relaxed) {
+                let mut c = connect(&f, "app", &s, &b);
+                if c.hello(&dg, "app").is_err() {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                let mut sock = c.into_transport().0;
+                while !stop.load(Ordering::Relaxed) {
+                    if !slow_page(&mut sock, &query[..n], &mut frame) {
+                        break;
+                    }
+                }
+            }
+        });
+        let stalls: Vec<_> = (0..16)
+            .map(|i| {
+                let mut c = connect(&f, "app", &s, &b);
+                c.hello(&dg, "app").unwrap();
+                let mut sock = c.into_transport().0;
+                // Answers of one size each, so a peer's socket fills at
+                // the same place in its cycle; a `Now` or two first
+                // shifts the place.
+                let kind = &kinds[usize::from(i % 4 != 0)];
+                let frames = [now.repeat(i % 3), kind.clone()].concat();
+                sc.spawn(move || {
+                    sock.set_write_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let _ = sock.write_all(&frames);
+                    sock
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(1500));
+        drop(stopping);
+        std::thread::sleep(Duration::from_millis(100));
+        let until = Instant::now() + Duration::from_secs(3);
+        let (mut ok, mut busy) = (0u32, 0u32);
+        while Instant::now() < until {
+            match get_busy(&mut app, get) {
+                (false, _) => ok += 1,
+                (true, _) => busy += 1,
+            }
+        }
+        assert!(ok > 0 && busy * 100 <= ok, "{ok} answered, {busy} busy");
+        for t in stalls {
+            drop(t.join().unwrap());
+        }
+    });
     drop(app);
     assert!(f.stop(child).success());
 }

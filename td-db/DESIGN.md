@@ -1091,13 +1091,13 @@ As built (section 16) a slot holds three 260 KiB frame buffers and 1,024
 blob handles, 821 KiB. Executors are not per slot but a pool:
 `executors` of them (default the connections, at most 16) that the
 connections' queries share, each role within its share and a query
-finding none answered `Busy` (section 16), and the writer's own, which
-runs every group's commands and the trigram steps. One is about 2.2 MiB
-for a small schema (its arena, row and key scratch, foreign key queue
-and continuation state, which section 13 sizes) and is held to 8 MiB: a
-`Prepare` whose schema's executor does not fit is refused, so that no
-activation leaves a server that cannot start its pool. The budget's
-ceiling is
+finding none waiting for one at most 100 ms and then answered `Busy`
+(section 16), and the writer's own, which runs every group's commands
+and the trigram steps. One is about 2.2 MiB for a small schema (its
+arena, row and key scratch, foreign key queue and continuation state,
+which section 13 sizes) and is held to 8 MiB: a `Prepare` whose
+schema's executor does not fit is refused, so that no activation
+leaves a server that cannot start its pool. The budget's ceiling is
 
 ```text
 (connections + 2) × 821 KiB      every slot's buffers, the admin's two
@@ -2657,15 +2657,16 @@ writer, the checkpoint thread and the connection threads live for one
 it: the writer closes its queue and answers what is queued
 (`SchemaChanged` for a `Txn`, `Busy` otherwise), each connection thread
 returns between requests, and the next generation reads the new catalog,
-builds its executor pool and starts them again over the same slots,
-whose streams, snapshots, uploads, tickets and partly read frames carry
-over. The activation's answer is posted only once the generation is
-marked ending, so a request read after it, its admin's or a client's it
-told, is the next generation's. A connection bound by `Hello` to the old
-digest is answered `SchemaChanged` for every `Query`, `Txn` and
-`Resolve` after; one reconnects with the new digest. A swap waits for
-each connection thread to finish the request it is serving: at most the
-statement deadline with the rows to its next judgment, one frame of a
+builds its executor pool and the gate over it, and starts them again
+over the same slots, whose streams, snapshots, uploads, tickets and
+partly read frames carry over. The activation's answer is posted only
+once the generation is marked ending, so a request read after it, its
+admin's or a client's it told, is the next generation's. A connection
+bound by `Hello` to the old digest is answered `SchemaChanged` for
+every `Query`, `Txn` and `Resolve` after; one reconnects with the new
+digest. A swap waits for each connection thread to finish the request
+it is serving: at most the statement deadline, a query's wait for an
+executor within it, with the rows to its next judgment, one frame of a
 page written while its executor is held (1 s), and a write timeout (its
 last rows and `Done` together, `Stats`'s frame and `Status` together,
 or a refusal), 16 s with the defaults; a backup, export or verify
@@ -2720,13 +2721,58 @@ Queries share a pool of `executors` (section 10), and `Hello` needs
 none. A role holds at most its `executors` of them at once and always
 has its `executor-reserve`: by default each role reserves one when the
 pool has one for each role (none otherwise) and may take any the other
-roles' reserves leave, so one role cannot take another's. A query past
-its role's share, or finding none free, is answered `Busy`. An executor
-is held only while the query runs: a page's frame written meanwhile must
-go within 1 s or the connection closes, and the last rows and `Done`,
-its continuation copied out, are encoded with it and written after it is
-back in the pool, so a peer that reads nothing holds no executor longer
-than that. Uploads share the store's 16 (section 11): a role holding no
+roles' reserves leave, so one role cannot take another's. Each
+generation with a catalog builds its gate (`ExecGate`) from the
+validated configuration and its pool, and fails without one: the pool
+is not empty and holds every role's reserve, as `Config::check`
+already ensures, so a role within its reserve always finds an executor
+free. A query past its role's share, or finding none free, waits for
+one given back, at most 100 ms (`EXEC_WAIT`) and never past its
+deadline, the statement deadline from its request's last byte read;
+past that it is answered `Busy`; a role whose share is none, at once,
+as is a query on a `Begin` snapshot already past its age or revoked
+(`Busy`, the snapshot dropped), which would take an executor only to
+give it back. Waiting queries are counted, not queued: a role's queries
+wait on one condition variable, and the gate counts each role's
+executors held, queries waiting and wakes sent and not yet taken up.
+Whenever its lock is free it holds one invariant: a role is sent no
+more wakes than it has waiting queries, and a role with more waiting
+queries than wakes is one whose share would not admit another executor
+were each woken query already holding one. An executor given back, and
+a woken query that takes up a wake but no executor, wake queries round
+from their role, its own last, until that holds again. A woken query
+stays counted as waiting until it retakes the lock, reading the clock
+first, and takes no executor past its time. So an executor some
+waiting query's share admits always has a woken query on its way to
+it, and no query sleeps out its wait beside one. A query arriving as
+one comes back may take it first, so a wait is bounded by its cap, not
+by its place: the woken query that loses passes its wake on and waits
+on. A waiting query holds its connection's thread and slot and nothing
+more, and the gate's counts are fixed arrays, so section 10's budget is
+unchanged. The client has no retry of its own, holding no clock: a
+query answered `Busy` applied nothing, and its caller sends it again
+after a pause of its own and within its own deadline; a `Txn`'s `Busy`
+is the outcome table's *retry*. Within `Begin` a query or blob read
+answered `Busy` `snapshot expired` is the exception: the snapshot was
+found past its age or revoked, before the wait, after it, as the page
+ran (rows already sent were an incomplete page) or as the blob was
+read, and that answer has ended it as `End` would, so a query sent
+again would read a snapshot of its own and the caller begins again. A
+snapshot found so under any other answer is kept for the next request
+to find.
+
+A query holds an executor only within the gate's scope
+(`ExecGate::with_executor`), which gives it back, waking a waiting
+query for it, before it returns; no answer is written within it. The
+scope encodes the query's last rows and `Done`, its continuation
+copied out, or its refusal, a `Begin` snapshot found expired once the
+wait is over among them, and the connection writes that after the
+scope. The one exception is a page's full frame, written while its
+executor is held because the executor's next rows need the frame's
+room: it must go within 1 s (`HELD_WRITE`) or the connection closes, so
+a peer that reads nothing holds no executor longer than that.
+
+Uploads share the store's 16 (section 11): a role holding no
 command with a `blob` parameter is refused `BlobBegin` (`Denied`); a
 connection holds at most `uploads-per-connection` uploads and unlinked
 tickets, and a role's connections together at most its `uploads`, past
@@ -5119,6 +5165,10 @@ The `mta` rows are a fourth run, of that group alone, 2026-12-07, on
 base `87e880623` with a query's page reading no clock per row (sections
 10, 16) and its last rows and `Done` written together, on the same host
 and clock source, the file system 92% full; it printed 4 met, 0 missed.
+The readers' rows are a fifth run, of that group alone, 2026-12-07, on
+base `0b73d69cc` with queries waiting for an executor (section 16), on
+the same host and clock source; it printed 4 met, 0 missed, and its
+other `mta` medians were within 5% of the fourth run's.
 
 | Case | n | median | p99 | note |
 |---|---|---|---|---|
@@ -5150,8 +5200,8 @@ and clock source, the file system 92% full; it printed 4 met, 0 missed.
 | mta: route claim / heartbeat | 1000 | 9.30 / 9.02 ms | 13.0 / 15.0 ms | |
 | mta: search, 330 / 3,300 / 0 hits | 200 | 0.70 / 7.14 / 0.097 ms | 0.98 / 9.13 / 0.12 ms | 1 / 5 / 1 pages; under 20 / 25 / 20 ms: met |
 | mta: body search of 300 bodies, 30 / 0 hits | 200 | 1.45 / 1.94 ms | 1.93 / 2.50 ms | 31 / 1 candidates, the overflow body the one more |
-| mta: 256 readers' point queries | 2293144 | 814 µs | 2.52 ms | 229,290/s; 984,498 answered `Busy` |
-| mta: the steady writer beside them | 548 | 13.1 ms | 39.6 ms | |
+| mta: 256 readers' point queries | 2606734 | 452 µs | 6.29 ms | 260,668/s; none answered `Busy`; p99.9 9.90 ms |
+| mta: the steady writer beside them | 689 | 11.5 ms | 24.2 ms | |
 | mta: backup / export | 3 | 153 / 369 ms | | 849 / 96 MiB/s |
 | mta: memory after the readers | | 357 MiB resident | | 251 MiB charged of a 442 MiB ceiling |
 
@@ -5248,9 +5298,26 @@ again.
   writer then held 70 ms a group. Larger slices would carry more than
   the 3.4 numbers a list's rewrite now adds, each rewrite logging its
   whole last block.
-- 256 readers saturate the 16 executors: 229,000 queries a second, a
-  median of 0.81 ms, and 30% answered `Busy`; the steady writer's
-  median 13.1 ms, its p99 40 ms.
+- 256 readers saturate the 16 executors. A query finding none free was
+  answered `Busy` at once: in the fourth run 229,000 answered a second
+  at a median of 0.81 ms (p99 2.5 ms) and 984,000 refused, 30%, the
+  writer's median 13.1 ms and p99 40 ms. Yet an executor is held under
+  32 µs by 97% of queries and over 2 ms by 0.35%, at most 16 to 32 ms
+  (a page's frame write), so the refused query's wait would have been
+  short. Waiting for one, at most 100 ms (section 16), none is
+  refused: 261,000 a second at 0.45 ms (p99 6.3 ms), the writer's
+  median 11.5 ms and p99 24 ms. In a crowd over 640 rows, waiting
+  answers 258,000 a second at 0.45 ms (p99 6.3 ms) with 256 readers
+  and 311,000 at 0.17 ms with 64, none `Busy`; refused at once, 256
+  readers had 218,000 answered and 986,000 `Busy`, 64 readers 287,000
+  and 870,000, and 16 and 24 readers answer 273,000 and 288,000 a
+  second either way (61,600 `Busy` at 24 refused at once). The tail is
+  the queries an arrival overtakes, each woken one that loses waiting
+  on within its cap. Handing a freed executor to the longest waiter
+  instead, fair but waiting for that thread to run, answered 94,000 a
+  second. Waiting queries spinning on the pool, measured and not built,
+  answered 328,000 a second at 0.06 ms but left those asleep to their
+  cap: a p99.9 of 100 ms, and some `Busy`.
 - Intersection: `intersect` merges below a length ratio of 16, but
   galloping is already twice as fast at 1:14; merge wins at 1:4.
 - H128 without SHA-NI: 28.1 µs a block (p99 29.4 µs), 6.6× the

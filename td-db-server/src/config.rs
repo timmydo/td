@@ -130,7 +130,8 @@ pub struct Config {
     /// beside them.
     pub connections: u32,
     /// Executors the connections' queries share; a query finding none
-    /// free is answered `Busy`.
+    /// free waits for one, at most 100 ms and within its deadline, then
+    /// is answered `Busy` (DESIGN.md §16).
     pub executors: u32,
     pub cache_frames: u32,
     pub snapshot_max_ms: u32,

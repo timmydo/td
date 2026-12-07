@@ -8,16 +8,15 @@
 use super::admin::{self as adm, Body};
 use super::answer;
 use super::{
-    encode, exec_admit, lock, Conn, Gen, Held, Hub, Refused, Slot, St, Uploading, DONE_AT, HANDLES,
+    encode, lock, Conn, Gen, Held, Hub, Refused, SSnap, Slot, St, Uploading, DONE_AT, HANDLES,
     SNAPSHOT_IDLE, TICK,
 };
-use crate::config::ROLES_MAX;
 use crate::exec::{Call, ExecError, Executor};
 use std::fmt::Write as _;
 use std::io::{self, IoSlice, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::Ordering;
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use td_db::error::Error;
 use td_db::io::Clock;
@@ -147,6 +146,25 @@ pub(crate) static PAUSE_FLAGS: std::sync::atomic::AtomicBool =
 pub(crate) static PAUSED_FLAGS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Set by a test: a blob read, in a server of the archive the test
+/// watches, waits once it has found the blob until its snapshot is no
+/// longer valid (at most 20 s), so that it expires before the chunks
+/// are read.
+#[cfg(test)]
+pub(crate) static EXPIRE_READ: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+fn expire_read(hub: &Hub<'_>, snap: &SSnap<'_>) {
+    if !hub.watched() || !EXPIRE_READ.load(Ordering::SeqCst) {
+        return;
+    }
+    let until = Instant::now() + Duration::from_secs(20);
+    while snap.valid() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[cfg(test)]
 fn between_flags(hub: &Hub<'_>, admin: bool, slot: &Mutex<Slot<'_, '_>>) {
     if admin
@@ -182,7 +200,7 @@ fn close(hub: &Hub<'_>, i: usize, st: &mut St<'_>) {
     if st.stream.take().is_none() {
         return;
     }
-    st.snap = None;
+    end_snap(hub, i, st);
     st.hold = None;
     st.upload = None;
     st.tee = None;
@@ -190,12 +208,20 @@ fn close(hub: &Hub<'_>, i: usize, st: &mut St<'_>) {
     for t in st.tickets.iter_mut() {
         *t = None;
     }
-    st.handles_len = 0;
     st.source.clear();
     sync_held(hub, st);
     hub.release(st.role);
     if let Some(o) = hub.obs.get(i) {
         o.role.store(u8::MAX, Ordering::Relaxed);
+    }
+}
+
+/// Drop slot `i`'s `Begin` snapshot, if it holds one, and what came of
+/// it: the blob ids its rows gave and its age in `Stats`.
+fn end_snap(hub: &Hub<'_>, i: usize, st: &mut St<'_>) {
+    st.snap = None;
+    st.handles_len = 0;
+    if let Some(o) = hub.obs.get(i) {
         o.snap_ms.store(0, Ordering::Relaxed);
     }
 }
@@ -315,41 +341,11 @@ fn sync_held(hub: &Hub<'_>, st: &mut St<'_>) {
     st.held = now;
 }
 
-/// A pooled executor a query holds, counted against its role's share
-/// until dropped.
-struct Lease<'p, 's> {
-    exec: MutexGuard<'p, Executor<'s>>,
-    held: &'p Mutex<[u32; ROLES_MAX]>,
-    role: usize,
-}
-
-impl Drop for Lease<'_, '_> {
-    fn drop(&mut self) {
-        if let Some(n) = lock(self.held).get_mut(self.role) {
-            *n = n.saturating_sub(1);
-        }
-    }
-}
-
-/// An executor from the pool for role `role`'s query: `None` past its
-/// share (DESIGN.md §16) or when every one is in use.
-fn lease<'p, 's>(hub: &'p Hub<'_>, gen: &'p Gen<'s>, role: usize) -> Option<Lease<'p, 's>> {
-    let mut held = lock(&hub.execs);
-    let pool = u32::try_from(gen.pool.len()).unwrap_or(u32::MAX);
-    if !exec_admit(held.as_slice(), hub.cfg.roles(), pool, role) {
-        return None;
-    }
-    let exec = gen.pool.iter().find_map(|m| match m.try_lock() {
-        Ok(g) => Some(g),
-        Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
-        Err(TryLockError::WouldBlock) => None,
-    })?;
-    *held.get_mut(role)? += 1;
-    Some(Lease {
-        exec,
-        held: &hub.execs,
-        role,
-    })
+/// A query's deadline (DESIGN.md §16): the statement deadline from its
+/// request's last byte read.
+fn query_deadline(hub: &Hub<'_>, st: &St<'_>) -> u64 {
+    st.received_ns
+        .saturating_add(u64::from(hub.cfg.statement_deadline_ms) * 1_000_000)
 }
 
 /// A writer whose next waits a timeout bounds: a socket's
@@ -662,8 +658,7 @@ fn request<'d>(hub: &Hub<'d>, gen: &Gen<'_>, i: usize, frame: &[u8], st: &mut St
         _ if admin => send(st, &Answer::Denied("the admin socket takes admin requests")),
         _ if st.bound.is_none() => send(st, &Answer::Denied("Hello first")),
         Request::Begin { max_age_ms } => {
-            st.snap = None;
-            st.handles_len = 0;
+            end_snap(hub, i, st);
             match hub.db.snapshot() {
                 Ok(s) => {
                     let a = Answer::Snapshot {
@@ -682,11 +677,7 @@ fn request<'d>(hub: &Hub<'d>, gen: &Gen<'_>, i: usize, frame: &[u8], st: &mut St
             }
         }
         Request::End => {
-            st.snap = None;
-            st.handles_len = 0;
-            if let Some(o) = hub.obs.get(i) {
-                o.snap_ms.store(0, Ordering::Relaxed);
-            }
+            end_snap(hub, i, st);
             send(st, &Answer::Ended)
         }
         Request::Query {
@@ -694,28 +685,44 @@ fn request<'d>(hub: &Hub<'d>, gen: &Gen<'_>, i: usize, frame: &[u8], st: &mut St
             args,
             continuation,
         } => {
-            let Some(r) = schema_role.filter(|_| gen.cat.is_some()) else {
+            // A generation has executors exactly when it has a catalog.
+            let (Some(r), Some(execs)) = (schema_role, gen.execs) else {
                 return send(st, &Answer::SchemaChanged);
             };
             if !answer::grants(gen.s, r, statement) {
                 return send(st, &Answer::Denied("not granted"));
             }
-            let Some(lease) = lease(hub, gen, st.role) else {
-                return send(st, &Answer::Busy("the role's executors are in use"));
-            };
-            if let Some(o) = hub.obs.get(i) {
-                o.statement.store(u32::from(statement), Ordering::Relaxed);
+            // Before the wait for an executor, which it would take only to
+            // give back.
+            if expired(st) {
+                end_snap(hub, i, st);
+                return send(st, &answer::SNAPSHOT_EXPIRED);
             }
             let call = Call {
                 statement,
                 args,
                 uploads: &[],
             };
-            let n = query(hub, gen, st, lease, &call, continuation);
+            let deadline = query_deadline(hub, st);
+            let page = execs.with_executor(
+                st.role,
+                || hub.now_ns(),
+                deadline,
+                |exec| {
+                    if let Some(o) = hub.obs.get(i) {
+                        o.statement.store(u32::from(statement), Ordering::Relaxed);
+                    }
+                    query(hub, gen, i, st, exec, &call, continuation)
+                },
+            );
             if let Some(o) = hub.obs.get(i) {
                 o.statement.store(u32::MAX, Ordering::Relaxed);
             }
-            n
+            match page {
+                Some(Page::Write { rows, done }) => write_page(st, rows, done),
+                Some(Page::Close) => Next::Close,
+                None => send(st, &Answer::Busy("the role's executors are in use")),
+            }
         }
         Request::Txn { head, calls } => {
             let (Some(r), Some(cat)) = (schema_role, gen.cat) else {
@@ -904,7 +911,7 @@ fn request<'d>(hub: &Hub<'d>, gen: &Gen<'_>, i: usize, frame: &[u8], st: &mut St
             handle,
             offset,
             length,
-        } => blob_read(st, handle, offset, length),
+        } => blob_read(hub, i, st, handle, offset, length),
     }
 }
 
@@ -974,40 +981,68 @@ fn hello(
     send(st, &ready)
 }
 
-/// Run a query, sending its rows a frame at a time and then `Done`. A
-/// frame sent while the executor is held must go within `HELD_WRITE`;
-/// the last rows and `Done` are encoded with it and sent once it is
+/// Whether the connection's `Begin` snapshot is revoked or past its age
+/// limit.
+fn expired(st: &St<'_>) -> bool {
+    st.snap
+        .as_ref()
+        .is_some_and(|s| !s.valid() || s.age_ns() > st.snap_limit)
+}
+
+/// The snapshot slot `i`'s query reads: the connection's `Begin` one,
+/// dropped and refused once [`expired`], or a new one.
+fn query_snap<'d>(hub: &Hub<'d>, i: usize, st: &mut St<'d>) -> Result<SSnap<'d>, Error> {
+    if expired(st) {
+        end_snap(hub, i, st);
+        return Err(Error::SnapshotExpired);
+    }
+    match st.snap.take() {
+        Some(s) => Ok(s),
+        None => hub.db.snapshot(),
+    }
+}
+
+/// What a query leaves to write once its executor is back in the pool.
+enum Page {
+    /// `out`'s first `rows` bytes and `done` of the scratch from
+    /// `DONE_AT`, as [`write_page`] writes them: a page's last rows and
+    /// `Done`, or a refusal alone.
+    Write { rows: usize, done: usize },
+    /// The peer is gone, or the page's end did not encode.
+    Close,
+}
+
+/// A refusal encoded in `out`, to write once the executor is back.
+fn refusal(st: &mut St<'_>, a: &Answer<'_>) -> Page {
+    Page::Write {
+        rows: encode(&mut st.out, a),
+        done: 0,
+    }
+}
+
+/// Run a query on `exec`, sending its rows a frame at a time: the one
+/// write made holding an executor, each frame within `HELD_WRITE`. Its
+/// last rows and `Done`, its continuation copied out, or its refusal
+/// are encoded here and written by the caller once the executor is
 /// back in the pool (DESIGN.md §16).
 fn query<'d>(
     hub: &Hub<'d>,
     gen: &Gen<'_>,
+    i: usize,
     st: &mut St<'d>,
-    mut lease: Lease<'_, '_>,
+    exec: &mut Executor<'_>,
     call: &Call<'_>,
     continuation: Option<&[u8]>,
-) -> Next {
+) -> Page {
     let held = st.snap.is_some();
-    if st
-        .snap
-        .as_ref()
-        .is_some_and(|s| !s.valid() || s.age_ns() > st.snap_limit)
-    {
-        st.snap = None;
-        return send(st, &Answer::Busy("snapshot expired"));
-    }
-    let snap = match st.snap.take() {
-        Some(s) => s,
-        None => match hub.db.snapshot() {
-            Ok(s) => s,
-            Err(e) => return send(st, &answer::store_error(&e)),
-        },
+    // A `Begin` snapshot may have expired during the wait.
+    let snap = match query_snap(hub, i, st) {
+        Ok(s) => s,
+        Err(e) => return refusal(st, &answer::store_error(&e)),
     };
     let shape = Shape::query(gen.s, call.statement).ok();
     let name = hub.cfg.roles().get(st.role).map_or("", |r| r.name());
-    let mut late_at = Late::new(
-        st.received_ns
-            .saturating_add(u64::from(hub.cfg.statement_deadline_ms) * 1_000_000),
-    );
+    let mut late_at = Late::new(query_deadline(hub, st));
     let held_write = st.write_limit.min(HELD_WRITE);
     let mut used = 0usize;
     let mut late = false;
@@ -1054,10 +1089,9 @@ fn query<'d>(
             }
             Ok(())
         };
-        lease.exec.query(&snap, name, call, continuation, &mut sink)
+        exec.query(&snap, name, call, continuation, &mut sink)
     };
-    // Encoded while the executor is held, its continuation with it; sent
-    // after.
+    // Encoded while the executor is held, its continuation with it.
     let mut rows_len = 0;
     let mut done_len = 0;
     if let (Ok(d), false, false) = (&r, lost, late) {
@@ -1066,11 +1100,7 @@ fn query<'d>(
             let rows = scratch.as_slice().get(..used).unwrap_or_default();
             rows_len = encode(out, &Answer::Rows(rows));
         }
-        let cont = if d.partial {
-            lease.exec.continuation()
-        } else {
-            &[]
-        };
+        let cont = if d.partial { exec.continuation() } else { &[] };
         let a = Answer::Done {
             partial: d.partial,
             rows: u32::try_from(d.rows).unwrap_or(u32::MAX),
@@ -1079,22 +1109,30 @@ fn query<'d>(
         };
         done_len = scratch.get_mut(DONE_AT..).map_or(0, |b| encode(b, &a));
     }
-    drop(lease);
-    if held {
+    // Expired or revoked as the page ran: answered so, a `Begin`
+    // snapshot ends with it, else kept for its next query to find.
+    let ends = !lost && !late && matches!(r, Err(ExecError::Store(Error::SnapshotExpired)));
+    if held && !ends {
         st.snap = Some(snap);
     } else {
         drop(snap);
+        if held {
+            end_snap(hub, i, st);
+        }
     }
     if lost {
-        return Next::Close;
+        return Page::Close;
     }
     if late {
-        return send(st, &Answer::Deadline);
+        return refusal(st, &Answer::Deadline);
     }
     match r {
-        Ok(_) if done_len == 0 => Next::Close,
-        Ok(_) => write_page(st, rows_len, done_len),
-        Err(e) => send(st, &answer::query_error(&e)),
+        Ok(_) if done_len == 0 => Page::Close,
+        Ok(_) => Page::Write {
+            rows: rows_len,
+            done: done_len,
+        },
+        Err(e) => refusal(st, &answer::query_error(&e)),
     }
 }
 
@@ -1119,20 +1157,23 @@ fn record(shape: Option<&Shape>, row: &[u8], handles: &mut [[u8; 32]], len: &mut
     }
 }
 
-fn blob_read(st: &mut St<'_>, handle: &[u8; 32], offset: u64, length: u32) -> Next {
+fn blob_read(
+    hub: &Hub<'_>,
+    i: usize,
+    st: &mut St<'_>,
+    handle: &[u8; 32],
+    offset: u64,
+    length: u32,
+) -> Next {
     let known = st
         .handles
         .as_slice()
         .get(..st.handles_len)
         .unwrap_or_default()
         .contains(handle);
-    if st
-        .snap
-        .as_ref()
-        .is_some_and(|s| !s.valid() || s.age_ns() > st.snap_limit)
-    {
-        st.snap = None;
-        return send(st, &Answer::Busy("snapshot expired"));
+    if expired(st) {
+        end_snap(hub, i, st);
+        return send(st, &answer::SNAPSHOT_EXPIRED);
     }
     let r = {
         let St { snap, scratch, .. } = &mut *st;
@@ -1141,7 +1182,11 @@ fn blob_read(st: &mut St<'_>, handle: &[u8; 32], offset: u64, length: u32) -> Ne
         };
         let out = scratch.get_mut(..length as usize).unwrap_or_default();
         match snap.blob(handle) {
-            Ok(Some(b)) => b.read(offset, out),
+            Ok(Some(b)) => {
+                #[cfg(test)]
+                expire_read(hub, snap);
+                b.read(offset, out)
+            }
             Ok(None) => Err(Error::Invalid("no such blob")),
             Err(e) => Err(e),
         }
@@ -1154,6 +1199,11 @@ fn blob_read(st: &mut St<'_>, handle: &[u8; 32], offset: u64, length: u32) -> Ne
             write_out(st)
         }
         Err(Error::Invalid(_)) => send(st, &invalid()),
+        // Expired or revoked since the check, as the blob was read.
+        Err(Error::SnapshotExpired) => {
+            end_snap(hub, i, st);
+            send(st, &answer::SNAPSHOT_EXPIRED)
+        }
         Err(e) => send(st, &answer::store_error(&e)),
     }
 }

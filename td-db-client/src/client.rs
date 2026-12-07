@@ -508,6 +508,15 @@ impl<'s, T: Transport> Client<'s, T> {
     /// start), each row to `sink`. A partial page leaves `cont` the
     /// next page's; a whole one empties it. A query that fails after
     /// rows reached `sink` gave an incomplete page: discard them.
+    /// `Refused(Busy)` applied nothing. Most often its role's executors
+    /// stayed in use through the server's wait for one (DESIGN.md §16):
+    /// the client holds no clock and does not retry, and the caller
+    /// sends it again after a pause of its own, within its own
+    /// deadline. Within `begin`, a `message` of `snapshot expired` says
+    /// the snapshot is past its age or revoked and the server has ended
+    /// it, perhaps after rows reached `sink`: the query sent again
+    /// would read a new snapshot of its own, so the caller starts its
+    /// `begin` block again instead.
     pub fn query(
         &mut self,
         statement: u16,
@@ -792,7 +801,8 @@ impl<'s, T: Transport> Client<'s, T> {
 
     /// Read up to `out.len()` bytes (at most a frame's body) of the
     /// blob a query on this connection's snapshot returned, from
-    /// `offset`; how many.
+    /// `offset`; how many. A `snapshot expired` refusal has ended the
+    /// snapshot, as [`Client::query`] says.
     pub fn blob_read(
         &mut self,
         handle: &[u8; 32],

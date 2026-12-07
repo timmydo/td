@@ -19,12 +19,16 @@ fn aborted(reason: AbortReason, call: u8) -> Answer<'static> {
     Answer::Aborted { reason, call }
 }
 
+/// A snapshot found past its age or revoked. A query's or blob read's
+/// on a `Begin` snapshot ends that snapshot (DESIGN.md §16).
+pub const SNAPSHOT_EXPIRED: Answer<'static> = Answer::Busy("snapshot expired");
+
 /// A store error answering a request that may not abort for it: only
 /// the answers any request may take.
 pub fn store_error(e: &Error) -> Answer<'_> {
     match e {
         Error::Busy(m) => Answer::Busy(m),
-        Error::SnapshotExpired => Answer::Busy("snapshot expired"),
+        Error::SnapshotExpired => SNAPSHOT_EXPIRED,
         Error::Corrupt(c) => Answer::Corrupt {
             blob: None,
             message: c.what,

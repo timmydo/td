@@ -1142,3 +1142,73 @@ fn upload_open_at_the_end(failed: bool, paused: bool) {
     assert_eq!((unlocked, locked, late), (0, 1, 0), "paused {paused}");
     assert_eq!(uploads_left(), 0);
 }
+
+/// `VB` with a query of the blobs.
+const VBQ: &str = "store p version 1;
+role app;
+table t { id u32, b blob, primary key (id), }
+command putb(id u32, b blob) for app { insert t (id, b) values ($id, $b); }
+query blobs() for app { select id, b from t limit 16 scan 64 }
+";
+
+/// A `Begin` snapshot that expires during a blob read on it, past the
+/// read's check and before its chunks are read, is answered `Busy`
+/// once and ended there: `Stats` shows no snapshot age, and the next
+/// query reads a new snapshot.
+#[test]
+fn a_snapshot_expired_mid_blob_read_ends_with_its_busy() {
+    use td_db_client::client::{Continuation, Error as CError};
+    let dir = td_fs::TempDir::new_in(&short_root().unwrap(), "tdbx").unwrap();
+    let (store, run) = (dir.path().join("s"), dir.path().join("r"));
+    let parent = dir.path().join("a");
+    std::fs::create_dir(&run).unwrap();
+    td_fs::private_dir(&parent).unwrap();
+    file::create(
+        &store,
+        &NewStore {
+            size: 64 << 20,
+            log_bytes: 1 << 20,
+            schema: Some(VBQ.as_bytes()),
+        },
+    )
+    .unwrap();
+    let on = crate::archive::enable(&store, &parent).unwrap();
+    let extra = format!("archive {}\nsnapshot-max-ms 300\n", parent.display());
+    let _serial = super::hooks();
+    // The hook acts on this server's archive alone.
+    let _watch = Watch::on(on.dir);
+    let _expire = Hook::armed(&crate::server::EXPIRE_READ);
+    served_with(&store, &run, &extra, || {
+        let b = Budget::new(16 << 20).unwrap();
+        let s = Schema::parse(VBQ.as_bytes(), &b).unwrap();
+        let stream = UnixStream::connect(run.join("app/socket")).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut c = Client::new(Sock(stream), &s, &b).unwrap();
+        let epoch = c.hello(&digest(VBQ.as_bytes()), "t").unwrap().store_epoch;
+        let data: Vec<u8> = (0..150_000u32).map(|i| (i % 251) as u8).collect();
+        let id = upload(&mut c, &data).unwrap();
+        assert!(link(&mut c, epoch, 1, &id));
+        let blobs = c.statement("blobs").unwrap();
+        let mut found = 0;
+        c.begin(300_000).unwrap();
+        c.query(blobs, &[], &mut Continuation::new(), &mut |_| found += 1)
+            .unwrap();
+        assert_eq!(found, 1);
+        let mut out = vec![0u8; data.len()];
+        let r = c.blob_read(&id, 0, &mut out);
+        assert!(matches!(r, Err(CError::Refused(Refusal::Busy))), "{r:?}");
+        assert_eq!(c.message(), "snapshot expired");
+        let ages: Vec<u64> = stats(&mut admin(&run))
+            .lines()
+            .filter_map(|l| l.split("snapshot_age_ms ").nth(1))
+            .map(|n| n.trim().parse().unwrap())
+            .collect();
+        assert!(!ages.is_empty() && ages.iter().all(|&a| a == 0), "{ages:?}");
+        found = 0;
+        c.query(blobs, &[], &mut Continuation::new(), &mut |_| found += 1)
+            .unwrap();
+        assert_eq!(found, 1);
+    });
+}
