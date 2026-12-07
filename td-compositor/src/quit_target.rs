@@ -1,14 +1,17 @@
 //! The process that owned a public Wayland connection when it was admitted.
 use crate::{allocation, session, sys};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::{fs::MetadataExt, net::UnixStream};
+
+/// Opcode, PID, proc directory inode and the declared application name.
+pub(crate) const REQUEST_BYTES: usize = 13 + crate::app_policy::APPLICATION_NAME_MAX;
 
 pub(crate) struct Target {
     pid: u32,
     directory: File,
-    application: Option<String>,
+    application: Option<&'static str>,
 }
 
 fn read_record(path: &str, buffer: &mut [u8]) -> Option<usize> {
@@ -45,21 +48,27 @@ impl Target {
             Some(
                 session::application_policy()
                     .ok()?
-                    .for_uid(uid)?
-                    .application,
+                    .declaration_for_uid(uid)?
+                    .application
+                    .as_str(),
             )
         };
         Self::from_peer(stream, application)
     }
 
-    fn from_peer(stream: &UnixStream, application: Option<String>) -> Option<Self> {
+    fn from_peer(stream: &UnixStream, application: Option<&'static str>) -> Option<Self> {
         let peer = sys::peer_pidfd(stream).ok()?;
-        let fdinfo =
-            allocation::format(format_args!("/proc/self/fdinfo/{}", peer.as_raw_fd())).ok()?;
-        let pid = live_pid(&fdinfo).filter(|p| *p > 1)?;
-        let path = allocation::format(format_args!("/proc/{pid}")).ok()?;
+        let mut fd_path = [0; 32];
+        let fdinfo = allocation::format_into(
+            &mut fd_path,
+            format_args!("/proc/self/fdinfo/{}", peer.as_raw_fd()),
+        )
+        .ok()?;
+        let pid = live_pid(fdinfo).filter(|p| *p > 1)?;
+        let mut pid_path = [0; 16];
+        let path = allocation::format_into(&mut pid_path, format_args!("/proc/{pid}")).ok()?;
         let directory = File::open(path).ok()?;
-        (live_pid(&fdinfo) == Some(pid)).then_some(Self {
+        (live_pid(fdinfo) == Some(pid)).then_some(Self {
             pid,
             directory,
             application,
@@ -70,31 +79,20 @@ impl Target {
         Some(Self {
             directory: self.directory.try_clone().ok()?,
             pid: self.pid,
-            application: self
-                .application
-                .as_deref()
-                .map(allocation::string)
-                .transpose()
-                .ok()?,
+            application: self.application,
         })
     }
 
-    pub(crate) fn request(&self) -> Result<Vec<u8>, String> {
-        let mut bytes = allocation::copy(&[0x33]).map_err(|_| String::new())?;
-        allocation::extend_from_slice(&mut bytes, &self.pid.to_be_bytes())
-            .map_err(|_| String::new())?;
-        let inode = self
-            .directory
-            .metadata()
-            .map_err(|_| "force quit target unavailable")?
-            .ino();
-        allocation::extend_from_slice(&mut bytes, &inode.to_be_bytes())
-            .map_err(|_| String::new())?;
-        if let Some(name) = &self.application {
-            allocation::extend_from_slice(&mut bytes, name.as_bytes())
-                .map_err(|_| String::new())?;
-        }
-        Ok(bytes)
+    pub(crate) fn request<'a>(&self, storage: &'a mut [u8]) -> Option<&'a [u8]> {
+        let inode = self.directory.metadata().ok()?.ino();
+        let name = self.application.unwrap_or_default().as_bytes();
+        let size = 13usize.checked_add(name.len())?;
+        let mut frame = storage.get_mut(..size)?;
+        frame.write_all(&[0x33]).ok()?;
+        frame.write_all(&self.pid.to_be_bytes()).ok()?;
+        frame.write_all(&inode.to_be_bytes()).ok()?;
+        frame.write_all(name).ok()?;
+        storage.get(..size)
     }
 }
 
@@ -105,8 +103,17 @@ mod tests {
     #[test]
     fn captured_socket_peer_reaches_the_wire_with_its_original_identity() {
         let (stream, _other) = UnixStream::pair().unwrap();
-        let target = Target::from_peer(&stream, Some("demo".into())).unwrap();
-        let bytes = target.duplicate().unwrap().request().unwrap();
+        let mut frame = [0; REQUEST_BYTES];
+        let bytes = allocation::with_reservation_limit(0, || {
+            let target = Target::from_peer(&stream, Some("demo"))
+                .unwrap()
+                .duplicate()
+                .unwrap();
+            let mut short = [0xff; 16];
+            assert!(target.request(&mut short).is_none());
+            assert_eq!(short, [0xff; 16]);
+            target.request(&mut frame).unwrap()
+        });
         let inode = File::open("/proc/self").unwrap().metadata().unwrap().ino();
         assert_eq!(
             bytes,

@@ -1991,7 +1991,12 @@ fn worker(
         match work {
             Ok(Work::Secret(attempt)) => secrets.start(&mut wire, attempt)?,
             Ok(Work::ForceQuit(target)) => {
-                if wire.exchange(&target.request()?)?.as_slice() != [0xb3] {
+                let mut frame = [0; crate::quit_target::REQUEST_BYTES];
+                let stopped = match target.request(&mut frame) {
+                    Some(request) => wire.exchange(request)?.as_slice() == [0xb3],
+                    None => false,
+                };
+                if !stopped {
                     let runtime = login
                         .login
                         .0

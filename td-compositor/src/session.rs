@@ -72,7 +72,7 @@ impl SocketPolicy {
 }
 
 fn require_application(uid: u32, policy: &crate::app_policy::Policy) -> Result<(), String> {
-    if policy.owner() == HUMAN_UID && policy.for_uid(uid).is_some() {
+    if policy.owner() == HUMAN_UID && policy.declaration_for_uid(uid).is_some() {
         Ok(())
     } else {
         Err(format!(

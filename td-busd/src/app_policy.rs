@@ -18,6 +18,7 @@ pub const PORTAL_UID: u32 = 991;
 pub const PATH: &str = "/etc/td-bus-applications.tsv";
 pub const MAX_BYTES: usize = 64 * 1024;
 const MAX_APPS: usize = 256;
+pub(crate) const APPLICATION_NAME_MAX: usize = 32;
 const MAX_OWNED: usize = 32;
 const HEADER: &str = "td-bus-applications-v2";
 
@@ -285,18 +286,25 @@ impl Policy {
 
     /// The service application whose ledger account is `uid`. The session
     /// owner's uid names no one application.
-    pub fn for_uid(&self, uid: u32) -> Option<Rule> {
+    pub fn declaration_for_uid(&self, uid: u32) -> Option<&Declaration> {
         if uid == self.owner() {
             return None;
         }
-        let name = self.resolve(
-            |ledger| ledger.name(Kind::Application, uid).map(str::to_string),
+        self.resolve(
+            |ledger| {
+                ledger
+                    .name(Kind::Application, uid)
+                    .map(|name| self.declarations.row(name))
+            },
             workload_accounts::APPLICATION_UIDS.contains(&uid),
-        )?;
-        let row = self.declarations.row(&name)?;
+        )?
+    }
+
+    pub fn for_uid(&self, uid: u32) -> Option<Rule> {
+        let row = self.declaration_for_uid(uid)?;
         Some(Rule {
             uid,
-            application: name,
+            application: row.application.as_str().into(),
             owned: row.owned.clone(),
         })
     }
@@ -482,7 +490,7 @@ fn decimal(text: &str) -> Result<u32, String> {
 }
 pub(crate) fn application_name(name: &str) -> bool {
     // Stock names must satisfy both the reserved principal and jail grammars.
-    name.len() <= 32
+    name.len() <= APPLICATION_NAME_MAX
         && !name.contains("..")
         && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
         && name.bytes().all(|byte| {
