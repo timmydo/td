@@ -15,7 +15,8 @@ use crate::lex::{is_white, Lexer, Token};
 use crate::store::{decode_hex, decode_literal, decode_name, Dict, Object, Value};
 use crate::text::{self, Loaded, Text, Unusable};
 use crate::{
-    Document, Effort, Error, Page, MAX_FONTS, MAX_FORM_DEPTH, MAX_GSTATE, MAX_NESTING, MAX_OPERANDS,
+    Document, Effort, Error, Page, MAX_FONTS, MAX_FORM_DEPTH, MAX_GROUPS, MAX_GSTATE, MAX_NESTING,
+    MAX_OPERANDS,
 };
 use td_alloc::{Budget, BudgetVec};
 
@@ -68,6 +69,9 @@ struct State {
     stroke_alpha: f32,
     /// Clips pushed to the device while this state was current.
     clips: usize,
+    /// Whether this state opened a transparency group, which ends when it
+    /// is restored.
+    group: bool,
     text: TextState,
     /// The dash pool's length when this state was saved, to truncate to.
     pool: usize,
@@ -118,6 +122,7 @@ impl State {
             stroke_alpha: 1.0,
             text: TextState::INITIAL,
             clips: 0,
+            group: false,
             pool: 0,
         }
     }
@@ -163,6 +168,7 @@ impl<'a> Document<'a> {
             actual_text: BudgetVec::new(budget)?,
             actual_pending: false,
             in_glyph: false,
+            groups: 0,
             uncoloured: false,
         };
         let resources = run.doc.dict(page.resources, effort)?;
@@ -171,7 +177,8 @@ impl<'a> Document<'a> {
         let result = run.play(content.as_slice(), resources, 0, effort);
         // The page's annotations, over its content.
         let result = result.and_then(|()| run.annotations(page.dict, resources, effort));
-        // Whatever stopped the page, the device's clips are popped.
+        // Whatever stopped the page, the device's clips are popped and its
+        // groups ended.
         let unwound = run.unwind();
         result?;
         unwound?;
@@ -205,6 +212,8 @@ struct Interpreter<'i, 'a> {
     /// The depth of the stream whose text object has shown glyphs in a
     /// clipping mode, their clip not yet pushed.
     text_clip: Option<usize>,
+    /// Transparency groups open.
+    groups: usize,
     /// Whether a Type 3 glyph is being played, and whether it said `d1`.
     in_glyph: bool,
     uncoloured: bool,
@@ -1333,6 +1342,7 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         saved.pool = self.pool.len();
         self.saved.try_push(saved)?;
         self.state.clips = 0;
+        self.state.group = false;
         self.state.ctm = ctm;
         let outer = (
             self.text_matrix,
@@ -1509,6 +1519,7 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         saved.pool = self.pool.len();
         self.saved.try_push(saved)?;
         self.state.clips = 0;
+        self.state.group = false;
         Ok(())
     }
 
@@ -1517,6 +1528,13 @@ impl<'i, 'a> Interpreter<'i, 'a> {
             return Ok(());
         }
         self.pop_clips()?;
+        // The group this state opened ends once its clips are popped; a
+        // refusal leaves it open, for the unwinding to end again.
+        if self.state.group {
+            self.device.end_group()?;
+            self.state.group = false;
+            self.groups = self.groups.saturating_sub(1);
+        }
         if let Some(saved) = self.saved.pop() {
             self.pool.truncate(saved.pool);
             self.state = saved;
@@ -1534,7 +1552,8 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         Ok(())
     }
 
-    /// Pops every state and every clip, at the end of the page.
+    /// Pops every state, ending the groups and popping the clips each
+    /// opened, at the end of the page.
     fn unwind(&mut self) -> Result<(), Error> {
         self.unwind_to(0)?;
         self.pop_clips()
@@ -2168,12 +2187,18 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         let bbox = self.rect(dict, b"BBox", effort)?;
         let own = self.doc.get(dict, b"Resources", effort)?;
         let form_resources = self.doc.dict(own, effort)?.or(resources);
-        // A transparency group is drawn as its contents, without the group.
+        // A transparency group (ISO 32000-2 §11.6.6): its contents drawn
+        // as one layer, composited at the current alpha. A knockout group
+        // is drawn as a plain one.
         let group = self.doc.get(dict, b"Group", effort)?;
+        let mut transparency = false;
+        let mut knockout_group = false;
         if let Some(group) = self.doc.dict(group, effort)? {
             let kind = self.doc.get(group, b"S", effort)?;
-            if self.doc.object(kind) == Object::Name(b"Transparency") {
-                self.missing.add(Missing::TRANSPARENCY);
+            transparency = self.doc.object(kind) == Object::Name(b"Transparency");
+            if transparency {
+                let knockout = self.doc.get(group, b"K", effort)?;
+                knockout_group = self.doc.object(knockout) == Object::Bool(true);
             }
         }
         // A form whose stream does not decode is a gap.
@@ -2194,9 +2219,32 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         saved.pool = self.pool.len();
         self.saved.try_push(saved)?;
         self.state.clips = 0;
+        self.state.group = false;
         let ctm = matrix.then(&self.state.ctm);
         if ctm.is_finite() {
             self.state.ctm = ctm;
+        }
+        // The group opens under the form's transform, its contents at full
+        // opacity; past the bound it plays into its parent at the group's
+        // alpha, strokes included. A knockout group is drawn as a plain one.
+        if transparency && knockout_group {
+            self.missing.add(Missing::TRANSPARENCY);
+        }
+        if transparency {
+            if self.groups < MAX_GROUPS {
+                let alpha = self.state.fill_alpha;
+                if let Err(error) = self.device.begin_group(bbox, &self.state.ctm, alpha) {
+                    let unwound = self.unwind_to(base);
+                    return Err::<(), Error>(error).and(unwound);
+                }
+                self.groups += 1;
+                self.state.group = true;
+                self.state.fill_alpha = 1.0;
+                self.state.stroke_alpha = 1.0;
+            } else {
+                self.missing.add(Missing::BOUND);
+                self.state.stroke_alpha = self.state.fill_alpha;
+            }
         }
         // The current path is not the form's.
         self.clear_path();

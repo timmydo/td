@@ -127,13 +127,15 @@ impl Missing {
     pub const TEXT: Missing = Missing(1 << 3);
     /// A shading or pattern.
     pub const SHADING: Missing = Missing(1 << 4);
-    /// A soft mask, blend mode or transparency group drawn without it.
+    /// A soft mask or blend mode drawn without it, or a knockout group
+    /// drawn as a plain one.
     pub const TRANSPARENCY: Missing = Missing(1 << 5);
     /// A resource that is absent or not what it should be, or a form
     /// past `MAX_FORM_DEPTH`.
     pub const RESOURCE: Missing = Missing(1 << 6);
-    /// A `q` past `MAX_GSTATE`, a font past `MAX_FONTS`, or operands past
-    /// `MAX_OPERANDS` or nested past `MAX_NESTING`.
+    /// A `q` past `MAX_GSTATE`, a font past `MAX_FONTS`, a group past
+    /// `MAX_GROUPS`, or operands past `MAX_OPERANDS` or nested past
+    /// `MAX_NESTING`.
     pub const BOUND: Missing = Missing(1 << 7);
     /// An annotation shown on screen with no appearance this reader
     /// draws (§6.5).
@@ -198,6 +200,20 @@ pub trait Device {
     /// since the last push, and forgets them; popped by `pop_clip` like
     /// any other.
     fn push_text_clip(&mut self) -> Result<(), Error>;
+
+    /// Begins a transparency group (DESIGN.md §6.1): what is drawn until
+    /// its `end_group` is composited as one layer at `alpha`. `bbox`, in
+    /// the space `transform` maps from, bounds what it draws, where the
+    /// form gives one.
+    fn begin_group(
+        &mut self,
+        bbox: Option<[f64; 4]>,
+        transform: &Matrix,
+        alpha: f32,
+    ) -> Result<(), Error>;
+
+    /// Ends the group last begun, compositing it.
+    fn end_group(&mut self) -> Result<(), Error>;
 
     /// A substitute face's advance for a character, in ems, for a font
     /// that gives no widths of its own.

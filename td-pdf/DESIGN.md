@@ -103,9 +103,9 @@ is dropped, and `N G R` with one is two integers and a keyword.
 `Bound::Objects` is the store itself passing what a `u32` counts:
 `Bound::Nesting`, `Bound::Filters`, `Bound::Pages` and `Bound::Input`
 are the others a caller sees. The interpreter's bounds (`MAX_GSTATE`,
-`MAX_FORM_DEPTH`, `MAX_OPERANDS`, §6.2's colour and function bounds
-and §6.4's `MAX_FONTS`) end part of a page, never the page:
-what they skip is reported as `Missing` (§6.1):
+`MAX_FORM_DEPTH`, `MAX_OPERANDS`, §6.2's colour and function bounds,
+§6.4's `MAX_FONTS` and §6.1's `MAX_GROUPS`) end part of a page, never
+the page: what they skip is reported as `Missing` (§6.1):
 
 | Bound | Value | Why |
 |---|---|---|
@@ -126,6 +126,7 @@ what they skip is reported as `Missing` (§6.1):
 | `MAX_CALC_STACK` | 100 | a type 4 calculator's operand stack, as ISO 32000-2 Annex C gives |
 | `MAX_CALC_STEPS` | 4096 | operators one type 4 evaluation runs |
 | `MAX_FONTS` | 256 | fonts one page holds read at once |
+| `MAX_GROUPS` | 4 | transparency groups open at once |
 
 A refusal returns every charge it took but the store's spare capacity
 (above), which stays charged to the document, and the objects one call
@@ -304,7 +305,8 @@ the current transform and an RGBA colour), `stroke` (a path; its
 `Line`, the width, cap, join, miter limit, dash and phase in the space
 the transform maps from; the transform; the colour), `push_clip`,
 `pop_clip`, `image` (§6.3), and `glyph`, `push_text_clip` and
-`advance` (§6.4). Paths are `Segment`s: move, line, cubic curve and
+`advance` (§6.4), `begin_group` and `end_group` (below). Paths are
+`Segment`s: move, line, cubic curve and
 close; `re` is a move, three lines and a close; a rectangle whose
 corners are
 not finite is no rectangle. A closed subpath closed again is unchanged,
@@ -336,9 +338,9 @@ not drawn
 `SCN`, which alone take one) `Missing::SHADING`; colour other than the
 device spaces is §6.2's; a `gs` soft mask other than `/None`, a blend
 mode other than Normal or Compatible (the first of an array,
-resolved), or a form's transparency `/Group`, `Missing::TRANSPARENCY`;
-an absent or wrong resource `Missing::RESOURCE`. Shadings and
-transparency are drawn as §8.1 plans.
+resolved), or a knockout group, `Missing::TRANSPARENCY`;
+an absent or wrong resource `Missing::RESOURCE`. Shadings are drawn
+as §8.1 plans; soft masks and other blend modes as §8.7 brings them.
 
 An operator with operands of the wrong kind or count is skipped
 (`Missing::OPERATOR`), as is one unknown outside `BX` ... `EX`, and one
@@ -365,6 +367,19 @@ its content played a level deeper; past `MAX_FORM_DEPTH` a form is not
 drawn (`Missing::RESOURCE`), which ends one that draws itself. A
 PostScript XObject is not drawn, as no reader draws one. A form's
 unpainted path and pending clip end with it.
+
+A form whose `/Group` is a transparency group (ISO 32000-2 §11.6.6)
+is drawn as one layer: `Device::begin_group`, under the form's
+transform, with its `/BBox` and the current fill alpha, before its box
+clip is pushed; its contents at full opacity; `end_group` once its
+clips are popped, as part of restoring the state that opened it, so a
+pop the device refuses leaves the group open for the unwinding to end
+after it and groups and clips always nest. At most `MAX_GROUPS` are
+open at once; one past it plays into its parent at the current fill
+alpha, its strokes too (`Missing::BOUND`). Isolated and not are drawn
+alike, which Normal blending makes the same; a knockout group is drawn
+as a plain one (`Missing::TRANSPARENCY`, once its stream decodes). A
+page's own `/Group` is not read.
 
 An inline image (`BI` dictionary `ID` data `EI`) is read past: its
 data begins after the one white-space byte that ends `ID`. Where its
@@ -823,26 +838,23 @@ its own (§8.7), with these bounds beside §2's:
 
 | Bound | Value | Why |
 |---|---|---|
-| `MAX_GROUPS` | 4 | transparency groups open at once |
 | `MAX_TILES` | 65 536 | tiling-pattern cells painted for one fill, each also charged as work |
 | `MAX_OUTLINE` | 65 536 | outline items, page labels or named destinations read |
 
-The device gains group begin and end. A stroke painted
-with a pattern cannot be drawn as a fill inside a clip, so `stroke`
-(and `fill`, alike) gains a paint, a colour or a pattern, when patterns
-are drawn.
+A stroke painted with a pattern cannot be drawn as a fill inside a
+clip, so `stroke` (and `fill`, alike) gains a paint, a colour or a
+pattern, when patterns are drawn.
 
 **Colour.** Built: §6.2.
 
 **Images.** Built: §6.3.
 
-**Transparency.** Constant alpha (`/CA`, `/ca`) and isolated groups by
-opacity, at most `MAX_GROUPS` open at once, each a layer of the pixels
-its bounding box covers within the tile being drawn, charged to that
-tile's budget; a group past the bound is drawn
-into its parent at its own opacity. Soft masks, blend modes other than
-Normal and knockout groups are drawn as Normal with no mask and
-reported `Missing`.
+**Transparency.** Built: §6.1's groups. Soft masks, blend modes
+other than Normal and knockout groups remain drawn as Normal, with no
+mask and as plain groups, and reported `Missing::TRANSPARENCY`; the
+viewer composites a group as a layer of
+the pixels its box covers within the tile being drawn, charged to that
+tile's budget.
 
 **Shading and patterns.** Tiling patterns, and axial and radial
 shadings (types 2 and 3) as patterns and through `sh`. A tiling fill
@@ -1091,8 +1103,8 @@ Each a reviewed commit that passes on its own:
    substitution; the device trait and golden-image tests of a reference
    painter. Built so far: the core (§6.1), colour and functions (§6.2),
    images (§6.3), simple, composite and Type 3 fonts and clipping text
-   (§6.4), annotations' appearances (§6.5). Then, each its own commit:
-   transparency, shadings and patterns.
+   (§6.4), annotations' appearances (§6.5), transparency groups (§6.1).
+   Then shadings and patterns.
 3. td-pdf-view, run on a host as `td-pdf-view FILE`.
 4. CFF fonts.
 5. The host route (§8.5): the companion install, `TD_PDF_VIEWER`, the
@@ -1239,7 +1251,16 @@ clip balanced; boxes past binary64 or of no area and an overflowing
 mapping drawing nothing, a missing box reported, a Link's and an
 undefined type's appearance drawn, no `/AS` naming no state, an
 appearance's own resources, and one annotation's colour and clip
-not reaching the next.
+not reaching the next; a transparency group opened under the form's
+transform at the current alpha, its contents at full opacity, ended
+after its box clip is popped, a plain and a knockout group, groups
+past their bound played into their parent, and a device refusing each
+call of nested groups leaving groups and clips nested and balanced; a
+group taking `/ca` not `/CA`, with no box, `/I` and `/K false` read
+quietly, a `q` ... `Q`, an unclosed `q` and a Type 3 glyph inside it
+ending nothing, two groups in turn; a group past the bound drawing its
+fill and stroke at `/ca`; an annotation's appearance as a group; and a
+page's own `/Group` not read.
 `src/tests/text.rs` holds each glyph to its source, text, place and
 paint: a face's glyphs at its advances and the face each name and flag
 chooses; `/Widths`, character, word and horizontal spacing, rise and

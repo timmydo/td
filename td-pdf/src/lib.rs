@@ -65,6 +65,8 @@ pub const MAX_CALC_STACK: usize = 100;
 pub const MAX_CALC_STEPS: usize = 4096;
 /// Fonts one page holds read at once.
 pub const MAX_FONTS: usize = 256;
+/// Transparency groups open at once.
+pub const MAX_GROUPS: usize = 4;
 
 /// Why a document, object or stream was refused. Allocation-free.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

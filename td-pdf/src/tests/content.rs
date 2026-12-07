@@ -43,6 +43,8 @@ pub(super) enum Call {
     Glyph(Shown),
     Pop,
     TextClip,
+    Group(Option<[f64; 4]>, Matrix, f32),
+    EndGroup,
 }
 
 /// One glyph as the device was handed it.
@@ -100,6 +102,14 @@ pub(super) struct Recorder {
 }
 
 impl Device for Recorder {
+    fn begin_group(&mut self, bbox: Option<[f64; 4]>, m: &Matrix, alpha: f32) -> Result<(), Error> {
+        self.calls.push(Call::Group(bbox, *m, alpha));
+        Ok(())
+    }
+    fn end_group(&mut self) -> Result<(), Error> {
+        self.calls.push(Call::EndGroup);
+        Ok(())
+    }
     fn push_text_clip(&mut self) -> Result<(), Error> {
         self.calls.push(Call::TextClip);
         Ok(())
@@ -166,20 +176,23 @@ pub(super) fn record(data: &[u8]) -> (Vec<Call>, Missing) {
     (recorder.calls, missing)
 }
 
-/// Every push has its pop, and none comes before its push.
+/// Every push has its pop and every group its end, none before its
+/// opening, each nested in the other.
 pub(super) fn balanced(calls: &[Call]) -> bool {
-    let mut open = 0usize;
+    // Clips and groups each pair, and nest: a group ends with no clip it
+    // opened left.
+    let mut stack: Vec<bool> = Vec::new();
     for call in calls {
         match call {
-            Call::Push(..) | Call::TextClip => open += 1,
-            Call::Pop => match open.checked_sub(1) {
-                Some(n) => open = n,
-                None => return false,
-            },
+            Call::Push(..) | Call::TextClip => stack.push(false),
+            Call::Group(..) => stack.push(true),
+            Call::Pop | Call::EndGroup if stack.pop() != Some(matches!(call, Call::EndGroup)) => {
+                return false;
+            }
             _ => {}
         }
     }
-    open == 0
+    stack.is_empty()
 }
 
 // ------------------------------------------------- the reference painter
@@ -326,6 +339,14 @@ impl Painter {
 }
 
 impl Device for Painter {
+    /// The reference painter draws a group's contents straight through:
+    /// its pictures hold no partial cover.
+    fn begin_group(&mut self, _: Option<[f64; 4]>, _: &Matrix, _: f32) -> Result<(), Error> {
+        Ok(())
+    }
+    fn end_group(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
     /// A glyph fills its em box's lower half, the size of a lowercase
     /// letter, where its mode fills, and joins the text clip with it
     /// where its mode clips.
@@ -920,6 +941,14 @@ impl Refusing {
 }
 
 impl Device for Refusing {
+    fn begin_group(&mut self, bbox: Option<[f64; 4]>, m: &Matrix, alpha: f32) -> Result<(), Error> {
+        self.turn()?;
+        self.inner.begin_group(bbox, m, alpha)
+    }
+    fn end_group(&mut self) -> Result<(), Error> {
+        self.turn()?;
+        self.inner.end_group()
+    }
     fn push_text_clip(&mut self) -> Result<(), Error> {
         self.turn()?;
         self.inner.push_text_clip()
@@ -1113,6 +1142,12 @@ struct Cancelling<'c> {
 }
 
 impl Device for Cancelling<'_> {
+    fn begin_group(&mut self, bbox: Option<[f64; 4]>, m: &Matrix, alpha: f32) -> Result<(), Error> {
+        self.inner.begin_group(bbox, m, alpha)
+    }
+    fn end_group(&mut self) -> Result<(), Error> {
+        self.inner.end_group()
+    }
     fn push_text_clip(&mut self) -> Result<(), Error> {
         self.inner.push_text_clip()
     }
@@ -1258,7 +1293,7 @@ fn groups_and_indirect_blend_modes_are_read() {
             (6, "/Normal"),
         ],
     ));
-    assert_eq!(missing, Missing::TRANSPARENCY);
+    assert_eq!(missing, Missing::NONE);
     let (_, missing) = record(&page(
         8,
         b"/B gs",
@@ -1708,4 +1743,200 @@ fn annotation_types_states_and_resources() {
     }
     assert_eq!(at_fills, [2, 1]);
     assert!(balanced(&calls));
+}
+
+fn groups(calls: &[Call]) -> Vec<(Option<[f64; 4]>, Matrix, f32)> {
+    calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Group(bbox, m, alpha) => Some((*bbox, *m, *alpha)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_transparency_group_is_one_layer_at_the_current_alpha() {
+    let resources = "/XObject << /F 5 0 R >> /ExtGState << /H << /ca 0.5 >> >>";
+    let form = "stream:/Type /XObject /Subtype /Form /BBox [0 0 4 4] /Matrix [2 0 0 2 1 1] \
+                /Group << /S /Transparency >>|0 0 1 1 re f";
+    let (calls, missing) = record(&page(
+        8,
+        b"/H gs /F Do 0 0 1 1 re f",
+        resources,
+        &[(5, form)],
+    ));
+    assert_eq!(missing, Missing::NONE);
+    let scaled = Matrix {
+        a: 2.0,
+        b: 0.0,
+        c: 0.0,
+        d: 2.0,
+        e: 1.0,
+        f: 1.0,
+    };
+    assert_eq!(groups(&calls), [(Some([0.0, 0.0, 4.0, 4.0]), scaled, 0.5)]);
+    // Inside, full opacity; outside, the state's alpha again.
+    let alphas: Vec<f32> = calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Fill(_, _, _, colour) => Some(colour.a),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(alphas, [1.0, 0.5]);
+    // The group opens before its box clip and ends after it is popped.
+    let kinds: Vec<&str> = calls
+        .iter()
+        .map(|c| match c {
+            Call::Group(..) => "group",
+            Call::EndGroup => "end",
+            Call::Push(..) => "push",
+            Call::Pop => "pop",
+            _ => "paint",
+        })
+        .collect();
+    assert_eq!(kinds, ["group", "push", "paint", "pop", "end", "paint"]);
+    // Not a transparency group: no layer. A knockout group: a plain one,
+    // reported.
+    let plain = "stream:/Type /XObject /Subtype /Form /BBox [0 0 4 4] /Group << /S /Other >>|";
+    let (calls, _) = record(&page(8, b"/F Do", resources, &[(5, plain)]));
+    assert!(groups(&calls).is_empty());
+    let knockout = "stream:/Type /XObject /Subtype /Form /BBox [0 0 4 4] /Group << /S /Transparency /K true >>|";
+    let (calls, missing) = record(&page(8, b"/F Do", resources, &[(5, knockout)]));
+    assert_eq!((groups(&calls).len(), missing), (1, Missing::TRANSPARENCY));
+}
+
+#[test]
+fn groups_past_their_bound_play_into_their_parent() {
+    // Each form a group drawing the next, six deep.
+    let mut extra = Vec::new();
+    for i in 0..6u32 {
+        let next = if i < 5 {
+            format!("/F{} Do", i + 1)
+        } else {
+            "0 0 1 1 re f".to_string()
+        };
+        extra.push((
+            10 + i,
+            format!(
+                "stream:/Type /XObject /Subtype /Form /BBox [0 0 4 4] /Group << /S /Transparency >> \
+                 /Resources << /XObject << /F{} {} 0 R >> >>|{next}",
+                i + 1,
+                11 + i
+            ),
+        ));
+    }
+    let extra: Vec<(u32, &str)> = extra.iter().map(|(n, s)| (*n, s.as_str())).collect();
+    let data = page(8, b"/F0 Do", "/XObject << /F0 10 0 R >>", &extra);
+    let (calls, missing) = record(&data);
+    assert_eq!(groups(&calls).len(), crate::MAX_GROUPS);
+    assert!(missing.contains(Missing::BOUND));
+    assert!(balanced(&calls));
+    every_refusal_leaves_clips_balanced(&data);
+}
+
+#[test]
+fn a_group_takes_the_fill_alpha_and_ends_only_with_its_form() {
+    let resources = "/XObject << /F 5 0 R >> /ExtGState << /H << /ca 0.5 /CA 0.25 >> >> \
+                     /Font << /T 6 0 R >>";
+    let type3 = "<< /Type /Font /Subtype /Type3 /FontMatrix [0.001 0 0 0.001 0 0] \
+                 /CharProcs << /a 7 0 R >> /Encoding << /Differences [65 /a] >> /FirstChar 65 \
+                 /LastChar 65 /Widths [600] >>";
+    // Inside: a q ... Q, an unclosed q with a clip, a Type 3 glyph; a
+    // stroke; none of them ends the group.
+    let form =
+        "stream:/Type /XObject /Subtype /Form /Group << /S /Transparency /I true /K false >>|\
+                q 0 0 1 1 re f Q BT /T 1 Tf (A) Tj ET 0 0 m 1 1 l S q 0 0 1 1 re W n";
+    let data = page(
+        8,
+        b"/H gs /F Do 0 0 m 1 1 l S /F Do",
+        resources,
+        &[(5, form), (6, type3), (7, "stream:|600 0 d0 0 0 1 1 re f")],
+    );
+    let (calls, missing) = record(&data);
+    // No box: the group is given none, and the form is a gap for it.
+    assert_eq!(missing, Missing::RESOURCE);
+    let opened = groups(&calls);
+    assert_eq!(opened.len(), 2);
+    assert_eq!((opened[0].0, opened[0].2), (None, 0.5));
+    // Each group ends once, after the last thing its form draws, and two
+    // in turn are both opened: the count returns to none.
+    let mut depth = 0i32;
+    let mut alphas = Vec::new();
+    for call in &calls {
+        match call {
+            Call::Group(..) => depth += 1,
+            Call::EndGroup => depth -= 1,
+            Call::Stroke(_, _, _, _, colour) => alphas.push((depth, colour.a)),
+            _ => {}
+        }
+    }
+    assert_eq!(alphas, [(1, 1.0), (0, 0.25), (1, 1.0)]);
+    assert!(balanced(&calls));
+    every_refusal_leaves_clips_balanced(&data);
+}
+
+#[test]
+fn a_group_past_the_bound_draws_at_the_fill_alpha_and_appearances_group_too() {
+    // Five nested groups: the fifth draws its fill and stroke at /ca.
+    let mut extra = Vec::new();
+    for i in 0..5u32 {
+        let next = if i < 4 {
+            format!("/F{} Do", i + 1)
+        } else {
+            "0 0 1 1 re f 0 0 m 1 1 l S".to_string()
+        };
+        extra.push((
+            10 + i,
+            format!(
+                "stream:/Type /XObject /Subtype /Form /BBox [0 0 4 4] /Group << /S /Transparency >> \
+                 /Resources << /XObject << /F{} {} 0 R >> /ExtGState << /H << /ca 0.5 /CA 0.25 >> >> >>|\
+                 {} {next}",
+                i + 1,
+                11 + i,
+                if i == 3 { "/H gs" } else { "" }
+            ),
+        ));
+    }
+    let extra: Vec<(u32, &str)> = extra.iter().map(|(n, s)| (*n, s.as_str())).collect();
+    let (calls, missing) = record(&page(8, b"/F0 Do", "/XObject << /F0 10 0 R >>", &extra));
+    assert!(missing.contains(Missing::BOUND));
+    let drawn: Vec<f32> = calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Fill(_, _, _, colour) | Call::Stroke(_, _, _, _, colour) => Some(colour.a),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(drawn, [0.5, 0.5]);
+    // An annotation's appearance may be a group; a page's own /Group is
+    // not read.
+    let square = "stream:/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Group << /S /Transparency >>|0 0 1 1 re f";
+    let data = annotated(
+        b"",
+        "<< /Subtype /Square /Rect [0 0 1 1] /AP << /N 5 0 R >> >>",
+        &[(5, square)],
+    );
+    let (calls, _) = record(&data);
+    assert_eq!(groups(&calls).len(), 1);
+    every_refusal_leaves_clips_balanced(&data);
+}
+
+#[test]
+fn a_pages_own_group_is_not_read() {
+    let mut pdf = Pdf::new();
+    pdf.obj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+        .obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+        .obj(
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << >> \
+             /Contents 4 0 R /Group << /S /Transparency /CS /DeviceRGB >> >>",
+        )
+        .stream(4, "", b"0 0 1 1 re f");
+    pdf.table("<< /Size 5 /Root 1 0 R >>", 0);
+    let (calls, missing) = record(&pdf.out);
+    assert_eq!(missing, Missing::NONE);
+    assert!(groups(&calls).is_empty());
+    assert_eq!(fills(&calls).len(), 1);
 }
