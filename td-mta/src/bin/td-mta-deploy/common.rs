@@ -45,16 +45,26 @@ pub(crate) fn child_in(
     parent: &Path,
     name: &str,
 ) -> R<PathBuf> {
+    child_with_suffix(admission, parent, name, "")
+}
+pub(crate) fn child_with_suffix(
+    admission: &impl td_alloc::Reservations,
+    parent: &Path,
+    name: &str,
+    suffix: &str,
+) -> R<PathBuf> {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    if Path::new(name).is_absolute() {
-        return Ok(PathBuf::from(td_alloc::string_in(admission, name)?));
-    }
-    let parent = parent.as_os_str().as_bytes();
+    let parent = if Path::new(name).is_absolute() {
+        &[]
+    } else {
+        parent.as_os_str().as_bytes()
+    };
     let separator = !parent.is_empty() && !parent.ends_with(b"/");
     let capacity = parent
         .len()
         .checked_add(usize::from(separator))
         .and_then(|len| len.checked_add(name.len()))
+        .and_then(|len| len.checked_add(suffix.len()))
         .ok_or(td_alloc::Error)?;
     let mut bytes = td_alloc::with_capacity_in(admission, capacity)?;
     td_alloc::extend_from_slice_in(admission, &mut bytes, parent)?;
@@ -62,6 +72,7 @@ pub(crate) fn child_in(
         td_alloc::push_in(admission, &mut bytes, b'/')?;
     }
     td_alloc::extend_from_slice_in(admission, &mut bytes, name.as_bytes())?;
+    td_alloc::extend_from_slice_in(admission, &mut bytes, suffix.as_bytes())?;
     Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
 }
 /// A copy of `value` through its text, so growth stays fallible.
@@ -113,6 +124,9 @@ pub fn digest(path: &Path) -> R<String> {
 }
 /// SHA-256 of what `input` yields from its current position.
 pub fn digest_reader(input: &mut impl Read) -> R<String> {
+    hex(&digest_bytes(input)?)
+}
+pub fn digest_bytes(input: &mut impl Read) -> R<[u8; 32]> {
     let mut hash = Provider.sha256()?;
     let mut buffer = [0; 65536];
     loop {
@@ -122,7 +136,7 @@ pub fn digest_reader(input: &mut impl Read) -> R<String> {
         }
         hash.update(buffer.get(..n).ok_or("digest length")?)?;
     }
-    hex(&hash.finish()?)
+    Ok(hash.finish()?)
 }
 pub fn private_dir(parent: &Path, prefix: &str) -> R<PathBuf> {
     let path = child(parent, &fmt(format_args!("{prefix}{}", random_hex(12)?))?)?;

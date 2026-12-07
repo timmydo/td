@@ -2,7 +2,7 @@
 //! dump each store path as a NAR the production controller verifies.
 use super::Local;
 use crate::{
-    common::{child, digest, fmt, owned, require, store_basename},
+    common::{child_in, child_with_suffix, digest_bytes, store_basename},
     R,
 };
 use std::{
@@ -13,6 +13,11 @@ use std::{
     process::Command,
     time::Duration,
 };
+use td_alloc::Alloc;
+
+fn require(condition: bool, reason: &'static str) -> R<()> {
+    condition.then_some(()).ok_or_else(|| reason.into())
+}
 
 /// The output stems, PostgreSQL first; td glibc is its runtime closure.
 pub(super) const OUTPUTS: &[&str] = &["postgresql-x86-64", "glibc-x86-64"];
@@ -27,8 +32,8 @@ pub(super) struct Built {
 }
 
 /// Each OUTPUTS stem's staged path from `build-run`'s report, in order.
-pub(super) fn run_outputs(report: &str) -> R<Vec<PathBuf>> {
-    let mut found: Vec<Option<&str>> = td_alloc::filled(OUTPUTS.len(), None)?;
+pub(super) fn run_outputs(report: &str) -> R<[&Path; OUTPUTS.len()]> {
+    let mut found = [None; OUTPUTS.len()];
     for line in report.lines() {
         let Some(rest) = line.strip_prefix("TD_RECIPE_RUN_OUT ") else {
             continue;
@@ -42,8 +47,8 @@ pub(super) fn run_outputs(report: &str) -> R<Vec<PathBuf>> {
         require(slot.is_none(), "repeated build-run output")?;
         *slot = Some(path);
     }
-    let mut paths = Vec::new();
-    for (stem, path) in OUTPUTS.iter().zip(found) {
+    let mut paths = [Path::new(""); OUTPUTS.len()];
+    for ((stem, path), slot) in OUTPUTS.iter().zip(found).zip(&mut paths) {
         let path = Path::new(path.ok_or("missing build-run output")?);
         let name = path
             .file_name()
@@ -51,10 +56,7 @@ pub(super) fn run_outputs(report: &str) -> R<Vec<PathBuf>> {
             .ok_or("unexpected build-run output")?;
         require(path.is_absolute(), "unexpected build-run output")?;
         store_basename(name, stem)?;
-        td_alloc::push(
-            &mut paths,
-            PathBuf::from(owned(path.to_str().ok_or("build-run path")?)?),
-        )?;
+        *slot = path;
     }
     Ok(paths)
 }
@@ -101,7 +103,7 @@ fn bracketed<'a>(line: &'a str, label: &str) -> R<Option<&'a str>> {
 }
 
 /// One file's `readelf -h -l -d -W` report.
-pub(super) fn parse(report: &str) -> R<Elf<'_>> {
+pub(super) fn parse<'a>(admission: &Alloc, report: &'a str) -> R<Elf<'a>> {
     let mut elf = Elf::default();
     for line in report.lines() {
         let line = line.trim();
@@ -112,18 +114,18 @@ pub(super) fn parse(report: &str) -> R<Elf<'_>> {
             elf.interpreter = Some(interpreter);
         } else if let Some(list) = bracketed(line, "Library runpath: [")? {
             for entry in list.split(':') {
-                td_alloc::push(&mut elf.runpath, entry)?;
+                td_alloc::push_in(admission, &mut elf.runpath, entry)?;
             }
         } else if let Some(list) = bracketed(line, "Library rpath: [")? {
             for entry in list.split(':') {
-                td_alloc::push(&mut elf.rpath, entry)?;
+                td_alloc::push_in(admission, &mut elf.rpath, entry)?;
             }
         } else if let Some(library) = bracketed(line, "Shared library: [")? {
             require(
                 !library.contains('/'),
                 "an ELF file loads a library by path",
             )?;
-            td_alloc::push(&mut elf.needed, library)?;
+            td_alloc::push_in(admission, &mut elf.needed, library)?;
         } else if let Some(soname) = bracketed(line, "Library soname: [")? {
             elf.soname = Some(soname);
         }
@@ -131,19 +133,28 @@ pub(super) fn parse(report: &str) -> R<Elf<'_>> {
     Ok(elf)
 }
 
-// `entry` of `object`'s run path with $ORIGIN replaced by its directory.
-fn expand(entry: &str, object: &str) -> R<String> {
-    match entry
-        .strip_prefix("$ORIGIN")
-        .or_else(|| entry.strip_prefix("${ORIGIN}"))
-    {
-        Some(rest) => {
-            let (origin, _) = object.rsplit_once('/').ok_or("ELF object path")?;
-            fmt(format_args!("{origin}{rest}"))
-        }
-        None => owned(entry),
-    }
+#[derive(Default)]
+struct Walk<'a> {
+    loaded: Vec<&'a str>,
+    walk: Vec<usize>,
+    candidate: String,
+    target: String,
 }
+
+fn assemble(admission: &Alloc, out: &mut String, pieces: &[&str]) -> R<()> {
+    let length = pieces
+        .iter()
+        .try_fold(0usize, |n, piece| n.checked_add(piece.len()))
+        .ok_or(td_alloc::Error)?;
+    out.clear();
+    td_alloc::reserve_string_in(admission, out, length)?;
+    for piece in pieces {
+        td_alloc::push_str_in(admission, out, piece)?;
+    }
+    Ok(())
+}
+
+type Lookup<'a> = dyn FnMut(&str, &mut String) -> R<bool> + 'a;
 
 /// Load `root` as td's loader does, breadth first, and refuse unless every
 /// NEEDED name resolves inside the closure: to an object already loaded
@@ -151,17 +162,26 @@ fn expand(entry: &str, object: &str) -> R<String> {
 /// paths, never the loader's default directories or cache. `seed` is what
 /// the process already loaded (the loader); `find` maps a candidate path to
 /// the object of `objects` it opens, if the file exists.
-pub(super) fn resolve<'a>(
+fn resolve<'a>(
+    admission: &Alloc,
+    scratch: &mut Walk<'a>,
     root: usize,
-    objects: &'a [(&'a str, Elf<'a>)],
+    objects: &[(&'a str, Elf<'a>)],
     seed: &[&'a str],
-    find: &dyn Fn(&str) -> R<Option<String>>,
+    find: &mut Lookup<'_>,
 ) -> R<()> {
     let (root_path, root_elf) = objects.get(root).ok_or("ELF root")?;
-    let mut loaded = td_alloc::copy(seed)?;
-    td_alloc::extend_from_slice(&mut loaded, root_elf.soname.as_slice())?;
-    let mut walk = td_alloc::with_capacity(objects.len())?;
-    td_alloc::push(&mut walk, root)?;
+    let Walk {
+        loaded,
+        walk,
+        candidate,
+        target,
+    } = scratch;
+    loaded.clear();
+    walk.clear();
+    td_alloc::extend_from_slice_in(admission, loaded, seed)?;
+    td_alloc::extend_from_slice_in(admission, loaded, root_elf.soname.as_slice())?;
+    td_alloc::push_in(admission, walk, root)?;
     let mut next = 0;
     while let Some(&index) = walk.get(next) {
         next += 1;
@@ -172,28 +192,42 @@ pub(super) fn resolve<'a>(
             }
             let mut found = None;
             for entry in elf.run_paths() {
-                let candidate = fmt(format_args!("{}/{name}", expand(entry, path)?))?;
-                if let Some(target) = find(&candidate)? {
-                    let Some(position) = objects.iter().position(|(object, _)| *object == target)
+                if let Some(rest) = entry
+                    .strip_prefix("$ORIGIN")
+                    .or_else(|| entry.strip_prefix("${ORIGIN}"))
+                {
+                    let (origin, _) = path.rsplit_once('/').ok_or("ELF object path")?;
+                    assemble(admission, candidate, &[origin, rest, "/", name])?;
+                } else {
+                    assemble(admission, candidate, &[entry, "/", name])?;
+                }
+                if find(candidate, target)? {
+                    let Some(position) = objects
+                        .iter()
+                        .position(|(object, _)| *object == target.as_str())
                     else {
-                        return Err(fmt(format_args!("{candidate} is not an ELF object"))?.into());
+                        return Err(td_alloc::format_in(
+                            admission,
+                            format_args!("{candidate} is not an ELF object"),
+                        )?
+                        .into());
                     };
                     found = Some(position);
                     break;
                 }
             }
             let Some(found) = found else {
-                return Err(fmt(format_args!(
+                return Err(td_alloc::format_in(admission, format_args!(
                     "{root_path}: {path} needs {name}, which nothing loaded and none of its own run paths provide"
                 ))?
                 .into());
             };
-            td_alloc::push(&mut loaded, name)?;
+            td_alloc::push_in(admission, loaded, name)?;
             if let Some((_, target)) = objects.get(found) {
-                td_alloc::extend_from_slice(&mut loaded, target.soname.as_slice())?;
+                td_alloc::extend_from_slice_in(admission, loaded, target.soname.as_slice())?;
             }
             if !walk.contains(&found) {
-                td_alloc::push(&mut walk, found)?;
+                td_alloc::push_in(admission, walk, found)?;
             }
         }
     }
@@ -206,23 +240,29 @@ pub(super) fn resolve<'a>(
 /// which every process that loads it already has. td glibc's own objects
 /// are resolved where these roots load them.
 pub(super) fn check_loading(
+    admission: &Alloc,
     objects: &[(&str, Elf<'_>)],
     postgres: &str,
-    find: &dyn Fn(&str) -> R<Option<String>>,
+    find: &mut Lookup<'_>,
 ) -> R<()> {
     let mut loaders = Vec::new();
     for (_, elf) in objects {
         if let Some(name) = elf.interpreter.and_then(|path| path.rsplit('/').next()) {
             if !loaders.contains(&name) {
-                td_alloc::push(&mut loaders, name)?;
+                td_alloc::push_in(admission, &mut loaders, name)?;
             }
         }
     }
-    let prefix = fmt(format_args!("/td/store/{postgres}/"))?;
+    let mut scratch = Walk::default();
     let mut roots = 0;
     for (index, (path, elf)) in objects.iter().enumerate() {
-        if elf.loadable && path.starts_with(prefix.as_str()) {
-            resolve(index, objects, &loaders, find)?;
+        if elf.loadable
+            && path
+                .strip_prefix("/td/store/")
+                .and_then(|rest| rest.split_once('/'))
+                .is_some_and(|(name, _)| name == postgres)
+        {
+            resolve(admission, &mut scratch, index, objects, &loaders, find)?;
             roots += 1;
         }
     }
@@ -252,46 +292,107 @@ pub(super) fn in_closure(reference: &str, basenames: &[&str]) -> bool {
 }
 
 // The closure object a run-path candidate `/td/store/NAME/...` opens in the
-// staged outputs, following symbolic links; None if no file is there.
-fn staged_object(
-    candidate: &str,
-    outputs: &[PathBuf],
-    names: &[&str],
-    real: &[(PathBuf, &str)],
-) -> R<Option<String>> {
-    let Some(rest) = candidate.strip_prefix("/td/store/") else {
-        return Ok(None);
-    };
-    let (name, tail) = rest.split_once('/').unwrap_or((rest, ""));
-    let Some(root) = names
-        .iter()
-        .position(|n| *n == name)
-        .and_then(|index| outputs.get(index))
-    else {
-        return Ok(None);
-    };
-    let target = match fs::canonicalize(child(root, tail)?) {
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Ok(None)
+// staged outputs. Each lookup reuses the probe while following symbolic links.
+struct Staged<'a> {
+    outputs: &'a [&'a Path],
+    names: &'a [&'a str],
+    real: &'a [PathBuf],
+    probe: String,
+}
+impl Staged<'_> {
+    fn find(&mut self, admission: &Alloc, candidate: &str, target_path: &mut String) -> R<bool> {
+        let Some(rest) = candidate.strip_prefix("/td/store/") else {
+            return Ok(false);
+        };
+        let (name, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        let Some(root) = self
+            .names
+            .iter()
+            .position(|n| *n == name)
+            .and_then(|index| self.outputs.get(index))
+        else {
+            return Ok(false);
+        };
+        assemble(
+            admission,
+            &mut self.probe,
+            &[
+                root.to_str().ok_or("build-run path")?,
+                "/",
+                tail.trim_start_matches('/'),
+            ],
+        )?;
+        let target = match fs::canonicalize(&self.probe) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(false)
+            }
+            Err(e) => return Err(e.into()),
+            Ok(target) => target,
+        };
+        for (root, name) in self.real.iter().zip(self.names) {
+            if let Ok(relative) = target.strip_prefix(root) {
+                let relative = relative.to_str().ok_or("ELF file name")?;
+                assemble(admission, target_path, &["/td/store/", name, "/", relative])?;
+                return Ok(true);
+            }
         }
-        Err(e) => return Err(e.into()),
-        Ok(target) => target,
-    };
-    for (root, name) in real {
-        if let Ok(relative) = target.strip_prefix(root) {
-            let relative = relative.to_str().ok_or("ELF file name")?;
-            return Ok(Some(fmt(format_args!("/td/store/{name}/{relative}"))?));
-        }
+        Err(td_alloc::format_in(
+            admission,
+            format_args!("{candidate} resolves outside the PostgreSQL closure"),
+        )?
+        .into())
     }
-    Err(fmt(format_args!(
-        "{candidate} resolves outside the PostgreSQL closure"
-    ))?
-    .into())
+}
+
+// Both reports are private regular files written by a child that has exited.
+fn read_report(admission: &Alloc, path: &Path, limit: usize) -> R<Vec<u8>> {
+    let mut file = File::open(path)?;
+    let length = usize::try_from(file.metadata()?.len())?;
+    require(length <= limit, "build report exceeds its limit")?;
+    let mut bytes = td_alloc::filled_vec(admission, length, 0)?;
+    file.read_exact(&mut bytes)?;
+    require(file.read(&mut [0; 1])? == 0, "build report grew")?;
+    Ok(bytes)
+}
+
+fn verify_report<'a>(path: &Path, storage: &'a mut [u8], nar: &Path) -> R<&'a str> {
+    let mut file = File::open(path)?;
+    let length = usize::try_from(file.metadata()?.len())?;
+    let bytes = storage
+        .get_mut(..length)
+        .ok_or("build report exceeds its limit")?;
+    file.read_exact(bytes)?;
+    require(file.read(&mut [0; 1])? == 0, "build report grew")?;
+    let hex = std::str::from_utf8(bytes)?
+        .trim()
+        .strip_prefix("sha256:")
+        .filter(|s| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        .ok_or("unexpected nar-dump output")?;
+    let digest = digest_bytes(&mut File::open(nar)?)?;
+    require(
+        hex.as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(digest)
+            .all(|(pair, byte)| {
+                std::str::from_utf8(pair)
+                    .ok()
+                    .and_then(|s| u8::from_str_radix(s, 16).ok())
+                    == Some(byte)
+            }),
+        "NAR digest",
+    )?;
+    Ok(hex)
 }
 
 fn is_elf(path: &Path) -> R<bool> {
@@ -305,16 +406,15 @@ fn is_elf(path: &Path) -> R<bool> {
 
 // Every ELF file under `dir` except the debug companions, which no loader
 // reads; the runtime file each pairs with is checked.
-fn elf_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> R<()> {
-    let companions = child(root, "lib/debug")?;
+fn elf_files(admission: &Alloc, companions: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> R<()> {
     for item in fs::read_dir(dir)? {
         let item = item?;
         let kind = item.file_type()?;
         let path = item.path();
         if kind.is_dir() && path != companions {
-            elf_files(root, &path, out)?;
+            elf_files(admission, companions, &path, out)?;
         } else if kind.is_file() && is_elf(&path)? {
-            td_alloc::push(out, path)?;
+            td_alloc::push_in(admission, out, path)?;
         }
     }
     Ok(())
@@ -325,7 +425,8 @@ impl Local {
     /// and run path stays inside them and that everything the PostgreSQL
     /// output loads resolves there, and dump each as a NAR in `temp`.
     pub(super) fn closure(&self, temp: &Path) -> R<Vec<Built>> {
-        let checkout = child(temp, "source")?;
+        let admission = &self.host.admission;
+        let checkout = child_in(admission, temp, "source")?;
         for args in [
             &["--manifest-path", "builder/Cargo.toml"][..],
             &[
@@ -342,12 +443,12 @@ impl Local {
                 "building td's recipe tooling failed",
             )?;
         }
-        let release = child(&checkout, "target/release")?;
-        let builder = child(&release, "td-builder")?;
-        let report = child(temp, "build-run.out")?;
+        let release = child_in(admission, &checkout, "target/release")?;
+        let builder = child_in(admission, &release, "td-builder")?;
+        let report = child_in(admission, temp, "build-run.out")?;
         let stderr = File::from(io::stderr().as_fd().try_clone_to_owned()?);
         self.host.run_to(
-            Command::new(child(&release, "td-recipe-eval")?)
+            Command::new(child_in(admission, &release, "td-recipe-eval")?)
                 .current_dir(&checkout)
                 .env("TD_BUILDER_SELF", &builder)
                 .args(["build-run", "postgresql-x86-64"])
@@ -356,28 +457,31 @@ impl Local {
             &File::create_new(&report)?,
             Some(&stderr),
         )?;
-        let outputs = run_outputs(std::str::from_utf8(&td_fs::read_bounded(
-            &report,
-            1 << 24,
-        )?)?)?;
-        let mut names = Vec::new();
-        for path in &outputs {
+        let report_bytes = read_report(admission, &report, 1 << 24)?;
+        let outputs = run_outputs(std::str::from_utf8(&report_bytes)?)?;
+        let mut names = [""; OUTPUTS.len()];
+        for (slot, path) in names.iter_mut().zip(outputs) {
             let name = path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .ok_or("output name")?;
-            td_alloc::push(&mut names, name)?;
+            *slot = name;
         }
         let postgres = outputs.first().ok_or("missing PostgreSQL output")?;
         require(
-            is_elf(&child(postgres, "bin/postgres")?)?,
+            is_elf(&child_in(admission, postgres, "bin/postgres")?)?,
             "the PostgreSQL output has no server",
         )?;
         let mut reports = Vec::new();
+        let mut files = Vec::new();
         for (root, name) in outputs.iter().zip(&names) {
-            let mut files = Vec::new();
-            elf_files(root, root, &mut files)?;
-            for file in files {
+            elf_files(
+                admission,
+                &child_in(admission, root, "lib/debug")?,
+                root,
+                &mut files,
+            )?;
+            for file in files.drain(..) {
                 let relative = file.strip_prefix(root)?.to_str().ok_or("ELF file name")?;
                 let report = self.host.out(
                     Command::new("readelf")
@@ -385,63 +489,130 @@ impl Local {
                         .args(["-h", "-l", "-d", "-W"])
                         .arg(&file),
                 )?;
-                td_alloc::push(
-                    &mut reports,
-                    (fmt(format_args!("/td/store/{name}/{relative}"))?, report),
-                )?;
+                let mut path = String::new();
+                assemble(admission, &mut path, &["/td/store/", name, "/", relative])?;
+                td_alloc::push_in(admission, &mut reports, (path, report))?;
             }
         }
-        let mut objects = Vec::new();
+        let mut objects = td_alloc::with_capacity_in(admission, reports.len())?;
         for (path, report) in &reports {
-            let elf = parse(report)?;
+            let elf = parse(admission, report)?;
             for reference in elf.references() {
                 if !in_closure(reference, &names) {
-                    return Err(fmt(format_args!(
-                        "{path} loads {reference}, outside the PostgreSQL closure"
-                    ))?
+                    return Err(td_alloc::format_in(
+                        admission,
+                        format_args!("{path} loads {reference}, outside the PostgreSQL closure"),
+                    )?
                     .into());
                 }
             }
-            td_alloc::push(&mut objects, (path.as_str(), elf))?;
+            td_alloc::push_in(admission, &mut objects, (path.as_str(), elf))?;
         }
-        let mut real = Vec::new();
-        for (root, name) in outputs.iter().zip(&names) {
-            td_alloc::push(&mut real, (fs::canonicalize(root)?, *name))?;
+        let mut real: [PathBuf; OUTPUTS.len()] = std::array::from_fn(|_| PathBuf::new());
+        for (slot, root) in real.iter_mut().zip(outputs) {
+            *slot = fs::canonicalize(root)?;
         }
-        let find = |candidate: &str| staged_object(candidate, &outputs, &names, &real);
-        check_loading(&objects, names.first().ok_or("PostgreSQL output")?, &find)?;
-        let mut built = Vec::new();
+        let mut staged = Staged {
+            outputs: &outputs,
+            names: &names,
+            real: &real,
+            probe: String::new(),
+        };
+        check_loading(
+            admission,
+            &objects,
+            names.first().ok_or("PostgreSQL output")?,
+            &mut |candidate, target| staged.find(admission, candidate, target),
+        )?;
+        let mut built = td_alloc::with_capacity_in(admission, OUTPUTS.len())?;
         for (path, name) in outputs.iter().zip(names) {
-            let nar = child(temp, &fmt(format_args!("{name}.nar"))?)?;
-            let printed = child(temp, &fmt(format_args!("{name}.nar-dump"))?)?;
+            let nar = child_with_suffix(admission, temp, name, ".nar")?;
+            let printed = child_with_suffix(admission, temp, name, ".nar-dump")?;
             self.host.run_to(
                 Command::new(&builder).arg("nar-dump").arg(path).arg(&nar),
                 DUMP_LIMIT,
                 &File::create_new(&printed)?,
                 Some(&stderr),
             )?;
-            let line = td_fs::read_bounded(&printed, 4096)?;
-            let sha256 = std::str::from_utf8(&line)?
-                .trim()
-                .strip_prefix("sha256:")
-                .filter(|hex| {
-                    hex.len() == 64
-                        && hex
-                            .bytes()
-                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                })
-                .ok_or("unexpected nar-dump output")?;
-            require(digest(&nar)? == sha256, "NAR digest")?;
+            let mut line = [0; 4096];
+            let sha256 = verify_report(&printed, &mut line, &nar)?;
             println!("PostgreSQL closure: {name} sha256:{sha256}");
-            td_alloc::push(
+            td_alloc::push_in(
+                admission,
                 &mut built,
                 Built {
-                    basename: owned(name)?,
+                    basename: td_alloc::string_in(admission, name)?,
                     nar,
-                    sha256: owned(sha256)?,
+                    sha256: td_alloc::string_in(admission, sha256)?,
                 },
             )?;
         }
         Ok(built)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn staged_files_reports_and_lookup_follow_the_launcher_allowance() -> R<()> {
+        let temp = td_fs::TempDir::new("postgres-export")?;
+        let root = temp.join("pg");
+        let debug = root.join("lib/debug");
+        fs::create_dir_all(&debug)?;
+        fs::write(debug.join("companion"), b"\x7fELF")?;
+        fs::write(root.join("lib/one"), b"\x7fELF")?;
+        fs::write(root.join("README"), b"ordinary")?;
+        let report = temp.join("report");
+        fs::write(&report, b"")?;
+        td_alloc::with_reservation_limit(0, || -> R<()> {
+            let zero = Alloc::new(0);
+            assert!(read_report(&zero, &report, 0)?.is_empty());
+            fs::write(&report, b"abc")?;
+            let error = read_report(&zero, &report, 2).unwrap_err();
+            assert_eq!(error.to_string(), "build report exceeds its limit");
+            assert!(read_report(&zero, &report, 3)
+                .unwrap_err()
+                .is::<td_alloc::Error>());
+            assert_eq!(read_report(&Alloc::new(1), &report, 3)?, b"abc");
+            let mut files = Vec::new();
+            assert!(elf_files(&zero, &debug, &root, &mut files)
+                .unwrap_err()
+                .is::<td_alloc::Error>());
+            elf_files(&Alloc::new(1), &debug, &root, &mut files)?;
+            assert_eq!(files, [root.join("lib/one")]);
+            let mut staged = Staged {
+                outputs: &[&root],
+                names: &["pg"],
+                real: &[root.canonicalize()?],
+                probe: String::new(),
+            };
+            let mut found = String::new();
+            let path = "/td/store/pg//lib/one";
+            assert!(staged
+                .find(&zero, path, &mut found)
+                .unwrap_err()
+                .is::<td_alloc::Error>());
+            assert!(staged.find(&Alloc::new(2), path, &mut found)?);
+            assert_eq!(found, "/td/store/pg/lib/one");
+            assert!(staged.find(&zero, path, &mut found)?);
+            assert!(!staged.find(&zero, "/td/store/pg/no", &mut found)?);
+            let data = temp.join("nar");
+            fs::write(&data, b"abc")?;
+            let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+            fs::write(&report, format!("sha256:{sha}\n"))?;
+            let mut line = [0; 4096];
+            assert_eq!(verify_report(&report, &mut line, &data)?, sha);
+            fs::write(&data, b"different")?;
+            assert_eq!(
+                verify_report(&report, &mut line, &data)
+                    .unwrap_err()
+                    .to_string(),
+                "NAR digest"
+            );
+            Ok(())
+        })
     }
 }

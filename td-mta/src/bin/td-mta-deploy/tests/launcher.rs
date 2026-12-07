@@ -2,6 +2,8 @@
 use super::*;
 use td_fs::TempDir;
 
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
 #[test]
 fn accepts_only_exact_release_and_origin_fields() {
     let rev = "0123456789abcdef0123456789abcdef01234567";
@@ -317,7 +319,7 @@ fn build_run_reports_one_path_per_output() {
         "TD_RECIPE_RUN_WORK /w\nTD_RECIPE_RUN_OUT postgresql-x86-64 /s/tdstore/{PG}\n\
          TD_RECIPE_RUN_OUT glibc-x86-64 /s/tdstore/{GLIBC}\n"
     );
-    let paths = closure::run_outputs(&report).unwrap();
+    let paths = td_alloc::with_reservation_limit(0, || closure::run_outputs(&report)).unwrap();
     assert_eq!(
         paths,
         [
@@ -347,7 +349,7 @@ fn loaded_references_must_stay_inside_the_closure() {
          \x200x0000000000000001 (NEEDED)             Shared library: [libpq.so.5]\n\
          \x200x000000000000001d (RUNPATH)            Library runpath: [/td/store/{GLIBC}/stage/td/store/glibc-2.41-x86_64/lib:/td/store/{PG}/lib]\n"
     );
-    let elf = closure::parse(&report).unwrap();
+    let elf = closure::parse(&UNLIMITED, &report).unwrap();
     assert!(elf.loadable);
     assert_eq!(elf.needed, ["libpq.so.5"]);
     let found: Vec<&str> = elf.references().copied().collect();
@@ -358,16 +360,24 @@ fn loaded_references_must_stay_inside_the_closure() {
     assert_eq!(elf.run_paths(), &found[1..]);
     let names = [PG, GLIBC];
     assert!(found.iter().all(|r| closure::in_closure(r, &names)));
-    assert!(closure::parse(&report.replace("[libpq.so.5]", "[/usr/lib/libpq.so.5]")).is_err());
+    assert!(closure::parse(
+        &UNLIMITED,
+        &report.replace("[libpq.so.5]", "[/usr/lib/libpq.so.5]")
+    )
+    .is_err());
     let rpath = report.replace(
         "(RUNPATH)            Library runpath",
         "(RPATH) Library rpath",
     );
-    let elf = closure::parse(&rpath).unwrap();
+    let elf = td_alloc::with_reservation_limit(0, || {
+        assert!(closure::parse(&td_alloc::Alloc::new(0), &rpath).is_err());
+        closure::parse(&td_alloc::Alloc::new(8), &rpath)
+    })
+    .unwrap();
     assert_eq!(elf.references().copied().collect::<Vec<_>>(), found);
     assert_eq!(elf.run_paths(), &found[1..]);
     assert!(
-        !closure::parse(&report.replace("DYN (", "REL ("))
+        !closure::parse(&UNLIMITED, &report.replace("DYN (", "REL ("))
             .unwrap()
             .loadable
     );
@@ -497,7 +507,7 @@ fn every_library_the_postgresql_output_loads_resolves_inside_the_closure() {
         ]
     };
     // The loader opens a candidate if a file is there; libpq.so.5 is a link.
-    let find = |candidate: &str| -> R<Option<String>> {
+    let find = |candidate: &str, output: &mut String| -> R<bool> {
         let target = if candidate == format!("{p}/libpq.so.5") {
             format!("{p}/libpq.so.5.17")
         } else {
@@ -505,20 +515,43 @@ fn every_library_the_postgresql_output_loads_resolves_inside_the_closure() {
         };
         let present = files(&[], &[]).iter().any(|(path, _)| *path == target)
             || target == format!("{p}/README");
-        Ok(present.then_some(target))
+        if present {
+            *output = target;
+        }
+        Ok(present)
     };
-    let check = |files: &[(String, String)]| {
-        let objects: Vec<(&str, closure::Elf)> = files
-            .iter()
-            .map(|(path, report)| (path.as_str(), closure::parse(report).unwrap()))
-            .collect();
-        closure::check_loading(&objects, PG, &find)
+    let check_in = |admission: &td_alloc::Alloc, files: &[(String, String)]| -> R<()> {
+        let mut objects = Vec::new();
+        for (path, report) in files {
+            objects.push((path.as_str(), closure::parse(admission, report)?));
+        }
+        closure::check_loading(admission, &objects, PG, &mut { find })
     };
     let good = files(&["libpq.so.5", "libm.so.6", "libc.so.6"], &[&g]);
-    check(&good).unwrap();
+    let finite = |files: &[(String, String)]| -> R<()> {
+        td_alloc::with_reservation_limit(0, || {
+            for limit in 0..256 {
+                match check_in(&td_alloc::Alloc::new(limit), files) {
+                    Err(error)
+                        if error.is::<td_alloc::Error>()
+                            || error.downcast_ref::<td_alloc::FormatError>()
+                                == Some(&td_alloc::FormatError::Allocation) =>
+                    {
+                        continue
+                    }
+                    result => {
+                        assert!(limit > 0);
+                        return result;
+                    }
+                }
+            }
+            Err("closure check never admitted".into())
+        })
+    };
+    finite(&good).unwrap();
 
     let refused = |files: Vec<(String, String)>, why: &str| {
-        let err = check(&files).unwrap_err().to_string();
+        let err = finite(&files).unwrap_err().to_string();
         assert!(err.contains(why), "{err}");
     };
     // A module without a run path to td glibc would reach the host's libc.
@@ -555,7 +588,7 @@ fn every_library_the_postgresql_output_loads_resolves_inside_the_closure() {
         &["libc.so.6", "ISO-2022-KR.so"],
         &[&g, &format!("{g}/gconv")],
     );
-    check(&gconv).unwrap();
+    finite(&gconv).unwrap();
     gconv[8].1 = readelf("DYN", None, None, &["libKSC.so", "libc.so.6"], &[]);
     refused(gconv, "ISO-2022-KR.so needs libKSC.so");
     // Nothing in the PostgreSQL output is loadable.
