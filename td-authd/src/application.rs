@@ -1,7 +1,7 @@
 //! Fixed application execution after root-owned deployment admission.
 
 use crate::launch;
-use crate::{message, text};
+use crate::{allocation, message};
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::OwnedFd;
@@ -111,17 +111,22 @@ struct Request {
     arguments: Vec<String>,
 }
 
-fn decimal(text: &str, range: std::ops::RangeInclusive<u32>, what: &str) -> Result<u32, String> {
+fn decimal(
+    text: &str,
+    range: std::ops::RangeInclusive<u32>,
+    what: &str,
+    diagnostic: impl Fn(std::fmt::Arguments<'_>) -> String,
+) -> Result<u32, String> {
     let value = text
         .parse::<u32>()
-        .map_err(|_| message(format_args!("invalid {what} identity")))?;
+        .map_err(|_| diagnostic(format_args!("invalid {what} identity")))?;
     if !range.contains(&value) {
-        return Err(message(format_args!(
+        return Err(diagnostic(format_args!(
             "{what} identity is outside the supported range"
         )));
     }
-    if value.to_string() != text {
-        return Err(message(format_args!("noncanonical {what} identity")));
+    if !crate::workload_accounts::canonical_decimal(text) {
+        return Err(diagnostic(format_args!("noncanonical {what} identity")));
     }
     Ok(value)
 }
@@ -131,7 +136,7 @@ impl Request {
         let [owner, name, mode, separator, rest @ ..] = arguments else {
             return Err("application launch requires OWNER APP direct -- ARG...".into());
         };
-        let owner = decimal(owner, 1000..=1000, "application")?;
+        let owner = decimal(owner, 1000..=1000, "application", message)?;
         if mode != "direct"
             || separator != "--"
             || !crate::consent::application_name(name)
@@ -201,13 +206,22 @@ impl Drop for CheckedChild {
 
 /// An application's own account, never the human's.
 fn service_uid(text: &str) -> Result<u32, String> {
-    decimal(text, APPLICATION_UIDS, "application")
+    decimal(text, APPLICATION_UIDS, "application", message)
 }
 
 /// A sandbox's or workspace's account, never the human's or an
 /// application's.
-pub(crate) fn workload_uid(text: &str) -> Result<u32, String> {
-    decimal(text, WORKLOAD_UIDS, "workload")
+fn workload_uid(text: &str) -> Result<u32, String> {
+    decimal(text, WORKLOAD_UIDS, "workload", message)
+}
+
+pub(crate) fn workload_uid_in(
+    admission: &dyn allocation::Reservations,
+    text: &str,
+) -> Result<u32, String> {
+    decimal(text, WORKLOAD_UIDS, "workload", |args| {
+        allocation::format_in(admission, args).unwrap_or_default()
+    })
 }
 
 fn reply_uid(check: &Check, text: &str) -> Result<u32, String> {
@@ -365,36 +379,83 @@ fn grant_security_keys() -> std::io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn bounded(path: &str) -> Result<String, String> {
-    let mut text = String::new();
-    File::open(path)
-        .map_err(|e| e.to_string())?
-        .take(8193)
-        .read_to_string(&mut text)
-        .map_err(|e| e.to_string())?;
-    if text.len() > 8192 {
-        return Err("application process record exceeds its bound".into());
+fn process_record<'a>(
+    admission: &dyn allocation::Reservations,
+    path: &std::path::Path,
+    storage: &'a mut [u8; 8193],
+) -> Result<&'a str, String> {
+    let diagnostic = |e: std::io::Error| {
+        allocation::format_in(admission, format_args!("{e}")).unwrap_or_default()
+    };
+    let mut file = File::open(path).map_err(diagnostic)?;
+    let mut used = 0;
+    loop {
+        let spare = storage
+            .get_mut(used..)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                allocation::string_in(admission, "application process record exceeds its bound")
+                    .unwrap_or_default()
+            })?;
+        match file.read(spare) {
+            Ok(0) => break,
+            Ok(n) => used += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(diagnostic(e)),
+        }
     }
-    Ok(text)
+    std::str::from_utf8(storage.get(..used).ok_or_else(String::new)?)
+        .map_err(|_| diagnostic(std::io::ErrorKind::InvalidData.into()))
+}
+
+/// Check the two bounded proc records of this process before executing or
+/// emptying a workload. The extra byte distinguishes the limit from EOF.
+pub(crate) fn check_process(
+    admission: &dyn allocation::Reservations,
+    uid: u32,
+) -> Result<(), String> {
+    require_process(
+        admission,
+        uid,
+        process_record(
+            admission,
+            std::path::Path::new("/proc/self/status"),
+            &mut [0; 8193],
+        )?,
+        process_record(
+            admission,
+            std::path::Path::new("/proc/self/cgroup"),
+            &mut [0; 8193],
+        )?,
+    )
 }
 
 /// The process about to exec a workload's jail: `uid` in every column with
 /// no other group, no capability, and in its account's session leaf, the
 /// ledger account's delegation, which td-login placed it in.
-pub(crate) fn require_process(uid: u32, status: &str, cgroup: &str) -> Result<(), String> {
+fn require_process(
+    admission: &dyn allocation::Reservations,
+    uid: u32,
+    status: &str,
+    cgroup: &str,
+) -> Result<(), String> {
     let what = if WORKLOAD_UIDS.contains(&uid) {
         "workload"
     } else {
         "application"
     };
-    let expected = uid.to_string();
+    let diagnostic =
+        |args: std::fmt::Arguments<'_>| allocation::format_in(admission, args).unwrap_or_default();
+    let mut digits = [0; 10];
+    let expected =
+        allocation::format_into(&mut digits, format_args!("{uid}")).map_err(|_| String::new())?;
     for key in ["Uid:", "Gid:"] {
         let values = status
             .lines()
             .find_map(|line| line.strip_prefix(key))
-            .ok_or_else(|| message(format_args!("{what} process lacks identity fields")))?;
-        if values.split_ascii_whitespace().collect::<Vec<_>>() != [expected.as_str(); 4] {
-            return Err(message(format_args!(
+            .ok_or_else(|| diagnostic(format_args!("{what} process lacks identity fields")))?;
+        if !values.split_ascii_whitespace().eq([expected; 4]) {
+            return Err(diagnostic(format_args!(
                 "{what} process has the wrong credentials"
             )));
         }
@@ -402,9 +463,9 @@ pub(crate) fn require_process(uid: u32, status: &str, cgroup: &str) -> Result<()
     let groups = status
         .lines()
         .find_map(|line| line.strip_prefix("Groups:"))
-        .ok_or_else(|| message(format_args!("{what} process lacks its group set")))?;
-    if groups.split_ascii_whitespace().collect::<Vec<_>>() != [expected.as_str()] {
-        return Err(message(format_args!(
+        .ok_or_else(|| diagnostic(format_args!("{what} process lacks its group set")))?;
+    if !groups.split_ascii_whitespace().eq([expected]) {
+        return Err(diagnostic(format_args!(
             "{what} process has extra or missing groups"
         )));
     }
@@ -415,7 +476,7 @@ pub(crate) fn require_process(uid: u32, status: &str, cgroup: &str) -> Result<()
             .map(str::trim)
             != Some("0000000000000000")
         {
-            return Err(message(format_args!(
+            return Err(diagnostic(format_args!(
                 "{what} process retained capabilities"
             )));
         }
@@ -424,11 +485,16 @@ pub(crate) fn require_process(uid: u32, status: &str, cgroup: &str) -> Result<()
     let leaf = cgroup
         .strip_prefix("0::/")
         .and_then(|rest| rest.strip_suffix("/session\n"));
-    let delegation =
-        crate::workload_accounts::delegation(uid).ok_or("the process has no session delegation")?;
-    let inside = leaf == Some(text(format_args!("{delegation}"))?.as_str());
+    let delegation = crate::workload_accounts::delegation(uid)
+        .ok_or_else(|| diagnostic(format_args!("the process has no session delegation")))?;
+    let mut component = [0; 32];
+    let inside = leaf
+        == Some(
+            allocation::format_into(&mut component, format_args!("{delegation}"))
+                .map_err(|_| String::new())?,
+        );
     if !inside {
-        return Err(message(format_args!(
+        return Err(diagnostic(format_args!(
             "{what} process is outside its assigned session cgroup"
         )));
     }
@@ -441,11 +507,8 @@ pub(crate) fn exec(arguments: &[String]) -> Result<(), String> {
         .ok_or("application-exec requires UID and request")?;
     let uid = service_uid(uid)?;
     let request = Request::parse(rest)?;
-    require_process(
-        uid,
-        &bounded("/proc/self/status")?,
-        &bounded("/proc/self/cgroup")?,
-    )?;
+    let admission = allocation::Alloc::UNLIMITED;
+    check_process(&admission, uid)?;
     Err(format!(
         "exec application: {}",
         request.application(uid)?.exec()
@@ -455,6 +518,8 @@ pub(crate) fn exec(arguments: &[String]) -> Result<(), String> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    static UNLIMITED: allocation::Alloc = allocation::Alloc::UNLIMITED;
+
     use super::*;
 
     /// The launcher, the shared consent codec and the ledger agree on what
@@ -644,8 +709,14 @@ mod tests {
         assert!(reply_uid(&LAUNCH, "TD-LAUNCH-APPLICATION-CHECK-OK\t1000\n").is_err());
         let status = "Uid: 1000 1000 1000 1000\nGid: 1000 1000 1000 1000\nGroups: 1000\nCapInh: 0000000000000000\nCapPrm: 0000000000000000\nCapEff: 0000000000000000\nCapAmb: 0000000000000000\n";
         for cgroup in ["0::/td-user-1000/session\n", "0::/td-app-1000/session\n"] {
-            assert!(require_process(1000, status, cgroup).is_err());
-            assert!(require_process(1000, &status.replace("Gid: 1000", "Gid: 0"), cgroup).is_err());
+            assert!(require_process(&UNLIMITED, 1000, status, cgroup).is_err());
+            assert!(require_process(
+                &UNLIMITED,
+                1000,
+                &status.replace("Gid: 1000", "Gid: 0"),
+                cgroup
+            )
+            .is_err());
         }
         let mut args = vec!["1000".to_owned()];
         args.extend(request());
@@ -738,18 +809,59 @@ mod tests {
         }
     }
 
-    /// A sandbox's account runs its jail from its own `td-workload-UID`
-    /// leaf, the shared delegation's spelling, never an application's.
+    #[test]
+    fn process_records_are_bounded_and_credentials_need_no_heap() {
+        let tmp = crate::test_temp::TempDir::new("td-process-record").unwrap();
+        let path = tmp.path().join("record");
+        let zero = allocation::Alloc::new(0);
+        allocation::with_reservation_limit(0, || {
+            assert_eq!(workload_uid_in(&zero, "98304").unwrap(), 98304);
+            assert!(workload_uid_in(&zero, "098304").unwrap_err().is_empty());
+            let mut storage = [0; 8193];
+            assert!(process_record(&zero, &path, &mut storage)
+                .unwrap_err()
+                .is_empty());
+            for n in [0, 8192, 8193] {
+                std::fs::write(&path, vec![b'x'; n]).unwrap();
+                let result = process_record(&zero, &path, &mut storage);
+                if n == 8193 {
+                    assert!(result.unwrap_err().is_empty());
+                    assert_eq!(
+                        process_record(&UNLIMITED, &path, &mut storage).unwrap_err(),
+                        "application process record exceeds its bound"
+                    );
+                } else {
+                    assert_eq!(result.unwrap().len(), n);
+                }
+            }
+            std::fs::write(&path, [0xff]).unwrap();
+            assert!(process_record(&zero, &path, &mut storage)
+                .unwrap_err()
+                .is_empty());
+            assert!(require_process(&zero, 98304, "", "")
+                .unwrap_err()
+                .is_empty());
+        });
+    }
+    /// A sandbox's account runs its jail from its own workload leaf.
     #[test]
     fn a_workload_process_is_in_its_own_delegation() {
         let status = "Uid: 98304 98304 98304 98304\nGid: 98304 98304 98304 98304\nGroups: 98304\nCapInh: 0000000000000000\nCapPrm: 0000000000000000\nCapEff: 0000000000000000\nCapAmb: 0000000000000000\n";
-        require_process(98304, status, "0::/td-workload-98304/session\n").unwrap();
+        allocation::with_reservation_limit(0, || {
+            require_process(
+                &allocation::Alloc::new(0),
+                98304,
+                status,
+                "0::/td-workload-98304/session\n",
+            )
+        })
+        .unwrap();
         for membership in [
             "0::/td-app-98304/session\n",
             "0::/td-workload-98305/session\n",
             "0::/td-user-1000/session\n",
         ] {
-            let refused = require_process(98304, status, membership).unwrap_err();
+            let refused = require_process(&UNLIMITED, 98304, status, membership).unwrap_err();
             assert_eq!(
                 refused,
                 "workload process is outside its assigned session cgroup"
@@ -757,26 +869,30 @@ mod tests {
         }
         // A uid outside the ledger has no delegation at all.
         let other = status.replace("98304", "200000");
-        assert!(require_process(200000, &other, "0::/td-app-200000/session\n").is_err());
+        assert!(
+            require_process(&UNLIMITED, 200000, &other, "0::/td-app-200000/session\n").is_err()
+        );
     }
 
     #[test]
     fn credential_or_placement_mismatch_refuses_before_application_exec() {
         let status="Uid: 65537 65537 65537 65537\nGid: 65537 65537 65537 65537\nGroups: 65537\nCapInh: 0000000000000000\nCapPrm: 0000000000000000\nCapEff: 0000000000000000\nCapAmb: 0000000000000000\n";
-        require_process(65537, status, "0::/td-app-65537/session\n").unwrap();
+        require_process(&UNLIMITED, 65537, status, "0::/td-app-65537/session\n").unwrap();
         for membership in [
             "0::/td-app-65536/session\n",
             "0::/td-user-1000/session\n",
             "0::/\n",
         ] {
-            assert!(require_process(65537, status, membership).is_err());
+            assert!(require_process(&UNLIMITED, 65537, status, membership).is_err());
         }
         for wrong in [
             status.replace("Uid: 65537", "Uid: 0"),
             status.replace("Groups: 65537", "Groups: 65537 0"),
             status.replace("CapEff: 0000000000000000", "CapEff: 0000000000000001"),
         ] {
-            assert!(require_process(65537, &wrong, "0::/td-app-65537/session\n").is_err());
+            assert!(
+                require_process(&UNLIMITED, 65537, &wrong, "0::/td-app-65537/session\n").is_err()
+            );
         }
     }
 }

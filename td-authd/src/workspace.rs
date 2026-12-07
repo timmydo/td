@@ -1203,7 +1203,7 @@ impl Exec {
             }
             _ => return Err(USAGE.into()),
         };
-        let uid = application::workload_uid(uid)?;
+        let uid = application::workload_uid_in(admission, uid)?;
         let launcher = launcher
             .parse::<u32>()
             .ok()
@@ -1254,11 +1254,7 @@ pub(crate) fn exec(arguments: &[String]) -> Result<(), String> {
     let admission = allocation::Alloc::UNLIMITED;
     let launch = Exec::parse(&admission, arguments)?;
     require_form(&accounts::load()?, &launch)?;
-    application::require_process(
-        launch.uid,
-        &application::bounded("/proc/self/status")?,
-        &application::bounded("/proc/self/cgroup")?,
-    )?;
+    application::check_process(&admission, launch.uid)?;
     Err(message(format_args!(
         "exec td-jail: {}",
         launch.jail().exec()
@@ -1288,42 +1284,57 @@ fn require_form(ledger: &accounts::Ledger, launch: &Exec) -> Result<(), String> 
 /// of its scratch tree. Root never walks a tree the account
 /// controls; the account removes only what it may.
 pub(crate) fn empty(arguments: &[String]) -> Result<(), String> {
+    let admission = allocation::Alloc::UNLIMITED;
     let [uid] = arguments else {
-        return Err("workspace-empty requires UID".into());
+        return Err(request_message(&admission, "workspace-empty requires UID"));
     };
-    let uid = application::workload_uid(uid)?;
-    application::require_process(
+    let uid = application::workload_uid_in(&admission, uid)?;
+    application::check_process(&admission, uid)?;
+    let mut storage = [0; 64];
+    let home = Kind::Sandbox
+        .format_home(uid, |args| allocation::format_into(&mut storage, args))
+        .map_err(|_| String::new())?;
+    empty_account(
+        &admission,
+        Path::new(home),
+        Path::new(accounts::DIRECTORY),
         uid,
-        &application::bounded("/proc/self/status")?,
-        &application::bounded("/proc/self/cgroup")?,
-    )?;
-    empty_home(&Kind::Sandbox.home(uid), uid)?;
-    empty_scratch(Path::new(accounts::DIRECTORY), uid)
+    )
 }
 
-/// Empties each directory of the account `uid`'s scratch tree below
-/// `state`, as its home is emptied, keeping the directories, which only
-/// root may add or remove, at the mode 1777 root gave them. An absent tree has nothing to empty.
-fn empty_scratch(state: &Path, uid: u32) -> Result<(), String> {
-    let trees = joined(state, accounts::SCRATCH.as_ref())?;
-    let tree = joined(&trees, text(format_args!("{uid}"))?.as_ref())?;
-    match fs::symlink_metadata(&tree) {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(message(format_args!("inspect {}: {e}", tree.display()))),
-    }
-    for name in accounts::SCRATCH_NAMES {
-        let directory = joined(&tree, name.as_ref())?;
-        empty_home(&directory, uid)?;
-        // The walk opened it to its owner alone; it is a `/tmp` again,
-        // through a handle that follows no link.
-        let handle = OpenOptions::new()
-            .read(true)
-            .custom_flags(O_PATH | O_NOFOLLOW | O_DIRECTORY)
-            .open(&directory)
-            .map_err(|e| message(format_args!("open {}: {e}", directory.display())))?;
-        fs::set_permissions(fd_path(&handle)?, fs::Permissions::from_mode(0o1777))
-            .map_err(|e| message(format_args!("reopen {}: {e}", directory.display())))?;
+/// Hold the scratch tree and admit the shared traversal stack before touching the home.
+fn empty_account(
+    admission: &dyn allocation::Reservations,
+    home: &Path,
+    state: &Path,
+    uid: u32,
+) -> Result<(), String> {
+    let mut storage = [0; 48];
+    let suffix = allocation::format_into(&mut storage, format_args!("{}/{uid}", accounts::SCRATCH))
+        .map_err(|_| String::new())?;
+    let tree = joined_in(admission, state, suffix.as_ref())?;
+    let scratch = match OpenOptions::new()
+        .read(true)
+        .custom_flags(O_PATH | O_NOFOLLOW | O_DIRECTORY)
+        .open(&tree)
+    {
+        Ok(handle) => Some(handle),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(request_message(
+                admission,
+                format_args!("inspect {}: {e}", tree.display()),
+            ))
+        }
+    };
+    let mut levels = allocation::with_capacity_in(admission, EMPTY_DEPTH).map_err(refused)?;
+    walk_home(admission, &mut levels, home, uid, None)?;
+    if let Some(scratch) = scratch {
+        let mut storage = [0; 64];
+        for name in accounts::SCRATCH_NAMES {
+            let directory = fd_entry(&scratch, Some(name.as_ref()), &mut storage)?;
+            walk_home(admission, &mut levels, directory, uid, Some(0o1777))?;
+        }
     }
     Ok(())
 }
@@ -1347,100 +1358,162 @@ struct Level {
     name: Option<std::ffi::OsString>,
 }
 
+/// A Linux fd component and, when supplied, one native directory entry.
+fn fd_entry<'a>(
+    file: &fs::File,
+    name: Option<&OsStr>,
+    storage: &'a mut [u8],
+) -> Result<&'a Path, String> {
+    let mut cursor = io::Cursor::new(&mut *storage);
+    write!(cursor, "/proc/self/fd/{}", file.as_raw_fd()).map_err(|_| String::new())?;
+    if let Some(name) = name {
+        cursor
+            .write_all(b"/")
+            .and_then(|()| cursor.write_all(name.as_bytes()))
+            .map_err(|_| String::new())?;
+    }
+    let used = cursor.position() as usize;
+    Ok(Path::new(OsStr::from_bytes(
+        storage.get(..used).ok_or_else(String::new)?,
+    )))
+}
+
+fn directory_handle(
+    admission: &dyn allocation::Reservations,
+    path: &Path,
+) -> Result<fs::File, String> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(O_PATH | O_NOFOLLOW | O_DIRECTORY)
+        .open(path)
+        .map_err(|e| request_message(admission, format_args!("open {}: {e}", path.display())))
+}
+
 impl Level {
-    fn open(path: &Path, name: Option<std::ffi::OsString>) -> Result<Self, String> {
-        // A handle first, which needs no permission on the directory, so a
-        // mode its owner narrowed is restored through it before it is read.
-        let handle = OpenOptions::new()
-            .read(true)
-            .custom_flags(O_PATH | O_NOFOLLOW | O_DIRECTORY)
-            .open(path)
-            .map_err(|e| message(format_args!("open {}: {e}", path.display())))?;
-        let pinned = fd_path(&handle)?;
-        fs::set_permissions(&pinned, fs::Permissions::from_mode(0o700))
-            .map_err(|e| message(format_args!("open {} to its owner: {e}", path.display())))?;
+    fn open(
+        admission: &dyn allocation::Reservations,
+        handle: &fs::File,
+        path: &Path,
+        name: Option<OsString>,
+    ) -> Result<Self, String> {
+        let mut storage = [0; 32];
+        let pinned = fd_entry(handle, None, &mut storage)?;
+        fs::set_permissions(pinned, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            request_message(
+                admission,
+                format_args!("open {} to its owner: {e}", path.display()),
+            )
+        })?;
         let directory = OpenOptions::new()
             .read(true)
             .custom_flags(O_DIRECTORY)
-            .open(&pinned)
-            .map_err(|e| message(format_args!("open {}: {e}", path.display())))?;
-        drop(handle);
-        let entries = fs::read_dir(fd_path(&directory)?)
-            .map_err(|e| message(format_args!("list {}: {e}", path.display())))?;
+            .open(pinned)
+            .map_err(|e| {
+                request_message(admission, format_args!("open {}: {e}", path.display()))
+            })?;
+        let entries = fs::read_dir(fd_entry(&directory, None, &mut storage)?).map_err(|e| {
+            request_message(admission, format_args!("list {}: {e}", path.display()))
+        })?;
         Ok(Self {
             directory,
             entries,
             name,
         })
     }
-
-    fn at(&self, name: &OsStr) -> Result<PathBuf, String> {
-        joined(&fd_path(&self.directory)?, name)
-    }
 }
 
-/// Removes everything below `home`, which must be a directory `uid` owns,
-/// reached without following a link: each name by its parent's
-/// descriptor, a link removed and never followed, a directory opened to
-/// its owner and emptied before it goes, to at most `EMPTY_DEPTH` levels.
-/// The home is listed again after each walk, at most `EMPTY_PASSES`
-/// times, until it is empty.
-fn empty_home(home: &Path, uid: u32) -> Result<(), String> {
-    for _ in 0..EMPTY_PASSES {
-        empty_pass(home, uid)?;
-        if Level::open(home, None)?.entries.next().is_none() {
-            return Ok(());
-        }
-    }
-    Err(message(format_args!(
-        "{} was not empty after {EMPTY_PASSES} walks",
-        home.display()
-    )))
-}
-
-fn empty_pass(home: &Path, uid: u32) -> Result<(), String> {
-    let top = Level::open(home, None)?;
-    let owner = top
-        .directory
+/// Walk with the caller’s reserved stack, checking ownership before chmod.
+/// Hold the top descriptor across passes and restore scratch mode through
+/// that same descriptor on either success or traversal failure.
+fn walk_home(
+    admission: &dyn allocation::Reservations,
+    levels: &mut Vec<Level>,
+    home: &Path,
+    uid: u32,
+    restore: Option<u32>,
+) -> Result<(), String> {
+    let handle = directory_handle(admission, home)?;
+    if handle
         .metadata()
-        .map_err(|e| message(format_args!("{e}")))?
-        .uid();
-    if owner != uid {
-        return Err(message(format_args!(
-            "{} is not the account's",
-            home.display()
-        )));
+        .map_err(|e| request_io(admission, e))?
+        .uid()
+        != uid
+    {
+        return Err(request_message(
+            admission,
+            format_args!("{} is not the account's", home.display()),
+        ));
     }
-    let mut levels = allocation::with_capacity(EMPTY_DEPTH).map_err(refused)?;
-    allocation::push(&mut levels, top).map_err(refused)?;
+    let result = (|| {
+        for _ in 0..EMPTY_PASSES {
+            let top = Level::open(admission, &handle, home, None)?;
+            allocation::push_in(admission, levels, top).map_err(refused)?;
+            empty_pass(admission, levels)?;
+            if Level::open(admission, &handle, home, None)?
+                .entries
+                .next()
+                .is_none()
+            {
+                return Ok(());
+            }
+        }
+        Err(request_message(
+            admission,
+            format_args!(
+                "{} was not empty after {EMPTY_PASSES} walks",
+                home.display()
+            ),
+        ))
+    })();
+    levels.clear();
+    if let Some(mode) = restore {
+        let mut storage = [0; 32];
+        let restored = fs::set_permissions(
+            fd_entry(&handle, None, &mut storage)?,
+            fs::Permissions::from_mode(mode),
+        )
+        .map_err(|e| request_message(admission, format_args!("reopen {}: {e}", home.display())));
+        return result.and(restored);
+    }
+    result
+}
+
+fn empty_pass(
+    admission: &dyn allocation::Reservations,
+    levels: &mut Vec<Level>,
+) -> Result<(), String> {
+    // Linux NAME_MAX is 255 bytes, including non-UTF-8 names.
+    let mut storage = [0; 32 + 255];
     while let Some(level) = levels.last_mut() {
         let Some(entry) = level.entries.next() else {
             let done = levels.pop();
             if let (Some(done), Some(parent)) = (done, levels.last()) {
                 if let Some(name) = &done.name {
-                    let path = parent.at(name)?;
+                    let path = fd_entry(&parent.directory, Some(name), &mut storage)?;
                     drop(done);
-                    fs::remove_dir(&path)
-                        .map_err(|e| message(format_args!("remove a directory: {e}")))?;
+                    fs::remove_dir(path).map_err(|e| {
+                        request_message(admission, format_args!("remove a directory: {e}"))
+                    })?;
                 }
             }
             continue;
         };
         let name = entry
-            .map_err(|e| message(format_args!("list the home: {e}")))?
+            .map_err(|e| request_message(admission, format_args!("list the home: {e}")))?
             .file_name();
-        let path = level.at(&name)?;
-        let metadata =
-            fs::symlink_metadata(&path).map_err(|e| message(format_args!("inspect: {e}")))?;
+        let path = fd_entry(&level.directory, Some(&name), &mut storage)?;
+        let metadata = fs::symlink_metadata(path)
+            .map_err(|e| request_message(admission, format_args!("inspect: {e}")))?;
         if metadata.is_dir() {
             if levels.len() >= EMPTY_DEPTH {
-                return Err(message(format_args!(
-                    "the home nests deeper than {EMPTY_DEPTH} directories; empty it from its shell"
-                )));
+                return Err(request_message(admission, format_args!("the home nests deeper than {EMPTY_DEPTH} directories; empty it from its shell")));
             }
-            allocation::push(&mut levels, Level::open(&path, Some(name))?).map_err(refused)?;
+            let handle = directory_handle(admission, path)?;
+            let child = Level::open(admission, &handle, path, Some(name))?;
+            allocation::push_in(admission, levels, child).map_err(refused)?;
         } else {
-            fs::remove_file(&path).map_err(|e| message(format_args!("remove a file: {e}")))?;
+            fs::remove_file(path)
+                .map_err(|e| request_message(admission, format_args!("remove a file: {e}")))?;
         }
     }
     Ok(())

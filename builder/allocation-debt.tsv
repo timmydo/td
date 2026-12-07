@@ -1118,7 +1118,7 @@ td-audio/src/wav.rs	allocating-conversion	2
 td-audio/src/wav.rs	allocation-macro	1
 td-audio/src/wav.rs	unchecked-growth-or-clone	12
 td-authd/src/application.rs	allocating-constructor	1
-td-authd/src/application.rs	allocating-conversion	13
+td-authd/src/application.rs	allocating-conversion	7
 td-authd/src/application.rs	allocation-macro	11
 td-authd/src/application.rs	unchecked-growth-or-clone	2
 td-authd/src/application_cache.rs	allocating-conversion	5

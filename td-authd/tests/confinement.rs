@@ -1755,7 +1755,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
         ("std::thread::sleep(STOP_POLL)", 2),
         ("crate::sys::channel_open(monitor)", 1),
         ("grant_requests::perform(", 1),
-        ("application::require_process(", 2),
+        ("application::check_process(", 2),
         ("Stdio::from(OwnedFd::from(", 3),
         ("fs::remove_dir_all(", 1),
         ("unsafe", 0),
@@ -1771,7 +1771,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     // process; a failed instance's account is prepared again; a launch's
     // hold and spec are given back by a guard, a panic included.
     assert!(workspace.contains(
-        "    let launch = Exec::parse(&admission, arguments)?;\n    require_form(&accounts::load()?, &launch)?;\n    application::require_process(\n"
+        "    let launch = Exec::parse(&admission, arguments)?;\n    require_form(&accounts::load()?, &launch)?;\n    application::check_process(&admission, launch.uid)?;\n"
     ));
     assert!(workspace.contains(
         "            self.release_views(prepared.uid, id);\n            if failed {\n                self.instances.forget(prepared.uid);\n            }\n"
@@ -1788,7 +1788,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     assert!(workspace.contains(
         "                let admission = allocation::Alloc::UNLIMITED;\n                let root = Root {\n                    admission: &admission,\n                    instances: &active.instances,\n                };\n                handle(&admission, stream, id, &active, &root);\n"
     ));
-    assert_eq!(workspace.matches("handle(").count(), 2);
+    assert_eq!(workspace.matches(" handle(").count(), 2);
     let prepare = workspace
         .split(
             "fn prepare(&self, name: &str, launch: &Launch, id: u64) -> Result<Prepared, String> {",
@@ -1842,15 +1842,29 @@ fn the_production_source_and_raw_boundary_are_closed() {
     );
     // The account's emptying, after its credentials are checked, walks its
     // home and then its scratch tree's directories, each by the one walk.
-    assert!(workspace.contains(
-        "    empty_home(&Kind::Sandbox.home(uid), uid)?;\n    empty_scratch(Path::new(accounts::DIRECTORY), uid)\n}"
-    ));
-    assert!(workspace.contains(
-        "        empty_home(&directory, uid)?;\n        // The walk opened it to its owner alone; it is a `/tmp` again,\n        // through a handle that follows no link.\n        let handle = OpenOptions::new()\n            .read(true)\n            .custom_flags(O_PATH | O_NOFOLLOW | O_DIRECTORY)\n            .open(&directory)\n"
-    ));
-    assert!(workspace
-        .contains("fs::set_permissions(fd_path(&handle)?, fs::Permissions::from_mode(0o1777))"));
-    assert_eq!(workspace.matches("empty_scratch(").count(), 2);
+    let empty = workspace.split("pub(crate) fn empty(").nth(1).unwrap();
+    let at = |needle: &str| empty.find(needle).unwrap();
+    assert!(at("application::check_process(&admission, uid)?;") < at("empty_account("));
+    assert!(
+        at("let mut levels = allocation::with_capacity_in(admission, EMPTY_DEPTH)")
+            < at("walk_home(admission, &mut levels, home, uid, None)?;")
+    );
+    assert!(
+        at("walk_home(admission, &mut levels, home, uid, None)?;")
+            < at("walk_home(admission, &mut levels, directory, uid, Some(0o1777))?;")
+    );
+    assert!(empty.contains("custom_flags(O_PATH | O_NOFOLLOW | O_DIRECTORY)"));
+    assert!(
+        at("let handle = directory_handle(admission, home)?;")
+            < at("if handle\n        .metadata()")
+    );
+    assert!(
+        at("if handle\n        .metadata()")
+            < at("let top = Level::open(admission, &handle, home, None)?;")
+    );
+    assert!(at("empty_pass(admission, levels)?;") < at("if let Some(mode) = restore"));
+    assert!(empty.contains("fd_entry(&handle, None, &mut storage)?,"));
+    assert_eq!(workspace.matches("walk_home(").count(), 3);
     let accepting = workspace
         .split("pub(crate) fn serve()")
         .nth(1)
@@ -1902,8 +1916,8 @@ fn the_production_source_and_raw_boundary_are_closed() {
 const RAW_FINGERPRINT: u64 = 0xb64878d738ec4031;
 const GRANT_REQUESTS_FINGERPRINT: u64 = 0x0a84daa75dd3b10d;
 const GRANT_VIEWS_FINGERPRINT: u64 = 0x48b5bc7296ae3585;
-const WORKSPACE_FINGERPRINT: u64 = 0xe80db75dcd34e306;
-const APPLICATION_FINGERPRINT: u64 = 0x5974d63997917e06;
+const WORKSPACE_FINGERPRINT: u64 = 0xb54f233ddc8bf6c6;
+const APPLICATION_FINGERPRINT: u64 = 0x8b0b30cff8029349;
 
 fn fingerprint(source: &str) -> u64 {
     source.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {

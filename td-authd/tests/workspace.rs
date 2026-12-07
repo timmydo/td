@@ -1753,6 +1753,16 @@ fn the_account_empties_its_own_home() {
     }
 }
 
+fn empty_home(
+    admission: &allocation::Alloc,
+    home: &Path,
+    uid: u32,
+    mode: Option<u32>,
+) -> Result<(), String> {
+    let mut levels = allocation::with_capacity_in(admission, EMPTY_DEPTH).map_err(refused)?;
+    walk_home(admission, &mut levels, home, uid, mode)
+}
+
 /// Emptying removes everything below the home and keeps the home: nested
 /// directories, ones whose mode the account narrowed, files and links,
 /// a link never followed. A home not the account's is refused, and one
@@ -1773,18 +1783,26 @@ fn emptying_a_home_removes_everything_below_it_and_follows_no_link() {
     std::os::unix::fs::symlink(&outside, home.join("a/link")).unwrap();
     fs::set_permissions(home.join("a/b"), fs::Permissions::from_mode(0o500)).unwrap();
     fs::set_permissions(home.join("a"), fs::Permissions::from_mode(0o000)).unwrap();
-    empty_home(&home, me).unwrap();
+    fs::write(home.join(OsStr::from_bytes(&[0xff; 255])), b"native").unwrap();
+    fs::create_dir(home.join(OsStr::from_bytes(&[0xfe; 255]))).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o750)).unwrap();
+    allocation::with_reservation_limit(0, || {
+        assert!(empty_home(&allocation::Alloc::new(0), &home, me, None).is_err());
+        assert!(home.join("top").exists());
+        assert_eq!(fs::metadata(&home).unwrap().mode() & 0o7777, 0o750);
+        empty_home(&allocation::Alloc::new(1), &home, me, None).unwrap();
+    });
     assert!(home.is_dir());
     assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
     assert_eq!(fs::read_to_string(outside.join("kept")).unwrap(), "kept");
     // Another account's home is refused untouched.
     fs::write(home.join("mine"), "x").unwrap();
-    assert!(empty_home(&home, me.wrapping_add(1)).is_err());
+    assert!(empty_home(&UNLIMITED, &home, me.wrapping_add(1), None).is_err());
     assert!(home.join("mine").exists());
     // A link in the home's place is never followed.
     let linked = base.join("linked");
     std::os::unix::fs::symlink(&outside, &linked).unwrap();
-    assert!(empty_home(&linked, me).is_err());
+    assert!(empty_home(&UNLIMITED, &linked, me, None).is_err());
     assert!(outside.join("kept").exists());
     // Past the bound, the emptying refuses.
     let mut deep = home.clone();
@@ -1792,8 +1810,16 @@ fn emptying_a_home_removes_everything_below_it_and_follows_no_link() {
         deep.push("d");
     }
     fs::create_dir_all(&deep).unwrap();
-    let refused = empty_home(&home, me).unwrap_err();
+    let refused = empty_home(&UNLIMITED, &home, me, None).unwrap_err();
     assert!(refused.contains("deeper"), "{refused}");
+    assert!(
+        empty_home(&allocation::Alloc::new(1), &home, me, Some(0o1777))
+            .unwrap_err()
+            .is_empty()
+    );
+    assert_eq!(fs::metadata(&home).unwrap().mode() & 0o7777, 0o1777);
+    assert!(empty_home(&UNLIMITED, &home, me.wrapping_add(1), Some(0o755)).is_err());
+    assert_eq!(fs::metadata(&home).unwrap().mode() & 0o7777, 0o1777);
     temp.cleanup().unwrap();
 }
 
@@ -1810,8 +1836,10 @@ fn emptying_a_scratch_tree_empties_each_directory_and_keeps_it() {
     let outside = base.join("outside");
     fs::create_dir(&outside).unwrap();
     fs::write(outside.join("kept"), "kept").unwrap();
-    // No tree: nothing to empty.
-    empty_scratch(&base, me).unwrap();
+    let home = base.join("home");
+    fs::create_dir(&home).unwrap();
+    // No tree: only the home is emptied.
+    empty_account(&UNLIMITED, &home, &base, me).unwrap();
     assert!(!base.join(accounts::SCRATCH).exists());
     let tree = base.join(accounts::SCRATCH).join(me.to_string());
     fs::create_dir_all(&tree).unwrap();
@@ -1825,7 +1853,23 @@ fn emptying_a_scratch_tree_empties_each_directory_and_keeps_it() {
         std::os::unix::fs::symlink(&outside, directory.join("link")).unwrap();
         fs::set_permissions(directory.join("job"), fs::Permissions::from_mode(0o000)).unwrap();
     }
-    empty_scratch(&base, me).unwrap();
+    fs::write(home.join("untouched"), "home").unwrap();
+    allocation::with_reservation_limit(0, || {
+        for attempts in 0..2 {
+            assert!(
+                empty_account(&allocation::Alloc::new(attempts), &home, &base, me)
+                    .unwrap_err()
+                    .is_empty()
+            );
+            assert!(home.join("untouched").exists());
+            for name in accounts::SCRATCH_NAMES {
+                let dir = tree.join(name);
+                assert!(dir.join("file").exists());
+                assert_eq!(fs::metadata(dir).unwrap().mode() & 0o7777, 0o1777);
+            }
+        }
+        empty_account(&allocation::Alloc::new(2), &home, &base, me).unwrap();
+    });
     for name in accounts::SCRATCH_NAMES {
         let directory = tree.join(name);
         assert!(directory.is_dir(), "{name}");
@@ -1837,16 +1881,15 @@ fn emptying_a_scratch_tree_empties_each_directory_and_keeps_it() {
     assert_eq!(fs::read_to_string(outside.join("kept")).unwrap(), "kept");
     // Another account's directories are refused untouched.
     fs::write(tree.join("tmp/mine"), "x").unwrap();
-    let theirs = base
-        .join(accounts::SCRATCH)
-        .join(me.wrapping_add(1).to_string());
-    fs::rename(&tree, &theirs).unwrap();
-    assert!(empty_scratch(&base, me.wrapping_add(1)).is_err());
-    assert!(theirs.join("tmp/mine").exists());
+    let scratch = directory_handle(&UNLIMITED, &tree).unwrap();
+    let mut storage = [0; 64];
+    let dir = fd_entry(&scratch, Some("tmp".as_ref()), &mut storage).unwrap();
+    assert!(empty_home(&UNLIMITED, dir, me.wrapping_add(1), Some(0o1777)).is_err());
+    assert!(tree.join("tmp/mine").exists());
+    assert_eq!(fs::metadata(dir).unwrap().mode() & 0o7777, 0o1777);
     // A tree missing a directory refuses.
-    fs::rename(&theirs, &tree).unwrap();
     fs::remove_dir_all(tree.join("run")).unwrap();
-    assert!(empty_scratch(&base, me).is_err());
+    assert!(empty_account(&UNLIMITED, &home, &base, me).is_err());
     temp.cleanup().unwrap();
 }
 
