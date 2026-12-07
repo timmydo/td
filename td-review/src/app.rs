@@ -1,5 +1,6 @@
 //! The window's state machine: branch list -> branch review -> land log.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -120,24 +121,29 @@ pub struct CheckedBranches {
 
 impl CheckJob {
     pub fn run(self, git: &Git, current: &AtomicU64) -> io::Result<Option<CheckedBranches>> {
-        let mut readiness =
-            td_alloc::with_capacity(self.branches.len()).map_err(|_| io::ErrorKind::OutOfMemory)?;
-        let mut prospects =
-            td_alloc::with_capacity(self.branches.len()).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        if current.load(Ordering::Relaxed) != self.revision {
+            return Ok(None);
+        }
+        let mut readiness = td_alloc::with_capacity_in(git.admission(), self.branches.len())
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        let mut prospects = td_alloc::with_capacity_in(git.admission(), self.branches.len())
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
         let base_oid = self.base_oid.as_deref();
         let base = base_oid.and_then(|oid| git.base_tree(oid).ok());
         for branch in self.branches {
             if current.load(Ordering::Relaxed) != self.revision {
                 return Ok(None);
             }
-            let ready = readiness_of(git, base_oid, &branch.tip, branch.counts);
+            let ready = readiness_of(git, base_oid, &branch.tip, branch.counts)?;
             let prospect = git.prospect_of(
                 base.as_ref(),
                 &branch.tip,
                 matches!(branch.counts, Some((0, _))),
             );
-            td_alloc::push(&mut readiness, ready).map_err(|_| io::ErrorKind::OutOfMemory)?;
-            td_alloc::push(&mut prospects, prospect).map_err(|_| io::ErrorKind::OutOfMemory)?;
+            td_alloc::push_in(git.admission(), &mut readiness, ready)
+                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            td_alloc::push_in(git.admission(), &mut prospects, prospect)
+                .map_err(|_| io::ErrorKind::OutOfMemory)?;
         }
         Ok(Some(CheckedBranches {
             revision: self.revision,
@@ -171,6 +177,9 @@ pub struct App {
     /// Documents made so far, so each review the pane is handed is new.
     documents: u64,
     log: Vec<Line>,
+    // Each confirmed cleanup result already owns its git output. Reserve the
+    // batch slots before deleting so recording a finished item cannot refuse.
+    cleanup_logs: Vec<Vec<Line>>,
     log_title: String,
     log_scroll: usize,
     prompt: Option<Prompt>,
@@ -183,7 +192,7 @@ pub struct App {
     /// their remote copies are only swept once a push has put the commit
     /// carrying that work on a remote.
     landed: VecDeque<Landed>,
-    status: String,
+    status: Cow<'static, str>,
     status_style: Style,
     now: i64,
     /// Upstream name and how far the local base trails it. Landing onto a
@@ -210,12 +219,13 @@ impl App {
             reviewing: None,
             documents: 0,
             log: Vec::new(),
+            cleanup_logs: Vec::new(),
             log_title: String::new(),
             log_scroll: 0,
             prompt: None,
             stale_typeahead: false,
             landed: VecDeque::new(),
-            status: String::new(),
+            status: Cow::Borrowed(""),
             status_style: Style::PLAIN,
             now: now_unix(),
             base_stale: None,
@@ -247,6 +257,7 @@ impl App {
     /// `q j` somebody has to press twice.
     fn show_list(&mut self) {
         self.screen = Screen::List;
+        self.cleanup_logs.clear();
         self.stale_typeahead = true;
     }
 
@@ -278,7 +289,7 @@ impl App {
     /// prompt; the keystroke is what changed, so the drain has to cover every
     /// way the rows move rather than the paths that happened to delete.
     pub fn reload(&mut self, force_checks: bool) -> io::Result<()> {
-        let base_oid = self.git.base_oid(&self.base).ok();
+        let base_oid = self.git.optional_base_oid(&self.base)?;
         let branches = self.git.branches(&self.base, base_oid.as_deref())?;
         if force_checks || base_oid != self.base_oid || branches != self.branches {
             self.base_oid = base_oid;
@@ -309,14 +320,16 @@ impl App {
         let base_oid = self
             .base_oid
             .as_deref()
-            .map(td_alloc::string)
+            .map(|oid| td_alloc::string_in(self.git.admission(), oid))
             .transpose()
             .map_err(|_| io::ErrorKind::OutOfMemory)?;
-        let mut branches =
-            td_alloc::with_capacity(self.branches.len()).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        let mut branches = td_alloc::with_capacity_in(self.git.admission(), self.branches.len())
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
         for b in &self.branches {
-            let tip = td_alloc::string(&b.commit).map_err(|_| io::ErrorKind::OutOfMemory)?;
-            td_alloc::push(
+            let tip = td_alloc::string_in(self.git.admission(), &b.commit)
+                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            td_alloc::push_in(
+                self.git.admission(),
                 &mut branches,
                 BranchInput {
                     tip,
@@ -362,7 +375,7 @@ impl App {
         }
     }
 
-    fn note(&mut self, text: impl Into<String>, style: Style) {
+    fn note(&mut self, text: impl Into<Cow<'static, str>>, style: Style) {
         self.status = text.into();
         self.status_style = style;
     }
@@ -485,22 +498,23 @@ impl App {
         // One cell per VIEW row, in view order — the order the loop below draws
         // them in, and what lets it read a verdict by position rather than
         // recomputing one.
-        let cells: Vec<(String, bool)> = self
+        let cells: Vec<(Cow<'_, str>, bool)> = self
             .view
             .iter()
             .map(|&i| match self.branches.get(i) {
-                Some(_) if self.readiness.get(i).is_none() => {
-                    (td_alloc::string("…").unwrap_or_default(), false)
+                Some(_) if self.readiness.get(i).is_none() => (Cow::Borrowed("…"), false),
+                Some(b) => {
+                    let (label, spent) = ready_cell(
+                        b,
+                        self.readiness.get(i),
+                        self.prospects
+                            .get(i)
+                            .copied()
+                            .unwrap_or(git::Prospect::Outstanding),
+                    );
+                    (Cow::Owned(label), spent)
                 }
-                Some(b) => ready_cell(
-                    b,
-                    self.readiness.get(i),
-                    self.prospects
-                        .get(i)
-                        .copied()
-                        .unwrap_or(git::Prospect::Outstanding),
-                ),
-                None => (record::Readiness::Unknown.label(), false),
+                None => (Cow::Borrowed("?"), false),
             })
             .collect();
         // Both measured over the whole view, like the name column beside them,
@@ -508,7 +522,7 @@ impl App {
         // branch's ahead count, which is unbounded — `10/100!` and `100/1000`
         // are real cells at seven and eight — and a fixed width does not
         // truncate, it shifts every column right of it on that row alone.
-        let ready_width = fitted(cells.iter().map(|(label, _)| label.as_str()), READY_COL);
+        let ready_width = fitted(cells.iter().map(|(label, _)| label.as_ref()), READY_COL);
         // One cell per VIEW row, like `cells` beside it and read the same way:
         // by position, so a row cannot be drawn with another branch's numbers.
         let counts: Vec<String> = self
@@ -559,7 +573,7 @@ impl App {
             // `cells` was built from `view` in this order, so the miss is only
             // reachable if that stopped being true.
             let (ready, spent) = match cells.get(row) {
-                Some((label, spent)) => (label.as_str(), *spent),
+                Some((label, spent)) => (label.as_ref(), *spent),
                 None => ("", false),
             };
             let text = format!(
@@ -614,13 +628,17 @@ impl App {
         );
     }
 
+    fn log_lines(&self) -> impl Iterator<Item = &Line> {
+        self.cleanup_logs.iter().flatten().chain(&self.log)
+    }
+
     fn render_log(&self, f: &mut Frame) {
         self.title(f, &format!(" {}", self.log_title));
         let height = f.rows.saturating_sub(2);
-        let total = view::wrapped_len(&self.log, f.cols);
+        let total = view::wrapped_len(self.log_lines(), f.cols);
         let top = self.log_scroll.min(total.saturating_sub(height));
         f.scrollbar(height, total, top);
-        for line in &view::wrap_window(&self.log, f.cols, top, height) {
+        for line in &view::wrap_window(self.log_lines(), f.cols, top, height) {
             f.push(line);
         }
         self.footer(
@@ -632,7 +650,7 @@ impl App {
     // ----------------------------------------------------------------- input
 
     pub fn handle(&mut self, key: Key, term: &mut dyn Ui) -> io::Result<Flow> {
-        self.status.clear();
+        self.status = Cow::Borrowed("");
         self.stale_typeahead = false;
         if self.prompt.is_some() {
             return self.handle_prompt(key, term);
@@ -1045,7 +1063,7 @@ impl App {
             self.editing_filter = false;
             self.stale_typeahead = true;
         }
-        self.status.clear();
+        self.status = Cow::Borrowed("");
         self.sel = index;
         let height = rows.saturating_sub(self.list_chrome()).max(1);
         self.top = scroll_top(self.sel, self.top, height);
@@ -1072,7 +1090,7 @@ impl App {
         match (&self.prompt, &self.screen) {
             (Some(Prompt::Delete { .. } | Prompt::Sweep { .. } | Prompt::Cleanup(_)), _)
             | (None, Screen::Log) => {
-                self.log_scroll = by(self.log_scroll, view::wrapped_len(&self.log, cols));
+                self.log_scroll = by(self.log_scroll, view::wrapped_len(self.log_lines(), cols));
             }
             (Some(_), _) => {}
             (None, Screen::List) => {
@@ -1091,7 +1109,7 @@ impl App {
 
     /// Rows the log takes, wrapped to the window.
     fn log_rows(&self, term: &dyn Ui) -> usize {
-        view::wrapped_len(&self.log, term.size().1)
+        view::wrapped_len(self.log_lines(), term.size().1)
     }
 
     /// Rows the list's frame spends on anything but branches: title, column
@@ -1206,11 +1224,15 @@ impl App {
         let Some(branch) = self.branches.get(idx) else {
             return Ok(());
         };
-        let refname = branch.refname.clone();
+        let refname = td_alloc::string_in(self.git.admission(), &branch.refname)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
         let preview = match land::preview(&self.git, &self.base, &refname) {
             Ok(p) => p,
+            Err(e) if e.kind() == io::ErrorKind::OutOfMemory => return Err(e),
             Err(e) => {
-                self.note(format!("{e}"), Style::fg(RED));
+                let text = td_alloc::format_in(self.git.admission(), format_args!("{e}"))
+                    .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                self.note(text, Style::fg(RED));
                 return Ok(());
             }
         };
@@ -1722,39 +1744,48 @@ impl App {
     }
 
     fn offer_cleanup(&mut self, term: &mut dyn Ui) -> io::Result<()> {
+        self.log_title = td_alloc::string_in(
+            self.git.admission(),
+            "Remote branches older than seven days",
+        )
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
         self.screen = Screen::Log;
-        self.log_title = td_alloc::string("Remote branches older than seven days")
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
         self.log.clear();
+        self.cleanup_logs.clear();
         self.log_scroll = 0;
         self.note("Checking remote branches…", Style::dim());
         self.redraw(term)?;
-        let plan = match cleanup::plan(
-            &td_alloc::Alloc::UNLIMITED,
-            &self.git,
-            &self.base,
-            now_unix(),
-        ) {
+        let plan = match cleanup::plan(self.git.admission(), &self.git, &self.base, now_unix()) {
             Ok(plan) => plan,
+            Err(e) if e.kind() == io::ErrorKind::OutOfMemory => return Err(e),
             Err(e) => {
-                let msg = td_alloc::format(format_args!("Cleanup failed: {e}"))
-                    .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                let msg =
+                    td_alloc::format_in(self.git.admission(), format_args!("Cleanup failed: {e}"))
+                        .map_err(|_| io::ErrorKind::OutOfMemory)?;
                 self.note(msg, Style::fg(RED));
                 return Ok(());
             }
         };
         for warning in plan.warnings {
-            td_alloc::push(&mut self.log, Line::new(warning, Style::fg(YELLOW)))
-                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            td_alloc::push_in(
+                self.git.admission(),
+                &mut self.log,
+                Line::new(warning, Style::fg(YELLOW)),
+            )
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
         }
         for item in &plan.candidates {
-            let text = td_alloc::format(format_args!(
-                "{}/{}  {}",
-                item.target.remote, item.short, item.target.oid
-            ))
+            let text = td_alloc::format_in(
+                self.git.admission(),
+                format_args!("{}/{}  {}", item.target.remote, item.short, item.target.oid),
+            )
             .map_err(|_| io::ErrorKind::OutOfMemory)?;
-            td_alloc::push(&mut self.log, Line::new(text, Style::fg(YELLOW)))
-                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            td_alloc::push_in(
+                self.git.admission(),
+                &mut self.log,
+                Line::new(text, Style::fg(YELLOW)),
+            )
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
         }
         if plan.candidates.is_empty() {
             self.note("No remote branches eligible for cleanup.", Style::dim());
@@ -1765,15 +1796,26 @@ impl App {
     }
 
     fn run_cleanup(&mut self, plan: &[cleanup::Candidate], term: &mut dyn Ui) -> io::Result<()> {
+        let slots = plan
+            .len()
+            .checked_add(1)
+            .ok_or(io::ErrorKind::OutOfMemory)?;
+        td_alloc::reserve_vec(self.git.admission(), &mut self.cleanup_logs, slots)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        td_alloc::push_in(
+            self.git.admission(),
+            &mut self.cleanup_logs,
+            std::mem::take(&mut self.log),
+        )
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
         self.note("Deleting listed branches…", Style::fg(YELLOW));
         self.redraw(term)?;
         let mut all_ok = true;
         for item in plan {
             let result = item.delete(&self.git, &self.base)?;
             all_ok &= result.all_ok;
-            for line in result.log {
-                td_alloc::push(&mut self.log, line).map_err(|_| io::ErrorKind::OutOfMemory)?;
-            }
+            td_alloc::push_in(self.git.admission(), &mut self.cleanup_logs, result.log)
+                .map_err(|_| io::ErrorKind::OutOfMemory)?;
         }
         self.log_to_end(term);
         if all_ok {
@@ -1913,12 +1955,23 @@ impl App {
 
     /// Re-read the branch list, downgrading a failure to a status note.
     fn refresh_quietly(&mut self) {
-        if let Err(e) = self.reload(false) {
-            self.log.push(Line::new(
-                format!("(branch list not refreshed: {e})"),
-                Style::fg(YELLOW),
-            ));
+        let Err(e) = self.reload(false) else { return };
+        if e.kind() != io::ErrorKind::OutOfMemory {
+            let policy = self.git.admission();
+            if td_alloc::format_in(policy, format_args!("(branch list not refreshed: {e})"))
+                .and_then(|text| {
+                    td_alloc::push_in(policy, &mut self.log, Line::new(text, Style::fg(YELLOW)))
+                        .map_err(|_| td_alloc::FormatError::Allocation)
+                })
+                .is_ok()
+            {
+                return;
+            }
         }
+        self.note(
+            "Branch list not refreshed: allocation refused. See the operation log.",
+            Style::fg(YELLOW),
+        );
     }
 }
 
@@ -1965,24 +2018,24 @@ pub fn readiness_of(
     base_oid: Option<&str>,
     tip: &str,
     counts: Option<(u32, u32)>,
-) -> record::Readiness {
+) -> io::Result<record::Readiness> {
     let Some(base_oid) = base_oid else {
-        return record::Readiness::Unknown;
+        return Ok(record::Readiness::Unknown);
     };
-    let Ok(range) = td_alloc::format(format_args!("{base_oid}..{tip}")) else {
-        return record::Readiness::Unknown;
-    };
+    let range = td_alloc::format_in(git.admission(), format_args!("{base_oid}..{tip}"))
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
     match git.commit_records(&range) {
         // Cross-checked against the count for-each-ref reported, which is free
         // and comes from a different query: a batch that lost a commit to a
         // separator in someone's message must not read as ready. Without counts
         // (pre-2.41 git) there is nothing to compare, and the scan stands on
         // its own parse.
-        Ok(commits) => match counts {
+        Ok(commits) => Ok(match counts {
             Some((ahead, _)) => record::readiness_for(ahead as usize, &commits),
             None => record::readiness(&commits),
-        },
-        Err(_) => record::Readiness::Unknown,
+        }),
+        Err(e) if e.kind() == io::ErrorKind::OutOfMemory => Err(e),
+        Err(_) => Ok(record::Readiness::Unknown),
     }
 }
 
@@ -2280,9 +2333,10 @@ fn preview_lines(branch: &Branch, p: &Preview, base: &str, now: i64) -> Vec<Line
 /// An app reviewing one branch of a repository that is not there, for a test
 /// that drives the state machine without git.
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 pub(crate) fn reviewing_fixture() -> App {
     let mut app = App::new(
-        Git::new(std::path::PathBuf::from("/nonexistent")),
+        Git::new(std::path::PathBuf::from("/nonexistent")).unwrap(),
         "main".to_string(),
     );
     app.reviewing = Some(Reviewing {
@@ -2407,6 +2461,104 @@ mod tests {
         app
     }
 
+    #[test]
+    fn branch_check_inputs_and_worker_results_spend_one_session_allowance() {
+        td_alloc::with_reservation_limit(0, || {
+            for n in 0..32 {
+                let mut app = listed_app(1);
+                app.readiness.clear();
+                app.base_oid = Some("2".repeat(40));
+                let budget = td_alloc::Budget::with_reservation_limit(usize::MAX, n).unwrap();
+                app.git = Git::with_admission(PathBuf::from("/missing"), budget);
+                let revision = AtomicU64::new(app.checks_revision());
+                let result = (|| {
+                    let worker = app.git.try_clone()?;
+                    assert!(worker.admission().ptr_eq(app.git.admission()));
+                    let job = app.pending_checks()?.unwrap();
+                    std::thread::scope(|scope| {
+                        scope.spawn(|| job.run(&worker, &revision)).join().unwrap()
+                    })
+                })();
+                match result {
+                    Err(error) => {
+                        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+                        assert!(app.readiness.is_empty());
+                        assert!(app.render(12, 100).text().contains('…'));
+                    }
+                    Ok(Some(checked)) => {
+                        assert!(n > 1);
+                        assert!(app.finish_checks(checked));
+                        assert_eq!(app.readiness, [record::Readiness::Unknown]);
+                        return;
+                    }
+                    Ok(None) => panic!("the current revision was discarded"),
+                }
+            }
+            panic!("branch checks never admitted");
+        });
+    }
+
+    #[test]
+    fn exhausted_refresh_retains_the_operation_log() {
+        let mut app = listed_app(1);
+        app.git = Git::with_admission(
+            PathBuf::from("/missing"),
+            td_alloc::Budget::with_reservation_limit(usize::MAX, 0).unwrap(),
+        );
+        app.log.push(Line::plain("operation result"));
+        app.refresh_quietly();
+        assert!(matches!(app.status, Cow::Borrowed(text) if text.contains("allocation refused")));
+        assert_eq!(app.log.len(), 1);
+        assert_eq!(app.log[0].text, "operation result");
+        assert_eq!(
+            app.open_review().unwrap_err().kind(),
+            io::ErrorKind::OutOfMemory
+        );
+    }
+
+    #[test]
+    #[ignore = "drives a real git repo; the host preflight supplies git"]
+    fn preview_of_a_non_utf8_commit_uses_only_session_storage() {
+        let (_root, work) = repo("preview-admission");
+        let tree = git_in(&work, &["rev-parse", "origin/work-0001-feature^{tree}"]);
+        let parent = git_in(&work, &["rev-parse", "main"]);
+        let mut object = format!("tree {}\nparent {}\nauthor T <t@example.invalid> 1700000000 +0000\ncommitter T <t@example.invalid> 1700000000 +0000\n\n", tree.trim(), parent.trim()).into_bytes();
+        object.extend_from_slice(b"legacy \xff\n");
+        std::fs::write(work.join("raw-object"), object).unwrap();
+        let oid = git_in(&work, &["hash-object", "-t", "commit", "-w", "raw-object"]);
+        assert_eq!(oid.trim().len(), 40);
+        git_in(
+            &work,
+            &[
+                "update-ref",
+                "refs/remotes/origin/work-0001-feature",
+                oid.trim(),
+            ],
+        );
+        let mut app = app_on(&work);
+        td_alloc::with_reservation_limit(0, || {
+            for attempts in 0..64 {
+                app.git = Git::with_admission(
+                    work.clone(),
+                    td_alloc::Budget::with_reservation_limit(usize::MAX, attempts).unwrap(),
+                );
+                match app.open_review() {
+                    Ok(()) => {
+                        assert!(attempts > 2);
+                        assert!(app.reviewing.is_some());
+                        assert!(app.render(120, 160).text().contains("not UTF-8"));
+                        return;
+                    }
+                    Err(error) => {
+                        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+                        assert!(app.reviewing.is_none());
+                    }
+                }
+            }
+            panic!("preview never admitted");
+        });
+    }
+
     fn complete_checks(app: &mut App) {
         if let Some(job) = app.pending_checks().unwrap() {
             let current = AtomicU64::new(app.checks_revision());
@@ -2434,25 +2586,50 @@ mod tests {
         let mut app = app_on(&work);
         let mut admitted = false;
         for attempts in 0..128 {
+            let budget = td_alloc::Budget::with_reservation_limit(usize::MAX, attempts).unwrap();
+            let mut trial = App::new(
+                Git::with_admission(work.to_path_buf(), budget),
+                "main".into(),
+            );
             let result = td_alloc::with_reservation_limit(0, || {
-                crate::cleanup::plan(&td_alloc::Alloc::new(attempts), app.git(), "main", i64::MAX)
+                trial.handle(Key::Char('C'), &mut FakeUi::new())
             });
             assert_eq!(git_in(&remote, &["rev-parse", "refs/heads/old"]), old);
             match result {
-                Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::OutOfMemory),
-                Ok(plan) => {
+                Err(error) => {
+                    assert!(trial.prompt.is_none());
+                    assert_eq!(error.kind(), std::io::ErrorKind::OutOfMemory);
+                }
+                Ok(_) => {
                     assert!(attempts > 0);
-                    assert!(plan
-                        .candidates
-                        .iter()
-                        .any(|candidate| candidate.short == "old"));
+                    assert!(
+                        matches!(trial.prompt, Some(Prompt::Cleanup(ref candidates)) if candidates.iter().any(|c| c.short == "old"))
+                    );
                     admitted = true;
                     break;
                 }
             }
         }
         assert!(admitted);
+        // Refusing storage for the completed logs must precede every deletion.
+        let budget = td_alloc::Budget::with_reservation_limit(usize::MAX, 0).unwrap();
+        let mut denied = App::new(
+            Git::with_admission(work.to_path_buf(), budget),
+            "main".into(),
+        );
+        let item = cleanup::Candidate {
+            short: "old".into(),
+            target: land::DeleteTarget {
+                remote: "origin".into(),
+                oid: old.clone(),
+            },
+        };
         let mut ui = FakeUi::new();
+        assert_eq!(
+            denied.run_cleanup(&[item], &mut ui).unwrap_err().kind(),
+            io::ErrorKind::OutOfMemory
+        );
+        assert_eq!(git_in(&remote, &["rev-parse", "refs/heads/old"]), old);
 
         app.handle(Key::Char('C'), &mut ui).unwrap();
         app.redraw(&mut ui).unwrap();
@@ -2468,6 +2645,12 @@ mod tests {
         git_in(&work, &["fetch", "origin"]);
         app.handle(Key::Char('y'), &mut ui).unwrap();
         assert!(app.status.contains("failed"), "{}", app.status);
+        let rendered = app.render(50, 160).text();
+        assert!(rendered.contains("origin/old"), "{rendered}");
+        assert!(app.cleanup_logs.len() >= 2);
+        assert!(app.cleanup_logs.last().is_some_and(|log| !log.is_empty()));
+        app.handle(Key::Char('q'), &mut ui).unwrap();
+        assert!(app.cleanup_logs.is_empty());
         assert_eq!(
             git_in(&remote, &["rev-parse", "old"]),
             git_in(&remote, &["rev-parse", "main"])
@@ -4849,7 +5032,10 @@ mod tests {
     /// and then not used by the row format looks right in a unit test.
     #[test]
     fn a_branch_far_ahead_does_not_shift_its_own_row() {
-        let mut app = App::new(Git::new(PathBuf::from("/nonexistent")), "main".to_string());
+        let mut app = App::new(
+            Git::new(PathBuf::from("/nonexistent")).unwrap(),
+            "main".to_string(),
+        );
         app.branches = [(3u32, 8u32), (100, 1000), (0, 4)]
             .into_iter()
             .enumerate()
@@ -4892,7 +5078,10 @@ mod tests {
     #[test]
     fn a_scrolled_row_shows_its_own_branch_verdict() {
         // No repo is touched: the render path asks git nothing.
-        let mut app = App::new(Git::new(PathBuf::from("/nonexistent")), "main".to_string());
+        let mut app = App::new(
+            Git::new(PathBuf::from("/nonexistent")).unwrap(),
+            "main".to_string(),
+        );
         app.branches = (0..40)
             .map(|i| Branch {
                 refname: format!("origin/b{i:02}"),
@@ -4950,7 +5139,10 @@ mod tests {
     }
 
     fn listed_app(n: u32) -> App {
-        let mut app = App::new(Git::new(PathBuf::from("/nonexistent")), "main".to_string());
+        let mut app = App::new(
+            Git::new(PathBuf::from("/nonexistent")).unwrap(),
+            "main".to_string(),
+        );
         app.branches = (0..n)
             .map(|i| Branch {
                 refname: format!("origin/b{i:02}"),

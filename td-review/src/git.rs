@@ -46,6 +46,7 @@ pub fn is_rolling(short: &str) -> bool {
 
 pub struct Git {
     repo: PathBuf,
+    admission: td_alloc::Budget,
 }
 
 /// One captured `git` invocation with stdout/stderr left as bytes.
@@ -259,8 +260,18 @@ pub fn now_unix() -> i64 {
 }
 
 impl Git {
-    pub fn new(repo: PathBuf) -> Git {
-        Git { repo }
+    pub fn new(repo: PathBuf) -> io::Result<Git> {
+        let admission =
+            td_alloc::Budget::new(usize::MAX).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        Ok(Self::with_admission(repo, admission))
+    }
+
+    pub fn with_admission(repo: PathBuf, admission: td_alloc::Budget) -> Self {
+        Self { repo, admission }
+    }
+
+    pub fn admission(&self) -> &td_alloc::Budget {
+        &self.admission
     }
 
     /// Locate the work tree root containing `start`.
@@ -279,7 +290,7 @@ impl Git {
                 format!("{} is not inside a git work tree: {err}", start.display()),
             ));
         }
-        Ok(Git::new(PathBuf::from(stdout)))
+        Git::new(PathBuf::from(stdout))
     }
 
     /// The work tree whose top is `dir` itself, from the repository `dir`'s
@@ -343,7 +354,7 @@ impl Git {
         if Path::new(top) != dir || own_directory.is_some_and(|own| Path::new(git_dir) != own) {
             return Err(not_top());
         }
-        Ok(Git::new(dir))
+        Git::new(dir)
     }
 
     pub fn repo(&self) -> &Path {
@@ -351,10 +362,15 @@ impl Git {
     }
 
     pub fn try_clone(&self) -> io::Result<Self> {
-        let path = td_alloc::copy(self.repo.as_os_str().as_bytes())
+        let path = td_alloc::copy_vec(&self.admission, self.repo.as_os_str().as_bytes())
             .map_err(|_| io::ErrorKind::OutOfMemory)?;
         // Both conversions move the already allocated Unix path bytes.
-        Ok(Self::new(OsString::from_vec(path).into()))
+        Ok(Self::with_admission(
+            OsString::from_vec(path).into(),
+            self.admission
+                .try_clone()
+                .map_err(|_| io::ErrorKind::OutOfMemory)?,
+        ))
     }
 }
 
@@ -522,7 +538,8 @@ impl Git {
     pub fn non_utf8_messages(&self, range: &str) -> io::Result<Vec<String>> {
         let oom = |_| io::Error::from(io::ErrorKind::OutOfMemory);
         let failed = |stderr: &[u8]| -> io::Result<io::Error> {
-            let why = td_alloc::string(String::from_utf8_lossy(stderr).trim()).map_err(oom)?;
+            let why = td_alloc::string_in(&self.admission, String::from_utf8_lossy(stderr).trim())
+                .map_err(oom)?;
             Ok(io::Error::other(why))
         };
         let list = self.run_raw(&["rev-list", "--reverse", range, "--"])?;
@@ -541,7 +558,12 @@ impl Git {
             }
             if !utf8_message(&object.stdout) {
                 let short = oid.get(..12).unwrap_or(oid);
-                td_alloc::push(&mut refused, td_alloc::string(short).map_err(oom)?).map_err(oom)?;
+                td_alloc::push_in(
+                    &self.admission,
+                    &mut refused,
+                    td_alloc::string_in(&self.admission, short).map_err(oom)?,
+                )
+                .map_err(oom)?;
             }
         }
         Ok(refused)
@@ -596,9 +618,18 @@ impl Git {
     }
 
     pub fn base_oid(&self, base: &str) -> io::Result<String> {
-        let base_ref = td_alloc::format(format_args!("refs/heads/{base}"))
+        let base_ref = td_alloc::format_in(&self.admission, format_args!("refs/heads/{base}"))
             .map_err(|_| io::ErrorKind::OutOfMemory)?;
         self.rev_parse(&base_ref)
+    }
+
+    /// A missing base leaves branch information unknown; admission failures end the scan.
+    pub fn optional_base_oid(&self, base: &str) -> io::Result<Option<String>> {
+        match self.base_oid(base) {
+            Ok(oid) => Ok(Some(oid)),
+            Err(e) if e.kind() == io::ErrorKind::OutOfMemory => Err(e),
+            Err(_) => Ok(None),
+        }
     }
 
     /// Resolve the tree once for a run of [`Git::prospect`] questions.
@@ -1497,7 +1528,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
 
         // The command run_raw runs, its askpass variables alone.
-        let git = Git::new(PathBuf::from("/nonexistent"));
+        let git = Git::new(PathBuf::from("/nonexistent")).unwrap();
         let envs = |prompter: Option<&Path>, inherited: &[&str]| {
             let inherited = |name: &str| inherited.contains(&name);
             let command = git.command(&["push"], prompter, &inherited);
@@ -1594,7 +1625,9 @@ mod tests {
             "rename detection did not hide it"
         );
 
-        let recs = Git::new(root.clone()).commit_records("HEAD~1..HEAD");
+        let recs = Git::new(root.clone())
+            .unwrap()
+            .commit_records("HEAD~1..HEAD");
         std::fs::remove_dir_all(&root).ok();
         let recs = recs.unwrap();
         let last = recs.last().unwrap();

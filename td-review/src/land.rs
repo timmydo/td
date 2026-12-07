@@ -204,14 +204,19 @@ pub fn preview(git: &Git, base: &str, branch: &str) -> io::Result<Preview> {
         let oom = |_| io::Error::from(io::ErrorKind::OutOfMemory);
         let mut text = match note.take() {
             Some(mut note) => {
-                td_alloc::push_str(&mut note, "\n").map_err(oom)?;
+                td_alloc::push_str_in(git.admission(), &mut note, "\n").map_err(oom)?;
                 note
             }
             None => String::new(),
         };
-        td_alloc::push_str(&mut text, "A landing refuses: ").map_err(oom)?;
-        td_alloc::push_str(&mut text, &non_utf8_refusal(branch, &refused)?).map_err(oom)?;
-        td_alloc::push_str(&mut text, ".").map_err(oom)?;
+        td_alloc::push_str_in(git.admission(), &mut text, "A landing refuses: ").map_err(oom)?;
+        td_alloc::push_str_in(
+            git.admission(),
+            &mut text,
+            &non_utf8_refusal(git.admission(), branch, &refused)?,
+        )
+        .map_err(oom)?;
+        td_alloc::push_str_in(git.admission(), &mut text, ".").map_err(oom)?;
         note = Some(text);
     }
     Ok(Preview {
@@ -320,17 +325,22 @@ pub fn land(
 const COMMIT_ENCODING: &str = "i18n.commitEncoding=UTF-8";
 
 /// Why a landing of `branch` refuses its commits `ids` (`Git::non_utf8_messages`).
-fn non_utf8_refusal(branch: &str, ids: &[String]) -> io::Result<String> {
+fn non_utf8_refusal(
+    admission: &td_alloc::Budget,
+    branch: &str,
+    ids: &[String],
+) -> io::Result<String> {
     let oom = |_| io::Error::from(io::ErrorKind::OutOfMemory);
-    let mut text = td_alloc::string(branch).map_err(oom)?;
-    td_alloc::push_str(&mut text, "'s commit(s) ").map_err(oom)?;
+    let mut text = td_alloc::string_in(admission, branch).map_err(oom)?;
+    td_alloc::push_str_in(admission, &mut text, "'s commit(s) ").map_err(oom)?;
     for (n, id) in ids.iter().enumerate() {
         if n > 0 {
-            td_alloc::push_str(&mut text, ", ").map_err(oom)?;
+            td_alloc::push_str_in(admission, &mut text, ", ").map_err(oom)?;
         }
-        td_alloc::push_str(&mut text, id).map_err(oom)?;
+        td_alloc::push_str_in(admission, &mut text, id).map_err(oom)?;
     }
-    td_alloc::push_str(
+    td_alloc::push_str_in(
+        admission,
         &mut text,
         " carry a message that is not UTF-8 or declares another encoding, which \
          td's git cannot convert — reword them as UTF-8",
@@ -444,7 +454,10 @@ fn pin(
     }
     let refused = git.non_utf8_messages(&range)?;
     if !refused.is_empty() {
-        return Ok(Err(blocked(log, non_utf8_refusal(branch, &refused)?)));
+        return Ok(Err(blocked(
+            log,
+            non_utf8_refusal(git.admission(), branch, &refused)?,
+        )));
     }
     let noun = match mode {
         Mode::Squash => "squash",

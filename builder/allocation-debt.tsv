@@ -3486,9 +3486,9 @@ td-remote/src/ssh.rs	allocating-conversion	3
 td-remote/src/ssh.rs	allocation-macro	4
 td-review/src/app.rs	allocating-constructor	1
 td-review/src/app.rs	allocating-conversion	30
-td-review/src/app.rs	allocation-macro	90
+td-review/src/app.rs	allocation-macro	88
 td-review/src/app.rs	heap-owner	2
-td-review/src/app.rs	unchecked-growth-or-clone	73
+td-review/src/app.rs	unchecked-growth-or-clone	71
 td-review/src/chooser.rs	allocating-constructor	3
 td-review/src/chooser.rs	allocating-conversion	16
 td-review/src/chooser.rs	allocation-macro	5

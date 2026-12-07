@@ -178,8 +178,14 @@ const CONTINUED: &str = "\u{21aa} ";
 /// of a long line rather than clipping it at the window's edge. Tabs are
 /// expanded first, as `sanitize` expands them. Only the rows asked for are
 /// made: a pane over a long diff wraps the screenful it shows.
-pub fn wrap_window(lines: &[Line], cols: usize, first: usize, count: usize) -> Vec<Line> {
-    let mut out = Vec::with_capacity(count.min(lines.len()));
+pub fn wrap_window<'a>(
+    lines: impl IntoIterator<Item = &'a Line>,
+    cols: usize,
+    first: usize,
+    count: usize,
+) -> Vec<Line> {
+    let lines = lines.into_iter();
+    let mut out = Vec::with_capacity(count.min(lines.size_hint().0));
     let mut at = 0usize;
     for line in lines {
         if out.len() >= count {
@@ -211,8 +217,8 @@ pub fn wrap(lines: &[Line], cols: usize) -> Vec<Line> {
 }
 
 /// How many rows `wrap_window` lays `lines` out on, counted, not made.
-pub fn wrapped_len(lines: &[Line], cols: usize) -> usize {
-    lines.iter().fold(0usize, |rows, line| {
+pub fn wrapped_len<'a>(lines: impl IntoIterator<Item = &'a Line>, cols: usize) -> usize {
+    lines.into_iter().fold(0usize, |rows, line| {
         rows.saturating_add(rows_of(line, cols))
     })
 }

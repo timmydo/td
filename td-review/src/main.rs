@@ -316,7 +316,7 @@ fn run(args: Args) -> io::Result<ExitCode> {
 
 fn list_branches(git: &Git, base: &str) -> io::Result<()> {
     // Pin the counts, record scan and trial merges to the same base.
-    let base_oid = git.base_oid(base).ok();
+    let base_oid = git.optional_base_oid(base)?;
     let base_tree = base_oid.as_deref().and_then(|oid| git.base_tree(oid).ok());
     let branches = git.branches(base, base_oid.as_deref())?;
     let now = now_unix();
@@ -329,7 +329,7 @@ fn list_branches(git: &Git, base: &str) -> io::Result<()> {
         // `ok` in one of them. Per ROW rather than per run, so the listing
         // still streams: the merge behind each is a process, and a run of them
         // up front is a silent pause before the first line.
-        let ready = app::readiness_of(git, base_oid.as_deref(), &b.commit, b.counts);
+        let ready = app::readiness_of(git, base_oid.as_deref(), &b.commit, b.counts)?;
         let prospect = git.prospect_of(base_tree.as_ref(), &b.commit, b.nothing_ahead());
         // Refnames and subjects are untrusted; --list prints straight to a
         // terminal, so neutralise them here as the window's frame does.
@@ -353,7 +353,7 @@ fn list_branches(git: &Git, base: &str) -> io::Result<()> {
 }
 
 fn cleanup_branches(git: &Git, base: &str, yes: bool) -> io::Result<ExitCode> {
-    let plan = cleanup::plan(&td_alloc::Alloc::UNLIMITED, git, base, now_unix())?;
+    let plan = cleanup::plan(git.admission(), git, base, now_unix())?;
     let mut out = io::stdout().lock();
     let mut code = ExitCode::SUCCESS;
     for warning in &plan.warnings {
