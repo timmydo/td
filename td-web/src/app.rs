@@ -730,8 +730,12 @@ impl fmt::Display for ShownAddress<'_> {
     }
 }
 
-fn said(text: fmt::Arguments<'_>) -> Option<String> {
-    td_alloc::format(text).ok()
+fn copy_url(admission: &impl td_alloc::Reservations, url: &Url) -> Option<Url> {
+    url.copy_with(|len| {
+        let mut buffer = String::new();
+        td_alloc::reserve_string_in(admission, &mut buffer, len).ok()?;
+        Some(buffer)
+    })
 }
 
 /// `url` as the status row names what a save took: without its scheme,
@@ -754,7 +758,7 @@ fn short(url: &Url) -> impl fmt::Display + '_ {
 }
 
 fn status_message(
-    admission: &td_alloc::Alloc,
+    admission: &impl td_alloc::Reservations,
     detail: fmt::Arguments<'_>,
     fallback: &'static str,
 ) -> Cow<'static, str> {
@@ -1050,13 +1054,14 @@ impl App {
                 }
             }
             Reference::Other { scheme } => {
-                self.message = Some(
-                    format!(
+                self.message = Some(status_message(
+                    self.renderer.budget(),
+                    format_args!(
                         "td-web does not open {} addresses",
                         document::visible(&scheme)
-                    )
-                    .into(),
-                );
+                    ),
+                    "td-web does not open this address scheme",
+                ));
             }
         }
     }
@@ -1124,6 +1129,31 @@ impl App {
             refused(self, url, fragment, top);
             return;
         }
+        let budget = self.renderer.budget();
+        let prepare = || {
+            let renderer = self.renderer.try_clone().ok()?;
+            let sheets = Sheets {
+                fetcher: Arc::clone(&self.fetcher),
+                cookies: self.cookies.try_clone().ok()?,
+                context,
+                slots: self.slots.try_clone().ok()?,
+                wait: self.style_wait,
+            };
+            let target = copy_url(budget, &url)?;
+            let named = fragment
+                .as_deref()
+                .map(|name| td_alloc::string_in(budget, name))
+                .transpose()
+                .ok()?;
+            Some((renderer, sheets, target, named))
+        };
+        let Some((renderer, sheets, target, named)) = prepare() else {
+            self.message = Some(Cow::Borrowed(
+                "the page could not be started: memory exhausted",
+            ));
+            refused(self, url, fragment, top);
+            return;
+        };
         let (send, answer) = mpsc::channel();
         let (asked, room) = mpsc::channel();
         let (released, given) = mpsc::channel();
@@ -1134,26 +1164,6 @@ impl App {
             released: given,
             styles: styling,
         };
-        let (Ok(renderer), Ok(slots), Ok(cookies)) = (
-            self.renderer.try_clone(),
-            self.slots.try_clone(),
-            self.cookies.try_clone(),
-        ) else {
-            self.message = said(format_args!(
-                "the page could not be started: memory exhausted"
-            ))
-            .map(Cow::Owned);
-            refused(self, url, fragment, top);
-            return;
-        };
-        let sheets = Sheets {
-            fetcher: Arc::clone(&self.fetcher),
-            cookies,
-            context,
-            slots,
-            wait: self.style_wait,
-        };
-        let (target, named) = (url.clone(), fragment.clone());
         let stopped = Arc::new(AtomicBool::new(false));
         let told = Arc::clone(&stopped);
         // A navigation is laid out with the page's own styles, before
@@ -1165,19 +1175,21 @@ impl App {
         };
         self.workers.fetch_add(1, Ordering::SeqCst);
         let worker = Worker(Arc::clone(&self.workers));
-        let spawned = std::thread::Builder::new()
-            .name("td-web fetch".into())
-            .spawn(move || {
-                let _worker = worker;
-                let arrival = arrive(&sheets, &renderer, target, named, want, &told, &channels);
-                // An answer the window no longer takes is let go on the
-                // render thread.
-                if let Err(mpsc::SendError(Some((doc, _)))) = channels.send.send(arrival) {
-                    renderer.let_go(Dropped::Document(doc));
-                }
-            });
+        let spawned = subresource::fetch_thread(budget, "td-web fetch").spawn(move || {
+            let _worker = worker;
+            let arrival = arrive(&sheets, &renderer, target, named, want, &told, &channels);
+            // An answer the window no longer takes is let go on the
+            // render thread.
+            if let Err(mpsc::SendError(Some((doc, _)))) = channels.send.send(arrival) {
+                renderer.let_go(Dropped::Document(doc));
+            }
+        });
         if let Err(why) = spawned {
-            self.message = Some(format!("the page could not be fetched: {why}").into());
+            self.message = Some(status_message(
+                budget,
+                format_args!("the page could not be fetched: {why}"),
+                "the page could not be fetched",
+            ));
             refused(self, url, fragment, top);
             return;
         }
@@ -1679,11 +1691,7 @@ impl App {
                 return;
             }
         };
-        let Some(url) = url.copy_with(|len| {
-            let mut buffer = String::new();
-            td_alloc::reserve_string_in(&admission, &mut buffer, len).ok()?;
-            Some(buffer)
-        }) else {
+        let Some(url) = copy_url(&admission, url) else {
             self.message = Some(Cow::Borrowed("not saved: no memory"));
             return;
         };
@@ -2122,7 +2130,11 @@ impl App {
         match self.link_target(link) {
             Some(Ok(reference)) => self.follow(reference, Chooser::Page),
             Some(Err(why)) => {
-                self.message = Some(format!("the link is not followed: {why}").into())
+                self.message = Some(status_message(
+                    self.renderer.budget(),
+                    format_args!("the link is not followed: {why}"),
+                    "the link is not followed",
+                ))
             }
             None => {}
         }
@@ -2172,8 +2184,11 @@ impl App {
         match target {
             Some(Ok(reference)) => self.follow(reference, Chooser::Page),
             Some(Err(why)) => {
-                self.message =
-                    said(format_args!("the picture is not opened: {why}")).map(Cow::Owned)
+                self.message = Some(status_message(
+                    self.renderer.budget(),
+                    format_args!("the picture is not opened: {why}"),
+                    "the picture is not opened",
+                ))
             }
             None => {}
         }
@@ -3898,21 +3913,41 @@ impl App {
     }
 }
 
+#[derive(Debug)]
+pub enum RunError {
+    Control {
+        path: PathBuf,
+        cause: std::io::Error,
+    },
+    Window(String),
+}
+
+impl fmt::Display for RunError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Control { path, cause } => {
+                write!(f, "control socket {}: {cause}", path.display())
+            }
+            Self::Window(message) => f.write_str(message),
+        }
+    }
+}
+
 /// The window on the display, on `start` if given, serving td-ui's seam on
 /// a private socket at `control` if given. The socket is bound before the
 /// display is connected, so a bad path fails before a window appears.
-pub fn run(start: Option<String>, control: Option<PathBuf>) -> Result<(), String> {
-    let control = match control {
-        Some(path) => Some(
+pub fn run(start: Option<String>, control: Option<PathBuf>) -> Result<(), RunError> {
+    let control = control
+        .map(|path| {
             Socket::bind(&path)
                 .and_then(Control::start)
-                .map_err(|why| {
-                    td_alloc::format(format_args!("control socket {}: {why}", path.display()))
-                        .unwrap_or_default()
-                })?,
-        ),
-        None => None,
-    };
+                .map_err(|cause| RunError::Control { path, cause })
+        })
+        .transpose()?;
+    run_window(start, control).map_err(RunError::Window)
+}
+
+fn run_window(start: Option<String>, control: Option<Control<Payload>>) -> Result<(), String> {
     let endpoint = td_ui::wayland::endpoint(
         std::env::var_os("WAYLAND_SOCKET"),
         std::env::var_os("WAYLAND_DISPLAY"),
@@ -4368,6 +4403,139 @@ mod tests {
         idle(&app);
         assert_eq!(app.title(), "A - td-web");
         assert_eq!(history(&app), (vec![], vec![]));
+    }
+
+    #[test]
+    fn browser_diagnostic_for_a_refused_navigation_keeps_the_restored_entry() {
+        let worker = fetch::tests::observe_worker(204, |fetcher| {
+            let root = crate::memory::scoped_test_root().unwrap();
+            let renderer = Renderer::with_budget(&root, None).unwrap();
+            let mut app = App::with_renderer(fetcher.clone(), surface(800), renderer).unwrap();
+            let entry = Entry {
+                url: Url::parse("https://example.org/a").unwrap(),
+                fragment: Some("here".into()),
+                top: Some(Anchor {
+                    place: Place::default(),
+                    dy: 12.0,
+                }),
+            };
+            // The host, origin, path and fragment each need one buffer.
+            for attempts in 0..=4 {
+                app.message = None;
+                td_alloc::with_reservation_limit(attempts, || {
+                    app.load_restoring(entry.clone(), Motion::Reload, true, Context::SameSite);
+                });
+                if attempts < 4 {
+                    assert!(app.loading.is_none());
+                    assert_eq!(app.current.held.take().as_ref(), Some(&entry));
+                    assert!(matches!(
+                        app.message,
+                        Some(Cow::Borrowed(
+                            "the page could not be started: memory exhausted"
+                        ))
+                    ));
+                    assert_eq!(app.workers.load(Ordering::SeqCst), 0);
+                } else {
+                    assert!(app.loading.is_some());
+                    settle(&mut app);
+                    assert_eq!(app.current.fragment, entry.fragment);
+                }
+            }
+        });
+        assert_eq!(worker.name(), None);
+        let worker = fetch::tests::observe_worker(204, |fetcher| {
+            let mut app = app_over(fetcher.clone());
+            td_alloc::with_reservation_limit(0, || app.open("https://example.org/a#here"));
+            settle(&mut app);
+            assert_eq!(app.current.fragment.as_deref(), Some("here"));
+        });
+        assert_eq!(worker.name(), Some("td-web fetch"));
+    }
+
+    #[test]
+    fn browser_diagnostic_for_a_refused_replacement_keeps_the_pending_fetch() {
+        let (gate, release) = gate(site(), &["https://example.org/a"]);
+        let root = crate::memory::scoped_test_root().unwrap();
+        let renderer = Renderer::with_budget(&root, None).unwrap();
+        let mut app = App::with_renderer(gate.clone(), surface(800), renderer).unwrap();
+        app.open("https://example.org/a");
+        wait(&mut app, |_| out(&gate) == 1);
+        td_alloc::with_reservation_limit(0, || app.open("https://example.org/b"));
+        assert!(matches!(
+            app.message,
+            Some(Cow::Borrowed(
+                "the page could not be started: memory exhausted"
+            ))
+        ));
+        assert_eq!(app.workers.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            app.loading.as_ref().unwrap().url.text(),
+            "https://example.org/a"
+        );
+        release.send(()).unwrap();
+        settle(&mut app);
+        idle(&app);
+        assert_eq!(started(&gate), ["https://example.org/a"]);
+        assert_eq!(app.title(), "A - td-web");
+    }
+
+    #[test]
+    fn browser_diagnostics_for_invalid_targets_follow_the_page_root() {
+        let root = crate::memory::root(8192).unwrap();
+        let renderer = Renderer::with_budget(&root, None).unwrap();
+        let table = Table::default().page(
+            "https://example.org/p",
+            "text/html",
+            "<img src='http://[bad'><a href='http://[bad'>bad</a><a href='mailto:x'>mail</a>",
+        );
+        let mut app = App::with_renderer(Arc::new(table), surface(800), renderer).unwrap();
+        typed(&mut app, "example.org/p");
+        pictured(&mut app);
+        idle(&app);
+        let image = laid(&app).tree().pictures()[0];
+        td_alloc::with_reservation_limit(0, || {
+            app.follow_src(image);
+            assert!(app.status_text().starts_with("the picture is not opened: "));
+            app.follow_link(0);
+            assert!(app.status_text().starts_with("the link is not followed: "));
+            app.follow_link(1);
+            assert_eq!(app.status_text(), "td-web does not open mailto addresses");
+        });
+        while td_alloc::Reservations::admit_allocation(&root).is_ok() {}
+        app.follow_src(image);
+        assert!(matches!(
+            app.message,
+            Some(Cow::Borrowed("the picture is not opened"))
+        ));
+        app.follow_link(0);
+        assert!(matches!(
+            app.message,
+            Some(Cow::Borrowed("the link is not followed"))
+        ));
+        app.follow_link(1);
+        assert!(matches!(
+            app.message,
+            Some(Cow::Borrowed("td-web does not open this address scheme"))
+        ));
+        app.open("https://example.org/next#here");
+        assert!(matches!(
+            app.message,
+            Some(Cow::Borrowed(
+                "the page could not be started: memory exhausted"
+            ))
+        ));
+        assert_eq!(app.workers.load(Ordering::SeqCst), 0);
+        assert!(app.loading.is_none());
+        assert!(app.back.is_empty());
+    }
+
+    #[test]
+    fn browser_diagnostic_for_a_control_socket_keeps_its_path_and_cause() {
+        let error =
+            td_alloc::with_reservation_limit(0, || run(None, Some("relative".into()))).unwrap_err();
+        assert!(error
+            .to_string()
+            .starts_with("control socket relative: control socket needs an absolute"));
     }
 
     #[test]

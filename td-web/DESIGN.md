@@ -813,7 +813,10 @@ thread's too (§10, "Relayout"). A stopped fetch runs on until the
 service answers or times out, so td-web keeps at most `MAX_WORKERS` (4)
 fetches out, stopped ones included, a save among them (§5), and asks
 the person to wait past that; a navigation overtaken by another is
-stopped. The history keeps at most 100 pages each way, each at its
+stopped. Before replacing a navigation, the window uses the page root's
+reservation allowance to copy the new worker's URL and fragment. Refusal
+leaves the current navigation running and retains any entry waiting to be
+restored. The history keeps at most 100 pages each way, each at its
 top's place (§10, "The top's place"), and moves only when a page
 arrives: a step back or forward that is stopped, refused or overtaken
 leaves it as it was. A relayout keeps the text at the top, as shown
@@ -1773,8 +1776,9 @@ answered and the thread ends, whether or not anyone still waits for the
 answer. A sheet's body stays on its fetch thread until it is handed to
 the render thread with its slot, and one no longer waited for is
 dropped there, as a stopped navigation's is. Naming a fetch thread uses
-the page root's reservation allowance for a sheet and the pictures term's
-allowance for a picture. A fetch runs unnamed if that reservation fails.
+the page root's reservation allowance for a navigation or sheet and the
+pictures term's allowance for a picture. A fetch runs unnamed if that
+reservation fails.
 
 A sheet's answer, whether it came or was refused, holds its slot until
 its page takes it, so a page never has more answers waiting than its
