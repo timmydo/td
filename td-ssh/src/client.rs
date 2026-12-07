@@ -100,7 +100,7 @@ fn text_argument(arg: &OsString) -> Result<&str> {
         .ok_or_else(|| Error::refused(format!("argument is not UTF-8: {arg:?}")))
 }
 
-pub fn parse_args(args: &[OsString]) -> Result<Parsed> {
+pub fn parse_args(admission: &td_alloc::Alloc, args: &[OsString]) -> Result<Parsed> {
     let mut invocation = Invocation::default();
     let mut index = 0usize;
     let mut destination: Option<String> = None;
@@ -138,13 +138,15 @@ pub fn parse_args(args: &[OsString]) -> Result<Parsed> {
                 } else {
                     attached
                 };
-                apply_value_flag(flag, value, &mut invocation)?;
+                apply_value_flag(admission, flag, value, &mut invocation)?;
                 break;
             }
             match flag {
                 '4' => invocation.ipv6 = Some(false),
                 '6' => invocation.ipv6 = Some(true),
-                'a' => invocation.options.apply_option("ForwardAgent=no")?,
+                'a' => invocation
+                    .options
+                    .apply_option(admission, "ForwardAgent=no")?,
                 'G' => invocation.dump_config = true,
                 'n' => invocation.stdin_null = true,
                 'N' => invocation.no_session = true,
@@ -188,7 +190,12 @@ fn place_positional<'a>(
     Ok(())
 }
 
-fn apply_value_flag(flag: char, value: &str, invocation: &mut Invocation) -> Result<()> {
+fn apply_value_flag(
+    admission: &td_alloc::Alloc,
+    flag: char,
+    value: &str,
+    invocation: &mut Invocation,
+) -> Result<()> {
     match flag {
         'F' => invocation.config_file = Some(PathBuf::from(value)),
         'i' => invocation.identity_args.push(value.to_string()),
@@ -200,7 +207,7 @@ fn apply_value_flag(flag: char, value: &str, invocation: &mut Invocation) -> Res
                 .user
                 .get_or_insert_with(|| value.to_string());
         }
-        'o' => invocation.options.apply_option(value)?,
+        'o' => invocation.options.apply_option(admission, value)?,
         'p' => {
             if invocation.options.port.is_none() {
                 invocation.options.port = Some(
@@ -398,7 +405,11 @@ fn other_key_warning(path: &Path, name: &str, other: &known_hosts::OtherKey) -> 
 }
 
 impl HostCheck {
-    fn preferred_host_algorithms(&self, enabled: &[&'static str]) -> Result<Vec<&'static str>> {
+    fn preferred_host_algorithms<'a>(
+        &self,
+        storage: &'a mut [&'static str; crate::signature::AVAILABLE.len()],
+        enabled: &[&'static str],
+    ) -> Result<&'a [&'static str]> {
         let mut pinned = [false; crate::signature::AVAILABLE.len()];
         for path in self.user_files.iter().chain(&self.global_files) {
             let bytes = read_known_hosts(path)?;
@@ -408,17 +419,19 @@ impl HostCheck {
                 }
             }
         }
-        let mut ordered = td_alloc::with_capacity(enabled.len())
-            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        let mut ordered = storage.iter_mut();
         for preferred in [true, false] {
             for (&name, found) in enabled.iter().zip(pinned) {
                 if found == preferred {
-                    td_alloc::push(&mut ordered, name)
-                        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                    if let Some(slot) = ordered.next() {
+                        *slot = name;
+                    }
                 }
             }
         }
-        Ok(ordered)
+        Ok(storage
+            .get(..enabled.len().min(storage.len()))
+            .unwrap_or_default())
     }
 
     /// The verdict across every file, and a warning for each pin in a key type
@@ -1796,6 +1809,7 @@ fn local_identity(
 /// `-F FILE` alone, `-F none` for nothing at all, else the user's then the
 /// system's file.
 fn read_configuration(
+    admission: &td_alloc::Alloc,
     options: &mut Options,
     config_file: Option<&Path>,
     host: &str,
@@ -1803,15 +1817,15 @@ fn read_configuration(
 ) -> Result<()> {
     match config_file {
         Some(path) if path.as_os_str() == "none" => Ok(()),
-        Some(path) => options.read_file(path, host, Origin::Given),
+        Some(path) => options.read_file(admission, path, host, Origin::Given),
         None => {
             let user_config = home.join(".ssh/config");
             if user_config.exists() {
-                options.read_file(&user_config, host, Origin::User)?;
+                options.read_file(admission, &user_config, host, Origin::User)?;
             }
             let system = Path::new("/etc/ssh/ssh_config");
             if system.exists() {
-                options.read_file(system, host, Origin::Given)?;
+                options.read_file(admission, system, host, Origin::Given)?;
             }
             Ok(())
         }
@@ -1821,18 +1835,68 @@ fn read_configuration(
 /// The files a `UserKnownHostsFile` or `GlobalKnownHostsFile` names. `none` is
 /// no file, so nothing is read or recorded, not a file called `none`.
 fn known_hosts_files(
+    admission: &td_alloc::Alloc,
     configured: Option<&Vec<String>>,
-    defaults: &[&Path],
+    defaults: &[&str],
     expand: impl Fn(&str) -> Result<PathBuf>,
 ) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
     match configured {
-        Some(files) => files
-            .iter()
-            .filter(|file| !file.eq_ignore_ascii_case("none"))
-            .map(|file| expand(file))
-            .collect(),
-        None => Ok(defaults.iter().map(|path| path.to_path_buf()).collect()),
+        Some(files) => {
+            let files = || files.iter().filter(|f| !f.eq_ignore_ascii_case("none"));
+            td_alloc::reserve_vec_exact(admission, &mut paths, files().count())?;
+            for file in files() {
+                td_alloc::push_in(admission, &mut paths, expand(file)?)?;
+            }
+        }
+        None => {
+            td_alloc::reserve_vec_exact(admission, &mut paths, defaults.len())?;
+            for path in defaults {
+                td_alloc::push_in(admission, &mut paths, expand(path)?)?;
+            }
+        }
     }
+    Ok(paths)
+}
+
+fn identity_paths(
+    admission: &td_alloc::Alloc,
+    identity_args: &[String],
+    options: &Options,
+    expand: impl Fn(&str) -> Result<PathBuf>,
+) -> Result<Vec<PathBuf>> {
+    let mut identity_paths: Vec<PathBuf> = Vec::new();
+    let configured = || {
+        identity_args
+            .iter()
+            .chain(&options.identity_files)
+            .filter(|value| !value.eq_ignore_ascii_case("none"))
+    };
+    td_alloc::reserve_vec_exact(admission, &mut identity_paths, configured().count())?;
+    for value in configured() {
+        td_alloc::push_in(admission, &mut identity_paths, expand(value)?)?;
+    }
+    let explicit_identities = !identity_paths.is_empty()
+        || options
+            .identity_files
+            .iter()
+            .any(|value| value.eq_ignore_ascii_case("none"));
+    if !explicit_identities {
+        let enabled = options
+            .pubkey_algorithms
+            .as_deref()
+            .unwrap_or(crate::signature::ALGORITHMS);
+        td_alloc::reserve_vec_exact(admission, &mut identity_paths, enabled.len())?;
+        for &algorithm in enabled {
+            let path = match algorithm {
+                crate::signature::HYBRID => "~/.ssh/id_mldsa87_p384",
+                crate::signature::ED448 => "~/.ssh/id_mldsa87_ed448",
+                _ => "~/.ssh/id_ed25519",
+            };
+            td_alloc::push_in(admission, &mut identity_paths, expand(path)?)?;
+        }
+    }
+    Ok(identity_paths)
 }
 
 /// A connection through authentication, ready for the session stage.
@@ -1845,6 +1909,7 @@ struct Established {
 
 fn establish(
     stream: TcpStream,
+    admission: &td_alloc::Alloc,
     mut env: ClientEnv,
     algorithms: Vec<&'static str>,
     login: &Login<'_>,
@@ -1861,7 +1926,7 @@ fn establish(
         .logger
         .debug(&format!("Remote protocol version: {server_version}"));
     let mut kex = Kex::new(Role::Client, IDENTIFICATION, &server_version, algorithms);
-    kex.set_host_algorithms(host_algorithms)?;
+    kex.set_host_algorithms(admission, host_algorithms)?;
     let mut reader = PacketReader::new(stream);
     let mut writer = PacketWriter::new(write_half);
     let session_id = conn::initial_kex(&mut reader, &mut writer, &mut kex, &mut env)?;
@@ -1899,7 +1964,7 @@ fn check_command_length(command: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub fn run(mut invocation: Invocation) -> Result<i32> {
+pub fn run(admission: &td_alloc::Alloc, mut invocation: Invocation) -> Result<i32> {
     if let Some(command) = &invocation.command {
         check_command_length(command)?;
     }
@@ -1912,6 +1977,7 @@ pub fn run(mut invocation: Invocation) -> Result<i32> {
     let local_name = local_user.as_deref().unwrap_or_default().to_string();
     let mut options = std::mem::take(&mut invocation.options);
     read_configuration(
+        admission,
         &mut options,
         invocation.config_file.as_deref(),
         &original_host,
@@ -1952,52 +2018,18 @@ pub fn run(mut invocation: Invocation) -> Result<i32> {
         )
     };
     let user_files = known_hosts_files(
+        admission,
         options.user_known_hosts.as_ref(),
-        &[
-            home.join(".ssh/known_hosts").as_path(),
-            home.join(".ssh/known_hosts2").as_path(),
-        ],
+        &["~/.ssh/known_hosts", "~/.ssh/known_hosts2"],
         expand,
     )?;
     let global_files = known_hosts_files(
+        admission,
         options.global_known_hosts.as_ref(),
-        &[
-            Path::new("/etc/ssh/ssh_known_hosts"),
-            Path::new("/etc/ssh/ssh_known_hosts2"),
-        ],
+        &["/etc/ssh/ssh_known_hosts", "/etc/ssh/ssh_known_hosts2"],
         expand,
     )?;
-    let mut identity_paths: Vec<PathBuf> = Vec::new();
-    for value in invocation
-        .identity_args
-        .iter()
-        .chain(&options.identity_files)
-    {
-        if value.eq_ignore_ascii_case("none") {
-            continue;
-        }
-        identity_paths.push(expand(value)?);
-    }
-    let explicit_identities = !identity_paths.is_empty()
-        || options
-            .identity_files
-            .iter()
-            .any(|value| value.eq_ignore_ascii_case("none"));
-    if !explicit_identities {
-        for &algorithm in options
-            .pubkey_algorithms
-            .as_deref()
-            .unwrap_or(crate::signature::ALGORITHMS)
-        {
-            let path = match algorithm {
-                crate::signature::HYBRID => ".ssh/id_mldsa87_p384",
-                crate::signature::ED448 => ".ssh/id_mldsa87_ed448",
-                _ => ".ssh/id_ed25519",
-            };
-            td_alloc::push(&mut identity_paths, home.join(path))
-                .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
-        }
-    }
+    let identity_paths = identity_paths(admission, &invocation.identity_args, &options, expand)?;
     let identities: Vec<Identity> = identity_paths
         .iter()
         .filter_map(|path| load_identity(path, &logger))
@@ -2043,12 +2075,11 @@ pub fn run(mut invocation: Invocation) -> Result<i32> {
         .host_algorithms
         .as_deref()
         .unwrap_or(crate::signature::ALGORITHMS);
-    let preferred;
+    let mut preferred = [""; crate::signature::AVAILABLE.len()];
     let host_algorithms = if options.explicit_host_order {
         configured
     } else {
-        preferred = check.preferred_host_algorithms(configured)?;
-        &preferred
+        check.preferred_host_algorithms(&mut preferred, configured)?
     };
     let env = ClientEnv {
         random: RandomSource(File::open("/dev/random")?),
@@ -2062,23 +2093,30 @@ pub fn run(mut invocation: Invocation) -> Result<i32> {
         batch,
         logger: &logger,
     };
-    let algorithms = options.kex.clone().unwrap_or_else(|| DEFAULT_KEX.to_vec());
+    let algorithms = match options.kex.take() {
+        Some(names) => names,
+        None => td_alloc::copy_vec(admission, DEFAULT_KEX)?,
+    };
     let limits = SetupLimits {
         clock,
         auth_read: auth_read_limit(&options),
     };
-    let established =
-        establish(stream, env, algorithms, &login, host_algorithms, limits).map_err(|error| {
-            match error {
-                Error::Refused(text) if text.starts_with("Permission denied") => {
-                    Error::Refused(format!("{user}@{host}: {text}"))
-                }
-                error if is_timeout(&error) => {
-                    Error::Refused(timeout_message(&invocation.destination))
-                }
-                other => other,
-            }
-        })?;
+    let established = establish(
+        stream,
+        admission,
+        env,
+        algorithms,
+        &login,
+        host_algorithms,
+        limits,
+    )
+    .map_err(|error| match error {
+        Error::Refused(text) if text.starts_with("Permission denied") => {
+            Error::Refused(format!("{user}@{host}: {text}"))
+        }
+        error if is_timeout(&error) => Error::Refused(timeout_message(&invocation.destination)),
+        other => other,
+    })?;
     logger.debug("Authenticated.");
     // The private keys have done all they will this connection.
     drop(identities);
@@ -2595,12 +2633,14 @@ mod tests {
     /// How long a test waits for what should end at once; a hang is a failure.
     const LIMIT: Duration = Duration::from_secs(20);
 
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
     fn strings(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
     }
 
     fn parsed(args: &[&str]) -> Invocation {
-        match parse_args(&strings(args)).unwrap() {
+        match parse_args(&UNLIMITED, &strings(args)).unwrap() {
             Parsed::Run(invocation) => *invocation,
             Parsed::PrintAndExit(_) => panic!("expected a run"),
         }
@@ -2610,6 +2650,43 @@ mod tests {
         Logger {
             level: LogLevel::Quiet,
         }
+    }
+
+    #[test]
+    fn command_line_and_config_share_the_algorithm_allowance() {
+        let args = strings(&["-o", "HostKeyAlgorithms=ssh-ed25519", "h"]);
+        td_alloc::with_reservation_limit(0, || {
+            for attempts in 0..=2 {
+                let admission = td_alloc::Alloc::new(attempts);
+                let parsed = parse_args(&admission, &args);
+                if attempts == 0 {
+                    assert!(
+                        matches!(parsed, Err(Error::Io(e)) if e.kind() == io::ErrorKind::OutOfMemory)
+                    );
+                    continue;
+                }
+                let Parsed::Run(mut invocation) = parsed.unwrap() else {
+                    panic!("expected an invocation");
+                };
+                let options = &mut invocation.options;
+                let result = options.read_text(
+                    &admission,
+                    "PubkeyAcceptedAlgorithms ssh-ed25519",
+                    "h",
+                    "config",
+                );
+                if attempts == 1 {
+                    assert!(
+                        matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::OutOfMemory)
+                    );
+                    assert!(options.pubkey_algorithms.is_none());
+                } else {
+                    result.unwrap();
+                    assert_eq!(options.host_algorithms, options.pubkey_algorithms);
+                    options.validate().unwrap();
+                }
+            }
+        });
     }
 
     #[test]
@@ -2662,7 +2739,7 @@ mod tests {
             assert_eq!(invocation.options.user.as_deref(), user, "{args:?}");
             assert_eq!(invocation.options.port, port, "{args:?}");
         }
-        assert!(parse_args(&["-p".into(), "bad".into(), "h".into()]).is_err());
+        assert!(parse_args(&UNLIMITED, &["-p".into(), "bad".into(), "h".into()]).is_err());
     }
 
     /// The exception, as stock: the last `-F`.
@@ -2685,14 +2762,14 @@ mod tests {
         let mut args = strings(&["h"]);
         args.push(bytes(b"\xff\xfe"));
         args.push(bytes(b"-\xc3"));
-        let Parsed::Run(invocation) = parse_args(&args).unwrap() else {
+        let Parsed::Run(invocation) = parse_args(&UNLIMITED, &args).unwrap() else {
             panic!("expected a run");
         };
         assert_eq!(invocation.command.as_deref(), Some(&b"\xff\xfe -\xc3"[..]));
         // After `--`, likewise.
         let mut args = strings(&["--", "h"]);
         args.push(bytes(b"\xff"));
-        let Parsed::Run(invocation) = parse_args(&args).unwrap() else {
+        let Parsed::Run(invocation) = parse_args(&UNLIMITED, &args).unwrap() else {
             panic!("expected a run");
         };
         assert_eq!(invocation.command.as_deref(), Some(&b"\xff"[..]));
@@ -2702,7 +2779,7 @@ mod tests {
             vec![bytes(b"-p\xff"), bytes(b"h")],
             vec![OsString::from("-l"), bytes(b"\xff"), OsString::from("h")],
         ] {
-            let error = parse_args(&raw).err().unwrap().to_string();
+            let error = parse_args(&UNLIMITED, &raw).err().unwrap().to_string();
             assert!(error.contains("not UTF-8"), "{error}");
         }
     }
@@ -2722,7 +2799,7 @@ mod tests {
         for flag in [
             "-L", "-R", "-D", "-A", "-J", "-W", "-X", "-Y", "-C", "-Q", "-k", "-e", "-Z",
         ] {
-            let error = parse_args(&strings(&[flag, "h"]))
+            let error = parse_args(&UNLIMITED, &strings(&[flag, "h"]))
                 .err()
                 .unwrap()
                 .to_string();
@@ -2738,10 +2815,10 @@ mod tests {
         let mut invocation = parsed(&["-a", "h"]);
         invocation
             .options
-            .read_text("ForwardAgent yes\n", "h", "test")
+            .read_text(&UNLIMITED, "ForwardAgent yes\n", "h", "test")
             .unwrap();
         assert!(Options::default()
-            .read_text("ForwardAgent yes\n", "h", "test")
+            .read_text(&UNLIMITED, "ForwardAgent yes\n", "h", "test")
             .is_err());
     }
 
@@ -2751,7 +2828,7 @@ mod tests {
             let mut invocation = parsed(args);
             invocation
                 .options
-                .read_text(&format!("RequestTTY {request}\n"), "h", "test")
+                .read_text(&UNLIMITED, &format!("RequestTTY {request}\n"), "h", "test")
                 .unwrap();
             decide_tty(&invocation, &invocation.options, false).request
         };
@@ -2764,7 +2841,7 @@ mod tests {
     #[test]
     fn no_port_is_zero_on_the_command_line_or_in_a_url() {
         for args in [&["-p", "0", "h"][..], &["-p0", "h"], &["-o", "Port=0", "h"]] {
-            assert!(parse_args(&strings(args)).is_err(), "{args:?}");
+            assert!(parse_args(&UNLIMITED, &strings(args)).is_err(), "{args:?}");
         }
         assert!(parse_destination("ssh://h:0").is_err());
         assert_eq!(parse_destination("ssh://h:1").unwrap().2, Some(1));
@@ -2805,7 +2882,9 @@ mod tests {
         );
         // A HostName reaches the lookup too.
         let mut options = Options::default();
-        options.apply_option("HostName %h.Other.EXAMPLE").unwrap();
+        options
+            .apply_option(&UNLIMITED, "HostName %h.Other.EXAMPLE")
+            .unwrap();
         assert_eq!(target_host(&options, &host), "host.example.other.example");
     }
 
@@ -3005,13 +3084,19 @@ mod tests {
         fs::write(&path, &line).unwrap();
         assert_eq!(
             check
-                .preferred_host_algorithms(crate::signature::ALGORITHMS)
+                .preferred_host_algorithms(
+                    &mut [""; crate::signature::AVAILABLE.len()],
+                    crate::signature::ALGORITHMS
+                )
                 .unwrap(),
             [crate::signature::HYBRID, HOST_KEY_ALGORITHM]
         );
         assert_eq!(
             check
-                .preferred_host_algorithms(crate::signature::AVAILABLE)
+                .preferred_host_algorithms(
+                    &mut [""; crate::signature::AVAILABLE.len()],
+                    crate::signature::AVAILABLE
+                )
                 .unwrap(),
             [
                 crate::signature::HYBRID,
@@ -3033,7 +3118,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             check
-                .preferred_host_algorithms(crate::signature::AVAILABLE)
+                .preferred_host_algorithms(
+                    &mut [""; crate::signature::AVAILABLE.len()],
+                    crate::signature::AVAILABLE
+                )
                 .unwrap(),
             [
                 crate::signature::ED448,
@@ -3043,14 +3131,20 @@ mod tests {
         );
         assert_eq!(
             check
-                .preferred_host_algorithms(crate::signature::ALGORITHMS)
+                .preferred_host_algorithms(
+                    &mut [""; crate::signature::AVAILABLE.len()],
+                    crate::signature::ALGORITHMS
+                )
                 .unwrap(),
             crate::signature::ALGORITHMS
         );
         fs::write(&path, format!("@revoked {line}")).unwrap();
         assert_eq!(
             check
-                .preferred_host_algorithms(crate::signature::ALGORITHMS)
+                .preferred_host_algorithms(
+                    &mut [""; crate::signature::AVAILABLE.len()],
+                    crate::signature::ALGORITHMS
+                )
                 .unwrap(),
             crate::signature::ALGORITHMS
         );
@@ -3089,10 +3183,56 @@ mod tests {
     }
 
     #[test]
+    fn path_lists_reserve_before_expanding_names() {
+        let calls = std::cell::Cell::new(0);
+        let expand = |name: &str| {
+            calls.set(calls.get() + 1);
+            Ok(PathBuf::from(name))
+        };
+        let explicit = vec!["one".into(), "none".into(), "two".into()];
+        let options = Options::default();
+        td_alloc::with_reservation_limit(0, || {
+            for files in [Some(&explicit), None] {
+                let defaults = ["one", "two"];
+                let before = calls.get();
+                let refused = known_hosts_files(&td_alloc::Alloc::new(0), files, &defaults, expand);
+                assert!(
+                    matches!(refused, Err(Error::Io(e)) if e.kind() == io::ErrorKind::OutOfMemory)
+                );
+                assert_eq!(calls.get(), before);
+                for ad in [&td_alloc::Alloc::new(1), &UNLIMITED] {
+                    assert_eq!(
+                        known_hosts_files(ad, files, &defaults, expand).unwrap(),
+                        [Path::new("one"), Path::new("two")]
+                    );
+                }
+            }
+            for args in [explicit.as_slice(), &[]] {
+                let before = calls.get();
+                assert!(identity_paths(&td_alloc::Alloc::new(0), args, &options, expand).is_err());
+                assert_eq!(calls.get(), before);
+                let paths =
+                    identity_paths(&td_alloc::Alloc::new(1), args, &options, expand).unwrap();
+                if args.is_empty() {
+                    assert_eq!(
+                        paths,
+                        [
+                            Path::new("~/.ssh/id_ed25519"),
+                            Path::new("~/.ssh/id_mldsa87_p384")
+                        ]
+                    );
+                } else {
+                    assert_eq!(paths, [Path::new("one"), Path::new("two")]);
+                }
+            }
+        });
+    }
+
+    #[test]
     fn none_means_no_file_and_dev_null_stays_a_file() {
-        let default = [Path::new("/default")];
+        let default = ["/default"];
         let files = |configured: Option<Vec<String>>| {
-            known_hosts_files(configured.as_ref(), &default, |value| {
+            known_hosts_files(&UNLIMITED, configured.as_ref(), &default, |value| {
                 Ok(PathBuf::from(value))
             })
             .unwrap()
@@ -3276,22 +3416,29 @@ mod tests {
         let dir = td_fs::TempDir::new("td-ssh-config").unwrap();
         let home = dir.path();
         let mut options = Options::default();
-        read_configuration(&mut options, Some(Path::new("none")), "h", home).unwrap();
-        assert!(read_configuration(&mut options, Some(Path::new("absent")), "h", home).is_err());
+        read_configuration(&UNLIMITED, &mut options, Some(Path::new("none")), "h", home).unwrap();
+        assert!(read_configuration(
+            &UNLIMITED,
+            &mut options,
+            Some(Path::new("absent")),
+            "h",
+            home
+        )
+        .is_err());
         let config = dir.path().join(".ssh/config");
         fs::create_dir(dir.path().join(".ssh")).unwrap();
         fs::write(&config, "Port 7\n").unwrap();
         fs::set_permissions(&config, fs::Permissions::from_mode(0o666)).unwrap();
         // `-F none` leaves the same file unread.
-        read_configuration(&mut options, Some(Path::new("none")), "h", home).unwrap();
+        read_configuration(&UNLIMITED, &mut options, Some(Path::new("none")), "h", home).unwrap();
         assert_eq!(options.port, None);
-        let error = read_configuration(&mut options, None, "h", home)
+        let error = read_configuration(&UNLIMITED, &mut options, None, "h", home)
             .err()
             .unwrap()
             .to_string();
         assert!(error.contains("Bad owner or permissions on"), "{error}");
         // The same file named by `-F` is the caller's own choice.
-        read_configuration(&mut options, Some(&config), "h", home).unwrap();
+        read_configuration(&UNLIMITED, &mut options, Some(&config), "h", home).unwrap();
         assert_eq!(options.port, Some(7));
     }
 
@@ -3300,7 +3447,7 @@ mod tests {
         let options = |args: &[&str]| {
             let mut options = Options::default();
             for arg in args {
-                options.apply_option(arg).unwrap();
+                options.apply_option(&UNLIMITED, arg).unwrap();
             }
             options
         };
@@ -3329,8 +3476,12 @@ mod tests {
         // Accepted and never read.
         let _peer = listener.accept().unwrap();
         let mut options = Options::default();
-        options.apply_option("ServerAliveInterval=1").unwrap();
-        options.apply_option("ServerAliveCountMax=1").unwrap();
+        options
+            .apply_option(&UNLIMITED, "ServerAliveInterval=1")
+            .unwrap();
+        options
+            .apply_option(&UNLIMITED, "ServerAliveCountMax=1")
+            .unwrap();
         apply_socket_limits(&stream, &options).unwrap();
         let mut writer = PacketWriter::new(stream);
         let piece = vec![0u8; 32 * 1024];
@@ -4093,7 +4244,9 @@ mod tests {
         });
         let stream = TcpStream::connect(address).unwrap();
         let mut options = Options::default();
-        options.apply_option("ConnectTimeout=1").unwrap();
+        options
+            .apply_option(&UNLIMITED, "ConnectTimeout=1")
+            .unwrap();
         apply_socket_limits(&stream, &options).unwrap();
         let start = Instant::now();
         let error = within_limit(move || {
@@ -4112,6 +4265,7 @@ mod tests {
             };
             establish(
                 stream,
+                &UNLIMITED,
                 client_env(),
                 DEFAULT_KEX.to_vec(),
                 &login,
@@ -4144,10 +4298,16 @@ mod tests {
     fn authentication_reads_under_the_keepalive_bound_else_connect_timeout() {
         let mut options = Options::default();
         assert_eq!(auth_read_limit(&options), None);
-        options.apply_option("ConnectTimeout=7").unwrap();
+        options
+            .apply_option(&UNLIMITED, "ConnectTimeout=7")
+            .unwrap();
         assert_eq!(auth_read_limit(&options), Some(Duration::from_secs(7)));
-        options.apply_option("ServerAliveInterval=2").unwrap();
-        options.apply_option("ServerAliveCountMax=3").unwrap();
+        options
+            .apply_option(&UNLIMITED, "ServerAliveInterval=2")
+            .unwrap();
+        options
+            .apply_option(&UNLIMITED, "ServerAliveCountMax=3")
+            .unwrap();
         assert_eq!(auth_read_limit(&options), keepalive_limit(&options));
         assert!(keepalive_limit(&options).is_some());
     }
@@ -4156,11 +4316,16 @@ mod tests {
     fn every_session_has_a_write_limit_and_keepalive_only_shortens_it() {
         let mut options = Options::default();
         assert_eq!(session_write_limit(&options), SESSION_WRITE_LIMIT);
-        options.apply_option("ServerAliveInterval=2").unwrap();
-        options.apply_option("ServerAliveCountMax=1").unwrap();
+        options
+            .apply_option(&UNLIMITED, "ServerAliveInterval=2")
+            .unwrap();
+        options
+            .apply_option(&UNLIMITED, "ServerAliveCountMax=1")
+            .unwrap();
         assert_eq!(session_write_limit(&options), Duration::from_secs(2));
         let mut long = Options::default();
-        long.apply_option("ServerAliveInterval=3000").unwrap();
+        long.apply_option(&UNLIMITED, "ServerAliveInterval=3000")
+            .unwrap();
         assert_eq!(session_write_limit(&long), SESSION_WRITE_LIMIT);
     }
 
@@ -4217,6 +4382,7 @@ mod tests {
         };
         establish(
             stream,
+            &UNLIMITED,
             client_env(),
             DEFAULT_KEX.to_vec(),
             &login,
@@ -4581,6 +4747,7 @@ mod tests {
         };
         let established = establish(
             stream,
+            &UNLIMITED,
             client_env(),
             DEFAULT_KEX.to_vec(),
             &login,
@@ -4651,6 +4818,7 @@ mod tests {
             };
             let result = establish(
                 stream,
+                &UNLIMITED,
                 client_env(),
                 DEFAULT_KEX.to_vec(),
                 &login,
@@ -4689,7 +4857,9 @@ mod tests {
             });
             let stream = TcpStream::connect(address).unwrap();
             let mut options = Options::default();
-            options.apply_option("ConnectTimeout=1").unwrap();
+            options
+                .apply_option(&UNLIMITED, "ConnectTimeout=1")
+                .unwrap();
             apply_socket_limits(&stream, &options).unwrap();
             let error = within_limit(move || {
                 let identities = test_identity();
@@ -4707,6 +4877,7 @@ mod tests {
                 };
                 establish(
                     stream,
+                    &UNLIMITED,
                     client_env(),
                     DEFAULT_KEX.to_vec(),
                     &login,

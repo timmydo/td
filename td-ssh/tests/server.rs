@@ -405,7 +405,7 @@ fn composite_login(key_type: &str, algorithm: &'static str, enabled_by_default: 
         &client.server_version,
         client.session_id,
     );
-    rekey.set_host_algorithms(&[algorithm]).unwrap();
+    rekey.set_host_algorithms(&UNLIMITED, &[algorithm]).unwrap();
     let mut env = ClientEnv(RandomSource(fs::File::open("/dev/urandom").unwrap()));
     assert_eq!(
         conn::initial_kex(&mut client.reader, &mut client.writer, &mut rekey, &mut env).unwrap(),
@@ -959,7 +959,7 @@ impl RawClient {
             &server_version,
             DEFAULT_KEX.to_vec(),
         );
-        engine.set_host_algorithms(algorithms).unwrap();
+        engine.set_host_algorithms(&UNLIMITED, algorithms).unwrap();
         let writer_half = stream.try_clone().unwrap();
         let mut reader = PacketReader::new(stream);
         let mut writer = PacketWriter::new(writer_half);
@@ -1750,3 +1750,5 @@ fn keygen_writes_a_key_at_a_path_that_is_not_utf8() {
     assert_eq!(status.code(), Some(0));
     assert!(path.exists());
 }
+
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;

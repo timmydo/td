@@ -255,7 +255,11 @@ impl Kex {
     }
 
     /// Sets the client's ordered, explicitly enabled host key algorithms.
-    pub fn set_host_algorithms(&mut self, names: &[&'static str]) -> Result<()> {
+    pub fn set_host_algorithms(
+        &mut self,
+        admission: &td_alloc::Alloc,
+        names: &[&'static str],
+    ) -> Result<()> {
         if names.is_empty()
             || names
                 .iter()
@@ -263,10 +267,14 @@ impl Kex {
         {
             return Err(Error::refused("unsupported host key algorithm list"));
         }
-        self.host_algorithms = std::borrow::Cow::Owned(
-            td_alloc::copy(names)
-                .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?,
-        );
+        use crate::signature::{single, ALGORITHMS, AVAILABLE};
+        use std::borrow::Cow;
+        self.host_algorithms = match names {
+            [one] => Cow::Borrowed(single(one)),
+            names if names == ALGORITHMS => Cow::Borrowed(ALGORITHMS),
+            names if names == AVAILABLE => Cow::Borrowed(AVAILABLE),
+            names => Cow::Owned(td_alloc::copy_vec(admission, names)?),
+        };
         Ok(())
     }
 
@@ -908,6 +916,25 @@ pub fn ed25519_signature_blob(signature: &[u8; 64]) -> Result<Vec<u8>> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::unreachable)]
     use super::*;
+
+    #[test]
+    fn setting_a_custom_host_order_preserves_the_previous_order_on_refusal() {
+        use crate::signature::{ALGORITHMS, ED448, HYBRID};
+        let mut kex = Kex::new(Role::Client, "client", "server", vec![]);
+        let reversed = [HYBRID, HOST_KEY_ALGORITHM];
+        let zero = td_alloc::Alloc::new(0);
+        td_alloc::with_reservation_limit(0, || {
+            kex.set_host_algorithms(&zero, ALGORITHMS).unwrap();
+            kex.set_host_algorithms(&zero, &[ED448]).unwrap();
+            assert!(
+                matches!(kex.set_host_algorithms(&zero, &reversed), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory)
+            );
+            assert_eq!(kex.host_algorithms.as_ref(), &[ED448]);
+            kex.set_host_algorithms(&td_alloc::Alloc::new(1), &reversed)
+                .unwrap();
+            assert_eq!(kex.host_algorithms.as_ref(), reversed);
+        });
+    }
 
     struct TestEnv {
         counter: u8,

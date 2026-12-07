@@ -49,6 +49,12 @@ impl fmt::Display for Error {
     }
 }
 
+impl From<td_alloc::Error> for Error {
+    fn from(_: td_alloc::Error) -> Self {
+        Self::Io(io::ErrorKind::OutOfMemory.into())
+    }
+}
+
 impl From<io::Error> for Error {
     fn from(error: io::Error) -> Self {
         Self::Io(error)

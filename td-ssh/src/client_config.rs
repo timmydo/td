@@ -69,9 +69,8 @@ pub struct Options {
     /// The first forwarding asked for, with where: there is none to give, which is
     /// what `ClearAllForwardings yes` asks for whichever line it stands on.
     forwarding: Option<String>,
-    /// Algorithm keywords that came up empty, reported once validated: the
-    /// first obtained value decides, as it does for everything else.
-    empty_algorithms: Vec<&'static str>,
+    /// First empty algorithm keyword, reported during validation.
+    empty_algorithm: Option<&'static str>,
     pub host_algorithms: Option<Vec<&'static str>>,
     pub explicit_host_order: bool,
     cipher_set: bool,
@@ -211,45 +210,55 @@ fn set<T>(slot: &mut Option<T>, value: impl FnOnce() -> Result<T>) -> Result<()>
 }
 
 /// `+`/`^` keep the compiled set, `-` subtracts, a plain list intersects.
-/// Returns the compiled names kept, in the compiled order.
-fn filter_algorithms(value: &str, compiled: &[&'static str]) -> Vec<&'static str> {
-    if value.starts_with('+') || value.starts_with('^') {
-        return compiled.to_vec();
+fn keeps_algorithm(value: &str, name: &str) -> bool {
+    if value.starts_with(['+', '^']) {
+        return true;
     }
     if let Some(removed) = value.strip_prefix('-') {
-        return compiled
-            .iter()
-            .filter(|name| !removed.split(',').any(|pattern| glob(pattern, name)))
-            .copied()
-            .collect();
+        return !removed.split(',').any(|pattern| glob(pattern, name));
     }
-    compiled
-        .iter()
-        .filter(|name| value.split(',').any(|pattern| glob(pattern, name)))
-        .copied()
-        .collect()
+    value.split(',').any(|pattern| glob(pattern, name))
 }
 
-fn signature_algorithms(value: &str) -> Result<Vec<&'static str>> {
+fn filter_algorithms(
+    admission: &td_alloc::Alloc,
+    value: &str,
+    compiled: &[&'static str],
+) -> Result<Vec<&'static str>> {
+    let names = || {
+        compiled
+            .iter()
+            .copied()
+            .filter(|name| keeps_algorithm(value, name))
+    };
+    let mut kept = td_alloc::with_capacity_in(admission, names().count())?;
+    for name in names() {
+        td_alloc::push_in(admission, &mut kept, name)?;
+    }
+    Ok(kept)
+}
+
+fn signature_algorithms(admission: &td_alloc::Alloc, value: &str) -> Result<Vec<&'static str>> {
     use crate::signature::{ALGORITHMS, AVAILABLE};
     let (modifier, patterns) = match value.as_bytes().first() {
         Some(b'+' | b'-' | b'^') => value.split_at(1),
         _ => ("", value),
     };
     let position = |name: &str| patterns.split(',').position(|pattern| glob(pattern, name));
-    let mut kept = td_alloc::with_capacity(AVAILABLE.len())
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
-    for &name in AVAILABLE {
-        let matched = position(name).is_some();
-        let default = ALGORITHMS.contains(&name);
-        if match modifier {
-            "-" => default && !matched,
-            "+" | "^" => default || matched,
-            _ => matched,
-        } {
-            td_alloc::push(&mut kept, name)
-                .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
-        }
+    let names = || {
+        AVAILABLE.iter().copied().filter(|name| {
+            let matched = position(name).is_some();
+            let default = ALGORITHMS.contains(name);
+            match modifier {
+                "-" => default && !matched,
+                "+" | "^" => default || matched,
+                _ => matched,
+            }
+        })
+    };
+    let mut kept = td_alloc::with_capacity_in(admission, names().count())?;
+    for name in names() {
+        td_alloc::push_in(admission, &mut kept, name)?;
     }
     if matches!(modifier, "" | "^") {
         kept.sort_unstable_by_key(|name| {
@@ -328,19 +337,24 @@ fn first_word(value: &str) -> String {
 
 impl Options {
     /// Applies a command-line `-o Keyword=value` or `Keyword value`.
-    pub fn apply_option(&mut self, text: &str) -> Result<()> {
+    pub fn apply_option(&mut self, admission: &td_alloc::Alloc, text: &str) -> Result<()> {
         let (keyword, value) = split_line(text)
             .ok_or_else(|| Error::refused(format!("bad configuration option: {text}")))?;
         match keyword.as_str() {
             "host" | "match" | "include" => Err(Error::refused(format!(
                 "{keyword} is not valid on the command line"
             ))),
-            _ => self.apply_keyword(&keyword, &value),
+            _ => self.apply_keyword(admission, &keyword, &value),
         }
     }
 
     /// One keyword from any source. See the classes in DESIGN.md section 6.
-    pub fn apply_keyword(&mut self, keyword: &str, value: &str) -> Result<()> {
+    pub fn apply_keyword(
+        &mut self,
+        admission: &td_alloc::Alloc,
+        keyword: &str,
+        value: &str,
+    ) -> Result<()> {
         let word = first_word(value);
         match keyword {
             "hostname" => set(&mut self.hostname, || Ok(word.clone())),
@@ -409,9 +423,9 @@ impl Options {
             "kexalgorithms" => {
                 let first = self.kex.is_none();
                 if first {
-                    let kept = filter_algorithms(&word, DEFAULT_KEX);
+                    let kept = filter_algorithms(admission, &word, DEFAULT_KEX)?;
                     if kept.is_empty() {
-                        self.empty_algorithms.push("KexAlgorithms");
+                        self.empty_algorithm.get_or_insert("KexAlgorithms");
                     }
                     self.kex = Some(kept);
                 }
@@ -424,13 +438,12 @@ impl Options {
                     (&mut self.pubkey_algorithms, "PubkeyAcceptedAlgorithms")
                 };
                 if slot.is_none() {
-                    let kept = signature_algorithms(&word)?;
+                    let kept = signature_algorithms(admission, &word)?;
                     if keyword == "hostkeyalgorithms" {
                         self.explicit_host_order = !word.starts_with(['+', '-']);
                     }
                     if kept.is_empty() {
-                        td_alloc::push(&mut self.empty_algorithms, name)
-                            .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
+                        self.empty_algorithm.get_or_insert(name);
                     }
                     *slot = Some(kept);
                 }
@@ -492,15 +505,15 @@ impl Options {
     ) {
         if !*flag(self) {
             *flag(self) = true;
-            if filter_algorithms(value, &[compiled]).is_empty() {
-                self.empty_algorithms.push(name);
+            if !keeps_algorithm(value, compiled) {
+                self.empty_algorithm.get_or_insert(name);
             }
         }
     }
 
     /// Judges the effective values once every source has been read.
     pub fn validate(&self) -> Result<()> {
-        if let Some(name) = self.empty_algorithms.first() {
+        if let Some(name) = self.empty_algorithm {
             return Err(Error::refused(format!(
                 "{name}: no algorithm td-ssh supports remains"
             )));
@@ -520,7 +533,13 @@ impl Options {
     }
 
     /// Reads one configuration file, following `Host`.
-    pub fn read_file(&mut self, path: &Path, host: &str, origin: Origin) -> Result<()> {
+    pub fn read_file(
+        &mut self,
+        admission: &td_alloc::Alloc,
+        path: &Path,
+        host: &str,
+        origin: Origin,
+    ) -> Result<()> {
         let cannot_open =
             |error| Error::refused(format!("Can't open config {}: {error}", path.display()));
         let file = std::fs::File::open(path).map_err(cannot_open)?;
@@ -538,18 +557,26 @@ impl Options {
         }
         let mut text = String::new();
         (&file).read_to_string(&mut text).map_err(cannot_open)?;
-        self.read_text(&text, host, &path.display().to_string())
+        self.read_text(admission, &text, host, &path.display().to_string())
     }
 
     /// Exposed so tests read text without touching the filesystem.
-    pub fn read_text(&mut self, text: &str, host: &str, source: &str) -> Result<()> {
+    pub fn read_text(
+        &mut self,
+        admission: &td_alloc::Alloc,
+        text: &str,
+        host: &str,
+        source: &str,
+    ) -> Result<()> {
         let mut active = true;
         for (index, line) in text.lines().enumerate() {
             let Some((keyword, value)) = split_line(line) else {
                 continue;
             };
-            let located =
-                |error: Error| Error::refused(format!("{source} line {}: {error}", index + 1));
+            let located = |error: Error| match error {
+                Error::Io(ref cause) if cause.kind() == std::io::ErrorKind::OutOfMemory => error,
+                error => Error::refused(format!("{source} line {}: {error}", index + 1)),
+            };
             match keyword.as_str() {
                 "host" => active = host_matches(&value, host),
                 // Each changes what the lines around it mean, so `IgnoreUnknown` and an
@@ -560,7 +587,9 @@ impl Options {
                         "{keyword} is not supported by td-ssh"
                     ))))
                 }
-                _ if active => self.apply_keyword(&keyword, &value).map_err(located)?,
+                _ if active => self
+                    .apply_keyword(admission, &keyword, &value)
+                    .map_err(located)?,
                 _ => {}
             }
         }
@@ -667,6 +696,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::kex::HOST_KEY_ALGORITHM;
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
     #[test]
     fn rekey_limit_takes_bytes_and_refuses_a_time() {
@@ -689,7 +719,7 @@ mod tests {
 
     fn read(text: &str, host: &str) -> Result<Options> {
         let mut options = Options::default();
-        options.read_text(text, host, "test")?;
+        options.read_text(&UNLIMITED, text, host, "test")?;
         Ok(options)
     }
 
@@ -725,11 +755,13 @@ mod tests {
         let path = dir.path().join("config");
         let mut options = Options::default();
         write_mode(&path, "Port 1\n", 0o600);
-        options.read_file(&path, "h", Origin::User).unwrap();
+        options
+            .read_file(&UNLIMITED, &path, "h", Origin::User)
+            .unwrap();
         assert_eq!(options.port, Some(1));
         write_mode(&path, "Port 2\n", 0o664);
         let error = Options::default()
-            .read_file(&path, "h", Origin::User)
+            .read_file(&UNLIMITED, &path, "h", Origin::User)
             .err()
             .unwrap()
             .to_string();
@@ -739,7 +771,9 @@ mod tests {
         );
         // `-F` and the system file are not held to it.
         let mut options = Options::default();
-        options.read_file(&path, "h", Origin::Given).unwrap();
+        options
+            .read_file(&UNLIMITED, &path, "h", Origin::Given)
+            .unwrap();
         assert_eq!(options.port, Some(2));
     }
 
@@ -814,7 +848,7 @@ mod tests {
             "HostKeyAlias=td-host",
             "SendEnv=GIT_PROTOCOL",
         ] {
-            options.apply_option(option).unwrap();
+            options.apply_option(&UNLIMITED, option).unwrap();
         }
         options.validate().unwrap();
         assert_eq!(
@@ -873,9 +907,11 @@ mod tests {
         assert!(read("IgnoreUnknown ProxyCommand\nProxyCommand x\n", "h").is_err());
         // td-remote's overrides beat the same keyword in a config file.
         let mut options = Options::default();
-        options.apply_option("RemoteCommand=none").unwrap();
         options
-            .read_text("RemoteCommand tmux\n", "h", "test")
+            .apply_option(&UNLIMITED, "RemoteCommand=none")
+            .unwrap();
+        options
+            .read_text(&UNLIMITED, "RemoteCommand tmux\n", "h", "test")
             .unwrap();
         // And the other way about, the first still decides.
         assert!(read("RemoteCommand tmux\nRemoteCommand none\n", "h").is_err());
@@ -926,9 +962,9 @@ mod tests {
         let person = "Host *\n  ForwardAgent yes\n  LocalForward 8080 127.0.0.1:80\n  RemoteForward 9 h:9\n  DynamicForward 1080\n  RequestTTY force\n";
         let mut options = Options::default();
         for option in ["ForwardAgent=no", "ClearAllForwardings=yes"] {
-            options.apply_option(option).unwrap();
+            options.apply_option(&UNLIMITED, option).unwrap();
         }
-        options.read_text(person, "h", "test").unwrap();
+        options.read_text(&UNLIMITED, person, "h", "test").unwrap();
         options.validate().unwrap();
         assert_eq!(options.request_tty, Some(RequestTty::Force));
         // In a file, the clearing may come after what it clears, as in OpenSSH.
@@ -1010,7 +1046,10 @@ mod tests {
             assert!(error.contains("not supported"), "{text}: {error}");
         }
         for option in ["Match=all", "Include=other", "Host=h"] {
-            assert!(Options::default().apply_option(option).is_err(), "{option}");
+            assert!(
+                Options::default().apply_option(&UNLIMITED, option).is_err(),
+                "{option}"
+            );
         }
     }
 
@@ -1022,32 +1061,78 @@ mod tests {
             assert_eq!(parse_port(bad), None, "{bad}");
         }
         assert!(read("Port 0\n", "h").is_err());
-        assert!(Options::default().apply_option("Port=0").is_err());
+        assert!(Options::default()
+            .apply_option(&UNLIMITED, "Port=0")
+            .is_err());
+    }
+
+    #[test]
+    fn files_charge_only_nonempty_algorithm_lists_and_keep_the_first_error() {
+        let dir = td_fs::TempDir::new("td-ssh-configuration-allowance").unwrap();
+        let path = dir.path().join("config");
+        write_mode(&path, "KexAlgorithms +curve25519-sha256\n", 0o600);
+        td_alloc::with_reservation_limit(0, || {
+            let zero = td_alloc::Alloc::new(0);
+            let mut options = Options::default();
+            assert!(
+                matches!(options.read_file(&zero, &path, "h", Origin::Given), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory)
+            );
+            assert!(options.kex.is_none() && options.empty_algorithm.is_none());
+            for admission in [&td_alloc::Alloc::new(1), &UNLIMITED] {
+                let mut options = Options::default();
+                options
+                    .read_file(admission, &path, "h", Origin::Given)
+                    .unwrap();
+                assert_eq!(options.kex.as_deref(), Some(DEFAULT_KEX));
+            }
+            options
+                .read_text(
+                    &zero,
+                    "Ciphers unsupported\nHostKeyAlgorithms unsupported\nKexAlgorithms unsupported",
+                    "h",
+                    "config",
+                )
+                .unwrap();
+            assert_eq!(options.empty_algorithm, Some("Ciphers"));
+            assert!(options
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("Ciphers"));
+        });
     }
 
     #[test]
     fn algorithm_lists_filter_and_empty_refuses() {
         use crate::signature::{ALGORITHMS, AVAILABLE, ED448, HYBRID};
-        assert_eq!(signature_algorithms("+unknown").unwrap(), ALGORITHMS);
-        assert_eq!(signature_algorithms("-ssh-ed25519").unwrap(), [HYBRID]);
         assert_eq!(
-            signature_algorithms("+ssh-mldsa87-ed448").unwrap(),
+            signature_algorithms(&UNLIMITED, "+unknown").unwrap(),
+            ALGORITHMS
+        );
+        assert_eq!(
+            signature_algorithms(&UNLIMITED, "-ssh-ed25519").unwrap(),
+            [HYBRID]
+        );
+        assert_eq!(
+            signature_algorithms(&UNLIMITED, "+ssh-mldsa87-ed448").unwrap(),
             AVAILABLE
         );
         assert_eq!(
-            signature_algorithms("^ssh-mldsa87-ed448").unwrap(),
+            signature_algorithms(&UNLIMITED, "^ssh-mldsa87-ed448").unwrap(),
             [ED448, HOST_KEY_ALGORITHM, HYBRID]
         );
         let mut appended = Options::default();
         appended
-            .apply_keyword("hostkeyalgorithms", "+ssh-mldsa87-ed448")
+            .apply_keyword(&UNLIMITED, "hostkeyalgorithms", "+ssh-mldsa87-ed448")
             .unwrap();
         assert!(!appended.explicit_host_order);
         for value in ["ssh-mldsa87-p384,ssh-ed25519", "^ssh-mldsa87-p384"] {
             let mut options = Options::default();
-            options.apply_keyword("hostkeyalgorithms", value).unwrap();
             options
-                .apply_keyword("pubkeyacceptedalgorithms", value)
+                .apply_keyword(&UNLIMITED, "hostkeyalgorithms", value)
+                .unwrap();
+            options
+                .apply_keyword(&UNLIMITED, "pubkeyacceptedalgorithms", value)
                 .unwrap();
             assert!(options.explicit_host_order);
             assert_eq!(
@@ -1060,11 +1145,11 @@ mod tests {
             );
         }
         assert_eq!(
-            filter_algorithms("+ssh-rsa", &[HOST_KEY_ALGORITHM]),
+            filter_algorithms(&UNLIMITED, "+ssh-rsa", &[HOST_KEY_ALGORITHM]).unwrap(),
             [HOST_KEY_ALGORITHM]
         );
         assert_eq!(
-            filter_algorithms("-curve*", DEFAULT_KEX),
+            filter_algorithms(&UNLIMITED, "-curve*", DEFAULT_KEX).unwrap(),
             [
                 crate::kex::KEX_MLKEM,
                 crate::kex::KEX_SNTRUP,
@@ -1072,7 +1157,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            filter_algorithms("curve25519-sha256", DEFAULT_KEX),
+            filter_algorithms(&UNLIMITED, "curve25519-sha256", DEFAULT_KEX).unwrap(),
             ["curve25519-sha256"]
         );
         for text in [
