@@ -10,6 +10,7 @@ pub struct Target<'a> {
 pub struct Fanout {
     length: u64,
     deliveries: Vec<Delivery>,
+    authentication: Option<crate::sender_authentication::Results>,
 }
 /// A local notice stored instead of the message in an account whose quota
 /// refused it after RCPT.
@@ -43,27 +44,29 @@ impl Fanout {
 /// Targets carry the trusted routing owner's per-account accepted recipients.
 /// The DATA body is parsed and retained once; private receipt metadata is copied.
 pub fn prepare_fanout(
+    admission: &td_alloc::Alloc,
     targets: &[Target<'_>],
     message: &Message<'_>,
     deadline: Instant,
     meter: &mut Meter,
     clock: &RuntimeClock,
 ) -> Result<Fanout, Error> {
-    prepare_observed(targets, message, deadline, meter, clock, None)
+    prepare_observed(admission, targets, message, deadline, meter, clock, None)
 }
 
 pub(crate) fn prepare_observed(
+    admission: &td_alloc::Alloc,
     targets: &[Target<'_>],
     message: &Message<'_>,
     deadline: Instant,
     meter: &mut Meter,
     clock: &RuntimeClock,
-    results: Option<&crate::sender_authentication::Results>,
+    results: Option<crate::sender_authentication::Results>,
 ) -> Result<Fanout, Error> {
     if targets.is_empty() || targets.len() > crate::config::identities::MAX_ACCOUNTS {
         return Err(Error::Capacity);
     }
-    let first = targets.first().ok_or(Error::Integrity)?;
+    let (first, rest) = targets.split_first().ok_or(Error::Integrity)?;
     let mut total = 0usize;
     for (index, target) in targets.iter().enumerate() {
         let binding = target.binding;
@@ -90,10 +93,7 @@ pub(crate) fn prepare_observed(
     }
     // Check the partition rather than trusting equal recipient counts. Repeated
     // RCPT spellings remain legal, so compare sorted multisets including repeats.
-    let mut original = Vec::new();
-    original
-        .try_reserve_exact(total)
-        .map_err(|_| Error::Capacity)?;
+    let mut original = td_alloc::with_capacity_in(admission, total).map_err(|_| Error::Capacity)?;
     for address in message
         .receipt
         .recipients
@@ -102,10 +102,8 @@ pub(crate) fn prepare_observed(
     {
         original.push(address.map_err(|_| Error::Integrity)?);
     }
-    let mut partition = Vec::new();
-    partition
-        .try_reserve_exact(total)
-        .map_err(|_| Error::Capacity)?;
+    let mut partition =
+        td_alloc::with_capacity_in(admission, total).map_err(|_| Error::Capacity)?;
     for target in targets {
         for address in target.recipients.iter().map_err(|_| Error::Integrity)? {
             partition.push(address.map_err(|_| Error::Integrity)?);
@@ -116,31 +114,36 @@ pub(crate) fn prepare_observed(
     if original != partition {
         return Err(Error::Policy);
     }
-    let prepared =
-        super::prepare_observed(first.binding, message, deadline, meter, clock, results)?;
-    let mut deliveries = Vec::new();
-    deliveries
-        .try_reserve_exact(targets.len())
-        .map_err(|_| Error::Capacity)?;
-    let clock = PreparationClock { clock, deadline };
-    for target in targets {
+    super::preparation_time(first.binding, deadline)?;
+    let preparation = PreparationClock { clock, deadline };
+    charge(
+        &preparation,
+        meter,
+        4 * crate::format::MAX_VALUE_BYTES,
+        2 * crate::format::MAX_VALUE_BYTES,
+    )?;
+    input::validate_receipt(message)?;
+    let prepared = super::prepare_observed(
+        admission,
+        first.binding,
+        &message.for_recipients(first.recipients),
+        deadline,
+        meter,
+        clock,
+        results.as_ref(),
+    )?;
+
+    let mut deliveries =
+        td_alloc::with_capacity_in(admission, targets.len()).map_err(|_| Error::Capacity)?;
+    let length = prepared.length();
+    for target in rest {
         charge(
-            &clock,
+            &preparation,
             meter,
             4 * crate::format::MAX_VALUE_BYTES,
             2 * crate::format::MAX_VALUE_BYTES,
         )?;
-        let private = Message {
-            bytes: message.bytes,
-            receipt: crate::format::row::SmtpReceipt {
-                recipients: target.recipients,
-                ..message.receipt
-            },
-            hostname: message.hostname,
-            extended: message.extended,
-            header_bytes: message.header_bytes,
-            received_at: message.received_at,
-        };
+        let private = message.for_recipients(target.recipients);
         deliveries.push(Delivery {
             binding: target.binding.clone(),
             email: prepared.email,
@@ -149,35 +152,32 @@ pub(crate) fn prepare_observed(
             bytes: prepared.bytes.clone(),
             body_digest: prepared.body_digest,
             interpretation: prepared.interpretation.clone(),
-            message_id: copy(&prepared.message_id)?,
-            anchors: prepared.anchors.clone(),
-            provenance: input::provenance(&private, prepared.blob, prepared.new_thread)?,
-            authentication: results
-                .map(crate::sender_authentication::Results::try_copy)
-                .transpose()
-                .map_err(Error::Input)?,
+            identifiers: prepared.identifiers.clone(),
+            provenance: input::provenance(admission, &private)?,
         });
     }
+    td_alloc::push_in(admission, &mut deliveries, prepared).map_err(|_| Error::Capacity)?;
     deliveries.sort_unstable_by_key(|delivery| delivery.binding.account());
     Ok(Fanout {
-        length: prepared.length(),
+        length,
         deliveries,
+        authentication: results,
     })
 }
 
 pub fn publish_fanout(
+    admission: &td_alloc::Alloc,
     request: &Request<'_>,
     deadline: Instant,
     fanout: &Fanout,
 ) -> Result<FanoutOutcome, Error> {
-    let fanout = fanout.clone();
     let attempted = Arc::new(AtomicBool::new(false));
     let marker = attempted.clone();
     let result =
         postgres_probe::with_fanout_client(request, deadline, fanout.count(), move |client| {
             let binding = &fanout.deliveries.first().ok_or(Error::Integrity)?.binding;
             begin(client, binding)?;
-            publish_body(client, &fanout, deadline, &marker)
+            publish_body(admission, client, fanout, deadline, &marker)
         });
     match result {
         Ok(result) => result,
@@ -187,6 +187,7 @@ pub fn publish_fanout(
 }
 
 pub(crate) fn publish_body(
+    admission: &td_alloc::Alloc,
     client: &Client,
     fanout: &Fanout,
     deadline: Instant,
@@ -196,9 +197,7 @@ pub(crate) fn publish_body(
     let selected = client.query_one("SELECT generation,version_id FROM td_mta.config_selection WHERE singleton=true FOR SHARE", &[]).map_err(|_| Error::Database)?;
     let generation = sequence(selected.try_get(0).map_err(|_| Error::Integrity)?)?;
     let version: Option<&[u8]> = selected.try_get(1).map_err(|_| Error::Integrity)?;
-    let mut states = Vec::new();
-    states
-        .try_reserve_exact(fanout.deliveries.len())
+    let mut states = td_alloc::with_capacity_in(admission, fanout.deliveries.len())
         .map_err(|_| Error::Capacity)?;
     // Acquire all account locks before writing any delivery.
     // Preparation sorts the targets, independent of envelope RCPT order.
@@ -217,19 +216,22 @@ pub(crate) fn publish_body(
     {
         return Err(Error::Policy);
     }
-    let mut accounts = Vec::new();
-    accounts
-        .try_reserve_exact(fanout.deliveries.len())
+    let mut accounts = td_alloc::with_capacity_in(admission, fanout.deliveries.len())
         .map_err(|_| Error::Capacity)?;
-    let mut refused =
-        td_alloc::with_capacity(fanout.deliveries.len()).map_err(|_| Error::Capacity)?;
+    let mut refused = Vec::new();
     for (delivery, state) in fanout.deliveries.iter().zip(&states) {
         // The quota charge precedes every write, so a refused account is untouched.
-        match write_delivery(client, delivery, &state.row(), deadline) {
+        match write_delivery(
+            client,
+            delivery,
+            fanout.authentication.as_ref(),
+            &state.row(),
+            deadline,
+        ) {
             Ok(outcome) => accounts.push((delivery.binding.account(), outcome)),
-            Err(Error::Quota) => {
-                td_alloc::push(&mut refused, (delivery, state)).map_err(|_| Error::Capacity)?
-            }
+            Err(Error::Quota) if fanout.count() == 1 => return Err(Error::Quota),
+            Err(Error::Quota) => td_alloc::push_in(admission, &mut refused, (delivery, state))
+                .map_err(|_| Error::Capacity)?,
             Err(error) => return Err(error),
         }
     }
@@ -237,7 +239,8 @@ pub(crate) fn publish_body(
     if accounts.is_empty() {
         return Err(Error::Quota);
     }
-    let mut notices = td_alloc::with_capacity(refused.len()).map_err(|_| Error::Capacity)?;
+    let mut notices =
+        td_alloc::with_capacity_in(admission, refused.len()).map_err(|_| Error::Capacity)?;
     for (delivery, state) in refused {
         let facts = &delivery.provenance;
         let old = sequence(state.try_get(0).map_err(|_| Error::Integrity)?)?;
@@ -245,6 +248,7 @@ pub(crate) fn publish_body(
             return Err(Error::Integrity);
         }
         let (email, new_sequence) = crate::postgres_failure_notice::store_refused(
+            admission,
             client,
             crate::postgres_failure_notice::Refused {
                 binding: &delivery.binding,
@@ -256,7 +260,8 @@ pub(crate) fn publish_body(
             deadline,
         )
         .map_err(notice_error)?;
-        td_alloc::push(
+        td_alloc::push_in(
+            admission,
             &mut notices,
             (
                 delivery.binding.account(),
@@ -372,11 +377,15 @@ pub fn ready_many(
     deadline: Instant,
     bindings: &[&Binding],
 ) -> Result<(), Error> {
-    let values = ready_bindings(bindings)?;
+    let first = *bindings.first().ok_or(Error::Capacity)?;
+    let mut table = [first; crate::config::identities::MAX_ACCOUNTS];
+    let values = table.get_mut(..bindings.len()).ok_or(Error::Capacity)?;
+    values.copy_from_slice(bindings);
+    sort_ready_bindings(values)?;
     let result =
         postgres_probe::with_fanout_client(request, deadline, values.len(), move |client| {
             begin(client, values.first().ok_or(Error::Integrity)?)?;
-            ready_body(client, &values)
+            ready_body(client, values)
         })
         .map_err(Error::Connection)?;
     if Instant::now() >= deadline {
@@ -385,15 +394,11 @@ pub fn ready_many(
     result
 }
 
-pub(crate) fn ready_bindings(bindings: &[&Binding]) -> Result<Vec<Binding>, Error> {
+pub(crate) fn sort_ready_bindings(bindings: &mut [&Binding]) -> Result<(), Error> {
     if bindings.is_empty() || bindings.len() > crate::config::identities::MAX_ACCOUNTS {
         return Err(Error::Capacity);
     }
     let first = bindings.first().ok_or(Error::Integrity)?;
-    let mut values = Vec::new();
-    values
-        .try_reserve_exact(bindings.len())
-        .map_err(|_| Error::Capacity)?;
     for (index, binding) in bindings.iter().enumerate() {
         if !binding.roles().receive()
             || binding.epoch() != first.epoch()
@@ -406,12 +411,11 @@ pub(crate) fn ready_bindings(bindings: &[&Binding]) -> Result<Vec<Binding>, Erro
         {
             return Err(Error::Policy);
         }
-        values.push((*binding).clone());
     }
-    values.sort_unstable_by_key(Binding::account);
-    Ok(values)
+    bindings.sort_unstable_by_key(|binding| binding.account());
+    Ok(())
 }
-pub(crate) fn ready_body(client: &Client, values: &[Binding]) -> Result<(), Error> {
+pub(crate) fn ready_body(client: &Client, values: &[&Binding]) -> Result<(), Error> {
     let first = values.first().ok_or(Error::Integrity)?;
     let selected = client.query_one("SELECT generation,version_id FROM td_mta.config_selection WHERE singleton=true FOR SHARE", &[]).map_err(|_| Error::Database)?;
     let generation = sequence(selected.try_get(0).map_err(|_| Error::Integrity)?)?;

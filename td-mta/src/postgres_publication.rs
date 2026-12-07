@@ -163,14 +163,17 @@ pub(crate) fn write_reserved_blob(
     {
         return Err(Error::Integrity);
     }
-    let mut batch = Vec::new();
-    batch.try_reserve_exact(8).map_err(|_| Error::Capacity)?;
+    let mut slots: [&[u8]; 8] = [&[]; 8];
     for (index, bytes) in value.bytes.chunks(CHUNK * 8).enumerate() {
         if Instant::now() >= deadline {
             return Err(Error::Deadline);
         }
-        batch.clear();
-        batch.extend(bytes.chunks(CHUNK));
+        let chunks = bytes.chunks(CHUNK);
+        let batch = slots.get_mut(..chunks.len()).ok_or(Error::Integrity)?;
+        for (slot, chunk) in batch.iter_mut().zip(chunks) {
+            *slot = chunk;
+        }
+        let batch: &[&[u8]] = batch;
         let ordinal = i64::try_from(index * 8).map_err(|_| Error::Capacity)?;
         if client.execute("INSERT INTO td_mta.blob_chunks SELECT $1,$2,$3+ordinality-1,bytes FROM unnest($4::bytea[]) WITH ORDINALITY chunks(bytes,ordinality)", &[&account, &blob, &ordinal, &batch]).map_err(|_|Error::Database)?!=batch.len() as u64 { return Err(Error::Integrity); }
     }
@@ -197,12 +200,7 @@ pub(crate) fn select_thread(
     fresh: crate::ids::ThreadId,
     old: u64,
 ) -> Result<(crate::ids::ThreadId, bool), Error> {
-    let mut anchors = Vec::new();
-    anchors
-        .try_reserve_exact(requested.len())
-        .map_err(|_| Error::Capacity)?;
-    anchors.extend(requested.iter().map(String::as_str));
-    let rows=client.query("SELECT a.email_id,e.thread_id,a.changed,e.changed,t.changed FROM unnest($2::text[]) WITH ORDINALITY requested(message_id,position) JOIN LATERAL (SELECT email_id,changed FROM td_mta.thread_anchors WHERE account=$1 AND message_id=requested.message_id ORDER BY email_id LIMIT 1) a ON true LEFT JOIN td_mta.emails e ON e.account=$1 AND e.id=a.email_id LEFT JOIN td_mta.threads t ON t.account=e.account AND t.id=e.thread_id ORDER BY requested.position LIMIT 1", &[&account.as_bytes().as_slice(), &anchors]).map_err(|_|Error::Database)?;
+    let rows=client.query("SELECT a.email_id,e.thread_id,a.changed,e.changed,t.changed FROM unnest($2::text[]) WITH ORDINALITY requested(message_id,position) JOIN LATERAL (SELECT email_id,changed FROM td_mta.thread_anchors WHERE account=$1 AND message_id=requested.message_id ORDER BY email_id LIMIT 1) a ON true LEFT JOIN td_mta.emails e ON e.account=$1 AND e.id=a.email_id LEFT JOIN td_mta.threads t ON t.account=e.account AND t.id=e.thread_id ORDER BY requested.position LIMIT 1", &[&account.as_bytes().as_slice(), &requested]).map_err(|_|Error::Database)?;
     let Some(row) = rows.first() else {
         return Ok((fresh, true));
     };

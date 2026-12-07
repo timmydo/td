@@ -74,7 +74,8 @@ fn publish_policy(
     if hash.finish().map_err(|_| Error::Crypto)? != value.body_digest {
         return Err(Error::Invalid);
     }
-    let (anchors, own) = identifiers(bytes, deadline)?;
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let (anchors, own) = identifiers(&admission, bytes, deadline)?;
     let interpretation =
         crate::postgres_mime_evidence::prepare(bytes, &value.body_digest, deadline);
     let bytes = bytes.to_vec();
@@ -238,7 +239,11 @@ fn publish_policy(
     );
     settled(result, &attempted)
 }
-fn identifiers(bytes: &[u8], deadline: Instant) -> Result<(Vec<String>, String), Error> {
+fn identifiers(
+    admission: &td_alloc::Alloc,
+    bytes: &[u8],
+    deadline: Instant,
+) -> Result<(Vec<String>, String), Error> {
     use crate::{
         admission::work::{Charge, Meter},
         clock::RuntimeClock,
@@ -285,6 +290,6 @@ fn identifiers(bytes: &[u8], deadline: Instant) -> Result<(Vec<String>, String),
             .map_err(|_| Error::Capacity)?;
     }
     header
-        .thread_identifiers(&mut work)
+        .thread_identifiers(admission, &mut work)
         .map_err(|_| Error::Invalid)
 }

@@ -60,23 +60,22 @@ pub(crate) fn trace_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-fn copy(value: Option<&str>) -> Result<Option<String>, Error> {
-    value
-        .map(td_alloc::string)
-        .transpose()
-        .map_err(|_| Error::Capacity)
-}
-
 impl Results {
     /// A name the field cannot state withdraws that whole DKIM or DMARC
     /// observation, as an incomplete DKIM report or a DMARC temperror. A
     /// DMARC pass resting on withdrawn DKIM is withdrawn with it.
-    pub(crate) fn new(observed: Observed, ehlo: &str, reverse_path: &str) -> Result<Self, Error> {
-        let spf_domain = copy(
-            spf::mailfrom_identity(ehlo, reverse_path)
-                .map(|(_, domain)| domain)
-                .filter(|domain| trace_name(domain)),
-        )?;
+    pub(crate) fn new(
+        admission: &td_alloc::Alloc,
+        observed: Observed,
+        ehlo: &str,
+        reverse_path: &str,
+    ) -> Result<Self, Error> {
+        let spf_domain = spf::mailfrom_identity(ehlo, reverse_path)
+            .map(|(_, domain)| domain)
+            .filter(|domain| trace_name(domain))
+            .map(|domain| td_alloc::string_in(admission, domain))
+            .transpose()
+            .map_err(|_| Error::Capacity)?;
         let Observed {
             spf,
             mut dkim,
@@ -128,41 +127,6 @@ impl Results {
         .into_iter()
         .flatten()
         .all(trace_name)
-    }
-
-    /// An independent copy for another recipient account's Email.
-    pub(crate) fn try_copy(&self) -> Result<Self, Error> {
-        let mut signatures =
-            td_alloc::with_capacity(self.dkim.signatures.len()).map_err(|_| Error::Capacity)?;
-        for row in &self.dkim.signatures {
-            td_alloc::push(
-                &mut signatures,
-                dkim::SignatureResult {
-                    outcome: row.outcome,
-                    domain: copy(row.domain.as_deref())?,
-                    selector: copy(row.selector.as_deref())?,
-                    algorithm: row.algorithm,
-                    key_bits: row.key_bits,
-                },
-            )
-            .map_err(|_| Error::Capacity)?;
-        }
-        Ok(Self {
-            spf: self.spf,
-            spf_domain: copy(self.spf_domain.as_deref())?,
-            spf_helo: self.spf_helo,
-            dkim: dkim::Report {
-                signatures,
-                incomplete: self.dkim.incomplete,
-            },
-            dmarc: dmarc::Report {
-                outcome: self.dmarc.outcome,
-                author: copy(self.dmarc.author.as_deref())?,
-                policy_domain: copy(self.dmarc.policy_domain.as_deref())?,
-                policy: self.dmarc.policy,
-                aligned: self.dmarc.aligned,
-            },
-        })
     }
 
     /// Write the RFC 8601 field into the preallocated trace.
@@ -349,7 +313,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn copies_are_independent_and_equal() {
+    fn observations_admit_only_the_envelope_domain() {
         let observed = Observed {
             spf: spf::Outcome::Softfail,
             dkim: dkim::Report {
@@ -375,10 +339,18 @@ mod tests {
                 aligned: None,
             },
         };
-        let results = Results::new(observed, "helo.test", "a@Mail.Example.test").unwrap();
+        let results = td_alloc::with_reservation_limit(0, || {
+            Results::new(
+                &td_alloc::Alloc::new(1),
+                observed,
+                "helo.test",
+                "a@Mail.Example.test",
+            )
+        })
+        .unwrap();
         assert_eq!(results.spf_domain.as_deref(), Some("Mail.Example.test"));
-        assert_eq!(results.try_copy().unwrap(), results);
         let null = Results::new(
+            &td_alloc::Alloc::new(1),
             Observed {
                 spf: spf::Outcome::None,
                 dkim: dkim::Report::default(),

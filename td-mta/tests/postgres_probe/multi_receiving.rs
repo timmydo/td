@@ -14,6 +14,7 @@ pub(super) fn exercise(
     request: &td_mta::postgres_probe::Request<'_>,
     profile: &PublishedProfile,
 ) {
+    let admission = td_alloc::Alloc::UNLIMITED;
     let a = AccountId::from_bytes([0xaa; 16]);
     let b = AccountId::from_bytes([0xcc; 16]);
     let mut all = vec![0; 4096];
@@ -48,7 +49,7 @@ pub(super) fn exercise(
         receipt: SmtpReceipt { peer: "192.0.2.1".parse().unwrap(), gateway: None, tls: ReceiptTls::Plain, ehlo: "sender.example.test", reverse_path: "sender@example.test", recipients },
         hostname: "localhost", extended: true, header_bytes: 16384, received_at: 1_700_000_000_000,
     };
-    let prepare = || {
+    let prepare_in = |policy: &td_alloc::Alloc| {
         let cap = Deadline::after(clock.sample().unwrap().monotonic, 10_000).unwrap();
         let mut meter = Meter::new(
             cap,
@@ -59,11 +60,27 @@ pub(super) fn exercise(
                 ..Default::default()
             },
         );
-        receiving::prepare_fanout(&targets, &message, deadline(), &mut meter, &clock).unwrap()
+        receiving::prepare_fanout(policy, &targets, &message, deadline(), &mut meter, &clock)
     };
-    let first = prepare();
+    let prepare = || prepare_in(&admission).unwrap();
+    let first = td_alloc::with_reservation_limit(0, || {
+        for attempts in 0..64 {
+            match prepare_in(&td_alloc::Alloc::new(attempts)) {
+                Ok(fanout) => {
+                    assert!(attempts > 0);
+                    return fanout;
+                }
+                Err(
+                    receiving::Error::Capacity
+                    | receiving::Error::Input(td_mta::ports::Error::Capacity),
+                ) => {}
+                Err(error) => panic!("two-account preparation allowance {attempts}: {error:?}"),
+            }
+        }
+        panic!("two-account preparation never admitted");
+    });
     assert_eq!(first.count(), 2);
-    let left = receiving::publish_fanout(request, deadline(), &first).unwrap();
+    let left = receiving::publish_fanout(&admission, request, deadline(), &first).unwrap();
     assert_eq!(
         left.accounts
             .iter()
@@ -88,7 +105,7 @@ pub(super) fn exercise(
     let fresh = prepare();
     sql(fixture, "UPDATE td_mta.mailboxes SET role=NULL WHERE account=decode(repeat('cc',16),'hex') AND role='inbox'");
     assert_eq!(
-        receiving::publish_fanout(request, deadline(), &fresh),
+        receiving::publish_fanout(&admission, request, deadline(), &fresh),
         Err(receiving::Error::MissingMailbox)
     );
     assert_eq!(sql(fixture, "SELECT count(*) FROM td_mta.emails"), "2");
@@ -115,7 +132,7 @@ pub(super) fn exercise(
     let real_a = fill("aa");
     let real_b = fill("cc");
     assert_eq!(
-        receiving::publish_fanout(request, deadline(), &fresh),
+        receiving::publish_fanout(&admission, request, deadline(), &fresh),
         Err(receiving::Error::Quota)
     );
     assert_eq!(sql(fixture, "SELECT count(*) FROM td_mta.emails"), "2");
@@ -123,7 +140,26 @@ pub(super) fn exercise(
     unfill("aa", real_a);
     // One full account takes a compact local notice; the other the message.
     let partial = prepare();
-    let outcome = receiving::publish_fanout(request, deadline(), &partial).unwrap();
+    let mut limit = 0;
+    let outcome = loop {
+        let result = td_alloc::with_reservation_limit(0, || {
+            receiving::publish_fanout(&td_alloc::Alloc::new(limit), request, deadline(), &partial)
+        });
+        match result {
+            Ok(outcome) => break outcome,
+            Err(
+                receiving::Error::Capacity
+                | receiving::Error::Input(td_mta::ports::Error::Capacity),
+            ) => {
+                assert_eq!(sql(fixture, "SELECT count(*) FROM td_mta.emails"), "2");
+                assert_eq!(sql(fixture, "SELECT string_agg(encode(id,'hex')||':'||encode(sequence,'hex'),',' ORDER BY id) FROM td_mta.accounts"), baseline);
+            }
+            Err(error) => panic!("partial fanout allowance {limit}: {error:?}"),
+        }
+        limit += 1;
+        assert!(limit < 64);
+    };
+    assert!(limit > 0);
     assert_eq!(
         outcome
             .accounts
@@ -155,6 +191,7 @@ pub(super) fn exercise(
     sql(fixture, "CREATE FUNCTION public.delay_multi_receiving() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(4); RETURN NEW; END $$; CREATE CONSTRAINT TRIGGER delay_multi_receiving AFTER INSERT ON td_mta.emails DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.delay_multi_receiving()");
     assert_eq!(
         receiving::publish_fanout(
+            &admission,
             request,
             std::time::Instant::now() + std::time::Duration::from_secs(3),
             &fresh
@@ -189,6 +226,7 @@ pub(super) fn exercise(
         },
     );
     let large = receiving::prepare_fanout(
+        &admission,
         &targets,
         &large,
         std::time::Instant::now() + std::time::Duration::from_secs(10),
@@ -198,6 +236,7 @@ pub(super) fn exercise(
     .unwrap();
     assert_eq!(
         receiving::publish_fanout(
+            &admission,
             request,
             std::time::Instant::now() + std::time::Duration::from_secs(10),
             &large

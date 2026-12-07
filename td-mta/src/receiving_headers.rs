@@ -322,9 +322,13 @@ impl<'a> Headers<'a> {
         }
     }
     /// Shared nearest-first thread evidence from original root headers.
-    pub fn thread_identifiers(&self, work: &mut Work<'_>) -> Result<(Vec<String>, String), Error> {
+    pub fn thread_identifiers(
+        &self,
+        admission: &td_alloc::Alloc,
+        work: &mut Work<'_>,
+    ) -> Result<(Vec<String>, String), Error> {
         let mut anchors = Vec::new();
-        anchors.try_reserve_exact(65).map_err(|_| Error::Capacity)?;
+
         let mut scratch = [0; crate::format::key::MAX_ANCHOR_BYTES];
         for ring in [&self.identifiers.references, &self.identifiers.reply] {
             for index in 0..32 {
@@ -332,7 +336,12 @@ impl<'a> Headers<'a> {
                     break;
                 };
                 if let Some(id) = candidate(&self.source, item, &mut scratch, work)? {
-                    anchors.push(copy_identifier(id, work)?);
+                    td_alloc::push_in(
+                        admission,
+                        &mut anchors,
+                        copy_identifier(admission, id, work)?,
+                    )
+                    .map_err(|_| Error::Capacity)?;
                 }
             }
         }
@@ -341,14 +350,19 @@ impl<'a> Headers<'a> {
             .own
             .map(|item| {
                 candidate(&self.source, item, &mut scratch, work)?
-                    .map(|id| copy_identifier(id, work))
+                    .map(|id| copy_identifier(admission, id, work))
                     .transpose()
             })
             .transpose()?
             .flatten()
             .unwrap_or_default();
         if !own.is_empty() {
-            anchors.push(copy_identifier(&own, work)?);
+            td_alloc::push_in(
+                admission,
+                &mut anchors,
+                copy_identifier(admission, &own, work)?,
+            )
+            .map_err(|_| Error::Capacity)?;
         }
         Ok((anchors, own))
     }
@@ -498,14 +512,18 @@ pub(crate) fn allowance(
 }
 
 pub(crate) fn trace(
+    admission: &td_alloc::Alloc,
     receipt: &SmtpReceipt<'_>,
     hostname: &str,
     extended: bool,
     email: EmailId,
     utc_ms: i64,
-    maximum: usize,
     results: Option<&crate::sender_authentication::Results>,
 ) -> Result<String, ports::Error> {
+    if results.is_some() && receipt.gateway.is_some() {
+        return Err(ports::Error::Invalid);
+    }
+    let maximum = allowance(hostname, results)?;
     let date = td_civil::unix_to_civil_utc_checked(utc_ms.div_euclid(1000))
         .ok_or(ports::Error::Invalid)?;
     if !(1900..=9999).contains(&date.year) {
@@ -532,15 +550,11 @@ pub(crate) fn trace(
         ReceiptTls::Tls13 => " (TLSv1.3)",
     };
     let mut output = String::new();
-    output
-        .try_reserve_exact(maximum)
+    td_alloc::reserve_string_in(admission, &mut output, maximum)
         .map_err(|_| ports::Error::Capacity)?;
     write!(output, "Return-Path: <{}>\r\n", receipt.reverse_path)
         .map_err(|_| ports::Error::Capacity)?;
     if let Some(results) = results {
-        if receipt.gateway.is_some() {
-            return Err(ports::Error::Invalid);
-        }
         results.write_field(&mut output, hostname)?;
     }
     write!(output, "Received: from {} (", receipt.ehlo).map_err(|_| ports::Error::Capacity)?;
@@ -557,7 +571,11 @@ pub(crate) fn trace(
     Ok(output)
 }
 
-fn copy_identifier(id: &str, work: &mut Work<'_>) -> Result<String, Error> {
+fn copy_identifier(
+    admission: &td_alloc::Alloc,
+    id: &str,
+    work: &mut Work<'_>,
+) -> Result<String, Error> {
     let now = work.tick()?;
     work.meter
         .charge(
@@ -576,11 +594,7 @@ fn copy_identifier(id: &str, work: &mut Work<'_>) -> Result<String, Error> {
                 Error::Capacity
             }
         })?;
-    let mut copy = String::new();
-    copy.try_reserve_exact(id.len())
-        .map_err(|_| Error::Capacity)?;
-    copy.push_str(id);
-    Ok(copy)
+    td_alloc::string_in(admission, id).map_err(|_| Error::Capacity)
 }
 
 #[cfg(test)]
@@ -607,10 +621,32 @@ mod authentication_tests {
     }
 
     fn results(spf: Outcome, dkim: dkim::Report, dmarc: dmarc::Report, reverse: &str) -> Results {
-        Results::new(Observed { spf, dkim, dmarc }, "sender.test", reverse).unwrap()
+        Results::new(
+            &td_alloc::Alloc::new(1),
+            Observed { spf, dkim, dmarc },
+            "sender.test",
+            reverse,
+        )
+        .unwrap()
     }
 
     fn render(
+        host: &str,
+        reverse_path: &str,
+        gateway: Option<&str>,
+        results: Option<&Results>,
+    ) -> Result<String, Error> {
+        render_in(
+            &td_alloc::Alloc::new(1),
+            host,
+            reverse_path,
+            gateway,
+            results,
+        )
+    }
+
+    fn render_in(
+        admission: &td_alloc::Alloc,
         host: &str,
         reverse_path: &str,
         gateway: Option<&str>,
@@ -626,12 +662,12 @@ mod authentication_tests {
             recipients: ReceiptRecipients::encode(&["owner@example.test"], &mut encoded).unwrap(),
         };
         trace(
+            admission,
             &receipt,
             host,
             true,
             EmailId::from_bytes([1; 16]),
             0,
-            allowance(host, results)?,
             results,
         )
     }
@@ -654,9 +690,40 @@ mod authentication_tests {
     }
 
     #[test]
+    fn observation_copies_the_spf_identity_under_the_delivery_allowance() {
+        let observe = |limit| {
+            Results::new(
+                &td_alloc::Alloc::new(limit),
+                Observed {
+                    spf: Outcome::Pass,
+                    dkim: unsigned(),
+                    dmarc: dmarc::Report::unavailable(),
+                },
+                "sender.test",
+                "",
+            )
+        };
+        td_alloc::with_reservation_limit(0, || {
+            assert!(matches!(observe(0), Err(Error::Capacity)));
+            assert!(observe(1).is_ok());
+        });
+    }
+
+    #[test]
     fn authentication_results_sits_between_return_path_and_received() {
         let none = results(Outcome::None, unsigned(), dmarc::Report::unavailable(), "");
-        let trace = render(HOST, "", None, Some(&none)).unwrap();
+        let trace = td_alloc::with_reservation_limit(0, || {
+            let empty = td_alloc::Alloc::new(0);
+            assert_eq!(
+                render_in(&empty, HOST, "", Some("gateway"), Some(&none)),
+                Err(Error::Invalid)
+            );
+            assert_eq!(
+                render_in(&empty, HOST, "", None, Some(&none)),
+                Err(Error::Capacity)
+            );
+            render(HOST, "", None, Some(&none)).unwrap()
+        });
         assert!(trace.starts_with(
             "Return-Path: <>\r\nAuthentication-Results: mx.example.test;\r\n\tspf=none smtp.helo=sender.test;\r\n\tdkim=none;\r\n\tdmarc=temperror\r\nReceived: from sender.test ([IPv6:"
         ), "{trace}");

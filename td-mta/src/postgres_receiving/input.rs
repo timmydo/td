@@ -19,6 +19,21 @@ pub struct Message<'a> {
     pub received_at: i64,
 }
 
+impl Message<'_> {
+    pub(super) fn for_recipients<'a>(
+        &'a self,
+        recipients: crate::format::row::ReceiptRecipients<'a>,
+    ) -> Message<'a> {
+        Message {
+            receipt: SmtpReceipt {
+                recipients,
+                ..self.receipt
+            },
+            ..*self
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Provenance {
     pub peer: IpAddr,
@@ -31,14 +46,14 @@ pub(super) struct Provenance {
 }
 
 pub(super) fn prepare(
+    admission: &td_alloc::Alloc,
     binding: &Binding,
     message: &Message<'_>,
-    ids: (EmailId, BlobId, ThreadId),
+    email: EmailId,
     clock: &impl Clock,
     meter: &mut Meter,
     results: Option<&crate::sender_authentication::Results>,
 ) -> Result<(Vec<u8>, Vec<String>, String, Provenance), Error> {
-    let (email, blob, thread) = ids;
     let maximum = binding.upload_maximum().min(32 * 1024 * 1024);
     let allowance = headers::allowance(message.hostname, results).map_err(Error::Input)?;
     if message.header_bytes == 0
@@ -55,14 +70,14 @@ pub(super) fn prepare(
         4 * crate::format::MAX_VALUE_BYTES,
         2 * crate::format::MAX_VALUE_BYTES + allowance,
     )?;
-    let provenance = provenance(message, blob, thread)?;
+    let provenance = provenance(admission, message)?;
     let trace = headers::trace(
+        admission,
         &message.receipt,
         message.hostname,
         message.extended,
         email,
         message.received_at,
-        allowance,
         results,
     )
     .map_err(Error::Input)?;
@@ -82,11 +97,9 @@ pub(super) fn prepare(
         .checked_add(allowance)
         .filter(|size| *size <= maximum)
         .ok_or(Error::Capacity)?;
-    let mut bytes = Vec::new();
     // Filtering only removes input; allowance includes trace and separator.
-    bytes
-        .try_reserve_exact(output_limit)
-        .map_err(|_| Error::Capacity)?;
+    let mut bytes =
+        td_alloc::with_capacity_in(admission, output_limit).map_err(|_| Error::Capacity)?;
     let mut append = |part: &[u8]| {
         if bytes
             .len()
@@ -126,7 +139,9 @@ pub(super) fn prepare(
             .map_err(header_error)?;
     }
     copy_body(remaining, cr, &mut append, &mut work)?;
-    let (anchors, own) = header.thread_identifiers(&mut work).map_err(Error::Input)?;
+    let (anchors, own) = header
+        .thread_identifiers(admission, &mut work)
+        .map_err(Error::Input)?;
     charge(clock, work.meter, 0, 0)?;
     Ok((bytes, anchors, own, provenance))
 }
@@ -206,27 +221,41 @@ fn header_error(error: headers::HeaderError) -> Error {
     }
 }
 
-pub(super) fn provenance(
-    message: &Message<'_>,
-    blob: BlobId,
-    thread: ThreadId,
-) -> Result<Provenance, Error> {
-    let row = Row::Email(EmailRow {
-        blob,
-        thread,
+pub(super) fn validate_receipt(message: &Message<'_>) -> Result<(), Error> {
+    // Only the fixed widths of the IDs enter the encoded length.
+    Row::Email(EmailRow {
+        blob: BlobId::from_bytes([0; 16]),
+        thread: ThreadId::from_bytes([0; 16]),
         received_at: message.received_at,
         origin: EmailOrigin::Smtp(message.receipt),
-    });
-    row.encoded_len().map_err(|_| Error::Integrity)?;
-    let mut recipients = Vec::new();
+    })
+    .encoded_len()
+    .map(|_| ())
+    .map_err(|_| Error::Integrity)
+}
+
+pub(super) fn provenance(
+    admission: &td_alloc::Alloc,
+    message: &Message<'_>,
+) -> Result<Provenance, Error> {
+    validate_receipt(message)?;
+    let mut recipients = td_alloc::with_capacity_in(
+        admission,
+        usize::try_from(message.receipt.recipients.count()).map_err(|_| Error::Capacity)?,
+    )
+    .map_err(|_| Error::Capacity)?;
     for address in message
         .receipt
         .recipients
         .iter()
         .map_err(|_| Error::Integrity)?
     {
-        recipients.try_reserve(1).map_err(|_| Error::Capacity)?;
-        recipients.push(copy(address.map_err(|_| Error::Integrity)?)?);
+        td_alloc::push_in(
+            admission,
+            &mut recipients,
+            copy(admission, address.map_err(|_| Error::Integrity)?)?,
+        )
+        .map_err(|_| Error::Capacity)?;
     }
     Ok(Provenance {
         peer: message.receipt.peer,
@@ -235,9 +264,13 @@ pub(super) fn provenance(
             ReceiptTls::Tls12 => 1,
             ReceiptTls::Tls13 => 2,
         },
-        gateway: message.receipt.gateway.map(copy).transpose()?,
-        ehlo: copy(message.receipt.ehlo)?,
-        reverse: copy(message.receipt.reverse_path)?,
+        gateway: message
+            .receipt
+            .gateway
+            .map(|g| copy(admission, g))
+            .transpose()?,
+        ehlo: copy(admission, message.receipt.ehlo)?,
+        reverse: copy(admission, message.receipt.reverse_path)?,
         recipients,
         received_at: message.received_at,
     })

@@ -319,11 +319,10 @@ fn version(client: &Client) -> Result<(), Error> {
     if status.server_version / 10_000 != 17 {
         return Err(Error::Version);
     }
-    let encoding: String = client
+    let row = client
         .query_one("SELECT pg_catalog.current_setting('server_encoding')", &[])
-        .map_err(|_| Error::Database)?
-        .try_get(0)
-        .map_err(|_| Error::Invalid)?;
+        .map_err(|_| Error::Database)?;
+    let encoding: &str = row.try_get(0).map_err(|_| Error::Invalid)?;
     if encoding != "UTF8" {
         return Err(Error::Version);
     }

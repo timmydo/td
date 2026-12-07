@@ -13161,6 +13161,7 @@ fn exercise_smtp_storage(fixture: &Fixture, binding: &td_mta::postgres_runtime_p
         session
     };
     let fresh_begin = |session| Begin {
+        admission: td_alloc::Alloc::UNLIMITED,
         config_generation: 7,
         peer: "192.0.2.2".parse().unwrap(),
         tls: ReceiptTls::Plain,
@@ -13174,6 +13175,7 @@ fn exercise_smtp_storage(fixture: &Fixture, binding: &td_mta::postgres_runtime_p
         let mut session = data_session();
         let deadline = until(if case == 3 { 3000 } else { 10_000 });
         let begin = |clock: Arc<dyn Clock>, generation| Begin {
+            admission: td_alloc::Alloc::UNLIMITED,
             config_generation: generation,
             peer: "192.0.2.2".parse().unwrap(),
             tls: ReceiptTls::Plain,
@@ -13198,7 +13200,28 @@ fn exercise_smtp_storage(fixture: &Fixture, binding: &td_mta::postgres_runtime_p
                 Err(Failure::Refused(Error::Deadline))
             ));
         }
-        let mut job = storage.begin(begin(clock.clone(), 7), &mut random).unwrap();
+        if case == 0 {
+            for allowed in 0..8 {
+                let mut input = begin(clock.clone(), 7);
+                input.admission = td_alloc::Alloc::new(allowed);
+                assert!(
+                    matches!(
+                        storage.begin(input, &mut random),
+                        Err(Failure::Refused(Error::Capacity))
+                    ),
+                    "begin allowed {allowed}"
+                );
+            }
+            assert_eq!(
+                sql(fixture, "SELECT count(*) FROM td_mta.emails"),
+                initial.to_string()
+            );
+        }
+        let mut input = begin(clock.clone(), 7);
+        if case == 0 {
+            input.admission = td_alloc::Alloc::new(8);
+        }
+        let mut job = storage.begin(input, &mut random).unwrap();
         let pid: i32 = sql(fixture, "SELECT pid FROM pg_catalog.pg_stat_activity WHERE application_name='td-mta-postgres' AND usename='mail_runtime' AND state='idle'").parse().unwrap();
         assert_eq!(sql(fixture, "SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE application_name='td-mta-postgres' AND usename='mail_runtime' AND state LIKE 'idle in transaction%'"), "0");
         if case == 1 {
@@ -13367,6 +13390,41 @@ fn exercise_smtp_storage(fixture: &Fixture, binding: &td_mta::postgres_runtime_p
             );
         }
     }
+    let before = sql(fixture, "SELECT count(*) FROM td_mta.emails");
+    let mut succeeded = false;
+    for n in 8..64 {
+        let mut input = fresh_begin(&sibling_session);
+        input.admission = td_alloc::Alloc::new(n);
+        let completed = td_alloc::with_reservation_limit(0, || {
+            let mut next = storage.begin(input, &mut random)?;
+            next.write(
+                b"Message-ID: <limited@example.test>\r\nSubject: limited delivery\r\n\r\nbody\r\n",
+            )?;
+            next.prepare_authenticated(
+                until(20_000),
+                td_mta::sender_authentication::Observed {
+                    spf: td_mta::spf::Outcome::Pass,
+                    dkim: td_mta::dkim::Report::default(),
+                    dmarc: td_mta::dmarc::Report::unavailable(),
+                },
+            )?;
+            next.commit()
+        });
+        match completed {
+            Err(Failure::Refused(Error::Capacity)) => {
+                assert_eq!(sql(fixture, "SELECT count(*) FROM td_mta.emails"), before)
+            }
+            Ok(done) => {
+                assert!(!done.stop);
+                assert_eq!(done.outcome.unwrap().iter().count(), 1);
+                assert!(n > 8);
+                succeeded = true;
+                break;
+            }
+            Err(other) => panic!("delivery allowance {n}: {other:?}"),
+        }
+    }
+    assert!(succeeded);
     storage.close().unwrap();
     Receiving {
         loaded: &loaded,

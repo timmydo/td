@@ -227,6 +227,7 @@ enum Stage {
     Done,
 }
 pub struct Delivery<'a, 'b> {
+    admission: td_alloc::Alloc,
     backend: &'a Backend<'b>,
     meter: Meter,
     deadline: Deadline,
@@ -319,6 +320,7 @@ impl<'b> Storage for Backend<'b> {
             return Err(Failure::Refused(Error::Invalid));
         }
         let permit = self.admitted.acquire(input.peer)?;
+        let admission = input.admission;
         let limits = self.owner.binding.work();
         let maximum = input.session.incoming_limit();
         let mut meter = Meter::new(
@@ -343,18 +345,12 @@ impl<'b> Storage for Backend<'b> {
                 ..Charge::default()
             },
         )?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(maximum)
+        let bytes = td_alloc::with_capacity_in(&admission, maximum)
             .map_err(|_| Failure::Refused(Error::Capacity))?;
-        let mut recipients = Vec::new();
-        recipients
-            .try_reserve_exact(MAX_RECEIPT_BYTES)
+        let mut recipients = td_alloc::with_capacity_in(&admission, MAX_RECEIPT_BYTES)
             .map_err(|_| Failure::Refused(Error::Capacity))?;
         recipients.resize(MAX_RECEIPT_BYTES, 0);
-        let mut addresses = Vec::new();
-        addresses
-            .try_reserve_exact(envelope.recipients.len())
+        let mut addresses = td_alloc::with_capacity_in(&admission, envelope.recipients.len())
             .map_err(|_| Failure::Refused(Error::Capacity))?;
         addresses.extend(
             envelope
@@ -367,10 +363,9 @@ impl<'b> Storage for Backend<'b> {
             .encoded()
             .len();
         recipients.truncate(length);
-        let mut account_recipients = Vec::new();
-        account_recipients
-            .try_reserve_exact(crate::config::identities::MAX_ACCOUNTS)
-            .map_err(|_| Failure::Refused(Error::Capacity))?;
+        let mut account_recipients =
+            td_alloc::with_capacity_in(&admission, crate::config::identities::MAX_ACCOUNTS)
+                .map_err(|_| Failure::Refused(Error::Capacity))?;
         for recipient in &envelope.recipients {
             if account_recipients
                 .iter()
@@ -386,9 +381,7 @@ impl<'b> Storage for Backend<'b> {
                     .filter(|entry| entry.account == recipient.account)
                     .map(|entry| entry.address.as_str()),
             );
-            let mut encoded = Vec::new();
-            encoded
-                .try_reserve_exact(MAX_RECEIPT_BYTES)
+            let mut encoded = td_alloc::with_capacity_in(&admission, MAX_RECEIPT_BYTES)
                 .map_err(|_| Failure::Refused(Error::Capacity))?;
             encoded.resize(MAX_RECEIPT_BYTES, 0);
             let length = ReceiptRecipients::encode(&addresses, &mut encoded)
@@ -398,6 +391,9 @@ impl<'b> Storage for Backend<'b> {
             encoded.truncate(length);
             account_recipients.push((recipient.account, encoded));
         }
+        let hostname = copy(&admission, settings.hostname)?;
+        let ehlo = copy(&admission, &envelope.ehlo)?;
+        let reverse = copy(&admission, &envelope.reverse_path)?;
         self.with_session(input.deadline, &mut meter, |session, cap, _| {
             self.owner.ready_cached(
                 session,
@@ -416,9 +412,10 @@ impl<'b> Storage for Backend<'b> {
             failure: None,
             bytes,
             maximum,
-            hostname: copy(settings.hostname)?,
-            ehlo: copy(&envelope.ehlo)?,
-            reverse: copy(&envelope.reverse_path)?,
+            hostname,
+            ehlo,
+            reverse,
+            admission,
             recipients,
             account_recipients,
             peer: input.peer,
@@ -512,7 +509,12 @@ impl Job for Delivery<'_, '_> {
         self.stage = Stage::Done;
         let results = observed
             .map(|observed| {
-                crate::sender_authentication::Results::new(observed, &self.ehlo, &self.reverse)
+                crate::sender_authentication::Results::new(
+                    &self.admission,
+                    observed,
+                    &self.ehlo,
+                    &self.reverse,
+                )
             })
             .transpose()
             .map_err(Failure::Refused)?;
@@ -527,10 +529,9 @@ impl Job for Delivery<'_, '_> {
         )?;
         let recipients = ReceiptRecipients::decode(&self.recipients)
             .map_err(|_| Failure::Refused(Error::Invalid))?;
-        let mut targets = Vec::new();
-        targets
-            .try_reserve_exact(self.account_recipients.len())
-            .map_err(|_| Failure::Refused(Error::Capacity))?;
+        let mut targets =
+            td_alloc::with_capacity_in(&self.admission, self.account_recipients.len())
+                .map_err(|_| Failure::Refused(Error::Capacity))?;
         for (account, encoded) in &self.account_recipients {
             targets.push(postgres_receiving::Target {
                 binding: self
@@ -548,7 +549,11 @@ impl Job for Delivery<'_, '_> {
             deadline.min(original),
             &mut self.meter,
             |session, cap, meter| {
-                self.backend.owner.create_fanout_cached(
+                self.backend.owner.create_fanout_inner(
+                    owner::DeliveryWork {
+                        admission: &self.admission,
+                        meter,
+                    },
                     &targets,
                     &Message {
                         bytes: &self.bytes,
@@ -566,9 +571,8 @@ impl Job for Delivery<'_, '_> {
                         },
                     },
                     cap,
-                    meter,
-                    session,
-                    results.as_ref(),
+                    Some(session),
+                    results,
                 )
             },
         );
@@ -608,13 +612,8 @@ impl Job for Delivery<'_, '_> {
         }
     }
 }
-fn copy(value: &str) -> Result<String, Failure> {
-    let mut result = String::new();
-    result
-        .try_reserve_exact(value.len())
-        .map_err(|_| Failure::Refused(Error::Capacity))?;
-    result.push_str(value);
-    Ok(result)
+fn copy(admission: &td_alloc::Alloc, value: &str) -> Result<String, Failure> {
+    td_alloc::string_in(admission, value).map_err(|_| Failure::Refused(Error::Capacity))
 }
 fn charge(clock: &RuntimeClock, meter: &mut Meter, amount: Charge) -> Result<(), Failure> {
     meter

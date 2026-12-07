@@ -11,6 +11,8 @@ pub fn trace_allowance(hostname: &str) -> Result<usize, Error> {
 }
 
 pub struct Begin<'a, 'cfg> {
+    /// Owned by this DATA job through publication or discard.
+    pub admission: td_alloc::Alloc,
     pub config_generation: u64,
     pub peer: IpAddr,
     pub tls: ReceiptTls,

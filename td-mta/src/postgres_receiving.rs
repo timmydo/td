@@ -63,10 +63,13 @@ pub struct Delivery {
     bytes: Arc<Vec<u8>>,
     body_digest: [u8; 32],
     interpretation: Option<Arc<crate::postgres_mime_evidence::Prepared>>,
-    message_id: String,
-    anchors: Arc<Vec<String>>,
+    identifiers: Arc<ThreadIdentifiers>,
     provenance: input::Provenance,
-    authentication: Option<crate::sender_authentication::Results>,
+}
+#[derive(Clone)]
+struct ThreadIdentifiers {
+    message_id: String,
+    anchors: Vec<String>,
 }
 impl Delivery {
     pub fn email(&self) -> EmailId {
@@ -79,12 +82,8 @@ impl Delivery {
         self.bytes.len() as u64
     }
 }
-fn copy(value: &str) -> Result<String, Error> {
-    let mut text = String::new();
-    text.try_reserve_exact(value.len())
-        .map_err(|_| Error::Capacity)?;
-    text.push_str(value);
-    Ok(text)
+fn copy(admission: &td_alloc::Alloc, value: &str) -> Result<String, Error> {
+    td_alloc::string_in(admission, value).map_err(|_| Error::Capacity)
 }
 /// Prepare completed decoded DATA outside a database transaction. The trusted
 /// caller retains connection/routing authority; this API does not admit peers.
@@ -166,10 +165,12 @@ pub fn prepare_with_meter(
     meter: &mut Meter,
     clock: &RuntimeClock,
 ) -> Result<Delivery, Error> {
-    prepare_observed(binding, message, deadline, meter, clock, None)
+    let admission = td_alloc::Alloc::UNLIMITED;
+    prepare_observed(&admission, binding, message, deadline, meter, clock, None)
 }
 
 fn prepare_observed(
+    admission: &td_alloc::Alloc,
     binding: &Binding,
     message: &Message<'_>,
     deadline: Instant,
@@ -191,14 +192,8 @@ fn prepare_observed(
         BlobId::from_bytes(blob),
         ThreadId::from_bytes(new_thread),
     );
-    let (bytes, anchors, message_id, provenance) = input::prepare(
-        binding,
-        message,
-        (email, blob, new_thread),
-        &clock,
-        meter,
-        results,
-    )?;
+    let (bytes, anchors, message_id, provenance) =
+        input::prepare(admission, binding, message, email, &clock, meter, results)?;
     let mut hash = Provider.sha256().map_err(|_| Error::Crypto)?;
     for part in bytes.chunks(publication::CHUNK) {
         charge(&clock, meter, part.len(), 0)?;
@@ -225,13 +220,11 @@ fn prepare_observed(
         bytes: Arc::new(bytes),
         body_digest,
         interpretation,
-        message_id,
-        anchors: Arc::new(anchors),
+        identifiers: Arc::new(ThreadIdentifiers {
+            message_id,
+            anchors,
+        }),
         provenance,
-        authentication: results
-            .map(crate::sender_authentication::Results::try_copy)
-            .transpose()
-            .map_err(Error::Input)?,
     })
 }
 fn sequence(bytes: &[u8]) -> Result<u64, Error> {
@@ -314,7 +307,6 @@ pub fn publish(
     deadline: Instant,
     delivery: &Delivery,
 ) -> Result<Outcome, Error> {
-    let delivery = delivery.clone();
     let attempted = Arc::new(AtomicBool::new(false));
     let marker = attempted.clone();
     let result = postgres_probe::with_upload_client(request, deadline, move |client| {
@@ -336,7 +328,7 @@ pub fn publish(
         {
             return Err(Error::Policy);
         }
-        let outcome = write_delivery(client, &delivery, &state.row(), deadline)?;
+        let outcome = write_delivery(client, delivery, None, &state.row(), deadline)?;
         marker.store(true, Ordering::Relaxed);
         client.commit().map_err(|_| Error::Indeterminate)?;
         Ok(outcome)
@@ -362,6 +354,7 @@ fn publication_error(error: publication::Error) -> Error {
 fn write_delivery(
     client: &Client,
     delivery: &Delivery,
+    authentication: Option<&crate::sender_authentication::Results>,
     state: &crate::postgres_probe::Row,
     deadline: Instant,
 ) -> Result<Outcome, Error> {
@@ -396,11 +389,7 @@ fn write_delivery(
         .try_get(0)
         .map_err(|_| Error::Integrity)?;
     let inbox = inbox(client, account_id, old)?;
-    let (mailbox_id, mailbox_created) = if delivery
-        .authentication
-        .as_ref()
-        .is_some_and(|a| a.dmarc.junk())
-    {
+    let (mailbox_id, mailbox_created) = if authentication.is_some_and(|a| a.dmarc.junk()) {
         junk::destination(client, account_id, old, next, inbox)?
     } else {
         (inbox, false)
@@ -414,7 +403,7 @@ fn write_delivery(
     let (thread_id, new_thread) = publication::select_thread(
         client,
         account_id,
-        &delivery.anchors,
+        &delivery.identifiers.anchors,
         delivery.new_thread,
         old,
     )
@@ -467,14 +456,10 @@ fn write_delivery(
             (6, &ipv6)
         }
     };
-    let mut recipients = Vec::new();
-    recipients
-        .try_reserve_exact(facts.recipients.len())
-        .map_err(|_| Error::Capacity)?;
-    recipients.extend(facts.recipients.iter().map(String::as_str));
+    let recipients = facts.recipients.as_slice();
     let count = i64::try_from(recipients.len()).map_err(|_| Error::Capacity)?;
     if client.execute("INSERT INTO td_mta.emails(account,id,blob_id,thread_id,received_at,origin,peer_family,peer_octets,gateway,tls,ehlo,reverse_path,receipt_count,changed) VALUES($1,$2,$3,$4,$5,1,$6,$7,$8,$9,$10,$11,$12,$13)", &[&account,&email,&delivery.blob.as_bytes().as_slice(),&thread,&facts.received_at,&family,&peer,&facts.gateway,&facts.tls,&facts.ehlo,&facts.reverse,&count,&changed]).map_err(|_| Error::Database)? != 1 { return Err(Error::Integrity); }
-    if let Some(results) = &delivery.authentication {
+    if let Some(results) = authentication {
         authentication::write(client, account, email, results)?;
     }
     if client.execute("INSERT INTO td_mta.smtp_receipt_recipients SELECT $1,$2,ordinality-1,address FROM unnest($3::text[]) WITH ORDINALITY q(address,ordinality)", &[&account,&email,&recipients]).map_err(|_| Error::Database)? != recipients.len() as u64 { return Err(Error::Integrity); }
@@ -488,11 +473,11 @@ fn write_delivery(
     {
         return Err(Error::Integrity);
     }
-    if !delivery.message_id.is_empty()
+    if !delivery.identifiers.message_id.is_empty()
         && client
             .execute(
                 "INSERT INTO td_mta.thread_anchors VALUES($1,$2,$3,$4)",
-                &[&account, &delivery.message_id, &email, &changed],
+                &[&account, &delivery.identifiers.message_id, &email, &changed],
             )
             .map_err(|_| Error::Database)?
             != 1

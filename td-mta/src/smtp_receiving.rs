@@ -1253,6 +1253,7 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                 let network = connection.network()?;
                 let result = self.storage.begin(
                     smtp_storage::Begin {
+                        admission: td_alloc::Alloc::UNLIMITED,
                         config_generation: self.policies.id().get(),
                         peer: slot.peer,
                         tls: connection.tls()?,

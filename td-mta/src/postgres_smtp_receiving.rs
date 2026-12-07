@@ -23,6 +23,11 @@ impl From<ports::Error> for Error {
     }
 }
 
+pub(crate) struct DeliveryWork<'a> {
+    pub admission: &'a td_alloc::Alloc,
+    pub meter: &'a mut Meter,
+}
+
 pub struct Receiving<'a> {
     pub loaded: &'a Loaded,
     pub binding: &'a Binding,
@@ -62,14 +67,14 @@ impl Receiving<'_> {
         }
         let deadline = phase(self.clock, until)?;
         let _slot = self.slots.acquire().map_err(|_| ports::Error::Busy)?;
-        let mut bindings = Vec::new();
-        bindings
-            .try_reserve_exact(1 + self.additional.len())
-            .map_err(|_| ports::Error::Capacity)?;
-        bindings.push(self.binding);
-        bindings.extend(self.additional.iter().copied());
+        let mut table = [self.binding; crate::config::identities::MAX_ACCOUNTS];
+        let bindings = table
+            .get_mut(..1 + self.additional.len())
+            .ok_or(ports::Error::Capacity)?;
+        let (_, rest) = bindings.split_first_mut().ok_or(ports::Error::Invalid)?;
+        rest.copy_from_slice(self.additional);
         let connection = settlement::request(self.loaded);
-        changes::ready_many(&connection, deadline, &bindings)
+        changes::ready_many(&connection, deadline, bindings)
             .map(|_| ())
             .map_err(Error::Publication)
     }
@@ -83,16 +88,16 @@ impl Receiving<'_> {
         if !self.valid() || accounts.len() > 1 + self.additional.len() {
             return Err(ports::Error::Forbidden.into());
         }
-        let mut bindings = Vec::new();
-        bindings
-            .try_reserve_exact(accounts.len())
-            .map_err(|_| ports::Error::Capacity)?;
-        for account in accounts {
-            bindings.push(self.binding_for(account).ok_or(ports::Error::Forbidden)?);
+        let mut table = [self.binding; crate::config::identities::MAX_ACCOUNTS];
+        let bindings = table
+            .get_mut(..accounts.len())
+            .ok_or(ports::Error::Capacity)?;
+        for (slot, account) in bindings.iter_mut().zip(accounts) {
+            *slot = self.binding_for(account).ok_or(ports::Error::Forbidden)?;
         }
-        let values = changes::fanout::ready_bindings(&bindings).map_err(Error::Publication)?;
+        changes::fanout::sort_ready_bindings(bindings).map_err(Error::Publication)?;
         session
-            .ready(values, phase(self.clock, until)?)
+            .ready(bindings, phase(self.clock, until)?)
             .map_err(Error::Publication)
     }
 
@@ -144,28 +149,29 @@ impl Receiving<'_> {
         until: Deadline,
         meter: &mut Meter,
     ) -> Result<changes::FanoutOutcome, Error> {
-        self.create_fanout_inner(targets, message, until, meter, None, None)
+        let admission = td_alloc::Alloc::UNLIMITED;
+        self.create_fanout_inner(
+            DeliveryWork {
+                admission: &admission,
+                meter,
+            },
+            targets,
+            message,
+            until,
+            None,
+            None,
+        )
     }
-    pub(crate) fn create_fanout_cached(
+    pub(crate) fn create_fanout_inner(
         &self,
+        work: DeliveryWork<'_>,
         targets: &[Target<'_>],
         message: &Message<'_>,
         until: Deadline,
-        meter: &mut Meter,
-        session: &mut postgres_probe::MutationSession,
-        results: Option<&crate::sender_authentication::Results>,
-    ) -> Result<changes::FanoutOutcome, Error> {
-        self.create_fanout_inner(targets, message, until, meter, Some(session), results)
-    }
-    fn create_fanout_inner(
-        &self,
-        targets: &[Target<'_>],
-        message: &Message<'_>,
-        until: Deadline,
-        meter: &mut Meter,
         session: Option<&mut postgres_probe::MutationSession>,
-        results: Option<&crate::sender_authentication::Results>,
+        results: Option<crate::sender_authentication::Results>,
     ) -> Result<changes::FanoutOutcome, Error> {
+        let DeliveryWork { admission, meter } = work;
         if !self.valid()
             || targets
                 .iter()
@@ -195,7 +201,7 @@ impl Receiving<'_> {
             let mut timing =
                 crate::performance::Timer::start(crate::performance::Phase::SmtpPrepare);
             let change = changes::fanout::prepare_observed(
-                targets, message, deadline, meter, self.clock, results,
+                admission, targets, message, deadline, meter, self.clock, results,
             )
             .map_err(Error::Publication)?;
             timing.succeeded();
@@ -219,10 +225,10 @@ impl Receiving<'_> {
             .map_err(stop)?;
         let mut timing = crate::performance::Timer::start(crate::performance::Phase::SmtpPublish);
         let outcome = if let Some(session) = session {
-            session.publish(&change, deadline)
+            session.publish(admission, &change, deadline)
         } else {
             let connection = settlement::request(self.loaded);
-            changes::publish_fanout(&connection, deadline, &change)
+            changes::publish_fanout(admission, &connection, deadline, &change)
         };
         if outcome.is_ok() {
             timing.succeeded();

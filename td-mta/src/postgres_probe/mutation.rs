@@ -158,7 +158,7 @@ impl MutationSession {
     }
     pub(crate) fn ready(
         &mut self,
-        bindings: Vec<Binding>,
+        bindings: &[&Binding],
         deadline: Instant,
     ) -> Result<(), receiving::Error> {
         let result = (|| {
@@ -166,7 +166,7 @@ impl MutationSession {
             self.begin(epoch, Some(bindings.len()), deadline)
                 .map_err(receiving::Error::Connection)?;
             self.worker
-                .run(move |client| fanout::ready_body(client, &bindings))
+                .run(move |client| fanout::ready_body(client, bindings))
                 .map_err(receiving::Error::Connection)??;
             self.finish(true).map_err(receiving::Error::Connection)
         })();
@@ -198,6 +198,7 @@ impl MutationSession {
     }
     pub(crate) fn publish(
         &mut self,
+        admission: &td_alloc::Alloc,
         fanout: &Fanout,
         deadline: Instant,
     ) -> Result<FanoutOutcome, receiving::Error> {
@@ -206,11 +207,9 @@ impl MutationSession {
         let result = (|| {
             self.begin(fanout.epoch()?, Some(fanout.count()), deadline)
                 .map_err(receiving::Error::Connection)?;
-            let fanout = fanout.clone();
-            match self
-                .worker
-                .run(move |client| fanout::publish_body(client, &fanout, deadline, &marker))
-            {
+            match self.worker.run(move |client| {
+                fanout::publish_body(admission, client, fanout, deadline, &marker)
+            }) {
                 Ok(result) => result,
                 Err(_) if attempted.load(Ordering::Relaxed) => Err(receiving::Error::Indeterminate),
                 Err(error) => Err(receiving::Error::Connection(error)),

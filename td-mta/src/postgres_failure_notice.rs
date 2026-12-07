@@ -169,6 +169,7 @@ pub fn publish_next(
     claim: &Claim,
     generation: u64,
 ) -> Result<bool, Error> {
+    let admission = td_alloc::Alloc::UNLIMITED;
     let clock = RuntimeClock::new();
     let left = deadline
         .checked_duration_since(Instant::now())
@@ -304,7 +305,15 @@ pub fn publish_next(
         let message_id = format!("notice-{email}@localhost.invalid");
         let mut prepared = None;
         if full {
-            match render(&text, &message_id, now, MAX_MESSAGE, &clock, &mut meter) {
+            match render(
+                &admission,
+                &text,
+                &message_id,
+                now,
+                MAX_MESSAGE,
+                &clock,
+                &mut meter,
+            ) {
                 // Charge first: a full account must not pay for hashing and
                 // MIME evidence of a report it will not store.
                 Ok(bytes) => match publication::charge(
@@ -329,6 +338,7 @@ pub fn publish_next(
             None => {
                 let compact = compact_text(client, account, submission, &heading, count, old)?;
                 let bytes = render(
+                    &admission,
                     &compact,
                     &message_id,
                     now,
@@ -503,8 +513,14 @@ pub(crate) struct Refused<'a> {
 const REFUSED_ADDRESSES: usize = 8;
 const REFUSED_HEADING: &str = "Local delivery report\n\nA message to this account was not stored: the account's mail storage\nquota is full. Other local recipients of the same delivery received it,\nso the sending server was told it was delivered and will normally not\nsend it again. Delete mail to make room for new messages.\n\n";
 
-fn refused_text(reverse_path: &str, recipients: &[String], length: u64) -> Result<String, Error> {
+fn refused_text(
+    admission: &td_alloc::Alloc,
+    reverse_path: &str,
+    recipients: &[String],
+    length: u64,
+) -> Result<String, Error> {
     let mut text = String::new();
+    td_alloc::reserve_string_in(admission, &mut text, COMPACT_TEXT).map_err(|_| Error::Capacity)?;
     append(&mut text, REFUSED_HEADING)?;
     let sender = if reverse_path.is_empty() {
         "(none)"
@@ -538,11 +554,17 @@ fn refused_text(reverse_path: &str, recipients: &[String], length: u64) -> Resul
 /// The notice may pass the caps by one compact message; past that this
 /// refuses with Quota.
 pub(crate) fn store_refused(
+    admission: &td_alloc::Alloc,
     client: &Client,
     refused: Refused<'_>,
     deadline: Instant,
 ) -> Result<(EmailId, u64), Error> {
-    let text = refused_text(refused.reverse_path, refused.recipients, refused.length)?;
+    let text = refused_text(
+        admission,
+        refused.reverse_path,
+        refused.recipients,
+        refused.length,
+    )?;
     let account_id = refused.binding.account();
     let account = account_id.as_bytes().as_slice();
     let next =
@@ -575,8 +597,12 @@ pub(crate) fn store_refused(
         BlobId::from_bytes(blob),
         ThreadId::from_bytes(thread),
     );
-    let message_id = td_alloc::format(format_args!("notice-{email}@localhost.invalid"))
-        .map_err(|_| Error::Capacity)?;
+    let mut id_storage = [0; 64];
+    let message_id = td_alloc::format_into(
+        &mut id_storage,
+        format_args!("notice-{email}@localhost.invalid"),
+    )
+    .map_err(|_| Error::Capacity)?;
     let clock = RuntimeClock::new();
     let left = deadline
         .checked_duration_since(Instant::now())
@@ -596,7 +622,15 @@ pub(crate) fn store_refused(
             ..Charge::default()
         },
     );
-    let bytes = render(&text, &message_id, now, COMPACT_MESSAGE, &clock, &mut meter)?;
+    let bytes = render(
+        admission,
+        &text,
+        message_id,
+        now,
+        COMPACT_MESSAGE,
+        &clock,
+        &mut meter,
+    )?;
     let usage = publication::charge(
         client,
         account_id,
@@ -613,7 +647,7 @@ pub(crate) fn store_refused(
             email,
             blob,
             thread,
-            message_id: &message_id,
+            message_id,
             bytes: &bytes,
             digest: &digest,
             interpretation: interpretation.as_ref(),
@@ -664,6 +698,7 @@ fn fallback(error: Error) -> bool {
 }
 
 fn render(
+    admission: &td_alloc::Alloc,
     text: &str,
     message_id: &str,
     now: i64,
@@ -693,11 +728,8 @@ fn render(
         clock,
         meter,
         |chunk| {
-            bytes
-                .try_reserve(chunk.len())
-                .map_err(|_| ports::Error::Capacity)?;
-            bytes.extend_from_slice(chunk);
-            Ok(())
+            td_alloc::extend_from_slice_in(admission, &mut bytes, chunk)
+                .map_err(|_| ports::Error::Capacity)
         },
     )
     .map_err(Error::Work)?;
@@ -863,6 +895,7 @@ mod tests {
         );
         let id = format!("notice-{original}@localhost.invalid");
         let bytes = render(
+            &td_alloc::Alloc::new(64),
             &text,
             &id,
             1_800_000_000_000,
@@ -915,18 +948,27 @@ mod tests {
     fn refused_notice_text_stays_compact_with_a_null_sender_and_many_recipients() {
         let address = format!("{}\u{1b}", "a".repeat(253));
         let recipients = vec![address; 1000];
-        let text = refused_text("", &recipients, u64::MAX).unwrap();
+        let text = refused_text(&td_alloc::Alloc::new(1), "", &recipients, u64::MAX).unwrap();
         assert!(text.contains("Sender (unverified): (none)\n"), "{text}");
         assert!(text.contains(&format!("Size: {} bytes\n", u64::MAX)));
         assert_eq!(text.matches("Recipient: ").count(), REFUSED_ADDRESSES);
         assert!(text.contains("Further recipients: 992\n"), "{text}");
         assert!(!text.contains('\u{1b}'));
         assert!(text.len() <= COMPACT_TEXT, "{}", text.len());
-        let few = refused_text("sender@example.test", recipients.get(..2).unwrap(), 7).unwrap();
+        let few = refused_text(
+            &td_alloc::Alloc::new(1),
+            "sender@example.test",
+            recipients.get(..2).unwrap(),
+            7,
+        )
+        .unwrap();
         assert!(few.contains("Sender (unverified): sender@example.test\n"));
         assert!(!few.contains("Further recipients"));
         let too_long = vec!["b".repeat(255)];
-        assert_eq!(refused_text("", &too_long, 1), Err(Error::Integrity));
+        assert_eq!(
+            refused_text(&td_alloc::Alloc::new(1), "", &too_long, 1),
+            Err(Error::Integrity)
+        );
     }
     #[test]
     fn decimal_renders_every_width() {
