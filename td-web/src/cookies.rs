@@ -69,6 +69,11 @@ pub enum Context {
     /// A navigation another site or another program led to, by a link or
     /// a redirect: not the `Strict` ones.
     CrossSiteNavigation,
+    /// A form POSTed cross-site, its first hop or one a `307` or `308`
+    /// sent again: only the `SameSite=None` ones (DESIGN.md §11,
+    /// "Forms"), so no `Lax` or unstated cookie rides a page's request
+    /// to change another site's state.
+    CrossSitePost,
 }
 
 /// What a `set-cookie` line did.
@@ -301,7 +306,11 @@ impl Jar {
             let matches = cookie.domain() == host
                 && path_match(path, cookie.path())
                 && (url.https || !cookie.secure)
-                && (cookie.same_site != SameSite::Strict || context == Context::SameSite);
+                && match context {
+                    Context::SameSite => true,
+                    Context::CrossSiteNavigation => cookie.same_site != SameSite::Strict,
+                    Context::CrossSitePost => cookie.same_site == SameSite::None,
+                };
             if !matches {
                 continue;
             }
@@ -1231,6 +1240,9 @@ mod tests {
         assert_eq!(sent(&mut jar, at), "s=1; l=1; n=1; d=1");
         let cross = sent_as(&mut jar, at, Context::CrossSiteNavigation);
         assert_eq!(cross, "l=1; n=1; d=1");
+        // A form POSTed cross-site: the `None` one alone.
+        let post = sent_as(&mut jar, at, Context::CrossSitePost);
+        assert_eq!(post, "n=1");
     }
 
     /// A `Domain` the host is within is clamped to the host: a suffix's,

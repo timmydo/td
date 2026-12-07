@@ -358,8 +358,9 @@ TLS trust beyond the service's compiled roots.
 Every byte td-web reads from the network comes through its fetch
 service (`td-fetch-client`), which holds TLS, name resolution, the
 timeouts and the body ceilings; td-web holds a unix socket. It speaks
-`http` and `https` only, and asks for GET in the first increments;
-form submission (GET, then POST) arrives with forms (§11).
+`http` and `https` only, and asks for GET but for a form's POST,
+its body `application/x-www-form-urlencoded` (§10, "Form controls"),
+through the client's `post`, or `post_public` for a hop asked `public`.
 
 **Redirects are td-web's.** Every request asks the service to follow
 none (`redirects 0`), and td-web follows a `3xx` with a `location`
@@ -367,7 +368,12 @@ itself, at most `MAX_REDIRECTS` (5) hops, joining each location against
 the URL that answered. Following them itself is what lets td-web know
 the URL a document came from, which its relative links resolve
 against; the cookie jar (§6, "Cookies") needs it too, to send each
-hop its cookies and keep each hop's `set-cookie`.
+hop its cookies and keep each hop's `set-cookie`. A form's POST is
+redirected as WHATWG's fetch says: a `303`, `301` or `302` answering
+it is followed as a GET with no body; a `307` or `308` sends it again,
+as many hops as any (the service is never asked to follow a POST's),
+but never from `https` to plain `http`: a form so redirected is refused,
+not sent unencrypted (a departure from WHATWG's fetch, which sends it).
 
 **Reach.** The fetch service always refuses loopback, link-local,
 multicast and unspecified destinations. td-web further splits requests
@@ -600,7 +606,9 @@ on the cell. Text is unkerned and unshaped (td-ui/DESIGN.md,
 ## 6. State
 
 A td-web window keeps, in memory only: its back and forward history
-(each entry a URL and the place its top was left at), the current
+(each entry a URL and the place its top was left at, and the answer to
+a form's POST that form's body, in the window's budget, and how the POST
+that answered went, its cookies' context and its reach), the current
 document and its layout, and its cookies (below). Nothing is written to
 disk, no cookie, cache, history or bookmark, but a file the person
 saves into Downloads (§5, "Saving"), which is the human's, not td-web's
@@ -696,7 +704,16 @@ link from another site's page or from td-web's own, a link another
 program hands td-web through the portal (§7), which may be a mail's or
 an untrusted application's, a redirect hop to another site than the
 hop before it, and any hop after that one, send `Lax` and `None` ones
-but no `Strict`. Each fetch's header is reserved at its most
+but no `Strict`. A form's POST so led, its first hop or one a `307` or
+`308` sends again, sends the `None` ones alone (`Context::CrossSitePost`):
+no `Lax` or unstated cookie rides another site's request to change this
+one's state; the GET a `303`, `301` or `302` makes of it is a
+cross-site navigation as before. A history step or reload that sends a
+form again is asked first (§10, "Form controls"), and goes as the POST
+that answered went (`fetch::Resent`): in its cookies' context, its first
+hop asked `public` if that one was; the person's `Enter` makes no
+cross-site POST same-site, nor lets one reach the local network.
+Each fetch's header is reserved at its most
 from a term of `HEADERS`, one for each of `FETCHES` at once (the
 window's `MAX_WORKERS` navigations and saves and `MAX_SUBRESOURCES`
 subresources, each holding its slot while it fetches); a fetch past
@@ -1269,7 +1286,8 @@ the pages: the render thread's reusable slots and lane, the faces'
 handle, each relayout's cancel flag and answer slot, the paint order's
 scratch (4.5 MiB taken at the first paint, grown to at most 18 MiB by
 a paint that fills it, "Painting" below) and the window's measure
-caches, a few MiB in all and about 20 once that scratch is grown,
+caches, a few MiB in all and about 20 once that scratch is grown, the
+history's POST bodies, at most 1 MiB each for 101 entries (§6),
 which come out of `PAGES`; and, only while td-ui's seam reads the
 window on a host (§8, "Driving"), its recording of one paint, 64
 bytes a draw, at most 20 MiB and 36 MiB while it doubles the last
@@ -3120,7 +3138,17 @@ resolved against the base, one not `http` or `https` refused. A GET
 goes to the action's URL with its query the entries urlencoded in
 UTF-8 (td-url's `form_urlencoded`, WHATWG URL §5.2) and the action's
 fragment kept, as a link the page followed (its cookies so, §6),
-refused past `MAX_URL`; a POST is not sent yet, and says so; a
+refused past `MAX_URL`. A POST goes to the action's URL with the same
+entries as its body (`application/x-www-form-urlencoded`, the fetch
+service's `content-type` header; no `content-length`, which the
+service sets), at most `MAX_FORM_BODY` (1 MiB), its first hop asked as
+a link the page followed is and its cookies so (§6), its redirects as
+§4 says. Its answer's history entry keeps the body, in the window's
+budget, moved to it as the page is left: a reload of that answer, or
+a history step to it, sends the form again only once the person says
+so, its own prompt waiting on `Enter` as the password prompt does (any
+other key or act of the person's not sending it). Its answer is saved
+only as it arrived, a kept reply: never fetched again to save. A
 `dialog` form goes nowhere. A form that carries a password with a
 value to a host not this machine's (`localhost` itself, a loopback
 IPv4 address written as one, or `::1`; not a name under `localhost`,
@@ -3128,7 +3156,7 @@ which the network's resolver may answer, nor a name whose first label
 is `127`) over plain `http` waits: the status row says the password
 would go unencrypted, and the next key is the prompt's only while
 that prompt is what the person sees (the row still says it, the page
-has the keys, nothing loads): `Enter` sends it, any other key does
+has the keys; a navigation begun lets it go): `Enter` sends it, any other key does
 not; any other input but the pointer's moving (a paste, a press, the
 wheel) lets it go unsent, and a key once the prompt is gone is the
 window's. Line breaks in every entry's name and value are CR LF,
@@ -3143,8 +3171,9 @@ focus ring nor clicked.
 ### Out, and the security posture
 
 Not shown, each a later amendment: script (§1); forms beyond
-focusing, checking, choosing, typing and a GET's submission (§10,
-"Form controls": a POST is not sent); positioning other than
+focusing, checking, choosing, typing and submission (§10,
+"Form controls": no `form` attribute, `button` element in the ring,
+reset, multipart or file upload); positioning other than
 static and relative (td-css computes no other, so `absolute`, `fixed`
 and `sticky` stay in flow); flex layout's reversed lines and columns
 (`wrap-reverse` laid as `wrap`, `column-reverse` as `column`), a
@@ -3495,13 +3524,10 @@ order; each is its own design amendment when it starts:
   the focus ring, a box checked, a radio chosen, an option chosen
   (§10, "Form controls"), a field edited inline (td-ui's
   `EntryModel`, painted in the page's font), a key showing a
-  password's value, and a GET submission (§10, "Form controls"), all
-  built; then a POST, its body `application/x-www-form-urlencoded`
-  in UTF-8 as a GET's query is, through the fetch service, which
-  follows none of its redirects (a
-  303, 301 or 302 followed as a GET, a 307 or 308 sent again), a
-  cross-site POST sending only `SameSite=None` cookies, the history
-  entry keeping its method and body; then a text area's lines.
+  password's value, a GET submission and a POST one (its redirects,
+  its cross-site cookies, its history entry and the prompt before it
+  is sent again; §4, §6, §10 "Form controls"), all built; then a text
+  area's lines.
 - **Encodings.** A key choosing the encoding a page is decoded with
   (the HTML Standard's user override, kept with the page in the
   history); the XML declaration for `application/xhtml+xml`; Big5,

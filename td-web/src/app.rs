@@ -90,17 +90,99 @@ enum Focus {
     Find,
 }
 
-/// A history entry: the page's URL, its fragment and the top's place.
-#[derive(Clone, Debug, PartialEq)]
+/// A history entry: the page's URL, its fragment and the top's place;
+/// the answer to a form's POST, that form's body, which going to it again
+/// sends again, asked first (DESIGN.md §11, "Forms").
+#[derive(Debug, PartialEq)]
 struct Entry {
     url: Url,
     fragment: Option<String>,
     top: Option<Anchor>,
+    posted: Option<Posted>,
+}
+
+/// A form's POST kept for its history entry: its urlencoded body, in
+/// the window's budget (history outlives the page that sent it), and
+/// how the POST that answered went, which sending it again keeps.
+#[derive(Debug, PartialEq)]
+struct Posted {
+    body: BudgetShared<td_alloc::BudgetString>,
+    resent: fetch::Resent,
+}
+
+impl Posted {
+    /// The same POST, its body shared, not copied; none past the budget.
+    fn try_share(&self) -> Option<Self> {
+        Some(Self {
+            body: self.body.try_clone().ok()?,
+            resent: self.resent,
+        })
+    }
+
+    /// As a navigation sends it.
+    fn post(&self) -> fetch::Post<'_> {
+        fetch::Post {
+            body: self.body.as_bytes(),
+            public: self.resent.public,
+        }
+    }
+}
+
+impl Entry {
+    /// A copy to go to: its URL and fragment in `admission`'s storage,
+    /// its form's body shared; none past it.
+    fn try_copy(&self, admission: &impl td_alloc::Reservations) -> Option<Self> {
+        Some(Self {
+            url: copy_url(admission, &self.url)?,
+            fragment: match &self.fragment {
+                Some(name) => Some(td_alloc::string_in(admission, name).ok()?),
+                None => None,
+            },
+            top: self.top,
+            posted: match &self.posted {
+                Some(posted) => Some(posted.try_share()?),
+                None => None,
+            },
+        })
+    }
 }
 
 /// The prompt a form carrying a password over plain http waits under.
 const PASSWORD_PROMPT: &str =
     "this form sends a password unencrypted (http): Enter sends it, any other key does not";
+
+/// The prompt a step or reload to a POST's answer waits under.
+const RESEND_PROMPT: &str =
+    "this page is a form's answer: Enter sends the form again, any other key does not";
+
+impl Pending {
+    /// `Ok`, to wait on the person, where `waits`; else `Err`, to be done
+    /// at once.
+    fn wait_if(self, waits: bool) -> Result<Self, Self> {
+        if waits {
+            Ok(self)
+        } else {
+            Err(self)
+        }
+    }
+}
+
+/// What waits on the person's `Enter` under a prompt.
+#[derive(Debug)]
+enum Pending {
+    /// A form's GET, carrying a password over plain http.
+    Get(Reference),
+    /// A form's POST, carrying a password over plain http: its URL, the
+    /// fragment its action named, its body, and its cookies' context.
+    Post(
+        Url,
+        Option<String>,
+        BudgetShared<td_alloc::BudgetString>,
+        Context,
+    ),
+    /// A history step or reload that sends a form again.
+    Resend(Motion),
+}
 
 /// What an entry made of a key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -167,6 +249,9 @@ struct Loading {
     /// A reload of the page let go for a picture's room: stopped or
     /// overtaken, its entry is held again.
     restores: bool,
+    /// A form's body the navigation POSTs, kept for its history entry
+    /// when it answers as a POST.
+    posted: Option<Posted>,
     /// Told once the page waits for its sheets.
     styles: Receiver<()>,
     styling: bool,
@@ -204,6 +289,8 @@ struct Sheets {
     context: Context,
     slots: Slots,
     wait: Duration,
+    /// The form body the navigation POSTs.
+    post: Option<Posted>,
 }
 
 impl Drop for Stopped {
@@ -384,9 +471,12 @@ struct Current {
     forms: Forms,
     /// The focused text field's editor.
     field: Option<Field>,
-    /// A form's submission waiting on the person: a password it carries
-    /// would go unencrypted, `Enter` sends it, any other key does not.
-    pending: Option<Reference>,
+    /// What waits on the person under its prompt: `Enter` does it, any
+    /// other key does not.
+    pending: Option<(Pending, &'static str)>,
+    /// The page as the answer to a form's POST: that form's body, kept
+    /// for its history entry.
+    posted: Option<Posted>,
 }
 
 impl Current {
@@ -401,6 +491,7 @@ impl Current {
             forms: Forms::default(),
             field: None,
             pending: None,
+            posted: None,
             measure: None,
             relayout: None,
             again: false,
@@ -654,7 +745,15 @@ fn arrive(
 ) -> Option<Arrival> {
     let fetcher = sheets.fetcher.as_ref();
     let gone = || stopped.load(Ordering::SeqCst);
-    match fetch::navigate(fetcher, &sheets.cookies, url.clone(), sheets.context, &gone) {
+    let post = sheets.post.as_ref().map(Posted::post);
+    match fetch::navigate(
+        fetcher,
+        &sheets.cookies,
+        url.clone(),
+        sheets.context,
+        &gone,
+        post,
+    ) {
         Ok(mut loaded) => {
             let came = Instant::now();
             let content_type = loaded.reply.header("content-type").map(str::to_string);
@@ -699,6 +798,9 @@ fn arrive(
                 }
             };
             doc.disposition = disposition;
+            // A document with no URL, made of a failure, has no entry to
+            // send again.
+            doc.posted = loaded.posted.filter(|_| doc.url.is_some());
             Some((doc, loaded.fragment.or(fragment)))
         }
         // Stopped or overtaken: nothing is made, as for a page.
@@ -793,9 +895,16 @@ fn saved(
             &***body,
             url,
         ),
-        None => match fetch::navigate(fetcher, cookies, url, Context::SameSite, &|| {
-            state.phase.load(Ordering::SeqCst) == STOPPED
-        }) {
+        // A save fetches by GET alone: a POST's answer is not saved so
+        // (`App::save` refuses it), its form not sent again.
+        None => match fetch::navigate(
+            fetcher,
+            cookies,
+            url,
+            Context::SameSite,
+            &|| state.phase.load(Ordering::SeqCst) == STOPPED,
+            None,
+        ) {
             Ok(loaded) if (200..300).contains(&loaded.reply.status) => {
                 let name = save::name(
                     admission,
@@ -1042,6 +1151,9 @@ impl App {
                 let shown = self.current.doc.url.as_ref();
                 let same = shown == Some(&url);
                 if same && fragment.is_some() && self.loading.is_none() {
+                    // A navigation too, if within the page: what waited
+                    // on the person goes.
+                    self.let_pending_go();
                     self.current.fragment = fragment;
                     self.show_fragment();
                     self.show_address();
@@ -1110,28 +1222,40 @@ impl App {
         top: Option<Anchor>,
         context: Context,
     ) {
-        self.load_restoring(Entry { url, fragment, top }, motion, false, context);
+        let entry = Entry {
+            url,
+            fragment,
+            top,
+            posted: None,
+        };
+        self.load_restoring(entry, motion, false, context);
     }
 
     /// `load`; with `restores`, `entry` is the page let go for a picture's
     /// room, held again if this navigation does not start.
     fn load_restoring(&mut self, entry: Entry, motion: Motion, restores: bool, context: Context) {
-        // A navigation begun, whoever asked it, lets a waiting submission
-        // go, its prompt with it.
-        if self.current.pending.take().is_some()
-            && matches!(&self.message, Some(Cow::Borrowed(m)) if *m == PASSWORD_PROMPT)
-        {
-            self.message = None;
-        }
-        let Entry { url, fragment, top } = entry;
-        let refused = |app: &mut Self, url: Url, fragment: Option<String>, top| {
+        // A navigation begun, whoever asked it, lets what waited on the
+        // person go, its prompt with it.
+        self.let_pending_go();
+        let Entry {
+            url,
+            fragment,
+            top,
+            posted,
+        } = entry;
+        let refused = |app: &mut Self, url: Url, fragment: Option<String>, top, posted| {
             if restores {
-                app.current.held = Some(Entry { url, fragment, top });
+                app.current.held = Some(Entry {
+                    url,
+                    fragment,
+                    top,
+                    posted,
+                });
             }
         };
         if self.workers.load(Ordering::SeqCst) >= MAX_WORKERS {
             self.message = Some("earlier pages are still loading; try again shortly".into());
-            refused(self, url, fragment, top);
+            refused(self, url, fragment, top, posted);
             return;
         }
         let budget = &self.window_budget;
@@ -1143,6 +1267,10 @@ impl App {
                 context,
                 slots: self.slots.try_clone().ok()?,
                 wait: self.style_wait,
+                post: match &posted {
+                    Some(posted) => Some(posted.try_share()?),
+                    None => None,
+                },
             };
             let target = copy_url(budget, &url)?;
             let named = fragment
@@ -1156,7 +1284,7 @@ impl App {
             self.message = Some(Cow::Borrowed(
                 "the page could not be started: memory exhausted",
             ));
-            refused(self, url, fragment, top);
+            refused(self, url, fragment, top, posted);
             return;
         };
         let (send, answer) = mpsc::channel();
@@ -1195,7 +1323,7 @@ impl App {
                 format_args!("the page could not be fetched: {why}"),
                 "the page could not be fetched",
             ));
-            refused(self, url, fragment, top);
+            refused(self, url, fragment, top, posted);
             return;
         }
         self.end_loading();
@@ -1212,6 +1340,7 @@ impl App {
             restores,
             styles,
             styling: false,
+            posted,
         });
         // The navigation's page is made before the page shown is laid
         // again: a running relayout is cancelled, so the render thread
@@ -1268,7 +1397,7 @@ impl App {
         };
         let here = match self.current.held.take() {
             Some(held) => Some(held),
-            None => self.entry(),
+            None => self.leaving(),
         };
         match loading.motion {
             Motion::New => {
@@ -1291,7 +1420,17 @@ impl App {
             }
             Motion::Reload => {}
         }
+        let posted = loading.posted;
         self.install(doc, fragment, loading.top);
+        // The answer to a POST keeps its form's body for its entry, with
+        // how the POST that answered went; one a redirect made a GET's
+        // does not.
+        if let Some(resent) = self.current.doc.posted {
+            self.current.posted = posted.map(|posted| Posted {
+                body: posted.body,
+                resent,
+            });
+        }
     }
 
     /// A navigated picture asks for room: the page or picture shown is
@@ -1300,7 +1439,8 @@ impl App {
     fn make_room(&mut self) {
         let shown = matches!(self.current.doc.body, Body::Page(_) | Body::Picture(_));
         if shown {
-            let here = self.entry();
+            let here = self.leaving();
+            self.let_pending_go();
             let old = std::mem::replace(&mut self.current, Current::new(Document::blank(), None));
             self.let_go_current(old);
             self.current.held = here;
@@ -1351,6 +1491,7 @@ impl App {
         self.click = None;
         self.hover = None;
         self.hover_image = None;
+        self.let_pending_go();
         let old = std::mem::replace(&mut self.current, Current::new(doc, fragment));
         // The page let go is dropped on the render thread.
         self.let_go_current(old);
@@ -1505,6 +1646,7 @@ impl App {
         }
     }
 
+    /// The page shown's history entry, with no form's body.
     fn entry(&self) -> Option<Entry> {
         Some(Entry {
             url: self.current.doc.url.clone()?,
@@ -1512,7 +1654,16 @@ impl App {
             top: self
                 .anchor()
                 .or_else(|| self.current.relayout.as_ref().and_then(|r| r.top)),
+            posted: None,
         })
+    }
+
+    /// The page shown's history entry as the page is left: a POST's
+    /// answer's with its form's body, moved from the page into the entry.
+    fn leaving(&mut self) -> Option<Entry> {
+        let mut entry = self.entry()?;
+        entry.posted = self.current.posted.take();
+        Some(entry)
     }
 
     /// The top's place in the layout shown.
@@ -1521,27 +1672,109 @@ impl App {
         self.current.view.anchor(laid, &self.pane())
     }
 
-    fn step(&mut self, motion: Motion) {
-        let entry = match motion {
+    /// The entry a step `motion` goes to: the last back or forward.
+    fn stepped(&self, motion: Motion) -> Option<&Entry> {
+        match motion {
             Motion::Back => self.back.last(),
             Motion::Forward => self.forward.last(),
             Motion::New | Motion::Reload => None,
-        };
+        }
+    }
+
+    /// A history step: to a POST's answer, its form sent again only once
+    /// the person says so.
+    fn step(&mut self, motion: Motion) {
+        if self
+            .stepped(motion)
+            .is_some_and(|entry| entry.posted.is_some())
+        {
+            return self.ask_resend(motion);
+        }
         // A history step is the person's choice, as a typed address is.
-        if let Some(entry) = entry.cloned() {
-            let (url, fragment) = (entry.url, entry.fragment);
-            self.load(url, fragment, motion, entry.top, Context::SameSite);
+        let budget = self.renderer.budget();
+        match self.stepped(motion).map(|entry| entry.try_copy(budget)) {
+            Some(Some(entry)) => self.load_restoring(entry, motion, false, Context::SameSite),
+            Some(None) => self.message = Some(Cow::Borrowed("not gone: no memory")),
+            None => {}
         }
     }
 
     /// The page shown fetched again; on the paper a page left for a
     /// picture's room, that page, its entry held until the reload ends.
+    /// A POST's answer's form is sent again only once the person says so.
     fn reload(&mut self) {
         let same = Context::SameSite;
+        let posted = match &self.current.held {
+            Some(held) => held.posted.is_some(),
+            None => self.current.posted.is_some(),
+        };
+        if posted {
+            return self.ask_resend(Motion::Reload);
+        }
         if let Some(held) = self.current.held.take() {
             self.load_restoring(held, Motion::Reload, true, same);
         } else if let Some(entry) = self.entry() {
             self.load(entry.url, entry.fragment, Motion::Reload, entry.top, same);
+        }
+    }
+
+    /// Waits on the person before a step or reload sends a form again:
+    /// the page takes the keys, as a step or reload would give them it,
+    /// so the prompt it shows is the one `Enter` answers; the address row
+    /// is put back to the page shown (or held), which stays if the person
+    /// says no.
+    fn ask_resend(&mut self, motion: Motion) {
+        self.show_address();
+        self.focus = Focus::Page;
+        self.current.pending = Some((Pending::Resend(motion), RESEND_PROMPT));
+        self.message = Some(Cow::Borrowed(RESEND_PROMPT));
+    }
+
+    /// Lets what waited on the person go, and its prompt with it where
+    /// the status row still says it: the page it waited on is left.
+    fn let_pending_go(&mut self) {
+        if let Some((_, prompt)) = self.current.pending.take() {
+            if matches!(&self.message, Some(Cow::Borrowed(m)) if *m == prompt) {
+                self.message = None;
+            }
+        }
+    }
+
+    /// The step or reload a resend prompt held, its form sent again: the
+    /// entry's body shared, not copied; refused for memory, nothing sent.
+    fn resend(&mut self, motion: Motion) {
+        let (entry, restores) = match motion {
+            Motion::Reload => match self.current.held.take() {
+                Some(held) => (Some(held), true),
+                None => {
+                    let posted = self.current.posted.as_ref().map(Posted::try_share);
+                    let entry = match posted {
+                        Some(Some(posted)) => self.entry().map(|e| Entry {
+                            posted: Some(posted),
+                            ..e
+                        }),
+                        _ => None,
+                    };
+                    (entry, false)
+                }
+            },
+            _ => {
+                let budget = self.renderer.budget();
+                let entry = self.stepped(motion).and_then(|e| e.try_copy(budget));
+                (entry, false)
+            }
+        };
+        match entry {
+            // In the context it was first sent in: a reload or step is
+            // the person's, but makes no cross-site POST same-site.
+            Some(entry) => {
+                let context = entry
+                    .posted
+                    .as_ref()
+                    .map_or(Context::SameSite, |p| p.resent.context);
+                self.load_restoring(entry, motion, restores, context)
+            }
+            None => self.message = Some(Cow::Borrowed("the form is not sent again: no memory")),
         }
     }
 
@@ -1560,6 +1793,7 @@ impl App {
             answer,
             stopped,
             restores,
+            posted,
             ..
         } = loading;
         stopped.0.store(true, Ordering::SeqCst);
@@ -1567,7 +1801,12 @@ impl App {
             self.renderer.let_go(Dropped::Arrival(answer));
         }
         if restores {
-            self.current.held = Some(Entry { url, fragment, top });
+            self.current.held = Some(Entry {
+                url,
+                fragment,
+                top,
+                posted,
+            });
         }
         true
     }
@@ -1683,6 +1922,14 @@ impl App {
             ));
             return;
         }
+        // A POST's answer is saved only as it arrived: fetched again, its
+        // form would be sent again (DESIGN.md §11, "Forms").
+        if doc.posted.is_some() && !doc.holds() {
+            self.message = Some(Cow::Borrowed(
+                "not saved: this page is a form's answer, not fetched again to save",
+            ));
+            return;
+        }
         if self.workers.load(Ordering::SeqCst) >= MAX_WORKERS {
             self.message = Some(Cow::Borrowed(
                 "earlier pages are still loading; try again shortly",
@@ -1766,9 +2013,14 @@ impl App {
 
     /// The address row says where the page is, or where it is going.
     fn show_address(&mut self) {
-        let (url, fragment) = match &self.loading {
-            Some(loading) => (Some(&loading.url), &loading.fragment),
-            None => (self.current.doc.url.as_ref(), &self.current.fragment),
+        // The page loading, else the one shown, else the one held on the
+        // paper while room was made for a picture.
+        let (url, fragment) = match (&self.loading, &self.current.held) {
+            (Some(loading), _) => (Some(&loading.url), &loading.fragment),
+            (None, Some(held)) if self.current.doc.url.is_none() => {
+                (Some(&held.url), &held.fragment)
+            }
+            (None, _) => (self.current.doc.url.as_ref(), &self.current.fragment),
         };
         let text = match (url, fragment) {
             (Some(url), Some(fragment)) => {
@@ -2598,46 +2850,87 @@ impl App {
         ) else {
             return;
         };
+        // In the window's budget: a POST's body outlives its page in the
+        // history.
         let made = crate::submit::submission(
             &page.tree,
             form,
             submitter,
             &self.current.forms,
             (url, &base),
-            &page.budget,
+            self.renderer.budget(),
         );
-        match made {
+        // A password over plain http, to a host not this machine's.
+        let exposed = |entries: &td_page::controls::Entries, to: &Url| {
+            entries.password && !to.https && !crate::submit::local(to)
+        };
+        let pending = match made {
             Ok(crate::submit::Submission::Get(reference, entries)) => {
-                let exposed = match &reference {
-                    Reference::Fetch { url, .. } => {
-                        entries.password && !url.https && !crate::submit::local(url)
-                    }
+                let bare = match &reference {
+                    Reference::Fetch { url, .. } => exposed(&entries, url),
                     Reference::Other { .. } => false,
                 };
-                if exposed {
-                    self.current.pending = Some(reference);
-                    self.message = Some(Cow::Borrowed(PASSWORD_PROMPT));
+                Pending::Get(reference).wait_if(bare)
+            }
+            Ok(crate::submit::Submission::Post(reference, body, entries)) => {
+                let Reference::Fetch { url: to, fragment } = reference else {
+                    return;
+                };
+                let bare = exposed(&entries, &to);
+                // As a link the page followed: same-site only to its own
+                // site, and cross-site POSTs sending `None` cookies alone.
+                let context = if cookies::same_site(url, &to) {
+                    Context::SameSite
                 } else {
-                    self.follow(reference, Chooser::Page);
-                }
+                    Context::CrossSiteNavigation
+                };
+                Pending::Post(to, fragment, body, context).wait_if(bare)
             }
-            Ok(crate::submit::Submission::Post) => {
-                self.message = Some(Cow::Borrowed(
-                    "the form is not sent: td-web does not send POST forms yet",
-                ));
+            Ok(crate::submit::Submission::Nowhere) => return,
+            Err(refusal) => {
+                self.message = Some(Cow::Borrowed(refusal.says()));
+                return;
             }
-            Ok(crate::submit::Submission::Nowhere) => {}
-            Err(refusal) => self.message = Some(Cow::Borrowed(refusal.says())),
+        };
+        match pending {
+            Ok(waits) => {
+                self.current.pending = Some((waits, PASSWORD_PROMPT));
+                self.message = Some(Cow::Borrowed(PASSWORD_PROMPT));
+            }
+            Err(now) => self.do_pending(now),
         }
     }
 
-    /// Whether a waiting submission's prompt is what the person sees: the
-    /// status row says it and the page has the keys. A navigation
-    /// begun lets it go (`load`).
+    /// Does what waited on the person.
+    fn do_pending(&mut self, pending: Pending) {
+        match pending {
+            Pending::Get(reference) => self.follow(reference, Chooser::Page),
+            Pending::Post(url, fragment, body, context) => {
+                // Its first hop asked as a link the page followed is.
+                let resent = fetch::Resent {
+                    context,
+                    public: false,
+                };
+                let entry = Entry {
+                    url,
+                    fragment,
+                    top: None,
+                    posted: Some(Posted { body, resent }),
+                };
+                self.load_restoring(entry, Motion::New, false, context);
+            }
+            Pending::Resend(motion) => self.resend(motion),
+        }
+    }
+
+    /// Whether what waits on the person has its prompt seen: the status
+    /// row says it and the page has the keys. A navigation begun lets it
+    /// go (`load_restoring`).
     fn prompted(&self) -> bool {
-        self.current.pending.is_some()
-            && self.focus == Focus::Page
-            && matches!(&self.message, Some(Cow::Borrowed(m)) if *m == PASSWORD_PROMPT)
+        self.current.pending.as_ref().is_some_and(|(_, prompt)| {
+            self.focus == Focus::Page
+                && matches!(&self.message, Some(Cow::Borrowed(m)) if m == prompt)
+        })
     }
 
     /// Presses `node` if it is a submit button, an enabled one submitting
@@ -3588,9 +3881,9 @@ impl Handler for App {
                 let prompted = self.prompted();
                 self.message = None;
                 match self.current.pending.take() {
-                    Some(reference) if prompted => {
+                    Some((waits, _)) if prompted => {
                         if chord == "Return" {
-                            self.follow(reference, Chooser::Page);
+                            self.do_pending(waits);
                         } else {
                             self.message = Some(Cow::Borrowed("the form is not sent"));
                         }
@@ -4432,23 +4725,24 @@ mod tests {
             let root = crate::memory::root(usize::MAX).unwrap();
             let renderer = Renderer::with_budget(&root, None).unwrap();
             let mut app = App::with_renderer(fetcher.clone(), surface(800), renderer).unwrap();
-            let entry = Entry {
+            let entry = || Entry {
                 url: Url::parse("https://example.org/a").unwrap(),
                 fragment: Some("here".into()),
                 top: Some(Anchor {
                     place: Place::default(),
                     dy: 12.0,
                 }),
+                posted: None,
             };
             // The host, origin, path and fragment each need one buffer.
             for attempts in 0..=4 {
                 app.message = None;
                 with_window_admission(&mut app, attempts, |app| {
-                    app.load_restoring(entry.clone(), Motion::Reload, true, Context::SameSite);
+                    app.load_restoring(entry(), Motion::Reload, true, Context::SameSite);
                 });
                 if attempts < 4 {
                     assert!(app.loading.is_none());
-                    assert_eq!(app.current.held.take().as_ref(), Some(&entry));
+                    assert_eq!(app.current.held.take().as_ref(), Some(&entry()));
                     assert!(matches!(
                         app.message,
                         Some(Cow::Borrowed(
@@ -4459,7 +4753,7 @@ mod tests {
                 } else {
                     assert!(app.loading.is_some());
                     settle(&mut app);
-                    assert_eq!(app.current.fragment, entry.fragment);
+                    assert_eq!(app.current.fragment, entry().fragment);
                 }
             }
         });
@@ -5135,6 +5429,7 @@ mod tests {
             context: Context::SameSite,
             slots: app.slots.try_clone().unwrap(),
             wait: app.style_wait,
+            post: None,
         };
         let (send, _answer) = mpsc::channel();
         let (room, _asked) = mpsc::channel();
@@ -5849,6 +6144,7 @@ mod tests {
                 restores: false,
                 styles: mpsc::channel().1,
                 styling: false,
+                posted: None,
             });
             given
         };
@@ -7230,14 +7526,132 @@ mod tests {
         assert_eq!(value(&app, g).as_deref(), Some("5"));
     }
 
+    /// A POST is sent again only as it was first sent: a cross-site one,
+    /// reloaded with `Enter`, still sends the other site's `None` cookie
+    /// alone; a reload asked from the address row gives the page the keys,
+    /// so the prompt it shows is the one `Enter` answers; and a POST
+    /// carrying a password over plain http waits on its prompt.
+    #[test]
+    fn a_posts_answer_is_sent_again_only_as_first_sent() {
+        let form = "<title>F</title><form method=post action=https://bank.example/t>\
+                    <input name=to value=x><input type=submit id=go></form>";
+        let login = "<title>L</title><form method=post action=/in>\
+                     <input type=password name=p id=p><input type=submit></form>";
+        let table = Arc::new(
+            site()
+                .page("https://evil.example/f", "text/html", form)
+                .page(
+                    "https://evil.example/b",
+                    "text/html",
+                    "<title>B</title><form method=post action=/bounce>\
+                     <input name=to value=y><input type=submit id=bounce></form>",
+                )
+                .reply(
+                    "POST https://evil.example/bounce",
+                    307,
+                    &[("location", "https://bank.example/t")],
+                    b"",
+                )
+                .reply(
+                    "https://bank.example/",
+                    200,
+                    &[
+                        ("content-type", "text/html"),
+                        ("set-cookie", "l=1; SameSite=Lax"),
+                        ("set-cookie", "n=1; SameSite=None; Secure"),
+                    ],
+                    b"<title>Bank</title>",
+                )
+                .reply(
+                    "POST https://bank.example/t",
+                    200,
+                    &[("content-type", "text/html")],
+                    b"<title>T</title>",
+                )
+                .page("http://example.org/l", "text/html", login)
+                .reply(
+                    "POST http://example.org/in",
+                    200,
+                    &[("content-type", "text/html")],
+                    b"<title>In</title>",
+                ),
+        );
+        let mut app = app_over(table.clone());
+        typed(&mut app, "bank.example");
+        typed(&mut app, "evil.example/f");
+        let at = on_control(&app, by_id(&app, "go"));
+        app.mouse(PointerPhase::Press, at, false);
+        app.mouse(PointerPhase::Release, at, false);
+        settle(&mut app);
+        assert_eq!(app.title(), "T - td-web");
+        let last_cookie = || table.sent().last().map(|(_, c)| c.clone());
+        assert_eq!(
+            last_cookie().as_deref(),
+            Some("n=1"),
+            "cross-site: None alone"
+        );
+        // Reloaded from the address row: the page takes the keys, and
+        // `Enter` sends it again, cross-site still.
+        key(&mut app, "C-l");
+        key(&mut app, "C-r");
+        assert_eq!(app.focus, Focus::Page);
+        assert!(app.prompted());
+        key(&mut app, "Return");
+        settle(&mut app);
+        assert_eq!(table.posts.lock().unwrap().len(), 2);
+        assert_eq!(last_cookie().as_deref(), Some("n=1"), "not made same-site");
+        // A same-site POST a `307` took to the other site: its answer,
+        // reloaded, goes as the hop that answered went, cross-site and
+        // asked `public`.
+        typed(&mut app, "evil.example/b");
+        let at = on_control(&app, by_id(&app, "bounce"));
+        app.mouse(PointerPhase::Press, at, false);
+        app.mouse(PointerPhase::Release, at, false);
+        settle(&mut app);
+        assert_eq!(app.title(), "T - td-web");
+        assert_eq!(last_cookie().as_deref(), Some("n=1"));
+        key(&mut app, "C-r");
+        key(&mut app, "Return");
+        settle(&mut app);
+        assert_eq!(
+            table.posts.lock().unwrap().last().map(|(u, _)| u.clone()),
+            Some("https://bank.example/t".to_string()),
+            "sent again where it was answered"
+        );
+        assert_eq!(last_cookie().as_deref(), Some("n=1"), "as it went");
+        assert_eq!(
+            table.reach().last(),
+            Some(&("https://bank.example/t".to_string(), true)),
+            "asked public as it went"
+        );
+        // A POST's password over plain http waits.
+        let before = table.posts.lock().unwrap().len();
+        typed(&mut app, "http://example.org/l");
+        key(&mut app, "Tab");
+        for chord in ["p", "w", "Return"] {
+            key(&mut app, chord);
+        }
+        settle(&mut app);
+        assert!(app.prompted(), "{}", app.status_text());
+        assert_eq!(table.posts.lock().unwrap().len(), before, "not sent yet");
+        key(&mut app, "Return");
+        settle(&mut app);
+        assert_eq!(app.title(), "In - td-web");
+        assert_eq!(
+            table.posts.lock().unwrap().last().map(|(_, b)| b.clone()),
+            Some(b"p=pw".to_vec())
+        );
+    }
+
+    /// A POST form is sent, its answer not saved by fetching it again and
+    /// reached again by a reload or a step only once the person says so.
     /// A GET form is sent as a link the page followed: `Enter` in a field
     /// by the form's default button, its typed text urlencoded; a click,
     /// `Space` or `Enter` on a submit button by that button; a password
     /// to a host not this machine's over plain http waits on the
-    /// person's `Enter`, any other key or a press not sending it; a POST
-    /// form is not sent yet.
+    /// person's `Enter`, any other key or a press not sending it.
     #[test]
-    fn a_get_form_is_sent_as_the_page_followed_it() {
+    fn a_form_is_sent_by_get_and_by_post() {
         let form = "<title>F</title><form action=/s>\
                     <input name=q id=q value=a><input type=submit name=btn value=Go id=go>\
                     <input type=submit name=btn value=Other id=other></form>\
@@ -7247,6 +7661,12 @@ mod tests {
         let table = Arc::new(
             site()
                 .page("https://example.org/f", "text/html", form)
+                .reply(
+                    "POST https://example.org/p",
+                    200,
+                    &[("content-type", "text/html")],
+                    b"<title>P</title>",
+                )
                 .page(
                     "https://example.org/s?q=ab+c&btn=Go",
                     "text/html",
@@ -7311,19 +7731,50 @@ mod tests {
         key(&mut app, "Return");
         settle(&mut app);
         assert_eq!(table.urls().len(), asked + 1);
-        // A POST form: not sent yet.
+        // A POST form: sent, its body the entries.
         key(&mut app, "M-Left");
         settle(&mut app);
-        let asked = table.urls().len();
+        let x = by_id(&app, "x");
+        app.current
+            .forms
+            .write(app.renderer.budget(), x, "a b")
+            .unwrap();
         let at = on_control(&app, by_id(&app, "post"));
         app.mouse(PointerPhase::Press, at, false);
         app.mouse(PointerPhase::Release, at, false);
         settle(&mut app);
-        assert_eq!(table.urls().len(), asked);
+        assert_eq!(app.title(), "P - td-web");
+        let posts = || table.posts.lock().unwrap().clone();
         assert_eq!(
-            app.status_text(),
-            "the form is not sent: td-web does not send POST forms yet"
+            posts(),
+            [("https://example.org/p".to_string(), b"x=a+b".to_vec())]
         );
+        // Its answer is not fetched again to save.
+        key(&mut app, "C-s");
+        assert!(
+            app.status_text().contains("form's answer"),
+            "{}",
+            app.status_text()
+        );
+        // A reload asks first; another key does not send it again.
+        key(&mut app, "C-r");
+        assert!(app.prompted());
+        key(&mut app, "x");
+        settle(&mut app);
+        assert_eq!(posts().len(), 1);
+        // Away and back: back to it asks first; `Enter` sends it again.
+        typed(&mut app, "example.org/f");
+        key(&mut app, "M-Left");
+        settle(&mut app);
+        assert!(app.prompted(), "{}", app.status_text());
+        assert_eq!(app.title(), "F - td-web", "not gone back yet");
+        key(&mut app, "Return");
+        settle(&mut app);
+        assert_eq!(app.title(), "P - td-web");
+        assert_eq!(posts().len(), 2);
+        assert_eq!(posts()[1].1, b"x=a+b", "the same body");
+        key(&mut app, "M-Left");
+        settle(&mut app);
         // A password over plain http waits; another key does not send it;
         // `Enter` does.
         typed(&mut app, "http://example.org/l");

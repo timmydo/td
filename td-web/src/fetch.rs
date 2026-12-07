@@ -1,4 +1,5 @@
-//! The network, as td-web uses it (DESIGN.md §4): one GET at a time
+//! The network, as td-web uses it (DESIGN.md §4): one GET, or a form's
+//! POST, at a time
 //! through the fetch service, which follows no redirect, and the
 //! redirects td-web follows itself, so it knows the URL a document came
 //! from and keeps a navigation's reach to the local network only on its
@@ -45,7 +46,7 @@ impl Reply {
     }
 }
 
-/// What a GET asks: `public` asks the service to refuse a host on the
+/// What a request asks: `public` asks the service to refuse a host on the
 /// local network as well as the ones it always refuses; `accept` is sent
 /// as the `accept` header; at most `limit` bytes of the body; and, with a
 /// `deadline`, the service given until then for the exchange with the
@@ -70,10 +71,39 @@ impl Ask {
     }
 }
 
+/// The content type a form's POST body is sent as.
+pub const FORM: &str = "application/x-www-form-urlencoded";
+
+/// A form's POST as a navigation sends it: its body, and whether its
+/// first hop is asked `public`, as a hop to another host was when it was
+/// first sent.
+#[derive(Clone, Copy, Debug)]
+pub struct Post<'a> {
+    pub body: &'a [u8],
+    pub public: bool,
+}
+
+/// How the POST that answered a navigation went, which sending it again
+/// keeps: its cookies' context and whether it was asked `public` (a
+/// reload or history step to its answer is the person's, but neither
+/// makes a cross-site POST same-site nor reaches the local network).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resent {
+    pub context: Context,
+    pub public: bool,
+}
+
 /// One GET, following no redirect, `cookie` sent as its `cookie` header
-/// unless it is empty.
+/// unless it is empty; and one POST of a form's body (DESIGN.md §11,
+/// "Forms"), which a fetcher that sends none refuses.
 pub trait Fetcher: Send + Sync {
     fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String>;
+
+    /// `body` POSTed as `FORM`, following no redirect, as `get` asks.
+    fn post(&self, url: &str, ask: Ask, cookie: &str, body: &[u8]) -> Result<Reply, String> {
+        let _ = (url, ask, cookie, body);
+        Err("td-web's fetcher here sends no POST".into())
+    }
 }
 
 /// A fetcher the window, its navigations and their subresources share.
@@ -101,19 +131,45 @@ impl Fetcher for Service {
             },
             None => None,
         };
-        let response = if ask.public {
+        reply_of(if ask.public {
             td_fetch_client::get_public_within(url, headers, Some(ask.limit), within)
         } else {
             td_fetch_client::get(url, headers, Some(ask.limit), Some(0))
-        };
-        response
-            .map(|response| Reply {
-                status: response.status,
-                headers: response.headers,
-                body: response.body,
-            })
-            .map_err(|why| why.to_string())
+        })
     }
+
+    /// A form's POST: the service follows none of its redirects, and a
+    /// `public` one is refused a host on the local network.
+    fn post(&self, url: &str, ask: Ask, cookie: &str, body: &[u8]) -> Result<Reply, String> {
+        let all = [
+            ("accept", ask.accept),
+            ("user-agent", USER_AGENT),
+            ("content-type", FORM),
+            ("cookie", cookie),
+        ];
+        let headers = match all.split_last() {
+            Some((_, without)) if cookie.is_empty() => without,
+            _ => &all,
+        };
+        reply_of(if ask.public {
+            td_fetch_client::post_public(url, headers, body, Some(ask.limit))
+        } else {
+            td_fetch_client::post(url, headers, body, Some(ask.limit))
+        })
+    }
+}
+
+/// The service's answer as a `Reply`, or its refusal said.
+fn reply_of(
+    response: Result<td_fetch_client::Response, td_fetch_client::Error>,
+) -> Result<Reply, String> {
+    response
+        .map(|response| Reply {
+            status: response.status,
+            headers: response.headers,
+            body: response.body,
+        })
+        .map_err(|why| why.to_string())
 }
 
 /// A document as it arrived: the URL that answered, after redirects, and
@@ -127,6 +183,10 @@ pub struct Loaded {
     /// A subresource asked as foreign, or with a hop off its page's site:
     /// what it imports is foreign too. Never a navigation.
     pub off_site: bool,
+    /// The request that answered was a form's POST, and how it went: a
+    /// navigation's,
+    /// which no redirect turned into a GET.
+    pub posted: Option<Resent>,
 }
 
 /// Fetches `url`, a navigation, following at most `MAX_REDIRECTS`
@@ -136,18 +196,26 @@ pub struct Loaded {
 /// stands it to the site that led to it, and a hop to another site than
 /// the one before it, and every hop after, as a cross-site navigation.
 /// Once `stopped` says so, no hop is asked and no answer's cookies kept:
-/// it is `STOPPED`.
+/// it is `STOPPED`. With `post`, the first hop sends that form body
+/// (DESIGN.md §11, "Forms"): a `303`, `301` or `302` answering it is
+/// followed as a GET with no body, a `307` or `308` sends it again; a
+/// cross-site hop that POSTs sends only `SameSite=None` cookies; one
+/// `https` would send again to plain `http` is refused. A `Post`'s
+/// `public` asks its first hop so; `Loaded::posted` says how the POST
+/// that answered went, to be sent the same way again.
 pub fn navigate(
     fetcher: &dyn Fetcher,
     cookies: &Cookies,
     url: Url,
     context: Context,
     stopped: &dyn Fn() -> bool,
+    post: Option<Post<'_>>,
 ) -> Result<Loaded, String> {
     let mut url = url;
     let mut fragment = None;
-    let mut public = false;
+    let mut public = post.is_some_and(|p| p.public);
     let mut context = context;
+    let mut post = post.map(|p| p.body);
     let mut hops = 0;
     // Refused past `cookies::FETCHES` at once: no cookie is sent.
     let mut header = cookies.header_buffer().ok();
@@ -155,14 +223,25 @@ pub fn navigate(
         if stopped() {
             return Err(STOPPED.into());
         }
+        // A cross-site POST: `SameSite=None` cookies alone.
+        let hop = match (post, context) {
+            (Some(_), Context::CrossSiteNavigation) => Context::CrossSitePost,
+            // A GET, a POST's redirect made one, is a navigation.
+            (None, Context::CrossSitePost) => Context::CrossSiteNavigation,
+            _ => context,
+        };
         let cookie = match header.as_mut() {
             Some(out) => {
-                cookies.header(&url, context, out);
+                cookies.header(&url, hop, out);
                 out.as_str()
             }
             None => "",
         };
-        let reply = fetcher.get(&url.text(), Ask::navigation(public), cookie)?;
+        let ask = Ask::navigation(public);
+        let reply = match post {
+            Some(body) => fetcher.post(&url.text(), ask, cookie, body)?,
+            None => fetcher.get(&url.text(), ask, cookie)?,
+        };
         if stopped() {
             return Err(STOPPED.into());
         }
@@ -175,9 +254,16 @@ pub fn navigate(
                     fragment,
                     reply,
                     off_site: false,
+                    posted: post.map(|_| Resent { context, public }),
                 })
             }
         };
+        // A POST redirected by a 303, 301 or 302 goes on as a GET with
+        // no body (WHATWG's fetch, "HTTP-redirect fetch"); by a 307 or
+        // 308 it is sent again.
+        if !matches!(reply.status, 307 | 308) {
+            post = None;
+        }
         hops += 1;
         if hops > MAX_REDIRECTS {
             return Err(format!(
@@ -208,6 +294,11 @@ pub fn navigate(
                 ))
             }
         };
+        // A form's body, a password's perhaps, is never sent again from
+        // `https` to plain `http`.
+        if post.is_some() && url.https && !next.https {
+            return Err(UNENCRYPTED.into());
+        }
         public = public || !next.same_host(&url);
         if !cookies::same_site(&next, &url) {
             context = Context::CrossSiteNavigation;
@@ -220,6 +311,9 @@ pub fn navigate(
 const LATE: &str = "past the deadline";
 /// What a navigation stopped before it was had is.
 const STOPPED: &str = "stopped";
+/// Why a form a redirect would send from `https` to plain `http` is not.
+const UNENCRYPTED: &str =
+    "the form was redirected from https to plain http, unencrypted: it is not sent again";
 
 /// Why a subresource was not had.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -294,6 +388,7 @@ pub fn subresource(
                     fragment: None,
                     reply,
                     off_site: !on_site,
+                    posted: None,
                 })
             }
         };
@@ -320,6 +415,8 @@ pub mod tests {
         /// Each request's URL and the `cookie` header it sent, empty for
         /// none.
         pub cookies: Mutex<Vec<(String, String)>>,
+        /// Each POST's URL and body, in order.
+        pub posts: Mutex<Vec<(String, Vec<u8>)>>,
     }
 
     /// Runs one fetch and observes its thread. The last sender drops when
@@ -514,6 +611,24 @@ pub mod tests {
             }
             Ok(reply)
         }
+
+        /// A POST: kept with its body, answered by the reply for
+        /// `POST url` where one is given, else as a GET of `url` is.
+        fn post(&self, url: &str, ask: Ask, cookie: &str, body: &[u8]) -> Result<Reply, String> {
+            self.posts.lock().unwrap().push((url.into(), body.into()));
+            let posted = format!("POST {url}");
+            match self.answers.iter().find(|(known, _)| *known == posted) {
+                Some((_, reply)) => {
+                    self.asked.lock().unwrap().push((url.into(), ask));
+                    self.cookies
+                        .lock()
+                        .unwrap()
+                        .push((url.into(), cookie.into()));
+                    Ok(reply.clone())
+                }
+                None => self.get(url, ask, cookie),
+            }
+        }
     }
 
     fn url(text: &str) -> Url {
@@ -532,6 +647,7 @@ pub mod tests {
             url("http://192.0.2.1/"),
             Context::SameSite,
             &going,
+            None,
         )
         .unwrap();
         assert_eq!(loaded.url.text(), "https://192.0.2.1/setup/index.html");
@@ -557,6 +673,7 @@ pub mod tests {
             url("https://example.org/"),
             Context::SameSite,
             &going,
+            None,
         )
         .unwrap();
         let reach: Vec<bool> = table.reach().iter().map(|(_, public)| *public).collect();
@@ -575,6 +692,7 @@ pub mod tests {
             url("https://example.org/0"),
             Context::SameSite,
             &going,
+            None,
         )
         .unwrap_err();
         assert!(err.contains("more than 5"), "{err}");
@@ -585,6 +703,7 @@ pub mod tests {
             url("https://example.org/"),
             Context::SameSite,
             &going,
+            None,
         )
         .unwrap_err();
         assert!(err.contains("mailto"), "{err}");
@@ -605,6 +724,7 @@ pub mod tests {
                 url("https://example.org/"),
                 Context::SameSite,
                 &going,
+                None,
             )
             .unwrap();
             assert_eq!(loaded.reply.status, status);
@@ -619,6 +739,169 @@ pub mod tests {
             .map(|line| ("set-cookie".to_string(), line.to_string()))
             .collect();
         jar.keep(&url(at), &headers);
+    }
+
+    /// A form's POST: its body sent; a `303`, `301` or `302` answering it
+    /// followed as a GET with no body, the answer no POST's; a `307` or
+    /// `308` sending the body again, to another host asked `public`, the
+    /// answer a POST's with how it went; a cross-site POST, and one a
+    /// `307` takes to another site, sending only `SameSite=None` cookies,
+    /// the GET a `303` makes of it as a cross-site navigation does; and
+    /// a `307` from `https` to plain `http` refused.
+    #[test]
+    fn a_post_is_sent_and_its_redirects_followed_as_fetch_says() {
+        let post = |body: &'static [u8]| {
+            Some(Post {
+                body,
+                public: false,
+            })
+        };
+        let mut table = Table::default()
+            .page("https://a.example/done", "text/html", "<p>done")
+            .reply(
+                "POST https://a.example/keep",
+                307,
+                &[("location", "https://b.example/keep")],
+                b"",
+            )
+            .reply(
+                "POST https://b.example/keep",
+                200,
+                &[("content-type", "text/html")],
+                b"<p>kept",
+            )
+            .reply(
+                "POST https://a.example/same",
+                308,
+                &[("location", "/kept")],
+                b"",
+            )
+            .reply(
+                "POST https://a.example/kept",
+                200,
+                &[("content-type", "text/html")],
+                b"<p>kept",
+            )
+            .reply(
+                "POST https://b.example/away",
+                303,
+                &[("location", "/after")],
+                b"",
+            )
+            .page("https://b.example/after", "text/html", "<p>after")
+            .reply(
+                "POST https://a.example/down",
+                307,
+                &[("location", "http://a.example/plain")],
+                b"",
+            );
+        for status in [301u16, 302, 303] {
+            let at = format!("POST https://a.example/in{status}");
+            table = table.reply(&at, status, &[("location", "/done")], b"");
+        }
+        let jar = jar();
+        let go =
+            |at: &str, context, body| navigate(&table, &jar, url(at), context, &going, post(body));
+        for status in [301u16, 302, 303] {
+            let loaded = go(
+                &format!("https://a.example/in{status}"),
+                Context::SameSite,
+                b"q=1",
+            )
+            .unwrap();
+            assert_eq!(loaded.url.text(), "https://a.example/done", "{status}");
+            assert_eq!(loaded.posted, None, "{status} made it a GET");
+        }
+        assert_eq!(
+            table.posts.lock().unwrap().len(),
+            3,
+            "the GETs sent no body"
+        );
+        let loaded = go("https://a.example/keep", Context::SameSite, b"q=2").unwrap();
+        assert_eq!(loaded.url.text(), "https://b.example/keep");
+        assert_eq!(
+            loaded.posted,
+            Some(Resent {
+                context: Context::CrossSiteNavigation,
+                public: true,
+            }),
+            "a 307 sent it again, to another site and host"
+        );
+        assert_eq!(
+            table.posts.lock().unwrap()[3..],
+            [
+                ("https://a.example/keep".to_string(), b"q=2".to_vec()),
+                ("https://b.example/keep".to_string(), b"q=2".to_vec()),
+            ]
+        );
+        assert_eq!(
+            table.reach().last(),
+            Some(&("https://b.example/keep".into(), true))
+        );
+        let loaded = go("https://a.example/same", Context::SameSite, b"q=3").unwrap();
+        assert_eq!(
+            loaded.posted,
+            Some(Resent {
+                context: Context::SameSite,
+                public: false,
+            }),
+            "a 308 on its host"
+        );
+        // Cookies: on the POST a 307 takes to another site, the `None`
+        // one alone; a cross-site POST, the same; the GET a 303 makes of
+        // it, as a navigation, all but the `Strict` one.
+        keep(
+            &jar,
+            "https://b.example/",
+            &[
+                "l=1; SameSite=Lax",
+                "n=1; SameSite=None; Secure",
+                "s=1; SameSite=Strict",
+                "d=1",
+            ],
+        );
+        go("https://a.example/keep", Context::SameSite, b"q=4").unwrap();
+        let sent = table.sent();
+        assert_eq!(sent.last().map(|(_, c)| c.as_str()), Some("n=1"));
+        go(
+            "https://b.example/away",
+            Context::CrossSiteNavigation,
+            b"q=5",
+        )
+        .unwrap();
+        let sent = table.sent();
+        let tail: Vec<&str> = sent[sent.len() - 2..]
+            .iter()
+            .map(|(_, c)| c.as_str())
+            .collect();
+        assert_eq!(tail, ["n=1", "l=1; n=1; d=1"]);
+        // Sent again as it went: a `public` POST's first hop asked so.
+        let again = Some(Post {
+            body: b"q=6",
+            public: true,
+        });
+        navigate(
+            &table,
+            &jar,
+            url("https://b.example/keep"),
+            Context::CrossSiteNavigation,
+            &going,
+            again,
+        )
+        .unwrap();
+        assert_eq!(
+            table.reach().last(),
+            Some(&("https://b.example/keep".into(), true))
+        );
+        // `https` to plain `http`: refused, nothing sent there.
+        let posts = table.posts.lock().unwrap().len();
+        let err = go("https://a.example/down", Context::SameSite, b"p=pw").unwrap_err();
+        assert!(err.contains("unencrypted"), "{err}");
+        assert_eq!(
+            table.posts.lock().unwrap().len(),
+            posts + 1,
+            "only the first"
+        );
     }
 
     #[test]
@@ -643,9 +926,9 @@ pub mod tests {
             );
         let jar = jar();
         let login = url("https://example.org/login");
-        navigate(&table, &jar, login, Context::SameSite, &going).unwrap();
+        navigate(&table, &jar, login, Context::SameSite, &going, None).unwrap();
         let home = url("https://example.org/home");
-        navigate(&table, &jar, home, Context::SameSite, &going).unwrap();
+        navigate(&table, &jar, home, Context::SameSite, &going, None).unwrap();
         assert_eq!(
             table.sent(),
             [
@@ -679,7 +962,7 @@ pub mod tests {
             .redirect("https://other.example/z", "https://example.org/a");
         let go = |at: &str, context| {
             table.cookies.lock().unwrap().clear();
-            navigate(&table, &jar, url(at), context, &going).unwrap();
+            navigate(&table, &jar, url(at), context, &going, None).unwrap();
             table.sent()
         };
         let to = |cookies: &str| ("https://example.org/".to_string(), cookies.to_string());
@@ -740,14 +1023,14 @@ pub mod tests {
         };
         let stopped = || stop.load(Ordering::SeqCst);
         let out = url("https://example.org/out");
-        let got = navigate(&stopping, &jar, out, Context::SameSite, &stopped);
+        let got = navigate(&stopping, &jar, out, Context::SameSite, &stopped, None);
         assert_eq!(got.err().as_deref(), Some(STOPPED));
         assert_eq!(stopping.table.urls(), ["https://example.org/out"]);
         let home = url("https://example.org/");
         let mut header = jar.header_buffer().unwrap();
         jar.header(&home, Context::SameSite, &mut header);
         assert_eq!(header.as_str(), "", "sid=stale not kept");
-        let got = navigate(&stopping, &jar, home, Context::SameSite, &stopped);
+        let got = navigate(&stopping, &jar, home, Context::SameSite, &stopped, None);
         assert_eq!(got.err().as_deref(), Some(STOPPED));
         assert_eq!(stopping.table.urls().len(), 1, "nothing asked once stopped");
     }
@@ -778,7 +1061,7 @@ pub mod tests {
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 let table = Table::default().reply(at, 200, &[("set-cookie", "b=2")], b"ok");
-                navigate(&table, &cookies, url(at), Context::SameSite, &going).unwrap();
+                navigate(&table, &cookies, url(at), Context::SameSite, &going, None).unwrap();
                 assert_eq!(table.sent(), [(at.into(), "".into())]);
             });
         });
@@ -802,7 +1085,7 @@ pub mod tests {
             let table = Table::default().reply(at, 200, &[("set-cookie", "b=2")], b"ok");
             std::thread::scope(|scope| {
                 scope.spawn(|| {
-                    navigate(&table, &cookies, url(at), Context::SameSite, &going).unwrap();
+                    navigate(&table, &cookies, url(at), Context::SameSite, &going, None).unwrap();
                 });
             });
             assert_eq!(table.sent(), [(at.into(), sent.into())]);
@@ -827,6 +1110,7 @@ pub mod tests {
             url("https://example.org/"),
             Context::SameSite,
             &going,
+            None,
         )
         .unwrap();
         assert_eq!(table.sent(), [("https://example.org/".into(), "".into())]);
@@ -838,6 +1122,7 @@ pub mod tests {
             url("https://example.org/"),
             Context::SameSite,
             &going,
+            None,
         )
         .unwrap();
         assert_eq!(

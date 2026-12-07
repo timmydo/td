@@ -11620,7 +11620,11 @@ webpki-roots, plus td-inflate for content decoding. So:
 
    A request may carry a `public` line, with no value, for a URL that
    neither the person nor the application chose: td-agent's `web_fetch`
-   (`td-agent/DESIGN.md` §12), whose model picks it. Every address the
+   (`td-agent/DESIGN.md` §12), whose model picks it, and td-web's
+   subresources and redirect hops to another host, a form's POST sent
+   again by a `307` or `308` among them, which a page picks
+   (`td-web/DESIGN.md` §4); `td-fetch-client`'s `get_public` and
+   `post_public` send it, with no redirect followed. Every address the
    resolver returns is then also judged by the egress relay's predicate
    (item 6), against this machine's own addresses and networks read
    once for the request, so a model's URL reaches no LAN host, no
@@ -11630,7 +11634,8 @@ webpki-roots, plus td-inflate for content decoding. So:
    the grant still reaches a LAN, as `shared=network` did. An older
    service refuses the line as an unknown head key, so a client asking
    for it never gets less. The client module's `get_public` sends it
-   with `redirects 0`, its caller judging each `location`, and
+   with `redirects 0`, its caller judging each `location`;
+   `post_public` likewise; and
    `get_public_within` with a `deadline` too.
 4. Evidence. The boot VM has no route out, so the evidence is the socket
    and the policy: `[fetch-evidence]` connects as the UI user, asks for

@@ -506,6 +506,7 @@ mod tests {
                 body: Vec::new(),
             },
             off_site: false,
+            posted: None,
         }
     }
 

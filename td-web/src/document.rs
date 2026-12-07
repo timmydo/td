@@ -87,6 +87,9 @@ pub struct Document {
     pub note: Option<String>,
     /// The reply's `content-disposition`, which names a saved file.
     pub disposition: Option<String>,
+    /// The answer to a form's POST (DESIGN.md §11, "Forms"): not fetched
+    /// again unasked, as a save or a reload would.
+    pub posted: Option<crate::fetch::Resent>,
     pub body: Body,
     /// A reply td-web does not show, kept as it arrived for a save
     /// (DESIGN.md §5, "Saving"): at most `MAX_DOCUMENT` beside a page of
@@ -130,6 +133,7 @@ impl Document {
             title: None,
             note: None,
             disposition: None,
+            posted: None,
             body,
             held: None,
             #[cfg(test)]
@@ -393,6 +397,11 @@ impl Document {
         let fitted = picture.fit(picture.budget(), width, height)?;
         let bytes = fitted.bgra.capacity();
         Resident::new(fitted, charge, bytes).ok()
+    }
+
+    /// Whether a reply is kept as it arrived for a save.
+    pub fn holds(&self) -> bool {
+        self.held.is_some()
     }
 
     /// The body of a reply td-web does not show, given up to be saved;

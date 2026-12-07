@@ -1,22 +1,29 @@
 //! A form's submission (DESIGN.md §10, "Form controls"; §11, "Forms"):
 //! the method and action its submitter or it names, and, for a GET, the
 //! action's URL with its query the form's entries urlencoded in UTF-8
-//! (HTML §4.10.21.3, "mutate action URL"), written into a buffer the
-//! page's budget holds.
+//! (HTML §4.10.21.3, "mutate action URL"), and for a POST its body the
+//! same entries (HTML's "submit as entity body"), written into buffers of
+//! the budget given, the window's: a POST's body outlives its page.
 
-use td_alloc::{Budget, BudgetError, BudgetString};
+use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString};
 use td_html::document::NodeId;
 use td_page::controls::{self, Entries, State};
 use td_page::tree::Tree;
 use td_url::{Reference, Url, MAX_URL};
+
+/// The most bytes a form's POST body holds: a form's fields, not an
+/// upload (the fetch service takes 32 MiB, mail's attachments).
+pub const MAX_FORM_BODY: usize = 1 << 20;
 
 /// Where a form goes.
 #[derive(Debug)]
 pub enum Submission {
     /// To this reference, by GET, its entries as said.
     Get(Reference, Entries),
-    /// By POST, not sent yet (§11).
-    Post,
+    /// To this reference's URL, the fragment its action named after, by
+    /// POST, its
+    /// body the entries urlencoded, in the budget given.
+    Post(Reference, BudgetShared<BudgetString>, Entries),
     /// Nowhere: a `dialog` form's method.
     Nowhere,
 }
@@ -28,7 +35,9 @@ pub enum Refusal {
     Action,
     /// Its entries make a URL past `MAX_URL`.
     TooLong,
-    /// No memory for the URL.
+    /// Its entries make a body past `MAX_FORM_BODY`.
+    TooLarge,
+    /// No memory for the URL or the body.
     Memory,
 }
 
@@ -37,6 +46,7 @@ impl Refusal {
         match self {
             Refusal::Action => "the form is not sent: its action is not an http or https address",
             Refusal::TooLong => "the form is not sent: its data makes an address past 2 KiB",
+            Refusal::TooLarge => "the form is not sent: its data is past 1 MiB",
             Refusal::Memory => "the form is not sent: no memory",
         }
     }
@@ -65,24 +75,39 @@ pub fn submission(
             .or_else(|| attribute(tree, form, form_name))
     };
     let method = from("formmethod", "method").unwrap_or("get");
-    if method.eq_ignore_ascii_case("post") {
-        return Ok(Submission::Post);
-    }
     if method.eq_ignore_ascii_case("dialog") {
         return Ok(Submission::Nowhere);
     }
+    let post = method.eq_ignore_ascii_case("post");
     let action = from("formaction", "action").filter(|a| !a.is_empty());
-    let resolved;
-    let (url, fragment) = match action {
-        None => (page, None),
+    let (resolved, fragment) = match action {
+        None => (None, None),
         Some(action) => match td_url::resolve(base, action) {
-            Ok(Reference::Fetch { url, fragment }) => {
-                resolved = url;
-                (&resolved, fragment)
-            }
+            Ok(Reference::Fetch { url, fragment }) => (Some(url), fragment),
             Ok(Reference::Other { .. }) | Err(_) => return Err(Refusal::Action),
         },
     };
+    if post {
+        // Written into room of the bound, then kept as a copy of its
+        // length, the room let go first: history holds it.
+        let mut scratch = td_alloc::BudgetString::with_capacity(budget, MAX_FORM_BODY)
+            .map_err(|_| Refusal::Memory)?;
+        let entries = write_entries(&mut scratch, tree, form, submitter, state)
+            .map_err(|_| Refusal::TooLarge)?;
+        let kept = BudgetString::copy(budget, &scratch).map_err(|_| Refusal::Memory)?;
+        drop(scratch);
+        let body = BudgetShared::new(budget, kept).map_err(|_| Refusal::Memory)?;
+        let url = match resolved {
+            Some(url) => url,
+            None => Url::parse(&page.text()).map_err(|_| Refusal::Action)?,
+        };
+        return Ok(Submission::Post(
+            Reference::Fetch { url, fragment },
+            body,
+            entries,
+        ));
+    }
+    let url = resolved.as_ref().unwrap_or(page);
     let mut text =
         td_alloc::BudgetString::with_capacity(budget, MAX_URL).map_err(|_| Refusal::Memory)?;
     let entries =
@@ -105,6 +130,17 @@ fn write_get(
     text.push_str_within_capacity(url.origin())?;
     text.push_str_within_capacity(path)?;
     text.push_str_within_capacity("?")?;
+    write_entries(text, tree, form, submitter, state)
+}
+
+/// The form's entries urlencoded, `&` between, into `text`'s room alone.
+fn write_entries(
+    text: &mut BudgetString,
+    tree: &Tree,
+    form: NodeId,
+    submitter: Option<NodeId>,
+    state: &dyn State,
+) -> Result<Entries, BudgetError> {
     let mut first = true;
     let mut put = |piece: &str| text.push_str_within_capacity(piece);
     let mut encoded = |name: &mut dyn Iterator<Item = char>,
@@ -233,7 +269,24 @@ mod tests {
              <input type=submit id=s formaction=/b formmethod=get></form>"
         );
         assert_eq!(get(&with, Some("s")).0, "https://example.org/b?q=a+b");
-        assert!(matches!(sent(&with, None), Ok(Submission::Post)));
+        // A POST: to the action whole, its query kept, its body the
+        // entries; past `MAX_FORM_BODY`, refused.
+        let posted =
+            "<form id=f method=post action='/p?x=1#here'><input name=q value='a b'></form>";
+        match sent(posted, None).unwrap() {
+            Submission::Post(Reference::Fetch { url, fragment }, body, _) => {
+                assert_eq!(url.text(), "https://example.org/p?x=1");
+                assert_eq!(fragment.as_deref(), Some("here"));
+                assert_eq!(&**body, "q=a+b");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(sent(&with, None), Ok(Submission::Post(..))));
+        let big = format!(
+            "<form id=f method=post><textarea name=q>{}</textarea></form>",
+            "x".repeat(MAX_FORM_BODY)
+        );
+        assert_eq!(sent(&big, None).err(), Some(Refusal::TooLarge));
         assert!(matches!(
             sent("<form id=f method=dialog></form>", None),
             Ok(Submission::Nowhere)

@@ -295,6 +295,37 @@ pub fn post(
     request("POST", url, headers, body, limit, None)
 }
 
+/// `post` of a request a page made whose redirect took it to another host
+/// than the one asked: the service following no redirect and refusing a
+/// host that names or resolves to a private address, as `get_public`
+/// does (td-web's form sent again by a `307` or `308` to another host).
+#[allow(dead_code)]
+pub fn post_public(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    limit: Option<u64>,
+) -> Result<Response, Error> {
+    let limit = limit.unwrap_or(DEFAULT_LIMIT);
+    let (mut reader, written) = send(
+        "POST",
+        url,
+        headers,
+        body,
+        limit,
+        Shape {
+            unix_socket: None,
+            tls_ca: None,
+            redirects: Some(0),
+            connect: None,
+            stream: false,
+            public: true,
+            deadline: None,
+        },
+    )?;
+    settle(read_reply(&mut reader, limit), written)
+}
+
 /// `get`, with the body handed over as the origin sends it, `limit`
 /// bounding the frames' sum.
 #[allow(dead_code)]
@@ -1193,7 +1224,7 @@ mod tests {
         let (go, wait) = std::sync::mpsc::channel::<()>();
         let server = std::thread::spawn(move || {
             let mut asked = Vec::new();
-            for turn in 0..6 {
+            for turn in 0..7 {
                 let (stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(&stream);
                 asked.push(read_request(&mut reader));
@@ -1211,7 +1242,7 @@ mod tests {
                         let _ = wait.recv_timeout(Duration::from_secs(10));
                         let _ = out.write_all(b"chunk 4\nhi\n\nend\n");
                     }
-                    2 | 4 | 5 => {
+                    2 | 4 | 5 | 6 => {
                         let _ = out.write_all(b"td-fetch 1\nstatus 200\nbody 2\n\nok");
                     }
                     _ => {
@@ -1260,7 +1291,20 @@ mod tests {
         let within = Some(Duration::from_millis(250));
         let response = get_public_within("https://h/page", &[], Some(1000), within).unwrap();
         assert_eq!(response.body, b"ok");
+        // A public POST: its body, no redirect followed, public.
+        let form = [("content-type", "application/x-www-form-urlencoded")];
+        let response = post_public("https://h/in", &form, b"q=a", Some(1000)).unwrap();
+        assert_eq!(response.body, b"ok");
         let asked = server.join().unwrap();
+        assert_eq!(
+            asked[6],
+            (
+                format!(
+                    "{PROTOCOL}\nmethod POST\nurl https://h/in\nheader content-type: application/x-www-form-urlencoded\nlimit 1000\nredirects 0\npublic\nbody 3\n"
+                ),
+                b"q=a".to_vec()
+            )
+        );
         assert_eq!(
             asked[1],
             (
