@@ -2164,9 +2164,9 @@ fn shadings_this_reader_does_not_paint_are_reported() {
         assert!(shades(&calls).is_empty(), "{s}");
         assert_eq!(missing, Missing::SHADING, "{s}");
     }
-    // A tiling pattern, not yet painted: the fill paints nothing.
+    // An uncoloured tiling pattern, not yet painted: the fill paints nothing.
     let tiling = "/Pattern << /T 5 0 R >>";
-    let extra = [(5, "stream:/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1|0 0 1 1 re f")];
+    let extra = [(5, "stream:/PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1|0 0 1 1 re f")];
     let (calls, missing) = record(&page(8, b"/Pattern cs /T scn 0 0 4 4 re f", tiling, &extra));
     assert!(fills(&calls).is_empty() && shades(&calls).is_empty());
     assert_eq!(missing, Missing::SHADING);
@@ -2407,4 +2407,323 @@ fn a_lopsided_domain_samples_its_ends_exactly() {
         a: 1.0,
     };
     assert_eq!(shaded[0].4, grey);
+}
+
+fn tiling(step: &str, paint: u32) -> String {
+    format!(
+        "stream:/PatternType 1 /PaintType {paint} /TilingType 1 /BBox [0 0 2 2] /XStep {step} \
+         /YStep {step}|1 0 0 rg 0 0 2 2 re f"
+    )
+}
+
+#[test]
+fn a_tiling_pattern_fills_its_path_cell_by_cell() {
+    let resources = "/Pattern << /T 5 0 R >>";
+    let (picture, missing) = picture(
+        8,
+        "/Pattern cs /T scn 0 0 8 8 re f",
+        resources,
+        &[(5, &tiling("4", 1))],
+    );
+    assert_eq!(missing, Missing::NONE);
+    assert_eq!(
+        picture,
+        golden(
+            "
+            ........
+            ........
+            rr..rr..
+            rr..rr..
+            ........
+            ........
+            rr..rr..
+            rr..rr..
+            "
+        )
+    );
+    // Each cell under the path's clip and its own box, every clip popped;
+    // B strokes the same path after.
+    let data = page(
+        8,
+        b"/Pattern cs /T scn 0 0 3 3 re B",
+        resources,
+        &[(5, &tiling("4", 1))],
+    );
+    let (calls, _) = record(&data);
+    assert!(balanced(&calls));
+    let strokes: Vec<&Call> = calls
+        .iter()
+        .filter(|c| matches!(c, Call::Stroke(..)))
+        .collect();
+    assert_eq!(strokes.len(), 1);
+    let Call::Stroke(path, ..) = strokes[0] else {
+        panic!("{strokes:?}")
+    };
+    assert_eq!(path.len(), 5);
+    // One cell meets the 3 by 3 square: its fill, in red.
+    let red = Rgba {
+        r: 1.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    assert_eq!(fills(&calls).iter().map(|f| f.1).collect::<Vec<_>>(), [red]);
+    every_refusal_leaves_clips_balanced(&data);
+}
+
+#[test]
+fn tiling_past_its_bound_and_what_it_does_not_paint_are_reported() {
+    let resources = "/Pattern << /T 5 0 R >>";
+    // A step so fine the cells pass MAX_TILES: nothing painted.
+    let (calls, missing) = record(&page(
+        8,
+        b"/Pattern cs /T scn 0 0 8 8 re f",
+        resources,
+        &[(5, &tiling("0.01", 1))],
+    ));
+    assert!(fills(&calls).is_empty());
+    assert_eq!(missing, Missing::BOUND);
+    // An uncoloured pattern, and a stroke in a tiling one.
+    let (calls, missing) = record(&page(
+        8,
+        b"/Pattern cs /T scn 0 0 8 8 re f",
+        resources,
+        &[(5, &tiling("4", 2))],
+    ));
+    assert!(fills(&calls).is_empty());
+    assert_eq!(missing, Missing::SHADING);
+    let (calls, missing) = record(&page(
+        8,
+        b"/Pattern CS /T SCN 0 0 8 8 re S",
+        resources,
+        &[(5, &tiling("4", 1))],
+    ));
+    assert!(calls.iter().all(|c| !matches!(c, Call::Stroke(..))));
+    assert_eq!(missing, Missing::SHADING);
+}
+
+#[test]
+fn tiling_holds_budget_and_work() {
+    let resources = "/Pattern << /T 5 0 R >>";
+    let data = page(
+        8,
+        b"/Pattern cs /T scn 0 0 8 8 re f",
+        resources,
+        &[(5, &tiling("1", 1))],
+    );
+    let mut doc = open(&data).unwrap();
+    let page = doc.page(0).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut done = false;
+    for work in (0..1u64 << 24).step_by(31) {
+        let mut recorder = Recorder::default();
+        match doc.draw_page(
+            &page,
+            &mut recorder,
+            &scratch(),
+            1 << 20,
+            &mut Effort::new(work, &cancel),
+        ) {
+            Ok(_) => {
+                done = true;
+                break;
+            }
+            Err(e) => assert_eq!(e, Error::Work, "at {work}"),
+        }
+        assert!(balanced(&recorder.calls), "at {work}");
+    }
+    assert!(done);
+    let mut drawn = false;
+    for bytes in (1..1 << 20).step_by(13) {
+        let Ok(budget) = Budget::new(bytes) else {
+            continue;
+        };
+        let mut recorder = Recorder::default();
+        match doc.draw_page(&page, &mut recorder, &budget, 1 << 20, &mut effort(&cancel)) {
+            Ok(_) => {
+                drawn = true;
+                break;
+            }
+            Err(e) => assert_eq!(e, Error::Resources, "at {bytes}"),
+        }
+        assert!(balanced(&recorder.calls), "at {bytes}");
+    }
+    assert!(drawn);
+}
+
+fn tiling_with(dict: &str, content: &str) -> String {
+    format!("stream:/PatternType 1 /PaintType 1 /TilingType 1 {dict}|{content}")
+}
+
+#[test]
+fn a_tiled_fill_keeps_its_clip_and_its_cells_their_own_state() {
+    let resources = "/Pattern << /T 5 0 R >> /ExtGState << /H << /ca 0.5 /CA 0.25 >> >>";
+    let cell = tiling_with(
+        "/BBox [0 0 2 2] /XStep 4 /YStep 4",
+        "1 0 0 rg 0 0 2 2 re f 0 0 m 2 2 l S",
+    );
+    // W f: the clip the fill's path makes is still pushed after the cells.
+    let (calls, missing) = record(&page(
+        8,
+        b"/Pattern cs /T scn 0 0 3 3 re W f",
+        resources,
+        &[(5, &cell)],
+    ));
+    assert_eq!(missing, Missing::NONE);
+    let pushes: Vec<&Call> = calls
+        .iter()
+        .filter(|c| matches!(c, Call::Push(..)))
+        .collect();
+    // The path's clip for the cells, the cell's box, and the W clip.
+    assert_eq!(pushes.len(), 3);
+    let Call::Push(path, FillRule::NonZero, m) = pushes[2] else {
+        panic!("{pushes:?}")
+    };
+    assert_eq!((path.len(), *m), (5, Matrix::IDENTITY));
+    assert!(balanced(&calls));
+    // A cell's state is the default one at the fill's alpha: the caller's
+    // width, dash and stroke alpha do not reach it.
+    let (calls, _) = record(&page(
+        8,
+        b"10 w [2 2] 0 d /H gs /Pattern cs /T scn 0 0 3 3 re f",
+        resources,
+        &[(5, &cell)],
+    ));
+    let strokes: Vec<(f64, Vec<f64>, f32)> = calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Stroke(_, width, dash, _, colour) => Some((*width, dash.clone(), colour.a)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(strokes, [(1.0, vec![], 0.5)]);
+    // In an uncoloured Type 3 glyph, the pattern's cells keep their colours.
+    let resources = "/Pattern << /T 5 0 R >> /Font << /G << /Type /Font /Subtype /Type3 \
+                     /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a 6 0 R >> \
+                     /Encoding << /Differences [65 /a] >> /FirstChar 65 /LastChar 65 /Widths [600] >> >>";
+    let glyph = "stream:|600 0 0 0 1000 1000 d1 0 0 1000 1000 re f";
+    let (calls, _) = record(&page(
+        8,
+        b"/Pattern cs /T scn BT /G 8 Tf (A) Tj ET",
+        resources,
+        &[(5, &cell), (6, glyph)],
+    ));
+    let red = Rgba {
+        r: 1.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    assert!(fills(&calls).iter().any(|f| f.1 == red), "{calls:?}");
+}
+
+#[test]
+fn tiling_cells_are_placed_in_the_patterns_space() {
+    let resources = "/Pattern << /T 5 0 R >>";
+    // The pattern's matrix moves the cells; cm before the fill does not.
+    let shifted = tiling_with(
+        "/BBox [0 0 2 2] /XStep 4 /YStep 4 /Matrix [1 0 0 1 1 0]",
+        "0 0 2 2 re f",
+    );
+    let (calls, _) = record(&page(
+        8,
+        b"/Pattern cs /T scn 2 0 0 2 0 0 cm 0 0 1 1 re f",
+        resources,
+        &[(5, &shifted)],
+    ));
+    let cells: Vec<Matrix> = fills(&calls).iter().map(|f| f.0).collect();
+    assert_eq!(
+        cells,
+        [Matrix {
+            e: 1.0,
+            ..Matrix::IDENTITY
+        }]
+    );
+    // A negative step paints the same cells as a positive one.
+    let positive = picture(
+        8,
+        "/Pattern cs /T scn 0 0 8 8 re f",
+        resources,
+        &[(5, &tiling("4", 1))],
+    )
+    .0;
+    let negative = picture(
+        8,
+        "/Pattern cs /T scn 0 0 8 8 re f",
+        resources,
+        &[(5, &tiling("-4", 1))],
+    )
+    .0;
+    assert_eq!(positive, negative);
+}
+
+#[test]
+fn tiling_patterns_that_do_not_read_are_reported() {
+    let resources = "/Pattern << /T 5 0 R >>";
+    let content = b"/Pattern cs /T scn 0 0 8 8 re f";
+    let tiny = format!("0.{}1", "0".repeat(299));
+    for (dict, missing) in [
+        ("/XStep 4 /YStep 4".to_string(), Missing::SHADING),
+        (
+            "/BBox [0 0 2 2] /XStep 0 /YStep 4".to_string(),
+            Missing::SHADING,
+        ),
+        (
+            "/BBox [0 0 2 2] /XStep 4 /YStep 4 /Matrix [1 0 2 0 0 0]".to_string(),
+            Missing::SHADING,
+        ),
+        (
+            "/BBox [0 0 2 2] /XStep 4 /YStep 4 /Filter /Unknown".to_string(),
+            Missing::SHADING,
+        ),
+        // Steps so fine the cells cannot be counted.
+        (
+            format!("/BBox [0 0 2 2] /XStep {tiny} /YStep {tiny}"),
+            Missing::BOUND,
+        ),
+    ] {
+        let stream = tiling_with(&dict, "0 0 2 2 re f");
+        let (calls, got) = record(&page(8, content, resources, &[(5, &stream)]));
+        assert!(fills(&calls).is_empty(), "{dict}");
+        assert_eq!(got, missing, "{dict}");
+    }
+    // A pattern drawing itself ends at the depth bound; one with its own
+    // resources uses them.
+    let itself = tiling_with(
+        "/BBox [0 0 2 2] /XStep 4 /YStep 4 /Resources << /Pattern << /T 5 0 R >> >>",
+        "/Pattern cs /T scn 0 0 2 2 re f",
+    );
+    let (calls, missing) = record(&page(8, content, resources, &[(5, &itself)]));
+    assert!(missing.contains(Missing::RESOURCE));
+    assert!(balanced(&calls));
+    let own = tiling_with(
+        "/BBox [0 0 2 2] /XStep 4 /YStep 4 /Resources << /ExtGState << /G << /ca 0.5 >> >> >>",
+        "/G gs 0 0 2 2 re f",
+    );
+    let (calls, missing) = record(&page(
+        8,
+        b"/Pattern cs /T scn 0 0 3 3 re f",
+        resources,
+        &[(5, &own)],
+    ));
+    assert_eq!((fills(&calls)[0].1.a, missing), (0.5, Missing::NONE));
+}
+
+#[test]
+fn a_cell_past_binary64_is_reported() {
+    let resources = "/Pattern << /T 5 0 R >>";
+    let big = format!("1{}.0", "0".repeat(150));
+    let step = format!("1{}.0", "0".repeat(159));
+    let stream = tiling_with(
+        &format!("/BBox [-{step} 0 0 1] /XStep {step} /YStep 4 /Matrix [{big} 0 0 {big} 0 0]"),
+        "0 0 1 1 re f",
+    );
+    let (calls, missing) = record(&page(
+        8,
+        b"/Pattern cs /T scn 0 0 1 1 re f",
+        resources,
+        &[(5, &stream)],
+    ));
+    assert!(missing.contains(Missing::BOUND));
+    assert!(balanced(&calls));
 }

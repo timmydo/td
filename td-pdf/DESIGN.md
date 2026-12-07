@@ -104,8 +104,9 @@ is dropped, and `N G R` with one is two integers and a keyword.
 `Bound::Nesting`, `Bound::Filters`, `Bound::Pages` and `Bound::Input`
 are the others a caller sees. The interpreter's bounds (`MAX_GSTATE`,
 `MAX_FORM_DEPTH`, `MAX_OPERANDS`, §6.2's colour and function bounds,
-§6.4's `MAX_FONTS` and §6.1's `MAX_GROUPS`) end part of a page, never
-the page: what they skip is reported as `Missing` (§6.1):
+§6.4's `MAX_FONTS`, §6.1's `MAX_GROUPS` and §6.6's `MAX_TILES`) end
+part of a page, never the page: what they skip is reported as
+`Missing` (§6.1):
 
 | Bound | Value | Why |
 |---|---|---|
@@ -127,6 +128,7 @@ the page: what they skip is reported as `Missing` (§6.1):
 | `MAX_CALC_STEPS` | 4096 | operators one type 4 evaluation runs |
 | `MAX_FONTS` | 256 | fonts one page holds read at once |
 | `MAX_GROUPS` | 4 | transparency groups open at once |
+| `MAX_TILES` | 65 536 | tiling-pattern cells painted for one fill, each also charged as work |
 
 A refusal returns every charge it took but the store's spare capacity
 (above), which stays charged to the document, and the objects one call
@@ -837,10 +839,34 @@ path, line and transform), its shading's transform the pattern's
 `/Matrix` onto that kept space (§8.7.3.1: the page's, a form's after
 its matrix, a glyph's), whatever stream it is painted in, at the fill
 or stroke alpha. Each is read when it paints. A pattern's `/ExtGState`
-is not read. A pattern that does not read, or a tiling pattern
-(`/PatternType 1`, §8.1), paints nothing and is `Missing::SHADING`.
-Text shown in a pattern paint is drawn in black and reported; an image
-mask in one is drawn in black.
+is not read. A pattern that does not read paints nothing and is
+`Missing::SHADING`. Text shown in a pattern paint is drawn in black and
+reported; an image mask in one is drawn in black.
+
+A coloured tiling pattern (`/PatternType 1`, `/PaintType 1`; §8.7.3.2)
+fills a path cell by cell, a level deeper within `MAX_FORM_DEPTH`
+(past it, `Missing::RESOURCE`). Its `/XStep` and `/YStep` (finite, not
+zero), `/BBox`, `/Matrix` (the identity unless six finite numbers;
+onto the kept space, finite and invertible)
+and its content stream, decoded once, must read, else it paints nothing
+(`Missing::SHADING`). Each point of the path, its curves' control
+points counted, is taken into pattern space, and the steps at which the
+cell's box meets their box are found in each direction: none is
+nothing; more than can be counted (past binary64, or past `i64`'s exact
+floats), or more than `MAX_TILES` cells, is `Missing::BOUND`, with
+nothing painted; and the count is charged as work before any cell is.
+A cell whose transform would not be finite is not drawn
+(`Missing::BOUND`).
+Then, in a saved state of its own whatever bound the stack is at, with
+the path pushed as a clip, each cell plays its content in the default
+graphics state (black paints, the default line and text state, fresh
+text matrices, not uncoloured) at the fill's alpha, under its step and
+the pattern's matrix, its `/BBox` clipping it, with the pattern's
+`/Resources`; the caller's text matrices and uncoloured state are its
+own again after. The path and its pending `W` are kept aside while the
+cells play, so a `B` strokes it and a `W f` clips by it after. An
+uncoloured tiling pattern (`/PaintType 2`) and a stroke in a tiling
+pattern paint nothing and are `Missing::SHADING`.
 
 ## 7. Decisions the user made
 
@@ -880,11 +906,10 @@ its own (§8.7), with these bounds beside §2's:
 
 | Bound | Value | Why |
 |---|---|---|
-| `MAX_TILES` | 65 536 | tiling-pattern cells painted for one fill, each also charged as work |
 | `MAX_OUTLINE` | 65 536 | outline items, page labels or named destinations read |
 
 A shading fills or strokes through `Device::shade` (§6.6), leaving
-`fill` and `stroke` a colour's; a tiling pattern will draw its cells
+`fill` and `stroke` a colour's; a tiling pattern draws its cells
 within a clip of the path.
 
 **Colour.** Built: §6.2.
@@ -898,11 +923,10 @@ viewer composites a group as a layer of
 the pixels its box covers within the tile being drawn, charged to that
 tile's budget.
 
-**Tiling patterns.** A tiling fill paints at most `MAX_TILES` cells,
-each charged as work, so a step tiny beside its area is refused at its
-cost, not after it. Built: §6.6's axial and radial shadings;
-function-based, free-form, lattice and mesh shadings (types 1, 4 to 7)
-remain `Missing::SHADING`.
+**Patterns and shadings.** Built: §6.6's axial and radial shadings
+and coloured tiling patterns. Uncoloured tiling patterns, strokes in a
+tiling pattern, and function-based, free-form, lattice and mesh
+shadings (types 1, 4 to 7) remain `Missing::SHADING`.
 
 **Links.** A link annotation is reported to the caller with its
 rectangle and its target: a page of this document, by `/Dest` or a
@@ -1146,8 +1170,7 @@ Each a reviewed commit that passes on its own:
    painter. Built so far: the core (§6.1), colour and functions (§6.2),
    images (§6.3), simple, composite and Type 3 fonts and clipping text
    (§6.4), annotations' appearances (§6.5), transparency groups (§6.1),
-   shadings (§6.6).
-   Then tiling patterns.
+   shadings and tiling patterns (§6.6): the step is built.
 3. td-pdf-view, run on a host as `td-pdf-view FILE`.
 4. CFF fonts.
 5. The host route (§8.5): the companion install, `TD_PDF_VIEWER`, the
@@ -1308,14 +1331,24 @@ page's own `/Group` not read; axial and radial shadings by `sh` over
 the clip, recorded and as painter pictures, extended and not; shading
 patterns filling and stroking at `/ca` and `/CA` through the pattern's
 matrix onto the page's space and a form's; each shading this reader
-does not paint, a tiling pattern and text in a pattern reported; and
+does not paint, an uncoloured tiling pattern and text in a pattern
+reported; and
 a device refusing each call, budget and work over shadings; a pattern
 keeping the space it was set in through a transformed form, an
 uncoloured glyph and `cm`, and `sh` in user space; `scn` refusing a
 name outside a Pattern space and stray operands, a Pattern space
 beginning blank, and `Q` taking a pattern back; and a function giving
 too few outputs, an array of functions, a Separation and a `/None`
-space, and reversed, wide and malformed domains.
+space, and reversed, wide and malformed domains; a tiling pattern's
+cells as a painter picture, `B` stroking the path after its cells, a
+device refusing each call over a tiling fill, cells past `MAX_TILES`,
+an uncoloured pattern and a stroke reported, and budget and work over
+a tiling fill; a `W f` clipping by its path after its cells, a cell's
+default state at the fill's alpha, a pattern in an uncoloured glyph
+keeping its colours, cells placed by the pattern's matrix and not by
+`cm`, negative steps, malformed patterns and uncountable steps
+reported, a pattern drawing itself ended at the depth bound, and one
+using its own resources.
 `src/tests/text.rs` holds each glyph to its source, text, place and
 paint: a face's glyphs at its advances and the face each name and flag
 chooses; `/Widths`, character, word and horizontal spacing, rise and

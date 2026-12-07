@@ -16,9 +16,10 @@ use crate::store::{decode_hex, decode_literal, decode_name, Dict, Object, Value}
 use crate::text::{self, Loaded, Text, Unusable};
 use crate::{
     Document, Effort, Error, Page, MAX_FONTS, MAX_FORM_DEPTH, MAX_GROUPS, MAX_GSTATE, MAX_NESTING,
-    MAX_OPERANDS,
+    MAX_OPERANDS, MAX_TILES,
 };
 use td_alloc::{Budget, BudgetVec};
+use td_math::f64 as math;
 
 /// One operand as lexed. Arrays and dictionaries are flat: the entries
 /// that follow are theirs, nested ones counted whole.
@@ -45,8 +46,9 @@ struct Paint {
     /// False for a space whose colorants are all `/None`, which marks
     /// nothing.
     visible: bool,
-    /// A shading pattern, by the value `scn` named it with, and the
-    /// transform its stream began at, which its matrix maps onto (§6.6).
+    /// A shading or coloured tiling pattern, by the value `scn` named it
+    /// with, and the transform its stream began at, which its matrix
+    /// maps onto (§6.6).
     pattern: Option<(Value, Matrix)>,
 }
 
@@ -827,7 +829,7 @@ impl<'i, 'a> Interpreter<'i, 'a> {
                     self.clear_path();
                     return Ok(false);
                 }
-                self.paint(word, effort)?;
+                self.paint(word, depth, effort)?;
                 true
             }
             b"W" => self.pending_clip(ops, FillRule::NonZero),
@@ -1807,7 +1809,7 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         ops.len() == 0
     }
 
-    fn paint(&mut self, word: &[u8], effort: &mut Effort) -> Result<(), Error> {
+    fn paint(&mut self, word: &[u8], depth: usize, effort: &mut Effort) -> Result<(), Error> {
         if matches!(word, b"s" | b"b" | b"b*") && self.current.is_some() {
             self.segment(Segment::Close)?;
         }
@@ -1824,11 +1826,27 @@ impl<'i, 'a> Interpreter<'i, 'a> {
                 let ctm = self.state.ctm;
                 // A shading pattern is read when it paints, its stops at
                 // the alpha.
-                let fill_shading = match self.state.fill.pattern {
-                    Some(pattern) => {
+                // A tiling pattern paints its cells under a clip of the path,
+                // which they clear: the path and its pending clip are kept
+                // aside for the stroke and clip that follow.
+                let pattern = self.state.fill.pattern;
+                let tiled = match pattern {
+                    Some(pattern) if self.tiling(pattern.0) => {
+                        let path = core::mem::replace(&mut self.path, BudgetVec::new(self.budget)?);
+                        let kept = (self.current, self.start, self.clip);
+                        let result = self.tile(pattern, path.as_slice(), rule, depth, effort);
+                        self.path = path;
+                        (self.current, self.start, self.clip) = kept;
+                        result?;
+                        true
+                    }
+                    _ => false,
+                };
+                let fill_shading = match (tiled, self.state.fill.pattern) {
+                    (false, Some(pattern)) => {
                         self.pattern_shading(pattern, self.state.fill_alpha, effort)?
                     }
-                    None => None,
+                    _ => None,
                 };
                 match (&fill_shading, self.state.fill.pattern) {
                     (Some((read, transform)), _) => {
@@ -1850,7 +1868,12 @@ impl<'i, 'a> Interpreter<'i, 'a> {
                 }
             }
             if stroke && self.state.stroke.visible {
+                // A stroke in a tiling pattern is not painted (§6.6).
                 let stroke_shading = match self.state.stroke.pattern {
+                    Some(pattern) if self.tiling(pattern.0) => {
+                        self.missing.add(Missing::SHADING);
+                        None
+                    }
                     Some(pattern) => {
                         self.pattern_shading(pattern, self.state.stroke_alpha, effort)?
                     }
@@ -2012,9 +2035,9 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         }
     }
 
-    /// The pattern a resource names, if it is a shading pattern; a tiling
-    /// pattern, or one that is not a pattern, is reported. Its shading is
-    /// read when it paints.
+    /// The pattern a resource names: a shading pattern, or a coloured
+    /// tiling pattern (§6.6). An uncoloured tiling pattern, or one that is
+    /// not a pattern, is reported. Its content is read when it paints.
     fn pattern(
         &mut self,
         raw: &[u8],
@@ -2026,17 +2049,205 @@ impl<'i, 'a> Interpreter<'i, 'a> {
             return Ok(None);
         };
         let value = self.doc.resolve(value, effort)?;
-        let shading = match self.doc.object(value) {
+        let painted = match self.doc.object(value) {
             Object::Dict(dict) => {
                 matches!(self.doc.get_int(dict, b"PatternType", effort)?, Some(2))
             }
+            Object::Stream(stream) => {
+                let dict = stream.dict();
+                matches!(self.doc.get_int(dict, b"PatternType", effort)?, Some(1))
+                    && matches!(self.doc.get_int(dict, b"PaintType", effort)?, Some(1))
+            }
             _ => false,
         };
-        if !shading {
+        if !painted {
             self.missing.add(Missing::SHADING);
             return Ok(None);
         }
         Ok(Some(value))
+    }
+
+    /// Whether a pattern is a tiling one.
+    fn tiling(&self, pattern: Value) -> bool {
+        matches!(self.doc.object(pattern), Object::Stream(_))
+    }
+
+    /// Fills `path` with a coloured tiling pattern (§8.7.3.2): the path
+    /// pushed as a clip, then each cell its box overlaps played, at most
+    /// `MAX_TILES`, all counted and charged before any is painted.
+    fn tile(
+        &mut self,
+        (pattern, base): (Value, Matrix),
+        path: &[Segment],
+        rule: FillRule,
+        depth: usize,
+        effort: &mut Effort,
+    ) -> Result<(), Error> {
+        if depth >= MAX_FORM_DEPTH {
+            self.missing.add(Missing::RESOURCE);
+            return Ok(());
+        }
+        let Object::Stream(stream) = self.doc.object(pattern) else {
+            return Ok(());
+        };
+        let dict = stream.dict();
+        let xs = self.doc.get_number(dict, b"XStep", effort)?;
+        let ys = self.doc.get_number(dict, b"YStep", effort)?;
+        let bbox = self.rect(dict, b"BBox", effort)?;
+        let matrix = self.matrix(dict, effort)?.then(&base);
+        let det = matrix.a * matrix.d - matrix.b * matrix.c;
+        let usable = matches!((xs, ys), (Some(x), Some(y)) if x != 0.0 && y != 0.0 && x.is_finite() && y.is_finite())
+            && matrix.is_finite()
+            && det != 0.0
+            && det.is_finite();
+        let (Some(xs), Some(ys), Some([bx0, by0, bx1, by1]), true) = (xs, ys, bbox, usable) else {
+            self.missing.add(Missing::SHADING);
+            return Ok(());
+        };
+        // The cell's content, decoded once.
+        let own = self.doc.get(dict, b"Resources", effort)?;
+        let resources = self.doc.dict(own, effort)?;
+        let decoded =
+            crate::function::lenient(self.doc.stream(pattern, self.limit, self.budget, effort))?;
+        let Some(decoded) = decoded.filter(|d| d.image.is_none()) else {
+            self.missing.add(Missing::SHADING);
+            return Ok(());
+        };
+        // Each point of the path, its curves' control points counted, taken
+        // into pattern space; a point past binary64 there bounds nothing.
+        effort.charge_len(path.len())?;
+        let inverse = |(x, y): (f64, f64)| {
+            let (x, y) = (x - matrix.e, y - matrix.f);
+            (
+                (matrix.d * x - matrix.c * y) / det,
+                (matrix.a * y - matrix.b * x) / det,
+            )
+        };
+        let ctm = self.state.ctm;
+        let (mut qx0, mut qy0, mut qx1, mut qy1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        let mut any = false;
+        for segment in path {
+            let points: [(f64, f64); 3] = match *segment {
+                Segment::Move(x, y) | Segment::Line(x, y) => [(x, y); 3],
+                Segment::Curve(x1, y1, x2, y2, x3, y3) => [(x1, y1), (x2, y2), (x3, y3)],
+                Segment::Close => continue,
+            };
+            for p in points {
+                let (x, y) = inverse(ctm.apply(p.0, p.1));
+                if !(x.is_finite() && y.is_finite()) {
+                    self.missing.add(Missing::BOUND);
+                    return Ok(());
+                }
+                any = true;
+                qx0 = qx0.min(x);
+                qy0 = qy0.min(y);
+                qx1 = qx1.max(x);
+                qy1 = qy1.max(y);
+            }
+        }
+        if !any {
+            return Ok(());
+        }
+        // The cells whose boxes, stepped k times, meet that box.
+        let (kx0, kx1, ky0, ky1) =
+            match (cells(qx0, qx1, bx0, bx1, xs), cells(qy0, qy1, by0, by1, ys)) {
+                (Cells::Empty, _) | (_, Cells::Empty) => return Ok(()),
+                (Cells::Range(kx0, kx1), Cells::Range(ky0, ky1)) => (kx0, kx1, ky0, ky1),
+                _ => {
+                    self.missing.add(Missing::BOUND);
+                    return Ok(());
+                }
+            };
+        let count = (kx1 - kx0 + 1).saturating_mul(ky1 - ky0 + 1);
+        if count > MAX_TILES as i64 {
+            self.missing.add(Missing::BOUND);
+            return Ok(());
+        }
+        effort.charge(u64::try_from(count).unwrap_or(u64::MAX))?;
+        // Under a clip of the path, in a state of their own whatever bound
+        // the stack is at, as a form's is.
+        let base_len = self.saved.len();
+        let mut saved = self.state;
+        saved.pool = self.pool.len();
+        self.saved.try_push(saved)?;
+        self.state.clips = 0;
+        self.state.group = false;
+        let outer = (self.text_matrix, self.line_matrix, self.uncoloured);
+        let result = self.cells_in(
+            Tiling {
+                bytes: decoded.bytes(),
+                resources,
+                bbox: [bx0, by0, bx1, by1],
+                matrix,
+                step: (xs, ys),
+                range: (kx0, kx1, ky0, ky1),
+            },
+            path,
+            rule,
+            depth,
+            effort,
+        );
+        let unwound = self.unwind_to(base_len);
+        (self.text_matrix, self.line_matrix, self.uncoloured) = outer;
+        result.and(unwound)
+    }
+
+    fn cells_in(
+        &mut self,
+        tiling: Tiling<'_>,
+        path: &[Segment],
+        rule: FillRule,
+        depth: usize,
+        effort: &mut Effort,
+    ) -> Result<(), Error> {
+        self.device.push_clip(path, rule, &self.state.ctm)?;
+        self.state.clips += 1;
+        // A cell begins in the default state, its paints black, at the
+        // fill's alpha, its colours its own (§8.7.3.2).
+        let alpha = self.state.fill_alpha;
+        let (kx0, kx1, ky0, ky1) = tiling.range;
+        let [bx0, by0, bx1, by1] = tiling.bbox;
+        let rect = [
+            Segment::Move(bx0, by0),
+            Segment::Line(bx1, by0),
+            Segment::Line(bx1, by1),
+            Segment::Line(bx0, by1),
+            Segment::Close,
+        ];
+        for ky in ky0..=ky1 {
+            for kx in kx0..=kx1 {
+                let cell = translate(kx as f64 * tiling.step.0, ky as f64 * tiling.step.1)
+                    .then(&tiling.matrix);
+                if !cell.is_finite() {
+                    // A cell past binary64 is not drawn, and reported.
+                    self.missing.add(Missing::BOUND);
+                    continue;
+                }
+                let base_len = self.saved.len();
+                let mut saved = self.state;
+                saved.pool = self.pool.len();
+                self.saved.try_push(saved)?;
+                let mut fresh = State::initial();
+                fresh.ctm = cell;
+                fresh.fill_alpha = alpha;
+                fresh.stroke_alpha = alpha;
+                fresh.pool = self.pool.len();
+                self.state = fresh;
+                self.text_matrix = Matrix::IDENTITY;
+                self.line_matrix = Matrix::IDENTITY;
+                self.uncoloured = false;
+                self.clear_path();
+                let pushed = self.device.push_clip(&rect, FillRule::NonZero, &cell);
+                let result = pushed.and_then(|()| {
+                    self.state.clips += 1;
+                    self.play(tiling.bytes, tiling.resources, depth + 1, effort)
+                });
+                let unwound = self.unwind_to(base_len);
+                self.clear_path();
+                result.and(unwound)?;
+            }
+        }
+        Ok(())
     }
 
     /// A shading pattern's shading, its stops at `alpha`, and its
@@ -2119,8 +2330,9 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         };
         let last = ops.len().checked_sub(1);
         // A pattern by name (§8.7.3), in a Pattern space alone, any
-        // operands before it numbers: a shading pattern, which takes none,
-        // is painted; a tiling pattern is not yet, and is reported.
+        // operands before it numbers: a shading or coloured tiling pattern,
+        // which takes none, is painted; an uncoloured tiling pattern is
+        // not yet, and is reported.
         if let (true, Some(Operand::Name(name))) = (named, last.and_then(|l| ops.get(l))) {
             let before = ops.len().saturating_sub(1);
             if space != Space::Pattern || !(0..before).all(|i| ops.number(i).is_some()) {
@@ -2568,3 +2780,43 @@ const KNOWN_ANNOTATIONS: &[&[u8]] = &[
     b"Projection",
     b"RichMedia",
 ];
+
+/// A tiling pattern ready to paint: its cell's content and resources, its
+/// box, its matrix onto the page, its steps and the cells to play.
+struct Tiling<'b> {
+    bytes: &'b [u8],
+    resources: Option<Dict>,
+    bbox: [f64; 4],
+    matrix: Matrix,
+    step: (f64, f64),
+    range: (i64, i64, i64, i64),
+}
+
+/// Which steps of a cell meet a box, in one direction.
+enum Cells {
+    /// None does.
+    Empty,
+    /// The first and last that do.
+    Range(i64, i64),
+    /// More than can be counted: past binary64, or `i64`'s exact floats.
+    Over,
+}
+
+/// The steps `k` at which a cell `[b0, b1]` moved `k` times by `step`
+/// meets `[q0, q1]` (§8.7.3.2).
+fn cells(q0: f64, q1: f64, b0: f64, b1: f64, step: f64) -> Cells {
+    // b0 + k step <= q1 and b1 + k step >= q0.
+    let (lo, hi) = match step > 0.0 {
+        true => ((q0 - b1) / step, (q1 - b0) / step),
+        false => ((q1 - b0) / step, (q0 - b1) / step),
+    };
+    let (lo, hi) = (math::ceil(lo), math::floor(hi));
+    if lo.is_finite() && hi.is_finite() && lo > hi {
+        return Cells::Empty;
+    }
+    let fits = |v: f64| v.is_finite() && v.abs() < (1u64 << 53) as f64;
+    match fits(lo) && fits(hi) {
+        true => Cells::Range(lo as i64, hi as i64),
+        false => Cells::Over,
+    }
+}

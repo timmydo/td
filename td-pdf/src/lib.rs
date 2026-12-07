@@ -68,6 +68,8 @@ pub const MAX_CALC_STEPS: usize = 4096;
 pub const MAX_FONTS: usize = 256;
 /// Transparency groups open at once.
 pub const MAX_GROUPS: usize = 4;
+/// Tiling-pattern cells painted for one fill.
+pub const MAX_TILES: usize = 65_536;
 
 /// Why a document, object or stream was refused. Allocation-free.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

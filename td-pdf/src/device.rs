@@ -134,8 +134,8 @@ impl Missing {
     /// past `MAX_FORM_DEPTH`.
     pub const RESOURCE: Missing = Missing(1 << 6);
     /// A `q` past `MAX_GSTATE`, a font past `MAX_FONTS`, a group past
-    /// `MAX_GROUPS`, or operands past `MAX_OPERANDS` or nested past
-    /// `MAX_NESTING`.
+    /// `MAX_GROUPS`, a tiling fill past `MAX_TILES`, or operands past
+    /// `MAX_OPERANDS` or nested past `MAX_NESTING`.
     pub const BOUND: Missing = Missing(1 << 7);
     /// An annotation shown on screen with no appearance this reader
     /// draws (§6.5).

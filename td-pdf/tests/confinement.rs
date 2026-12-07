@@ -169,6 +169,7 @@ fn the_bounds_are_the_ones_the_design_names() {
     assert_eq!(td_pdf::MAX_CALC_STEPS, 4096);
     assert_eq!(td_pdf::MAX_FONTS, 256);
     assert_eq!(td_pdf::MAX_GROUPS, 4);
+    assert_eq!(td_pdf::MAX_TILES, 65_536);
     let design = read("DESIGN.md");
     for row in [
         "| `MAX_INPUT` | 256 MiB |",
@@ -189,6 +190,7 @@ fn the_bounds_are_the_ones_the_design_names() {
         "| `MAX_CALC_STEPS` | 4096 |",
         "| `MAX_FONTS` | 256 |",
         "| `MAX_GROUPS` | 4 |",
+        "| `MAX_TILES` | 65 536 |",
     ] {
         assert!(design.contains(row), "{row}");
     }
