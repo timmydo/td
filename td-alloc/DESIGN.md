@@ -223,6 +223,10 @@ Stable Rust exposes both the entry name and path as owned values. The
 sampler holds one such path at a time, drops it before the next device,
 and uses fixed buffers for attribute paths and values. The remaining
 infallible allocation in `DirEntry::path` is specific to this enumeration.
+The network sampler likewise receives an owned name from `DirEntry::file_name`
+for each interface. It keeps the selected name and transfers a valid UTF-8 name
+directly from the directory entry. Conversion of an invalid name uses the
+sampler’s allowance.
 
 Migration proceeds at operation boundaries: parsers and decoded buffers,
 then rendering, networking and storage. Replace an operation's diagnostics

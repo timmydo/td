@@ -2480,13 +2480,28 @@ mod tests {
             "const TEXT_TOP: usize = (BAR_HEIGHT - CELL_HEIGHT) / 2;",
             "pub(crate) const BACKGROUND: [u8; 4] = [0x18, 0x14, 0x20, 0];",
             "pub(crate) const INK: [u8; 4] = [0xd0, 0xc8, 0xe0, 0];",
-            "{net}  {load}  TEMP {temperature}  {memory}  FREE {disk}  {uptime}  {audio}{clock}",
             // The band is the screen's top, and the line is drawn in it at
             // the text row, in ink on the background, after the cells.
             "let bar = (0, 0, width, BAR_HEIGHT);",
             "        (text_left, TEXT_TOP),\n        text,\n        (INK, BACKGROUND),\n",
         ] {
             assert!(bar.contains(line), "{line}");
+        }
+        let mut fields = bar
+            .split_once("impl std::fmt::Display for StatusFields")
+            .unwrap()
+            .1;
+        for label in [
+            r#""NET ""#,
+            r#""  LOAD ""#,
+            r#""  TEMP {}  MEM ""#,
+            r#""  FREE {}  UP ""#,
+            "AudioField(readings.audio), self.clock",
+        ] {
+            fields = fields
+                .split_once(label)
+                .unwrap_or_else(|| panic!("missing or misplaced bar field {label}"))
+                .1;
         }
         let text = include_str!("../../../../../../td-compositor/src/text.rs");
         for line in [

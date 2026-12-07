@@ -97,8 +97,8 @@ impl Clock {
         }
     }
 
-    pub fn stamp(&self, epoch: Option<u64>) -> String {
-        self.try_stamp(epoch).unwrap_or_else(|| "CLOCK ?".into())
+    pub fn stamp_into<'a>(&self, epoch: Option<u64>, out: &'a mut [u8; 64]) -> &'a str {
+        self.try_stamp(epoch, out).unwrap_or("CLOCK ?")
     }
 
     /// The local time as a file name takes it, `YYYY-MM-DD-HHMMSS`, as the
@@ -140,7 +140,7 @@ impl Clock {
         Some((civil, offset))
     }
 
-    fn try_stamp(&self, epoch: Option<u64>) -> Option<String> {
+    fn try_stamp<'a>(&self, epoch: Option<u64>, out: &'a mut [u8; 64]) -> Option<&'a str> {
         let (civil, offset) = self.civil(epoch?)?;
         let Civil {
             year,
@@ -150,24 +150,42 @@ impl Clock {
             minute,
             second,
         } = civil;
+        let mut zone = [0; 24];
         let suffix = if offset == 0 {
-            "UTC".into()
+            "UTC"
         } else {
             let magnitude = offset.unsigned_abs();
             let sign = if offset < 0 { '-' } else { '+' };
-            let mut suffix = format!(
-                "UTC{sign}{:02}:{:02}",
-                magnitude / 3600,
-                magnitude / 60 % 60
-            );
-            if magnitude % 60 != 0 {
-                suffix.push_str(&format!(":{:02}", magnitude % 60));
+            if magnitude % 60 == 0 {
+                crate::allocation::format_into(
+                    &mut zone,
+                    format_args!(
+                        "UTC{sign}{:02}:{:02}",
+                        magnitude / 3600,
+                        magnitude / 60 % 60
+                    ),
+                )
+                .ok()?
+            } else {
+                crate::allocation::format_into(
+                    &mut zone,
+                    format_args!(
+                        "UTC{sign}{:02}:{:02}:{:02}",
+                        magnitude / 3600,
+                        magnitude / 60 % 60,
+                        magnitude % 60
+                    ),
+                )
+                .ok()?
             }
-            suffix
         };
-        Some(format!(
-            "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} {suffix}"
-        ))
+        crate::allocation::format_into(
+            out,
+            format_args!(
+                "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} {suffix}"
+            ),
+        )
+        .ok()
     }
 }
 
@@ -203,6 +221,12 @@ pub(crate) fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, String>
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    impl Clock {
+        fn stamp(&self, epoch: Option<u64>) -> String {
+            let mut out = [0; 64];
+            crate::allocation::with_reservation_limit(0, || self.stamp_into(epoch, &mut out)).into()
+        }
+    }
     use crate::timezone::fixture;
     use std::os::unix::fs::symlink;
     struct Scratch(

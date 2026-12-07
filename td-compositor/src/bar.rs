@@ -1,3 +1,4 @@
+use crate::allocation::{self, Alloc};
 use crate::clock::Clock;
 use crate::text::{Text, CELL_HEIGHT};
 use crate::ui;
@@ -86,26 +87,46 @@ pub struct Readings {
     pub audio: Option<crate::audio::Reading>,
 }
 
+fn proc_text<'a>(
+    admission: &Alloc,
+    root: &Path,
+    name: &[u8],
+    bytes: &'a mut Vec<u8>,
+) -> Option<&'a str> {
+    let mut path = [0; 4096];
+    let mut file = std::fs::File::open(sysfs_child(&mut path, root, &[name])?).ok()?;
+    let mut chunk = [0; 4096];
+    bytes.clear();
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => return std::str::from_utf8(bytes).ok(),
+            Ok(n) => allocation::extend_from_slice_in(admission, bytes, chunk.get(..n)?).ok()?,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+}
+
 impl Readings {
     /// Read kernel statistics and the network manager's published status.
     pub fn sample(
+        admission: &Alloc,
+        bytes: &mut Vec<u8>,
         proc_root: &Path,
         sys_root: &Path,
         netd_status: &Path,
         home_volume: &Path,
         epoch_secs: Option<u64>,
     ) -> Self {
-        let loadavg = std::fs::read_to_string(proc_root.join("loadavg")).ok();
-        let meminfo = std::fs::read_to_string(proc_root.join("meminfo")).ok();
-        let uptime = std::fs::read_to_string(proc_root.join("uptime")).ok();
-        let total_kb = meminfo
-            .as_deref()
-            .and_then(|text| meminfo_kb(text, "MemTotal"));
-        let available_kb = meminfo
-            .as_deref()
-            .and_then(|text| meminfo_kb(text, "MemAvailable"));
+        let load_centi =
+            proc_text(admission, proc_root, b"loadavg", bytes).and_then(parse_load_centi);
+        let uptime_secs =
+            proc_text(admission, proc_root, b"uptime", bytes).and_then(parse_uptime_secs);
+        let meminfo = proc_text(admission, proc_root, b"meminfo", bytes);
+        let total_kb = meminfo.and_then(|text| meminfo_kb(text, "MemTotal"));
+        let available_kb = meminfo.and_then(|text| meminfo_kb(text, "MemAvailable"));
         Self {
-            load_centi: loadavg.as_deref().and_then(parse_load_centi),
+            load_centi,
             temperature: CpuTemperature::sample(sys_root),
             // Used is what a person means by "how much is gone", which is
             // total minus AVAILABLE — MemFree counts neither cache nor
@@ -118,9 +139,9 @@ impl Readings {
             available_disk_kib: std::fs::File::open(home_volume)
                 .ok()
                 .and_then(|directory| crate::sys::available_kib(&directory)),
-            uptime_secs: uptime.as_deref().and_then(parse_uptime_secs),
+            uptime_secs,
             epoch_secs,
-            link: sample_link(proc_root, sys_root, netd_status),
+            link: sample_link(admission, bytes, proc_root, sys_root, netd_status),
             audio: None,
         }
     }
@@ -204,7 +225,7 @@ fn link_state<'a>(sys_root: &Path, name: &str, value: &'a mut [u8; 64]) -> Optio
     )
 }
 
-fn connected_link(sys_root: &Path, status: &Path) -> Option<Link> {
+fn connected_link(admission: &Alloc, sys_root: &Path, status: &Path) -> Option<Link> {
     // td-netd renames each snapshot into place. Reopen it each tick and read
     // only the prefix containing the interface and address, even for long DNS lists.
     let mut prefix = [0; 64];
@@ -232,22 +253,31 @@ fn connected_link(sys_root: &Path, status: &Path) -> Option<Link> {
     }
     let mut value = [0; 64];
     let state = link_state(sys_root, name, &mut value)?;
+    let name = allocation::string_in(admission, name).ok();
+    let address = name
+        .as_ref()
+        .and_then(|_| allocation::string_in(admission, ip).ok());
     Some(Link {
-        name: crate::allocation::string(name).ok(),
+        name,
         up: operational(state),
-        address: crate::allocation::string(ip).map_or(Address::Unattributable, Address::Known),
+        address: address.map_or(Address::Unattributable, Address::Known),
     })
 }
 
 /// The interface, whether it is up, and its address. Each is answered on its
 /// own: a name with no operstate is still worth showing, and an address with
 /// no name is not a thing this can produce.
-fn sample_link(proc_root: &Path, sys_root: &Path, netd_status: &Path) -> Link {
-    if let Some(link) = connected_link(sys_root, netd_status) {
+fn sample_link(
+    admission: &Alloc,
+    bytes: &mut Vec<u8>,
+    proc_root: &Path,
+    sys_root: &Path,
+    netd_status: &Path,
+) -> Link {
+    if let Some(link) = connected_link(admission, sys_root, netd_status) {
         return link;
     }
-    let names = interface_names(sys_root);
-    let name = choose_interface(&names);
+    let (name, single) = primary_interface(admission, sys_root);
     let up = name.as_deref().and_then(|name| {
         // `operstate` over `carrier`: reading `carrier` on a down interface is
         // an EINVAL rather than a `0`, so the two failure modes would be the
@@ -261,10 +291,8 @@ fn sample_link(proc_root: &Path, sys_root: &Path, netd_status: &Path) -> Link {
     // case a two-NIC machine hits. Not read at all when nothing was named,
     // since the kernel walks the trie under RCU on every read of that file.
     let address = match name {
-        Some(_) if names.len() == 1 => std::fs::read_to_string(proc_root.join("net/fib_trie"))
-            .ok()
-            .as_deref()
-            .map_or(Address::Unattributable, local_ipv4),
+        Some(_) if single => proc_text(admission, proc_root, b"net/fib_trie", bytes)
+            .map_or(Address::Unattributable, |text| local_ipv4(admission, text)),
         Some(_) => Address::Unattributable,
         None => Address::Unattributable,
     };
@@ -284,29 +312,53 @@ fn operational(text: &str) -> Option<bool> {
     }
 }
 
-/// Every interface but loopback, sorted. Non-UTF-8 names are kept LOSSILY
-/// rather than dropped, which is what `td-netd` does — dropping one here would
-/// be the two crates sorting different lists and naming different interfaces.
-fn interface_names(sys_root: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(sys_root.join("class/net")) else {
-        return Vec::new();
+/// Prefer Ethernet, breaking ties by the lossy name as td-netd does.
+fn primary_interface(admission: &Alloc, sys_root: &Path) -> (Option<String>, bool) {
+    let mut path = [0; 4096];
+    let Some(entries) = sysfs_child(&mut path, sys_root, &[b"class/net"])
+        .and_then(|dir| std::fs::read_dir(dir).ok())
+    else {
+        return (None, false);
     };
-    let mut names: Vec<String> = entries
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name != "lo")
-        .collect();
-    names.sort();
-    names
-}
-
-/// Without a connected lease, prefer an Ethernet name among the visible interfaces.
-fn choose_interface(names: &[String]) -> Option<String> {
-    let ethernet = names.iter().position(|name| name.starts_with('e'));
-    match ethernet {
-        Some(index) => names.get(index).cloned(),
-        None => names.first().cloned(),
+    let mut best: Option<String> = None;
+    let mut count = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name == "lo" {
+            continue;
+        }
+        count = count.saturating_add(1);
+        let name = match name.into_string() {
+            Ok(name) => name,
+            Err(raw) => {
+                let mut name = String::new();
+                let length = raw
+                    .as_bytes()
+                    .utf8_chunks()
+                    .map(|part| part.valid().len() + if part.invalid().is_empty() { 0 } else { 3 })
+                    .sum();
+                if allocation::reserve_string_in(admission, &mut name, length).is_err() {
+                    return (None, false);
+                }
+                for part in raw.as_bytes().utf8_chunks() {
+                    if allocation::push_str_in(admission, &mut name, part.valid()).is_err()
+                        || (!part.invalid().is_empty()
+                            && allocation::push_str_in(admission, &mut name, "\u{fffd}").is_err())
+                    {
+                        return (None, false);
+                    }
+                }
+                name
+            }
+        };
+        if best
+            .as_ref()
+            .is_none_or(|old| (!name.starts_with('e'), &name) < (!old.starts_with('e'), old))
+        {
+            best = Some(name);
+        }
     }
+    (best, count == 1)
 }
 
 /// Kernel fallback when td-netd has no usable connected snapshot.
@@ -314,7 +366,7 @@ fn choose_interface(names: &[String]) -> Option<String> {
 /// above it. Loopback is skipped, and an ambiguous answer — more than one
 /// non-loopback local address — is refused rather than guessed at, since the
 /// table does not say which interface a leaf belongs to.
-fn local_ipv4(text: &str) -> Address {
+fn local_ipv4(admission: &Alloc, text: &str) -> Address {
     let mut previous: Option<&str> = None;
     let mut found: Option<&str> = None;
     for line in text.lines() {
@@ -346,7 +398,8 @@ fn local_ipv4(text: &str) -> Address {
         }
     }
     match found {
-        Some(address) => Address::Known(address.to_string()),
+        Some(address) => allocation::string_in(admission, address)
+            .map_or(Address::Unattributable, Address::Known),
         None => Address::Absent,
     }
 }
@@ -434,14 +487,15 @@ impl std::fmt::Display for DiskFree {
 
 /// Days, hours and minutes — seconds would churn the line for nothing, and
 /// nobody reads an uptime to that resolution.
-fn human_uptime(secs: u64) -> String {
-    let minutes = secs / 60;
-    let (days, rest) = (minutes / (60 * 24), minutes % (60 * 24));
-    let (hours, minutes) = (rest / 60, rest % 60);
-    if days > 0 {
-        format!("{days}D {hours:02}:{minutes:02}")
-    } else {
-        format!("{hours:02}:{minutes:02}")
+struct Uptime(u64);
+impl std::fmt::Display for Uptime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let minutes = self.0 / 60;
+        let days = minutes / (60 * 24);
+        if days > 0 {
+            write!(f, "{days}D ")?;
+        }
+        write!(f, "{:02}:{:02}", minutes / 60 % 24, minutes % 60)
     }
 }
 
@@ -460,55 +514,18 @@ const GAP: &str = "  ";
 /// The line, left to right. A reading that could not be taken shows its
 /// label with `?` rather than vanishing, so a bar with a broken source looks
 /// broken instead of looking like a machine with less to report.
-fn line(clock: &Clock, readings: &Readings) -> Result<Status, crate::allocation::FormatError> {
-    let load = readings.load_centi.map_or_else(
-        || "LOAD ?".to_string(),
-        |centi| format!("LOAD {}.{:02}", centi / 100, centi % 100),
-    );
-    let memory = match (readings.used_kb, readings.total_kb) {
-        (Some(used), Some(total)) => {
-            format!("MEM {}/{}", HumanBytes(used), HumanBytes(total))
-        }
-        _ => "MEM ?".to_string(),
-    };
-    let uptime = readings.uptime_secs.map_or_else(
-        || "UP ?".to_string(),
-        |secs| format!("UP {}", human_uptime(secs)),
-    );
-    let clock = clock.stamp(readings.epoch_secs);
-    // Leftmost, as the ethernet stanza is in the config this follows, and
-    // for the same reason the clock is rightmost.
-    let net = match (
-        &readings.link.name,
-        readings.link.up,
-        &readings.link.address,
-    ) {
-        (None, _, _) => "NET ?".to_string(),
-        // DOWN outranks any address still configured on the interface: a
-        // stale address on a link with no carrier is not somewhere to reach
-        // this machine.
-        (Some(name), Some(false), _) => format!("NET {name} DOWN"),
-        (Some(name), up, address) => {
-            // `?` keeps its meaning throughout the bar — could not be
-            // determined — so it is the UNATTRIBUTABLE case and not the empty
-            // one. A link that is genuinely up with no address is a positive
-            // fact and reads as bare `UP`.
-            let state = match (address, up) {
-                (Address::Known(address), _) => address.clone(),
-                (Address::Absent, Some(true)) => "UP".to_string(),
-                (Address::Absent, _) => "?".to_string(),
-                (Address::Unattributable, Some(true)) => "UP ?".to_string(),
-                (Address::Unattributable, _) => "?".to_string(),
-            };
-            format!("NET {name} {state}")
-        }
-    };
-    let disk = DiskFree(readings.available_disk_kib);
-    let temperature = readings.temperature;
-    let audio = AudioField(readings.audio);
-    let text = crate::allocation::format(format_args!(
-        "{net}  {load}  TEMP {temperature}  {memory}  FREE {disk}  {uptime}  {audio}{clock}"
-    ))?;
+fn line(
+    admission: &Alloc,
+    clock: &Clock,
+    readings: &Readings,
+) -> Result<Status, allocation::FormatError> {
+    let mut buffer = [0; 64];
+    let clock = clock.stamp_into(readings.epoch_secs, &mut buffer);
+    let fields = StatusFields { readings, clock };
+    let mut text = String::new();
+    allocation::reserve_string_in(admission, &mut text, displayed_len(&fields))
+        .map_err(|_| allocation::FormatError::Allocation)?;
+    allocation::write_fmt_in(admission, &mut text, format_args!("{fields}"))?;
     // The field ends where the gap before the clock begins.
     let audio = readings.audio.and_then(|reading| {
         let end = text
@@ -519,6 +536,51 @@ fn line(clock: &Clock, readings: &Readings) -> Result<Status, crate::allocation:
         Some(start..end)
     });
     Ok(Status { text, audio })
+}
+
+struct StatusFields<'a> {
+    readings: &'a Readings,
+    clock: &'a str,
+}
+
+impl std::fmt::Display for StatusFields<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let readings = self.readings;
+        f.write_str("NET ")?;
+        match (
+            &readings.link.name,
+            readings.link.up,
+            &readings.link.address,
+        ) {
+            (None, _, _) => f.write_str("?")?,
+            (Some(name), Some(false), _) => write!(f, "{name} DOWN")?,
+            (Some(name), up, address) => {
+                let state = match (address, up) {
+                    (Address::Known(value), _) => value.as_str(),
+                    (Address::Absent, Some(true)) => "UP",
+                    (Address::Unattributable, Some(true)) => "UP ?",
+                    _ => "?",
+                };
+                write!(f, "{name} {state}")?;
+            }
+        }
+        f.write_str("  LOAD ")?;
+        match readings.load_centi {
+            Some(load) => write!(f, "{}.{:02}", load / 100, load % 100)?,
+            None => f.write_str("?")?,
+        }
+        write!(f, "  TEMP {}  MEM ", readings.temperature)?;
+        match (readings.used_kb, readings.total_kb) {
+            (Some(used), Some(total)) => write!(f, "{}/{}", HumanBytes(used), HumanBytes(total))?,
+            _ => f.write_str("?")?,
+        }
+        write!(f, "  FREE {}  UP ", DiskFree(readings.available_disk_kib))?;
+        match readings.uptime_secs {
+            Some(secs) => write!(f, "{}", Uptime(secs))?,
+            None => f.write_str("?")?,
+        }
+        write!(f, "  {}{}", AudioField(readings.audio), self.clock)
+    }
 }
 
 /// How many bytes `shown` displays as, counted without keeping them.
@@ -870,24 +932,28 @@ impl Reported {
     /// What to print for this outcome, if anything. A paint that worked clears
     /// the record, so a fault that returns after the bar recovered is named
     /// again rather than swallowed for the life of the session.
-    fn note(&mut self, error: Option<&str>) -> Option<String> {
-        let Some(error) = error else {
+    fn note(&mut self, admission: &Alloc, error: Option<String>) -> Option<String> {
+        let Some(mut error) = error else {
             self.last = None;
             self.since_good = 0;
             return None;
         };
-        if self.last.as_deref() == Some(error) {
+        if self.last.as_ref() == Some(&error) {
             return None;
         }
-        self.last = Some(error.to_string());
-        self.since_good = self.since_good.saturating_add(1);
-        if self.since_good < MAX_REPORTS {
-            Some(error.to_string())
-        } else if self.since_good == MAX_REPORTS {
-            Some(format!("{error} (silent until a paint succeeds)"))
-        } else {
-            None
+        if self.since_good >= MAX_REPORTS {
+            return None;
         }
+        let next = self.since_good + 1;
+        if next == MAX_REPORTS {
+            allocation::push_str_in(admission, &mut error, " (silent until a paint succeeds)")
+                .ok()?;
+            self.last = None;
+        } else {
+            self.last = Some(allocation::string_in(admission, &error).ok()?);
+        }
+        self.since_good = next;
+        Some(error)
     }
 }
 
@@ -905,6 +971,7 @@ enum Tick {
 /// each things a refactor can quietly drop while `Reported`'s own tests stay
 /// green. `epoch_secs` is a parameter for the same reason the `/proc` root is.
 fn tick(
+    admission: &Alloc,
     runtime: &Mutex<crate::runtime::Runtime>,
     mut readings: Readings,
     clock: &Clock,
@@ -914,7 +981,7 @@ fn tick(
         Ok(runtime) => runtime.audio_shown(),
         Err(_) => return Tick::Poisoned,
     };
-    let Ok(line) = line(clock, &readings) else {
+    let Ok(line) = line(admission, clock, &readings) else {
         // Keep the previous line and retry on the next tick.
         return Tick::Continue(None);
     };
@@ -926,7 +993,7 @@ fn tick(
         Ok(mut runtime) => runtime.set_bar_status(line),
         Err(_) => return Tick::Poisoned,
     };
-    Tick::Continue(reported.note(outcome.err().as_deref()))
+    Tick::Continue(reported.note(admission, outcome.err()))
 }
 
 /// Sample and publish on a cadence. A compositor with no timer repaints only
@@ -961,6 +1028,7 @@ pub fn start(
                 .and_then(|()| out.flush());
             drop(out);
             let mut reported = Reported::default();
+            let mut proc_bytes = Vec::new();
             loop {
                 clock.reload_if_changed(
                     &mut timezone_name,
@@ -970,9 +1038,13 @@ pub fn start(
                 // A paint failure is REPORTED, never fatal: the bar is the
                 // least important thing on the screen and must not take the
                 // session down with it.
+                let admission = Alloc::UNLIMITED;
                 match tick(
+                    &admission,
                     &runtime,
                     Readings::sample(
+                        &admission,
+                        &mut proc_bytes,
                         &proc_root,
                         &sys_root,
                         Path::new("/run/td-netd/status"),
@@ -1014,10 +1086,11 @@ mod tests {
     use crate::text::CELL_WIDTH;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    static UNLIMITED: Alloc = Alloc::UNLIMITED;
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
     fn line(clock: &Clock, readings: &Readings) -> String {
-        super::line(clock, readings).unwrap().text
+        super::line(&UNLIMITED, clock, readings).unwrap().text
     }
 
     struct Fixture {
@@ -1036,6 +1109,8 @@ mod tests {
 
         fn sample(&self, epoch_secs: Option<u64>) -> Readings {
             Readings::sample(
+                &UNLIMITED,
+                &mut Vec::new(),
                 &self.proc_root,
                 &self.sys_root,
                 &self.netd_status,
@@ -1135,6 +1210,8 @@ Local:
             line(
                 &Clock::Utc,
                 &Readings::sample(
+                    &UNLIMITED,
+                    &mut Vec::new(),
                     root.path(),
                     root.path(),
                     &root.path().join("status"),
@@ -1204,6 +1281,116 @@ Local:
     }
 
     #[test]
+    fn the_sample_and_display_share_attempts_and_reuse_proc_storage() {
+        let fixture = Fixture::with_net(
+            "0.42 0.31 0.28\n",
+            MEMINFO,
+            "187245\n",
+            &[("eth0", "up")],
+            "",
+        );
+        std::fs::write(
+            &fixture.netd_status,
+            "eth0: connected, address 10.18.11.8 netmask 255.255.255.0\n",
+        )
+        .unwrap();
+        let mut bytes = Vec::with_capacity(1024);
+        let before = bytes.as_ptr();
+        for attempts in 0..=3 {
+            let admission = Alloc::new(attempts);
+            crate::allocation::with_reservation_limit(0, || {
+                let readings = Readings::sample(
+                    &admission,
+                    &mut bytes,
+                    &fixture.proc_root,
+                    &fixture.sys_root,
+                    &fixture.netd_status,
+                    &fixture.proc_root,
+                    Some(0),
+                );
+                assert_eq!(readings.load_centi, Some(42));
+                assert_eq!(readings.link.name.is_some(), attempts >= 1);
+                assert_eq!(
+                    matches!(readings.link.address, Address::Known(_)),
+                    attempts >= 2
+                );
+                let line = super::line(&admission, &Clock::Utc, &readings);
+                if attempts < 3 {
+                    assert!(matches!(line, Err(allocation::FormatError::Allocation)));
+                } else {
+                    assert!(line
+                        .unwrap()
+                        .text
+                        .starts_with("NET eth0 10.18.11.8  LOAD 0.42"));
+                }
+            });
+        }
+        assert_eq!(bytes.as_ptr(), before);
+        let mut reported = Reported::default();
+        assert!(reported
+            .note(&Alloc::new(0), Some("paint".into()))
+            .is_none());
+        assert_eq!(
+            reported
+                .note(&Alloc::new(1), Some("paint".into()))
+                .as_deref(),
+            Some("paint")
+        );
+    }
+
+    #[test]
+    fn kernel_fallback_reuses_storage_and_diagnostics_charge_only_for_growth() {
+        let fixture =
+            Fixture::with_net("0.42 0.31 0.28", MEMINFO, "60", &[("eth0", "up")], FIB_TRIE);
+        let mut bytes = Vec::new();
+        assert!(proc_text(&Alloc::new(0), &fixture.proc_root, b"loadavg", &mut bytes).is_none());
+        bytes.reserve(1024);
+        let buffer = bytes.as_ptr();
+        let name = std::ffi::OsStr::from_bytes(b"e\xff\xfe");
+        std::fs::rename(
+            fixture.sys_root.join("class/net/eth0"),
+            fixture.sys_root.join("class/net").join(name),
+        )
+        .unwrap();
+        crate::allocation::with_reservation_limit(0, || {
+            for limit in 0..=2 {
+                let readings = Readings::sample(
+                    &Alloc::new(limit),
+                    &mut bytes,
+                    &fixture.proc_root,
+                    &fixture.sys_root,
+                    &fixture.netd_status,
+                    &fixture.proc_root,
+                    Some(0),
+                );
+                assert_eq!(
+                    readings.link.name.as_deref(),
+                    (limit >= 1).then_some("e\u{fffd}\u{fffd}")
+                );
+                assert_eq!(
+                    matches!(readings.link.address, Address::Known(_)),
+                    limit == 2
+                );
+                assert_eq!(bytes.as_ptr(), buffer);
+            }
+            let mut reported = Reported {
+                last: None,
+                since_good: MAX_REPORTS - 1,
+            };
+            assert!(reported
+                .note(&Alloc::new(0), Some(String::from("paint")))
+                .is_none());
+            assert_eq!(
+                reported
+                    .note(&Alloc::new(1), Some(String::from("paint")))
+                    .as_deref(),
+                Some("paint (silent until a paint succeeds)")
+            );
+            assert!(reported.last.is_none());
+        });
+    }
+
+    #[test]
     fn the_network_field_follows_the_connected_lease_on_a_multi_interface_host() {
         let fixture = Fixture::with_net(
             "0\n",
@@ -1222,7 +1409,11 @@ Local:
             std::fs::write(&next, format!("{name}: connected, address {ip} netmask 255.255.255.0 gateway 10.18.11.4 dns [10.18.11.4]\n")).unwrap();
             std::fs::rename(next, &fixture.netd_status).unwrap();
         };
-        let sample = || line(&Clock::Utc, &fixture.sample(Some(0)));
+        let sample = || {
+            crate::allocation::with_reservation_limit(0, || {
+                line(&Clock::Utc, &fixture.sample(Some(0)))
+            })
+        };
         status("eth0", "10.18.11.8");
         assert!(sample().starts_with("NET eth0 10.18.11.8  LOAD"));
         std::fs::write(&fixture.netd_status,
@@ -1352,7 +1543,9 @@ Local:
             "",
         );
         assert_eq!(
-            choose_interface(&interface_names(&fixture.sys_root)).as_deref(),
+            primary_interface(&UNLIMITED, &fixture.sys_root)
+                .0
+                .as_deref(),
             Some("eth0")
         );
 
@@ -1364,14 +1557,16 @@ Local:
             "",
         );
         assert_eq!(
-            choose_interface(&interface_names(&no_ethernet.sys_root)).as_deref(),
+            primary_interface(&UNLIMITED, &no_ethernet.sys_root)
+                .0
+                .as_deref(),
             Some("wlan0")
         );
 
         let only_loopback =
             Fixture::with_net("0 0 0\n", MEMINFO, "0\n", &[("lo", "unknown\n")], "");
         assert_eq!(
-            choose_interface(&interface_names(&only_loopback.sys_root)),
+            primary_interface(&UNLIMITED, &only_loopback.sys_root).0,
             None
         );
     }
@@ -1379,39 +1574,42 @@ Local:
     #[test]
     fn the_routing_table_gives_one_local_address_or_none() {
         assert_eq!(
-            local_ipv4(FIB_TRIE),
+            local_ipv4(&UNLIMITED, FIB_TRIE),
             Address::Known("10.0.2.15".to_string())
         );
         // Loopback is not this machine's address in any useful sense, and it
         // is present in every routing table, so it must not be the answer.
         assert_eq!(
-            local_ipv4("  |-- 127.0.0.1\n     /32 host LOCAL\n"),
+            local_ipv4(&UNLIMITED, "  |-- 127.0.0.1\n     /32 host LOCAL\n"),
             Address::Absent
         );
         // Two different non-loopback locals: the table does not say which
         // interface owns which, so guessing would be showing the wrong one.
         let two = "  |-- 10.0.2.15\n     /32 host LOCAL\n  |-- 192.168.1.4\n     /32 host LOCAL\n";
-        assert_eq!(local_ipv4(two), Address::Unattributable);
+        assert_eq!(local_ipv4(&UNLIMITED, two), Address::Unattributable);
         // A LOCAL leaf must not inherit the address of a line it is not
         // directly below. Here the `/24` in between is what a real dump has,
         // and without clearing the carry the malformed leaf below it would be
         // reported as 10.0.2.0 — a network address printed as this machine's.
         let stale = "  |-- 10.0.2.0\n     /24 link UNICAST\n     /32 host LOCAL\n";
-        assert_eq!(local_ipv4(stale), Address::Absent);
+        assert_eq!(local_ipv4(&UNLIMITED, stale), Address::Absent);
         // The prefix LENGTH is part of the pattern, not decoration: a
         // non-loopback `/8 host LOCAL` is not a host address.
         assert_eq!(
-            local_ipv4("  |-- 10.0.0.0\n     /8 host LOCAL\n"),
+            local_ipv4(&UNLIMITED, "  |-- 10.0.0.0\n     /8 host LOCAL\n"),
             Address::Absent
         );
         // A `/32` that is not LOCAL is a route, not an address; and a LOCAL
         // leaf with no address line above it is a malformed dump, not a hit.
         assert_eq!(
-            local_ipv4("  |-- 10.0.2.15\n     /32 host UNICAST\n"),
+            local_ipv4(&UNLIMITED, "  |-- 10.0.2.15\n     /32 host UNICAST\n"),
             Address::Absent
         );
-        assert_eq!(local_ipv4("     /32 host LOCAL\n"), Address::Absent);
-        assert_eq!(local_ipv4(""), Address::Absent);
+        assert_eq!(
+            local_ipv4(&UNLIMITED, "     /32 host LOCAL\n"),
+            Address::Absent
+        );
+        assert_eq!(local_ipv4(&UNLIMITED, ""), Address::Absent);
     }
 
     #[test]
@@ -1421,7 +1619,15 @@ Local:
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        let readings = Readings::sample(&empty, &empty, &empty, &empty.join("missing"), None);
+        let readings = Readings::sample(
+            &UNLIMITED,
+            &mut Vec::new(),
+            &empty,
+            &empty,
+            &empty,
+            &empty.join("missing"),
+            None,
+        );
         assert_eq!(readings, Readings::default());
         assert_eq!(
             line(&Clock::Utc, &readings),
@@ -1486,7 +1692,7 @@ Local:
     fn bytes_and_uptime_render_in_the_units_a_person_reads() {
         let dir = crate::temp_dir::TempDir::new("td-bar-disk").unwrap();
         let root = dir.path();
-        let sample = Readings::sample(root, root, root, root, None);
+        let sample = Readings::sample(&UNLIMITED, &mut Vec::new(), root, root, root, root, None);
         assert!(sample.available_disk_kib.is_some());
         let human_bytes = |kb| HumanBytes(kb).to_string();
         assert_eq!(DiskFree(Some(0)).to_string(), "0K");
@@ -1501,12 +1707,12 @@ Local:
         // print a tenth of that with no sign that anything had clamped.
         assert_eq!(human_bytes(u64::MAX), "17179869183.9T");
 
-        assert_eq!(human_uptime(0), "00:00");
-        assert_eq!(human_uptime(59), "00:00");
-        assert_eq!(human_uptime(60), "00:01");
-        assert_eq!(human_uptime(3600), "01:00");
-        assert_eq!(human_uptime(86_400), "1D 00:00");
-        assert_eq!(human_uptime(187_245), "2D 04:00");
+        assert_eq!(Uptime(0).to_string(), "00:00");
+        assert_eq!(Uptime(59).to_string(), "00:00");
+        assert_eq!(Uptime(60).to_string(), "00:01");
+        assert_eq!(Uptime(3600).to_string(), "01:00");
+        assert_eq!(Uptime(86_400).to_string(), "1D 00:00");
+        assert_eq!(Uptime(187_245).to_string(), "2D 04:00");
     }
 
     #[test]
@@ -1773,20 +1979,35 @@ Local:
     fn a_repeated_failure_is_reported_once_and_a_returning_one_again() {
         let mut reported = Reported::default();
         assert_eq!(
-            reported.note(Some("no framebuffer")).as_deref(),
+            reported
+                .note(&UNLIMITED, Some("no framebuffer".to_string()))
+                .as_deref(),
             Some("no framebuffer")
         );
-        assert_eq!(reported.note(Some("no framebuffer")), None);
-        assert_eq!(reported.note(Some("no framebuffer")), None);
+        assert_eq!(
+            reported.note(&UNLIMITED, Some("no framebuffer".to_string())),
+            None
+        );
+        assert_eq!(
+            reported.note(&UNLIMITED, Some("no framebuffer".to_string())),
+            None
+        );
         // A different fault is news even while the first is unresolved.
         assert_eq!(
-            reported.note(Some("short write")).as_deref(),
+            reported
+                .note(&UNLIMITED, Some("short write".to_string()))
+                .as_deref(),
             Some("short write")
         );
-        assert_eq!(reported.note(Some("short write")), None);
-        assert_eq!(reported.note(None), None);
         assert_eq!(
-            reported.note(Some("short write")).as_deref(),
+            reported.note(&UNLIMITED, Some("short write".to_string())),
+            None
+        );
+        assert_eq!(reported.note(&UNLIMITED, None), None);
+        assert_eq!(
+            reported
+                .note(&UNLIMITED, Some("short write".to_string()))
+                .as_deref(),
             Some("short write")
         );
     }
@@ -1804,15 +2025,17 @@ Local:
             } else {
                 "even write"
             };
-            if reported.note(Some(error)).is_some() {
+            if reported.note(&UNLIMITED, Some(error.to_string())).is_some() {
                 lines = lines.saturating_add(1);
             }
         }
         assert_eq!(lines, MAX_REPORTS, "{lines} lines for one flapping fault");
         // And a good paint re-arms it, so a fault that flaps again later is
         // not silent for the life of the session.
-        assert_eq!(reported.note(None), None);
-        assert!(reported.note(Some("odd write")).is_some());
+        assert_eq!(reported.note(&UNLIMITED, None), None);
+        assert!(reported
+            .note(&UNLIMITED, Some("odd write".to_string()))
+            .is_some());
     }
 
     #[test]
@@ -1835,7 +2058,13 @@ Local:
         let mut at = 1_770_000_000u64;
         let mut next = |reported: &mut Reported| {
             at = at.saturating_add(1);
-            tick(&runtime, fixture.sample(Some(at)), &Clock::Utc, reported)
+            tick(
+                &UNLIMITED,
+                &runtime,
+                fixture.sample(Some(at)),
+                &Clock::Utc,
+                reported,
+            )
         };
 
         assert_eq!(
@@ -1885,6 +2114,7 @@ Local:
         let mut reported = Reported::default();
         assert_eq!(
             tick(
+                &UNLIMITED,
                 &runtime,
                 fixture.sample(Some(0)),
                 &Clock::Utc,
@@ -1894,7 +2124,7 @@ Local:
         );
         let mut expected = fixture.sample(Some(0));
         expected.audio = Some(level);
-        let expected = super::line(&Clock::Utc, &expected).unwrap();
+        let expected = super::line(&UNLIMITED, &Clock::Utc, &expected).unwrap();
         assert_eq!(
             expected.audio.clone().map(|span| &expected.text[span]),
             Some("VOL 45%")
@@ -1928,7 +2158,13 @@ Local:
         };
         let mut reported = Reported::default();
         assert_eq!(
-            tick(&runtime, fixture.sample(Some(0)), &clock, &mut reported),
+            tick(
+                &UNLIMITED,
+                &runtime,
+                fixture.sample(Some(0)),
+                &clock,
+                &mut reported
+            ),
             Tick::Continue(None)
         );
         let expected = line(&clock, &fixture.sample(Some(0)));
@@ -2111,6 +2347,7 @@ Local:
     fn the_audio_fields_span_is_its_text() {
         let status = |audio| {
             super::line(
+                &UNLIMITED,
                 &Clock::Utc,
                 &Readings {
                     uptime_secs: Some(60),
