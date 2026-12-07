@@ -9,7 +9,7 @@ use crate::wire::{Reader, Writer};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use td_encoding::{base64, from_base64};
@@ -159,7 +159,7 @@ fn write_pair(path: &Path, private: &str, public_path: &Path, public: &str) -> R
 
 /// Refuses before any secret is made, with both targets checked first, so a
 /// failure leaves no partial pair.
-fn generate(arguments: &Arguments) -> Result<i32> {
+fn generate(admission: &impl td_alloc::Reservations, arguments: &Arguments) -> Result<i32> {
     // Stock would prompt without `-N`. Here that would be a promise of protection
     // this tool cannot keep, so an unprotected key is asked for by name.
     if arguments.new_passphrase.as_deref() != Some("") {
@@ -173,20 +173,26 @@ fn generate(arguments: &Arguments) -> Result<i32> {
             "unknown key type {key_type}: td-ssh-keygen generates ed25519, mldsa87-p384 or mldsa87-ed448"
         )));
     }
-    let path = match &arguments.file {
-        Some(path) => path.clone(),
+    let default_path;
+    let path = match arguments.file.as_deref() {
+        Some(path) => path,
         None => {
-            let path = default_key_path(key_type)?;
-            if let Some(created) = create_default_directory(&path)? {
+            default_path = default_key_path(admission, key_type)?;
+            if let Some(created) = create_default_directory(&default_path)? {
                 if !arguments.quiet {
-                    primary_output(&format!("Created directory '{}'.\n", created.display()))?;
+                    let message = td_alloc::format_in(
+                        admission,
+                        format_args!("Created directory '{}'.\n", created.display()),
+                    )
+                    .map_err(|_| td_alloc::Error)?;
+                    primary_output(&message)?;
                 }
             }
-            path
+            default_path.as_path()
         }
     };
-    let public_path = public_path_of(&path);
-    for target in [&path, &public_path] {
+    let public_path = path_suffix_in(admission, path, b".pub")?;
+    for target in [path, &public_path] {
         // No following: a dangling symlink is a name `create_new` would refuse.
         if fs::symlink_metadata(target).is_ok() {
             return Err(Error::refused(format!(
@@ -195,73 +201,133 @@ fn generate(arguments: &Arguments) -> Result<i32> {
             )));
         }
     }
-    let mut seed = [0u8; 32];
-    random(&mut seed)?;
+    let mut seed = crate::kex::Secret32([0; 32]);
+    random(&mut seed.0)?;
     let mut check = [0u8; 4];
     random(&mut check)?;
-    let comment = arguments.comment.clone().unwrap_or_else(default_comment);
-    let key = match key_type {
-        "mldsa87-p384" => PrivateKey::generate_composite(&seed, &comment, random),
-        "mldsa87-ed448" => PrivateKey::generate_ed448(&seed, &comment, random),
-        _ => PrivateKey::from_seed(&seed, &comment),
+    let default;
+    let comment = match arguments.comment.as_deref() {
+        Some(comment) => comment,
+        None => {
+            default = default_comment(admission)?;
+            &default
+        }
     };
-    td_primitives::ct::zero(&mut seed);
+    let key = match key_type {
+        "mldsa87-p384" => PrivateKey::generate_composite(admission, &seed.0, comment, random),
+        "mldsa87-ed448" => PrivateKey::generate_ed448(admission, &seed.0, comment, random),
+        _ => PrivateKey::from_seed_in(admission, &seed.0, comment),
+    };
+    drop(seed);
     let key = key?;
     let public = key.public();
-    let line = public.to_line()?;
-    let text = key.to_file(u32::from_be_bytes(check))?;
-    let written = write_pair(&path, &text, &public_path, &line);
+    let blob = public.key.blob_in(admission)?;
+    let line = public.line_for_blob(admission, &blob)?;
+    let report = if arguments.quiet {
+        None
+    } else {
+        let mut report = String::new();
+        let paths = path
+            .as_os_str()
+            .len()
+            .saturating_add(public_path.as_os_str().len());
+        // Display can replace each non-UTF-8 byte with a three-byte character.
+        let capacity = paths
+            .saturating_mul(3)
+            .saturating_add(comment.len())
+            .saturating_add(192);
+        td_alloc::reserve_string_in(admission, &mut report, capacity)?;
+        td_alloc::write_fmt_in(admission, &mut report, format_args!(
+            "Your identification has been saved in {}\nYour public key has been saved in {}\nThe key fingerprint is:\n{} {comment}\n",
+            path.display(), public_path.display(), crate::keyfile::fingerprint(&blob)
+        )).map_err(|_| td_alloc::Error)?;
+        Some(report)
+    };
+    let text = key.to_file_in(admission, u32::from_be_bytes(check))?;
+    let written = write_pair(path, &text, &public_path, &line);
     wipe_text(text);
     written?;
-    if !arguments.quiet {
-        primary_output(&format!(
-            "Your identification has been saved in {}\nYour public key has been saved in {}\nThe key fingerprint is:\n{} {comment}\n",
-            path.display(),
-            public_path.display(),
-            public.fingerprint()?
-        ))?;
+    if let Some(report) = report {
+        primary_output(&report)?;
     }
     Ok(0)
 }
 
-fn default_key_path(key_type: &str) -> Result<PathBuf> {
+fn default_key_path(admission: &impl td_alloc::Reservations, key_type: &str) -> Result<PathBuf> {
     let home = std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .ok_or_else(|| Error::refused("no HOME for the default key path; use -f"))?;
-    Ok(PathBuf::from(home).join(match key_type {
+    let mut home = home.into_vec();
+    let leaf: &str = match key_type {
         "mldsa87-p384" => ".ssh/id_mldsa87_p384",
         "mldsa87-ed448" => ".ssh/id_mldsa87_ed448",
         _ => ".ssh/id_ed25519",
-    }))
+    };
+    td_alloc::reserve_vec(admission, &mut home, leaf.len() + 1)?;
+    if !home.ends_with(b"/") {
+        td_alloc::push_in(admission, &mut home, b'/')?;
+    }
+    td_alloc::extend_from_slice_in(admission, &mut home, leaf.as_bytes())?;
+    Ok(PathBuf::from(OsString::from_vec(home)))
 }
 
 /// A key at the default path has `~/.ssh` made for it, private, as OpenSSH does.
 /// A path the caller named is theirs to have prepared. The directory, if made.
-fn create_default_directory(path: &Path) -> Result<Option<PathBuf>> {
+fn create_default_directory(path: &Path) -> Result<Option<&Path>> {
     let Some(directory) = path.parent() else {
         return Ok(None);
     };
     match fs::DirBuilder::new().mode(0o700).create(directory) {
-        Ok(()) => Ok(Some(directory.to_path_buf())),
+        Ok(()) => Ok(Some(directory)),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
 
-fn default_comment() -> String {
-    let user = std::env::var("USER").unwrap_or_default();
-    let host = fs::read_to_string("/etc/hostname").unwrap_or_default();
-    format!("{user}@{}", host.trim())
+fn default_comment(admission: &impl td_alloc::Reservations) -> Result<String> {
+    let mut user = std::env::var("USER").unwrap_or_default();
+    let mut bytes = Vec::new();
+    if let Ok(mut file) = File::open("/etc/hostname") {
+        let mut chunk = [0; 256];
+        loop {
+            match file.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => td_alloc::extend_from_slice_in(
+                    admission,
+                    &mut bytes,
+                    chunk.get(..n).ok_or(td_alloc::Error)?,
+                )?,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    bytes.clear();
+                    break;
+                }
+            }
+        }
+    }
+    let host = std::str::from_utf8(&bytes).unwrap_or_default().trim();
+    td_alloc::reserve_string_in(admission, &mut user, 1 + host.len())?;
+    td_alloc::push_str_in(admission, &mut user, "@")?;
+    td_alloc::push_str_in(admission, &mut user, host)?;
+    Ok(user)
+}
+
+fn path_suffix_in(
+    admission: &impl td_alloc::Reservations,
+    path: &Path,
+    suffix: &[u8],
+) -> Result<PathBuf> {
+    let name = path.as_os_str().as_bytes();
+    let mut bytes = td_alloc::with_capacity_in(admission, name.len().saturating_add(suffix.len()))?;
+    td_alloc::extend_from_slice_in(admission, &mut bytes, name)?;
+    td_alloc::extend_from_slice_in(admission, &mut bytes, suffix)?;
+    Ok(PathBuf::from(OsString::from_vec(bytes)))
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(suffix);
     PathBuf::from(name)
-}
-
-fn public_path_of(path: &Path) -> PathBuf {
-    with_suffix(path, ".pub")
 }
 
 fn load_private(path: &Path, passphrase: Option<&str>, batch_prompt: bool) -> Result<PrivateKey> {
@@ -605,7 +671,8 @@ pub fn run(args: &[OsString]) -> Result<i32> {
         return fingerprint(&arguments);
     }
     if arguments.generate_type.is_some() || arguments.new_passphrase.is_some() {
-        return generate(&arguments);
+        let admission = td_alloc::Alloc::UNLIMITED;
+        return generate(&admission, &arguments);
     }
     Err(Error::refused(USAGE))
 }
@@ -616,6 +683,10 @@ mod tests {
     use super::*;
     use crate::kex::{ed25519_public_blob, HOST_KEY_ALGORITHM};
     use std::os::unix::ffi::OsStringExt;
+
+    fn public_path_of(path: &Path) -> PathBuf {
+        with_suffix(path, ".pub")
+    }
 
     fn os_args(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
@@ -844,6 +915,44 @@ mod tests {
         let mut args = os_args(&["-q", "-t", "ed25519", "-N", "", "-f"]);
         args.push(path.as_os_str().to_os_string());
         args
+    }
+
+    #[test]
+    #[allow(clippy::panic)]
+    fn a_key_pair_is_fully_admitted_before_either_file_is_created() {
+        let dir = td_fs::TempDir::new("ssh-key-pair-allowance").unwrap();
+        for kind in ["ed25519", "mldsa87-p384", "mldsa87-ed448"] {
+            let path = dir.join(kind);
+            let public = public_path_of(&path);
+            let mut args = parse(&generate_args(&path)).unwrap();
+            args.generate_type = Some(kind.into());
+            args.quiet = kind != "ed25519";
+            args.comment = Some("admission test".into());
+            let mut complete = false;
+            for attempts in 0..32 {
+                let result = td_alloc::with_reservation_limit(0, || {
+                    generate(&td_alloc::Alloc::new(attempts), &args)
+                });
+                match result {
+                    Ok(0) => {
+                        assert!(attempts > 0);
+                        let decoded =
+                            PublicKey::parse_line(&fs::read_to_string(&public).unwrap()).unwrap();
+                        let secret = PrivateKeyFile::parse_owned(fs::read(&path).unwrap()).unwrap();
+                        assert_eq!(secret.public(), &decoded.key);
+                        assert_eq!(decoded.comment, "admission test");
+                        complete = true;
+                        break;
+                    }
+                    Err(Error::Io(error)) if error.kind() == io::ErrorKind::OutOfMemory => {
+                        assert!(!path.exists());
+                        assert!(!public.exists());
+                    }
+                    other => panic!("unexpected key generation result {other:?}"),
+                }
+            }
+            assert!(complete, "{kind}");
+        }
     }
 
     #[test]

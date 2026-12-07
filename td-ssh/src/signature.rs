@@ -223,12 +223,16 @@ impl Material {
     }
 }
 
-pub(crate) fn composite_public(seed: &[u8; 32], scalar: &[u8; 48]) -> Result<Material> {
+pub(crate) fn composite_public(
+    admission: &impl td_alloc::Reservations,
+    seed: &[u8; 32],
+    scalar: &[u8; 48],
+) -> Result<Material> {
     let ec = p384::SecretKey::from_bytes(scalar).map_err(|_| malformed())?;
     let point = ec.public_key().map_err(|_| malformed())?;
     let mut ml = [0; mldsa87::PUBLIC_LEN];
     mldsa87::public_key(seed, &mut ml).map_err(|_| malformed())?;
-    let mut w = Writer::reserved(ml.len() + 4 + point.len())?;
+    let mut w = Writer::reserved_in(admission, ml.len() + 4 + point.len())?;
     w.raw(&ml).string(&point);
     Ok(Material::Composite(w.into_vec()))
 }
@@ -251,11 +255,15 @@ pub(crate) fn composite_sign(
     Ok(outer.into_vec())
 }
 
-pub(crate) fn ed448_public(seed: &[u8; 32], ed_seed: &[u8; 57]) -> Result<Material> {
+pub(crate) fn ed448_public(
+    admission: &impl td_alloc::Reservations,
+    seed: &[u8; 32],
+    ed_seed: &[u8; 57],
+) -> Result<Material> {
     let mut ml = [0; mldsa87::PUBLIC_LEN];
     mldsa87::public_key(seed, &mut ml).map_err(|_| malformed())?;
     let ed = ed448::public_key(ed_seed);
-    let mut w = Writer::reserved(ml.len() + ed.len())?;
+    let mut w = Writer::reserved_in(admission, ml.len() + ed.len())?;
     w.raw(&ml).raw(&ed);
     Ok(Material::CompositeEd448(w.into_vec()))
 }

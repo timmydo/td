@@ -34,7 +34,7 @@ fn run(drop_identity: bool) -> Result<()> {
     let mut session =
         ManuallyDrop::new(File::from(std::io::stdout().as_fd().try_clone_to_owned()?));
     let status = credentials::open_status()?;
-    let key = PrivateKey::read_signer(&mut key_pipe)?;
+    let key = PrivateKey::read_signer(&admission, &mut key_pipe)?;
     drop(key_pipe);
     jail::enter(status, drop_identity).map_err(Error::refused)?;
 

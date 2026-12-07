@@ -107,13 +107,6 @@ impl Writer {
         Self::default()
     }
 
-    pub(crate) fn reserved(capacity: usize) -> Result<Self> {
-        Ok(Self {
-            buf: td_alloc::with_capacity(capacity)
-                .map_err(|_| Error::Io(std::io::ErrorKind::OutOfMemory.into()))?,
-        })
-    }
-
     pub(crate) fn reserved_in(
         admission: &impl td_alloc::Reservations,
         capacity: usize,

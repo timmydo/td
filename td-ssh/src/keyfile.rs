@@ -6,7 +6,8 @@ use crate::kex::Secret32;
 use crate::kex::{ed25519_signature_blob_in, HOST_KEY_ALGORITHM};
 use crate::signature::{self, Material};
 use crate::wire::{Reader, Wiped, Writer};
-use td_encoding::{base64, from_base64};
+use std::io::Write;
+use td_encoding::from_base64;
 use td_primitives::aes256_ctr::Aes256Ctr;
 use td_primitives::bcrypt_pbkdf::bcrypt_pbkdf;
 use td_primitives::curve25519::ed25519;
@@ -47,10 +48,42 @@ pub fn wipe_text(text: String) {
     drop(Wiped(text.into_bytes()));
 }
 
+/// Fill the final allocation without growing after any secret has been written.
+fn encoded_text(
+    admission: &impl td_alloc::Reservations,
+    size: usize,
+    write: impl FnOnce(&mut &mut [u8]) -> std::io::Result<()>,
+) -> Result<String> {
+    let mut bytes = Wiped(td_alloc::filled_vec(admission, size, 0)?);
+    let mut out = bytes.0.as_mut_slice();
+    write(&mut out)?;
+    if !out.is_empty() {
+        return Err(Error::Io(std::io::ErrorKind::InvalidData.into()));
+    }
+    String::from_utf8(std::mem::take(&mut bytes.0)).map_err(|e| {
+        drop(Wiped(e.into_bytes()));
+        Error::Io(std::io::ErrorKind::InvalidData.into())
+    })
+}
+
 /// The fingerprint's base64 drops padding, as OpenSSH prints it.
 pub fn fingerprint_of_blob(blob: &[u8]) -> String {
-    let encoded = base64(&Sha256::digest(blob));
-    format!("SHA256:{}", encoded.trim_end_matches('='))
+    format!("{}", fingerprint(blob))
+}
+
+pub(crate) fn fingerprint(blob: &[u8]) -> impl std::fmt::Display {
+    struct Fingerprint([u8; 32]);
+    impl std::fmt::Display for Fingerprint {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let mut encoded = [0; 44];
+            let used = td_encoding::base64_into(&self.0, &mut encoded).ok_or(std::fmt::Error)?;
+            let encoded = std::str::from_utf8(encoded.get(..used).ok_or(std::fmt::Error)?)
+                .map_err(|_| std::fmt::Error)?;
+            f.write_str("SHA256:")?;
+            f.write_str(encoded.trim_end_matches('='))
+        }
+    }
+    Fingerprint(Sha256::digest(blob))
 }
 
 /// One plain `algorithm BASE64 [comment]` public key.
@@ -84,12 +117,38 @@ impl PublicKey {
     }
 
     pub fn to_line(&self) -> Result<String> {
-        let encoded = base64(&self.blob()?);
+        let admission = td_alloc::ScopedReservations;
+        self.line_for_blob(&admission, &self.key.blob_in(&admission)?)
+    }
+
+    pub(crate) fn line_for_blob(
+        &self,
+        admission: &impl td_alloc::Reservations,
+        blob: &[u8],
+    ) -> Result<String> {
+        let encoded = blob
+            .len()
+            .div_ceil(3)
+            .checked_mul(4)
+            .ok_or(td_alloc::Error)?;
         let algorithm = self.key.algorithm();
-        Ok(if self.comment.is_empty() {
-            format!("{algorithm} {encoded}\n")
-        } else {
-            format!("{algorithm} {encoded} {}\n", self.comment)
+        let capacity = encoded
+            .saturating_add(algorithm.len())
+            .saturating_add(self.comment.len())
+            .saturating_add(2 + usize::from(!self.comment.is_empty()));
+        encoded_text(admission, capacity, |out| {
+            out.write_all(algorithm.as_bytes())?;
+            out.write_all(b" ")?;
+            let (field, tail) = std::mem::take(out)
+                .split_at_mut_checked(encoded)
+                .ok_or(std::io::ErrorKind::WriteZero)?;
+            td_encoding::base64_into(blob, field).ok_or(std::io::ErrorKind::WriteZero)?;
+            *out = tail;
+            if !self.comment.is_empty() {
+                out.write_all(b" ")?;
+                out.write_all(self.comment.as_bytes())?;
+            }
+            out.write_all(b"\n")
         })
     }
 
@@ -364,13 +423,21 @@ pub struct PrivateKey {
 
 impl PrivateKey {
     pub fn from_seed(seed: &[u8; 32], comment: &str) -> Result<Self> {
+        let admission = td_alloc::ScopedReservations;
+        Self::from_seed_in(&admission, seed, comment)
+    }
+
+    pub(crate) fn from_seed_in(
+        admission: &impl td_alloc::Reservations,
+        seed: &[u8; 32],
+        comment: &str,
+    ) -> Result<Self> {
         let ed = ed25519::SigningKey::from_seed(seed)
             .map_err(|_| Error::refused("invalid Ed25519 secret"))?;
         Ok(Self {
             public: PublicKey {
                 key: Material::Ed25519(ed.public_key()),
-                comment: td_alloc::string(comment)
-                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?,
+                comment: td_alloc::string_in(admission, comment)?,
             },
             signing: Signing::Ed25519(ed),
             seed: Secret32(*seed),
@@ -378,14 +445,45 @@ impl PrivateKey {
     }
 
     fn composite(seed: &[u8; 32], scalar: Scalar, comment: &str) -> Result<Self> {
-        let material = signature::composite_public(seed, &scalar.0)?;
-        Self::from_composite(seed, material, Signing::Composite(scalar), comment)
+        let admission = td_alloc::ScopedReservations;
+        Self::composite_in(&admission, seed, scalar, comment)
+    }
+    fn composite_in(
+        admission: &impl td_alloc::Reservations,
+        seed: &[u8; 32],
+        scalar: Scalar,
+        comment: &str,
+    ) -> Result<Self> {
+        let material = signature::composite_public(admission, seed, &scalar.0)?;
+        Self::from_composite(
+            admission,
+            seed,
+            material,
+            Signing::Composite(scalar),
+            comment,
+        )
     }
     fn composite_ed448(seed: &[u8; 32], ed: EdSeed, comment: &str) -> Result<Self> {
-        let material = signature::ed448_public(seed, &ed.0)?;
-        Self::from_composite(seed, material, Signing::CompositeEd448(ed), comment)
+        let admission = td_alloc::ScopedReservations;
+        Self::composite_ed448_in(&admission, seed, ed, comment)
+    }
+    fn composite_ed448_in(
+        admission: &impl td_alloc::Reservations,
+        seed: &[u8; 32],
+        ed: EdSeed,
+        comment: &str,
+    ) -> Result<Self> {
+        let material = signature::ed448_public(admission, seed, &ed.0)?;
+        Self::from_composite(
+            admission,
+            seed,
+            material,
+            Signing::CompositeEd448(ed),
+            comment,
+        )
     }
     fn from_composite(
+        admission: &impl td_alloc::Reservations,
         seed: &[u8; 32],
         material: Material,
         signing: Signing,
@@ -396,12 +494,12 @@ impl PrivateKey {
             signing,
             public: PublicKey {
                 key: material,
-                comment: td_alloc::string(comment)
-                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?,
+                comment: td_alloc::string_in(admission, comment)?,
             },
         })
     }
     pub(crate) fn generate_composite(
+        admission: &impl td_alloc::Reservations,
         seed: &[u8; 32],
         comment: &str,
         mut random: impl FnMut(&mut [u8]) -> Result<()>,
@@ -413,16 +511,17 @@ impl PrivateKey {
                 break;
             }
         }
-        Self::composite(seed, scalar, comment)
+        Self::composite_in(admission, seed, scalar, comment)
     }
     pub(crate) fn generate_ed448(
+        admission: &impl td_alloc::Reservations,
         seed: &[u8; 32],
         comment: &str,
         mut random: impl FnMut(&mut [u8]) -> Result<()>,
     ) -> Result<Self> {
         let mut ed = EdSeed([0; 57]);
         random(&mut ed.0)?;
-        Self::composite_ed448(seed, ed, comment)
+        Self::composite_ed448_in(admission, seed, ed, comment)
     }
     pub(crate) fn write_signer(&self, mut out: impl std::io::Write) -> Result<()> {
         let (tag, extra): (u8, &[u8]) = match &self.signing {
@@ -435,22 +534,25 @@ impl PrivateKey {
         out.write_all(extra)?;
         Ok(())
     }
-    pub(crate) fn read_signer(mut input: impl std::io::Read) -> Result<Self> {
+    pub(crate) fn read_signer(
+        admission: &impl td_alloc::Reservations,
+        mut input: impl std::io::Read,
+    ) -> Result<Self> {
         let mut tag = [0];
         input.read_exact(&mut tag)?;
         let mut seed = Secret32([0; 32]);
         input.read_exact(&mut seed.0)?;
         match tag {
-            [0] => Self::from_seed(&seed.0, ""),
+            [0] => Self::from_seed_in(admission, &seed.0, ""),
             [1] => {
                 let mut scalar = Scalar([0; 48]);
                 input.read_exact(&mut scalar.0)?;
-                Self::composite(&seed.0, scalar, "")
+                Self::composite_in(admission, &seed.0, scalar, "")
             }
             [2] => {
                 let mut ed = EdSeed([0; 57]);
                 input.read_exact(&mut ed.0)?;
-                Self::composite_ed448(&seed.0, ed, "")
+                Self::composite_ed448_in(admission, &seed.0, ed, "")
             }
             _ => Err(Error::protocol("unknown signer key type")),
         }
@@ -483,10 +585,8 @@ impl PrivateKey {
 
     /// The part that holds the seed, written once into room for all of it, so that
     /// no earlier and shorter copy is left behind on the heap.
-    fn secret_section(&self, check: u32) -> Result<Writer> {
-        let mut secret = Writer::reserved(
-            secret_section_size(self.public.comment.len(), NONE_BLOCK) + self.extra_room(),
-        )?;
+    fn write_secret_section(&self, secret: &mut Writer, check: u32) {
+        let start = secret.as_slice().len();
         secret.u32(check).u32(check);
         secret
             .str(self.public.key.algorithm())
@@ -508,11 +608,10 @@ impl PrivateKey {
         }
         secret.str(&self.public.comment);
         let mut pad = 1u8;
-        while !secret.as_slice().len().is_multiple_of(NONE_BLOCK) {
+        while !(secret.as_slice().len() - start).is_multiple_of(NONE_BLOCK) {
             secret.u8(pad);
             pad = pad.wrapping_add(1);
         }
-        Ok(secret)
     }
 
     fn extra_room(&self) -> usize {
@@ -526,34 +625,67 @@ impl PrivateKey {
     /// Writes `openssh-key-v1` in the clear, as every form of this text is the key.
     /// `check` comes from the caller's entropy.
     pub fn to_file(&self, check: u32) -> Result<String> {
-        let public = self.public.key.blob()?;
-        let section = Wiped(self.secret_section(check)?.into_vec());
+        let admission = td_alloc::ScopedReservations;
+        self.to_file_in(&admission, check)
+    }
 
-        let mut writer = Writer::reserved(
+    pub(crate) fn to_file_in(
+        &self,
+        admission: &impl td_alloc::Reservations,
+        check: u32,
+    ) -> Result<String> {
+        let key = &self.public.key;
+        let section = secret_section_size(self.public.comment.len(), NONE_BLOCK)
+            .saturating_add(self.extra_room());
+        let mut writer = Writer::reserved_in(
+            admission,
             section
-                .0
-                .len()
                 .saturating_add(OUTER_ROOM)
-                .saturating_add(public.len()),
+                .saturating_add(key.raw().len()),
         )?;
         writer.raw(MAGIC);
         writer.str(CIPHER_NONE).str(KDF_NONE).string(&[]);
-        writer.u32(1).string(&public);
-        writer.string(&section.0);
-        drop(section);
-
-        let structure = Wiped(writer.into_vec());
-        let encoded = Wiped(base64(&structure.0).into_bytes());
-        let mut out = String::with_capacity(encoded.0.len() + encoded.0.len() / 70 + 128);
-        out.push_str(BEGIN);
-        out.push('\n');
-        for line in encoded.0.chunks(70) {
-            out.push_str(&String::from_utf8_lossy(line));
-            out.push('\n');
-        }
-        out.push_str(END);
-        out.push('\n');
-        Ok(out)
+        writer.u32(1);
+        writer.nested(|w| {
+            w.str(key.algorithm()).string(key.raw());
+        });
+        writer.nested(|w| self.write_secret_section(w, check));
+        let structure = writer.into_wiped();
+        let encoded = structure
+            .len()
+            .div_ceil(3)
+            .checked_mul(4)
+            .ok_or(td_alloc::Error)?;
+        let capacity = encoded
+            .saturating_add(encoded.div_ceil(70))
+            .saturating_add(BEGIN.len() + END.len() + 2);
+        encoded_text(admission, capacity, |out| {
+            out.write_all(BEGIN.as_bytes())?;
+            out.write_all(b"\n")?;
+            // 105 input bytes encode to two complete 70-column lines.
+            struct Lines([u8; 140]);
+            impl Drop for Lines {
+                fn drop(&mut self) {
+                    td_primitives::ct::zero(&mut self.0);
+                }
+            }
+            let mut block = Lines([0; 140]);
+            for input in structure.chunks(105) {
+                let n = td_encoding::base64_into(input, &mut block.0)
+                    .ok_or(std::io::ErrorKind::WriteZero)?;
+                for line in block
+                    .0
+                    .get(..n)
+                    .ok_or(std::io::ErrorKind::InvalidData)?
+                    .chunks(70)
+                {
+                    out.write_all(line)?;
+                    out.write_all(b"\n")?;
+                }
+            }
+            out.write_all(END.as_bytes())?;
+            out.write_all(b"\n")
+        })
     }
 }
 
@@ -561,6 +693,7 @@ impl PrivateKey {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+    use td_encoding::base64;
 
     /// A real OpenSSH_10.3p1 `ssh-keygen -a 2 -Z aes256-ctr` file, comment `td-ssh fixture`
     /// and passphrase `hunter2`: a test fixture, not a real identity.
@@ -691,8 +824,9 @@ mod tests {
                 PrivateKey::composite(&[5; 32], Scalar([0x81; 48]), comment).unwrap(),
                 PrivateKey::composite_ed448(&[5; 32], EdSeed([6; 57]), comment).unwrap(),
             ] {
-                let section = key.secret_section(7).unwrap();
                 let size = secret_section_size(comment.len(), NONE_BLOCK) + key.extra_room();
+                let mut section = Writer::with_capacity(size);
+                key.write_secret_section(&mut section, 7);
                 assert_eq!(section.capacity(), size, "grew past its room");
                 assert!(section.as_slice().len() <= size);
             }
@@ -738,7 +872,10 @@ mod tests {
     #[test]
     fn unencrypted_files_round_trip() {
         let key = PrivateKey::from_seed(&[5; 32], "alice@host").unwrap();
-        let file = key.to_file(0x1234_5678).unwrap();
+        let file = td_alloc::with_reservation_limit(0, || {
+            key.to_file_in(&td_alloc::Alloc::new(2), 0x1234_5678)
+        })
+        .unwrap();
         let parsed = PrivateKeyFile::parse(&file).unwrap();
         assert!(!parsed.is_encrypted());
         assert_eq!(parsed.public(), &key.public.key);
