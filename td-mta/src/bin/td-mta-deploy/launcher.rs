@@ -795,70 +795,123 @@ fn operator_home() -> R<PathBuf> {
     require(home.is_absolute(), "operator home must be absolute")?;
     Ok(home)
 }
-/// The command that follows: its arguments, and the options whose values
-/// the operator supplies.
+/// A command saved by the decision or assembled from borrowed arguments.
+enum Words<'a> {
+    Parts(&'a [&'a str], &'a [&'a str]),
+    Converge(&'a [&'a str], &'a [String]),
+    Saved(&'a [String]),
+}
 struct Next<'a> {
-    argv: &'a [&'a str],
+    argv: Words<'a>,
     needs: &'a [&'a str],
+}
+enum Detail<'a> {
+    Text(&'a str),
+    Number(u64),
+    Value(&'a Json),
+    Command(Next<'a>),
 }
 struct Outcome<'a> {
     result: &'a str,
-    /// `--write-target --host-key-sha256`: what happened to known_hosts.
     host_key: Option<&'a str>,
     error: Option<&'a str>,
-    /// Further members, in order, from a JSON object; none may be named
-    /// `result`, `host_key`, `error` or `next`.
-    details: Option<&'a Json>,
+    details: &'a [(&'a str, Option<Detail<'a>>)],
     next: Option<Next<'a>>,
 }
-fn strings(list: &[&str]) -> R<Json> {
-    let mut out = Vec::new();
-    for item in list {
-        td_alloc::push(&mut out, Json::Str(owned(item)?))?;
+
+fn write_words<'a>(
+    out: &mut std::fmt::Formatter<'_>,
+    words: impl Iterator<Item = &'a str>,
+) -> std::fmt::Result {
+    out.write_str("[")?;
+    for (i, word) in words.enumerate() {
+        if i != 0 {
+            out.write_str(",")?;
+        }
+        td_json::write_escaped(word, out)?;
     }
-    Ok(Json::Arr(out))
+    out.write_str("]")
 }
-/// `td-mta-deploy-outcome` and a JSON object: what happened, the refusal
-/// if any, and the command that follows, if any.
-fn outcome_line(outcome: &Outcome<'_>) -> R<String> {
-    let mut line = Json::Obj(Vec::new());
-    set(&mut line, "result", Json::Str(owned(outcome.result)?))?;
-    if let Some(host_key) = outcome.host_key {
-        set(&mut line, "host_key", Json::Str(owned(host_key)?))?;
+
+impl std::fmt::Display for Next<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("{\"argv\":")?;
+        match self.argv {
+            Words::Parts(prefix, carried) => {
+                write_words(out, prefix.iter().chain(carried).copied())?
+            }
+            Words::Converge(prefix, args) => {
+                write_words(out, prefix.iter().copied().chain(converge::carried(args)))?
+            }
+            Words::Saved(words) => write_words(out, words.iter().map(String::as_str))?,
+        }
+        out.write_str(",\"needs\":")?;
+        write_words(out, self.needs.iter().copied())?;
+        out.write_str("}")
     }
-    if let Some(error) = outcome.error {
-        set(&mut line, "error", Json::Str(owned(error)?))?;
+}
+
+impl std::fmt::Display for Outcome<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("{\"result\":")?;
+        td_json::write_escaped(self.result, out)?;
+        for (key, text) in [("host_key", self.host_key), ("error", self.error)] {
+            if let Some(text) = text {
+                write!(out, ",\"{key}\":")?;
+                td_json::write_escaped(text, out)?;
+            }
+        }
+        for (key, detail) in self.details {
+            if let Some(detail) = detail {
+                out.write_str(",")?;
+                td_json::write_escaped(key, out)?;
+                out.write_str(":")?;
+                match detail {
+                    Detail::Text(text) => td_json::write_escaped(text, out)?,
+                    Detail::Number(n) => write!(out, "{n}")?,
+                    Detail::Value(value) => write!(out, "{value}")?,
+                    Detail::Command(command) => write!(out, "{command}")?,
+                }
+            }
+        }
+        out.write_str(",\"next\":")?;
+        match &self.next {
+            Some(next) => write!(out, "{next}")?,
+            None => out.write_str("null")?,
+        }
+        out.write_str("}")
     }
-    if let Some(details) = outcome.details {
-        let Json::Obj(members) = details else {
-            return Err("outcome details must be a JSON object".into());
-        };
-        for (key, value) in members {
-            require(
-                !["result", "host_key", "error", "next"].contains(&key.as_str()),
-                "outcome details reuse a member name",
-            )?;
-            set(&mut line, key, crate::common::copy_json(value)?)?;
+}
+
+fn outcome_line(admission: &td_alloc::Alloc, outcome: &Outcome<'_>) -> R<String> {
+    for (index, (name, value)) in outcome.details.iter().enumerate() {
+        if value.is_some()
+            && (["result", "host_key", "error", "next"].contains(name)
+                || outcome
+                    .details
+                    .iter()
+                    .take(index)
+                    .any(|(previous, value)| previous == name && value.is_some()))
+        {
+            return Err("outcome details reuse a member name".into());
         }
     }
-    let next = match &outcome.next {
-        Some(next) => {
-            let mut object = Json::Obj(Vec::new());
-            set(&mut object, "argv", strings(next.argv)?)?;
-            set(&mut object, "needs", strings(next.needs)?)?;
-            object
-        }
-        None => Json::Null,
-    };
-    set(&mut line, "next", next)?;
-    fmt(format_args!("td-mta-deploy-outcome {line}\n"))
+    Ok(td_alloc::format_in(
+        admission,
+        format_args!("td-mta-deploy-outcome {outcome}\n"),
+    )?)
 }
-/// The command's final stdout line, for whoever runs it next.
-fn outcome(outcome: &Outcome<'_>) -> R<()> {
-    write_outcome(&mut std::io::stdout().lock(), outcome)
+
+fn outcome(admission: &td_alloc::Alloc, outcome: &Outcome<'_>) -> R<()> {
+    write_outcome(admission, &mut std::io::stdout().lock(), outcome)
 }
-fn write_outcome(out: &mut impl std::io::Write, outcome: &Outcome<'_>) -> R<()> {
-    out.write_all(outcome_line(outcome)?.as_bytes())?;
+
+fn write_outcome(
+    admission: &td_alloc::Alloc,
+    out: &mut impl std::io::Write,
+    outcome: &Outcome<'_>,
+) -> R<()> {
+    out.write_all(outcome_line(admission, outcome)?.as_bytes())?;
     out.flush()?;
     Ok(())
 }
@@ -869,7 +922,9 @@ pub(super) fn run(host: &Host, args: &[String]) -> R<()> {
         return Ok(());
     }
     match args.split_first() {
-        Some((first, rest)) if first == "--write-target" => return files::write_target(rest),
+        Some((first, rest)) if first == "--write-target" => {
+            return files::write_target(admission, rest)
+        }
         Some((first, rest)) if first == "--provision-host" => {
             return files::provision_host(host, rest)
         }
@@ -888,20 +943,23 @@ pub(super) fn run(host: &Host, args: &[String]) -> R<()> {
         Ok(None) => return Ok(()),
         Ok(Some(done)) => done,
         Err(error) => {
+            if session.reported {
+                return Err(error);
+            }
             let mut out = std::io::stdout().lock();
             let message = td_alloc::format_in(admission, format_args!("{error}"))?;
             // A convergence reports its own refusal.
             if args.iter().any(|arg| arg == "--converge-config") {
-                converge::unreported(&mut out, &mut session, &message, &converge::carried(args)?)?;
+                converge::unreported(admission, &mut out, &mut session, &message)?;
                 return Err(error);
             }
             let next = refused_next(admission, &message, args)?;
             let end = refused_end(admission, message, next);
-            write_ended(&mut out, &end, Json::Obj(Vec::new()))?;
+            write_ended(admission, &mut out, &end, None)?;
             return Err(end.error.unwrap_or_default().into());
         }
     };
-    write_job_outcome(&mut std::io::stdout().lock(), &end, &job)?;
+    write_ended(admission, &mut std::io::stdout().lock(), &end, Some(&job))?;
     match end.error {
         None => Ok(()),
         Some(error) => Err(error.into()),
@@ -910,56 +968,49 @@ pub(super) fn run(host: &Host, args: &[String]) -> R<()> {
 
 /// A job's outcome line: the shared fields, with the job's last status,
 /// receipt path and, for retirement, its next time as details.
-fn write_job_outcome(out: &mut impl std::io::Write, end: &Ended, job: &Job) -> R<()> {
-    let mut details = Json::Obj(Vec::new());
-    if let Some(status) = job
-        .record
-        .as_ref()
-        .and_then(|r| r.get("status"))
-        .and_then(Json::as_str)
-    {
-        set(&mut details, "status", Json::Str(owned(status)?))?;
-    }
-    if let Some(cap) = job
-        .record
-        .as_ref()
-        .and_then(|r| r.get("journal_cap"))
-        .and_then(Json::as_str)
-    {
-        set(&mut details, "journal_cap", Json::Str(owned(cap)?))?;
-    }
-    if let Some(space) = job.record.as_ref().and_then(|r| r.get("free_space")) {
-        set(&mut details, "free_space", crate::common::copy_json(space)?)?;
-    }
-    // Only a record read names where it came from.
-    if job.record.is_some() {
-        set(&mut details, "receipt", Json::Str(owned(&job.receipt)?))?;
-    }
-    if let Some(time) = end.not_before {
-        set(&mut details, "not_before", Json::from(time))?;
-    }
-    write_ended(out, end, details)
-}
-
-/// The shared outcome line of `end`, with `details` (a JSON object) and,
-/// for a decision, `approve` among them.
-fn write_ended(out: &mut impl std::io::Write, end: &Ended, mut details: Json) -> R<()> {
-    if let Some((argv, needs)) = &end.approve {
-        set(&mut details, "approve", command_json(argv, needs)?)?;
-    }
-    let mut words = Vec::new();
-    for word in end.next.iter().flatten() {
-        td_alloc::push(&mut words, word.as_str())?;
-    }
+fn write_ended(
+    admission: &td_alloc::Alloc,
+    out: &mut impl std::io::Write,
+    end: &Ended,
+    job: Option<&Job>,
+) -> R<()> {
+    let record = job.and_then(|job| job.record.as_ref());
+    let field = |k| record.and_then(|r| r.get(k));
+    let receipt = job
+        .filter(|job| job.record.is_some())
+        .map(|job| Detail::Text(&job.receipt));
+    let approve = end.approve.as_ref().map(|(argv, needs)| {
+        Detail::Command(Next {
+            argv: Words::Saved(argv),
+            needs,
+        })
+    });
+    let details = [
+        (
+            "status",
+            field("status").and_then(Json::as_str).map(Detail::Text),
+        ),
+        (
+            "journal_cap",
+            field("journal_cap")
+                .and_then(Json::as_str)
+                .map(Detail::Text),
+        ),
+        ("free_space", field("free_space").map(Detail::Value)),
+        ("receipt", receipt),
+        ("not_before", end.not_before.map(Detail::Number)),
+        ("approve", approve),
+    ];
     write_outcome(
+        admission,
         out,
         &Outcome {
             result: end.result,
             host_key: None,
             error: end.error.as_deref(),
-            details: Some(&details),
-            next: end.next.as_ref().map(|_| Next {
-                argv: &words,
+            details: &details,
+            next: end.next.as_ref().map(|argv| Next {
+                argv: Words::Saved(argv),
                 needs: &[],
             }),
         },
@@ -1358,12 +1409,13 @@ fn deploy(
             converge::Job::Failed
         };
         return converge::finish(
+            &host.admission,
             &mut std::io::stdout().lock(),
             state,
             receipt,
             job,
             post,
-            &converge::carried(args)?,
+            args,
         )
         .map(|()| None);
     }
@@ -1478,18 +1530,6 @@ fn held(admission: &td_alloc::Alloc, mut end: Ended) -> Ended {
         end.approve = Some((argv, needs));
     }
     end
-}
-
-/// `{"argv": [...], "needs": [...]}`.
-fn command_json(argv: &[String], needs: &[&str]) -> R<Json> {
-    let mut words = Vec::new();
-    for word in argv {
-        td_alloc::push(&mut words, word.as_str())?;
-    }
-    let mut object = Json::Obj(Vec::new());
-    set(&mut object, "argv", strings(&words)?)?;
-    set(&mut object, "needs", strings(needs)?)?;
-    Ok(object)
 }
 
 /// `td-mta/deploy`, `flags`, and the options this run was given that

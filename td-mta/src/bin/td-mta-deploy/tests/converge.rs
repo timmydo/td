@@ -2,6 +2,8 @@
 use super::*;
 use td_fs::TempDir;
 
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
 const DIGEST: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
 fn outcome(line: &str) -> Json {
@@ -37,20 +39,95 @@ fn launched() -> Session {
 fn finished(receipt: Option<&str>, job: Job, public: R<f64>) -> (Json, bool) {
     let mut out = Vec::new();
     let mut session = launched();
-    let carried = ["--config", "/t.json", "--jmap-account", "ops"];
+    let carried = ["--config", "/t.json", "--jmap-account", "ops"].map(str::to_string);
     let receipt = match receipt {
         Some("unreadable") => Receipt::Unreadable,
         Some(text) if text.starts_with("refused:") => Receipt::Refused(&text[8..]),
         Some(text) => Receipt::Text(text),
         None => Receipt::Missing,
     };
-    let failed = finish(&mut out, &mut session, receipt, job, public, &carried).is_err();
+    let failed = finish(
+        &UNLIMITED,
+        &mut out,
+        &mut session,
+        receipt,
+        job,
+        public,
+        &carried,
+    )
+    .is_err();
     assert!(session.reported);
     (outcome(std::str::from_utf8(&out).unwrap()), failed)
 }
 
 fn result(line: &Json) -> &str {
     line.get("result").and_then(Json::as_str).unwrap()
+}
+
+#[test]
+fn a_convergence_spends_its_allowance_before_reporting() {
+    td_alloc::with_reservation_limit(0, || {
+        let args = ["--config".into(), "/config".into()];
+        assert!(carried(&args).eq(["--config", "/config"]));
+        for form in 0..4 {
+            let mut completed = false;
+            for limit in 0..32 {
+                let policy = td_alloc::Alloc::new(limit);
+                let mut out = Vec::new();
+                let mut session = if form == 0 {
+                    Session::default()
+                } else {
+                    launched()
+                };
+                let response = match form {
+                    0 | 1 => unreported(&policy, &mut out, &mut session, "missing"),
+                    2 => finish(
+                        &policy,
+                        &mut out,
+                        &mut session,
+                        Receipt::Refused("refusal"),
+                        Job::Failed,
+                        Ok(1.0),
+                        &[],
+                    ),
+                    _ => finish(
+                        &policy,
+                        &mut out,
+                        &mut session,
+                        Receipt::Text(r#"{"converge_result":"planned"}"#),
+                        Job::Succeeded,
+                        Err("offline".into()),
+                        &[],
+                    ),
+                };
+                if !session.reported {
+                    let error = response.unwrap_err();
+                    assert!(
+                        error.is::<td_alloc::Error>()
+                            || matches!(
+                                error.downcast_ref(),
+                                Some(td_alloc::FormatError::Allocation)
+                            )
+                    );
+                    assert!(out.is_empty());
+                    continue;
+                }
+                assert_ne!(limit, 0);
+                assert_eq!(response.is_err(), form >= 2);
+                let line = outcome(std::str::from_utf8(&out).unwrap());
+                assert_eq!(
+                    result(&line),
+                    ["refused", "unknown", "refused", "planned"][form]
+                );
+                let before = out.len();
+                unreported(&td_alloc::Alloc::new(0), &mut out, &mut session, "later").unwrap();
+                assert_eq!(out.len(), before);
+                completed = true;
+                break;
+            }
+            assert!(completed);
+        }
+    });
 }
 
 #[test]
@@ -215,8 +292,16 @@ fn the_receipt_settles_the_result_and_otherwise_the_job_state_does() {
 fn a_launcher_error_reports_once_refused_before_the_job_and_unknown_after() {
     let mut out = Vec::new();
     let mut session = Session::default();
-    unreported(&mut out, &mut session, "no target", &[]).unwrap();
-    unreported(&mut out, &mut session, "again", &[]).unwrap();
+    assert!(unreported(
+        &td_alloc::Alloc::new(0),
+        &mut out,
+        &mut session,
+        "no target"
+    )
+    .is_err());
+    assert!(out.is_empty() && !session.reported);
+    unreported(&UNLIMITED, &mut out, &mut session, "no target").unwrap();
+    unreported(&UNLIMITED, &mut out, &mut session, "again").unwrap();
     let text = std::str::from_utf8(&out).unwrap();
     assert_eq!(text.lines().count(), 1);
     let line = outcome(text);
@@ -224,7 +309,7 @@ fn a_launcher_error_reports_once_refused_before_the_job_and_unknown_after() {
     assert!(line.get("receipt").is_none());
     let mut out = Vec::new();
     let mut session = launched();
-    unreported(&mut out, &mut session, "cat failed", &[]).unwrap();
+    unreported(&UNLIMITED, &mut out, &mut session, "cat failed").unwrap();
     let line = outcome(std::str::from_utf8(&out).unwrap());
     assert_eq!(result(&line), "unknown");
     assert!(line.get("receipt").is_some());
@@ -232,6 +317,7 @@ fn a_launcher_error_reports_once_refused_before_the_job_and_unknown_after() {
     let mut out = Vec::new();
     let mut session = launched();
     let _ = finish(
+        &UNLIMITED,
         &mut out,
         &mut session,
         Receipt::Missing,
@@ -239,13 +325,13 @@ fn a_launcher_error_reports_once_refused_before_the_job_and_unknown_after() {
         Ok(1.0),
         &[],
     );
-    unreported(&mut out, &mut session, "later", &[]).unwrap();
+    unreported(&UNLIMITED, &mut out, &mut session, "later").unwrap();
     assert_eq!(std::str::from_utf8(&out).unwrap().lines().count(), 1);
     let args: Vec<String> = ["--converge-config", "--config", "/t.json", "--plan"]
         .iter()
         .map(|s| s.to_string())
         .collect();
-    assert_eq!(carried(&args).unwrap(), ["--config", "/t.json"]);
+    assert!(carried(&args).eq(["--config", "/t.json"]));
 }
 
 #[test]

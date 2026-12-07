@@ -624,7 +624,7 @@ fn write_indent<W: fmt::Write>(out: &mut W, level: usize) -> fmt::Result {
 /// Write `s` as a JSON string. Everything but `"`, `\` and the C0 controls
 /// passes through as UTF-8; the run between two escapes is copied in one go so
 /// the common no-escape string costs one `write_str`.
-fn write_escaped<W: fmt::Write>(s: &str, out: &mut W) -> fmt::Result {
+pub fn write_escaped<W: fmt::Write>(s: &str, out: &mut W) -> fmt::Result {
     out.write_char('"')?;
     let mut run = 0usize;
     for (idx, c) in s.char_indices() {

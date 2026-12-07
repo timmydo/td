@@ -54,42 +54,36 @@ pub(super) enum Job {
 }
 
 /// `--config` and `--jmap-account` as given, for the next command.
-pub(super) fn carried(args: &[String]) -> R<Vec<&str>> {
-    let mut out = Vec::new();
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        if arg == "--config" || arg == "--jmap-account" {
-            if let Some(value) = it.next() {
-                td_alloc::extend_from_slice(&mut out, &[arg.as_str(), value.as_str()])?;
-            }
+pub(super) fn carried(args: &[String]) -> impl Iterator<Item = &str> {
+    let mut words = args.iter().map(String::as_str);
+    let mut value = None;
+    std::iter::from_fn(move || {
+        if let Some(arg) = value.take() {
+            return Some(arg);
         }
-    }
-    Ok(out)
+        let flag = words.find(|arg| matches!(*arg, "--config" | "--jmap-account"))?;
+        value = Some(words.next()?);
+        Some(flag)
+    })
 }
 
 /// A launcher error: a refusal before the job started changed nothing; after
 /// it started, the job's outcome is unknown here.
 pub(super) fn unreported(
+    admission: &td_alloc::Alloc,
     out: &mut impl Write,
     session: &mut Session,
     error: &str,
-    carried: &[&str],
 ) -> R<()> {
     if session.reported {
         return Ok(());
     }
-    match &session.launched {
-        None => write(out, "refused", Some(error), None, None, carried, &[])?,
-        Some(launch) => write(
-            out,
-            "unknown",
-            Some(error),
-            None,
-            Some(launch),
-            carried,
-            &[],
-        )?,
-    }
+    let result = if session.launched.is_some() {
+        "unknown"
+    } else {
+        "refused"
+    };
+    write(admission, out, session, result, Some(error), None, &[])?;
     session.reported = true;
     Ok(())
 }
@@ -110,12 +104,13 @@ pub(super) enum Receipt<'a> {
 /// supervisor that exits records `converge_result`, so a receipt without
 /// one means the job died or is still running.
 pub(super) fn finish(
+    admission: &td_alloc::Alloc,
     out: &mut impl Write,
     session: &mut Session,
     receipt: Receipt<'_>,
     job: Job,
     public: R<f64>,
-    carried: &[&str],
+    args: &[String],
 ) -> R<()> {
     let record = match receipt {
         Receipt::Text(text) => td_json::parse(text).ok(),
@@ -160,20 +155,21 @@ pub(super) fn finish(
         ),
     };
     let error = match (error, public) {
-        (Some(error), _) => Some(owned(error)?),
-        (None, Err(public)) => Some(fmt(format_args!(
-            "public JMAP check after the job: {public}"
-        ))?),
+        (Some(error), _) => Some(td_alloc::string_in(admission, error)?),
+        (None, Err(public)) => Some(td_alloc::format_in(
+            admission,
+            format_args!("public JMAP check after the job: {public}"),
+        )?),
         (None, Ok(_)) => None,
     };
     write(
+        admission,
         out,
+        session,
         result,
         error.as_deref(),
         record.as_ref(),
-        session.launched.as_ref(),
-        carried,
-        &session.again,
+        args,
     )?;
     session.reported = true;
     match error {
@@ -186,83 +182,71 @@ pub(super) fn finish(
 /// selected version, what changed, the job's receipt and unit, any units
 /// the job restarted, after a successful plan the apply command bound to
 /// its digest, and after `busy` this run's own command, `again`.
-pub(super) fn write(
+fn write(
+    admission: &td_alloc::Alloc,
     out: &mut impl Write,
+    session: &Session,
     result: &str,
     error: Option<&str>,
     record: Option<&Json>,
-    launch: Option<&Launch>,
-    carried: &[&str],
-    again: &[String],
+    args: &[String],
 ) -> R<()> {
-    let mut details = Json::Obj(Vec::new());
-    if let Some(launch) = launch {
-        set(&mut details, "receipt", Json::Str(owned(&launch.receipt)?))?;
-        set(&mut details, "unit", Json::Str(owned(&launch.unit)?))?;
-    }
-    let request = if result == "uncertain" {
-        record.and_then(|record| {
-            record
-                .get("rollback_request")
-                .or_else(|| record.get("selection_request"))
-        })
-    } else {
-        None
-    };
-    for (from, to, value) in [
-        ("config_selected", "selected_version", None),
-        ("config_changes", "changes", None),
-        ("config_version", "config_version", None),
-        ("config_previous_version", "previous_config_version", None),
-        ("config_reload_seconds", "reload_seconds", None),
-        ("config_restarted_units", "restarted_units", None),
-        ("", "request", request),
-    ] {
-        let value = value.or_else(|| record.and_then(|record| record.get(from)));
-        if let Some(value) = value {
-            set(&mut details, to, crate::common::copy_json(value)?)?;
-        }
-    }
-    let digest = record
-        .and_then(|record| record.get("config_digest"))
-        .and_then(Json::as_str);
-    let mut argv = Vec::new();
-    let next = match (result, error, digest) {
+    let field = |key| record.and_then(|record| record.get(key));
+    let request = (result == "uncertain")
+        .then(|| field("rollback_request").or_else(|| field("selection_request")))
+        .flatten();
+    let details = [
+        (
+            "receipt",
+            session.launched.as_ref().map(|l| Detail::Text(&l.receipt)),
+        ),
+        (
+            "unit",
+            session.launched.as_ref().map(|l| Detail::Text(&l.unit)),
+        ),
+        (
+            "selected_version",
+            field("config_selected").map(Detail::Value),
+        ),
+        ("changes", field("config_changes").map(Detail::Value)),
+        ("config_version", field("config_version").map(Detail::Value)),
+        (
+            "previous_config_version",
+            field("config_previous_version").map(Detail::Value),
+        ),
+        (
+            "reload_seconds",
+            field("config_reload_seconds").map(Detail::Value),
+        ),
+        (
+            "restarted_units",
+            field("config_restarted_units").map(Detail::Value),
+        ),
+        ("request", request.map(Detail::Value)),
+    ];
+    let prefix;
+    let words = match (result, error, field("config_digest").and_then(Json::as_str)) {
         ("planned", None, Some(digest)) => {
-            td_alloc::extend_from_slice(
-                &mut argv,
-                &[
-                    "td-mta/deploy",
-                    "--converge-config",
-                    "--expect-digest",
-                    digest,
-                ],
-            )?;
-            td_alloc::extend_from_slice(&mut argv, carried)?;
-            Some(Next {
-                argv: &argv,
-                needs: &[],
-            })
+            prefix = [
+                "td-mta/deploy",
+                "--converge-config",
+                "--expect-digest",
+                digest,
+            ];
+            Some(Words::Converge(&prefix, args))
         }
-        ("busy", _, _) if !again.is_empty() => {
-            for word in again {
-                td_alloc::push(&mut argv, word.as_str())?;
-            }
-            Some(Next {
-                argv: &argv,
-                needs: &[],
-            })
-        }
+        ("busy", _, _) if !session.again.is_empty() => Some(Words::Saved(&session.again)),
         _ => None,
     };
     write_outcome(
+        admission,
         out,
         &Outcome {
             result,
             host_key: None,
             error,
-            details: Some(&details),
-            next,
+            details: &details,
+            next: words.map(|argv| Next { argv, needs: &[] }),
         },
     )
 }

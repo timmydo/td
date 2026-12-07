@@ -75,35 +75,41 @@ pub(super) fn values<'a>(
 
 /// Run a file command, ending with its outcome line whether it wrote,
 /// found nothing to do or refused.
-pub(super) fn reported(command: impl FnOnce() -> R<&'static str>) -> R<()> {
+fn reported(admission: &td_alloc::Alloc, command: impl FnOnce() -> R<&'static str>) -> R<()> {
     match command() {
-        Ok(result) => outcome(&Outcome {
-            result,
-            host_key: None,
-            error: None,
-            details: None,
-            next: None,
-        }),
-        Err(error) => {
-            let message = fmt(format_args!("{error}"))?;
-            outcome(&Outcome {
-                result: if message == DIFFERS || message == host_key::KEY_DIFFERS {
-                    "refused-differs"
-                } else {
-                    "refused"
-                },
+        Ok(result) => outcome(
+            admission,
+            &Outcome {
+                result,
                 host_key: None,
-                error: Some(&message),
-                details: None,
+                error: None,
+                details: &[],
                 next: None,
-            })?;
+            },
+        ),
+        Err(error) => {
+            let message = td_alloc::format_in(admission, format_args!("{error}"))?;
+            outcome(
+                admission,
+                &Outcome {
+                    result: if message == DIFFERS || message == host_key::KEY_DIFFERS {
+                        "refused-differs"
+                    } else {
+                        "refused"
+                    },
+                    host_key: None,
+                    error: Some(&message),
+                    details: &[],
+                    next: None,
+                },
+            )?;
             Err(error)
         }
     }
 }
 
 /// `--write-target`: target.json from its six values.
-pub(super) fn write_target(args: &[String]) -> R<()> {
+pub(super) fn write_target(admission: &td_alloc::Alloc, args: &[String]) -> R<()> {
     let mut config = None;
     let mut enrolled = None;
     let result = (|| -> R<&'static str> {
@@ -135,24 +141,26 @@ pub(super) fn write_target(args: &[String]) -> R<()> {
         }
         Ok(stored)
     })();
-    let mut argv = Vec::new();
-    td_alloc::extend_from_slice(&mut argv, &["td-mta/deploy", "--provision-host"])?;
-    if let Some(config) = config {
-        td_alloc::extend_from_slice(&mut argv, &["--config", config])?;
-    }
+    let flags = config.map(|path| ["--config", path]);
     let next = Next {
-        argv: &argv,
+        argv: Words::Parts(
+            &["td-mta/deploy", "--provision-host"],
+            flags.as_slice().as_flattened(),
+        ),
         needs: &["--build-account", "--build-home", "--public-name"],
     };
     match result {
-        Ok(result) => outcome(&Outcome {
-            result,
-            host_key: enrolled,
-            error: None,
-            details: None,
-            next: Some(next),
-        }),
-        Err(_) => reported(|| result),
+        Ok(result) => outcome(
+            admission,
+            &Outcome {
+                result,
+                host_key: enrolled,
+                error: None,
+                details: &[],
+                next: Some(next),
+            },
+        ),
+        Err(_) => reported(admission, || result),
     }
 }
 
@@ -251,7 +259,7 @@ pub(super) fn publish(directory: &Path, path: &Path, text: &str, replace: bool) 
 /// `--provision-host`: the build account's directories and the host's
 /// host.json, from three values and target.json's host_name.
 pub(super) fn provision_host(host: &Host, args: &[String]) -> R<()> {
-    reported(|| {
+    reported(&host.admission, || {
         let v = values(
             args,
             HOST_FLAGS,

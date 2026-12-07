@@ -764,16 +764,22 @@ fn host_json_is_written_only_where_absent_wrong_or_replaced_on_request() {
 
 #[test]
 fn the_outcome_line_is_one_json_object_after_a_fixed_prefix() {
-    let line = outcome_line(&Outcome {
-        result: "target-written",
-        host_key: Some("host-key-enrolled"),
-        error: None,
-        details: None,
-        next: Some(Next {
-            argv: &["td-mta/deploy", "--provision-host", "--config", "t.json"],
-            needs: &["--build-account"],
-        }),
-    })
+    let line = outcome_line(
+        &UNLIMITED,
+        &Outcome {
+            result: "target-written",
+            host_key: Some("host-key-enrolled"),
+            error: None,
+            details: &[],
+            next: Some(Next {
+                argv: Words::Parts(
+                    &["td-mta/deploy", "--provision-host"],
+                    &["--config", "t.json"],
+                ),
+                needs: &["--build-account"],
+            }),
+        },
+    )
     .unwrap();
     let json = line
         .strip_prefix("td-mta-deploy-outcome ")
@@ -788,13 +794,16 @@ fn the_outcome_line_is_one_json_object_after_a_fixed_prefix() {
     assert!(json.get("error").is_none());
     let next = json.get("next").unwrap();
     assert_eq!(next.get("argv").and_then(Json::as_arr).unwrap().len(), 4);
-    let refused = outcome_line(&Outcome {
-        result: "refused-differs",
-        host_key: None,
-        error: Some(files::DIFFERS),
-        details: None,
-        next: None,
-    })
+    let refused = outcome_line(
+        &UNLIMITED,
+        &Outcome {
+            result: "refused-differs",
+            host_key: None,
+            error: Some(files::DIFFERS),
+            details: &[],
+            next: None,
+        },
+    )
     .unwrap();
     let json = td_json::parse(
         refused
@@ -808,6 +817,88 @@ fn the_outcome_line_is_one_json_object_after_a_fixed_prefix() {
         Some(files::DIFFERS)
     );
     assert!(json.get("next").unwrap().is_null());
+}
+
+#[test]
+fn a_refused_outcome_leaves_the_sink_untouched() {
+    let hostile = "slash\\quote\"\n\u{1}é";
+    let nested = Json::Arr(vec![Json::Str(hostile.into())]);
+    let saved = vec![hostile.to_string()];
+    let details = [
+        ("status", Some(Detail::Text(hostile))),
+        ("free_space", Some(Detail::Value(&nested))),
+        ("not_before", Some(Detail::Number(17))),
+        (
+            "approve",
+            Some(Detail::Command(Next {
+                argv: Words::Saved(&saved),
+                needs: &[hostile],
+            })),
+        ),
+    ];
+    let outcome = Outcome {
+        result: "failed",
+        host_key: Some(hostile),
+        error: Some(hostile),
+        details: &details,
+        next: Some(Next {
+            argv: Words::Parts(&["deploy"], &[hostile]),
+            needs: &[],
+        }),
+    };
+    let mut complete = false;
+    for limit in 0..32 {
+        let mut written = Vec::new();
+        let result = td_alloc::with_reservation_limit(0, || {
+            write_outcome(&td_alloc::Alloc::new(limit), &mut written, &outcome)
+        });
+        if let Err(error) = result {
+            assert!(matches!(
+                error.downcast_ref(),
+                Some(td_alloc::FormatError::Allocation)
+            ));
+            assert!(written.is_empty());
+            continue;
+        }
+        assert_ne!(limit, 0);
+        let line = std::str::from_utf8(&written).unwrap();
+        assert_eq!(line.lines().count(), 1);
+        let json = td_json::parse(line.strip_prefix("td-mta-deploy-outcome ").unwrap()).unwrap();
+        assert_eq!(json.get("status").and_then(Json::as_str), Some(hostile));
+        assert_eq!(json.get("host_key").and_then(Json::as_str), Some(hostile));
+        assert_eq!(json.get("free_space"), Some(&nested));
+        assert_eq!(json.get("not_before").and_then(Json::as_u64), Some(17));
+        assert_eq!(json.get("error").and_then(Json::as_str), Some(hostile));
+        assert_eq!(
+            json.get_path(&["next", "argv"])
+                .unwrap()
+                .index(1)
+                .and_then(Json::as_str),
+            Some(hostile)
+        );
+        assert_eq!(
+            json.get_path(&["approve", "needs"])
+                .unwrap()
+                .index(0)
+                .and_then(Json::as_str),
+            Some(hostile)
+        );
+        complete = true;
+        break;
+    }
+    assert!(complete);
+    for (one, two) in [("next", "status"), ("status", "status")] {
+        let details = [
+            (one, Some(Detail::Text("one"))),
+            (two, Some(Detail::Text("two"))),
+        ];
+        let invalid = Outcome {
+            details: &details,
+            next: None,
+            ..outcome
+        };
+        assert!(outcome_line(&UNLIMITED, &invalid).is_err());
+    }
 }
 
 #[test]
@@ -1275,7 +1366,10 @@ fn a_job_outcome_names_what_follows_from_its_end() {
     assert_eq!(done.result, "succeeded");
     assert!(done.next.is_none() && done.error.is_none());
     let mut written = Vec::new();
-    write_job_outcome(&mut written, &done, &verified).unwrap();
+    td_alloc::with_reservation_limit(0, || {
+        write_ended(&UNLIMITED, &mut written, &done, Some(&verified))
+    })
+    .unwrap();
     let line = String::from_utf8(written).unwrap();
     let json = line
         .trim()
@@ -1301,13 +1395,13 @@ fn a_job_outcome_names_what_follows_from_its_end() {
         Some(true),
     );
     let mut written = Vec::new();
-    write_job_outcome(&mut written, &at_deploy(&capped), &capped).unwrap();
+    write_ended(&UNLIMITED, &mut written, &at_deploy(&capped), Some(&capped)).unwrap();
     let line = String::from_utf8(written).unwrap();
     assert!(line.contains(r#""journal_cap":"unchanged""#), "{line}");
     // Without a record read, the outcome names no record.
     let silent = job(Some(1), "", Some(false), Some(true));
     let mut written = Vec::new();
-    write_job_outcome(&mut written, &at_deploy(&silent), &silent).unwrap();
+    write_ended(&UNLIMITED, &mut written, &at_deploy(&silent), Some(&silent)).unwrap();
     let line = String::from_utf8(written).unwrap();
     assert!(!line.contains("\"receipt\""), "{line}");
     // A failed public check after a finished activation leaves the
@@ -1412,10 +1506,11 @@ fn a_job_outcome_names_what_follows_from_its_end() {
     }
     assert!(exhausted && suppressed && complete);
     let mut written = Vec::new();
-    write_job_outcome(
+    write_ended(
+        &UNLIMITED,
         &mut written,
         &refused,
-        &job(Some(1), &migrates, Some(false), Some(true)),
+        Some(&job(Some(1), &migrates, Some(false), Some(true))),
     )
     .unwrap();
     let line = String::from_utf8(written).unwrap();
@@ -1639,7 +1734,7 @@ fn a_job_outcome_names_what_follows_from_its_end() {
     assert_eq!(full.result, "failed");
     assert!(full.next.is_none() && full.approve.is_none());
     let mut written = Vec::new();
-    write_job_outcome(&mut written, &full, &short).unwrap();
+    write_ended(&UNLIMITED, &mut written, &full, Some(&short)).unwrap();
     let line = String::from_utf8(written).unwrap();
     assert!(
         line.contains(r#""free_space":[{"mount":"/","needed":"#),
