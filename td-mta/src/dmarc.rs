@@ -204,14 +204,6 @@ fn is_at_or_below(domain: &str, suffix: &str) -> bool {
             .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
 }
 
-fn eligible_dkim(sig: &dkim::SignatureResult) -> bool {
-    matches!(
-        (sig.algorithm, sig.key_bits),
-        (Some(td_crypto::DkimAlgorithm::Rsa), Some(2048..))
-            | (Some(td_crypto::DkimAlgorithm::Ed25519), Some(256))
-    )
-}
-
 pub(crate) fn evaluate(
     author: &str,
     spf_domain: Option<&str>,
@@ -251,7 +243,6 @@ pub(crate) fn evaluate(
 
         let exact_dkim = dkim.signatures.iter().any(|sig| {
             sig.outcome == dkim::Outcome::Pass
-                && eligible_dkim(sig)
                 && sig
                     .domain
                     .as_deref()
@@ -271,9 +262,7 @@ pub(crate) fn evaluate(
             Outcome::Fail
         };
         for sig in &dkim.signatures {
-            if !(sig.outcome == dkim::Outcome::Temperror
-                || sig.outcome == dkim::Outcome::Pass && eligible_dkim(sig))
-            {
+            if !matches!(sig.outcome, dkim::Outcome::Pass | dkim::Outcome::Temperror) {
                 continue;
             }
             let Some(domain) = sig.domain.as_deref() else {

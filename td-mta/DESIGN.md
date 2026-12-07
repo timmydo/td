@@ -1009,9 +1009,8 @@ headers and body, before adding its own trace. A passing signature identifies
 the signing domain and covers the selected header fields. When a signature
 includes an `l=` tag, it covers only that many canonicalized body bytes. Signatures
 using RSA-SHA256 with 1,024 through 4,096-bit keys and Ed25519-SHA256 are
-eligible. The local result records the algorithm and actual key size. A
-valid 1,024-bit RSA signature records DKIM `pass`. Direct-MX DMARC
-alignment accepts Ed25519 or RSA keys of at least 2,048 bits.
+eligible. The local result records the algorithm and actual key size.
+Every verified signature can establish DKIM alignment for DMARC.
 Direct MX evaluates DMARC against the original From field and the receiver's
 own SPF and DKIM observations. A passing result requires alignment of an
 authenticated identifier with the author domain under the published policy.

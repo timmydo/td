@@ -4917,9 +4917,7 @@ GROUP BY 1 ORDER BY 1;
 ### Inspecting direct-MX DKIM observations
 
 This query counts RSA signatures by outcome, key size and signing domain in
-the same recent copies. DMARC alignment requires RSA keys of at least
-2,048 bits (DESIGN.md section 4.1). The `rsa_bits` column also shows
-smaller keys that passed DKIM verification.
+the same recent copies. The `rsa_bits` column gives the observed key size.
 
 ```sql
 WITH recent AS (

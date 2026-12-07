@@ -580,34 +580,34 @@ fn nonexistent_subdomains_use_np_and_dns_errors_preserve_custody() {
 }
 
 #[test]
-fn dmarc_alignment_requires_eligible_rsa_or_an_independent_spf_pass() {
-    for (domain, bits, spf, expected) in [
-        ("example.test", 1024, spf::Outcome::Fail, None),
-        ("sub.example.test", 1024, spf::Outcome::Fail, None),
-        (
-            "example.test",
-            1024,
-            spf::Outcome::Pass,
-            Some(Identifier::Spf),
-        ),
-        (
-            "example.test",
-            2048,
-            spf::Outcome::Fail,
-            Some(Identifier::Dkim),
-        ),
+fn verified_1024_bit_rsa_counts_for_dmarc_with_unaligned_spf() {
+    for (domain, outcome, expected) in [
+        ("example.test", dkim::Outcome::Pass, Outcome::Pass),
+        ("sub.example.test", dkim::Outcome::Pass, Outcome::Pass),
+        ("unrelated.test", dkim::Outcome::Pass, Outcome::Fail),
+        ("example.test", dkim::Outcome::Fail, Outcome::Fail),
     ] {
         let mut zone = Zone::default();
         zone.publish("example.test", &["v=DMARC1; p=quarantine"]);
-        let mut sig = signature(domain, dkim::Outcome::Pass);
-        sig.key_bits = Some(bits);
+        let mut sig = signature(domain, outcome);
+        sig.key_bits = Some(1024);
         let dkim = dkim::Report {
-            signatures: vec![sig],
+            signatures: vec![sig, signature("mailer.example", dkim::Outcome::Pass)],
             incomplete: false,
         };
-        let report = check("example.test", Some("example.test"), spf, &dkim, &mut zone);
-        assert_eq!(report.aligned, expected);
-        assert_eq!(report.junk(), expected.is_none());
+        let report = check(
+            "example.test",
+            Some("bounce.mailer.example"),
+            spf::Outcome::Pass,
+            &dkim,
+            &mut zone,
+        );
+        assert_eq!(report.outcome, expected);
+        assert_eq!(
+            report.aligned,
+            (expected == Outcome::Pass).then_some(Identifier::Dkim)
+        );
+        assert_eq!(report.junk(), expected == Outcome::Fail);
     }
 }
 
