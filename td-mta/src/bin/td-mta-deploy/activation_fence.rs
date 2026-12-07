@@ -252,7 +252,7 @@ fn start_services_and_timers(
     start(host.cmd("systemctl").arg("start").args(timers))
 }
 
-impl Deployment {
+impl Deployment<'_> {
     pub(super) fn active_timers(&self) -> R<Vec<String>> {
         let units = self.host.out(self.host.cmd("systemctl").args([
             "list-units",
@@ -365,7 +365,7 @@ impl Deployment {
         self.config(&self.previous, &[], !shared_rollback && self.isolated)?;
         if recovery {
             self.socket_fence = true;
-            close_socket(&mut LiveSocket(&self.host))?;
+            close_socket(&mut LiveSocket(self.host))?;
         }
         self.check_source()?;
         require(self.sql("owner","SELECT NOT EXISTS(SELECT FROM pg_stat_activity WHERE datname IS NOT NULL AND pid<>pg_backend_pid()),NOT EXISTS(SELECT FROM pg_prepared_xacts)",&[],false)?=="t|t","database writers")?;
@@ -383,7 +383,7 @@ impl Deployment {
     pub(super) fn admit(&mut self) -> R<()> {
         let operation = self.event("opening writers")?;
         self.host.remaining()?;
-        let host = &self.host;
+        let host = self.host;
         open_writer_fences(
             &mut self.admitting,
             &mut self.socket_fence,
@@ -395,7 +395,7 @@ impl Deployment {
             },
         )?;
         sync_dir(Path::new(OP))?;
-        start_services_and_timers(&self.host, &self.timers, |cmd| self.host.run(cmd))?;
+        start_services_and_timers(self.host, &self.timers, |cmd| self.host.run(cmd))?;
         self.fence_owned = false;
         self.wait(20, "listener recovery", || {
             let samples = self.probes.samples()?;
@@ -408,8 +408,8 @@ impl Deployment {
             }))
         })?;
         set(&mut self.record, "listeners_up_utc", now()?.into())?;
-        for (key, samples) in self.probes.samples()? {
-            if let Some((first, last)) = failure_range(&samples) {
+        for (key, samples) in self.probes.samples()?.iter() {
+            if let Some((first, last)) = failure_range(samples) {
                 if let (Some(before), Some(after)) = (
                     first.checked_sub(1).and_then(|i| samples.get(i)),
                     samples.get(last + 1),
@@ -457,7 +457,7 @@ impl Deployment {
     pub(super) fn finish_admission(&mut self) -> R<()> {
         // The file is the database fence's state; reopening is idempotent.
         if self.socket_fence || Path::new(PG_FENCE).try_exists()? {
-            open_socket(&mut LiveSocket(&self.host))?;
+            open_socket(&mut LiveSocket(self.host))?;
         }
         self.socket_fence = false;
         if Path::new(FENCE).try_exists()? {
@@ -478,7 +478,7 @@ impl Deployment {
             self.host.exec(cmd, &[], Duration::from_secs(120), false)?;
             Ok(())
         };
-        start_services_and_timers(&self.host, &self.timers, start)?;
+        start_services_and_timers(self.host, &self.timers, start)?;
         self.fence_owned = false;
         self.wait(240, "ACME lease after interrupted admission", || {
             self.acme_online()
@@ -520,11 +520,11 @@ impl Deployment {
             }
         }
         if self.socket_fence {
-            open_socket(&mut LiveSocket(&self.host))?;
+            open_socket(&mut LiveSocket(self.host))?;
             self.socket_fence = false;
         }
         revert_partial_identity_install(&mut self.dropins_started, &mut self.isolated, || {
-            isolation::rollback(&self.host)
+            isolation::rollback(self.host)
         })?;
         self.config(&self.previous, &[], self.isolated)?;
         self.switch(&self.previous)?;
@@ -540,13 +540,16 @@ impl Deployment {
 
     pub(super) fn finish_probes(&mut self, filename: &str) -> R<()> {
         if self.record_listeners {
-            self.probes.finish(&child(&self.work, filename)?)?;
+            self.probes.finish(
+                &self.host.admission,
+                &crate::common::child_in(&self.host.admission, &self.work, filename)?,
+            )?;
             self.record_listeners = false;
         }
         if self.record.get("window_started_utc").is_some() {
             set(&mut self.record, "recovery_finished_utc", now()?.into())?;
-            for (key, samples) in self.probes.samples()? {
-                if let Some((first, last)) = failure_range(&samples) {
+            for (key, samples) in self.probes.samples()?.iter() {
+                if let Some((first, last)) = failure_range(samples) {
                     let mut detail = Json::Obj(Vec::new());
                     for (label, i) in [
                         ("first_failure", Some(first)),
@@ -566,7 +569,7 @@ impl Deployment {
                     )?;
                 }
             }
-            durable(&self.receipt, &self.record)?;
+            durable(&self.host.admission, &self.receipt, &self.record)?;
         }
         Ok(())
     }

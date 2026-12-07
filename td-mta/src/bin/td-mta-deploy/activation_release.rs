@@ -38,7 +38,7 @@ impl Builder {
     }
 }
 
-impl Deployment {
+impl Deployment<'_> {
     fn build_command(&self) -> Command {
         let b = &self.builder;
         let mut cmd = self.host.cmd("/usr/sbin/runuser");
@@ -203,7 +203,11 @@ impl Deployment {
         ] {
             set(&mut stamp, key, Json::Str(owned(value)?))?;
         }
-        durable(&child(stage.path(), "deployment-inputs.json")?, &stamp)?;
+        durable(
+            &self.host.admission,
+            &crate::common::child_in(&self.host.admission, stage.path(), "deployment-inputs.json")?,
+            &stamp,
+        )?;
         fs::set_permissions(stage.path(), fs::Permissions::from_mode(0o755))?;
         fs::rename(stage.path(), parent(&self.candidate)?)?;
         self.host

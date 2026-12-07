@@ -62,7 +62,7 @@ pub(super) fn read_file(
     Ok((bytes, meta))
 }
 
-impl Deployment {
+impl Deployment<'_> {
     // The settings as the server reads them, postgresql.auto.conf included,
     // with no fence file present.
     fn socket_settings(&self) -> R<()> {
@@ -83,7 +83,7 @@ impl Deployment {
 
     /// The private socket state every activation expects.
     pub(super) fn socket_preflight(&self) -> R<()> {
-        let gid = isolation::db_group(&self.host)?;
+        let gid = isolation::db_group(self.host)?;
         let uid = fs::metadata(PGDATA)?.uid();
         let dropin = Setting {
             path: PathBuf::from(PG_DROPIN),

@@ -1,20 +1,18 @@
 //! Independent SMTP and HTTPS listener samples before and during the writer fence.
-use crate::{
-    common::{durable, fmt, owned, require, set},
-    R,
-};
+use crate::{common::write_durable, R};
 use std::{
+    io::{Cursor, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use td_alloc::{Alloc, Budget, BudgetShared, BudgetVec};
 use td_crypto::{ClientConfig, ClockHandle, TlsProtocol, TlsSession, TrustStore};
-use td_json::Json;
 use td_mta::{
     clock::{RuntimeClock, TlsClockSource},
     ports::{Clock, Deadline, FlushProgress, IoProgress, Transport},
@@ -23,16 +21,79 @@ use td_mta::{
 };
 
 const PROBES: &[(&str, u16)] = &[("smtp", 25), ("jmap", 443)];
-type Data = Vec<(String, Vec<(f64, bool)>)>;
+const SAMPLE_LIMIT: usize = 32768;
+pub(super) const SAMPLE_ALLOCATIONS: usize = 1 + PROBES.len();
+// The fixed sample ceilings and shared worker control fit in the job allowance.
+pub(super) const SAMPLE_BYTES: usize =
+    1024 + PROBES.len() * SAMPLE_LIMIT * size_of::<(f64, bool)>();
+type Rows = [Option<BudgetVec<(f64, bool)>>; PROBES.len()];
 struct Records {
     stop: AtomicBool,
-    data: Mutex<Data>,
+    data: Mutex<Rows>,
 }
-pub struct Probes {
-    /// The public name, from host.json, the listeners' certificate presents.
+pub(super) struct Samples<'a>(MutexGuard<'a, Rows>);
+impl Samples<'_> {
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&'static str, &[(f64, bool)])> {
+        PROBES
+            .iter()
+            .zip(self.0.iter())
+            .filter_map(|(&(name, _), values)| Some((name, values.as_ref()?.as_slice())))
+    }
+    fn write_json(&self, output: &mut impl Write) -> R<()> {
+        let mut bytes = [0; 8192];
+        let mut buffer = Cursor::new(bytes.as_mut_slice());
+        buffer.write_all(b"{")?;
+        for (stream, (name, samples)) in self.iter().enumerate() {
+            if stream != 0 {
+                buffer.write_all(b",")?;
+            }
+            write!(buffer, "\"{name}\":[")?;
+            for (position, &(stamp, ok)) in samples.iter().enumerate() {
+                // The remaining space fits a signed decimal f64 and row delimiters.
+                if buffer.position() >= 7600 {
+                    output.write_all(
+                        buffer
+                            .get_ref()
+                            .get(..usize::try_from(buffer.position())?)
+                            .ok_or("probe output length")?,
+                    )?;
+                    buffer.set_position(0);
+                }
+                if position != 0 {
+                    buffer.write_all(b",")?;
+                }
+                if stamp.is_finite() {
+                    let suffix = if stamp.fract() == 0.0 { ".0" } else { "" };
+                    write!(buffer, "[{stamp}{suffix},{ok}]")?;
+                } else {
+                    write!(buffer, "[null,{ok}]")?;
+                }
+            }
+            buffer.write_all(b"]")?;
+        }
+        buffer.write_all(b"}\n")?;
+        output.write_all(
+            buffer
+                .get_ref()
+                .get(..usize::try_from(buffer.position())?)
+                .ok_or("probe output length")?,
+        )?;
+        Ok(())
+    }
+}
+pub struct Probes<'a> {
+    admission: &'a Alloc,
     name: String,
-    records: td_alloc::BudgetShared<Records>,
-    threads: Vec<JoinHandle<()>>,
+    records: BudgetShared<Records>,
+    threads: [Option<JoinHandle<()>>; PROBES.len()],
+    spare: Rows,
+}
+fn require(condition: bool, message: &'static str) -> R<()> {
+    if condition {
+        Ok(())
+    } else {
+        Err(message.into())
+    }
 }
 pub fn now() -> R<f64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64())
@@ -103,7 +164,7 @@ struct Listener {
     request: String,
 }
 impl Listener {
-    fn production(name: &str, public: &str) -> R<Self> {
+    fn production(admission: &Alloc, name: &str, public: &str) -> R<Self> {
         let &(_, port) = PROBES
             .iter()
             .find(|(n, _)| *n == name)
@@ -114,6 +175,7 @@ impl Listener {
             TlsProtocol::Http1
         };
         Self::new(
+            admission,
             protocol,
             (Ipv4Addr::LOCALHOST, port).into(),
             &TrustStore::public_roots()?,
@@ -123,6 +185,7 @@ impl Listener {
     }
 
     fn new(
+        admission: &Alloc,
         protocol: TlsProtocol,
         address: SocketAddr,
         trust: &TrustStore,
@@ -139,10 +202,13 @@ impl Listener {
             address,
             clock,
             config: Arc::new(config),
-            name: owned(name)?,
-            request: fmt(format_args!(
-                "GET /.well-known/jmap HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n"
-            ))?,
+            name: td_alloc::string_in(admission, name)?,
+            request: td_alloc::format_in(
+                admission,
+                format_args!(
+                    "GET /.well-known/jmap HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n"
+                ),
+            )?,
         })
     }
 
@@ -195,52 +261,80 @@ impl Listener {
     }
 }
 
-impl Probes {
-    pub fn new(name: &str) -> R<Self> {
-        // One shared control block plus its fixed-size record-list header.
-        let budget = td_alloc::Budget::new(1024)?;
-        let records = td_alloc::BudgetShared::new(
-            &budget,
+impl<'a> Probes<'a> {
+    pub fn new(admission: &'a Alloc, budget: &Budget, name: &str) -> R<Self> {
+        let records = BudgetShared::new(
+            budget,
             Records {
                 stop: AtomicBool::new(false),
-                data: Mutex::new(Vec::new()),
+                data: Mutex::new([const { None }; PROBES.len()]),
             },
         )?;
         Ok(Self {
-            name: owned(name)?,
+            admission,
+            name: td_alloc::string_in(admission, name)?,
             records,
-            threads: Vec::new(),
+            threads: [const { None }; PROBES.len()],
+            spare: [const { None }; PROBES.len()],
         })
     }
     pub fn probe(&self, name: &str) -> R<()> {
-        Listener::production(name, &self.name)?.probe(Duration::from_secs(1))
+        Listener::production(self.admission, name, &self.name)?.probe(Duration::from_secs(1))
     }
     pub fn start(&mut self, require_ready: bool) -> R<()> {
-        td_alloc::reserve(&mut self.threads, PROBES.len())?;
-        for &(name, _) in PROBES {
-            let listener = Listener::production(name, &self.name)?;
+        self.start_with(require_ready, |admission, name, public| {
+            let listener = Listener::production(admission, name, public)?;
+            Ok(move |timeout| listener.probe(timeout))
+        })
+    }
+    fn start_with<P: Fn(Duration) -> R<()> + Send + 'static>(
+        &mut self,
+        require_ready: bool,
+        mut prepare: impl FnMut(&Alloc, &str, &str) -> R<P>,
+    ) -> R<()> {
+        require(
+            self.samples()?.iter().next().is_none(),
+            "listener probes already started",
+        )?;
+        let mut listeners = [const { None }; PROBES.len()];
+        for (listener, &(name, _)) in listeners.iter_mut().zip(PROBES) {
+            let prepared = prepare(self.admission, name, &self.name)?;
             if require_ready {
-                listener.probe(Duration::from_secs(1))?;
+                prepared(Duration::from_secs(1))?;
             }
-            td_alloc::push(
-                &mut *self.records.data.lock().map_err(|_| "probe records")?,
-                (owned(name)?, Vec::new()),
-            )?;
-            let records = self.records.try_clone()?;
-            let handle = thread::Builder::new().spawn(move || {
+            *listener = Some((prepared, self.records.try_clone()?));
+        }
+        let budget = self.records.budget();
+        let missing = self.spare.iter().filter(|row| row.is_none()).count();
+        drop(budget.charge(missing * SAMPLE_LIMIT * size_of::<(f64, bool)>())?);
+        // Keep any backing already obtained if another owner claims bytes
+        // between the group check and an individual reservation.
+        for row in &mut self.spare {
+            if row.is_none() {
+                *row = Some(td_alloc::BudgetVec::with_capacity(budget, SAMPLE_LIMIT)?);
+            }
+        }
+        std::mem::swap(
+            &mut *self.records.data.lock().map_err(|_| "probe records")?,
+            &mut self.spare,
+        );
+        self.records.stop.store(false, Ordering::Release);
+        for (index, (slot, prepared)) in self.threads.iter_mut().zip(listeners).enumerate() {
+            let (listener, records) = prepared.ok_or("missing listener")?;
+            let worker = thread::Builder::new().spawn(move || {
                 while !records.stop.load(Ordering::Acquire) {
                     let start = Instant::now();
-                    let ok = listener.probe(Duration::from_secs(1)).is_ok();
+                    let ok = listener(Duration::from_secs(1)).is_ok();
                     let Ok(mut rows) = records.data.lock() else {
                         break;
                     };
-                    let Some((_, samples)) = rows.iter_mut().find(|(key, _)| key == name) else {
+                    let Some(samples) = rows.get_mut(index).and_then(Option::as_mut) else {
                         break;
                     };
-                    let Ok(stamp) = now() else {
-                        break;
-                    };
-                    if samples.len() >= 32768 || td_alloc::push(samples, (stamp, ok)).is_err() {
+                    let Ok(stamp) = now() else { break };
+                    if samples.len() == SAMPLE_LIMIT
+                        || samples.push_within_capacity((stamp, ok)).is_err()
+                    {
                         break;
                     }
                     drop(rows);
@@ -248,48 +342,42 @@ impl Probes {
                         Duration::from_millis(500).saturating_sub(start.elapsed()),
                     );
                 }
-            })?;
-            td_alloc::push(&mut self.threads, handle)?;
+            });
+            match worker {
+                Ok(handle) => *slot = Some(handle),
+                Err(error) => {
+                    self.stop();
+                    std::mem::swap(
+                        &mut *self.records.data.lock().map_err(|_| "probe records")?,
+                        &mut self.spare,
+                    );
+                    for row in self.spare.iter_mut().flatten() {
+                        row.clear();
+                    }
+                    return Err(error.into());
+                }
+            }
         }
         Ok(())
     }
-    pub fn samples(&self) -> R<Data> {
-        let mut result = Vec::new();
-        for (name, samples) in self
-            .records
-            .data
-            .lock()
-            .map_err(|_| "probe records")?
-            .iter()
-        {
-            td_alloc::push(&mut result, (owned(name)?, td_alloc::copy(samples)?))?;
-        }
-        Ok(result)
+    pub(super) fn samples(&self) -> R<Samples<'_>> {
+        Ok(Samples(
+            self.records.data.lock().map_err(|_| "probe records")?,
+        ))
     }
     fn stop(&mut self) {
         self.records.stop.store(true, Ordering::Release);
-        for handle in self.threads.drain(..) {
+        for handle in self.threads.iter_mut().filter_map(Option::take) {
             handle.thread().unpark();
             let _ = JoinHandle::join(handle);
         }
     }
-    pub fn finish(&mut self, path: &Path) -> R<()> {
+    pub fn finish(&mut self, admission: &Alloc, path: &Path) -> R<()> {
         self.stop();
-        let mut obj = Json::Obj(Vec::new());
-        for (name, samples) in self.samples()? {
-            let mut rows = Vec::new();
-            for (ts, ok) in samples {
-                let mut pair = Vec::new();
-                td_alloc::push(&mut pair, Json::from(ts))?;
-                td_alloc::push(&mut pair, Json::Bool(ok))?;
-                td_alloc::push(&mut rows, Json::Arr(pair))?;
-            }
-            set(&mut obj, &name, Json::Arr(rows))?;
-        }
-        durable(path, &obj)
+        write_durable(admission, path, |file| self.samples()?.write_json(file))
     }
 }
-impl Drop for Probes {
+impl Drop for Probes<'_> {
     fn drop(&mut self) {
         self.stop();
     }

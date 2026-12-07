@@ -43,6 +43,10 @@ pub(crate) fn allocation_error(error: &(dyn std::error::Error + 'static)) -> boo
     error.is::<td_alloc::Error>()
         || matches!(
             error.downcast_ref(),
+            Some(td_alloc::BudgetError::Allocation | td_alloc::BudgetError::Limit)
+        )
+        || matches!(
+            error.downcast_ref(),
             Some(td_alloc::FormatError::Allocation)
         )
 }
@@ -191,18 +195,52 @@ pub fn private_dir(parent: &Path, prefix: &str) -> R<PathBuf> {
     fs::DirBuilder::new().mode(0o700).create(&path)?;
     Ok(path)
 }
-pub fn durable(path: &Path, value: &Json) -> R<()> {
+pub(crate) fn staged_path(
+    admission: &td_alloc::Alloc,
+    directory: &Path,
+    prefix: &str,
+) -> R<PathBuf> {
+    let mut nonce = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+    let mut storage = [0; 32];
+    let suffix = td_alloc::format_into(
+        &mut storage,
+        format_args!("{:032x}", u128::from_be_bytes(nonce)),
+    )?;
+    child_with_suffix(admission, directory, prefix, suffix)
+}
+
+pub fn durable(admission: &td_alloc::Alloc, path: &Path, value: &impl std::fmt::Display) -> R<()> {
+    write_durable(admission, path, |file| Ok(writeln!(file, "{value}")?))
+}
+
+pub(crate) fn write_durable(
+    admission: &td_alloc::Alloc,
+    path: &Path,
+    write: impl FnOnce(&mut File) -> R<()>,
+) -> R<()> {
+    write_durable_state(admission, path, &mut false, write)
+}
+
+pub(crate) fn write_durable_state(
+    admission: &td_alloc::Alloc,
+    path: &Path,
+    published: &mut bool,
+    write: impl FnOnce(&mut File) -> R<()>,
+) -> R<()> {
+    *published = false;
     let parent = path.parent().ok_or("record parent")?;
-    let tmp = child(parent, &fmt(format_args!(".record-{}", random_hex(12)?))?)?;
+    let tmp = staged_path(admission, parent, ".record-")?;
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
     let result = (|| -> R<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        writeln!(f, "{value}")?;
+        write(&mut f)?;
         f.sync_all()?;
         fs::rename(&tmp, path)?;
+        *published = true;
         File::open(parent)?.sync_all()?;
         Ok(())
     })();

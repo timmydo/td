@@ -9,7 +9,7 @@ fn database_member(cmd: &mut Command, user: &str) {
     cmd.args(["-u", user, "-g", user, "-G", isolation::DB_GROUP]);
 }
 
-impl Deployment {
+impl Deployment<'_> {
     pub(super) fn in_namespace(
         &self,
         ns: &[String],
@@ -249,7 +249,7 @@ impl Deployment {
             }
         }
         if self.isolated {
-            isolation::verify(&self.host, true)?;
+            isolation::verify(self.host, true)?;
         }
         for &role in PROFILES {
             let (uid, runtime) = self.profile_runtime(role)?;

@@ -281,13 +281,10 @@ impl Recovery {
             h.sql("owner", SETTINGS, &[], false)? == "t|on|t|t|t|t|t",
             "physical backup prerequisites",
         )?;
-        self.receiver = Some(Receiver::start(&h.host, &self.work)?);
-        self.wait(
-            &h.host,
-            20,
-            "streaming replication sender timed out",
-            || Self::streaming(h),
-        )?;
+        self.receiver = Some(Receiver::start(h.host, &self.work)?);
+        self.wait(h.host, 20, "streaming replication sender timed out", || {
+            Self::streaming(h)
+        })?;
         self.base_backup(h)?;
         let archive = child(&self.work, "bootstrap.tar")?;
         self.archive_bootstrap(h, &archive)?;
@@ -299,7 +296,7 @@ impl Recovery {
 
         self.start_copy(h, false)?;
         let ns = self.hold(h, "migration", &[])?;
-        self.wait(&h.host, 40, "migration rehearsal startup timed out", || {
+        self.wait(h.host, 40, "migration rehearsal startup timed out", || {
             h.ready_db(&ns)
         })?;
         require(
@@ -307,9 +304,9 @@ impl Recovery {
             "writable rehearsal",
         )?;
         h.upgrade(&ns, self)?;
-        self.stop_copy(&h.host)?;
+        self.stop_copy(h.host)?;
         self.start_copy(h, true)?;
-        self.wait(&h.host, 45, "archive recovery startup timed out", || {
+        self.wait(h.host, 45, "archive recovery startup timed out", || {
             let output = h.host.exec(
                 h.host
                     .cmd(h.host.tool("pg_isready")?)
@@ -323,7 +320,7 @@ impl Recovery {
             Ok(output.status.success())
         })?;
         let identity = self.local(
-            &h.host,
+            h.host,
             "SELECT pg_is_in_recovery(),system_identifier,timeline_id
              FROM pg_control_system(),pg_control_checkpoint()",
         )?;
@@ -332,18 +329,19 @@ impl Recovery {
             "archive recovery identity",
         )?;
         let (lsn, segment) = self.marker(h, &fmt(format_args!("td_probe_{}", random_hex(16)?))?)?;
-        self.feed(&h.host, &segment)?;
+        self.feed(h.host, &segment)?;
         let query = fmt(format_args!(
             "SELECT pg_is_in_recovery() AND pg_last_wal_replay_lsn()>='{lsn}'::pg_lsn"
         ))?;
-        self.wait(
-            &h.host,
-            60,
-            "intermediate recovery replay timed out",
-            || Ok(self.local(&h.host, &query)? == "t"),
-        )?;
+        self.wait(h.host, 60, "intermediate recovery replay timed out", || {
+            Ok(self.local(h.host, &query)? == "t")
+        })?;
         set(&mut self.receipt, "intermediate_lsn", lsn.into())?;
-        durable(&child(&self.work, "receipt.json")?, &self.receipt)
+        durable(
+            &h.host.admission,
+            &crate::common::child_in(&h.host.admission, &self.work, "receipt.json")?,
+            &self.receipt,
+        )
     }
 
     /// A fresh, verified online base backup of the primary in `base`.
@@ -432,7 +430,7 @@ impl Recovery {
             if backup.try_exists()? {
                 include(backup)?;
             }
-            for path in crate::activate::selected_store(&h.host)? {
+            for path in crate::activate::selected_store(h.host)? {
                 include(&path)?;
             }
         }
@@ -504,16 +502,16 @@ impl Recovery {
             .is_some();
         let data = self.copy_base(h, name, standby)?;
         let hba = trial_hba(standby, scoped)?;
-        self.config_file(&h.host, "hba", hba.as_bytes())?;
-        self.config_file(&h.host, "ident", b"trial root setup_admin\n")?;
+        self.config_file(h.host, "hba", hba.as_bytes())?;
+        self.config_file(h.host, "ident", b"trial root setup_admin\n")?;
         if !standby && scoped {
             self.config_file(
-                &h.host,
+                h.host,
                 "admin-hba",
                 service_database::private_hba(&child(Path::new(PGDATA), "pg_hba.conf")?)?
                     .as_bytes(),
             )?;
-            self.config_file(&h.host, "admin-ident", b"trial root setup_admin\n")?;
+            self.config_file(h.host, "admin-ident", b"trial root setup_admin\n")?;
         }
         let bind = self.bind()?;
         let mut config = fmt(format_args!(
@@ -549,7 +547,7 @@ impl Recovery {
             ))?;
             td_alloc::push_str(&mut config, &recovery)?;
         }
-        self.config_file(&h.host, "conf", config.as_bytes())?;
+        self.config_file(h.host, "conf", config.as_bytes())?;
         let file = fmt(format_args!("config_file={bind}/conf"))?;
         let postgres = h.host.tool("postgres")?;
         self.launch(h, name, &data, &postgres, &[owned("-c")?, file])
@@ -569,9 +567,9 @@ impl Recovery {
         ident: &[u8],
     ) -> R<()> {
         let data = self.copy_base(h, name, false)?;
-        self.config_file(&h.host, "conf", conf)?;
-        self.config_file(&h.host, "hba", hba)?;
-        self.config_file(&h.host, "ident", ident)?;
+        self.config_file(h.host, "conf", conf)?;
+        self.config_file(h.host, "hba", hba)?;
+        self.config_file(h.host, "ident", ident)?;
         let bind = self.bind()?;
         let mut args = Vec::new();
         for setting in [
@@ -653,7 +651,7 @@ impl Recovery {
             .args(args);
         self.unit = Some(unit); // systemd may accept the start before losing the reply.
         h.host.run(&mut command)?;
-        let pid = self.trial_pid(&h.host)?;
+        let pid = self.trial_pid(h.host)?;
         require(
             fs::metadata(fmt(format_args!("/proc/{pid}/ns/net"))?)?.ino()
                 != fs::metadata("/proc/self/ns/net")?.ino(),
@@ -737,7 +735,7 @@ impl Recovery {
         }
         let count = self
             .local(
-                &h.host,
+                h.host,
                 &fmt(format_args!(
                     "SELECT count(*) FROM pg_roles WHERE rolname IN ({names})"
                 ))?,
@@ -747,7 +745,7 @@ impl Recovery {
             require(
                 count == service_database::ROLES.len()
                     && self.local(
-                        &h.host,
+                        h.host,
                         "SELECT to_regclass('td_mta_service.material_bindings') IS NOT NULL",
                     )? == "t",
                 "unexpected pre-existing service logins",
@@ -767,7 +765,7 @@ impl Recovery {
                 "-d",
                 "td_mta",
             ];
-            service_database::create_logins(&h.host, &h.host.tool("psql")?, &args, values)?;
+            service_database::create_logins(h.host, &h.host.tool("psql")?, &args, values)?;
         }
         Ok(())
     }
@@ -833,19 +831,19 @@ impl Recovery {
         set(&mut self.receipt, "lsn", Json::Str(owned(&lsn)?))?;
         set(&mut self.receipt, "segment", Json::Str(owned(&segment)?))?;
         let receipt = child(&self.work, "receipt.json")?;
-        durable(&receipt, &self.receipt)?;
-        self.feed(&h.host, &segment)?;
+        durable(&h.host.admission, &receipt, &self.receipt)?;
+        self.feed(h.host, &segment)?;
         let condition = fmt(format_args!(
             "SELECT pg_is_in_recovery() AND pg_get_wal_replay_pause_state()='paused'
              AND pg_last_wal_replay_lsn()='{lsn}'::pg_lsn"
         ))?;
-        self.wait(&h.host, 60, "exact recovery pause timed out", || {
-            Ok(self.local(&h.host, &condition)? == "t")
+        self.wait(h.host, 60, "exact recovery pause timed out", || {
+            Ok(self.local(h.host, &condition)? == "t")
         })?;
         let compare = fs::read_to_string(child(Path::new(CONTROL), "compare-selected.sql")?)?;
         let before = h.sql("owner", &compare, &[], true)?;
         require(
-            !before.is_empty() && self.local(&h.host, &compare)? == before,
+            !before.is_empty() && self.local(h.host, &compare)? == before,
             "selected mail comparison",
         )?;
         require(
@@ -869,10 +867,10 @@ impl Recovery {
             size,
         )?;
         require(
-            self.local(&h.host, &condition)? == "t",
+            self.local(h.host, &condition)? == "t",
             "trial lost recovery pause",
         )?;
-        self.stop_copy(&h.host)?;
+        self.stop_copy(h.host)?;
         for (k, v) in [
             ("status", "verified".into()),
             ("selected", before.into()),
@@ -882,7 +880,7 @@ impl Recovery {
         ] {
             set(&mut self.receipt, k, v)?;
         }
-        durable(&receipt, &self.receipt)?;
+        durable(&h.host.admission, &receipt, &self.receipt)?;
         h.host.run(h.host.cmd("sync").arg("-f").arg(&self.work))
     }
 
@@ -907,7 +905,7 @@ impl Recovery {
 
     pub(super) fn close(&mut self, h: &Deployment) -> R<()> {
         let receiver = self.stop_receiver();
-        self.stop_copy(&h.host)?;
+        self.stop_copy(h.host)?;
         for name in ["migration", "replay", "binaries", "archive"] {
             let path = child(&self.work, name)?;
             if path.try_exists()? {

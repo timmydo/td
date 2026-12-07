@@ -24,7 +24,7 @@ fn receipt(started: f64, events: &[&str]) -> Json {
 fn job(op: &Path, name: &str, file: &str, record: &Json) -> PathBuf {
     let dir = op.join(name);
     fs::create_dir_all(&dir).unwrap();
-    durable(&dir.join(file), record).unwrap();
+    durable(&crate::tests::UNLIMITED, &dir.join(file), record).unwrap();
     dir
 }
 
@@ -172,7 +172,12 @@ fn the_fence_names_its_job_or_the_latest_that_fenced() {
         "receipt.json",
         &receipt(2.0, &["verified deployment"]),
     );
-    durable(&shared.join(SHARED), &receipt(7.0, &["fencing"])).unwrap();
+    durable(
+        &crate::tests::UNLIMITED,
+        &shared.join(SHARED),
+        &receipt(7.0, &["fencing"]),
+    )
+    .unwrap();
     assert_eq!(owner("", op, &me).unwrap(), (shared, true));
     // An unreadable record stops the inference.
     fs::write(op.join("deploy-later000/receipt.json"), "{").unwrap();
@@ -280,7 +285,12 @@ fn a_rollback_reactivates_what_the_live_release_replaced() {
     let mut stamp = Json::Obj(Vec::new());
     set(&mut stamp, "revision", Json::Str(old.clone())).unwrap();
     set(&mut stamp, "tree", Json::Str(tree.clone())).unwrap();
-    durable(&release.join("deployment-inputs.json"), &stamp).unwrap();
+    durable(
+        &crate::tests::UNLIMITED,
+        &release.join("deployment-inputs.json"),
+        &stamp,
+    )
+    .unwrap();
     let mut job_spec = Json::Obj(Vec::new());
     set(&mut job_spec, "previous", Json::Str(live.clone())).unwrap();
     set(&mut job_spec, "revision", Json::Str(live.clone())).unwrap();
@@ -341,7 +351,12 @@ fn a_rollback_reactivates_what_the_live_release_replaced() {
     assert!(refused());
     set(&mut migrated, "schema_after", Json::from(40u64)).unwrap();
     set(&mut migrated, "recovery", Json::Str("/data/x".to_string())).unwrap();
-    durable(&op.join("deploy-migrate0/receipt.json"), &migrated).unwrap();
+    durable(
+        &crate::tests::UNLIMITED,
+        &op.join("deploy-migrate0/receipt.json"),
+        &migrated,
+    )
+    .unwrap();
     assert!(refused());
     let mut isolating = activation(5.0, &[VERIFIED], 40, 40);
     set(&mut isolating, "isolation_change", Json::Bool(true)).unwrap();
@@ -354,7 +369,12 @@ fn a_rollback_reactivates_what_the_live_release_replaced() {
     assert!(!refused());
     // A retained release whose stamp names another revision.
     set(&mut stamp, "revision", Json::Str("e".repeat(40))).unwrap();
-    durable(&release.join("deployment-inputs.json"), &stamp).unwrap();
+    durable(
+        &crate::tests::UNLIMITED,
+        &release.join("deployment-inputs.json"),
+        &stamp,
+    )
+    .unwrap();
     assert!(refused());
 }
 
@@ -371,7 +391,12 @@ fn a_rollback_follows_a_release_kept_after_admission_and_sees_past_restores() {
     let mut stamp = Json::Obj(Vec::new());
     set(&mut stamp, "revision", Json::Str(old.clone())).unwrap();
     set(&mut stamp, "tree", Json::Str("c".repeat(40))).unwrap();
-    durable(&release.join("deployment-inputs.json"), &stamp).unwrap();
+    durable(
+        &crate::tests::UNLIMITED,
+        &release.join("deployment-inputs.json"),
+        &stamp,
+    )
+    .unwrap();
     let spec = format!(r#"{{"previous":"{live}","revision":"{live}","mode":"rollback"}}"#);
     let attempt = || rollback_job(td_json::parse(&spec).unwrap(), &op, &me, &releases);
     let activation = |started: f64, events: &[&str]| {
@@ -405,7 +430,12 @@ fn a_rollback_follows_a_release_kept_after_admission_and_sees_past_restores() {
     let mut isolating = activation(3.0, &["fencing", OPENING, VERIFIED]);
     set(&mut isolating, "isolation_change", Json::Bool(true)).unwrap();
     let restored = job(&op, "deploy-isolate0", "receipt.json", &isolating);
-    durable(&restored.join(SHARED), &receipt(4.0, &["fencing", FAILED])).unwrap();
+    durable(
+        &crate::tests::UNLIMITED,
+        &restored.join(SHARED),
+        &receipt(4.0, &["fencing", FAILED]),
+    )
+    .unwrap();
     let refusal = attempt().unwrap_err().to_string();
     assert!(refusal.contains("--restore-shared-services"), "{refusal}");
     // An unretained release is named as such.
@@ -485,7 +515,12 @@ fn a_restore_returns_only_from_the_live_identity_cutover_once() {
             .clone(),
     )
     .unwrap();
-    durable(&earlier.join("receipt.json"), &verified).unwrap();
+    durable(
+        &crate::tests::UNLIMITED,
+        &earlier.join("receipt.json"),
+        &verified,
+    )
+    .unwrap();
     assert!(attempt()
         .unwrap_err()
         .to_string()
@@ -501,7 +536,12 @@ fn a_restore_returns_only_from_the_live_identity_cutover_once() {
         .contains("already returned"));
     fs::remove_dir_all(&recovery).unwrap();
     assert!(attempt().is_ok());
-    durable(&cutover.join(SHARED), &receipt(3.0, &[SHARED_RESTORED])).unwrap();
+    durable(
+        &crate::tests::UNLIMITED,
+        &cutover.join(SHARED),
+        &receipt(3.0, &[SHARED_RESTORED]),
+    )
+    .unwrap();
     assert!(attempt()
         .unwrap_err()
         .to_string()

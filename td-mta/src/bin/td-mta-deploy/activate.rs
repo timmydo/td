@@ -153,18 +153,22 @@ pub(crate) fn migrates(before: u64, target: u64, identities: bool, revision: &st
     ))
 }
 
-fn start_receipt(path: &Path, record: &Json) -> R<()> {
+fn start_receipt(admission: &td_alloc::Alloc, path: &Path, record: &Json) -> R<()> {
     // The per-host activation lock serializes the existence check and publish.
-    require(!path.try_exists()?, "job already has an activation receipt")?;
-    durable(path, record)
+    crate::common::require_in(
+        admission,
+        !path.try_exists()?,
+        "job already has an activation receipt",
+    )?;
+    durable(admission, path, record)
 }
 
 fn parse_output(out: &std::process::Output) -> R<Json> {
     Ok(td_json::parse_slice(&out.stdout)?)
 }
 
-pub(super) struct Deployment {
-    pub(super) host: Host,
+pub(super) struct Deployment<'host> {
+    pub(super) host: &'host Host,
     pub(super) work: PathBuf,
     pub(super) previous: PathBuf,
     pub(super) isolated: bool,
@@ -179,7 +183,7 @@ pub(super) struct Deployment {
     selected: String,
     passwords: Option<Passwords>,
     builder: release::Builder,
-    probes: Probes,
+    probes: Probes<'host>,
     timers: Vec<String>,
     drops: Vec<PathBuf>,
     record_listeners: bool,
@@ -195,25 +199,48 @@ pub(super) struct Deployment {
     fence_owner: Option<PathBuf>,
 }
 
-pub(super) fn run(job: Json, mode: &str) -> R<()> {
-    let host = Host::new(td_alloc::Alloc::UNLIMITED);
+pub(super) fn run(host: &Host, work: &Path, job: Json, mode: &str) -> R<()> {
     let config = HostConfig::load(&host.admission)?;
-    require(
-        fs::read_to_string("/proc/sys/kernel/hostname")?.trim() == config.host_name
+    let mut bytes = [0; 66];
+    let mut input = File::open("/proc/sys/kernel/hostname")?;
+    let mut used = 0;
+    while let Some(rest) = bytes.get_mut(used..).filter(|rest| !rest.is_empty()) {
+        match std::io::Read::read(&mut input, rest) {
+            Ok(0) => break,
+            Ok(n) => used += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    crate::common::require_in(
+        &host.admission,
+        used < bytes.len()
+            && std::str::from_utf8(bytes.get(..used).ok_or("hostname length")?)?.trim()
+                == config.host_name
             && host.out(host.cmd("id").arg("-u"))? == "0",
         "the controller must run as root on the host host.json's host_name names",
     )?;
-    let work = std::env::current_dir()?;
+
     host.select_tools(binaries::selected(&host.admission)?);
     let job = match mode {
-        "rollback" => recover::rollback_job(job, Path::new(OP), &work, Path::new(RELEASES))?,
-        "restore-shared-services" => recover::restore_job(job, Path::new(OP), &work)?,
+        "rollback" => recover::rollback_job(job, Path::new(OP), work, Path::new(RELEASES))?,
+        "restore-shared-services" => recover::restore_job(job, Path::new(OP), work)?,
         _ => job,
     };
-    let mut deployment = Deployment::new(host, work, job, &config, mode == "recover")?;
+    let mut deployment = Deployment::new(
+        host,
+        crate::common::child_in(
+            &host.admission,
+            Path::new(""),
+            work.to_str().ok_or("invalid operator workspace")?,
+        )?,
+        job,
+        &config,
+        mode == "recover",
+    )?;
     // Reserve the job's receipt under the host lock. A repeated invocation
     // must leave the original event and recovery evidence intact.
-    start_receipt(&deployment.receipt, &deployment.record)?;
+    start_receipt(&host.admission, &deployment.receipt, &deployment.record)?;
     let result = match mode {
         "refresh-notifications" => deployment.refresh_notifications(),
         "restore-shared-services" => deployment.restore_shared_services(),
@@ -225,46 +252,124 @@ pub(super) fn run(job: Json, mode: &str) -> R<()> {
         "converge-config" => deployment.converge_config(),
         _ => Err("unknown deployment operation".into()),
     };
-    if let Err(ref err) = result {
-        set(
-            &mut deployment.record,
-            "error",
-            Json::Str(fmt(format_args!("{err}"))?),
-        )?;
-        deployment.event("deployment failed")?;
+    if let Err(ref error) = result {
+        let report = (|| -> R<()> {
+            crate::common::set_in(
+                &host.admission,
+                &mut deployment.record,
+                "error",
+                Json::Str(td_alloc::format_in(
+                    &host.admission,
+                    format_args!("{error}"),
+                )?),
+            )?;
+            deployment.event("deployment failed")?;
+            Ok(())
+        })();
+        if let Err(report) = report {
+            eprintln!("td-mta-deploy: could not record the failed deployment: {report}");
+        }
     }
     result
 }
 
-impl Deployment {
+fn timestamp(admission: &td_alloc::Alloc, stamp: f64) -> R<Json> {
+    if !stamp.is_finite() {
+        return Ok(Json::Null);
+    }
+    let suffix = if stamp.fract() == 0.0 { ".0" } else { "" };
+    Ok(Json::Num(td_alloc::format_in(
+        admission,
+        format_args!("{stamp}{suffix}"),
+    )?))
+}
+
+fn record_event(
+    admission: &td_alloc::Alloc,
+    receipt: &Path,
+    record: &mut Json,
+    stamp: f64,
+    message: &str,
+) -> R<()> {
+    if record.get("status").is_none() {
+        return Err("receipt status missing".into());
+    }
+    let Some(Json::Arr(events)) = record.get_mut("events") else {
+        return Err("receipt events missing".into());
+    };
+    td_alloc::reserve_vec(admission, events, 1)?;
+    let status = Json::Str(td_alloc::string_in(admission, message)?);
+    let mut entry = td_alloc::with_capacity_in(admission, 2)?;
+    td_alloc::push_in(admission, &mut entry, timestamp(admission, stamp)?)?;
+    td_alloc::push_in(
+        admission,
+        &mut entry,
+        Json::Str(td_alloc::string_in(admission, message)?),
+    )?;
+    td_alloc::push_in(admission, events, Json::Arr(entry))?;
+    let previous = std::mem::replace(
+        record.get_mut("status").ok_or("receipt status missing")?,
+        status,
+    );
+    let mut published = false;
+    let result = crate::common::write_durable_state(admission, receipt, &mut published, |file| {
+        Ok(writeln!(file, "{record}")?)
+    });
+    if !published {
+        *record.get_mut("status").ok_or("receipt status missing")? = previous;
+        if let Some(Json::Arr(events)) = record.get_mut("events") {
+            events.pop();
+        }
+    }
+    result
+}
+
+impl<'host> Deployment<'host> {
     fn new(
-        host: Host,
+        host: &'host Host,
         work: PathBuf,
         mut job: Json,
         config: &HostConfig,
         recover: bool,
     ) -> R<Self> {
+        let admission = &host.admission;
         let basename = name(&work)?;
-        require(
+        crate::common::require_in(
+            admission,
             work.parent() == Some(Path::new(OP)) && numbered_name(basename, "deploy-"),
             "operator workspace",
         )?;
         for key in ["revision", "previous", "tree", "main", "controller"] {
-            require(lower_hex(field(&job, key)?, 40), "invalid pinned revision")?;
+            crate::common::require_in(
+                admission,
+                lower_hex(field(&job, key)?, 40),
+                "invalid pinned revision",
+            )?;
         }
         let release = |key| -> R<PathBuf> {
-            child(
+            crate::common::child_in(
+                admission,
                 Path::new(RELEASES),
-                &fmt(format_args!("git-{}/td-mta", field(&job, key)?))?,
+                &td_alloc::format_in(admission, format_args!("git-{}/td-mta", field(&job, key)?))?,
             )
         };
         let previous = release("previous")?;
         let candidate = release("revision")?;
         let seconds = uint(&job, "budget")?;
-        require((1..=3600).contains(&seconds), "invalid window")?;
-        set(&mut job, "status", "preflight".into())?;
-        set(&mut job, "started", now()?.into())?;
-        set(&mut job, "events", Json::Arr(Vec::new()))?;
+        crate::common::require_in(admission, (1..=3600).contains(&seconds), "invalid window")?;
+        crate::common::set_in(
+            admission,
+            &mut job,
+            "status",
+            Json::Str(td_alloc::string_in(admission, "preflight")?),
+        )?;
+        crate::common::set_in(
+            admission,
+            &mut job,
+            "started",
+            timestamp(admission, now()?)?,
+        )?;
+        crate::common::set_in(admission, &mut job, "events", Json::Arr(Vec::new()))?;
         // A recovery removes the partial install its job left.
         let isolated = !(recover && isolation::partial(&host.admission)?)
             && isolation::installed(&host.admission)?;
@@ -275,9 +380,9 @@ impl Deployment {
             candidate,
             budget: Duration::from_secs(seconds),
             record: job,
-            cold: child(&work, "candidate-pgdata")?,
-            original: child(&work, "original-pgdata")?,
-            receipt: child(&work, "receipt.json")?,
+            cold: crate::common::child_in(admission, &work, "candidate-pgdata")?,
+            original: crate::common::child_in(admission, &work, "original-pgdata")?,
+            receipt: crate::common::child_in(admission, &work, "receipt.json")?,
             work,
             isolated,
             isolation_change: false,
@@ -287,7 +392,15 @@ impl Deployment {
             selected: String::new(),
             passwords: None,
             builder,
-            probes: Probes::new(&config.public_name)?,
+            probes: Probes::new(
+                admission,
+                &td_alloc::Budget::root_in(
+                    admission,
+                    crate::probes::SAMPLE_BYTES,
+                    crate::probes::SAMPLE_ALLOCATIONS,
+                )?,
+                &config.public_name,
+            )?,
             timers: Vec::new(),
             drops: Vec::new(),
             record_listeners: false,
@@ -303,15 +416,13 @@ impl Deployment {
 
     fn event(&mut self, message: &str) -> R<f64> {
         let stamp = now()?;
-        let mut entry = Vec::new();
-        td_alloc::push(&mut entry, stamp.into())?;
-        td_alloc::push(&mut entry, Json::Str(owned(message)?))?;
-        let Some(Json::Arr(events)) = self.record.get_mut("events") else {
-            return Err("receipt events missing".into());
-        };
-        td_alloc::push(events, Json::Arr(entry))?;
-        set(&mut self.record, "status", Json::Str(owned(message)?))?;
-        durable(&self.receipt, &self.record)?;
+        record_event(
+            &self.host.admission,
+            &self.receipt,
+            &mut self.record,
+            stamp,
+            message,
+        )?;
         writeln!(io::stdout().lock(), "{message}")?;
         Ok(stamp)
     }
@@ -331,8 +442,8 @@ impl Deployment {
     /// The permanent host settings every activation and PostgreSQL switch
     /// ensures: the readiness jobs and the journal's size bound.
     fn host_settings(&mut self) -> R<()> {
-        crate::readiness::prepare(&self.host)?;
-        let cap = crate::journald::ensure(&self.host)?;
+        crate::readiness::prepare(self.host)?;
+        let cap = crate::journald::ensure(self.host)?;
         set(
             &mut self.record,
             "journal_cap",
@@ -414,7 +525,7 @@ impl Deployment {
         if scoped {
             service_database::grant_sql(self.service_grants()?)?;
             let passwords = service_database::passwords(self.isolation_change)?;
-            isolation::provision(&self.host, &passwords)?;
+            isolation::provision(self.host, &passwords)?;
             self.passwords = Some(passwords);
             self.hba_file()?;
         }
@@ -536,7 +647,7 @@ impl Deployment {
     /// recorded in the receipt; a short filesystem refuses before the job
     /// writes anything ("Free space for copies").
     fn free_space(&mut self, job: space::Job, sizes: space::Sizes) -> R<()> {
-        let host = &self.host;
+        let host = self.host;
         let admission = &self.host.admission;
         let run = |args: &[&str]| -> R<(Option<i32>, String)> {
             let (program, rest) = args.split_first().ok_or("empty command")?;
@@ -633,11 +744,11 @@ impl Deployment {
             self.config(&self.candidate, &[], self.isolated)?;
         }
         if self.isolation_change {
-            isolation::transfer_clocks(&self.host, true)?;
+            isolation::transfer_clocks(self.host, true)?;
             self.dropins_started = true;
-            isolation::install(&self.host)?;
+            isolation::install(self.host)?;
             self.isolated = true;
-            isolation::verify(&self.host, false)?;
+            isolation::verify(self.host, false)?;
         }
         self.switch(&self.candidate)?;
         self.admit()?;
@@ -658,7 +769,7 @@ impl Deployment {
             self.previous == self.candidate && fs::canonicalize(ACTIVE)? == self.previous,
             "refreshing notifications keeps the live release",
         )?;
-        isolation::prepare_notifications(&self.host)?;
+        isolation::prepare_notifications(self.host)?;
         self.event("notifications refreshed")?;
         Ok(())
     }
@@ -761,7 +872,7 @@ fn reverse_identities(host: &mut impl SharedRollback) -> R<()> {
     result
 }
 
-impl SharedRollback for Deployment {
+impl SharedRollback for Deployment<'_> {
     fn qualify_previous(&mut self) -> R<()> {
         self.config(&self.previous, &[], false)
     }
@@ -770,8 +881,8 @@ impl SharedRollback for Deployment {
         self.fence(true, false)
     }
     fn select_shared(&mut self) -> R<()> {
-        isolation::transfer_clocks(&self.host, false)?;
-        isolation::rollback(&self.host)?;
+        isolation::transfer_clocks(self.host, false)?;
+        isolation::rollback(self.host)?;
         self.isolated = false;
         self.config(&self.previous, &[], false)?;
         self.switch(&self.previous)?;
@@ -783,7 +894,7 @@ impl SharedRollback for Deployment {
         Ok(())
     }
     fn restore_isolated(&mut self) -> R<()> {
-        isolation::install(&self.host)?;
+        isolation::install(self.host)?;
         self.isolated = true;
         self.config(&self.candidate, &[], true)?;
         self.switch(&self.candidate)?;
@@ -884,10 +995,41 @@ mod tests {
     fn retry_keeps_cutover_evidence() -> R<()> {
         let temp = td_fs::TempDir::new("deployment-retry")?;
         let path = temp.path().join("receipt.json");
-        let initial = td_json::parse(r#"{"isolation_change":true,"store_epoch":"old"}"#)?;
-        start_receipt(&path, &initial)?;
-        assert!(start_receipt(&path, &Json::Null).is_err());
+        let initial = td_json::parse(
+            r#"{"isolation_change":true,"store_epoch":"old","events":[],"status":"ready"}"#,
+        )?;
+        crate::tests::admitted(|admission| {
+            start_receipt(admission, &path, &initial).inspect_err(|_| assert!(!path.exists()))
+        });
+        assert!(start_receipt(&crate::tests::UNLIMITED, &path, &Json::Null).is_err());
         assert_eq!(read_json(&path, 4096)?, initial);
+        let mut record = initial.clone();
+        crate::tests::admitted(|admission| {
+            record_event(admission, &path, &mut record, 3.0, "opened")
+                .inspect_err(|_| assert_eq!(record, initial))
+        });
+        assert_eq!(record.get("status").and_then(Json::as_str), Some("opened"));
+        assert_eq!(
+            record
+                .get("events")
+                .and_then(Json::as_arr)
+                .map(<[Json]>::len),
+            Some(1)
+        );
+        assert_eq!(read_json(&path, 4096)?, record);
+        let blocked = temp.path().join("blocked");
+        fs::create_dir(&blocked)?;
+        let prior = record.clone();
+        assert!(record_event(
+            &crate::tests::UNLIMITED,
+            &blocked,
+            &mut record,
+            4.0,
+            "unpublished"
+        )
+        .is_err());
+        assert_eq!(record, prior);
+        assert_eq!(std::fs::read_dir(temp.path())?.count(), 2);
         Ok(())
     }
 

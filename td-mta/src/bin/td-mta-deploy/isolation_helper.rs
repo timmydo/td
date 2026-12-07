@@ -98,14 +98,7 @@ fn private_mode(m: &Metadata, uid: u32) -> bool {
 
 fn publish(admission: &Alloc, directory: &Path, name: &str, bytes: &[u8]) -> R<()> {
     let destination = child_in(admission, directory, name)?;
-    let mut nonce = [0; 16];
-    File::open("/dev/urandom")?.read_exact(&mut nonce)?;
-    let mut name = [0; 64];
-    let staged = td_alloc::format_into(
-        &mut name,
-        format_args!(".td-mta-pending-{:032x}", u128::from_be_bytes(nonce)),
-    )?;
-    let temporary = child_in(admission, directory, staged)?;
+    let temporary = crate::common::staged_path(admission, directory, ".td-mta-pending-")?;
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)

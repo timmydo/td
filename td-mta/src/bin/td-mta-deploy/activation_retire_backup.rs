@@ -296,13 +296,13 @@ fn property(host: &Host, path: &str, interface: &str, name: &str) -> Option<u64>
     unsigned(&reply)
 }
 
-impl Deployment {
+impl Deployment<'_> {
     /// The scheduled backup now: the directory its status job reads,
     /// which its backup job writes, judged as that status job judges it.
     pub(super) fn scheduled_backup(&self) -> R<Backup> {
         let (destination, age) =
-            status_command(&crate::readiness::exec_start(&self.host, STATUS_JOB)?)?;
-        let job = crate::readiness::exec_start(&self.host, BACKUP_JOB)?;
+            status_command(&crate::readiness::exec_start(self.host, STATUS_JOB)?)?;
+        let job = crate::readiness::exec_start(self.host, BACKUP_JOB)?;
         require(
             Path::new(backup_destination(&job)?) == destination,
             "td-mta-maint-backup.service writes another directory than td-mta-maint-backup-status.service reads",
@@ -332,13 +332,13 @@ impl Deployment {
             return result;
         }
         let start = property(
-            &self.host,
+            self.host,
             BACKUP_TIMER,
             "org.freedesktop.systemd1.Timer",
             "NextElapseUSecRealtime",
         );
         let timeout = property(
-            &self.host,
+            self.host,
             BACKUP_JOB,
             "org.freedesktop.systemd1.Service",
             "TimeoutStartUSec",

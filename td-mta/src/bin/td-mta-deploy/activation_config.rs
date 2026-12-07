@@ -362,13 +362,13 @@ pub(super) fn classify<'a>(
 }
 
 /// The host side of `Steps`.
-struct Live<'a> {
-    deployment: &'a mut Deployment,
+struct Live<'a, 'host> {
+    deployment: &'a mut Deployment<'host>,
     policy: Vec<u8>,
     restarted: Vec<String>,
 }
 
-impl Deployment {
+impl Deployment<'_> {
     pub(super) fn converge_config(&mut self) -> R<()> {
         let result = self
             .converge_preflight()
@@ -507,7 +507,7 @@ impl Deployment {
     }
 }
 
-impl Steps for Live<'_> {
+impl Steps for Live<'_, '_> {
     fn converge(&mut self, version: Option<&str>) -> R<Result<Report, Refusal>> {
         let d = &*self.deployment;
         let mut extra = Vec::new();
@@ -683,7 +683,11 @@ impl Steps for Live<'_> {
 
     fn retain(&mut self, key: &str, value: Json) -> R<()> {
         set(&mut self.deployment.record, key, value)?;
-        durable(&self.deployment.receipt, &self.deployment.record)
+        durable(
+            &self.deployment.host.admission,
+            &self.deployment.receipt,
+            &self.deployment.record,
+        )
     }
 
     fn event(&mut self, message: &str) -> R<()> {

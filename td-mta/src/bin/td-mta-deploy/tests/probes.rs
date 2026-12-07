@@ -9,6 +9,7 @@ use crate::tls_fixture::ServerPems;
 
 const FAKE_NOW: i64 = 1_800_000_000_000;
 const TEST_LIMIT: Duration = Duration::from_secs(6);
+static FIXTURE_ADMISSION: Alloc = Alloc::UNLIMITED;
 const NAME: &str = "mx.example.org";
 
 struct FixtureClock(RuntimeClock);
@@ -53,6 +54,7 @@ impl Fixture {
         let address = listener.local_addr()?;
         let public = TrustStore::public_roots()?;
         let client = Listener::new(
+            &FIXTURE_ADMISSION,
             protocol,
             address,
             if trusted { &self.roots } else { &public },
@@ -168,6 +170,7 @@ fn stalled_smtp_greeting_exhausts_the_probe_budget() -> R<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let f = Fixture::new()?;
     let client = Listener::new(
+        &FIXTURE_ADMISSION,
         TlsProtocol::Smtp,
         listener.local_addr()?,
         &f.roots,
@@ -185,4 +188,107 @@ fn stalled_smtp_greeting_exhausts_the_probe_budget() -> R<()> {
     )?;
     assert!(start.elapsed() < TEST_LIMIT);
     Ok(())
+}
+
+fn staged_probe(
+    admission: &Alloc,
+    name: &str,
+    _: &str,
+) -> R<impl Fn(Duration) -> R<()> + Send + 'static> {
+    let name = td_alloc::string_in(admission, name)?;
+    Ok(move |_| {
+        assert!(matches!(name.as_str(), "smtp" | "jmap"));
+        Ok(())
+    })
+}
+#[test]
+fn finite_setup_refuses_before_starting_a_partial_listener_set() -> R<()> {
+    for attempts in 0..3 {
+        let budget = Budget::new(SAMPLE_BYTES)?;
+        let admission = Alloc::new(attempts);
+        let result = Probes::new(&admission, &budget, NAME).and_then(|mut probes| {
+            let result = probes.start_with(false, staged_probe);
+            assert!(probes.threads.iter().all(Option::is_none));
+            assert_eq!(probes.samples()?.iter().count(), 0);
+            result
+        });
+        assert!(result.is_err_and(|e| crate::common::allocation_error(&*e)));
+        assert_eq!(budget.used(), Budget::metadata_bytes());
+    }
+    Ok(())
+}
+#[test]
+fn held_sample_bytes_refuse_before_workers_start_and_release_on_drop() -> R<()> {
+    let budget = Budget::with_reservation_limit(SAMPLE_BYTES, SAMPLE_ALLOCATIONS)?;
+    let admission = Alloc::new(64);
+    td_alloc::with_reservation_limit(0, || -> R<()> {
+        let mut probes = Probes::new(&admission, &budget, NAME)?;
+        let control = budget.used();
+        let mut ready = |_: &Alloc, name: &str, _: &str| {
+            let smtp = name == "smtp";
+            Ok(move |_: Duration| -> R<()> { require(smtp, "needs readiness") })
+        };
+        assert!(probes
+            .start_with(true, &mut ready)
+            .is_err_and(|e| e.to_string() == "needs readiness"));
+        assert_eq!(budget.used(), control);
+        let held =
+            budget.charge(budget.limit() - control - SAMPLE_LIMIT * size_of::<(f64, bool)>())?;
+        let pressure = budget.used();
+        let err = probes.start_with(false, staged_probe).unwrap_err();
+        assert_eq!(err.downcast_ref(), Some(&td_alloc::BudgetError::Limit));
+        assert_eq!(budget.used(), pressure);
+        assert!(probes.samples()?.iter().next().is_none());
+        assert!(probes.threads.iter().all(Option::is_none));
+        drop(held);
+        probes.start_with(false, staged_probe)?;
+        assert_eq!(probes.samples()?.iter().count(), PROBES.len());
+        assert!(probes.start_with(false, staged_probe).is_err());
+        drop(probes);
+        assert_eq!(budget.used(), Budget::metadata_bytes());
+        Ok(())
+    })
+}
+
+#[test]
+fn finite_probe_allocations_preserve_receipts_and_record_order() -> R<()> {
+    let tmp = td_fs::TempDir::new("probe-receipt-allowance")?;
+    let path = tmp.path().join("samples");
+    std::fs::write(&path, "prior")?;
+    td_alloc::with_reservation_limit(0, || -> R<()> {
+        for attempts in 0..3 {
+            let budget = Budget::with_reservation_limit(SAMPLE_BYTES, attempts)?;
+            let admission = Alloc::new(64);
+            let result = Probes::new(&admission, &budget, NAME)
+                .and_then(|mut probes| probes.start_with(false, staged_probe));
+            assert_eq!(
+                result.unwrap_err().downcast_ref(),
+                Some(&td_alloc::BudgetError::Allocation)
+            );
+            assert_eq!(budget.used(), Budget::metadata_bytes());
+        }
+        let budget = Budget::with_reservation_limit(SAMPLE_BYTES, 3)?;
+        let admission = Alloc::new(64);
+        let mut probes = Probes::new(&admission, &budget, NAME)?;
+        probes.start_with(false, staged_probe)?;
+        probes.stop();
+        for (i, row) in probes.records.data.lock().unwrap().iter_mut().enumerate() {
+            let row = row.as_mut().unwrap();
+            row.clear();
+            row.push_within_capacity((i as f64, true)).unwrap();
+            row.push_within_capacity((1.25, false)).unwrap();
+            row.push_within_capacity((f64::NAN, false)).unwrap();
+        }
+        crate::tests::admitted(|admission| {
+            probes.finish(admission, &path).inspect_err(|_| {
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "prior");
+                assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+            })
+        });
+        assert_eq!(
+            std::fs::read_to_string(path)?,
+            "{\"smtp\":[[0.0,true],[1.25,false],[null,false]],\"jmap\":[[1.0,true],[1.25,false],[null,false]]}\n"
+        );
+        Ok(())
+    })
 }

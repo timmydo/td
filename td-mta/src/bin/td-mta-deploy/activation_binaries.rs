@@ -806,7 +806,7 @@ pub(super) fn restore_step(new: Held, previous: Option<Held>) -> R<Restore> {
 /// The two drop-ins' paths.
 const DROPINS: &[&str] = &[BINARIES_DROPIN, BACKUP_DROPIN];
 
-impl Deployment {
+impl Deployment<'_> {
     pub(super) fn postgres_binaries(&mut self) -> R<()> {
         require(
             !Path::new(FENCE).try_exists()?,
@@ -823,12 +823,12 @@ impl Deployment {
         if !self.host.debian_tools()
             && self.host.tool("postgres")? == closure.postgres(&self.host.admission)?
         {
-            loader::check_loading(&self.host, &closure)?;
+            loader::check_loading(self.host, &closure)?;
             self.td_process(self.pid(PG)?, &closure)?;
             // A switch before the backup followed the server converges here.
             let backup = self.backup_dropin(&closure, true)?;
             let placed = files::present(&backup)?;
-            files::install(&self.host, std::slice::from_ref(&backup))?;
+            files::install(self.host, std::slice::from_ref(&backup))?;
             // Also after a run that placed the file and died before reloading.
             self.host
                 .run(self.host.cmd("systemctl").arg("daemon-reload"))?;
@@ -852,7 +852,7 @@ impl Deployment {
             self.event("already on the td-built PostgreSQL")?;
             return Ok(());
         }
-        let source = Source::of(&self.host)?;
+        let source = Source::of(self.host)?;
         let minor = self.live_server(&source)?;
         require(
             minor == closure.live && source.name() == launcher_source(&self.record)?,
@@ -919,7 +919,7 @@ impl Deployment {
     /// A switch made before the backup followed the server has none for
     /// the backup job.
     fn source_settings(&self, source: &Source) -> R<Vec<Setting>> {
-        let property = crate::readiness::exec_start(&self.host, PG_BUS)?;
+        let property = crate::readiness::exec_start(self.host, PG_BUS)?;
         let program = source.postgres()?;
         let args = server_arguments(&property, program.to_str().ok_or("server path")?)?;
         let mut settings = Vec::new();
@@ -946,7 +946,7 @@ impl Deployment {
             switch.previous_at(Path::new(BACKUP_DROPIN)).is_none(),
         )?;
         self.event("installing the td-built PostgreSQL closure")?;
-        let placed = store::install(&self.host, &self.work, closure)?;
+        let placed = store::install(self.host, &self.work, closure)?;
         set(&mut self.record, "postgres_store", placed)?;
         let bin = closure.bin(&self.host.admission)?;
         for program in PROGRAMS {
@@ -955,7 +955,7 @@ impl Deployment {
                 &crate::common::child_in(&self.host.admission, &bin, program)?,
             )?;
         }
-        loader::check_loading(&self.host, closure)?;
+        loader::check_loading(self.host, closure)?;
         // From here the controller's own PostgreSQL clients are td's.
         self.host.select_tools(Some(bin));
         let banner = self.host.out(
@@ -989,12 +989,12 @@ impl Deployment {
             }
         }
         let uid = fs::metadata(PGDATA)?.uid();
-        let gid = isolation::db_group(&self.host)?;
+        let gid = isolation::db_group(self.host)?;
         self.prepare_fence(true, false)?;
         self.fence(false, false)?;
         // The included file fences a restart from here on.
         self.socket_fence = true;
-        LiveSocket(&self.host).write_file()?;
+        LiveSocket(self.host).write_file()?;
         // Recorded first: a rollback removes what of them is in place,
         // a leftover backup drop-in this run adopted included.
         switch.dropin = Some(setting);
@@ -1015,7 +1015,7 @@ impl Deployment {
         for new in switch.dropin.iter().chain(&switch.backup) {
             match switch.previous_at(&new.path) {
                 Some(previous) => files::replace(&self.host.admission, previous, new)?,
-                None => files::install(&self.host, std::slice::from_ref(new))?,
+                None => files::install(self.host, std::slice::from_ref(new))?,
             }
         }
         let setting = switch.dropin.as_ref().ok_or("missing binaries drop-in")?;
@@ -1107,7 +1107,7 @@ impl Deployment {
         self.check_source()?;
         self.socket_preflight()?;
         self.host_settings()?;
-        let source = Source::of(&self.host)?;
+        let source = Source::of(self.host)?;
         if matches!(source, Source::Debian) {
             require(launcher.as_str() == DEBIAN_SOURCE, LIVE_CHANGED_BACK)?;
             self.live_server(&source)?;
@@ -1144,11 +1144,11 @@ impl Deployment {
 
     fn debian_cutover(&mut self, target: u32, switch: &mut Switch) -> R<()> {
         let uid = fs::metadata(PGDATA)?.uid();
-        let gid = isolation::db_group(&self.host)?;
+        let gid = isolation::db_group(self.host)?;
         self.prepare_fence(true, false)?;
         self.fence(false, false)?;
         self.socket_fence = true;
-        LiveSocket(&self.host).write_file()?;
+        LiveSocket(self.host).write_file()?;
         switch.stopped = true;
         self.host
             .run(self.host.cmd("systemctl").args(["stop", PG]))?;
@@ -1169,7 +1169,7 @@ impl Deployment {
             .run(self.host.cmd("systemctl").arg("daemon-reload"))?;
         // The unit's own command and the backup job's own tools again.
         let debian = child(Path::new(DEBIAN_TOOLS), "postgres")?;
-        let property = crate::readiness::exec_start(&self.host, PG_BUS)?;
+        let property = crate::readiness::exec_start(self.host, PG_BUS)?;
         server_arguments(&property, debian.to_str().ok_or("Debian path")?)?;
         require(
             !self.show_backup("Environment")?.contains(STORE),
@@ -1287,9 +1287,9 @@ impl Deployment {
             )?;
             let ns = copy.hold(d, "binaries", &[])?;
             d.qualify_trial(&ns)?;
-            d.td_process(copy.trial_pid(&d.host)?, closure)?;
+            d.td_process(copy.trial_pid(d.host)?, closure)?;
             let short = Duration::from_secs(40);
-            let host = &d.host;
+            let host = d.host;
             require(
                 trial_cluster(&copy.superuser(host, "td_mta", TRIAL_CLUSTER, short)?)?
                     == closure.minor,
@@ -1419,7 +1419,7 @@ impl Deployment {
             show.args(["-p", property]);
         }
         unit_state(&self.host.out(&mut show)?)?;
-        let property = crate::readiness::exec_start(&self.host, PG_BUS)?;
+        let property = crate::readiness::exec_start(self.host, PG_BUS)?;
         let source = source.postgres()?;
         let args = server_arguments(&property, source.to_str().ok_or("server path")?)?;
         let program = closure.postgres(&self.host.admission)?;
@@ -1487,7 +1487,7 @@ impl Deployment {
     /// The live server is the selected td one, mapping only its closure,
     /// and the scheduled backup runs its tools.
     pub(super) fn td_in_use(&mut self) -> R<()> {
-        let source = Source::of(&self.host)?;
+        let source = Source::of(self.host)?;
         require(
             !matches!(source, Source::Debian),
             "the Debian server is selected",
@@ -1520,7 +1520,7 @@ impl Deployment {
 
     // systemd's reloaded unit runs exactly what the drop-in says.
     fn check_unit(&self, closure: &Closure, text: &str) -> R<()> {
-        let property = crate::readiness::exec_start(&self.host, PG_BUS)?;
+        let property = crate::readiness::exec_start(self.host, PG_BUS)?;
         let program = closure.postgres(&self.host.admission)?;
         let program = program.to_str().ok_or("store path")?;
         require(
@@ -1569,7 +1569,7 @@ impl Deployment {
     pub(super) fn recover_switch(&mut self, receipt: &Json) -> R<()> {
         let source = Source::named(&self.host.admission, field(receipt, "postgres_source")?)?;
         // The unit's arguments, whichever server systemd has loaded.
-        let property = crate::readiness::exec_start(&self.host, PG_BUS)?;
+        let property = crate::readiness::exec_start(self.host, PG_BUS)?;
         let mut args = None;
         let mut programs = Vec::new();
         td_alloc::push(&mut programs, source.postgres()?)?;
@@ -1672,7 +1672,7 @@ impl Deployment {
                         files::replace(&self.host.admission, new, previous)?
                     }
                     (Restore::PutBack, _, Some(previous)) => {
-                        files::install(&self.host, std::slice::from_ref(previous))?
+                        files::install(self.host, std::slice::from_ref(previous))?
                     }
                     _ => (),
                 }
@@ -1701,7 +1701,7 @@ impl Deployment {
         }
         self.host.select_tools(switch.source.tools()?);
         if self.socket_fence {
-            open_socket(&mut LiveSocket(&self.host))?;
+            open_socket(&mut LiveSocket(self.host))?;
             self.socket_fence = false;
         }
         // A recovery starts without the switch's journal identity, which

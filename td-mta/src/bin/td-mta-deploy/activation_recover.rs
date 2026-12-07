@@ -339,7 +339,7 @@ fn timers(record: &Json) -> R<Vec<String>> {
     Ok(out)
 }
 
-impl Deployment {
+impl Deployment<'_> {
     pub(super) fn recover(&mut self) -> R<()> {
         let fence = match td_fs::read_bounded(Path::new(FENCE), 4096) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -468,7 +468,7 @@ impl Deployment {
         // deployment fence: reopened only over the production primary.
         if Path::new(PG_FENCE).try_exists()? {
             self.check_source()?;
-            open_socket(&mut LiveSocket(&self.host))?;
+            open_socket(&mut LiveSocket(self.host))?;
             self.event("database socket reopened")?;
         }
         self.healthy(&fs::canonicalize(ACTIVE)?)?;
@@ -560,13 +560,13 @@ impl Deployment {
         self.check_source()?;
         if receipt.get("isolation_change").and_then(Json::as_bool) == Some(true) {
             // The job began on shared identities: what is installed is its.
-            isolation::rollback(&self.host)?;
+            isolation::rollback(self.host)?;
             self.isolated = false;
         }
         self.switch(&self.previous)?;
         // Only root reaches a fenced socket; the logins below need it open.
         if self.socket_fence {
-            open_socket(&mut LiveSocket(&self.host))?;
+            open_socket(&mut LiveSocket(self.host))?;
             self.socket_fence = false;
         }
         self.journal_identity()?;
@@ -613,8 +613,8 @@ impl Deployment {
             "the primary is not the one the job fenced",
         )?;
         self.config(&self.previous, &[], false)?;
-        isolation::transfer_clocks(&self.host, false)?;
-        isolation::rollback(&self.host)?;
+        isolation::transfer_clocks(self.host, false)?;
+        isolation::rollback(self.host)?;
         self.isolated = false;
         self.switch(&self.previous)?;
         self.admit()?;

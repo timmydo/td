@@ -298,7 +298,7 @@ pub(super) fn tree_kept(
     Ok((true, None))
 }
 
-impl Deployment {
+impl Deployment<'_> {
     pub(super) fn retire_rollback(&mut self) -> R<()> {
         preflight(
             &self.record,
