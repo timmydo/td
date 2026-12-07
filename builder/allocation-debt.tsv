@@ -854,10 +854,10 @@ td-agent/src/egress.rs	allocating-conversion	8
 td-agent/src/egress.rs	allocation-macro	12
 td-agent/src/egress.rs	heap-owner	4
 td-agent/src/egress.rs	unchecked-growth-or-clone	15
-td-agent/src/files.rs	allocating-conversion	29
-td-agent/src/files.rs	allocation-macro	69
+td-agent/src/files.rs	allocating-conversion	18
+td-agent/src/files.rs	allocation-macro	27
 td-agent/src/files.rs	heap-owner	2
-td-agent/src/files.rs	unchecked-growth-or-clone	34
+td-agent/src/files.rs	unchecked-growth-or-clone	23
 td-agent/src/git.rs	allocating-conversion	68
 td-agent/src/git.rs	allocation-macro	107
 td-agent/src/git.rs	unchecked-growth-or-clone	41
@@ -903,9 +903,9 @@ td-agent/src/output.rs	allocating-constructor	1
 td-agent/src/output.rs	allocating-conversion	6
 td-agent/src/output.rs	allocation-macro	13
 td-agent/src/output.rs	unchecked-growth-or-clone	2
-td-agent/src/patch.rs	allocating-conversion	16
-td-agent/src/patch.rs	allocation-macro	18
-td-agent/src/patch.rs	unchecked-growth-or-clone	18
+td-agent/src/patch.rs	allocating-conversion	10
+td-agent/src/patch.rs	allocation-macro	13
+td-agent/src/patch.rs	unchecked-growth-or-clone	15
 td-agent/src/peer.rs	allocating-conversion	7
 td-agent/src/peer.rs	allocation-macro	6
 td-agent/src/peer.rs	heap-owner	2

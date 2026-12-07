@@ -558,6 +558,7 @@ fn act(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(&[u8]),
 ) -> Result<Done, String> {
+    let admission = td_alloc::Alloc::UNLIMITED;
     match call {
         Call::Read {
             path,
@@ -579,7 +580,7 @@ fn act(
             expected,
         } => {
             let at = config.path(path, "path")?;
-            let written = files::write(&at, content, expected.as_deref())?;
+            let written = files::write(&admission, &at, content, expected.as_deref())?;
             let verb = if written.created {
                 "created"
             } else {
@@ -600,7 +601,7 @@ fn act(
             expected,
         } => {
             let at = config.path(path, "path")?;
-            let edited = files::edit(&at, old, new, *all, expected.as_deref())?;
+            let edited = files::edit(&admission, &at, old, new, *all, expected.as_deref())?;
             let places = if edited.replaced == 1 {
                 "1 place".to_string()
             } else {
@@ -615,7 +616,7 @@ fn act(
         }
         Call::Patch { patch, expected } => {
             let parsed = crate::patch::parse(patch)?;
-            let patched = files::patch(&parsed, expected, &|path| {
+            let patched = files::patch(&admission, &parsed, expected, &|path| {
                 config.path(path, "a patch's path")
             })?;
             Ok(Done {

@@ -314,62 +314,100 @@ fn named(path: &str, at: usize) -> Result<String, String> {
 }
 
 /// The text of a file `lines` adds: each line ended by a newline.
-pub fn added(lines: &[String]) -> String {
-    let mut text = String::new();
-    for line in lines {
-        text.push_str(line);
-        text.push('\n');
-    }
-    text
+pub fn added(admission: &td_alloc::Alloc, lines: &[String]) -> Result<String, String> {
+    join_lines(admission, lines, "\n", true)
 }
 
-/// Where in `lines`, from `cursor` on, `wanted` appears, each place.
-fn places(lines: &[String], cursor: usize, wanted: &[String], end: bool) -> Vec<usize> {
+fn join_lines(
+    admission: &td_alloc::Alloc,
+    lines: &[impl AsRef<str>],
+    newline: &str,
+    ends_newline: bool,
+) -> Result<String, String> {
+    let separators = lines.len().saturating_sub(usize::from(!ends_newline));
+    let initial = separators
+        .checked_mul(newline.len())
+        .ok_or_else(String::new)?;
+    let length = lines
+        .iter()
+        .try_fold(initial, |total, line| {
+            total.checked_add(line.as_ref().len())
+        })
+        .ok_or_else(String::new)?;
+    let mut text = String::new();
+    td_alloc::reserve_string_in(admission, &mut text, length).map_err(|_| String::new())?;
+    for (i, line) in lines.iter().enumerate() {
+        if i != 0 {
+            td_alloc::push_str_in(admission, &mut text, newline).map_err(|_| String::new())?;
+        }
+        td_alloc::push_str_in(admission, &mut text, line.as_ref()).map_err(|_| String::new())?;
+    }
+    if separators != 0 && ends_newline {
+        td_alloc::push_str_in(admission, &mut text, newline).map_err(|_| String::new())?;
+    }
+    Ok(text)
+}
+
+/// Number of matches and first index, meaningful for a unique match.
+fn places(lines: &[&str], cursor: usize, wanted: &[String], end: bool) -> (usize, usize) {
     let rest = lines.get(cursor..).unwrap_or(&[]);
-    rest.windows(wanted.len().max(1))
+    let mut found = rest
+        .windows(wanted.len().max(1))
         .enumerate()
         .filter(|(_, window)| *window == wanted)
         .map(|(at, _)| cursor.saturating_add(at))
-        .filter(|at| !end || at.saturating_add(wanted.len()) == lines.len())
-        .collect()
+        .filter(|at| !end || at.saturating_add(wanted.len()) == lines.len());
+    match found.next() {
+        Some(first) => (1 + found.count(), first),
+        None => (0, 0),
+    }
 }
 
 /// `text` with `hunks` applied in order, or which hunk did not match and
 /// why. A file whose every line ends `\r\n` is matched without the `\r`
 /// and keeps it; whether the file ends with a newline is kept.
-pub fn apply(path: &str, text: &str, hunks: &[Hunk]) -> Result<String, String> {
-    let crlf = text.contains("\r\n") && !text.replace("\r\n", "").contains('\n');
-    let plain = if crlf {
-        text.replace("\r\n", "\n")
-    } else {
-        text.to_string()
-    };
-    let ends_newline = plain.is_empty() || plain.ends_with('\n');
-    // Split on `\n` alone: `str::lines` would drop a lone `\r`.
-    let body = plain.strip_suffix('\n').unwrap_or(&plain);
-    let mut lines: Vec<String> = if plain.is_empty() {
-        Vec::new()
-    } else {
-        body.split('\n').map(str::to_string).collect()
-    };
+pub fn apply(
+    admission: &td_alloc::Alloc,
+    path: &str,
+    text: &str,
+    hunks: &[Hunk],
+) -> Result<String, String> {
+    let crlf = text.contains("\r\n")
+        && text
+            .split_inclusive('\n')
+            .filter(|line| line.ends_with('\n'))
+            .all(|line| line.ends_with("\r\n"));
+    let newline = if crlf { "\r\n" } else { "\n" };
+    let ends_newline = text.is_empty() || text.ends_with('\n');
+    let rows = || text.split_inclusive('\n');
+    let mut lines =
+        td_alloc::with_capacity_in(admission, rows().count()).map_err(|_| String::new())?;
+    for line in rows() {
+        td_alloc::push_in(
+            admission,
+            &mut lines,
+            line.strip_suffix(newline).unwrap_or(line),
+        )
+        .map_err(|_| String::new())?;
+    }
     let mut cursor = 0usize;
     for (index, hunk) in hunks.iter().enumerate() {
         let which = index.saturating_add(1);
         for header in &hunk.headers {
             let found = places(&lines, cursor, std::slice::from_ref(header), false);
-            match found.as_slice() {
-                [at] => cursor = at.saturating_add(1),
-                [] => {
-                    return Err(format!(
+            match found {
+                (1, at) => cursor = at.saturating_add(1),
+                (0, _) => {
+                    return Err(td_alloc::format_in(admission, format_args!(
                         "{path}: hunk {which}'s @@ line {header:?} is not in the file after the hunk before it{}; read the file again",
                         whitespace_hint(&lines, cursor, std::slice::from_ref(header))
-                    ))
+                    )).unwrap_or_default())
                 }
                 _ => {
-                    return Err(format!(
+                    return Err(td_alloc::format_in(admission, format_args!(
                         "{path}: hunk {which}'s @@ line {header:?} appears {} times after the hunk before it; name a line that appears once",
-                        found.len()
-                    ))
+                        found.0
+                    )).unwrap_or_default())
                 }
             }
         }
@@ -388,7 +426,7 @@ pub fn apply(path: &str, text: &str, hunks: &[Hunk]) -> Result<String, String> {
             let mut found = places(&lines, cursor, old, hunk.end);
             // A blank line ending a hunk is often a separator, not
             // context: tried again without it, as Codex does.
-            while found.is_empty()
+            while found.0 == 0
                 && old.last().is_some_and(String::is_empty)
                 && new.last().is_some_and(String::is_empty)
             {
@@ -399,43 +437,44 @@ pub fn apply(path: &str, text: &str, hunks: &[Hunk]) -> Result<String, String> {
                 }
                 found = places(&lines, cursor, old, hunk.end);
             }
-            match found.as_slice() {
-                [at] => (*at, old, new),
-                [] => {
+            match found {
+                (1, at) => (at, old, new),
+                (0, _) => {
                     let first = hunk.old.first().map(String::as_str).unwrap_or("");
-                    return Err(format!(
+                    return Err(td_alloc::format_in(admission, format_args!(
                         "{path}: hunk {which}'s lines were not found{} after the hunk before it (it expects {} line(s), from {first:?}){}; read the file again and give its lines exactly",
                         if hunk.end { " at the end of the file" } else { "" },
                         hunk.old.len(),
                         whitespace_hint(&lines, cursor, &hunk.old)
-                    ));
+                    )).unwrap_or_default());
                 }
                 _ => {
-                    return Err(format!(
+                    return Err(td_alloc::format_in(admission, format_args!(
                         "{path}: hunk {which}'s lines appear {} times after the hunk before it; give more context or an @@ line",
-                        found.len()
-                    ))
+                        found.0
+                    )).unwrap_or_default())
                 }
             }
         };
         let end = at.saturating_add(old.len());
         if end > lines.len() {
-            return Err(format!("{path}: hunk {which} runs past the file's end"));
+            return Err(td_alloc::format_in(
+                admission,
+                format_args!("{path}: hunk {which} runs past the file's end"),
+            )
+            .unwrap_or_default());
         }
-        lines.splice(at..end, new.iter().cloned());
+        td_alloc::reserve_vec(admission, &mut lines, new.len().saturating_sub(old.len()))
+            .map_err(|_| String::new())?;
+        lines.splice(at..end, new.iter().map(String::as_str));
         cursor = at.saturating_add(new.len());
     }
-    let newline = if crlf { "\r\n" } else { "\n" };
-    let mut out = lines.join(newline);
-    if !lines.is_empty() && ends_newline {
-        out.push_str(newline);
-    }
-    Ok(out)
+    join_lines(admission, &lines, newline, ends_newline)
 }
 
 /// Says when `wanted` would be in `lines` from `cursor` on but for each
 /// line's leading and trailing whitespace, which must match exactly.
-fn whitespace_hint(lines: &[String], cursor: usize, wanted: &[String]) -> &'static str {
+fn whitespace_hint(lines: &[&str], cursor: usize, wanted: &[String]) -> &'static str {
     let rest = lines.get(cursor..).unwrap_or(&[]);
     let close = rest.windows(wanted.len().max(1)).any(|window| {
         window.len() == wanted.len()
@@ -455,6 +494,13 @@ fn whitespace_hint(lines: &[String], cursor: usize, wanted: &[String]) -> &'stat
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
     use super::*;
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+    fn apply(path: &str, text: &str, hunks: &[Hunk]) -> Result<String, String> {
+        super::apply(&UNLIMITED, path, text, hunks)
+    }
+    fn added(lines: &[String]) -> String {
+        super::added(&UNLIMITED, lines).unwrap()
+    }
 
     fn hunks(patch: &str) -> Vec<Hunk> {
         match parse(patch).unwrap().ops.remove(0) {

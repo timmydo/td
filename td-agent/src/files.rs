@@ -159,7 +159,8 @@ pub fn absolute(path: &str, name: &str, roots: &[PathBuf]) -> Result<PathBuf, St
 /// The digest of a whole regular file, read in pieces.
 pub fn digest_file(path: &Path) -> Result<String, String> {
     let shown = path.display().to_string();
-    let (mut file, _) = open_regular(path, &shown, "the digest")?;
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let (mut file, _) = open_regular(&admission, path, &shown, "the digest")?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
@@ -181,20 +182,26 @@ pub fn digest(bytes: &[u8]) -> String {
 }
 
 /// What `path` is, as the tools refuse it: missing, or a directory.
-fn regular(path: &Path, shown: &str, verb: &str) -> Result<fs::Metadata, String> {
+fn regular(
+    admission: &td_alloc::Alloc,
+    path: &Path,
+    shown: &str,
+    verb: &str,
+) -> Result<fs::Metadata, String> {
+    let failure = |args: std::fmt::Arguments<'_>| crate::workspace_slot::error_in(admission, args);
     let meta = fs::metadata(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => format!("{shown} does not exist"),
-        _ => format!("{shown}: {e}"),
+        std::io::ErrorKind::NotFound => failure(format_args!("{shown} does not exist")),
+        _ => failure(format_args!("{shown}: {e}")),
     })?;
     if meta.is_dir() {
-        return Err(format!(
+        return Err(failure(format_args!(
             "{shown} is a directory; {verb} takes a file, and glob lists a directory"
-        ));
+        )));
     }
     if !meta.is_file() {
-        return Err(format!(
+        return Err(failure(format_args!(
             "{shown} is not a regular file (a device, FIFO or socket); {verb} takes a regular file"
-        ));
+        )));
     }
     Ok(meta)
 }
@@ -202,18 +209,26 @@ fn regular(path: &Path, shown: &str, verb: &str) -> Result<fs::Metadata, String>
 /// Opens a regular file to read: without waiting on a FIFO, and refused
 /// when what was opened is not a regular file, whatever `path` was when
 /// it was looked at, since a device or FIFO may never end.
-fn open_regular(path: &Path, shown: &str, verb: &str) -> Result<(File, fs::Metadata), String> {
-    regular(path, shown, verb)?;
+fn open_regular(
+    admission: &td_alloc::Alloc,
+    path: &Path,
+    shown: &str,
+    verb: &str,
+) -> Result<(File, fs::Metadata), String> {
+    let failure = |args: std::fmt::Arguments<'_>| crate::workspace_slot::error_in(admission, args);
+    regular(admission, path, shown, verb)?;
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(O_NONBLOCK)
         .open(path)
-        .map_err(|e| format!("{shown}: {e}"))?;
-    let meta = file.metadata().map_err(|e| format!("{shown}: {e}"))?;
+        .map_err(|e| failure(format_args!("{shown}: {e}")))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| failure(format_args!("{shown}: {e}")))?;
     if !meta.is_file() {
-        return Err(format!(
+        return Err(failure(format_args!(
             "{shown} is not a regular file (a device, FIFO or socket); {verb} takes a regular file"
-        ));
+        )));
     }
     Ok((file, meta))
 }
@@ -229,7 +244,8 @@ pub fn read(
     cancel: &AtomicBool,
 ) -> Result<View, String> {
     let shown = path.display().to_string();
-    let (mut file, meta) = open_regular(path, &shown, "read_file")?;
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let (mut file, meta) = open_regular(&admission, path, &shown, "read_file")?;
     let first = offset.unwrap_or(1).max(1);
     let limit = limit.unwrap_or(MAX_LINES).clamp(1, MAX_LINES);
     let end = first.saturating_add(limit);
@@ -384,21 +400,95 @@ fn numbered(number: u64, kept: &[u8], mut over: u64, cr: bool) -> (String, bool,
 /// The refusal of a replacement whose digest does not match: `expected`
 /// is the digest of this conversation's last read or write of the file,
 /// and `now` the digest it has.
-fn unchanged(shown: &str, now: &str, expected: Option<&str>) -> Result<(), String> {
+fn unchanged(
+    admission: &td_alloc::Alloc,
+    shown: &str,
+    now: &[u8; 32],
+    expected: Option<&str>,
+) -> Result<(), String> {
+    let failure = |args: std::fmt::Arguments<'_>| crate::workspace_slot::error_in(admission, args);
     match expected {
-        None => Err(format!(
+        None => Err(failure(format_args!(
             "{shown} exists and this conversation has not read it; read it with read_file before replacing or editing it"
-        )),
-        Some(expected) if expected != now => Err(format!(
+        ))),
+        Some(expected) if expected.len()!=64 || !expected.as_bytes().as_chunks::<2>().0.iter().zip(now).all(|(pair, byte)| pair.iter().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(b)) && std::str::from_utf8(pair).ok().and_then(|s|u8::from_str_radix(s,16).ok())==Some(*byte)) => Err(failure(format_args!(
             "{shown} changed since this conversation last read it; read it again with read_file"
-        )),
+        ))),
         Some(_) => Ok(()),
     }
 }
 
+fn shown_path<'a>(
+    admission: &td_alloc::Alloc,
+    path: &'a Path,
+) -> Result<std::borrow::Cow<'a, str>, String> {
+    if let Some(text) = path.to_str() {
+        return Ok(std::borrow::Cow::Borrowed(text));
+    }
+    td_alloc::format_in(admission, format_args!("{}", path.display()))
+        .map(std::borrow::Cow::Owned)
+        .map_err(|_| String::new())
+}
+
+fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(bytes);
+    hash.finalize()
+}
+
+fn hash_text(admission: &td_alloc::Alloc, bytes: &[u8]) -> Result<String, String> {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    td_alloc::reserve_string_in(admission, &mut text, 64).map_err(|_| String::new())?;
+    for byte in hash_bytes(bytes) {
+        write!(&mut text, "{byte:02x}").map_err(|_| String::new())?;
+    }
+    Ok(text)
+}
+
+fn present_hash(admission: &td_alloc::Alloc, path: &Path, shown: &str) -> Result<[u8; 32], String> {
+    let (file, _) = open_regular(admission, path, shown, "the digest")?;
+    crate::sha256::reader_digest(file)
+        .map_err(|e| crate::workspace_slot::error_in(admission, format_args!("{shown}: {e}")))
+}
+
+fn diagnostic_space(
+    admission: &td_alloc::Alloc,
+    path_bytes: usize,
+    completed: usize,
+) -> Result<String, String> {
+    let mut text = String::new();
+    // An editor failure can quote its canonical temporary path even when the
+    // tool's path is a short symlink. Rust's debug escapes take up to six
+    // bytes per input byte. Linux pathname syscalls take at most 4096 bytes.
+    let room = path_bytes
+        .saturating_mul(3)
+        .saturating_add(6 * 4096 + 512)
+        .saturating_add(completed);
+    td_alloc::reserve_string_in(admission, &mut text, room).map_err(|_| String::new())?;
+    Ok(text)
+}
+
+fn mutation_error(
+    admission: &td_alloc::Alloc,
+    space: &mut String,
+    args: std::fmt::Arguments<'_>,
+) -> String {
+    space.clear();
+    if td_alloc::write_fmt_in(admission, space, args).is_err() {
+        space.clear();
+        space.push_str(
+            "file operation failed; verify the destination and temporary files before retrying",
+        );
+    }
+    std::mem::take(space)
+}
+
 fn put(
+    space: &mut String,
+    admission: &td_alloc::Alloc,
     path: &Path,
-    shown: &str,
+    shown: &impl std::fmt::Display,
     bytes: &[u8],
     observed: Option<&fs::Metadata>,
 ) -> Result<(), String> {
@@ -408,106 +498,187 @@ fn put(
         }
         None => td_editor::files::create_workspace_file(path, bytes),
     };
-    result.map_err(|e| td_alloc::format(format_args!("{shown}: {e}")).unwrap_or_default())
+    result.map_err(|e| mutation_error(admission, space, format_args!("{shown}: {e}")))
 }
 
 /// `write_file`: creates `path`, with its missing directories, or replaces
 /// it when `expected` is the digest it has now (§12).
-pub fn write(path: &Path, content: &str, expected: Option<&str>) -> Result<Written, String> {
-    let shown = path.display().to_string();
+pub fn write(
+    admission: &td_alloc::Alloc,
+    path: &Path,
+    content: &str,
+    expected: Option<&str>,
+) -> Result<Written, String> {
+    let failure = |args: std::fmt::Arguments<'_>| crate::workspace_slot::error_in(admission, args);
+    let shown = shown_path(admission, path)?;
     let _held = MUTATIONS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let observed = match fs::metadata(path) {
         Ok(meta) if meta.is_dir() => {
-            return Err(format!("{shown} is a directory; write_file writes a file"))
+            return Err(failure(format_args!(
+                "{shown} is a directory; write_file writes a file"
+            )))
         }
         Ok(meta) => {
-            let now = digest_file(path)?;
-            unchanged(&shown, &now, expected)?;
+            let now = present_hash(admission, path, &shown)?;
+            unchanged(admission, &shown, &now, expected)?;
             Some(meta)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if fs::symlink_metadata(path).is_ok() {
-                return Err(format!(
+                return Err(failure(format_args!(
                     "{shown} is a symbolic link to nothing; write to the path it names, or remove the link"
-                ));
-            }
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+                )));
             }
             None
         }
-        Err(e) => return Err(format!("{shown}: {e}")),
+        Err(e) => return Err(failure(format_args!("{shown}: {e}"))),
     };
-    put(path, &shown, content.as_bytes(), observed.as_ref())?;
+    let result_hash = hash_text(admission, content.as_bytes())?;
+    let mut space = diagnostic_space(admission, path.as_os_str().len(), 0)?;
+    if observed.is_none() {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                mutation_error(
+                    admission,
+                    &mut space,
+                    format_args!("{}: {e}", parent.display()),
+                )
+            })?;
+        }
+    }
+    put(
+        &mut space,
+        admission,
+        path,
+        &shown,
+        content.as_bytes(),
+        observed.as_ref(),
+    )?;
     Ok(Written {
-        digest: digest(content.as_bytes()),
+        digest: result_hash,
         created: observed.is_none(),
         replaced: 1,
         bytes: content.len() as u64,
     })
 }
 
+fn read_edit_bytes(
+    admission: &td_alloc::Alloc,
+    file: File,
+    meta: &fs::Metadata,
+    shown: &str,
+) -> Result<Vec<u8>, String> {
+    let mut file = file.take(MAX_EDIT_BYTES.saturating_add(1));
+    let capacity = usize::try_from(meta.len().min(MAX_EDIT_BYTES.saturating_add(1)))
+        .map_err(|_| String::new())?;
+    let mut bytes = td_alloc::with_capacity_in(admission, capacity).map_err(|_| String::new())?;
+    let mut chunk = [0; 8192];
+    loop {
+        let count = match file.read(&mut chunk) {
+            Ok(0) => return Ok(bytes),
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(
+                    td_alloc::format_in(admission, format_args!("{shown}: {error}"))
+                        .unwrap_or_default(),
+                )
+            }
+        };
+        td_alloc::extend_from_slice_in(
+            admission,
+            &mut bytes,
+            chunk.get(..count).ok_or_else(String::new)?,
+        )
+        .map_err(|_| String::new())?;
+    }
+}
+
 /// `edit_file`: replaces `old` with `new` in `path`, which must hold it
 /// exactly once, or at least once with `all` (§12). No fuzzy matching.
 pub fn edit(
+    admission: &td_alloc::Alloc,
     path: &Path,
     old: &str,
     new: &str,
     all: bool,
     expected: Option<&str>,
 ) -> Result<Written, String> {
-    let shown = path.display().to_string();
+    let failure = |args: std::fmt::Arguments<'_>| crate::workspace_slot::error_in(admission, args);
+    let shown = shown_path(admission, path)?;
     if old.is_empty() {
-        return Err(
-            "`old_string` is empty; give the exact text to replace, or create the file with write_file"
-                .into(),
-        );
+        return Err(failure(format_args!("`old_string` is empty; give the exact text to replace, or create the file with write_file")));
     }
     if old == new {
-        return Err("`old_string` and `new_string` are the same; nothing would change".into());
+        return Err(failure(format_args!(
+            "`old_string` and `new_string` are the same; nothing would change"
+        )));
     }
     let _held = MUTATIONS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (file, meta) = open_regular(path, &shown, "edit_file")?;
+    let (file, meta) = open_regular(admission, path, &shown, "edit_file")?;
     let too_big = |bytes: u64| {
-        format!("{shown} is {bytes} bytes, past edit_file's {MAX_EDIT_BYTES}; change it with sed")
+        failure(format_args!(
+            "{shown} is {bytes} bytes, past edit_file's {MAX_EDIT_BYTES}; change it with sed"
+        ))
     };
     if meta.len() > MAX_EDIT_BYTES {
         return Err(too_big(meta.len()));
     }
     // Bounded by what is read, not by the length looked at first.
-    let mut bytes = Vec::new();
-    file.take(MAX_EDIT_BYTES.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("{shown}: {e}"))?;
+    let bytes = read_edit_bytes(admission, file, &meta, &shown)?;
     if bytes.len() as u64 > MAX_EDIT_BYTES {
         return Err(too_big(bytes.len() as u64));
     }
-    unchanged(&shown, &digest(&bytes), expected)?;
-    let text = String::from_utf8(bytes)
-        .map_err(|_| format!("{shown} is not UTF-8 text; change it with sed"))?;
+    unchanged(admission, &shown, &hash_bytes(&bytes), expected)?;
+    let text = String::from_utf8(bytes).map_err(|_| {
+        failure(format_args!(
+            "{shown} is not UTF-8 text; change it with sed"
+        ))
+    })?;
     let count = text.matches(old).count();
     if count == 0 {
-        return Err(format!(
+        return Err(failure(format_args!(
             "`old_string` is not in {shown}; read the file again and copy the text exactly, whitespace and indentation included"
-        ));
+        )));
     }
     if count > 1 && !all {
-        return Err(format!(
+        return Err(failure(format_args!(
             "`old_string` occurs {count} times in {shown}; include more of the surrounding text so it occurs once, or set replace_all to replace every one"
-        ));
+        )));
     }
-    let changed = if all {
-        text.replace(old, new)
-    } else {
-        text.replacen(old, new, 1)
-    };
-    put(path, &shown, changed.as_bytes(), Some(&meta))?;
+    let capacity = count
+        .checked_mul(new.len())
+        .and_then(|growth| {
+            text.len()
+                .checked_sub(count.checked_mul(old.len())?)?
+                .checked_add(growth)
+        })
+        .ok_or_else(String::new)?;
+    let mut changed = String::new();
+    td_alloc::reserve_string_in(admission, &mut changed, capacity).map_err(|_| String::new())?;
+    let mut parts = text.split(old);
+    td_alloc::push_str_in(admission, &mut changed, parts.next().unwrap_or_default())
+        .map_err(|_| String::new())?;
+    for tail in parts {
+        td_alloc::push_str_in(admission, &mut changed, new).map_err(|_| String::new())?;
+        td_alloc::push_str_in(admission, &mut changed, tail).map_err(|_| String::new())?;
+    }
+    let result_hash = hash_text(admission, changed.as_bytes())?;
+    let mut space = diagnostic_space(admission, path.as_os_str().len(), 0)?;
+    put(
+        &mut space,
+        admission,
+        path,
+        &shown,
+        changed.as_bytes(),
+        Some(&meta),
+    )?;
     Ok(Written {
-        digest: digest(changed.as_bytes()),
+        digest: result_hash,
         created: false,
         replaced: count,
         bytes: changed.len() as u64,
@@ -552,10 +723,12 @@ enum Landing {
 /// match exactly (`patch::apply`). A write that fails after others
 /// landed says which did.
 pub fn patch(
+    admission: &td_alloc::Alloc,
     patch: &crate::patch::Patch,
     expected: &[(String, String)],
     resolve: &dyn Fn(&str) -> Result<PathBuf, String>,
 ) -> Result<Patched, String> {
+    let failure = |args: std::fmt::Arguments<'_>| crate::workspace_slot::error_in(admission, args);
     use crate::patch::{self as grammar, Op};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let _held = MUTATIONS
@@ -570,18 +743,18 @@ pub fn patch(
     let absent = |at: &Path, shown: &str, what: &str| {
         match fs::symlink_metadata(at) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Ok(_) => Err(format!(
+        Ok(_) => Err(failure(format_args!(
             "{shown} exists; {what} makes a new file, so update it with *** Update File, or delete it first"
-        )),
-        Err(e) => Err(format!("{shown}: {e}")),
+        ))),
+        Err(e) => Err(failure(format_args!("{shown}: {e}"))),
     }
     };
     let bounded = |shown: &str, text: &str| {
         if text.len() as u64 > MAX_EDIT_BYTES {
-            Err(format!(
+            Err(failure(format_args!(
                 "{shown} would be {} bytes, past apply_patch's {MAX_EDIT_BYTES}",
                 text.len()
-            ))
+            )))
         } else {
             Ok(())
         }
@@ -591,81 +764,97 @@ pub fn patch(
     // changed in place, open for writing, so a read-only file or mount
     // is found before anything lands. Removing a file needs its
     // directory written instead, which is found when it is done.
-    let mut identities = std::collections::BTreeSet::new();
+    let mut identities = Vec::new();
     let mut existing = |at: &Path, shown: &str, in_place: bool| {
         let meta = fs::symlink_metadata(at).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => format!("{shown} does not exist"),
-            _ => format!("{shown}: {e}"),
+            std::io::ErrorKind::NotFound => failure(format_args!("{shown} does not exist")),
+            _ => failure(format_args!("{shown}: {e}")),
         })?;
         if meta.file_type().is_symlink() && !in_place {
-            return Err(format!(
+            return Err(failure(format_args!(
                 "{shown} is a symbolic link; a patch moves or deletes a file, so change the link with shell"
-            ));
+            )));
         }
-        let meta = regular(at, shown, "apply_patch")?;
-        if !identities.insert((meta.dev(), meta.ino())) {
-            return Err(format!(
+        let meta = regular(admission, at, shown, "apply_patch")?;
+        let identity = (meta.dev(), meta.ino());
+        if identities.contains(&identity) {
+            return Err(failure(format_args!(
                 "{shown} is a second name of a file the patch already changes; a patch changes each file once"
-            ));
+            )));
         }
+        td_alloc::push_in(admission, &mut identities, identity).map_err(|_| String::new())?;
         Ok(meta)
     };
     // The file's text, as `edit` reads it: bounded, unchanged since this
     // conversation's last read by the digest of the very bytes it gives,
     // and UTF-8.
     let text_of = |at: &Path, shown: &str, path: &str| -> Result<String, String> {
-        let (file, meta) = open_regular(at, shown, "apply_patch")?;
+        let (file, meta) = open_regular(admission, at, shown, "apply_patch")?;
         if meta.len() > MAX_EDIT_BYTES {
-            return Err(format!(
+            return Err(failure(format_args!(
                 "{shown} is {} bytes, past apply_patch's {MAX_EDIT_BYTES}; change it with sed",
                 meta.len()
-            ));
+            )));
         }
-        let mut bytes = Vec::new();
-        file.take(MAX_EDIT_BYTES.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("{shown}: {e}"))?;
+        let bytes = read_edit_bytes(admission, file, &meta, shown)?;
         if bytes.len() as u64 > MAX_EDIT_BYTES {
-            return Err(format!(
+            return Err(failure(format_args!(
                 "{shown} is past apply_patch's {MAX_EDIT_BYTES} bytes; change it with sed"
-            ));
+            )));
         }
-        unchanged(shown, &digest(&bytes), expected_of(path))?;
-        String::from_utf8(bytes)
-            .map_err(|_| format!("{shown} is not UTF-8 text; change it with sed"))
+        unchanged(admission, shown, &hash_bytes(&bytes), expected_of(path))?;
+        String::from_utf8(bytes).map_err(|_| {
+            failure(format_args!(
+                "{shown} is not UTF-8 text; change it with sed"
+            ))
+        })
     };
-    let mut landings = Vec::new();
+    let mut landings =
+        td_alloc::with_capacity_in(admission, patch.ops.len()).map_err(|_| String::new())?;
+    let mut patched = Patched {
+        said: td_alloc::with_capacity_in(admission, patch.ops.len()).map_err(|_| String::new())?,
+        digests: td_alloc::with_capacity_in(admission, patch.ops.len().saturating_mul(2))
+            .map_err(|_| String::new())?,
+    };
     for op in &patch.ops {
         let path = op.path();
         let at = resolve(path)?;
-        let shown = at.display().to_string();
-        landings.push(match op {
+        let shown = shown_path(admission, &at)?;
+        let landing = match op {
             Op::Add { lines, .. } => {
                 absent(&at, &shown, "*** Add File")?;
-                let text = grammar::added(lines);
+                let text = grammar::added(admission, lines)?;
                 bounded(&shown, &text)?;
                 Landing::Add { at, text }
             }
             Op::Delete { .. } => {
                 existing(&at, &shown, false)?;
-                unchanged(&shown, &digest_file(&at)?, expected_of(path))?;
+                unchanged(
+                    admission,
+                    &shown,
+                    &present_hash(admission, &at, &shown)?,
+                    expected_of(path),
+                )?;
                 Landing::Delete { at }
             }
             Op::Update { to, hunks, .. } => {
                 let meta = existing(&at, &shown, to.is_none())?;
-                let text = grammar::apply(&shown, &text_of(&at, &shown, path)?, hunks)?;
+                let text = grammar::apply(admission, &shown, &text_of(&at, &shown, path)?, hunks)?;
                 bounded(&shown, &text)?;
                 match to {
                     None => {
                         let target = WorkspaceReplacement::inspect(&at, &meta).map_err(|e| {
-                            td_alloc::format(format_args!("{shown} cannot be written: {e}"))
-                                .unwrap_or_default()
+                            td_alloc::format_in(
+                                admission,
+                                format_args!("{shown} cannot be written: {e}"),
+                            )
+                            .unwrap_or_default()
                         })?;
                         Landing::Update { at, text, target }
                     }
                     Some(to) => {
                         let to = resolve(to)?;
-                        absent(&to, &to.display().to_string(), "*** Move to")?;
+                        absent(&to, &shown_path(admission, &to)?, "*** Move to")?;
                         Landing::Move {
                             at,
                             to,
@@ -677,32 +866,138 @@ pub fn patch(
                     }
                 }
             }
-        });
-    }
-    let mut patched = Patched::default();
-    let parent = |at: &Path| match at.parent() {
-        Some(parent) => {
-            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))
+        };
+        let path = td_alloc::string_in(admission, op.path()).map_err(|_| String::new())?;
+        match (op, &landing) {
+            (Op::Add { lines, .. }, Landing::Add { text, .. }) => {
+                td_alloc::push_in(
+                    admission,
+                    &mut patched.said,
+                    td_alloc::format_in(
+                        admission,
+                        format_args!("added {path} ({} lines)", lines.len()),
+                    )
+                    .map_err(|_| String::new())?,
+                )
+                .map_err(|_| String::new())?;
+                td_alloc::push_in(
+                    admission,
+                    &mut patched.digests,
+                    (path, Some(hash_text(admission, text.as_bytes())?)),
+                )
+                .map_err(|_| String::new())?;
+            }
+            (Op::Delete { .. }, _) => {
+                td_alloc::push_in(
+                    admission,
+                    &mut patched.said,
+                    td_alloc::format_in(admission, format_args!("deleted {path}"))
+                        .map_err(|_| String::new())?,
+                )
+                .map_err(|_| String::new())?;
+                td_alloc::push_in(admission, &mut patched.digests, (path, None))
+                    .map_err(|_| String::new())?;
+            }
+            (Op::Update { to, hunks, .. }, landing) => {
+                let text = match landing {
+                    Landing::Update { text, .. } | Landing::Move { text, .. } => text.as_str(),
+                    _ => return Err(String::new()),
+                };
+                let hunks = match hunks.len() {
+                    0 => String::new(),
+                    1 => td_alloc::string_in(admission, " (1 hunk)").map_err(|_| String::new())?,
+                    n => td_alloc::format_in(admission, format_args!(" ({n} hunks)"))
+                        .map_err(|_| String::new())?,
+                };
+                match to {
+                    Some(to) => {
+                        td_alloc::push_in(
+                            admission,
+                            &mut patched.said,
+                            td_alloc::format_in(
+                                admission,
+                                format_args!("updated {path}{hunks} and moved it to {to}"),
+                            )
+                            .map_err(|_| String::new())?,
+                        )
+                        .map_err(|_| String::new())?;
+                        td_alloc::push_in(admission, &mut patched.digests, (path, None))
+                            .map_err(|_| String::new())?;
+                        td_alloc::push_in(
+                            admission,
+                            &mut patched.digests,
+                            (
+                                td_alloc::string_in(admission, to).map_err(|_| String::new())?,
+                                Some(hash_text(admission, text.as_bytes())?),
+                            ),
+                        )
+                        .map_err(|_| String::new())?;
+                    }
+                    None => {
+                        td_alloc::push_in(
+                            admission,
+                            &mut patched.said,
+                            td_alloc::format_in(admission, format_args!("updated {path}{hunks}"))
+                                .map_err(|_| String::new())?,
+                        )
+                        .map_err(|_| String::new())?;
+                        td_alloc::push_in(
+                            admission,
+                            &mut patched.digests,
+                            (path, Some(hash_text(admission, text.as_bytes())?)),
+                        )
+                        .map_err(|_| String::new())?;
+                    }
+                }
+            }
+            (Op::Add { .. }, _) => {}
         }
+        td_alloc::push_in(admission, &mut landings, landing).map_err(|_| String::new())?;
+    }
+    let path_bytes = landings
+        .iter()
+        .map(|landing| match landing {
+            Landing::Move { at, to, .. } => to
+                .as_os_str()
+                .len()
+                .saturating_add(at.as_os_str().len().max(to.as_os_str().len())),
+            Landing::Add { at, .. } | Landing::Update { at, .. } | Landing::Delete { at } => {
+                at.as_os_str().len()
+            }
+        })
+        .max()
+        .unwrap_or(0);
+    let completed_length = patched
+        .said
+        .iter()
+        .try_fold(0usize, |n, s| n.checked_add(s.len())?.checked_add(2))
+        .ok_or_else(String::new)?;
+    let mut space = diagnostic_space(admission, path_bytes, completed_length)?;
+
+    let parent = |space: &mut String, at: &Path| match at.parent() {
+        Some(parent) => fs::create_dir_all(parent).map_err(|e| {
+            mutation_error(admission, space, format_args!("{}: {e}", parent.display()))
+        }),
         None => Ok(()),
     };
-    for (op, landing) in patch.ops.iter().zip(landings) {
+    for (index, landing) in landings.into_iter().enumerate() {
         let landed = match &landing {
             Landing::Add { at, text } => {
-                let shown = at.display().to_string();
-                parent(at).and_then(|()| put(at, &shown, text.as_bytes(), None))
+                let shown = at.display();
+                parent(&mut space, at)
+                    .and_then(|()| put(&mut space, admission, at, &shown, text.as_bytes(), None))
             }
-            Landing::Delete { at } => {
-                fs::remove_file(at).map_err(|e| format!("{}: {e}", at.display()))
-            }
+            Landing::Delete { at } => fs::remove_file(at).map_err(|e| {
+                mutation_error(admission, &mut space, format_args!("{}: {e}", at.display()))
+            }),
             Landing::Update { at, text, target } => {
                 target.write(at, text.as_bytes()).map_err(|e| {
-                    td_alloc::format(format_args!("{}: {e}", at.display())).unwrap_or_default()
+                    mutation_error(admission, &mut space, format_args!("{}: {e}", at.display()))
                 })
             }
             Landing::Move { at, to, text, mode } => {
-                let shown = to.display().to_string();
-                parent(to).and_then(|()| {
+                let shown = to.display();
+                parent(&mut space, to).and_then(|()| {
                     // Made with the source's mode, then given it past the
                     // umask, so it is never wider than it ends.
                     let made = OpenOptions::new()
@@ -711,73 +1006,61 @@ pub fn patch(
                         .mode(*mode)
                         .custom_flags(O_NONBLOCK)
                         .open(to)
-                        .map_err(|e| format!("{shown}: {e}"))?;
+                        .map_err(|e| {
+                            mutation_error(admission, &mut space, format_args!("{shown}: {e}"))
+                        })?;
                     let moved = (&made)
                         .write_all(text.as_bytes())
                         .and_then(|()| made.set_permissions(fs::Permissions::from_mode(*mode)))
                         .and_then(|()| made.sync_all())
-                        .map_err(|e| format!("{shown}: {e}"))
-                        .and_then(|()| {
-                            fs::remove_file(at).map_err(|e| format!("{}: {e}", at.display()))
-                        });
-                    // Not moved unless the source is gone: what was made
-                    // of the target is taken back.
-                    moved.map_err(|e| match fs::remove_file(to) {
-                        Ok(()) => format!("{e}; {shown} was not kept"),
-                        Err(left) => format!("{e}; {shown} was left as written ({left})"),
+                        .map_err(|e| (to, e))
+                        .and_then(|()| fs::remove_file(at).map_err(|e| (at, e)));
+                    moved.map_err(|(path, cause)| match fs::remove_file(to) {
+                        Ok(()) => mutation_error(
+                            admission,
+                            &mut space,
+                            format_args!("{}: {cause}; {shown} was not kept", path.display()),
+                        ),
+                        Err(left) => mutation_error(
+                            admission,
+                            &mut space,
+                            format_args!(
+                                "{}: {cause}; {shown} was left as written ({left})",
+                                path.display()
+                            ),
+                        ),
                     })
                 })
             }
         };
-        if let Err(e) = landed {
-            return Err(if patched.said.is_empty() {
-                e
-            } else {
-                format!(
-                    "{e}; before it the patch {}, and no later file was changed",
-                    patched.said.join(", ")
-                )
-            });
-        }
-        let path = op.path().to_string();
-        match (op, landing) {
-            (Op::Add { lines, .. }, Landing::Add { text, .. }) => {
-                patched
-                    .said
-                    .push(format!("added {path} ({} lines)", lines.len()));
-                patched.digests.push((path, Some(digest(text.as_bytes()))));
+        if let Err(mut detail) = landed {
+            if index == 0 {
+                return Err(detail);
             }
-            (Op::Delete { .. }, _) => {
-                patched.said.push(format!("deleted {path}"));
-                patched.digests.push((path, None));
+            // Keep room for every landed path even if a later editor adds a
+            // longer failure message than the currently bounded one.
+            if td_alloc::reserve_string_in(
+                admission,
+                &mut detail,
+                completed_length.saturating_add(64),
+            )
+            .is_err()
+            {
+                detail.clear();
+                td_alloc::push_str_in(admission, &mut detail, "file operation failed; verify the destination and temporary files before retrying").map_err(|_| String::new())?;
             }
-            (Op::Update { to, hunks, .. }, landing) => {
-                let text = match landing {
-                    Landing::Update { text, .. } | Landing::Move { text, .. } => text,
-                    _ => String::new(),
-                };
-                let hunks = match hunks.len() {
-                    0 => String::new(),
-                    1 => " (1 hunk)".to_string(),
-                    n => format!(" ({n} hunks)"),
-                };
-                match to {
-                    Some(to) => {
-                        patched
-                            .said
-                            .push(format!("updated {path}{hunks} and moved it to {to}"));
-                        patched.digests.push((path, None));
-                        patched
-                            .digests
-                            .push((to.clone(), Some(digest(text.as_bytes()))));
-                    }
-                    None => {
-                        patched.said.push(format!("updated {path}{hunks}"));
-                        patched.digests.push((path, Some(digest(text.as_bytes()))));
-                    }
+            let mut append = |part: &str| {
+                td_alloc::push_str_in(admission, &mut detail, part).map_err(|_| String::new())
+            };
+            append("; before it the patch ")?;
+            for (i, action) in patched.said.iter().take(index).enumerate() {
+                if i != 0 {
+                    append(", ")?;
                 }
+                append(action)?;
             }
-            (Op::Add { .. }, _) => {}
+            append(", and no later file was changed")?;
+            return Err(detail);
         }
     }
     Ok(patched)
@@ -1030,6 +1313,7 @@ fn member(members: &[char], c: char) -> bool {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
     use super::*;
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use std::process::Command;
 
     fn read(path: &Path, offset: Option<u64>, limit: Option<u64>) -> Result<View, String> {
@@ -1136,6 +1420,140 @@ mod tests {
     }
 
     #[test]
+    fn file_mutations_refuse_before_changing_contents() -> std::io::Result<()> {
+        let dir = td_fs::TempDir::new("agent-file-allowance")?;
+        let file = dir.path().join("new");
+        td_alloc::with_reservation_limit(0, || {
+            assert!(write(&td_alloc::Alloc::new(0), &file, "one one", None).is_err());
+            assert!(!file.exists());
+            let missing = dir.join("parent/child");
+            assert!(write(&td_alloc::Alloc::new(1), &missing, "x", None).is_err());
+            assert!(!dir.join("parent").exists());
+            let made = write(&UNLIMITED, &file, "one one", None).unwrap();
+            for limit in 0..=2 {
+                let result = write(
+                    &td_alloc::Alloc::new(limit),
+                    &file,
+                    if limit < 2 { "refused" } else { "one one" },
+                    Some(&made.digest),
+                );
+                assert_eq!(result.is_ok(), limit == 2);
+                assert_eq!(fs::read(&file)?, b"one one");
+            }
+            let mut attempts = 0;
+            loop {
+                match edit(
+                    &td_alloc::Alloc::new(attempts),
+                    &file,
+                    "one",
+                    "longer",
+                    true,
+                    Some(&made.digest),
+                ) {
+                    Ok(result) => {
+                        assert!(attempts > 0);
+                        assert_eq!(result.replaced, 2);
+                        assert_eq!(fs::read(&file)?, b"longer longer");
+                        break;
+                    }
+                    Err(error) => {
+                        assert!(error.is_empty(), "{error}");
+                        assert_eq!(fs::read(&file)?, b"one one");
+                    }
+                }
+                attempts += 1;
+                assert!(attempts < 16);
+            }
+            let parsed = crate::patch::parse(
+                "*** Begin Patch\n*** Add File: a\n+x\n*** Update File: new\n-longer longer\n+y\n*** End Patch\n",
+            )
+            .unwrap();
+            let resolve = |name: &str| Ok(dir.path().join(name));
+            for attempts in 0..96 {
+                let observed = [(String::from("new"), digest(b"longer longer"))];
+                match patch(
+                    &td_alloc::Alloc::new(attempts),
+                    &parsed,
+                    &observed,
+                    &resolve,
+                ) {
+                    Ok(result) => {
+                        assert!(attempts > 0);
+                        assert_eq!(result.said.len(), 2);
+                        assert_eq!(fs::read(dir.path().join("a"))?, b"x\n");
+                        assert_eq!(fs::read(&file)?, b"y");
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        assert!(error.is_empty(), "{error}");
+                        assert!(!dir.path().join("a").exists());
+                        assert_eq!(fs::read(&file)?, b"longer longer");
+                    }
+                }
+            }
+            panic!("two-file patch never admitted");
+        })
+    }
+
+    #[test]
+    fn a_partly_completed_patch_reports_its_committed_paths() -> std::io::Result<()> {
+        let root = td_fs::TempDir::new("partial-patch-credit")?;
+        let parsed = crate::patch::parse(
+            "*** Begin Patch\n*** Add File: a\n+x\n*** Add File: a/child\n+y\n*** End Patch\n",
+        )
+        .unwrap();
+        // Resolve the short tool path through more than 512 bytes of parents.
+        let mut base = root.path().to_path_buf();
+        for _ in 0..4 {
+            base.push("d".repeat(180));
+        }
+        fs::create_dir_all(&base)?;
+        let resolve = |name: &str| Ok(base.join(name));
+        td_alloc::with_reservation_limit(0, || {
+            for attempts in 0..96 {
+                let error =
+                    patch(&td_alloc::Alloc::new(attempts), &parsed, &[], &resolve).unwrap_err();
+                if base.join("a").exists() {
+                    assert_eq!(fs::read(base.join("a"))?, b"x\n");
+                    assert!(!base.join("a/child").exists());
+                    assert!(error.contains(base.join("a").to_str().unwrap()), "{error}");
+                    assert!(
+                        error.contains(
+                            "before it the patch added a (1 lines), and no later file was changed"
+                        ),
+                        "{error}"
+                    );
+                    return Ok(());
+                }
+                assert!(error.is_empty(), "{error}");
+            }
+            panic!("no partial publication observed");
+        })
+    }
+
+    #[test]
+    fn editing_reads_multiple_chunks_under_one_allowance() -> std::io::Result<()> {
+        let root = td_fs::TempDir::new("file-edit-chunks")?;
+        let path = root.join("file");
+        let before = "a".repeat(8192 * 2 + 1);
+        fs::write(&path, &before)?;
+        let replaced = td_alloc::with_reservation_limit(0, || {
+            edit(
+                &td_alloc::Alloc::new(8),
+                &path,
+                "a",
+                "bb",
+                true,
+                Some(&digest(before.as_bytes())),
+            )
+        })
+        .unwrap();
+        assert_eq!(replaced.replaced, before.len());
+        assert_eq!(fs::read(path)?, vec![b'b'; before.len() * 2]);
+        Ok(())
+    }
+
+    #[test]
     fn a_patch_refuses_an_unreplaceable_update_before_deleting_anything() -> std::io::Result<()> {
         let dir = td_fs::TempDir::new("patch-hardlink")?;
         let keep = dir.path().join("keep");
@@ -1148,11 +1566,10 @@ mod tests {
             (keep.display().to_string(), digest(b"keep")),
             (shared.display().to_string(), digest(b"old\n")),
         ];
-        let err = patch(
-            &crate::patch::parse(&patch_text).unwrap(),
-            &expected,
-            &|p| Ok(PathBuf::from(p)),
-        )
+        let parsed = crate::patch::parse(&patch_text).unwrap();
+        let err = td_alloc::with_reservation_limit(0, || {
+            patch(&UNLIMITED, &parsed, &expected, &|p| Ok(PathBuf::from(p)))
+        })
         .unwrap_err();
         assert!(err.contains("one link"), "{err}");
         assert_eq!(fs::read(keep)?, b"keep");
@@ -1171,11 +1588,19 @@ mod tests {
         std::os::unix::fs::symlink(&path, &link)?;
         fs::hard_link(&path, &alias)?;
         let before = fs::metadata(&path)?;
-        assert!(write(&link, "new", Some(&digest(b"old"))).is_err());
+        assert!(write(&UNLIMITED, &link, "new", Some(&digest(b"old"))).is_err());
         assert_eq!(fs::read(&alias)?, b"old");
         assert_eq!(fs::metadata(&path)?.ino(), before.ino());
         fs::remove_file(&alias)?;
-        edit(&link, "old", "new", false, Some(&digest(b"old"))).unwrap();
+        edit(
+            &UNLIMITED,
+            &link,
+            "old",
+            "new",
+            false,
+            Some(&digest(b"old")),
+        )
+        .unwrap();
         assert!(fs::symlink_metadata(&link)?.is_symlink());
         assert_eq!(fs::read(&path)?, b"new");
         let after = fs::metadata(&path)?;
@@ -1190,23 +1615,23 @@ mod tests {
     fn a_write_creates_freely_and_replaces_only_what_was_read() {
         let dir = Dir::new("write");
         let path = dir.0.join("new/deep/f.txt");
-        let made = write(&path, "one\n", None).unwrap();
+        let made = write(&UNLIMITED, &path, "one\n", None).unwrap();
         assert!(made.created);
         assert_eq!(fs::read_to_string(&path).unwrap(), "one\n");
         // Unread, it is not replaced.
-        let e = write(&path, "two\n", None).unwrap_err();
+        let e = write(&UNLIMITED, &path, "two\n", None).unwrap_err();
         assert!(e.contains("has not read it"), "{e}");
         // Read, or written by this conversation, it is.
-        let replaced = write(&path, "two\n", Some(&made.digest)).unwrap();
+        let replaced = write(&UNLIMITED, &path, "two\n", Some(&made.digest)).unwrap();
         assert!(!replaced.created);
         assert_eq!(replaced.digest, digest(b"two\n"));
         // Changed since, it is not.
         fs::write(&path, "someone else\n").unwrap();
-        let e = write(&path, "three\n", Some(&replaced.digest)).unwrap_err();
+        let e = write(&UNLIMITED, &path, "three\n", Some(&replaced.digest)).unwrap_err();
         assert!(e.contains("changed since"), "{e}");
         let now = read(&path, None, None).unwrap().digest;
-        write(&path, "three\n", Some(&now)).unwrap();
-        assert!(write(&dir.0, "x", None)
+        write(&UNLIMITED, &path, "three\n", Some(&now)).unwrap();
+        assert!(write(&UNLIMITED, &dir.0, "x", None)
             .unwrap_err()
             .contains("is a directory"));
     }
@@ -1240,16 +1665,22 @@ mod tests {
             (shown(&gone), seen_gone.clone()),
         ];
         // b unread: nothing is written, a included.
-        let e = patch(&parsed, &all[..1], &resolve).unwrap_err();
+        let e = patch(&UNLIMITED, &parsed, &all[..1], &resolve).unwrap_err();
         assert!(e.contains("has not read it") && e.contains("b.rs"), "{e}");
         assert_eq!(fs::read_to_string(&a).unwrap(), "fn a() {}\nfn b() {}\n");
         // A hunk that does not match leaves every file as it was.
         let wrong = text.replace("-two", "-three");
-        let e = patch(&crate::patch::parse(&wrong).unwrap(), &all, &resolve).unwrap_err();
+        let e = patch(
+            &UNLIMITED,
+            &crate::patch::parse(&wrong).unwrap(),
+            &all,
+            &resolve,
+        )
+        .unwrap_err();
         assert!(e.contains("were not found"), "{e}");
         assert_eq!(fs::read_to_string(&a).unwrap(), "fn a() {}\nfn b() {}\n");
         assert!(gone.exists() && !dir.0.join("new.txt").exists());
-        let done = patch(&parsed, &all, &resolve).unwrap();
+        let done = patch(&UNLIMITED, &parsed, &all, &resolve).unwrap();
         assert_eq!(fs::read_to_string(&a).unwrap(), "fn z() {}\nfn b() {}\n");
         let moved = dir.0.join("moved/b.rs");
         assert_eq!(fs::read_to_string(&moved).unwrap(), "one\n2\n");
@@ -1275,6 +1706,7 @@ mod tests {
         // Adding a file that exists, or moving onto one, is refused; so is
         // a stale digest.
         let again = patch(
+            &UNLIMITED,
             &crate::patch::parse(&format!(
                 "*** Begin Patch\n*** Add File: {}\n+x\n*** End Patch\n",
                 shown(&a)
@@ -1286,6 +1718,7 @@ mod tests {
         .unwrap_err();
         assert!(again.contains("exists"), "{again}");
         let stale = patch(
+            &UNLIMITED,
             &crate::patch::parse(&format!(
                 "*** Begin Patch\n*** Update File: {}\n-fn b() {{}}\n+fn c() {{}}\n*** End Patch\n",
                 shown(&a)
@@ -1310,7 +1743,12 @@ mod tests {
         let resolve = |path: &str| Ok(PathBuf::from(path));
         let seen = |p: &Path| (shown(p), read(p, None, None).unwrap().digest);
         let run = |text: String, expected: &[(String, String)]| {
-            patch(&crate::patch::parse(&text).unwrap(), expected, &resolve)
+            patch(
+                &UNLIMITED,
+                &crate::patch::parse(&text).unwrap(),
+                expected,
+                &resolve,
+            )
         };
 
         // Set-id bits are not carried to the new content.
@@ -1436,25 +1874,49 @@ mod tests {
         let dir = Dir::new("edit");
         let path = dir.file("e.rs", b"fn a() {}\nfn b() {}\nfn b() {}\n");
         let seen = read(&path, None, None).unwrap().digest;
-        assert!(edit(&path, "fn a", "fn z", false, None)
+        assert!(edit(&UNLIMITED, &path, "fn a", "fn z", false, None)
             .unwrap_err()
             .contains("has not read it"));
-        let e = edit(&path, "fn q", "fn z", false, Some(&seen)).unwrap_err();
+        let e = edit(&UNLIMITED, &path, "fn q", "fn z", false, Some(&seen)).unwrap_err();
         assert!(e.contains("is not in") && e.contains("exactly"), "{e}");
-        let e = edit(&path, "fn b() {}", "fn c() {}", false, Some(&seen)).unwrap_err();
+        let e = edit(
+            &UNLIMITED,
+            &path,
+            "fn b() {}",
+            "fn c() {}",
+            false,
+            Some(&seen),
+        )
+        .unwrap_err();
         assert!(
             e.contains("occurs 2 times") && e.contains("replace_all"),
             "{e}"
         );
-        assert!(edit(&path, "", "x", false, Some(&seen))
+        assert!(edit(&UNLIMITED, &path, "", "x", false, Some(&seen))
             .unwrap_err()
             .contains("empty"));
-        assert!(edit(&path, "a", "a", false, Some(&seen))
+        assert!(edit(&UNLIMITED, &path, "a", "a", false, Some(&seen))
             .unwrap_err()
             .contains("the same"));
-        let one = edit(&path, "fn a() {}", "fn z() {}", false, Some(&seen)).unwrap();
+        let one = edit(
+            &UNLIMITED,
+            &path,
+            "fn a() {}",
+            "fn z() {}",
+            false,
+            Some(&seen),
+        )
+        .unwrap();
         assert_eq!(one.replaced, 1);
-        let all = edit(&path, "fn b() {}", "fn c() {}", true, Some(&one.digest)).unwrap();
+        let all = edit(
+            &UNLIMITED,
+            &path,
+            "fn b() {}",
+            "fn c() {}",
+            true,
+            Some(&one.digest),
+        )
+        .unwrap();
         assert_eq!(all.replaced, 2);
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
@@ -1462,12 +1924,12 @@ mod tests {
         );
         assert_eq!(all.digest, digest_file(&path).unwrap());
         // A stale digest is refused.
-        assert!(edit(&path, "fn z", "fn y", false, Some(&seen))
+        assert!(edit(&UNLIMITED, &path, "fn z", "fn y", false, Some(&seen))
             .unwrap_err()
             .contains("changed since"));
         let bin = dir.file("b.bin", b"\xff\xfe");
         let d = digest(b"\xff\xfe");
-        assert!(edit(&bin, "a", "b", false, Some(&d))
+        assert!(edit(&UNLIMITED, &bin, "a", "b", false, Some(&d))
             .unwrap_err()
             .contains("not UTF-8"));
     }
@@ -1570,7 +2032,15 @@ mod tests {
         for verb in ["read_file", "edit_file"] {
             let e = match verb {
                 "read_file" => read(Path::new("/dev/zero"), None, None).unwrap_err(),
-                _ => edit(Path::new("/dev/zero"), "a", "b", false, Some("x")).unwrap_err(),
+                _ => edit(
+                    &UNLIMITED,
+                    Path::new("/dev/zero"),
+                    "a",
+                    "b",
+                    false,
+                    Some("x"),
+                )
+                .unwrap_err(),
             };
             assert!(e.contains("not a regular file"), "{verb}: {e}");
         }
@@ -1581,7 +2051,7 @@ mod tests {
         assert!(read(&fifo, None, None)
             .unwrap_err()
             .contains("not a regular file"));
-        assert!(write(&fifo, "x", Some("x"))
+        assert!(write(&UNLIMITED, &fifo, "x", Some("x"))
             .unwrap_err()
             .contains("not a regular file"));
         let path = dir.file("a.txt", b"a\n");
@@ -1598,7 +2068,7 @@ mod tests {
             let calls: Vec<_> = (0..8)
                 .map(|n| {
                     let (path, seen) = (&path, &seen);
-                    scope.spawn(move || write(path, &format!("{n}\n"), Some(seen)))
+                    scope.spawn(move || write(&UNLIMITED, path, &format!("{n}\n"), Some(seen)))
                 })
                 .collect();
             calls.into_iter().map(|c| c.join().unwrap()).collect()
@@ -1607,7 +2077,7 @@ mod tests {
         // Creation is exclusive: one of two makers of a new file wins.
         let dangling = dir.0.join("dangling");
         std::os::unix::fs::symlink(dir.0.join("nowhere"), &dangling).unwrap();
-        assert!(write(&dangling, "x", None)
+        assert!(write(&UNLIMITED, &dangling, "x", None)
             .unwrap_err()
             .contains("link to nothing"));
         let fresh = dir.0.join("new.txt");
@@ -1615,7 +2085,7 @@ mod tests {
             let calls: Vec<_> = (0..4)
                 .map(|n| {
                     let fresh = &fresh;
-                    scope.spawn(move || write(fresh, &format!("{n}"), None))
+                    scope.spawn(move || write(&UNLIMITED, fresh, &format!("{n}"), None))
                 })
                 .collect();
             calls.into_iter().map(|c| c.join().unwrap()).collect()
