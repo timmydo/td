@@ -819,11 +819,16 @@ fn notifications(server: &Server) {
     let mut listener = connect_unix(
         &server.socket(),
         &config("td"),
-        td_postgres::ConnectionOptions {
-            limits: limits(),
-            notification_admission: td_alloc::Alloc::new(4),
-            receive_buffer: Vec::with_capacity(1024),
-            receive_admission: td_alloc::Alloc::new(0),
+        td_postgres::SessionOptions {
+            connection: td_postgres::ConnectionOptions {
+                limits: limits(),
+                notification_admission: td_alloc::Alloc::new(4),
+                receive_buffer: Vec::with_capacity(1024),
+                receive_admission: td_alloc::Alloc::new(0),
+            },
+            request_buffer: vec![0xcc; 512],
+            // Two retained scalar results each own names, columns, bytes and cells.
+            request_admission: td_alloc::Alloc::new(8),
         },
         soon(),
     )

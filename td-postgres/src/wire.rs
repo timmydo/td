@@ -16,11 +16,52 @@ const FIRST_BUFFER: usize = 8 * 1024;
 
 // ---- What the client writes -------------------------------------------
 
+/// A parameter or request encoder can only append bytes within the session's
+/// protocol limit and allocation allowance.
+pub struct RequestWriter<'a> {
+    pub(crate) bytes: &'a mut Vec<u8>,
+    admission: &'a td_alloc::Alloc,
+    limit: usize,
+}
+
+impl<'a> RequestWriter<'a> {
+    pub fn new(bytes: &'a mut Vec<u8>, admission: &'a td_alloc::Alloc, limit: usize) -> Self {
+        Self {
+            bytes,
+            admission,
+            limit,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(bytes: &'a mut Vec<u8>) -> Self {
+        static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+        Self::new(bytes, &UNLIMITED, usize::MAX)
+    }
+
+    pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let needed = self
+            .bytes
+            .len()
+            .checked_add(bytes.len())
+            .ok_or(Error::Limit)?;
+        if needed > self.limit {
+            return Err(Error::Limit);
+        }
+        if needed > self.bytes.capacity() {
+            let capacity = needed.max(self.bytes.capacity().saturating_mul(2).min(self.limit));
+            td_alloc::reserve_vec_exact(self.admission, self.bytes, capacity - self.bytes.len())?;
+        }
+        td_alloc::extend_from_slice_in(self.admission, self.bytes, bytes)?;
+        Ok(())
+    }
+}
+
 /// Start a tagged message: its tag and a length patched by `finish`.
-pub(crate) fn begin(out: &mut Vec<u8>, tag: u8) -> Result<usize, Error> {
-    td_alloc::push(out, tag)?;
-    let at = out.len();
-    td_alloc::extend_from_slice(out, &[0; 4])?;
+pub(crate) fn begin(out: &mut RequestWriter<'_>, tag: u8) -> Result<usize, Error> {
+    out.write_bytes(&[tag])?;
+    let at = out.bytes.len();
+    out.write_bytes(&[0; 4])?;
     Ok(at)
 }
 
@@ -39,73 +80,98 @@ pub(crate) fn put_at(out: &mut [u8], at: usize, value: i32) -> Result<(), Error>
     Ok(())
 }
 
-pub(crate) fn put(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
-    Ok(td_alloc::extend_from_slice(out, bytes)?)
+pub(crate) fn put(out: &mut RequestWriter<'_>, bytes: &[u8]) -> Result<(), Error> {
+    out.write_bytes(bytes)
 }
 
-pub(crate) fn put_i16(out: &mut Vec<u8>, value: i16) -> Result<(), Error> {
+pub(crate) fn put_i16(out: &mut RequestWriter<'_>, value: i16) -> Result<(), Error> {
     put(out, &value.to_be_bytes())
 }
 
-pub(crate) fn put_i32(out: &mut Vec<u8>, value: i32) -> Result<(), Error> {
+pub(crate) fn put_i32(out: &mut RequestWriter<'_>, value: i32) -> Result<(), Error> {
     put(out, &value.to_be_bytes())
 }
 
-pub(crate) fn put_u32(out: &mut Vec<u8>, value: u32) -> Result<(), Error> {
+pub(crate) fn put_u32(out: &mut RequestWriter<'_>, value: u32) -> Result<(), Error> {
     put(out, &value.to_be_bytes())
 }
 
 /// A NUL-terminated string, which therefore holds no NUL itself.
-pub(crate) fn put_cstr(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
+pub(crate) fn put_cstr(out: &mut RequestWriter<'_>, bytes: &[u8]) -> Result<(), Error> {
     if bytes.contains(&0) {
         return Err(Error::Invalid);
     }
     put(out, bytes)?;
-    Ok(td_alloc::push(out, 0)?)
+    out.write_bytes(&[0])
 }
 
 /// The untagged StartupMessage for protocol 3.0 with these parameters.
-pub(crate) fn startup(out: &mut Vec<u8>, parameters: &[(&str, &str)]) -> Result<(), Error> {
-    let at = out.len();
+pub(crate) fn startup<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
+    out: &mut RequestWriter<'_>,
+    parameters: impl Fn() -> I,
+) -> Result<(), Error> {
+    let size = parameters()
+        .into_iter()
+        .fold(9usize, |size, (name, value)| {
+            size.saturating_add(name.len())
+                .saturating_add(value.len())
+                .saturating_add(2)
+        });
+    if size > MAX_STARTUP_BYTES {
+        return Err(Error::Invalid);
+    }
+    if size > out.limit.saturating_sub(out.bytes.len()) {
+        return Err(Error::Limit);
+    }
+    let at = out.bytes.len();
     put(out, &[0; 4])?;
     put_i32(out, PROTOCOL_3_0)?;
-    for (name, value) in parameters {
+    for (name, value) in parameters() {
         put_cstr(out, name.as_bytes())?;
         put_cstr(out, value.as_bytes())?;
     }
-    td_alloc::push(out, 0)?;
-    if out.len().saturating_sub(at) > MAX_STARTUP_BYTES {
-        return Err(Error::Invalid);
-    }
-    finish(out, at)
+    out.write_bytes(&[0])?;
+    finish(out.bytes, at)
 }
 
 /// SASLInitialResponse: the mechanism and the client-first message.
-pub(crate) fn sasl_initial(out: &mut Vec<u8>, mechanism: &[u8], data: &[u8]) -> Result<(), Error> {
+pub(crate) fn sasl_initial(
+    out: &mut RequestWriter<'_>,
+    mechanism: &[u8],
+    append: impl FnOnce(&mut RequestWriter<'_>) -> Result<(), Error>,
+) -> Result<(), Error> {
     let at = begin(out, b'p')?;
     put_cstr(out, mechanism)?;
-    put_i32(out, i32::try_from(data.len()).map_err(|_| Error::Invalid)?)?;
-    put(out, data)?;
-    finish(out, at)
+    let length_at = out.bytes.len();
+    put_i32(out, 0)?;
+    let start = out.bytes.len();
+    append(out)?;
+    let len = i32::try_from(out.bytes.len().checked_sub(start).ok_or(Error::Invalid)?)
+        .map_err(|_| Error::Invalid)?;
+    put_at(out.bytes, length_at, len)?;
+    finish(out.bytes, at)
 }
 
 /// SASLResponse: the client-final message.
-pub(crate) fn sasl_response(out: &mut Vec<u8>, data: &[u8]) -> Result<(), Error> {
+pub(crate) fn sasl_response(
+    out: &mut RequestWriter<'_>,
+    append: impl FnOnce(&mut RequestWriter<'_>) -> Result<(), Error>,
+) -> Result<(), Error> {
     let at = begin(out, b'p')?;
-    put(out, data)?;
-    finish(out, at)
+    append(out)?;
+    finish(out.bytes, at)
 }
 
 /// A simple Query.
-pub(crate) fn query(out: &mut Vec<u8>, sql: &str) -> Result<(), Error> {
+pub(crate) fn query(out: &mut RequestWriter<'_>, sql: &str) -> Result<(), Error> {
     let at = begin(out, b'Q')?;
     put_cstr(out, sql.as_bytes())?;
-    finish(out, at)
+    finish(out.bytes, at)
 }
 
 /// Parse into the unnamed statement, with each parameter's type named.
 pub(crate) fn parse(
-    out: &mut Vec<u8>,
+    out: &mut RequestWriter<'_>,
     sql: &str,
     types: impl ExactSizeIterator<Item = u32>,
 ) -> Result<(), Error> {
@@ -116,20 +182,20 @@ pub(crate) fn parse(
     for oid in types {
         put_u32(out, oid)?;
     }
-    finish(out, at)
+    finish(out.bytes, at)
 }
 
 /// Describe the unnamed portal, Execute it for every row, then Sync.
-pub(crate) fn describe_execute_sync(out: &mut Vec<u8>) -> Result<(), Error> {
+pub(crate) fn describe_execute_sync(out: &mut RequestWriter<'_>) -> Result<(), Error> {
     let at = begin(out, b'D')?;
     put(out, b"P\0")?;
-    finish(out, at)?;
+    finish(out.bytes, at)?;
     let at = begin(out, b'E')?;
     put(out, b"\0")?;
     put_i32(out, 0)?;
-    finish(out, at)?;
+    finish(out.bytes, at)?;
     let at = begin(out, b'S')?;
-    finish(out, at)
+    finish(out.bytes, at)
 }
 
 /// Terminate.
@@ -898,21 +964,45 @@ pub(crate) mod tests {
     #[test]
     fn frontend_messages_have_their_exact_bytes() {
         let mut out = Vec::new();
-        startup(&mut out, &[("user", "td"), ("database", "mail")]).unwrap();
+        startup(&mut crate::RequestWriter::for_test(&mut out), || {
+            [("user", "td"), ("database", "mail")]
+        })
+        .unwrap();
         assert_eq!(out, b"\0\0\0\x1f\0\x03\0\0user\0td\0database\0mail\0\0");
         out.clear();
-        query(&mut out, "BEGIN").unwrap();
+        query(&mut crate::RequestWriter::for_test(&mut out), "BEGIN").unwrap();
         assert_eq!(out, b"Q\0\0\0\x0aBEGIN\0");
         out.clear();
-        sasl_initial(&mut out, b"SCRAM-SHA-256", b"n,,n=,r=x").unwrap();
+        sasl_initial(
+            &mut crate::RequestWriter::for_test(&mut out),
+            b"SCRAM-SHA-256",
+            |out| put(out, b"n,,n=,r=x"),
+        )
+        .unwrap();
         assert_eq!(out, b"p\0\0\0\x1fSCRAM-SHA-256\0\0\0\0\x09n,,n=,r=x");
         out.clear();
-        parse(&mut out, "SELECT $1", [20u32].into_iter()).unwrap();
+        parse(
+            &mut crate::RequestWriter::for_test(&mut out),
+            "SELECT $1",
+            [20u32].into_iter(),
+        )
+        .unwrap();
         assert_eq!(out, b"P\0\0\0\x15\0SELECT $1\0\0\x01\0\0\0\x14");
         out.clear();
-        describe_execute_sync(&mut out).unwrap();
+        describe_execute_sync(&mut crate::RequestWriter::for_test(&mut out)).unwrap();
         assert_eq!(out, b"D\0\0\0\x06P\0E\0\0\0\x09\0\0\0\0\0S\0\0\0\x04");
-        assert!(query(&mut Vec::new(), "SELECT '\0'").is_err());
-        assert!(startup(&mut Vec::new(), &[("a", &"x".repeat(10_000))]).is_err());
+        assert!(query(
+            &mut crate::RequestWriter::for_test(&mut Vec::new()),
+            "SELECT '\0'"
+        )
+        .is_err());
+        let large = "x".repeat(10_000);
+        assert!(
+            startup(&mut crate::RequestWriter::for_test(&mut Vec::new()), || [(
+                "a",
+                large.as_str()
+            )])
+            .is_err()
+        );
     }
 }

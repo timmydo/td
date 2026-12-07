@@ -7,7 +7,7 @@ use crate::stream::{remaining, Socket, Stream, StreamError};
 use crate::types::Encode;
 use crate::wire::{self, Authentication, Backend, Inbox};
 use crate::{
-    CommitError, Config, ConnectionOptions, DbError, Error, Limits, Severity, TransactionStatus,
+    CommitError, Config, DbError, Error, Limits, SessionOptions, Severity, TransactionStatus,
 };
 use std::collections::VecDeque;
 use std::path::Path;
@@ -53,6 +53,7 @@ pub struct Client<S: Stream> {
     stream: S,
     inbox: Inbox,
     out: Vec<u8>,
+    request_admission: td_alloc::Alloc,
     limits: Limits,
     status: TransactionStatus,
     /// A request is written and its ReadyForQuery has not arrived.
@@ -110,7 +111,7 @@ enum Keep<'a> {
 pub fn connect_unix(
     path: &Path,
     config: &Config<'_>,
-    options: impl Into<ConnectionOptions>,
+    options: impl Into<SessionOptions>,
     deadline: Instant,
 ) -> Result<Client<Socket>, Error> {
     connect_unix_through(path, |socket| socket, config, options, deadline)
@@ -123,11 +124,11 @@ pub fn connect_unix_through<W: Stream>(
     path: &Path,
     wrap: impl FnOnce(Socket) -> W,
     config: &Config<'_>,
-    options: impl Into<ConnectionOptions>,
+    options: impl Into<SessionOptions>,
     deadline: Instant,
 ) -> Result<Client<W>, Error> {
     let options = options.into();
-    check(config, &options.limits)?;
+    check(config, &options.connection.limits)?;
     remaining(deadline).ok_or(Error::Deadline)?;
     let socket = td_fs::unix_connect_until(path, deadline).map_err(io)?;
     startup(wrap(Socket::new(socket)), config, options, deadline)
@@ -139,11 +140,11 @@ pub fn connect_unix_through<W: Stream>(
 pub fn startup<S: Stream>(
     stream: S,
     config: &Config<'_>,
-    options: impl Into<ConnectionOptions>,
+    options: impl Into<SessionOptions>,
     deadline: Instant,
 ) -> Result<Client<S>, Error> {
     let options = options.into();
-    check(config, &options.limits)?;
+    check(config, &options.connection.limits)?;
     let mut exchange = Exchange::new(b"", config.password)?;
     Client::start(stream, config, options, deadline, &mut exchange)
 }
@@ -221,14 +222,21 @@ impl<S: Stream> Client<S> {
     fn start(
         stream: S,
         config: &Config<'_>,
-        options: ConnectionOptions,
+        options: SessionOptions,
         deadline: Instant,
         exchange: &mut Exchange<'_>,
     ) -> Result<Self, Error> {
+        let SessionOptions {
+            connection: options,
+            mut request_buffer,
+            request_admission,
+        } = options;
+        request_buffer.clear();
         let mut client = Self {
             stream,
             inbox: Inbox::new(options.receive_buffer, options.receive_admission),
-            out: Vec::new(),
+            out: request_buffer,
+            request_admission,
             limits: options.limits,
             status: TransactionStatus::Idle,
             pending: true,
@@ -250,21 +258,23 @@ impl<S: Stream> Client<S> {
         deadline: Instant,
         exchange: &mut Exchange<'_>,
     ) -> Result<(), Error> {
-        let mut parameters: Vec<(&str, &str)> = Vec::new();
-        td_alloc::reserve(&mut parameters, config.parameters.len().saturating_add(4))?;
-        td_alloc::push(&mut parameters, ("user", config.user))?;
-        td_alloc::push(&mut parameters, ("database", config.database))?;
-        if !config.application_name.is_empty() {
-            td_alloc::push(
-                &mut parameters,
-                ("application_name", config.application_name),
-            )?;
-        }
-        td_alloc::push(&mut parameters, ("client_encoding", "UTF8"))?;
-        for parameter in config.parameters {
-            td_alloc::push(&mut parameters, *parameter)?;
-        }
-        wire::startup(&mut self.out, &parameters)?;
+        let application = (!config.application_name.is_empty())
+            .then_some(("application_name", config.application_name));
+        let parameters = || {
+            [("user", config.user), ("database", config.database)]
+                .into_iter()
+                .chain(application)
+                .chain([("client_encoding", "UTF8")])
+                .chain(config.parameters.iter().copied())
+        };
+        wire::startup(
+            &mut wire::RequestWriter::new(
+                &mut self.out,
+                &self.request_admission,
+                self.limits.request_bytes,
+            ),
+            parameters,
+        )?;
         self.send(deadline)?;
 
         #[derive(PartialEq)]
@@ -285,16 +295,26 @@ impl<S: Stream> Client<S> {
                     if !list.offers(scram::MECHANISM) {
                         return Err(Error::Authentication);
                     }
-                    let mut first = Vec::new();
-                    exchange.client_first(&mut first)?;
-                    wire::sasl_initial(&mut self.out, scram::MECHANISM, &first)?;
+                    let mut request = wire::RequestWriter::new(
+                        &mut self.out,
+                        &self.request_admission,
+                        self.limits.request_bytes,
+                    );
+                    wire::sasl_initial(&mut request, scram::MECHANISM, |out| {
+                        exchange.client_first(out)
+                    })?;
                     self.send(deadline)?;
                     stage = Stage::Continue;
                 }
                 (Stage::Continue, Backend::Authentication(Authentication::SaslContinue(data))) => {
-                    let mut last = Vec::new();
-                    exchange.client_final(data, self.limits.scram_iterations, &mut last)?;
-                    wire::sasl_response(&mut self.out, &last)?;
+                    let mut request = wire::RequestWriter::new(
+                        &mut self.out,
+                        &self.request_admission,
+                        self.limits.request_bytes,
+                    );
+                    wire::sasl_response(&mut request, |out| {
+                        exchange.client_final(data, self.limits.scram_iterations, out)
+                    })?;
                     self.send(deadline)?;
                     stage = Stage::Final;
                 }
@@ -541,7 +561,14 @@ impl<S: Stream> Client<S> {
     /// One simple Query, read to its ReadyForQuery: what ended the last
     /// statement before it or before its ERROR, and that ERROR.
     fn simple(&mut self, sql: &str, deadline: Instant) -> Result<(Tag, Option<DbError>), Error> {
-        wire::query(&mut self.out, sql)?;
+        wire::query(
+            &mut wire::RequestWriter::new(
+                &mut self.out,
+                &self.request_admission,
+                self.limits.request_bytes,
+            ),
+            sql,
+        )?;
         self.send(deadline)?;
         let mut budget = self.limits.messages;
         let mut rows = 0usize;
@@ -658,33 +685,38 @@ impl<S: Stream> Client<S> {
         deadline: Instant,
         mut keep: Keep<'_>,
     ) -> Result<u64, Error> {
+        let mut request = wire::RequestWriter::new(
+            &mut self.out,
+            &self.request_admission,
+            self.limits.request_bytes,
+        );
         let count = i16::try_from(parameters.len()).map_err(|_| Error::Invalid)?;
         wire::parse(
-            &mut self.out,
+            &mut request,
             sql,
             parameters.iter().map(|parameter| parameter.type_oid()),
         )?;
-        let at = wire::begin(&mut self.out, b'B')?;
-        wire::put(&mut self.out, b"\0\0")?;
+        let at = wire::begin(&mut request, b'B')?;
+        wire::put(&mut request, b"\0\0")?;
         // One format code, binary, for every parameter and every column.
-        wire::put_i16(&mut self.out, 1)?;
-        wire::put_i16(&mut self.out, 1)?;
-        wire::put_i16(&mut self.out, count)?;
+        wire::put_i16(&mut request, 1)?;
+        wire::put_i16(&mut request, 1)?;
+        wire::put_i16(&mut request, count)?;
         for parameter in parameters {
-            let length_at = self.out.len();
-            wire::put_i32(&mut self.out, 0)?;
-            let length = if parameter.encode(&mut self.out)? {
-                let length = self.out.len().saturating_sub(length_at + 4);
+            let length_at = request.bytes.len();
+            wire::put_i32(&mut request, 0)?;
+            let length = if parameter.encode(&mut request)? {
+                let length = request.bytes.len().saturating_sub(length_at + 4);
                 i32::try_from(length).map_err(|_| Error::Limit)?
             } else {
                 -1
             };
-            wire::put_at(&mut self.out, length_at, length)?;
+            wire::put_at(request.bytes, length_at, length)?;
         }
-        wire::put_i16(&mut self.out, 1)?;
-        wire::put_i16(&mut self.out, 1)?;
-        wire::finish(&mut self.out, at)?;
-        wire::describe_execute_sync(&mut self.out)?;
+        wire::put_i16(&mut request, 1)?;
+        wire::put_i16(&mut request, 1)?;
+        wire::finish(request.bytes, at)?;
+        wire::describe_execute_sync(&mut request)?;
         self.send(deadline)?;
 
         #[derive(Clone, Copy, PartialEq)]
@@ -729,7 +761,7 @@ impl<S: Stream> Client<S> {
                         return Err(Error::Limit);
                     }
                     if let Keep::Rows(kept) = &mut keep {
-                        kept.describe(&description, &self.limits)?;
+                        kept.describe(&self.request_admission, &description, &self.limits)?;
                     } else if description.fields().any(|field| field.format_code != 1) {
                         return Err(Error::Protocol);
                     }
@@ -743,7 +775,7 @@ impl<S: Stream> Client<S> {
                         return Err(Error::Limit);
                     }
                     if let Keep::Rows(kept) = &mut keep {
-                        kept.keep(&row, &self.limits)?;
+                        kept.keep(&self.request_admission, &row, &self.limits)?;
                     }
                 }
                 (Phase::Rows, Backend::CommandComplete(tag)) => {
@@ -835,6 +867,7 @@ impl<S: Stream> Drop for Client<S> {
 mod tests {
     use super::*;
     use crate::wire::tests::{frame, Script};
+    use crate::ConnectionOptions;
     use crate::{oid, Array, DbError, SqlState, StartupOptions};
 
     const NONCE: &[u8] = b"rOprNGfwEbeRWgbNEkqO";
@@ -897,7 +930,7 @@ mod tests {
 
     fn connect_with(
         server: Vec<u8>,
-        options: impl Into<ConnectionOptions>,
+        options: impl Into<SessionOptions>,
     ) -> Result<Client<Script>, Error> {
         let mut exchange = Exchange::with_nonce(b"", b"pencil", NONCE)?;
         let stream = Script::new(server, 7);
@@ -1455,7 +1488,8 @@ mod tests {
     fn arrays_and_names_read_through_a_row() {
         let ids: Vec<&[u8]> = vec![b"x", b"yz"];
         let mut encoded = Vec::new();
-        ids.encode(&mut encoded).unwrap();
+        ids.encode(&mut crate::RequestWriter::for_test(&mut encoded))
+            .unwrap();
         let mut client = session(&[
             frame(b'1', b""),
             frame(b'2', b""),
@@ -1679,32 +1713,84 @@ mod tests {
     fn a_refused_allocation_breaks_only_what_was_written() {
         let answer = select(&[&[Some(&7i64.to_be_bytes()), Some(b"ab")]]);
         let parameter = vec![b'x'; 600];
-        let mut refusals = 0;
-        for allowed in 0.. {
-            let mut client = session(&answer);
-            // A fresh output buffer, so building the request reserves too.
-            client.out = Vec::new();
-            let got = td_alloc::with_reservation_limit(allowed, || {
+        let mut pre_write = false;
+        let mut post_write = false;
+        let options = |request_buffer, attempts| SessionOptions {
+            connection: limits().into(),
+            request_buffer,
+            request_admission: td_alloc::Alloc::new(attempts),
+        };
+        assert!(matches!(
+            connect_with(handshake(), options(Vec::new(), 0)),
+            Err(Error::Allocation)
+        ));
+        for allowed in 0..32 {
+            // The provided buffer fits login and the short retry; the
+            // parameter and retained rows require fresh reservations.
+            let mut client = td_alloc::with_reservation_limit(0, || {
+                connect_with(handshake(), options(vec![0xaa; 256], allowed))
+            })
+            .unwrap();
+            client.set_limits(limits()).unwrap();
+            client.stream.input.extend(answer.concat());
+            client.stream.written.clear();
+            let got = td_alloc::with_reservation_limit(0, || {
                 client.query("SELECT $1", &[&parameter], later())
             });
             match got {
                 Ok(rows) => {
                     assert_eq!(rows.len(), 1);
-                    break;
+                    assert!(pre_write && post_write);
+                    return;
                 }
                 Err(error) => {
                     assert_eq!(error, Error::Allocation, "allowance {allowed}");
-                    refusals += 1;
+                    pre_write |= !client.is_broken();
+                    post_write |= client.is_broken();
                 }
             }
             // Refused before writing: usable and silent. After: broken.
             assert_eq!(client.is_broken(), !client.stream.written.is_empty());
             if !client.is_broken() {
-                client.stream.input.extend(answer.concat());
-                assert_eq!(client.query("SELECT", &[], later()).map(|r| r.len()), Ok(1));
+                assert_eq!(
+                    td_alloc::with_reservation_limit(0, || client.execute("SELECT", &[], later())),
+                    Ok(1)
+                );
             }
         }
-        assert!(refusals >= 2, "{refusals}");
+        panic!("no allowance completed the query");
+    }
+
+    #[test]
+    fn request_ceiling_limits_encoding_before_growing_or_writing() {
+        for attempts in [0, 32] {
+            let mut client = connect_with(
+                handshake(),
+                SessionOptions {
+                    connection: limits().into(),
+                    request_buffer: vec![0; 256],
+                    request_admission: td_alloc::Alloc::new(attempts),
+                },
+            )
+            .unwrap();
+            client
+                .set_limits(Limits {
+                    request_bytes: 128,
+                    ..limits()
+                })
+                .unwrap();
+            client.stream.written.clear();
+            let capacity = client.out.capacity();
+            let text = "x".repeat(1024);
+            assert_eq!(client.batch(&text, later()), Err(Error::Limit));
+            assert_eq!(
+                client.execute("SELECT $1", &[&vec![text]], later()),
+                Err(Error::Limit)
+            );
+            assert!(client.stream.written.is_empty());
+            assert!(!client.is_broken());
+            assert_eq!(client.out.capacity(), capacity);
+        }
     }
 
     #[test]
@@ -1827,11 +1913,15 @@ mod tests {
                     budget,
                 },
                 &config(),
-                ConnectionOptions {
-                    limits: limits(),
-                    notification_admission: td_alloc::Alloc::UNLIMITED,
-                    receive_buffer: Vec::with_capacity(512),
-                    receive_admission: td_alloc::Alloc::new(0),
+                SessionOptions {
+                    connection: ConnectionOptions {
+                        limits: limits(),
+                        notification_admission: td_alloc::Alloc::new(0),
+                        receive_buffer: Vec::with_capacity(512),
+                        receive_admission: td_alloc::Alloc::new(0),
+                    },
+                    request_buffer: vec![0xab; 256],
+                    request_admission: td_alloc::Alloc::new(0),
                 },
                 later(),
             );

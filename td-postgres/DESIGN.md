@@ -64,8 +64,8 @@ enforced by td-mta's stream-level filter before the client reads.
 
 - `connect_unix(path, config, options, deadline)` opens a session.
   Connection entry points accept `Limits`, `StartupOptions` with an
-  explicit notification allowance, or `ConnectionOptions` with receive
-  scratch and its growth allowance;
+  explicit notification allowance, `ConnectionOptions` with receive
+  scratch, or `SessionOptions` with both receive and request storage;
   `connect_unix_through(path, wrap, ...)` runs it over the `Stream` that
   `wrap` makes of the connected `Socket`, so a caller's own filter sees
   the startup and login too; `startup(stream, ...)` starts one over any
@@ -83,7 +83,8 @@ enforced by td-mta's stream-level filter before the client reads.
   `get::<T>(index)`, `get_named::<T>(name)`, `raw(index)`.
 - `Encode`, `Typed`, `Element` and `Decode<'a>`, implemented for the types
   above; `Array<'a>` reads `bytea[]`, `text[]`, `int8[]` and `bool[]` in
-  place; `oid` names the type OIDs.
+  place; `oid` names the type OIDs. Parameter encoders append through
+  `RequestWriter`, which checks the session's byte limit before reserving.
 
 Every parameter names its own type, so a value the server would
 otherwise infer as another type (`name`, `varchar`) is sent as `text`
@@ -170,14 +171,22 @@ or PANIC breaks it.
   less). A length past it is refused from the five-byte header, before
   any body is buffered; the read buffer grows to fit a message and no
   further. A caller can transfer a `Vec<u8>` and an independent
-  reservation allowance through `ConnectionOptions`. The connection
+  reservation allowance through `ConnectionOptions` or `SessionOptions`. The connection
   discards any existing contents and reuses the capacity for startup,
   queries and idle reads, including across changes to `Limits`. A zero
   allowance fixes the buffer at the supplied capacity. A header needs five
-  bytes, and a maximum-size frame needs `message_bytes + 5`. The other startup
-  forms use an empty buffer with unlimited growth attempts.
-- `request_bytes`: the largest request written; a larger one is refused
-  before anything is sent.
+  bytes, and a maximum-size frame needs `message_bytes + 5`. `Limits` and
+  `StartupOptions` use an empty buffer with unlimited growth attempts.
+- `request_bytes` bounds the largest request written. The session refuses
+  growth past this bound while encoding, before sending it. `SessionOptions` transfers the
+  caller's request buffer and reservation allowance to the connection.
+  Startup discards existing request contents and keeps capacity.
+  Login, SCRAM responses and query parameters are encoded directly into
+  that reusable buffer. Retaining a result's column names, values and
+  descriptors spends from the same allowance. Discarding rows needs no
+  result storage. The receive and notification allowances are independent.
+  The other startup forms use empty request storage with unlimited
+  attempts. Changing protocol bounds preserves storage and allowances.
 - `messages`: the backend messages one operation, the startup or one
   idle wait may read, every notice, parameter report and notification
   included, so a flooding server ends in `Limit` rather than at the
@@ -255,8 +264,8 @@ known.
 
 NotificationResponse, NoticeResponse and ParameterStatus may arrive
 between any two messages; each is handled where it arrives and counted.
-All three connection entry points accept a notification allowance in either
-`StartupOptions` or `ConnectionOptions`. It governs the notification strings
+All three connection entry points accept a notification allowance in
+`StartupOptions`, `ConnectionOptions` or `SessionOptions`. It governs the notification strings
 and FIFO growth.
 Passing `Limits` gives that allowance unlimited attempts. It applies
 from authentication onward, across queries and idle reads. Taking a

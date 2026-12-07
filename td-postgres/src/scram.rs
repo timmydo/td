@@ -94,16 +94,16 @@ impl<'a> Exchange<'a> {
     }
 
     /// The client-first message: the GS2 header, then the bare message.
-    pub(crate) fn client_first(&self, out: &mut Vec<u8>) -> Result<(), Error> {
-        td_alloc::extend_from_slice(out, b"n,,")?;
+    pub(crate) fn client_first(&self, out: &mut crate::RequestWriter<'_>) -> Result<(), Error> {
+        out.write_bytes(b"n,,")?;
         self.client_first_bare(out)
     }
 
-    fn client_first_bare(&self, out: &mut Vec<u8>) -> Result<(), Error> {
-        td_alloc::extend_from_slice(out, b"n=")?;
-        td_alloc::extend_from_slice(out, self.user)?;
-        td_alloc::extend_from_slice(out, b",r=")?;
-        Ok(td_alloc::extend_from_slice(out, self.nonce())?)
+    fn client_first_bare(&self, out: &mut crate::RequestWriter<'_>) -> Result<(), Error> {
+        out.write_bytes(b"n=")?;
+        out.write_bytes(self.user)?;
+        out.write_bytes(b",r=")?;
+        out.write_bytes(self.nonce())
     }
 
     /// Answer the server-first message with the client-final message,
@@ -114,7 +114,7 @@ impl<'a> Exchange<'a> {
         &mut self,
         server_first: &[u8],
         max_iterations: u32,
-        out: &mut Vec<u8>,
+        out: &mut crate::RequestWriter<'_>,
     ) -> Result<(), Error> {
         if self.stage != Stage::First {
             return Err(Error::Authentication);
@@ -181,11 +181,11 @@ impl<'a> Exchange<'a> {
         let mut encoded = [0u8; 44];
         let encoded_len = td_encoding::base64_into(&proof, &mut encoded).ok_or(Error::Invalid)?;
         ct::zero(&mut proof);
-        td_alloc::extend_from_slice(out, CHANNEL_BINDING)?;
-        td_alloc::extend_from_slice(out, b",r=")?;
-        td_alloc::extend_from_slice(out, combined)?;
-        td_alloc::extend_from_slice(out, b",p=")?;
-        td_alloc::extend_from_slice(out, encoded.get(..encoded_len).ok_or(Error::Invalid)?)?;
+        out.write_bytes(CHANNEL_BINDING)?;
+        out.write_bytes(b",r=")?;
+        out.write_bytes(combined)?;
+        out.write_bytes(b",p=")?;
+        out.write_bytes(encoded.get(..encoded_len).ok_or(Error::Invalid)?)?;
         self.stage = Stage::Final;
         Ok(())
     }
@@ -248,11 +248,17 @@ mod tests {
     fn rfc_7677() {
         let mut exchange = Exchange::with_nonce(b"user", b"pencil", NONCE).unwrap();
         let mut first = Vec::new();
-        exchange.client_first(&mut first).unwrap();
+        exchange
+            .client_first(&mut crate::RequestWriter::for_test(&mut first))
+            .unwrap();
         assert_eq!(first, b"n,,n=user,r=rOprNGfwEbeRWgbNEkqO");
         let mut last = Vec::new();
         exchange
-            .client_final(SERVER_FIRST, 4096, &mut last)
+            .client_final(
+                SERVER_FIRST,
+                4096,
+                &mut crate::RequestWriter::for_test(&mut last),
+            )
             .unwrap();
         assert_eq!(
             last,
@@ -265,17 +271,49 @@ mod tests {
         );
     }
 
+    #[test]
+    fn scram_stages_respect_request_capacity_and_limit() {
+        let user = b"user";
+        let zero = td_alloc::Alloc::new(0);
+        let mut first = Vec::with_capacity(3);
+        let exchange = Exchange::with_nonce(user, b"pencil", NONCE).unwrap();
+        assert_eq!(
+            exchange.client_first(&mut crate::RequestWriter::new(&mut first, &zero, 512)),
+            Err(Error::Allocation)
+        );
+        for (limit, expected) in [(80, Error::Limit), (512, Error::Allocation)] {
+            let mut exchange = Exchange::with_nonce(user, b"pencil", NONCE).unwrap();
+            let mut output = Vec::with_capacity(80);
+            assert_eq!(
+                exchange.client_final(
+                    SERVER_FIRST,
+                    4096,
+                    &mut crate::RequestWriter::new(&mut output, &zero, limit)
+                ),
+                Err(expected)
+            );
+            assert!(output.len() <= limit);
+            assert_eq!(output.capacity(), 80);
+        }
+    }
+
     // PostgreSQL's form, the user left empty, from Python's hashlib and
     // hmac over the same password, salt and nonces.
     #[test]
     fn postgresql_empty_user() {
         let mut exchange = Exchange::with_nonce(b"", b"pencil", NONCE).unwrap();
         let mut first = Vec::new();
-        exchange.client_first(&mut first).unwrap();
+        exchange
+            .client_first(&mut crate::RequestWriter::for_test(&mut first))
+            .unwrap();
         assert_eq!(first, b"n,,n=,r=rOprNGfwEbeRWgbNEkqO");
         let mut last = Vec::new();
         exchange
-            .client_final(SERVER_FIRST, 4096, &mut last)
+            .client_final(
+                SERVER_FIRST,
+                4096,
+                &mut crate::RequestWriter::for_test(&mut last),
+            )
             .unwrap();
         assert!(last.ends_with(b",p=qvT2SWdEH5Q06albL+hjSYuUhCG7VndFyzIb7CK4n9k="));
         assert_eq!(
@@ -286,7 +324,11 @@ mod tests {
 
     fn answer(server_first: &[u8], max: u32) -> Result<(), Error> {
         let mut exchange = Exchange::with_nonce(b"", b"pencil", NONCE).unwrap();
-        exchange.client_final(server_first, max, &mut Vec::new())
+        exchange.client_final(
+            server_first,
+            max,
+            &mut crate::RequestWriter::for_test(&mut Vec::new()),
+        )
     }
 
     #[test]
@@ -343,10 +385,18 @@ mod tests {
         );
         let mut exchange = Exchange::with_nonce(b"", b"pencil", NONCE).unwrap();
         exchange
-            .client_final(SERVER_FIRST, 4096, &mut Vec::new())
+            .client_final(
+                SERVER_FIRST,
+                4096,
+                &mut crate::RequestWriter::for_test(&mut Vec::new()),
+            )
             .unwrap();
         assert_eq!(
-            exchange.client_final(SERVER_FIRST, 4096, &mut Vec::new()),
+            exchange.client_final(
+                SERVER_FIRST,
+                4096,
+                &mut crate::RequestWriter::for_test(&mut Vec::new())
+            ),
             Err(Error::Authentication)
         );
         for bad in [
@@ -359,13 +409,21 @@ mod tests {
         ] {
             let mut exchange = Exchange::with_nonce(b"", b"pencil", NONCE).unwrap();
             exchange
-                .client_final(SERVER_FIRST, 4096, &mut Vec::new())
+                .client_final(
+                    SERVER_FIRST,
+                    4096,
+                    &mut crate::RequestWriter::for_test(&mut Vec::new()),
+                )
                 .unwrap();
             assert_eq!(exchange.verify(bad), Err(Error::Authentication), "{bad:?}");
         }
         let mut exchange = Exchange::with_nonce(b"", b"pencil", NONCE).unwrap();
         exchange
-            .client_final(SERVER_FIRST, 4096, &mut Vec::new())
+            .client_final(
+                SERVER_FIRST,
+                4096,
+                &mut crate::RequestWriter::for_test(&mut Vec::new()),
+            )
             .unwrap();
         let good = b"v=3HO6Qt1M4MKJrmlKaoOqLAI0/0TV0HZe7J9H3MBtSOg=";
         assert_eq!(exchange.verify(good), Ok(()));

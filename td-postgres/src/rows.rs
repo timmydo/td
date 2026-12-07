@@ -83,6 +83,7 @@ impl Rows {
     /// Take the result's columns. Every one must be binary.
     pub(crate) fn describe(
         &mut self,
+        admission: &td_alloc::Alloc,
         description: &RowDescription<'_>,
         limits: &Limits,
     ) -> Result<(), Error> {
@@ -93,8 +94,9 @@ impl Rows {
             self.charge(field.name.len().saturating_add(COLUMN_COST), limits)?;
             let start = u32::try_from(self.names.len()).map_err(|_| Error::Limit)?;
             let len = u32::try_from(field.name.len()).map_err(|_| Error::Limit)?;
-            td_alloc::extend_from_slice(&mut self.names, field.name)?;
-            td_alloc::push(
+            td_alloc::extend_from_slice_in(admission, &mut self.names, field.name)?;
+            td_alloc::push_in(
+                admission,
                 &mut self.columns,
                 Column {
                     name: (start, len),
@@ -109,7 +111,12 @@ impl Rows {
     }
 
     /// Keep one row, whose width the caller has checked.
-    pub(crate) fn keep(&mut self, row: &DataRow<'_>, limits: &Limits) -> Result<(), Error> {
+    pub(crate) fn keep(
+        &mut self,
+        admission: &td_alloc::Alloc,
+        row: &DataRow<'_>,
+        limits: &Limits,
+    ) -> Result<(), Error> {
         let before = self.cells.len();
         for value in row.values() {
             let len = value.map_or(0, <[u8]>::len);
@@ -117,7 +124,7 @@ impl Rows {
             let start = u32::try_from(self.data.len()).map_err(|_| Error::Limit)?;
             let cell = match value {
                 Some(bytes) => {
-                    td_alloc::extend_from_slice(&mut self.data, bytes)?;
+                    td_alloc::extend_from_slice_in(admission, &mut self.data, bytes)?;
                     Cell {
                         start,
                         len: u32::try_from(bytes.len())
@@ -128,7 +135,7 @@ impl Rows {
                 }
                 None => Cell { start, len: NULL },
             };
-            td_alloc::push(&mut self.cells, cell)?;
+            td_alloc::push_in(admission, &mut self.cells, cell)?;
         }
         if self.cells.len().saturating_sub(before) != self.columns.len() {
             return Err(Error::Protocol);

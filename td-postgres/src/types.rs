@@ -24,7 +24,8 @@ pub mod oid {
 /// binary form and returns false for SQL NULL, appending nothing.
 pub trait Encode {
     fn type_oid(&self) -> u32;
-    fn encode(&self, out: &mut Vec<u8>) -> Result<bool, Error>;
+    /// Append one parameter under the request's reservation allowance.
+    fn encode(&self, out: &mut wire::RequestWriter<'_>) -> Result<bool, Error>;
 }
 
 /// A type with one fixed OID, which a NULL of it or an array of it needs.
@@ -46,7 +47,7 @@ macro_rules! fixed {
             fn type_oid(&self) -> u32 {
                 $oid
             }
-            fn encode(&self, out: &mut Vec<u8>) -> Result<bool, Error> {
+            fn encode(&self, out: &mut wire::RequestWriter<'_>) -> Result<bool, Error> {
                 let $value = *self;
                 wire::put(out, &$bytes)?;
                 Ok(true)
@@ -68,7 +69,7 @@ impl Encode for i16 {
     fn type_oid(&self) -> u32 {
         oid::INT2
     }
-    fn encode(&self, out: &mut Vec<u8>) -> Result<bool, Error> {
+    fn encode(&self, out: &mut wire::RequestWriter<'_>) -> Result<bool, Error> {
         wire::put(out, &self.to_be_bytes())?;
         Ok(true)
     }
@@ -81,7 +82,7 @@ impl Encode for i32 {
     fn type_oid(&self) -> u32 {
         oid::INT4
     }
-    fn encode(&self, out: &mut Vec<u8>) -> Result<bool, Error> {
+    fn encode(&self, out: &mut wire::RequestWriter<'_>) -> Result<bool, Error> {
         wire::put(out, &self.to_be_bytes())?;
         Ok(true)
     }
@@ -94,7 +95,7 @@ impl Encode for [u8] {
     fn type_oid(&self) -> u32 {
         oid::BYTEA
     }
-    fn encode(&self, out: &mut Vec<u8>) -> Result<bool, Error> {
+    fn encode(&self, out: &mut wire::RequestWriter<'_>) -> Result<bool, Error> {
         wire::put(out, self)?;
         Ok(true)
     }
@@ -110,7 +111,7 @@ impl Encode for Vec<u8> {
     fn type_oid(&self) -> u32 {
         oid::BYTEA
     }
-    fn encode(&self, out: &mut Vec<u8>) -> Result<bool, Error> {
+    fn encode(&self, out: &mut wire::RequestWriter<'_>) -> Result<bool, Error> {
         self.as_slice().encode(out)
     }
 }
@@ -126,7 +127,7 @@ impl Encode for str {
     fn type_oid(&self) -> u32 {
         oid::TEXT
     }
-    fn encode(&self, out: &mut Vec<u8>) -> Result<bool, Error> {
+    fn encode(&self, out: &mut wire::RequestWriter<'_>) -> Result<bool, Error> {
         // PostgreSQL text holds no NUL; refuse it here, before sending.
         if self.as_bytes().contains(&0) {
             return Err(Error::Invalid);
@@ -146,7 +147,7 @@ impl Encode for String {
     fn type_oid(&self) -> u32 {
         oid::TEXT
     }
-    fn encode(&self, out: &mut Vec<u8>) -> Result<bool, Error> {
+    fn encode(&self, out: &mut wire::RequestWriter<'_>) -> Result<bool, Error> {
         self.as_str().encode(out)
     }
 }
@@ -161,7 +162,7 @@ impl<T: Encode + ?Sized> Encode for &T {
     fn type_oid(&self) -> u32 {
         (**self).type_oid()
     }
-    fn encode(&self, out: &mut Vec<u8>) -> Result<bool, Error> {
+    fn encode(&self, out: &mut wire::RequestWriter<'_>) -> Result<bool, Error> {
         (**self).encode(out)
     }
 }
@@ -177,7 +178,7 @@ impl<T: Encode + Typed> Encode for Option<T> {
     fn type_oid(&self) -> u32 {
         T::OID
     }
-    fn encode(&self, out: &mut Vec<u8>) -> Result<bool, Error> {
+    fn encode(&self, out: &mut wire::RequestWriter<'_>) -> Result<bool, Error> {
         match self {
             Some(value) => value.encode(out),
             None => Ok(false),
@@ -194,10 +195,10 @@ impl<T: Element> Encode for [T] {
     fn type_oid(&self) -> u32 {
         T::ARRAY_OID
     }
-    fn encode(&self, out: &mut Vec<u8>) -> Result<bool, Error> {
+    fn encode(&self, out: &mut wire::RequestWriter<'_>) -> Result<bool, Error> {
         let count = i32::try_from(self.len()).map_err(|_| Error::Invalid)?;
         wire::put_i32(out, i32::from(count != 0))?;
-        let flags = out.len();
+        let flags = out.bytes.len();
         wire::put_i32(out, 0)?;
         wire::put_u32(out, T::OID)?;
         if count != 0 {
@@ -206,18 +207,22 @@ impl<T: Element> Encode for [T] {
         }
         let mut nulls = false;
         for item in self {
-            let at = out.len();
+            let at = out.bytes.len();
             wire::put_i32(out, 0)?;
             if item.encode(out)? {
-                let length = out.len().saturating_sub(at + 4);
-                wire::put_at(out, at, i32::try_from(length).map_err(|_| Error::Invalid)?)?;
+                let length = out.bytes.len().saturating_sub(at + 4);
+                wire::put_at(
+                    out.bytes,
+                    at,
+                    i32::try_from(length).map_err(|_| Error::Invalid)?,
+                )?;
             } else {
-                wire::put_at(out, at, -1)?;
+                wire::put_at(out.bytes, at, -1)?;
                 nulls = true;
             }
         }
         if nulls {
-            wire::put_at(out, flags, 1)?;
+            wire::put_at(out.bytes, flags, 1)?;
         }
         Ok(true)
     }
@@ -227,7 +232,7 @@ impl<T: Element> Encode for Vec<T> {
     fn type_oid(&self) -> u32 {
         T::ARRAY_OID
     }
-    fn encode(&self, out: &mut Vec<u8>) -> Result<bool, Error> {
+    fn encode(&self, out: &mut wire::RequestWriter<'_>) -> Result<bool, Error> {
         self.as_slice().encode(out)
     }
 }
@@ -408,11 +413,14 @@ mod tests {
 
     fn bytes(value: &dyn Encode) -> Option<Vec<u8>> {
         let mut out = Vec::new();
-        value.encode(&mut out).unwrap().then_some(out)
+        value
+            .encode(&mut crate::RequestWriter::for_test(&mut out))
+            .unwrap()
+            .then_some(out)
     }
 
     #[test]
-    fn scalars_encode_in_binary_with_their_types() {
+    fn scalars_encode_binary_with_their_types() {
         assert_eq!(bytes(&true), Some(vec![1]));
         assert_eq!(bytes(&-2i16), Some(vec![0xff, 0xfe]));
         assert_eq!(bytes(&7i32), Some(vec![0, 0, 0, 7]));
@@ -423,7 +431,10 @@ mod tests {
         assert_eq!(None::<&str>.type_oid(), oid::TEXT);
         assert_eq!(Some(&b"x"[..]).type_oid(), oid::BYTEA);
         assert_eq!((&&5i64).type_oid(), oid::INT8);
-        assert_eq!("a\0b".encode(&mut Vec::new()), Err(Error::Invalid));
+        assert_eq!(
+            "a\0b".encode(&mut crate::RequestWriter::for_test(&mut Vec::new())),
+            Err(Error::Invalid)
+        );
     }
 
     #[test]

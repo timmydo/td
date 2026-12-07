@@ -13,6 +13,7 @@ mod scram;
 mod stream;
 mod types;
 mod wire;
+pub use wire::RequestWriter;
 
 pub use client::{connect_unix, connect_unix_through, startup, Client, Notification};
 pub use rows::{Row, RowRef, Rows};
@@ -221,6 +222,25 @@ pub struct ConnectionOptions {
     pub receive_buffer: Vec<u8>,
     /// Spent only when the read buffer needs more capacity.
     pub receive_admission: td_alloc::Alloc,
+}
+
+/// Connection options with reusable request storage. Its allowance also
+/// covers encoding login and query messages and retaining query results.
+pub struct SessionOptions {
+    pub connection: ConnectionOptions,
+    /// Startup discards existing contents and reuses the capacity.
+    pub request_buffer: Vec<u8>,
+    pub request_admission: td_alloc::Alloc,
+}
+
+impl<T: Into<ConnectionOptions>> From<T> for SessionOptions {
+    fn from(connection: T) -> Self {
+        Self {
+            connection: connection.into(),
+            request_buffer: Vec::new(),
+            request_admission: td_alloc::Alloc::UNLIMITED,
+        }
+    }
 }
 
 impl<T: Into<StartupOptions>> From<T> for ConnectionOptions {
