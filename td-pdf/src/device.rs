@@ -157,9 +157,8 @@ impl Missing {
 /// The caller's painter. Each call is one primitive, whole; an error it
 /// returns stops the page with that error. A fill or a clip closes each
 /// open subpath, as ISO 32000-2 §8.5.3.3 has it; a stroke leaves an
-/// open one open. A paint that is a pattern rather than a colour comes
-/// with the increment that draws patterns, as a parameter these calls
-/// gain (DESIGN.md §8.1).
+/// open one open. A shading pattern paints through `shade`, leaving
+/// `fill` and `stroke` a colour's (DESIGN.md §6.6).
 pub trait Device {
     fn fill(
         &mut self,
@@ -211,6 +210,9 @@ pub trait Device {
         transform: &Matrix,
         alpha: f32,
     ) -> Result<(), Error>;
+
+    /// Paints `shading` over `area` (DESIGN.md §6.6).
+    fn shade(&mut self, area: Area<'_>, shading: &Shading<'_>) -> Result<(), Error>;
 
     /// Ends the group last begun, compositing it.
     fn end_group(&mut self) -> Result<(), Error>;
@@ -276,4 +278,44 @@ pub struct Glyph<'a> {
     /// Whether its outline joins the text object's clip (render modes 4
     /// to 7), which `push_text_clip` pushes at its end.
     pub clip: bool,
+}
+
+/// A shading's geometry, in shading space (ISO 32000-2 §8.7.4.5.3,
+/// §8.7.4.5.4).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ShadingKind {
+    /// Colour varies along the axis from (x0, y0) to (x1, y1).
+    Axial { x0: f64, y0: f64, x1: f64, y1: f64 },
+    /// Colour varies across the circles from (x0, y0, r0) to (x1, y1, r1).
+    Radial {
+        x0: f64,
+        y0: f64,
+        r0: f64,
+        x1: f64,
+        y1: f64,
+        r1: f64,
+    },
+}
+
+/// A shading to paint (DESIGN.md §6.6): its geometry, whether it extends
+/// past each end, its colours sampled evenly along it, the first at the
+/// start and the last at the end, and the transform from shading space
+/// onto the page.
+#[derive(Clone, Copy, Debug)]
+pub struct Shading<'a> {
+    pub kind: ShadingKind,
+    pub extend: [bool; 2],
+    pub stops: &'a [Rgba],
+    pub transform: Matrix,
+}
+
+/// Where a shading is painted.
+#[derive(Clone, Copy, Debug)]
+pub enum Area<'a> {
+    /// Everywhere the clip allows (`sh`).
+    Clip,
+    /// A path filled with a shading pattern.
+    Fill(&'a [Segment], FillRule, &'a Matrix),
+    /// A path stroked with one.
+    Stroke(&'a [Segment], &'a Line<'a>, &'a Matrix),
 }

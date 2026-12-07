@@ -305,7 +305,8 @@ the current transform and an RGBA colour), `stroke` (a path; its
 `Line`, the width, cap, join, miter limit, dash and phase in the space
 the transform maps from; the transform; the colour), `push_clip`,
 `pop_clip`, `image` (§6.3), and `glyph`, `push_text_clip` and
-`advance` (§6.4), `begin_group` and `end_group` (below). Paths are
+`advance` (§6.4), `begin_group` and `end_group` (below), and `shade`
+(§6.6). Paths are
 `Segment`s: move, line, cubic curve and
 close; `re` is a move, three lines and a close; a rectangle whose
 corners are
@@ -334,13 +335,13 @@ marked content (`MP`, `DP`, `BMC`, `BDC`, `EMC`, §6.4's `/ActualText`;
 `DP` and `BDC` a name and a name or dictionary); and compatibility
 sections (`BX`, `EX`). Text is §6.4's. Images are §6.3's, an image
 not drawn
-`Missing::IMAGE`; `sh` and a pattern colour (a name after `scn` or
-`SCN`, which alone take one) `Missing::SHADING`; colour other than the
+`Missing::IMAGE`; a shading or pattern this reader does not paint
+`Missing::SHADING` (§6.6); colour other than the
 device spaces is §6.2's; a `gs` soft mask other than `/None`, a blend
 mode other than Normal or Compatible (the first of an array,
 resolved), or a knockout group, `Missing::TRANSPARENCY`;
-an absent or wrong resource `Missing::RESOURCE`. Shadings are drawn
-as §8.1 plans; soft masks and other blend modes as §8.7 brings them.
+an absent or wrong resource `Missing::RESOURCE`. Soft masks and
+other blend modes are drawn as §8.7 brings them.
 
 An operator with operands of the wrong kind or count is skipped
 (`Missing::OPERATOR`), as is one unknown outside `BX` ... `EX`, and one
@@ -800,6 +801,47 @@ reader draws (none, a state `/AS` does not name, a stream with no box)
 is `Missing::ANNOTATION`; a Link without one is an area, not a gap.
 Annotations' optional content (`/OC`) is not read: each is drawn.
 
+### 6.6 Shadings
+
+Axial and radial shadings (types 2 and 3, ISO 32000-2 §8.7.4.5.3 and
+§8.7.4.5.4) are painted through `Device::shade(area, shading)`, an
+area and a `Shading`: its geometry (an axis, or two circles), whether
+it extends past each end, its transform onto the page, and its colours,
+`STOPS` (256) of them, sampled at even steps of its `/Domain` (default
+`[0 1]`; its ends exactly its ends, the steps between found as §6.2
+interpolates, a span past binary64 included) through its `/Function`
+(one function or an array, as §6.2 evaluates them, giving exactly one
+output a component of the space) and its `/ColorSpace` (§6.2; Pattern
+none),
+the first stop at the start and the last at the end, at the paint's
+alpha. The device finds each point's place along the axis or between
+the circles and the stop there, painting past an end only where it
+extends. A shading in a space whose colorants are all `/None` marks
+nothing, with no gap. A shading's `/Coords` (four, or six with radii
+not negative), `/Domain` and function must read; one that does not, a
+type 1 or 4 to 7, or a mesh stream, paints nothing and is
+`Missing::SHADING`. `/Background` and `/BBox` are not read, nor
+`/AntiAlias`.
+
+`sh` paints a shading over the current clip (`Area::Clip`), in user
+space, at the fill alpha; an uncoloured Type 3 glyph's is ignored
+(§6.4). A Pattern colour space begins with a paint that marks nothing
+(§8.7.3.1). `scn` or `SCN` takes a pattern name only in a Pattern
+space, any operands before it numbers, and numbers alone take none
+there, else it is no operand
+(`Missing::OPERATOR`). A shading pattern (`/PatternType 2`), which
+takes none, makes the paint a pattern, kept with the transform at the
+start of the stream it was set in: a fill or stroke in it is
+`Area::Fill` (its path, rule and transform) or `Area::Stroke` (its
+path, line and transform), its shading's transform the pattern's
+`/Matrix` onto that kept space (§8.7.3.1: the page's, a form's after
+its matrix, a glyph's), whatever stream it is painted in, at the fill
+or stroke alpha. Each is read when it paints. A pattern's `/ExtGState`
+is not read. A pattern that does not read, or a tiling pattern
+(`/PatternType 1`, §8.1), paints nothing and is `Missing::SHADING`.
+Text shown in a pattern paint is drawn in black and reported; an image
+mask in one is drawn in black.
+
 ## 7. Decisions the user made
 
 What is built on this crate follows choices the user made when it was
@@ -841,9 +883,9 @@ its own (§8.7), with these bounds beside §2's:
 | `MAX_TILES` | 65 536 | tiling-pattern cells painted for one fill, each also charged as work |
 | `MAX_OUTLINE` | 65 536 | outline items, page labels or named destinations read |
 
-A stroke painted with a pattern cannot be drawn as a fill inside a
-clip, so `stroke` (and `fill`, alike) gains a paint, a colour or a
-pattern, when patterns are drawn.
+A shading fills or strokes through `Device::shade` (§6.6), leaving
+`fill` and `stroke` a colour's; a tiling pattern will draw its cells
+within a clip of the path.
 
 **Colour.** Built: §6.2.
 
@@ -856,11 +898,11 @@ viewer composites a group as a layer of
 the pixels its box covers within the tile being drawn, charged to that
 tile's budget.
 
-**Shading and patterns.** Tiling patterns, and axial and radial
-shadings (types 2 and 3) as patterns and through `sh`. A tiling fill
-paints at most `MAX_TILES` cells, each charged as work, so a step tiny
-beside its area is refused at its cost, not after it. Function-based,
-free-form, lattice and mesh shadings (types 1, 4 to 7) are `Missing`.
+**Tiling patterns.** A tiling fill paints at most `MAX_TILES` cells,
+each charged as work, so a step tiny beside its area is refused at its
+cost, not after it. Built: §6.6's axial and radial shadings;
+function-based, free-form, lattice and mesh shadings (types 1, 4 to 7)
+remain `Missing::SHADING`.
 
 **Links.** A link annotation is reported to the caller with its
 rectangle and its target: a page of this document, by `/Dest` or a
@@ -1103,8 +1145,9 @@ Each a reviewed commit that passes on its own:
    substitution; the device trait and golden-image tests of a reference
    painter. Built so far: the core (§6.1), colour and functions (§6.2),
    images (§6.3), simple, composite and Type 3 fonts and clipping text
-   (§6.4), annotations' appearances (§6.5), transparency groups (§6.1).
-   Then shadings and patterns.
+   (§6.4), annotations' appearances (§6.5), transparency groups (§6.1),
+   shadings (§6.6).
+   Then tiling patterns.
 3. td-pdf-view, run on a host as `td-pdf-view FILE`.
 4. CFF fonts.
 5. The host route (§8.5): the companion install, `TD_PDF_VIEWER`, the
@@ -1169,7 +1212,8 @@ the part they concern:
 
 Built: §1 to §6, with `Document::open`, resolution, `Document::stream`,
 the page list, §6.1's `Document::draw_page`, §6.2's colour, §6.3's
-images, §6.4's text and §6.5's annotations. The tests write their
+images, §6.4's text, §6.5's annotations and §6.6's shadings. The
+tests write their
 documents byte by
 byte (`src/tests/`): tables,
 cross-reference and object streams, a hybrid file, incremental
@@ -1260,7 +1304,18 @@ group taking `/ca` not `/CA`, with no box, `/I` and `/K false` read
 quietly, a `q` ... `Q`, an unclosed `q` and a Type 3 glyph inside it
 ending nothing, two groups in turn; a group past the bound drawing its
 fill and stroke at `/ca`; an annotation's appearance as a group; and a
-page's own `/Group` not read.
+page's own `/Group` not read; axial and radial shadings by `sh` over
+the clip, recorded and as painter pictures, extended and not; shading
+patterns filling and stroking at `/ca` and `/CA` through the pattern's
+matrix onto the page's space and a form's; each shading this reader
+does not paint, a tiling pattern and text in a pattern reported; and
+a device refusing each call, budget and work over shadings; a pattern
+keeping the space it was set in through a transformed form, an
+uncoloured glyph and `cm`, and `sh` in user space; `scn` refusing a
+name outside a Pattern space and stray operands, a Pattern space
+beginning blank, and `Q` taking a pattern back; and a function giving
+too few outputs, an array of functions, a Separation and a `/None`
+space, and reversed, wide and malformed domains.
 `src/tests/text.rs` holds each glyph to its source, text, place and
 paint: a face's glyphs at its advances and the face each name and flag
 chooses; `/Widths`, character, word and horizontal spacing, rise and

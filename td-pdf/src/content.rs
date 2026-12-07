@@ -1,17 +1,17 @@
 //! A page's content played into the caller's `Device` (DESIGN.md §6.1):
 //! paths, their painting and clipping, the graphics state, device
-//! colour (§6.2 the rest), form XObjects, images (§6.3) and text
-//! (§6.4). Shadings are read past and reported `Missing` until they
-//! are drawn.
+//! colour (§6.2 the rest), form XObjects, images (§6.3), text (§6.4),
+//! annotations (§6.5), transparency groups and shadings (§6.6).
 
 use crate::colour::{self, Space};
 use crate::device::{
-    Device, FillRule, Glyph, GlyphSource, Image, Line, LineCap, LineJoin, Matrix, Missing, Rgba,
-    Segment,
+    Area, Device, FillRule, Glyph, GlyphSource, Image, Line, LineCap, LineJoin, Matrix, Missing,
+    Rgba, Segment, Shading,
 };
 use crate::function::{Context, MAX_COMPONENTS};
 use crate::image::{self, Drawn, Fill, Inline, Source};
 use crate::lex::{is_white, Lexer, Token};
+use crate::shading;
 use crate::store::{decode_hex, decode_literal, decode_name, Dict, Object, Value};
 use crate::text::{self, Loaded, Text, Unusable};
 use crate::{
@@ -45,12 +45,16 @@ struct Paint {
     /// False for a space whose colorants are all `/None`, which marks
     /// nothing.
     visible: bool,
+    /// A shading pattern, by the value `scn` named it with, and the
+    /// transform its stream began at, which its matrix maps onto (§6.6).
+    pattern: Option<(Value, Matrix)>,
 }
 
 const BLACK: Paint = Paint {
     space: Space::Gray,
     rgb: [0.0; 3],
     visible: true,
+    pattern: None,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -169,6 +173,7 @@ impl<'a> Document<'a> {
             actual_pending: false,
             in_glyph: false,
             groups: 0,
+            pattern_base: Matrix::IDENTITY,
             uncoloured: false,
         };
         let resources = run.doc.dict(page.resources, effort)?;
@@ -212,6 +217,9 @@ struct Interpreter<'i, 'a> {
     /// The depth of the stream whose text object has shown glyphs in a
     /// clipping mode, their clip not yet pushed.
     text_clip: Option<usize>,
+    /// The transform at the start of the stream being played, which a
+    /// pattern's matrix maps onto.
+    pattern_base: Matrix,
     /// Transparency groups open.
     groups: usize,
     /// Whether a Type 3 glyph is being played, and whether it said `d1`.
@@ -368,7 +376,8 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         depth: usize,
         effort: &mut Effort,
     ) -> Result<(), Error> {
-        let outer = (self.base, self.marked_base);
+        let outer = (self.base, self.marked_base, self.pattern_base);
+        self.pattern_base = self.state.ctm;
         self.base = self.saved.len();
         self.marked_base = self.marked;
         let result = self.play_tokens(bytes, resources, depth, effort);
@@ -384,7 +393,7 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         // The stack is unwound at the end of each content stream and form;
         // an error the play met is the one returned.
         let unwound = self.unwind_to(self.base);
-        (self.base, self.marked_base) = outer;
+        (self.base, self.marked_base, self.pattern_base) = outer;
         result.and(unwound)
     }
 
@@ -818,7 +827,7 @@ impl<'i, 'a> Interpreter<'i, 'a> {
                     self.clear_path();
                     return Ok(false);
                 }
-                self.paint(word)?;
+                self.paint(word, effort)?;
                 true
             }
             b"W" => self.pending_clip(ops, FillRule::NonZero),
@@ -839,10 +848,10 @@ impl<'i, 'a> Interpreter<'i, 'a> {
             b"K" => self.device_colour(ops, Space::Cmyk, true),
             b"cs" => self.colour_space(ops, false, resources, effort)?,
             b"CS" => self.colour_space(ops, true, resources, effort)?,
-            b"sc" => self.colour(ops, false, false, effort)?,
-            b"scn" => self.colour(ops, false, true, effort)?,
-            b"SC" => self.colour(ops, true, false, effort)?,
-            b"SCN" => self.colour(ops, true, true, effort)?,
+            b"sc" => self.colour(ops, false, false, resources, effort)?,
+            b"scn" => self.colour(ops, false, true, resources, effort)?,
+            b"SC" => self.colour(ops, true, false, resources, effort)?,
+            b"SCN" => self.colour(ops, true, true, resources, effort)?,
             // XObjects.
             b"Do" => match ops.name() {
                 Some(name) => {
@@ -977,8 +986,11 @@ impl<'i, 'a> Interpreter<'i, 'a> {
             // An uncoloured glyph paints no shading of its own.
             b"sh" if self.uncoloured => ops.name().is_some(),
             b"sh" => {
-                self.missing.add(Missing::SHADING);
-                ops.name().is_some()
+                let known = ops.name().is_some();
+                if let Some(name) = ops.name() {
+                    self.sh(name, resources, effort)?;
+                }
+                known
             }
             // Marked content, its depth kept for `/ActualText`.
             b"MP" => ops.name().is_some(),
@@ -1424,6 +1436,12 @@ impl<'i, 'a> Interpreter<'i, 'a> {
             self.missing.add(Missing::TEXT);
         }
         let fills = matches!(text.render, 0 | 2 | 4 | 6) && self.state.fill.visible;
+        // Text in a pattern is drawn in black, and reported.
+        let patterned = (fills && self.state.fill.pattern.is_some())
+            || (matches!(text.render, 1 | 2 | 5 | 6) && self.state.stroke.pattern.is_some());
+        if patterned && !self.shown.is_empty() {
+            self.missing.add(Missing::SHADING);
+        }
         let strokes = matches!(text.render, 1 | 2 | 5 | 6) && self.state.stroke.visible;
         let fill = fills.then(|| rgba(self.state.fill, self.state.fill_alpha));
         let (start, len) = self.state.dash;
@@ -1789,7 +1807,7 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         ops.len() == 0
     }
 
-    fn paint(&mut self, word: &[u8]) -> Result<(), Error> {
+    fn paint(&mut self, word: &[u8], effort: &mut Effort) -> Result<(), Error> {
         if matches!(word, b"s" | b"b" | b"b*") && self.current.is_some() {
             self.segment(Segment::Close)?;
         }
@@ -1803,11 +1821,41 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         if drawn {
             // A paint of `/None` colorants marks nothing; a clip still clips.
             if let (Some(rule), true) = (fill, self.state.fill.visible) {
-                let colour = rgba(self.state.fill, self.state.fill_alpha);
-                self.device
-                    .fill(self.path.as_slice(), rule, &self.state.ctm, colour)?;
+                let ctm = self.state.ctm;
+                // A shading pattern is read when it paints, its stops at
+                // the alpha.
+                let fill_shading = match self.state.fill.pattern {
+                    Some(pattern) => {
+                        self.pattern_shading(pattern, self.state.fill_alpha, effort)?
+                    }
+                    None => None,
+                };
+                match (&fill_shading, self.state.fill.pattern) {
+                    (Some((read, transform)), _) => {
+                        let shading = Shading {
+                            kind: read.kind,
+                            extend: read.extend,
+                            stops: read.stops.as_slice(),
+                            transform: *transform,
+                        };
+                        let area = Area::Fill(self.path.as_slice(), rule, &ctm);
+                        self.device.shade(area, &shading)?;
+                    }
+                    // A pattern that does not read paints nothing.
+                    (None, Some(_)) => {}
+                    (None, None) => {
+                        let colour = rgba(self.state.fill, self.state.fill_alpha);
+                        self.device.fill(self.path.as_slice(), rule, &ctm, colour)?;
+                    }
+                }
             }
             if stroke && self.state.stroke.visible {
+                let stroke_shading = match self.state.stroke.pattern {
+                    Some(pattern) => {
+                        self.pattern_shading(pattern, self.state.stroke_alpha, effort)?
+                    }
+                    None => None,
+                };
                 let colour = rgba(self.state.stroke, self.state.stroke_alpha);
                 let (start, len) = self.state.dash;
                 let dash = self.pool.get(start..start + len).unwrap_or(&[]);
@@ -1819,8 +1867,24 @@ impl<'i, 'a> Interpreter<'i, 'a> {
                     dash,
                     dash_phase: self.state.dash_phase,
                 };
-                self.device
-                    .stroke(self.path.as_slice(), &line, &self.state.ctm, colour)?;
+                let ctm = self.state.ctm;
+                match (&stroke_shading, self.state.stroke.pattern) {
+                    (Some((read, transform)), _) => {
+                        let shading = Shading {
+                            kind: read.kind,
+                            extend: read.extend,
+                            stops: read.stops.as_slice(),
+                            transform: *transform,
+                        };
+                        let area = Area::Stroke(self.path.as_slice(), &line, &ctm);
+                        self.device.shade(area, &shading)?;
+                    }
+                    (None, Some(_)) => {}
+                    (None, None) => {
+                        self.device
+                            .stroke(self.path.as_slice(), &line, &ctm, colour)?;
+                    }
+                }
             }
         }
         if let Some(rule) = self.clip {
@@ -1849,6 +1913,7 @@ impl<'i, 'a> Interpreter<'i, 'a> {
             space,
             rgb,
             visible: true,
+            pattern: None,
         };
         if stroke {
             self.state.stroke = paint;
@@ -1902,11 +1967,15 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         };
         let n = space.components().unwrap_or(0);
         let rgb = self.converted(space, initial.get(..n).unwrap_or(&[]), effort)?;
-        let visible = colour::paints(&mut self.context(), space, effort)?;
+        // A Pattern space begins with a pattern that paints nothing
+        // (§8.7.3.1).
+        let visible =
+            space != Space::Pattern && colour::paints(&mut self.context(), space, effort)?;
         let paint = Paint {
             space,
             rgb,
             visible,
+            pattern: None,
         };
         if stroke {
             self.state.stroke = paint;
@@ -1943,6 +2012,96 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         }
     }
 
+    /// The pattern a resource names, if it is a shading pattern; a tiling
+    /// pattern, or one that is not a pattern, is reported. Its shading is
+    /// read when it paints.
+    fn pattern(
+        &mut self,
+        raw: &[u8],
+        resources: Option<Dict>,
+        effort: &mut Effort,
+    ) -> Result<Option<Value>, Error> {
+        let Some(value) = self.resource(resources, b"Pattern", raw, effort)? else {
+            self.missing.add(Missing::SHADING);
+            return Ok(None);
+        };
+        let value = self.doc.resolve(value, effort)?;
+        let shading = match self.doc.object(value) {
+            Object::Dict(dict) => {
+                matches!(self.doc.get_int(dict, b"PatternType", effort)?, Some(2))
+            }
+            _ => false,
+        };
+        if !shading {
+            self.missing.add(Missing::SHADING);
+            return Ok(None);
+        }
+        Ok(Some(value))
+    }
+
+    /// A shading pattern's shading, its stops at `alpha`, and its
+    /// transform: the pattern's matrix onto the space its stream began in
+    /// when it was set (§8.7.3.1); none where it marks nothing, and none,
+    /// reported, where it does not read.
+    fn pattern_shading(
+        &mut self,
+        (pattern, base): (Value, Matrix),
+        alpha: f32,
+        effort: &mut Effort,
+    ) -> Result<Option<(shading::Read, Matrix)>, Error> {
+        let Some(dict) = self.doc.dict(pattern, effort)? else {
+            self.missing.add(Missing::SHADING);
+            return Ok(None);
+        };
+        let matrix = self.matrix(dict, effort)?.then(&base);
+        let value = self.doc.get(dict, b"Shading", effort)?;
+        let read = shading::read(&mut self.context(), value, effort)?;
+        match (read, matrix.is_finite()) {
+            (Some(read), _) if !read.visible => Ok(None),
+            (Some(mut read), true) => {
+                for stop in read.stops.iter_mut() {
+                    stop.a = alpha;
+                }
+                Ok(Some((read, matrix)))
+            }
+            _ => {
+                self.missing.add(Missing::SHADING);
+                Ok(None)
+            }
+        }
+    }
+
+    /// `sh`: a shading painted over the clip, in user space, at the fill
+    /// alpha.
+    fn sh(
+        &mut self,
+        raw: &[u8],
+        resources: Option<Dict>,
+        effort: &mut Effort,
+    ) -> Result<(), Error> {
+        let Some(value) = self.resource(resources, b"Shading", raw, effort)? else {
+            self.missing.add(Missing::SHADING);
+            return Ok(());
+        };
+        let Some(mut read) = shading::read(&mut self.context(), value, effort)? else {
+            self.missing.add(Missing::SHADING);
+            return Ok(());
+        };
+        if !read.visible {
+            return Ok(());
+        }
+        for stop in read.stops.iter_mut() {
+            stop.a = self.state.fill_alpha;
+        }
+        let shading = Shading {
+            kind: read.kind,
+            extend: read.extend,
+            stops: read.stops.as_slice(),
+            transform: self.state.ctm,
+        };
+        self.device.shade(Area::Clip, &shading)
+    }
+
     /// `sc` and `SC`, or with `named` `scn` and `SCN`, which alone take a
     /// pattern's name.
     fn colour(
@@ -1950,6 +2109,7 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         ops: &Operands<'_, '_>,
         stroke: bool,
         named: bool,
+        resources: Option<Dict>,
         effort: &mut Effort,
     ) -> Result<bool, Error> {
         let space = if stroke {
@@ -1958,8 +2118,29 @@ impl<'i, 'a> Interpreter<'i, 'a> {
             self.state.fill.space
         };
         let last = ops.len().checked_sub(1);
-        if named && matches!(last.and_then(|l| ops.get(l)), Some(Operand::Name(_))) {
-            self.missing.add(Missing::SHADING);
+        // A pattern by name (§8.7.3), in a Pattern space alone, any
+        // operands before it numbers: a shading pattern, which takes none,
+        // is painted; a tiling pattern is not yet, and is reported.
+        if let (true, Some(Operand::Name(name))) = (named, last.and_then(|l| ops.get(l))) {
+            let before = ops.len().saturating_sub(1);
+            if space != Space::Pattern || !(0..before).all(|i| ops.number(i).is_some()) {
+                return Ok(false);
+            }
+            let pattern = self.pattern(name, resources, effort)?;
+            if pattern.is_some() && before != 0 {
+                return Ok(false);
+            }
+            let paint = Paint {
+                space: Space::Pattern,
+                rgb: [0.0; 3],
+                visible: pattern.is_some(),
+                pattern: pattern.map(|p| (p, self.pattern_base)),
+            };
+            if stroke {
+                self.state.stroke = paint;
+            } else {
+                self.state.fill = paint;
+            }
             return Ok(true);
         }
         let numbers = ops.len() > 0 && (0..ops.len()).all(|i| ops.number(i).is_some());
@@ -1970,7 +2151,9 @@ impl<'i, 'a> Interpreter<'i, 'a> {
             Space::Array { n, .. } => n,
             // A space not converted: its components are numbers, at least
             // one, whatever their count.
-            Space::Other | Space::Pattern => {
+            // A Pattern space takes a pattern's name, never numbers alone.
+            Space::Pattern => return Ok(false),
+            Space::Other => {
                 if numbers {
                     self.missing.add(Missing::COLOUR);
                 }
@@ -1994,6 +2177,7 @@ impl<'i, 'a> Interpreter<'i, 'a> {
             space,
             rgb,
             visible,
+            pattern: None,
         };
         if stroke {
             self.state.stroke = paint;

@@ -4,8 +4,8 @@
 
 use super::*;
 use crate::{
-    Face, FillRule, Glyph, GlyphSource, Image, Line, LineCap, LineJoin, Matrix, Missing, Rgba,
-    Segment,
+    Area, Face, FillRule, Glyph, GlyphSource, Image, Line, LineCap, LineJoin, Matrix, Missing,
+    Rgba, Segment, Shading, ShadingKind,
 };
 
 /// One page of `size` by `size` points whose content is `content`, with
@@ -45,6 +45,7 @@ pub(super) enum Call {
     TextClip,
     Group(Option<[f64; 4]>, Matrix, f32),
     EndGroup,
+    Shade(&'static str, ShadingKind, [bool; 2], Vec<Rgba>, Matrix),
 }
 
 /// One glyph as the device was handed it.
@@ -102,6 +103,21 @@ pub(super) struct Recorder {
 }
 
 impl Device for Recorder {
+    fn shade(&mut self, area: Area<'_>, shading: &Shading<'_>) -> Result<(), Error> {
+        let area = match area {
+            Area::Clip => "clip",
+            Area::Fill(..) => "fill",
+            Area::Stroke(..) => "stroke",
+        };
+        self.calls.push(Call::Shade(
+            area,
+            shading.kind,
+            shading.extend,
+            shading.stops.to_vec(),
+            shading.transform,
+        ));
+        Ok(())
+    }
     fn begin_group(&mut self, bbox: Option<[f64; 4]>, m: &Matrix, alpha: f32) -> Result<(), Error> {
         self.calls.push(Call::Group(bbox, *m, alpha));
         Ok(())
@@ -339,6 +355,61 @@ impl Painter {
 }
 
 impl Device for Painter {
+    /// A shading's colour at each pixel centre its area covers: the
+    /// centre taken back into shading space, its place along an axial
+    /// shading's axis or between concentric circles found, clamped where
+    /// extended and left unpainted where not.
+    fn shade(&mut self, area: Area<'_>, shading: &Shading<'_>) -> Result<(), Error> {
+        let m = shading.transform;
+        let det = m.a * m.d - m.b * m.c;
+        let place = |(x, y): (f64, f64)| -> Option<f64> {
+            let (x, y) = (x - m.e, y - m.f);
+            let (u, v) = ((m.d * x - m.c * y) / det, (m.a * y - m.b * x) / det);
+            let s = match shading.kind {
+                ShadingKind::Axial { x0, y0, x1, y1 } => {
+                    let (dx, dy) = (x1 - x0, y1 - y0);
+                    ((u - x0) * dx + (v - y0) * dy) / (dx * dx + dy * dy)
+                }
+                ShadingKind::Radial { x0, y0, r0, r1, .. } => {
+                    (((u - x0).powi(2) + (v - y0).powi(2)).sqrt() - r0) / (r1 - r0)
+                }
+            };
+            match s {
+                s if s < 0.0 => shading.extend[0].then_some(0.0),
+                s if s > 1.0 => shading.extend[1].then_some(1.0),
+                s => Some(s),
+            }
+        };
+        let polys = match area {
+            Area::Clip => None,
+            Area::Fill(path, rule, m) => Some((polygons(path, m), Some(rule), 0.0)),
+            Area::Stroke(path, line, m) => {
+                let scale = (m.a * m.a + m.b * m.b).sqrt();
+                Some((polygons(path, m), None, (line.width * scale / 2.0).max(0.5)))
+            }
+        };
+        let last = shading.stops.len().saturating_sub(1) as f64;
+        for i in 0..self.pixels.len() {
+            let p = self.centre(i);
+            let covered = match &polys {
+                None => true,
+                Some((polys, Some(rule), _)) => inside(polys, *rule, p),
+                Some((polys, None, half)) => near(polys, *half, p),
+            };
+            if self.clipped(i) || !covered {
+                continue;
+            }
+            if let Some(s) = place(p) {
+                let c = shading.stops[(s * last).round() as usize];
+                self.pixels[i] = if c.a < 1.0 {
+                    Self::letter(c).to_ascii_uppercase()
+                } else {
+                    Self::letter(c)
+                };
+            }
+        }
+        Ok(())
+    }
     /// The reference painter draws a group's contents straight through:
     /// its pictures hold no partial cover.
     fn begin_group(&mut self, _: Option<[f64; 4]>, _: &Matrix, _: f32) -> Result<(), Error> {
@@ -941,6 +1012,10 @@ impl Refusing {
 }
 
 impl Device for Refusing {
+    fn shade(&mut self, area: Area<'_>, shading: &Shading<'_>) -> Result<(), Error> {
+        self.turn()?;
+        self.inner.shade(area, shading)
+    }
     fn begin_group(&mut self, bbox: Option<[f64; 4]>, m: &Matrix, alpha: f32) -> Result<(), Error> {
         self.turn()?;
         self.inner.begin_group(bbox, m, alpha)
@@ -1142,6 +1217,9 @@ struct Cancelling<'c> {
 }
 
 impl Device for Cancelling<'_> {
+    fn shade(&mut self, area: Area<'_>, shading: &Shading<'_>) -> Result<(), Error> {
+        self.inner.shade(area, shading)
+    }
     fn begin_group(&mut self, bbox: Option<[f64; 4]>, m: &Matrix, alpha: f32) -> Result<(), Error> {
         self.inner.begin_group(bbox, m, alpha)
     }
@@ -1939,4 +2017,394 @@ fn a_pages_own_group_is_not_read() {
     assert_eq!(missing, Missing::NONE);
     assert!(groups(&calls).is_empty());
     assert_eq!(fills(&calls).len(), 1);
+}
+
+const RED_TO_BLUE: &str = "/FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1";
+
+/// A recorded shading: its area, kind, extends, first and last stops,
+/// stop count and transform.
+type Shaded = (
+    &'static str,
+    ShadingKind,
+    [bool; 2],
+    Rgba,
+    Rgba,
+    usize,
+    Matrix,
+);
+
+fn shades(calls: &[Call]) -> Vec<Shaded> {
+    calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Shade(area, kind, extend, stops, m) => Some((
+                *area,
+                *kind,
+                *extend,
+                stops[0],
+                *stops.last().unwrap(),
+                stops.len(),
+                *m,
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn sh_paints_axial_and_radial_shadings_over_the_clip() {
+    let axial = format!(
+        "/Shading << /S << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 8 0] \
+         /Function << {RED_TO_BLUE} >> /Extend [true true] >> >>"
+    );
+    let (calls, missing) = record(&page(8, b"/S sh", &axial, &[]));
+    assert_eq!(missing, Missing::NONE);
+    let red = Rgba {
+        r: 1.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    let blue = Rgba {
+        r: 0.0,
+        g: 0.0,
+        b: 1.0,
+        a: 1.0,
+    };
+    assert_eq!(
+        shades(&calls),
+        [(
+            "clip",
+            ShadingKind::Axial {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 8.0,
+                y1: 0.0
+            },
+            [true, true],
+            red,
+            blue,
+            256,
+            Matrix::IDENTITY
+        )]
+    );
+    let (axial_picture, _) = picture(8, "/S sh", &axial, &[]);
+    assert_eq!(axial_picture, golden(&"            rrrrbbbb\n".repeat(8)));
+    // Radial, not extended: nothing past the outer circle; clipped.
+    let radial = format!(
+        "/Shading << /S << /ShadingType 3 /ColorSpace /DeviceRGB /Coords [4 4 0 4 4 4] \
+         /Function << {RED_TO_BLUE} >> >> >>"
+    );
+    let (radial_picture, _) = picture(8, "0 0 8 4 re W n /S sh", &radial, &[]);
+    assert_eq!(
+        radial_picture,
+        golden(
+            "
+            ........
+            ........
+            ........
+            ........
+            bbrrrrbb
+            bbbrrbbb
+            .bbbbbb.
+            ..bbbb..
+            "
+        )
+    );
+}
+
+#[test]
+fn shading_patterns_fill_and_stroke_in_their_own_space() {
+    let pattern = format!(
+        "/Pattern << /P << /PatternType 2 /Matrix [1 0 0 1 2 0] /Shading << /ShadingType 2 \
+         /ColorSpace /DeviceRGB /Coords [0 0 4 0] /Function << {RED_TO_BLUE} >> >> >> >> \
+         /ExtGState << /H << /ca 0.5 /CA 0.25 >> >> /XObject << /F 5 0 R >>"
+    );
+    let form = "stream:/Type /XObject /Subtype /Form /BBox [0 0 8 8] /Matrix [2 0 0 2 0 0]|\
+                /Pattern cs /P scn 0 0 1 1 re f";
+    let (calls, missing) = record(&page(
+        8,
+        b"/H gs /Pattern cs /P scn /Pattern CS /P SCN 0 0 4 4 re B /F Do",
+        &pattern,
+        &[(5, form)],
+    ));
+    assert_eq!(missing, Missing::NONE);
+    let got = shades(&calls);
+    let shifted = Matrix {
+        e: 2.0,
+        ..Matrix::IDENTITY
+    };
+    // The fill at /ca, the stroke at /CA, in the page's space shifted by
+    // the pattern's matrix; in the form, the form's space is the base.
+    assert_eq!((got[0].0, got[0].3.a, got[0].6), ("fill", 0.5, shifted));
+    assert_eq!((got[1].0, got[1].3.a, got[1].6), ("stroke", 0.25, shifted));
+    let in_form = Matrix {
+        a: 2.0,
+        d: 2.0,
+        e: 4.0,
+        ..Matrix::IDENTITY
+    };
+    assert_eq!((got[2].0, got[2].6), ("fill", in_form));
+    assert!(fills(&calls).is_empty());
+}
+
+#[test]
+fn shadings_this_reader_does_not_paint_are_reported() {
+    let shading = |s: &str| format!("/Shading << /S {s} >>");
+    for s in [
+        format!("<< /ShadingType 1 /ColorSpace /DeviceRGB /Function << {RED_TO_BLUE} >> >>"),
+        "5 0 R".to_string(),
+        format!("<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 1] /Function << {RED_TO_BLUE} >> >>"),
+        "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 1 0] /Function 9 0 R >>".to_string(),
+        format!("<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [0 0 -1 0 0 1] /Function << {RED_TO_BLUE} >> >>"),
+        format!("<< /ShadingType 2 /ColorSpace /Pattern /Coords [0 0 1 0] /Function << {RED_TO_BLUE} >> >>"),
+    ] {
+        let extra = [(5, "stream:/ShadingType 4 /ColorSpace /DeviceRGB /BitsPerCoordinate 8|")];
+        let (calls, missing) = record(&page(8, b"/S sh", &shading(&s), &extra));
+        assert!(shades(&calls).is_empty(), "{s}");
+        assert_eq!(missing, Missing::SHADING, "{s}");
+    }
+    // A tiling pattern, not yet painted: the fill paints nothing.
+    let tiling = "/Pattern << /T 5 0 R >>";
+    let extra = [(5, "stream:/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1|0 0 1 1 re f")];
+    let (calls, missing) = record(&page(8, b"/Pattern cs /T scn 0 0 4 4 re f", tiling, &extra));
+    assert!(fills(&calls).is_empty() && shades(&calls).is_empty());
+    assert_eq!(missing, Missing::SHADING);
+    // Text in a shading pattern is drawn in black, and reported.
+    let pattern = format!(
+        "/Pattern << /P << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB \
+         /Coords [0 0 4 0] /Function << {RED_TO_BLUE} >> >> >> >> \
+         /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>"
+    );
+    let (_, missing) = record(&page(
+        8,
+        b"/Pattern cs /P scn BT /F1 4 Tf (A) Tj ET",
+        &pattern,
+        &[],
+    ));
+    assert_eq!(missing, Missing::SHADING);
+}
+
+#[test]
+fn shadings_hold_refusals_budget_and_work() {
+    let resources = format!(
+        "/Shading << /S << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 8 0] \
+         /Function << {RED_TO_BLUE} >> >> >> /Pattern << /P << /PatternType 2 /Shading << \
+         /ShadingType 3 /ColorSpace /DeviceGray /Coords [4 4 0 4 4 4] /Function << \
+         /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> >> >> >>"
+    );
+    let data = page(
+        8,
+        b"q 0 0 4 4 re W n /S sh Q /Pattern cs /P scn 0 0 8 8 re f",
+        &resources,
+        &[],
+    );
+    every_refusal_leaves_clips_balanced(&data);
+    let mut doc = open(&data).unwrap();
+    let page = doc.page(0).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut drawn = false;
+    for bytes in (1..1 << 20).step_by(13) {
+        let Ok(budget) = Budget::new(bytes) else {
+            continue;
+        };
+        let mut recorder = Recorder::default();
+        match doc.draw_page(&page, &mut recorder, &budget, 1 << 20, &mut effort(&cancel)) {
+            Ok(_) => {
+                assert_eq!(shades(&recorder.calls).len(), 2);
+                drawn = true;
+                break;
+            }
+            Err(e) => assert_eq!(e, Error::Resources, "at {bytes}"),
+        }
+        assert!(balanced(&recorder.calls), "at {bytes}");
+    }
+    assert!(drawn);
+    let mut done = false;
+    for work in (0..1u64 << 24).step_by(97) {
+        let mut recorder = Recorder::default();
+        match doc.draw_page(
+            &page,
+            &mut recorder,
+            &scratch(),
+            1 << 20,
+            &mut Effort::new(work, &cancel),
+        ) {
+            Ok(_) => {
+                done = true;
+                break;
+            }
+            Err(e) => assert_eq!(e, Error::Work, "at {work}"),
+        }
+        assert!(balanced(&recorder.calls), "at {work}");
+    }
+    assert!(done);
+}
+
+fn shading_resources(extra: &str) -> String {
+    format!(
+        "/Pattern << /P << /PatternType 2 /Matrix [1 0 0 1 3 0] /Shading << /ShadingType 2 \
+         /ColorSpace /DeviceRGB /Coords [0 0 4 0] /Function << {RED_TO_BLUE} >> >> >> >> {extra}"
+    )
+}
+
+#[test]
+fn a_pattern_keeps_the_space_its_stream_began_in() {
+    let shifted = Matrix {
+        e: 3.0,
+        ..Matrix::IDENTITY
+    };
+    // Set on the page, painted in a transformed form: the page's space.
+    let resources = shading_resources("/XObject << /F 5 0 R >>");
+    let form =
+        "stream:/Type /XObject /Subtype /Form /BBox [0 0 9 9] /Matrix [3 0 0 3 0 0]|0 0 1 1 re f";
+    let (calls, _) = record(&page(
+        8,
+        b"/Pattern cs /P scn 2 0 0 2 0 0 cm /F Do",
+        &resources,
+        &[(5, form)],
+    ));
+    assert_eq!(shades(&calls)[0].6, shifted);
+    // And in an uncoloured Type 3 glyph.
+    let resources = shading_resources(
+        "/Font << /T << /Type /Font /Subtype /Type3 /FontMatrix [0.001 0 0 0.001 0 0] \
+         /CharProcs << /a 5 0 R >> /Encoding << /Differences [65 /a] >> /FirstChar 65 \
+         /LastChar 65 /Widths [600] >> >>",
+    );
+    let glyph = "stream:|600 0 0 0 1000 1000 d1 0 0 1000 1000 re f";
+    let (calls, _) = record(&page(
+        8,
+        b"/Pattern cs /P scn BT /T 10 Tf (A) Tj ET",
+        &resources,
+        &[(5, glyph)],
+    ));
+    assert_eq!(shades(&calls)[0].6, shifted);
+    // Under cm, the shading stays in the stream's space; the path moves.
+    let (calls, _) = record(&page(
+        8,
+        b"/Pattern cs /P scn 2 0 0 2 0 0 cm 0 0 1 1 re f",
+        &shading_resources(""),
+        &[],
+    ));
+    assert_eq!(shades(&calls)[0].6, shifted);
+    // sh, though, is in user space.
+    let sh = format!(
+        "/Shading << /S << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 4 0] \
+         /Function << {RED_TO_BLUE} >> >> >>"
+    );
+    let (calls, _) = record(&page(8, b"2 0 0 2 0 0 cm /S sh", &sh, &[]));
+    assert_eq!(
+        shades(&calls)[0].6,
+        Matrix {
+            a: 2.0,
+            d: 2.0,
+            ..Matrix::IDENTITY
+        }
+    );
+}
+
+#[test]
+fn scn_takes_a_pattern_name_only_where_it_belongs() {
+    let resources = shading_resources("");
+    for (content, missing) in [
+        ("/DeviceRGB cs /P scn 0 0 1 1 re f", Missing::OPERATOR),
+        ("/Pattern cs (x) /P scn 0 0 1 1 re f", Missing::OPERATOR),
+        ("/Pattern cs 1 /P scn 0 0 1 1 re f", Missing::OPERATOR),
+    ] {
+        let (calls, got) = record(&page(8, content.as_bytes(), &resources, &[]));
+        assert_eq!(got, missing, "{content}");
+        assert!(shades(&calls).is_empty(), "{content}");
+    }
+    // A Pattern space before scn paints nothing; q ... Q takes the
+    // pattern back.
+    let (calls, missing) = record(&page(8, b"/Pattern cs 0 0 1 1 re f", &resources, &[]));
+    assert!(fills(&calls).is_empty() && shades(&calls).is_empty());
+    assert_eq!(missing, Missing::NONE);
+    let (calls, _) = record(&page(
+        8,
+        b"q /Pattern cs /P scn Q 0 0 1 1 re f",
+        &resources,
+        &[],
+    ));
+    assert_eq!(fills(&calls), [(Matrix::IDENTITY, BLACK_FILL)]);
+}
+
+#[test]
+fn a_shadings_function_space_and_domain_must_agree() {
+    let sh = |s: &str| {
+        let resources = format!("/Shading << /S << /ShadingType 2 /Coords [0 0 4 0] {s} >> >>");
+        let (calls, missing) = record(&page(8, b"/S sh", &resources, &[]));
+        (shades(&calls).len(), missing)
+    };
+    let gray = "/FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1";
+    let big = format!("{}.0", "9".repeat(320));
+    for (s, expected) in [
+        // One output for three components.
+        (format!("/ColorSpace /DeviceRGB /Function << {gray} >>"), (0, Missing::SHADING)),
+        // An array of one-output functions, one a component.
+        (
+            format!("/ColorSpace /DeviceRGB /Function [<< {gray} >> << {gray} >> << {gray} >>]"),
+            (1, Missing::NONE),
+        ),
+        // A space other than the device ones.
+        (
+            format!("/ColorSpace [/Separation /Ink /DeviceGray << {gray} >>] /Function << {gray} >>"),
+            (1, Missing::NONE),
+        ),
+        // A /None space marks nothing, quietly.
+        (
+            format!("/ColorSpace [/Separation /None /DeviceGray << {gray} >>] /Function << {gray} >>"),
+            (0, Missing::NONE),
+        ),
+        // Domains reversed and past binary64's span; one malformed.
+        (
+            "/ColorSpace /DeviceGray /Domain [1 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >>"
+                .to_string(),
+            (1, Missing::NONE),
+        ),
+        (
+            format!(
+                "/ColorSpace /DeviceGray /Domain [-{big} {big}] /Function << /FunctionType 2 \
+                 /Domain [-{big} {big}] /C0 [0] /C1 [1] /N 1 >>"
+            ),
+            (1, Missing::NONE),
+        ),
+        (format!("/ColorSpace /DeviceGray /Domain [0] /Function << {gray} >>"), (0, Missing::SHADING)),
+    ] {
+        assert_eq!(sh(&s), expected, "{s}");
+    }
+}
+
+#[test]
+fn numbers_alone_in_a_pattern_space_are_no_operand() {
+    // A Pattern space takes a name: numbers alone are no operand.
+    for content in [
+        "/Pattern cs 0.5 sc",
+        "/Pattern cs 0.5 scn",
+        "/Pattern CS 0.5 SCN",
+    ] {
+        let (_, missing) = record(&page(8, content.as_bytes(), "", &[]));
+        assert_eq!(missing, Missing::OPERATOR, "{content}");
+    }
+}
+
+#[test]
+fn a_lopsided_domain_samples_its_ends_exactly() {
+    // A domain whose ends differ wildly in size samples its ends exactly:
+    // missed, 0.5 rounded away to 0, would give the function at 0, its C0,
+    // white.
+    let resources = "/Shading << /S << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 1 0] \
+                     /Domain [10000000000000000 0.5] /Function << /FunctionType 2 \
+                     /Domain [0 10000000000000000] /C0 [1] /C1 [0] /N 1 >> >> >>";
+    let (calls, missing) = record(&page(8, b"/S sh", resources, &[]));
+    assert_eq!(missing, Missing::NONE);
+    let shaded = shades(&calls);
+    // The last stop is the function at 0.5: half way, grey.
+    let grey = Rgba {
+        r: 0.5,
+        g: 0.5,
+        b: 0.5,
+        a: 1.0,
+    };
+    assert_eq!(shaded[0].4, grey);
 }

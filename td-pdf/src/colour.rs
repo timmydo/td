@@ -14,7 +14,8 @@ pub(crate) enum Space {
     Gray,
     Rgb,
     Cmyk,
-    /// A pattern, drawn as a gap until patterns are drawn.
+    /// A pattern: a shading pattern painted (DESIGN.md §6.6), a tiling
+    /// one a gap.
     Pattern,
     /// One of the spaces an array names, with its component count.
     Array {

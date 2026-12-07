@@ -15,6 +15,7 @@ mod filter;
 mod function;
 mod image;
 mod lex;
+mod shading;
 mod store;
 mod text;
 mod xref;
@@ -22,8 +23,8 @@ mod xref;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 pub use device::{
-    Device, Face, FillRule, Glyph, GlyphSource, Image, Line, LineCap, LineJoin, Matrix, Missing,
-    Rgba, Segment,
+    Area, Device, Face, FillRule, Glyph, GlyphSource, Image, Line, LineCap, LineJoin, Matrix,
+    Missing, Rgba, Segment, Shading, ShadingKind,
 };
 pub use document::{Decoded, Document, Page, Rect};
 pub use filter::ImageFilter;
