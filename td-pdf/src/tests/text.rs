@@ -466,17 +466,12 @@ fn fonts_this_reader_does_not_show_are_reported() {
     let (shown, missing) = show(HELVETICA, "BT (A) Tj /F9 10 Tf (A) Tj () Tj ET");
     assert!(shown.is_empty());
     assert_eq!(missing, both(Missing::TEXT, Missing::RESOURCE));
-    // A program of a kind this reader does not read, and the symbol
-    // fonts the faces do not hold, are drawn and reported.
-    for font in [
-        "<< /Type /Font /Subtype /Type1 /BaseFont /X /FontDescriptor << /FontFile3 4 0 R >> >>",
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>",
-        "<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>",
-    ] {
-        let (shown, missing) = show(font, "BT /F1 10 Tf (A) Tj ET");
-        assert_eq!(shown.len(), 1, "{font}");
-        assert_eq!(missing, Missing::TEXT, "{font}");
-    }
+    // A program of a kind this reader does not read is drawn by the face
+    // and reported.
+    let font =
+        "<< /Type /Font /Subtype /Type1 /BaseFont /X /FontDescriptor << /FontFile3 4 0 R >> >>";
+    let (shown, missing) = show(font, "BT /F1 10 Tf (A) Tj ET");
+    assert_eq!((shown.len(), missing), (1, Missing::TEXT));
 }
 
 #[test]
@@ -871,8 +866,9 @@ fn tj_refuses_nested_containers_and_fonts_are_kept_once() {
     assert_eq!(glyphs(&calls).len(), crate::MAX_FONTS + 1);
     assert_eq!(missing, Missing::NONE);
     // An empty string in an approximate font shows nothing to report.
-    let symbol = "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>";
-    let (_, missing) = show(symbol, "BT /F1 10 Tf () Tj 5 Tr () Tj ET");
+    let approximate =
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /MacExpertEncoding >>";
+    let (_, missing) = show(approximate, "BT /F1 10 Tf () Tj 5 Tr () Tj ET");
     assert_eq!(missing, Missing::NONE);
 }
 
@@ -1902,4 +1898,304 @@ fn d1_counts_after_any_operator_and_type3_gaps_are_reported() {
         &format!("BT /F1 {nines}.0 Tf {nines}.0 Tz (A) Tj ET"),
     );
     assert_eq!(missing, Missing::TEXT);
+}
+
+#[test]
+fn symbol_and_zapf_dingbats_read_their_built_in_encodings() {
+    let symbol = "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>";
+    let (shown, missing) = show(symbol, "BT /F1 10 Tf (abp\\245\\336`) Tj ET");
+    assert_eq!(missing, Missing::NONE);
+    // radicalex (0x60) is a private-use piece: no character.
+    assert_eq!(texts(&shown), "αβπ∞⇒");
+    assert_eq!(shown[0].source, Source::Face(Face::Sans, Some('α')));
+    assert_eq!(shown[5].text, "");
+    // /Differences over the built-in, by Symbol's own names; a base
+    // encoding replaces the built-in.
+    let differences = "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol /Encoding << /Differences [97 /beta /Omega] >> >>";
+    let (shown, _) = show(differences, "BT /F1 10 Tf (abc) Tj ET");
+    assert_eq!(texts(&shown), "βΩχ");
+    let latin = "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol /Encoding /WinAnsiEncoding >>";
+    let (shown, _) = show(latin, "BT /F1 10 Tf (ab) Tj ET");
+    assert_eq!(texts(&shown), "ab");
+    let dingbats = "<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>";
+    let (shown, missing) = show(dingbats, "BT /F1 10 Tf <21254875A8ACB6D5F1F0> Tj ET");
+    assert_eq!(missing, Missing::NONE);
+    let each: Vec<&str> = shown.iter().map(|s| s.text.as_str()).collect();
+    assert_eq!(
+        each,
+        [
+            "\u{2701}", "\u{260e}", "\u{2605}", "\u{25c6}", "\u{2663}", "\u{2460}", "\u{2776}",
+            "\u{2192}", "\u{27b1}", ""
+        ]
+    );
+    // Symbol's names serve any font's differences.
+    let helvetica = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Differences [65 /alpha /integral] >> >>";
+    let (shown, _) = show(helvetica, "BT /F1 10 Tf (AB) Tj ET");
+    assert_eq!(texts(&shown), "α∫");
+}
+
+#[test]
+fn actual_text_replaces_the_text_of_the_glyphs_in_its_span() {
+    let each = |content: &str, resources: &str| {
+        let res = format!("/Font << /F1 {HELVETICA} >> {resources}");
+        let data = page(100, content.as_bytes(), &res, &[]);
+        let (calls, missing) = record(&data);
+        assert_eq!(missing, Missing::NONE, "{content}");
+        glyphs(&calls)
+            .iter()
+            .map(|s| s.text.clone())
+            .collect::<Vec<_>>()
+    };
+    // Inline: the first glyph takes the span's text, the rest none.
+    assert_eq!(
+        each(
+            "BT /F1 10 Tf /Span << /ActualText (fi) >> BDC (ABC) Tj EMC (D) Tj ET",
+            ""
+        ),
+        ["fi", "", "", "D"]
+    );
+    // UTF-16BE, UTF-8 with a bad byte, and PDFDocEncoding.
+    assert_eq!(
+        each(
+            "BT /F1 10 Tf /Span << /ActualText <FEFF00E9D83DDE00> >> BDC (A) Tj EMC ET",
+            ""
+        ),
+        ["é😀"]
+    );
+    assert_eq!(
+        each(
+            "BT /F1 10 Tf /Span << /ActualText <EFBBBF61FF62> >> BDC (A) Tj EMC ET",
+            ""
+        ),
+        ["a\u{fffd}b"]
+    );
+    assert_eq!(
+        each(
+            "BT /F1 10 Tf /Span << /ActualText <93A0> >> BDC (A) Tj EMC ET",
+            ""
+        ),
+        ["ﬁ€"]
+    );
+    // By a named property list.
+    assert_eq!(
+        each(
+            "BT /F1 10 Tf /Span /P1 BDC (AB) Tj EMC ET",
+            "/Properties << /P1 << /ActualText (xy) >> >>"
+        ),
+        ["xy", ""]
+    );
+    // A span within a span: the outer's text holds to its own EMC; a
+    // span showing nothing gives its text to no glyph.
+    assert_eq!(
+        each(
+            "BT /F1 10 Tf /Span << /ActualText (o) >> BDC /Span << /ActualText (i) >> BDC (A) Tj EMC (B) Tj EMC (C) Tj \
+             /Span << /ActualText (lost) >> BDC EMC (D) Tj ET",
+            ""
+        ),
+        ["o", "", "C", "D"]
+    );
+    // Type 3 glyphs in a span alike.
+    let stream = "stream:|600 0 d0";
+    let data = page(
+        100,
+        b"BT /F1 10 Tf /Span << /ActualText (T) >> BDC (AA) Tj EMC ET",
+        "/Font << /F1 5 0 R >>",
+        &[(5, &type3_font("")), (6, stream)],
+    );
+    let (calls, _) = record(&data);
+    let texts3: Vec<String> = glyphs(&calls).iter().map(|s| s.text.clone()).collect();
+    assert_eq!(texts3, ["T", ""]);
+}
+
+#[test]
+fn marked_content_and_actual_text_keep_to_their_stream() {
+    let run = |content: &str, form: &str| {
+        let resources = format!("/Font << /F1 {HELVETICA} >> /XObject << /X 5 0 R >>");
+        let stream = format!("stream:/Type /XObject /Subtype /Form /BBox [0 0 9 9]|{form}");
+        let data = page(100, content.as_bytes(), &resources, &[(5, &stream)]);
+        let (calls, _) = record(&data);
+        glyphs(&calls)
+            .iter()
+            .map(|s| s.text.clone())
+            .collect::<Vec<_>>()
+    };
+    // A form's stray EMC closes nothing of its caller's span.
+    assert_eq!(
+        run(
+            "BT /F1 10 Tf /Span << /ActualText (x) >> BDC /X Do (AB) Tj EMC (C) Tj ET",
+            "EMC"
+        ),
+        ["x", "", "C"]
+    );
+    // A span a form leaves open ends with it.
+    assert_eq!(
+        run(
+            "/X Do BT /F1 10 Tf (A) Tj ET",
+            "/Span << /ActualText (leak) >> BDC"
+        ),
+        ["A"]
+    );
+}
+
+#[test]
+fn actual_text_is_found_among_a_dictionarys_own_entries() {
+    let each = |content: &str| {
+        let resources = format!("/Font << /F1 {HELVETICA} >>");
+        let data = page(100, content.as_bytes(), &resources, &[]);
+        let (calls, _) = record(&data);
+        glyphs(&calls)
+            .iter()
+            .map(|s| s.text.clone())
+            .collect::<Vec<_>>()
+    };
+    // A key inside a nested array or dictionary is not the list's; an
+    // escaped key is.
+    assert_eq!(
+        each("BT /F1 10 Tf /Span << /Other [/ActualText (wrong)] /More << /ActualText (no) >> /Actual#54ext (right) >> BDC (A) Tj EMC ET"),
+        ["right"]
+    );
+    // An empty text gives the span's glyphs none; a BMC inside a span
+    // does not end it.
+    assert_eq!(
+        each("BT /F1 10 Tf /Span << /ActualText () >> BDC (AB) Tj EMC (C) Tj ET"),
+        ["", "", "C"]
+    );
+    assert_eq!(
+        each("BT /F1 10 Tf /Span << /ActualText (s) >> BDC /P BMC (A) Tj EMC (B) Tj EMC (C) Tj ET"),
+        ["s", "", "C"]
+    );
+    // PDFDocEncoding's undefined controls; UTF-16BE's odd byte and a
+    // language escape.
+    assert_eq!(
+        each("BT /F1 10 Tf /Span << /ActualText <00417F18> >> BDC (A) Tj EMC ET"),
+        ["\u{fffd}A\u{fffd}\u{2d8}"]
+    );
+    assert_eq!(
+        each("BT /F1 10 Tf /Span << /ActualText <FEFF004142> >> BDC (A) Tj EMC ET"),
+        ["A\u{fffd}"]
+    );
+    assert_eq!(
+        each("BT /F1 10 Tf /Span << /ActualText <FEFF001B656E001B0041> >> BDC (A) Tj EMC ET"),
+        ["A"]
+    );
+    // Over a composite font's glyphs alike.
+    let (shown, _) = composite(
+        "/Encoding /Identity-H",
+        "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /X >>",
+        &[],
+        "BT /F1 10 Tf /Span << /ActualText (cjk) >> BDC <00010002> Tj EMC ET",
+    );
+    let texts_c: Vec<&str> = shown.iter().map(|s| s.text.as_str()).collect();
+    assert_eq!(texts_c, ["cjk", ""]);
+}
+
+#[test]
+fn only_the_standard_symbol_fonts_take_their_built_in_encodings() {
+    let font = |name: &str, flags: u32| {
+        format!("<< /Type /Font /Subtype /Type1 /BaseFont /{name} /FontDescriptor << /Flags {flags} >> >>")
+    };
+    // The standard names and their aliases.
+    for name in ["Symbol", "SymbolMT", "Symbol,Bold", "ABCDEF+Symbol"] {
+        let (shown, missing) = show(&font(name, 4), "BT /F1 10 Tf (a) Tj ET");
+        assert_eq!(
+            (texts(&shown), missing),
+            ("α".to_string(), Missing::NONE),
+            "{name}"
+        );
+    }
+    let (shown, _) = show(&font("ZapfDingbatsITC", 4), "BT /F1 10 Tf <808D> Tj ET");
+    assert_eq!(texts(&shown), "\u{2768}\u{2775}");
+    // A font whose name merely holds the word is its own, symbolic and
+    // unread: approximate.
+    let (shown, missing) = show(&font("NotoSansSymbols", 4), "BT /F1 10 Tf (a) Tj ET");
+    assert_eq!((texts(&shown), missing), ("a".to_string(), Missing::TEXT));
+    // In a Symbol font, Symbol's names are Greek; a name with no
+    // character there is none, not the built-in's.
+    let differences = "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol /Encoding << /Differences [97 /Delta /mu /.notdef] >> >>";
+    let (shown, _) = show(differences, "BT /F1 10 Tf (abc) Tj ET");
+    let each: Vec<&str> = shown.iter().map(|s| s.text.as_str()).collect();
+    assert_eq!(each, ["Δ", "μ", ""]);
+}
+
+#[test]
+fn budget_and_work_hold_actual_text_and_symbol_fonts() {
+    let resources = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Symbol >> >> \
+                     /Properties << /P << /ActualText <FEFF0041> >> >>";
+    let data = page(
+        100,
+        b"BT /F1 10 Tf /Span << /ActualText (inline) >> BDC (ab) Tj EMC /Span /P BDC (c) Tj EMC ET",
+        resources,
+        &[],
+    );
+    let mut doc = open(&data).unwrap();
+    let page = doc.page(0).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut bytes = 1;
+    loop {
+        let Ok(budget) = Budget::new(bytes) else {
+            bytes += 1;
+            continue;
+        };
+        let mut recorder = super::content::Recorder::default();
+        match doc.draw_page(&page, &mut recorder, &budget, 1 << 20, &mut effort(&cancel)) {
+            Ok(_) => {
+                let each: Vec<String> = glyphs(&recorder.calls)
+                    .iter()
+                    .map(|s| s.text.clone())
+                    .collect();
+                assert_eq!(each, ["inline", "", "A"]);
+                break;
+            }
+            Err(e) => assert_eq!(e, Error::Resources, "at {bytes}"),
+        }
+        bytes += 7;
+    }
+    let mut work = 0;
+    loop {
+        let mut recorder = super::content::Recorder::default();
+        match doc.draw_page(
+            &page,
+            &mut recorder,
+            &scratch(),
+            1 << 20,
+            &mut Effort::new(work, &cancel),
+        ) {
+            Ok(_) => break,
+            Err(e) => assert_eq!(e, Error::Work, "at {work}"),
+        }
+        work += 1009;
+    }
+}
+
+#[test]
+fn stray_keys_suffixes_and_unknown_bases_are_read_as_the_store_reads_them() {
+    let each = |content: &str| {
+        let resources = format!("/Font << /F1 {HELVETICA} >>");
+        let data = page(100, content.as_bytes(), &resources, &[]);
+        let (calls, _) = record(&data);
+        glyphs(&calls)
+            .iter()
+            .map(|s| s.text.clone())
+            .collect::<Vec<_>>()
+    };
+    // A container or scalar where a key belongs is passed over whole.
+    assert_eq!(
+        each("BT /F1 10 Tf /Span << [1 /ActualText (spoof)] 2 /ActualText (real) >> BDC (A) Tj EMC ET"),
+        ["real"]
+    );
+    // The first /ActualText decides; one that is not a string gives none.
+    assert_eq!(
+        each("BT /F1 10 Tf /Span << /ActualText null /ActualText (late) >> BDC (A) Tj EMC ET"),
+        ["A"]
+    );
+    // In a Symbol font a variant of Symbol's name is Greek too.
+    let symbol = "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol /Encoding << /Differences [97 /Delta.alt] >> >>";
+    let (shown, _) = show(symbol, "BT /F1 10 Tf (a) Tj ET");
+    assert_eq!(texts(&shown), "Δ");
+    // A base encoding named but unknown is no built-in: approximate, as
+    // Standard's.
+    let unknown =
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol /Encoding /MacExpertEncoding >>";
+    let (shown, missing) = show(unknown, "BT /F1 10 Tf (a) Tj ET");
+    assert_eq!((texts(&shown), missing), ("a".to_string(), Missing::TEXT));
 }

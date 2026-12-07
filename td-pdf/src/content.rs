@@ -33,7 +33,8 @@ enum Operand<'a> {
     String(&'a [u8], bool),
 
     Array(u32),
-    Dict,
+    /// A dictionary, and how many flat operands its entries take.
+    Dict(u32),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -156,6 +157,11 @@ impl<'a> Document<'a> {
             line_matrix: Matrix::IDENTITY,
             shown: BudgetVec::new(budget)?,
             text_clip: None,
+            marked: 0,
+            marked_base: 0,
+            actual: None,
+            actual_text: BudgetVec::new(budget)?,
+            actual_pending: false,
             in_glyph: false,
             uncoloured: false,
         };
@@ -200,6 +206,15 @@ struct Interpreter<'i, 'a> {
     /// Whether a Type 3 glyph is being played, and whether it said `d1`.
     in_glyph: bool,
     uncoloured: bool,
+    /// Marked content open, and the depth at which an `/ActualText` span
+    /// began: its text, as UTF-8, goes to the first glyph shown in it,
+    /// and none to the rest.
+    marked: usize,
+    /// The depth of marked content where the stream being played began.
+    marked_base: usize,
+    actual: Option<usize>,
+    actual_text: BudgetVec<u8>,
+    actual_pending: bool,
     /// A shown string's bytes, decoded.
     shown: BudgetVec<u8>,
 }
@@ -248,6 +263,15 @@ impl<'a> Operands<'_, 'a> {
             (1, Operand::Name(raw)) => Some(raw),
             _ => None,
         }
+    }
+
+    /// The flat operands after the one at top-level `index`: a
+    /// dictionary's entries, nested ones and all.
+    fn after(&self, index: usize) -> &[Operand<'a>] {
+        self.tops
+            .get(index)
+            .and_then(|&at| self.all.get(at + 1..))
+            .unwrap_or(&[])
     }
 
     /// The entries of the array at top-level `index`, nested ones whole.
@@ -333,18 +357,23 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         depth: usize,
         effort: &mut Effort,
     ) -> Result<(), Error> {
-        let outer = self.base;
+        let outer = (self.base, self.marked_base);
         self.base = self.saved.len();
+        self.marked_base = self.marked;
         let result = self.play_tokens(bytes, resources, depth, effort);
         // A text object the stream leaves open is closed at its end.
         let result = result.and_then(|()| self.end_text(depth));
         if self.text_clip == Some(depth) {
             self.text_clip = None;
         }
+        // Marked content the stream leaves open is closed at its end.
+        while self.marked > self.marked_base {
+            self.end_marked();
+        }
         // The stack is unwound at the end of each content stream and form;
         // an error the play met is the one returned.
         let unwound = self.unwind_to(self.base);
-        self.base = outer;
+        (self.base, self.marked_base) = outer;
         result.and(unwound)
     }
 
@@ -398,7 +427,7 @@ impl<'i, 'a> Interpreter<'i, 'a> {
                     }
                     nesting += 1;
                     if dict {
-                        Operand::Dict
+                        Operand::Dict(0)
                     } else {
                         Operand::Array(0)
                     }
@@ -411,13 +440,16 @@ impl<'i, 'a> Interpreter<'i, 'a> {
                     };
                     nesting = inner;
                     match open.get(inner).copied() {
-                        // A dictionary's entries are never read by index:
-                        // only an array's length is kept.
+                        // Each container keeps how many flat operands its
+                        // entries take.
                         Some((at, was_dict)) if was_dict == dict => {
                             let len = ops.len().saturating_sub(at.saturating_add(1));
                             let len = u32::try_from(len).unwrap_or(u32::MAX);
-                            if let (Some(slot), false) = (ops.get_mut(at), dict) {
-                                *slot = Operand::Array(len);
+                            if let Some(slot) = ops.get_mut(at) {
+                                *slot = match dict {
+                                    true => Operand::Dict(len),
+                                    false => Operand::Array(len),
+                                };
                             }
                         }
                         Some(_) => broken = true,
@@ -937,14 +969,30 @@ impl<'i, 'a> Interpreter<'i, 'a> {
                 self.missing.add(Missing::SHADING);
                 ops.name().is_some()
             }
-            // Marked content.
-            b"MP" | b"BMC" => ops.name().is_some(),
-            b"DP" | b"BDC" => {
-                ops.len() == 2
-                    && matches!(ops.get(0), Some(Operand::Name(_)))
-                    && matches!(ops.get(1), Some(Operand::Name(_) | Operand::Dict))
+            // Marked content, its depth kept for `/ActualText`.
+            b"MP" => ops.name().is_some(),
+            b"BMC" => {
+                let known = ops.name().is_some();
+                if known {
+                    self.marked = self.marked.saturating_add(1);
+                }
+                known
             }
-            b"EMC" => ops.len() == 0,
+            b"DP" | b"BDC" => {
+                let known = ops.len() == 2
+                    && matches!(ops.get(0), Some(Operand::Name(_)))
+                    && matches!(ops.get(1), Some(Operand::Name(_) | Operand::Dict(_)));
+                if known && word == b"BDC" {
+                    self.begin_marked(ops, resources, effort)?;
+                }
+                known
+            }
+            b"EMC" => {
+                if ops.len() == 0 {
+                    self.end_marked();
+                }
+                ops.len() == 0
+            }
             _ => return Ok(false),
         };
         Ok(ok)
@@ -1027,6 +1075,119 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         Ok(Some(at))
     }
 
+    /// `BDC`: one level of marked content deeper; with `/ActualText`
+    /// (inline, or in the named `/Properties` list) and no span already
+    /// open, a span begins whose text replaces its glyphs'.
+    fn begin_marked(
+        &mut self,
+        ops: &Operands<'_, '_>,
+        resources: Option<Dict>,
+        effort: &mut Effort,
+    ) -> Result<(), Error> {
+        self.marked = self.marked.saturating_add(1);
+        if self.actual.is_some() {
+            return Ok(());
+        }
+        let mut raw = BudgetVec::new(self.budget)?;
+        let mut found = false;
+        match ops.get(1) {
+            // The dictionary's own entries, key and value in turn, a
+            // nested container's skipped whole; its keys decoded.
+            Some(Operand::Dict(len)) => {
+                let entries = ops.after(1);
+                let entries = entries.get(..len as usize).unwrap_or(entries);
+                effort.charge_len(entries.len())?;
+                let width = |o: &Operand<'_>| match o {
+                    Operand::Array(n) | Operand::Dict(n) => 1 + *n as usize,
+                    _ => 1,
+                };
+                let mut at = 0usize;
+                let mut text = None;
+                // As the store reads a dictionary: a stray item that is not a
+                // name is passed over whole; the first `/ActualText` decides,
+                // a value that is not a string giving none.
+                while let Some(key) = entries.get(at) {
+                    let Operand::Name(raw) = key else {
+                        at += width(key);
+                        continue;
+                    };
+                    let Some(value) = entries.get(at + 1) else {
+                        break;
+                    };
+                    let mut buffer = [0u8; 256];
+                    if decoded(raw, &mut buffer) == Some(b"ActualText") {
+                        if let Operand::String(bytes, hex) = value {
+                            text = Some((*bytes, *hex));
+                        }
+                        break;
+                    }
+                    at += 1 + width(value);
+                }
+                if let Some((bytes, hex)) = text {
+                    effort.charge_len(bytes.len())?;
+                    let mut refused = None;
+                    let mut put = |b: u8| {
+                        if refused.is_none() {
+                            if let Err(error) = raw.try_push(b) {
+                                refused = Some(error);
+                            }
+                        }
+                    };
+                    if hex {
+                        decode_hex(bytes, &mut put);
+                    } else {
+                        decode_literal(bytes, &mut put);
+                    }
+                    if let Some(error) = refused {
+                        return Err(error.into());
+                    }
+                    found = true;
+                }
+            }
+            Some(Operand::Name(name)) => {
+                if let Some(list) = self.resource(resources, b"Properties", name, effort)? {
+                    if let Some(list) = self.doc.dict(list, effort)? {
+                        let text = self.doc.get(list, b"ActualText", effort)?;
+                        if let Object::String(bytes) = self.doc.object(text) {
+                            effort.charge_len(bytes.len())?;
+                            raw.try_extend_from_slice(bytes)?;
+                            found = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !found {
+            return Ok(());
+        }
+        self.actual_text.clear();
+        let out = &mut self.actual_text;
+        text::text_string(raw.as_slice(), &mut |c| {
+            let mut buffer = [0u8; 4];
+            out.try_extend_from_slice(c.encode_utf8(&mut buffer).as_bytes())?;
+            Ok(())
+        })?;
+        self.actual = Some(self.marked);
+        self.actual_pending = true;
+        Ok(())
+    }
+
+    /// `EMC`: one level shallower, ending the span that began there.
+    fn end_marked(&mut self) {
+        // Marked content does not span streams (ISO 32000-2 §14.6.1): an
+        // `EMC` closes nothing its stream did not open.
+        if self.marked <= self.marked_base {
+            return;
+        }
+        if self.actual == Some(self.marked) {
+            self.actual = None;
+            self.actual_pending = false;
+            self.actual_text.clear();
+        }
+        self.marked -= 1;
+    }
+
     /// Ends a text object of the stream at `depth`: the clip its glyphs
     /// in a clipping mode make is pushed, to be popped as any clip is.
     fn end_text(&mut self, depth: usize) -> Result<(), Error> {
@@ -1100,7 +1261,11 @@ impl<'i, 'a> Interpreter<'i, 'a> {
             if em.is_finite() {
                 self.device.glyph(&Glyph {
                     source: GlyphSource::Played,
-                    text: shown.as_str(),
+                    text: match (self.actual, core::mem::take(&mut self.actual_pending)) {
+                        (None, _) => shown.as_str(),
+                        (Some(_), true) => core::str::from_utf8(&self.actual_text).unwrap_or(""),
+                        (Some(_), false) => "",
+                    },
                     em,
                     ctm: self.state.ctm,
                     fill: None,
@@ -1283,7 +1448,12 @@ impl<'i, 'a> Interpreter<'i, 'a> {
             if em.is_finite() {
                 self.device.glyph(&Glyph {
                     source: next.source,
-                    text: next.text.as_str(),
+                    text: match (self.actual, core::mem::take(&mut self.actual_pending)) {
+                        (None, _) => next.text.as_str(),
+                        // The span's first glyph takes its text, the rest none.
+                        (Some(_), true) => core::str::from_utf8(&self.actual_text).unwrap_or(""),
+                        (Some(_), false) => "",
+                    },
                     clip,
                     em,
                     ctm: self.state.ctm,

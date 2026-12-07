@@ -328,9 +328,10 @@ clipping (`W`, `W*`, applied once the painting operator that ends the
 path has painted, as ISO 32000-2 §8.5.4 has it); device colour (`g`,
 `G`, `rg`, `RG`, `k`, `K`, and `cs`, `CS`, `sc`, `scn`, `SC`, `SCN` in
 the three device spaces, each starting black); form XObjects (`Do`);
-marked content (`MP`, `DP`, `BMC`, `BDC`, `EMC`; `DP` and `BDC` a
-name and a name or dictionary); and compatibility sections (`BX`,
-`EX`). Text is §6.4's. Images are §6.3's, an image not drawn
+marked content (`MP`, `DP`, `BMC`, `BDC`, `EMC`, §6.4's `/ActualText`;
+`DP` and `BDC` a name and a name or dictionary); and compatibility
+sections (`BX`, `EX`). Text is §6.4's. Images are §6.3's, an image
+not drawn
 `Missing::IMAGE`; `sh` and a pattern colour (a name after `scn` or
 `SCN`, which alone take one) `Missing::SHADING`; colour other than the
 device spaces is §6.2's; a `gs` soft mask other than `/None`, a blend
@@ -573,6 +574,22 @@ stream's text object holds it (a form's or a Type 3 glyph's, inside an
 open text object) cannot join it, and is drawn as its painting part
 and reported `Missing::TEXT`.
 
+**Actual text.** Marked content (`BMC`, `BDC` ... `EMC`) is counted as
+it opens and closes, within its stream (§14.6.1): an `EMC` closes
+nothing its stream did not open, and what a stream leaves open closes
+at its end. A `BDC` whose properties (its inline dictionary's own
+entries as the store reads a dictionary, a nested container or a stray
+item skipped whole, keys decoded and the first `/ActualText` deciding,
+or the named list in `/Properties`) hold `/ActualText`, with no span
+already open, opens a span: the text string, decoded as §7.9.2.2 has it
+(UTF-16BE after its byte order mark, its language escapes dropped;
+UTF-8 after its own; else PDFDocEncoding; what does not decode,
+PDFDocEncoding's undefined codes and an odd last byte included,
+U+FFFD) into storage charged to the page's budget, is the text of the
+first glyph handed over inside it, of any font, and the rest have none,
+until the `EMC` that closes the span's level. A span inside a span is
+part of the outer; a span that shows no glyph gives its text to none.
+
 **Type 3 fonts.** A `Type3` font's `/FontMatrix` (six finite numbers,
 else the font is one this reader does not show) maps glyph space to
 text space. Each code's name comes from its `/Encoding`'s
@@ -621,7 +638,8 @@ from it), else StandardEncoding's, as §9.6.5.4 fills what a base
 leaves undefined; a TrueType program that maps codes by code (below)
 has no default names. A name's character is its `uniXXXX` or `uXXXX`
 to `uXXXXXX` form, or its character in a table of the names the three
-encodings use, a suffix after a period ignored; a name with no period
+Latin encodings and Symbol use, a suffix after a period ignored; a
+name with no period
 in its first 33 bytes, longer than any of these, has none, and no more
 of it is read. That character is what a face draws, and the code's
 text, unless a
@@ -658,9 +676,16 @@ Otherwise the font is drawn by the face that stands for it: Mono for a
 fixed-pitch font (flag 1) or a Courier or Mono name, Serif for a serif
 font (flag 2) or a Times, Serif or Roman name, Sans otherwise, a
 subset's tag (six capitals and a plus) ignored, the name read to its
-first 64 bytes. Symbol and ZapfDingbats drawn by a face, whose
-built-in encodings this reader does not yet have, are drawn by Sans
-and are approximate; a program of that name is its own and exact. An
+first 64 bytes. The standard Symbol or ZapfDingbats (by name, or by
+the aliases SymbolMT, ZapfDingbatsITC, ITCZapfDingbats and Dingbats,
+a style after a comma or hyphen ignored), drawn by a face (Sans) and
+naming no base encoding, takes its built-in encoding (Annex D.5 and
+D.6): each code its character there directly, Symbol's private-use
+pieces (radicalex, arrowvertex, arrowhorizex) none, ZapfDingbats' the
+Dingbats block in its order with its holes filled as Unicode places
+those glyphs; `/Differences` still names the codes it gives, by
+Symbol's names first in Symbol, and a program of that name is its own.
+Another font whose name holds the words is not one of these. An
 approximate font's text is shown, and reported `Missing::TEXT`.
 
 Widths: `/Widths` from `/FirstChar` to `/LastChar` (where it is
@@ -711,7 +736,8 @@ or `/Identity`, else a stream of two bytes a CID, a CID past it glyph
 0; any other value, or a stream that cannot be read, leaves the font
 drawn by the face, approximately). Any other CID font
 (`CIDFontType0`, with CFF §8.7 brings, or none embedded) is drawn by
-the face its name and flags choose, by its `/ToUnicode` text's first character, approximately. A
+the face its name and flags choose, by its `/ToUnicode` text's first
+character, approximately. A
 CID is placed by `/W` (`c [w ...]`, or `c_first c_last w`), else `/DW`
 (1000). In a vertical font, by `/W2` (`c [w1y vx vy ...]` or a range),
 else `/DW2` (`[880 -1000]`: `vy`, `w1y`) with `vx` half the CID's width:
@@ -831,14 +857,8 @@ storage charged to a caller's budget comes with the viewer
   `OpenType`, the last carrying either `glyf` or a `CFF ` table) with
   CFF, and `FontFile` Type 1 later (§8.7), each handed over by kind
   with the glyph's id, mapped through its own charset and encoding.
-- Symbol and ZapfDingbats have built-in encodings of their own (ISO
-  32000-2 Annex D.5 and D.6), which their codes are read by when no
-  `/Encoding` overrides them, so their characters are Greek,
-  mathematical and dingbat ones, found by Unicode in the substitute
-  face, whose cmap is by Unicode; the glyph-name table gains their
-  names, and MacExpertEncoding comes beside the three Latin ones.
-- A marked-content `/ActualText` (`BDC` ... `EMC`) replaces the text of
-  the glyphs inside it.
+- MacExpertEncoding beside the three Latin ones, and ZapfDingbats'
+  glyph names (`a1` on) in `/Differences`.
 
 **Fonts a document does not embed** (§7). The faces are td-ui's pinned
 ones: JetBrains Mono, Noto Serif and Noto Sans for §6.4's Mono, Serif
@@ -1051,8 +1071,8 @@ Each a reviewed commit that passes on its own:
    substitution; the device trait and golden-image tests of a reference
    painter. Built so far: the core (§6.1), colour and functions (§6.2),
    images (§6.3), simple, composite and Type 3 fonts and clipping text
-   (§6.4). Then, each its own commit: `/ActualText` and the symbol
-   encodings; transparency, shadings, patterns and annotations.
+   (§6.4). Then, each its own commit: transparency, shadings, patterns
+   and annotations.
 3. td-pdf-view, run on a host as `td-pdf-view FILE`.
 4. CFF fonts.
 5. The host route (§8.5): the companion install, `TD_PDF_VIEWER`, the
@@ -1244,7 +1264,18 @@ ignored, and a device refusing each call of a page of clipping text
 and Type 3 glyphs leaving every clip balanced; `d1` not first after an
 inline image or a compatibility section, a `d1` glyph's `sh` ignored, an
 unknown Type 3 base encoding reported, `/MissingWidth` placing a Type
-3 code, and an unplaceable Type 3 glyph reported; every seventh byte of
+3 code, and an unplaceable Type 3 glyph reported; Symbol's and
+ZapfDingbats' built-in encodings, `/Differences` over them, a base
+encoding replacing them, and Symbol's names in any font; `/ActualText`
+inline and by property list, in UTF-16BE, UTF-8 with a bad byte and
+PDFDocEncoding, a span within a span, a span showing nothing, and Type 3
+glyphs in a span; a form's stray `EMC` and open span kept to it,
+nested and escaped keys, an empty text, a `BMC` within a span, undefined
+PDFDocEncoding codes, an odd UTF-16 byte and a language escape, a span
+over a composite font, only the standard Symbol names and their
+aliases taking the built-in encodings, Symbol's Greek names in a
+Symbol font, and budget and work over spans and a Symbol font; every
+seventh byte of
 budget and every 1009th unit of work short of a page of text refused
 by name, and every 101st for composite fonts and 97th for Type 3; and
 a thousand

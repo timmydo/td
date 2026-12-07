@@ -209,7 +209,7 @@ pub(crate) fn load<'a>(
     };
     let symbolic = flags & SYMBOLIC != 0;
     let base = cx.doc.get(dict, b"BaseFont", effort)?;
-    let (face, standard_symbol) = match cx.doc.object(base) {
+    let (face, builtin) = match cx.doc.object(base) {
         Object::Name(name) => face_for(name, flags),
         _ => face_for(b"", flags),
     };
@@ -235,9 +235,8 @@ pub(crate) fn load<'a>(
         .as_ref()
         .and_then(|p| sfnt::Font::parse_program(p.bytes()).ok());
     let drawn = parsed.is_some();
-    // A program drawn is exact; Symbol and ZapfDingbats drawn by a face
-    // are not.
-    approximate = (approximate && !drawn) || (standard_symbol && !drawn);
+    // A program drawn is exact.
+    approximate = approximate && !drawn;
     // The encoding: a base and its differences, each code's glyph name.
     let encoding = cx.doc.get(dict, b"Encoding", effort)?;
     let mut base_table = None;
@@ -247,15 +246,19 @@ pub(crate) fn load<'a>(
     // font drawn by its program, which ignores the encoding (§9.6.5.4),
     // the encoding then naming only the codes' text.
     let ignored = drawn && symbolic;
+    // Whether a base encoding is named, known or not.
+    let mut base_named = false;
     match cx.doc.object(encoding) {
         Object::Name(name) => {
             base_table = encoding_named(name);
+            base_named = true;
             approximate |= base_table.is_none() && !ignored;
         }
         Object::Dict(e) => {
             let base = cx.doc.get(e, b"BaseEncoding", effort)?;
             if let Object::Name(name) = cx.doc.object(base) {
                 base_table = encoding_named(name);
+                base_named = true;
                 approximate |= base_table.is_none() && !ignored;
             }
             let d = cx.doc.get(e, b"Differences", effort)?;
@@ -272,7 +275,10 @@ pub(crate) fn load<'a>(
     // A symbolic font's built-in encoding is its program's, which this
     // reader reads only of a TrueType one: its codes are read as
     // StandardEncoding's, approximately.
-    if base_table.is_none() && differences.is_none() && symbolic && !drawn {
+    // Symbol and ZapfDingbats drawn by a face, with no base encoding,
+    // take their built-in encodings (Annex D.5, D.6).
+    let builtin = builtin.filter(|_| !drawn && !base_named);
+    if base_table.is_none() && differences.is_none() && symbolic && !drawn && builtin.is_none() {
         approximate = true;
     }
     let mut names = [Value::NULL; 256];
@@ -304,7 +310,7 @@ pub(crate) fn load<'a>(
     };
     // Each code's name is looked up among the names this reader knows,
     // and the Mac Roman names.
-    effort.charge_len(256 * (GLYPH_NAMES.len() + 256))?;
+    effort.charge_len(256 * (GLYPH_NAMES.len() + SYMBOL.len() + 256))?;
     let length = program.as_ref().map_or(0, |p| p.bytes().len());
     // Finding the maps reads the cmap's records, which the program's
     // length bounds.
@@ -321,8 +327,12 @@ pub(crate) fn load<'a>(
     });
     for code in 0..256usize {
         // `/Differences`, then the base encoding, then StandardEncoding's
-        // for what the base leaves undefined; a program mapped by code has
-        // no default names.
+        // for what the base leaves undefined; a program mapped by code, and
+        // a built-in encoding, give no default names.
+        let named = matches!(
+            names.get(code).map(|&v| cx.doc.object(v)),
+            Some(Object::Name(_))
+        );
         let name: Option<&[u8]> = match names.get(code).map(|&v| cx.doc.object(v)) {
             Some(Object::Name(name)) => Some(name),
             _ => base_table
@@ -330,11 +340,22 @@ pub(crate) fn load<'a>(
                 .filter(|n| !n.is_empty())
                 .or_else(|| {
                     let standard = name_in(Encoding::Standard, code);
-                    (!direct && !standard.is_empty()).then_some(standard)
+                    (!direct && builtin.is_none() && !standard.is_empty()).then_some(standard)
                 })
                 .map(|n| n.as_bytes()),
         };
-        let scalar = name.and_then(unicode_of);
+        // A code `/Differences` does not name takes a built-in encoding's
+        // character.
+        let scalar = match builtin {
+            Some(Builtin::Symbol) => name
+                .and_then(symbol_char)
+                .or_else(|| name.and_then(unicode_of)),
+            _ => name.and_then(unicode_of),
+        }
+        .or_else(|| {
+            let builtin = builtin.filter(|_| !named)?;
+            builtin.char_at(u8::try_from(code).ok()?)
+        });
         if let (Some(c), Some(text)) = (scalar, font.texts.get_mut(code)) {
             text.put(c);
         }
@@ -413,7 +434,7 @@ pub(crate) fn load<'a>(
 /// The face that stands in for a font by its name and its flags, and
 /// whether it is Symbol or ZapfDingbats, whose characters the substitutes
 /// do not have in their places.
-pub(crate) fn face_for(name: &[u8], flags: i64) -> (Face, bool) {
+pub(crate) fn face_for(name: &[u8], flags: i64) -> (Face, Option<Builtin>) {
     // A font's name is read to its first 64 bytes, which hold any part
     // a face is chosen by. A subset's name begins with six capitals and
     // a plus.
@@ -427,8 +448,25 @@ pub(crate) fn face_for(name: &[u8], flags: i64) -> (Face, bool) {
         false => name,
     };
     let has = |part: &[u8]| name.windows(part.len()).any(|w| w == part);
-    if has(b"Symbol") || has(b"Dingbats") {
-        return (Face::Sans, true);
+    // The standard Symbol and ZapfDingbats, by their names and the
+    // aliases producers give them (a style after a comma or hyphen, MT);
+    // other fonts whose names merely hold the words are not them.
+    let standard = |base: &[u8], aliases: &[&[u8]]| {
+        let stem = name
+            .iter()
+            .position(|&b| b == b',' || b == b'-')
+            .and_then(|at| name.get(..at))
+            .unwrap_or(name);
+        stem == base || aliases.contains(&stem)
+    };
+    if standard(
+        b"ZapfDingbats",
+        &[b"ZapfDingbatsITC", b"ITCZapfDingbats", b"Dingbats"],
+    ) {
+        return (Face::Sans, Some(Builtin::Dingbats));
+    }
+    if standard(b"Symbol", &[b"SymbolMT"]) {
+        return (Face::Sans, Some(Builtin::Symbol));
     }
     let face = if flags & FIXED_PITCH != 0 || has(b"Courier") || has(b"Mono") {
         Face::Mono
@@ -437,7 +475,7 @@ pub(crate) fn face_for(name: &[u8], flags: i64) -> (Face, bool) {
     } else {
         Face::Sans
     };
-    (face, false)
+    (face, None)
 }
 
 fn encoding_named(name: &[u8]) -> Option<Encoding> {
@@ -614,7 +652,7 @@ fn type3<'a>(
         }
         _ => {}
     }
-    effort.charge_len(256 * GLYPH_NAMES.len())?;
+    effort.charge_len(256 * (GLYPH_NAMES.len() + SYMBOL.len()))?;
     for code in 0..256usize {
         // The name, copied from the store to look it up there; a name
         // past 128 bytes names no procedure.
@@ -722,7 +760,7 @@ pub(crate) fn text_of(units: impl Iterator<Item = u16>) -> Text {
 }
 
 /// A glyph name's character: `uniXXXX`, `uXXXX` to `uXXXXXX`, or the
-/// names the standard Latin encodings use.
+/// names the standard Latin encodings use, then Symbol's.
 pub(crate) fn unicode_of(name: &[u8]) -> Option<char> {
     // A suffix after a period names a variant of the same character. No
     // name this reader knows is longer than 32 bytes before its period,
@@ -759,6 +797,12 @@ pub(crate) fn unicode_of(name: &[u8]) -> Option<char> {
         .iter()
         .find(|(n, _)| n.as_bytes() == base)
         .map(|&(_, c)| c)
+        .or_else(|| {
+            SYMBOL
+                .iter()
+                .find(|(_, n, _)| n.as_bytes() == base)
+                .map(|&(_, _, c)| c)
+        })
 }
 
 /// The characters of the glyph names the three Latin encodings use, as
@@ -1535,3 +1579,346 @@ pub(crate) const MAC_ROMAN_UPPER: &[&str] = &[
     "ogonek",
     "caron",
 ];
+
+/// The two standard fonts whose built-in encodings are their own (ISO
+/// 32000-2 Annex D.5 and D.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Builtin {
+    Symbol,
+    Dingbats,
+}
+
+impl Builtin {
+    /// A code's character in the built-in encoding; none where it has
+    /// none, or only a private-use one.
+    pub(crate) fn char_at(self, code: u8) -> Option<char> {
+        match self {
+            Builtin::Symbol => SYMBOL
+                .iter()
+                .find(|&&(c, _, _)| c == code)
+                .map(|&(_, _, ch)| ch),
+            Builtin::Dingbats => dingbat(code),
+        }
+    }
+}
+
+/// ZapfDingbats' code to its character: the Dingbats block in its order
+/// (U+2701 on, then U+2761 on), its holes filled from elsewhere as
+/// Unicode places those glyphs.
+fn dingbat(code: u8) -> Option<char> {
+    let scalar = match code {
+        0x20 => 0x20,
+        0x25 => 0x260E,
+        0x2A => 0x261B,
+        0x2B => 0x261E,
+        0x48 => 0x2605,
+        0x6C => 0x25CF,
+        0x6E => 0x25A0,
+        0x73 => 0x25B2,
+        0x74 => 0x25BC,
+        0x75 => 0x25C6,
+        0x77 => 0x25D7,
+        0x21..=0x7E => 0x2700 + u32::from(code - 0x20),
+        0x80..=0x8D => 0x2768 + u32::from(code - 0x80),
+        0xA1..=0xA7 => 0x2761 + u32::from(code - 0xA1),
+        0xA8 => 0x2663,
+        0xA9 => 0x2666,
+        0xAA => 0x2665,
+        0xAB => 0x2660,
+        0xAC..=0xB5 => 0x2460 + u32::from(code - 0xAC),
+        0xB6..=0xD4 => 0x2776 + u32::from(code - 0xB6),
+        0xD5 => 0x2192,
+        0xD6 => 0x2194,
+        0xD7 => 0x2195,
+        0xD8..=0xEF => 0x2798 + u32::from(code - 0xD8),
+        0xF1..=0xFE => 0x27B1 + u32::from(code - 0xF1),
+        _ => return None,
+    };
+    char::from_u32(scalar)
+}
+
+/// The Symbol encoding: each code, its glyph name and its character, as
+/// Annex D.5 and Adobe's Symbol glyph list give them; the private-use
+/// pieces (radicalex, arrowvertex, arrowhorizex) left out, and the serif
+/// and sans marks given their common characters.
+pub(crate) const SYMBOL: &[(u8, &str, char)] = &[
+    (0x20, "space", ' '),
+    (0x21, "exclam", '!'),
+    (0x22, "universal", '\u{2200}'),
+    (0x23, "numbersign", '#'),
+    (0x24, "existential", '\u{2203}'),
+    (0x25, "percent", '%'),
+    (0x26, "ampersand", '&'),
+    (0x27, "suchthat", '\u{220b}'),
+    (0x28, "parenleft", '('),
+    (0x29, "parenright", ')'),
+    (0x2A, "asteriskmath", '\u{2217}'),
+    (0x2B, "plus", '+'),
+    (0x2C, "comma", ','),
+    (0x2D, "minus", '\u{2212}'),
+    (0x2E, "period", '.'),
+    (0x2F, "slash", '/'),
+    (0x30, "zero", '0'),
+    (0x31, "one", '1'),
+    (0x32, "two", '2'),
+    (0x33, "three", '3'),
+    (0x34, "four", '4'),
+    (0x35, "five", '5'),
+    (0x36, "six", '6'),
+    (0x37, "seven", '7'),
+    (0x38, "eight", '8'),
+    (0x39, "nine", '9'),
+    (0x3A, "colon", ':'),
+    (0x3B, "semicolon", ';'),
+    (0x3C, "less", '<'),
+    (0x3D, "equal", '='),
+    (0x3E, "greater", '>'),
+    (0x3F, "question", '?'),
+    (0x40, "congruent", '\u{2245}'),
+    (0x41, "Alpha", '\u{391}'),
+    (0x42, "Beta", '\u{392}'),
+    (0x43, "Chi", '\u{3a7}'),
+    (0x44, "Delta", '\u{394}'),
+    (0x45, "Epsilon", '\u{395}'),
+    (0x46, "Phi", '\u{3a6}'),
+    (0x47, "Gamma", '\u{393}'),
+    (0x48, "Eta", '\u{397}'),
+    (0x49, "Iota", '\u{399}'),
+    (0x4A, "theta1", '\u{3d1}'),
+    (0x4B, "Kappa", '\u{39a}'),
+    (0x4C, "Lambda", '\u{39b}'),
+    (0x4D, "Mu", '\u{39c}'),
+    (0x4E, "Nu", '\u{39d}'),
+    (0x4F, "Omicron", '\u{39f}'),
+    (0x50, "Pi", '\u{3a0}'),
+    (0x51, "Theta", '\u{398}'),
+    (0x52, "Rho", '\u{3a1}'),
+    (0x53, "Sigma", '\u{3a3}'),
+    (0x54, "Tau", '\u{3a4}'),
+    (0x55, "Upsilon", '\u{3a5}'),
+    (0x56, "sigma1", '\u{3c2}'),
+    (0x57, "Omega", '\u{3a9}'),
+    (0x58, "Xi", '\u{39e}'),
+    (0x59, "Psi", '\u{3a8}'),
+    (0x5A, "Zeta", '\u{396}'),
+    (0x5B, "bracketleft", '['),
+    (0x5C, "therefore", '\u{2234}'),
+    (0x5D, "bracketright", ']'),
+    (0x5E, "perpendicular", '\u{22a5}'),
+    (0x5F, "underscore", '_'),
+    (0x61, "alpha", '\u{3b1}'),
+    (0x62, "beta", '\u{3b2}'),
+    (0x63, "chi", '\u{3c7}'),
+    (0x64, "delta", '\u{3b4}'),
+    (0x65, "epsilon", '\u{3b5}'),
+    (0x66, "phi", '\u{3c6}'),
+    (0x67, "gamma", '\u{3b3}'),
+    (0x68, "eta", '\u{3b7}'),
+    (0x69, "iota", '\u{3b9}'),
+    (0x6A, "phi1", '\u{3d5}'),
+    (0x6B, "kappa", '\u{3ba}'),
+    (0x6C, "lambda", '\u{3bb}'),
+    (0x6D, "mu", '\u{3bc}'),
+    (0x6E, "nu", '\u{3bd}'),
+    (0x6F, "omicron", '\u{3bf}'),
+    (0x70, "pi", '\u{3c0}'),
+    (0x71, "theta", '\u{3b8}'),
+    (0x72, "rho", '\u{3c1}'),
+    (0x73, "sigma", '\u{3c3}'),
+    (0x74, "tau", '\u{3c4}'),
+    (0x75, "upsilon", '\u{3c5}'),
+    (0x76, "omega1", '\u{3d6}'),
+    (0x77, "omega", '\u{3c9}'),
+    (0x78, "xi", '\u{3be}'),
+    (0x79, "psi", '\u{3c8}'),
+    (0x7A, "zeta", '\u{3b6}'),
+    (0x7B, "braceleft", '{'),
+    (0x7C, "bar", '|'),
+    (0x7D, "braceright", '}'),
+    (0x7E, "similar", '\u{223c}'),
+    (0xA0, "Euro", '\u{20ac}'),
+    (0xA1, "Upsilon1", '\u{3d2}'),
+    (0xA2, "minute", '\u{2032}'),
+    (0xA3, "lessequal", '\u{2264}'),
+    (0xA4, "fraction", '\u{2044}'),
+    (0xA5, "infinity", '\u{221e}'),
+    (0xA6, "florin", '\u{192}'),
+    (0xA7, "club", '\u{2663}'),
+    (0xA8, "diamond", '\u{2666}'),
+    (0xA9, "heart", '\u{2665}'),
+    (0xAA, "spade", '\u{2660}'),
+    (0xAB, "arrowboth", '\u{2194}'),
+    (0xAC, "arrowleft", '\u{2190}'),
+    (0xAD, "arrowup", '\u{2191}'),
+    (0xAE, "arrowright", '\u{2192}'),
+    (0xAF, "arrowdown", '\u{2193}'),
+    (0xB0, "degree", '\u{b0}'),
+    (0xB1, "plusminus", '\u{b1}'),
+    (0xB2, "second", '\u{2033}'),
+    (0xB3, "greaterequal", '\u{2265}'),
+    (0xB4, "multiply", '\u{d7}'),
+    (0xB5, "proportional", '\u{221d}'),
+    (0xB6, "partialdiff", '\u{2202}'),
+    (0xB7, "bullet", '\u{2022}'),
+    (0xB8, "divide", '\u{f7}'),
+    (0xB9, "notequal", '\u{2260}'),
+    (0xBA, "equivalence", '\u{2261}'),
+    (0xBB, "approxequal", '\u{2248}'),
+    (0xBC, "ellipsis", '\u{2026}'),
+    (0xBF, "carriagereturn", '\u{21b5}'),
+    (0xC0, "aleph", '\u{2135}'),
+    (0xC1, "Ifraktur", '\u{2111}'),
+    (0xC2, "Rfraktur", '\u{211c}'),
+    (0xC3, "weierstrass", '\u{2118}'),
+    (0xC4, "circlemultiply", '\u{2297}'),
+    (0xC5, "circleplus", '\u{2295}'),
+    (0xC6, "emptyset", '\u{2205}'),
+    (0xC7, "intersection", '\u{2229}'),
+    (0xC8, "union", '\u{222a}'),
+    (0xC9, "propersuperset", '\u{2283}'),
+    (0xCA, "reflexsuperset", '\u{2287}'),
+    (0xCB, "notsubset", '\u{2284}'),
+    (0xCC, "propersubset", '\u{2282}'),
+    (0xCD, "reflexsubset", '\u{2286}'),
+    (0xCE, "element", '\u{2208}'),
+    (0xCF, "notelement", '\u{2209}'),
+    (0xD0, "angle", '\u{2220}'),
+    (0xD1, "gradient", '\u{2207}'),
+    (0xD2, "registerserif", '\u{ae}'),
+    (0xD3, "copyrightserif", '\u{a9}'),
+    (0xD4, "trademarkserif", '\u{2122}'),
+    (0xD5, "product", '\u{220f}'),
+    (0xD6, "radical", '\u{221a}'),
+    (0xD7, "dotmath", '\u{22c5}'),
+    (0xD8, "logicalnot", '\u{ac}'),
+    (0xD9, "logicaland", '\u{2227}'),
+    (0xDA, "logicalor", '\u{2228}'),
+    (0xDB, "arrowdblboth", '\u{21d4}'),
+    (0xDC, "arrowdblleft", '\u{21d0}'),
+    (0xDD, "arrowdblup", '\u{21d1}'),
+    (0xDE, "arrowdblright", '\u{21d2}'),
+    (0xDF, "arrowdbldown", '\u{21d3}'),
+    (0xE0, "lozenge", '\u{25ca}'),
+    (0xE1, "angleleft", '\u{2329}'),
+    (0xE2, "registersans", '\u{ae}'),
+    (0xE3, "copyrightsans", '\u{a9}'),
+    (0xE4, "trademarksans", '\u{2122}'),
+    (0xE5, "summation", '\u{2211}'),
+    (0xE6, "parenlefttp", '\u{239b}'),
+    (0xE7, "parenleftex", '\u{239c}'),
+    (0xE8, "parenleftbt", '\u{239d}'),
+    (0xE9, "bracketlefttp", '\u{23a1}'),
+    (0xEA, "bracketleftex", '\u{23a2}'),
+    (0xEB, "bracketleftbt", '\u{23a3}'),
+    (0xEC, "bracelefttp", '\u{23a7}'),
+    (0xED, "braceleftmid", '\u{23a8}'),
+    (0xEE, "braceleftbt", '\u{23a9}'),
+    (0xEF, "braceex", '\u{23aa}'),
+    (0xF1, "angleright", '\u{232a}'),
+    (0xF2, "integral", '\u{222b}'),
+    (0xF3, "integraltp", '\u{2320}'),
+    (0xF4, "integralex", '\u{23ae}'),
+    (0xF5, "integralbt", '\u{2321}'),
+    (0xF6, "parenrighttp", '\u{239e}'),
+    (0xF7, "parenrightex", '\u{239f}'),
+    (0xF8, "parenrightbt", '\u{23a0}'),
+    (0xF9, "bracketrighttp", '\u{23a4}'),
+    (0xFA, "bracketrightex", '\u{23a5}'),
+    (0xFB, "bracketrightbt", '\u{23a6}'),
+    (0xFC, "bracerighttp", '\u{23ab}'),
+    (0xFD, "bracerightmid", '\u{23ac}'),
+    (0xFE, "bracerightbt", '\u{23ad}'),
+];
+
+/// A text string's characters (ISO 32000-2 §7.9.2.2): UTF-16BE after its
+/// byte order mark, UTF-8 after its own, else PDFDocEncoding; what does
+/// not decode is U+FFFD.
+pub(crate) fn text_string(
+    bytes: &[u8],
+    out: &mut dyn FnMut(char) -> Result<(), Error>,
+) -> Result<(), Error> {
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        // A language escape (U+001B, a language and country code,
+        // U+001B, §7.9.2.2.2) names no text, and is dropped.
+        let (pairs, odd) = rest.as_chunks::<2>();
+        let mut escaped = false;
+        let units = pairs.iter().map(|&p| u16::from_be_bytes(p)).filter(|&u| {
+            if u == 0x1B {
+                escaped = !escaped;
+                return false;
+            }
+            !escaped
+        });
+        for c in char::decode_utf16(units) {
+            out(c.unwrap_or('\u{fffd}'))?;
+        }
+        if !odd.is_empty() {
+            out('\u{fffd}')?;
+        }
+        return Ok(());
+    }
+    if let Some(mut rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        loop {
+            let (good, bad) = match core::str::from_utf8(rest) {
+                Ok(all) => (all, None),
+                Err(error) => {
+                    let at = error.valid_up_to();
+                    let good = rest.get(..at).and_then(|g| core::str::from_utf8(g).ok());
+                    let skip = error.error_len().unwrap_or(rest.len() - at).max(1);
+                    (
+                        good.unwrap_or(""),
+                        Some(rest.get(at + skip..).unwrap_or(&[])),
+                    )
+                }
+            };
+            for c in good.chars() {
+                out(c)?;
+            }
+            match bad {
+                None => return Ok(()),
+                Some(after) => {
+                    out('\u{fffd}')?;
+                    rest = after;
+                }
+            }
+        }
+    }
+    for &b in bytes {
+        out(pdf_doc(b).unwrap_or('\u{fffd}'))?;
+    }
+    Ok(())
+}
+
+/// PDFDocEncoding (Annex D.3): Latin-1 but for its own 0x18 to 0x1F and
+/// 0x80 to 0xA0, and the codes it leaves undefined.
+fn pdf_doc(b: u8) -> Option<char> {
+    const LOW: &[char] = &[
+        '\u{2d8}', '\u{2c7}', '\u{2c6}', '\u{2d9}', '\u{2dd}', '\u{2db}', '\u{2da}', '\u{2dc}',
+    ];
+    const HIGH: &[char] = &[
+        '\u{2022}', '\u{2020}', '\u{2021}', '\u{2026}', '\u{2014}', '\u{2013}', '\u{192}',
+        '\u{2044}', '\u{2039}', '\u{203a}', '\u{2212}', '\u{2030}', '\u{201e}', '\u{201c}',
+        '\u{201d}', '\u{2018}', '\u{2019}', '\u{201a}', '\u{2122}', '\u{fb01}', '\u{fb02}',
+        '\u{141}', '\u{152}', '\u{160}', '\u{178}', '\u{17d}', '\u{131}', '\u{142}', '\u{153}',
+        '\u{161}', '\u{17e}',
+    ];
+    match b {
+        0x18..=0x1F => LOW.get(usize::from(b - 0x18)).copied(),
+        0x80..=0x9E => HIGH.get(usize::from(b - 0x80)).copied(),
+        0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x17 | 0x7F | 0x9F | 0xAD => None,
+        0xA0 => Some('\u{20ac}'),
+        _ => Some(char::from(b)),
+    }
+}
+
+/// A name's character by Symbol's glyph list, whose `Delta` and `mu` are
+/// Greek where the Latin list's are not.
+fn symbol_char(name: &[u8]) -> Option<char> {
+    // A suffix after a period names a variant, as `unicode_of` reads it.
+    let head = name.get(..33).unwrap_or(name);
+    let base = head.split(|&b| b == b'.').next().unwrap_or(head);
+    SYMBOL
+        .iter()
+        .find(|(_, n, _)| n.as_bytes() == base)
+        .map(|&(_, _, c)| c)
+}
