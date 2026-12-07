@@ -125,8 +125,15 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<ExitCode> 
             .any(|(profile, converged)| profile.source != converged.source.as_slice());
         // Even an unchanged source set is revalidated against current
         // materials, as config-check would.
-        let candidate = preparation::prepare(request, deadline, options.epoch, shared, &profiles)
-            .map_err(|error| configuration::classify(Error::Validation(error)))?;
+        let candidate = preparation::prepare(
+            admission,
+            request,
+            deadline,
+            options.epoch,
+            shared,
+            &profiles,
+        )
+        .map_err(|error| configuration::classify(Error::Validation(error)))?;
         let published = options.version.filter(|_| changed);
         // Built first: after a durable publication only writing the
         // report can fail, and a same-ID retry repeats it.

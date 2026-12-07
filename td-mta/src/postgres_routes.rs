@@ -32,14 +32,14 @@ impl Route {
     pub(crate) fn compatible(&self, other: &Self) -> bool {
         self.name != other.name || self.definition == other.definition
     }
-    pub(crate) fn from_relay(profile: &str, relay: Relay<'_>) -> Result<Self, Error> {
+    pub(crate) fn from_relay(
+        admission: &td_alloc::Alloc,
+        profile: &str,
+        relay: Relay<'_>,
+    ) -> Result<Self, Error> {
         let name = relay.route.unwrap_or(profile);
         values::profile_name(name).map_err(|_| Error::Name)?;
-        let mut owned = String::new();
-        owned
-            .try_reserve_exact(name.len())
-            .map_err(|_| Error::Capacity)?;
-        owned.push_str(name);
+        let owned = td_alloc::string_in(admission, name).map_err(|_| Error::Capacity)?;
         let destination = digest(&[
             b"td-mta route destination v1",
             relay.host.as_bytes(),
@@ -78,6 +78,7 @@ mod tests {
     use crate::config::{outbound::Transport, syntax::Location};
     #[test]
     fn names_share_routes_but_destination_changes_do_not_hide_in_rotation() {
+        let admission = td_alloc::Alloc::UNLIMITED;
         let relay = Relay {
             route: Some("personal"),
             location: Location {
@@ -91,12 +92,13 @@ mod tests {
             password_file: "/postgres-material/one",
             ca_file: None,
         };
-        let desktop = Route::from_relay("desktop", relay).unwrap();
-        let cloud = Route::from_relay("cloud", relay).unwrap();
+        let desktop = Route::from_relay(&admission, "desktop", relay).unwrap();
+        let cloud = Route::from_relay(&admission, "cloud", relay).unwrap();
         assert_eq!(desktop, cloud);
         assert_eq!(desktop.name(), "personal");
         assert_eq!(format!("{desktop:?}"), "Route(<redacted>)");
         let default = Route::from_relay(
+            &admission,
             "desktop",
             Relay {
                 route: None,
@@ -121,7 +123,7 @@ mod tests {
                 ..relay
             },
         ] {
-            let changed = Route::from_relay("desktop", changed).unwrap();
+            let changed = Route::from_relay(&admission, "desktop", changed).unwrap();
             assert_ne!(desktop.destination(), changed.destination());
             assert!(!desktop.compatible(&changed));
         }
@@ -135,13 +137,14 @@ mod tests {
                 ..relay
             },
         ] {
-            let changed = Route::from_relay("desktop", changed).unwrap();
+            let changed = Route::from_relay(&admission, "desktop", changed).unwrap();
             assert_eq!(desktop.destination(), changed.destination());
             assert!(!desktop.compatible(&changed));
         }
         for name in ["", "Personal", "../route", "a b"] {
             assert_eq!(
                 Route::from_relay(
+                    &admission,
                     "desktop",
                     Relay {
                         route: Some(name),

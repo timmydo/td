@@ -2764,9 +2764,8 @@ td-mta/src/postgres_capacity.rs	allocation-macro	4
 td-mta/src/postgres_capacity.rs	unchecked-growth-or-clone	12
 td-mta/src/postgres_changes.rs	direct-reservation	1
 td-mta/src/postgres_changes.rs	unchecked-growth-or-clone	2
-td-mta/src/postgres_configuration.rs	direct-reservation	6
 td-mta/src/postgres_configuration.rs	heap-owner	2
-td-mta/src/postgres_configuration.rs	unchecked-growth-or-clone	9
+td-mta/src/postgres_configuration.rs	unchecked-growth-or-clone	2
 td-mta/src/postgres_configuration_store.rs	direct-reservation	3
 td-mta/src/postgres_configuration_store.rs	heap-owner	1
 td-mta/src/postgres_configuration_store.rs	unchecked-growth-or-clone	4
@@ -2928,8 +2927,6 @@ td-mta/src/postgres_route_repair.rs	heap-owner	1
 td-mta/src/postgres_route_repair.rs	unchecked-growth-or-clone	5
 td-mta/src/postgres_route_success.rs	heap-owner	1
 td-mta/src/postgres_route_success.rs	unchecked-growth-or-clone	4
-td-mta/src/postgres_routes.rs	direct-reservation	1
-td-mta/src/postgres_routes.rs	unchecked-growth-or-clone	1
 td-mta/src/postgres_runtime_profile.rs	direct-reservation	6
 td-mta/src/postgres_runtime_profile.rs	heap-owner	4
 td-mta/src/postgres_runtime_profile.rs	unchecked-growth-or-clone	11

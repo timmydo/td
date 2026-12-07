@@ -135,7 +135,9 @@ pub fn read(
 ) -> Result<Candidate, Error> {
     let sources = read_sources(request, deadline, epoch, version)?;
     let (shared, profiles) = sources.parts()?;
-    configuration::prepare(request, deadline, epoch, shared, &profiles).map_err(Error::Validation)
+    let allowance = td_alloc::Alloc::UNLIMITED;
+    configuration::prepare(&allowance, request, deadline, epoch, shared, &profiles)
+        .map_err(Error::Validation)
 }
 
 /// Integrity-checked source bytes, not validated material or runtime authority.

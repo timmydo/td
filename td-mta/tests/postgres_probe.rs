@@ -3185,7 +3185,14 @@ per_peer_limit = 1
         source: desktop.as_bytes(),
     };
     let prepare = |profiles: &[Profile<'_>]| {
-        configuration::prepare(&request, deadline(), epoch, shared.as_bytes(), profiles)
+        configuration::prepare(
+            &crate::UNLIMITED,
+            &request,
+            deadline(),
+            epoch,
+            shared.as_bytes(),
+            profiles,
+        )
     };
     let candidate = prepare(&[two, one]).unwrap();
     assert_eq!(candidate.epoch(), epoch);

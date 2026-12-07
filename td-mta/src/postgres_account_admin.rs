@@ -161,8 +161,10 @@ pub fn prepare(
             source,
         });
     }
-    let candidate = configuration::prepare(request, deadline, epoch, &shared, &profiles)
-        .map_err(Error::Configuration)?;
+    let allowance = td_alloc::Alloc::UNLIMITED;
+    let candidate =
+        configuration::prepare(&allowance, request, deadline, epoch, &shared, &profiles)
+            .map_err(Error::Configuration)?;
     let version = versions::fresh_version().map_err(Error::Version)?;
     let change = selection::prepare(epoch, selected.generation, version, &candidate)
         .map_err(Error::Selection)?;
@@ -220,7 +222,9 @@ pub fn apply(
     }
     let (shared, profiles) =
         versions::decode(&operation.source, operation.change.epoch()).map_err(Error::Version)?;
+    let allowance = td_alloc::Alloc::UNLIMITED;
     let candidate = configuration::prepare(
+        &allowance,
         request,
         deadline,
         operation.change.epoch(),

@@ -66,8 +66,15 @@ pub(super) fn exercise(
         roles: Roles::from_bits(bits).unwrap(),
         source: source.as_bytes(),
     });
-    let candidate =
-        config::prepare(request, deadline(), epoch, shared.as_bytes(), &profiles).unwrap();
+    let candidate = config::prepare(
+        &crate::UNLIMITED,
+        request,
+        deadline(),
+        epoch,
+        shared.as_bytes(),
+        &profiles,
+    )
+    .unwrap();
     let version = versions::Version::from_bytes([92; 16]);
     versions::publish(request, deadline(), version, &candidate).unwrap();
     selection::publish(

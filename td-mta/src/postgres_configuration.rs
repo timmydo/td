@@ -99,7 +99,7 @@ pub struct ProfileInventory {
     profiles: Vec<OwnedProfile>,
     digest: [u8; 32],
     quotas: SharedQuotas,
-    submission_routes: Vec<(AccountId, crate::postgres_routes::Route)>,
+    submission_routes: Vec<(AccountId, usize)>,
 }
 impl ProfileInventory {
     pub fn epoch(&self) -> StoreEpoch {
@@ -128,7 +128,8 @@ impl ProfileInventory {
         self.submission_routes
             .iter()
             .find(|(id, _)| *id == account)
-            .map(|(_, route)| route)
+            .and_then(|(_, index)| self.profiles.get(*index))
+            .map(|profile| &profile.route)
             .or_else(|| self.route(profile))
     }
     pub fn profile_count(&self) -> usize {
@@ -143,27 +144,19 @@ impl ProfileInventory {
     }
 }
 
-fn copy(bytes: &[u8]) -> Result<Vec<u8>, Error> {
-    let mut owned = Vec::new();
-    owned
-        .try_reserve_exact(bytes.len())
-        .map_err(|_| Error::Capacity)?;
-    owned.extend_from_slice(bytes);
-    Ok(owned)
-}
-
 /// Validate every profile against the same shared policy and expected store
 /// epoch. All database material reads share this absolute deadline (within the
 /// existing ten-second cold-worker ceiling). No candidate escapes on failure.
 /// No source/configuration row is written or activated by this operation.
 pub fn prepare(
+    admission: &td_alloc::Alloc,
     request: &Request<'_>,
     deadline: Instant,
     epoch: StoreEpoch,
     shared: &[u8],
     profiles: &[Profile<'_>],
 ) -> Result<Candidate, Error> {
-    let (inventory, bindings) = build(request, deadline, epoch, shared, profiles, true)?;
+    let (inventory, bindings) = build(admission, request, deadline, epoch, shared, profiles, true)?;
     Ok(Candidate {
         inventory,
         bindings,
@@ -173,6 +166,7 @@ pub fn prepare(
 // The selected version was already validated by the publishing owner. Other
 // profiles provide structural route declarations, never credentials.
 fn build(
+    admission: &td_alloc::Alloc,
     request: &Request<'_>,
     deadline: Instant,
     epoch: StoreEpoch,
@@ -199,10 +193,8 @@ fn build(
         return Err(Error::Capacity);
     }
     let mut total = shared.len();
-    let mut ordered = Vec::new();
-    ordered
-        .try_reserve_exact(profiles.len())
-        .map_err(|_| Error::Capacity)?;
+    let mut ordered =
+        td_alloc::with_capacity_in(admission, profiles.len()).map_err(|_| Error::Capacity)?;
     for profile in profiles {
         values::profile_name(profile.name).map_err(|_| Error::Name)?;
         total = total
@@ -212,7 +204,7 @@ fn build(
         if total > MAX_SOURCE_BYTES {
             return Err(Error::Capacity);
         }
-        ordered.push(*profile);
+        td_alloc::push_in(admission, &mut ordered, *profile).map_err(|_| Error::Capacity)?;
     }
     ordered.sort_unstable_by(|left, right| left.name.cmp(right.name));
     for pair in ordered.windows(2) {
@@ -222,21 +214,15 @@ fn build(
             }
         }
     }
-    let mut profiles: Vec<OwnedProfile> = Vec::new();
-    profiles
-        .try_reserve_exact(ordered.len())
-        .map_err(|_| Error::Capacity)?;
+    let mut profiles: Vec<OwnedProfile> =
+        td_alloc::with_capacity_in(admission, ordered.len()).map_err(|_| Error::Capacity)?;
     let mut bindings = crate::postgres_service_materials::Bindings::default();
     let mut quotas = None;
-    let mut outbound_profiles = Vec::new();
-    outbound_profiles
-        .try_reserve_exact(crate::config::identities::MAX_ACCOUNTS)
-        .map_err(|_| Error::Capacity)?;
-    let mut scratch = Vec::new();
-    scratch
-        .try_reserve_exact(stream::SCRATCH_BYTES)
-        .map_err(|_| Error::Capacity)?;
-    scratch.resize(stream::SCRATCH_BYTES, 0);
+    let mut outbound_profiles =
+        td_alloc::with_capacity_in(admission, crate::config::identities::MAX_ACCOUNTS)
+            .map_err(|_| Error::Capacity)?;
+    let mut scratch =
+        td_alloc::filled_vec(admission, stream::SCRATCH_BYTES, 0).map_err(|_| Error::Capacity)?;
     let mut storage = storage::Storage::try_new().map_err(|_| Error::Capacity)?;
     let mut pending = stanza::Pending::new();
     let clock = Arc::new(ClockHandle::new(TlsClockSource::new(Arc::new(
@@ -280,8 +266,11 @@ fn build(
             .map_err(|_| Error::Profile)?
             .relay()
             .map_err(|_| Error::Profile)?;
-        let route =
-            crate::postgres_routes::Route::from_relay(profile.name, relay).map_err(Error::Route)?;
+        let route = crate::postgres_routes::Route::from_relay(admission, profile.name, relay)
+            .map_err(|error| match error {
+                crate::postgres_routes::Error::Capacity => Error::Capacity,
+                error => Error::Route(error),
+            })?;
         if profiles.iter().any(|old| !route.compatible(&old.route)) {
             return Err(Error::RouteConflict);
         }
@@ -297,40 +286,40 @@ fn build(
                     .outbound_profile(account)
                     .map_err(|_| Error::Profile)?
                 {
-                    outbound_profiles.push((
-                        account,
-                        String::from_utf8(copy(target.as_bytes())?).map_err(|_| Error::Name)?,
-                    ));
+                    let target =
+                        td_alloc::string_in(admission, target).map_err(|_| Error::Capacity)?;
+                    td_alloc::push_in(admission, &mut outbound_profiles, (account, target))
+                        .map_err(|_| Error::Capacity)?;
                 }
             }
         }
         if validate_materials {
-            bindings.include_profile(profile, &parsed)?;
+            bindings.include_profile(admission, profile, &parsed)?;
         }
         storage = parsed.into_storage();
-        let name = String::from_utf8(copy(profile.name.as_bytes())?).map_err(|_| Error::Name)?;
-        profiles.push(OwnedProfile {
+        let name = td_alloc::string_in(admission, profile.name).map_err(|_| Error::Capacity)?;
+        let owned = OwnedProfile {
             route,
             name,
             roles: profile.roles,
-            source: copy(profile.source)?,
-        });
+            source: td_alloc::copy_vec(admission, profile.source).map_err(|_| Error::Capacity)?,
+        };
+        td_alloc::push_in(admission, &mut profiles, owned).map_err(|_| Error::Capacity)?;
     }
     drop(storage);
-    let mut submission_routes = Vec::new();
-    submission_routes
-        .try_reserve_exact(outbound_profiles.len())
+    let mut submission_routes = td_alloc::with_capacity_in(admission, outbound_profiles.len())
         .map_err(|_| Error::Capacity)?;
     for (account, target) in outbound_profiles {
-        let profile = profiles
+        let index = profiles
             .iter()
-            .find(|profile| profile.name == target && profile.roles.relay())
+            .position(|profile| profile.name == target && profile.roles.relay())
             .ok_or(Error::OutboundProfile)?;
-        submission_routes.push((account, profile.route.clone()));
+        td_alloc::push_in(admission, &mut submission_routes, (account, index))
+            .map_err(|_| Error::Capacity)?;
     }
     let mut candidate = ProfileInventory {
         epoch,
-        shared: copy(shared)?,
+        shared: td_alloc::copy_vec(admission, shared).map_err(|_| Error::Capacity)?,
         profiles,
         digest: [0; 32],
         quotas: quotas.ok_or(Error::Profile)?,
@@ -359,7 +348,11 @@ pub(crate) fn selected_sources(
     sources: &crate::postgres_configuration_store::Sources,
 ) -> Result<ProfileInventory, Error> {
     let (shared, profiles) = sources.parts().map_err(|_| Error::Profile)?;
-    build(request, deadline, epoch, shared, &profiles, false).map(|(inventory, _)| inventory)
+    let allowance = td_alloc::Alloc::UNLIMITED;
+    build(
+        &allowance, request, deadline, epoch, shared, &profiles, false,
+    )
+    .map(|(inventory, _)| inventory)
 }
 
 fn parse_profile(
@@ -478,6 +471,78 @@ fn digest(candidate: &ProfileInventory) -> Result<[u8; 32], Error> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     #[test]
+    fn an_account_route_is_published_only_when_the_inventory_fits() {
+        use super::*;
+        let _guard = crate::config::preimage::tests::lock();
+        let shared = br#"version = 1
+[account "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+username = "user"
+outbound_profile = "relay"
+[domain "example.test"]
+mx_host = "mail.example.test"
+[alias "main@example.test"]
+account = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+[identity "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
+account = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+email = "main@example.test"
+"#;
+        let source = br#"[server]
+hostname = "mail.example.test"
+jmap_origin = "https://jmap.example.test"
+[resolver "primary"]
+address = "127.0.0.1:53"
+[relay]
+route = "delivery"
+host = "relay.example.test"
+port = 465
+username = "relay-user"
+password_file = "/postgres-material/01010101010101010101010101010101"
+"#;
+        let request = Request {
+            socket: td_fs::SocketPath::new(std::path::Path::new("/nonexistent/.s.PGSQL.5432"))
+                .unwrap(),
+            mode: crate::postgres_probe::Mode::Preparation,
+            user: "fixture",
+            database: "fixture",
+            password: b"unused",
+        };
+        let profile = Profile {
+            name: "relay",
+            roles: Roles::from_bits(Roles::RELAY).unwrap(),
+            source,
+        };
+        let mut first_success = None;
+        for attempts in 0..32 {
+            let limit = td_alloc::Alloc::new(attempts);
+            match build(
+                &limit,
+                &request,
+                Instant::now() + std::time::Duration::from_secs(10),
+                StoreEpoch::from_bytes([1; 16]),
+                shared,
+                &[profile],
+                false,
+            ) {
+                Err(Error::Capacity) => continue,
+                result => {
+                    let (inventory, _) = result.unwrap();
+                    let account = AccountId::from_bytes([0xaa; 16]);
+                    assert_eq!(
+                        inventory
+                            .submission_route(account, "absent")
+                            .unwrap()
+                            .name(),
+                        "delivery"
+                    );
+                    first_success = Some(attempts);
+                    break;
+                }
+            }
+        }
+        assert!(first_success.is_some_and(|attempts| attempts > 1));
+    }
+
+    #[test]
     fn invalid_profile_inventory_refuses_before_database_work() {
         use super::*;
         let request = Request {
@@ -489,12 +554,13 @@ mod tests {
             password: b"unused",
         };
         let epoch = StoreEpoch::from_bytes([1; 16]);
+        let allowance = td_alloc::Alloc::UNLIMITED;
         for deadline in [
             Instant::now(),
             Instant::now() + std::time::Duration::from_secs(11),
         ] {
             assert_eq!(
-                prepare(&request, deadline, epoch, b"", &[]).err(),
+                prepare(&allowance, &request, deadline, epoch, b"", &[]).err(),
                 Some(Error::Deadline)
             );
         }
@@ -506,6 +572,7 @@ mod tests {
         };
         let run = |profiles: &[Profile<'_>]| {
             prepare(
+                &allowance,
                 &request,
                 Instant::now() + std::time::Duration::from_secs(10),
                 epoch,
@@ -514,6 +581,18 @@ mod tests {
             )
             .err()
         };
+        assert_eq!(
+            prepare(
+                &td_alloc::Alloc::new(0),
+                &request,
+                Instant::now() + std::time::Duration::from_secs(5),
+                epoch,
+                b"",
+                &[valid]
+            )
+            .err(),
+            Some(Error::Capacity)
+        );
         assert_eq!(run(&[]), Some(Error::Capacity));
         assert_eq!(run(&[valid; MAX_PROFILES + 1]), Some(Error::Capacity));
         assert_eq!(run(&[valid, valid]), Some(Error::DuplicateProfile));

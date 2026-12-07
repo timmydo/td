@@ -66,9 +66,15 @@ pub(super) fn exercise(fixture: &Fixture, epoch: StoreEpoch, shared: &str, deskt
                 source: source.as_bytes(),
             })
             .collect();
-        let candidate =
-            configuration::prepare(&request, deadline(), epoch, shared.as_bytes(), &profiles)
-                .unwrap();
+        let candidate = configuration::prepare(
+            &crate::UNLIMITED,
+            &request,
+            deadline(),
+            epoch,
+            shared.as_bytes(),
+            &profiles,
+        )
+        .unwrap();
         let version = versions::Version::from_bytes([version; 16]);
         versions::publish(&request, deadline(), version, &candidate).unwrap();
         let change = selection::prepare(epoch, generation, version, &candidate).unwrap();

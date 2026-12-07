@@ -187,9 +187,16 @@ fn import(options: &Options) -> Result<Candidate, (&'static str, &'static str)> 
         profiles.push(loaded.profile(index).ok_or(("input", "inventory"))?);
     }
     with_connection(connection, |request, deadline| {
-        let candidate =
-            configuration::prepare(request, deadline, options.epoch, loaded.shared(), &profiles)
-                .map_err(|error| classify(Error::Validation(error)))?;
+        let allowance = td_alloc::Alloc::UNLIMITED;
+        let candidate = configuration::prepare(
+            &allowance,
+            request,
+            deadline,
+            options.epoch,
+            loaded.shared(),
+            &profiles,
+        )
+        .map_err(|error| classify(Error::Validation(error)))?;
         versions::publish(request, deadline, options.version, &candidate).map_err(classify)?;
         Ok(candidate)
     })

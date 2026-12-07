@@ -54,6 +54,7 @@ pub(super) fn exercise(
         .replace("bind = \"127.0.0.1:443\"", &format!("bind = \"{address}\""));
     let frontend = format!("{frontend}\n[listener \"smtp\"]\nkind = \"direct_smtp\"\nbind = \"{smtp_address}\"\nserver_name = \"localhost\"\ncertificate = \"public\"\nsession_limit = 1\nper_peer_limit = 1\n");
     let candidate = configuration::prepare(
+        &crate::UNLIMITED,
         request,
         deadline(),
         epoch,
@@ -142,6 +143,7 @@ pub(super) fn exercise(
     }
     let frontend = format!("{frontend}\n[limits]\nmessage_bytes = 1048576\n");
     let candidate = configuration::prepare(
+        &crate::UNLIMITED,
         request,
         deadline(),
         epoch,

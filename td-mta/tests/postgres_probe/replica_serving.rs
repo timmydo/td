@@ -128,8 +128,15 @@ certificate = "public"
             source: relay.as_bytes(),
         },
     ];
-    let candidate =
-        configuration::prepare(&owner, deadline(), epoch, shared.as_bytes(), &profiles).unwrap();
+    let candidate = configuration::prepare(
+        &crate::UNLIMITED,
+        &owner,
+        deadline(),
+        epoch,
+        shared.as_bytes(),
+        &profiles,
+    )
+    .unwrap();
     let version = versions::Version::from_bytes([9; 16]);
     versions::publish(&owner, deadline(), version, &candidate).unwrap();
     selection::publish(

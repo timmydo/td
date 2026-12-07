@@ -50,7 +50,14 @@ pub(super) fn exercise(
         },
     ];
     let prepare = |source: &str, profiles: &[configuration::Profile<'_>]| {
-        configuration::prepare(request, deadline(), epoch, source.as_bytes(), profiles)
+        configuration::prepare(
+            &crate::UNLIMITED,
+            request,
+            deadline(),
+            epoch,
+            source.as_bytes(),
+            profiles,
+        )
     };
     for target in ["missing", "read-only"] {
         let invalid = shared.replace(

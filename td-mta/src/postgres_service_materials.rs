@@ -14,8 +14,32 @@ use std::time::Instant;
 
 // PostgreSQL 17 deparses the reviewed definitions with search_path=pg_catalog.
 // The owner installs the same SQL checked at startup, including all row filters.
-const VIEWS: &[(&str, &str)] = &[
-    (
+struct View {
+    name: &'static str,
+    definition: &'static str,
+    create: &'static str,
+}
+
+macro_rules! view {
+    ($name:literal, $definition:literal $(,)?) => {
+        View {
+            name: $name,
+            definition: $definition,
+            create: concat!(
+                "CREATE VIEW td_mta_service.",
+                $name,
+                " WITH (security_barrier=true) AS ",
+                $definition,
+                "\nREVOKE ALL ON td_mta_service.",
+                $name,
+                " FROM PUBLIC"
+            ),
+        }
+    };
+}
+
+const VIEWS: &[View] = &[
+    view!(
         "active_certificates",
         "SELECT a.profile,
     a.active_generation,
@@ -27,7 +51,7 @@ const VIEWS: &[(&str, &str)] = &[
      JOIN td_mta.config_selection s ON s.singleton AND s.version_id = b.version_id
   WHERE b.login = SESSION_USER AND a.active_generation > 0;",
     ),
-    (
+    view!(
         "material_chunks",
         "SELECT m.material_id,
     m.ordinal,
@@ -37,7 +61,7 @@ const VIEWS: &[(&str, &str)] = &[
      JOIN td_mta.config_selection s ON s.singleton AND s.version_id = b.version_id
   WHERE b.login = SESSION_USER;",
     ),
-    (
+    view!(
         "materials",
         "SELECT m.id,
     m.kind,
@@ -77,6 +101,7 @@ struct ProfileBindings {
 impl Bindings {
     pub(crate) fn include_profile(
         &mut self,
+        admission: &td_alloc::Alloc,
         profile: Profile<'_>,
         parsed: &storage::Candidate,
     ) -> Result<(), ConfigError> {
@@ -107,9 +132,10 @@ impl Bindings {
                         .serves_certificate(certificate.name)
                         .map_err(|_| ConfigError::Profile)?;
                     if *used && certificate.mode == certificate::Mode::Acme {
-                        td_alloc::push(
+                        td_alloc::push_in(
+                            admission,
                             &mut bindings.certificates,
-                            td_alloc::string(certificate.name)
+                            td_alloc::string_in(admission, certificate.name)
                                 .map_err(|_| ConfigError::Capacity)?,
                         )
                         .map_err(|_| ConfigError::Capacity)?;
@@ -147,7 +173,7 @@ impl Bindings {
                     let id = crate::postgres_profile_materials::version(input.path())
                         .map_err(ConfigError::Material)?;
                     if !bindings.materials.contains(&id) {
-                        td_alloc::push(&mut bindings.materials, id)
+                        td_alloc::push_in(admission, &mut bindings.materials, id)
                             .map_err(|_| ConfigError::Capacity)?;
                     }
                 }
@@ -159,7 +185,7 @@ impl Bindings {
             })?
             .is_some()
         {}
-        td_alloc::push(&mut self.0, bindings).map_err(|_| ConfigError::Capacity)
+        td_alloc::push_in(admission, &mut self.0, bindings).map_err(|_| ConfigError::Capacity)
     }
 
     pub(crate) fn replace_if_installed(
@@ -188,10 +214,14 @@ impl Bindings {
         })?;
         client.batch("DELETE FROM td_mta_service.material_bindings; DELETE FROM td_mta_service.certificate_bindings").map_err(|_| Error::Database)?;
         for binding in &self.0 {
-            let mut ids = Vec::new();
-            for id in &binding.materials {
-                td_alloc::push(&mut ids, id.as_bytes().as_slice()).map_err(|_| Error::Capacity)?;
+            let mut slots = [&[][..]; inputs::MAX_SLOTS];
+            let ids = slots
+                .get_mut(..binding.materials.len())
+                .ok_or(Error::Capacity)?;
+            for (slot, id) in ids.iter_mut().zip(&binding.materials) {
+                *slot = id.as_bytes();
             }
+            let ids: &[&[u8]] = ids;
             let login = binding.role.login();
             client.execute("INSERT INTO td_mta_service.material_bindings (login,version_id,material_id) SELECT $1,$2,id FROM unnest($3::bytea[]) AS ids(id)", &[&login,&version.as_bytes().as_slice(),&ids]).map_err(|_| Error::Database)?;
             client.execute("INSERT INTO td_mta_service.certificate_bindings (login,version_id,profile) SELECT $1,$2,profile FROM unnest($3::text[]) AS profiles(profile)", &[&login,&version.as_bytes().as_slice(),&binding.certificates]).map_err(|_| Error::Database)?;
@@ -236,12 +266,8 @@ pub fn bind(
             }
             if !installed(client)? {
                 client.batch(include_str!("postgres_service_materials.sql")).map_err(|_| Error::Database)?;
-                for (name, definition) in VIEWS {
-                    let sql=td_alloc::format(format_args!(
-                        "CREATE VIEW td_mta_service.{name} WITH (security_barrier=true) AS {definition}
-                        REVOKE ALL ON td_mta_service.{name} FROM PUBLIC"
-                    )).map_err(|_| Error::Capacity)?;
-                    client.batch(&sql).map_err(|_| Error::Database)?;
+                for view in VIEWS {
+                    client.batch(view.create).map_err(|_| Error::Database)?;
                 }
             }
             bindings.publish_bindings(client, selected.version)?;
@@ -312,7 +338,7 @@ fn qualify_catalog(client: &Client, role: Option<ServiceRole>) -> Result<(), Acc
             if actual.len() >= 1024
                 || !VIEWS
                     .iter()
-                    .any(|&(view, sql)| view == name && sql == actual.trim())
+                    .any(|view| view.name == name && view.definition == actual.trim())
             {
                 return Err(AccessError::Privileges);
             }
@@ -321,4 +347,68 @@ fn qualify_catalog(client: &Client, role: Option<ServiceRole>) -> Result<(), Acc
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::config::preimage::tests::{lock, resolved, BASE};
+
+    #[test]
+    fn a_profile_is_published_only_after_all_its_materials_fit() {
+        let _guard = lock();
+        let chain = postgres_materials::Version::from_bytes([1; 16]);
+        let key = postgres_materials::Version::from_bytes([2; 16]);
+        let source = BASE
+            .replace("/private-chain", &format!("/postgres-material/{chain}"))
+            .replace("/private-key", &format!("/postgres-material/{key}"));
+        let files = resolved(&source);
+        let parsed = files.candidate();
+        let profile = Profile {
+            name: "frontend",
+            roles: Roles::from_bits(Roles::JMAP).unwrap(),
+            source: source.as_bytes(),
+        };
+        let mut bindings = Bindings::default();
+        for attempts in 0..2 {
+            assert_eq!(
+                bindings.include_profile(&td_alloc::Alloc::new(attempts), profile, parsed),
+                Err(ConfigError::Capacity)
+            );
+            assert!(bindings.0.is_empty());
+        }
+        bindings
+            .include_profile(&td_alloc::Alloc::new(2), profile, parsed)
+            .unwrap();
+        let first = bindings.0.first().unwrap();
+        assert_eq!(first.materials, [chain, key]);
+        assert!(first.certificates.is_empty());
+        assert_eq!(first.role, ServiceRole::Frontend);
+        let source = BASE.replace(
+            "mode = \"files\"\nchain_file = \"/private-chain\"\nkey_file = \"/private-key\"",
+            "mode = \"acme\"",
+        ) + "[acme]\ndirectory = \"https://ca.example.test/directory\"\ncontact = \"admin@example.test\"\nterms_accepted = true\n[listener \"challenge\"]\nkind = \"http01\"\nbind = \"0.0.0.0:80\"\n";
+        let acme = resolved(&source);
+        let profile = Profile {
+            source: source.as_bytes(),
+            ..profile
+        };
+        for attempts in 0..2 {
+            assert_eq!(
+                bindings.include_profile(
+                    &td_alloc::Alloc::new(attempts),
+                    profile,
+                    acme.candidate()
+                ),
+                Err(ConfigError::Capacity)
+            );
+            assert_eq!(bindings.0.len(), 1);
+            assert_eq!(bindings.0.first().unwrap().materials, [chain, key]);
+        }
+        bindings
+            .include_profile(&td_alloc::Alloc::new(2), profile, acme.candidate())
+            .unwrap();
+        assert_eq!(bindings.0.get(1).unwrap().certificates, ["public"]);
+    }
 }

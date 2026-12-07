@@ -329,8 +329,15 @@ pub(super) fn exercise(
                 ..candidate.profile(i).unwrap()
             })
             .collect();
-        let new = configuration::prepare(request, deadline(), epoch, candidate.shared(), &profiles)
-            .unwrap();
+        let new = configuration::prepare(
+            &crate::UNLIMITED,
+            request,
+            deadline(),
+            epoch,
+            candidate.shared(),
+            &profiles,
+        )
+        .unwrap();
         let version = versions::Version::from_bytes([if starttls { 172 } else { 171 }; 16]);
         versions::publish(request, deadline(), version, &new).unwrap();
         let selected = selection::read(request, deadline(), epoch)
