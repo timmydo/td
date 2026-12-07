@@ -169,10 +169,13 @@ struct ServerCertificate {
     config: Arc<ServerConfig>,
     validity: (u64, u64),
 }
-pub(crate) struct ServerCertificates(Vec<ServerCertificate>);
+pub(crate) struct ServerCertificates([Option<ServerCertificate>; listener::MAX_LISTENERS]);
 impl ServerCertificates {
     fn get(&self, index: u16) -> Result<&ServerCertificate, Error> {
-        self.0.get(usize::from(index)).ok_or(Error::Invalid)
+        self.0
+            .get(usize::from(index))
+            .and_then(Option::as_ref)
+            .ok_or(Error::Invalid)
     }
 }
 struct SessionPolicy {
@@ -1012,7 +1015,8 @@ fn server_certificates(
     identities: &[(&str, Arc<ServerIdentity>)],
     mut bind: impl FnMut(listener::Listener<'_>) -> Result<(), Error>,
 ) -> Result<Box<ServerCertificates>, Error> {
-    let mut servers = Vec::new();
+    let mut servers = ServerCertificates(std::array::from_fn(|_| None));
+    let mut slots = servers.0.iter_mut();
     // Within this graph a profile has only two HTTPS views: with/without JMAP.
     let mut https_identities: Vec<HttpsIdentity<'_>> = Vec::new();
     let https_capacity = certificate::MAX_PROFILES * 2;
@@ -1118,17 +1122,14 @@ fn server_certificates(
             _ => return Err(Error::Invalid),
         }
         .map_err(|_| Error::Tls)?;
+        let slot = slots.next().ok_or(Error::Capacity)?;
         bind(row)?;
-        td_alloc::push(
-            &mut servers,
-            ServerCertificate {
-                config: Arc::new(native),
-                validity,
-            },
-        )
-        .map_err(|_| Error::Capacity)?;
+        *slot = Some(ServerCertificate {
+            config: Arc::new(native),
+            validity,
+        });
     }
-    Ok(Box::new(ServerCertificates(servers)))
+    Ok(Box::new(servers))
 }
 
 fn relay_credentials_digest(username: &str, password: &str) -> Result<[u8; 32], Error> {

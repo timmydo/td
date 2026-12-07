@@ -186,12 +186,15 @@ impl Material {
         set: &GenerationSet<TlsPolicies>,
         source: &str,
     ) -> Result<PreparedGeneration<TlsPolicies>, Error> {
-        TlsPolicies::prepare(
-            set.reserve()?,
-            &resolved(source),
-            self.clock.clone(),
-            |request| self.open(request),
-        )
+        let configuration = resolved(source);
+        td_alloc::with_reservation_limit(0, || {
+            TlsPolicies::prepare(
+                set.reserve()?,
+                &configuration,
+                self.clock.clone(),
+                |request| self.open(request),
+            )
+        })
     }
     fn published(&self, source: &str) -> GenerationLease<TlsPolicies> {
         let mut set = GenerationSet::at_startup();
@@ -358,8 +361,18 @@ fn certificate_rotation_reuses_capacity_after_old_sessions_close() {
         session("smtp")
     };
     let relay = TlsPolicies::relay(&lease).unwrap();
+    {
+        let table = policies.current_certificates().unwrap();
+        for index in [relay.index, u16::MAX] {
+            assert!(matches!(table.value().get(index), Err(Error::Invalid)));
+        }
+    }
     let replacement = Material::new();
-    let renew = || policies.prepare_certificates(&profile, |r| replacement.open(r));
+    let renew = || {
+        td_alloc::with_reservation_limit(0, || {
+            policies.prepare_certificates(&profile, |r| replacement.open(r))
+        })
+    };
     policies.publish_certificates(renew().unwrap()).unwrap();
     let current = {
         let _publishing = policies.published_certificates.write().unwrap();
