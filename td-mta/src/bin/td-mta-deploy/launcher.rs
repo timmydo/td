@@ -302,24 +302,24 @@ fn live_path(path: &str) -> R<&str> {
             .ok_or("unrecognized live release")?,
     )
 }
-fn quote(text: &str, out: &mut String) -> R<()> {
-    td_alloc::push_str(out, "'")?;
+fn quote(admission: &td_alloc::Alloc, text: &str, out: &mut String) -> R<()> {
+    td_alloc::push_str_in(admission, out, "'")?;
     for (i, segment) in text.split('\'').enumerate() {
         if i > 0 {
-            td_alloc::push_str(out, "'\\''")?;
+            td_alloc::push_str_in(admission, out, "'\\''")?;
         }
-        td_alloc::push_str(out, segment)?;
+        td_alloc::push_str_in(admission, out, segment)?;
     }
-    td_alloc::push_str(out, "'")?;
+    td_alloc::push_str_in(admission, out, "'")?;
     Ok(())
 }
-fn words(parts: &[&str]) -> R<String> {
+fn words(admission: &td_alloc::Alloc, parts: &[&str]) -> R<String> {
     let mut out = String::new();
     for (i, part) in parts.iter().enumerate() {
         if i != 0 {
-            td_alloc::push_str(&mut out, " ")?;
+            td_alloc::push_str_in(admission, &mut out, " ")?;
         }
-        quote(part, &mut out)?;
+        quote(admission, part, &mut out)?;
     }
     Ok(out)
 }
@@ -369,7 +369,7 @@ impl Local {
         .arg("-i")
         .arg(&self.key)
         .arg(&self.destination)
-        .arg(words(args)?);
+        .arg(words(&self.host.admission, args)?);
         Ok(c)
     }
     fn remote(&self, args: &[&str]) -> R<String> {
@@ -536,12 +536,17 @@ impl Local {
     }
     /// What `job` needs on the host's filesystems, as root reads them over
     /// SSH, refusing when one is short.
-    fn free_space(&self, job: crate::space::Job, mut sizes: crate::space::Sizes) -> R<()> {
+    fn free_space(&self, job: crate::space::Job, sizes: crate::space::Sizes) -> R<()> {
         use crate::space;
+        let admission = &self.host.admission;
         let run = |args: &[&str]| -> R<(Option<i32>, String)> {
             let mut command = Vec::new();
-            td_alloc::extend_from_slice(&mut command, &["sudo", "-n", "env", "LC_ALL=C"])?;
-            td_alloc::extend_from_slice(&mut command, args)?;
+            td_alloc::extend_from_slice_in(
+                admission,
+                &mut command,
+                &["sudo", "-n", "env", "LC_ALL=C"],
+            )?;
+            td_alloc::extend_from_slice_in(admission, &mut command, args)?;
             let output = self.host.exec(
                 &mut self.ssh(&command)?,
                 &[],
@@ -549,22 +554,16 @@ impl Local {
                 false,
             )?;
             // ssh's own failure is not the command's.
-            require(
-                output.status.code() != Some(255),
-                "SSH failed measuring free space",
-            )?;
+            if output.status.code() == Some(255) {
+                return Err("SSH failed measuring free space".into());
+            }
             Ok((
                 output.status.code(),
-                owned(std::str::from_utf8(&output.stdout)?.trim())?,
+                td_alloc::string_in(admission, std::str::from_utf8(&output.stdout)?.trim())?,
             ))
         };
-        if job.measures_data() {
-            (sizes.data, sizes.wal) = space::data_sizes(&run)?;
-        }
-        let verdicts = space::assess(&space::writes(job, &sizes)?, |place| {
-            space::volume(&run, place)
-        })?;
-        match space::refusal(job, &verdicts)? {
+        let verdicts = space::measure(admission, job, sizes, &run)?;
+        match space::refusal(admission, job, &verdicts)? {
             Some(message) => Err(message.into()),
             None => Ok(()),
         }
@@ -579,7 +578,10 @@ impl Local {
                 .upload
                 .checked_add(size)
                 .ok_or("closure size overflow")?;
-            let path = fmt(format_args!("/td/store/{}", item.basename))?;
+            let path = td_alloc::format_in(
+                &self.host.admission,
+                format_args!("/td/store/{}", item.basename),
+            )?;
             if self.remote_status(&["sudo", "-n", "test", "-e", &path])? != Some(0) {
                 sizes.unpack = sizes
                     .unpack
@@ -765,7 +767,7 @@ impl Local {
 }
 /// Load the selected target configuration and connect using the enrolled host key.
 fn session(config: Option<&str>) -> R<(Local, Target)> {
-    let host = Host::default();
+    let host = Host::new(td_alloc::Alloc::UNLIMITED);
     let root = PathBuf::from(host.out(
         clear_git_location(&mut Command::new("git")).args(["rev-parse", "--show-toplevel"]),
     )?);
@@ -1080,7 +1082,8 @@ fn deploy(opts: &Options<'_>, args: &[String], state: &mut converge::Session) ->
             mirror.to_str().ok_or("invalid source mirror")?
         ))?;
         let mut parts = Vec::new();
-        td_alloc::extend_from_slice(
+        td_alloc::extend_from_slice_in(
+            &local.host.admission,
             &mut parts,
             &[
                 "ssh",
@@ -1092,10 +1095,10 @@ fn deploy(opts: &Options<'_>, args: &[String], state: &mut converge::Session) ->
             ],
         )?;
         for option in &local.ssh_options {
-            td_alloc::push(&mut parts, option.as_str())?;
+            td_alloc::push_in(&local.host.admission, &mut parts, option.as_str())?;
         }
-        td_alloc::extend_from_slice(&mut parts, &["-i", key])?;
-        let ssh = words(&parts)?;
+        td_alloc::extend_from_slice_in(&local.host.admission, &mut parts, &["-i", key])?;
+        let ssh = words(&local.host.admission, &parts)?;
         local.host.exec(
             local.git().env("GIT_SSH_COMMAND", ssh).args([
                 "push",

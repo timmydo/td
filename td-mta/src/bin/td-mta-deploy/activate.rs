@@ -196,7 +196,7 @@ pub(super) struct Deployment {
 }
 
 pub(super) fn run(job: Json, mode: &str) -> R<()> {
-    let host = Host::default();
+    let host = Host::new(td_alloc::Alloc::UNLIMITED);
     let config = HostConfig::load()?;
     require(
         fs::read_to_string("/proc/sys/kernel/hostname")?.trim() == config.host_name
@@ -449,10 +449,14 @@ impl Deployment {
             // A shortage is in free_space already; a failed measure is not.
             if let Err(error) = &fits {
                 if self.record.get("free_space").is_none() {
-                    set(
+                    crate::common::set_in(
+                        &self.host.admission,
                         &mut self.record,
                         "free_space_error",
-                        Json::Str(fmt(format_args!("{error}"))?),
+                        Json::Str(td_alloc::format_in(
+                            &self.host.admission,
+                            format_args!("{error}"),
+                        )?),
                     )?;
                 }
             }
@@ -529,8 +533,9 @@ impl Deployment {
     /// The free space `job` needs, measured as root on this host and
     /// recorded in the receipt; a short filesystem refuses before the job
     /// writes anything ("Free space for copies").
-    fn free_space(&mut self, job: space::Job, mut sizes: space::Sizes) -> R<()> {
+    fn free_space(&mut self, job: space::Job, sizes: space::Sizes) -> R<()> {
         let host = &self.host;
+        let admission = &self.host.admission;
         let run = |args: &[&str]| -> R<(Option<i32>, String)> {
             let (program, rest) = args.split_first().ok_or("empty command")?;
             let output = host.exec(
@@ -541,17 +546,17 @@ impl Deployment {
             )?;
             Ok((
                 output.status.code(),
-                owned(std::str::from_utf8(&output.stdout)?.trim())?,
+                td_alloc::string_in(admission, std::str::from_utf8(&output.stdout)?.trim())?,
             ))
         };
-        if job.measures_data() {
-            (sizes.data, sizes.wal) = space::data_sizes(&run)?;
-        }
-        let verdicts = space::assess(&space::writes(job, &sizes)?, |place| {
-            space::volume(&run, place)
-        })?;
-        set(&mut self.record, "free_space", space::json(&verdicts)?)?;
-        match space::refusal(job, &verdicts)? {
+        let verdicts = space::measure(admission, job, sizes, &run)?;
+        crate::common::set_in(
+            admission,
+            &mut self.record,
+            "free_space",
+            space::json(admission, &verdicts)?,
+        )?;
+        match space::refusal(admission, job, &verdicts)? {
             Some(message) => Err(message.into()),
             None => Ok(()),
         }

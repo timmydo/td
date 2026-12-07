@@ -3,7 +3,7 @@
 //! a filesystem lacks it. The computation is pure; what it reads, a
 //! command runner supplies: the controller's own, or the launcher's over
 //! SSH and sudo.
-use crate::common::{fmt, owned, set};
+use crate::common::set_in;
 use crate::physical::{GIB, PGDATA, VOLUME};
 use crate::R;
 use td_json::Json;
@@ -120,7 +120,7 @@ const fn write(place: Place, copies: u64, size: u64, what: &'static str, keep: u
 }
 
 /// What `job` writes where, from `sizes`.
-pub(crate) fn writes(job: Job, sizes: &Sizes) -> R<Vec<Write>> {
+pub(crate) fn writes(admission: &td_alloc::Alloc, job: Job, sizes: &Sizes) -> R<Vec<Write>> {
     // A base backup leaves the live pg_wal behind and streams its own.
     let base = sizes.data.saturating_sub(sizes.wal);
     let list = [
@@ -207,7 +207,7 @@ pub(crate) fn writes(job: Job, sizes: &Sizes) -> R<Vec<Write>> {
     let mut out = Vec::new();
     for (owner, item) in list {
         if owner == job {
-            td_alloc::push(&mut out, item)?;
+            td_alloc::push_in(admission, &mut out, item)?;
         }
     }
     Ok(out)
@@ -232,20 +232,27 @@ pub(crate) struct Verdict {
 }
 
 /// `bytes` in GiB to a tenth, rounded up or down.
-fn gib(bytes: u64, up: bool) -> R<String> {
+struct Gib(u128);
+impl std::fmt::Display for Gib {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{} GiB", self.0 / 10, self.0 % 10)
+    }
+}
+fn gib(bytes: u64, up: bool) -> Gib {
     let scaled = u128::from(bytes) * 10;
     let tenths = if up {
         scaled.div_ceil(u128::from(GIB))
     } else {
         scaled / u128::from(GIB)
     };
-    fmt(format_args!("{}.{} GiB", tenths / 10, tenths % 10))
+    Gib(tenths)
 }
 
 /// The needs of `writes`, filesystem by filesystem in the order first
 /// written: each write's bytes, plus the most any write keeps free there.
 /// `volume` names the filesystem holding a place.
 pub(crate) fn assess(
+    admission: &td_alloc::Alloc,
     writes: &[Write],
     mut volume: impl FnMut(Place) -> R<Volume>,
 ) -> R<Vec<Verdict>> {
@@ -263,9 +270,10 @@ pub(crate) fn assess(
             None => {
                 let found = volume(item.place)?;
                 let device = found.device;
-                td_alloc::push(&mut seen, (item.place, device))?;
+                td_alloc::push_in(admission, &mut seen, (item.place, device))?;
                 if !totals.iter().any(|t| t.volume.device == device) {
-                    td_alloc::push(
+                    td_alloc::push_in(
+                        admission,
                         &mut totals,
                         Total {
                             volume: found,
@@ -288,7 +296,7 @@ pub(crate) fn assess(
             .and_then(|n| n.checked_add(total.bytes))
             .ok_or("free space size overflow")?;
         total.keep = total.keep.max(item.keep);
-        td_alloc::push(&mut total.writes, item)?;
+        td_alloc::push_in(admission, &mut total.writes, item)?;
     }
     let mut verdicts = Vec::new();
     for total in totals {
@@ -298,24 +306,27 @@ pub(crate) fn assess(
                 continue;
             }
             if !parts.is_empty() {
-                td_alloc::push_str(&mut parts, " + ")?;
+                td_alloc::push_str_in(admission, &mut parts, " + ")?;
             }
             if item.copies > 1 {
-                td_alloc::push_str(&mut parts, &fmt(format_args!("{} × ", item.copies))?)?;
+                td_alloc::write_fmt_in(admission, &mut parts, format_args!("{} × ", item.copies))?;
             }
-            td_alloc::push_str(
+            td_alloc::write_fmt_in(
+                admission,
                 &mut parts,
-                &fmt(format_args!("{} {}", gib(item.size, true)?, item.what))?,
+                format_args!("{} {}", gib(item.size, true), item.what),
             )?;
         }
         if !parts.is_empty() {
-            td_alloc::push_str(&mut parts, " + ")?;
+            td_alloc::push_str_in(admission, &mut parts, " + ")?;
         }
-        td_alloc::push_str(
+        td_alloc::write_fmt_in(
+            admission,
             &mut parts,
-            &fmt(format_args!("{} kept free", gib(total.keep, true)?))?,
+            format_args!("{} kept free", gib(total.keep, true)),
         )?;
-        td_alloc::push(
+        td_alloc::push_in(
+            admission,
             &mut verdicts,
             Verdict {
                 needed: total
@@ -335,42 +346,73 @@ pub(crate) fn assess(
 /// than it needs, as the running guards require more than theirs: needed
 /// against available, mount by mount. It names no command: freeing space
 /// is the operator's to choose.
-pub(crate) fn refusal(job: Job, verdicts: &[Verdict]) -> R<Option<String>> {
+pub(crate) fn refusal(
+    admission: &td_alloc::Alloc,
+    job: Job,
+    verdicts: &[Verdict],
+) -> R<Option<String>> {
     let mut short = String::new();
     for verdict in verdicts.iter().filter(|v| v.available <= v.needed) {
         if !short.is_empty() {
-            td_alloc::push_str(&mut short, "; ")?;
+            td_alloc::push_str_in(admission, &mut short, "; ")?;
         }
-        td_alloc::push_str(
+        td_alloc::write_fmt_in(
+            admission,
             &mut short,
-            &fmt(format_args!(
+            format_args!(
                 "{} needs {} ({}) and has {} available",
                 verdict.mount,
-                gib(verdict.needed, true)?,
+                gib(verdict.needed, true),
                 verdict.parts,
-                gib(verdict.available, false)?
-            ))?,
+                gib(verdict.available, false)
+            ),
         )?;
     }
     if short.is_empty() {
         return Ok(None);
     }
-    Ok(Some(fmt(format_args!(
+    Ok(Some(td_alloc::format_in(admission, format_args!(
         "{REFUSAL} for {}: {short}. Nothing was copied: free space there, then repeat the job (td-mta/PRODUCTION.md, \"Free space for copies\")",
         job.name()
     ))?))
 }
 
 /// `verdicts` as the receipt records them, in bytes.
-pub(crate) fn json(verdicts: &[Verdict]) -> R<Json> {
+pub(crate) fn json(admission: &td_alloc::Alloc, verdicts: &[Verdict]) -> R<Json> {
     let mut rows = Vec::new();
     for verdict in verdicts {
         let mut row = Json::Obj(Vec::new());
-        set(&mut row, "mount", Json::Str(owned(&verdict.mount)?))?;
-        set(&mut row, "needed", Json::from(verdict.needed))?;
-        set(&mut row, "available", Json::from(verdict.available))?;
-        set(&mut row, "parts", Json::Str(owned(&verdict.parts)?))?;
-        td_alloc::push(&mut rows, row)?;
+        set_in(
+            admission,
+            &mut row,
+            "mount",
+            Json::Str(td_alloc::string_in(admission, &verdict.mount)?),
+        )?;
+        set_in(
+            admission,
+            &mut row,
+            "needed",
+            Json::Num(td_alloc::format_in(
+                admission,
+                format_args!("{}", verdict.needed),
+            )?),
+        )?;
+        set_in(
+            admission,
+            &mut row,
+            "available",
+            Json::Num(td_alloc::format_in(
+                admission,
+                format_args!("{}", verdict.available),
+            )?),
+        )?;
+        set_in(
+            admission,
+            &mut row,
+            "parts",
+            Json::Str(td_alloc::string_in(admission, &verdict.parts)?),
+        )?;
+        td_alloc::push_in(admission, &mut rows, row)?;
     }
     Ok(Json::Arr(rows))
 }
@@ -379,23 +421,43 @@ pub(crate) fn json(verdicts: &[Verdict]) -> R<Json> {
 /// and its standard output, trimmed.
 pub(crate) type Run<'a> = dyn Fn(&[&str]) -> R<(Option<i32>, String)> + 'a;
 
+pub(crate) fn measure(
+    admission: &td_alloc::Alloc,
+    job: Job,
+    mut sizes: Sizes,
+    run: &Run<'_>,
+) -> R<Vec<Verdict>> {
+    if job.measures_data() {
+        (sizes.data, sizes.wal) = data_sizes(admission, run)?;
+    }
+    assess(admission, &writes(admission, job, &sizes)?, |place| {
+        volume(admission, run, place)
+    })
+}
+
 /// How a command that exited `code` ended, for a message.
-fn ended(code: Option<i32>) -> R<String> {
-    match code {
-        Some(code) => fmt(format_args!("exit {code}")),
-        None => owned("killed by a signal"),
+struct Ended(Option<i32>);
+impl std::fmt::Display for Ended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(code) => write!(f, "exit {code}"),
+            None => f.write_str("killed by a signal"),
+        }
     }
 }
 
 /// The output of a command that must succeed.
-fn out(run: &Run<'_>, args: &[&str]) -> R<String> {
+fn out(admission: &td_alloc::Alloc, run: &Run<'_>, args: &[&str]) -> R<String> {
     match run(args)? {
         (Some(0), output) => Ok(output),
-        (code, _) => Err(fmt(format_args!(
-            "{} failed ({}) measuring free space",
-            args.first().copied().unwrap_or_default(),
-            ended(code)?
-        ))?
+        (code, _) => Err(td_alloc::format_in(
+            admission,
+            format_args!(
+                "{} failed ({}) measuring free space",
+                args.first().copied().unwrap_or_default(),
+                Ended(code)
+            ),
+        )?
         .into()),
     }
 }
@@ -411,23 +473,28 @@ pub(crate) fn du_bytes(output: &str) -> R<u64> {
 
 /// The allocated size of `path` by `du`, which also exits 1 when a file
 /// of the live cluster vanishes while it walks, still printing the total.
-fn du(run: &Run<'_>, path: &str) -> R<u64> {
+fn du(admission: &td_alloc::Alloc, run: &Run<'_>, path: &str) -> R<u64> {
     match run(&["du", "-s", "-x", "-B1", "--", path])? {
         (Some(0 | 1), output) => du_bytes(&output),
-        (code, _) => Err(fmt(format_args!("du {path} failed ({})", ended(code)?))?.into()),
+        (code, _) => Err(td_alloc::format_in(
+            admission,
+            format_args!("du {path} failed ({})", Ended(code)),
+        )?
+        .into()),
     }
 }
 
 /// The data directory's allocated size and its `pg_wal`'s; `du` counts a
 /// directory once, so each is its own call.
-pub(crate) fn data_sizes(run: &Run<'_>) -> R<(u64, u64)> {
-    let wal = fmt(format_args!("{PGDATA}/pg_wal"))?;
-    Ok((du(run, PGDATA)?, du(run, &wal)?))
+pub(crate) fn data_sizes(admission: &td_alloc::Alloc, run: &Run<'_>) -> R<(u64, u64)> {
+    let mut path = [0; PGDATA.len() + "/pg_wal".len()];
+    let wal = td_alloc::format_into(&mut path, format_args!("{PGDATA}/pg_wal"))?;
+    Ok((du(admission, run, PGDATA)?, du(admission, run, wal)?))
 }
 
 /// The mount point and available bytes of `df -B1 --output=target,avail`
 /// for one path.
-pub(crate) fn df_row(output: &str) -> R<(String, u64)> {
+pub(crate) fn df_row(admission: &td_alloc::Alloc, output: &str) -> R<(String, u64)> {
     let mut lines = output.lines();
     let header = lines.next().ok_or("df reported nothing")?;
     let row = lines.next().ok_or("df reported no filesystem")?;
@@ -442,33 +509,41 @@ pub(crate) fn df_row(output: &str) -> R<(String, u64)> {
     {
         return Err("unexpected df output".into());
     }
-    Ok((owned(target)?, avail.parse()?))
+    let available = avail.parse()?;
+    Ok((td_alloc::string_in(admission, target)?, available))
 }
 
 /// The filesystem holding `place`; a path not there yet is on its nearest
 /// ancestor's.
-pub(crate) fn volume(run: &Run<'_>, place: Place) -> R<Volume> {
+pub(crate) fn volume(admission: &td_alloc::Alloc, run: &Run<'_>, place: Place) -> R<Volume> {
     let mut path = std::path::Path::new(place.path());
     loop {
         match run(&["test", "-e", path.to_str().ok_or("path")?])?.0 {
             Some(0) => break,
             Some(1) => path = path.parent().ok_or("no existing ancestor")?,
             code => {
-                return Err(fmt(format_args!(
-                    "test -e {} failed ({}) measuring free space",
-                    path.display(),
-                    ended(code)?
-                ))?
+                return Err(td_alloc::format_in(
+                    admission,
+                    format_args!(
+                        "test -e {} failed ({}) measuring free space",
+                        path.display(),
+                        Ended(code)
+                    ),
+                )?
                 .into())
             }
         }
     }
     let text = path.to_str().ok_or("path")?;
-    let device = out(run, &["stat", "-L", "-c", "%d", "--", text])?.parse()?;
-    let (mount, available) = df_row(&out(
-        run,
-        &["df", "-B1", "--output=target,avail", "--", text],
-    )?)?;
+    let device = out(admission, run, &["stat", "-L", "-c", "%d", "--", text])?.parse()?;
+    let (mount, available) = df_row(
+        admission,
+        &out(
+            admission,
+            run,
+            &["df", "-B1", "--output=target,avail", "--", text],
+        )?,
+    )?;
     Ok(Volume {
         device,
         mount,

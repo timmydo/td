@@ -38,15 +38,18 @@ pub fn fmt(args: std::fmt::Arguments<'_>) -> R<String> {
     Ok(td_alloc::format(args)?)
 }
 pub fn child(parent: &Path, name: &str) -> R<PathBuf> {
+    child_in(&td_alloc::ScopedReservations, parent, name)
+}
+fn child_in(admission: &impl td_alloc::Reservations, parent: &Path, name: &str) -> R<PathBuf> {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     if Path::new(name).is_absolute() {
-        return Ok(PathBuf::from(owned(name)?));
+        return Ok(PathBuf::from(td_alloc::string_in(admission, name)?));
     }
-    let mut bytes = td_alloc::copy(parent.as_os_str().as_bytes())?;
+    let mut bytes = td_alloc::copy_vec(admission, parent.as_os_str().as_bytes())?;
     if !bytes.is_empty() && !bytes.ends_with(b"/") {
-        td_alloc::push(&mut bytes, b'/')?;
+        td_alloc::push_in(admission, &mut bytes, b'/')?;
     }
-    td_alloc::extend_from_slice(&mut bytes, name.as_bytes())?;
+    td_alloc::extend_from_slice_in(admission, &mut bytes, name.as_bytes())?;
     Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
 }
 /// A copy of `value` through its text, so growth stays fallible.
@@ -54,13 +57,25 @@ pub fn copy_json(value: &Json) -> R<Json> {
     Ok(td_json::parse(&fmt(format_args!("{value}"))?)?)
 }
 pub fn set(obj: &mut Json, key: &str, value: Json) -> R<()> {
+    set_in(&td_alloc::ScopedReservations, obj, key, value)
+}
+pub fn set_in(
+    admission: &impl td_alloc::Reservations,
+    obj: &mut Json,
+    key: &str,
+    value: Json,
+) -> R<()> {
     let Json::Obj(fields) = obj else {
         return Err("expected JSON object".into());
     };
     if let Some((_, slot)) = fields.iter_mut().find(|(k, _)| k == key) {
         *slot = value;
     } else {
-        td_alloc::push(fields, (owned(key)?, value))?;
+        td_alloc::push_in(
+            admission,
+            fields,
+            (td_alloc::string_in(admission, key)?, value),
+        )?;
     }
     Ok(())
 }
@@ -183,12 +198,17 @@ pub fn banner_minor(banner: &str) -> R<u32> {
     postgres_minor(rest.split_once(' ').map_or(rest, |(release, _)| release))
 }
 
-#[derive(Default)]
 pub struct Host {
+    pub admission: td_alloc::Alloc,
     until: Mutex<Option<Instant>>,
     recovering: AtomicBool,
     // The td-built tools' directory once selected; the Debian tree otherwise.
     tools: Mutex<Option<PathBuf>>,
+}
+impl Default for Host {
+    fn default() -> Self {
+        Self::new(td_alloc::Alloc::UNLIMITED)
+    }
 }
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 static SUPERVISING: AtomicBool = AtomicBool::new(false);
@@ -209,18 +229,30 @@ fn command_label(cmd: &Command) -> &OsStr {
     cmd.get_program()
 }
 
-fn check_status(cmd: &Command, status: std::process::ExitStatus) -> R<()> {
+fn check_status(
+    admission: &td_alloc::Alloc,
+    cmd: &Command,
+    status: std::process::ExitStatus,
+) -> R<()> {
     if status.success() {
         return Ok(());
     }
-    Err(fmt(format_args!(
-        "{} exited {status}",
-        command_label(cmd).to_string_lossy()
-    ))?
+    Err(td_alloc::format_in(
+        admission,
+        format_args!("{} exited {status}", command_label(cmd).to_string_lossy()),
+    )?
     .into())
 }
 
 impl Host {
+    pub fn new(admission: td_alloc::Alloc) -> Self {
+        Self {
+            admission,
+            until: Mutex::new(None),
+            recovering: AtomicBool::new(false),
+            tools: Mutex::new(None),
+        }
+    }
     pub fn cmd(&self, program: impl AsRef<OsStr>) -> Command {
         // Children must receive ordinary TERM/INT, including the WAL receiver.
         let mut cmd = Command::new("env");
@@ -244,7 +276,11 @@ impl Host {
     /// The selected PostgreSQL program `name`.
     pub fn tool(&self, name: &str) -> R<PathBuf> {
         let tools = self.tools.lock().unwrap_or_else(|e| e.into_inner());
-        child(tools.as_deref().unwrap_or(Path::new(DEBIAN_TOOLS)), name)
+        child_in(
+            &self.admission,
+            tools.as_deref().unwrap_or(Path::new(DEBIAN_TOOLS)),
+            name,
+        )
     }
     pub fn select_tools(&self, bin: Option<PathBuf>) {
         *self.tools.lock().unwrap_or_else(|e| e.into_inner()) = bin;
@@ -284,7 +320,10 @@ impl Host {
     }
     pub fn out(&self, cmd: &mut Command) -> R<String> {
         let p = self.exec(cmd, &[], Duration::from_secs(40), true)?;
-        owned(std::str::from_utf8(&p.stdout)?.trim())
+        Ok(td_alloc::string_in(
+            &self.admission,
+            std::str::from_utf8(&p.stdout)?.trim(),
+        )?)
     }
     pub fn exec(
         &self,
@@ -315,7 +354,9 @@ impl Host {
         let result = (|| -> R<_> {
             loop {
                 self.remaining()?;
-                require(Instant::now() < end, "command timed out")?;
+                if Instant::now() >= end {
+                    return Err("command timed out".into());
+                }
                 if writing {
                     if pending.is_empty() {
                         input_socket.shutdown(Shutdown::Write)?;
@@ -334,11 +375,11 @@ impl Host {
                     match output_socket.read(&mut buf) {
                         Ok(0) => eof = true,
                         Ok(n) => {
-                            require(
-                                out.len().saturating_add(n) <= 16 * 1024 * 1024,
-                                "command output too large",
-                            )?;
-                            td_alloc::extend_from_slice(
+                            if out.len().saturating_add(n) > 16 * 1024 * 1024 {
+                                return Err("command output too large".into());
+                            }
+                            td_alloc::extend_from_slice_in(
+                                &self.admission,
                                 &mut out,
                                 buf.get(..n).ok_or("read count")?,
                             )?;
@@ -366,12 +407,11 @@ impl Host {
             }
         };
         if check {
-            check_status(cmd, status)?;
+            check_status(&self.admission, cmd, status)?;
         }
-        require(
-            !check || pending.is_empty(),
-            "command closed its input early",
-        )?;
+        if check && !pending.is_empty() {
+            return Err("command closed its input early".into());
+        }
         Ok(Output {
             status,
             stdout: out,
@@ -398,7 +438,7 @@ impl Host {
         let mut process = cmd.spawn()?;
         loop {
             if let Some(s) = process.try_wait()? {
-                return check_status(cmd, s);
+                return check_status(&self.admission, cmd, s);
             }
             if self.remaining().is_err() || Instant::now() >= end {
                 stop_group(&mut process);
@@ -409,9 +449,10 @@ impl Host {
     }
 }
 pub(crate) fn stop_group(process: &mut Child) {
-    if let Ok(group) = fmt(format_args!("-{}", process.id())) {
+    let mut storage = [0; 11];
+    if let Ok(group) = td_alloc::format_into(&mut storage, format_args!("-{}", process.id())) {
         let _ = Command::new("kill")
-            .args(["-KILL", "--", &group])
+            .args(["-KILL", "--", group])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
@@ -433,7 +474,7 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
         let status = std::process::ExitStatus::from_raw(1 << 8);
         assert!(
-            matches!(check_status(&command, status), Err(e) if e.to_string() == "psql exited exit status: 1")
+            matches!(check_status(&host.admission, &command, status), Err(e) if e.to_string() == "psql exited exit status: 1")
         );
     }
 
@@ -457,6 +498,30 @@ mod tests {
             )
             .is_err());
         Ok(())
+    }
+
+    #[test]
+    fn host_output_and_record_fields_obey_the_host_allowance() -> R<()> {
+        td_alloc::with_reservation_limit(0, || -> R<()> {
+            let host = Host::new(td_alloc::Alloc::new(0));
+            let tmp = td_fs::TempDir::new("mail-command-admission")?;
+            let pid_file = tmp.path().join("pid");
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "echo $$ > \"$1\"; echo ready; exec sleep 60", "test"])
+                .arg(&pid_file);
+            let result = host.exec(&mut cmd, &[], Duration::from_secs(5), true);
+            assert!(matches!(result, Err(err) if err.is::<td_alloc::Error>()));
+            let pid: u32 = fs::read_to_string(pid_file)?.trim().parse()?;
+            assert!(!Path::new("/proc").join(pid.to_string()).exists());
+            let mut record = Json::Obj(vec![("old".into(), Json::Null)]);
+            set_in(&host.admission, &mut record, "old", Json::Bool(true))?;
+            assert!(set_in(&host.admission, &mut record, "new", Json::Bool(false)).is_err());
+            assert_eq!(record.get("old"), Some(&Json::Bool(true)));
+            assert!(record.get("new").is_none());
+            let host = Host::default();
+            assert_eq!(host.out(Command::new("printf").arg("ready"))?, "ready");
+            Ok(())
+        })
     }
 
     #[test]

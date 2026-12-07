@@ -9,8 +9,11 @@ fn accepts_only_exact_release_and_origin_fields() {
     assert!(advertised(&format!("{rev} refs/heads/main extra")).is_err());
     assert_eq!(live_path(&format!("{RELEASES}{rev}/td-mta")).unwrap(), rev);
     assert!(live_path(&format!("{RELEASES}{rev}/another")).is_err());
+    assert!(
+        td_alloc::with_reservation_limit(0, || words(&td_alloc::Alloc::new(0), &["x"])).is_err()
+    );
     assert_eq!(
-        words(&["hello world", "a'b"]).unwrap(),
+        words(&td_alloc::Alloc::new(usize::MAX), &["hello world", "a'b"]).unwrap(),
         "'hello world' 'a'\\''b'"
     );
     assert!(parse(&["--skip".into()]).is_err());
@@ -1512,8 +1515,13 @@ fn a_job_outcome_names_what_follows_from_its_end() {
         data: 1 << 30,
         ..crate::space::Sizes::default()
     };
-    let writes = crate::space::writes(crate::space::Job::Migration, &sizes).unwrap();
-    let verdicts = crate::space::assess(&writes, |_| {
+    let writes = crate::space::writes(
+        &td_alloc::Alloc::new(usize::MAX),
+        crate::space::Job::Migration,
+        &sizes,
+    )
+    .unwrap();
+    let verdicts = crate::space::assess(&td_alloc::Alloc::new(usize::MAX), &writes, |_| {
         Ok(crate::space::Volume {
             device: 1,
             mount: "/".into(),
@@ -1521,15 +1529,19 @@ fn a_job_outcome_names_what_follows_from_its_end() {
         })
     })
     .unwrap();
-    let message = crate::space::refusal(crate::space::Job::Migration, &verdicts)
-        .unwrap()
-        .unwrap();
+    let message = crate::space::refusal(
+        &td_alloc::Alloc::new(usize::MAX),
+        crate::space::Job::Migration,
+        &verdicts,
+    )
+    .unwrap()
+    .unwrap();
     let mut record = Json::Obj(Vec::new());
     set(&mut record, "error", Json::Str(message.clone())).unwrap();
     set(
         &mut record,
         "free_space",
-        crate::space::json(&verdicts).unwrap(),
+        crate::space::json(&td_alloc::Alloc::new(usize::MAX), &verdicts).unwrap(),
     )
     .unwrap();
     let short = job(Some(1), &record.to_string(), Some(false), Some(true));
@@ -1554,4 +1566,32 @@ fn a_job_outcome_names_what_follows_from_its_end() {
     assert!(other.next.is_none());
     let silent = at_deploy(&job(Some(1), "", Some(false), Some(true)));
     assert!(silent.error.unwrap().contains("journal"));
+}
+
+#[test]
+fn an_upload_refused_by_the_launcher_never_starts_ssh() -> R<()> {
+    let dir = TempDir::new("mail-upload-space")?;
+    let nar = dir.path().join("fixture.nar");
+    fs::write(&nar, b"test")?;
+    let local = Local {
+        host: Host::new(td_alloc::Alloc::new(0)),
+        root: dir.path().into(),
+        key: PathBuf::new(),
+        destination: String::new(),
+        ssh_options: Vec::new(),
+    };
+    let built = closure::Built {
+        basename: "closure".into(),
+        nar,
+        sha256: String::new(),
+    };
+    td_alloc::with_reservation_limit(0, || {
+        assert!(
+            matches!(local.upload_space(&[built]), Err(e) if matches!(e.downcast_ref::<td_alloc::FormatError>(), Some(td_alloc::FormatError::Allocation)))
+        );
+        assert!(
+            matches!(local.free_space(crate::space::Job::Upload, Default::default()), Err(e) if e.is::<td_alloc::Error>())
+        );
+    });
+    Ok(())
 }
